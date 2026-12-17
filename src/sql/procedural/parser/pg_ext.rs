@@ -240,6 +240,14 @@ impl ProceduralParser {
             }
             next = close + 1;
         }
+        let mut with_hold = false;
+        if (toks.get(next).is_some_and(|t| t.is_word(&text, "WITH"))
+            || toks.get(next).is_some_and(|t| t.is_word(&text, "WITHOUT")))
+            && toks.get(next + 1).is_some_and(|t| t.is_word(&text, "HOLD"))
+        {
+            with_hold = toks.get(next).is_some_and(|t| t.is_word(&text, "WITH"));
+            next += 2;
+        }
         if !toks
             .get(next)
             .is_some_and(|t| t.is_word(&text, "FOR") || t.is_word(&text, "IS"))
@@ -250,7 +258,11 @@ impl ProceduralParser {
         if query.is_empty() {
             return Err(syntax("CURSOR: FOR and the cursor's query are expected"));
         }
-        Ok(Some(CursorDeclaration { arguments, query }))
+        Ok(Some(CursorDeclaration {
+            arguments,
+            query,
+            with_hold,
+        }))
     }
 
     /// After `FOR variable IN`: is what follows up to `LOOP` something other
@@ -397,7 +409,21 @@ impl ProceduralParser {
         let head = self.rest().split(';').next().unwrap_or("");
         let toks = sql_scan::tokens(head);
         let first = toks.first()?;
-        if first.is_word(head, "RECORD") || first.is_word(head, "REFCURSOR") {
+        if first.is_word(head, "RECORD")
+            || first.is_word(head, "REFCURSOR")
+            || first.is_word(head, "ANY")
+            || first.is_word(head, "ANYELEMENT")
+            || first.is_word(head, "ANYARRAY")
+            || first.is_word(head, "ANYNONARRAY")
+            || first.is_word(head, "ANYENUM")
+            || first.is_word(head, "ANYRANGE")
+            || first.is_word(head, "ANYMULTIRANGE")
+            || first.is_word(head, "ANYCOMPATIBLE")
+            || first.is_word(head, "ANYCOMPATIBLEARRAY")
+            || first.is_word(head, "ANYCOMPATIBLENONARRAY")
+            || first.is_word(head, "ANYCOMPATIBLERANGE")
+            || first.is_word(head, "ANYCOMPATIBLEMULTIRANGE")
+        {
             self.advance_bytes(first.end);
             return Some((None, None));
         }

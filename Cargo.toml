@@ -3,7 +3,7 @@ members = [".", "bindings/python"]
 
 [package]
 name = "heliosdb-nano"
-version = "5.2.1"
+version = "5.3.1"
 edition = "2021"
 rust-version = "1.88"
 authors = ["Daniel Moya <daniel.moya@HeliosDatabase.com>"]
@@ -239,6 +239,7 @@ tree-sitter-typescript  = { version = "0.23", optional = true }
 tree-sitter-go          = { version = "0.23", optional = true }
 tree-sitter-md          = { version = "0.3",  optional = true }
 tree-sitter-sequel      = { version = "0.3",  optional = true }
+tree-sitter-bash        = { version = "0.23", optional = true }
 
 # Local in-process text embedder (feature = "code-embed").  Adds a
 # CPU ONNX runtime + pre-quantised models; ~150 MB at first run for
@@ -266,6 +267,7 @@ fastembed = { version = "7.5", optional = true, default-features = false, featur
     "hf-hub-rustls-tls",
     "ort-download-binaries-rustls-tls",
 ] }
+tokenizers = { version = "0.23", optional = true, default-features = false, features = ["fancy-regex"] }
 
 # Config
 toml = "0.8"
@@ -385,6 +387,7 @@ code-graph = [
     "dep:tree-sitter-go",
     "dep:tree-sitter-md",
     "dep:tree-sitter-sequel",
+    "dep:tree-sitter-bash",
     "reqwest/blocking",
 ]
 
@@ -402,7 +405,7 @@ graph-rag = ["code-graph"]
 # Pulls fastembed-rs (and its ORT dep) so the indexer can populate
 # `_hdb_code_symbols.body_vec` without an external HTTP service.
 # Implies `code-graph` (the body_vec column lives there).
-code-embed = ["dep:fastembed", "code-graph"]
+code-embed = ["dep:fastembed", "dep:tokenizers", "code-graph"]
 
 # =============================================================================
 # MCP ENDPOINT (FR 5)

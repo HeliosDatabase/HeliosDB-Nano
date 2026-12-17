@@ -215,10 +215,10 @@ async fn trigger_errors_carry_their_sqlstate_body() {
     for (sql, code) in [
         // A chain that never ends.
         ("INSERT INTO log VALUES ('start')", "54001"),
-        // A form that would never fire.
+        // A form that would never fire (row-level BEFORE/AFTER trigger on a view -> PG SQLSTATE 42809).
         (
-            "CREATE TRIGGER t INSTEAD OF INSERT ON items_v FOR EACH ROW EXECUTE FUNCTION audit()",
-            "0A000",
+            "CREATE TRIGGER t BEFORE UPDATE ON items_v FOR EACH ROW EXECUTE FUNCTION audit()",
+            "42809",
         ),
         // A function that does not exist.
         (

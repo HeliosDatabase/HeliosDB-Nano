@@ -861,6 +861,12 @@ pub fn eval_custom_op(op: &str, lhs: &Value, rhs: &Value) -> Result<Option<Value
         {
             eval_range_rel_op(op, lsc.0.as_ref(), rhs).map(Some)
         }
+        ("&&" | "<<" | ">>" | "&<" | "&>" | "-|-", _, Value::PgScalar(rsc))
+            if rsc.0.is_range_or_multirange() =>
+        {
+            let lsc = PgScalar::parse_for_data_type(&rsc.0.data_type(), &value_unquoted_text(lhs))?;
+            eval_range_rel_op(op, &lsc, rhs).map(Some)
+        }
         // Geometric overlap, positioning, and distance/closest-point
         ("&&" | "<<" | ">>" | "&<" | "&>" | "<<|" | ">>|" | "<^" | ">^" | "##", Value::PgScalar(lsc), _)
             if lsc.0.is_geometric() =>
@@ -2370,8 +2376,56 @@ fn eval_range_rel_op(op: &str, lsc: &PgScalar, rhs: &Value) -> Result<Value> {
         (PgScalar::Int4Multirange(a), PgScalar::Int4Multirange(b)) if op == "&&" => {
             Ok(Value::Boolean(a.iter().any(|ra| b.iter().any(|rb| ranges_overlap(ra, rb)))))
         }
+        (PgScalar::Int4Range(r), PgScalar::Int4Multirange(ms))
+        | (PgScalar::Int4Multirange(ms), PgScalar::Int4Range(r))
+            if op == "&&" =>
+        {
+            Ok(Value::Boolean(ms.iter().any(|m| ranges_overlap(r, m))))
+        }
         (PgScalar::Int8Multirange(a), PgScalar::Int8Multirange(b)) if op == "&&" => {
             Ok(Value::Boolean(a.iter().any(|ra| b.iter().any(|rb| ranges_overlap(ra, rb)))))
+        }
+        (PgScalar::Int8Range(r), PgScalar::Int8Multirange(ms))
+        | (PgScalar::Int8Multirange(ms), PgScalar::Int8Range(r))
+            if op == "&&" =>
+        {
+            Ok(Value::Boolean(ms.iter().any(|m| ranges_overlap(r, m))))
+        }
+        (PgScalar::NumMultirange(a), PgScalar::NumMultirange(b)) if op == "&&" => {
+            Ok(Value::Boolean(a.iter().any(|ra| b.iter().any(|rb| ranges_overlap(ra, rb)))))
+        }
+        (PgScalar::NumRange(r), PgScalar::NumMultirange(ms))
+        | (PgScalar::NumMultirange(ms), PgScalar::NumRange(r))
+            if op == "&&" =>
+        {
+            Ok(Value::Boolean(ms.iter().any(|m| ranges_overlap(r, m))))
+        }
+        (PgScalar::TsMultirange(a), PgScalar::TsMultirange(b)) if op == "&&" => {
+            Ok(Value::Boolean(a.iter().any(|ra| b.iter().any(|rb| ranges_overlap(ra, rb)))))
+        }
+        (PgScalar::TsRange(r), PgScalar::TsMultirange(ms))
+        | (PgScalar::TsMultirange(ms), PgScalar::TsRange(r))
+            if op == "&&" =>
+        {
+            Ok(Value::Boolean(ms.iter().any(|m| ranges_overlap(r, m))))
+        }
+        (PgScalar::TstzMultirange(a), PgScalar::TstzMultirange(b)) if op == "&&" => {
+            Ok(Value::Boolean(a.iter().any(|ra| b.iter().any(|rb| ranges_overlap(ra, rb)))))
+        }
+        (PgScalar::TstzRange(r), PgScalar::TstzMultirange(ms))
+        | (PgScalar::TstzMultirange(ms), PgScalar::TstzRange(r))
+            if op == "&&" =>
+        {
+            Ok(Value::Boolean(ms.iter().any(|m| ranges_overlap(r, m))))
+        }
+        (PgScalar::DateMultirange(a), PgScalar::DateMultirange(b)) if op == "&&" => {
+            Ok(Value::Boolean(a.iter().any(|ra| b.iter().any(|rb| ranges_overlap(ra, rb)))))
+        }
+        (PgScalar::DateRange(r), PgScalar::DateMultirange(ms))
+        | (PgScalar::DateMultirange(ms), PgScalar::DateRange(r))
+            if op == "&&" =>
+        {
+            Ok(Value::Boolean(ms.iter().any(|m| ranges_overlap(r, m))))
         }
         _ => Err(Error::sql_state("42883", "incompatible range types")),
     }

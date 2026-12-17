@@ -154,8 +154,14 @@ fn tokenize_mysql(src: &str) -> Vec<MTok> {
         if b.is_ascii_digit() {
             let start = i;
             i += 1;
-            while bytes.get(i).is_some_and(|c| c.is_ascii_digit() || *c == b'.') {
-                i += 1;
+            while let Some(&c) = bytes.get(i) {
+                if c.is_ascii_digit() {
+                    i += 1;
+                } else if c == b'.' && bytes.get(i + 1) != Some(&b'.') {
+                    i += 1;
+                } else {
+                    break;
+                }
             }
             out.push(MTok {
                 kind: TokKind::Number,
@@ -185,10 +191,15 @@ fn tokenize_mysql(src: &str) -> Vec<MTok> {
             });
             continue;
         }
-        // Multi-char operators `:=`, `<=`, `>=`, `<>`, `!=`
+        // Multi-char operators `:=`, `<=`, `>=`, `<>`, `!=`, `..`
         if matches!(
             (b, bytes.get(i + 1).copied()),
-            (b':', Some(b'=')) | (b'<', Some(b'=')) | (b'>', Some(b'=')) | (b'<', Some(b'>')) | (b'!', Some(b'='))
+            (b':', Some(b'='))
+                | (b'<', Some(b'='))
+                | (b'>', Some(b'='))
+                | (b'<', Some(b'>'))
+                | (b'!', Some(b'='))
+                | (b'.', Some(b'.'))
         ) {
             out.push(MTok {
                 kind: TokKind::Punct,
@@ -212,6 +223,10 @@ fn tokenize_mysql(src: &str) -> Vec<MTok> {
 /// Normalize a MySQL SQL/expression fragment for the engine:
 /// converts `` `ident` `` -> `"ident"` and `\'` escapes inside `'...'` -> `''`.
 pub fn normalize_mysql_fragment(fragment: &str) -> String {
+    normalize_mysql_fragment_with_uvars(fragment, None)
+}
+
+fn normalize_mysql_fragment_with_uvars(fragment: &str, mut user_vars: Option<&mut Vec<String>>) -> String {
     let bytes = fragment.as_bytes();
     let len = bytes.len();
     let mut out = String::with_capacity(len);
@@ -242,6 +257,28 @@ pub fn normalize_mysql_fragment(fragment: &str) -> String {
                 out.push('"');
                 out.push_str(&ident.replace('"', "\"\""));
                 out.push('"');
+            }
+            b'"' => {
+                out.push('"');
+                i += 1;
+                while let Some(&c) = bytes.get(i) {
+                    if c == b'"' {
+                        if bytes.get(i + 1) == Some(&b'"') {
+                            out.push_str("\"\"");
+                            i += 2;
+                            continue;
+                        }
+                        out.push('"');
+                        i += 1;
+                        break;
+                    }
+                    if let Some(ch) = fragment.get(i..).and_then(|s| s.chars().next()) {
+                        out.push(ch);
+                        i += ch.len_utf8();
+                    } else {
+                        i += 1;
+                    }
+                }
             }
             b'\'' => {
                 out.push('\'');
@@ -302,6 +339,37 @@ pub fn normalize_mysql_fragment(fragment: &str) -> String {
                         i += 1;
                     }
                 }
+            }
+            b'@' => {
+                if bytes.get(i + 1) == Some(&b'@') {
+                    out.push_str("@@");
+                    i += 2;
+                    continue;
+                }
+                let before_ok = i == 0
+                    || !bytes.get(i - 1).is_some_and(|prev| {
+                        prev.is_ascii_alphanumeric()
+                            || matches!(prev, b'_' | b'$' | b'@' | b'\'' | b'"' | b'`' | b'<' | b'-')
+                    });
+                if before_ok && bytes.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_') {
+                    if let Some(ref mut vars) = user_vars {
+                        let start = i + 1;
+                        let mut end = start;
+                        while bytes.get(end).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') {
+                            end += 1;
+                        }
+                        let lower = fragment.get(start..end).unwrap_or("").to_ascii_lowercase();
+                        if !vars.contains(&lower) {
+                            vars.push(lower.clone());
+                        }
+                        out.push_str("__hdb_uvar_");
+                        out.push_str(&lower);
+                        i = end;
+                        continue;
+                    }
+                }
+                out.push('@');
+                i += 1;
             }
             _ => {
                 if let Some(ch) = fragment.get(i..).and_then(|s| s.chars().next()) {
@@ -404,6 +472,8 @@ struct Translator<'a> {
     ctx: MysqlBodyContext,
     declared_vars: Vec<HashSet<String>>,
     conditions: Vec<HashMap<String, String>>,
+    user_vars: Vec<String>,
+    prepared_stmts: Vec<String>,
 }
 
 impl<'a> Translator<'a> {
@@ -419,7 +489,33 @@ impl<'a> Translator<'a> {
             ctx,
             declared_vars: vec![root_vars],
             conditions: vec![HashMap::new()],
+            user_vars: Vec::new(),
+            prepared_stmts: Vec::new(),
         }
+    }
+
+    fn normalize_fragment(&mut self, fragment: &str) -> String {
+        if self.ctx == MysqlBodyContext::Trigger {
+            normalize_mysql_fragment(fragment)
+        } else {
+            normalize_mysql_fragment_with_uvars(fragment, Some(&mut self.user_vars))
+        }
+    }
+
+    fn record_user_var(&mut self, name: &str) -> String {
+        let lower = name.trim().to_ascii_lowercase();
+        if !self.user_vars.contains(&lower) {
+            self.user_vars.push(lower.clone());
+        }
+        lower
+    }
+
+    fn record_prepared_stmt(&mut self, name: &str) -> String {
+        let lower = name.trim().to_ascii_lowercase();
+        if !self.prepared_stmts.contains(&lower) {
+            self.prepared_stmts.push(lower.clone());
+        }
+        lower
     }
 
     fn peek(&self) -> Option<&MTok> {
@@ -537,7 +633,56 @@ impl<'a> Translator<'a> {
             self.pos += 1;
         }
         let raw = self.src.get(start_byte..end_byte).unwrap_or("");
-        Ok(normalize_mysql_fragment(raw))
+        Ok(self.normalize_fragment(raw))
+    }
+
+    /// Read expression tokens until `..` at paren/CASE depth 0 and consume `..`.
+    fn read_until_dotdot(&mut self) -> Result<String> {
+        let Some(first) = self.peek() else {
+            return Err(syntax_err(self.ctx, "expected range lower bound in FOR loop"));
+        };
+        let start_byte = first.start;
+        let mut end_byte = start_byte;
+        let mut depth = 0usize;
+        let mut case_depth = 0usize;
+        let mut found = false;
+        while let Some(tok) = self.peek() {
+            if tok.is_punct(self.src, '(') {
+                depth += 1;
+            } else if tok.is_punct(self.src, ')') {
+                if depth == 0 {
+                    break;
+                }
+                depth -= 1;
+            } else if depth == 0 {
+                if tok.is_word(self.src, "CASE") {
+                    case_depth += 1;
+                } else if tok.is_word(self.src, "END") && case_depth > 0 {
+                    case_depth -= 1;
+                } else if case_depth == 0 {
+                    if tok.kind == TokKind::Punct && tok.text(self.src) == ".." {
+                        self.pos += 1;
+                        found = true;
+                        break;
+                    }
+                    if tok.is_punct(self.src, '.') && self.peek_at(1).is_some_and(|n| n.is_punct(self.src, '.')) {
+                        self.pos += 2;
+                        found = true;
+                        break;
+                    }
+                    if tok.is_punct(self.src, ';') {
+                        break;
+                    }
+                }
+            }
+            end_byte = tok.end;
+            self.pos += 1;
+        }
+        if !found {
+            return Err(syntax_err(self.ctx, "expected `..` in FOR loop range"));
+        }
+        let raw = self.src.get(start_byte..end_byte).unwrap_or("");
+        Ok(self.normalize_fragment(raw))
     }
 
     /// Translate the top-level routine or trigger body into a PL/pgSQL `BEGIN ... END` string.
@@ -547,20 +692,46 @@ impl<'a> Translator<'a> {
             return Ok("BEGIN NULL; END".to_string());
         }
         // Check for `[label:] BEGIN ... END [label]`
-        if let Some(label) = self.try_eat_label_before(&["BEGIN"]) {
-            let out = self.translate_begin_block(Some(label))?;
+        let out = if let Some(label) = self.try_eat_label_before(&["BEGIN"]) {
+            let body = self.translate_begin_block(Some(label))?;
             self.eat_semis();
-            return Ok(out);
-        }
-        if self.at_word("BEGIN") {
-            let out = self.translate_begin_block(None)?;
+            body
+        } else if self.at_word("BEGIN") {
+            let body = self.translate_begin_block(None)?;
             self.eat_semis();
-            return Ok(out);
+            body
+        } else {
+            // Single-statement MySQL routine or trigger body
+            let stmt = self.translate_statement()?;
+            self.eat_semis();
+            return Ok(self.wrap_root_decls_single_stmt(&stmt));
+        };
+        if self.user_vars.is_empty() && self.prepared_stmts.is_empty() {
+            Ok(out)
+        } else {
+            let decls = self.format_root_decls();
+            Ok(format!("{decls}BEGIN\n{out}\nEND"))
         }
-        // Single-statement MySQL routine or trigger body
-        let stmt = self.translate_statement()?;
-        self.eat_semis();
-        Ok(format!("BEGIN\n{stmt}\nEND"))
+    }
+
+    fn format_root_decls(&self) -> String {
+        let mut decls = String::from("DECLARE\n");
+        for uv in &self.user_vars {
+            decls.push_str(&format!("  __hdb_uvar_{uv} ANYELEMENT;\n"));
+        }
+        for prep in &self.prepared_stmts {
+            decls.push_str(&format!("  __hdb_prep_{prep} TEXT;\n"));
+        }
+        decls
+    }
+
+    fn wrap_root_decls_single_stmt(&self, stmt: &str) -> String {
+        if self.user_vars.is_empty() && self.prepared_stmts.is_empty() {
+            format!("BEGIN\n{stmt}\nEND")
+        } else {
+            let decls = self.format_root_decls();
+            format!("{decls}BEGIN\n{stmt}\nEND")
+        }
     }
 
     fn try_eat_label_before(&mut self, next_keywords: &[&str]) -> Option<String> {
@@ -742,7 +913,8 @@ impl<'a> Translator<'a> {
         if self.eat_word("CURSOR") {
             self.expect_word("FOR")?;
             let (q_start, q_end, _) = self.read_to_semi()?;
-            let query = normalize_mysql_fragment(self.src.get(q_start..q_end).unwrap_or(""));
+            let raw_q = self.src.get(q_start..q_end).unwrap_or("").to_string();
+            let query = self.normalize_fragment(&raw_q);
             if query.is_empty() {
                 return Err(syntax_err(self.ctx, "DECLARE CURSOR FOR expects a query"));
             }
@@ -773,12 +945,9 @@ impl<'a> Translator<'a> {
                 let t_start = sub_toks.first().map_or(end_byte, |t| t.start);
                 let t_end = sub_toks.get(d_pos).map_or(end_byte, |t| t.start);
                 let def_start = sub_toks.get(d_pos + 1).map_or(end_byte, |t| t.start);
-                (
-                    self.src.get(t_start..t_end).unwrap_or(""),
-                    Some(normalize_mysql_fragment(
-                        self.src.get(def_start..end_byte).unwrap_or(""),
-                    )),
-                )
+                let def_raw = self.src.get(def_start..end_byte).unwrap_or("").to_string();
+                let def_norm = self.normalize_fragment(&def_raw);
+                (self.src.get(t_start..t_end).unwrap_or(""), Some(def_norm))
             }
             None => {
                 let t_start = sub_toks.first().map_or(end_byte, |t| t.start);
@@ -848,8 +1017,8 @@ impl<'a> Translator<'a> {
             return Ok(String::new());
         }
 
-        // Optional `[label:]` before BEGIN / LOOP / WHILE / REPEAT
-        if let Some(label) = self.try_eat_label_before(&["BEGIN", "LOOP", "WHILE", "REPEAT"]) {
+        // Optional `[label:]` before BEGIN / LOOP / WHILE / REPEAT / FOR
+        if let Some(label) = self.try_eat_label_before(&["BEGIN", "LOOP", "WHILE", "REPEAT", "FOR"]) {
             if self.at_word("BEGIN") {
                 return self.translate_begin_block(Some(label));
             }
@@ -861,6 +1030,9 @@ impl<'a> Translator<'a> {
             }
             if self.at_word("LOOP") {
                 return self.translate_loop(Some(label));
+            }
+            if self.at_word("FOR") {
+                return self.translate_for(Some(label));
             }
         }
 
@@ -875,6 +1047,28 @@ impl<'a> Translator<'a> {
             "WHILE" => self.translate_while(None),
             "REPEAT" => self.translate_repeat(None),
             "LOOP" => self.translate_loop(None),
+            "FOR" => self.translate_for(None),
+            "PREPARE" if self.ctx != MysqlBodyContext::Trigger => self.translate_prepare(),
+            "EXECUTE"
+                if self.ctx != MysqlBodyContext::Trigger
+                    && self
+                        .peek_at(1)
+                        .is_some_and(|t| matches!(t.kind, TokKind::Word | TokKind::Backtick | TokKind::DQuote)) =>
+            {
+                self.translate_execute_prepared()
+            }
+            "DEALLOCATE"
+                if self.ctx != MysqlBodyContext::Trigger
+                    && self.peek_at(1).is_some_and(|t| t.is_word(self.src, "PREPARE")) =>
+            {
+                self.translate_deallocate_prepare()
+            }
+            "DROP"
+                if self.ctx != MysqlBodyContext::Trigger
+                    && self.peek_at(1).is_some_and(|t| t.is_word(self.src, "PREPARE")) =>
+            {
+                self.translate_deallocate_prepare()
+            }
             "LEAVE" => {
                 self.pos += 1;
                 let maybe_lbl = self
@@ -918,7 +1112,8 @@ impl<'a> Translator<'a> {
                     return Ok("RETURN;".to_string());
                 }
                 let (s, e, _) = self.read_to_semi()?;
-                let expr = normalize_mysql_fragment(self.src.get(s..e).unwrap_or(""));
+                let raw_ret = self.src.get(s..e).unwrap_or("").to_string();
+                let expr = self.normalize_fragment(&raw_ret);
                 Ok(format!("RETURN {expr};"))
             }
             "DECLARE" => Err(syntax_err(
@@ -1137,11 +1332,118 @@ impl<'a> Translator<'a> {
         Ok(out)
     }
 
+    fn translate_for(&mut self, label: Option<String>) -> Result<String> {
+        self.expect_word("FOR")?;
+        let var = self
+            .peek()
+            .and_then(|t| t.ident_name(self.src))
+            .ok_or_else(|| syntax_err(self.ctx, "FOR expects a loop variable name"))?;
+        self.pos += 1;
+        self.expect_word("IN")?;
+        let reverse = self.eat_word("REVERSE");
+        let low = self.read_until_dotdot()?;
+        let high = self.read_until_word(&["DO"])?;
+        self.expect_word("DO")?;
+
+        let mut out = String::new();
+        if let Some(ref lbl) = label {
+            out.push_str(&format!("<<{lbl}>>\n"));
+        }
+        // MariaDB `FOR i IN REVERSE 1..5 DO` iterates 5..=1, whereas PL/pgSQL requires `REVERSE 5..1`.
+        if reverse {
+            out.push_str(&format!("FOR {var} IN REVERSE {high}..{low} LOOP\n"));
+        } else {
+            out.push_str(&format!("FOR {var} IN {low}..{high} LOOP\n"));
+        }
+        while self.peek().is_some() && !self.at_word("END") {
+            let s = self.translate_statement()?;
+            if !s.is_empty() {
+                out.push_str("  ");
+                out.push_str(&s);
+                out.push('\n');
+            }
+            self.eat_semis();
+        }
+        self.expect_word("END")?;
+        self.expect_word("FOR")?;
+        if let Some(ref lbl) = label {
+            if self
+                .peek()
+                .and_then(|t| t.ident_name(self.src))
+                .is_some_and(|n| n.eq_ignore_ascii_case(lbl))
+            {
+                self.pos += 1;
+            }
+            out.push_str(&format!("END LOOP {lbl};"));
+        } else {
+            out.push_str("END LOOP;");
+        }
+        self.eat_semis();
+        Ok(out)
+    }
+
+    fn translate_prepare(&mut self) -> Result<String> {
+        self.expect_word("PREPARE")?;
+        let stmt_name = self
+            .peek()
+            .and_then(|t| t.ident_name(self.src))
+            .ok_or_else(|| syntax_err(self.ctx, "PREPARE expects a statement name"))?;
+        self.pos += 1;
+        self.expect_word("FROM")?;
+        let (s, e, _) = self.read_to_semi()?;
+        let raw_expr = self.src.get(s..e).unwrap_or("").trim().to_string();
+        if raw_expr.is_empty() {
+            return Err(syntax_err(self.ctx, "PREPARE expects a SQL string or variable expression"));
+        }
+        let prep_var = self.record_prepared_stmt(&stmt_name);
+        let norm = self.normalize_fragment(&raw_expr);
+        Ok(format!("__hdb_prep_{prep_var} := {norm};"))
+    }
+
+    fn translate_execute_prepared(&mut self) -> Result<String> {
+        self.expect_word("EXECUTE")?;
+        let stmt_name = self
+            .peek()
+            .and_then(|t| t.ident_name(self.src))
+            .ok_or_else(|| syntax_err(self.ctx, "EXECUTE expects a prepared statement name"))?;
+        self.pos += 1;
+        let prep_var = self.record_prepared_stmt(&stmt_name);
+        if self.eat_word("USING") {
+            let (s, e, _) = self.read_to_semi()?;
+            let raw_args = self.src.get(s..e).unwrap_or("").to_string();
+            let args: Vec<String> = split_top_commas(&raw_args)
+                .into_iter()
+                .map(|a| self.normalize_fragment(a))
+                .filter(|a| !a.is_empty())
+                .collect();
+            if args.is_empty() {
+                return Err(syntax_err(self.ctx, "EXECUTE ... USING expects at least one expression"));
+            }
+            Ok(format!("EXECUTE __hdb_prep_{prep_var} USING {};", args.join(", ")))
+        } else {
+            self.eat_semis();
+            Ok(format!("EXECUTE __hdb_prep_{prep_var};"))
+        }
+    }
+
+    fn translate_deallocate_prepare(&mut self) -> Result<String> {
+        self.pos += 1; // DEALLOCATE or DROP
+        self.expect_word("PREPARE")?;
+        let stmt_name = self
+            .peek()
+            .and_then(|t| t.ident_name(self.src))
+            .ok_or_else(|| syntax_err(self.ctx, "DEALLOCATE PREPARE expects a statement name"))?;
+        self.pos += 1;
+        let prep_var = self.record_prepared_stmt(&stmt_name);
+        let _ = self.read_to_semi()?;
+        Ok(format!("__hdb_prep_{prep_var} := NULL;"))
+    }
+
     fn translate_set(&mut self) -> Result<String> {
         self.expect_word("SET")?;
         let (s, e, _) = self.read_to_semi()?;
-        let body = self.src.get(s..e).unwrap_or("");
-        let parts = split_top_commas(body);
+        let body = self.src.get(s..e).unwrap_or("").to_string();
+        let parts = split_top_commas(&body);
         let mut out = Vec::new();
         for item in parts {
             let item = item.trim();
@@ -1151,7 +1453,7 @@ impl<'a> Translator<'a> {
             let (lhs, rhs) = split_assignment(item)
                 .ok_or_else(|| syntax_err(self.ctx, format!("invalid SET assignment `{item}`")))?;
             let lhs_trim = lhs.trim();
-            let rhs_norm = normalize_mysql_fragment(rhs);
+            let rhs_norm = self.normalize_fragment(rhs);
             let is_new = lhs_trim.get(..4).is_some_and(|h| h.eq_ignore_ascii_case("NEW."));
             if self.ctx == MysqlBodyContext::Trigger {
                 let clean_var = lhs_trim.trim_matches('`').trim_matches('"');
@@ -1162,9 +1464,12 @@ impl<'a> Translator<'a> {
                     ));
                 }
             }
-            if lhs_trim.starts_with('@') {
-                // MySQL session user variable `@var` — pass `SET @var = ...` or refuse in triggers above
+            if lhs_trim.starts_with("@@") {
                 out.push(format!("SET {lhs_trim} = {rhs_norm};"));
+            } else if let Some(raw_uvar) = lhs_trim.strip_prefix('@') {
+                let uvar = raw_uvar.trim().trim_matches('`').trim_matches('"').trim_matches('\'');
+                let lower = self.record_user_var(uvar);
+                out.push(format!("__hdb_uvar_{lower} := {rhs_norm};"));
             } else {
                 let lhs_norm = normalize_mysql_fragment(lhs_trim);
                 out.push(format!("{lhs_norm} := {rhs_norm};"));
@@ -1209,7 +1514,7 @@ impl<'a> Translator<'a> {
                     return Err(syntax_err(self.ctx, format!("SIGNAL … SET {item}")));
                 };
                 let key = k.trim().to_ascii_uppercase();
-                let val_norm = normalize_mysql_fragment(v);
+                let val_norm = self.normalize_fragment(v);
                 match key.as_str() {
                     "MESSAGE_TEXT" => message_expr = Some(val_norm),
                     "MYSQL_ERRNO" => {
@@ -1298,7 +1603,8 @@ impl<'a> Translator<'a> {
                 prev = Some(tok);
             }
         }
-        let norm = normalize_mysql_fragment(raw);
+        let raw_owned = raw.to_string();
+        let norm = self.normalize_fragment(&raw_owned);
         Ok(format!("{norm};"))
     }
 }

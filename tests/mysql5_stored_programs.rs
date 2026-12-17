@@ -432,8 +432,17 @@ impl MysqlWireClient {
         p.extend_from_slice(sql.as_bytes());
         self.write_packet(0, &p).await;
         let first = self.read_packet().await;
+        self.decode_single_reply(first).await
+    }
+
+    async fn decode_single_reply(&mut self, first: Vec<u8>) -> MysqlReply {
+        let (reply, _) = self.decode_reply_with_more(first).await;
+        reply
+    }
+
+    async fn decode_reply_with_more(&mut self, first: Vec<u8>) -> (MysqlReply, bool) {
         match first[0] {
-            0x00 => MysqlReply::Ok,
+            0x00 => (MysqlReply::Ok, false),
             0xFF => {
                 let code = u16::from_le_bytes([first[1], first[2]]);
                 let (state, message) = if first.get(3) == Some(&b'#') {
@@ -444,7 +453,7 @@ impl MysqlWireClient {
                 } else {
                     (String::new(), String::from_utf8_lossy(&first[3..]).to_string())
                 };
-                MysqlReply::Error(code, state, message)
+                (MysqlReply::Error(code, state, message), false)
             }
             _ => {
                 let mut pos = 0;
@@ -460,7 +469,6 @@ impl MysqlWireClient {
                     let col_name = read_lenenc_str(&col_pkt, &mut cpos).unwrap_or_default();
                     columns.push(col_name);
                 }
-                // EOF after column definitions (when CLIENT_DEPRECATE_EOF is not set).
                 let after_cols = self.read_packet().await;
                 let mut rows = Vec::new();
                 let mut pkt = if after_cols[0] == 0xFE && after_cols.len() < 9 {
@@ -477,9 +485,32 @@ impl MysqlWireClient {
                     rows.push(row);
                     pkt = self.read_packet().await;
                 }
-                MysqlReply::ResultSet { columns, rows }
+                let status = if pkt.len() >= 5 {
+                    u16::from_le_bytes([pkt[3], pkt[4]])
+                } else {
+                    0
+                };
+                let more = (status & 0x0008) != 0;
+                (MysqlReply::ResultSet { columns, rows }, more)
             }
         }
+    }
+
+    async fn query_multi(&mut self, sql: &str) -> Vec<MysqlReply> {
+        let mut p = vec![COM_QUERY];
+        p.extend_from_slice(sql.as_bytes());
+        self.write_packet(0, &p).await;
+        let mut replies = Vec::new();
+        loop {
+            let first = self.read_packet().await;
+            let (reply, more) = self.decode_reply_with_more(first).await;
+            let done = !more;
+            replies.push(reply);
+            if done {
+                break;
+            }
+        }
+        replies
     }
 }
 
@@ -563,4 +594,117 @@ async fn mysql_wire_stored_programs_and_show_commands_end_to_end() {
         }
         other => panic!("expected SHOW FUNCTION STATUS ResultSet, got {other:?}"),
     }
+}
+
+#[tokio::test]
+async fn mysql_wire_call_multi_result_sets_user_vars_dynamic_sql_and_mariadb_for() {
+    let db = Arc::new(db());
+    db.execute("CREATE TABLE myw_items (id INT PRIMARY KEY, grp TEXT, qty INT)")
+        .unwrap();
+    db.execute("INSERT INTO myw_items VALUES (1, 'a', 10), (2, 'a', 25), (3, 'b', 40)")
+        .unwrap();
+
+    // 1. Procedure streaming multiple unbound SELECTs (one static, one via PREPARE/EXECUTE ? USING @var),
+    //    mutating @session user variable AND writing OUT parameter back to @out_total.
+    db.execute(
+        "CREATE PROCEDURE myw_report(IN p_grp TEXT, OUT p_total INT) \
+         READS SQL DATA \
+         BEGIN \
+           SET @tag = 'dynamic-run'; \
+           SELECT SUM(qty) INTO p_total FROM myw_items WHERE grp = p_grp; \
+           SELECT id, qty FROM myw_items WHERE grp = p_grp ORDER BY id; \
+           SET @q = 'SELECT grp, qty FROM myw_items WHERE qty >= ? ORDER BY id'; \
+           PREPARE dyn_s FROM @q; \
+           EXECUTE dyn_s USING p_total; \
+           DEALLOCATE PREPARE dyn_s; \
+         END",
+    )
+    .unwrap();
+
+    let mut client = MysqlWireClient::login(Arc::clone(&db)).await;
+    let replies = client.query_multi("CALL myw_report('a', @out_sum)").await;
+    assert_eq!(replies.len(), 3, "expected 2 ResultSets + terminal OK, got {replies:?}");
+    match &replies[0] {
+        MysqlReply::ResultSet { columns, rows } => {
+            assert_eq!(columns, &vec!["id", "qty"]);
+            assert_eq!(
+                rows,
+                &vec![
+                    vec![Some("1".into()), Some("10".into())],
+                    vec![Some("2".into()), Some("25".into())],
+                ]
+            );
+        }
+        other => panic!("expected 1st ResultSet, got {other:?}"),
+    }
+    match &replies[1] {
+        MysqlReply::ResultSet { columns, rows } => {
+            assert_eq!(columns, &vec!["grp", "qty"]);
+            assert_eq!(rows, &vec![vec![Some("b".into()), Some("40".into())]]);
+        }
+        other => panic!("expected 2nd ResultSet, got {other:?}"),
+    }
+    assert_eq!(replies[2], MysqlReply::Ok);
+
+    // Both `@out_sum` (OUT param writeback) and `@tag` (SET inside procedure) persisted on session!
+    match client.query("SELECT @out_sum, @tag").await {
+        MysqlReply::ResultSet { rows, .. } => {
+            assert_eq!(rows, vec![vec![Some("35".into()), Some("dynamic-run".into())]]);
+        }
+        other => panic!("expected user var ResultSet, got {other:?}"),
+    }
+
+    // 2. MariaDB `CREATE OR REPLACE PROCEDURE` + `CREATE OR REPLACE FUNCTION` + `FOR i IN [REVERSE] 1..5 DO`.
+    db.execute("CREATE TABLE myw_for_log (seq INT PRIMARY KEY, dir TEXT, val INT)")
+        .unwrap();
+    assert_eq!(
+        client
+            .query(
+                "CREATE OR REPLACE FUNCTION myw_step_fn(x INT) RETURNS INT DETERMINISTIC NO SQL \
+                 RETURN x + 1",
+            )
+            .await,
+        MysqlReply::Ok
+    );
+    assert_eq!(
+        client
+            .query(
+                "CREATE OR REPLACE FUNCTION myw_step_fn(x INT) RETURNS INT DETERMINISTIC NO SQL \
+                 BEGIN \
+                   RETURN x * 2; \
+                 END",
+            )
+            .await,
+        MysqlReply::Ok
+    );
+    assert_eq!(
+        client
+            .query(
+                "CREATE OR REPLACE PROCEDURE myw_for_demo() \
+                 MODIFIES SQL DATA \
+                 BEGIN \
+                   DECLARE s INT DEFAULT 0; \
+                   fwd: FOR i IN 1..4 DO \
+                     SET s = s * 10 + i; \
+                     INSERT INTO myw_for_log VALUES (i, 'fwd', myw_step_fn(i)); \
+                   END FOR fwd; \
+                   rev: FOR j IN REVERSE 1..3 DO \
+                     SET s = s * 10 + j; \
+                   END FOR rev; \
+                   SELECT s AS trace; \
+                 END",
+            )
+            .await,
+        MysqlReply::Ok
+    );
+    let for_replies = client.query_multi("CALL myw_for_demo()").await;
+    assert_eq!(for_replies.len(), 2, "for_replies={for_replies:?}");
+    match &for_replies[0] {
+        MysqlReply::ResultSet { rows, .. } => {
+            // 1,2,3,4 then REVERSE 1..3 => 3,2,1 -> 1234321
+            assert_eq!(rows, &vec![vec![Some("1234321".into())]]);
+        }
+        other => panic!("expected FOR ResultSet, got {other:?}"),
+    }
+    assert_eq!(for_replies[1], MysqlReply::Ok);
 }

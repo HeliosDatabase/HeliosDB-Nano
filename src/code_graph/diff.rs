@@ -6,8 +6,9 @@
 //!
 //! The temporal points are expressed as `AsOfRef` which is a thin
 //! wrapper over Nano's native `AS OF` clause (`COMMIT`, `TIMESTAMP`,
-//! `NOW`). Callers build these with `AsOfRef::commit("abc")`,
-//! `AsOfRef::timestamp("2025-01-02")`, or `AsOfRef::now()`.
+//! `Now`, `Commit`, `Timestamp`, `Branch`). Callers build these with
+//! `AsOfRef::commit("abc")`, `AsOfRef::timestamp("2025-01-02")`,
+//! `AsOfRef::branch("wt_a")`, or `AsOfRef::now()`.
 
 use std::collections::HashMap;
 
@@ -18,6 +19,7 @@ pub enum AsOfRef {
     Now,
     Commit(String),
     Timestamp(String),
+    Branch(String),
 }
 
 impl AsOfRef {
@@ -27,17 +29,28 @@ impl AsOfRef {
     pub fn timestamp(ts: impl Into<String>) -> Self {
         Self::Timestamp(ts.into())
     }
+    pub fn branch(name: impl Into<String>) -> Self {
+        Self::Branch(name.into())
+    }
     pub fn now() -> Self {
         Self::Now
     }
 
-    /// Render the SQL `AS OF …` clause fragment, or empty when `Now`.
+    /// Render the SQL `AS OF …` clause fragment, or empty for `Now` / `Branch`
+    /// (branch scoping wraps execution at the session-scope layer).
     pub fn to_sql_clause(&self) -> String {
         match self {
-            AsOfRef::Now => String::new(),
+            AsOfRef::Now | AsOfRef::Branch(_) => String::new(),
             AsOfRef::Commit(sha) => format!(" AS OF COMMIT '{}'", escape(sha)),
             AsOfRef::Timestamp(ts) => format!(" AS OF TIMESTAMP '{}'", escape(ts)),
         }
+    }
+}
+
+fn run_at_ref<R>(db: &EmbeddedDatabase, at: &AsOfRef, f: impl FnOnce() -> Result<R>) -> Result<R> {
+    match at {
+        AsOfRef::Branch(branch) => db.with_request_branch_scope(branch, f),
+        AsOfRef::Now | AsOfRef::Commit(_) | AsOfRef::Timestamp(_) => f(),
     }
 }
 
@@ -263,7 +276,7 @@ fn fetch_refs(db: &EmbeddedDatabase, symbol_id: i64, at: &AsOfRef) -> Result<Vec
          JOIN _hdb_code_files f{clause} ON f.node_id = r.file_id \
          WHERE r.to_symbol = {symbol_id}"
     );
-    let rows = db.query(&sql, &[])?;
+    let rows = run_at_ref(db, at, || db.query(&sql, &[]))?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let path = match row.values.first() {
@@ -300,7 +313,7 @@ fn fetch_signature(db: &EmbeddedDatabase, symbol_id: i64, at: &AsOfRef) -> Resul
         "SELECT signature FROM _hdb_code_symbols s{clause} \
          WHERE s.node_id = {symbol_id}"
     );
-    let rows = db.query(&sql, &[])?;
+    let rows = run_at_ref(db, at, || db.query(&sql, &[]))?;
     Ok(match rows.first().and_then(|r| r.values.first()) {
         Some(Value::String(s)) => s.clone(),
         _ => String::new(),
@@ -322,7 +335,7 @@ fn fetch_symbols_for_path(db: &EmbeddedDatabase, file_path: &str, at: &AsOfRef) 
          JOIN _hdb_code_files f{clause} ON f.node_id = s.file_id \
          WHERE f.path = '{esc}'"
     );
-    let rows = db.query(&sql, &[])?;
+    let rows = run_at_ref(db, at, || db.query(&sql, &[]))?;
     let mut out = Vec::with_capacity(rows.len());
     for row in rows {
         let qualified = match row.values.first() {

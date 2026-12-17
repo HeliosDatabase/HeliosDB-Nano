@@ -7921,7 +7921,7 @@ where
         };
 
         if let Some(items) = returning_items {
-            let table_schema = catalog.get_table_schema(table_name)?;
+            let (_, table_schema, _) = self.database.resolve_table_or_view_schema(table_name)?;
             crate::EmbeddedDatabase::returning_schema(&table_schema, items)
         } else {
             Ok(Schema::new(vec![]))
@@ -10509,6 +10509,18 @@ fn sqlstate_for_query_execution_message(message: &str) -> &'static str {
     if lower.contains("integer out of range") || lower.contains("arithmetic overflow") {
         return sqlstate::NUMERIC_VALUE_OUT_OF_RANGE; // 22003
     }
+    if lower.starts_with("cannot cast '") {
+        if lower.contains("number too large")
+            || lower.contains("number too small")
+            || lower.contains("out of range")
+        {
+            return sqlstate::NUMERIC_VALUE_OUT_OF_RANGE; // 22003
+        }
+        if lower.contains(" to date") || lower.contains(" to time") || lower.contains(" to timestamp") {
+            return sqlstate::INVALID_DATETIME_FORMAT; // 22007
+        }
+        return sqlstate::INVALID_TEXT_REPRESENTATION; // 22P02
+    }
     let not_found = lower.contains("not found") || lower.contains("does not exist") || lower.contains("doesn't exist");
 
     // GH#28: PostgreSQL's own wording for a postmaster-scoped parameter
@@ -11007,13 +11019,13 @@ pub(crate) fn detail_hint_for_error(code: &str, error: &Error) -> (Option<String
 }
 
 #[derive(Default)]
-struct StructuredErrorFields {
-    position: Option<i32>,
-    schema_name: Option<String>,
-    table_name: Option<String>,
-    column_name: Option<String>,
-    constraint_name: Option<String>,
-    detail: Option<String>,
+pub(crate) struct StructuredErrorFields {
+    pub(crate) position: Option<i32>,
+    pub(crate) schema_name: Option<String>,
+    pub(crate) table_name: Option<String>,
+    pub(crate) column_name: Option<String>,
+    pub(crate) constraint_name: Option<String>,
+    pub(crate) detail: Option<String>,
 }
 
 fn extract_quoted_after_ci(haystack: &str, needle: &str) -> Option<String> {
@@ -11129,7 +11141,7 @@ fn compute_syntax_error_position(message: &str, stmt_sql: Option<&str>) -> Optio
     None
 }
 
-fn extract_structured_error_fields(
+pub(crate) fn extract_structured_error_fields(
     code: &str,
     message: &str,
     stmt_sql: Option<&str>,

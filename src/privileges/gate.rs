@@ -504,6 +504,11 @@ impl<'a> Gate<'a> {
                     _ => Ok(()),
                 }
             }
+            P::Call { name, .. }
+                if name.eq_ignore_ascii_case(crate::sql::functions::ROUTINE_ADMIN_PROCEDURE) =>
+            {
+                Ok(())
+            }
             P::Call { .. } => self.walk(plan),
             P::MergeInto { sql } => crate::merge_into::check_sql_privileges(self, sql),
             P::Explain { input, .. } => self.statement(input),

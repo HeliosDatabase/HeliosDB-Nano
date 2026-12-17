@@ -2454,6 +2454,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             (t, super::translator::code_view(t))
         };
 
+        // Extract `@var` output slots before `resolve_variables` substitutes literals into `CALL`.
+        let call_uvar_slots = if is_call_keyword(trimmed) {
+            extract_call_uvar_slots(trimmed)
+        } else {
+            Vec::new()
+        };
+
         // ---- System variables (@@name) and user variables (@name) ----
         // A SELECT of variables only is answered from the session; in any
         // other statement each variable is replaced by its value and the
@@ -2526,6 +2533,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         if is_select {
             let limit = self.select_row_limit(&view);
             self.execute_query_limited(trimmed, limit).await
+        } else if is_call_keyword(trimmed) {
+            self.execute_mysql_call(trimmed, &call_uvar_slots).await
         } else {
             // ON DUPLICATE KEY UPDATE is now translated to ON CONFLICT DO UPDATE
             // by the MySQL translator and handled natively by the planner/executor.
@@ -2704,6 +2713,51 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             self.last_insert_id = last_insert_id;
         }
         self.send_ok(total_affected, last_insert_id).await
+    }
+
+    /// Execute a MySQL `CALL proc(...)`, syncing session `@user_vars`, writing back
+    /// `OUT`/`INOUT` `@user_var` slots, and streaming any unbound `SELECT` result sets
+    /// followed by a final `OK` packet.
+    async fn execute_mysql_call(&mut self, sql: &str, uvar_slots: &[(usize, String)]) -> Result<()> {
+        let savepoint = self.statement_savepoint();
+        let (exec_res, result_sets, updated_uvars, call_outs) = {
+            crate::sql::procedural::host_channel::seed_mysql_user_vars(self.vars.export_user_vars());
+            let _guard = crate::sql::procedural::host_channel::enable_call_result_sets();
+            let res = self.execute_statement(sql);
+            let sets = crate::sql::procedural::host_channel::take_call_result_sets();
+            let uvars = crate::sql::procedural::host_channel::drain_mysql_user_vars();
+            let outs = crate::sql::procedural::host_channel::take_call_outs();
+            (res, sets, uvars, outs)
+        };
+
+        let affected = match exec_res {
+            Ok(affected) => affected,
+            Err(e) => {
+                self.rollback_failed_statement(savepoint);
+                return self.send_statement_error(&e).await;
+            }
+        };
+
+        for (k, v) in updated_uvars {
+            self.vars.set_user(&k, v);
+        }
+        for (param_idx, val) in call_outs {
+            if let Some((_, var_name)) = uvar_slots.iter().find(|(idx, _)| *idx == param_idx) {
+                self.vars.set_user(var_name, val);
+            }
+        }
+
+        for (columns, value_rows) in result_sets {
+            let tuples: Vec<Tuple> = value_rows.into_iter().map(Tuple::new).collect();
+            self.last_row_count = tuples.len() as u64;
+            self.more_results = true;
+            if let Err(err) = self.send_result_set(&columns, &tuples).await {
+                self.more_results = false;
+                return Err(err);
+            }
+        }
+        self.more_results = false;
+        self.send_ok(affected, 0).await
     }
 
     // sprinter 5b70b7ac5513: `handle_upsert_dml` and its four exclusive helpers
@@ -4350,6 +4404,137 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
 
         self.write_pkt(&p).await
     }
+}
+
+fn is_call_keyword(sql: &str) -> bool {
+    let trimmed = sql.trim_start();
+    starts_with_icase(trimmed, "CALL")
+        && trimmed
+            .as_bytes()
+            .get(4)
+            .is_none_or(|b| b.is_ascii_whitespace() || *b == b'(' || *b == b';')
+}
+
+/// Extract `(arg_index, user_var_name)` for any bare `@var` argument in `CALL proc(...)`
+/// before session user-variable substitution replaces `@var` with its value.
+fn extract_call_uvar_slots(sql: &str) -> Vec<(usize, String)> {
+    let trimmed = sql.trim_start();
+    let Some(open_rel) = trimmed.find('(') else {
+        return Vec::new();
+    };
+    let bytes = trimmed.as_bytes();
+    let mut i = open_rel + 1;
+    let mut depth = 1usize;
+    let mut close_idx = None;
+    while i < bytes.len() {
+        let b = *bytes.get(i).unwrap_or(&0);
+        if matches!(b, b'\'' | b'"' | b'`') {
+            let q = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes.get(i) == Some(&b'\\') && q == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                if bytes.get(i) == Some(&q) {
+                    if bytes.get(i + 1) == Some(&q) {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth -= 1;
+            if depth == 0 {
+                close_idx = Some(i);
+                break;
+            }
+        }
+        i += 1;
+    }
+    let Some(end) = close_idx else {
+        return Vec::new();
+    };
+    let inner = trimmed.get(open_rel + 1..end).unwrap_or("");
+    let mut slots = Vec::new();
+    for (idx, part) in split_top_level_call_args(inner).into_iter().enumerate() {
+        let arg = part.trim();
+        if let Some(after_at) = arg.strip_prefix('@') {
+            if after_at.starts_with('@') {
+                continue;
+            }
+            let name = match after_at.as_bytes().first().copied() {
+                Some(q @ (b'`' | b'"' | b'\'')) => after_at
+                    .strip_prefix(char::from(q))
+                    .and_then(|s| s.strip_suffix(char::from(q)))
+                    .map(str::to_string),
+                _ if !after_at.is_empty()
+                    && after_at
+                        .bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || b == b'_') =>
+                {
+                    Some(after_at.to_string())
+                }
+                _ => None,
+            };
+            if let Some(var_name) = name {
+                slots.push((idx, var_name));
+            }
+        }
+    }
+    slots
+}
+
+fn split_top_level_call_args(inner: &str) -> Vec<&str> {
+    if inner.trim().is_empty() {
+        return Vec::new();
+    }
+    let bytes = inner.as_bytes();
+    let mut out = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let b = *bytes.get(i).unwrap_or(&0);
+        if matches!(b, b'\'' | b'"' | b'`') {
+            let q = b;
+            i += 1;
+            while i < bytes.len() {
+                if bytes.get(i) == Some(&b'\\') && q == b'\'' {
+                    i += 2;
+                    continue;
+                }
+                if bytes.get(i) == Some(&q) {
+                    if bytes.get(i + 1) == Some(&q) {
+                        i += 2;
+                        continue;
+                    }
+                    i += 1;
+                    break;
+                }
+                i += 1;
+            }
+            continue;
+        }
+        if b == b'(' {
+            depth += 1;
+        } else if b == b')' {
+            depth = depth.saturating_sub(1);
+        } else if depth == 0 && b == b',' {
+            out.push(inner.get(start..i).unwrap_or(""));
+            start = i + 1;
+        }
+        i += 1;
+    }
+    out.push(inner.get(start..).unwrap_or(""));
+    out
 }
 
 // ============================================================================

@@ -1,6 +1,6 @@
 # Performance — what's fast, and where we're still improving
 
-We'd rather you trust our numbers than be dazzled by them. HeliosDB-Nano v5.x (`v5.0.0`–`v5.2.1`) is fast and production-useful across embedded, single-node PG/MySQL wire, durable group-commit OLTP, and sharded deployments — and where physical limits or narrow gaps remain, this page states them plainly.
+We'd rather you trust our numbers than be dazzled by them. HeliosDB-Nano v5.x (`v5.0.0`–`v5.3.1`) is fast and production-useful across embedded, single-node PG/MySQL wire, durable group-commit OLTP, and sharded deployments — and where physical limits or narrow gaps remain, this page states them plainly.
 
 [At-a-glance scorecard](#at-a-glance-scorecard) · [Benchmark reports](#reproducible-benchmark-reports) · [Where Nano is strong](#where-nano-v5x-is-genuinely-strong) · [Competitive or bounded](#where-were-competitive-or-bounded) · [How to reproduce](#how-to-reproduce)
 
@@ -10,11 +10,12 @@ We'd rather you trust our numbers than be dazzled by them. HeliosDB-Nano v5.x (`
 
 | Suite / Workload | Mode & Durability | Result vs. PG 18.4 / Baseline | Headline Figure |
 |---|---|---|---|
-| **`de_bench_1m`** (`1M` rows, `v5.2.1`) | PG-wire · `Commit-Sync ON` · `result_cache = off` | **`15 / 15` (`100%`)** wins vs. PG 18.4 | Cold `M3` **`0.599 ms`** (`64.6×`), `M4` **`16,271 q/s`**, `M5` **`10,556–11,057 q/s`**, `M8` `nextval` **`2,559 tps`** |
-| **`pgbench -s 10 -F 90`** 4-profile matrix (`v5.2.1`) | PG-wire · `Commit-Sync ON` (`default`, `oltp`, `read_heavy`) | **`13 / 14` (`92.9%`)** overall · **`13 / 13` (`100%`)** live OLTP/reads | Up to **`5,795 tps`** (`8.25×` tuned PG 18.4 / `14.93×` tuned PG 19.0) at `c=128`; **`333,211 qps`** `-S c=128` |
-| **`pgbench -s 10 -F 90`** `--profile fast` (`v5.2.1`) | PG-wire · `Commit-Sync OFF` vs. tuned PG 18.4 | **`4 / 4` (`100%`)** wins | **`3.78 s`** init · **`2,986 tps`** at `c=1` · **`29,028 tps`** at `c=64` |
-| **57-metric PG-Wire release gate** | PG-wire (`1m_row` `15/15`, `pgbench` `6/6`, Wire `pg35`) | **`57 / 57`** checks pass · **`56 / 57`** wins in `v5.0.0` (`36/36` `pg35` in `v5.1.0+`) | Wire `pg35` geomean **`310.11 µs`** in `v5.0.0` (`5.57×` PG 18.4; **`291.33 µs`** in `v5.2.1`) |
-| **Embedded `pg35`** | In-process library vs. networked fsyncing PG 18.4 | **`35 / 35` (`100%`)** faster | Nearly `2×` faster writes vs. `v4.42.0` (`INSERT` `12.86 µs`, `UPDATE` `29.42 µs`, `DELETE` `11.20 µs`) |
+| **`de_bench_1m`** (`1M` rows, `v5.2.1`+) | PG-wire · `Commit-Sync ON` · `result_cache = off` | **`15 / 15` (`100%`)** wins vs. PG 18.4 | Cold `M3` **`0.599 ms`** (`64.6×`), `M4` **`16,271 q/s`**, `M5` **`10,556–11,057 q/s`**, `M8` `nextval` **`2,559 tps`**, `200K Q1` **`3.047 ms`** |
+| **`pgbench -s 10 -F 90`** (`v5.3.1` + `v5.2.1` matrix) | PG-wire · `Commit-Sync ON` (`default`, `oltp`, `read_heavy`) | **`14 / 14` (`100%`)** durable wins in `v5.3.1` (`2.95 s` init) | **`2.95 s`** durable init · up to **`5,795 tps`** (`8.25×` tuned PG 18.4 / `14.93×` PG 19.0) at `c=128`; **`180k–333k qps`** `-S` |
+| **`pgbench -s 10 -F 90`** `--profile fast` (`v5.2.1`+) | PG-wire · `Commit-Sync OFF` vs. tuned PG 18.4 | **`4 / 4` (`100%`)** wins | **`3.78 s`** init · **`2,986 tps`** at `c=1` · **`28,284–29,028 tps`** at `c=64` |
+| **Wire-to-wire `ora35`** (`34` / `35` categories) | PG-wire TCP · `Commit-Sync ON` (`fast` also tested) | **`1.97×` Oracle 26ai · `1.17×` PG 18.4** | **`1,952.57 µs`** durable (`376.30 µs` `--profile fast`, `10.22×` Oracle 26ai) · **`25 / 35`** wins vs. PG 18.4 |
+| **57-metric PG-Wire release gate** | PG-wire (`1m_row` `15/15`, `pgbench` `6/6`, Wire `pg35`) | **`57 / 57`** checks pass · `36/36` `pg35` in `v5.1.0+` | Wire `pg35` geomean **`291.33 µs`** in `v5.2.1` (`5.57×`+ PG 18.4) |
+| **Embedded `pg35` (`v5.3.1`)** | In-process library vs. networked fsyncing PG 18.4 | **`35 / 35` (`100%`)** faster | **`INSERT` `11.91 µs` (`1,077×`)**, **`UPDATE` `32.14 µs` (`425.5×`)**, **`DELETE` `11.34 µs` (`1,095×`)**, `LEFT JOIN` `24.64 µs` |
 | **Infinite-depth pagination** (`depth = 0 .. 9,000`) | Embedded (`LIMIT … OFFSET` & keysets) | **Flat `17.5–26.3 µs`** (`0.92×–1.13×` depth-0 cost) | **`57.9×–470.3×` faster** than pre-5.0 at `depth = 9,000` |
 | **16,384-slot sharded cluster** (`3` shards + `HeliosProxy`) | Sharded PG-wire (`v5.0.0`) | Linear single-key + fan-out scaling | **`50,000 qps`** `-S` · **`9,465 tps`** co-located OLTP · **`2,815 tps`** 3-shard `-M simple` |
 
@@ -22,7 +23,11 @@ We'd rather you trust our numbers than be dazzled by them. HeliosDB-Nano v5.x (`
 
 | Report | Scope & Engine Versions Compared |
 |---|---|
-| [`docs/benchmarks/RELEASE_5_2_1.md`](benchmarks/RELEASE_5_2_1.md) | Latest `v5.2.1` results: `15 / 15` `de_bench_1m` wins vs. PG 18.4, `57 / 57` PG-wire release gate checks, Pro-User 60s stability, and 4-profile matrix |
+| [`docs/benchmarks/RELEASE_5_3_1.md`](benchmarks/RELEASE_5_3_1.md) | `v5.3.1` results: `35/35` Embedded `pg35`, **`2.95 s`** durable `pgbench -i -s 10`, `180k qps` `-S c=32`, `2,525 tps` TPC-B `c=32`, LMSCloud `plpgsql.trace`, and `3,947` lib + `106` CodeKB/trigger + `72` Wave 1–5 tests |
+| [`docs/benchmarks/RELEASE_5_3_0.md`](benchmarks/RELEASE_5_3_0.md) | `dev/5.3` full matrix vs. `v5.2.1`, wire `pg35`, wire `ora35`, vectorized SMFI `200K Q1` (`3.047 ms`), `pg_regress` 50K, and Wave 6 PL/pgSQL |
+| [`docs/benchmarks/RELEASE_5_2_1.md`](benchmarks/RELEASE_5_2_1.md) | `v5.2.1` results: `15 / 15` `de_bench_1m` wins vs. PG 18.4, `57 / 57` PG-wire release gate checks, Pro-User 60s stability, and 4-profile matrix |
+| [`docs/benchmarks/ORA35_BENCHMARK.md`](benchmarks/ORA35_BENCHMARK.md) | Wire-to-wire `ora35` TCP benchmark vs. Oracle AI Database 26ai Free and PostgreSQL 18.4 |
+| [`docs/comparisons/nano-vs-pgrust.md`](comparisons/nano-vs-pgrust.md) | Head-to-head `v5.3.1` vs. `pgrust v0.4-beta` (compatibility, `unsafe` count, RSS, TPC-B, SMFI `200K Q1`, and architectural analysis) |
 | [`docs/benchmarks/RELEASE_5_2_0.md`](benchmarks/RELEASE_5_2_0.md) | `default`, `--profile oltp`, `--profile read_heavy`, and `--profile fast` vs. normal & tuned PostgreSQL 18.4 and 19.0 |
 | [`docs/benchmarks/RELEASE_5_1_0.md`](benchmarks/RELEASE_5_1_0.md) | `v5.1.0` PG-wire, `pg35`, and O(1) branching-mode scaling verification |
 | [`docs/benchmarks/RELEASE_5_0_0.md`](benchmarks/RELEASE_5_0_0.md) | `v5.0.0` vs. pre-5.0 (`v4.42.0`) and PostgreSQL 18.4 (1-node, sharded, and concurrency scaling) |
@@ -114,7 +119,7 @@ flowchart LR
 | Suite | Coverage & Win Count | Key Numbers & Baseline Comparison |
 |---|---|---|
 | **PG-Wire release gate** (`57 / 57` pass) | **`56 / 57`** metrics beat PG 18.4 in `v5.0.0` (`15/15` `1m_row`, `6/6` `pgbench`, `35/36` Wire `pg35`; `36/36` in `v5.1.0+`) | Wire `pg35` geomean dropped from **`472.75 µs`** (pre-5.0) → **`310.11 µs`** (**`5.57×`** faster than PG 18.4) |
-| **Embedded `pg35`** | **`35 / 35`** faster than PG 18.4 | Single-row writes nearly `2×` faster than `v4.42.0`: `INSERT single` **`25.61 → 12.86 µs`**, `UPDATE point` **`36.49 → 29.42 µs`**, `DELETE point` **`12.88 → 11.20 µs`** |
+| **Embedded `pg35`** | **`35 / 35`** faster than PG 18.4 | `v5.3.1`: `INSERT single` **`11.91 µs`** (`1,077.0×`), `UPDATE point` **`32.14 µs`** (`425.5×`), `DELETE point` **`11.34 µs`** (`1,095.2×`) |
 
 > [!NOTE]
 > **Methodology distinction:** Embedded `pg35` runs Nano in-process/in-memory against networked fsyncing PostgreSQL 18.4 — see [`PG35_BENCHMARK.md`](benchmarks/PG35_BENCHMARK.md) for full details and fair server-to-server Wire `pg35` numbers.
@@ -135,7 +140,7 @@ flowchart LR
 
 | Area | Nano vs. PostgreSQL | Root Cause / Physical Limit | Status / Recommended Action |
 |---|---|---|---|
-| **`pgbench -i -s 10` durable bulk init** | **`8.25–8.52 s`** durable (`27.26 s` prior) vs. `3.69–4.50 s` PG 18.4 / `5.82–6.51 s` PG 19.0 | `~6.7–7.2 s` spent staging transactional `COPY … COMMIT` into WAL/SSTs (`--profile fast` hits **`3.78 s`**) | Use `--profile fast` / `fast_ingest` for rebuildable imports; SST bypass in roadmap |
+| **`pgbench -i -s 10` durable bulk init** | **`2.95 s`** durable in `v5.3.1` (`8.25–8.52 s` in `v5.2.1`) vs. `3.69–4.50 s` PG 18.4 / `5.82–6.51 s` PG 19.0 | Direct `SstFileWriter` bulk `COPY` (`PendingSstCopy`) + parallel PK projection + ART backfill (`v5.3` Wave 5 / `v5.3.1`) | **Resolved (`1.25×–1.53×` faster than PG 18.4, durable)** |
 | **Narrow `PG 19.0 Tuned` edges** (`10`-core `-s 10`) | `-S c=32`: `201,367` vs. `203,444 qps` · Non-durable `-N c=32`: `37,590–40,539` vs. `42,956 tps` | Narrow single-bucket ceiling on `PG 19.0 Tuned` while `v5.2.1` wins `M3` (`0.599` vs `38.67 ms`), `M4` (`16,271` vs `14,936 q/s`), `M8 c=32` (`2,559` vs `1,526 tps`) | Closed all `v5.2.0` `de_bench_1m` gaps in `v5.2.1`; wins `-S c=64/128` (`1.60×–1.75×`) |
 | **`SET / SHOW / RESET`** (loopback TCP) | `v5.0.0`: `291.12 µs` vs. `252.54 µs` PG 18.4 (`0.87×`) → `v5.1.0+`: **`247.32 µs`** | Pre-5.0 (`299.39 µs`) session round-trip overhead | **Resolved in `v5.1.0+`** (`36 / 36` Wire `pg35` wins vs. PG `252.54 µs`) |
 | **Single-client durable autocommit** (`c=1`, `durable_commit = true`) | **`92.05 tps`** (`10.864 ms`) vs. `88.62 tps` (`11.285 ms`) PG 18.4 | No concurrent cohort for `nano-lgwr` to coalesce; bounded by physical `fdatasync` latency | Batch statements in a transaction, allow concurrent clients (`c ≥ 4`) for group-commit coalescing, or use `durable_commit = false` when filesystem sync per commit is not required |
@@ -143,18 +148,17 @@ flowchart LR
 | **Unindexed sequential analytical scans** | CPU / row-decode bound over many rows | Arbitrary full-table predicates without an index or SMFI hit must decode rows | Point lookups, SMFI secondary-index queries (`272×–674×` PG 18.4), and `ORDER BY … LIMIT` top-k pushes (`487×` on `m4_desc_secidx`) already bypass full scans |
 | **Bulk-loading w/ multiple secondary indexes** | Per-row secondary index maintenance overhead | Eager index updates on large ingestions | Set `SET bulk_load_mode = true` to defer heavyweight per-row work |
 
-### Deep dive: `pgbench -i -s 10` durable init phase breakdown & closed `de_bench_1m` gaps (`v5.2.1`)
+### Deep dive: `pgbench -i -s 10` durable init optimization (`8.52 s` → **`2.95 s`**) & closed `de_bench_1m` gaps (`v5.2.1` → `v5.3.1`)
 
-Transactional `COPY` cut durable `pgbench -i -s 10` by **~3.2×** (`27.26 s` → **`8.25–8.52 s`**), with ~84% of the remaining durable time concentrated in transactional `COPY … COMMIT` staging (`~6.7–7.2 s`):
+Transactional `COPY` first cut durable `pgbench -i -s 10` by ~3.2× (`27.26 s` → `8.25–8.52 s` in `v5.2.1`), and `v5.3` Wave 5 / `v5.3.1` eliminated the remaining staging cost (`~6.7–7.2 s`) via `Direct SstFileWriter` (`PendingSstCopy`) + parallel PK backfill, reaching **`2.95 s`** durable (`1.25×–1.53×` faster than PostgreSQL 18.4):
 
 ```text
-pgbench -i -s 10 -F 90 Durable Phase Breakdown (~8.25–8.52 s total vs. 3.78 s on --profile fast)
-├── Stream transfer (COPY)          : 0.41–0.56 s  [██░░░░░░░░░░░░░░░░░░]
-├── Transactional COPY … COMMIT     : ~6.7–7.2 s   [████████████████░░░░]  <- Primary durable bottleneck
-├── Primary-key index build         : 0.90–1.02 s  [███░░░░░░░░░░░░░░░░░]
-└── VACUUM / stats pass             : 0.23 s       [█░░░░░░░░░░░░░░░░░░░]
+pgbench -i -s 10 Durable Breakdown (v5.3.1: 2.95 s total vs. 8.25–8.52 s in v5.2.1)
+├── Client generate + SstFileWriter COPY : 2.02 s  [██████████████░░░░░░]  (stream 1M tuples in 0.52 s)
+├── VACUUM / stats pass                  : 0.40 s  [███░░░░░░░░░░░░░░░░░]
+└── Parallel primary-key index build     : 0.49 s  [████░░░░░░░░░░░░░░░░]
 
-Reference Init Totals:  Nano --profile fast: 3.78 s | PG 18.4: 3.69–4.50 s | PG 19.0: 5.82–6.51 s | Nano Durable: 8.25–8.52 s
+Reference Init Totals:  Nano v5.3.1 Durable: 2.95 s | Nano --profile fast: 3.78 s | PG 18.4: 3.69–4.50 s | PG 19.0: 5.82–6.51 s
 ```
 
 | Category Group | Comparison (`v5.2.1` vs. PostgreSQL) | Outcome |

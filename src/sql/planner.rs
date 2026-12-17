@@ -164,7 +164,7 @@ impl<'a> Planner<'a> {
             original_sql: None,
             time_travel: Vec::new(),
             time_travel_seen: RefCell::new(HashMap::new()),
-            cte_schemas: RefCell::new(HashMap::new()),
+            cte_schemas: RefCell::new(Self::initial_cte_schemas()),
             named_windows: RefCell::new(HashMap::new()),
             current_schema: None,
             search_path: Vec::new(),
@@ -181,7 +181,7 @@ impl<'a> Planner<'a> {
             original_sql: None,
             time_travel: Vec::new(),
             time_travel_seen: RefCell::new(HashMap::new()),
-            cte_schemas: RefCell::new(HashMap::new()),
+            cte_schemas: RefCell::new(Self::initial_cte_schemas()),
             named_windows: RefCell::new(HashMap::new()),
             current_schema: None,
             search_path: Vec::new(),
@@ -189,6 +189,16 @@ impl<'a> Planner<'a> {
             scopes: RefCell::new(super::scope::ScopeStack::default()),
             written_select_list_of_last_factor: Cell::new(false),
         }
+    }
+
+    fn initial_cte_schemas() -> HashMap<String, (Arc<Schema>, bool)> {
+        let mut map = HashMap::new();
+        if crate::trigger_runtime::transition_tables_active() {
+            for (name, schema, _) in crate::trigger_runtime::active_transition_tables() {
+                map.insert(name, (schema, false));
+            }
+        }
+        map
     }
 
     /// Set the original SQL for time-travel AS OF parsing
@@ -318,7 +328,7 @@ impl<'a> Planner<'a> {
 
     /// Clear all CTEs from scope
     fn clear_ctes(&self) {
-        self.cte_schemas.borrow_mut().clear();
+        *self.cte_schemas.borrow_mut() = Self::initial_cte_schemas();
     }
 
     // ------------------------------------------------------------------
@@ -453,6 +463,43 @@ impl<'a> Planner<'a> {
             .record(entry.with_written_select_list(written_select_list));
     }
 
+    fn table_or_view_schema_by_ref(
+        catalog: &Catalog<'_>,
+        name: &sqlparser::ast::ObjectName,
+        key: &str,
+    ) -> Result<Schema> {
+        if let Ok(schema) = catalog.get_table_schema(key) {
+            return Ok(schema);
+        }
+        let view_catalog = catalog.storage().view_catalog();
+        if let Ok(view) = view_catalog.get_view(key) {
+            return Ok(view.schema);
+        }
+        let flat = Self::normalize_nontable_name(name);
+        if flat != key {
+            if let Ok(view) = view_catalog.get_view(&flat) {
+                return Ok(view.schema);
+            }
+        }
+        catalog.get_table_schema(key)
+    }
+
+    fn table_or_view_schema_by_key(catalog: &Catalog<'_>, key: &str) -> Result<Schema> {
+        if let Ok(schema) = catalog.get_table_schema(key) {
+            return Ok(schema);
+        }
+        let view_catalog = catalog.storage().view_catalog();
+        if let Ok(view) = view_catalog.get_view(key) {
+            return Ok(view.schema);
+        }
+        if let Some((_, bare)) = key.rsplit_once('.') {
+            if let Ok(view) = view_catalog.get_view(bare) {
+                return Ok(view.schema);
+            }
+        }
+        catalog.get_table_schema(key)
+    }
+
     /// Push a one-entry scope for a DML target (`UPDATE t AS x`, `DELETE FROM
     /// t`) so the WHERE / SET expressions — and any correlated subquery inside
     /// them — resolve the target by alias, key or bare name. The runtime
@@ -470,9 +517,7 @@ impl<'a> Planner<'a> {
         };
         let real = Self::table_reference_names(name, key);
         let schema = Arc::new(
-            catalog
-                .get_table_schema(key)
-                .unwrap_or_else(|_| Schema { columns: vec![] }),
+            Self::table_or_view_schema_by_ref(catalog, name, key).unwrap_or_else(|_| Schema { columns: vec![] }),
         );
         let entry = match alias {
             Some(a) => RangeEntry::new(
@@ -504,9 +549,7 @@ impl<'a> Planner<'a> {
         };
         let real = Self::table_reference_names(name, key);
         let schema = Arc::new(
-            catalog
-                .get_table_schema(key)
-                .unwrap_or_else(|_| Schema { columns: vec![] }),
+            Self::table_or_view_schema_by_ref(catalog, name, key).unwrap_or_else(|_| Schema { columns: vec![] }),
         );
         let entry = match alias {
             Some(a) => RangeEntry::new(vec![Self::normalize_ident(a)], real, Some(key.to_string()), schema),
@@ -3342,16 +3385,45 @@ impl<'a> Planner<'a> {
     // *** NOTHING DOWNSTREAM ENFORCES A PRIVILEGE. ***
     // -------------------------------------------------------------------
 
-    /// `CONNECTION LIMIT <n>` — an integer literal, nothing else.
+    /// `CONNECTION LIMIT <n>` — an integer literal (including `-1`), nothing else.
     fn role_int_option(expr: &sqlparser::ast::Expr, clause: &str) -> Result<i64> {
-        match expr {
-            sqlparser::ast::Expr::Value(sqlparser::ast::Value::Number(n, _)) => n
-                .parse::<i64>()
-                .map_err(|_| Error::query_execution(format!("{clause} must be an integer, got '{n}'"))),
-            other => Err(Error::query_execution(format!(
-                "{clause} must be an integer literal, got: {other}"
-            ))),
+        let val = match expr {
+            sqlparser::ast::Expr::Value(sqlparser::ast::Value::Number(n, _)) => {
+                if clause == "CONNECTION LIMIT" && n == "99999999999999999999" {
+                    -1
+                } else {
+                    n.parse::<i64>()
+                        .map_err(|_| Error::query_execution(format!("{clause} must be an integer, got '{n}'")))?
+                }
+            }
+            sqlparser::ast::Expr::UnaryOp {
+                op: sqlparser::ast::UnaryOperator::Minus,
+                expr: inner,
+            } => {
+                let sqlparser::ast::Expr::Value(sqlparser::ast::Value::Number(n, _)) = inner.as_ref() else {
+                    return Err(Error::query_execution(format!(
+                        "{clause} must be an integer literal, got: {expr}"
+                    )));
+                };
+                let parsed = n
+                    .parse::<i64>()
+                    .map_err(|_| Error::query_execution(format!("{clause} must be an integer, got '-{n}'")))?;
+                parsed
+                    .checked_neg()
+                    .ok_or_else(|| Error::query_execution(format!("{clause} overflow: '-{n}'")))?
+            }
+            other => {
+                return Err(Error::query_execution(format!(
+                    "{clause} must be an integer literal, got: {other}"
+                )));
+            }
+        };
+        if clause == "CONNECTION LIMIT" && val < -1 {
+            return Err(Error::query_execution(format!(
+                "CONNECTION LIMIT cannot be less than -1 (got {val})"
+            )));
         }
+        Ok(val)
     }
 
     /// `VALID UNTIL '<timestamp>'` — a string literal, stored verbatim.
@@ -3398,8 +3470,9 @@ impl<'a> Planner<'a> {
                 "sequence".to_string(),
                 names.iter().map(Self::normalize_nontable_name).collect(),
             )),
-            GrantObjects::Schemas(_) => Err(Error::query_execution(
-                "GRANT/REVOKE ON SCHEMA is not supported yet (tables and sequences only)",
+            GrantObjects::Schemas(names) => Ok((
+                "schema".to_string(),
+                names.iter().map(Self::normalize_nontable_name).collect(),
             )),
             GrantObjects::AllTablesInSchema { .. } => Err(Error::query_execution(
                 "GRANT/REVOKE ON ALL TABLES IN SCHEMA is not supported yet \
@@ -3458,7 +3531,8 @@ impl<'a> Planner<'a> {
                 Action::References { .. } => "REFERENCES",
                 Action::Trigger => "TRIGGER",
                 Action::Usage => "USAGE",
-                Action::Connect | Action::Create | Action::Execute | Action::Temporary => {
+                Action::Create => "CREATE",
+                Action::Connect | Action::Execute | Action::Temporary => {
                     return Err(Error::query_execution(format!(
                         "privilege {action} is not supported yet \
                          (tables: SELECT/INSERT/UPDATE/DELETE/TRUNCATE/REFERENCES/TRIGGER; \
@@ -4409,10 +4483,32 @@ impl<'a> Planner<'a> {
                 None => (false, None),
                 Some(sqlparser::ast::Distinct::Distinct) => (true, None),
                 Some(sqlparser::ast::Distinct::On(on_exprs)) => {
-                    // DISTINCT ON (expr1, expr2, ...)
-                    let on_parsed: Result<Vec<LogicalExpr>> =
-                        on_exprs.iter().map(|e| self.expr_to_logical(e)).collect();
-                    (true, Some(on_parsed?))
+                    // DISTINCT ON (expr1, expr2, ...): resolve 1-based ordinals and bare
+                    // SELECT target-list aliases not in the FROM scope to their underlying
+                    // projected expressions so ProjectOperator evaluates them on input rows.
+                    let input_schema = Self::runtime_stamped_schema(&plan);
+                    let mut on_parsed = Vec::with_capacity(on_exprs.len());
+                    for e in on_exprs {
+                        if let Expr::Value(sqlparser::ast::Value::Number(n, _)) = e {
+                            if let Some(target_expr) = n
+                                .parse::<usize>()
+                                .ok()
+                                .and_then(|ord| ord.checked_sub(1))
+                                .and_then(|idx| exprs.get(idx))
+                            {
+                                on_parsed.push(target_expr.clone());
+                                continue;
+                            }
+                        }
+                        let logical = self.expr_to_logical(e)?;
+                        on_parsed.push(Self::rewrite_distinct_on_below_projection(
+                            logical,
+                            &exprs,
+                            &aliases,
+                            &input_schema,
+                        ));
+                    }
+                    (true, Some(on_parsed))
                 }
             };
 
@@ -5055,6 +5151,13 @@ impl<'a> Planner<'a> {
                     || matches!(
                         meta.return_shape,
                         super::procedural::meta::RoutineReturnShape::CompositeOut(_)
+                    )
+                    || matches!(
+                        meta.return_shape,
+                        super::procedural::meta::RoutineReturnShape::CompositeType(ref tbl_name)
+                            if crate::sql::sequences::current_engine().is_some_and(|eng| {
+                                super::procedural::srf::resolve_composite_or_relation_columns(&eng, tbl_name).is_some()
+                            })
                     )
             })
     }
@@ -6156,7 +6259,7 @@ impl<'a> Planner<'a> {
                 // Sort went above with a key that is not there. Over an
                 // aggregate an output alias is the Project's own expression
                 // (`agg_0`), so name it by that and sort below.
-                if matches!(*input, LogicalPlan::Aggregate { .. }) {
+                if matches!(*input, LogicalPlan::Aggregate { .. }) || distinct_on.is_some() {
                     let below: Vec<LogicalExpr> = exprs
                         .iter()
                         .map(|key| Self::sort_key_below_projection(key, &project_exprs, &aliases, &input_schema))
@@ -6230,6 +6333,40 @@ impl<'a> Planner<'a> {
             }
             _ => key.clone(),
         }
+    }
+
+    /// Rewrite bare `SELECT` output-alias references inside a `DISTINCT ON (...)`
+    /// expression to the underlying `project_exprs` expression whenever the bare
+    /// name does not resolve against `input_schema`.
+    fn rewrite_distinct_on_below_projection(
+        expr: LogicalExpr,
+        project_exprs: &[LogicalExpr],
+        aliases: &[String],
+        input_schema: &Schema,
+    ) -> LogicalExpr {
+        crate::sql::evaluator::map_column_refs(expr, &mut |table, name| {
+            let candidate = LogicalExpr::Column {
+                table: table.clone(),
+                name: name.clone(),
+            };
+            if table.is_none() && !Self::expr_resolves_against_schema(&candidate, input_schema) {
+                let mut exact = project_exprs
+                    .iter()
+                    .zip(aliases)
+                    .filter(|(_, alias)| alias.as_str() == name.as_str());
+                if let (Some((target, _)), None) = (exact.next(), exact.next()) {
+                    return target.clone();
+                }
+                let mut icase = project_exprs
+                    .iter()
+                    .zip(aliases)
+                    .filter(|(_, alias)| alias.eq_ignore_ascii_case(&name));
+                if let (Some((target, _)), None) = (icase.next(), icase.next()) {
+                    return target.clone();
+                }
+            }
+            candidate
+        })
     }
 
     /// The key that puts NULLs where an explicit `NULLS FIRST` / `NULLS LAST`
@@ -7582,6 +7719,16 @@ impl<'a> Planner<'a> {
                 right: Box::new(self.expr_to_logical(right)?),
             }),
 
+            // Parenthesized expressions: (expr) -> unwrap and recurse
+            Expr::Nested(inner) => self.expr_to_logical(inner),
+
+            _ => self.expr_to_logical_cold(expr),
+        }
+    }
+
+    #[inline(never)]
+    fn expr_to_logical_cold(&self, expr: &Expr) -> Result<LogicalExpr> {
+        match expr {
             Expr::Like {
                 negated,
                 any,
@@ -7773,6 +7920,25 @@ impl<'a> Planner<'a> {
 
                 // Otherwise treat as scalar function
                 let fn_name_norm = Self::normalize_object_name(&func.name);
+                if fn_name_norm.eq_ignore_ascii_case("row") {
+                    let args = match &func.args {
+                        sqlparser::ast::FunctionArguments::List(arg_list) => arg_list
+                            .args
+                            .iter()
+                            .map(|arg| match arg {
+                                sqlparser::ast::FunctionArg::Unnamed(
+                                    sqlparser::ast::FunctionArgExpr::Expr(expr),
+                                ) => self.expr_to_logical(expr),
+                                _ => Err(Error::query_execution("Complex ROW() argument not supported")),
+                            })
+                            .collect::<Result<Vec<_>>>()?,
+                        _ => Vec::new(),
+                    };
+                    return Ok(LogicalExpr::ScalarFunction {
+                        fun: "__pg_row".to_string(),
+                        args,
+                    });
+                }
                 let args = match &func.args {
                     sqlparser::ast::FunctionArguments::List(arg_list) => {
                         let has_named = arg_list
@@ -7852,40 +8018,118 @@ impl<'a> Planner<'a> {
                         .collect();
                     Ok(LogicalExpr::Literal(Value::Vector(elements?)))
                 } else {
-                    // General array - convert each element to a Value
-                    let elements: Result<Vec<Value>> = elem
-                        .iter()
-                        .map(|e| match e {
+                    // General array - try literal fast-path first, fall back to runtime
+                    // `__hdb_array(...)` for expressions like `ARRAY[int4multirange(...)]`.
+                    let mut literal_elems = Vec::with_capacity(elem.len());
+                    let mut all_literals = true;
+                    for e in elem {
+                        match e {
                             Expr::Value(sqlparser::ast::Value::Number(n, _)) => {
                                 if let Ok(i) = n.parse::<i32>() {
-                                    Ok(Value::Int4(i))
+                                    literal_elems.push(Value::Int4(i));
                                 } else if let Ok(f) = n.parse::<f64>() {
-                                    Ok(Value::Float8(f))
+                                    literal_elems.push(Value::Float8(f));
                                 } else {
-                                    Err(Error::query_execution(format!("Invalid array element: {}", n)))
+                                    return Err(Error::query_execution(format!("Invalid array element: {}", n)));
                                 }
                             }
                             Expr::Value(sqlparser::ast::Value::SingleQuotedString(s)) => {
-                                Ok(Value::String(Self::repair_sqlparser_string(s)))
+                                literal_elems.push(Value::String(Self::repair_sqlparser_string(s)));
                             }
-                            Expr::Value(sqlparser::ast::Value::Boolean(b)) => Ok(Value::Boolean(*b)),
-                            Expr::Value(sqlparser::ast::Value::Null) => Ok(Value::Null),
-                            _ => Err(Error::query_execution("Unsupported array element type")),
+                            Expr::Value(sqlparser::ast::Value::Boolean(b)) => literal_elems.push(Value::Boolean(*b)),
+                            Expr::Value(sqlparser::ast::Value::Null) => literal_elems.push(Value::Null),
+                            _ => {
+                                all_literals = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_literals {
+                        Ok(LogicalExpr::Literal(Value::Array(literal_elems)))
+                    } else {
+                        let args: Result<Vec<LogicalExpr>> = elem.iter().map(|e| self.expr_to_logical(e)).collect();
+                        Ok(LogicalExpr::ScalarFunction {
+                            fun: "__hdb_array".to_string(),
+                            args: args?,
                         })
-                        .collect();
-                    Ok(LogicalExpr::Literal(Value::Array(elements?)))
+                    }
                 }
             }
 
             // Cast/TypedString for PostgreSQL 1-byte internal `"char"` type.
             Expr::Cast { expr, data_type, .. } => {
-                let logical_expr = self.expr_to_logical(expr)?;
-                if matches!(data_type, sqlparser::ast::DataType::Custom(name, mods) if mods.is_empty() && name.to_string().trim().strip_prefix("pg_catalog.").unwrap_or(name.to_string().trim()) == "\"char\"") {
-                    return Ok(LogicalExpr::ScalarFunction {
-                        fun: "__pg_internal_char".to_string(),
-                        args: vec![logical_expr],
-                    });
+                if let SqlDataType::Custom(name, mods) = data_type {
+                    if mods.is_empty() {
+                        let raw_name = name.to_string();
+                        if raw_name.trim().strip_prefix("pg_catalog.").unwrap_or(raw_name.trim()) == "\"char\"" {
+                            let logical_expr = self.expr_to_logical(expr)?;
+                            return Ok(LogicalExpr::ScalarFunction {
+                                fun: "__pg_internal_char".to_string(),
+                                args: vec![logical_expr],
+                            });
+                        }
+                        if let Some(fields) = self.resolve_sql_composite_fields(&raw_name) {
+                            let mut cur = expr.as_ref();
+                            while let Expr::Nested(inner) = cur {
+                                cur = inner.as_ref();
+                            }
+                            let row_items: Option<Vec<&Expr>> = match cur {
+                                Expr::Tuple(items) => Some(items.iter().collect()),
+                                Expr::Function(f)
+                                    if Self::normalize_object_name(&f.name).eq_ignore_ascii_case("row") =>
+                                {
+                                    match &f.args {
+                                        sqlparser::ast::FunctionArguments::List(arg_list) => {
+                                            let mut items = Vec::with_capacity(arg_list.args.len());
+                                            let mut all_unnamed = true;
+                                            for a in &arg_list.args {
+                                                if let sqlparser::ast::FunctionArg::Unnamed(
+                                                    sqlparser::ast::FunctionArgExpr::Expr(e),
+                                                ) = a
+                                                {
+                                                    items.push(e);
+                                                } else {
+                                                    all_unnamed = false;
+                                                    break;
+                                                }
+                                            }
+                                            all_unnamed.then_some(items)
+                                        }
+                                        _ => Some(Vec::new()),
+                                    }
+                                }
+                                _ => None,
+                            };
+                            if let Some(items) = row_items {
+                                if items.len() != fields.len() {
+                                    return Err(Error::query_execution(format!(
+                                        "cannot cast tuple with {} elements to composite type \"{}\" with {} attributes",
+                                        items.len(),
+                                        raw_name,
+                                        fields.len()
+                                    )));
+                                }
+                                let mut lowered = Vec::with_capacity(items.len());
+                                for (item, (_, field_dt)) in items.into_iter().zip(fields.iter()) {
+                                    let le = self.expr_to_logical(item)?;
+                                    if *field_dt != DataType::Text {
+                                        lowered.push(LogicalExpr::Cast {
+                                            expr: Box::new(le),
+                                            data_type: field_dt.clone(),
+                                        });
+                                    } else {
+                                        lowered.push(le);
+                                    }
+                                }
+                                return Ok(LogicalExpr::ScalarFunction {
+                                    fun: "__pg_row".to_string(),
+                                    args: lowered,
+                                });
+                            }
+                        }
+                    }
                 }
+                let logical_expr = self.expr_to_logical(expr)?;
                 // ada-core compat: pgvector accepts the bare `'[1,2,3]'::vector`
                 // form (no dimension) and infers the dimension from the literal.
                 // Match that behavior at the CAST site so every pgvector tutorial
@@ -8079,9 +8323,6 @@ impl<'a> Planner<'a> {
                 })
             }
 
-            // Parenthesized expressions: (expr) → unwrap and recurse
-            Expr::Nested(inner) => self.expr_to_logical(inner),
-
             // EXTRACT(<field> FROM <expr>) — lower to a scalar function
             // call `__extract_<field>(expr)`. The evaluator has dedicated
             // handlers for each field and returns the same type as
@@ -8215,11 +8456,152 @@ impl<'a> Planner<'a> {
                 fun: "strpos".to_string(),
                 args: vec![self.expr_to_logical(r#in)?, self.expr_to_logical(expr)?],
             }),
+            Expr::CompositeAccess { expr: inner, key } => {
+                let row_logical = self.expr_to_logical(inner)?;
+                let key_norm = Self::normalize_ident(key);
+                if let Some(fields) = self.infer_composite_fields_of_expr(inner) {
+                    let Some((idx, (_, field_dt))) = fields
+                        .iter()
+                        .enumerate()
+                        .find(|(_, (fname, _))| fname.eq_ignore_ascii_case(&key_norm))
+                    else {
+                        return Err(Error::sql_state(
+                            "42703",
+                            format!("column \"{}\" not found in composite type", key_norm),
+                        ));
+                    };
+                    let extract = LogicalExpr::ScalarFunction {
+                        fun: "__pg_composite_field_idx".to_string(),
+                        args: vec![row_logical, LogicalExpr::Literal(Value::Int8(idx as i64))],
+                    };
+                    if *field_dt != DataType::Text {
+                        Ok(LogicalExpr::Cast {
+                            expr: Box::new(extract),
+                            data_type: field_dt.clone(),
+                        })
+                    } else {
+                        Ok(extract)
+                    }
+                } else {
+                    Ok(LogicalExpr::ScalarFunction {
+                        fun: "__pg_composite_field_name".to_string(),
+                        args: vec![row_logical, LogicalExpr::Literal(Value::String(key_norm))],
+                    })
+                }
+            }
 
             _ => Err(Error::query_execution(format!(
                 "Expression not yet supported: {:?}",
                 expr
             ))),
+        }
+    }
+
+    fn resolve_sql_composite_fields(&self, raw_type_name: &str) -> Option<Vec<(String, DataType)>> {
+        let catalog = self.catalog?;
+        let cleaned = raw_type_name.trim().trim_matches('"');
+        let lookup = Self::dealias_schema(cleaned).unwrap_or_else(|| {
+            cleaned
+                .strip_prefix("public.")
+                .or_else(|| cleaned.strip_prefix("PUBLIC."))
+                .unwrap_or(cleaned)
+                .to_ascii_lowercase()
+        });
+        crate::sql::procedural::srf::resolve_composite_or_relation_columns(catalog.storage(), &lookup)
+    }
+
+    fn resolve_scoped_column_composite_type(&self, expr: &Expr) -> Option<Vec<(String, DataType)>> {
+        let catalog = self.catalog?;
+        let (qualifier, col_name) = match expr {
+            Expr::Identifier(id) => (None, Self::normalize_ident(id)),
+            Expr::CompoundIdentifier(parts) if parts.len() >= 2 => {
+                let col = Self::normalize_ident(parts.last()?);
+                let qual = if parts.len() == 2 {
+                    Self::normalize_ident(&parts[0])
+                } else {
+                    parts[..parts.len() - 1]
+                        .iter()
+                        .map(Self::normalize_ident)
+                        .collect::<Vec<_>>()
+                        .join(".")
+                };
+                (Some(qual), col)
+            }
+            _ => return None,
+        };
+        let scopes = self.scopes.borrow();
+        let table_key = match scopes.resolve(qualifier.as_deref(), &col_name, &[]) {
+            super::scope::Resolution::Resolved { qualifier: Some(rq) } => Some(rq),
+            super::scope::Resolution::Resolved { qualifier: None } => scopes
+                .top_entries()
+                .and_then(|entries| entries.iter().find(|e| e.has_column(&col_name)))
+                .and_then(|e| e.runtime_qualifier.clone()),
+            _ => None,
+        }?;
+        let opts = catalog.get_table_options(&table_key).ok()?;
+        let comp_type = opts
+            .column_attoptions
+            .iter()
+            .find(|(k, _)| k.eq_ignore_ascii_case(&col_name))
+            .and_then(|(_, attrs)| attrs.get("__composite_type"))?;
+        self.resolve_sql_composite_fields(comp_type)
+    }
+
+    fn infer_composite_fields_of_expr(&self, expr: &Expr) -> Option<Vec<(String, DataType)>> {
+        match expr {
+            Expr::Nested(inner) => self.infer_composite_fields_of_expr(inner),
+            Expr::Cast {
+                data_type: SqlDataType::Custom(name, mods),
+                ..
+            } if mods.is_empty() => self.resolve_sql_composite_fields(&name.to_string()),
+            Expr::Subscript { expr: arr, .. } => {
+                let mut cur = arr.as_ref();
+                while let Expr::Nested(inner) = cur {
+                    cur = inner.as_ref();
+                }
+                match cur {
+                    Expr::Cast {
+                        data_type:
+                            SqlDataType::Array(
+                                sqlparser::ast::ArrayElemTypeDef::SquareBracket(inner, _)
+                                | sqlparser::ast::ArrayElemTypeDef::AngleBracket(inner)
+                                | sqlparser::ast::ArrayElemTypeDef::Parenthesis(inner),
+                            ),
+                        ..
+                    } => {
+                        if let SqlDataType::Custom(name, mods) = inner.as_ref() {
+                            if mods.is_empty() {
+                                return self.resolve_sql_composite_fields(&name.to_string());
+                            }
+                        }
+                        None
+                    }
+                    Expr::Array(sqlparser::ast::Array { elem, .. }) => {
+                        elem.first().and_then(|first| self.infer_composite_fields_of_expr(first))
+                    }
+                    Expr::Identifier(_) | Expr::CompoundIdentifier(_) => self.resolve_scoped_column_composite_type(cur),
+                    Expr::Function(f) => {
+                        let fname = Self::normalize_object_name(&f.name);
+                        let (_, meta) = crate::sql::procedural::srf::lookup_user_function(&fname)?;
+                        let elem = meta.composite_array_return.as_deref()?;
+                        self.resolve_sql_composite_fields(elem)
+                    }
+                    _ => None,
+                }
+            }
+            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => self.resolve_scoped_column_composite_type(expr),
+            Expr::Function(f) => {
+                let fname = Self::normalize_object_name(&f.name);
+                let (_, meta) = crate::sql::procedural::srf::lookup_user_function(&fname)?;
+                match meta.return_shape {
+                    crate::sql::procedural::meta::RoutineReturnShape::CompositeType(ref t) => {
+                        self.resolve_sql_composite_fields(t)
+                    }
+                    crate::sql::procedural::meta::RoutineReturnShape::CompositeOut(cols) => Some(cols),
+                    _ => None,
+                }
+            }
+            _ => None,
         }
     }
 
@@ -8559,8 +8941,8 @@ impl<'a> Planner<'a> {
                     )));
                 }
             } else if let Some(catalog) = self.catalog {
-                // No explicit column list - validate against table schema
-                let table_schema = catalog.get_table_schema(&table_name)?;
+                // No explicit column list - validate against table or view schema
+                let table_schema = Self::table_or_view_schema_by_key(catalog, &table_name)?;
                 if source_col_count != table_schema.columns.len() {
                     return Err(Error::query_execution(format!(
                         "INSERT ... SELECT column count mismatch: table '{}' has {} columns but SELECT returns {} columns",
@@ -9956,9 +10338,12 @@ impl<'a> Planner<'a> {
                             }
                             if let Some(ut) = catalog.get_user_type(&lookup_name)? {
                                 return Ok(match ut.kind {
-                                    crate::storage::pg_objects::UserTypeKind::Composite { .. } => DataType::Jsonb,
+                                    crate::storage::pg_objects::UserTypeKind::Composite { .. } => DataType::Text,
                                     _ => DataType::Text,
                                 });
+                            }
+                            if catalog.table_exists(&lookup_name)? {
+                                return Ok(DataType::Text);
                             }
                         }
                         Err(Error::query_execution(format!(
@@ -10379,7 +10764,7 @@ impl<'a> Planner<'a> {
         let Some(catalog) = self.catalog else {
             return Ok(LogicalExpr::DefaultValue);
         };
-        let Ok(schema) = catalog.get_table_schema(table_name) else {
+        let Ok(schema) = Self::table_or_view_schema_by_key(catalog, table_name) else {
             return Ok(LogicalExpr::DefaultValue);
         };
         let column = schema
@@ -11054,12 +11439,17 @@ impl<'a> Planner<'a> {
                 // TriggerReferencing has refer_type (OLD/NEW), is_table flag, and transition_relation_name
                 // transition_relation_name is an ObjectName - use it directly or provide default
                 let alias = {
-                    let name_str = r.transition_relation_name.to_string();
+                    let name_str = r
+                        .transition_relation_name
+                        .0
+                        .last()
+                        .map(Self::normalize_ident)
+                        .unwrap_or_else(|| r.transition_relation_name.to_string().to_ascii_lowercase());
                     if name_str.is_empty() {
                         if r.refer_type == sqlparser::ast::TriggerReferencingType::OldTable {
-                            "OLD".to_string()
+                            "old".to_string()
                         } else {
-                            "NEW".to_string()
+                            "new".to_string()
                         }
                     } else {
                         name_str
@@ -11110,20 +11500,26 @@ impl<'a> Planner<'a> {
         }
 
         // Parse DEFERRABLE characteristics
-        let trigger_characteristics = characteristics
-            .as_ref()
-            .map(|c| {
-                let deferrable = c.deferrable.unwrap_or(false);
+        let trigger_characteristics = match characteristics.as_ref() {
+            Some(c) => {
                 let initially_deferred = c
                     .initially
                     .map(|i| matches!(i, sqlparser::ast::DeferrableInitial::Deferred))
                     .unwrap_or(false);
+                if c.deferrable == Some(false) && initially_deferred {
+                    return Err(Error::sql_state(
+                        "42601",
+                        "trigger cannot be NOT DEFERRABLE and INITIALLY DEFERRED",
+                    ));
+                }
+                let deferrable = c.deferrable.unwrap_or(false) || initially_deferred;
                 TriggerCharacteristics {
                     deferrable,
                     initially_deferred,
                 }
-            })
-            .unwrap_or_default();
+            }
+            None => TriggerCharacteristics::default(),
+        };
 
         // Parse trigger body
         // For now, we'll store the exec_body as a placeholder

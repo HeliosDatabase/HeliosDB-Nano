@@ -487,6 +487,14 @@ pub static PARAMS: &[ParamDef] = &[
         None,
     ),
     p(
+        "plpgsql.trace",
+        "Developer Options",
+        "Traces PL/pgSQL and trigger execution ('off', 'calls', or 'all').",
+        User,
+        "enum",
+        None,
+    ),
+    p(
         "query_timeout",
         "Client Connection Defaults / Statement Behavior",
         "Sets the maximum allowed duration of any statement (alias of statement_timeout).",

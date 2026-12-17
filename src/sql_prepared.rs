@@ -326,7 +326,7 @@ impl EmbeddedDatabase {
                 returning: Some(items),
                 ..
             } => {
-                let table_schema = self.storage.catalog().get_table_schema(table_name)?;
+                let (_, table_schema, _) = self.resolve_table_or_view_schema(table_name)?;
                 Arc::new(Self::returning_schema(&table_schema, items)?)
             }
             _ => plan.schema(),

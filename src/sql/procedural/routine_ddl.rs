@@ -299,7 +299,8 @@ pub fn try_plan_create_routine(sql: &str) -> Result<Option<LogicalPlan>> {
     idx = after_name_idx;
 
     // Parse `(<params>)`
-    let (params, after_params_idx, mysql_mode_first) = parse_routine_params(clean, &toks, idx, is_function)?;
+    let (params, after_params_idx, mysql_mode_first, poly_params, composite_array_params) =
+        parse_routine_params(clean, &toks, idx, is_function)?;
     idx = after_params_idx;
 
     // Decide whether this is MySQL dialect or PostgreSQL dialect, and parse tail.
@@ -317,7 +318,18 @@ pub fn try_plan_create_routine(sql: &str) -> Result<Option<LogicalPlan>> {
         .map(Some);
     }
 
-    parse_pg_routine_tail(clean, &toks, idx, routine_name, or_replace, is_function, params).map(Some)
+    parse_pg_routine_tail(
+        clean,
+        &toks,
+        idx,
+        routine_name,
+        or_replace,
+        is_function,
+        params,
+        poly_params,
+        composite_array_params,
+    )
+    .map(Some)
 }
 
 #[derive(Debug, Clone)]
@@ -685,18 +697,24 @@ fn parse_routine_name(src: &str, toks: &[MixedTok], mut idx: usize) -> Result<(S
     Ok((resolved, idx))
 }
 
-/// Parse `(<params>)`, returning `(params, next_idx, saw_mysql_specific_syntax)`.
+/// Parse `(<params>)`, returning `(params, next_idx, saw_mysql_specific_syntax, poly_params, composite_array_params)`.
 fn parse_routine_params(
     src: &str,
     toks: &[MixedTok],
     idx: usize,
     _is_function: bool,
-) -> Result<(Vec<FunctionParam>, usize, bool)> {
+) -> Result<(
+    Vec<FunctionParam>,
+    usize,
+    bool,
+    Vec<(usize, String)>,
+    Vec<(usize, String)>,
+)> {
     let Some(open) = toks.get(idx) else {
         return Err(Error::sql_parse("expected `(` for routine parameter list"));
     };
     if !open.is_punct(src, '(') {
-        return Ok((Vec::new(), idx, false));
+        return Ok((Vec::new(), idx, false, Vec::new(), Vec::new()));
     }
     let open_depth = open.depth;
     let close_idx = toks
@@ -709,7 +727,7 @@ fn parse_routine_params(
 
     let inner = toks.get(idx + 1..close_idx).unwrap_or(&[]);
     if inner.is_empty() {
-        return Ok((Vec::new(), close_idx + 1, false));
+        return Ok((Vec::new(), close_idx + 1, false, Vec::new(), Vec::new()));
     }
 
     // Split `inner` on depth == open_depth + 1 commas
@@ -725,6 +743,8 @@ fn parse_routine_params(
     groups.push(inner.get(from..).unwrap_or(&[]));
 
     let mut params = Vec::with_capacity(groups.len());
+    let mut poly_params = Vec::new();
+    let mut composite_array_params = Vec::new();
     let mut saw_mysql_syntax = false;
 
     for group in groups {
@@ -804,7 +824,7 @@ fn parse_routine_params(
         let t_start = raw_type_slice.first().map_or(0, |t| t.start);
         let t_end = raw_type_slice.last().map_or(t_start, |t| t.end);
         let raw_type_str = src.get(t_start..t_end).unwrap_or("").trim();
-        check_not_polymorphic(raw_type_str)?;
+        let poly_kind = classify_polymorphic_type(raw_type_str);
         let data_type = parse_routine_data_type(raw_type_str)?;
         if is_variadic && !matches!(data_type, DataType::Array(_)) {
             return Err(Error::sql_state(
@@ -826,6 +846,20 @@ fn parse_routine_params(
             None
         };
 
+        if let Some(poly) = poly_kind {
+            if mode != ParamMode::Out {
+                poly_params.push((params.len(), poly.to_ascii_lowercase()));
+            }
+        } else if let Some(base) = raw_type_str.trim().strip_suffix("[]").map(str::trim) {
+            let upper = base.to_ascii_uppercase();
+            if upper != "REFCURSOR"
+                && upper != "RECORD"
+                && crate::sql::Planner::parse_data_type_string(base).is_err()
+            {
+                composite_array_params.push((params.len(), base.trim_matches('"').to_ascii_lowercase()));
+            }
+        }
+
         params.push(FunctionParam {
             name: param_name,
             data_type,
@@ -834,23 +868,23 @@ fn parse_routine_params(
         });
     }
 
-    Ok((params, close_idx + 1, saw_mysql_syntax))
+    Ok((params, close_idx + 1, saw_mysql_syntax, poly_params, composite_array_params))
 }
 
-fn check_not_polymorphic(raw_type: &str) -> Result<()> {
+fn classify_polymorphic_type(raw_type: &str) -> Option<&'static str> {
     let base = raw_type.trim().trim_end_matches("[]").trim().to_ascii_uppercase();
-    if POLYMORPHIC_TYPES.contains(&base.as_str()) {
-        return Err(Error::sql_state(
-            "0A000",
-            format!("polymorphic type `{raw_type}` is not supported in routine definitions"),
-        ));
-    }
-    Ok(())
+    POLYMORPHIC_TYPES.iter().copied().find(|p| *p == base.as_str())
 }
 
 fn parse_routine_data_type(raw_type: &str) -> Result<DataType> {
     let trimmed = raw_type.trim();
-    check_not_polymorphic(trimmed)?;
+    if let Some(poly) = classify_polymorphic_type(trimmed) {
+        return Ok(if matches!(poly, "ANYARRAY" | "ANYCOMPATIBLEARRAY") || trimmed.ends_with("[]") {
+            DataType::Array(Box::new(DataType::Text))
+        } else {
+            DataType::Text
+        });
+    }
     let (inner, is_array) = match trimmed.strip_suffix("[]") {
         Some(base) => (base.trim(), true),
         None => (trimmed, false),
@@ -904,13 +938,27 @@ fn is_mysql_routine(src: &str, toks: &[MixedTok], idx: usize, has_definer: bool,
         return true;
     }
     let tail = toks.get(idx..).unwrap_or(&[]);
-    // Any `AS $$...$$` or `AS '...'` at depth 0 means PostgreSQL / T-SQL `AS` form.
-    let has_as = tail.iter().any(|t| t.depth == 0 && t.is_word(src, "AS"));
-    if has_as {
-        return false;
-    }
-    // Check for MySQL routine characteristics or inline `BEGIN ... END` without `AS`.
+    // Only inspect header tokens BEFORE the body starts (`BEGIN`); otherwise SQL inside a MySQL
+    // compound body like `SELECT x AS alias;` would falsely match `AS`!
+    let mut header_end = tail.len();
     for (i, t) in tail.iter().enumerate() {
+        if t.depth != 0 {
+            continue;
+        }
+        if t.is_word(src, "AS") {
+            return false;
+        }
+        if t.is_word(src, "BEGIN") {
+            header_end = i;
+            break;
+        }
+    }
+    let header = tail.get(..header_end).unwrap_or(tail);
+    if header.len() < tail.len() {
+        // Reached inline `BEGIN` with no prior `AS`: MySQL compound body.
+        return true;
+    }
+    for (i, t) in header.iter().enumerate() {
         if t.depth != 0 {
             continue;
         }
@@ -918,23 +966,22 @@ fn is_mysql_routine(src: &str, toks: &[MixedTok], idx: usize, has_definer: bool,
             || t.is_word(src, "COMMENT")
             || t.is_word(src, "CONTAINS")
             || t.is_word(src, "MODIFIES")
-            || t.is_word(src, "BEGIN")
         {
             return true;
         }
-        if t.is_word(src, "READS") && tail.get(i + 1).is_some_and(|n| n.is_word(src, "SQL")) {
+        if t.is_word(src, "READS") && header.get(i + 1).is_some_and(|n| n.is_word(src, "SQL")) {
             return true;
         }
-        if t.is_word(src, "NO") && tail.get(i + 1).is_some_and(|n| n.is_word(src, "SQL")) {
+        if t.is_word(src, "NO") && header.get(i + 1).is_some_and(|n| n.is_word(src, "SQL")) {
             return true;
         }
-        if t.is_word(src, "SQL") && tail.get(i + 1).is_some_and(|n| n.is_word(src, "SECURITY")) {
+        if t.is_word(src, "SQL") && header.get(i + 1).is_some_and(|n| n.is_word(src, "SECURITY")) {
             return true;
         }
     }
     // A `CREATE PROCEDURE p(...) INSERT / SET / CALL ...` with no `LANGUAGE` and no `AS` is MySQL single-statement.
-    let has_language = tail.iter().any(|t| t.depth == 0 && t.is_word(src, "LANGUAGE"));
-    let starts_returns = tail.first().is_some_and(|t| t.is_word(src, "RETURNS"));
+    let has_language = header.iter().any(|t| t.depth == 0 && t.is_word(src, "LANGUAGE"));
+    let starts_returns = header.first().is_some_and(|t| t.is_word(src, "RETURNS"));
     !has_language && !starts_returns
 }
 
@@ -1052,6 +1099,10 @@ fn parse_mysql_routine_tail(
             raw_body: raw_body.to_string(),
             create_sql: src.to_string(),
         }),
+        polymorphic_params: Vec::new(),
+        polymorphic_return: None,
+        composite_array_params: Vec::new(),
+        composite_array_return: None,
     };
     let packed_body = pack_body(&translated_body, &meta);
     let volatility = if deterministic {
@@ -1128,6 +1179,7 @@ fn parse_mysql_returns_type(src: &str, toks: &[MixedTok], mut idx: usize) -> Res
     Ok((dt, idx))
 }
 
+#[allow(clippy::too_many_arguments)]
 fn parse_pg_routine_tail(
     src: &str,
     toks: &[MixedTok],
@@ -1136,6 +1188,8 @@ fn parse_pg_routine_tail(
     or_replace: bool,
     is_function: bool,
     params: Vec<FunctionParam>,
+    polymorphic_params: Vec<(usize, String)>,
+    composite_array_params: Vec<(usize, String)>,
 ) -> Result<LogicalPlan> {
     let out_params: Vec<(String, DataType)> = params
         .iter()
@@ -1153,14 +1207,18 @@ fn parse_pg_routine_tail(
 
     let mut return_type: Option<DataType> = None;
     let mut return_shape = RoutineReturnShape::Scalar;
+    let mut polymorphic_return: Option<String> = None;
+    let mut composite_array_return: Option<String> = None;
 
     if is_function {
         if toks.get(idx).is_some_and(|t| t.is_word(src, "RETURNS")) {
             idx += 1;
-            let (rt, shape, next_idx) = parse_pg_returns_clause(src, toks, idx, &out_params)?;
-            return_type = rt;
-            return_shape = shape;
-            idx = next_idx;
+            let parsed_ret = parse_pg_returns_clause(src, toks, idx, &out_params)?;
+            return_type = parsed_ret.return_type;
+            return_shape = parsed_ret.return_shape;
+            polymorphic_return = parsed_ret.polymorphic_return;
+            composite_array_return = parsed_ret.composite_array_return;
+            idx = parsed_ret.next_idx;
         } else if out_params.len() == 1 {
             return_type = out_params.first().map(|(_, dt)| dt.clone());
             return_shape = RoutineReturnShape::Scalar;
@@ -1170,6 +1228,12 @@ fn parse_pg_routine_tail(
         } else {
             return Err(Error::sql_parse(
                 "CREATE FUNCTION requires a RETURNS clause (or OUT parameters)",
+            ));
+        }
+        if polymorphic_return.is_some() && polymorphic_params.is_empty() {
+            return Err(Error::sql_state(
+                "42P13",
+                "cannot determine result data type because input is not polymorphic",
             ));
         }
     }
@@ -1303,6 +1367,10 @@ fn parse_pg_routine_tail(
         strict_on_null,
         search_path,
         mysql: None,
+        polymorphic_params,
+        polymorphic_return,
+        composite_array_params,
+        composite_array_return,
     };
     let packed_body = pack_body(&raw_body, &meta);
 
@@ -1327,12 +1395,20 @@ fn parse_pg_routine_tail(
     }
 }
 
+struct ParsedPgReturns {
+    return_type: Option<DataType>,
+    return_shape: RoutineReturnShape,
+    polymorphic_return: Option<String>,
+    composite_array_return: Option<String>,
+    next_idx: usize,
+}
+
 fn parse_pg_returns_clause(
     src: &str,
     toks: &[MixedTok],
     mut idx: usize,
     out_params: &[(String, DataType)],
-) -> Result<(Option<DataType>, RoutineReturnShape, usize)> {
+) -> Result<ParsedPgReturns> {
     let first = toks
         .get(idx)
         .ok_or_else(|| Error::sql_parse("expected return type after RETURNS"))?;
@@ -1367,21 +1443,46 @@ fn parse_pg_returns_clause(
         if cols.is_empty() {
             return Err(Error::sql_parse("RETURNS TABLE requires at least one column"));
         }
-        return Ok((None, RoutineReturnShape::Table(cols), close_idx + 1));
+        return Ok(ParsedPgReturns {
+            return_type: None,
+            return_shape: RoutineReturnShape::Table(cols),
+            polymorphic_return: None,
+            composite_array_return: None,
+            next_idx: close_idx + 1,
+        });
     }
 
     // `RETURNS SETOF <type | RECORD | table_name>`
     if first.is_word(src, "SETOF") {
         idx += 1;
         let (type_str, next_idx) = scan_pg_type_tokens(src, toks, idx)?;
-        check_not_polymorphic(&type_str)?;
+        if let Some(poly) = classify_polymorphic_type(&type_str) {
+            let elem_dt = if matches!(poly, "ANYARRAY" | "ANYCOMPATIBLEARRAY") || type_str.trim_end().ends_with("[]") {
+                DataType::Array(Box::new(DataType::Text))
+            } else {
+                DataType::Text
+            };
+            return Ok(ParsedPgReturns {
+                return_type: Some(elem_dt.clone()),
+                return_shape: RoutineReturnShape::SetOfScalar(elem_dt),
+                polymorphic_return: Some(poly.to_ascii_lowercase()),
+                composite_array_return: None,
+                next_idx,
+            });
+        }
         if type_str.eq_ignore_ascii_case("RECORD") {
             let shape = if !out_params.is_empty() {
                 RoutineReturnShape::Table(out_params.to_vec())
             } else {
                 RoutineReturnShape::SetOfRecord
             };
-            return Ok((None, shape, next_idx));
+            return Ok(ParsedPgReturns {
+                return_type: None,
+                return_shape: shape,
+                polymorphic_return: None,
+                composite_array_return: None,
+                next_idx,
+            });
         }
         // Distinguish scalar/array SQL type from a table composite name (`RETURNS SETOF users`).
         let base_str = type_str.trim_end_matches("[]").trim();
@@ -1391,36 +1492,88 @@ fn parse_pg_returns_clause(
             } else {
                 dt
             };
-            return Ok((
-                Some(final_dt.clone()),
-                RoutineReturnShape::SetOfScalar(final_dt),
+            return Ok(ParsedPgReturns {
+                return_type: Some(final_dt.clone()),
+                return_shape: RoutineReturnShape::SetOfScalar(final_dt),
+                polymorphic_return: None,
+                composite_array_return: None,
                 next_idx,
-            ));
+            });
         }
         let clean_tbl = type_str.replace('"', "");
-        return Ok((None, RoutineReturnShape::SetOfTable(clean_tbl), next_idx));
+        return Ok(ParsedPgReturns {
+            return_type: None,
+            return_shape: RoutineReturnShape::SetOfTable(clean_tbl),
+            polymorphic_return: None,
+            composite_array_return: None,
+            next_idx,
+        });
     }
 
-    if first.is_word(src, "VOID") {
-        return Ok((None, RoutineReturnShape::Void, idx + 1));
+    if first.is_word(src, "VOID") || first.is_word(src, "EVENT_TRIGGER") {
+        return Ok(ParsedPgReturns {
+            return_type: None,
+            return_shape: RoutineReturnShape::Void,
+            polymorphic_return: None,
+            composite_array_return: None,
+            next_idx: idx + 1,
+        });
     }
 
     if first.is_word(src, "TRIGGER") {
-        return Ok((None, RoutineReturnShape::Scalar, idx + 1));
+        return Ok(ParsedPgReturns {
+            return_type: None,
+            return_shape: RoutineReturnShape::Scalar,
+            polymorphic_return: None,
+            composite_array_return: None,
+            next_idx: idx + 1,
+        });
     }
 
     let (type_str, next_idx) = scan_pg_type_tokens(src, toks, idx)?;
-    check_not_polymorphic(&type_str)?;
+    if let Some(poly) = classify_polymorphic_type(&type_str) {
+        if out_params.len() > 1 {
+            return Err(Error::sql_state(
+                "42P13",
+                "function result type must be record because of OUT parameters",
+            ));
+        }
+        return Ok(ParsedPgReturns {
+            return_type: None,
+            return_shape: RoutineReturnShape::Scalar,
+            polymorphic_return: Some(poly.to_ascii_lowercase()),
+            composite_array_return: None,
+            next_idx,
+        });
+    }
 
     if type_str.eq_ignore_ascii_case("REFCURSOR") {
-        return Ok((Some(DataType::Text), RoutineReturnShape::RefCursor, next_idx));
+        return Ok(ParsedPgReturns {
+            return_type: Some(DataType::Text),
+            return_shape: RoutineReturnShape::RefCursor,
+            polymorphic_return: None,
+            composite_array_return: None,
+            next_idx,
+        });
     }
     if type_str.eq_ignore_ascii_case("RECORD") {
         if out_params.len() == 1 {
             let dt = out_params.first().map(|(_, d)| d.clone());
-            return Ok((dt, RoutineReturnShape::Scalar, next_idx));
+            return Ok(ParsedPgReturns {
+                return_type: dt,
+                return_shape: RoutineReturnShape::Scalar,
+                polymorphic_return: None,
+                composite_array_return: None,
+                next_idx,
+            });
         }
-        return Ok((None, RoutineReturnShape::CompositeOut(out_params.to_vec()), next_idx));
+        return Ok(ParsedPgReturns {
+            return_type: None,
+            return_shape: RoutineReturnShape::CompositeOut(out_params.to_vec()),
+            polymorphic_return: None,
+            composite_array_return: None,
+            next_idx,
+        });
     }
 
     if out_params.len() > 1 {
@@ -1430,8 +1583,57 @@ fn parse_pg_returns_clause(
         ));
     }
 
+    let trimmed_type = type_str.trim();
+    if out_params.is_empty() && !trimmed_type.ends_with("[]") {
+        let upper_type = trimmed_type.to_ascii_uppercase();
+        let is_mysql_scalar = upper_type.contains("UNSIGNED")
+            || matches!(
+                upper_type.split('(').next().unwrap_or("").trim(),
+                "TINYINT"
+                    | "MEDIUMINT"
+                    | "DATETIME"
+                    | "TINYTEXT"
+                    | "MEDIUMTEXT"
+                    | "LONGTEXT"
+                    | "TINYBLOB"
+                    | "MEDIUMBLOB"
+                    | "LONGBLOB"
+                    | "VARBINARY"
+                    | "BINARY"
+            );
+        if !is_mysql_scalar && crate::sql::Planner::parse_data_type_string(trimmed_type).is_err() {
+            let clean_tbl = trimmed_type.replace('"', "");
+            return Ok(ParsedPgReturns {
+                return_type: Some(DataType::Text),
+                return_shape: RoutineReturnShape::CompositeType(clean_tbl),
+                polymorphic_return: None,
+                composite_array_return: None,
+                next_idx,
+            });
+        }
+    }
+
+    let composite_array_return = if out_params.is_empty() {
+        trimmed_type.strip_suffix("[]").and_then(|base_raw| {
+            let base_trim = base_raw.trim();
+            if !base_trim.is_empty() && crate::sql::Planner::parse_data_type_string(base_trim).is_err() {
+                Some(base_trim.replace('"', "").to_ascii_lowercase())
+            } else {
+                None
+            }
+        })
+    } else {
+        None
+    };
+
     let dt = parse_routine_data_type(&type_str)?;
-    Ok((Some(dt), RoutineReturnShape::Scalar, next_idx))
+    Ok(ParsedPgReturns {
+        return_type: Some(dt),
+        return_shape: RoutineReturnShape::Scalar,
+        polymorphic_return: None,
+        composite_array_return,
+        next_idx,
+    })
 }
 
 fn parse_table_return_col(src: &str, slice: &[MixedTok]) -> Result<(String, DataType)> {
@@ -1627,7 +1829,12 @@ mod tests {
         let poly = try_plan_create_routine(
             "CREATE FUNCTION poly(x anyelement) RETURNS anyelement AS $$ SELECT $1 $$ LANGUAGE sql",
         );
-        assert!(poly.is_err());
+        assert!(poly.is_ok());
+
+        let bad_poly = try_plan_create_routine(
+            "CREATE FUNCTION bad_poly() RETURNS anyelement AS $$ SELECT 1 $$ LANGUAGE sql",
+        );
+        assert!(bad_poly.is_err());
 
         let ev = preprocess_sql("CREATE EVENT my_ev ON SCHEDULE EVERY 1 HOUR DO SELECT 1");
         assert!(ev.is_err());

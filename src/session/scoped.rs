@@ -752,6 +752,8 @@ pub struct SessionScopedState {
     result_cache_override_code: AtomicU8,
     /// Lock-free login superuser classification (`0` = none, `1` = reserved non-PUBLIC role, `2` = named role/operator).
     login_superuser_code: AtomicU8,
+    /// Lock-free per-session `plpgsql.trace` mode (`0` = off, `1` = calls, `2` = all/statements).
+    plpgsql_trace_mode: AtomicU8,
 }
 
 #[derive(Default)]
@@ -869,6 +871,7 @@ impl SessionScopedState {
             durability_override_code: AtomicU8::new(0),
             result_cache_override_code: AtomicU8::new(0),
             login_superuser_code: AtomicU8::new(0),
+            plpgsql_trace_mode: AtomicU8::new(0),
         });
         live_backends().insert(state.backend_pid, Arc::downgrade(&state));
         state
@@ -961,13 +964,19 @@ impl SessionScopedState {
             durability_override_code: AtomicU8::new(0),
             result_cache_override_code: AtomicU8::new(0),
             login_superuser_code: AtomicU8::new(0),
+            plpgsql_trace_mode: AtomicU8::new(0),
         })
     }
 
     /// v07.3: queue a notice for the statement running on this backend.
     pub(crate) fn push_notice(&self, notice: crate::SessionNotice) {
+        let cap = if self.plpgsql_trace_mode.load(Ordering::Relaxed) != 0 {
+            4096
+        } else {
+            16
+        };
         let mut queue = self.notices.lock();
-        if queue.len() >= 16 {
+        if queue.len() >= cap {
             queue.remove(0);
         } else {
             PENDING_STATEMENT_NOTICES.fetch_add(1, Ordering::Relaxed);
@@ -1201,6 +1210,7 @@ impl SessionScopedState {
         self.default_read_only.store(false, Ordering::Relaxed);
         self.durability_override_code.store(0, Ordering::Release);
         self.result_cache_override_code.store(0, Ordering::Release);
+        self.plpgsql_trace_mode.store(0, Ordering::Release);
         self.reset_wire_format();
     }
 
@@ -1384,6 +1394,24 @@ impl SessionScopedState {
             "hdb.reference_broadcast" => {
                 let on = value.and_then(SettingValue::as_bool).unwrap_or(false);
                 self.reference_broadcast.store(on, Ordering::Relaxed);
+            }
+            "plpgsql.trace" => {
+                let mode = match value {
+                    None => 0,
+                    Some(SettingValue::Boolean(b)) => if *b { 2 } else { 0 },
+                    Some(SettingValue::Integer(i)) => match *i {
+                        1 => 1,
+                        i if i >= 2 => 2,
+                        _ => 0,
+                    },
+                    Some(SettingValue::String(s)) => match s.trim().to_ascii_lowercase().as_str() {
+                        "calls" => 1,
+                        "all" | "statements" | "on" | "true" | "1" => 2,
+                        _ => 0,
+                    },
+                    Some(_) => 0,
+                };
+                self.plpgsql_trace_mode.store(mode, Ordering::Relaxed);
             }
             _ => {}
         }
@@ -1997,8 +2025,15 @@ impl SessionScopedState {
         match self.result_cache_override_code.load(Ordering::Acquire) {
             1 => Some(false),
             2 => Some(true),
+            _ if self.plpgsql_trace_mode.load(Ordering::Relaxed) != 0 => Some(false),
             _ => None,
         }
+    }
+
+    /// Per-session `plpgsql.trace` mode (`0` = off, `1` = calls, `2` = all).
+    #[inline]
+    pub fn plpgsql_trace_mode(&self) -> u8 {
+        self.plpgsql_trace_mode.load(Ordering::Relaxed)
     }
 
     /// Synchronize the backend's open/aborted transaction state for `pg_stat_activity`.

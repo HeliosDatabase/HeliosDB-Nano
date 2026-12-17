@@ -100,6 +100,7 @@ mod vector_index;
 pub mod version_gc;
 mod view_catalog;
 mod wal;
+pub(crate) use wal::statement_capture::Guard as StatementWalCaptureGuard;
 pub(crate) mod wal_recovery;
 // The one decision of whether this process may write to the RocksDB store.
 mod write_gate;

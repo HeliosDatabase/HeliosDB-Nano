@@ -92,6 +92,10 @@ impl<T> RoutineDdlEdit<'_, T> {
         self.outcome = RoutineEditOutcome::Unknown;
     }
 
+    pub(crate) fn target_key(&self) -> &str {
+        &self.name
+    }
+
     pub(crate) fn settle(&mut self, applied: Option<bool>) {
         self.outcome = match applied {
             Some(true) => RoutineEditOutcome::Applied,
@@ -134,10 +138,350 @@ pub struct FunctionRegistry {
     /// Only unresolved native outcomes populate this cold writer fence.
     /// Read/query paths keep their original map lookup and allocation cost.
     unavailable: RwLock<HashMap<&'static str, HashSet<String>>>,
+    /// Set once any secondary `base@@sig` overload key is registered.
+    has_function_overloads: std::sync::atomic::AtomicBool,
+    /// Set once any secondary `base@@sig` procedure overload key is registered.
+    has_procedure_overloads: std::sync::atomic::AtomicBool,
     /// `[procedural] max_loop_iterations` (0 = unlimited).
     max_loop_iterations: std::sync::atomic::AtomicU64,
     /// `[storage] statement_timeout_ms` for routine loops (0 = none).
     default_statement_timeout_ms: std::sync::atomic::AtomicU64,
+}
+
+pub(crate) const ROUTINE_ADMIN_PROCEDURE: &str = "__hdb_routine_admin";
+
+/// Canonicalize an explicit routine name (`public.foo` -> `foo`, `u1.foo` -> `u1.foo`).
+pub(crate) fn canonical_routine_key(raw: &str) -> String {
+    let lower = raw.trim().to_ascii_lowercase();
+    if let Some(rest) = lower.strip_prefix("public.") {
+        return rest.to_string();
+    }
+    if let Some(rest) = lower.strip_prefix("pg_catalog.") {
+        return rest.to_string();
+    }
+    lower
+}
+
+/// Strip any overloaded `@@<sig>` suffix from a routine registry key.
+pub(crate) fn routine_key_base(key: &str) -> &str {
+    key.split_once("@@").map(|(b, _)| b).unwrap_or(key)
+}
+
+/// Active session schemas ordered by search precedence.
+pub(crate) fn active_search_path_schemas() -> Vec<String> {
+    let mut schemas = Vec::new();
+    for s in crate::session_search_path_tls() {
+        let low = s.to_ascii_lowercase();
+        if !schemas.contains(&low) {
+            schemas.push(low);
+        }
+    }
+    if let Some(cur) = crate::session_current_schema_tls() {
+        let low = cur.to_ascii_lowercase();
+        if !schemas.contains(&low) {
+            schemas.insert(0, low);
+        }
+    }
+    if !schemas.iter().any(|s| s == "public") {
+        schemas.push("public".to_string());
+    }
+    schemas
+}
+
+/// Candidate base keys ordered by resolution precedence (`search_path` for bare names).
+fn candidate_routine_bases(raw_name: &str) -> Vec<String> {
+    let norm = canonical_routine_key(raw_name);
+    let mut cands = Vec::new();
+    if norm.contains('.') {
+        cands.push(norm.clone());
+        if let Some((_, bare)) = norm.rsplit_once('.') {
+            if !cands.iter().any(|c| c == bare) {
+                cands.push(bare.to_string());
+            }
+        }
+        return cands;
+    }
+    for s in active_search_path_schemas() {
+        let cand = if s == "public" || s == "pg_catalog" {
+            norm.clone()
+        } else {
+            format!("{s}.{norm}")
+        };
+        if !cands.contains(&cand) {
+            cands.push(cand);
+        }
+    }
+    if !cands.contains(&norm) {
+        cands.push(norm);
+    }
+    cands
+}
+
+fn datatype_sig_tag(dt: &DataType) -> String {
+    match dt {
+        DataType::Boolean => "bool".to_string(),
+        DataType::Int2 => "int2".to_string(),
+        DataType::Int4 => "int4".to_string(),
+        DataType::Int8 => "int8".to_string(),
+        DataType::Float4 => "float4".to_string(),
+        DataType::Float8 => "float8".to_string(),
+        DataType::Numeric => "numeric".to_string(),
+        DataType::Varchar(_) | DataType::Char(_) | DataType::Text => "text".to_string(),
+        DataType::Bytea => "bytea".to_string(),
+        DataType::Date => "date".to_string(),
+        DataType::Time => "time".to_string(),
+        DataType::Timestamp => "timestamp".to_string(),
+        DataType::Timestamptz => "timestamptz".to_string(),
+        DataType::Interval => "interval".to_string(),
+        DataType::Uuid => "uuid".to_string(),
+        DataType::Json | DataType::Jsonb => "jsonb".to_string(),
+        DataType::Array(inner) => format!("{}[]", datatype_sig_tag(inner)),
+        other => format!("{other:?}").to_ascii_lowercase(),
+    }
+}
+
+fn routine_input_sig_tag(params: &[FunctionParam], body: &str) -> String {
+    let (_, meta) = super::procedural::meta::unpack_body(body);
+    let mut parts = Vec::new();
+    for (idx, p) in params.iter().enumerate() {
+        if p.mode == ParamMode::Out {
+            continue;
+        }
+        if let Some((_, poly)) = meta.polymorphic_params.iter().find(|(i, _)| *i == idx) {
+            parts.push(poly.clone());
+        } else {
+            parts.push(datatype_sig_tag(&p.data_type));
+        }
+    }
+    if parts.is_empty() {
+        "void".to_string()
+    } else {
+        parts.join(",")
+    }
+}
+
+fn score_value_for_param(arg: &Value, param_dt: &DataType, is_poly: Option<&str>) -> Option<i32> {
+    if let Some(poly) = is_poly {
+        let is_arr_poly = matches!(poly, "anyarray" | "anycompatiblearray");
+        return match arg {
+            Value::Null => Some(25),
+            Value::Array(_) if is_arr_poly => Some(45),
+            _ if !is_arr_poly => Some(40),
+            _ => None,
+        };
+    }
+    match (arg, param_dt) {
+        (Value::Null, _) => Some(25),
+        (Value::Boolean(_), DataType::Boolean) => Some(100),
+        (Value::Int2(_), DataType::Int2) => Some(100),
+        (Value::Int4(_), DataType::Int4) => Some(100),
+        (Value::Int8(_), DataType::Int8) => Some(100),
+        (Value::Int2(_), DataType::Int4) | (Value::Int4(_), DataType::Int8) => Some(85),
+        (Value::Int2(_), DataType::Int8) | (Value::Int4(_), DataType::Int2) | (Value::Int8(_), DataType::Int4) => Some(75),
+        (Value::Int8(_), DataType::Int2) => Some(65),
+        (Value::Int2(_) | Value::Int4(_) | Value::Int8(_), DataType::Numeric | DataType::Float8 | DataType::Float4) => Some(60),
+        (Value::Float4(_), DataType::Float4) => Some(100),
+        (Value::Float8(_), DataType::Float8) => Some(100),
+        (Value::Float4(_), DataType::Float8) | (Value::Float8(_), DataType::Float4) => Some(85),
+        (Value::Float4(_) | Value::Float8(_), DataType::Numeric) => Some(70),
+        (Value::Numeric(_), DataType::Numeric) => Some(100),
+        (Value::Numeric(_), DataType::Float8 | DataType::Float4) => Some(75),
+        (Value::String(_), DataType::Varchar(_) | DataType::Text | DataType::Char(_)) => Some(100),
+        (Value::Date(_), DataType::Date) => Some(100),
+        (Value::Date(_), DataType::Timestamp | DataType::Timestamptz) => Some(45),
+        (Value::Timestamp(_), DataType::Timestamp | DataType::Timestamptz) => Some(100),
+        (Value::Timestamp(_), DataType::Date) => Some(40),
+        (Value::Time(_), DataType::Time) => Some(100),
+        (Value::Interval(_), DataType::Interval) => Some(100),
+        (Value::Uuid(_), DataType::Uuid) => Some(100),
+        (Value::Bytes(_), DataType::Bytea) => Some(100),
+        (Value::Json(_), DataType::Json | DataType::Jsonb) => Some(100),
+        (Value::Json(_), DataType::Text | DataType::Varchar(_)) => Some(35),
+        (Value::Array(_), DataType::Array(_)) => Some(100),
+        (Value::Vector(_), DataType::Vector(_)) => Some(100),
+        (Value::String(s), DataType::Boolean) => {
+            let low = s.trim().to_ascii_lowercase();
+            matches!(low.as_str(), "t" | "f" | "true" | "false" | "1" | "0" | "yes" | "no").then_some(20)
+        }
+        (Value::String(s), DataType::Int2 | DataType::Int4 | DataType::Int8) => {
+            s.trim().parse::<i64>().is_ok().then_some(20)
+        }
+        (Value::String(s), DataType::Float4 | DataType::Float8 | DataType::Numeric) => {
+            s.trim().parse::<f64>().is_ok().then_some(25)
+        }
+        (Value::String(s), DataType::Date) => {
+            chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").is_ok().then_some(30)
+        }
+        (Value::String(_), DataType::Timestamp | DataType::Timestamptz | DataType::Time | DataType::Uuid | DataType::Json | DataType::Jsonb) => Some(25),
+        (Value::Int2(_) | Value::Int4(_) | Value::Int8(_) | Value::Float4(_) | Value::Float8(_) | Value::Numeric(_) | Value::Boolean(_), DataType::Text | DataType::Varchar(_) | DataType::Char(_)) => Some(10),
+        _ => None,
+    }
+}
+
+fn score_type_for_param(arg_dt: Option<&DataType>, param_dt: &DataType, is_poly: Option<&str>) -> Option<i32> {
+    if let Some(poly) = is_poly {
+        let is_arr_poly = matches!(poly, "anyarray" | "anycompatiblearray");
+        return match arg_dt {
+            None => Some(25),
+            Some(DataType::Array(_)) if is_arr_poly => Some(45),
+            Some(_) if !is_arr_poly => Some(40),
+            Some(_) => None,
+        };
+    }
+    let Some(dt) = arg_dt else {
+        return Some(25);
+    };
+    match (dt, param_dt) {
+        (DataType::Boolean, DataType::Boolean)
+        | (DataType::Int2, DataType::Int2)
+        | (DataType::Int4, DataType::Int4)
+        | (DataType::Int8, DataType::Int8)
+        | (DataType::Float4, DataType::Float4)
+        | (DataType::Float8, DataType::Float8)
+        | (DataType::Numeric, DataType::Numeric)
+        | (DataType::Date, DataType::Date)
+        | (DataType::Time, DataType::Time)
+        | (DataType::Interval, DataType::Interval)
+        | (DataType::Uuid, DataType::Uuid)
+        | (DataType::Bytea, DataType::Bytea)
+        | (DataType::Timestamp | DataType::Timestamptz, DataType::Timestamp | DataType::Timestamptz)
+        | (DataType::Json | DataType::Jsonb, DataType::Json | DataType::Jsonb)
+        | (DataType::Array(_), DataType::Array(_))
+        | (DataType::Vector(_), DataType::Vector(_))
+        | (
+            DataType::Varchar(_) | DataType::Text | DataType::Char(_),
+            DataType::Varchar(_) | DataType::Text | DataType::Char(_),
+        ) => Some(100),
+        (DataType::Int2, DataType::Int4)
+        | (DataType::Int4, DataType::Int8)
+        | (DataType::Float4, DataType::Float8)
+        | (DataType::Float8, DataType::Float4) => Some(85),
+        (DataType::Int2, DataType::Int8)
+        | (DataType::Int4, DataType::Int2)
+        | (DataType::Int8, DataType::Int4)
+        | (DataType::Numeric, DataType::Float8 | DataType::Float4) => Some(75),
+        (DataType::Float4 | DataType::Float8, DataType::Numeric) => Some(70),
+        (DataType::Int8, DataType::Int2) => Some(65),
+        (DataType::Int2 | DataType::Int4 | DataType::Int8, DataType::Numeric | DataType::Float8 | DataType::Float4) => {
+            Some(60)
+        }
+        (DataType::Date, DataType::Timestamp | DataType::Timestamptz) => Some(45),
+        (DataType::Timestamp | DataType::Timestamptz, DataType::Date) => Some(40),
+        (DataType::Json | DataType::Jsonb, DataType::Text | DataType::Varchar(_)) => Some(35),
+        (DataType::Varchar(_) | DataType::Text | DataType::Char(_), _) => Some(15),
+        (
+            DataType::Int2
+            | DataType::Int4
+            | DataType::Int8
+            | DataType::Float4
+            | DataType::Float8
+            | DataType::Numeric
+            | DataType::Boolean,
+            DataType::Text | DataType::Varchar(_) | DataType::Char(_),
+        ) => Some(10),
+        _ => None,
+    }
+}
+
+fn score_candidate_generic<T>(
+    params: &[FunctionParam],
+    body: &str,
+    args: &[T],
+    score_item: impl Fn(&T, &DataType, Option<&str>) -> Option<i32>,
+) -> Option<i64> {
+    let in_params: Vec<(usize, &FunctionParam)> = params
+        .iter()
+        .enumerate()
+        .filter(|(_, p)| p.mode != ParamMode::Out)
+        .collect();
+    let max_arity = in_params.len();
+    let min_arity = in_params.iter().filter(|(_, p)| p.default.is_none()).count();
+    let last_is_array = in_params
+        .last()
+        .is_some_and(|(_, p)| matches!(p.data_type, DataType::Array(_)));
+    if args.len() < min_arity && !(last_is_array && args.len() + 1 == min_arity) {
+        return None;
+    }
+    if args.len() > max_arity && !last_is_array {
+        return None;
+    }
+    let (_, meta) = super::procedural::meta::unpack_body(body);
+    let mut total: i64 = 0;
+    for (pos, arg) in args.iter().enumerate() {
+        let param_slot = if let Some(slot) = in_params.get(pos) {
+            *slot
+        } else if last_is_array {
+            *in_params.last()?
+        } else {
+            return None;
+        };
+        let poly = meta
+            .polymorphic_params
+            .iter()
+            .find(|(idx, _)| *idx == param_slot.0)
+            .map(|(_, s)| s.as_str());
+        if pos >= in_params.len() && last_is_array {
+            if let DataType::Array(inner) = &param_slot.1.data_type {
+                total += i64::from(score_item(arg, inner, poly)?);
+                continue;
+            }
+        }
+        total += i64::from(score_item(arg, &param_slot.1.data_type, poly)?);
+    }
+    if args.len() == max_arity {
+        total += 5;
+    }
+    Some(total)
+}
+
+fn score_candidate_for_args(params: &[FunctionParam], body: &str, args: &[Value]) -> Option<i64> {
+    score_candidate_generic(params, body, args, score_value_for_param)
+}
+
+fn score_candidate_for_arg_types(params: &[FunctionParam], body: &str, arg_types: &[Option<DataType>]) -> Option<i64> {
+    score_candidate_generic(params, body, arg_types, |dt, param_dt, poly| {
+        score_type_for_param(dt.as_ref(), param_dt, poly)
+    })
+}
+
+pub(crate) fn resolve_polymorphic_return_type(
+    meta: &super::procedural::meta::RoutineMeta,
+    params: &[FunctionParam],
+    args: &[Value],
+) -> Option<DataType> {
+    let poly_ret = meta.polymorphic_return.as_deref()?;
+    let ret_is_array = matches!(poly_ret, "anyarray" | "anycompatiblearray");
+    let mut arg_idx = 0usize;
+    for (idx, p) in params.iter().enumerate() {
+        if p.mode == ParamMode::Out {
+            continue;
+        }
+        let val = args.get(arg_idx);
+        arg_idx += 1;
+        if let Some((_, poly_in)) = meta.polymorphic_params.iter().find(|(pi, _)| *pi == idx) {
+            if let Some(v) = val {
+                if !matches!(v, Value::Null) {
+                    let in_is_array = matches!(poly_in.as_str(), "anyarray" | "anycompatiblearray");
+                    let concrete_in = v.data_type();
+                    return match (in_is_array, ret_is_array) {
+                        (false, false) | (true, true) => Some(concrete_in),
+                        (false, true) => Some(DataType::Array(Box::new(concrete_in))),
+                        (true, false) => {
+                            if let Value::Array(items) = v {
+                                items
+                                    .iter()
+                                    .find(|it| !matches!(it, Value::Null))
+                                    .map(Value::data_type)
+                            } else {
+                                None
+                            }
+                        }
+                    };
+                }
+            }
+        }
+    }
+    None
 }
 
 impl FunctionRegistry {
@@ -147,6 +491,8 @@ impl FunctionRegistry {
             functions: Arc::new(RwLock::new(HashMap::new())),
             procedures: Arc::new(RwLock::new(HashMap::new())),
             unavailable: RwLock::new(HashMap::new()),
+            has_function_overloads: std::sync::atomic::AtomicBool::new(false),
+            has_procedure_overloads: std::sync::atomic::AtomicBool::new(false),
             max_loop_iterations: std::sync::atomic::AtomicU64::new(0),
             default_statement_timeout_ms: std::sync::atomic::AtomicU64::new(0),
         }
@@ -196,14 +542,51 @@ impl FunctionRegistry {
             .functions
             .write()
             .map_err(|error| Error::internal(format!("Failed to acquire function lock: {error}")))?;
-        let name = func.name.to_lowercase();
-        self.check_routine_available("function", &name)?;
-        if entries.contains_key(&name) && !func.or_replace {
-            return Err(Error::query_execution(format!(
-                "Function '{}' already exists",
-                func.name
-            )));
+        let base = canonical_routine_key(&func.name);
+        let new_sig = routine_input_sig_tag(&func.params, &func.body);
+        let has_ol = self.has_function_overloads.load(std::sync::atomic::Ordering::Acquire);
+        let mut existing_same_sig: Option<String> = None;
+        let mut any_overload_for_base = false;
+
+        if let Some(primary) = entries.get(&base) {
+            any_overload_for_base = true;
+            if routine_input_sig_tag(&primary.params, &primary.body) == new_sig {
+                existing_same_sig = Some(base.clone());
+            }
         }
+        if existing_same_sig.is_none() && has_ol {
+            let prefix = format!("{base}@@");
+            for (k, existing) in entries.iter() {
+                if k.starts_with(&prefix) {
+                    any_overload_for_base = true;
+                    if routine_input_sig_tag(&existing.params, &existing.body) == new_sig {
+                        existing_same_sig = Some(k.clone());
+                        break;
+                    }
+                }
+            }
+        }
+
+        let name = if let Some(dup_key) = existing_same_sig {
+            self.check_routine_available("function", &dup_key)?;
+            if !func.or_replace {
+                return Err(Error::query_execution(format!(
+                    "Function '{}' already exists",
+                    func.name
+                )));
+            }
+            dup_key
+        } else if !any_overload_for_base {
+            self.check_routine_available("function", &base)?;
+            base
+        } else {
+            let key = format!("{base}@@{new_sig}");
+            self.check_routine_available("function", &key)?;
+            self.has_function_overloads
+                .store(true, std::sync::atomic::Ordering::Release);
+            key
+        };
+
         let previous = entries.insert(name.clone(), func);
         if let Some(old) = &previous {
             super::routine_cache::forget(&old.body);
@@ -225,22 +608,59 @@ impl FunctionRegistry {
         Ok(())
     }
 
+    /// Load a persisted function under its exact durable `storage_key` (which may carry `@@<sig>`).
+    pub(crate) fn load_function_with_key(&self, storage_key: &str, func: StoredFunction) -> Result<()> {
+        let mut functions = self
+            .functions
+            .write()
+            .map_err(|e| Error::internal(format!("Failed to acquire function lock: {}", e)))?;
+        let key = canonical_routine_key(storage_key);
+        self.check_routine_available("function", &key)?;
+        if key.contains("@@") {
+            self.has_function_overloads
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        functions.insert(key, func);
+        Ok(())
+    }
+
     /// Load a function definition read back from durable storage.
-    ///
-    /// Deliberately NOT `register_function`: loading is not user DDL. The
-    /// open-time loader replays whatever `meta:function:<name>` records survived
-    /// the last shutdown, and every one of them was already accepted once — so
-    /// the `or_replace` "already exists" gate must not fire (it would make the
-    /// SECOND record for a name fail on a re-open, or make a reload after a
-    /// partial load error out). Same key derivation as `register_function`:
-    /// lowercase name, no signature (no overloading — see the module docs).
     pub fn load_function(&self, func: StoredFunction) -> Result<()> {
         let mut functions = self
             .functions
             .write()
             .map_err(|e| Error::internal(format!("Failed to acquire function lock: {}", e)))?;
-        self.check_routine_available("function", &func.name.to_lowercase())?;
-        functions.insert(func.name.to_lowercase(), func);
+        let base = canonical_routine_key(&func.name);
+        let sig = routine_input_sig_tag(&func.params, &func.body);
+        let key = if let Some(existing) = functions.get(&base) {
+            if routine_input_sig_tag(&existing.params, &existing.body) == sig {
+                base
+            } else {
+                self.has_function_overloads
+                    .store(true, std::sync::atomic::Ordering::Release);
+                format!("{base}@@{sig}")
+            }
+        } else {
+            base
+        };
+        self.check_routine_available("function", &key)?;
+        functions.insert(key, func);
+        Ok(())
+    }
+
+    /// Load a persisted procedure under its exact durable `storage_key` (which may carry `@@<sig>`).
+    pub(crate) fn load_procedure_with_key(&self, storage_key: &str, proc: StoredProcedure) -> Result<()> {
+        let mut procedures = self
+            .procedures
+            .write()
+            .map_err(|e| Error::internal(format!("Failed to acquire procedure lock: {}", e)))?;
+        let key = canonical_routine_key(storage_key);
+        self.check_routine_available("procedure", &key)?;
+        if key.contains("@@") {
+            self.has_procedure_overloads
+                .store(true, std::sync::atomic::Ordering::Release);
+        }
+        procedures.insert(key, proc);
         Ok(())
     }
 
@@ -251,8 +671,21 @@ impl FunctionRegistry {
             .procedures
             .write()
             .map_err(|e| Error::internal(format!("Failed to acquire procedure lock: {}", e)))?;
-        self.check_routine_available("procedure", &proc.name.to_lowercase())?;
-        procedures.insert(proc.name.to_lowercase(), proc);
+        let base = canonical_routine_key(&proc.name);
+        let sig = routine_input_sig_tag(&proc.params, &proc.body);
+        let key = if let Some(existing) = procedures.get(&base) {
+            if routine_input_sig_tag(&existing.params, &existing.body) == sig {
+                base
+            } else {
+                self.has_procedure_overloads
+                    .store(true, std::sync::atomic::Ordering::Release);
+                format!("{base}@@{sig}")
+            }
+        } else {
+            base
+        };
+        self.check_routine_available("procedure", &key)?;
+        procedures.insert(key, proc);
         Ok(())
     }
 
@@ -261,14 +694,51 @@ impl FunctionRegistry {
             .procedures
             .write()
             .map_err(|error| Error::internal(format!("Failed to acquire procedure lock: {error}")))?;
-        let name = proc.name.to_lowercase();
-        self.check_routine_available("procedure", &name)?;
-        if entries.contains_key(&name) && !proc.or_replace {
-            return Err(Error::query_execution(format!(
-                "Procedure '{}' already exists",
-                proc.name
-            )));
+        let base = canonical_routine_key(&proc.name);
+        let new_sig = routine_input_sig_tag(&proc.params, &proc.body);
+        let has_ol = self.has_procedure_overloads.load(std::sync::atomic::Ordering::Acquire);
+        let mut existing_same_sig: Option<String> = None;
+        let mut any_overload_for_base = false;
+
+        if let Some(primary) = entries.get(&base) {
+            any_overload_for_base = true;
+            if routine_input_sig_tag(&primary.params, &primary.body) == new_sig {
+                existing_same_sig = Some(base.clone());
+            }
         }
+        if existing_same_sig.is_none() && has_ol {
+            let prefix = format!("{base}@@");
+            for (k, existing) in entries.iter() {
+                if k.starts_with(&prefix) {
+                    any_overload_for_base = true;
+                    if routine_input_sig_tag(&existing.params, &existing.body) == new_sig {
+                        existing_same_sig = Some(k.clone());
+                        break;
+                    }
+                }
+            }
+        }
+
+        let name = if let Some(dup_key) = existing_same_sig {
+            self.check_routine_available("procedure", &dup_key)?;
+            if !proc.or_replace {
+                return Err(Error::query_execution(format!(
+                    "Procedure '{}' already exists",
+                    proc.name
+                )));
+            }
+            dup_key
+        } else if !any_overload_for_base {
+            self.check_routine_available("procedure", &base)?;
+            base
+        } else {
+            let key = format!("{base}@@{new_sig}");
+            self.check_routine_available("procedure", &key)?;
+            self.has_procedure_overloads
+                .store(true, std::sync::atomic::Ordering::Release);
+            key
+        };
+
         let previous = entries.insert(name.clone(), proc);
         if let Some(old) = &previous {
             super::routine_cache::forget(&old.body);
@@ -307,13 +777,159 @@ impl FunctionRegistry {
         Some(func)
     }
 
+    fn lookup_function_entries_locked<'a>(
+        &self,
+        functions: &'a HashMap<String, StoredFunction>,
+        raw_name: &str,
+    ) -> Vec<(&'a String, &'a StoredFunction)> {
+        let has_ol = self.has_function_overloads.load(std::sync::atomic::Ordering::Acquire);
+        for cand in candidate_routine_bases(raw_name) {
+            let mut found = Vec::new();
+            if let Some((k, v)) = functions.get_key_value(&cand) {
+                found.push((k, v));
+            }
+            if has_ol {
+                let prefix = format!("{cand}@@");
+                for (k, v) in functions.iter() {
+                    if k.starts_with(&prefix) {
+                        found.push((k, v));
+                    }
+                }
+            }
+            if !found.is_empty() {
+                return found;
+            }
+        }
+        // Unambiguous suffix fallback when a non-qualified routine in another schema is invoked.
+        let norm = canonical_routine_key(raw_name);
+        if !norm.contains('.') {
+            let suffix = format!(".{norm}");
+            let mut by_schema: HashMap<&str, Vec<(&String, &StoredFunction)>> = HashMap::new();
+            for (k, v) in functions.iter() {
+                let base = routine_key_base(k);
+                if base.ends_with(&suffix) {
+                    by_schema.entry(base).or_default().push((k, v));
+                }
+            }
+            if by_schema.len() == 1 {
+                if let Some(only) = by_schema.into_values().next() {
+                    return only;
+                }
+            }
+        }
+        Vec::new()
+    }
+
+    fn lookup_procedure_entries_locked<'a>(
+        &self,
+        procedures: &'a HashMap<String, StoredProcedure>,
+        raw_name: &str,
+    ) -> Vec<(&'a String, &'a StoredProcedure)> {
+        let has_ol = self.has_procedure_overloads.load(std::sync::atomic::Ordering::Acquire);
+        for cand in candidate_routine_bases(raw_name) {
+            let mut found = Vec::new();
+            if let Some((k, v)) = procedures.get_key_value(&cand) {
+                found.push((k, v));
+            }
+            if has_ol {
+                let prefix = format!("{cand}@@");
+                for (k, v) in procedures.iter() {
+                    if k.starts_with(&prefix) {
+                        found.push((k, v));
+                    }
+                }
+            }
+            if !found.is_empty() {
+                return found;
+            }
+        }
+        let norm = canonical_routine_key(raw_name);
+        if !norm.contains('.') {
+            let suffix = format!(".{norm}");
+            let mut by_schema: HashMap<&str, Vec<(&String, &StoredProcedure)>> = HashMap::new();
+            for (k, v) in procedures.iter() {
+                let base = routine_key_base(k);
+                if base.ends_with(&suffix) {
+                    by_schema.entry(base).or_default().push((k, v));
+                }
+            }
+            if by_schema.len() == 1 {
+                if let Some(only) = by_schema.into_values().next() {
+                    return only;
+                }
+            }
+        }
+        Vec::new()
+    }
+
     /// Get a function together with its parsed [`super::procedural::meta::RoutineMeta`],
     /// preserving the exact stored body text for `routine_cache` lookups.
     pub fn get_function_with_meta(&self, name: &str) -> Option<(StoredFunction, super::procedural::meta::RoutineMeta)> {
         let functions = self.functions.read().ok()?;
-        let stored = functions.get(&name.to_lowercase()).cloned()?;
+        let stored = self.lookup_function_entries_locked(&functions, name).into_iter().next()?.1.clone();
         let (_, meta) = super::procedural::meta::unpack_body(&stored.body);
         Some((stored, meta))
+    }
+
+    /// Resolve the best matching function overload for `args` (`O(1)` when unique).
+    pub(crate) fn resolve_function_for_args(
+        &self,
+        name: &str,
+        args: &[Value],
+    ) -> Result<Option<(StoredFunction, super::procedural::meta::RoutineMeta)>> {
+        let functions = self
+            .functions
+            .read()
+            .map_err(|e| Error::internal(format!("Failed to acquire function lock: {e}")))?;
+        let matches = self.lookup_function_entries_locked(&functions, name);
+        let Some(first_match) = matches.first().map(|(_, f)| *f) else {
+            drop(functions);
+            for cand in candidate_routine_bases(name) {
+                self.check_routine_available("function", &cand)?;
+            }
+            return Ok(None);
+        };
+        let chosen = if matches.len() == 1 {
+            first_match.clone()
+        } else {
+            let mut best: Option<(i64, &StoredFunction)> = None;
+            for (_, f) in &matches {
+                if let Some(score) = score_candidate_for_args(&f.params, &f.body, args) {
+                    if best.is_none_or(|(b, _)| score > b) {
+                        best = Some((score, *f));
+                    }
+                }
+            }
+            best.map(|(_, f)| f).unwrap_or(first_match).clone()
+        };
+        let (_, meta) = super::procedural::meta::unpack_body(&chosen.body);
+        Ok(Some((chosen, meta)))
+    }
+
+    /// Resolve the best matching function overload using compile-time inferred argument types.
+    pub(crate) fn resolve_function_for_arg_types(
+        &self,
+        name: &str,
+        arg_types: &[Option<DataType>],
+    ) -> Option<(StoredFunction, super::procedural::meta::RoutineMeta)> {
+        let functions = self.functions.read().ok()?;
+        let matches = self.lookup_function_entries_locked(&functions, name);
+        let first_match = matches.first().map(|(_, f)| *f)?;
+        let chosen = if matches.len() == 1 {
+            first_match.clone()
+        } else {
+            let mut best: Option<(i64, &StoredFunction)> = None;
+            for (_, f) in &matches {
+                if let Some(score) = score_candidate_for_arg_types(&f.params, &f.body, arg_types) {
+                    if best.is_none_or(|(b, _)| score > b) {
+                        best = Some((score, *f));
+                    }
+                }
+            }
+            best.map(|(_, f)| f).unwrap_or(first_match).clone()
+        };
+        let (_, meta) = super::procedural::meta::unpack_body(&chosen.body);
+        Some((chosen, meta))
     }
 
     /// Get a procedure by name (with internal metadata header stripped and dialect surfaced).
@@ -340,9 +956,44 @@ impl FunctionRegistry {
         name: &str,
     ) -> Option<(StoredProcedure, super::procedural::meta::RoutineMeta)> {
         let procedures = self.procedures.read().ok()?;
-        let stored = procedures.get(&name.to_lowercase()).cloned()?;
+        let stored = self.lookup_procedure_entries_locked(&procedures, name).into_iter().next()?.1.clone();
         let (_, meta) = super::procedural::meta::unpack_body(&stored.body);
         Some((stored, meta))
+    }
+
+    /// Resolve the best matching procedure overload for `args`.
+    pub(crate) fn resolve_procedure_for_args(
+        &self,
+        name: &str,
+        args: &[Value],
+    ) -> Result<Option<(StoredProcedure, super::procedural::meta::RoutineMeta)>> {
+        let procedures = self
+            .procedures
+            .read()
+            .map_err(|e| Error::internal(format!("Failed to acquire procedure lock: {e}")))?;
+        let matches = self.lookup_procedure_entries_locked(&procedures, name);
+        let Some(first_match) = matches.first().map(|(_, p)| *p) else {
+            drop(procedures);
+            for cand in candidate_routine_bases(name) {
+                self.check_routine_available("procedure", &cand)?;
+            }
+            return Ok(None);
+        };
+        let chosen = if matches.len() == 1 {
+            first_match.clone()
+        } else {
+            let mut best: Option<(i64, &StoredProcedure)> = None;
+            for (_, p) in &matches {
+                if let Some(score) = score_candidate_for_args(&p.params, &p.body, args) {
+                    if best.is_none_or(|(b, _)| score > b) {
+                        best = Some((score, *p));
+                    }
+                }
+            }
+            best.map(|(_, p)| p).unwrap_or(first_match).clone()
+        };
+        let (_, meta) = super::procedural::meta::unpack_body(&chosen.body);
+        Ok(Some((chosen, meta)))
     }
 
     pub(crate) fn begin_function_drop(
@@ -354,7 +1005,16 @@ impl FunctionRegistry {
             .functions
             .write()
             .map_err(|error| Error::internal(format!("Failed to acquire function lock: {error}")))?;
-        let normalized = name.to_lowercase();
+        let exact = canonical_routine_key(name);
+        let resolved_key = if entries.contains_key(&exact) {
+            Some(exact)
+        } else {
+            self.lookup_function_entries_locked(&entries, name)
+                .into_iter()
+                .map(|(k, _)| k.clone())
+                .next()
+        };
+        let normalized = resolved_key.unwrap_or_else(|| canonical_routine_key(name));
         self.check_routine_available("function", &normalized)?;
         if !entries.contains_key(&normalized) && !if_exists {
             return Err(Error::query_execution(format!("Function '{name}' does not exist")));
@@ -382,7 +1042,16 @@ impl FunctionRegistry {
             .procedures
             .write()
             .map_err(|error| Error::internal(format!("Failed to acquire procedure lock: {error}")))?;
-        let normalized = name.to_lowercase();
+        let exact = canonical_routine_key(name);
+        let resolved_key = if entries.contains_key(&exact) {
+            Some(exact)
+        } else {
+            self.lookup_procedure_entries_locked(&entries, name)
+                .into_iter()
+                .map(|(k, _)| k.clone())
+                .next()
+        };
+        let normalized = resolved_key.unwrap_or_else(|| canonical_routine_key(name));
         self.check_routine_available("procedure", &normalized)?;
         if !entries.contains_key(&normalized) && !if_exists {
             return Err(Error::query_execution(format!("Procedure '{name}' does not exist")));
@@ -407,7 +1076,9 @@ impl FunctionRegistry {
     ) -> Result<Option<(StoredFunction, super::procedural::meta::RoutineMeta)>> {
         let found = self.get_function_with_meta(name);
         if found.is_none() {
-            self.check_routine_available("function", &name.to_lowercase())?;
+            for cand in candidate_routine_bases(name) {
+                self.check_routine_available("function", &cand)?;
+            }
         }
         Ok(found)
     }
@@ -418,7 +1089,9 @@ impl FunctionRegistry {
     ) -> Result<Option<(StoredProcedure, super::procedural::meta::RoutineMeta)>> {
         let found = self.get_procedure_with_meta(name);
         if found.is_none() {
-            self.check_routine_available("procedure", &name.to_lowercase())?;
+            for cand in candidate_routine_bases(name) {
+                self.check_routine_available("procedure", &cand)?;
+            }
         }
         Ok(found)
     }
@@ -426,9 +1099,27 @@ impl FunctionRegistry {
     pub(crate) fn function_exists_checked(&self, name: &str) -> Result<bool> {
         let exists = self.function_exists(name);
         if !exists {
-            self.check_routine_available("function", &name.to_lowercase())?;
+            for cand in candidate_routine_bases(name) {
+                self.check_routine_available("function", &cand)?;
+            }
         }
         Ok(exists)
+    }
+
+    /// Check if a function exists
+    pub fn function_exists(&self, name: &str) -> bool {
+        self.functions
+            .read()
+            .map(|f| !self.lookup_function_entries_locked(&f, name).is_empty())
+            .unwrap_or(false)
+    }
+
+    /// Check if a procedure exists
+    pub fn procedure_exists(&self, name: &str) -> bool {
+        self.procedures
+            .read()
+            .map(|p| !self.lookup_procedure_entries_locked(&p, name).is_empty())
+            .unwrap_or(false)
     }
 
     /// Drop a function without a durable DDL owner.
@@ -447,20 +1138,46 @@ impl FunctionRegistry {
         Ok(existed)
     }
 
-    /// Check if a function exists
-    pub fn function_exists(&self, name: &str) -> bool {
-        self.functions
-            .read()
-            .map(|f| f.contains_key(&name.to_lowercase()))
-            .unwrap_or(false)
-    }
-
-    /// Check if a procedure exists
-    pub fn procedure_exists(&self, name: &str) -> bool {
-        self.procedures
-            .read()
-            .map(|p| p.contains_key(&name.to_lowercase()))
-            .unwrap_or(false)
+    /// Rename all registered entries whose canonical base key matches `old_key`
+    /// to `new_name` (updates in-memory map entries; durable persistence is
+    /// coordinated by `EmbeddedDatabase::execute_routine_admin`).
+    pub(crate) fn collect_and_rename_function_keys(
+        &self,
+        old_key: &str,
+        new_name: &str,
+    ) -> Result<Vec<(String, StoredFunction)>> {
+        let mut functions = self
+            .functions
+            .write()
+            .map_err(|e| Error::internal(format!("Failed to acquire function lock: {e}")))?;
+        let old_base = old_key.split_once("@@").map(|(b, _)| b).unwrap_or(old_key).to_lowercase();
+        let new_base = new_name.to_lowercase();
+        let mut matched_keys: Vec<String> = functions
+            .keys()
+            .filter(|k| {
+                let kb = k.split_once("@@").map(|(b, _)| b).unwrap_or(k.as_str());
+                kb == old_base
+            })
+            .cloned()
+            .collect();
+        matched_keys.sort();
+        let mut moved = Vec::with_capacity(matched_keys.len());
+        for old_k in matched_keys {
+            if let Some(mut func) = functions.remove(&old_k) {
+                super::routine_cache::forget(&func.body);
+                func.name = new_name.to_string();
+                let new_k = if let Some((_, sig)) = old_k.split_once("@@") {
+                    self.has_function_overloads
+                        .store(true, std::sync::atomic::Ordering::Release);
+                    format!("{new_base}@@{sig}")
+                } else {
+                    new_base.clone()
+                };
+                functions.insert(new_k.clone(), func.clone());
+                moved.push((old_k, func));
+            }
+        }
+        Ok(moved)
     }
 
     /// List all function names
@@ -487,22 +1204,43 @@ impl FunctionRegistry {
         sql_executor: impl FnMut(&str) -> Result<Vec<Vec<Value>>>,
     ) -> Result<Value> {
         let (func, meta) = self
-            .get_function_with_meta_checked(name)?
+            .resolve_function_for_args(name, args)?
             .ok_or_else(|| Error::query_execution(format!("Function '{}' does not exist", name)))?;
 
         let effective_args = build_effective_function_args(&func.name, &func.params, args)?;
+        let span = super::procedural::trace::TraceSpanGuard::enter(|| {
+            format!(
+                "-> CALL FUNCTION {}({})",
+                func.name,
+                super::procedural::trace::preview_args(&effective_args)
+            )
+        });
         if meta.strict_on_null && effective_args.iter().any(|v| matches!(v, Value::Null)) {
+            if let Some(s) = span {
+                s.finish(|us| format!("<- EXIT FUNCTION {} => NULL (STRICT short-circuit, {us} us)", func.name));
+            }
             return Ok(Value::Null);
         }
 
-        match func.language.to_lowercase().as_str() {
+        let res = match func.language.to_lowercase().as_str() {
             "sql" => self.execute_sql_function(&func, &meta, &effective_args, sql_executor),
             "plpgsql" => self.execute_plpgsql_function(&func, &meta, &effective_args, sql_executor),
             lang => Err(Error::query_execution(format!(
                 "Unsupported function language: {}",
                 lang
             ))),
+        };
+        if let Some(s) = span {
+            s.finish(|us| match &res {
+                Ok(val) => format!(
+                    "<- EXIT FUNCTION {} => {} ({us} us)",
+                    func.name,
+                    super::procedural::trace::preview_value(val)
+                ),
+                Err(err) => format!("!! ERROR FUNCTION {}: {err} ({us} us)", func.name),
+            });
         }
+        res
     }
 
     /// Execute a set-returning or composite-OUT stored function, returning its output rows.
@@ -514,22 +1252,39 @@ impl FunctionRegistry {
         sql_executor: impl FnMut(&str) -> Result<Vec<Vec<Value>>>,
     ) -> Result<Vec<Vec<Value>>> {
         let (func, meta) = self
-            .get_function_with_meta_checked(name)?
+            .resolve_function_for_args(name, args)?
             .ok_or_else(|| Error::query_execution(format!("Function '{}' does not exist", name)))?;
 
         let effective_args = build_effective_function_args(&func.name, &func.params, args)?;
+        let span = super::procedural::trace::TraceSpanGuard::enter(|| {
+            format!(
+                "-> CALL FUNCTION {}({})",
+                func.name,
+                super::procedural::trace::preview_args(&effective_args)
+            )
+        });
         if meta.strict_on_null && effective_args.iter().any(|v| matches!(v, Value::Null)) {
+            if let Some(s) = span {
+                s.finish(|us| format!("<- EXIT FUNCTION {} => rows=0 (STRICT short-circuit, {us} us)", func.name));
+            }
             return Ok(Vec::new());
         }
 
-        match func.language.to_lowercase().as_str() {
-            "sql" => self.execute_sql_set_function(&func, &effective_args, sql_executor),
+        let res = match func.language.to_lowercase().as_str() {
+            "sql" => self.execute_sql_set_function(&func, &meta, &effective_args, sql_executor),
             "plpgsql" => self.execute_plpgsql_set_function(&func, &meta, &effective_args, expected_cols, sql_executor),
             lang => Err(Error::query_execution(format!(
                 "Unsupported function language: {}",
                 lang
             ))),
+        };
+        if let Some(s) = span {
+            s.finish(|us| match &res {
+                Ok(rows) => format!("<- EXIT FUNCTION {} => rows={} ({us} us)", func.name, rows.len()),
+                Err(err) => format!("!! ERROR FUNCTION {}: {err} ({us} us)", func.name),
+            });
         }
+        res
     }
 
     /// Execute a SQL language function (single- or multi-statement).
@@ -549,6 +1304,7 @@ impl FunctionRegistry {
         let raw_body = super::procedural::meta::unpack_body(&func.body).0;
         let body = interpolate_sql_placeholders(raw_body, |ph| resolve_from_args(&in_params, args, ph));
 
+        let _forbid_txn = super::procedural::runtime::forbid_txn_control();
         let stmts = split_sql_statements(&body);
         let last_rows = if stmts.is_empty() {
             sql_executor(&body)?
@@ -569,19 +1325,34 @@ impl FunctionRegistry {
             }
             return Ok(Value::Null);
         }
+        if matches!(
+            meta.return_shape,
+            super::procedural::meta::RoutineReturnShape::CompositeType(_)
+        ) {
+            let cols = default_srf_columns_from_meta(func, meta);
+            let width = cols.len().max(last_rows.first().map_or(0, Vec::len));
+            if cols.len() > 1 || last_rows.first().is_some_and(|r| r.len() > 1) {
+                if let Some(first_row) = last_rows.first() {
+                    return Ok(format_composite_row(first_row, width));
+                }
+                return Ok(Value::Null);
+            }
+        }
 
         let raw_val = last_rows
             .first()
             .and_then(|r| r.first())
             .cloned()
             .unwrap_or(Value::Null);
-        cast_optional_return(raw_val, func.return_type.as_ref())
+        let poly_ret = resolve_polymorphic_return_type(meta, &func.params, args);
+        cast_optional_return(raw_val, poly_ret.as_ref().or(func.return_type.as_ref()))
     }
 
     /// Execute a SQL language set-returning function (single- or multi-statement).
     fn execute_sql_set_function(
         &self,
         func: &StoredFunction,
+        meta: &super::procedural::meta::RoutineMeta,
         args: &[Value],
         mut sql_executor: impl FnMut(&str) -> Result<Vec<Vec<Value>>>,
     ) -> Result<Vec<Vec<Value>>> {
@@ -594,8 +1365,9 @@ impl FunctionRegistry {
         let raw_body = super::procedural::meta::unpack_body(&func.body).0;
         let body = interpolate_sql_placeholders(raw_body, |ph| resolve_from_args(&in_params, args, ph));
 
+        let _forbid_txn = super::procedural::runtime::forbid_txn_control();
         let stmts = split_sql_statements(&body);
-        let last_rows = if stmts.is_empty() {
+        let mut last_rows = if stmts.is_empty() {
             sql_executor(&body)?
         } else {
             let mut rows = Vec::new();
@@ -604,6 +1376,13 @@ impl FunctionRegistry {
             }
             rows
         };
+        if matches!(
+            meta.return_shape,
+            super::procedural::meta::RoutineReturnShape::CompositeType(_)
+        ) && last_rows.len() > 1
+        {
+            last_rows.truncate(1);
+        }
         Ok(last_rows)
     }
 
@@ -702,7 +1481,7 @@ impl FunctionRegistry {
                     Self::reject_unevaluable_statements(refuse, body)?;
                 }
                 ProceduralStatement::Print { .. } => return Err(refuse("a PRINT statement")),
-                ProceduralStatement::Call { .. } => return Err(refuse("a CALL statement")),
+                ProceduralStatement::Call { .. } => {}
             }
         }
         Ok(())
@@ -728,6 +1507,7 @@ impl FunctionRegistry {
         self.apply_procedural_limits(&mut ctx);
         ctx.set_routine_name(&func.name);
         ctx.disallow_txn_control = true;
+        let _forbid_txn = super::procedural::runtime::forbid_txn_control();
         ctx.keep_returned_cursor = matches!(
             meta.return_shape,
             super::procedural::meta::RoutineReturnShape::RefCursor
@@ -737,6 +1517,13 @@ impl FunctionRegistry {
         }
 
         bind_plpgsql_params(&mut ctx, &evaluator, &func.params, args, None)?;
+        for (idx, elem_type) in &meta.composite_array_params {
+            if let Some(p) = func.params.get(*idx) {
+                if !p.name.is_empty() {
+                    ctx.register_composite_array_var(&p.name, elem_type);
+                }
+            }
+        }
         ctx.positional_params = args.to_vec();
 
         ProceduralExecutor::execute_routine(&block, &mut ctx)?;
@@ -782,7 +1569,11 @@ impl FunctionRegistry {
             }
         }
 
-        cast_optional_return(ctx.return_value.unwrap_or(Value::Null), func.return_type.as_ref())
+        let poly_ret = resolve_polymorphic_return_type(meta, &func.params, args);
+        cast_optional_return(
+            ctx.return_value.unwrap_or(Value::Null),
+            poly_ret.as_ref().or(func.return_type.as_ref()),
+        )
     }
 
     /// Execute a PL/pgSQL set-returning or composite-OUT function, returning all emitted rows.
@@ -810,6 +1601,7 @@ impl FunctionRegistry {
         self.apply_procedural_limits(&mut ctx);
         ctx.set_routine_name(&func.name);
         ctx.disallow_txn_control = true;
+        let _forbid_txn = super::procedural::runtime::forbid_txn_control();
         if meta.return_shape.is_set_returning() {
             ctx.srf_columns = Some(cols.clone());
         }
@@ -817,6 +1609,13 @@ impl FunctionRegistry {
         let table_vars = matches!(meta.return_shape, super::procedural::meta::RoutineReturnShape::Table(_))
             .then_some(cols.as_slice());
         bind_plpgsql_params(&mut ctx, &evaluator, &func.params, args, table_vars)?;
+        for (idx, elem_type) in &meta.composite_array_params {
+            if let Some(p) = func.params.get(*idx) {
+                if !p.name.is_empty() {
+                    ctx.register_composite_array_var(&p.name, elem_type);
+                }
+            }
+        }
         ctx.positional_params = args.to_vec();
 
         ProceduralExecutor::execute_routine(&block, &mut ctx)?;
@@ -832,6 +1631,27 @@ impl FunctionRegistry {
                 row.push(v);
             }
             return Ok(vec![row]);
+        }
+        if matches!(
+            meta.return_shape,
+            super::procedural::meta::RoutineReturnShape::CompositeType(_)
+        ) && ctx.result_rows.is_empty()
+        {
+            if let Some(val) = ctx.return_value {
+                let row = match val {
+                    Value::Null => vec![Value::Null; cols.len()],
+                    Value::String(ref s) if s.starts_with('(') && s.ends_with(')') => {
+                        parse_composite_row(s, cols.len())
+                    }
+                    other => {
+                        let mut r = vec![other];
+                        r.resize(cols.len(), Value::Null);
+                        r
+                    }
+                };
+                return Ok(vec![row]);
+            }
+            return Ok(Vec::new());
         }
 
         Ok(ctx.result_rows)
@@ -857,10 +1677,17 @@ impl FunctionRegistry {
         sql_executor: impl FnMut(&str) -> Result<Vec<Vec<Value>>>,
     ) -> Result<Vec<(usize, String, Value)>> {
         let (proc, _meta) = self
-            .get_procedure_with_meta_checked(name)?
+            .resolve_procedure_for_args(name, args)?
             .ok_or_else(|| Error::query_execution(format!("Procedure '{}' does not exist", name)))?;
 
-        match proc.language.to_lowercase().as_str() {
+        let span = super::procedural::trace::TraceSpanGuard::enter(|| {
+            format!(
+                "-> CALL PROCEDURE {}({})",
+                proc.name,
+                super::procedural::trace::preview_args(args)
+            )
+        });
+        let res = match proc.language.to_lowercase().as_str() {
             "sql" => {
                 self.execute_sql_procedure(&proc, args, sql_executor)?;
                 Ok(Vec::new())
@@ -870,7 +1697,15 @@ impl FunctionRegistry {
                 "Unsupported procedure language: {}",
                 lang
             ))),
+        };
+        if let Some(s) = span {
+            s.finish(|us| match &res {
+                Ok(outs) if outs.is_empty() => format!("<- EXIT PROCEDURE {} ({us} us)", proc.name),
+                Ok(outs) => format!("<- EXIT PROCEDURE {} => outs={} ({us} us)", proc.name, outs.len()),
+                Err(err) => format!("!! ERROR PROCEDURE {}: {err} ({us} us)", proc.name),
+            });
         }
+        res
     }
 
     /// Execute a SQL language procedure (single- or multi-statement).
@@ -884,6 +1719,7 @@ impl FunctionRegistry {
         let effective_args = build_effective_procedure_args(&proc.params, args)?;
         let body = interpolate_sql_placeholders(raw_body, |ph| resolve_from_args(&proc.params, &effective_args, ph));
 
+        let _forbid_txn = super::procedural::runtime::forbid_txn_control();
         let stmts = split_sql_statements(&body);
         if stmts.is_empty() {
             sql_executor(&body)?;
@@ -904,12 +1740,15 @@ impl FunctionRegistry {
     ) -> Result<Vec<(usize, String, Value)>> {
         let block = super::routine_cache::parsed_block(&proc.body)
             .map_err(|e| Error::query_execution(format!("Failed to parse procedure body: {}", e)))?;
+        let (_, meta) = super::procedural::meta::unpack_body(&proc.body);
 
         let schema = Arc::new(crate::Schema { columns: vec![] });
         let evaluator = Evaluator::new(schema);
         let mut ctx = ExecutionContext::new(&evaluator, sql_executor);
         self.apply_procedural_limits(&mut ctx);
         ctx.set_routine_name(&proc.name);
+        ctx.capture_unbound_selects =
+            meta.mysql.is_some() && super::procedural::host_channel::call_result_sets_enabled();
 
         let all_slots_supplied = !proc.params.is_empty()
             && args.len() == proc.params.len()
@@ -955,6 +1794,14 @@ impl FunctionRegistry {
             }
         }
 
+        for (idx, elem_type) in &meta.composite_array_params {
+            if let Some(p) = proc.params.get(*idx) {
+                if !p.name.is_empty() {
+                    ctx.register_composite_array_var(&p.name, elem_type);
+                }
+            }
+        }
+
         ctx.positional_params = if pos_args.is_empty() { args.to_vec() } else { pos_args };
 
         ProceduralExecutor::execute_routine(&block, &mut ctx)?;
@@ -980,12 +1827,19 @@ impl FunctionRegistry {
         block: &ProceduralBlock,
         sql_executor: impl FnMut(&str) -> Result<Vec<Vec<Value>>>,
     ) -> Result<()> {
+        let span = super::procedural::trace::TraceSpanGuard::enter(|| "-> CALL DO BLOCK".to_string());
         let schema = Arc::new(crate::Schema { columns: vec![] });
         let evaluator = Evaluator::new(schema);
         let mut ctx = ExecutionContext::new(&evaluator, sql_executor);
         self.apply_procedural_limits(&mut ctx);
-        ProceduralExecutor::execute_routine(block, &mut ctx)?;
-        Ok(())
+        let res = ProceduralExecutor::execute_routine(block, &mut ctx);
+        if let Some(s) = span {
+            s.finish(|us| match &res {
+                Ok(()) => format!("<- EXIT DO BLOCK ({us} us)"),
+                Err(err) => format!("!! ERROR DO BLOCK: {err} ({us} us)"),
+            });
+        }
+        res
     }
 }
 
@@ -1107,6 +1961,15 @@ fn default_srf_columns_from_meta(
         super::procedural::meta::RoutineReturnShape::SetOfScalar(dt) => {
             vec![(func.name.clone(), dt.clone())]
         }
+        super::procedural::meta::RoutineReturnShape::SetOfTable(_)
+        | super::procedural::meta::RoutineReturnShape::CompositeType(_) => {
+            super::procedural::srf::resolve_srf_columns(
+                func,
+                meta,
+                &super::procedural::srf::DecodedColumnAlias::default(),
+            )
+            .unwrap_or_default()
+        }
         _ => Vec::new(),
     }
 }
@@ -1121,7 +1984,7 @@ fn cast_optional_return(val: Value, return_type: Option<&DataType>) -> Result<Va
     }
 }
 
-fn format_composite_row(values: &[Value], width: usize) -> Value {
+pub(crate) fn format_composite_row(values: &[Value], width: usize) -> Value {
     let mut out = String::from("(");
     for idx in 0..width {
         if idx > 0 {
@@ -1151,6 +2014,63 @@ fn format_composite_row(values: &[Value], width: usize) -> Value {
     }
     out.push(')');
     Value::String(out)
+}
+
+pub(crate) fn parse_composite_row(raw: &str, width: usize) -> Vec<Value> {
+    let inner = raw
+        .strip_prefix('(')
+        .and_then(|s| s.strip_suffix(')'))
+        .unwrap_or(raw);
+    let mut out = Vec::with_capacity(width);
+    let mut chars = inner.chars().peekable();
+    loop {
+        if chars.peek() == Some(&'"') {
+            chars.next();
+            let mut buf = String::new();
+            while let Some(ch) = chars.next() {
+                if ch == '\\' {
+                    if let Some(esc) = chars.next() {
+                        buf.push(esc);
+                    }
+                } else if ch == '"' {
+                    if chars.peek() == Some(&'"') {
+                        chars.next();
+                        buf.push('"');
+                    } else {
+                        break;
+                    }
+                } else {
+                    buf.push(ch);
+                }
+            }
+            out.push(Value::String(buf));
+            match chars.next() {
+                Some(',') => continue,
+                _ => break,
+            }
+        }
+        let mut buf = String::new();
+        let mut ended_with_comma = false;
+        for ch in chars.by_ref() {
+            if ch == ',' {
+                ended_with_comma = true;
+                break;
+            }
+            buf.push(ch);
+        }
+        if buf.is_empty() {
+            out.push(Value::Null);
+        } else {
+            out.push(Value::String(buf));
+        }
+        if !ended_with_comma {
+            break;
+        }
+    }
+    if width > 0 {
+        out.resize(width, Value::Null);
+    }
+    out
 }
 
 fn split_sql_statements(sql: &str) -> Vec<&str> {

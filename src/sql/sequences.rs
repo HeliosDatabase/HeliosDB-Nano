@@ -752,6 +752,32 @@ fn clamp_block_end(first: i64, incr: i64, cache: i64, min: i64, max: i64) -> i64
 ///    durable def + seed state, then build (so it is discoverable).
 /// 4. engine-less namespace -> volatile default runtime (no regression for pure
 ///    in-memory evaluation).
+/// Resolve an exact-or-schema-qualified sequence name to its canonical key in `ns`.
+///
+/// Sequences created via `CREATE SEQUENCE s.foo` strip non-`information_schema`
+/// prefixes (`normalize_nontable_name`), so `nextval('u1.alerts_id_seq')` must
+/// locate `"alerts_id_seq"` rather than auto-vivifying a separate `"u1.alerts_id_seq"`.
+fn resolve_sequence_key<'a>(ns: &SeqNamespace, name: &'a str) -> std::borrow::Cow<'a, str> {
+    if !name.contains('.') {
+        return std::borrow::Cow::Borrowed(name);
+    }
+    if ns.store.lock().contains_key(name) {
+        return std::borrow::Cow::Borrowed(name);
+    }
+    if let Some(engine) = ns.engine() {
+        if matches!(engine.catalog().sequence_exists(name), Ok(true)) {
+            return std::borrow::Cow::Borrowed(name);
+        }
+    }
+    let normalized = crate::sql::Planner::normalize_dotted_name(name);
+    if let Some((schema, bare)) = normalized.split_once('.') {
+        if schema != "information_schema" {
+            return std::borrow::Cow::Owned(bare.to_string());
+        }
+    }
+    std::borrow::Cow::Owned(normalized)
+}
+
 fn runtime_for(ns: &SeqNamespace, name: &str) -> Result<Arc<SeqRuntime>> {
     {
         let guard = ns.store.lock();
@@ -870,6 +896,8 @@ pub fn try_nextval(name: &str) -> Result<i64> {
 /// retry below re-enters the SAME database rather than re-resolving the
 /// thread-local (which a nested guard could have moved out from under it).
 fn try_nextval_in(ns: &SeqNamespace, name: &str) -> Result<i64> {
+    let resolved = resolve_sequence_key(ns, name);
+    let name = resolved.as_ref();
     // Spec R5.6 (decision 2(f)): a value handed out is not handed back, so a statement
     // that took one is refused for a concurrent schema change, never retried.
     crate::storage::layout_epochs::note_side_effect("a sequence value was taken");
@@ -1070,8 +1098,11 @@ fn try_nextval_in(ns: &SeqNamespace, name: &str) -> Result<i64> {
 /// read-only function must not conjure a durable catalog object). Only `nextval`
 /// auto-vivifies (D7).
 pub fn try_currval(name: &str) -> Result<i64> {
+    let ns = namespace();
+    let resolved = resolve_sequence_key(&ns, name);
+    let name = resolved.as_ref();
     // Peek THIS database's map without building/persisting anything.
-    let rt = match namespace().store.lock().get(name).cloned() {
+    let rt = match ns.store.lock().get(name).cloned() {
         Some(rt) => rt,
         None => return Ok(0),
     };
@@ -1264,6 +1295,8 @@ pub fn try_setval(name: &str, value: i64, is_called: bool) -> Result<i64> {
     // Spec R5.6: as `try_nextval_in`.
     crate::storage::layout_epochs::note_side_effect("a sequence was set");
     let ns = namespace();
+    let resolved = resolve_sequence_key(&ns, name);
+    let name = resolved.as_ref();
     loop {
         let rt = runtime_for(&ns, name)?;
         #[cfg(feature = "internal-tests")]

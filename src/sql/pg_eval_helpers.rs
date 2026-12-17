@@ -294,6 +294,7 @@ pub fn eval_pg_custom_op(args: &[Value]) -> Result<Value> {
         "?-" => json_delete_key(lhs, rhs),
         "&" | "|" | "#" => eval_pg_bitwise(op.as_str(), lhs, rhs),
         "<<" | ">>" => eval_pg_bitshift(op.as_str(), lhs, rhs),
+        "@@" => crate::sql::Evaluator::evaluate_ts_or_jsonpath_match(lhs, rhs),
         "^" => {
             let lnum = value_as_f64(lhs).ok_or_else(|| {
                 Error::query_execution("^ requires numeric left operand")
@@ -301,7 +302,11 @@ pub fn eval_pg_custom_op(args: &[Value]) -> Result<Value> {
             let rnum = value_as_f64(rhs).ok_or_else(|| {
                 Error::query_execution("^ requires numeric right operand")
             })?;
-            Ok(Value::Float8(lnum.powf(rnum)))
+            let res = lnum.powf(rnum);
+            if !res.is_finite() {
+                return Err(Error::sql_state("22003", "value out of range: overflow"));
+            }
+            Ok(Value::Float8(res))
         }
         "&&" => match (lhs, rhs) {
             (Value::Array(left_arr), Value::Array(right_arr)) => {

@@ -1,6 +1,8 @@
 # HeliosDB-Nano `dev/5.3` — Pure-Rust PostgreSQL 18 Parity & Wave 5 Verification Report
 
 > **Scope & Environment:** Verified against the `dev/5.3` release binary (`heliosdb-nano 5.2.1`, `74,474,640` bytes, SHA-256 `a81833f14b9d9368250bdaf061de3e113a6c68f3da5af7289865e090725b033a`) under cgroup resource guardrails and Docker `postgres:18.4-bookworm` client containers capped at `--cpus=4 --memory=4g --network host`. Wire benchmarks ran over `127.0.0.1` with `--strict-config`, `wal_enabled = true`, `durable_commit = true`, and `result_cache_max_bytes = 0`.
+>
+> *For the full `dev/5.3` vs. `v5.2.1` release report (covering symmetric `pgbench`, Embedded & PG-Wire `pg35`, wire-to-wire `ora35`, `pg_regress` 50K, and Wave 6 PL/pgSQL validation), see [`RELEASE_5_3_0.md`](RELEASE_5_3_0.md).*
 
 ---
 

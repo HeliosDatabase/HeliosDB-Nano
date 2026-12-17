@@ -331,6 +331,79 @@ fn scale_numeric_decimal(d: Decimal, precision: i32, round: bool) -> Decimal {
     }
 }
 
+fn contains_ascii_tag(haystack: &str, tag: &[u8]) -> bool {
+    haystack.as_bytes().windows(tag.len()).any(|w| w.eq_ignore_ascii_case(tag))
+}
+
+fn session_prefers_dmy() -> bool {
+    let Some(scoped) = crate::session_scoped_state_tls() else {
+        return false;
+    };
+    if let Some(wf) = scoped.wire_format_if_nondefault() {
+        if contains_ascii_tag(&wf.datestyle, b"DMY") {
+            return true;
+        }
+        if contains_ascii_tag(&wf.datestyle, b"MDY") {
+            return false;
+        }
+    }
+    if let Some(crate::sql::settings::SettingValue::String(ds)) = scoped.guc("datestyle") {
+        if contains_ascii_tag(&ds, b"DMY") {
+            return true;
+        }
+    }
+    false
+}
+
+fn ordered_non_iso_date_formats() -> &'static [&'static str] {
+    if session_prefers_dmy() {
+        &["%d-%m-%Y", "%d/%m/%Y", "%d.%m.%Y", "%m-%d-%Y", "%m/%d/%Y"]
+    } else {
+        &["%m-%d-%Y", "%m/%d/%Y", "%d-%m-%Y", "%d/%m/%Y", "%d.%m.%Y"]
+    }
+}
+
+fn parse_non_iso_date_fallback(trimmed: &str) -> Option<chrono::NaiveDate> {
+    for fmt in ordered_non_iso_date_formats() {
+        if let Ok(d) = chrono::NaiveDate::parse_from_str(trimmed, fmt) {
+            return Some(d);
+        }
+    }
+    None
+}
+
+fn parse_non_iso_timestamp_fallback(trimmed: &str, honour_offset: bool) -> Option<chrono::DateTime<Utc>> {
+    for df in ordered_non_iso_date_formats() {
+        for tz_tail in ["%H:%M:%S%.f%#z", "%H:%M:%S%#z"] {
+            let fmt = format!("{df} {tz_tail}");
+            if let Ok(dt) = chrono::DateTime::parse_from_str(trimmed, &fmt) {
+                return Some(if honour_offset {
+                    dt.with_timezone(&Utc)
+                } else {
+                    chrono::DateTime::from_naive_utc_and_offset(dt.naive_local(), Utc)
+                });
+            }
+        }
+        for naive_tail in ["%H:%M:%S%.f", "%H:%M:%S", "%H:%M"] {
+            let fmt = format!("{df} {naive_tail}");
+            if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(trimmed, &fmt) {
+                return Some(chrono::DateTime::from_naive_utc_and_offset(ndt, Utc));
+            }
+        }
+        if let Ok(date) = chrono::NaiveDate::parse_from_str(trimmed, df) {
+            if let Some(ndt) = date.and_hms_opt(0, 0, 0) {
+                return Some(chrono::DateTime::from_naive_utc_and_offset(ndt, Utc));
+            }
+        }
+    }
+    if let Ok(date) = chrono::NaiveDate::parse_from_str(trimmed, "%Y/%m/%d") {
+        if let Some(ndt) = date.and_hms_opt(0, 0, 0) {
+            return Some(chrono::DateTime::from_naive_utc_and_offset(ndt, Utc));
+        }
+    }
+    None
+}
+
 fn parse_pg_date_literal(s: &str) -> Result<chrono::NaiveDate> {
     let trimmed = s.trim();
     if trimmed.eq_ignore_ascii_case("today") || trimmed.eq_ignore_ascii_case("now") {
@@ -353,6 +426,7 @@ fn parse_pg_date_literal(s: &str) -> Result<chrono::NaiveDate> {
     }
     chrono::NaiveDate::parse_from_str(trimmed, "%Y-%m-%d")
         .or_else(|_| chrono::NaiveDate::parse_from_str(trimmed, "%Y/%m/%d"))
+        .or_else(|e| parse_non_iso_date_fallback(trimmed).ok_or(e))
         .or_else(|_| parse_timestamp_literal(trimmed, false).map(|dt| dt.date_naive()))
         .map_err(|e| Error::sql_state("22007", format!("Cannot cast '{}' to DATE: {}", s, e)))
 }
@@ -434,6 +508,9 @@ fn parse_timestamp_literal(
                 if let Some(ndt) = date.and_hms_opt(0, 0, 0) {
                     return Ok(chrono::DateTime::from_naive_utc_and_offset(ndt, Utc));
                 }
+            }
+            if let Some(dt) = parse_non_iso_timestamp_fallback(trimmed, honour_offset) {
+                return Ok(dt);
             }
             Err(e)
         })
@@ -1049,12 +1126,54 @@ impl Evaluator {
             "__pg_is_json" => crate::sql::pg_eval_helpers::eval_pg_is_json(&arg_values),
             "__pg_overlay" => crate::sql::pg_eval_helpers::eval_pg_overlay(&arg_values),
             "__pg_op" => crate::sql::pg_eval_helpers::eval_pg_custom_op(&arg_values),
+            "__hdb_array" => Ok(Value::Array(arg_values)),
             "__pg_unary_op" => crate::sql::pg_eval_helpers::eval_pg_unary_op(&arg_values),
             "__pg_at_time_zone" => {
                 let ts_static_type = args.first().and_then(|e| self.static_type_of(e));
                 crate::sql::pg_eval_helpers::eval_pg_at_time_zone(ts_static_type.as_ref(), &arg_values)
             }
             "__pg_domain_enforce" => crate::sql::pg_ddl_exec::eval_pg_domain_enforce(&arg_values),
+            "__pg_row" => Ok(crate::sql::functions::format_composite_row(
+                &arg_values,
+                arg_values.len(),
+            )),
+            "__pg_composite_field_idx" => {
+                let [row_val, idx_val] = arg_values.as_slice() else {
+                    return Ok(Value::Null);
+                };
+                if matches!(row_val, Value::Null) {
+                    return Ok(Value::Null);
+                }
+                let idx = match idx_val {
+                    Value::Int2(n) => usize::try_from(*n).ok(),
+                    Value::Int4(n) => usize::try_from(*n).ok(),
+                    Value::Int8(n) => usize::try_from(*n).ok(),
+                    _ => None,
+                };
+                let Some(idx) = idx else {
+                    return Ok(Value::Null);
+                };
+                let Value::String(raw) = row_val else {
+                    return Ok(Value::Null);
+                };
+                let fields = crate::sql::functions::parse_composite_row(raw, idx + 1);
+                Ok(fields.get(idx).cloned().unwrap_or(Value::Null))
+            }
+            "__pg_composite_field_name" => {
+                let [row_val, name_val] = arg_values.as_slice() else {
+                    return Ok(Value::Null);
+                };
+                let (Value::String(raw), Value::String(field_name)) = (row_val, name_val) else {
+                    return Ok(Value::Null);
+                };
+                if let Some(num) = field_name.strip_prefix('f').and_then(|n| n.parse::<usize>().ok()) {
+                    if num > 0 {
+                        let fields = crate::sql::functions::parse_composite_row(raw, num);
+                        return Ok(fields.get(num - 1).cloned().unwrap_or(Value::Null));
+                    }
+                }
+                Ok(Value::Null)
+            }
             "cbrt" => {
                 let [arg] = arg_values.as_slice() else {
                     return Err(Error::query_execution("CBRT requires exactly one argument"));
@@ -1854,16 +1973,11 @@ impl Evaluator {
                 )? {
                     return Ok(res);
                 }
-                // Registry keys are bare lowercase names with no schema and no
-                // signature (`FunctionRegistry::register_function`). Accept the
-                // `public.` qualification because that is the schema every UDF
-                // is created in; any OTHER qualifier keeps erroring rather than
-                // silently resolving to a different schema's name.
+                // Resolve user-defined scalar functions via UdfBridge (which delegates
+                // schema/search_path and overload resolution to FunctionRegistry).
                 let base = fun_dispatch.strip_prefix("public.").unwrap_or(fun_dispatch);
-                if !base.contains('.') {
-                    if let Some(bridge) = crate::sql::udf_bridge::resolve_owned(base)? {
-                        return crate::sql::udf_bridge::call_scalar(&bridge, base, &arg_values);
-                    }
+                if let Some(bridge) = crate::sql::udf_bridge::resolve_owned(base)? {
+                    return crate::sql::udf_bridge::call_scalar(&bridge, base, &arg_values);
                 }
                 Err(Error::query_execution(format!("Unknown scalar function: {}", fun)))
             }
@@ -2263,6 +2377,41 @@ impl Evaluator {
             Value::Null => Err(Error::query_execution("NULL date")),
             _ => Err(Error::query_execution(format!("Cannot convert {:?} to date", val))),
         }
+    }
+
+    pub(crate) fn evaluate_ts_or_jsonpath_match(left: &Value, right: &Value) -> Result<Value> {
+        let eval = Evaluator::new(Arc::new(Schema { columns: vec![] }));
+        eval.eval_ts_or_jsonpath_match_instance(left, right)
+    }
+
+    fn eval_ts_or_jsonpath_match_instance(&self, left: &Value, right: &Value) -> Result<Value> {
+        let is_rhs_jsonpath_scalar = matches!(
+            right,
+            Value::PgScalar(sc) if matches!(sc.0.as_ref(), crate::pg_scalar::PgScalar::Jsonpath(_))
+        );
+        let is_fts_right = match right {
+            Value::Json(s) => {
+                let t = s.trim_start();
+                t.starts_with('[') || t.contains("\"tsq\"") || t.contains("\"t\"")
+            }
+            _ => false,
+        };
+        let is_rhs_jsonpath_text = matches!(right, Value::String(s) if {
+            let t = s.trim_start();
+            t.starts_with('$') || t.starts_with("strict ") || t.starts_with("lax ")
+        });
+        if is_rhs_jsonpath_scalar
+            || (matches!(left, Value::Json(_)) && !is_fts_right && is_rhs_jsonpath_text)
+        {
+            return self.jsonb_path_match(&[left.clone(), right.clone()]);
+        }
+        // Commutative tsquery @@ tsvector
+        if matches!(left, Value::Json(s) if s.contains("\"tsq\""))
+            && !matches!(right, Value::Json(s) if s.contains("\"tsq\""))
+        {
+            return Self::evaluate_ts_match(right, left);
+        }
+        Self::evaluate_ts_match(left, right)
     }
 
     /// Convert MySQL format specifiers to chrono format specifiers.
@@ -4014,18 +4163,7 @@ impl Evaluator {
             BinaryOperator::StringConcat => self.string_concat_op(left, right),
 
             // Full-text search match (tsvector @@ tsquery) or JSONB path match (jsonb @@ jsonpath)
-            BinaryOperator::TsMatch => {
-                if matches!(left, Value::Json(_))
-                    || matches!(
-                        right,
-                        Value::PgScalar(sc) if matches!(sc.0.as_ref(), crate::pg_scalar::PgScalar::Jsonpath(_))
-                    )
-                {
-                    self.jsonb_path_match(&[left.clone(), right.clone()])
-                } else {
-                    Self::evaluate_ts_match(left, right)
-                }
-            }
+            BinaryOperator::TsMatch => self.eval_ts_or_jsonpath_match_instance(left, right),
 
             // String pattern matching (LIKE)
             BinaryOperator::Like => self.like_op(left, right, false),

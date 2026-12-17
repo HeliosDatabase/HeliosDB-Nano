@@ -20,6 +20,7 @@ pub mod parser;
 pub mod routine_ddl;
 pub mod runtime;
 pub mod srf;
+pub(crate) mod trace;
 
 pub use ast::{
     ExceptionCondition, ExceptionHandler, FetchDirection, ParameterMode, ProceduralBlock, ProceduralDialect,

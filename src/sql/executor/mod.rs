@@ -1173,12 +1173,25 @@ pub struct Executor<'a> {
 impl<'a> Executor<'a> {
     /// Create a new executor without storage (for testing/placeholder)
     pub fn new() -> Self {
+        let mut cte_context = std::collections::HashMap::new();
+        if crate::trigger_runtime::transition_tables_active() {
+            for (name, schema, tuples) in crate::trigger_runtime::active_transition_tables() {
+                cte_context.insert(
+                    name.clone(),
+                    CteData {
+                        name,
+                        tuples: std::sync::Arc::new(tuples),
+                        schema,
+                    },
+                );
+            }
+        }
         Self {
             storage: None,
             timeout_ctx: None,
             parameters: Vec::new(),
             transaction: None,
-            cte_context: std::collections::HashMap::new(),
+            cte_context,
             scan_decode_hints: Vec::new(),
             recursive_base_scan_cache: std::cell::RefCell::new(None),
         }
@@ -1186,12 +1199,25 @@ impl<'a> Executor<'a> {
 
     /// Create a new executor with storage
     pub fn with_storage(storage: &'a StorageEngine) -> Self {
+        let mut cte_context = std::collections::HashMap::new();
+        if crate::trigger_runtime::transition_tables_active() {
+            for (name, schema, tuples) in crate::trigger_runtime::active_transition_tables() {
+                cte_context.insert(
+                    name.clone(),
+                    CteData {
+                        name,
+                        tuples: std::sync::Arc::new(tuples),
+                        schema,
+                    },
+                );
+            }
+        }
         Self {
             storage: Some(storage),
             timeout_ctx: None,
             parameters: Vec::new(),
             transaction: None,
-            cte_context: std::collections::HashMap::new(),
+            cte_context,
             scan_decode_hints: Vec::new(),
             recursive_base_scan_cache: std::cell::RefCell::new(None),
         }

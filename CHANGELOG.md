@@ -5,6 +5,29 @@ All notable changes to HeliosDB Nano will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.3.1] - 2026-12-17
+
+### Added & Improved
+- **Pure-Rust PostgreSQL 18 Frontend Seam (Waves 1–5):**
+  - Lexical dialect routing (`sql_dialect`), typed literals (`bool`, `date`, `numeric`, `inet`, `macaddr`, `interval`), `TO_CHAR`/`TO_NUMBER` formatting ([`src/sql/pg_format.rs`](src/sql/pg_format.rs)), recursive-descent Pratt expression + PG utility DDL parser ([`src/sql/pg_frontend/`](src/sql/pg_frontend/mod.rs)), `CREATE DOMAIN`, `CREATE TYPE` (composite/range/shell), `CREATE RULE`, `INHERITS`/`ONLY`, and extended `pg_catalog` projections (`+3.64 pp` `+Pass` on upstream `REL_18_6` `pg_regress`).
+  - `Value::PgScalar` extended types (`int4range`/`int8range`/`tstzrange`, `inet`/`cidr`, `macaddr`, `money`, `xml`), RFC-9535 `jsonpath` (`$`/`[*]`/`@`), pure-Rust collations ([`src/sql/collation.rs`](src/sql/collation.rs)), built-in pure-Rust PG extensions (`uuid-ossp`, `pgcrypto`, `pg_trgm`, `citext`, `hstore`, `ltree`, `unaccent`, `fuzzystrmatch`, `intarray`, `postgis_core`), `Direct SstFileWriter` transactional bulk `COPY` (**`2.95 s`** durable `pgbench -i -s 10`), and vectorized `SmfiColumnSlabCache` (**`3.047 ms`** un-cached 200K 160-group `GROUP BY`).
+  - Zero new C/`-sys`/AGPL dependencies (`std::mem::size_of::<Value>() == 40`, `#![forbid(unsafe_code)]` on Wave 1–5 + `event_triggers.rs` + `trace.rs`).
+- **Enterprise PL/pgSQL, Triggers, Cursors & Composite Arrays (`~99%` practical PG 18.4 compatibility):**
+  - Routine overloading, `RETURNS SETOF`/`TABLE`, `RETURN NEXT`/`QUERY`, `OPEN ... FOR EXECUTE`, bound/parameterized cursors, `WITH`/`WITHOUT HOLD` cursors + intra-`CALL`/`DO` `COMMIT`/`ROLLBACK` (`CallTxnRotator` & `2D000` guard), positioned `UPDATE`/`DELETE ... WHERE CURRENT OF`, composite-type arrays (`item_t[]`, `(arr[i]).field`, `FOREACH rec IN ARRAY`), engine-populated `GET [STACKED] DIAGNOSTICS`, and zero-overhead per-session `SET plpgsql.trace = 'off' | 'calls' | 'all'`.
+  - Complete trigger lifecycle: `INSTEAD OF` view triggers (`RETURNING` + `RETURN NULL` skip), `REFERENCING OLD/NEW TABLE` transition tables on `AFTER STATEMENT` triggers, `CONSTRAINT TRIGGER ... DEFERRABLE` + `SET CONSTRAINTS`, and `CREATE/ALTER/DROP EVENT TRIGGER` (`src/event_triggers.rs`). Unsandboxed foreign languages (`LANGUAGE c`/`plpython3u`/`plperl`) remain refused (`42704`).
+  - Split cold `Planner::expr_to_logical` arms into `#[inline(never)] fn expr_to_logical_cold`, preventing debug-build stack overflows on deep trigger queries.
+  - Verified on an unmodified 108-routine / 9-trigger enterprise backend (`0` DDL errors, `108` routines, `9` triggers, `103` live `[TRACE d=1..4]` frames across `u1.mdb` + `mdb_trigger`).
+- **CodeKB-MCP Upstream Consolidation (`code-graph`, `graph-rag`, `mcp`):**
+  - Autocommit `ensure_body_vec_column` before write txns via `Embedder::dimension()`; `EmbedModelPreset` (`BgeSmallEnV15`, `BgeSmallEnV15Q`, `MultilingualE5Small` asymmetric `"query: "`/`"passage: "` prefixes, `ParaphraseMultilingualMiniLmL12V2`); deterministic XDG fastembed cache resolution; optional `tokenizers/fancy-regex` (`code-embed`); optional `Language::Bash` / `SupportedLanguage::Bash` (`tree-sitter-bash`, MIT, `code-graph`).
+  - Fence-aware `split_markdown_headings`, hierarchical heading breadcrumbs, YAML frontmatter stripping + JSON `extra`, SHA-256 doc re-ingest cleanup + `section_parent` fix + batched multi-row writes, and `GraphRagScoring::{Substring, Bm25, HybridRrf}` with `max_chunks_per_doc`.
+  - Optional `branch` scoping across all 10 `helios_lsp_*` MCP tools and `helios_graphrag_search`, plus native `AsOfRef::Branch` cross-branch `ast_diff`, `lsp_references_diff`, and `lsp_body_diff`.
+
+### Verified Performance & Gates (`v5.3.1`)
+- **Embedded `pg35` (`ROUNDS=2`):** **`35 / 35` faster than PostgreSQL 18.4** (`11.91 µs` INSERT = `1,077.0×`, `11.34 µs` DELETE = `1,095.2×`, `32.14 µs` UPDATE = `425.5×`, `24.64 µs` `LEFT JOIN`, `42.98 µs` `INNER JOIN`).
+- **PG-Wire `pgbench -s 10` (`durable_commit = on`, `result_cache = off`):** `pgbench -i -s 10` **`2.95 s`**, `-S c=32` **`180,031 qps`** (`0.178 ms`), TPC-B `c=32` **`2,525 tps`** (`0` failed txns; `dev/5.3` full matrix peaks at `3,798 tps` `c=64` / `28,284 tps` `--profile fast`).
+- **Wire-to-Wire `ora35` (`dev/5.3` baseline):** **`1,952.57 µs`** 34-cat (`1,814.24 µs` 35-cat) vs. Oracle 26ai **`3,847.61 µs`** (`1.97×` faster; `10.22×` on `--profile fast`) and PG 18.4 **`2,285.80 µs`** (`1.17×` faster, `25 / 35` categories).
+- **Test Suites:** `3,947` `--lib` + `2` `code_graph::embed` + `46` `--doc` + `106` CodeKB/trigger/`v531` + `72` Wave 1–5/procedural integration tests passing; `0` clippy errors (`--no-deps`).
+
 ## [5.2.1] - 2026-12-13
 
 Full release notes: [`docs/release-notes/v5.2.1.md`](docs/release-notes/v5.2.1.md).

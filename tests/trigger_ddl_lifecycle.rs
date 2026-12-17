@@ -250,18 +250,18 @@ fn forms_that_cannot_fire_are_refused_at_create() {
             .unwrap();
         for (sql, what) in [
             (
-                "CREATE TRIGGER t INSTEAD OF INSERT ON items_v FOR EACH ROW EXECUTE FUNCTION stamp()",
-                "INSTEAD OF",
+                "CREATE TRIGGER t INSTEAD OF INSERT ON items FOR EACH ROW EXECUTE FUNCTION stamp()",
+                "cannot have INSTEAD OF triggers",
             ),
             (
-                "CREATE CONSTRAINT TRIGGER t AFTER INSERT ON items DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE \
+                "CREATE CONSTRAINT TRIGGER t BEFORE INSERT ON items DEFERRABLE INITIALLY DEFERRED FOR EACH ROW EXECUTE \
                  FUNCTION stamp()",
-                "constraint and deferrable",
+                "CONSTRAINT trigger \"t\" must be AFTER ... FOR EACH ROW",
             ),
             (
-                "CREATE TRIGGER t AFTER INSERT ON items REFERENCING NEW TABLE AS fresh FOR EACH STATEMENT EXECUTE \
+                "CREATE TRIGGER t AFTER INSERT ON items REFERENCING NEW TABLE AS fresh FOR EACH ROW EXECUTE \
                  FUNCTION stamp()",
-                "REFERENCING",
+                "REFERENCING clause only valid for FOR EACH STATEMENT triggers",
             ),
             (
                 "CREATE TRIGGER t BEFORE INSERT ON items FOR EACH ROW EXECUTE FUNCTION sql_fn()",
@@ -269,10 +269,7 @@ fn forms_that_cannot_fire_are_refused_at_create() {
             ),
         ] {
             let err = run(&db, family, sql).expect_err(what).to_string();
-            assert!(
-                err.contains(what) && err.contains("trigger form is not supported"),
-                "{family:?}: `{sql}`: {err}"
-            );
+            assert!(err.contains(what), "{family:?}: `{sql}`: {err}");
         }
         // Nothing was registered by the refused statements.
         ok(&db, family, "INSERT INTO items VALUES (1, 'x')");

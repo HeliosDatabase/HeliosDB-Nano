@@ -348,9 +348,14 @@ impl TypeInference for LogicalExpr {
                         Ok(crate::sql::pg_compat_funcs::infer_pg_compat_return_type(name).unwrap_or(DataType::Text))
                     }
 
-                    _ => Ok(
-                        crate::sql::procedural::srf::user_scalar_function_return_type(fun).unwrap_or(DataType::Text)
-                    ),
+                    _ => {
+                        let arg_types: Vec<Option<DataType>> =
+                            args.iter().map(|a| a.infer_type(schema).ok()).collect();
+                        Ok(
+                            crate::sql::procedural::srf::user_scalar_function_return_type_for_args(fun, &arg_types)
+                                .unwrap_or(DataType::Text),
+                        )
+                    }
                 }
             }
 

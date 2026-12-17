@@ -222,6 +222,7 @@ pub const REGISTERED_PARAMETERS: &[&str] = &[
     "mv_max_cpu_percent",
     "null_ordering",
     "optimizer",
+    "plpgsql.trace",
     "query_timeout",
     "row_security",
     "server_encoding",
@@ -415,6 +416,7 @@ impl SessionSettings {
         settings.insert("hdb.expected_authority_epoch".to_string(), SettingValue::Integer(0));
         settings.insert("hdb.expected_shard_map_version".to_string(), SettingValue::Integer(0));
         settings.insert("hdb.reference_broadcast".to_string(), SettingValue::Boolean(false));
+        settings.insert("plpgsql.trace".to_string(), SettingValue::String("off".to_string()));
 
         Self {
             settings: Arc::new(RwLock::new(settings)),
@@ -524,6 +526,26 @@ impl SessionSettings {
                         "parameter \"row_security\" requires a Boolean value, not \"{}\"",
                         value.as_string()
                     )));
+                }
+            }
+            "plpgsql.trace" => {
+                let valid = match value {
+                    SettingValue::Boolean(_) => true,
+                    SettingValue::Integer(i) => matches!(i, 0..=2),
+                    SettingValue::String(s) => matches!(
+                        s.trim().to_ascii_lowercase().as_str(),
+                        "off" | "false" | "0" | "calls" | "on" | "true" | "1" | "all" | "statements"
+                    ),
+                    _ => false,
+                };
+                if !valid {
+                    return Err(Error::sql_state(
+                        "22023",
+                        format!(
+                            "invalid value for parameter \"plpgsql.trace\": \"{}\" (expected 'off', 'calls', or 'all')",
+                            value.as_string()
+                        ),
+                    ));
                 }
             }
             "hdb.allow_foreign_slots" | "hdb.reference_broadcast" => {

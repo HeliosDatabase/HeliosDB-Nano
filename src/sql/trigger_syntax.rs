@@ -338,8 +338,9 @@ fn compound_begin_depth(toks: &[Tok<'_>], from: usize) -> i32 {
             }
         } else if tok.is_word("END") {
             let next = toks.get(k + 1);
-            let closes_loop_or_if =
-                next.is_some_and(|n| n.is_word("IF") || n.is_word("WHILE") || n.is_word("LOOP") || n.is_word("REPEAT"));
+            let closes_loop_or_if = next.is_some_and(|n| {
+                n.is_word("IF") || n.is_word("WHILE") || n.is_word("LOOP") || n.is_word("REPEAT") || n.is_word("FOR")
+            });
             if !closes_loop_or_if {
                 depth -= 1;
             }
@@ -706,17 +707,23 @@ pub(crate) fn preprocess(sql: &str) -> Result<Cow<'_, str>> {
             return Ok(Cow::Borrowed(sql));
         }
         k += 1;
-        let Some(mut name_tok) = toks.get(k).filter(|t| t.is_name()) else {
+        let Some(first_tok) = toks.get(k).filter(|t| t.is_name()) else {
             return Ok(Cow::Borrowed(sql));
         };
+        let mut name_parts = vec![name_of(first_tok)];
         k += 1;
         while toks.get(k).is_some_and(|t| t.is_punct('.')) {
             let Some(next) = toks.get(k + 1).filter(|t| t.is_name()) else {
                 return Ok(Cow::Borrowed(sql));
             };
-            name_tok = next;
+            name_parts.push(name_of(next));
             k += 2;
         }
+        let fn_qualified = match name_parts.as_slice() {
+            [only] => only.clone(),
+            [schema, bare] if schema == "public" || schema == "pg_catalog" => bare.clone(),
+            _ => name_parts.join("."),
+        };
         let mut args = Vec::new();
         if toks.get(k).is_some_and(|t| t.is_punct('(')) {
             k += 1;
@@ -748,7 +755,7 @@ pub(crate) fn preprocess(sql: &str) -> Result<Cow<'_, str>> {
             return Ok(Cow::Borrowed(sql));
         }
         let target = TriggerTarget {
-            function: name_of(name_tok),
+            function: fn_qualified,
             args,
             or_replace: shape.or_replace,
             if_not_exists: shape.if_not_exists.is_some(),

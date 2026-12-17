@@ -215,19 +215,12 @@ impl TriggerDefinition {
 
     /// Check if this trigger is deferrable
     pub fn is_deferrable(&self) -> bool {
-        // Constraint triggers are always deferrable
-        self.trigger_type == TriggerType::Constraint || self.characteristics.deferrable
+        self.characteristics.deferrable || self.characteristics.initially_deferred
     }
 
     /// Check if this trigger is initially deferred
     pub fn is_initially_deferred(&self) -> bool {
-        // Constraint triggers are always initially deferred unless explicitly set otherwise
-        if self.trigger_type == TriggerType::Constraint {
-            // If not explicitly set to immediate, default to deferred
-            !self.characteristics.initially_deferred || self.characteristics.deferrable
-        } else {
-            self.characteristics.initially_deferred
-        }
+        self.characteristics.initially_deferred
     }
 
     /// Check if this is a constraint trigger

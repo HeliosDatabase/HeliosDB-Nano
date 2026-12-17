@@ -252,6 +252,7 @@ pub mod cli_dev_doctor; // Developer doctor, microbench, and dev quickstart help
 pub mod compute;
 pub mod crypto;
 pub mod ddl_txn;
+pub(crate) mod event_triggers;
 mod fast_projected_select;
 mod fk_update;
 pub mod generated_columns; // GENERATED ALWAYS AS (expr) STORED
@@ -717,6 +718,53 @@ thread_local! {
     /// branch — the autocommit path, which is every measured working `CALL`, never
     /// touches it.
     static GLOBAL_TXN_LOCK_HELD: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Active rotatable statement-scoped transaction for top-level autocommit `CALL` / `DO`
+    /// executing intra-routine `COMMIT`/`ROLLBACK` boundaries.
+    static ACTIVE_CALL_TXN: std::cell::RefCell<Option<ActiveCallTxn>> = const { std::cell::RefCell::new(None) };
+}
+
+struct ActiveCallTxn {
+    engine_id: u64,
+    txn: storage::Transaction,
+    undo_slot: RaiiArtUndoSlot,
+    wal_capture: Option<storage::StatementWalCaptureGuard>,
+}
+
+struct CallTxnRotator {
+    engine_id: u64,
+    prev: Option<ActiveCallTxn>,
+    armed: bool,
+}
+
+impl CallTxnRotator {
+    fn finish(mut self, db: &EmbeddedDatabase, commit: bool) -> Result<()> {
+        self.armed = false;
+        let current = ACTIVE_CALL_TXN.with(|slot| std::mem::replace(&mut *slot.borrow_mut(), self.prev.take()));
+        match current {
+            Some(batch) if batch.engine_id == self.engine_id => db.settle_active_call_txn(batch, commit),
+            Some(other) => {
+                ACTIVE_CALL_TXN.with(|slot| {
+                    *slot.borrow_mut() = Some(other);
+                });
+                Ok(())
+            }
+            None => Ok(()),
+        }
+    }
+}
+
+impl Drop for CallTxnRotator {
+    fn drop(&mut self) {
+        if self.armed {
+            ACTIVE_CALL_TXN.with(|slot| {
+                *slot.borrow_mut() = self.prev.take();
+            });
+        }
+    }
+}
+
+thread_local! {
+    static IN_EVENT_TRIGGER_DDL_WRAP: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
     /// sprinter d03de7fc3b22: true while a CLIENT statement already charged
     /// against the active tenant's `max_qps` is running on this thread.
     ///
@@ -2271,6 +2319,8 @@ impl Drop for EmbeddedDatabase {
 
             self.plan_cache.clear();
             self.parse_cache.clear();
+            event_triggers::unregister_engine(self.storage.instance_id());
+            trigger_runtime::unregister_deferred_engine(self.storage.instance_id());
         }
 
         tracing::debug!("EmbeddedDatabase dropped, resources cleaned up");
@@ -3283,7 +3333,9 @@ impl EmbeddedDatabase {
 
     #[inline]
     fn shared_sql_cache_bypassed(&self) -> bool {
-        self.current_schema_is_set() || !sql::params::null_ordering_is_postgres()
+        self.current_schema_is_set()
+            || !sql::params::null_ordering_is_postgres()
+            || trigger_runtime::transition_tables_active()
     }
 
     /// Update the embedded session's current schema and the hot-path atomic
@@ -4910,6 +4962,7 @@ impl EmbeddedDatabase {
             return self.execute_for_session(session_id, sql).map(|_| ());
         }
         let _standby = self.admit_on_physical_standby(sql)?;
+
         let _qps = self.charge_tenant_query_for_session(session_id)?;
         let _guard = self.session_statement_guard(session_id, sql)?;
         self.privilege_precheck_on_search_path(session_id, sql)?;
@@ -4960,6 +5013,7 @@ impl EmbeddedDatabase {
             return Ok(None);
         }
         let _standby = self.admit_on_physical_standby(sql)?;
+
         let _qps = self.charge_tenant_query_for_session(session_id)?;
         let _guard = self.session_statement_guard(session_id, sql)?;
         self.privilege_precheck_on_search_path(session_id, sql)?;
@@ -7108,7 +7162,7 @@ impl EmbeddedDatabase {
     /// v07.3: the notices the engine queued on `session_id`'s backend for the
     /// statement that just ran (empty, after one relaxed load, when nothing
     /// anywhere is queued).
-    pub(crate) fn take_statement_notices(&self, session_id: crate::session::SessionId) -> Vec<SessionNotice> {
+    pub fn take_statement_notices(&self, session_id: crate::session::SessionId) -> Vec<SessionNotice> {
         if !crate::session::scoped::statement_notices_pending() {
             return Vec::new();
         }
@@ -7119,6 +7173,11 @@ impl EmbeddedDatabase {
             }
             Err(_) => Vec::new(),
         }
+    }
+
+    /// Drain notices queued on the default embedded backend handle.
+    pub fn take_embedded_notices(&self) -> Vec<SessionNotice> {
+        self.embedded_scoped.take_notices()
     }
 
     /// Every pre-parse utility interceptor of [`execute`](Self::execute), in
@@ -7177,6 +7236,9 @@ impl EmbeddedDatabase {
         // `SET CONSTRAINTS … DEFERRED|IMMEDIATE` — arm/disarm transaction-scoped
         // FK deferral (sqlparser has no grammar for it; a no-op before).
         if let Some(count) = self.try_handle_set_constraints(sql)? {
+            return Ok(Some(count));
+        }
+        if let Some(count) = self.try_handle_event_trigger_ddl(sql)? {
             return Ok(Some(count));
         }
 
@@ -7634,7 +7696,8 @@ impl EmbeddedDatabase {
                 return Err(Error::query_execution("SET CONSTRAINTS requires DEFERRED or IMMEDIATE"));
             };
             let selection = statement["SET CONSTRAINTS".len()..statement.len() - suffix.len()].trim();
-            let names = if selection.eq_ignore_ascii_case("ALL") {
+            let is_all = selection.eq_ignore_ascii_case("ALL");
+            let names = if is_all {
                 Vec::new()
             } else {
                 if !named_public_only {
@@ -7668,8 +7731,9 @@ impl EmbeddedDatabase {
                     })
                     .collect();
                 let mut selected = Vec::new();
+                let mut matched_any_trigger = false;
                 for name in &names {
-                    let mut matched = false;
+                    let mut matched_fk = false;
                     for table in self.storage.catalog().list_tables()? {
                         // Public tables have bare catalog keys; other schemas
                         // must never inherit an identically named FK override.
@@ -7678,7 +7742,7 @@ impl EmbeddedDatabase {
                         }
                         for fk in self.storage.catalog().load_table_constraints(&table)?.foreign_keys {
                             if &fk.name == name {
-                                matched = true;
+                                matched_fk = true;
                                 if !fk.deferrable {
                                     return Err(Error::constraint_violation(format!(
                                         "Foreign key constraint '{name}' is not deferrable"
@@ -7688,19 +7752,32 @@ impl EmbeddedDatabase {
                             }
                         }
                     }
-                    if !matched {
+                    let matched_trig = trigger_runtime::apply_set_constraints_for_triggers(
+                        self,
+                        txn,
+                        std::slice::from_ref(name),
+                        deferred,
+                    )?;
+                    if matched_trig > 0 {
+                        matched_any_trigger = true;
+                    }
+                    if !matched_fk && matched_trig == 0 {
                         return Err(Error::query_execution(format!(
-                            "SET CONSTRAINTS name '{name}' does not identify a supported foreign key"
+                            "SET CONSTRAINTS name '{name}' does not identify a supported constraint"
                         )));
                     }
                 }
+                let _ = matched_any_trigger;
                 selected.sort_unstable();
                 selected.dedup();
                 selected
             };
+            if is_all {
+                let _ = trigger_runtime::apply_set_constraints_for_triggers(self, txn, &[], deferred)?;
+            }
             // Outside a transaction SET CONSTRAINTS affects no future transaction.
             if let Some(txn) = txn {
-                if !deferred {
+                if !deferred && (!names.is_empty() || is_all) {
                     if let Err(error) = txn.validate_parent_fk_checks_named(&names) {
                         txn.mark_sql_aborted();
                         return Err(error);
@@ -9108,6 +9185,9 @@ impl EmbeddedDatabase {
         if name == sql::trigger_exec::TRIGGER_ADMIN_PROCEDURE {
             return self.execute_trigger_admin(args).map(|c| (c, Vec::new()));
         }
+        if name == sql::functions::ROUTINE_ADMIN_PROCEDURE {
+            return self.execute_routine_admin(args).map(|c| (c, Vec::new()));
+        }
         storage::layout_epochs::note_side_effect("a procedure body ran");
         let schema = std::sync::Arc::new(Schema { columns: vec![] });
         let evaluator = sql::Evaluator::with_parameters(schema, params.to_vec());
@@ -9117,20 +9197,44 @@ impl EmbeddedDatabase {
             .map(|expr| evaluator.evaluate(expr, &Tuple::new(vec![])))
             .collect::<Result<Vec<_>>>()?;
 
-        let meta = self
-            .function_registry
-            .get_procedure_with_meta(name)
-            .map(|(_, m)| m)
-            .unwrap_or_default();
+        let proc_and_meta = self.function_registry.resolve_procedure_for_args(name, &arg_values)?;
+        let should_rotate = txn.is_statement_scoped()
+            && !sql::procedural::runtime::is_txn_control_forbidden()
+            && !self.has_active_call_txn()
+            && proc_and_meta.as_ref().is_some_and(|(p, _)| {
+                if p.language.eq_ignore_ascii_case("plpgsql") {
+                    sql::routine_cache::parsed_block(&p.body)
+                        .is_ok_and(|b| sql::procedural::meta::block_may_perform_txn_control(&b))
+                } else {
+                    let raw = sql::procedural::meta::unpack_body(&p.body).0;
+                    let upper = raw.to_ascii_uppercase();
+                    upper.contains("COMMIT") || upper.contains("ROLLBACK") || upper.contains("CALL")
+                }
+            });
+        let meta = proc_and_meta.map(|(_, m)| m).unwrap_or_default();
+        let rotator = should_rotate
+            .then(|| self.enter_call_txn_rotator())
+            .transpose()?;
 
         let max_depth = self.config.session.udf_max_call_depth;
-        let outs = sql::udf_bridge::with_procedure_depth(name, max_depth, || {
+        let call_res = sql::udf_bridge::with_procedure_depth(name, max_depth, || {
             sql::udf_bridge::run_under_routine_scope(name, &meta, false, || {
                 let sql_executor = |body_sql: &str| self.execute_routine_body_in_transaction(body_sql, txn);
                 self.function_registry
                     .execute_procedure_with_outs(name, &arg_values, sql_executor)
             })
-        })?;
+        });
+        let outs = match (call_res, rotator) {
+            (Ok(outs), Some(rot)) => {
+                rot.finish(self, true)?;
+                outs
+            }
+            (Err(err), Some(rot)) => {
+                let _ = rot.finish(self, false);
+                return Err(err);
+            }
+            (res, None) => res?,
+        };
 
         if outs.is_empty() {
             Ok((0, Vec::new()))
@@ -9186,9 +9290,198 @@ impl EmbeddedDatabase {
         storage::layout_epochs::note_side_effect("a DO block ran");
         let block = sql::routine_cache::parsed_block(body)
             .map_err(|e| Error::sql_parse(format!("syntax error in DO block: {e}")))?;
+        let should_rotate = txn.is_statement_scoped()
+            && !sql::procedural::runtime::is_txn_control_forbidden()
+            && !self.has_active_call_txn()
+            && sql::procedural::meta::block_may_perform_txn_control(&block);
+        let rotator = should_rotate
+            .then(|| self.enter_call_txn_rotator())
+            .transpose()?;
         let sql_executor = |body_sql: &str| self.execute_routine_body_in_transaction(body_sql, txn);
-        self.function_registry.execute_anonymous_block(&block, sql_executor)?;
-        Ok(0)
+        let res = self.function_registry.execute_anonymous_block(&block, sql_executor);
+        match (res, rotator) {
+            (Ok(()), Some(rot)) => {
+                rot.finish(self, true)?;
+                Ok(0)
+            }
+            (Err(err), Some(rot)) => {
+                let _ = rot.finish(self, false);
+                Err(err)
+            }
+            (res, None) => {
+                res?;
+                Ok(0)
+            }
+        }
+    }
+
+    fn begin_call_txn_batch(&self) -> Result<ActiveCallTxn> {
+        let mut txn = self.storage.begin_autocommit_transaction()?;
+        txn.set_engine_weak(self.storage.weak_self());
+        let wal_capture = txn.begin_statement_wal_capture();
+        let undo_slot = self.claim_statement_art_undo(&txn);
+        Ok(ActiveCallTxn {
+            engine_id: self.storage.instance_id(),
+            txn,
+            undo_slot,
+            wal_capture,
+        })
+    }
+
+    fn settle_active_call_txn(&self, batch: ActiveCallTxn, commit: bool) -> Result<()> {
+        let ActiveCallTxn {
+            txn,
+            undo_slot,
+            wal_capture,
+            ..
+        } = batch;
+        let undo_txn_id = undo_slot.txn_id;
+        let census_hold = txn.write_census_hold();
+        let row_hold = txn.row_locks_hold();
+        let had_ddl = txn.existing_ddl_journal().is_some_and(|j| !j.is_empty());
+        let scoped = Some(session_scoped_state_tls().unwrap_or_else(|| std::sync::Arc::clone(&self.embedded_scoped)));
+
+        let res = if commit {
+            let validation = {
+                let _ddl_guard = txn
+                    .existing_ddl_journal()
+                    .filter(|j| !j.is_empty())
+                    .map(|j| storage::ddl_journal::bind(std::sync::Arc::clone(j)));
+                self.validate_deferred_fk_checks(Some(&txn))
+            };
+            if let Err(err) = validation {
+                {
+                    let _ddl_guard = txn
+                        .existing_ddl_journal()
+                        .filter(|j| !j.is_empty())
+                        .map(|j| storage::ddl_journal::bind(std::sync::Arc::clone(j)));
+                    self.rollback_art_undo_for(undo_txn_id);
+                }
+                let _ = txn.rollback();
+                if had_ddl {
+                    self.invalidate_plan_cache();
+                    self.storage.refresh_inherits_and_rules_flags();
+                }
+                drop(wal_capture);
+                drop(undo_slot);
+                drop(census_hold);
+                drop(row_hold);
+                self.clear_deferred_fk_checks();
+                if let Some(ref sc) = scoped {
+                    sc.cursors().at_transaction_end(false);
+                }
+                self.invalidate_result_cache();
+                return Err(err);
+            }
+            let committed = self.commit_owned_statement(txn, undo_txn_id);
+            if had_ddl {
+                self.invalidate_plan_cache();
+                self.storage.refresh_inherits_and_rules_flags();
+            }
+            let _ = self.take_raii_art_undo(undo_txn_id);
+            drop(wal_capture);
+            drop(undo_slot);
+            drop(census_hold);
+            drop(row_hold);
+            self.clear_deferred_fk_checks();
+            let ok = committed.is_ok();
+            if let Some(ref sc) = scoped {
+                sc.cursors().at_transaction_end(ok);
+            }
+            if ok {
+                self.storage.increment_lsn();
+            }
+            committed
+        } else {
+            {
+                let _ddl_guard = txn
+                    .existing_ddl_journal()
+                    .filter(|j| !j.is_empty())
+                    .map(|j| storage::ddl_journal::bind(std::sync::Arc::clone(j)));
+                self.rollback_art_undo_for(undo_txn_id);
+            }
+            let _ = txn.rollback();
+            if had_ddl {
+                self.invalidate_plan_cache();
+                self.storage.refresh_inherits_and_rules_flags();
+            }
+            drop(wal_capture);
+            drop(undo_slot);
+            drop(census_hold);
+            drop(row_hold);
+            self.clear_deferred_fk_checks();
+            if let Some(ref sc) = scoped {
+                sc.cursors().at_transaction_end(false);
+            }
+            Ok(())
+        };
+        self.invalidate_result_cache();
+        res
+    }
+
+    fn has_active_call_txn(&self) -> bool {
+        let engine_id = self.storage.instance_id();
+        ACTIVE_CALL_TXN.with(|slot| slot.borrow().as_ref().is_some_and(|a| a.engine_id == engine_id))
+    }
+
+    fn enter_call_txn_rotator(&self) -> Result<CallTxnRotator> {
+        let batch = self.begin_call_txn_batch()?;
+        let prev = ACTIVE_CALL_TXN.with(|slot| slot.borrow_mut().replace(batch));
+        Ok(CallTxnRotator {
+            engine_id: self.storage.instance_id(),
+            prev,
+            armed: true,
+        })
+    }
+
+    pub(crate) fn rotate_active_call_txn(
+        &self,
+        ctrl: sql::procedural::meta::RoutineTxnControl,
+    ) -> Result<bool> {
+        let engine_id = self.storage.instance_id();
+        let current = ACTIVE_CALL_TXN.with(|slot| {
+            let mut guard = slot.borrow_mut();
+            if guard.as_ref().is_some_and(|a| a.engine_id == engine_id) {
+                guard.take()
+            } else {
+                None
+            }
+        });
+        let Some(batch) = current else {
+            return Ok(false);
+        };
+        let commit = matches!(ctrl, sql::procedural::meta::RoutineTxnControl::Commit);
+        let res = self.settle_active_call_txn(batch, commit);
+        let next = self.begin_call_txn_batch()?;
+        ACTIVE_CALL_TXN.with(|slot| {
+            *slot.borrow_mut() = Some(next);
+        });
+        res?;
+        Ok(true)
+    }
+
+    pub(crate) fn with_effective_call_txn<T>(
+        &self,
+        fallback: &storage::Transaction,
+        f: impl FnOnce(&storage::Transaction) -> Result<T>,
+    ) -> Result<T> {
+        let engine_id = self.storage.instance_id();
+        let matches = ACTIVE_CALL_TXN.with(|slot| {
+            slot.borrow()
+                .as_ref()
+                .is_some_and(|a| a.engine_id == engine_id)
+        });
+        if !matches {
+            return f(fallback);
+        }
+        ACTIVE_CALL_TXN.with(|slot| {
+            let guard = slot.borrow();
+            let Some(active) = guard.as_ref().filter(|a| a.engine_id == engine_id) else {
+                drop(guard);
+                return f(fallback);
+            };
+            sql::udf_bridge::with_caller_transaction(engine_id, Some(&active.txn), || f(&active.txn))
+        })
     }
 
     fn validate_copy_file_path(&self, raw: &str, to: bool) -> Result<std::path::PathBuf> {
@@ -9694,17 +9987,15 @@ impl EmbeddedDatabase {
             ddl.on_abort_engine(move |_| {
                 if is_proc {
                     if let Some(bytes) = prev_bytes {
-                        if let Ok(mut proc_def) = bincode::deserialize::<sql::StoredProcedure>(&bytes) {
-                            proc_def.or_replace = true;
-                            let _ = reg.register_procedure(proc_def);
+                        if let Ok(proc_def) = bincode::deserialize::<sql::StoredProcedure>(&bytes) {
+                            let _ = reg.load_procedure_with_key(&undo_name, proc_def);
                         }
                     } else {
                         let _ = reg.drop_procedure(&undo_name, true);
                     }
                 } else if let Some(bytes) = prev_bytes {
-                    if let Ok(mut func_def) = bincode::deserialize::<sql::StoredFunction>(&bytes) {
-                        func_def.or_replace = true;
-                        let _ = reg.register_function(func_def);
+                    if let Ok(func_def) = bincode::deserialize::<sql::StoredFunction>(&bytes) {
+                        let _ = reg.load_function_with_key(&undo_name, func_def);
                     }
                 } else {
                     let _ = reg.drop_function(&undo_name, true);
@@ -9766,6 +10057,23 @@ impl EmbeddedDatabase {
         Ok(())
     }
 
+    fn canonical_routine_create_name(&self, name: &str) -> String {
+        let stripped = name
+            .strip_prefix("public.")
+            .or_else(|| name.strip_prefix("pg_catalog."))
+            .unwrap_or(name);
+        if stripped.contains('.') {
+            return stripped.to_string();
+        }
+        if let Some(cur) = self.current_schema() {
+            let low = cur.to_ascii_lowercase();
+            if low != "public" && low != "pg_catalog" {
+                return format!("{low}.{stripped}");
+            }
+        }
+        stripped.to_string()
+    }
+
     /// `CREATE [OR REPLACE] FUNCTION` — register in the process registry, WAL-log
     /// for replication, and write the durable definition so the function
     /// survives a restart. Returns 0 (DDL affects no rows), matching the text
@@ -9780,6 +10088,7 @@ impl EmbeddedDatabase {
         language: &str,
         volatility: &Option<String>,
     ) -> Result<u64> {
+        let name = &self.canonical_routine_create_name(name);
         sql::routine_check::validate_routine_body("Function", name, language, body, true)?;
         if language.eq_ignore_ascii_case("plpgsql") && sql::params::check_function_bodies_enabled() {
             let (_, meta) = sql::procedural::meta::unpack_body(body);
@@ -9806,17 +10115,18 @@ impl EmbeddedDatabase {
             .map_err(|e| Error::internal(format!("Failed to serialize function '{}': {}", name, e)))?;
 
         let edit = self.function_registry.begin_function_create(stored_func)?;
-        let before = self.routine_ddl_image(Self::FUNCTION_META_PREFIX, name)?;
-        let key = Self::routine_meta_key(Self::FUNCTION_META_PREFIX, name);
+        let storage_key = edit.target_key().to_string();
+        let before = self.routine_ddl_image(Self::FUNCTION_META_PREFIX, &storage_key)?;
+        let key = Self::routine_meta_key(Self::FUNCTION_META_PREFIX, &storage_key);
         let mut ddl = storage::DdlBatch::new(&self.storage);
         self.stage_routine_alias_deletions(Self::FUNCTION_META_PREFIX, &before, Some(&key), false, &mut ddl)?;
         ddl.put(&key, &definition)?;
         let after = std::collections::BTreeMap::from([(key, definition.clone())]);
         ddl.log(storage::WalOperation::CreateFunction {
-            name: name.to_string(),
+            name: storage_key.clone(),
             definition,
         });
-        self.commit_routine_ddl(edit, Self::FUNCTION_META_PREFIX, name, before, after, ddl)
+        self.commit_routine_ddl(edit, Self::FUNCTION_META_PREFIX, &storage_key, before, after, ddl)
     }
 
     /// `CREATE [OR REPLACE] PROCEDURE`. See
@@ -9831,6 +10141,7 @@ impl EmbeddedDatabase {
         body: &str,
         language: &str,
     ) -> Result<u64> {
+        let name = &self.canonical_routine_create_name(name);
         sql::routine_check::validate_routine_body("Procedure", name, language, body, false)?;
         let stored_proc = sql::StoredProcedure {
             name: name.to_string(),
@@ -9845,17 +10156,18 @@ impl EmbeddedDatabase {
             .map_err(|e| Error::internal(format!("Failed to serialize procedure '{}': {}", name, e)))?;
 
         let edit = self.function_registry.begin_procedure_create(stored_proc)?;
-        let before = self.routine_ddl_image(Self::PROCEDURE_META_PREFIX, name)?;
-        let key = Self::routine_meta_key(Self::PROCEDURE_META_PREFIX, name);
+        let storage_key = edit.target_key().to_string();
+        let before = self.routine_ddl_image(Self::PROCEDURE_META_PREFIX, &storage_key)?;
+        let key = Self::routine_meta_key(Self::PROCEDURE_META_PREFIX, &storage_key);
         let mut ddl = storage::DdlBatch::new(&self.storage);
         self.stage_routine_alias_deletions(Self::PROCEDURE_META_PREFIX, &before, Some(&key), true, &mut ddl)?;
         ddl.put(&key, &definition)?;
         let after = std::collections::BTreeMap::from([(key, definition.clone())]);
         ddl.log(storage::WalOperation::CreateProcedure {
-            name: name.to_string(),
+            name: storage_key.clone(),
             definition,
         });
-        self.commit_routine_ddl(edit, Self::PROCEDURE_META_PREFIX, name, before, after, ddl)
+        self.commit_routine_ddl(edit, Self::PROCEDURE_META_PREFIX, &storage_key, before, after, ddl)
     }
 
     /// DROP owns the same map through the same-group removal of every spelling.
@@ -9863,24 +10175,30 @@ impl EmbeddedDatabase {
         // A function a trigger runs is not dropped without CASCADE.
         let name = &self.admit_drop_function(name)?;
         let edit = self.function_registry.begin_function_drop(name, if_exists)?;
-        let before = self.routine_ddl_image(Self::FUNCTION_META_PREFIX, name)?;
+        let storage_key = edit.target_key().to_string();
+        let before = self.routine_ddl_image(Self::FUNCTION_META_PREFIX, &storage_key)?;
         let mut ddl = storage::DdlBatch::new(&self.storage);
         self.stage_routine_alias_deletions(Self::FUNCTION_META_PREFIX, &before, None, false, &mut ddl)?;
         if before.is_empty() {
-            ddl.log(storage::WalOperation::DropFunction { name: name.to_string() });
+            ddl.log(storage::WalOperation::DropFunction {
+                name: storage_key.clone(),
+            });
         }
-        self.commit_routine_ddl(edit, Self::FUNCTION_META_PREFIX, name, before, Default::default(), ddl)
+        self.commit_routine_ddl(edit, Self::FUNCTION_META_PREFIX, &storage_key, before, Default::default(), ddl)
     }
 
     fn execute_drop_procedure_plan(&self, name: &str, if_exists: bool) -> Result<u64> {
         let edit = self.function_registry.begin_procedure_drop(name, if_exists)?;
-        let before = self.routine_ddl_image(Self::PROCEDURE_META_PREFIX, name)?;
+        let storage_key = edit.target_key().to_string();
+        let before = self.routine_ddl_image(Self::PROCEDURE_META_PREFIX, &storage_key)?;
         let mut ddl = storage::DdlBatch::new(&self.storage);
         self.stage_routine_alias_deletions(Self::PROCEDURE_META_PREFIX, &before, None, true, &mut ddl)?;
         if before.is_empty() {
-            ddl.log(storage::WalOperation::DropProcedure { name: name.to_string() });
+            ddl.log(storage::WalOperation::DropProcedure {
+                name: storage_key.clone(),
+            });
         }
-        self.commit_routine_ddl(edit, Self::PROCEDURE_META_PREFIX, name, before, Default::default(), ddl)
+        self.commit_routine_ddl(edit, Self::PROCEDURE_META_PREFIX, &storage_key, before, Default::default(), ddl)
     }
 
     // ---- Trigger DDL, shared by BOTH executor families ----
@@ -10077,9 +10395,17 @@ impl EmbeddedDatabase {
         let Some(table_name) = &self.trigger_drop_table(name, table_name, if_exists)? else {
             return Ok(0);
         };
-        let Some(tbl) = table_name.as_ref() else {
+        let Some(tbl_raw) = table_name.as_ref() else {
             return Err(Error::query_execution("DROP TRIGGER requires ON <table_name> clause"));
         };
+        let resolved_tbl = if self.trigger_registry.get_trigger(tbl_raw, name)?.is_some() {
+            tbl_raw.clone()
+        } else {
+            self.resolve_table_or_view_schema(tbl_raw)
+                .map(|(k, _, _)| k)
+                .unwrap_or_else(|_| tbl_raw.clone())
+        };
+        let tbl = &resolved_tbl;
 
         let existing = self.trigger_registry.get_trigger(tbl, name)?;
         if existing.is_none() && !if_exists {
@@ -10745,10 +11071,177 @@ impl EmbeddedDatabase {
         self.load_trigger_exec_records();
     }
 
+    pub(crate) fn embedded_scoped_arc(&self) -> std::sync::Arc<crate::session::scoped::SessionScopedState> {
+        std::sync::Arc::clone(&self.embedded_scoped)
+    }
+
+    fn try_handle_event_trigger_ddl(&self, sql: &str) -> Result<Option<u64>> {
+        let Some(ddl) = event_triggers::try_parse_event_trigger_ddl(sql)? else {
+            return Ok(None);
+        };
+        match ddl {
+            event_triggers::EventTriggerDdl::Create {
+                name,
+                event,
+                tags,
+                function_name,
+            } => {
+                let stored = self
+                    .function_registry
+                    .get_function(&function_name)
+                    .ok_or_else(|| Error::sql_state("42883", format!("function {function_name}() does not exist")))?;
+                if !stored.params.is_empty() {
+                    return Err(Error::sql_state(
+                        "42P17",
+                        format!("event trigger function \"{function_name}\" must not take arguments"),
+                    ));
+                }
+                event_triggers::create_event_trigger(
+                    &self.storage,
+                    event_triggers::EventTriggerDef {
+                        name,
+                        event,
+                        tags,
+                        function_name,
+                        enabled: true,
+                        owner: "postgres".to_string(),
+                    },
+                )?;
+                self.invalidate_plan_cache();
+                Ok(Some(0))
+            }
+            event_triggers::EventTriggerDdl::Drop { name, if_exists } => {
+                event_triggers::drop_event_trigger(&self.storage, &name, if_exists)?;
+                self.invalidate_plan_cache();
+                Ok(Some(0))
+            }
+            alter @ (event_triggers::EventTriggerDdl::AlterEnable { .. }
+            | event_triggers::EventTriggerDdl::AlterRename { .. }
+            | event_triggers::EventTriggerDdl::AlterOwner { .. }) => {
+                event_triggers::alter_event_trigger(&self.storage, &alter)?;
+                self.invalidate_plan_cache();
+                Ok(Some(0))
+            }
+        }
+    }
+
+    fn fire_event_triggers_for_tag(
+        &self,
+        event: &str,
+        tag: &str,
+        active_txn: Option<&storage::Transaction>,
+    ) -> Result<()> {
+        if !event_triggers::has_active_event_triggers() {
+            return Ok(());
+        }
+        let triggers = event_triggers::matching_triggers(self.storage.instance_id(), event, tag);
+        if triggers.is_empty() {
+            return Ok(());
+        }
+        for trig in triggers {
+            let fn_sql = format!("SELECT {}()", trig.function_name);
+            let _ev = event_triggers::enter_event_trigger_scope(event, tag);
+            let _forbid_txn = sql::procedural::runtime::forbid_txn_control();
+            if let Some(txn) = active_txn {
+                self.query_in_transaction(&fn_sql, txn)?;
+            } else {
+                let global = (!crate::GLOBAL_TXN_LOCK_HELD.with(|h| h.get()))
+                    .then(|| self.lock_owned_global_txn())
+                    .flatten();
+                if let Some(txn) = global.as_ref().and_then(|g| g.as_ref()) {
+                    let _slot = GlobalTxnLockMarker::set();
+                    self.query_in_transaction(&fn_sql, txn)?;
+                } else {
+                    self.query(&fn_sql, &[])?;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn maybe_with_event_triggers<T>(
+        &self,
+        sql: &str,
+        active_txn: Option<&storage::Transaction>,
+        run: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        if !event_triggers::has_active_event_triggers() || IN_EVENT_TRIGGER_DDL_WRAP.with(|c| c.get()) {
+            return run();
+        }
+        let Some(tag) = event_triggers::classify_ddl_tag(sql) else {
+            return run();
+        };
+        struct WrapGuard(bool);
+        impl Drop for WrapGuard {
+            fn drop(&mut self) {
+                IN_EVENT_TRIGGER_DDL_WRAP.with(|c| c.set(self.0));
+            }
+        }
+        let _wrap = WrapGuard(IN_EVENT_TRIGGER_DDL_WRAP.with(|c| c.replace(true)));
+        self.fire_event_triggers_for_tag("ddl_command_start", tag, active_txn)?;
+        let out = run()?;
+        if tag.starts_with("DROP ") {
+            self.fire_event_triggers_for_tag("sql_drop", tag, active_txn)?;
+        }
+        self.fire_event_triggers_for_tag("ddl_command_end", tag, active_txn)?;
+        Ok(out)
+    }
+
+    fn try_handle_view_instead_of_dml(
+        &self,
+        plan: &sql::LogicalPlan,
+        params: &[Value],
+        txn_opt: Option<&storage::Transaction>,
+    ) -> Result<Option<(u64, Vec<Tuple>)>> {
+        let table_name = match plan {
+            sql::LogicalPlan::Insert { table_name, .. }
+            | sql::LogicalPlan::InsertSelect { table_name, .. }
+            | sql::LogicalPlan::Update { table_name, .. }
+            | sql::LogicalPlan::Delete { table_name, .. } => table_name.as_str(),
+            _ => return Ok(None),
+        };
+        if self.storage.catalog().table_exists(table_name).unwrap_or(false) {
+            return Ok(None);
+        }
+        let Ok((_, _, true)) = self.resolve_table_or_view_schema(table_name) else {
+            return Ok(None);
+        };
+        let (affected, returning) = if let Some(txn) = txn_opt {
+            self.execute_view_instead_of_dml(plan, params, txn)?
+        } else {
+            let global = (!crate::GLOBAL_TXN_LOCK_HELD.with(|h| h.get()))
+                .then(|| self.lock_owned_global_txn())
+                .flatten();
+            if let Some(txn) = global.as_ref().and_then(|g| g.as_ref()) {
+                let _slot = GlobalTxnLockMarker::set();
+                self.execute_view_instead_of_dml(plan, params, txn)?
+            } else {
+                let mut auto_txn = self.storage.begin_autocommit_transaction()?;
+                auto_txn.set_engine_weak(self.storage.weak_self());
+                let res = self.execute_view_instead_of_dml(plan, params, &auto_txn);
+                match res {
+                    Ok(out) => {
+                        auto_txn.commit()?;
+                        out
+                    }
+                    Err(e) => {
+                        let _ = auto_txn.rollback();
+                        return Err(e);
+                    }
+                }
+            }
+        };
+        Ok(Some((
+            affected,
+            returning.map(|(_, rows)| rows).unwrap_or_default(),
+        )))
+    }
+
     /// Open-time trigger installation. Chained after `install_routine_runtime`
     /// at every construction site.
     fn install_trigger_runtime(self) -> Result<Self> {
         self.load_persisted_triggers();
+        let _ = event_triggers::hydrate_for_engine(&self.storage);
         // Spec R5.1: the last step of every writable open. The writes of the open
         // itself (recovery, index rebuilds, a pending merge's finish) ran before any
         // statement could, so the writer-lock detector starts here.
@@ -10924,11 +11417,11 @@ impl EmbeddedDatabase {
         if procedures {
             let procedure: sql::StoredProcedure = bincode::deserialize(blob)
                 .map_err(|e| Error::storage(format!("persisted procedure '{name}' is unreadable: {e}")))?;
-            self.function_registry.load_procedure(procedure)
+            self.function_registry.load_procedure_with_key(name, procedure)
         } else {
             let function: sql::StoredFunction = bincode::deserialize(blob)
                 .map_err(|e| Error::storage(format!("persisted function '{name}' is unreadable: {e}")))?;
-            self.function_registry.load_function(function)
+            self.function_registry.load_function_with_key(name, function)
         }
     }
 
@@ -11118,13 +11611,20 @@ impl EmbeddedDatabase {
             }
             match bincode::deserialize::<sql::StoredFunction>(&blob) {
                 Ok(func) => {
-                    if strict && name.to_lowercase() != func.name.to_lowercase() {
+                    let key_base = name.split_once("@@").map(|(b, _)| b).unwrap_or(&name).to_lowercase();
+                    let def_base = func
+                        .name
+                        .split_once("@@")
+                        .map(|(b, _)| b)
+                        .unwrap_or(&func.name)
+                        .to_lowercase();
+                    if strict && key_base != def_base {
                         return Err(Error::storage(format!(
                             "physical snapshot function key '{name}' disagrees with definition '{}'",
                             func.name
                         )));
                     }
-                    if let Err(e) = self.function_registry.load_function(func) {
+                    if let Err(e) = self.function_registry.load_function_with_key(&name, func) {
                         if strict {
                             return Err(Error::storage(format!(
                                 "physical snapshot function '{name}' failed to load: {e}"
@@ -11152,13 +11652,20 @@ impl EmbeddedDatabase {
             }
             match bincode::deserialize::<sql::StoredProcedure>(&blob) {
                 Ok(proc) => {
-                    if strict && name.to_lowercase() != proc.name.to_lowercase() {
+                    let key_base = name.split_once("@@").map(|(b, _)| b).unwrap_or(&name).to_lowercase();
+                    let def_base = proc
+                        .name
+                        .split_once("@@")
+                        .map(|(b, _)| b)
+                        .unwrap_or(&proc.name)
+                        .to_lowercase();
+                    if strict && key_base != def_base {
                         return Err(Error::storage(format!(
                             "physical snapshot procedure key '{name}' disagrees with definition '{}'",
                             proc.name
                         )));
                     }
-                    if let Err(e) = self.function_registry.load_procedure(proc) {
+                    if let Err(e) = self.function_registry.load_procedure_with_key(&name, proc) {
                         if strict {
                             return Err(Error::storage(format!(
                                 "physical snapshot procedure '{name}' failed to load: {e}"
@@ -11873,6 +12380,70 @@ impl EmbeddedDatabase {
 
         // Spec R1 §4: the standbys' acknowledgement last, after the publication.
         ddl.commit()?.wait_replicated();
+        if let Some(raw_sql) = partition_sql {
+            let needs_comp_check = columns.iter().any(|c| {
+                c.data_type == DataType::Text
+                    || matches!(&c.data_type, DataType::Array(inner) if **inner == DataType::Text)
+            });
+            if needs_comp_check {
+                if let Ok(stmt) = sql::Parser::new().parse_one(raw_sql) {
+                    if let sqlparser::ast::Statement::CreateTable(ct) = stmt {
+                        let mut comp_cols: Vec<(String, String)> = Vec::new();
+                        for col_def in &ct.columns {
+                            let base_custom = match &col_def.data_type {
+                                sqlparser::ast::DataType::Custom(tname, mods) if mods.is_empty() => {
+                                    Some(tname.to_string())
+                                }
+                                sqlparser::ast::DataType::Array(
+                                    sqlparser::ast::ArrayElemTypeDef::SquareBracket(inner, _)
+                                    | sqlparser::ast::ArrayElemTypeDef::AngleBracket(inner)
+                                    | sqlparser::ast::ArrayElemTypeDef::Parenthesis(inner),
+                                ) => match inner.as_ref() {
+                                    sqlparser::ast::DataType::Custom(tname, mods) if mods.is_empty() => {
+                                        Some(tname.to_string())
+                                    }
+                                    _ => None,
+                                },
+                                _ => None,
+                            };
+                            if let Some(raw_tname) = base_custom {
+                                let cleaned = raw_tname.trim().trim_matches('"');
+                                let lookup = sql::Planner::dealias_schema(cleaned).unwrap_or_else(|| {
+                                    cleaned
+                                        .strip_prefix("public.")
+                                        .or_else(|| cleaned.strip_prefix("PUBLIC."))
+                                        .unwrap_or(cleaned)
+                                        .to_ascii_lowercase()
+                                });
+                                if sql::procedural::srf::resolve_composite_or_relation_columns(
+                                    &self.storage,
+                                    &lookup,
+                                )
+                                .is_some()
+                                {
+                                    let col_norm = if col_def.name.quote_style.is_some() {
+                                        col_def.name.value.clone()
+                                    } else {
+                                        col_def.name.value.to_ascii_lowercase()
+                                    };
+                                    comp_cols.push((col_norm, lookup));
+                                }
+                            }
+                        }
+                        if !comp_cols.is_empty() {
+                            let mut opts = catalog.get_table_options(name)?;
+                            for (col_name, comp_type) in comp_cols {
+                                opts.column_attoptions
+                                    .entry(col_name)
+                                    .or_default()
+                                    .insert("__composite_type".to_string(), comp_type);
+                            }
+                            catalog.save_table_options(name, &opts)?;
+                        }
+                    }
+                }
+            }
+        }
         if create_shard_clause.is_some() {
             crate::storage::shard_catalog::forget(&self.storage);
         }
@@ -12174,6 +12745,16 @@ impl EmbeddedDatabase {
         // parse); it stays here for the funnel's other callers, like the
         // tenant charge below.
         let _standby = self.admit_on_physical_standby(sql)?;
+        let rewritten_wco = crate::cursor::try_rewrite_where_current_of(self, sql)?;
+        let sql = rewritten_wco.as_deref().unwrap_or(sql);
+        if event_triggers::has_active_event_triggers() && !IN_EVENT_TRIGGER_DDL_WRAP.with(|c| c.get()) {
+            if event_triggers::classify_ddl_tag(sql).is_some() {
+                return self.maybe_with_event_triggers(sql, Some(txn), || {
+                    self.execute_in_transaction_inner_body(sql, txn, skip_fast_paths)
+                });
+            }
+        }
+
         // Record query for quota tracking (QPS enforcement).
         //
         // sprinter d03de7fc3b22: this used to be the ONE production caller of
@@ -12375,6 +12956,8 @@ impl EmbeddedDatabase {
             }
         } else if let Some(plan) = Self::try_parse_alter_constraint_enforcement(sql)? {
             plan
+        } else if let Some(plan) = Self::try_parse_routine_or_db_admin_ddl(sql)? {
+            plan
         } else if let Some(plan) = Self::try_plan_pg_create_procedure(sql)? {
             // PostgreSQL-style CREATE [OR REPLACE] PROCEDURE. The rule now lives
             // in a shared helper because `parameterized_plan_cached` (the PARAMS
@@ -12457,6 +13040,9 @@ impl EmbeddedDatabase {
             return Ok(count);
         }
         if let Some((count, _)) = crate::inherits_rules_exec::handle_inherits_or_rules_dml(self, &plan, &[], Some(txn))? {
+            return Ok(count);
+        }
+        if let Some((count, _)) = self.try_handle_view_instead_of_dml(&plan, &[], Some(txn))? {
             return Ok(count);
         }
 
@@ -16518,6 +17104,7 @@ impl EmbeddedDatabase {
         // Spec P1.4: a physical standby serves reads only; see
         // `admit_on_physical_standby` (the same at every entry point below).
         let _standby = self.admit_on_physical_standby(sql)?;
+
         // sprinter d03de7fc3b22: charge this CLIENT statement against the active
         // tenant's `max_qps`. Every family's entry point charges — there is no
         // funnel all of them pass through — and the returned guard makes every
@@ -16592,6 +17179,8 @@ impl EmbeddedDatabase {
         let sql: &str = &rewritten_owned;
         #[cfg(not(feature = "code-graph"))]
         let sql: &str = sql;
+        let rewritten_wco = crate::cursor::try_rewrite_where_current_of(self, sql)?;
+        let sql = rewritten_wco.as_deref().unwrap_or(sql);
         let cls = sql::classifier::classify_sql(sql);
 
         let start = std::time::Instant::now();
@@ -24806,7 +25395,8 @@ impl EmbeddedDatabase {
             | sql::LogicalPlan::Project { input, .. }
             | sql::LogicalPlan::Aggregate { input, .. }
             | sql::LogicalPlan::Sort { input, .. }
-            | sql::LogicalPlan::Limit { input, .. } => Self::is_optimizable_read_plan(input),
+            | sql::LogicalPlan::Limit { input, .. }
+            | sql::LogicalPlan::Explain { input, .. } => Self::is_optimizable_read_plan(input),
             sql::LogicalPlan::Join { left, right, .. }
             | sql::LogicalPlan::Union { left, right, .. }
             | sql::LogicalPlan::Intersect { left, right, .. }
@@ -24978,8 +25568,288 @@ impl EmbeddedDatabase {
                     sql::Parser::parse_alter_sequence(sql)?,
                 )));
             }
+            if let Some(plan) = Self::try_parse_routine_or_db_admin_ddl(sql)? {
+                return Ok(Some(plan));
+            }
         }
         Ok(None)
+    }
+
+    /// Pre-parse PostgreSQL `ALTER FUNCTION|PROCEDURE|ROUTINE ...` (`RENAME TO`,
+    /// `SET SCHEMA`, `[NO] DEPENDS ON EXTENSION`, `COST`, `ROWS`, `SET`/`RESET`)
+    /// and non-owner `ALTER DATABASE ...` clauses not represented in `sqlparser 0.53`.
+    fn try_parse_routine_or_db_admin_ddl(sql: &str) -> Result<Option<sql::LogicalPlan>> {
+        fn strip_kw<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
+            if starts_with_icase(s, kw) {
+                s.get(kw.len()..)
+                    .filter(|r| r.chars().next().is_some_and(char::is_whitespace))
+                    .map(str::trim_start)
+            } else {
+                None
+            }
+        }
+        let trimmed_raw = sql.trim_start();
+        if !trimmed_raw.starts_with("--")
+            && !trimmed_raw.starts_with("/*")
+            && !starts_with_icase(trimmed_raw, "ALTER")
+        {
+            return Ok(None);
+        }
+        let stripped = sql::Parser::strip_sql_comments(sql);
+        let trimmed = stripped.trim().trim_end_matches(';').trim();
+        let Some(after_alter) = strip_kw(trimmed, "ALTER") else {
+            return Ok(None);
+        };
+        if let Some(rest) = strip_kw(after_alter, "DATABASE") {
+            // Do not intercept ALTER DATABASE BRANCH or ALTER DATABASE ... OWNER TO / RENAME TO.
+            if starts_with_icase(rest, "BRANCH") {
+                return Ok(None);
+            }
+            let upper = rest.to_ascii_uppercase();
+            if upper.contains(" OWNER TO ") {
+                return Ok(None);
+            }
+            return Ok(Some(sql::LogicalPlan::Noop));
+        }
+
+        let (kind, after_kind) = if let Some(rest) = strip_kw(after_alter, "FUNCTION") {
+            ("function", rest)
+        } else if let Some(rest) = strip_kw(after_alter, "PROCEDURE") {
+            ("procedure", rest)
+        } else if let Some(rest) = strip_kw(after_alter, "ROUTINE") {
+            ("routine", rest)
+        } else {
+            return Ok(None);
+        };
+
+        let mut rest = after_kind;
+        let if_exists = if let Some(r2) = strip_kw(rest, "IF") {
+            if let Some(r3) = strip_kw(r2, "EXISTS") {
+                rest = r3;
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        // Read name[(args)] up to matching ')' or whitespace before action.
+        let mut i = 0usize;
+        let bytes = rest.as_bytes();
+        let mut in_quote = false;
+        while let Some(&b) = bytes.get(i) {
+            if b == b'"' {
+                in_quote = !in_quote;
+            } else if !in_quote && (b == b'(' || b.is_ascii_whitespace()) {
+                break;
+            }
+            i += 1;
+        }
+        let Some(raw_name) = rest.get(..i).map(str::trim) else {
+            return Ok(None);
+        };
+        if raw_name.is_empty() {
+            return Ok(None);
+        }
+        let Some(mut tail) = rest.get(i..).map(str::trim_start) else {
+            return Ok(None);
+        };
+        if tail.starts_with('(') {
+            let mut depth = 0i32;
+            let mut q = false;
+            let mut sq = false;
+            let mut end_idx = None;
+            for (idx, ch) in tail.char_indices() {
+                if ch == '\'' && !q {
+                    sq = !sq;
+                } else if ch == '"' && !sq {
+                    q = !q;
+                } else if !sq && !q {
+                    if ch == '(' {
+                        depth += 1;
+                    } else if ch == ')' {
+                        depth -= 1;
+                        if depth == 0 {
+                            end_idx = Some(idx + 1);
+                            break;
+                        }
+                    }
+                }
+            }
+            let Some(end) = end_idx else {
+                return Ok(None);
+            };
+            let Some(after_args) = tail.get(end..).map(str::trim_start) else {
+                return Ok(None);
+            };
+            tail = after_args;
+        }
+        let normalize_routine_name = |raw: &str| -> String {
+            let norm = sql::Planner::normalize_dotted_name(raw);
+            norm.strip_prefix("public.").unwrap_or(&norm).to_string()
+        };
+        let old_name = normalize_routine_name(raw_name);
+        if let Some(t2) = strip_kw(tail, "RENAME") {
+            if let Some(target_rest) = strip_kw(t2, "TO") {
+                let target = target_rest.trim();
+                if target.is_empty() {
+                    return Err(Error::sql_parse("ALTER FUNCTION ... RENAME TO requires a new name"));
+                }
+                let new_name = normalize_routine_name(target);
+                return Ok(Some(sql::LogicalPlan::Call {
+                    name: sql::functions::ROUTINE_ADMIN_PROCEDURE.to_string(),
+                    args: vec![
+                        sql::LogicalExpr::Literal(Value::String("rename".to_string())),
+                        sql::LogicalExpr::Literal(Value::String(kind.to_string())),
+                        sql::LogicalExpr::Literal(Value::String(old_name)),
+                        sql::LogicalExpr::Literal(Value::String(new_name)),
+                        sql::LogicalExpr::Literal(Value::String(if if_exists { "1" } else { "0" }.to_string())),
+                    ],
+                }));
+            }
+        }
+        if let Some(t2) = strip_kw(tail, "SET") {
+            if let Some(schema_rest) = strip_kw(t2, "SCHEMA") {
+                let new_schema = sql::Planner::normalize_dotted_name(schema_rest.trim());
+                if new_schema.is_empty() {
+                    return Err(Error::sql_parse("ALTER FUNCTION ... SET SCHEMA requires a schema name"));
+                }
+                return Ok(Some(sql::LogicalPlan::Call {
+                    name: sql::functions::ROUTINE_ADMIN_PROCEDURE.to_string(),
+                    args: vec![
+                        sql::LogicalExpr::Literal(Value::String("set_schema".to_string())),
+                        sql::LogicalExpr::Literal(Value::String(kind.to_string())),
+                        sql::LogicalExpr::Literal(Value::String(old_name)),
+                        sql::LogicalExpr::Literal(Value::String(new_schema)),
+                        sql::LogicalExpr::Literal(Value::String(if if_exists { "1" } else { "0" }.to_string())),
+                    ],
+                }));
+            }
+        }
+        // Tolerate metadata hints (`DEPENDS ON EXTENSION`, `COST`, `ROWS`, `PARALLEL`,
+        // `SET <guc>`, `RESET <guc>`, `LEAKPROOF`, `IMMUTABLE`, `STABLE`, `VOLATILE`, etc.).
+        if starts_with_icase(tail, "DEPENDS")
+            || starts_with_icase(tail, "NO DEPENDS")
+            || starts_with_icase(tail, "COST")
+            || starts_with_icase(tail, "ROWS")
+            || starts_with_icase(tail, "PARALLEL")
+            || starts_with_icase(tail, "SET ")
+            || starts_with_icase(tail, "RESET ")
+            || starts_with_icase(tail, "IMMUTABLE")
+            || starts_with_icase(tail, "STABLE")
+            || starts_with_icase(tail, "VOLATILE")
+            || starts_with_icase(tail, "STRICT")
+            || starts_with_icase(tail, "CALLED")
+            || starts_with_icase(tail, "RETURNS NULL")
+            || starts_with_icase(tail, "LEAKPROOF")
+            || starts_with_icase(tail, "NOT LEAKPROOF")
+        {
+            return Ok(Some(sql::LogicalPlan::Noop));
+        }
+        Ok(None)
+    }
+
+    fn execute_routine_admin(&self, args: &[sql::LogicalExpr]) -> Result<u64> {
+        let text = |idx: usize| -> String {
+            match args.get(idx) {
+                Some(sql::LogicalExpr::Literal(Value::String(s))) => s.clone(),
+                _ => String::new(),
+            }
+        };
+        let (action, _kind, raw_old, arg3, if_exists_flag) =
+            (text(0), text(1), text(2), text(3), text(4));
+        let if_exists = if_exists_flag == "1";
+
+        let resolve_old_key = |raw: &str| -> Option<String> {
+            let norm = raw.trim().strip_prefix("public.").unwrap_or(raw.trim()).to_lowercase();
+            if self.function_registry.function_exists(&norm) {
+                return Some(norm);
+            }
+            if !norm.contains('.') {
+                let mut sp = self.current_search_path();
+                if let Some(cur) = self.current_schema() {
+                    if !sp.iter().any(|s| s.eq_ignore_ascii_case(&cur)) {
+                        sp.insert(0, cur);
+                    }
+                }
+                for s in sp {
+                    let s_low = s.to_ascii_lowercase();
+                    let cand = if s_low == "public" || s_low == "pg_catalog" {
+                        norm.clone()
+                    } else {
+                        format!("{s_low}.{norm}")
+                    };
+                    if self.function_registry.function_exists(&cand) {
+                        return Some(cand);
+                    }
+                }
+            }
+            None
+        };
+
+        let Some(old_key) = resolve_old_key(&raw_old) else {
+            if if_exists {
+                return Ok(0);
+            }
+            return Err(Error::sql_state(
+                "42883",
+                format!("function \"{}\" does not exist", raw_old),
+            ));
+        };
+
+        let new_name = match action.as_str() {
+            "rename" => {
+                // Keep schema prefix if old_key was schema-qualified and arg3 is bare.
+                if let (Some((schema, _)), false) = (old_key.split_once('.'), arg3.contains('.')) {
+                    format!("{schema}.{arg3}")
+                } else {
+                    arg3
+                }
+            }
+            "set_schema" => {
+                let bare = old_key.split_once('.').map(|(_, b)| b).unwrap_or(&old_key);
+                if arg3.eq_ignore_ascii_case("public") || arg3.eq_ignore_ascii_case("pg_catalog") {
+                    bare.to_string()
+                } else {
+                    format!("{arg3}.{bare}")
+                }
+            }
+            _ => return Err(Error::internal(format!("unknown routine admin action: {action}"))),
+        };
+
+        let moved = self.function_registry.collect_and_rename_function_keys(&old_key, &new_name)?;
+        if moved.is_empty() {
+            if if_exists {
+                return Ok(0);
+            }
+            return Err(Error::sql_state(
+                "42883",
+                format!("function \"{}\" does not exist", raw_old),
+            ));
+        }
+
+        let new_base = new_name.to_lowercase();
+        let mut ddl = storage::DdlBatch::new(&self.storage);
+        for (old_k, moved_func) in moved {
+            let before = self.routine_ddl_image(Self::FUNCTION_META_PREFIX, &old_k)?;
+            self.stage_routine_alias_deletions(Self::FUNCTION_META_PREFIX, &before, None, false, &mut ddl)?;
+            let new_k = if let Some((_, sig)) = old_k.split_once("@@") {
+                format!("{new_base}@@{sig}")
+            } else {
+                new_base.clone()
+            };
+            let key = Self::routine_meta_key(Self::FUNCTION_META_PREFIX, &new_k);
+            let def = bincode::serialize(&moved_func)
+                .map_err(|e| Error::internal(format!("Failed to serialize renamed function '{}': {e}", new_k)))?;
+            ddl.put(&key, &def)?;
+            ddl.log(storage::WalOperation::CreateFunction {
+                name: new_k,
+                definition: def,
+            });
+        }
+        ddl.commit()?.wait_replicated();
+        self.invalidate_plan_cache();
+        Ok(0)
     }
 
     /// The plan [`Self::parameterized_plan_cached`] would answer from its
@@ -26168,6 +27038,7 @@ impl EmbeddedDatabase {
         let statement = || -> Result<u64> {
             // Spec P1.4: reads only on a physical standby (`admit_on_physical_standby`).
             let _standby = self.admit_on_physical_standby(sql)?;
+
             // sprinter d03de7fc3b22: charge this CLIENT statement against the active
             // tenant's `max_qps`. Every family's entry point charges — there is no
             // funnel all of them pass through — and the returned guard makes every
@@ -26251,6 +27122,9 @@ impl EmbeddedDatabase {
         if let Some(count) = self.try_handle_set_constraints(sql)? {
             return Ok(count);
         }
+        if let Some(count) = self.try_handle_event_trigger_ddl(sql)? {
+            return Ok(count);
+        }
         if let Some(count) = self.try_handle_comment_statement(sql)? {
             return Ok(count);
         }
@@ -26275,6 +27149,9 @@ impl EmbeddedDatabase {
         // so under a non-`public` `search_path` they would touch the wrong
         // table. Yield to `execute_plan_with_params`, which runs the
         // schema-resolved plan. The default public path is unchanged.
+        let rewritten_wco = crate::cursor::try_rewrite_where_current_of(self, sql)?;
+        let sql = rewritten_wco.as_deref().unwrap_or(sql);
+        let plan_override = plan_override.filter(|_| rewritten_wco.is_none());
         let schema_active = self.shared_sql_cache_bypassed();
         if !schema_active {
             if let Some(result) = self.try_autocommit_fast_update_delete_params_cached(sql, params) {
@@ -26288,36 +27165,38 @@ impl EmbeddedDatabase {
         // fast paths, the executor. A statement that started on the async worker
         // as a bounded write (`worker_write_candidate`) and was not answered above
         // leaves the worker here; for every other caller this nests for free.
-        offload_statement(|| -> Result<u64> {
-            let plan = match plan_override {
-                // Spec R5.6: a pin built under another layout of a table it reads is not
-                // used; the statement plans again.
-                Some(p) => match p.current() {
-                    Some(plan) => plan,
+        self.maybe_with_event_triggers(sql, None, || {
+            offload_statement(|| -> Result<u64> {
+                let plan = match plan_override {
+                    // Spec R5.6: a pin built under another layout of a table it reads is not
+                    // used; the statement plans again.
+                    Some(p) => match p.current() {
+                        Some(plan) => plan,
+                        None => self.parameterized_plan_cached(sql)?,
+                    },
                     None => self.parameterized_plan_cached(sql)?,
-                },
-                None => self.parameterized_plan_cached(sql)?,
-            };
+                };
 
-            if !schema_active {
-                if let Some(result) = self.try_transaction_fast_insert_params(sql, &plan, params) {
-                    let count = result?;
-                    return Ok(count);
+                if !schema_active {
+                    if let Some(result) = self.try_transaction_fast_insert_params(sql, &plan, params) {
+                        let count = result?;
+                        return Ok(count);
+                    }
+                    if let Some(result) = self.try_autocommit_fast_insert_params(sql, &plan, params) {
+                        let count = result?;
+                        self.invalidate_result_cache();
+                        return Ok(count);
+                    }
+                    if let Some(result) = self.try_autocommit_fast_update_delete_params(sql, &plan, params) {
+                        let count = result?;
+                        self.invalidate_result_cache();
+                        return Ok(count);
+                    }
                 }
-                if let Some(result) = self.try_autocommit_fast_insert_params(sql, &plan, params) {
-                    let count = result?;
-                    self.invalidate_result_cache();
-                    return Ok(count);
-                }
-                if let Some(result) = self.try_autocommit_fast_update_delete_params(sql, &plan, params) {
-                    let count = result?;
-                    self.invalidate_result_cache();
-                    return Ok(count);
-                }
-            }
 
-            let (count, _tuples) = self.execute_plan_with_params_with_sql(&plan, params, None, Some(sql))?;
-            Ok(count)
+                let (count, _tuples) = self.execute_plan_with_params_with_sql(&plan, params, None, Some(sql))?;
+                Ok(count)
+            })
         })
     }
 
@@ -26333,6 +27212,7 @@ impl EmbeddedDatabase {
             // Spec P1.4: reads only on a physical standby, ahead of the HDB-008
             // boundary below (`admit_on_physical_standby`).
             let _standby = self.admit_on_physical_standby(sql)?;
+
             // HDB-008: the batch fast path (`try_fast_insert_many_params`) stages
             // straight into the GLOBAL `current_transaction` slot, so this is a
             // full in-transaction execution site and needs the failed-transaction
@@ -26458,6 +27338,7 @@ impl EmbeddedDatabase {
             // Spec P1.4: reads only on a physical standby, ahead of the HDB-008
             // boundary below (`admit_on_physical_standby`).
             let _standby = self.admit_on_physical_standby(sql)?;
+
             // HDB-008: the params-family `RETURNING` entry point, inside the
             // failed-transaction boundary (see `execute_params_inner`).
             self.run_global_statement(sql, || self.execute_params_returning_inner(sql, params, expected))
@@ -26531,6 +27412,9 @@ impl EmbeddedDatabase {
         if let Some(count) = self.try_handle_set_constraints(sql)? {
             return Ok((count, Vec::new()));
         }
+        if let Some(count) = self.try_handle_event_trigger_ddl(sql)? {
+            return Ok((count, Vec::new()));
+        }
         if params.is_empty() {
             if let Some(count) = self.try_handle_vacuum_statement(sql)? {
                 return Ok((count, Vec::new()));
@@ -26539,9 +27423,12 @@ impl EmbeddedDatabase {
                 return Ok((count, Vec::new()));
             }
         }
-        let plan = self.parameterized_plan_cached(sql)?;
-
-        let out = self.execute_plan_with_params_checked(&plan, params, None, None, expected);
+        let rewritten_wco = crate::cursor::try_rewrite_where_current_of(self, sql)?;
+        let sql = rewritten_wco.as_deref().unwrap_or(sql);
+        let out = self.maybe_with_event_triggers(sql, None, || {
+            let plan = self.parameterized_plan_cached(sql)?;
+            self.execute_plan_with_params_checked(&plan, params, None, Some(sql), expected)
+        });
 
         // 4. Code-graph auto_reparse hook — same logic as `execute()`
         //    so parameterised DML updates stay in sync with declared
@@ -27064,7 +27951,15 @@ impl EmbeddedDatabase {
                 on_conflict,
                 table_name,
                 ..
-            } => on_conflict.is_some() || self.table_fires_triggers(table_name) || self.storage.has_any_rules(),
+            } => {
+                on_conflict.is_some()
+                    || self.table_fires_triggers(table_name)
+                    || self.storage.has_any_rules()
+                    || (!self.storage.catalog().table_exists(table_name).unwrap_or(false)
+                        && self
+                            .resolve_table_or_view_schema(table_name)
+                            .is_ok_and(|(_, _, is_v)| is_v))
+            }
             sql::LogicalPlan::InsertSelect { .. }
             | sql::LogicalPlan::Update { .. }
             | sql::LogicalPlan::Delete { .. }
@@ -27326,6 +28221,9 @@ impl EmbeddedDatabase {
             return Ok(done);
         }
         if let Some(done) = crate::inherits_rules_exec::handle_inherits_or_rules_dml(self, plan, params, session_txn)? {
+            return Ok(done);
+        }
+        if let Some(done) = self.try_handle_view_instead_of_dml(plan, params, session_txn)? {
             return Ok(done);
         }
         // `INSERT ... SELECT ... ON CONFLICT` runs through the `INSERT ... VALUES`
@@ -29615,6 +30513,7 @@ impl EmbeddedDatabase {
         // Spec P1.4: reads only on a physical standby (`admit_on_physical_standby`):
         // `query` serves DML with RETURNING and `nextval` too.
         let _standby = self.admit_on_physical_standby(sql)?;
+
         // sprinter d03de7fc3b22: charge this CLIENT statement against the active
         // tenant's `max_qps`. Every family's entry point charges — there is no
         // funnel all of them pass through — and the returned guard makes every
@@ -30387,6 +31286,7 @@ impl EmbeddedDatabase {
         }
         // Spec P1.4: reads only on a physical standby (`admit_on_physical_standby`).
         let _standby = self.admit_on_physical_standby(sql)?;
+
         // sprinter d03de7fc3b22: charge this CLIENT statement against the active
         // tenant's `max_qps`. Every family's entry point charges — there is no
         // funnel all of them pass through — and the returned guard makes every
@@ -30989,7 +31889,7 @@ impl EmbeddedDatabase {
             } => (table_name.as_str(), returning.as_ref()?),
             _ => return None,
         };
-        let table_schema = catalog.get_table_schema(table_name).ok()?;
+        let (_, table_schema, _) = self.resolve_table_or_view_schema(table_name).ok()?;
         let schema = Self::returning_schema(&table_schema, items).ok()?;
         Some(Self::column_names(&schema))
     }
@@ -31022,6 +31922,7 @@ impl EmbeddedDatabase {
             return Ok(None);
         }
         let _standby = self.admit_on_physical_standby(sql)?;
+
         let Some(plan) = Self::try_parse_ha_command(sql)? else {
             return Ok(None);
         };
@@ -32481,6 +33382,7 @@ impl EmbeddedDatabase {
     fn execute_in_session_body(&self, session_id: crate::session::SessionId, sql: &str) -> Result<u64> {
         // Spec P1.4: reads only on a physical standby (`admit_on_physical_standby`).
         let _standby = self.admit_on_physical_standby(sql)?;
+
         // sprinter d03de7fc3b22: charge this CLIENT statement against the active
         // tenant's `max_qps`. Every family's entry point charges — there is no
         // funnel all of them pass through — and the returned guard makes every
@@ -32698,6 +33600,7 @@ impl EmbeddedDatabase {
     ) -> Result<Vec<Tuple>> {
         // Spec P1.4: reads only on a physical standby (`admit_on_physical_standby`).
         let _standby = self.admit_on_physical_standby(sql)?;
+
         // sprinter d03de7fc3b22: charge this CLIENT statement against the active
         // tenant's `max_qps`. Every family's entry point charges — there is no
         // funnel all of them pass through — and the returned guard makes every
@@ -34627,6 +35530,7 @@ impl EmbeddedDatabase {
     fn execute_for_session_body(&self, session_id: crate::session::SessionId, sql: &str) -> Result<u64> {
         // Spec P1.4: reads only on a physical standby (`admit_on_physical_standby`).
         let _standby = self.admit_on_physical_standby(sql)?;
+
         // sprinter d03de7fc3b22: charge this CLIENT statement against the active
         // tenant's `max_qps`. Every family's entry point charges — there is no
         // funnel all of them pass through — and the returned guard makes every
@@ -34782,6 +35686,7 @@ impl EmbeddedDatabase {
         }
         // Spec P1.4: reads only on a physical standby (`admit_on_physical_standby`).
         let _standby = self.admit_on_physical_standby(sql)?;
+
         // sprinter d03de7fc3b22: charge this CLIENT statement against the active
         // tenant's `max_qps`. Every family's entry point charges — there is no
         // funnel all of them pass through — and the returned guard makes every
@@ -34941,6 +35846,7 @@ impl EmbeddedDatabase {
     ) -> Result<(u64, Vec<Tuple>)> {
         // Spec P1.4: reads only on a physical standby (`admit_on_physical_standby`).
         let _standby = self.admit_on_physical_standby(sql)?;
+
         // sprinter d03de7fc3b22: charge this CLIENT statement against the active
         // tenant's `max_qps`. Every family's entry point charges — there is no
         // funnel all of them pass through — and the returned guard makes every
@@ -35032,8 +35938,13 @@ impl EmbeddedDatabase {
                     return Ok((count, Vec::new()));
                 }
             }
-            let plan = self.parameterized_plan_cached(sql)?;
-            self.execute_plan_with_params(&plan, &[], Some(&txn))
+            let out = self.maybe_with_event_triggers(sql, Some(&txn), || {
+                let rewritten_wco = crate::cursor::try_rewrite_where_current_of(self, sql)?;
+                let eff_sql = rewritten_wco.as_deref().unwrap_or(sql);
+                let plan = self.parameterized_plan_cached(eff_sql)?;
+                self.execute_plan_with_params(&plan, &[], Some(&txn))
+            });
+            out
         });
 
         #[cfg(feature = "code-graph")]
@@ -35126,6 +36037,7 @@ impl EmbeddedDatabase {
     ) -> Result<(u64, Vec<Tuple>)> {
         // Spec P1.4: reads only on a physical standby (`admit_on_physical_standby`).
         let _standby = self.admit_on_physical_standby(sql)?;
+
         // sprinter d03de7fc3b22: charge this CLIENT statement against the active
         // tenant's `max_qps`. Every family's entry point charges — there is no
         // funnel all of them pass through — and the returned guard makes every
@@ -35215,8 +36127,12 @@ impl EmbeddedDatabase {
         // and discarded by ROLLBACK / ROLLBACK TO SAVEPOINT.
         // HDB-008: plan + execute inside the failed-transaction boundary.
         let out = self.run_statement_in_transaction(&txn, sql, || {
-            let plan = self.parameterized_plan_cached(sql)?;
-            self.execute_plan_with_params_checked(&plan, params, Some(&txn), None, expected)
+            self.maybe_with_event_triggers(sql, Some(&txn), || {
+                let rewritten_wco = crate::cursor::try_rewrite_where_current_of(self, sql)?;
+                let eff_sql = rewritten_wco.as_deref().unwrap_or(sql);
+                let plan = self.parameterized_plan_cached(eff_sql)?;
+                self.execute_plan_with_params_checked(&plan, params, Some(&txn), Some(eff_sql), expected)
+            })
         });
 
         #[cfg(feature = "code-graph")]
@@ -35295,6 +36211,7 @@ impl EmbeddedDatabase {
     ) -> Result<u64> {
         // Spec P1.4: reads only on a physical standby (`admit_on_physical_standby`).
         let _standby = self.admit_on_physical_standby(sql)?;
+
         // sprinter d03de7fc3b22: charge this CLIENT statement against the active
         // tenant's `max_qps`. Every family's entry point charges — there is no
         // funnel all of them pass through — and the returned guard makes every
@@ -35361,6 +36278,9 @@ impl EmbeddedDatabase {
             if let Some(count) = self.try_handle_set_constraints_for_session(session_id, sql)? {
                 return Ok(count);
             }
+            if let Some(count) = self.try_handle_event_trigger_ddl(sql)? {
+                return Ok(count);
+            }
         }
         let _schema_override = self.session_schema_override_guard(session_id);
         // Spec R5.4 (P11): a plan pinned outside this session cannot have seen its
@@ -35412,23 +36332,28 @@ impl EmbeddedDatabase {
                 // HDB-008: plan + fast path + execute inside the failed-transaction
                 // boundary.
                 self.run_statement_in_transaction(&txn, sql, || {
-                    let plan = match plan_override {
-                        // Spec R5.6: as in `execute_params_inner_unguarded`.
-                        Some(p) => match p.current() {
-                            Some(plan) => plan,
-                            None => self.parameterized_plan_cached(sql)?,
-                        },
-                        None => self.parameterized_plan_cached(sql)?,
-                    };
-                    if let Some(result) = self.try_session_txn_fast_insert_params(sql, &plan, params, &txn) {
-                        return result;
-                    }
-                    if let Some(result) = self.try_session_txn_fast_update_params(sql, &plan, params, &txn) {
-                        return result;
-                    }
-                    let (count, _tuples) =
-                        self.execute_plan_with_params_with_sql(&plan, params, Some(&txn), Some(sql))?;
-                    Ok(count)
+                    self.maybe_with_event_triggers(sql, Some(&txn), || {
+                        let rewritten_wco = crate::cursor::try_rewrite_where_current_of(self, sql)?;
+                        let eff_sql = rewritten_wco.as_deref().unwrap_or(sql);
+                        let plan_override = plan_override.filter(|_| rewritten_wco.is_none());
+                        let plan = match plan_override {
+                            // Spec R5.6: as in `execute_params_inner_unguarded`.
+                            Some(p) => match p.current() {
+                                Some(plan) => plan,
+                                None => self.parameterized_plan_cached(eff_sql)?,
+                            },
+                            None => self.parameterized_plan_cached(eff_sql)?,
+                        };
+                        if let Some(result) = self.try_session_txn_fast_insert_params(eff_sql, &plan, params, &txn) {
+                            return result;
+                        }
+                        if let Some(result) = self.try_session_txn_fast_update_params(eff_sql, &plan, params, &txn) {
+                            return result;
+                        }
+                        let (count, _tuples) =
+                            self.execute_plan_with_params_with_sql(&plan, params, Some(&txn), Some(eff_sql))?;
+                        Ok(count)
+                    })
                 })
             })
         })
@@ -36652,6 +37577,7 @@ impl EmbeddedDatabase {
         }
         // Spec P1.4: reads only on a physical standby (`admit_on_physical_standby`).
         let _standby = self.admit_on_physical_standby(sql)?;
+
         // sprinter d03de7fc3b22: charge this CLIENT statement against the active
         // tenant's `max_qps`. Every family's entry point charges — there is no
         // funnel all of them pass through — and the returned guard makes every
@@ -36954,6 +37880,7 @@ impl EmbeddedDatabase {
     ) -> Result<(Vec<Tuple>, std::sync::Arc<Schema>)> {
         // Spec P1.4: reads only on a physical standby (`admit_on_physical_standby`).
         let _standby = self.admit_on_physical_standby(sql)?;
+
         // sprinter d03de7fc3b22: charge this CLIENT statement against the active
         // tenant's `max_qps`. Every family's entry point charges — there is no
         // funnel all of them pass through — and the returned guard makes every
@@ -37046,7 +37973,7 @@ impl EmbeddedDatabase {
                         returning: Some(items),
                         ..
                     } => {
-                        let schema = self.storage.catalog().get_table_schema(table_name)?;
+                        let (_, schema, _) = self.resolve_table_or_view_schema(table_name)?;
                         std::sync::Arc::new(Self::returning_schema(&schema, items)?)
                     }
                     _ => Self::empty_result_schema(),
@@ -37291,6 +38218,7 @@ impl EmbeddedDatabase {
         }
         // Spec P1.4: reads only on a physical standby (`admit_on_physical_standby`).
         let _standby = self.admit_on_physical_standby(sql)?;
+
         // sprinter d03de7fc3b22: charge this CLIENT statement against the active
         // tenant's `max_qps`. Every family's entry point charges — there is no
         // funnel all of them pass through — and the returned guard makes every
@@ -37676,6 +38604,7 @@ impl EmbeddedDatabase {
             // Spec P1.4: reads only on a physical standby, ahead of the HDB-008
             // boundary below (`admit_on_physical_standby`).
             let _standby = self.admit_on_physical_standby(sql)?;
+
             // HDB-008: column-aware params read, inside the failed-transaction
             // boundary (see `execute_params_inner`). Its tail attaches the global
             // `current_transaction` to the executor, so it really does run inside
@@ -37800,7 +38729,7 @@ impl EmbeddedDatabase {
                     returning: Some(items),
                     ..
                 } => {
-                    let schema = self.storage.catalog().get_table_schema(table_name)?;
+                    let (_, schema, _) = self.resolve_table_or_view_schema(table_name)?;
                     std::sync::Arc::new(Self::returning_schema(&schema, items)?)
                 }
                 _ => Self::empty_result_schema(),
@@ -41678,6 +42607,9 @@ impl EmbeddedDatabase {
 
     #[inline]
     fn clear_deferred_fk_checks(&self) {
+        if trigger_runtime::has_pending_or_overridden_constraint_triggers() {
+            trigger_runtime::clear_deferred_constraint_triggers_for_current_session(self.storage.instance_id());
+        }
         if self.deferred_fk_count.load(std::sync::atomic::Ordering::Acquire) != 0 {
             self.deferred_fk_checks.lock().clear();
             self.deferred_fk_count.store(0, std::sync::atomic::Ordering::Release);
@@ -41690,6 +42622,9 @@ impl EmbeddedDatabase {
         // and its eager ART undo, before announcing an in-flight commit timestamp.
         if let Some(txn) = active_txn {
             txn.preflight_parent_fk_checks()?;
+            if trigger_runtime::has_pending_or_overridden_constraint_triggers() {
+                trigger_runtime::fire_deferred_constraint_triggers_at_commit(self, txn)?;
+            }
         }
         if self.deferred_fk_count.load(std::sync::atomic::Ordering::Acquire) == 0 {
             return Ok(());
