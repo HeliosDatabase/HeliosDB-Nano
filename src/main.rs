@@ -1521,14 +1521,14 @@ enum Commands {
         #[arg(long)]
         tls_key: Option<PathBuf>,
 
-        /// Require TLS on the PostgreSQL TCP listener. Startup fails unless
-        /// both --tls-cert and --tls-key are given; a client that does not
-        /// complete a TLS handshake is refused instead of falling back to
-        /// plaintext. PostgreSQL TCP only: it does not enable HTTPS, require
-        /// MySQL TLS, or apply to the PostgreSQL Unix-socket listener (an
-        /// authenticated local transport that stays plaintext). Default: off
-        /// (TLS offered, plaintext accepted).
-        #[arg(long)]
+        /// Require TLS on the PostgreSQL TCP listener and refuse non-loopback
+        /// plaintext HTTP binds. Startup fails unless both --tls-cert and
+        /// --tls-key are given; a PostgreSQL TCP client that does not complete a
+        /// TLS handshake is refused instead of falling back to plaintext, and an
+        /// enabled HTTP listener must stay on loopback (for a local TLS reverse
+        /// proxy) or be disabled with --http-port 0. Does not require MySQL TLS
+        /// or apply to the PostgreSQL Unix-socket listener. Default: off.
+        #[arg(long, visible_alias = "tls-require")]
         require_tls: bool,
 
         /// Offer the X25519MLKEM768 hybrid post-quantum key-exchange group
@@ -3442,6 +3442,9 @@ async fn start_server(
         // not make it HTTPS. `http_bind_safety_check` fails closed on any
         // non-loopback plaintext bind.
         if let Err(reason) = heliosdb_nano::api::http_bind_safety_check(addr, &http_auth_policy, false) {
+            return Err(Error::config(reason));
+        }
+        if let Err(reason) = heliosdb_nano::api::http_require_tls_check(addr, require_tls, false) {
             return Err(Error::config(reason));
         }
         Some(addr)
@@ -11921,6 +11924,15 @@ mod tests {
         use heliosdb_nano::protocol::postgres::SslMode;
         assert_eq!(pg_tcp_ssl_mode(false), SslMode::Prefer);
         assert_eq!(pg_tcp_ssl_mode(true), SslMode::Require);
+    }
+
+    #[test]
+    fn tls_require_alias_maps_to_require_tls() {
+        let cmd = start_cli(&["--tls-require"]);
+        match cmd {
+            Commands::Start { require_tls, .. } => assert!(require_tls),
+            _ => unreachable!("expected start subcommand"),
+        }
     }
 
     #[test]

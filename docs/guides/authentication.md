@@ -178,9 +178,12 @@ plaintext bind is refused at startup: always when HTTP authentication is require
 (Basic credentials must not cross the network in the clear — `--allow-insecure-http`
 does not cover them), and in trust mode unless `--allow-insecure-http` is passed.
 The HTTP listener does not terminate TLS, so a wire `--tls-cert` does not make it
-HTTPS; front it with a TLS terminator to expose it. Requiring TLS from plaintext
-clients (`--require-tls` / `hostssl`) is tracked as deferred gap #53 and is not
-implemented.
+HTTPS; front it with a TLS terminator to expose it. Passing `--require-tls` (`--tls-require`) sets `SslMode::Require` on the
+PostgreSQL TCP listener and **fails closed at startup** (`http_require_tls_check`)
+if the HTTP listener is bound to any non-loopback address without native HTTPS
+termination (even with `--allow-insecure-http`). Keep HTTP on loopback behind a
+TLS-terminating reverse proxy or pass `--http-port 0` (see
+[`security-and-rls.md`](security-and-rls.md)).
 
 The per-peer failure limiter (default 10 failures per 60 s, bounded simultaneous
 verifications, bounded tracked peers) is configured through the `[api]`

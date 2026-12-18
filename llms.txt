@@ -1,6 +1,6 @@
 # HeliosDB-Nano
 
-> Apache-2.0 single-binary (`~71 MB`) or embeddable Rust ACID database: PostgreSQL 18 +
+> Apache-2.0 single-binary (`~74 MB` full / `~36–44 MB` default / `~28 MB` compressed) or embeddable Rust ACID database: PostgreSQL 18 +
 > MySQL wire compatibility, `0.45 ms` zero-tax database branching (5 modes),
 > `8.25x` durable OLTP speed vs. tuned PG 18.4, persistent PQ-HNSW vector search
 > (`0 B` RAM), BM25 full-text search, built-in BaaS (`/auth/v1`, `/rest/v1`,
@@ -21,18 +21,18 @@
   - `1M`-row `de_bench_1m` (`v5.2.1`): **15 / 15 (`100%`) wins vs. PG 18.4** (`M3` cold `0.599 ms` = `64.6x`, `M3` warm `0.274 ms` = `110.6x`, `M5` range Top-K `10,556–11,057 q/s` = `20.4x–21.4x`, `M4` Top-K `16,271 q/s` = `1.09x`, `M8 nextval c=32` `2,559 tps` = `1.68x`, `M12` mixed `15,620 ops/s` = `2.84x`).
   - Controlled `pgbench -s 10 -F 90`: **13 / 13 (`100%`) live query/OLTP wins** vs. normal & tuned PG 18.4 (up to `5,795 tps` / `8.25x` PG 18.4 & `14.93x` PG 19.0 at `c=128` TPC-B; `333,211 qps` `-S` at `c=128`; `4/4` `sync_off` wins at `3.78 s` init / `29,028 tps` `c=64`); `36 / 36` Wire `pg35` wins (`291.3 us` geomean).
   - Embedded in-process (`pg35`): **35 / 35 (`100%`) wins** (`2.3x–1,054x` faster than local TCP PG 18.4 by eliminating socket, serialization, and IPC overhead).
-- **Single-binary stack collapse (`~71 MB`):** Replaces Postgres + `pgvector` + PostgREST + Auth + Realtime + local BM25 + TDE + HA standby in one binary.
+- **Single-binary stack collapse (`~74 MB` full / `~36–44 MB` default / `~28 MB` compressed):** Replaces Postgres + `pgvector` + PostgREST + Auth + Realtime + local BM25 + TDE + HA standby in one binary.
 - **Production-hardened OLTP & server-enforced security (`v5.0+`):** `0` failed transactions across every `c=1..128` `pgbench -s 10` TPC-B and `1M`-row cell (`89,733` txns / `1,495.59 tps` / `0` stalls in 60s sustained durable gate; `3,941` lib tests + `20` RLS & `9` privilege test suites). `GRANT`/`REVOKE` and SQL RLS (`ENABLE/FORCE ROW LEVEL SECURITY`, `CREATE POLICY`) are enforced across **PG wire, MySQL wire, HTTP REST/RPC/Realtime, MCP, and physical standbys** (not embedded-only); AES-256-GCM TDE (+ FIPS 140-3) is intentionally operator-key opt-in with zero hardcoded keys.
 - **Built-in role-governed MCP server:** Enabled in default builds (`mcp-endpoint`, `code-graph`, `graph-rag`, `vector-persist` are all ON in `default` features).
 - **`profile = "agent"`:** Sets group-commit WAL + `time_travel_enabled = true` so `AS OF` branch anchors, sandboxes, and vector search work together cleanly.
 
 ## Install
 
-Prebuilt SHA-256-verified binaries (Linux `x86_64`/`aarch64` with glibc >= 2.39, macOS Apple Silicon, Windows `x86_64`), multi-arch Docker (`ghcr.io`), and Cargo crates are all live:
+Prebuilt SHA-256-verified binaries (Linux `x86_64`/`aarch64` with glibc >= 2.28 (`manylinux_2_28`), macOS Apple Silicon, Windows `x86_64`), multi-arch Docker (`ghcr.io`), and Cargo crates are all live:
 
 ```bash
 # 1. Prebuilt release binary (Linux/macOS, <30s, zero Rust toolchain required):
-curl -fsSL https://raw.githubusercontent.com/HeliosDatabase/HeliosDB-Nano/main/scripts/install.sh | sh
+curl -fsSL https://install.heliosdb.com/nano.sh | sh   # verifies against SHA256SUMS (raw GitHub mirror in docs/guides/install-channels.md)
 
 # 2. Official Docker image (linux/amd64 + linux/arm64, recommended on older glibc/macOS/CI):
 docker run -d --name nano -p 5432:5432 -e HELIOSDB_PASSWORD=change-me \
@@ -43,7 +43,7 @@ cargo install heliosdb-nano --locked   # or: cargo binstall heliosdb-nano
 cargo add heliosdb-nano                # or --no-default-features --features embedded
 ```
 
-Optional non-default features: `code-embed` (local ONNX text embedder), `fips` (`aws-lc-rs` FIPS 140-3 crypto), `compression` (MySQL zlib wire). See `docs/guides/install-channels.md`. *(External JS/Python wrapper packages are tracked separately; use Docker, `install.sh`, or standard Postgres `pg`/`drizzle`/`prisma`/`psycopg` drivers immediately.)*
+Defaults & caveats: `durable_commit = on` by default (`safe` profile); ART dense-PK `OFFSET` is `O(1)` up to `2M` rows (use `WHERE id > $1` keyset beyond `2M` to avoid `O(offset)` scans); WASM is not shipped. Optional non-default features: `code-embed` (local ONNX text embedder), `fips` (`aws-lc-rs` FIPS 140-3 crypto), `compression` (MySQL zlib wire). See `docs/guides/install-channels.md` and `docs/guides/security-and-rls.md`. *(External JS/Python wrapper packages are tracked separately; use Docker, `install.sh`, or standard Postgres `pg`/`drizzle`/`prisma`/`psycopg` drivers immediately.)*
 
 ## Start and connect
 

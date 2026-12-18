@@ -11,7 +11,7 @@
 # `ort-download-binaries-rustls-tls`), so that blocker is gone. REMAINING
 # DEBT: flip this back to all-features = true once
 # `cargo deny --all-features check` is clean.
-all-features = false
+all-features = true
 
 [advisories]
 version = 2

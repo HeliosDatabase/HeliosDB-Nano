@@ -21,6 +21,7 @@ pub mod server;
 // Re-exports for convenience
 pub use http_auth::{
     attach_http_auth, attach_http_auth_with_node_status, attach_http_auth_with_replication, http_bind_safety_check,
+    http_require_tls_check,
     resolve_http_listen, HttpAuthPolicy, HttpAuthRejection, HttpRateLimits, IdentityStatus, NodeIdentityReport,
     ReplicationReport, ReplicationStatus, FAILURE_WINDOW, HTTP_DEFAULT_LISTEN, MAX_FAILURES,
     MAX_IN_FLIGHT_VERIFICATIONS, MAX_TRACKED_PEERS,

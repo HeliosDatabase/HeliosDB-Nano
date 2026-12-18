@@ -57,6 +57,20 @@ env:
 jobs:
   # Check the supported compiler floors independently of the stable regression
   # jobs below. These compile checks do not replace any runtime acceptance tier.
+  # ---------------------------------------------------------------------------
+  # Supply-chain & license gate (cargo-deny, all-features = true in deny.toml).
+  # ---------------------------------------------------------------------------
+  cargo-deny:
+    name: cargo-deny audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v5
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: taiki-e/install-action@cargo-deny
+      - name: Run cargo deny check (all-features)
+        run: cargo deny check --all-features --locked
+
   minimum-compiler:
     name: minimum compiler (${{ matrix.surface }}, Rust ${{ matrix.toolchain }})
     runs-on: ubuntu-24.04

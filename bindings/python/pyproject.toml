@@ -10,7 +10,7 @@ build-backend = "maturin"
 name = "heliosdb-nano-embedded"
 dynamic = ["version"]                       # taken from Cargo.toml by maturin
 description = "In-process Python binding for HeliosDB-Nano (embedded mode) — no subprocess, no wire protocol"
-requires-python = ">=3.8"
+requires-python = ">=3.10"
 license = { text = "Apache-2.0" }
 readme = "README.md"
 authors = [{ name = "HeliosDB" }]

@@ -18,16 +18,16 @@ Each archive contains the `heliosdb-nano` binary, `LICENSE`, and `README.md`
 at the archive root. Every release also carries a single `SHA256SUMS` file
 covering all archives.
 
-Not shipped yet: musl (Alpine) builds — the TLS stack currently pulls in
-`openssl-sys`, which doesn't cross-build for `*-musl` out of the box — and
-Intel macOS. Both fall back to the source channels below. Linux binaries are
-built on `ubuntu-24.04` and link glibc 2.39+; older distros (Debian 11,
-Ubuntu 20.04) should use the Docker or source channels.
+Not shipped: WASM/browser builds, musl (Alpine) builds, and Intel macOS (all
+non-WASM targets fall back to Docker or building from source below). Linux
+release binaries (`x86_64` and `aarch64`) are built in `manylinux_2_28` with a CI
+`readelf -V` gate enforcing `glibc <= 2.28` (Ubuntu 20.04+, Debian 10+, RHEL/Rocky 8+).
 
 ## 1. Install script (Linux / macOS)
 
 ```sh
-curl -fsSL https://raw.githubusercontent.com/HeliosDatabase/HeliosDB-Nano/main/scripts/install.sh | sh
+curl -fsSL https://install.heliosdb.com/nano.sh | sh
+# (Mirror: https://raw.githubusercontent.com/HeliosDatabase/HeliosDB-Nano/main/scripts/install.sh)
 ```
 
 Detects OS/arch, downloads the latest release archive, verifies it against

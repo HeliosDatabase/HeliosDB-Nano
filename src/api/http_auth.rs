@@ -893,6 +893,26 @@ pub fn http_bind_safety_check(addr: SocketAddr, policy: &HttpAuthPolicy, https_t
     ))
 }
 
+/// Fail-closed HTTP listener guard when `--require-tls` (`--tls-require`) is set.
+///
+/// The built-in HTTP API listener does not terminate TLS natively. When
+/// `--require-tls` is enabled, binding HTTP on a non-loopback interface without
+/// native HTTPS termination is refused at startup — even in trust mode with
+/// `--allow-insecure-http` — unless HTTP is bound to loopback (`127.0.0.0/8` or
+/// `::1`, e.g., behind a local TLS-terminating reverse proxy) or disabled with
+/// `--http-port 0`.
+pub fn http_require_tls_check(addr: SocketAddr, require_tls: bool, https_terminated: bool) -> Result<(), String> {
+    if !require_tls || https_terminated || is_loopback(addr.ip()) {
+        return Ok(());
+    }
+
+    Err(format!(
+        "refusing to bind plaintext HTTP API on non-loopback address {addr} when --require-tls is set: \
+         the built-in HTTP listener does not terminate TLS natively. Bind --http-listen 127.0.0.1 \
+         behind a TLS-terminating reverse proxy, or disable the HTTP listener with --http-port 0."
+    ))
+}
+
 fn is_loopback(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(v4) => v4.is_loopback(),
@@ -1226,6 +1246,22 @@ mod tests {
 
         let override_policy = Arc::new(HttpAuthPolicy::from_wire(None, None, true));
         assert!(http_bind_safety_check(addr, &override_policy, false).is_ok());
+    }
+
+    #[test]
+    fn require_tls_allows_loopback_or_https_terminated_and_refuses_non_loopback_plaintext() {
+        let loopback_v4: SocketAddr = "127.0.0.1:8080".parse().unwrap();
+        let loopback_v6: SocketAddr = "[::1]:8080".parse().unwrap();
+        let public_v4: SocketAddr = "0.0.0.0:8080".parse().unwrap();
+
+        assert!(http_require_tls_check(loopback_v4, true, false).is_ok());
+        assert!(http_require_tls_check(loopback_v6, true, false).is_ok());
+        assert!(http_require_tls_check(public_v4, false, false).is_ok());
+        assert!(http_require_tls_check(public_v4, true, true).is_ok());
+
+        let err = http_require_tls_check(public_v4, true, false).unwrap_err();
+        assert!(err.contains("--require-tls"), "got: {err}");
+        assert!(err.contains("--http-port 0"), "got: {err}");
     }
 
     #[test]

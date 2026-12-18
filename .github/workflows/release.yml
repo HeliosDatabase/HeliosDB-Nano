@@ -134,25 +134,88 @@ jobs:
           prerelease: ${{ contains(github.ref_name, '-') }}   # e.g. v3.23.0-rc.1
 
   # ═══════════════════════════════════════════════════════════════════════
-  # Prebuilt release binaries (roadmap item D2).
-  #
-  # Target matrix notes:
-  #   * rocksdb (librocksdb-sys) compiles C++ and generates bindings with
-  #     bindgen, so every runner needs clang/libclang. Linux runners get it
-  #     via apt; macOS ships Apple clang; Windows images preinstall LLVM
-  #     (we export LIBCLANG_PATH so bindgen finds it).
-  #   * aarch64 Linux builds NATIVELY on GitHub's ubuntu-24.04-arm runner —
-  #     no cross-rs/QEMU needed, identical steps to x86_64.
-  #   * musl targets (x86_64/aarch64-unknown-linux-musl) are INTENTIONALLY
-  #     SKIPPED for now: reqwest's default native-tls stack pulls in
-  #     openssl-sys, which does not build for *-musl without a vendored
-  #     OpenSSL + musl-gcc setup. Revisit once the release build moves to a
-  #     rustls-only feature set (tracked in ROADMAP_FASTEST_ACID_HTAP.md, D2).
-  #   * Binaries link the runner's glibc (ubuntu-24.04 → glibc 2.39); older
-  #     distros (Debian 11, Ubuntu 20.04) need the source/docker channels.
-  #
-  # Runs after the publish job (which is also the test gate: lib + doc
-  # tests run there before anything is published or attached).
+  # Prebuilt Linux binaries (glibc <= 2.28 floor via manylinux_2_28).
+  # ═══════════════════════════════════════════════════════════════════════
+  build-linux-binaries:
+    name: Binary (${{ matrix.target }}, manylinux_2_28)
+    needs: publish
+    if: >-
+      ${{ !cancelled() && ((github.event_name == 'push' && needs.publish.result == 'success')
+          || (github.event_name == 'workflow_dispatch' && inputs.build_binaries)) }}
+    runs-on: ${{ matrix.os }}
+    container:
+      image: ${{ matrix.container }}
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-24.04
+            container: quay.io/pypa/manylinux_2_28_x86_64
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+            container: quay.io/pypa/manylinux_2_28_aarch64
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Install build dependencies (manylinux_2_28)
+        run: |
+          dnf install -y clang llvm-devel pkgconf-pkg-config binutils
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache cargo registry + target
+        uses: Swatinem/rust-cache@v2
+        with:
+          shared-key: release-manylinux-${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --target ${{ matrix.target }}
+
+      - name: Verify glibc <= 2.28 symbol floor
+        run: |
+          set -euo pipefail
+          bin="target/${{ matrix.target }}/release/heliosdb-nano"
+          echo "=== Required GLIBC symbol versions ($bin) ==="
+          readelf -V "$bin" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -Vu || true
+          bad=$(readelf -V "$bin" | grep -oE 'GLIBC_[0-9]+(\.[0-9]+)+' | sort -Vu | awk -F'[_.]' '($2 > 2) || ($2 == 2 && $3 > 28)' || true)
+          if [ -n "$bad" ]; then
+            echo "::error::Binary imports glibc symbols newer than 2.28: $bad"
+            objdump -T "$bin" | grep -E 'GLIBC_(2\.(29|[3-9][0-9])|[3-9]\.)' || true
+            exit 1
+          fi
+
+      - name: Package archive
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          target="${{ matrix.target }}"
+          name="heliosdb-nano-v${version}-${target}"
+          bin="target/${target}/release/heliosdb-nano"
+          mkdir -p stage dist
+          cp "$bin" LICENSE README.md stage/
+          tar -C stage -czf "dist/${name}.tar.gz" heliosdb-nano LICENSE README.md
+          ls -l dist/
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.target }}
+          path: dist/*
+          if-no-files-found: error
+          retention-days: 7
+
+  # ═══════════════════════════════════════════════════════════════════════
+  # Prebuilt macOS & Windows release binaries (roadmap item D2).
   # ═══════════════════════════════════════════════════════════════════════
   build-binaries:
     name: Binary (${{ matrix.target }})
@@ -165,27 +228,15 @@ jobs:
       RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
     timeout-minutes: 90
     strategy:
-      fail-fast: false   # one failing cell must not block the other artifacts
+      fail-fast: false
       matrix:
         include:
-          - target: x86_64-unknown-linux-gnu
-            os: ubuntu-24.04
-            archive: tar.gz
-          - target: aarch64-unknown-linux-gnu
-            os: ubuntu-24.04-arm
-            archive: tar.gz
           - target: aarch64-apple-darwin
             os: macos-15
             archive: tar.gz
           - target: x86_64-pc-windows-msvc
             os: windows-2022
             archive: zip
-            # Windows port: unix-only code paths are cfg(unix)-gated as of
-            # fix/windows-port; verified via a full
-            # `cargo check --bins --lib --target x86_64-pc-windows-gnu`
-            # cross-check (mingw). This msvc cell is now a regular,
-            # blocking matrix cell — fail-fast is already false, so a
-            # failure here cannot block the other artifacts.
     steps:
       - name: Checkout
         uses: actions/checkout@v5
@@ -202,16 +253,6 @@ jobs:
         with:
           shared-key: release-${{ matrix.target }}
 
-      # bindgen (librocksdb-sys) needs libclang; openssl-sys (via reqwest's
-      # native-tls) needs OpenSSL headers on Linux. macOS uses
-      # Security.framework and Windows uses SChannel, so only Linux needs
-      # the ssl dev package.
-      - name: Install build dependencies (Linux)
-        if: runner.os == 'Linux'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y clang libclang-dev pkg-config libssl-dev
-
       - name: Point bindgen at preinstalled LLVM (Windows)
         if: runner.os == 'Windows'
         shell: bash
@@ -225,11 +266,6 @@ jobs:
       - name: Build release binary
         run: cargo build --release --locked --target ${{ matrix.target }}
 
-      # Archive layout is FLAT (binary + LICENSE + README.md at the archive
-      # root) — [package.metadata.binstall] in Cargo.toml relies on this
-      # (bin-dir = "{ bin }{ binary-ext }"). Keep naming in sync with the
-      # binstall pkg-url template and scripts/install.sh:
-      #   heliosdb-nano-vX.Y.Z-<target>.{tar.gz|zip}
       - name: Package archive
         shell: bash
         run: |
@@ -243,8 +279,6 @@ jobs:
           fi
           mkdir -p stage dist
           cp "$bin" LICENSE README.md stage/
-          # Members are added by explicit name (no ./ prefix) so consumers
-          # can extract by exact member name (install.sh, docker-image job).
           if [ "${{ matrix.archive }}" = "zip" ]; then
             (cd stage && 7z a "../dist/${name}.zip" heliosdb-nano.exe LICENSE README.md)
           else
@@ -260,25 +294,41 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # Collect every built archive, write one SHA256SUMS covering all of them,
+  # Collect every built archive, generate CycloneDX SBOM, write SHA256SUMS,
   # and attach everything to the GitHub Release created by the publish job.
-  # `if: !cancelled()` so that a single failed matrix cell (most likely the
-  # Windows or aarch64 cell on the first run) still ships the artifacts
-  # that DID build.
   attach-binaries:
-    name: Attach binaries to GitHub Release
-    needs: [publish, build-binaries]
+    name: Attach binaries + SBOM to GitHub Release
+    needs: [publish, build-linux-binaries, build-binaries]
     if: >-
       ${{ !cancelled() && ((github.event_name == 'push' && needs.publish.result == 'success')
           || (github.event_name == 'workflow_dispatch' && inputs.build_binaries)) }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 15
+    timeout-minutes: 25
+    env:
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
     steps:
+      - name: Checkout
+        uses: actions/checkout@v5
+        with:
+          ref: ${{ env.RELEASE_TAG }}
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - uses: taiki-e/install-action@cargo-cyclonedx
+
       - name: Download all binary artifacts
         uses: actions/download-artifact@v4
         with:
           path: dist
           merge-multiple: true
+
+      - name: Generate CycloneDX SBOM
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          cargo cyclonedx --format json --override-filename "heliosdb-nano-v${version}.cdx"
+          mv "heliosdb-nano-v${version}.cdx.json" "dist/heliosdb-nano-v${version}.cdx.json"
 
       - name: Generate SHA256SUMS
         run: |
@@ -289,14 +339,79 @@ jobs:
           cat SHA256SUMS
 
       - name: Attach to release
-        # Same tag as the release created in the publish job: this appends
-        # assets to that release rather than creating a new one.
         uses: softprops/action-gh-release@v2
         with:
-          tag_name: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
+          tag_name: ${{ env.RELEASE_TAG }}
           files: |
             dist/heliosdb-nano-*
             dist/SHA256SUMS
+
+  # Conditionally bump HeliosDatabase/homebrew-tap when HOMEBREW_TAP_TOKEN is configured.
+  homebrew-tap:
+    name: Update Homebrew tap
+    needs: [publish, attach-binaries]
+    if: >-
+      ${{ !cancelled() && github.event_name == 'push' && needs.publish.result == 'success'
+          && needs.attach-binaries.result == 'success' && !contains(github.ref_name, '-') }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Bump HeliosDatabase/homebrew-tap formula
+        if: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+          TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          set -euo pipefail
+          version="${RELEASE_TAG#v}"
+          mkdir -p dl
+          gh release download "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --dir dl --pattern SHA256SUMS
+          sha_mac=$(grep "aarch64-apple-darwin.tar.gz$" dl/SHA256SUMS | awk '{print $1}')
+          sha_x64=$(grep "x86_64-unknown-linux-gnu.tar.gz$" dl/SHA256SUMS | awk '{print $1}')
+          sha_arm=$(grep "aarch64-unknown-linux-gnu.tar.gz$" dl/SHA256SUMS | awk '{print $1}')
+          git clone "https://x-access-token:${TAP_TOKEN}@github.com/HeliosDatabase/homebrew-tap.git" tap
+          mkdir -p tap/Formula
+          VERSION="$version" SHA_MAC="$sha_mac" SHA_ARM="$sha_arm" SHA_X64="$sha_x64" python3 - <<'PY' > tap/Formula/heliosdb-nano.rb
+          import os, textwrap
+          v = os.environ["VERSION"]
+          print(textwrap.dedent('''class HeliosdbNano < Formula
+            desc "Single-binary transactional SQL, vector, BM25, branching & BaaS database"
+            homepage "https://github.com/HeliosDatabase/HeliosDB-Nano"
+            version "{v}"
+            license "Apache-2.0"
+
+            on_macos do
+              if Hardware::CPU.arm?
+                url "https://github.com/HeliosDatabase/HeliosDB-Nano/releases/download/v{v}/heliosdb-nano-v{v}-aarch64-apple-darwin.tar.gz"
+                sha256 "{mac}"
+              end
+            end
+
+            on_linux do
+              if Hardware::CPU.arm?
+                url "https://github.com/HeliosDatabase/HeliosDB-Nano/releases/download/v{v}/heliosdb-nano-v{v}-aarch64-unknown-linux-gnu.tar.gz"
+                sha256 "{arm}"
+              else
+                url "https://github.com/HeliosDatabase/HeliosDB-Nano/releases/download/v{v}/heliosdb-nano-v{v}-x86_64-unknown-linux-gnu.tar.gz"
+                sha256 "{x64}"
+              end
+            end
+
+            def install
+              bin.install "heliosdb-nano"
+            end
+
+            test do
+              assert_match version.to_s, shell_output("#{{bin}}/heliosdb-nano --version")
+            end
+          end'''.format(v=v, mac=os.environ["SHA_MAC"], arm=os.environ["SHA_ARM"], x64=os.environ["SHA_X64"])))
+          PY
+          cd tap
+          git config user.name "HeliosDB"
+          git config user.email "support@heliosdb.com"
+          git add Formula/heliosdb-nano.rb
+          git diff --cached --quiet || (git commit -m "heliosdb-nano ${version}" && git push origin HEAD)
 
   # ═══════════════════════════════════════════════════════════════════════
   # Official container image, multi-arch (linux/amd64 + linux/arm64), built

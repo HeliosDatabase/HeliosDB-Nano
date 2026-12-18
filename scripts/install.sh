@@ -44,7 +44,7 @@ case "$OS" in
       aarch64|arm64) TARGET="aarch64-unknown-linux-gnu" ;;
       *) fatal "unsupported Linux architecture: $ARCH (use 'cargo install heliosdb-nano')" ;;
     esac
-    # Prebuilt Linux binaries link glibc (built on ubuntu-24.04) — musl
+    # Prebuilt Linux binaries link glibc (built in manylinux_2_28 (glibc >= 2.28)) — musl
     # systems (e.g. Alpine) must build from source for now.
     if [ ! -e /lib/ld-linux-x86-64.so.2 ] && [ ! -e /lib/ld-linux-aarch64.so.1 ] \
        && ldd --version 2>&1 | grep -qi musl; then
@@ -102,13 +102,12 @@ fi
 # ── extract + install ───────────────────────────────────────────────────
 tar -xzf "$TMP/$ASSET" -C "$TMP" heliosdb-nano
 
-# Smoke-test before installing: Linux release binaries are built on Ubuntu 24.04
-# and need glibc >= 2.39, so older distros (RHEL/Rocky/Alma 9, Ubuntu 22.04,
-# Debian 12) download fine but cannot start. Say so instead of installing a
+# Smoke-test before installing: Linux release binaries are built in manylinux_2_28
+# and require glibc >= 2.28 (Ubuntu 20.04+, Debian 10+, RHEL/Rocky 8+). Say so instead of installing a
 # binary that fails on first use.
 if ! SMOKE="$("$TMP/heliosdb-nano" --version 2>&1)"; then
   echo "$SMOKE" >&2
-  fatal "the downloaded binary cannot run on this system (usually a glibc older than 2.39). Nothing was installed. Use the Docker image (ghcr.io/heliosdatabase/heliosdb-nano) or 'cargo install heliosdb-nano --locked'."
+  fatal "the downloaded binary cannot run on this system (usually a glibc older than 2.28). Nothing was installed. Use the Docker image (ghcr.io/heliosdatabase/heliosdb-nano) or 'cargo install heliosdb-nano --locked'."
 fi
 
 if [ -n "${HELIOSDB_INSTALL_DIR:-}" ]; then
