@@ -7,6 +7,8 @@
 > `/realtime/v1`), `AS OF` time travel, TDE, physical HA standbys, 16K-slot
 > sharding, and a built-in role-governed MCP server.
 
+**Three Core Pillars:** (1) **Enterprise features included free under Apache-2.0** — opt-in AES-256-GCM TDE (+ FIPS 140-3), full-surface SQL RLS & TLS, physical standby HA (`SWITCHOVER TO`), active-active sync, 16,384-slot sharding, `0.45 ms` CoW branching, and `AS OF` time travel ship permanently free with no Enterprise Edition paywall, open for the community to inspect, fork, and improve anytime. (2) **Embedded-first & multi-protocol consolidation** — embed serverless in-process with zero container overhead, or run Server Mode for multi-user / multi-client overlapping transactions, unifying `~99%` practical PostgreSQL 18, MySQL 8, HTTP/PostgREST, and a built-in SQLite compatibility subset in one ACID store to cut cross-app ETL and sync glue. (3) **Storage savings & zero container overhead** — combines automatic RocksDB LZ4 compression (`3.7–7×` in internal 10 GB compression benchmarks), per-column `STORAGE CONTENT_ADDRESSED` dedup / `STORAGE DICTIONARY` / `STORAGE COLUMNAR` with live `EXPLAIN (STORAGE)`, and persistent PQ-HNSW vector compression (`0 B` pinned RAM), with no separate database container to run.
+
 <!--
   GENERATED REFERENCE — sources:
     - .claude/skills/heliosdb-nano-*/SKILL.md   (19 skills)
