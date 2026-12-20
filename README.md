@@ -10,7 +10,7 @@
 [![GitHub stars](https://img.shields.io/github/stars/HeliosDatabase/HeliosDB-Nano?style=social)](https://github.com/HeliosDatabase/HeliosDB-Nano/stargazers)
 [![License: Apache 2.0](https://img.shields.io/badge/License-Apache_2.0-blue.svg)](LICENSE)
 
-**A single self-contained binary (~74 MB full / ~36–44 MB default / ~28 MB compressed download) or embeddable Rust crate unifying transactional SQL (SQL:2023 + PostgreSQL 18 with ~99% practical app & PL/pgSQL compatibility), native HNSW/PQ vector search, BM25 full-text search, copy-on-write branching, BaaS, and physical replication — speaking PostgreSQL, MySQL, and HTTP/PostgREST simultaneously — with a built-in SQLite compatibility subset.**
+**A single self-contained Rust binary or embeddable Rust crate unifying transactional SQL (SQL:2023 + PostgreSQL 18 with ~99% practical app & PL/pgSQL compatibility), native HNSW/PQ vector search, BM25 full-text search, copy-on-write branching, BaaS, and physical replication — speaking PostgreSQL, MySQL, and HTTP/PostgREST simultaneously — with a built-in SQLite compatibility subset.**
 
 [Why Nano](#why-heliosdb-nano) · [Key Features](#key-differentiators--features) · [How It Compares](#how-it-compares) · [Benchmarks (v5.3.1)](#benchmarks--proven-oltp--embedded-superiority-v531) · [Quickstart](#quickstart) · [Deployment Profiles](#3-choose-a-deployment-profile) · [Agent Skills Bundle](#4-deploy-the-agent-skills-bundle--mcp) · [Documentation Index](#documentation--feature-reference) · [Release Notes](docs/release-notes/v5.3.1.md)
 
