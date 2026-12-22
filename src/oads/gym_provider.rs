@@ -83,10 +83,35 @@ impl BranchGymCoordinator {
             let short: String = id.chars().take(10).collect();
             format!("gym_{short}")
         });
+        let resolved_parent = if req.parent != "main" && db.storage.resolve_active_branch(&req.parent).is_err() {
+            let key = format!("{SNAP_PREFIX}{}", req.parent);
+            match db.storage.get_raw_kv(key.as_bytes()) {
+                Ok(Some(bytes)) => {
+                    let snap: CaptureSnapshotResponse = serde_json::from_slice(&bytes)
+                        .map_err(|e| OadsError::Internal(format!("decode gym snapshot '{}': {e}", req.parent)))?;
+                    snap.branch
+                }
+                _ => {
+                    return Err(OadsError::SnapshotNotFound(format!(
+                        "branch or gym snapshot '{}' not found",
+                        req.parent
+                    )));
+                }
+            }
+        } else {
+            req.parent.clone()
+        };
         let start = Instant::now();
         let created = db
             .storage
-            .fork_ephemeral_batch(&req.parent, &batch_id, count_u32, req.ttl_ms, None, req.max_delta_bytes)
+            .fork_ephemeral_batch(
+                &resolved_parent,
+                &batch_id,
+                count_u32,
+                req.ttl_ms,
+                None,
+                req.max_delta_bytes,
+            )
             .map_err(|e| OadsError::Internal(format!("fork_ephemeral_batch failed: {e}")))?;
         let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
         let branches: Vec<String> = created.into_iter().map(|m| m.name).collect();
@@ -97,7 +122,7 @@ impl BranchGymCoordinator {
             batch_id.clone(),
             GymBatchRecord {
                 batch_id: batch_id.clone(),
-                parent: req.parent.clone(),
+                parent: resolved_parent.clone(),
                 branches: branches.clone(),
                 created_at_ms: now_ms,
                 expires_at_ms,
@@ -106,7 +131,7 @@ impl BranchGymCoordinator {
         );
         Ok(ForkBatchResponse {
             batch_id,
-            parent: req.parent.clone(),
+            parent: resolved_parent,
             branches,
             elapsed_ms,
             max_delta_bytes: req.max_delta_bytes,

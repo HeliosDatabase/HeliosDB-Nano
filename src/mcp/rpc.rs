@@ -85,7 +85,7 @@ fn handle_rpc_opt(db: Option<&EmbeddedDatabase>, req: RpcRequest) -> RpcResponse
         "initialize" => RpcResponse::success(id, initialize_result()),
         "tools/list" => {
             let verbose = req.params.get("verbose").and_then(|v| v.as_bool()).unwrap_or(false);
-            RpcResponse::success(id, tools_list_result(verbose))
+            RpcResponse::success(id, tools_list_result(db, verbose))
         }
         "tools/call" => match tools_call(db, &req.params) {
             Ok(v) => RpcResponse::success(id, v),
@@ -182,8 +182,26 @@ fn initialize_result() -> JsonValue {
     })
 }
 
-fn tools_list_result(verbose: bool) -> JsonValue {
-    let tools: Vec<JsonValue> = list_tools().into_iter().map(|t| tool_to_json(t, verbose)).collect();
+fn tools_list_result(db: Option<&EmbeddedDatabase>, verbose: bool) -> JsonValue {
+    let mut tools: Vec<JsonValue> = list_tools().into_iter().map(|t| tool_to_json(t, verbose)).collect();
+    #[cfg(feature = "oads")]
+    if let Some(d) = db {
+        for t in d.oads_runtime.toolddl.list() {
+            tools.push(json!({
+                "name": t.name,
+                "description": t.description,
+                "inputSchema": {
+                    "type": "object",
+                    "properties": {
+                        "branch": { "type": "string", "default": "main" },
+                        "limit": { "type": "integer", "default": t.max_rows }
+                    }
+                }
+            }));
+        }
+    }
+    #[cfg(not(feature = "oads"))]
+    let _ = db;
     json!({ "tools": tools })
 }
 
@@ -315,7 +333,7 @@ mod tests {
     #[test]
     fn tools_list_always_has_schema_and_verbose_only_adds_extras() {
         // Spec-required fields on EVERY tool, with or without `verbose`.
-        let terse = tools_list_result(false);
+        let terse = tools_list_result(None, false);
         for t in terse["tools"].as_array().unwrap() {
             assert!(t["name"].is_string(), "{t}");
             assert!(t["description"].is_string(), "{t}");
@@ -326,7 +344,7 @@ mod tests {
             assert!(t.get("requiresDatabase").is_none(), "{t}");
         }
 
-        let verbose = tools_list_result(true);
+        let verbose = tools_list_result(None, true);
         for t in verbose["tools"].as_array().unwrap() {
             assert!(t["inputSchema"].is_object(), "{t}");
             assert!(t.get("category").is_some(), "{t}");

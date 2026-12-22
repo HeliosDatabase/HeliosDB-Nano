@@ -197,6 +197,7 @@ pub fn prove_proposal(
         public_key_hex: None,
         signature_hex: None,
         manifest_sha256: None,
+        digest: None,
     };
 
     runtime.signer.sign_manifest(&mut manifest, sign_mode)?;
@@ -410,9 +411,7 @@ pub fn promote_proposal(
         Ok(())
     })();
 
-    if let Err(e) = result {
-        return Err(e);
-    }
+    result?;
 
     let promoted_scn = db.storage.snapshot_manager().current_transaction_id().saturating_sub(1);
     rec.promoted_scn = Some(promoted_scn);

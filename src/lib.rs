@@ -1736,6 +1736,13 @@ pub(crate) struct ResultCacheEpoch {
     generic_mutations: u64,
 }
 
+impl ResultCacheEpoch {
+    #[cfg(feature = "oads")]
+    pub(crate) fn parts(self) -> (u64, u64, u64) {
+        (self.local, self.storage, self.generic_mutations)
+    }
+}
+
 /// Spec R5.6: a cached plan and the layout epochs its planning recorded.
 #[derive(Clone)]
 struct StampedPlan {
@@ -39450,6 +39457,8 @@ impl EmbeddedDatabase {
                 )));
             }
             crate::oads::execute_gym_stmt(self, &stmt)?
+        } else if let Some(res) = crate::oads::try_execute_extended_sql(self, sql)? {
+            res
         } else {
             return Ok(None);
         };

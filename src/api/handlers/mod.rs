@@ -13,6 +13,8 @@ pub mod gym_handler;
 pub mod hrana_handler;
 pub mod oauth_handler;
 #[cfg(feature = "oads")]
+pub mod oads_handler;
+#[cfg(feature = "oads")]
 pub mod proposal_handler;
 pub mod query_handler;
 pub mod rest_handler;

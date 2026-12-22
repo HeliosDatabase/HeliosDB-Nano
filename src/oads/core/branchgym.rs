@@ -38,15 +38,21 @@ pub struct CaptureSnapshotResponse {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ForkBatchRequest {
-    #[serde(default)]
+    #[serde(default, alias = "prefix")]
     pub batch_id: Option<String>,
-    #[serde(default = "default_main")]
+    #[serde(default = "default_main", alias = "snapshot")]
     pub parent: String,
     pub count: usize,
     #[serde(default)]
     pub ttl_ms: Option<u64>,
     #[serde(default)]
     pub max_delta_bytes: Option<u64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DestroyBatchRequest {
+    #[serde(alias = "prefix")]
+    pub batch_id: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -327,7 +333,7 @@ mod tests {
 
         let flat = compute_grpo_advantages(&[5.0, 5.0, 5.0]);
         assert_eq!(flat, vec![0.0, 0.0, 0.0]);
-        assert!(compute_grpo_advantages(&[]).is_empty());
+        assert_eq!(compute_grpo_advantages(&[]), [] as [f64; 0]);
     }
 
     #[test]

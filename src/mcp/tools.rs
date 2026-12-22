@@ -409,6 +409,33 @@ fn db_tools() -> Vec<ToolDescriptor> {
                 "required": ["proposal"]
             }),
         },
+        #[cfg(feature = "oads")]
+        ToolDescriptor {
+            name: "trusttags/check",
+            description: "Check whether a session TrustBitmask may access a table under active TrustTags policies.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "session_mask": { "type": "integer" },
+                    "table": { "type": "string" }
+                },
+                "required": ["session_mask", "table"]
+            }),
+        },
+        #[cfg(feature = "oads")]
+        ToolDescriptor {
+            name: "ctxql/compile",
+            description: "Compile a deterministic, KV-prefix-stable, token-budgeted context packet with citations.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "budget_tokens": { "type": "integer" },
+                    "kv_prefix_stable": { "type": "boolean", "default": true }
+                },
+                "required": ["query", "budget_tokens"]
+            }),
+        },
     ]
 }
 
@@ -590,6 +617,34 @@ fn call_tool_inner(db: Option<&EmbeddedDatabase>, name: &str, args: JsonValue) -
         "spectx/promote_proposal" => require_db(db, "spectx/promote_proposal", |d| do_spectx_promote(d, args)),
         #[cfg(feature = "oads")]
         "spectx/revert_proposal" => require_db(db, "spectx/revert_proposal", |d| do_spectx_revert(d, args)),
+        #[cfg(feature = "oads")]
+        "trusttags/check" => require_db(db, "trusttags/check", |d| {
+            let session_mask = args.get("session_mask").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+            let Some(table) = args.get("table").and_then(|v| v.as_str()) else {
+                return ToolOutcome::err("missing 'table'");
+            };
+            match d
+                .oads_runtime
+                .trusttags
+                .check_access(&crate::oads::trusttags::CheckTaintRequest {
+                    session_mask,
+                    table: table.to_string(),
+                }) {
+                Ok(v) => ToolOutcome::ok(v),
+                Err(e) => ToolOutcome::err(e),
+            }
+        }),
+        #[cfg(feature = "oads")]
+        "ctxql/compile" => require_db(db, "ctxql/compile", |d| {
+            let req: crate::oads::ctxql::ContextCompileRequest = match serde_json::from_value(args) {
+                Ok(r) => r,
+                Err(e) => return ToolOutcome::err(format!("invalid arguments: {e}")),
+            };
+            match crate::oads::ctxql::compile_context(d, &req) {
+                Ok(c) => ToolOutcome::ok(serde_json::to_value(c).unwrap_or_else(|_| json!({}))),
+                Err(e) => ToolOutcome::err(e),
+            }
+        }),
 
         "heliosdb_bm25_index" => match db {
             Some(d) => super::durable_tools::bm25_index(d, args),
@@ -616,8 +671,21 @@ fn call_tool_inner(db: Option<&EmbeddedDatabase>, name: &str, args: JsonValue) -
             None => do_embed_and_store(args),
         },
 
-        other => super::auto_register::try_call(db, other, args)
-            .unwrap_or_else(|| ToolOutcome::err(format!("unknown tool '{other}'"))),
+        other => {
+            #[cfg(feature = "oads")]
+            if let Some(d) = db {
+                if d.oads_runtime.toolddl.get(other).is_some() {
+                    let req: crate::oads::wave2::InvokeToolRequest =
+                        serde_json::from_value(args).unwrap_or_default();
+                    return match d.oads_runtime.toolddl.invoke(d, other, req) {
+                        Ok(v) => ToolOutcome::ok(v),
+                        Err(e) => ToolOutcome::err(e),
+                    };
+                }
+            }
+            super::auto_register::try_call(db, other, args)
+                .unwrap_or_else(|| ToolOutcome::err(format!("unknown tool '{other}'")))
+        }
     }
 }
 

@@ -161,6 +161,8 @@ pub struct DataPrManifest {
     pub signature_hex: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub manifest_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub digest: Option<String>,
 }
 
 impl DataPrManifest {
@@ -171,6 +173,7 @@ impl DataPrManifest {
         if let Some(obj) = val.as_object_mut() {
             obj.remove("signature_hex");
             obj.remove("manifest_sha256");
+            obj.remove("digest");
             obj.remove("public_key_hex");
         }
         to_jcs_string(&val)

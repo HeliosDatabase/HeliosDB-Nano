@@ -9,8 +9,9 @@ use axum::{
 use crate::api::models::ApiError;
 use crate::api::server::AppState;
 use crate::oads::core::branchgym::{
-    CaptureSnapshotRequest, CaptureSnapshotResponse, ForkBatchRequest, ForkBatchResponse, ResetBranchRequest,
-    ResetBranchResponse, StepBatchRequest, StepBatchResponse, VerifyBatchRequest, VerifyBatchResponse,
+    CaptureSnapshotRequest, CaptureSnapshotResponse, DestroyBatchRequest, ForkBatchRequest, ForkBatchResponse,
+    ResetBranchRequest, ResetBranchResponse, StepBatchRequest, StepBatchResponse, VerifyBatchRequest,
+    VerifyBatchResponse,
 };
 use crate::Error;
 
@@ -91,6 +92,22 @@ pub async fn destroy_batch(
         .map_err(|e| ApiError::from(Error::from(e)))?;
     Ok(Json(serde_json::json!({
         "batch_id": batch_id,
+        "dropped_branches": dropped,
+    })))
+}
+
+pub async fn destroy_batch_post(
+    State(state): State<AppState>,
+    Json(req): Json<DestroyBatchRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let dropped = state
+        .db
+        .oads_runtime
+        .gym
+        .destroy_batch(&state.db, &req.batch_id)
+        .map_err(|e| ApiError::from(Error::from(e)))?;
+    Ok(Json(serde_json::json!({
+        "batch_id": req.batch_id,
         "dropped_branches": dropped,
     })))
 }

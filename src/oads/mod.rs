@@ -1,12 +1,22 @@
 #![forbid(unsafe_code)]
-//! OADS v0.1 runtime (`OADS-001` SpecTX + `OADS-002` BranchGym).
+//! OADS v0.1 runtime (`OADS-001`–`OADS-020`).
 
+pub mod catalog;
 pub mod core;
+pub mod ctxql;
 pub mod guard_eval;
 pub mod gym_provider;
+pub mod ocb;
+pub mod polyspec;
 pub mod proposal_store;
 pub mod signer;
 pub mod spectx_provider;
+pub mod trusttags;
+pub mod util;
+#[cfg(feature = "agent-wasm")]
+pub mod wasm_sandbox;
+pub mod wave2;
+pub mod wave3;
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
@@ -25,6 +35,22 @@ pub struct OadsRuntime {
     pub proposal_store: Arc<ProposalStore>,
     pub signer: Arc<DprSigner>,
     pub gym: Arc<gym_provider::BranchGymCoordinator>,
+    pub trusttags: Arc<trusttags::TrustTagsStore>,
+    pub ocb: Arc<ocb::OcbStore>,
+    pub polyspec: Arc<polyspec::PolySpecStore>,
+    pub toolddl: Arc<wave2::ToolDdlStore>,
+    pub livebind: Arc<wave2::LiveBindStore>,
+    pub ghostbranch: Arc<wave2::GhostBranchStore>,
+    pub agentwasm: Arc<wave2::AgentWasmStore>,
+    pub semcache: Arc<wave2::SemCacheStore>,
+    pub contractsql: Arc<wave2::ContractSqlStore>,
+    pub datalease: Arc<wave2::DataLeaseStore>,
+    pub awp: Arc<wave3::AwpStore>,
+    pub kvsql: Arc<wave3::KvSqlStore>,
+    pub causaltrace: Arc<wave3::CausalTraceStore>,
+    pub semanticsql: Arc<wave3::SemanticSqlStore>,
+    pub meshsync: Arc<wave3::MeshSyncStore>,
+    pub shadowcut: Arc<wave3::ShadowCutStore>,
     pub promote_lock: parking_lot::Mutex<()>,
     session_proposals: DashMap<i32, String>,
     active_proposal_sessions: AtomicUsize,
@@ -43,6 +69,22 @@ impl OadsRuntime {
             proposal_store: Arc::new(ProposalStore::new()),
             signer: Arc::new(DprSigner::from_env_or_generate()),
             gym: Arc::new(gym_provider::BranchGymCoordinator::new()),
+            trusttags: Arc::new(trusttags::TrustTagsStore::new()),
+            ocb: Arc::new(ocb::OcbStore::new()),
+            polyspec: Arc::new(polyspec::PolySpecStore::new()),
+            toolddl: Arc::new(wave2::ToolDdlStore::new()),
+            livebind: Arc::new(wave2::LiveBindStore::new()),
+            ghostbranch: Arc::new(wave2::GhostBranchStore::new()),
+            agentwasm: Arc::new(wave2::AgentWasmStore::new()),
+            semcache: Arc::new(wave2::SemCacheStore::new()),
+            contractsql: Arc::new(wave2::ContractSqlStore::new()),
+            datalease: Arc::new(wave2::DataLeaseStore::new()),
+            awp: Arc::new(wave3::AwpStore::new()),
+            kvsql: Arc::new(wave3::KvSqlStore::new()),
+            causaltrace: Arc::new(wave3::CausalTraceStore::new()),
+            semanticsql: Arc::new(wave3::SemanticSqlStore::new()),
+            meshsync: Arc::new(wave3::MeshSyncStore::new()),
+            shadowcut: Arc::new(wave3::ShadowCutStore::new()),
             promote_lock: parking_lot::Mutex::new(()),
             session_proposals: DashMap::new(),
             active_proposal_sessions: AtomicUsize::new(0),
@@ -50,7 +92,23 @@ impl OadsRuntime {
     }
 
     pub fn load_from_storage(&self, storage: &crate::storage::StorageEngine) -> Result<()> {
-        self.proposal_store.load_from_storage(storage)
+        self.proposal_store.load_from_storage(storage)?;
+        self.trusttags.load_from_storage(storage)?;
+        self.ocb.load_from_storage(storage)?;
+        self.polyspec.load_from_storage(storage)?;
+        self.toolddl.load_from_storage(storage)?;
+        self.livebind.load_from_storage(storage)?;
+        self.ghostbranch.load_from_storage(storage)?;
+        self.agentwasm.load_from_storage(storage)?;
+        self.semcache.load_from_storage(storage)?;
+        self.contractsql.load_from_storage(storage)?;
+        self.datalease.load_from_storage(storage)?;
+        self.awp.load_from_storage(storage)?;
+        self.causaltrace.load_from_storage(storage)?;
+        self.semanticsql.load_from_storage(storage)?;
+        self.meshsync.load_from_storage(storage)?;
+        self.shadowcut.load_from_storage(storage)?;
+        Ok(())
     }
 
     #[inline]
@@ -142,7 +200,7 @@ pub(crate) fn is_oads_sql_prefix(sql: &str) -> bool {
     };
     if !matches!(
         first.to_ascii_uppercase(),
-        b'B' | b'C' | b'D' | b'S' | b'P' | b'A' | b'R' | b'F'
+        b'B' | b'C' | b'D' | b'S' | b'P' | b'A' | b'R' | b'F' | b'E' | b'H' | b'W'
     ) {
         return false;
     }
@@ -151,16 +209,33 @@ pub(crate) fn is_oads_sql_prefix(sql: &str) -> bool {
         return false;
     };
     (w0.eq_ignore_ascii_case("BEGIN") && w1.eq_ignore_ascii_case("PROPOSAL"))
-        || (w0.eq_ignore_ascii_case("CREATE") && w1.eq_ignore_ascii_case("GUARD"))
+        || (w0.eq_ignore_ascii_case("CREATE")
+            && (w1.eq_ignore_ascii_case("GUARD")
+                || w1.eq_ignore_ascii_case("TAINT")
+                || w1.eq_ignore_ascii_case("AGENT")
+                || w1.eq_ignore_ascii_case("GHOST")
+                || w1.eq_ignore_ascii_case("SCHEMA")))
+        || (w0.eq_ignore_ascii_case("COMPILE") && w1.eq_ignore_ascii_case("CONTEXT"))
+        || (w0.eq_ignore_ascii_case("EXEC") && w1.eq_ignore_ascii_case("SANDBOX"))
+        || (w0.eq_ignore_ascii_case("SUBSCRIBE") && w1.eq_ignore_ascii_case("SELECT"))
+        || (w0.eq_ignore_ascii_case("WITH") && w1.eq_ignore_ascii_case("BUDGET"))
+        || ((w0.eq_ignore_ascii_case("EXPORT")
+            || w0.eq_ignore_ascii_case("HIBERNATE")
+            || w0.eq_ignore_ascii_case("WAKE"))
+            && w1.eq_ignore_ascii_case("MIND"))
         || (w0.eq_ignore_ascii_case("CREATE")
             && w1.eq_ignore_ascii_case("OR")
             && words.next().is_some_and(|w| w.eq_ignore_ascii_case("REPLACE"))
             && words.next().is_some_and(|w| w.eq_ignore_ascii_case("GUARD")))
         || (w0.eq_ignore_ascii_case("DROP")
-            && (w1.eq_ignore_ascii_case("GUARD") || w1.eq_ignore_ascii_case("PROPOSAL")))
+            && (w1.eq_ignore_ascii_case("GUARD")
+                || w1.eq_ignore_ascii_case("PROPOSAL")
+                || (w1.eq_ignore_ascii_case("AGENT") && words.next().is_some_and(|w| w.eq_ignore_ascii_case("TOOL")))))
         || (w0.eq_ignore_ascii_case("SHOW")
             && (w1.eq_ignore_ascii_case("GUARDS")
                 || w1.eq_ignore_ascii_case("PROPOSALS")
+                || w1.eq_ignore_ascii_case("TAINT")
+                || (w1.eq_ignore_ascii_case("AGENT") && words.next().is_some_and(|w| w.eq_ignore_ascii_case("TOOLS")))
                 || (w1.eq_ignore_ascii_case("GYM") && words.next().is_some_and(|w| w.eq_ignore_ascii_case("BATCHES")))))
         || (w0.eq_ignore_ascii_case("DIFF") && w1.eq_ignore_ascii_case("PROPOSAL"))
         || (w0.eq_ignore_ascii_case("PROVE") && w1.eq_ignore_ascii_case("PROPOSAL"))
@@ -514,4 +589,254 @@ pub fn execute_spectx_stmt(db: &EmbeddedDatabase, stmt: &SpecTxStmt) -> Result<(
             ))
         }
     }
+}
+
+/// Dispatch Wave 1–3 extended OADS SQL verbs (`TrustTags`, `CtxQL`, `OCB`, `ToolDDL`,
+/// `LiveBind`, `GhostBranch`, `AgentWASM`, `ContractSQL`, `BudgetSQL`).
+pub fn try_execute_extended_sql(db: &EmbeddedDatabase, sql: &str) -> Result<Option<(Vec<String>, Vec<Tuple>)>> {
+    if let Some(res) = trusttags::try_execute_sql(db, sql) {
+        return res.map(Some);
+    }
+    if let Some(res) = ctxql::try_execute_sql(db, sql) {
+        return res.map(Some);
+    }
+    if let Some(res) = ocb::try_execute_sql(db, sql) {
+        return res.map(Some);
+    }
+    let trimmed = sql.trim().trim_end_matches(';').trim();
+    let upper = trimmed.to_ascii_uppercase();
+    if upper == "SHOW AGENT TOOLS" {
+        let rows = db
+            .oads_runtime
+            .toolddl
+            .list()
+            .into_iter()
+            .map(|t| Tuple {
+                values: vec![
+                    Value::String(t.name),
+                    Value::String(t.source_object),
+                    Value::Boolean(t.read_only),
+                    Value::Int8(t.max_rows as i64),
+                ],
+                row_id: None,
+                branch_id: None,
+            })
+            .collect();
+        return Ok(Some((
+            vec!["name".into(), "source_object".into(), "read_only".into(), "max_rows".into()],
+            rows,
+        )));
+    }
+    if upper.starts_with("CREATE AGENT TOOL ") {
+        let toks: Vec<&str> = trimmed.split_ascii_whitespace().collect();
+        if toks.len() < 6 || !toks.get(4).is_some_and(|w| w.eq_ignore_ascii_case("ON")) {
+            return Err(crate::Error::from(OadsError::InvalidSyntax(
+                "expected: CREATE AGENT TOOL <name> ON <source_object>".into(),
+            )));
+        }
+        let name = toks.get(3).copied().unwrap_or("").trim_matches('"').to_string();
+        let src = toks.get(5).copied().unwrap_or("").trim_matches('"').to_string();
+        let rec = db.oads_runtime.toolddl.create_tool(
+            &db.storage,
+            wave2::CreateToolRequest {
+                name,
+                source_object: src,
+                description: "SQL-declared agent tool".into(),
+                read_only: true,
+                required_role: None,
+                max_rows: 100,
+                sql_template: None,
+            },
+        )?;
+        return Ok(Some((
+            vec!["name".into(), "source_object".into(), "status".into()],
+            vec![Tuple {
+                values: vec![
+                    Value::String(rec.name),
+                    Value::String(rec.source_object),
+                    Value::String("created".into()),
+                ],
+                row_id: None,
+                branch_id: None,
+            }],
+        )));
+    }
+    if upper.starts_with("DROP AGENT TOOL ") {
+        let name = trimmed
+            .split_ascii_whitespace()
+            .nth(3)
+            .unwrap_or("")
+            .trim_matches('"');
+        let deleted = db.oads_runtime.toolddl.delete_tool(&db.storage, name)?;
+        return Ok(Some((
+            vec!["name".into(), "deleted".into()],
+            vec![Tuple {
+                values: vec![Value::String(name.to_string()), Value::Boolean(deleted)],
+                row_id: None,
+                branch_id: None,
+            }],
+        )));
+    }
+    if upper.starts_with("EXEC SANDBOX ") {
+        let rest = trimmed.get(13..).unwrap_or("").trim();
+        let name = rest.split('(').next().unwrap_or(rest).trim();
+        db.oads_runtime.agentwasm.exec(&db.storage, name, None, &[])?;
+        return Ok(Some((vec![], vec![])));
+    }
+    if upper.starts_with("CREATE GHOST BRANCH ") {
+        let toks: Vec<&str> = trimmed.split_ascii_whitespace().collect();
+        let name = toks.get(3).copied().unwrap_or("").trim_matches('"').to_string();
+        let parent = toks
+            .iter()
+            .position(|w| w.eq_ignore_ascii_case("FROM"))
+            .and_then(|i| toks.get(i + 1))
+            .copied()
+            .unwrap_or("main")
+            .trim_matches('"')
+            .to_string();
+        let mut masks = Vec::new();
+        if let Some(m_idx) = toks.iter().position(|w| w.eq_ignore_ascii_case("MASK")) {
+            let target = toks.get(m_idx + 1).copied().unwrap_or("");
+            let kind = toks.get(m_idx + 3).copied().unwrap_or("REDACT").to_string();
+            let (table, column) = target.split_once('.').unwrap_or(("*", target));
+            masks.push(wave2::MaskRuleRecord {
+                table: table.to_string(),
+                column: column.to_string(),
+                kind,
+            });
+        }
+        let rec = db.oads_runtime.ghostbranch.create(
+            db,
+            wave2::CreateGhostBranchRequest { name, parent, masks },
+        )?;
+        return Ok(Some((
+            vec!["name".into(), "parent".into(), "masked_rules".into()],
+            vec![Tuple {
+                values: vec![
+                    Value::String(rec.name),
+                    Value::String(rec.parent),
+                    Value::Int8(rec.masks.len() as i64),
+                ],
+                row_id: None,
+                branch_id: None,
+            }],
+        )));
+    }
+    if upper.starts_with("SUBSCRIBE SELECT ") {
+        let Some(as_pos) = upper.rfind(" AS ") else {
+            return Err(crate::Error::from(OadsError::InvalidSyntax(
+                "expected: SUBSCRIBE SELECT ... AS <name> CHANNEL <channel>".into(),
+            )));
+        };
+        let query_sql = trimmed.get(10..as_pos).unwrap_or("").trim().to_string();
+        let tail: Vec<&str> = trimmed.get(as_pos + 4..).unwrap_or("").split_ascii_whitespace().collect();
+        let name = tail.first().copied().unwrap_or("").to_string();
+        let target_channel = tail
+            .iter()
+            .position(|w| w.eq_ignore_ascii_case("CHANNEL"))
+            .and_then(|i| tail.get(i + 1))
+            .copied()
+            .unwrap_or("default")
+            .to_string();
+        let rec = db.oads_runtime.livebind.create(
+            db,
+            wave2::CreateLiveBindingRequest {
+                name,
+                query_sql,
+                target_channel,
+                branch: "main".into(),
+                rls_scoped: false,
+            },
+        )?;
+        return Ok(Some((
+            vec!["name".into(), "channel".into(), "version".into()],
+            vec![Tuple {
+                values: vec![
+                    Value::String(rec.name),
+                    Value::String(rec.target_channel),
+                    Value::Int8(rec.version as i64),
+                ],
+                row_id: None,
+                branch_id: None,
+            }],
+        )));
+    }
+    if upper.starts_with("CREATE SCHEMA CONTRACT ") {
+        let toks: Vec<&str> = trimmed.split_ascii_whitespace().collect();
+        let name = toks.get(3).copied().unwrap_or("").to_string();
+        let table = toks
+            .iter()
+            .position(|w| w.eq_ignore_ascii_case("ON"))
+            .and_then(|i| toks.get(i + 1))
+            .copied()
+            .unwrap_or("")
+            .to_string();
+        let req_cols: Vec<String> = trimmed
+            .find('(')
+            .and_then(|s| trimmed.rfind(')').map(|e| trimmed.get(s + 1..e).unwrap_or("")))
+            .map(|inner| {
+                inner
+                    .split(',')
+                    .map(|c| c.trim().trim_matches('"').to_string())
+                    .filter(|c| !c.is_empty())
+                    .collect()
+            })
+            .unwrap_or_default();
+        let rec = db.oads_runtime.contractsql.put_contract(
+            &db.storage,
+            wave2::SchemaContractRecord {
+                name,
+                version: 1,
+                table,
+                required_columns: req_cols,
+                lenses: Vec::new(),
+            },
+        )?;
+        return Ok(Some((
+            vec!["name".into(), "table".into(), "version".into()],
+            vec![Tuple {
+                values: vec![
+                    Value::String(rec.name),
+                    Value::String(rec.table),
+                    Value::Int8(i64::from(rec.version)),
+                ],
+                row_id: None,
+                branch_id: None,
+            }],
+        )));
+    }
+    if upper.starts_with("WITH BUDGET MAX_ROWS ") {
+        let rest = trimmed.get(21..).unwrap_or("").trim();
+        let mut parts = rest.split_ascii_whitespace();
+        let max_rows = parts
+            .next()
+            .and_then(|s| s.parse::<u64>().ok())
+            .ok_or_else(|| crate::Error::from(OadsError::InvalidSyntax("invalid MAX_ROWS".into())))?;
+        let mut allow_approximate = false;
+        let mut sql_start = rest
+            .find(char::is_whitespace)
+            .map(|i| rest.get(i..).unwrap_or("").trim())
+            .unwrap_or("");
+        if crate::starts_with_icase(sql_start, "ALLOW_APPROXIMATE") {
+            allow_approximate = true;
+            sql_start = sql_start
+                .get("ALLOW_APPROXIMATE".len()..)
+                .unwrap_or("")
+                .trim();
+        }
+        let branch = db
+            .storage
+            .active_branch()
+            .map(|b| b.name.clone())
+            .unwrap_or_else(|| "main".into());
+        let (cols, rows) = util::query_on_branch(db, &branch, sql_start, true)?;
+        if (rows.len() as u64) > max_rows && !allow_approximate {
+            return Err(crate::Error::from(OadsError::BudgetExceeded(format!(
+                "query returned {} rows exceeding MAX_ROWS {max_rows}",
+                rows.len()
+            ))));
+        }
+        return Ok(Some((cols, rows)));
+    }
+    Ok(None)
 }

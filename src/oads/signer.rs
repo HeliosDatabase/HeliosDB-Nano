@@ -78,6 +78,27 @@ impl DprSigner {
         }
     }
 
+    /// Derive a node-scoped HMAC secret for `X-Trust-Envelope` and `DataLease` tokens.
+    #[must_use]
+    pub fn hmac_secret(&self) -> Vec<u8> {
+        if let Some(ref k) = self.approval_hmac_key {
+            return k.clone();
+        }
+        #[cfg(feature = "ring-crypto")]
+        {
+            let mut h = Sha256::new();
+            h.update(b"helios-oads-hmac-v1:");
+            h.update(&self.public_key_bytes);
+            h.finalize().to_vec()
+        }
+        #[cfg(not(feature = "ring-crypto"))]
+        {
+            let mut h = Sha256::new();
+            h.update(b"helios-oads-hmac-dev-v1");
+            h.finalize().to_vec()
+        }
+    }
+
     /// Sign an arbitrary digest string with the node Ed25519 key (used by tests/operators).
     #[cfg(feature = "ring-crypto")]
     #[must_use]
@@ -104,12 +125,14 @@ impl OadsReceiptSigner for DprSigner {
         manifest.public_key_hex = None;
         manifest.signature_hex = None;
         manifest.manifest_sha256 = None;
+        manifest.digest = None;
 
         let canonical = manifest.canonical_unsigned_json()?;
         let mut h = Sha256::new();
         h.update(canonical.as_bytes());
         let digest = h.finalize();
         let digest_hex = hex::encode(digest);
+        manifest.digest = Some(format!("sha256:{digest_hex}"));
         manifest.manifest_sha256 = Some(digest_hex);
 
         #[cfg(feature = "ring-crypto")]
@@ -275,6 +298,7 @@ mod tests {
             public_key_hex: None,
             signature_hex: None,
             manifest_sha256: None,
+            digest: None,
         }
     }
 
