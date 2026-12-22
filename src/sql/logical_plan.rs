@@ -776,6 +776,14 @@ pub enum LogicalPlan {
         action: AlterBranchAction,
     },
 
+    /// Reset a branch's overlay deltas in `O(delta)` time (`N-L08`).
+    ResetBranch {
+        /// Target branch name (`None` = current session branch).
+        branch_name: Option<String>,
+        /// Preserve original fork snapshot & `bmeta:{id}:fork` when true.
+        keep_snapshot: bool,
+    },
+
     /// Merge a branch into another
     MergeBranch {
         /// Source branch
@@ -2884,8 +2892,10 @@ impl LogicalPlan {
                 // CreateBranch doesn't have output schema
                 Arc::new(Schema { columns: vec![] })
             }
-            LogicalPlan::DropBranch { .. } | LogicalPlan::AlterBranch { .. } => {
-                // DropBranch / AlterBranch don't have output schema
+            LogicalPlan::DropBranch { .. }
+            | LogicalPlan::AlterBranch { .. }
+            | LogicalPlan::ResetBranch { .. } => {
+                // DropBranch / AlterBranch / ResetBranch don't have output schema
                 Arc::new(Schema { columns: vec![] })
             }
             LogicalPlan::MergeBranch { .. } => {

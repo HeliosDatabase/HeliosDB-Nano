@@ -290,6 +290,10 @@ pub(super) fn handle_phase3_operation(
         } => handle_create_branch(executor, branch_name, *if_not_exists, parent, as_of, options),
         LogicalPlan::DropBranch { branch_name, if_exists } => handle_drop_branch(executor, branch_name, *if_exists),
         LogicalPlan::AlterBranch { branch_name, action } => handle_alter_branch(executor, branch_name, action),
+        LogicalPlan::ResetBranch {
+            branch_name,
+            keep_snapshot,
+        } => handle_reset_branch(executor, branch_name.as_deref(), *keep_snapshot),
         LogicalPlan::MergeBranch {
             source,
             target,
@@ -479,6 +483,25 @@ fn handle_alter_branch(
             storage.alter_branch_set_options(branch_name, options)?;
         }
     }
+    Ok(empty_phase3_result(executor))
+}
+
+fn handle_reset_branch(
+    executor: &Executor,
+    branch_name: Option<&str>,
+    keep_snapshot: bool,
+) -> Result<Box<dyn PhysicalOperator>> {
+    let storage = executor
+        .storage()
+        .ok_or_else(|| Error::execution("No storage engine available"))?;
+    let resolved = match branch_name {
+        Some(name) => name.to_string(),
+        None => storage
+            .active_branch()
+            .map(|b| b.name.clone())
+            .ok_or_else(|| Error::query_execution("cannot RESET main branch"))?,
+    };
+    storage.reset_branch(&resolved, keep_snapshot)?;
     Ok(empty_phase3_result(executor))
 }
 

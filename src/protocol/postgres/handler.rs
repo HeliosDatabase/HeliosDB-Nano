@@ -3552,6 +3552,7 @@ where
                 || tail_clean.eq_ignore_ascii_case("durable_commit")
                 || tail_clean.eq_ignore_ascii_case("helios.fast_autocommit")
                 || EmbeddedDatabase::is_branch_binding_statement(trimmed)
+                || crate::sql::Parser::is_reset_branch(trimmed)
                 || EmbeddedDatabase::is_search_path_statement(trimmed)
                 || EmbeddedDatabase::is_session_isolation_guc_statement(trimmed)
             {
@@ -5203,6 +5204,18 @@ where
             self.send_parameter_status("helios.fast_autocommit", "off").await?; // item 10 GUC_REPORT
             self.send_command_complete("RESET").await?;
             self.send_ready_for_query().await?;
+            return Ok(());
+        } else if starts_with_icase(trimmed, "RESET ") && crate::sql::Parser::is_reset_branch(trimmed) {
+            let session_id = self.session_id;
+            let database = std::sync::Arc::clone(&self.database);
+            let res = crate::runtime_offload::offload_statement(|| database.execute_for_session(session_id, trimmed));
+            match res {
+                Ok(_) => self.send_command_complete_and_ready("RESET BRANCH").await?,
+                Err(e) => {
+                    self.send_error("ERROR", sqlstate_for_error(&e), &e.to_string(), None, None)
+                        .await?;
+                }
+            }
             return Ok(());
         } else if starts_with_icase(trimmed, "RESET ") && EmbeddedDatabase::is_branch_binding_statement(trimmed) {
             // sprinter 6bc4a4040eb7 (B1): `RESET heliosdb.branch` returns THIS

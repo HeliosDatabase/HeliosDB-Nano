@@ -848,6 +848,21 @@ impl Parser {
         upper.starts_with("DROP DATABASE BRANCH") || upper.starts_with("DROP BRANCH")
     }
 
+    /// Check if SQL is a `RESET [DATABASE] BRANCH [<name>] [KEEP SNAPSHOT]` statement (`N-L08`).
+    pub fn is_reset_branch(sql: &str) -> bool {
+        let trimmed = sql.trim();
+        let trimmed = trimmed.strip_suffix(';').unwrap_or(trimmed);
+        let mut words = trimmed.split_ascii_whitespace();
+        if !words.next().is_some_and(|w| w.eq_ignore_ascii_case("RESET")) {
+            return false;
+        }
+        let mut kw = words.next();
+        if kw.is_some_and(|w| w.eq_ignore_ascii_case("DATABASE")) {
+            kw = words.next();
+        }
+        kw.is_some_and(|w| w.eq_ignore_ascii_case("BRANCH"))
+    }
+
     /// Check if SQL is a MERGE DATABASE BRANCH statement
     pub fn is_merge_branch(sql: &str) -> bool {
         let upper = sql.trim().to_uppercase();
@@ -1262,7 +1277,7 @@ impl Parser {
     /// and any identifier that merely begins with those letters.
     pub fn is_reset_statement(sql: &str) -> bool {
         let trimmed = sql.trim();
-        crate::starts_with_icase(trimmed, "RESET ")
+        crate::starts_with_icase(trimmed, "RESET ") && !Self::is_reset_branch(trimmed)
     }
 
     /// Round-2 pgrust-corpus compat (~80 corpus statements): PostgreSQL
@@ -5095,6 +5110,46 @@ impl Parser {
         Self::refuse_branch_statement_tail("DROP BRANCH", remaining.get(name_end..).unwrap_or(""))?;
 
         Ok((branch_name, if_exists))
+    }
+
+    /// Parse `RESET [DATABASE] BRANCH [<name>] [KEEP SNAPSHOT]` (`N-L08`).
+    pub fn parse_reset_branch_sql(sql: &str) -> Result<(Option<String>, bool)> {
+        let trimmed = sql.trim().trim_end_matches(';').trim();
+        let mut words = trimmed.split_ascii_whitespace();
+        let _ = words.next(); // RESET
+        if let Some(kw) = words.next() {
+            if kw.eq_ignore_ascii_case("DATABASE") {
+                let _ = words.next(); // BRANCH
+            }
+        }
+        let rest: Vec<&str> = words.collect();
+        let mut branch_name = None;
+        let mut keep_snapshot = false;
+        let mut idx = 0usize;
+        while let Some(&tok) = rest.get(idx) {
+            if tok.eq_ignore_ascii_case("KEEP") {
+                let Some(&next) = rest.get(idx + 1) else {
+                    return Err(Error::query_execution(
+                        "RESET BRANCH: expected SNAPSHOT after KEEP",
+                    ));
+                };
+                if !next.eq_ignore_ascii_case("SNAPSHOT") {
+                    return Err(Error::query_execution(format!(
+                        "RESET BRANCH: expected SNAPSHOT after KEEP, found '{next}'"
+                    )));
+                }
+                keep_snapshot = true;
+                idx += 2;
+            } else if branch_name.is_none() {
+                branch_name = Some(tok.trim_matches('"').to_string());
+                idx += 1;
+            } else {
+                return Err(Error::query_execution(format!(
+                    "RESET BRANCH: unexpected token '{tok}'"
+                )));
+            }
+        }
+        Ok((branch_name, keep_snapshot))
     }
 
     /// Parse MERGE DATABASE BRANCH statement

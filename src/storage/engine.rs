@@ -11,7 +11,6 @@ use super::bloom_filter::TableBloomFilters;
 use super::columnar::{BatchPresence, BatchStats, ColumnBatch, ColumnarStore, BATCH_SIZE};
 use super::content_addr::ContentAddressedStore;
 use super::dictionary::DictionaryManager;
-use super::filter_consolidation_worker::FilterConsolidationWorker;
 use super::filter_index_delta::{FilterIndexConfig, FilterIndexDeltaTracker};
 use super::mv_scheduler::CpuMonitor;
 use super::parallel_filter::{ParallelFilterConfig, ParallelFilterEngine};
@@ -3346,8 +3345,6 @@ pub struct StorageEngine {
     parallel_filter_engine: Arc<ParallelFilterEngine>,
     /// CPU monitor for background tasks
     cpu_monitor: Arc<CpuMonitor>,
-    /// Filter consolidation worker (SMFI Phase 1)
-    consolidation_worker: Option<Arc<FilterConsolidationWorker>>,
     /// Temporary directory for in-memory mode (kept alive for RocksDB)
     _temp_dir: Option<tempfile::TempDir>,
     /// In-memory atomic counters for row IDs (table_name -> counter)
@@ -5815,7 +5812,6 @@ impl StorageEngine {
         filter_delta_tracker.set_enabled(false);
         let speculative_filter_manager = Arc::new(SpeculativeFilterManager::new(SpeculativeConfig::default()));
         let parallel_filter_engine = Arc::new(ParallelFilterEngine::new(ParallelFilterConfig::default()));
-        let consolidation_worker = None;
         debug!("SMFI components initialized (idle until enabled)");
 
         let row_counters = Arc::new(dashmap::DashMap::new());
@@ -5933,7 +5929,6 @@ impl StorageEngine {
             smfi_slab_cache: Arc::new(super::smfi_batch_agg::SmfiColumnSlabCache::new()),
             parallel_filter_engine,
             cpu_monitor,
-            consolidation_worker,
             _temp_dir: None,
             row_counters,
             bulk_load_mode: Arc::new(AtomicBool::new(false)),
@@ -6287,9 +6282,6 @@ impl StorageEngine {
         filter_delta_tracker.set_enabled(false);
         let speculative_filter_manager = Arc::new(SpeculativeFilterManager::new(SpeculativeConfig::default()));
         let parallel_filter_engine = Arc::new(ParallelFilterEngine::new(ParallelFilterConfig::default()));
-
-        // Consolidation worker - optional for in-memory (skip to reduce overhead)
-        let consolidation_worker = None;
         debug!("SMFI components initialized (in-memory)");
 
         // R4.3: MVCC version GC (also active for memory-only databases —
@@ -6378,7 +6370,6 @@ impl StorageEngine {
             smfi_slab_cache: Arc::new(super::smfi_batch_agg::SmfiColumnSlabCache::new()),
             parallel_filter_engine,
             cpu_monitor,
-            consolidation_worker,
             _temp_dir: Some(temp_dir),
             row_counters,
             bulk_load_mode: Arc::new(AtomicBool::new(false)),
@@ -17433,6 +17424,137 @@ impl StorageEngine {
         mgr.drop_branch(name, if_exists)
     }
 
+    /// Reset an active non-main branch's overlay deltas in `O(delta)` time while
+    /// keeping the branch handle, ID, and parent link warm (`N-L08`).
+    pub fn reset_branch(&self, name: &str, keep_snapshot: bool) -> Result<BranchMetadata> {
+        let manager_lock = self.get_or_init_branch_manager()?;
+        let manager = manager_lock.read();
+        let mgr = manager
+            .as_ref()
+            .ok_or_else(|| Error::storage("BranchManager not available in read lock"))?;
+        self.gate.check()?;
+
+        let refresh = if keep_snapshot {
+            None
+        } else {
+            let meta = mgr.get_branch_by_name(name)?;
+            let parent_id = meta.parent_id.unwrap_or(MAIN_LEVEL);
+            let parent_chain: Vec<u64> = if parent_id == MAIN_LEVEL {
+                Vec::new()
+            } else {
+                self.get_branch_chain(parent_id)?
+                    .into_iter()
+                    .filter(|level| *level != MAIN_LEVEL)
+                    .collect()
+            };
+            let forked = self.fork_entries(&parent_chain)?;
+            let mvcc_ts = if parent_id == MAIN_LEVEL && self.config.storage.time_travel_enabled {
+                let ts = self.next_timestamp();
+                self.conflict_registry.repeatable_snapshot_barrier(ts);
+                Some(ts)
+            } else {
+                None
+            };
+            let snap = mvcc_ts.unwrap_or_else(|| self.next_timestamp());
+            Some((snap, mvcc_ts, forked))
+        };
+
+        let meta = mgr.reset_branch_inner(name, keep_snapshot, refresh)?;
+        self.bump_schema_generation();
+        Ok(meta)
+    }
+
+    /// Allocate and register `count` `EPHEMERAL` branches under one registry lock
+    /// and one RocksDB `WriteBatch` (`OADS-002` vectorized GRPO fan-out).
+    pub fn fork_ephemeral_batch(
+        &self,
+        parent_name: &str,
+        prefix: &str,
+        count: u32,
+        ttl_ms: Option<u64>,
+        pin_scn: Option<u64>,
+        max_delta_bytes: Option<u64>,
+    ) -> Result<Vec<BranchMetadata>> {
+        if count == 0 {
+            return Err(Error::query_execution("fork_ephemeral_batch requires count > 0"));
+        }
+        let mgr = self
+            .branch_manager()
+            .ok_or_else(|| Error::storage("BranchManager not initialized. Branch operations are unavailable."))?;
+        self.gate.check()?;
+        let deadline = std::time::Instant::now() + super::BRANCH_DRAIN_TIMEOUT;
+        let budget = || deadline.saturating_duration_since(std::time::Instant::now());
+
+        let parent_meta = match mgr.get_branch_by_name(parent_name) {
+            Ok(meta) if meta.state == super::BranchState::Active => meta,
+            _ => return Err(Error::branch_not_active(parent_name)),
+        };
+        let parent_id = parent_meta.branch_id;
+        let parent_is_main = parent_id == MAIN_LEVEL;
+        let _parent_hold = if parent_is_main {
+            super::BranchHold::none()
+        } else {
+            self.branch_drains.enter(parent_id, parent_name)?
+        };
+        mgr.refuse_if_in_unfinished_merge(parent_id, parent_name)?;
+
+        let names: Vec<String> = (0..count).map(|i| format!("{prefix}_{i}")).collect();
+        let parent_chain: Vec<u64> = if parent_is_main {
+            Vec::new()
+        } else {
+            self.get_branch_chain(parent_id)?
+                .into_iter()
+                .filter(|level| *level != MAIN_LEVEL)
+                .collect()
+        };
+
+        let _schema_statements = if let Some(freeze) = &self.branch_freeze {
+            if parent_is_main {
+                Some(
+                    freeze
+                        .hold_schema_statements(budget())
+                        .ok_or_else(|| Error::branch_create_busy(prefix, parent_name))?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let _creating = self
+            .branch_freeze
+            .as_ref()
+            .map(|f| f.creation_lock(budget()).ok_or_else(|| Error::branch_create_busy(prefix, parent_name)))
+            .transpose()?;
+
+        let mvcc_fork_ts = if parent_is_main && self.config.storage.time_travel_enabled {
+            let ts = pin_scn.unwrap_or_else(|| self.next_timestamp());
+            self.conflict_registry.repeatable_snapshot_barrier(ts);
+            Some(ts)
+        } else {
+            None
+        };
+        let _mvcc_pin = match mvcc_fork_ts {
+            Some(ts) => Some(self.pin_historical_snapshot(ts)?),
+            None => None,
+        };
+        let snapshot_id = pin_scn.or(mvcc_fork_ts).unwrap_or_else(|| self.next_timestamp());
+        let forked = self.fork_entries(&parent_chain)?;
+        let created = mgr.fork_ephemeral_batch_inner(
+            parent_name,
+            parent_id,
+            &names,
+            snapshot_id,
+            mvcc_fork_ts,
+            ttl_ms,
+            max_delta_bytes,
+            &forked,
+            budget(),
+        )?;
+        self.ensure_branch_bg_worker();
+        Ok(created)
+    }
+
     /// Refused (2BP01) when `name` has a child branch, which a drop of it would be.
     pub(crate) fn refuse_drop_of_branch_with_child(&self, name: &str) -> Result<()> {
         let manager_lock = self.get_or_init_branch_manager()?;
@@ -22307,18 +22429,6 @@ impl StorageEngine {
         let _ = self
             .vector_indexes
             .on_row_insert_staged(table_name, row_id, schema, &tuple);
-
-        if !bulk_mode && self.filter_delta_tracker.is_enabled() {
-            // Record delta for SMFI (Self-Maintaining Filter Index)
-            self.filter_delta_tracker.on_insert(table_name, row_id, &tuple, &schema);
-
-            // Update speculative filters
-            for (i, col) in schema.columns.iter().enumerate() {
-                if let Some(value) = tuple.values.get(i) {
-                    self.speculative_filter_manager.on_insert(table_name, &col.name, value);
-                }
-            }
-        }
 
         claim.finish_vector_publication()?;
         drop(claim);
@@ -27848,26 +27958,13 @@ impl StorageEngine {
             }
             match new {
                 Some(new) => {
-                    let smfi_active = self.filter_delta_tracker.is_enabled();
-                    if smfi_active {
-                        self.filter_delta_tracker
-                            .on_update(table, row.row_id, &row.old, new, schema);
-                    }
                     if reconciled.is_none() {
                         let _ = self
                             .vector_indexes
                             .on_row_update(table, row.row_id, schema, Some(&row.old), new);
                     }
-                    if smfi_active {
-                        for (column, value) in schema.columns.iter().zip(&new.values) {
-                            self.speculative_filter_manager.on_insert(table, &column.name, value);
-                        }
-                    }
                 }
                 None => {
-                    if self.filter_delta_tracker.is_enabled() {
-                        self.filter_delta_tracker.on_delete(table, row.row_id, &row.old, schema);
-                    }
                     if reconciled.is_none() {
                         let _ = self
                             .vector_indexes

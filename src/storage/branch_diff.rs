@@ -469,6 +469,311 @@ impl StorageEngine {
             crate::error::BRANCH_STATEMENT_UNSUPPORTED_MARKER
         ))
     }
+
+    /// `N-L09`: compare non-frozen DDL changes (`CREATE TABLE`, `DROP TABLE`,
+    /// `ALTER TABLE ... ADD COLUMN`) stored on `source`'s catalog overlay against `target`.
+    pub fn compare_branch_schemas(&self, source: &str, target: &str) -> Result<Vec<BranchSchemaChange>> {
+        let (source_name, _) = split_branch_as_of(self, source)?;
+        let (target_name, _) = split_branch_as_of(self, target)?;
+        let manager = self
+            .branch_manager()
+            .ok_or_else(|| Error::storage("Branch manager not available"))?;
+        let source_meta = manager.get_branch_by_name(source_name)?;
+        let target_meta = manager.get_branch_by_name(target_name)?;
+        if source_meta.parent_id.is_none() {
+            return Err(Error::query_execution(format!(
+                "branch schema diff {source_name} against {target_name}: main has no fork point to compare from"
+            )));
+        }
+        if target_meta.parent_id.is_some() {
+            return Err(Error::query_execution(format!(
+                "a branch schema diff with target \"{target_name}\" {}: compare against main",
+                crate::error::BRANCH_STATEMENT_UNSUPPORTED_MARKER
+            )));
+        }
+        let prefix = super::branch_catalog::branch_tables_prefix(source_meta.branch_id);
+        let entries = self.meta_blobs_with_prefix(&prefix)?;
+        let catalog = self.catalog();
+        let mut out = Vec::new();
+        for (table, bytes) in entries {
+            let record = super::branch_catalog::BranchTableRecord::decode(&table, &bytes)?;
+            if record.frozen {
+                continue;
+            }
+            match record.state {
+                super::branch_catalog::BranchTableState::Dropped => {
+                    if catalog.main_table_schema(&table).is_ok() {
+                        out.push(BranchSchemaChange {
+                            object_type: "TABLE".to_string(),
+                            object_name: table.clone(),
+                            change_kind: "DROP".to_string(),
+                            ddl_sql: format!(
+                                "DROP TABLE {};",
+                                super::dump::sql_text::quote_table_name(&table)
+                            ),
+                        });
+                    }
+                }
+                super::branch_catalog::BranchTableState::Defined(def) => {
+                    if record.created {
+                        let ddl_sql = super::dump::sql_text::table_ddl(&table, &def.schema, &def.constraints)
+                            .unwrap_or_else(|_| {
+                                format!(
+                                    "CREATE TABLE {} (...);",
+                                    super::dump::sql_text::quote_table_name(&table)
+                                )
+                            });
+                        out.push(BranchSchemaChange {
+                            object_type: "TABLE".to_string(),
+                            object_name: table.clone(),
+                            change_kind: "ADD".to_string(),
+                            ddl_sql,
+                        });
+                    } else {
+                        for added in &record.added_columns {
+                            let col_sql = super::dump::sql_text::column_ddl(&added.column, false, false)
+                                .unwrap_or_else(|_| {
+                                    format!(
+                                        "{} {}",
+                                        super::dump::sql_text::quote_ident(&added.column.name),
+                                        added.column.data_type
+                                    )
+                                });
+                            out.push(BranchSchemaChange {
+                                object_type: "COLUMN".to_string(),
+                                object_name: format!("{table}.{}", added.column.name),
+                                change_kind: "ADD".to_string(),
+                                ddl_sql: format!(
+                                    "ALTER TABLE {} ADD COLUMN {col_sql};",
+                                    super::dump::sql_text::quote_table_name(&table)
+                                ),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| (&a.object_name, &a.change_kind, &a.object_type).cmp(&(&b.object_name, &b.change_kind, &b.object_type)));
+        Ok(out)
+    }
+
+    /// `N-L10`: generate deterministic forward and compensating inverse SQL/JSON
+    /// patch entries from `compare_branches(source, target, only_table)`.
+    pub fn generate_branch_patch(
+        &self,
+        source: &str,
+        target: &str,
+        only_table: Option<&str>,
+    ) -> Result<Vec<BranchPatchEntry>> {
+        let comparison = self.compare_branches(source, target, only_table)?;
+        let mut out = Vec::new();
+        let mut seq = 1u64;
+        for table in &comparison.tables {
+            let quoted_table = super::dump::sql_text::quote_table_name(&table.table);
+            for row in &table.rows {
+                let Some(ref_image) = row.source.as_ref().or(row.target.as_ref()).or(row.base.as_ref()) else {
+                    continue;
+                };
+                let pk_json = primary_key_json(&table.schema, ref_image).unwrap_or_else(|| "{}".to_string());
+                let where_clause = pk_where_clause(&table.schema, ref_image)?;
+                let before_img = if comparison.three_way {
+                    row.base.as_ref().or(row.target.as_ref())
+                } else {
+                    row.target.as_ref()
+                };
+                let before_json = before_img.map(|t| row_json(&table.schema, t));
+                let after_json = row.source.as_ref().map(|t| row_json(&table.schema, t));
+
+                let (op, forward_sql, inverse_sql) = match row.kind {
+                    BranchChangeKind::Insert => {
+                        let Some(src) = row.source.as_ref() else { continue };
+                        let fwd = super::dump::sql_text::insert_statement(&table.table, &table.schema, src)?;
+                        let inv = match &where_clause {
+                            Some(w) => format!("DELETE FROM {quoted_table} WHERE {w};"),
+                            None => {
+                                let all_w = all_cols_where_clause(&table.schema, src)?;
+                                format!("DELETE FROM {quoted_table} WHERE {all_w};")
+                            }
+                        };
+                        ("INSERT", fwd, inv)
+                    }
+                    BranchChangeKind::Update => {
+                        let Some(src) = row.source.as_ref() else { continue };
+                        let Some(old) = before_img else { continue };
+                        let w = match &where_clause {
+                            Some(w) => w.clone(),
+                            None => all_cols_where_clause(&table.schema, old)?,
+                        };
+                        let w_inv = match &where_clause {
+                            Some(w) => w.clone(),
+                            None => all_cols_where_clause(&table.schema, src)?,
+                        };
+                        let fwd = update_statement(&quoted_table, &table.schema, old, src, &w)?;
+                        let inv = update_statement(&quoted_table, &table.schema, src, old, &w_inv)?;
+                        ("UPDATE", fwd, inv)
+                    }
+                    BranchChangeKind::Delete => {
+                        let Some(old) = before_img else { continue };
+                        let w = match &where_clause {
+                            Some(w) => w.clone(),
+                            None => all_cols_where_clause(&table.schema, old)?,
+                        };
+                        let fwd = format!("DELETE FROM {quoted_table} WHERE {w};");
+                        let inv = super::dump::sql_text::insert_statement(&table.table, &table.schema, old)?;
+                        ("DELETE", fwd, inv)
+                    }
+                };
+                out.push(BranchPatchEntry {
+                    seq,
+                    table: table.table.clone(),
+                    op: op.to_string(),
+                    primary_key_json: pk_json,
+                    forward_sql,
+                    inverse_sql,
+                    before_json,
+                    after_json,
+                });
+                seq = seq.saturating_add(1);
+            }
+        }
+        Ok(out)
+    }
+
+    /// `N-L12`: return structured 3-way conflict rows with exact conflicting column names.
+    pub fn branch_conflicts(&self, source: &str, target: &str) -> Result<Vec<BranchConflictRow>> {
+        let comparison = self.compare_branches(source, target, None)?;
+        let mut out = Vec::new();
+        for table in &comparison.tables {
+            for row in table.rows.iter().filter(|row| row.conflict == Some(true)) {
+                let image = row.source.as_ref().or(row.target.as_ref()).or(row.base.as_ref());
+                let pk_json = image
+                    .and_then(|img| primary_key_json(&table.schema, img))
+                    .unwrap_or_else(|| format!("{{\"row_id\":{}}}", row.row_id));
+                let mut diff_cols = Vec::new();
+                for (idx, col) in table.schema.columns.iter().enumerate() {
+                    let s_val = row.source.as_ref().and_then(|t| t.values.get(idx));
+                    let t_val = row.target.as_ref().and_then(|t| t.values.get(idx));
+                    if s_val != t_val {
+                        diff_cols.push(col.name.clone());
+                    }
+                }
+                let conflict_columns =
+                    serde_json::to_string(&diff_cols).unwrap_or_else(|_| "[]".to_string());
+                out.push(BranchConflictRow {
+                    table_name: table.table.clone(),
+                    primary_key_json: pk_json,
+                    ancestor_row: row.base.as_ref().map(|t| row_json(&table.schema, t)),
+                    source_row: row.source.as_ref().map(|t| row_json(&table.schema, t)),
+                    target_row: row.target.as_ref().map(|t| row_json(&table.schema, t)),
+                    conflict_columns,
+                });
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// One non-frozen DDL change on a branch (`N-L09`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BranchSchemaChange {
+    pub object_type: String,
+    pub object_name: String,
+    pub change_kind: String,
+    pub ddl_sql: String,
+}
+
+/// One deterministic row patch entry with forward and inverse SQL (`N-L10`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BranchPatchEntry {
+    pub seq: u64,
+    pub table: String,
+    pub op: String,
+    pub primary_key_json: String,
+    pub forward_sql: String,
+    pub inverse_sql: String,
+    pub before_json: Option<String>,
+    pub after_json: Option<String>,
+}
+
+/// One 3-way merge conflict row with differing column names (`N-L12`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct BranchConflictRow {
+    pub table_name: String,
+    pub primary_key_json: String,
+    pub ancestor_row: Option<String>,
+    pub source_row: Option<String>,
+    pub target_row: Option<String>,
+    pub conflict_columns: String,
+}
+
+fn sql_eq_expr(col_name: &str, val: &Value, declared: &crate::DataType) -> Result<String> {
+    let quoted = super::dump::sql_text::quote_ident(col_name);
+    if matches!(val, Value::Null) {
+        Ok(format!("{quoted} IS NULL"))
+    } else {
+        Ok(format!(
+            "{quoted} = {}",
+            super::dump::sql_text::value_literal(val, declared)?
+        ))
+    }
+}
+
+fn pk_where_clause(schema: &Schema, row: &Tuple) -> Result<Option<String>> {
+    let mut parts = Vec::new();
+    for (col, val) in schema.columns.iter().zip(row.values.iter()) {
+        if col.primary_key {
+            parts.push(sql_eq_expr(&col.name, val, &col.data_type)?);
+        }
+    }
+    if parts.is_empty() {
+        Ok(None)
+    } else {
+        Ok(Some(parts.join(" AND ")))
+    }
+}
+
+fn all_cols_where_clause(schema: &Schema, row: &Tuple) -> Result<String> {
+    let mut parts = Vec::with_capacity(schema.columns.len());
+    for (col, val) in schema.columns.iter().zip(row.values.iter()) {
+        parts.push(sql_eq_expr(&col.name, val, &col.data_type)?);
+    }
+    Ok(parts.join(" AND "))
+}
+
+fn update_statement(
+    quoted_table: &str,
+    schema: &Schema,
+    from_row: &Tuple,
+    to_row: &Tuple,
+    where_clause: &str,
+) -> Result<String> {
+    let mut sets = Vec::new();
+    for (idx, col) in schema.columns.iter().enumerate() {
+        let old_v = from_row.values.get(idx);
+        let new_v = to_row.values.get(idx);
+        if old_v != new_v {
+            if let Some(val) = new_v {
+                sets.push(format!(
+                    "{} = {}",
+                    super::dump::sql_text::quote_ident(&col.name),
+                    super::dump::sql_text::value_literal(val, &col.data_type)?
+                ));
+            }
+        }
+    }
+    if sets.is_empty() {
+        // Emit deterministic full-row assignment if caller requested an update with unchanged tuple values.
+        for (col, val) in schema.columns.iter().zip(to_row.values.iter()) {
+            if !col.primary_key {
+                sets.push(format!(
+                    "{} = {}",
+                    super::dump::sql_text::quote_ident(&col.name),
+                    super::dump::sql_text::value_literal(val, &col.data_type)?
+                ));
+            }
+        }
+    }
+    Ok(format!("UPDATE {quoted_table} SET {} WHERE {where_clause};", sets.join(", ")))
 }
 
 /// The values of a summary row: inserted, updated, deleted, conflicting.

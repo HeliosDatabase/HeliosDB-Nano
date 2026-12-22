@@ -3196,6 +3196,7 @@ impl EmbeddedDatabase {
                 // caches. CreateBranch is excluded: it changes no visibility.
                 | sql::LogicalPlan::MergeBranch { .. }
                 | sql::LogicalPlan::DropBranch { .. }
+                | sql::LogicalPlan::ResetBranch { .. }
         )
     }
 
@@ -3244,6 +3245,9 @@ impl EmbeddedDatabase {
         }
 
         if let Some(rest) = strip_prefix_icase(trimmed, "RESET ") {
+            if sql::Parser::is_reset_branch(trimmed) {
+                return None;
+            }
             let name = Self::normalize_setting_name(rest);
             if !name.is_empty() {
                 return Some(DbSettingStatement::Reset { name });
@@ -7084,7 +7088,10 @@ impl EmbeddedDatabase {
     fn try_handle_reset_statement(&self, sql: &str) -> Result<Option<u64>> {
         // Privileges: `RESET ROLE` / `RESET SESSION AUTHORIZATION` are planned
         // and run, never acknowledged here.
-        if !sql::Parser::is_reset_statement(sql) || crate::privileges::statement::is_access_statement(sql) {
+        if !sql::Parser::is_reset_statement(sql)
+            || sql::Parser::is_reset_branch(sql)
+            || crate::privileges::statement::is_access_statement(sql)
+        {
             return Ok(None);
         }
         Ok(Some(0))
@@ -12871,6 +12878,12 @@ impl EmbeddedDatabase {
             // Parse DROP DATABASE BRANCH statement
             let (branch_name, if_exists) = sql::Parser::parse_drop_branch_sql(sql)?;
             sql::phase3::branching::BranchingParser::parse_drop_branch(branch_name, if_exists)?
+        } else if sql::Parser::is_reset_branch(sql) {
+            let (branch_name, keep_snapshot) = sql::Parser::parse_reset_branch_sql(sql)?;
+            sql::LogicalPlan::ResetBranch {
+                branch_name,
+                keep_snapshot,
+            }
         } else if sql::Parser::is_merge_branch(sql) {
             Self::plan_merge_branch(sql)?
         } else if merge_into::is_merge_into(sql) {
@@ -25539,6 +25552,13 @@ impl EmbeddedDatabase {
         let head = sql.trim_start();
         if starts_with_icase(head, "MERGE") && sql::Parser::is_merge_branch(sql) {
             return Ok(Some(Self::plan_merge_branch(sql)?));
+        }
+        if starts_with_icase(head, "RESET") && sql::Parser::is_reset_branch(sql) {
+            let (branch_name, keep_snapshot) = sql::Parser::parse_reset_branch_sql(sql)?;
+            return Ok(Some(sql::LogicalPlan::ResetBranch {
+                branch_name,
+                keep_snapshot,
+            }));
         }
         if merge_into::is_merge_into(sql) {
             return Ok(Some(sql::LogicalPlan::MergeInto { sql: sql.to_string() }));

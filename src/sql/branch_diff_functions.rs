@@ -17,10 +17,17 @@ use crate::{Column, DataType, Error, Result, Schema, Tuple, Value};
 const DIFF: &str = "hdb_branch_diff";
 const SUMMARY: &str = "hdb_branch_diff_summary";
 const COMPARE: &str = "pg_compare_branches";
+const STATUS: &str = "hdb_branch_status";
+const SCHEMA_DIFF: &str = "hdb_branch_schema_diff";
+const PATCH: &str = "hdb_branch_patch";
+const CONFLICTS: &str = "hdb_branch_conflicts";
 
 /// Is `name` (lower case) one of these functions?
 pub fn is_branch_diff_function(name: &str) -> bool {
-    matches!(name, DIFF | SUMMARY | COMPARE)
+    matches!(
+        name,
+        DIFF | SUMMARY | COMPARE | STATUS | SCHEMA_DIFF | PATCH | CONFLICTS
+    )
 }
 
 fn columns(columns: &[(&str, DataType)], alias: Option<&str>) -> Schema {
@@ -49,6 +56,52 @@ pub fn schema(name: &str, alias: Option<&str>) -> Option<Schema> {
                 ("updated", DataType::Int8),
                 ("deleted", DataType::Int8),
                 ("conflicting", DataType::Int8),
+            ],
+            alias,
+        )),
+        STATUS => Some(columns(
+            &[
+                ("branch_id", DataType::Int8),
+                ("name", DataType::Text),
+                ("parent_name", DataType::Text),
+                ("storage_mode", DataType::Text),
+                ("base_scn", DataType::Int8),
+                ("live_delta_bytes", DataType::Int8),
+                ("commit_count", DataType::Int8),
+                ("expires_at_unix_ms", DataType::Int8),
+            ],
+            alias,
+        )),
+        SCHEMA_DIFF => Some(columns(
+            &[
+                ("object_type", DataType::Text),
+                ("object_name", DataType::Text),
+                ("change_kind", DataType::Text),
+                ("ddl_sql", DataType::Text),
+            ],
+            alias,
+        )),
+        PATCH => Some(columns(
+            &[
+                ("seq", DataType::Int8),
+                ("table_name", DataType::Text),
+                ("op", DataType::Text),
+                ("primary_key_json", DataType::Text),
+                ("forward_sql", DataType::Text),
+                ("inverse_sql", DataType::Text),
+                ("before_json", DataType::Text),
+                ("after_json", DataType::Text),
+            ],
+            alias,
+        )),
+        CONFLICTS => Some(columns(
+            &[
+                ("table_name", DataType::Text),
+                ("primary_key_json", DataType::Text),
+                ("ancestor_row", DataType::Text),
+                ("source_row", DataType::Text),
+                ("target_row", DataType::Text),
+                ("conflict_columns", DataType::Text),
             ],
             alias,
         )),
@@ -109,13 +162,59 @@ pub(crate) fn refuse_unless_superuser(storage: &StorageEngine, action: &str) -> 
 
 /// The rows of function `name` over `args`.
 pub fn rows(storage: &StorageEngine, name: &str, args: &[LogicalExpr], params: &[Value]) -> Result<Vec<Tuple>> {
+    if name == STATUS {
+        if args.len() > 1 {
+            return Err(Error::query_execution(
+                "hdb_branch_status([branch_name]) takes zero or one argument",
+            ));
+        }
+        let filter = if let Some(expr) = args.first() {
+            Some(text_arg(name, expr, params)?)
+        } else {
+            None
+        };
+        let branches = if let Some(ref bname) = filter {
+            vec![storage.get_branch(bname)?]
+        } else {
+            storage.list_branches()?
+        };
+        let mut out = Vec::with_capacity(branches.len());
+        for meta in branches {
+            let parent_name = meta
+                .parent_id
+                .and_then(|pid| storage.get_branch_name(pid))
+                .map_or(Value::Null, Value::String);
+            let telemetry = storage.branch_telemetry(&meta)?;
+            let commit_count = storage
+                .branch_manager()
+                .map_or(meta.stats.commit_count, |m| m.read_branch_commit_count(meta.branch_id));
+            let to_i64 = |v: u64| i64::try_from(v).unwrap_or(i64::MAX);
+            out.push(Tuple::new(vec![
+                Value::Int8(to_i64(meta.branch_id)),
+                Value::String(meta.name.clone()),
+                parent_name,
+                Value::String(telemetry.branch_mode.to_string()),
+                Value::Int8(to_i64(meta.created_from_snapshot)),
+                Value::Int8(to_i64(telemetry.delta_bytes.unwrap_or(telemetry.live_bytes))),
+                Value::Int8(to_i64(commit_count)),
+                meta.expires_at_unix_ms().map_or(Value::Null, Value::Int8),
+            ]));
+        }
+        return Ok(out);
+    }
+
     let usage = || {
         Error::query_execution(match name {
             SUMMARY => format!("{name}(source, target) takes two branch names"),
+            SCHEMA_DIFF | CONFLICTS => format!("{name}(source, target) takes two branch names"),
             _ => format!("{name}(source, target [, table]) takes two branch names and an optional table"),
         })
     };
-    let max = if name == SUMMARY { 2 } else { 3 };
+    let max = if matches!(name, SUMMARY | SCHEMA_DIFF | CONFLICTS) {
+        2
+    } else {
+        3
+    };
     if args.len() < 2 || args.len() > max {
         return Err(usage());
     }
@@ -127,12 +226,64 @@ pub fn rows(storage: &StorageEngine, name: &str, args: &[LogicalExpr], params: &
         return Err(usage());
     };
     refuse_unless_superuser(storage, "compare branches")?;
-    let comparison = storage.compare_branches(source, target, texts.get(2).map(String::as_str))?;
-    Ok(if name == SUMMARY {
-        summary_rows(&comparison)
-    } else {
-        diff_rows(&comparison)
-    })
+    match name {
+        SCHEMA_DIFF => {
+            let changes = storage.compare_branch_schemas(source, target)?;
+            Ok(changes
+                .into_iter()
+                .map(|c| {
+                    Tuple::new(vec![
+                        Value::String(c.object_type),
+                        Value::String(c.object_name),
+                        Value::String(c.change_kind),
+                        Value::String(c.ddl_sql),
+                    ])
+                })
+                .collect())
+        }
+        PATCH => {
+            let entries = storage.generate_branch_patch(source, target, texts.get(2).map(String::as_str))?;
+            Ok(entries
+                .into_iter()
+                .map(|e| {
+                    Tuple::new(vec![
+                        Value::Int8(i64::try_from(e.seq).unwrap_or(i64::MAX)),
+                        Value::String(e.table),
+                        Value::String(e.op),
+                        Value::String(e.primary_key_json),
+                        Value::String(e.forward_sql),
+                        Value::String(e.inverse_sql),
+                        e.before_json.map_or(Value::Null, Value::String),
+                        e.after_json.map_or(Value::Null, Value::String),
+                    ])
+                })
+                .collect())
+        }
+        CONFLICTS => {
+            let rows = storage.branch_conflicts(source, target)?;
+            Ok(rows
+                .into_iter()
+                .map(|r| {
+                    Tuple::new(vec![
+                        Value::String(r.table_name),
+                        Value::String(r.primary_key_json),
+                        r.ancestor_row.map_or(Value::Null, Value::String),
+                        r.source_row.map_or(Value::Null, Value::String),
+                        r.target_row.map_or(Value::Null, Value::String),
+                        Value::String(r.conflict_columns),
+                    ])
+                })
+                .collect())
+        }
+        SUMMARY => {
+            let comparison = storage.compare_branches(source, target, None)?;
+            Ok(summary_rows(&comparison))
+        }
+        _ => {
+            let comparison = storage.compare_branches(source, target, texts.get(2).map(String::as_str))?;
+            Ok(diff_rows(&comparison))
+        }
+    }
 }
 
 fn summary_rows(comparison: &BranchComparison) -> Vec<Tuple> {

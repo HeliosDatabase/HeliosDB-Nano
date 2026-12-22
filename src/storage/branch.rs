@@ -536,6 +536,9 @@ pub const BRANCH_DETACH_STATE: &str = "detach_state";
 /// Metadata key set (`"1"`) when an `ephemeral` branch passes `VersionGc` low watermark without rescue materialization.
 pub const BRANCH_EPHEMERAL_EXPIRED_HORIZON: &str = "ephemeral_horizon_expired";
 
+/// Metadata key storing an optional per-branch overlay delta cap in bytes (`OADS-002` `BG001`).
+pub const BRANCH_MAX_DELTA_BYTES: &str = "max_delta_bytes";
+
 /// RocksDB key prefix persisting each branch's live byte high-water mark (`branch:hwm:{branch_id}`).
 pub const BRANCH_HWM_PREFIX: &str = "branch:hwm:";
 
@@ -715,6 +718,14 @@ impl BranchMetadata {
             .metadata
             .get(BRANCH_EPHEMERAL_EXPIRED_HORIZON)
             .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("true"))
+    }
+
+    /// Optional per-branch overlay delta byte quota (`OADS-002` `BG001`).
+    pub fn max_delta_bytes(&self) -> Option<u64> {
+        self.options
+            .metadata
+            .get(BRANCH_MAX_DELTA_BYTES)
+            .and_then(|v| v.parse::<u64>().ok())
     }
 }
 
@@ -1940,6 +1951,286 @@ impl BranchManager {
         self.reclaim_merged_chain(metadata.parent_id);
 
         Ok(())
+    }
+
+    /// Reset an active non-main branch's overlay deltas in `O(delta)` time while
+    /// keeping its branch handle, registry ID, and parent link intact (`N-L08`).
+    ///
+    /// When `keep_snapshot` is true, `bmeta:{id}:fork` and `created_from_snapshot`
+    /// (`mvcc_fork_ts`) are preserved so repeated resets observe byte-identical
+    /// initial state. When false and `refresh` is supplied, the snapshot SCN,
+    /// optional `mvcc_fork_ts`, and `bmeta:{id}:fork` record are updated atomically.
+    pub(crate) fn reset_branch_inner(
+        &self,
+        name: &str,
+        keep_snapshot: bool,
+        refresh: Option<(
+            SnapshotId,
+            Option<u64>,
+            std::collections::BTreeMap<String, super::branch_catalog::ForkEntry>,
+        )>,
+    ) -> Result<BranchMetadata> {
+        let initial = match self.get_branch_by_name(name) {
+            Ok(meta) if meta.state == BranchState::Active => meta,
+            _ => return Err(Error::branch_not_active(name)),
+        };
+        if initial.branch_id == self.registry.read().main_branch {
+            return Err(Error::query_execution("cannot RESET main branch"));
+        }
+        self.refuse_if_it_has_a_child(initial.branch_id, name)?;
+        self.refuse_if_in_unfinished_merge(initial.branch_id, name)?;
+
+        let _exclusive = self.drains.exclusive(initial.branch_id, name, BRANCH_DRAIN_TIMEOUT)?;
+
+        // Re-validate under exclusive hold.
+        let mut meta = match self.get_branch_by_name(name) {
+            Ok(fresh) if fresh.branch_id == initial.branch_id && fresh.state == BranchState::Active => fresh,
+            _ => return Err(Error::branch_not_active(name)),
+        };
+        self.refuse_if_it_has_a_child(meta.branch_id, name)?;
+        self.refuse_if_in_unfinished_merge(meta.branch_id, name)?;
+
+        let id = meta.branch_id;
+        for family in ["bdata:", "bdel:", "bfrz:", "bv:", "bkey:"] {
+            self.delete_prefix_in_batches(format!("{family}{id}:").as_bytes())?;
+        }
+        // Clear branch-local table DDL definitions and missing-value snapshots while
+        // keeping `bmeta:{id}:fork` intact when `keep_snapshot` is true.
+        self.delete_prefix_in_batches(super::branch_catalog::branch_tables_prefix(id).as_bytes())?;
+        self.delete_prefix_in_batches(format!("bmeta:{id}:missing:").as_bytes())?;
+
+        let mut refreshed_mvcc: Option<Option<u64>> = None;
+        if !keep_snapshot {
+            let mut batch = rocksdb::WriteBatch::default();
+            if let Some((new_snap, new_mvcc_ts, fork_entries)) = refresh {
+                refreshed_mvcc = Some(new_mvcc_ts);
+                meta.created_from_snapshot = new_snap;
+                match new_mvcc_ts {
+                    Some(ts) => {
+                        meta.options
+                            .metadata
+                            .insert(BRANCH_MVCC_FORK_TS.to_string(), ts.to_string());
+                    }
+                    None => {
+                        meta.options.metadata.remove(BRANCH_MVCC_FORK_TS);
+                    }
+                }
+                let encoded = super::branch_catalog::encode_fork_record(&fork_entries)?;
+                let sealed = super::tde::seal(self.key_manager.as_deref(), &encoded)?;
+                batch.put(super::branch_catalog::branch_fork_key(id), sealed.as_ref());
+            } else {
+                batch.delete(super::branch_catalog::branch_fork_key(id));
+            }
+            let meta_bytes = bincode::serialize(&meta)
+                .map_err(|e| Error::storage(format!("Failed to serialize metadata: {e}")))?;
+            batch.put(encode_branch_meta_key(name), meta_bytes);
+            self.gate
+                .write(&self.db, batch, None)
+                .map_err(|e| Error::storage(format!("Failed to update branch metadata on reset: {e}")))?;
+            self.metadata_cache.write().insert(id, meta.clone());
+        }
+
+        // Reset durable and in-memory telemetry counters.
+        let mut cnt_batch = rocksdb::WriteBatch::default();
+        cnt_batch.delete(Self::hwm_key(id));
+        cnt_batch.delete(Self::commit_cnt_key(id));
+        let _ = self.gate.write(&self.db, cnt_batch, None);
+        if let Some(entry) = self.runtime_counters.get(&id) {
+            let counters = entry.value();
+            counters
+                .commit_count
+                .store(0, std::sync::atomic::Ordering::Release);
+            counters
+                .commit_loaded
+                .store(true, std::sync::atomic::Ordering::Release);
+            counters
+                .peak_hwm_bytes
+                .store(0, std::sync::atomic::Ordering::Release);
+            counters
+                .hwm_checked_gen
+                .store(0, std::sync::atomic::Ordering::Release);
+            *counters.cached_stats.lock() = (u64::MAX, None);
+        }
+
+        if let Some(freeze) = self.freeze.get() {
+            freeze.forget_level(id);
+            if let Some(new_mvcc_ts) = refreshed_mvcc {
+                let parent_id = meta.parent_id.unwrap_or_else(|| self.registry.read().main_branch);
+                if new_mvcc_ts.is_some() {
+                    let _ = freeze.register_with_mvcc(id, parent_id, new_mvcc_ts, BRANCH_DRAIN_TIMEOUT);
+                } else {
+                    freeze.clear_mvcc_fork_ts(id);
+                }
+            }
+            super::branch_view::forget_level(freeze.engine_id(), id);
+            super::StorageEngine::forget_level_records(freeze.engine_id(), id);
+        }
+        self.bump_branch_write_gen(id);
+
+        Ok(meta)
+    }
+
+    /// Allocate and register `count` `EPHEMERAL` branches under one registry write lock
+    /// and one RocksDB `WriteBatch` (`OADS-002` vectorized GRPO fan-out).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn fork_ephemeral_batch_inner(
+        &self,
+        parent_name: &str,
+        parent_id: BranchId,
+        names: &[String],
+        snapshot_id: SnapshotId,
+        mvcc_fork_ts: Option<u64>,
+        ttl_ms: Option<u64>,
+        max_delta_bytes: Option<u64>,
+        fork_entries: &std::collections::BTreeMap<String, super::branch_catalog::ForkEntry>,
+        freeze_budget: std::time::Duration,
+    ) -> Result<Vec<BranchMetadata>> {
+        if names.is_empty() {
+            return Err(Error::query_execution("fork_ephemeral_batch requires count > 0"));
+        }
+        let mut registry = self.registry.write();
+        let mut next_registry = registry.clone();
+        let mut batch = rocksdb::WriteBatch::default();
+        let mut created = Vec::with_capacity(names.len());
+        let mut children = self.get_child_branches(parent_id)?;
+        let mut children_updates: HashMap<BranchId, Vec<BranchId>> = HashMap::new();
+        let mut merged_predecessors = Vec::new();
+
+        let fork_encoded = super::branch_catalog::encode_fork_record(fork_entries)?;
+        let fork_sealed = super::tde::seal(self.key_manager.as_deref(), &fork_encoded)?;
+        let created_unix_ms = chrono::Utc::now().timestamp_millis();
+        let expires_unix_ms = ttl_ms.map(|ms| created_unix_ms.saturating_add(i64::try_from(ms).unwrap_or(i64::MAX)));
+
+        // Pre-validate names and reclaim any merged predecessors cleanly.
+        for name in names {
+            if let Ok(prev) = self.get_branch_by_name(name) {
+                match prev.state {
+                    BranchState::Active => {
+                        return Err(Error::storage(format!("Branch '{}' already exists", name)));
+                    }
+                    BranchState::Merged { .. } => {
+                        self.refuse_if_in_unfinished_merge(prev.branch_id, name)?;
+                        let prev_children = self.get_child_branches(prev.branch_id)?;
+                        if !prev_children.is_empty() {
+                            return Err(Error::storage(format!(
+                                "Cannot reuse the name of merged branch '{}': it still has {} child branch(es)",
+                                name,
+                                prev_children.len()
+                            )));
+                        }
+                        if let Some(old_parent) = prev.parent_id {
+                            if old_parent == parent_id {
+                                children.retain(|&id| id != prev.branch_id);
+                            } else {
+                                let sibs = children_updates
+                                    .entry(old_parent)
+                                    .or_insert_with(|| self.get_child_branches(old_parent).unwrap_or_default());
+                                sibs.retain(|&id| id != prev.branch_id);
+                            }
+                        }
+                        next_registry.remove_branch(prev.branch_id);
+                        merged_predecessors.push(prev.branch_id);
+                    }
+                    BranchState::Dropped { .. } => {}
+                }
+            }
+        }
+
+        let current_ts = self.next_timestamp();
+        for name in names {
+            let branch_id = next_registry.next_id();
+            next_registry.add_branch(branch_id, name.clone());
+            children.push(branch_id);
+
+            let mut metadata_map = HashMap::new();
+            metadata_map.insert(
+                BRANCH_CREATED_AT_UNIX_MS.to_string(),
+                created_unix_ms.to_string(),
+            );
+            metadata_map.insert(
+                BRANCH_STORAGE_MODE.to_string(),
+                BranchStorageMode::Ephemeral.as_str().to_string(),
+            );
+            if let Some(ts) = mvcc_fork_ts {
+                metadata_map.insert(BRANCH_MVCC_FORK_TS.to_string(), ts.to_string());
+            }
+            if let Some(exp) = expires_unix_ms {
+                metadata_map.insert(BRANCH_EXPIRES_AT_UNIX_MS.to_string(), exp.to_string());
+            }
+            if let Some(limit) = max_delta_bytes {
+                metadata_map.insert(BRANCH_MAX_DELTA_BYTES.to_string(), limit.to_string());
+            }
+            let meta = BranchMetadata {
+                name: name.clone(),
+                branch_id,
+                parent_id: Some(parent_id),
+                created_at: current_ts,
+                created_from_snapshot: snapshot_id,
+                state: BranchState::Active,
+                merge_base: None,
+                options: BranchOptions {
+                    replication_factor: None,
+                    region: None,
+                    metadata: metadata_map,
+                    git_link: None,
+                },
+                stats: BranchStats::default(),
+            };
+            let meta_bytes = bincode::serialize(&meta)
+                .map_err(|e| Error::storage(format!("Failed to serialize metadata: {e}")))?;
+            batch.put(encode_branch_meta_key(name), meta_bytes);
+            batch.put(super::branch_catalog::branch_fork_key(branch_id), fork_sealed.as_ref());
+            created.push(meta);
+        }
+
+        children_updates.insert(parent_id, children);
+        let registry_bytes = bincode::serialize(&next_registry)
+            .map_err(|e| Error::storage(format!("Failed to serialize registry: {e}")))?;
+        batch.put(BRANCH_REGISTRY_KEY, registry_bytes);
+        for (pid, list) in &children_updates {
+            let children_bytes = bincode::serialize(list)
+                .map_err(|e| Error::storage(format!("Failed to serialize children: {e}")))?;
+            batch.put(encode_branch_children_key(*pid), children_bytes);
+        }
+
+        if let Some(freeze) = self.freeze.get() {
+            let mut registered = Vec::with_capacity(created.len());
+            for meta in &created {
+                if freeze
+                    .register_with_mvcc(meta.branch_id, parent_id, mvcc_fork_ts, freeze_budget)
+                    .is_none()
+                {
+                    for id in registered {
+                        freeze.remove(id);
+                    }
+                    return Err(Error::branch_create_busy(&meta.name, parent_name));
+                }
+                registered.push(meta.branch_id);
+            }
+        }
+
+        if let Err(e) = self.gate.write(&self.db, batch, None) {
+            if let Some(freeze) = self.freeze.get() {
+                for meta in &created {
+                    freeze.remove(meta.branch_id);
+                }
+            }
+            return Err(Error::storage(format!(
+                "Failed to save batch branch metadata from '{parent_name}': {e}"
+            )));
+        }
+
+        *registry = next_registry;
+        drop(registry);
+        let mut cache = self.metadata_cache.write();
+        for prev_id in merged_predecessors {
+            cache.remove(&prev_id);
+        }
+        for meta in &created {
+            cache.insert(meta.branch_id, meta.clone());
+        }
+        drop(cache);
+        Ok(created)
     }
 
     /// Sprinter 6bc4a4040eb7 (B4): delete every key of level `id`, in batches of

@@ -802,6 +802,7 @@ impl<'a> Gate<'a> {
             P::CreateBranch { .. } => self.require_superuser("create a branch"),
             P::DropBranch { .. } => self.require_superuser("drop a branch"),
             P::AlterBranch { .. } => self.require_superuser("alter a branch"),
+            P::ResetBranch { .. } => self.require_superuser("reset a branch"),
             P::MergeBranch { .. } => self.require_superuser("merge a branch"),
 
             // -- Roles ----------------------------------------------------------

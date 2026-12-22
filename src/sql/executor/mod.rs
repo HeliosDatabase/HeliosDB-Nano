@@ -8049,6 +8049,7 @@ impl<'a> Executor<'a> {
             LogicalPlan::CreateBranch { .. }
             | LogicalPlan::DropBranch { .. }
             | LogicalPlan::AlterBranch { .. }
+            | LogicalPlan::ResetBranch { .. }
             | LogicalPlan::MergeBranch { .. }
             | LogicalPlan::UseBranch { .. }
             | LogicalPlan::ShowBranches

@@ -13,10 +13,19 @@ use crate::{Config, EmbeddedDatabase, Error, Result};
 /// Open `data_dir` (with the configuration file at `config`, if any) and
 /// serve MCP over stdin/stdout as `role` until stdin closes.
 ///
+/// When `auto_branch` is true, every session automatically isolates writes on
+/// an expiring `_mcp_<role>_<id>` branch (optionally capped to `branch_ttl_secs`).
+///
 /// # Errors
 /// The database cannot be opened, or the role may not serve MCP.
-pub async fn serve_stdio(data_dir: &Path, config: Option<&Path>, role: &str) -> Result<()> {
-    let (db, mcp) = match config {
+pub async fn serve_stdio(
+    data_dir: &Path,
+    config: Option<&Path>,
+    role: &str,
+    auto_branch: bool,
+    branch_ttl_secs: Option<u64>,
+) -> Result<()> {
+    let (db, mut mcp) = match config {
         Some(path) => {
             let mut config = Config::from_file(path)?;
             config.storage.memory_only = false;
@@ -26,9 +35,45 @@ pub async fn serve_stdio(data_dir: &Path, config: Option<&Path>, role: &str) -> 
         }
         None => (EmbeddedDatabase::new(data_dir)?, crate::config::McpConfig::default()),
     };
+    apply_cli_branch_overrides(&mut mcp, auto_branch, branch_ttl_secs);
     let session = super::principal::session_from_config(&db, &mcp, role)
         .map_err(|e| Error::config(format!("MCP cannot start: {}", e.message)))?;
-    tracing::info!(role, session = session.id(), "MCP stdio server bound to a role");
+    tracing::info!(
+        role,
+        session = session.id(),
+        auto_branch = mcp.auto_session_branch,
+        ttl_ms = ?mcp.session_branch_ttl_ms,
+        "MCP stdio server bound to a role"
+    );
     let mut server = super::server::McpServer::new(Arc::new(db)).with_session(session);
     server.run().await
+}
+
+/// Apply CLI `--auto-branch` / `--branch-ttl-secs` overrides to `[mcp]` config.
+pub fn apply_cli_branch_overrides(
+    mcp: &mut crate::config::McpConfig,
+    auto_branch: bool,
+    branch_ttl_secs: Option<u64>,
+) {
+    if auto_branch {
+        mcp.auto_session_branch = true;
+    }
+    if let Some(secs) = branch_ttl_secs {
+        mcp.session_branch_ttl_ms = Some(secs.saturating_mul(1_000));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn cli_auto_branch_overrides_mcp_config() {
+        let mut cfg = crate::config::McpConfig::default();
+        assert!(!cfg.auto_session_branch);
+        apply_cli_branch_overrides(&mut cfg, true, Some(120));
+        assert!(cfg.auto_session_branch);
+        assert_eq!(cfg.session_branch_ttl_ms, Some(120_000));
+    }
 }

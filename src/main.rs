@@ -2218,6 +2218,12 @@ enum McpAction {
         /// Configuration file (`[mcp]` policy and caps).
         #[arg(short, long)]
         config: Option<PathBuf>,
+        /// Automatically isolate agent writes on an expiring `_mcp_<role>_<id>` branch.
+        #[arg(long, default_value_t = false)]
+        auto_branch: bool,
+        /// Optional TTL in seconds for automatically created session branches.
+        #[arg(long)]
+        branch_ttl_secs: Option<u64>,
     },
 }
 
@@ -3018,8 +3024,24 @@ async fn run(cli: Cli) -> Result<()> {
         },
         #[cfg(feature = "mcp-endpoint")]
         Commands::Mcp {
-            action: McpAction::Serve { data_dir, role, config },
-        } => heliosdb_nano::mcp::serve::serve_stdio(&data_dir, config.as_deref(), &role).await,
+            action:
+                McpAction::Serve {
+                    data_dir,
+                    role,
+                    config,
+                    auto_branch,
+                    branch_ttl_secs,
+                },
+        } => {
+            heliosdb_nano::mcp::serve::serve_stdio(
+                &data_dir,
+                config.as_deref(),
+                &role,
+                auto_branch,
+                branch_ttl_secs,
+            )
+            .await
+        }
         Commands::Dev {
             data_dir,
             memory,

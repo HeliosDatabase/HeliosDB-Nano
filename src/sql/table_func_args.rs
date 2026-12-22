@@ -171,9 +171,17 @@ fn schema_for(function_name: &str) -> Option<TableFuncSpec> {
             slots: &[&["source"], &["target"], &["table"]],
             required: 2,
         }),
-        "hdb_branch_diff_summary" => Some(TableFuncSpec {
+        "hdb_branch_diff_summary" | "hdb_branch_schema_diff" | "hdb_branch_conflicts" => Some(TableFuncSpec {
             slots: &[&["source"], &["target"]],
             required: 2,
+        }),
+        "hdb_branch_patch" => Some(TableFuncSpec {
+            slots: &[&["source"], &["target"], &["table"]],
+            required: 2,
+        }),
+        "hdb_branch_status" => Some(TableFuncSpec {
+            slots: &[&["branch"]],
+            required: 0,
         }),
         "json_each" | "json_each_text" | "jsonb_each" | "jsonb_each_text" => Some(TableFuncSpec {
             slots: &[&["from_json"]],

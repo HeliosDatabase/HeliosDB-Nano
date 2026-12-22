@@ -18,7 +18,11 @@ use crate::api::{handlers::branch_handler, server::AppState};
 /// - `GET /v1/branches/:name` - Get branch details
 /// - `DELETE /v1/branches/:name` - Delete a branch
 /// - `POST /v1/branches/:name/merge` - Merge branches
+/// - `POST /v1/branches/:name/reset` - Reset branch overlay deltas (`N-L08`)
 /// - `GET /v1/branches/:name/diff?target=main[&table=t]` - What a branch changed
+/// - `GET /v1/branches/:name/schema-diff?target=main` - Branch DDL changes (`N-L09`)
+/// - `GET /v1/branches/:name/patch?target=main[&table=t]` - Deterministic forward/inverse patch (`N-L10`)
+/// - `GET /v1/branches/:name/conflicts?target=main` - 3-way conflict rows (`N-L12`)
 pub fn routes() -> Router<AppState> {
     Router::new()
         .route("/", get(branch_handler::list_branches))
@@ -26,7 +30,11 @@ pub fn routes() -> Router<AppState> {
         .route("/:name", get(branch_handler::get_branch))
         .route("/:name", delete(branch_handler::delete_branch))
         .route("/:name/merge", post(branch_handler::merge_branch))
+        .route("/:name/reset", post(branch_handler::reset_branch))
         .route("/:name/diff", get(branch_handler::diff_branch))
+        .route("/:name/schema-diff", get(branch_handler::schema_diff_branch))
+        .route("/:name/patch", get(branch_handler::patch_branch))
+        .route("/:name/conflicts", get(branch_handler::conflicts_branch))
 }
 
 #[cfg(test)]
