@@ -3210,7 +3210,8 @@ impl<'a> Catalog<'a> {
             return Err(Error::query_execution(format!("Table '{}' does not exist", table_name)));
         }
         if !crate::sql::temp_tables::is_temp_key(table_name) {
-            self.storage.materialize_mvcc_branches_up_to(u64::MAX, Some(table_name))?;
+            self.storage
+                .materialize_mvcc_branches_up_to(u64::MAX, Some(table_name))?;
         }
 
         // #90: a dropped table's user-created INDEXES die with it — the live ART
@@ -7201,8 +7202,8 @@ impl<'a> Catalog<'a> {
     pub fn list_enum_types(&self) -> Result<Vec<(String, Vec<String>)>> {
         let mut out = Vec::new();
         for (name, value) in self.storage.meta_blobs_with_prefix("meta:enum_type:")? {
-            let labels: Vec<String> = bincode::deserialize(&value)
-                .map_err(|e| Error::query_execution(format!("enum deserialize: {e}")))?;
+            let labels: Vec<String> =
+                bincode::deserialize(&value).map_err(|e| Error::query_execution(format!("enum deserialize: {e}")))?;
             out.push((name, labels));
         }
         out.sort_by(|a, b| a.0.cmp(&b.0));
@@ -7247,8 +7248,8 @@ impl<'a> Catalog<'a> {
     pub fn register_extension(&self, name: &str, version: &str, schema: &str) -> Result<()> {
         let key = Self::extension_key(name);
         let payload = (name.to_ascii_lowercase(), version.to_string(), schema.to_string());
-        let bytes = bincode::serialize(&payload)
-            .map_err(|e| Error::query_execution(format!("extension serialize: {e}")))?;
+        let bytes =
+            bincode::serialize(&payload).map_err(|e| Error::query_execution(format!("extension serialize: {e}")))?;
         let mut ddl = super::DdlBatch::new(self.storage);
         ddl.put(key, &bytes)?;
         ddl.on_commit_engine(|s| s.bump_schema_generation());

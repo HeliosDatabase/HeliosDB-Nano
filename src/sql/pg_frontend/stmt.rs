@@ -151,15 +151,9 @@ pub enum PgAlterTableOp {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum PgUtilityDdlPlan {
     /// `CREATE TYPE ...`
-    CreateType {
-        name: String,
-        spec: PgTypeCreateSpec,
-    },
+    CreateType { name: String, spec: PgTypeCreateSpec },
     /// `ALTER TYPE ...`
-    AlterType {
-        name: String,
-        op: PgAlterTypeOp,
-    },
+    AlterType { name: String, op: PgAlterTypeOp },
     /// Multi-target `DROP TYPE [IF EXISTS] t1, t2 [CASCADE | RESTRICT]`
     DropTypes {
         names: Vec<String>,
@@ -176,10 +170,7 @@ pub enum PgUtilityDdlPlan {
         checks: Vec<(Option<String>, String)>,
     },
     /// `ALTER DOMAIN ...`
-    AlterDomain {
-        name: String,
-        op: PgAlterDomainOp,
-    },
+    AlterDomain { name: String, op: PgAlterDomainOp },
     /// `DROP DOMAIN [IF EXISTS] d1, ... [CASCADE | RESTRICT]`
     DropDomains {
         names: Vec<String>,

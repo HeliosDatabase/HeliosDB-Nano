@@ -76,8 +76,7 @@ pub(crate) fn embedded_positional_params_active() -> bool {
 /// the renumbering would otherwise silently corrupt parameter binding.
 pub fn rewrite_question_placeholders(sql: &str) -> Result<String> {
     let bytes = sql.as_bytes();
-    let preserve_bare_question =
-        crate::sql::params::sql_dialect_is_postgres() && !embedded_positional_params_active();
+    let preserve_bare_question = crate::sql::params::sql_dialect_is_postgres() && !embedded_positional_params_active();
     let mut out = String::with_capacity(sql.len() + 8);
     let mut i = 0_usize;
     let mut next_idx = 1_usize;

@@ -102,7 +102,10 @@ pub(crate) fn on_transaction_end(ctx: &mut ExecutionContext<'_>, committed: bool
     }
     if let Some(scoped) = crate::session_scoped_state_tls() {
         scoped.cursors().at_transaction_end(committed);
-        ctx.pg.cursors.open.retain(|(portal, ..)| scoped.cursors().exists(portal));
+        ctx.pg
+            .cursors
+            .open
+            .retain(|(portal, ..)| scoped.cursors().exists(portal));
     } else {
         ctx.pg.cursors.open.retain_mut(|(_, holdable, in_decl_txn)| {
             if !*in_decl_txn {

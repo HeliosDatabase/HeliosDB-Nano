@@ -507,10 +507,7 @@ impl StorageEngine {
                             object_type: "TABLE".to_string(),
                             object_name: table.clone(),
                             change_kind: "DROP".to_string(),
-                            ddl_sql: format!(
-                                "DROP TABLE {};",
-                                super::dump::sql_text::quote_table_name(&table)
-                            ),
+                            ddl_sql: format!("DROP TABLE {};", super::dump::sql_text::quote_table_name(&table)),
                         });
                     }
                 }
@@ -553,7 +550,9 @@ impl StorageEngine {
                 }
             }
         }
-        out.sort_by(|a, b| (&a.object_name, &a.change_kind, &a.object_type).cmp(&(&b.object_name, &b.change_kind, &b.object_type)));
+        out.sort_by(|a, b| {
+            (&a.object_name, &a.change_kind, &a.object_type).cmp(&(&b.object_name, &b.change_kind, &b.object_type))
+        });
         Ok(out)
     }
 
@@ -657,8 +656,7 @@ impl StorageEngine {
                         diff_cols.push(col.name.clone());
                     }
                 }
-                let conflict_columns =
-                    serde_json::to_string(&diff_cols).unwrap_or_else(|_| "[]".to_string());
+                let conflict_columns = serde_json::to_string(&diff_cols).unwrap_or_else(|_| "[]".to_string());
                 out.push(BranchConflictRow {
                     table_name: table.table.clone(),
                     primary_key_json: pk_json,
@@ -773,7 +771,10 @@ fn update_statement(
             }
         }
     }
-    Ok(format!("UPDATE {quoted_table} SET {} WHERE {where_clause};", sets.join(", ")))
+    Ok(format!(
+        "UPDATE {quoted_table} SET {} WHERE {where_clause};",
+        sets.join(", ")
+    ))
 }
 
 /// The values of a summary row: inserted, updated, deleted, conflicting.

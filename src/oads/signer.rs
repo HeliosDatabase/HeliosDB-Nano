@@ -131,12 +131,7 @@ impl OadsReceiptSigner for DprSigner {
         let Some(recorded_hex) = manifest.manifest_sha256.as_deref() else {
             return Ok(false);
         };
-        if recorded_hex
-            .as_bytes()
-            .ct_eq(expected_hex.as_bytes())
-            .unwrap_u8()
-            != 1
-        {
+        if recorded_hex.as_bytes().ct_eq(expected_hex.as_bytes()).unwrap_u8() != 1 {
             return Ok(false);
         }
 
@@ -149,14 +144,12 @@ impl OadsReceiptSigner for DprSigner {
 
         #[cfg(feature = "ring-crypto")]
         {
-            let (Some(pub_hex), Some(sig_hex)) = (
-                manifest.public_key_hex.as_deref(),
-                manifest.signature_hex.as_deref(),
-            ) else {
+            let (Some(pub_hex), Some(sig_hex)) =
+                (manifest.public_key_hex.as_deref(), manifest.signature_hex.as_deref())
+            else {
                 return Ok(false);
             };
-            let (Ok(pub_bytes), Ok(sig_bytes)) = (hex::decode(pub_hex), hex::decode(sig_hex))
-            else {
+            let (Ok(pub_bytes), Ok(sig_bytes)) = (hex::decode(pub_hex), hex::decode(sig_hex)) else {
                 return Ok(false);
             };
             let pk = UnparsedPublicKey::new(&ED25519, pub_bytes);
@@ -184,10 +177,7 @@ impl OadsReceiptSigner for DprSigner {
         #[cfg(feature = "ring-crypto")]
         {
             if let Ok(sig_bytes) = hex::decode(trimmed) {
-                let pub_slice = self
-                    .approval_pubkey
-                    .as_deref()
-                    .unwrap_or(&self.public_key_bytes);
+                let pub_slice = self.approval_pubkey.as_deref().unwrap_or(&self.public_key_bytes);
                 let pk = UnparsedPublicKey::new(&ED25519, pub_slice);
                 if pk.verify(manifest_sha256.as_bytes(), &sig_bytes).is_ok() {
                     return true;

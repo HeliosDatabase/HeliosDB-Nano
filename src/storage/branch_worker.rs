@@ -3,8 +3,8 @@
 
 use super::branch::{
     BranchId, BranchMetadata, BranchState, BranchStorageMode, BRANCH_DETACH_RATE_LIMIT_MB_SEC, BRANCH_DETACH_STATE,
-    BRANCH_DETACH_TABLES, BRANCH_DETACH_WAIT, BRANCH_EXPIRES_AT_UNIX_MS, BRANCH_HYDRATE_THRESHOLD_ROWS, BRANCH_LABEL,
-    BRANCH_MVCC_FORK_TS, BRANCH_STORAGE_MODE, BRANCH_DRAIN_TIMEOUT,
+    BRANCH_DETACH_TABLES, BRANCH_DETACH_WAIT, BRANCH_DRAIN_TIMEOUT, BRANCH_EXPIRES_AT_UNIX_MS,
+    BRANCH_HYDRATE_THRESHOLD_ROWS, BRANCH_LABEL, BRANCH_MVCC_FORK_TS, BRANCH_STORAGE_MODE,
 };
 use super::branch_catalog::{BranchTableRecord, BranchTableState};
 use super::branch_freeze::MAIN_LEVEL;
@@ -195,7 +195,11 @@ fn run_branch_bg_loop(state: Arc<(Mutex<BranchBgQueue>, Condvar)>, weak_engine: 
                     }
                     let wait_for = period.saturating_sub(elapsed);
                     let res = cvar.wait_for(&mut queue, wait_for);
-                    if res.timed_out() && !queue.shutdown && queue.pending_detaches.is_empty() && queue.pending_hydrates.is_empty() {
+                    if res.timed_out()
+                        && !queue.shutdown
+                        && queue.pending_detaches.is_empty()
+                        && queue.pending_hydrates.is_empty()
+                    {
                         last_hwm_sweep = Instant::now();
                         break NextBgJob::HwmSweep;
                     }
@@ -289,8 +293,7 @@ impl StorageEngine {
         let Some(weak) = self.weak_self() else {
             return;
         };
-        self.branch_bg
-            .ensure_started(&weak, self.branch_hwm_interval_secs());
+        self.branch_bg.ensure_started(&weak, self.branch_hwm_interval_secs());
     }
 
     /// Resume queued/in-progress background detaches and start periodic HWM sweeps on open
@@ -418,9 +421,7 @@ impl StorageEngine {
         if meta.state != BranchState::Active {
             return Ok(true);
         }
-        if meta.is_ephemeral_horizon_expired()
-            || meta.is_expired_at(chrono::Utc::now().timestamp_millis())
-        {
+        if meta.is_ephemeral_horizon_expired() || meta.is_expired_at(chrono::Utc::now().timestamp_millis()) {
             return Ok(true);
         }
         if let Some(existing) = self.branch_table_record(branch_id, table)? {
@@ -669,8 +670,7 @@ impl StorageEngine {
                     requested_mode = BranchStorageMode::parse(v);
                 }
                 BranchOption::Metadata(k, v) if k == BRANCH_DETACH_WAIT => {
-                    requested_detach_wait =
-                        v.eq_ignore_ascii_case("true") || v == "1" || v.eq_ignore_ascii_case("on");
+                    requested_detach_wait = v.eq_ignore_ascii_case("true") || v == "1" || v.eq_ignore_ascii_case("on");
                     dynamic_strings.push((BRANCH_DETACH_WAIT.to_string(), v.clone()));
                 }
                 BranchOption::Metadata(k, v) if k == BRANCH_DETACH_TABLES => {

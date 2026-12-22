@@ -1,10 +1,5 @@
 #![forbid(unsafe_code)]
-#![deny(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
-)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 //! Pure Safe-Rust Vectorized SMFI Columnar Slab Cache & Parallel `GROUP BY` Aggregator (Wave 5B).
 //!
 //! Caches decoded, clean-stamp-validated typed column slabs (`TextDict`, `Int64`, `Float64`)
@@ -79,10 +74,7 @@ impl TypedColSlab {
         match self {
             Self::TextDict { dict, codes, .. } => match codes.get(idx).copied() {
                 None | Some(NULL_DICT_CODE) => Value::Null,
-                Some(code) => dict
-                    .get(usize::from(code))
-                    .cloned()
-                    .map_or(Value::Null, Value::String),
+                Some(code) => dict.get(usize::from(code)).cloned().map_or(Value::Null, Value::String),
             },
             Self::Int64 {
                 vals,
@@ -333,13 +325,8 @@ impl SmfiColumnSlabCache {
             }
         }
 
-        let tuples = execute_grouped_over_slabs(
-            &group_slabs,
-            aggregates,
-            &agg_slabs,
-            filter_mask.as_deref(),
-            row_count,
-        )?;
+        let tuples =
+            execute_grouped_over_slabs(&group_slabs, aggregates, &agg_slabs, filter_mask.as_deref(), row_count)?;
 
         if ImplicitSmfiManager::current_clean_stamp(engine, table_name) != Some(stamp) {
             self.invalidate_table(table_name);
@@ -568,10 +555,7 @@ impl ShardColAcc {
                 }
             }
             Self::Int {
-                vals,
-                valid,
-                has_nulls,
-                ..
+                vals, valid, has_nulls, ..
             } => match val {
                 Value::Null => {
                     *has_nulls = true;
@@ -597,10 +581,7 @@ impl ShardColAcc {
                 _ => false,
             },
             Self::Float {
-                vals,
-                valid,
-                has_nulls,
-                ..
+                vals, valid, has_nulls, ..
             } => match val {
                 Value::Null => {
                     *has_nulls = true;
@@ -705,10 +686,7 @@ fn build_missing_column_slabs(
                         continue;
                     }
                     let Some(ShardColAcc::Text {
-                        dict,
-                        codes,
-                        has_null,
-                        ..
+                        dict, codes, has_null, ..
                     }) = accs.get(col_pos)
                     else {
                         return Ok(None);
@@ -1058,24 +1036,15 @@ impl AggAcc {
     fn merge(&mut self, other: Self, text_dict: Option<&[String]>) {
         match (self, other) {
             (Self::Count(a), Self::Count(b)) => *a += b,
-            (
-                Self::SumInt { sum: sa, count: ca },
-                Self::SumInt { sum: sb, count: cb },
-            ) => {
+            (Self::SumInt { sum: sa, count: ca }, Self::SumInt { sum: sb, count: cb }) => {
                 *sa += sb;
                 *ca += cb;
             }
-            (
-                Self::SumFloat { sum: sa, count: ca },
-                Self::SumFloat { sum: sb, count: cb },
-            ) => {
+            (Self::SumFloat { sum: sa, count: ca }, Self::SumFloat { sum: sb, count: cb }) => {
                 *sa += sb;
                 *ca += cb;
             }
-            (
-                Self::Avg { sum: sa, count: ca },
-                Self::Avg { sum: sb, count: cb },
-            ) => {
+            (Self::Avg { sum: sa, count: ca }, Self::Avg { sum: sb, count: cb }) => {
                 *sa += sb;
                 *ca += cb;
             }
@@ -1183,20 +1152,14 @@ fn update_group_accs(
                 };
                 match slab.as_ref() {
                     TypedColSlab::Int64 {
-                        vals,
-                        valid,
-                        has_nulls,
-                        ..
+                        vals, valid, has_nulls, ..
                     } => {
                         let is_valid = !*has_nulls || valid.get(row_idx).copied().unwrap_or(0) != 0;
                         let val = vals.get(row_idx).copied().unwrap_or(0);
                         acc.push_int(is_valid, val);
                     }
                     TypedColSlab::Float64 {
-                        vals,
-                        valid,
-                        has_nulls,
-                        ..
+                        vals, valid, has_nulls, ..
                     } => {
                         let is_valid = !*has_nulls || valid.get(row_idx).copied().unwrap_or(0) != 0;
                         let val = vals.get(row_idx).copied().unwrap_or(0.0);
@@ -1239,20 +1202,14 @@ fn update_group_accs(
                 };
                 match slab.as_ref() {
                     TypedColSlab::Int64 {
-                        vals,
-                        valid,
-                        has_nulls,
-                        ..
+                        vals, valid, has_nulls, ..
                     } => {
                         let is_valid = !*has_nulls || valid.get(row_idx).copied().unwrap_or(0) != 0;
                         let val = vals.get(row_idx).copied().unwrap_or(0);
                         acc.push_int(is_valid, val);
                     }
                     TypedColSlab::Float64 {
-                        vals,
-                        valid,
-                        has_nulls,
-                        ..
+                        vals, valid, has_nulls, ..
                     } => {
                         let is_valid = !*has_nulls || valid.get(row_idx).copied().unwrap_or(0) != 0;
                         let val = vals.get(row_idx).copied().unwrap_or(0.0);
@@ -1281,10 +1238,7 @@ impl GroupSlot {
             .enumerate()
             .map(|(i, spec)| AggAcc::new(spec.op, agg_slabs.get(i).and_then(|s| s.as_deref())))
             .collect();
-        Self {
-            present: false,
-            accs,
-        }
+        Self { present: false, accs }
     }
 }
 
@@ -1300,12 +1254,7 @@ fn execute_grouped_over_slabs(
     let mut dict_dims: Vec<(&[String], &[u16], usize, bool)> = Vec::with_capacity(group_slabs.len());
     let mut flat_total = Some(1usize);
     for gs in group_slabs {
-        if let TypedColSlab::TextDict {
-            dict,
-            codes,
-            has_null,
-        } = gs.as_ref()
-        {
+        if let TypedColSlab::TextDict { dict, codes, has_null } = gs.as_ref() {
             let radix = dict.len() + usize::from(*has_null);
             if radix == 0 {
                 return Ok(Some(Vec::new()));
@@ -1506,10 +1455,7 @@ fn execute_hash_grouped(
                             }
                         }
                         TypedColSlab::Int64 {
-                            vals,
-                            valid,
-                            has_nulls,
-                            ..
+                            vals, valid, has_nulls, ..
                         } => {
                             if *has_nulls && valid.get(row_idx).copied().unwrap_or(0) == 0 {
                                 SmallKeyAtom::Null
@@ -1518,10 +1464,7 @@ fn execute_hash_grouped(
                             }
                         }
                         TypedColSlab::Float64 {
-                            vals,
-                            valid,
-                            has_nulls,
-                            ..
+                            vals, valid, has_nulls, ..
                         } => {
                             if *has_nulls && valid.get(row_idx).copied().unwrap_or(0) == 0 {
                                 SmallKeyAtom::Null

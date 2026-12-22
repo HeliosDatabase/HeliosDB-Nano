@@ -1120,8 +1120,8 @@ impl BranchManager {
         }
         if changed {
             let meta_key = encode_branch_meta_key(&meta.name);
-            let meta_value =
-                bincode::serialize(&meta).map_err(|e| Error::storage(format!("Failed to serialize metadata: {}", e)))?;
+            let meta_value = bincode::serialize(&meta)
+                .map_err(|e| Error::storage(format!("Failed to serialize metadata: {}", e)))?;
             self.gate
                 .put(&self.db, &meta_key, &meta_value, None)
                 .map_err(|e| Error::storage(format!("Failed to save branch metadata: {}", e)))?;
@@ -1206,9 +1206,7 @@ impl BranchManager {
             .commit_count
             .fetch_max(disk, std::sync::atomic::Ordering::AcqRel)
             .max(disk);
-        counters
-            .commit_loaded
-            .store(true, std::sync::atomic::Ordering::Release);
+        counters.commit_loaded.store(true, std::sync::atomic::Ordering::Release);
         current
     }
 
@@ -2044,8 +2042,8 @@ impl BranchManager {
             } else {
                 batch.delete(super::branch_catalog::branch_fork_key(id));
             }
-            let meta_bytes = bincode::serialize(&meta)
-                .map_err(|e| Error::storage(format!("Failed to serialize metadata: {e}")))?;
+            let meta_bytes =
+                bincode::serialize(&meta).map_err(|e| Error::storage(format!("Failed to serialize metadata: {e}")))?;
             batch.put(encode_branch_meta_key(name), meta_bytes);
             self.gate
                 .write(&self.db, batch, None)
@@ -2060,18 +2058,10 @@ impl BranchManager {
         let _ = self.gate.write(&self.db, cnt_batch, None);
         if let Some(entry) = self.runtime_counters.get(&id) {
             let counters = entry.value();
-            counters
-                .commit_count
-                .store(0, std::sync::atomic::Ordering::Release);
-            counters
-                .commit_loaded
-                .store(true, std::sync::atomic::Ordering::Release);
-            counters
-                .peak_hwm_bytes
-                .store(0, std::sync::atomic::Ordering::Release);
-            counters
-                .hwm_checked_gen
-                .store(0, std::sync::atomic::Ordering::Release);
+            counters.commit_count.store(0, std::sync::atomic::Ordering::Release);
+            counters.commit_loaded.store(true, std::sync::atomic::Ordering::Release);
+            counters.peak_hwm_bytes.store(0, std::sync::atomic::Ordering::Release);
+            counters.hwm_checked_gen.store(0, std::sync::atomic::Ordering::Release);
             *counters.cached_stats.lock() = (u64::MAX, None);
         }
 
@@ -2167,10 +2157,7 @@ impl BranchManager {
             children.push(branch_id);
 
             let mut metadata_map = HashMap::new();
-            metadata_map.insert(
-                BRANCH_CREATED_AT_UNIX_MS.to_string(),
-                created_unix_ms.to_string(),
-            );
+            metadata_map.insert(BRANCH_CREATED_AT_UNIX_MS.to_string(), created_unix_ms.to_string());
             metadata_map.insert(
                 BRANCH_STORAGE_MODE.to_string(),
                 BranchStorageMode::Ephemeral.as_str().to_string(),
@@ -2200,8 +2187,8 @@ impl BranchManager {
                 },
                 stats: BranchStats::default(),
             };
-            let meta_bytes = bincode::serialize(&meta)
-                .map_err(|e| Error::storage(format!("Failed to serialize metadata: {e}")))?;
+            let meta_bytes =
+                bincode::serialize(&meta).map_err(|e| Error::storage(format!("Failed to serialize metadata: {e}")))?;
             batch.put(encode_branch_meta_key(name), meta_bytes);
             batch.put(super::branch_catalog::branch_fork_key(branch_id), fork_sealed.as_ref());
             created.push(meta);
@@ -2212,8 +2199,8 @@ impl BranchManager {
             .map_err(|e| Error::storage(format!("Failed to serialize registry: {e}")))?;
         batch.put(BRANCH_REGISTRY_KEY, registry_bytes);
         for (pid, list) in &children_updates {
-            let children_bytes = bincode::serialize(list)
-                .map_err(|e| Error::storage(format!("Failed to serialize children: {e}")))?;
+            let children_bytes =
+                bincode::serialize(list).map_err(|e| Error::storage(format!("Failed to serialize children: {e}")))?;
             batch.put(encode_branch_children_key(*pid), children_bytes);
         }
 
@@ -2262,15 +2249,13 @@ impl BranchManager {
 
     #[inline]
     pub fn has_delta_quotas(&self) -> bool {
-        self.has_delta_quotas
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.has_delta_quotas.load(std::sync::atomic::Ordering::Relaxed)
     }
 
     pub fn register_delta_quota(&self, branch_id: BranchId, max_bytes: u64) {
         self.delta_quotas
             .insert(branch_id, (max_bytes, std::sync::atomic::AtomicU64::new(0)));
-        self.has_delta_quotas
-            .store(true, std::sync::atomic::Ordering::Release);
+        self.has_delta_quotas.store(true, std::sync::atomic::Ordering::Release);
     }
 
     pub fn reset_delta_quota(&self, branch_id: BranchId) {
@@ -2281,8 +2266,7 @@ impl BranchManager {
 
     pub fn remove_delta_quota(&self, branch_id: BranchId) {
         if self.delta_quotas.remove(&branch_id).is_some() && self.delta_quotas.is_empty() {
-            self.has_delta_quotas
-                .store(false, std::sync::atomic::Ordering::Release);
+            self.has_delta_quotas.store(false, std::sync::atomic::Ordering::Release);
         }
     }
 

@@ -9,8 +9,8 @@ use sqlparser::ast::Statement;
 use super::keywords;
 use super::lexer::{split_statements, tokenize, Token, TokenKind};
 use super::stmt::{
-    encode_marker_statement, PgAlterDomainOp, PgAlterTableOp, PgAlterTypeOp, PgCompositeFieldSpec,
-    PgTypeCreateSpec, PgUtilityDdlPlan,
+    encode_marker_statement, PgAlterDomainOp, PgAlterTableOp, PgAlterTypeOp, PgCompositeFieldSpec, PgTypeCreateSpec,
+    PgUtilityDdlPlan,
 };
 use crate::{Error, Result};
 
@@ -159,25 +159,25 @@ impl<'a> Cursor<'a> {
     }
 
     fn parse_string_lit(&mut self) -> Result<String> {
-        let tok = self
-            .peek()
-            .ok_or_else(|| Error::sql_parse("expected string literal"))?;
+        let tok = self.peek().ok_or_else(|| Error::sql_parse("expected string literal"))?;
         let val = match &tok.kind {
             TokenKind::StringLit(s)
             | TokenKind::EscapedString(s)
             | TokenKind::UnicodeString(s)
             | TokenKind::DollarString(s) => s.clone(),
-            _ => return Err(Error::sql_parse(format!("expected string literal, found '{}'", tok.raw))),
+            _ => {
+                return Err(Error::sql_parse(format!(
+                    "expected string literal, found '{}'",
+                    tok.raw
+                )))
+            }
         };
         self.pos += 1;
         Ok(val)
     }
 
     fn parse_type_sql(&mut self) -> Result<String> {
-        let start = self
-            .peek()
-            .ok_or_else(|| Error::sql_parse("expected data type"))?
-            .start;
+        let start = self.peek().ok_or_else(|| Error::sql_parse("expected data type"))?.start;
         // Consume base identifier (plus schema prefix or multi-word PG type)
         let _ = self.parse_object_name()?;
         while self.peek_kw("PRECISION")
@@ -208,10 +208,7 @@ impl<'a> Cursor<'a> {
                 self.pos += 1;
             }
         }
-        let end = self
-            .tokens
-            .get(self.pos.saturating_sub(1))
-            .map_or(start, |t| t.end);
+        let end = self.tokens.get(self.pos.saturating_sub(1)).map_or(start, |t| t.end);
         Ok(self.sql.get(start..end).unwrap_or_default().to_string())
     }
 
@@ -226,7 +223,12 @@ impl<'a> Cursor<'a> {
                 if depth == 0 {
                     let end_byte = tok.start;
                     self.pos += 1;
-                    return Ok(self.sql.get(start_byte..end_byte).unwrap_or_default().trim().to_string());
+                    return Ok(self
+                        .sql
+                        .get(start_byte..end_byte)
+                        .unwrap_or_default()
+                        .trim()
+                        .to_string());
                 }
             }
             self.pos += 1;
@@ -239,7 +241,10 @@ impl<'a> Cursor<'a> {
         let mut opts = Vec::new();
         while !self.eat_punct(')') {
             let key = self.parse_ident()?;
-            let val = if self.peek().is_some_and(|t| matches!(&t.kind, TokenKind::Operator(op) if op == "=")) {
+            let val = if self
+                .peek()
+                .is_some_and(|t| matches!(&t.kind, TokenKind::Operator(op) if op == "="))
+            {
                 self.pos += 1;
                 self.consume_option_val()?
             } else if !self.peek_punct(',') && !self.peek_punct(')') {
@@ -269,10 +274,7 @@ impl<'a> Cursor<'a> {
             }
             self.pos += 1;
         }
-        let end = self
-            .tokens
-            .get(self.pos.saturating_sub(1))
-            .map_or(start, |t| t.end);
+        let end = self.tokens.get(self.pos.saturating_sub(1)).map_or(start, |t| t.end);
         Ok(self.sql.get(start..end).unwrap_or_default().trim().to_string())
     }
 
@@ -393,13 +395,15 @@ fn try_parse_single(sql: &str) -> Result<Option<Statement>> {
                 }
             })?)
         } else if cur.peek_n_kw(1, "PUBLICATION") {
-            Some(parse_drop_list(&mut cur, "PUBLICATION", |names, if_exists, cascade| {
-                PgUtilityDdlPlan::DropPublication {
+            Some(parse_drop_list(
+                &mut cur,
+                "PUBLICATION",
+                |names, if_exists, cascade| PgUtilityDdlPlan::DropPublication {
                     names,
                     if_exists,
                     cascade,
-                }
-            })?)
+                },
+            )?)
         } else if cur.peek_n_kw(1, "COLLATION") {
             Some(parse_drop_list(&mut cur, "COLLATION", |names, if_exists, cascade| {
                 PgUtilityDdlPlan::DropCollation {
@@ -598,9 +602,7 @@ fn parse_create_domain(cur: &mut Cursor<'_>) -> Result<PgUtilityDdlPlan> {
             checks.push((cname, expr_sql));
         } else {
             let tok = cur.peek().map_or("<eof>", |t| t.raw);
-            return Err(Error::sql_parse(format!(
-                "unexpected token '{tok}' in CREATE DOMAIN"
-            )));
+            return Err(Error::sql_parse(format!("unexpected token '{tok}' in CREATE DOMAIN")));
         }
     }
     cur.consume_semi_and_eof()?;
@@ -638,10 +640,7 @@ fn consume_domain_default_expr(cur: &mut Cursor<'_>) -> Result<String> {
         }
         cur.pos += 1;
     }
-    let end = cur
-        .tokens
-        .get(cur.pos.saturating_sub(1))
-        .map_or(start, |t| t.end);
+    let end = cur.tokens.get(cur.pos.saturating_sub(1)).map_or(start, |t| t.end);
     Ok(cur.sql.get(start..end).unwrap_or_default().trim().to_string())
 }
 
@@ -662,10 +661,7 @@ fn parse_alter_domain(cur: &mut Cursor<'_>) -> Result<PgUtilityDdlPlan> {
                 }
                 cur.pos += 1;
             }
-            let expr_end = cur
-                .tokens
-                .get(cur.pos.saturating_sub(1))
-                .map_or(expr_start, |t| t.end);
+            let expr_end = cur.tokens.get(cur.pos.saturating_sub(1)).map_or(expr_start, |t| t.end);
             PgAlterDomainOp::SetDefault(cur.sql.get(expr_start..expr_end).unwrap_or_default().trim().to_string())
         } else if cur.eat_kw("NOT") {
             cur.expect_kw("NULL")?;
@@ -731,7 +727,9 @@ fn parse_alter_domain(cur: &mut Cursor<'_>) -> Result<PgUtilityDdlPlan> {
         }
     } else {
         let tok = cur.peek().map_or("<eof>", |t| t.raw);
-        return Err(Error::sql_parse(format!("unsupported ALTER DOMAIN action near '{tok}'")));
+        return Err(Error::sql_parse(format!(
+            "unsupported ALTER DOMAIN action near '{tok}'"
+        )));
     };
 
     cur.consume_semi_and_eof()?;
@@ -792,10 +790,7 @@ fn parse_create_rule(cur: &mut Cursor<'_>) -> Result<PgUtilityDdlPlan> {
             }
             cur.pos += 1;
         }
-        let end = cur
-            .tokens
-            .get(cur.pos.saturating_sub(1))
-            .map_or(start, |t| t.end);
+        let end = cur.tokens.get(cur.pos.saturating_sub(1)).map_or(start, |t| t.end);
         Some(cur.sql.get(start..end).unwrap_or_default().trim().to_string())
     } else {
         None
@@ -816,10 +811,7 @@ fn parse_create_rule(cur: &mut Cursor<'_>) -> Result<PgUtilityDdlPlan> {
         if inner.eq_ignore_ascii_case("NOTHING") || inner.is_empty() {
             Vec::new()
         } else {
-            split_statements(&inner)?
-                .into_iter()
-                .map(str::to_string)
-                .collect()
+            split_statements(&inner)?.into_iter().map(str::to_string).collect()
         }
     } else {
         let start = cur
@@ -832,10 +824,7 @@ fn parse_create_rule(cur: &mut Cursor<'_>) -> Result<PgUtilityDdlPlan> {
             }
             cur.pos += 1;
         }
-        let end = cur
-            .tokens
-            .get(cur.pos.saturating_sub(1))
-            .map_or(start, |t| t.end);
+        let end = cur.tokens.get(cur.pos.saturating_sub(1)).map_or(start, |t| t.end);
         vec![cur.sql.get(start..end).unwrap_or_default().trim().to_string()]
     };
 
@@ -902,10 +891,7 @@ fn parse_create_statistics(cur: &mut Cursor<'_>) -> Result<PgUtilityDdlPlan> {
             }
             cur.pos += 1;
         }
-        let end = cur
-            .tokens
-            .get(cur.pos.saturating_sub(1))
-            .map_or(start, |t| t.end);
+        let end = cur.tokens.get(cur.pos.saturating_sub(1)).map_or(start, |t| t.end);
         columns_sql.push(cur.sql.get(start..end).unwrap_or_default().trim().to_string());
         if !cur.eat_punct(',') {
             break;
@@ -1146,10 +1132,7 @@ fn parse_lock(cur: &mut Cursor<'_>) -> Result<PgUtilityDdlPlan> {
             }
             cur.pos += 1;
         }
-        let end = cur
-            .tokens
-            .get(cur.pos.saturating_sub(1))
-            .map_or(start, |t| t.end);
+        let end = cur.tokens.get(cur.pos.saturating_sub(1)).map_or(start, |t| t.end);
         mode = cur.sql.get(start..end).unwrap_or_default().to_ascii_uppercase();
         let _ = cur.eat_kw("MODE");
     }
@@ -1198,10 +1181,7 @@ fn parse_alter_table_pg(cur: &mut Cursor<'_>) -> Result<Option<PgUtilityDdlPlan>
         .ok_or_else(|| Error::sql_parse("expected table name in ALTER TABLE"))?
         .start;
     let table_name = cur.parse_object_name()?;
-    let table_end = cur
-        .tokens
-        .get(cur.pos.saturating_sub(1))
-        .map_or(table_start, |t| t.end);
+    let table_end = cur.tokens.get(cur.pos.saturating_sub(1)).map_or(table_start, |t| t.end);
     let raw_table = cur.sql.get(table_start..table_end).unwrap_or(&table_name);
 
     // Split top-level comma clauses at depth == 0.
@@ -1219,10 +1199,7 @@ fn parse_alter_table_pg(cur: &mut Cursor<'_>) -> Result<Option<PgUtilityDdlPlan>
             }
             cur.pos += 1;
         }
-        let end_byte = cur
-            .tokens
-            .get(cur.pos.saturating_sub(1))
-            .map_or(start_byte, |t| t.end);
+        let end_byte = cur.tokens.get(cur.pos.saturating_sub(1)).map_or(start_byte, |t| t.end);
         let clause_tokens = cur.tokens.get(clause_tok_start..cur.pos).unwrap_or_default();
         let clause_sql = cur.sql.get(start_byte..end_byte).unwrap_or_default().trim().to_string();
         if !clause_tokens.is_empty() {
@@ -1408,10 +1385,7 @@ fn parse_create_extension(cur: &mut Cursor<'_>) -> Result<PgUtilityDdlPlan> {
         if cur.eat_kw("SCHEMA") {
             schema = Some(cur.parse_object_name()?);
         } else if cur.eat_kw("VERSION") {
-            version = Some(
-                cur.parse_string_lit()
-                    .or_else(|_| cur.parse_ident())?,
-            );
+            version = Some(cur.parse_string_lit().or_else(|_| cur.parse_ident())?);
         } else if cur.eat_kw("CASCADE") {
             cascade = true;
         } else if cur.eat_kw("FROM") {
@@ -1419,7 +1393,9 @@ fn parse_create_extension(cur: &mut Cursor<'_>) -> Result<PgUtilityDdlPlan> {
             let _ = cur.parse_string_lit().or_else(|_| cur.parse_ident())?;
         } else {
             let tok = cur.peek().map_or("<eof>", |t| t.raw);
-            return Err(Error::sql_parse(format!("unexpected token '{tok}' in CREATE EXTENSION")));
+            return Err(Error::sql_parse(format!(
+                "unexpected token '{tok}' in CREATE EXTENSION"
+            )));
         }
     }
     cur.consume_semi_and_eof()?;
@@ -1488,7 +1464,9 @@ mod tests {
             assert_eq!(stmts.len(), 1);
             if let Statement::Execute { name, parameters, .. } = stmts.first().unwrap() {
                 assert_eq!(name.to_string(), PG_FRONTEND_STMT_MARKER);
-                assert!(decode_marker_statement(PG_FRONTEND_STMT_MARKER, parameters).unwrap().is_ok());
+                assert!(decode_marker_statement(PG_FRONTEND_STMT_MARKER, parameters)
+                    .unwrap()
+                    .is_ok());
             } else {
                 panic!("expected marker Execute statement for {sql}");
             }

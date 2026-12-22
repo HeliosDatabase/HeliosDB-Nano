@@ -1,9 +1,4 @@
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
-)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 //! Wave 4 (`pg18-parity`) verification:
 //! - 1:1 OID-complete virtual `pg_catalog` projections (`pg_type`, `pg_class` tail cols,
 //!   `pg_enum`, `pg_range`, `pg_am`, `pg_collation`, `pg_rewrite`, `pg_depend`, `pg_extension`,
@@ -21,10 +16,8 @@ fn wave4_pg_catalog_views_and_dynamic_types_5way_join() {
 
     db.execute("CREATE TYPE w4_mood AS ENUM ('sad', 'ok', 'happy')")
         .unwrap();
-    db.execute("CREATE DOMAIN w4_pos AS INT CHECK (VALUE > 0)")
-        .unwrap();
-    db.execute("CREATE TYPE w4_pair AS (x INT, y TEXT)")
-        .unwrap();
+    db.execute("CREATE DOMAIN w4_pos AS INT CHECK (VALUE > 0)").unwrap();
+    db.execute("CREATE TYPE w4_pair AS (x INT, y TEXT)").unwrap();
     db.execute("CREATE TYPE w4_float_r AS RANGE (SUBTYPE = float8)")
         .unwrap();
     db.execute("CREATE TABLE w4_items (id INT PRIMARY KEY, m w4_mood, q w4_pos)")
@@ -83,10 +76,7 @@ fn wave4_pg_catalog_views_and_dynamic_types_5way_join() {
         .query("SELECT enumlabel FROM pg_catalog.pg_enum ORDER BY enumsortorder", &[])
         .unwrap();
     assert_eq!(
-        enum_rows
-            .iter()
-            .map(|r| r.values[0].clone())
-            .collect::<Vec<_>>(),
+        enum_rows.iter().map(|r| r.values[0].clone()).collect::<Vec<_>>(),
         vec![
             Value::String("sad".into()),
             Value::String("ok".into()),
@@ -116,34 +106,32 @@ fn wave4_pg_catalog_views_and_dynamic_types_5way_join() {
     assert_eq!(cls[0].values[4], Value::String("p".into()));
     assert_eq!(cls[0].values[5], Value::Boolean(true));
 
-    assert!(
-        !db.query("SELECT amname FROM pg_catalog.pg_am WHERE amname = 'btree'", &[])
-            .unwrap()
-            .is_empty()
-    );
-    assert!(
-        !db.query("SELECT collname FROM pg_catalog.pg_collation WHERE collname = 'C'", &[])
-            .unwrap()
-            .is_empty()
-    );
-    assert!(
-        !db.query("SELECT rulename FROM pg_catalog.pg_rewrite WHERE rulename = 'w4_log_rule'", &[])
-            .unwrap()
-            .is_empty()
-    );
-    assert!(
-        !db.query("SELECT classid FROM pg_catalog.pg_depend", &[])
-            .unwrap()
-            .is_empty()
-    );
-    assert!(
-        !db.query(
+    assert!(!db
+        .query("SELECT amname FROM pg_catalog.pg_am WHERE amname = 'btree'", &[])
+        .unwrap()
+        .is_empty());
+    assert!(!db
+        .query("SELECT collname FROM pg_catalog.pg_collation WHERE collname = 'C'", &[])
+        .unwrap()
+        .is_empty());
+    assert!(!db
+        .query(
+            "SELECT rulename FROM pg_catalog.pg_rewrite WHERE rulename = 'w4_log_rule'",
+            &[]
+        )
+        .unwrap()
+        .is_empty());
+    assert!(!db
+        .query("SELECT classid FROM pg_catalog.pg_depend", &[])
+        .unwrap()
+        .is_empty());
+    assert!(!db
+        .query(
             "SELECT name FROM pg_catalog.pg_available_extensions WHERE name = 'pgcrypto'",
             &[]
         )
         .unwrap()
-        .is_empty()
-    );
+        .is_empty());
 
     // 5-way pg_catalog introspection join (also verifies PgScalar::Oid hash/eq join keys).
     let five_way = "SELECT c.relname, n.nspname, a.attname, t.typname, co.conname \
@@ -189,8 +177,7 @@ fn wave4_inherits_only_polymorphic_dml_no_inherit_and_txn_rollback() {
     assert_eq!(err.raised_sqlstate(), Some("42804"));
 
     // Child inherits parent's columns ahead of its own column.
-    db.execute("INSERT INTO cities VALUES (1, 'Portland', 50)")
-        .unwrap();
+    db.execute("INSERT INTO cities VALUES (1, 'Portland', 50)").unwrap();
     db.execute("INSERT INTO capitals (id, name, elevation, state) VALUES (2, 'Salem', 150, 'OR')")
         .unwrap();
 
@@ -201,15 +188,12 @@ fn wave4_inherits_only_polymorphic_dml_no_inherit_and_txn_rollback() {
     assert_eq!(all_rows.len(), 2);
     assert_eq!(all_rows[1].values[1], Value::String("Salem".into()));
 
-    let only_rows = db
-        .query("SELECT id, name FROM ONLY cities ORDER BY id", &[])
-        .unwrap();
+    let only_rows = db.query("SELECT id, name FROM ONLY cities ORDER BY id", &[]).unwrap();
     assert_eq!(only_rows.len(), 1);
     assert_eq!(only_rows[0].values[0], Value::Int4(1));
 
     // Polymorphic UPDATE vs UPDATE ONLY.
-    db.execute("UPDATE ONLY cities SET elevation = elevation + 10")
-        .unwrap();
+    db.execute("UPDATE ONLY cities SET elevation = elevation + 10").unwrap();
     assert_eq!(
         db.query("SELECT elevation FROM cities WHERE id = 1", &[]).unwrap()[0].values[0],
         Value::Int4(60)
@@ -219,8 +203,7 @@ fn wave4_inherits_only_polymorphic_dml_no_inherit_and_txn_rollback() {
         Value::Int4(150)
     );
 
-    db.execute("UPDATE cities SET elevation = elevation + 5")
-        .unwrap();
+    db.execute("UPDATE cities SET elevation = elevation + 5").unwrap();
     assert_eq!(
         db.query("SELECT elevation FROM ONLY cities WHERE id = 1", &[]).unwrap()[0].values[0],
         Value::Int4(65)
@@ -232,9 +215,7 @@ fn wave4_inherits_only_polymorphic_dml_no_inherit_and_txn_rollback() {
 
     // pg_inherits lists link; ALTER TABLE ... NO INHERIT detaches child.
     assert_eq!(
-        db.query("SELECT COUNT(*) FROM pg_catalog.pg_inherits", &[])
-            .unwrap()[0]
-            .values[0],
+        db.query("SELECT COUNT(*) FROM pg_catalog.pg_inherits", &[]).unwrap()[0].values[0],
         Value::Int8(1)
     );
     db.execute("ALTER TABLE capitals NO INHERIT cities").unwrap();
@@ -243,9 +224,7 @@ fn wave4_inherits_only_polymorphic_dml_no_inherit_and_txn_rollback() {
         Value::Int8(1)
     );
     assert_eq!(
-        db.query("SELECT COUNT(*) FROM pg_catalog.pg_inherits", &[])
-            .unwrap()[0]
-            .values[0],
+        db.query("SELECT COUNT(*) FROM pg_catalog.pg_inherits", &[]).unwrap()[0].values[0],
         Value::Int8(0)
     );
 
@@ -255,19 +234,14 @@ fn wave4_inherits_only_polymorphic_dml_no_inherit_and_txn_rollback() {
         .unwrap();
     db.execute("ROLLBACK").unwrap();
     assert_eq!(
-        db.query("SELECT COUNT(*) FROM pg_catalog.pg_inherits", &[])
-            .unwrap()[0]
-            .values[0],
+        db.query("SELECT COUNT(*) FROM pg_catalog.pg_inherits", &[]).unwrap()[0].values[0],
         Value::Int8(0)
     );
 
     // Polymorphic DELETE vs DELETE FROM ONLY.
     db.execute("ALTER TABLE capitals INHERIT cities").unwrap();
     db.execute("DELETE FROM ONLY cities WHERE id = 1").unwrap();
-    assert_eq!(
-        db.query("SELECT id FROM cities", &[]).unwrap().len(),
-        1
-    );
+    assert_eq!(db.query("SELECT id FROM cities", &[]).unwrap().len(), 1);
     db.execute("DELETE FROM cities").unwrap();
     assert_eq!(
         db.query("SELECT COUNT(*) FROM capitals", &[]).unwrap()[0].values[0],
@@ -281,8 +255,7 @@ fn wave4_create_rule_execution_conditional_instead_select_disable_and_recursion_
 
     db.execute("CREATE TABLE orders (id INT PRIMARY KEY, amount INT, tag TEXT)")
         .unwrap();
-    db.execute("CREATE TABLE order_audit (id INT, note TEXT)")
-        .unwrap();
+    db.execute("CREATE TABLE order_audit (id INT, note TEXT)").unwrap();
     db.execute("CREATE TABLE positive_orders (id INT PRIMARY KEY, amount INT, tag TEXT)")
         .unwrap();
 
@@ -298,10 +271,8 @@ fn wave4_create_rule_execution_conditional_instead_select_disable_and_recursion_
         "CREATE RULE log_upd AS ON UPDATE TO orders WHERE NEW.amount <> OLD.amount DO ALSO INSERT INTO order_audit VALUES (OLD.id, 'updated')",
     )
     .unwrap();
-    db.execute(
-        "CREATE RULE log_del AS ON DELETE TO orders DO ALSO INSERT INTO order_audit VALUES (OLD.id, 'deleted')",
-    )
-    .unwrap();
+    db.execute("CREATE RULE log_del AS ON DELETE TO orders DO ALSO INSERT INTO order_audit VALUES (OLD.id, 'deleted')")
+        .unwrap();
     // ON SELECT DO INSTEAD rule rewrites reads of positive_orders to filtered orders.
     db.execute("CREATE RULE \"_RETURN\" AS ON SELECT TO positive_orders DO INSTEAD SELECT id, amount, tag FROM orders WHERE amount >= 50")
         .unwrap();
@@ -324,8 +295,7 @@ fn wave4_create_rule_execution_conditional_instead_select_disable_and_recursion_
         .collect::<Vec<_>>();
     assert_eq!(pos_ids, vec![Value::Int4(3)]);
 
-    db.execute("UPDATE orders SET amount = 25 WHERE id = 2")
-        .unwrap();
+    db.execute("UPDATE orders SET amount = 25 WHERE id = 2").unwrap();
     db.execute("DELETE FROM orders WHERE id = 2").unwrap();
 
     let audit_notes = db
@@ -344,36 +314,20 @@ fn wave4_create_rule_execution_conditional_instead_select_disable_and_recursion_
     );
 
     // DISABLE RULE lets negative inserts pass; ENABLE RULE restores suppression.
-    db.execute("ALTER TABLE orders DISABLE RULE skip_neg")
-        .unwrap();
-    db.execute("INSERT INTO orders VALUES (4, -5, 'allowed')")
-        .unwrap();
+    db.execute("ALTER TABLE orders DISABLE RULE skip_neg").unwrap();
+    db.execute("INSERT INTO orders VALUES (4, -5, 'allowed')").unwrap();
     assert_eq!(
-        db.query("SELECT amount FROM orders WHERE id = 4", &[])
-            .unwrap()[0]
-            .values[0],
+        db.query("SELECT amount FROM orders WHERE id = 4", &[]).unwrap()[0].values[0],
         Value::Int4(-5)
     );
-    db.execute("ALTER TABLE orders ENABLE RULE skip_neg")
-        .unwrap();
-    db.execute("INSERT INTO orders VALUES (5, -9, 'blocked')")
-        .unwrap();
-    assert!(
-        db.query("SELECT id FROM orders WHERE id = 5", &[])
-            .unwrap()
-            .is_empty()
-    );
+    db.execute("ALTER TABLE orders ENABLE RULE skip_neg").unwrap();
+    db.execute("INSERT INTO orders VALUES (5, -9, 'blocked')").unwrap();
+    assert!(db.query("SELECT id FROM orders WHERE id = 5", &[]).unwrap().is_empty());
 
     // DROP RULE removes behavior cleanly.
     db.execute("DROP RULE skip_neg ON orders").unwrap();
-    db.execute("INSERT INTO orders VALUES (5, -9, 'now_ok')")
-        .unwrap();
-    assert_eq!(
-        db.query("SELECT id FROM orders WHERE id = 5", &[])
-            .unwrap()
-            .len(),
-        1
-    );
+    db.execute("INSERT INTO orders VALUES (5, -9, 'now_ok')").unwrap();
+    assert_eq!(db.query("SELECT id FROM orders WHERE id = 5", &[]).unwrap().len(), 1);
 
     // Self-triggering rule trips SQLSTATE 54001 recursion guard instead of overflowing the stack.
     db.execute("CREATE TABLE loop_t (x INT)").unwrap();

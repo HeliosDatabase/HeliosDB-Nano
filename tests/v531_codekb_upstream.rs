@@ -104,7 +104,9 @@ fn ingest_docs_updates_edited_doc_and_preserves_section_parent() -> Result<()> {
     // Edit doc: change v1 text and add a second section.
     db.execute_params_returning(
         "UPDATE docs SET body = $1 WHERE id = 'guide'",
-        &[Value::String("# Alpha\n\nv2 text updated\n\n## Beta\n\nnew beta\n".into())],
+        &[Value::String(
+            "# Alpha\n\nv2 text updated\n\n## Beta\n\nnew beta\n".into(),
+        )],
     )?;
     let second = db.graph_rag_ingest_docs(&opts)?;
     assert_eq!(second.nodes_added, 4);
@@ -182,7 +184,9 @@ fn graph_rag_search_respects_max_chunks_per_doc_bm25_and_hybrid_rrf() -> Result<
     db.execute("CREATE TABLE docs (id TEXT PRIMARY KEY, body TEXT)")?;
     let mut long_a = String::from("# Runbook A\n\n");
     for i in 1..=6 {
-        long_a.push_str(&format!("## Step {i}\n\nfailover replication standby quorum section {i}\n\n"));
+        long_a.push_str(&format!(
+            "## Step {i}\n\nfailover replication standby quorum section {i}\n\n"
+        ));
     }
     let long_b = "# Runbook B\n\n## Recovery\n\nstandby promotion replication quorum checklist\n";
     db.execute_params_returning(
@@ -218,11 +222,17 @@ fn graph_rag_search_respects_max_chunks_per_doc_bm25_and_hybrid_rrf() -> Result<
         .filter(|h| h.source_ref.as_deref().is_some_and(|s| s.starts_with("doc:doc_b:")))
         .count();
     assert!(a_hits <= 2, "doc_a exceeded cap: {a_hits}");
-    assert!(b_hits >= 1, "doc_b should appear due to max_chunks_per_doc diversity: {bm25_hits:?}");
+    assert!(
+        b_hits >= 1,
+        "doc_b should appear due to max_chunks_per_doc diversity: {bm25_hits:?}"
+    );
 
     // Exercise HybridRrf with an explicit vector seed boosting doc_b chunk.
     let doc_b_id = db
-        .query("SELECT node_id FROM _hdb_graph_nodes WHERE source_ref = 'doc:doc_b:chunk:1'", &[])?
+        .query(
+            "SELECT node_id FROM _hdb_graph_nodes WHERE source_ref = 'doc:doc_b:chunk:1'",
+            &[],
+        )?
         .into_iter()
         .find_map(|r| match r.values.first() {
             Some(Value::Int4(n)) => Some(i64::from(*n)),
@@ -318,8 +328,12 @@ fn mcp_lsp_and_graphrag_and_cross_branch_ast_diff_work() -> Result<()> {
 
     // Cross-branch AsOfRef::Branch via Rust API & MCP tool.
     let diff_rows = ast_diff(&db, "lib.rs", &AsOfRef::branch("main"), &AsOfRef::branch("wt_a"))?;
-    assert!(diff_rows.iter().any(|r| r.change == DiffChange::Removed && r.qualified == "alpha"));
-    assert!(diff_rows.iter().any(|r| r.change == DiffChange::Added && r.qualified == "beta"));
+    assert!(diff_rows
+        .iter()
+        .any(|r| r.change == DiffChange::Removed && r.qualified == "alpha"));
+    assert!(diff_rows
+        .iter()
+        .any(|r| r.change == DiffChange::Added && r.qualified == "beta"));
 
     let mcp_diff = call_tool(
         Some(&db),
@@ -332,12 +346,7 @@ fn mcp_lsp_and_graphrag_and_cross_branch_ast_diff_work() -> Result<()> {
     );
     assert!(!mcp_diff.is_error, "{mcp_diff:?}");
     assert_eq!(mcp_diff.payload["count"].as_i64(), Some(3));
-    let _ = lsp_body_diff(
-        &db,
-        1,
-        &AsOfRef::branch("main"),
-        &AsOfRef::branch("wt_a"),
-    )?;
+    let _ = lsp_body_diff(&db, 1, &AsOfRef::branch("main"), &AsOfRef::branch("wt_a"))?;
     Ok(())
 }
 
@@ -366,11 +375,7 @@ fn clean_start_body_vec_autocommit_and_populated_force_reparse() -> Result<()> {
     // Populated force_reparse = true with _hdb_code_symbol_refs present must truncate safely.
     let mut force_opts = CodeIndexOptions::for_table("src");
     force_opts.force_reparse = true;
-    let stats2 = code_index_with_embedder(
-        &db,
-        force_opts,
-        Box::new(FixedDimMockEmbedder { dim: 384 }),
-    )?;
+    let stats2 = code_index_with_embedder(&db, force_opts, Box::new(FixedDimMockEmbedder { dim: 384 }))?;
     assert_eq!(stats2.symbols_written, 2);
     Ok(())
 }

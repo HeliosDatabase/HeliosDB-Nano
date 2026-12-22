@@ -809,17 +809,13 @@ pub(crate) fn parse(sql: &str, resolver: &dyn Resolver) -> Result<Option<AccessS
     let trimmed_raw = sql.trim_start();
     if !trimmed_raw.starts_with("--")
         && !trimmed_raw.starts_with("/*")
-        && !["GRANT", "REVOKE", "SET", "RESET", "ALTER"]
-            .iter()
-            .any(|kw| {
-                trimmed_raw
-                    .get(..kw.len())
-                    .is_some_and(|p| p.eq_ignore_ascii_case(kw))
-                    && !trimmed_raw
-                        .as_bytes()
-                        .get(kw.len())
-                        .is_some_and(u8::is_ascii_alphabetic)
-            })
+        && !["GRANT", "REVOKE", "SET", "RESET", "ALTER"].iter().any(|kw| {
+            trimmed_raw.get(..kw.len()).is_some_and(|p| p.eq_ignore_ascii_case(kw))
+                && !trimmed_raw
+                    .as_bytes()
+                    .get(kw.len())
+                    .is_some_and(u8::is_ascii_alphabetic)
+        })
     {
         return Ok(None);
     }

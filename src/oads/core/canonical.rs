@@ -94,10 +94,8 @@ fn write_jcs(value: &JsonValue, out: &mut String) -> Result<(), OadsError> {
             out.push(']');
         }
         JsonValue::Object(map) => {
-            let mut entries: Vec<(&String, &JsonValue, Vec<u16>)> = map
-                .iter()
-                .map(|(k, v)| (k, v, k.encode_utf16().collect()))
-                .collect();
+            let mut entries: Vec<(&String, &JsonValue, Vec<u16>)> =
+                map.iter().map(|(k, v)| (k, v, k.encode_utf16().collect())).collect();
             entries.sort_by(|a, b| a.2.cmp(&b.2));
             out.push('{');
             for (i, (k, v, _)) in entries.iter().enumerate() {

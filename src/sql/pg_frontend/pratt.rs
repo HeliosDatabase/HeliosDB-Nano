@@ -126,8 +126,7 @@ fn quote_sql_str(s: &str) -> String {
 fn is_custom_pg_lowered_op(op: &str) -> bool {
     matches!(
         op,
-        "^@"
-            | "#-"
+        "^@" | "#-"
             | "?-"
             | "?#"
             | "?-|"
@@ -222,13 +221,10 @@ fn has_special_pg_expr_tokens(tokens: &[Token<'_>]) -> bool {
 /// `CREATE TABLE (...)` or `ALTER TABLE ... ALTER COLUMN ... TYPE ... COLLATE <coll>`
 /// when `sqlparser` fails on quoted/qualified collation identifiers.
 fn strip_column_def_collate(sql: &str, tokens: &[Token<'_>]) -> (String, bool) {
-    let is_create_table = tokens.first().is_some_and(|t| t.is_keyword("CREATE"))
-        && tokens
-            .iter()
-            .take(5)
-            .any(|t| t.is_keyword("TABLE"));
-    let is_alter_table = tokens.first().is_some_and(|t| t.is_keyword("ALTER"))
-        && tokens.get(1).is_some_and(|t| t.is_keyword("TABLE"));
+    let is_create_table =
+        tokens.first().is_some_and(|t| t.is_keyword("CREATE")) && tokens.iter().take(5).any(|t| t.is_keyword("TABLE"));
+    let is_alter_table =
+        tokens.first().is_some_and(|t| t.is_keyword("ALTER")) && tokens.get(1).is_some_and(|t| t.is_keyword("TABLE"));
     if !is_create_table && !is_alter_table {
         return (sql.to_string(), false);
     }
@@ -247,7 +243,9 @@ fn strip_column_def_collate(sql: &str, tokens: &[Token<'_>]) -> (String, bool) {
             let mut end_idx = idx + 1;
             if tokens.get(end_idx).is_some() {
                 end_idx += 1;
-                while tokens.get(end_idx).is_some_and(|t| matches!(t.kind, TokenKind::Punct('.')))
+                while tokens
+                    .get(end_idx)
+                    .is_some_and(|t| matches!(t.kind, TokenKind::Punct('.')))
                     && tokens.get(end_idx + 1).is_some()
                 {
                     end_idx += 2;
@@ -301,7 +299,10 @@ fn rewrite_expression_spans(sql: &str, tokens: &[Token<'_>]) -> Option<String> {
             break;
         };
         if !is_expr_boundary_keyword(tok)
-            && !matches!(tok.kind, TokenKind::Punct('(') | TokenKind::Punct(',') | TokenKind::Punct(';'))
+            && !matches!(
+                tok.kind,
+                TokenKind::Punct('(') | TokenKind::Punct(',') | TokenKind::Punct(';')
+            )
         {
             // Check top-level expression if query begins directly after clause keyword
             idx += 1;
@@ -363,9 +364,7 @@ fn contains_pg_lowered_node(expr: &PrattExpr) -> bool {
         PrattExpr::IsJson { .. } => true,
         PrattExpr::Unary { op, expr } => matches!(op.as_str(), "|/" | "||/" | "@") || contains_pg_lowered_node(expr),
         PrattExpr::Binary { left, op, right } => {
-            is_custom_pg_lowered_op(op)
-                || contains_pg_lowered_node(left)
-                || contains_pg_lowered_node(right)
+            is_custom_pg_lowered_op(op) || contains_pg_lowered_node(left) || contains_pg_lowered_node(right)
         }
         PrattExpr::Group(inner)
         | PrattExpr::PostfixCast { expr: inner, .. }
@@ -373,9 +372,7 @@ fn contains_pg_lowered_node(expr: &PrattExpr) -> bool {
         | PrattExpr::PostfixMember { expr: inner, .. }
         | PrattExpr::PostfixCollate { expr: inner, .. }
         | PrattExpr::IsPredicate { expr: inner, .. } => contains_pg_lowered_node(inner),
-        PrattExpr::AtTimeZone { expr, zone } => {
-            contains_pg_lowered_node(expr) || contains_pg_lowered_node(zone)
-        }
+        PrattExpr::AtTimeZone { expr, zone } => contains_pg_lowered_node(expr) || contains_pg_lowered_node(zone),
         PrattExpr::Raw(_) => false,
     }
 }
@@ -441,12 +438,7 @@ fn is_expr_terminating_keyword(tok: &Token<'_>) -> bool {
         )
 }
 
-fn parse_pratt_expr<'a>(
-    sql: &'a str,
-    tokens: &[Token<'a>],
-    pos: &mut usize,
-    min_bp: u8,
-) -> Result<PrattExpr> {
+fn parse_pratt_expr<'a>(sql: &'a str, tokens: &[Token<'a>], pos: &mut usize, min_bp: u8) -> Result<PrattExpr> {
     let mut lhs = parse_prefix(sql, tokens, pos)?;
 
     while let Some(tok) = tokens.get(*pos) {
@@ -580,10 +572,9 @@ fn parse_pratt_expr<'a>(
                 continue;
             }
             // Regular `IS [NOT] NULL / TRUE / FALSE / UNKNOWN / DISTINCT FROM expr`
-            if tokens
-                .get(look)
-                .is_some_and(|t| t.is_keyword("NULL") || t.is_keyword("TRUE") || t.is_keyword("FALSE") || t.is_keyword("UNKNOWN"))
-            {
+            if tokens.get(look).is_some_and(|t| {
+                t.is_keyword("NULL") || t.is_keyword("TRUE") || t.is_keyword("FALSE") || t.is_keyword("UNKNOWN")
+            }) {
                 let end_pos = tokens.get(look).map_or(start_is, |t| t.end);
                 *pos = look + 1;
                 let tail_sql = sql.get(start_is..end_pos).unwrap_or("IS NULL").to_string();
@@ -670,7 +661,10 @@ fn parse_prefix<'a>(sql: &'a str, tokens: &[Token<'a>], pos: &mut usize) -> Resu
             return Ok(PrattExpr::Raw(slice.to_string()));
         }
         let inner = parse_pratt_expr(sql, tokens, pos, 0)?;
-        if tokens.get(*pos).is_some_and(|t| matches!(t.kind, TokenKind::Punct(')'))) {
+        if tokens
+            .get(*pos)
+            .is_some_and(|t| matches!(t.kind, TokenKind::Punct(')')))
+        {
             *pos += 1;
             return Ok(PrattExpr::Group(Box::new(inner)));
         }
@@ -682,7 +676,11 @@ fn parse_prefix<'a>(sql: &'a str, tokens: &[Token<'a>], pos: &mut usize) -> Resu
 
     // Typed literal prefix `type 'string'` or `ARRAY[...]` or `CASE ... END` or `fn(...)`
     let atom_start = tok.start;
-    if tok.is_keyword("ARRAY") && tokens.get(*pos + 1).is_some_and(|t| matches!(t.kind, TokenKind::Punct('['))) {
+    if tok.is_keyword("ARRAY")
+        && tokens
+            .get(*pos + 1)
+            .is_some_and(|t| matches!(t.kind, TokenKind::Punct('[')))
+    {
         *pos += 2;
         let inside = consume_balanced_span(sql, tokens, pos, '[', ']')?;
         return Ok(PrattExpr::Raw(format!("ARRAY[{inside}]")));
@@ -696,18 +694,25 @@ fn parse_prefix<'a>(sql: &'a str, tokens: &[Token<'a>], pos: &mut usize) -> Resu
     // Function call or qualified identifier/atom
     *pos += 1;
     // Handle `schema.func(...)` or `func(...)`
-    while tokens.get(*pos).is_some_and(|t| matches!(t.kind, TokenKind::Punct('.')))
+    while tokens
+        .get(*pos)
+        .is_some_and(|t| matches!(t.kind, TokenKind::Punct('.')))
         && tokens
             .get(*pos + 1)
             .is_some_and(|t| matches!(t.kind, TokenKind::Word | TokenKind::QuotedIdent(_)))
     {
         *pos += 2;
     }
-    if tokens.get(*pos).is_some_and(|t| matches!(t.kind, TokenKind::Punct('('))) {
+    if tokens
+        .get(*pos)
+        .is_some_and(|t| matches!(t.kind, TokenKind::Punct('(')))
+    {
         *pos += 1;
         let inside = consume_balanced_span(sql, tokens, pos, '(', ')')?;
         // Rewrite nested expressions inside function call args if needed
-        let fn_name = sql.get(atom_start..tokens.get(*pos - 1).map_or(atom_start, |t| t.start)).unwrap_or_default();
+        let fn_name = sql
+            .get(atom_start..tokens.get(*pos - 1).map_or(atom_start, |t| t.start))
+            .unwrap_or_default();
         let rewritten_inside = rewrite_arg_list(&inside);
         let head = tokens.get(atom_start).map_or("", |_| fn_name);
         let _ = head;
@@ -718,7 +723,9 @@ fn parse_prefix<'a>(sql: &'a str, tokens: &[Token<'a>], pos: &mut usize) -> Resu
         let mut raw = format!("{prefix}({rewritten_inside})");
         // Optional `FILTER (WHERE ...)` / `OVER (...)`
         if tokens.get(*pos).is_some_and(|t| t.is_keyword("FILTER"))
-            && tokens.get(*pos + 1).is_some_and(|t| matches!(t.kind, TokenKind::Punct('(')))
+            && tokens
+                .get(*pos + 1)
+                .is_some_and(|t| matches!(t.kind, TokenKind::Punct('(')))
         {
             *pos += 2;
             let f_inside = consume_balanced_span(sql, tokens, pos, '(', ')')?;
@@ -726,7 +733,10 @@ fn parse_prefix<'a>(sql: &'a str, tokens: &[Token<'a>], pos: &mut usize) -> Resu
         }
         if tokens.get(*pos).is_some_and(|t| t.is_keyword("OVER")) {
             *pos += 1;
-            if tokens.get(*pos).is_some_and(|t| matches!(t.kind, TokenKind::Punct('('))) {
+            if tokens
+                .get(*pos)
+                .is_some_and(|t| matches!(t.kind, TokenKind::Punct('(')))
+            {
                 *pos += 1;
                 let w_inside = consume_balanced_span(sql, tokens, pos, '(', ')')?;
                 raw.push_str(&format!(" OVER ({w_inside})"));
@@ -822,11 +832,17 @@ fn consume_type_name_sql<'a>(sql: &'a str, tokens: &[Token<'a>], pos: &mut usize
             break;
         }
     }
-    if tokens.get(*pos).is_some_and(|t| matches!(t.kind, TokenKind::Punct('('))) {
+    if tokens
+        .get(*pos)
+        .is_some_and(|t| matches!(t.kind, TokenKind::Punct('(')))
+    {
         *pos += 1;
         let _ = consume_balanced_span(sql, tokens, pos, '(', ')')?;
     }
-    while tokens.get(*pos).is_some_and(|t| matches!(t.kind, TokenKind::Punct('['))) {
+    while tokens
+        .get(*pos)
+        .is_some_and(|t| matches!(t.kind, TokenKind::Punct('[')))
+    {
         *pos += 1;
         let _ = consume_balanced_span(sql, tokens, pos, '[', ']')?;
     }
@@ -840,7 +856,9 @@ fn consume_qualified_name<'a>(sql: &'a str, tokens: &[Token<'a>], pos: &mut usiz
         .ok_or_else(|| Error::sql_parse("expected identifier"))?
         .start;
     *pos += 1;
-    while tokens.get(*pos).is_some_and(|t| matches!(t.kind, TokenKind::Punct('.')))
+    while tokens
+        .get(*pos)
+        .is_some_and(|t| matches!(t.kind, TokenKind::Punct('.')))
         && tokens.get(*pos + 1).is_some()
     {
         *pos += 2;

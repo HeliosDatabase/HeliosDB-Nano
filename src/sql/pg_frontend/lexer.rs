@@ -150,10 +150,7 @@ pub fn tokenize(sql: &str) -> Result<Vec<Token<'_>>> {
             });
             continue;
         }
-        if (b0 == b'u' || b0 == b'U')
-            && bytes.get(idx + 1) == Some(&b'&')
-            && bytes.get(idx + 2) == Some(&b'\'')
-        {
+        if (b0 == b'u' || b0 == b'U') && bytes.get(idx + 1) == Some(&b'&') && bytes.get(idx + 2) == Some(&b'\'') {
             let start = idx;
             idx += 2;
             let (decoded, end_pos) = scan_single_quoted(sql, idx, false)?;
@@ -285,10 +282,7 @@ pub fn tokenize(sql: &str) -> Result<Vec<Token<'_>>> {
         }
 
         // Single-char structural punctuation
-        if matches!(
-            b0,
-            b'(' | b')' | b'[' | b']' | b'{' | b'}' | b',' | b';' | b'.' | b':'
-        ) {
+        if matches!(b0, b'(' | b')' | b'[' | b']' | b'{' | b'}' | b',' | b';' | b'.' | b':') {
             tokens.push(Token {
                 kind: TokenKind::Punct(b0 as char),
                 raw: sql.get(idx..idx + 1).unwrap_or_default(),
@@ -415,9 +409,7 @@ fn scan_pg_operator(bytes: &[u8], start: usize) -> usize {
             break;
         }
         // Stop before `--` or `/*` comment start inside an operator sequence.
-        if (byte == b'-' && bytes.get(end + 1) == Some(&b'-'))
-            || (byte == b'/' && bytes.get(end + 1) == Some(&b'*'))
-        {
+        if (byte == b'-' && bytes.get(end + 1) == Some(&b'-')) || (byte == b'/' && bytes.get(end + 1) == Some(&b'*')) {
             break;
         }
         // Preserve `=>` when inside operator sequence starting cleanly or stop before `=>`.
@@ -579,10 +571,7 @@ fn scan_number(bytes: &[u8], start: usize) -> usize {
                 }
                 b'b' => {
                     idx += 2;
-                    while bytes
-                        .get(idx)
-                        .is_some_and(|b| *b == b'0' || *b == b'1' || *b == b'_')
-                    {
+                    while bytes.get(idx).is_some_and(|b| *b == b'0' || *b == b'1' || *b == b'_') {
                         idx += 1;
                     }
                     return idx;
@@ -631,8 +620,12 @@ mod tests {
     fn scans_pg_operators_comments_and_dollar_quotes() {
         let sql = "SELECT 'abc' ^@ 'a' /* outer /* nested */ still comment */, $tag$hi; $x$ $tag$, $1::int";
         let tokens = tokenize(sql).unwrap();
-        assert!(tokens.iter().any(|t| matches!(&t.kind, TokenKind::Operator(op) if op == "^@")));
-        assert!(tokens.iter().any(|t| matches!(&t.kind, TokenKind::DollarString(s) if s == "hi; $x$ ")));
+        assert!(tokens
+            .iter()
+            .any(|t| matches!(&t.kind, TokenKind::Operator(op) if op == "^@")));
+        assert!(tokens
+            .iter()
+            .any(|t| matches!(&t.kind, TokenKind::DollarString(s) if s == "hi; $x$ ")));
         assert!(tokens.iter().any(|t| matches!(t.kind, TokenKind::Param(1))));
     }
 }

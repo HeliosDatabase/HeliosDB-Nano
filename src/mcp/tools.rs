@@ -1573,11 +1573,7 @@ fn do_spectx_begin(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
         inline_guards: args
             .get("guards")
             .and_then(|v| v.as_array())
-            .map(|arr| {
-                arr.iter()
-                    .filter_map(|x| x.as_str().map(str::to_string))
-                    .collect()
-            })
+            .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
             .unwrap_or_default(),
     };
     match crate::oads::spectx_provider::begin_proposal(db, &db.oads_runtime, &spec, false) {
@@ -1617,14 +1613,7 @@ fn do_spectx_exec(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
             Ok((rows, cols)) => {
                 let json_rows: Vec<JsonValue> = rows
                     .iter()
-                    .map(|t| {
-                        JsonValue::Array(
-                            t.values
-                                .iter()
-                                .map(crate::api::models::data::value_to_json)
-                                .collect(),
-                        )
-                    })
+                    .map(|t| JsonValue::Array(t.values.iter().map(crate::api::models::data::value_to_json).collect()))
                     .collect();
                 ToolOutcome::ok(json!({
                     "columns": cols,
@@ -1664,10 +1653,7 @@ fn do_spectx_diff(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
         Ok(r) => r,
         Err(e) => return ToolOutcome::err(e),
     };
-    let conflicts = match db
-        .storage
-        .branch_conflicts(&rec.branch_name, &rec.parent_branch)
-    {
+    let conflicts = match db.storage.branch_conflicts(&rec.branch_name, &rec.parent_branch) {
         Ok(c) => c,
         Err(e) => return ToolOutcome::err(e),
     };
@@ -1701,25 +1687,15 @@ fn do_spectx_race(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
     let proposals: Vec<String> = args
         .get("proposals")
         .and_then(|v| v.as_array())
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|x| x.as_str().map(str::to_string))
-                .collect()
-        })
+        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
         .unwrap_or_default();
     let Some(score_expr) = args.get("score_expr").and_then(|v| v.as_str()) else {
         return ToolOutcome::err("missing 'score_expr'");
     };
     let descending = args.get("descending").and_then(|v| v.as_bool()).unwrap_or(true);
     let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(30_000);
-    let discard_losers = args
-        .get("discard_losers")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
-    let promote_winner = args
-        .get("promote_winner")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let discard_losers = args.get("discard_losers").and_then(|v| v.as_bool()).unwrap_or(false);
+    let promote_winner = args.get("promote_winner").and_then(|v| v.as_bool()).unwrap_or(false);
     match crate::oads::spectx_provider::race_proposals(
         db,
         &db.oads_runtime,
@@ -1741,15 +1717,9 @@ fn do_spectx_promote(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
     let Some(proposal) = args.get("proposal").and_then(|v| v.as_str()) else {
         return ToolOutcome::err("missing 'proposal'");
     };
-    let require_proof = args
-        .get("require_proof")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(false);
+    let require_proof = args.get("require_proof").and_then(|v| v.as_bool()).unwrap_or(false);
     let expected_sha256 = args.get("expected_sha256").and_then(|v| v.as_str());
-    let with_rebase = args
-        .get("with_rebase")
-        .and_then(|v| v.as_bool())
-        .unwrap_or(true);
+    let with_rebase = args.get("with_rebase").and_then(|v| v.as_bool()).unwrap_or(true);
     let approval_token = args.get("approval_token").and_then(|v| v.as_str());
     match crate::oads::spectx_provider::promote_proposal(
         db,
@@ -1772,12 +1742,7 @@ fn do_spectx_revert(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
         return ToolOutcome::err("missing 'proposal'");
     };
     let approval_token = args.get("approval_token").and_then(|v| v.as_str());
-    match crate::oads::spectx_provider::revert_proposal(
-        db,
-        &db.oads_runtime,
-        proposal,
-        approval_token,
-    ) {
+    match crate::oads::spectx_provider::revert_proposal(db, &db.oads_runtime, proposal, approval_token) {
         Ok(rec) => ToolOutcome::ok(serde_json::to_value(rec).unwrap_or_else(|_| json!({}))),
         Err(e) => ToolOutcome::err(e),
     }

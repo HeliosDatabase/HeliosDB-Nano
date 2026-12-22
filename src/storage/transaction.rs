@@ -3463,11 +3463,7 @@ impl Transaction {
         }
         if self.has_savepoints() || self.dirty_tracker.as_ref().is_some_and(|t| t.records_history()) {
             let mut copy = copy;
-            self.enroll_staged_key(
-                copy.rows_kv
-                    .first()
-                    .map_or(&b"data:"[..], |(k, _)| k.as_slice()),
-            )?;
+            self.enroll_staged_key(copy.rows_kv.first().map_or(&b"data:"[..], |(k, _)| k.as_slice()))?;
             let mut added = 0usize;
             for (k, v) in std::mem::take(&mut copy.rows_kv) {
                 added += k.len() + v.len();

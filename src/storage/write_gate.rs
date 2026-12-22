@@ -3887,20 +3887,21 @@ impl WriteGate {
                 .implicit_smfi()
                 .on_fast_scalar_int_mutation(engine, table_name, row_id, col_idx, is_int4, old_v, new_val)
         } else {
-            engine.implicit_smfi().on_fast_scalar_int_upsert_no_old(
-                engine, table_name, row_id, col_idx, is_int4, new_val,
-            ) || pre_tuple.is_some_and(|pre| {
-                post_tuple.is_some_and(|post| {
-                    engine.implicit_smfi().on_fast_row_mutation(
-                        engine,
-                        table_name,
-                        row_id,
-                        Some(pre),
-                        Some(post),
-                        false,
-                    )
+            engine
+                .implicit_smfi()
+                .on_fast_scalar_int_upsert_no_old(engine, table_name, row_id, col_idx, is_int4, new_val)
+                || pre_tuple.is_some_and(|pre| {
+                    post_tuple.is_some_and(|post| {
+                        engine.implicit_smfi().on_fast_row_mutation(
+                            engine,
+                            table_name,
+                            row_id,
+                            Some(pre),
+                            Some(post),
+                            false,
+                        )
+                    })
                 })
-            })
         };
         if !smfi_ok {
             engine.implicit_smfi().invalidate_table(table_name);

@@ -441,8 +441,9 @@ pub async fn conflicts_branch(
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let target = params.get("target").map_or("main", String::as_str).to_string();
-    let conflicts = crate::runtime_offload::offload_statement(|| state.db.storage.branch_conflicts(&source_name, &target))
-        .map_err(ApiError::from)?;
+    let conflicts =
+        crate::runtime_offload::offload_statement(|| state.db.storage.branch_conflicts(&source_name, &target))
+            .map_err(ApiError::from)?;
     Ok(Json(serde_json::json!({
         "source": source_name,
         "target": target,

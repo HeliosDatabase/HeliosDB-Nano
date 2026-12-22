@@ -538,10 +538,7 @@ pub fn is_user_table_function(func_name: &str) -> bool {
 
 /// Declared scalar return type for a user-defined scalar function in the active engine,
 /// disambiguating overloads when `arg_types` are known.
-pub fn user_scalar_function_return_type_for_args(
-    func_name: &str,
-    arg_types: &[Option<DataType>],
-) -> Option<DataType> {
+pub fn user_scalar_function_return_type_for_args(func_name: &str, arg_types: &[Option<DataType>]) -> Option<DataType> {
     let key = crate::sql::functions::canonical_routine_key(func_name);
     let resolved = if let Ok(Some(bridge)) = udf_bridge::resolve_owned(&key) {
         bridge.registry.resolve_function_for_arg_types(&key, arg_types)
@@ -1007,7 +1004,12 @@ pub(crate) fn resolve_composite_or_relation_columns(
     let catalog = engine.catalog();
     for cand in &candidates {
         if let Ok(tbl) = catalog.get_table_schema(cand) {
-            return Some(tbl.columns.iter().map(|c| (c.name.clone(), c.data_type.clone())).collect());
+            return Some(
+                tbl.columns
+                    .iter()
+                    .map(|c| (c.name.clone(), c.data_type.clone()))
+                    .collect(),
+            );
         }
     }
     for cand in &candidates {
@@ -1087,9 +1089,7 @@ pub fn execute_user_table_function(
         .ok_or_else(|| Error::sql_state("42883", format!("Function '{func_name}' does not exist")))?;
 
     let mut cols = resolve_srf_columns(&func, &meta, decoded_alias)?;
-    if let Some(poly_dt) =
-        crate::sql::functions::resolve_polymorphic_return_type(&meta, &func.params, &arg_values)
-    {
+    if let Some(poly_dt) = crate::sql::functions::resolve_polymorphic_return_type(&meta, &func.params, &arg_values) {
         if cols.len() == 1 {
             if let Some(first_col) = cols.first_mut() {
                 first_col.1 = poly_dt;

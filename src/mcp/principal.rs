@@ -766,13 +766,8 @@ pub fn resolve_branch(db: &EmbeddedDatabase, explicit: Option<&str>) -> crate::R
                     storage_mode: "ephemeral".to_string(),
                     inline_guards: Vec::new(),
                 };
-                let rec = crate::oads::spectx_provider::begin_proposal(
-                    db,
-                    &db.oads_runtime,
-                    &spec,
-                    false,
-                )
-                .map_err(Error::from)?;
+                let rec = crate::oads::spectx_provider::begin_proposal(db, &db.oads_runtime, &spec, false)
+                    .map_err(Error::from)?;
                 return Ok(rec.branch_name);
             }
             let outcome = session_branch::open_for_session(db, &session, json!({}));

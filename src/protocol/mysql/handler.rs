@@ -1235,10 +1235,7 @@ fn view_is_query(view: &str) -> bool {
                 .get(w.len())
                 .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
     };
-    word_is("SELECT")
-        || word_is("WITH")
-        || t.starts_with('(')
-        || crate::repl::pipe_syntax::looks_like_pipe_query(t)
+    word_is("SELECT") || word_is("WITH") || t.starts_with('(') || crate::repl::pipe_syntax::looks_like_pipe_query(t)
 }
 
 /// A query reading `information_schema` — answered by the catalog handler.
@@ -4475,11 +4472,7 @@ fn extract_call_uvar_slots(sql: &str) -> Vec<(usize, String)> {
                     .strip_prefix(char::from(q))
                     .and_then(|s| s.strip_suffix(char::from(q)))
                     .map(str::to_string),
-                _ if !after_at.is_empty()
-                    && after_at
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_') =>
-                {
+                _ if !after_at.is_empty() && after_at.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => {
                     Some(after_at.to_string())
                 }
                 _ => None,

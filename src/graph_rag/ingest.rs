@@ -49,11 +49,7 @@ pub struct IngestDocsOptions {
 
 impl IngestDocsOptions {
     /// Construct defaults for indexing Markdown / text rows from `source_table`.
-    pub fn for_table(
-        source_table: impl Into<String>,
-        id_col: impl Into<String>,
-        text_col: impl Into<String>,
-    ) -> Self {
+    pub fn for_table(source_table: impl Into<String>, id_col: impl Into<String>, text_col: impl Into<String>) -> Self {
         Self {
             source_table: source_table.into(),
             id_col: id_col.into(),
@@ -270,23 +266,15 @@ pub fn ingest_docs(db: &EmbeddedDatabase, opts: &IngestDocsOptions) -> Result<In
         let mut inserted_ids: Vec<Option<i64>> = vec![None; staged_nodes.len()];
         for (chunk_idx, batch) in staged_nodes.chunks(200).enumerate() {
             let base_offset = chunk_idx * 200;
-            let mut sql = String::from(
-                "INSERT INTO _hdb_graph_nodes (node_kind, source_ref, title, text, extra) VALUES ",
-            );
+            let mut sql =
+                String::from("INSERT INTO _hdb_graph_nodes (node_kind, source_ref, title, text, extra) VALUES ");
             let mut params: Vec<Value> = Vec::with_capacity(batch.len() * 5);
             for (j, node) in batch.iter().enumerate() {
                 if j > 0 {
                     sql.push_str(", ");
                 }
                 let p = params.len();
-                sql.push_str(&format!(
-                    "(${}, ${}, ${}, ${}, ${})",
-                    p + 1,
-                    p + 2,
-                    p + 3,
-                    p + 4,
-                    p + 5
-                ));
+                sql.push_str(&format!("(${}, ${}, ${}, ${}, ${})", p + 1, p + 2, p + 3, p + 4, p + 5));
                 params.push(Value::String(node.kind.to_string()));
                 params.push(Value::String(node.source_ref.clone()));
                 params.push(node.title.as_ref().map_or(Value::Null, |s| Value::String(s.clone())));

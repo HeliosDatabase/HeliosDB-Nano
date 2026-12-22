@@ -3076,8 +3076,7 @@ fn durability_contract(config: &Config) -> String {
         .profile
         .map(|p| format!("profile: {}; ", p.as_str()))
         .unwrap_or_default();
-    let rc = if config.performance.result_cache_max_bytes != 0 && config.performance.result_cache_max_entry_bytes != 0
-    {
+    let rc = if config.performance.result_cache_max_bytes != 0 && config.performance.result_cache_max_entry_bytes != 0 {
         "on"
     } else {
         "off"
@@ -16065,13 +16064,17 @@ mod listen_resolution_tests {
 
         // `config profiles` subcommand parsing & output rendering
         assert!(matches!(
-            Cli::try_parse_from(["nano", "config", "profiles", "--json"]).unwrap().command,
+            Cli::try_parse_from(["nano", "config", "profiles", "--json"])
+                .unwrap()
+                .command,
             Commands::Config {
                 command: ConfigCommand::Profiles { json: true, toml: None }
             }
         ));
         assert!(matches!(
-            Cli::try_parse_from(["nano", "config", "profiles", "--toml", "rag"]).unwrap().command,
+            Cli::try_parse_from(["nano", "config", "profiles", "--toml", "rag"])
+                .unwrap()
+                .command,
             Commands::Config {
                 command: ConfigCommand::Profiles {
                     json: false,

@@ -22,22 +22,10 @@ pub enum GuardSeverity {
 pub enum GuardKind {
     NoDdlDrop,
     NoTruncate,
-    MaxRowsAffected {
-        limit: u64,
-        table: Option<String>,
-    },
-    MaxDeleteRatio {
-        max_ratio: f64,
-        table: String,
-    },
-    Check {
-        table: String,
-        expr_sql: String,
-    },
-    AssertInvariant {
-        name: Option<String>,
-        query_sql: String,
-    },
+    MaxRowsAffected { limit: u64, table: Option<String> },
+    MaxDeleteRatio { max_ratio: f64, table: String },
+    Check { table: String, expr_sql: String },
+    AssertInvariant { name: Option<String>, query_sql: String },
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
@@ -178,8 +166,8 @@ pub struct DataPrManifest {
 impl DataPrManifest {
     /// Return canonical JCS payload bytes excluding signature and digest fields.
     pub fn canonical_unsigned_json(&self) -> Result<String, OadsError> {
-        let mut val = serde_json::to_value(self)
-            .map_err(|e| OadsError::Internal(format!("manifest serialize failed: {e}")))?;
+        let mut val =
+            serde_json::to_value(self).map_err(|e| OadsError::Internal(format!("manifest serialize failed: {e}")))?;
         if let Some(obj) = val.as_object_mut() {
             obj.remove("signature_hex");
             obj.remove("manifest_sha256");
@@ -311,20 +299,15 @@ pub fn try_parse_spectx_sql(sql: &str) -> Result<Option<SpecTxStmt>, OadsError> 
         let rest = strip_leading_words(trimmed, 2);
         return parse_prove_proposal(rest).map(Some);
     }
-    if (w0.eq_ignore_ascii_case("PROMOTE") || w0.eq_ignore_ascii_case("COMMIT"))
-        && w1.eq_ignore_ascii_case("PROPOSAL")
+    if (w0.eq_ignore_ascii_case("PROMOTE") || w0.eq_ignore_ascii_case("COMMIT")) && w1.eq_ignore_ascii_case("PROPOSAL")
     {
         let rest = strip_leading_words(trimmed, 2);
         return parse_promote_proposal(rest).map(Some);
     }
-    if (w0.eq_ignore_ascii_case("ABORT") || w0.eq_ignore_ascii_case("ROLLBACK"))
-        && w1.eq_ignore_ascii_case("PROPOSAL")
+    if (w0.eq_ignore_ascii_case("ABORT") || w0.eq_ignore_ascii_case("ROLLBACK")) && w1.eq_ignore_ascii_case("PROPOSAL")
     {
         let name = single_name_arg(strip_leading_words(trimmed, 2), "ABORT PROPOSAL")?;
-        return Ok(Some(SpecTxStmt::AbortProposal {
-            name,
-            if_exists: false,
-        }));
+        return Ok(Some(SpecTxStmt::AbortProposal { name, if_exists: false }));
     }
     if w0.eq_ignore_ascii_case("REVERT") && w1.eq_ignore_ascii_case("PROPOSAL") {
         let rest = strip_leading_words(trimmed, 2);
@@ -335,11 +318,7 @@ pub fn try_parse_spectx_sql(sql: &str) -> Result<Option<SpecTxStmt>, OadsError> 
             || (w1.bytes().all(|b| b.is_ascii_digit())
                 && words.next().is_some_and(|w| w.eq_ignore_ascii_case("PROPOSALS"))))
     {
-        let skip = if w1.eq_ignore_ascii_case("PROPOSALS") {
-            2
-        } else {
-            3
-        };
+        let skip = if w1.eq_ignore_ascii_case("PROPOSALS") { 2 } else { 3 };
         let rest = strip_leading_words(trimmed, skip);
         return parse_race_proposals(rest).map(Some);
     }
@@ -431,9 +410,7 @@ fn parse_begin_with_options(inner: &str, spec: &mut BeginProposalSpec) -> Result
 fn parse_create_guard(rest: &str, or_replace: bool) -> Result<SpecTxStmt, OadsError> {
     let (name_tok, mut cursor) = next_token(rest.trim());
     if name_tok.is_empty() {
-        return Err(OadsError::InvalidSyntax(
-            "CREATE GUARD requires a guard name".into(),
-        ));
+        return Err(OadsError::InvalidSyntax("CREATE GUARD requires a guard name".into()));
     }
     let name = unquote_ident(name_tok);
     let mut target_table: Option<String> = None;
@@ -517,9 +494,7 @@ fn split_guard_clause_and_tail(s: &str) -> (&str, &str) {
                 depth = depth.saturating_sub(1);
             } else if depth == 0 && b.is_ascii_whitespace() {
                 let rest = s.get(i..).unwrap_or("").trim_start();
-                if starts_with_kw(rest, "SEVERITY")
-                    || starts_with_kw(rest, "ACTION")
-                    || starts_with_kw(rest, "TIMEOUT")
+                if starts_with_kw(rest, "SEVERITY") || starts_with_kw(rest, "ACTION") || starts_with_kw(rest, "TIMEOUT")
                 {
                     let head = s.get(..i).unwrap_or("").trim_end();
                     return (head, rest);
@@ -571,9 +546,7 @@ fn parse_guard_kind(clause: &str, target_table: Option<&str>) -> Result<GuardKin
             ));
         }
         let table = target_table
-            .ok_or_else(|| {
-                OadsError::InvalidSyntax("MAX_DELETE_RATIO requires ON <table>".into())
-            })?
+            .ok_or_else(|| OadsError::InvalidSyntax("MAX_DELETE_RATIO requires ON <table>".into()))?
             .to_string();
         return Ok(GuardKind::MaxDeleteRatio { max_ratio, table });
     }
@@ -593,9 +566,7 @@ fn parse_guard_kind(clause: &str, target_table: Option<&str>) -> Result<GuardKin
             (None, after)
         } else {
             let (name_tok, rest) = next_token(after);
-            let rest = strip_leading_kw(rest.trim_start(), "AS")
-                .unwrap_or(rest)
-                .trim_start();
+            let rest = strip_leading_kw(rest.trim_start(), "AS").unwrap_or(rest).trim_start();
             (Some(unquote_ident(name_tok)), rest)
         };
         let (query_sql, _) = take_paren_group(query_part)?;
@@ -604,17 +575,13 @@ fn parse_guard_kind(clause: &str, target_table: Option<&str>) -> Result<GuardKin
             query_sql: query_sql.trim().to_string(),
         });
     }
-    Err(OadsError::InvalidSyntax(format!(
-        "unrecognized guard clause: {clause}"
-    )))
+    Err(OadsError::InvalidSyntax(format!("unrecognized guard clause: {clause}")))
 }
 
 fn parse_prove_proposal(rest: &str) -> Result<SpecTxStmt, OadsError> {
     let (name_tok, mut cursor) = next_token(rest.trim());
     if name_tok.is_empty() {
-        return Err(OadsError::InvalidSyntax(
-            "PROVE PROPOSAL requires <name>".into(),
-        ));
+        return Err(OadsError::InvalidSyntax("PROVE PROPOSAL requires <name>".into()));
     }
     let mut sign_mode = SignMode::Ed25519;
     cursor = cursor.trim_start();
@@ -649,9 +616,7 @@ fn parse_prove_proposal(rest: &str) -> Result<SpecTxStmt, OadsError> {
 fn parse_promote_proposal(rest: &str) -> Result<SpecTxStmt, OadsError> {
     let (name_tok, mut cursor) = next_token(rest.trim());
     if name_tok.is_empty() {
-        return Err(OadsError::InvalidSyntax(
-            "PROMOTE PROPOSAL requires <name>".into(),
-        ));
+        return Err(OadsError::InvalidSyntax("PROMOTE PROPOSAL requires <name>".into()));
     }
     let mut require_proof = false;
     let mut expected_sha256: Option<String> = None;
@@ -662,9 +627,8 @@ fn parse_promote_proposal(rest: &str) -> Result<SpecTxStmt, OadsError> {
     while !cursor.is_empty() {
         let (tok, after) = next_token(cursor);
         if tok.eq_ignore_ascii_case("REQUIRE") {
-            let after_proof = strip_leading_kw(after.trim_start(), "PROOF").ok_or_else(|| {
-                OadsError::InvalidSyntax("expected PROOF after REQUIRE".into())
-            })?;
+            let after_proof = strip_leading_kw(after.trim_start(), "PROOF")
+                .ok_or_else(|| OadsError::InvalidSyntax("expected PROOF after REQUIRE".into()))?;
             require_proof = true;
             let trimmed_after = after_proof.trim_start();
             if trimmed_after.starts_with('\'') {
@@ -717,9 +681,7 @@ fn parse_promote_proposal(rest: &str) -> Result<SpecTxStmt, OadsError> {
 fn parse_revert_proposal(rest: &str) -> Result<SpecTxStmt, OadsError> {
     let (name_tok, mut cursor) = next_token(rest.trim());
     if name_tok.is_empty() {
-        return Err(OadsError::InvalidSyntax(
-            "REVERT PROPOSAL requires <name>".into(),
-        ));
+        return Err(OadsError::InvalidSyntax("REVERT PROPOSAL requires <name>".into()));
     }
     let mut approval_token: Option<String> = None;
     cursor = cursor.trim_start();
@@ -779,15 +741,13 @@ fn parse_race_proposals(rest: &str) -> Result<SpecTxStmt, OadsError> {
             timeout_ms = parse_timeout_ms(&dur)?;
             tail = next.trim_start();
         } else if kw.eq_ignore_ascii_case("DISCARD") {
-            let next = strip_leading_kw(after.trim_start(), "LOSERS").ok_or_else(|| {
-                OadsError::InvalidSyntax("expected LOSERS after DISCARD".into())
-            })?;
+            let next = strip_leading_kw(after.trim_start(), "LOSERS")
+                .ok_or_else(|| OadsError::InvalidSyntax("expected LOSERS after DISCARD".into()))?;
             discard_losers = true;
             tail = next.trim_start();
         } else if kw.eq_ignore_ascii_case("PROMOTE") {
-            let next = strip_leading_kw(after.trim_start(), "WINNER").ok_or_else(|| {
-                OadsError::InvalidSyntax("expected WINNER after PROMOTE".into())
-            })?;
+            let next = strip_leading_kw(after.trim_start(), "WINNER")
+                .ok_or_else(|| OadsError::InvalidSyntax("expected WINNER after PROMOTE".into()))?;
             promote_winner = true;
             tail = next.trim_start();
         } else {
@@ -941,9 +901,7 @@ fn next_token_or_quoted(s: &str) -> Result<(String, &str), OadsError> {
 fn take_paren_group(s: &str) -> Result<(&str, &str), OadsError> {
     let trimmed = s.trim_start();
     let Some(after_open) = trimmed.strip_prefix('(') else {
-        return Err(OadsError::InvalidSyntax(format!(
-            "expected '(' at: {trimmed}"
-        )));
+        return Err(OadsError::InvalidSyntax(format!("expected '(' at: {trimmed}")));
     };
     let bytes = after_open.as_bytes();
     let mut depth = 1usize;
@@ -1016,14 +974,18 @@ mod tests {
         )
         .ok()
         .flatten();
-        assert!(matches!(p, Some(SpecTxStmt::BeginProposal(ref s)) if s.name.as_deref() == Some("fix_prices") && s.ttl_secs == 600));
+        assert!(
+            matches!(p, Some(SpecTxStmt::BeginProposal(ref s)) if s.name.as_deref() == Some("fix_prices") && s.ttl_secs == 600)
+        );
 
         let g1 = try_parse_spectx_sql(
             "CREATE OR REPLACE GUARD no_neg ON accounts CHECK (balance >= 0) SEVERITY BLOCK TIMEOUT 2000ms",
         )
         .ok()
         .flatten();
-        assert!(matches!(g1, Some(SpecTxStmt::CreateGuard(ref g)) if g.or_replace && g.severity == GuardSeverity::Block && g.timeout_ms == 2000));
+        assert!(
+            matches!(g1, Some(SpecTxStmt::CreateGuard(ref g)) if g.or_replace && g.severity == GuardSeverity::Block && g.timeout_ms == 2000)
+        );
 
         let g2 = try_parse_spectx_sql(
             "CREATE GUARD inv_sum (ASSERT_INVARIANT total_pos AS (SELECT sum(balance) >= 0 FROM accounts)) ACTION WARN",
@@ -1043,19 +1005,27 @@ mod tests {
             })
         );
 
-        let pm = try_parse_spectx_sql(
-            "PROMOTE PROPOSAL fix_prices REQUIRE PROOF 'deadbeef' WITH REBASE APPROVAL 'sig123'",
-        )
-        .ok()
-        .flatten();
-        assert!(matches!(pm, Some(SpecTxStmt::PromoteProposal { require_proof: true, with_rebase: true, .. })));
+        let pm =
+            try_parse_spectx_sql("PROMOTE PROPOSAL fix_prices REQUIRE PROOF 'deadbeef' WITH REBASE APPROVAL 'sig123'")
+                .ok()
+                .flatten();
+        assert!(matches!(
+            pm,
+            Some(SpecTxStmt::PromoteProposal {
+                require_proof: true,
+                with_rebase: true,
+                ..
+            })
+        ));
 
         let rc = try_parse_spectx_sql(
             "RACE 2 PROPOSALS (p1, p2) SCORE BY (SELECT count(*) FROM accounts) DESC TIMEOUT 5s DISCARD LOSERS PROMOTE WINNER",
         )
         .ok()
         .flatten();
-        assert!(matches!(rc, Some(SpecTxStmt::RaceProposals { ref proposals, discard_losers: true, promote_winner: true, .. }) if proposals.len() == 2));
+        assert!(
+            matches!(rc, Some(SpecTxStmt::RaceProposals { ref proposals, discard_losers: true, promote_winner: true, .. }) if proposals.len() == 2)
+        );
 
         assert_eq!(try_parse_spectx_sql("SELECT 1").ok().flatten(), None);
         assert_eq!(try_parse_spectx_sql("BEGIN").ok().flatten(), None);

@@ -2,14 +2,11 @@
 //! Shared provider traits aligned with `oads-core`.
 
 use super::branchgym::{
-    CaptureSnapshotRequest, CaptureSnapshotResponse, ForkBatchRequest, ForkBatchResponse,
-    ResetBranchRequest, ResetBranchResponse, StepBatchRequest, StepBatchResponse,
-    VerifyBatchRequest, VerifyBatchResponse,
+    CaptureSnapshotRequest, CaptureSnapshotResponse, ForkBatchRequest, ForkBatchResponse, ResetBranchRequest,
+    ResetBranchResponse, StepBatchRequest, StepBatchResponse, VerifyBatchRequest, VerifyBatchResponse,
 };
 use super::error::OadsError;
-use super::spectx::{
-    BeginProposalSpec, DataPrManifest, ProposalRecord, RaceResult, SignMode,
-};
+use super::spectx::{BeginProposalSpec, DataPrManifest, ProposalRecord, RaceResult, SignMode};
 
 pub trait OadsReceiptSigner: Send + Sync {
     fn sign_manifest(&self, manifest: &mut DataPrManifest, mode: SignMode) -> Result<(), OadsError>;
@@ -28,11 +25,7 @@ pub trait OadsProposalProvider: Send + Sync {
         with_rebase: bool,
         approval_token: Option<&str>,
     ) -> Result<ProposalRecord, OadsError>;
-    fn revert_proposal(
-        &self,
-        name: &str,
-        approval_token: Option<&str>,
-    ) -> Result<ProposalRecord, OadsError>;
+    fn revert_proposal(&self, name: &str, approval_token: Option<&str>) -> Result<ProposalRecord, OadsError>;
     fn abort_proposal(&self, name: &str, if_exists: bool) -> Result<(), OadsError>;
     fn race_proposals(
         &self,
@@ -46,10 +39,7 @@ pub trait OadsProposalProvider: Send + Sync {
 }
 
 pub trait OadsBranchGymProvider: Send + Sync {
-    fn capture_snapshot(
-        &self,
-        req: &CaptureSnapshotRequest,
-    ) -> Result<CaptureSnapshotResponse, OadsError>;
+    fn capture_snapshot(&self, req: &CaptureSnapshotRequest) -> Result<CaptureSnapshotResponse, OadsError>;
     fn fork_batch(&self, req: &ForkBatchRequest) -> Result<ForkBatchResponse, OadsError>;
     fn reset_branch(&self, req: &ResetBranchRequest) -> Result<ResetBranchResponse, OadsError>;
     fn step_batch(&self, req: &StepBatchRequest) -> Result<StepBatchResponse, OadsError>;

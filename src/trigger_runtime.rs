@@ -88,8 +88,7 @@ thread_local! {
 /// Global fast-path count of queued deferred constraint triggers and active
 /// `SET CONSTRAINTS` trigger timing overrides across all engines.
 static DEFERRED_CONSTRAINT_TRIGGER_COUNT: AtomicUsize = AtomicUsize::new(0);
-static DEFERRED_CONSTRAINT_STATES: OnceLock<RwLock<HashMap<(u64, i32), TxnConstraintTriggerState>>> =
-    OnceLock::new();
+static DEFERRED_CONSTRAINT_STATES: OnceLock<RwLock<HashMap<(u64, i32), TxnConstraintTriggerState>>> = OnceLock::new();
 
 fn deferred_states() -> &'static RwLock<HashMap<(u64, i32), TxnConstraintTriggerState>> {
     DEFERRED_CONSTRAINT_STATES.get_or_init(|| RwLock::new(HashMap::new()))
@@ -226,7 +225,9 @@ pub(crate) fn apply_set_constraints_for_triggers(
                     t.enabled
                         && t.is_constraint_trigger()
                         && (t.name.eq_ignore_ascii_case(&norm)
-                            || t.from_constraint.as_deref().is_some_and(|c| c.eq_ignore_ascii_case(&norm)))
+                            || t.from_constraint
+                                .as_deref()
+                                .is_some_and(|c| c.eq_ignore_ascii_case(&norm)))
                 })
                 .collect();
             if matching.is_empty() {
@@ -492,7 +493,13 @@ impl EmbeddedDatabase {
                 if definition.trigger_type == TriggerType::Constraint
                     && self.is_constraint_trigger_deferred(definition, txn.transaction_id())
                 {
-                    self.queue_deferred_constraint_trigger(trigger, &row.gate, &row.old, &row.new, txn.transaction_id());
+                    self.queue_deferred_constraint_trigger(
+                        trigger,
+                        &row.gate,
+                        &row.old,
+                        &row.new,
+                        txn.transaction_id(),
+                    );
                     continue;
                 }
                 if !Self::trigger_when(trigger, &row.gate, row.old.as_ref(), row.new.as_ref())? {
@@ -1119,10 +1126,7 @@ impl EmbeddedDatabase {
 
         for trigger in &set.triggers {
             let d = &trigger.definition;
-            if d.timing == TriggerTiming::Before
-                && d.for_each == TriggerFor::Statement
-                && fires(d, op, &updated)
-            {
+            if d.timing == TriggerTiming::Before && d.for_each == TriggerFor::Statement && fires(d, op, &updated) {
                 self.fire_trigger(trigger, &inner, None, None, txn)?;
             }
         }
@@ -1145,18 +1149,19 @@ impl EmbeddedDatabase {
         let mut candidates: Vec<(Option<Tuple>, Option<Tuple>)> = Vec::new();
         match plan {
             LogicalPlan::Insert { columns, values, .. } => {
-                let eval = crate::sql::Evaluator::with_parameters(
-                    Arc::new(Schema { columns: Vec::new() }),
-                    params.to_vec(),
-                );
+                let eval =
+                    crate::sql::Evaluator::with_parameters(Arc::new(Schema { columns: Vec::new() }), params.to_vec());
                 let empty = Tuple::new(Vec::new());
                 let target_indices: Vec<usize> = match columns {
                     Some(cols) => cols
                         .iter()
                         .map(|c| {
-                            view_schema
-                                .get_column_index(c)
-                                .ok_or_else(|| Error::sql_state("42703", format!("column \"{c}\" of relation \"{view_key}\" does not exist")))
+                            view_schema.get_column_index(c).ok_or_else(|| {
+                                Error::sql_state(
+                                    "42703",
+                                    format!("column \"{c}\" of relation \"{view_key}\" does not exist"),
+                                )
+                            })
                         })
                         .collect::<Result<Vec<_>>>()?,
                     None => (0..view_schema.columns.len()).collect(),
@@ -1165,7 +1170,10 @@ impl EmbeddedDatabase {
                     let mut row_vals = vec![Value::Null; view_schema.columns.len()];
                     for (pos, expr) in expr_row.iter().enumerate() {
                         let Some(&col_idx) = target_indices.get(pos) else {
-                            return Err(Error::sql_state("42601", "INSERT has more expressions than target columns"));
+                            return Err(Error::sql_state(
+                                "42601",
+                                "INSERT has more expressions than target columns",
+                            ));
                         };
                         let val = if matches!(expr, crate::sql::LogicalExpr::DefaultValue) {
                             Value::Null
@@ -1186,9 +1194,12 @@ impl EmbeddedDatabase {
                     Some(cols) => cols
                         .iter()
                         .map(|c| {
-                            view_schema
-                                .get_column_index(c)
-                                .ok_or_else(|| Error::sql_state("42703", format!("column \"{c}\" of relation \"{view_key}\" does not exist")))
+                            view_schema.get_column_index(c).ok_or_else(|| {
+                                Error::sql_state(
+                                    "42703",
+                                    format!("column \"{c}\" of relation \"{view_key}\" does not exist"),
+                                )
+                            })
                         })
                         .collect::<Result<Vec<_>>>()?,
                     None => (0..view_schema.columns.len()).collect(),
@@ -1220,9 +1231,12 @@ impl EmbeddedDatabase {
                     .iter()
                     .map(|(col_name, expr)| {
                         let bare = col_name.rsplit('.').next().unwrap_or(col_name);
-                        let idx = view_schema
-                            .get_column_index(bare)
-                            .ok_or_else(|| Error::sql_state("42703", format!("column \"{col_name}\" of relation \"{view_key}\" does not exist")))?;
+                        let idx = view_schema.get_column_index(bare).ok_or_else(|| {
+                            Error::sql_state(
+                                "42703",
+                                format!("column \"{col_name}\" of relation \"{view_key}\" does not exist"),
+                            )
+                        })?;
                         Ok((idx, expr))
                     })
                     .collect::<Result<Vec<_>>>()?;
@@ -1273,10 +1287,7 @@ impl EmbeddedDatabase {
             let mut proceed = true;
             for trigger in &set.triggers {
                 let d = &trigger.definition;
-                if d.timing != TriggerTiming::InsteadOf
-                    || d.for_each != TriggerFor::Row
-                    || !fires(d, op, &updated)
-                {
+                if d.timing != TriggerTiming::InsteadOf || d.for_each != TriggerFor::Row || !fires(d, op, &updated) {
                     continue;
                 }
                 match self.fire_trigger(trigger, &inner, old_opt.as_ref(), new_opt.as_ref(), txn)? {
@@ -1317,10 +1328,7 @@ impl EmbeddedDatabase {
 
         for trigger in &set.triggers {
             let d = &trigger.definition;
-            if d.timing == TriggerTiming::After
-                && d.for_each == TriggerFor::Statement
-                && fires(d, op, &updated)
-            {
+            if d.timing == TriggerTiming::After && d.for_each == TriggerFor::Statement && fires(d, op, &updated) {
                 self.fire_trigger(trigger, &inner, None, None, txn)?;
             }
         }

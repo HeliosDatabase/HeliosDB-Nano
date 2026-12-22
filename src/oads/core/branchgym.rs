@@ -203,10 +203,7 @@ pub fn try_parse_gym_sql(sql: &str) -> Result<Option<GymStmt>, OadsError> {
     let (Some(&w0), Some(&w1), Some(&w2)) = (words.first(), words.get(1), words.get(2)) else {
         return Ok(None);
     };
-    if w0.eq_ignore_ascii_case("FORK")
-        && w1.eq_ignore_ascii_case("GYM")
-        && w2.eq_ignore_ascii_case("BATCH")
-    {
+    if w0.eq_ignore_ascii_case("FORK") && w1.eq_ignore_ascii_case("GYM") && w2.eq_ignore_ascii_case("BATCH") {
         let batch_id = words
             .get(3)
             .ok_or_else(|| OadsError::InvalidSyntax("FORK GYM BATCH requires <batch_id>".into()))?
@@ -237,12 +234,12 @@ pub fn try_parse_gym_sql(sql: &str) -> Result<Option<GymStmt>, OadsError> {
                 parent = raw.trim_matches('"').to_string();
                 idx = idx.saturating_add(2);
             } else if tok.eq_ignore_ascii_case("MAX_DELTA_BYTES") {
-                let raw = words.get(idx.saturating_add(1)).ok_or_else(|| {
-                    OadsError::InvalidSyntax("expected byte limit after MAX_DELTA_BYTES".into())
-                })?;
-                let parsed = raw.parse::<u64>().map_err(|_| {
-                    OadsError::InvalidSyntax(format!("invalid MAX_DELTA_BYTES value: {raw}"))
-                })?;
+                let raw = words
+                    .get(idx.saturating_add(1))
+                    .ok_or_else(|| OadsError::InvalidSyntax("expected byte limit after MAX_DELTA_BYTES".into()))?;
+                let parsed = raw
+                    .parse::<u64>()
+                    .map_err(|_| OadsError::InvalidSyntax(format!("invalid MAX_DELTA_BYTES value: {raw}")))?;
                 max_delta_bytes = Some(parsed);
                 idx = idx.saturating_add(2);
             } else if tok.eq_ignore_ascii_case("TTL") {
@@ -258,8 +255,7 @@ pub fn try_parse_gym_sql(sql: &str) -> Result<Option<GymStmt>, OadsError> {
                 )));
             }
         }
-        let count = count
-            .ok_or_else(|| OadsError::InvalidSyntax("FORK GYM BATCH requires COUNT <n>".into()))?;
+        let count = count.ok_or_else(|| OadsError::InvalidSyntax("FORK GYM BATCH requires COUNT <n>".into()))?;
         return Ok(Some(GymStmt::ForkBatch {
             batch_id,
             count,
@@ -268,15 +264,10 @@ pub fn try_parse_gym_sql(sql: &str) -> Result<Option<GymStmt>, OadsError> {
             ttl_secs,
         }));
     }
-    if w0.eq_ignore_ascii_case("DESTROY")
-        && w1.eq_ignore_ascii_case("GYM")
-        && w2.eq_ignore_ascii_case("BATCH")
-    {
+    if w0.eq_ignore_ascii_case("DESTROY") && w1.eq_ignore_ascii_case("GYM") && w2.eq_ignore_ascii_case("BATCH") {
         let batch_id = words
             .get(3)
-            .ok_or_else(|| {
-                OadsError::InvalidSyntax("DESTROY GYM BATCH requires <batch_id>".into())
-            })?
+            .ok_or_else(|| OadsError::InvalidSyntax("DESTROY GYM BATCH requires <batch_id>".into()))?
             .trim_matches('"')
             .to_string();
         if words.len() > 4 {
@@ -286,10 +277,7 @@ pub fn try_parse_gym_sql(sql: &str) -> Result<Option<GymStmt>, OadsError> {
         }
         return Ok(Some(GymStmt::DestroyBatch { batch_id }));
     }
-    if w0.eq_ignore_ascii_case("SHOW")
-        && w1.eq_ignore_ascii_case("GYM")
-        && w2.eq_ignore_ascii_case("BATCHES")
-    {
+    if w0.eq_ignore_ascii_case("SHOW") && w1.eq_ignore_ascii_case("GYM") && w2.eq_ignore_ascii_case("BATCHES") {
         return Ok(Some(GymStmt::ShowBatches));
     }
     Ok(None)
@@ -344,11 +332,9 @@ mod tests {
 
     #[test]
     fn parses_gym_statements() {
-        let stmt = try_parse_gym_sql(
-            "FORK GYM BATCH b1 COUNT 16 FROM main MAX_DELTA_BYTES 65536 TTL 120s",
-        )
-        .ok()
-        .flatten();
+        let stmt = try_parse_gym_sql("FORK GYM BATCH b1 COUNT 16 FROM main MAX_DELTA_BYTES 65536 TTL 120s")
+            .ok()
+            .flatten();
         assert_eq!(
             stmt,
             Some(GymStmt::ForkBatch {
@@ -361,9 +347,7 @@ mod tests {
         );
         assert_eq!(
             try_parse_gym_sql("DESTROY GYM BATCH b1").ok().flatten(),
-            Some(GymStmt::DestroyBatch {
-                batch_id: "b1".into()
-            })
+            Some(GymStmt::DestroyBatch { batch_id: "b1".into() })
         );
         assert_eq!(
             try_parse_gym_sql("SHOW GYM BATCHES").ok().flatten(),

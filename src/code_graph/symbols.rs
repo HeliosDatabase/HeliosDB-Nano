@@ -417,9 +417,7 @@ fn visit_bash(
     }
     let name_node = node.child_by_field_name("name").or_else(|| {
         let nc = node.named_child_count();
-        (0..nc)
-            .filter_map(|i| node.named_child(i))
-            .find(|c| c.kind() == "word")
+        (0..nc).filter_map(|i| node.named_child(i)).find(|c| c.kind() == "word")
     });
     let Some(n) = name_node else {
         return (false, None, None);
@@ -449,13 +447,7 @@ fn visit_bash(
     (true, Some(qualified), Some(idx))
 }
 
-fn collect_bash_call_refs(
-    source: &str,
-    owner: Node<'_>,
-    owner_idx: usize,
-    self_name: &str,
-    refs: &mut Vec<SymbolRef>,
-) {
+fn collect_bash_call_refs(source: &str, owner: Node<'_>, owner_idx: usize, self_name: &str, refs: &mut Vec<SymbolRef>) {
     let mut c = owner.walk();
     let mut stack: Vec<Node<'_>> = vec![owner];
     while let Some(n) = stack.pop() {

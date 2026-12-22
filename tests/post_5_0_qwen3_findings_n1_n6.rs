@@ -1,9 +1,4 @@
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
-)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
 //! End-to-end verification tests for all 6 post-v5.0.0 findings (`N1`–`N6`):
 //! - N1: `uuidv7()` / `uuidv4()` are not cached across sessions or calls by PG-wire result cache.
@@ -248,12 +243,20 @@ fn n3_json_table_double_quoted_paths_subqueries_and_21000() {
     let multi_err = db
         .query("SELECT (SELECT id FROM n3_docs ORDER BY id)", &[])
         .unwrap_err();
-    assert_eq!(multi_err.raised_sqlstate(), Some("21000"), "unexpected error: {multi_err}");
+    assert_eq!(
+        multi_err.raised_sqlstate(),
+        Some("21000"),
+        "unexpected error: {multi_err}"
+    );
 
     let multi_where = db
         .query("SELECT 1 WHERE 1 = (SELECT id FROM n3_docs ORDER BY id)", &[])
         .unwrap_err();
-    assert_eq!(multi_where.raised_sqlstate(), Some("21000"), "unexpected error: {multi_where}");
+    assert_eq!(
+        multi_where.raised_sqlstate(),
+        Some("21000"),
+        "unexpected error: {multi_where}"
+    );
 }
 
 #[test]
@@ -336,7 +339,10 @@ async fn n6_interval_multiply_divide_sign_and_oid_inference() {
     assert_eq!(r[0].values[5], Value::Boolean(true));
 
     let div_zero = db.query("SELECT INTERVAL '10 seconds' / 0", &[]).unwrap_err();
-    assert_eq!(heliosdb_nano::protocol::postgres::handler::sqlstate_for_error(&div_zero), "22012");
+    assert_eq!(
+        heliosdb_nano::protocol::postgres::handler::sqlstate_for_error(&div_zero),
+        "22012"
+    );
 
     let nan_err = db
         .query("SELECT INTERVAL '10 seconds' * 'NaN'::float8", &[])
@@ -354,6 +360,9 @@ async fn n6_interval_multiply_divide_sign_and_oid_inference() {
     let client = pg_connect(&cs).await;
     let prepared = client.prepare("SELECT INTERVAL '10 seconds' * 2.5").await.unwrap();
     assert_eq!(prepared.columns()[0].type_().oid(), 1186);
-    let wire_div_zero = client.simple_query("SELECT INTERVAL '10 seconds' / 0").await.unwrap_err();
+    let wire_div_zero = client
+        .simple_query("SELECT INTERVAL '10 seconds' / 0")
+        .await
+        .unwrap_err();
     assert_eq!(wire_div_zero.code().map(|c| c.code()), Some("22012"));
 }

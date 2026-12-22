@@ -359,7 +359,9 @@ fn a_read_as_of_a_time_before_a_type_change_is_refused() {
     cfg.storage.path = Some(dir.path().to_path_buf());
     cfg.storage.snapshot_schema_evolution = heliosdb_nano::config::SnapshotSchemaEvolution::NullPad;
     let db_null_pad = heliosdb_nano::EmbeddedDatabase::with_config(cfg).unwrap();
-    db_null_pad.execute("CREATE TABLE h (id INT PRIMARY KEY, v TEXT)").unwrap();
+    db_null_pad
+        .execute("CREATE TABLE h (id INT PRIMARY KEY, v TEXT)")
+        .unwrap();
     db_null_pad.execute("INSERT INTO h VALUES (1, '5')").unwrap();
     let before_np = mark();
     db_null_pad.execute("ALTER TABLE h ALTER COLUMN v TYPE INT").unwrap();
@@ -545,7 +547,11 @@ fn pg_column_and_rule_options_persist_and_unmodeled_forms_refuse_cleanly() {
         let db = setup(ITEMS);
         ok(&db, family, "ALTER TABLE items ALTER COLUMN name SET COMPRESSION lz4");
         ok(&db, family, "ALTER TABLE items ALTER COLUMN name SET (n_distinct = 5)");
-        ok(&db, family, "CREATE RULE some_rule AS ON INSERT TO items DO INSTEAD NOTHING");
+        ok(
+            &db,
+            family,
+            "CREATE RULE some_rule AS ON INSERT TO items DO INSTEAD NOTHING",
+        );
         ok(&db, family, "ALTER TABLE items ENABLE ALWAYS RULE some_rule");
         ok(&db, family, "ALTER TABLE items DISABLE RULE some_rule");
 
@@ -558,11 +564,25 @@ fn pg_column_and_rule_options_persist_and_unmodeled_forms_refuse_cleanly() {
                 .map(String::as_str),
             Some("5")
         );
-        assert_eq!(db.storage.catalog().get_rule("items", "some_rule").unwrap().unwrap().enabled, 'D');
+        assert_eq!(
+            db.storage
+                .catalog()
+                .get_rule("items", "some_rule")
+                .unwrap()
+                .unwrap()
+                .enabled,
+            'D'
+        );
 
         for (statement, words) in [
-            ("ALTER TABLE items ALTER COLUMN id SET GENERATED ALWAYS", "SET GENERATED"),
-            ("ALTER TABLE items ALTER COLUMN name SET EXPRESSION AS ('x')", "SET EXPRESSION"),
+            (
+                "ALTER TABLE items ALTER COLUMN id SET GENERATED ALWAYS",
+                "SET GENERATED",
+            ),
+            (
+                "ALTER TABLE items ALTER COLUMN name SET EXPRESSION AS ('x')",
+                "SET EXPRESSION",
+            ),
             ("ALTER TABLE items ALTER COLUMN name DROP EXPRESSION", "DROP EXPRESSION"),
             ("ALTER TABLE items ALTER COLUMN id RESTART WITH 10", "RESTART"),
         ] {
@@ -618,13 +638,21 @@ async fn over_the_wire() {
     );
 
     wire_ok(&client, "ALTER TABLE items ALTER COLUMN name SET COMPRESSION lz4").await;
-    wire_ok(&client, "CREATE RULE some_rule AS ON INSERT TO items DO INSTEAD NOTHING").await;
+    wire_ok(
+        &client,
+        "CREATE RULE some_rule AS ON INSERT TO items DO INSTEAD NOTHING",
+    )
+    .await;
     wire_ok(&client, "ALTER TABLE items DISABLE RULE some_rule").await;
     let (code, message) = wire_refused(&client, "ALTER TABLE items DISABLE RULE missing_rule").await;
     assert_eq!(code, "42704", "{message}");
     let (code, message) = wire_refused(&client, "ALTER TABLE items ALTER COLUMN name SET GENERATED ALWAYS").await;
     assert_eq!(code, "0A000", "{message}");
-    let (code, message) = wire_refused(&client, "ALTER TABLE items ALTER COLUMN name ADD GENERATED ALWAYS AS IDENTITY").await;
+    let (code, message) = wire_refused(
+        &client,
+        "ALTER TABLE items ALTER COLUMN name ADD GENERATED ALWAYS AS IDENTITY",
+    )
+    .await;
     assert_ne!(code, "XX000", "{message}");
     wire_ok(&client, "ALTER TABLE items ALTER COLUMN name SET STATISTICS 100").await;
     wire_ok(&client, "ALTER TABLE items ALTER COLUMN id DROP IDENTITY IF EXISTS").await;

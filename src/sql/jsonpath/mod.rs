@@ -14,9 +14,8 @@ use crate::{Error, Result};
 
 /// Validate a SQL/JSON path literal (`jsonpath` type input).
 pub fn validate_jsonpath_syntax(path: &str) -> Result<()> {
-    crate::sql::json_sql_std::check_json_path_syntax(path).map_err(|e| {
-        Error::sql_state("42601", format!("invalid input syntax for type jsonpath: {e}"))
-    })
+    crate::sql::json_sql_std::check_json_path_syntax(path)
+        .map_err(|e| Error::sql_state("42601", format!("invalid input syntax for type jsonpath: {e}")))
 }
 
 /// Apply `.keyvalue()` over current sequence items.
@@ -199,11 +198,7 @@ pub(crate) fn eval_binary_arith(
     Ok(out)
 }
 
-fn apply_num_op(
-    ln: &serde_json::Number,
-    rn: &serde_json::Number,
-    op: JsonPathArithOp,
-) -> Result<JsonValue> {
+fn apply_num_op(ln: &serde_json::Number, rn: &serde_json::Number, op: JsonPathArithOp) -> Result<JsonValue> {
     if let (Some(a), Some(b)) = (ln.as_i64(), rn.as_i64()) {
         match op {
             JsonPathArithOp::Add => {

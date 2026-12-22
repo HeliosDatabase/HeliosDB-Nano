@@ -2447,7 +2447,9 @@ impl ProfileConfig {
             ProfileConfig::Agent => "group_commit, time_travel=on (AS OF branch anchors + tool-call writes)",
             ProfileConfig::Edge => "group_commit, durable_commit=on, 64 MiB cache, 16 MiB memtable, 24h retention",
             ProfileConfig::Fast => "group_commit, time_travel=off, durable_commit=off",
-            ProfileConfig::FastIngest => "async WAL, time_travel=off, durable_commit=off, lz4, 2 GiB cache, 256 MiB memtable",
+            ProfileConfig::FastIngest => {
+                "async WAL, time_travel=off, durable_commit=off, lz4, 2 GiB cache, 256 MiB memtable"
+            }
         }
     }
 

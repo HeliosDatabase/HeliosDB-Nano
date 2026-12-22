@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use axum::body::Body;
 use axum::http::{Request, StatusCode};
-use heliosdb_nano::api::server::AppState;
 use heliosdb_nano::api::routes::v1_routes;
+use heliosdb_nano::api::server::AppState;
 use heliosdb_nano::EmbeddedDatabase;
 use serde_json::{json, Value};
 use tower::ServiceExt;
@@ -39,7 +39,8 @@ async fn post_json(router: axum::Router<()>, uri: &str, payload: Value) -> (Stat
         .unwrap();
     let status = resp.status();
     let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
-    let body: Value = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes) }));
+    let body: Value =
+        serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({ "raw": String::from_utf8_lossy(&bytes) }));
     (status, body)
 }
 
@@ -60,7 +61,10 @@ async fn v1_databases_and_branches_share_frozen_json_contract_and_isolation() {
     .await;
     assert_eq!(st, StatusCode::OK, "{exec_body}");
     for key in ["statement_type", "affected_rows", "execution_time_ms"] {
-        assert!(exec_body.get(key).is_some(), "missing {key} in ExecuteResponse: {exec_body}");
+        assert!(
+            exec_body.get(key).is_some(),
+            "missing {key} in ExecuteResponse: {exec_body}"
+        );
     }
     assert_eq!(exec_body["affected_rows"], 1);
 
@@ -109,5 +113,8 @@ async fn v1_databases_and_branches_share_frozen_json_contract_and_isolation() {
     .await;
     assert_eq!(st, StatusCode::NOT_FOUND, "{err_body}");
     assert!(err_body.get("error").is_some(), "missing error in ApiError: {err_body}");
-    assert!(err_body.get("message").is_some(), "missing message in ApiError: {err_body}");
+    assert!(
+        err_body.get("message").is_some(),
+        "missing message in ApiError: {err_body}"
+    );
 }

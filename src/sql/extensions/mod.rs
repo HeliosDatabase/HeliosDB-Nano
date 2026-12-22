@@ -1,10 +1,5 @@
 #![forbid(unsafe_code)]
-#![deny(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
-)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 //! Pure-Rust implementations of popular PostgreSQL 18 extensions (`pg18-extensions` & `geo-pure-rust`).
 //!
 //! Zero C FFI, zero C shared libraries, zero unsafe code.
@@ -207,12 +202,8 @@ fn expect_arity(name: &str, args: &[Value], min: usize, max: usize) -> Result<()
 }
 
 fn arg<'a>(args: &'a [Value], idx: usize, fn_name: &str) -> Result<&'a Value> {
-    args.get(idx).ok_or_else(|| {
-        Error::sql_state(
-            "42883",
-            format!("function {fn_name}: missing argument at index {idx}"),
-        )
-    })
+    args.get(idx)
+        .ok_or_else(|| Error::sql_state("42883", format!("function {fn_name}: missing argument at index {idx}")))
 }
 
 fn any_null(args: &[Value]) -> bool {
@@ -309,9 +300,8 @@ fn eval_pg_bytea_text_core(name: &str, args: &[Value]) -> Result<Option<Value>> 
             let enc = as_text(arg(args, 1, name)?, name)?.trim().to_ascii_uppercase();
             match enc.as_str() {
                 "UTF8" | "UTF-8" | "UNICODE" => {
-                    let s = std::str::from_utf8(&bytes).map_err(|_| {
-                        Error::sql_state("22021", "invalid byte sequence for encoding \"UTF8\"")
-                    })?;
+                    let s = std::str::from_utf8(&bytes)
+                        .map_err(|_| Error::sql_state("22021", "invalid byte sequence for encoding \"UTF8\""))?;
                     Ok(Some(Value::String(s.to_string())))
                 }
                 "SQL_ASCII" => {
@@ -425,7 +415,9 @@ fn generate_uuid_v1(multicast_random: bool) -> uuid::Uuid {
         .duration_since(std::time::UNIX_EPOCH)
         .map_or(0u64, |d| (d.as_nanos() / 100) as u64);
     let seq = UUID_V1_SEQ.fetch_add(1, Ordering::Relaxed);
-    let ts = GREGORIAN_OFFSET_100NS.wrapping_add(unix_100ns).wrapping_add(seq & 0x3FFF);
+    let ts = GREGORIAN_OFFSET_100NS
+        .wrapping_add(unix_100ns)
+        .wrapping_add(seq & 0x3FFF);
     let clk = ((seq >> 14) as u16) & 0x3FFF;
     let node = if multicast_random {
         let mut n: [u8; 6] = rand::random();
@@ -546,9 +538,7 @@ fn eval_pgcrypto(name: &str, args: &[Value]) -> Result<Option<Value>> {
             let key = as_bytes(arg(args, 1, name)?, name)?;
             let kind = as_text(arg(args, 2, name)?, name)?;
             let zero_iv = [0u8; 16];
-            Ok(Some(Value::Bytes(pgcrypto_cipher(
-                &data, &key, &zero_iv, &kind, true,
-            )?)))
+            Ok(Some(Value::Bytes(pgcrypto_cipher(&data, &key, &zero_iv, &kind, true)?)))
         }
         "decrypt" => {
             expect_arity(name, args, 3, 3)?;
@@ -572,9 +562,7 @@ fn eval_pgcrypto(name: &str, args: &[Value]) -> Result<Option<Value>> {
             let key = as_bytes(arg(args, 1, name)?, name)?;
             let iv = as_bytes(arg(args, 2, name)?, name)?;
             let kind = as_text(arg(args, 3, name)?, name)?;
-            Ok(Some(Value::Bytes(pgcrypto_cipher(
-                &data, &key, &iv, &kind, true,
-            )?)))
+            Ok(Some(Value::Bytes(pgcrypto_cipher(&data, &key, &iv, &kind, true)?)))
         }
         "decrypt_iv" => {
             expect_arity(name, args, 4, 4)?;
@@ -585,9 +573,7 @@ fn eval_pgcrypto(name: &str, args: &[Value]) -> Result<Option<Value>> {
             let key = as_bytes(arg(args, 1, name)?, name)?;
             let iv = as_bytes(arg(args, 2, name)?, name)?;
             let kind = as_text(arg(args, 3, name)?, name)?;
-            Ok(Some(Value::Bytes(pgcrypto_cipher(
-                &data, &key, &iv, &kind, false,
-            )?)))
+            Ok(Some(Value::Bytes(pgcrypto_cipher(&data, &key, &iv, &kind, false)?)))
         }
         "armor" => {
             expect_arity(name, args, 1, 3)?;
@@ -840,10 +826,7 @@ fn compute_crypt_hash(password: &str, salt: &str) -> Result<String> {
             state = h.finalize().into();
         }
         let hash_len = if prefix == "$1$" { 22 } else { 43 };
-        return Ok(format!(
-            "{prefix}{salt_trunc}${}",
-            encode_crypt64(&state, hash_len)
-        ));
+        return Ok(format!("{prefix}{salt_trunc}${}", encode_crypt64(&state, hash_len)));
     }
 
     // Legacy DES / xDES fallback: deterministic salted digest encoded with same salt prefix
@@ -860,13 +843,7 @@ fn compute_crypt_hash(password: &str, salt: &str) -> Result<String> {
 }
 
 #[cfg(feature = "pg18-extensions")]
-fn pgcrypto_cipher(
-    data: &[u8],
-    key_raw: &[u8],
-    iv_raw: &[u8],
-    cipher_spec: &str,
-    encrypt: bool,
-) -> Result<Vec<u8>> {
+fn pgcrypto_cipher(data: &[u8], key_raw: &[u8], iv_raw: &[u8], cipher_spec: &str, encrypt: bool) -> Result<Vec<u8>> {
     use aes::{Aes128, Aes192, Aes256};
     use cipher::{block_padding::NoPadding, block_padding::Pkcs7, BlockDecryptMut, BlockEncryptMut, KeyIvInit};
 
@@ -879,9 +856,7 @@ fn pgcrypto_cipher(
         )));
     }
     if !mode_cbc {
-        return Err(Error::query_execution(
-            "pgcrypto: use CBC mode ('aes' or 'aes-cbc')",
-        ));
+        return Err(Error::query_execution("pgcrypto: use CBC mode ('aes' or 'aes-cbc')"));
     }
 
     let key_target_len = if spec.contains("256") || key_raw.len() > 24 {
@@ -1061,11 +1036,7 @@ fn pgp_dearmor(text: &str) -> Result<Vec<u8>> {
                 .decode(crc_str.trim())
                 .map_err(|_| Error::query_execution("dearmor: corrupt CRC line"))?;
             if let [b0, b1, b2] = decoded_crc.as_slice() {
-                expected_crc = Some(
-                    (u32::from(*b0) << 16)
-                        | (u32::from(*b1) << 8)
-                        | u32::from(*b2),
-                );
+                expected_crc = Some((u32::from(*b0) << 16) | (u32::from(*b1) << 8) | u32::from(*b2));
             }
             break;
         }
@@ -1098,9 +1069,7 @@ fn eval_pg_trgm(name: &str, args: &[Value]) -> Result<Option<Value>> {
             }
             let txt = as_text(arg(args, 0, name)?, name)?;
             let trgms = extract_trigrams(&txt);
-            Ok(Some(Value::Array(
-                trgms.into_iter().map(Value::String).collect(),
-            )))
+            Ok(Some(Value::Array(trgms.into_iter().map(Value::String).collect())))
         }
         "similarity" => {
             expect_arity(name, args, 2, 2)?;
@@ -1140,9 +1109,7 @@ fn eval_pg_trgm(name: &str, args: &[Value]) -> Result<Option<Value>> {
         }
         "show_limit" => {
             expect_arity(name, args, 0, 0)?;
-            Ok(Some(Value::Float4(
-                PG_TRGM_SIMILARITY_LIMIT.with(Cell::get) as f32,
-            )))
+            Ok(Some(Value::Float4(PG_TRGM_SIMILARITY_LIMIT.with(Cell::get) as f32)))
         }
         "set_limit" => {
             expect_arity(name, args, 1, 1)?;
@@ -1390,14 +1357,7 @@ fn eval_fuzzystrmatch(name: &str, args: &[Value]) -> Result<Option<Value>> {
 }
 
 #[cfg(feature = "pg18-extensions")]
-fn weighted_levenshtein(
-    a: &str,
-    b: &str,
-    ins: i64,
-    del: i64,
-    sub: i64,
-    max_d: Option<i64>,
-) -> i64 {
+fn weighted_levenshtein(a: &str, b: &str, ins: i64, del: i64, sub: i64, max_d: Option<i64>) -> i64 {
     let ca: Vec<char> = a.chars().collect();
     let cb: Vec<char> = b.chars().collect();
     let n = ca.len();
@@ -1799,7 +1759,11 @@ fn double_metaphone(input: &str) -> (String, String) {
                 } else {
                     pri.push('P');
                     alt.push('P');
-                    idx += if matches!(s.get(idx + 1), Some('P' | 'B')) { 2 } else { 1 };
+                    idx += if matches!(s.get(idx + 1), Some('P' | 'B')) {
+                        2
+                    } else {
+                        1
+                    };
                 }
             }
             'Q' => {
@@ -1991,9 +1955,7 @@ fn eval_hstore(name: &str, args: &[Value]) -> Result<Option<Value>> {
                 return Ok(Some(Value::Null));
             }
             let map = parse_hstore(&as_text(arg(args, 0, name)?, name)?)?;
-            Ok(Some(Value::Array(
-                map.into_keys().map(Value::String).collect(),
-            )))
+            Ok(Some(Value::Array(map.into_keys().map(Value::String).collect())))
         }
         "avals" | "svals" => {
             expect_arity(name, args, 1, 1)?;
@@ -2015,14 +1977,9 @@ fn eval_hstore(name: &str, args: &[Value]) -> Result<Option<Value>> {
             let map = parse_hstore(&as_text(arg(args, 0, name)?, name)?)?;
             let mut obj = serde_json::Map::new();
             for (k, v) in map {
-                obj.insert(
-                    k,
-                    v.map_or(serde_json::Value::Null, serde_json::Value::String),
-                );
+                obj.insert(k, v.map_or(serde_json::Value::Null, serde_json::Value::String));
             }
-            Ok(Some(Value::Json(
-                serde_json::Value::Object(obj).to_string(),
-            )))
+            Ok(Some(Value::Json(serde_json::Value::Object(obj).to_string())))
         }
         "hstore_to_array" => {
             expect_arity(name, args, 1, 1)?;
@@ -2083,9 +2040,7 @@ fn eval_hstore(name: &str, args: &[Value]) -> Result<Option<Value>> {
             }
             let map = parse_hstore(&as_text(arg(args, 0, name)?, name)?)?;
             let key = as_text(arg(args, 1, name)?, name)?;
-            Ok(Some(Value::Boolean(
-                map.get(&key).is_some_and(Option::is_some),
-            )))
+            Ok(Some(Value::Boolean(map.get(&key).is_some_and(Option::is_some))))
         }
         "delete" => {
             expect_arity(name, args, 2, 2)?;
@@ -2169,7 +2124,8 @@ fn parse_hstore(input: &str) -> Result<BTreeMap<String, Option<String>>> {
                             continue;
                         }
                     }
-                    if c.is_whitespace() || c == ',' || (stop_at_arrow && c == '=' && chars.get(*idx + 1) == Some(&'>')) {
+                    if c.is_whitespace() || c == ',' || (stop_at_arrow && c == '=' && chars.get(*idx + 1) == Some(&'>'))
+                    {
                         break;
                     }
                     s.push(c);
@@ -2433,13 +2389,7 @@ fn ltree_matches_lquery(path: &[String], lquery: &str) -> Result<bool> {
 }
 
 #[cfg(feature = "pg18-extensions")]
-fn lquery_dp(
-    path: &[String],
-    parts: &[&str],
-    pi: usize,
-    qi: usize,
-    memo: &mut [Vec<Option<bool>>],
-) -> bool {
+fn lquery_dp(path: &[String], parts: &[&str], pi: usize, qi: usize, memo: &mut [Vec<Option<bool>>]) -> bool {
     if let Some(Some(cached)) = memo.get(pi).and_then(|r| r.get(qi)) {
         return *cached;
     }
@@ -2482,8 +2432,16 @@ fn parse_star_quant(pat: &str) -> (usize, usize) {
     };
     let inner = rest.strip_suffix('}').unwrap_or(rest);
     if let Some((a, b)) = inner.split_once(',') {
-        let min_c = if a.is_empty() { 0 } else { a.parse::<usize>().unwrap_or(0) };
-        let max_c = if b.is_empty() { usize::MAX } else { b.parse::<usize>().unwrap_or(usize::MAX) };
+        let min_c = if a.is_empty() {
+            0
+        } else {
+            a.parse::<usize>().unwrap_or(0)
+        };
+        let max_c = if b.is_empty() {
+            usize::MAX
+        } else {
+            b.parse::<usize>().unwrap_or(usize::MAX)
+        };
         (min_c, max_c)
     } else if let Ok(exact) = inner.parse::<usize>() {
         (exact, exact)
@@ -2515,7 +2473,11 @@ fn label_matches(label: &str, pat: &str) -> bool {
             label == core
         }
     });
-    if neg { !any_alt } else { any_alt }
+    if neg {
+        !any_alt
+    } else {
+        any_alt
+    }
 }
 
 // ============================================================================
@@ -2634,9 +2596,7 @@ fn eval_intarray(name: &str, args: &[Value]) -> Result<Option<Value>> {
             } else {
                 arr.len()
             };
-            Ok(Some(int_array_value(
-                arr.get(start_0..end_0).unwrap_or(&[]).to_vec(),
-            )))
+            Ok(Some(int_array_value(arr.get(start_0..end_0).unwrap_or(&[]).to_vec())))
         }
         "intset" => {
             expect_arity(name, args, 1, 1)?;
@@ -2681,10 +2641,7 @@ impl ParsedGeom {
 fn parse_geom_value(val: &Value, fn_name: &str) -> Result<ParsedGeom> {
     let raw = as_text(val, fn_name)?;
     let trimmed = raw.trim();
-    let (srid, body) = if let Some(rest) = trimmed
-        .strip_prefix("SRID=")
-        .or_else(|| trimmed.strip_prefix("srid="))
-    {
+    let (srid, body) = if let Some(rest) = trimmed.strip_prefix("SRID=").or_else(|| trimmed.strip_prefix("srid=")) {
         if let Some((srid_str, wkt_part)) = rest.split_once(';') {
             let srid = srid_str
                 .trim()
@@ -2943,14 +2900,14 @@ fn eval_postgis(name: &str, args: &[Value]) -> Result<Option<Value>> {
                     poly.exterior().euclidean_length()
                         + poly.interiors().iter().map(|h| h.euclidean_length()).sum::<f64>()
                 }
-                Geometry::MultiPolygon(mp) => mp
-                    .0
-                    .iter()
-                    .map(|poly| {
-                        poly.exterior().euclidean_length()
-                            + poly.interiors().iter().map(|h| h.euclidean_length()).sum::<f64>()
-                    })
-                    .sum(),
+                Geometry::MultiPolygon(mp) => {
+                    mp.0.iter()
+                        .map(|poly| {
+                            poly.exterior().euclidean_length()
+                                + poly.interiors().iter().map(|h| h.euclidean_length()).sum::<f64>()
+                        })
+                        .sum()
+                }
                 Geometry::Rect(r) => r.to_polygon().exterior().euclidean_length(),
                 Geometry::Triangle(t) => t.to_polygon().exterior().euclidean_length(),
                 _ => 0.0,

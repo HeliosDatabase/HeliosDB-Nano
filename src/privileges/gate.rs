@@ -504,11 +504,7 @@ impl<'a> Gate<'a> {
                     _ => Ok(()),
                 }
             }
-            P::Call { name, .. }
-                if name.eq_ignore_ascii_case(crate::sql::functions::ROUTINE_ADMIN_PROCEDURE) =>
-            {
-                Ok(())
-            }
+            P::Call { name, .. } if name.eq_ignore_ascii_case(crate::sql::functions::ROUTINE_ADMIN_PROCEDURE) => Ok(()),
             P::Call { .. } => self.walk(plan),
             P::MergeInto { sql } => crate::merge_into::check_sql_privileges(self, sql),
             P::Explain { input, .. } => self.statement(input),
@@ -588,10 +584,7 @@ impl<'a> Gate<'a> {
                 Ok(())
             }
             P::CopyFile {
-                table_name,
-                query,
-                to,
-                ..
+                table_name, query, to, ..
             } => {
                 if let Some(table_name) = table_name {
                     if !is_temp_relation(table_name) && relation_exists(self.storage, table_name) {
@@ -708,9 +701,7 @@ impl<'a> Gate<'a> {
             P::PgUtilityDdl(pg_plan) => {
                 use crate::sql::pg_frontend::stmt::PgUtilityDdlPlan as Pg;
                 match pg_plan {
-                    Pg::CreateType { name, .. } | Pg::CreateDomain { name, .. } => {
-                        self.require_schema_create(name)
-                    }
+                    Pg::CreateType { name, .. } | Pg::CreateDomain { name, .. } => self.require_schema_create(name),
                     Pg::CreateCollation { name, .. } => self.require_schema_create(name),
                     Pg::CreateRule { table_name, .. }
                     | Pg::DropRule { table_name, .. }
@@ -722,7 +713,11 @@ impl<'a> Gate<'a> {
                     Pg::Cluster { table_name: None, .. } => self.require_superuser("cluster"),
                     Pg::LockTable { .. } => Ok(()),
                     Pg::AlterType { name, .. } | Pg::AlterDomain { name, .. } => {
-                        if self.superuser { Ok(()) } else { Err(not_owner("type", name)) }
+                        if self.superuser {
+                            Ok(())
+                        } else {
+                            Err(not_owner("type", name))
+                        }
                     }
                     Pg::DropTypes { names, .. } | Pg::DropDomains { names, .. } => {
                         if self.superuser {
@@ -732,7 +727,11 @@ impl<'a> Gate<'a> {
                         }
                     }
                     Pg::AlterStatistics { name, .. } => {
-                        if self.superuser { Ok(()) } else { Err(not_owner("statistics", name)) }
+                        if self.superuser {
+                            Ok(())
+                        } else {
+                            Err(not_owner("statistics", name))
+                        }
                     }
                     Pg::DropStatistics { names, .. } => {
                         if self.superuser {

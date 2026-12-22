@@ -11,13 +11,9 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
-use crate::api::models::{
-    data::value_to_json, ApiError, ExecuteRequest, ExecuteResponse, QueryRequest, QueryResponse,
-};
+use crate::api::models::{data::value_to_json, ApiError, ExecuteRequest, ExecuteResponse, QueryRequest, QueryResponse};
 use crate::api::server::AppState;
-use crate::oads::core::spectx::{
-    BeginProposalSpec, DataPrManifest, GuardSpec, ProposalRecord, RaceResult, SignMode,
-};
+use crate::oads::core::spectx::{BeginProposalSpec, DataPrManifest, GuardSpec, ProposalRecord, RaceResult, SignMode};
 use crate::oads::core::traits::OadsReceiptSigner;
 use crate::oads::spectx_provider;
 use crate::session::IsolationLevel;
@@ -129,8 +125,7 @@ where
             .create_session(r, IsolationLevel::ReadCommitted)
             .map_err(ApiError::from)?;
         let _ = state.db.set_session_login_user(sid, Some(r.clone()));
-        if let (Some(branch), Ok(lock)) = (branch_override, state.db.session_manager.get_session(sid))
-        {
+        if let (Some(branch), Ok(lock)) = (branch_override, state.db.session_manager.get_session(sid)) {
             let scoped = std::sync::Arc::clone(&lock.read().scoped);
             state
                 .db
@@ -167,9 +162,7 @@ where
         None => std::sync::Arc::clone(&state.db.embedded_scoped),
     };
     let _guard = SessionScopedStateGuard::install_if_absent(&scoped_arc);
-    let _pin = role
-        .as_deref()
-        .map(crate::privileges::request::pin_account);
+    let _pin = role.as_deref().map(crate::privileges::request::pin_account);
     f(sid_opt).map_err(ApiError::from)
 }
 
@@ -188,8 +181,7 @@ pub async fn begin_proposal(
         inline_guards: body.guards,
     };
     let rec = with_http_role_scope(&state, &headers, None, |_| {
-        spectx_provider::begin_proposal(&state.db, &state.db.oads_runtime, &spec, false)
-            .map_err(Error::from)
+        spectx_provider::begin_proposal(&state.db, &state.db.oads_runtime, &spec, false).map_err(Error::from)
     })?;
     Ok(Json(rec))
 }
@@ -202,8 +194,8 @@ pub async fn get_proposal(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<ProposalRecord>, ApiError> {
-    let rec = spectx_provider::require_proposal(&state.db.oads_runtime, &id)
-        .map_err(|e| ApiError::from(Error::from(e)))?;
+    let rec =
+        spectx_provider::require_proposal(&state.db.oads_runtime, &id).map_err(|e| ApiError::from(Error::from(e)))?;
     Ok(Json(rec))
 }
 
@@ -213,22 +205,17 @@ pub async fn execute_in_proposal(
     headers: HeaderMap,
     Json(req): Json<ExecuteRequest>,
 ) -> Result<Json<ExecuteResponse>, ApiError> {
-    let rec = spectx_provider::require_proposal(&state.db.oads_runtime, &id)
-        .map_err(|e| ApiError::from(Error::from(e)))?;
+    let rec =
+        spectx_provider::require_proposal(&state.db.oads_runtime, &id).map_err(|e| ApiError::from(Error::from(e)))?;
     let start = Instant::now();
     let affected_rows = with_http_role_scope(&state, &headers, Some(&rec.branch_name), |sid_opt| {
         if let Some(sid) = sid_opt {
             state.db.execute_for_session(sid, &req.sql)
         } else {
-            let sid = state
-                .db
-                .create_session("heliosdb", IsolationLevel::ReadCommitted)?;
+            let sid = state.db.create_session("heliosdb", IsolationLevel::ReadCommitted)?;
             if let Ok(lock) = state.db.session_manager.get_session(sid) {
                 let scoped = std::sync::Arc::clone(&lock.read().scoped);
-                state
-                    .db
-                    .storage
-                    .bind_session_branch(&scoped, &rec.branch_name)?;
+                state.db.storage.bind_session_branch(&scoped, &rec.branch_name)?;
             }
             let res = state.db.execute_for_session(sid, &req.sql);
             let _ = state.db.destroy_session(sid);
@@ -255,29 +242,23 @@ pub async fn query_in_proposal(
     headers: HeaderMap,
     Json(req): Json<QueryRequest>,
 ) -> Result<Json<QueryResponse>, ApiError> {
-    let rec = spectx_provider::require_proposal(&state.db.oads_runtime, &id)
-        .map_err(|e| ApiError::from(Error::from(e)))?;
+    let rec =
+        spectx_provider::require_proposal(&state.db.oads_runtime, &id).map_err(|e| ApiError::from(Error::from(e)))?;
     let start = Instant::now();
-    let (tuples, cols) =
-        with_http_role_scope(&state, &headers, Some(&rec.branch_name), |sid_opt| {
-            if let Some(sid) = sid_opt {
-                state.db.query_with_columns_for_session(sid, &req.sql)
-            } else {
-                let sid = state
-                    .db
-                    .create_session("heliosdb", IsolationLevel::ReadCommitted)?;
-                if let Ok(lock) = state.db.session_manager.get_session(sid) {
-                    let scoped = std::sync::Arc::clone(&lock.read().scoped);
-                    state
-                        .db
-                        .storage
-                        .bind_session_branch(&scoped, &rec.branch_name)?;
-                }
-                let res = state.db.query_with_columns_for_session(sid, &req.sql);
-                let _ = state.db.destroy_session(sid);
-                res
+    let (tuples, cols) = with_http_role_scope(&state, &headers, Some(&rec.branch_name), |sid_opt| {
+        if let Some(sid) = sid_opt {
+            state.db.query_with_columns_for_session(sid, &req.sql)
+        } else {
+            let sid = state.db.create_session("heliosdb", IsolationLevel::ReadCommitted)?;
+            if let Ok(lock) = state.db.session_manager.get_session(sid) {
+                let scoped = std::sync::Arc::clone(&lock.read().scoped);
+                state.db.storage.bind_session_branch(&scoped, &rec.branch_name)?;
             }
-        })?;
+            let res = state.db.query_with_columns_for_session(sid, &req.sql);
+            let _ = state.db.destroy_session(sid);
+            res
+        }
+    })?;
     let mut rows = Vec::with_capacity(tuples.len());
     for tup in &tuples {
         let mut map = HashMap::with_capacity(cols.len());
@@ -306,8 +287,8 @@ pub async fn diff_proposal(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
-    let rec = spectx_provider::require_proposal(&state.db.oads_runtime, &id)
-        .map_err(|e| ApiError::from(Error::from(e)))?;
+    let rec =
+        spectx_provider::require_proposal(&state.db.oads_runtime, &id).map_err(|e| ApiError::from(Error::from(e)))?;
     let schema = state
         .db
         .storage
@@ -345,8 +326,7 @@ pub async fn prove_proposal(
         _ => SignMode::Ed25519,
     };
     let manifest = with_http_role_scope(&state, &headers, None, |_| {
-        spectx_provider::prove_proposal(&state.db, &state.db.oads_runtime, &id, sign_mode)
-            .map_err(Error::from)
+        spectx_provider::prove_proposal(&state.db, &state.db.oads_runtime, &id, sign_mode).map_err(Error::from)
     })?;
     Ok(Json(manifest))
 }
@@ -379,8 +359,7 @@ pub async fn abort_proposal(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     with_http_role_scope(&state, &headers, None, |_| {
-        spectx_provider::abort_proposal(&state.db, &state.db.oads_runtime, &id, false)
-            .map_err(Error::from)
+        spectx_provider::abort_proposal(&state.db, &state.db.oads_runtime, &id, false).map_err(Error::from)
     })?;
     Ok(Json(serde_json::json!({ "status": "aborted", "id": id })))
 }
@@ -393,13 +372,7 @@ pub async fn revert_proposal(
 ) -> Result<Json<ProposalRecord>, ApiError> {
     let token = body.and_then(|b| b.0.approval_token);
     let rec = with_http_role_scope(&state, &headers, None, |_| {
-        spectx_provider::revert_proposal(
-            &state.db,
-            &state.db.oads_runtime,
-            &id,
-            token.as_deref(),
-        )
-        .map_err(Error::from)
+        spectx_provider::revert_proposal(&state.db, &state.db.oads_runtime, &id, token.as_deref()).map_err(Error::from)
     })?;
     Ok(Json(rec))
 }

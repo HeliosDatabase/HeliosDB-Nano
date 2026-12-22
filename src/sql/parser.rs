@@ -598,28 +598,20 @@ impl Parser {
             || trimmed_end.strip_suffix(';').unwrap_or(trimmed_end).contains(';');
         if may_wrap || matches!(b0, Some(b'C')) {
             processed_sql = Self::preprocess_ctas_with_data(&processed_sql);
-            if let std::borrow::Cow::Owned(rewritten) =
-                Self::preprocess_create_database_with(&processed_sql)
-            {
+            if let std::borrow::Cow::Owned(rewritten) = Self::preprocess_create_database_with(&processed_sql) {
                 processed_sql = rewritten;
             }
         }
         if may_wrap || matches!(b0, Some(b'C' | b'A')) {
-            if let std::borrow::Cow::Owned(rewritten) =
-                Self::preprocess_role_connection_limit(&processed_sql)
-            {
+            if let std::borrow::Cow::Owned(rewritten) = Self::preprocess_role_connection_limit(&processed_sql) {
                 processed_sql = rewritten;
             }
-            if let std::borrow::Cow::Owned(rewritten) =
-                Self::preprocess_fk_match_clause(&processed_sql)
-            {
+            if let std::borrow::Cow::Owned(rewritten) = Self::preprocess_fk_match_clause(&processed_sql) {
                 processed_sql = rewritten;
             }
         }
         if may_wrap || is_drop {
-            if let std::borrow::Cow::Owned(rewritten) =
-                Self::preprocess_drop_routine(&processed_sql)
-            {
+            if let std::borrow::Cow::Owned(rewritten) = Self::preprocess_drop_routine(&processed_sql) {
                 processed_sql = rewritten;
             }
         }
@@ -661,14 +653,12 @@ impl Parser {
         // Work around sqlparser-0.53's PostgreSqlDialect `?` tokenizer bug
         // (consume_and_return eats the trailing `-`/`#`/`|` of `?-`, `?#`, `?||`).
         #[cfg(feature = "pg18-parser")]
-        let processed_sql = if processed_sql.contains("?-")
-            || processed_sql.contains("?#")
-            || processed_sql.contains("?||")
-        {
-            super::pg_frontend::pratt::rewrite_pg_syntax_for_compat(&processed_sql).unwrap_or(processed_sql)
-        } else {
-            processed_sql
-        };
+        let processed_sql =
+            if processed_sql.contains("?-") || processed_sql.contains("?#") || processed_sql.contains("?||") {
+                super::pg_frontend::pratt::rewrite_pg_syntax_for_compat(&processed_sql).unwrap_or(processed_sql)
+            } else {
+                processed_sql
+            };
 
         let mut statements = match SqlParser::parse_sql(&self.dialect, &processed_sql) {
             Ok(statements) => statements,
@@ -1044,12 +1034,12 @@ impl Parser {
                     return None;
                 }
                 if let Some((schema_part, table_part)) = name_part.split_once('.') {
-                    let schema_norm = if schema_part.starts_with('"') && schema_part.ends_with('"') && schema_part.len() >= 2
-                    {
-                        schema_part[1..schema_part.len() - 1].to_string()
-                    } else {
-                        schema_part.to_lowercase()
-                    };
+                    let schema_norm =
+                        if schema_part.starts_with('"') && schema_part.ends_with('"') && schema_part.len() >= 2 {
+                            schema_part[1..schema_part.len() - 1].to_string()
+                        } else {
+                            schema_part.to_lowercase()
+                        };
                     if schema_norm == "public" && !table_part.is_empty() {
                         if table_part.starts_with('"') && table_part.ends_with('"') && table_part.len() >= 2 {
                             return Some(table_part[1..table_part.len() - 1].to_string());
@@ -2291,20 +2281,14 @@ impl Parser {
                 // RESTART must be tried before START so "RESTART" isn't seen as
                 // a bare token; the `RESTART\b` alternative (no value) is last
                 // in the alternation so `RESTART WITH n` wins greedily.
-                (
-                    Restart,
-                    r"(?i)\bRESTART(?:\s+WITH)?\s+[+-]?\d+|\bRESTART\b",
-                ),
+                (Restart, r"(?i)\bRESTART(?:\s+WITH)?\s+[+-]?\d+|\bRESTART\b"),
                 (Increment, r"(?i)\bINCREMENT(?:\s+BY)?\s+[+-]?\d+"),
                 (MinValue, r"(?i)\bNO\s+MINVALUE|\bMINVALUE\s+[+-]?\d+"),
                 (MaxValue, r"(?i)\bNO\s+MAXVALUE|\bMAXVALUE\s+[+-]?\d+"),
                 (Cache, r"(?i)\bCACHE\s+[+-]?\d+"),
                 (Cycle, r"(?i)\bNO\s+CYCLE|\bCYCLE\b"),
                 (Start, r"(?i)\bSTART(?:\s+WITH)?\s+[+-]?\d+"),
-                (
-                    As,
-                    r"(?i)\bAS\s+(?:SMALLINT|INTEGER|INT|BIGINT|INT2|INT4|INT8)\b",
-                ),
+                (As, r"(?i)\bAS\s+(?:SMALLINT|INTEGER|INT|BIGINT|INT2|INT4|INT8)\b"),
                 (
                     OwnedBy,
                     r#"(?i)\bOWNED\s+BY\s+(?:NONE|(?:"[^"]+"|[A-Za-z_][\w$]*)(?:\.(?:"[^"]+"|[A-Za-z_][\w$]*))*)"#,
@@ -2642,10 +2626,7 @@ impl Parser {
         static CLAUSES: OnceLock<Vec<(usize, Regex)>> = OnceLock::new();
         let clauses = CLAUSES.get_or_init(|| {
             [
-                (
-                    0usize,
-                    r"(?i)\bAS\s+(?:SMALLINT|INTEGER|INT|BIGINT|INT2|INT4|INT8)\b",
-                ),
+                (0usize, r"(?i)\bAS\s+(?:SMALLINT|INTEGER|INT|BIGINT|INT2|INT4|INT8)\b"),
                 (1, r"(?i)\bINCREMENT(?:\s+BY)?\s+[+-]?\d+"),
                 (2, r"(?i)\b(?:NO\s+MINVALUE|MINVALUE\s+[+-]?\d+)"),
                 (3, r"(?i)\b(?:NO\s+MAXVALUE|MAXVALUE\s+[+-]?\d+)"),
@@ -3244,15 +3225,8 @@ impl Parser {
         let rewrite_unquoted = |span: &str, out: &mut String| {
             let replaced = re.replace_all(span, |caps: &regex::Captures<'_>| {
                 let whole = caps.get(0).map_or("", |m| m.as_str());
-                let tail = caps
-                    .get(0)
-                    .and_then(|m| span.get(m.end()..))
-                    .unwrap_or("")
-                    .trim_start();
-                let tail_word = tail
-                    .split(|c: char| !c.is_ascii_alphanumeric())
-                    .next()
-                    .unwrap_or("");
+                let tail = caps.get(0).and_then(|m| span.get(m.end()..)).unwrap_or("").trim_start();
+                let tail_word = tail.split(|c: char| !c.is_ascii_alphanumeric()).next().unwrap_or("");
                 if whole.to_ascii_uppercase().contains("UNIQUE")
                     || matches!(
                         tail_word.to_ascii_uppercase().as_str(),
@@ -3538,9 +3512,7 @@ impl Parser {
                         .map(|seg| {
                             let seg = seg.trim();
                             if seg.starts_with('"') && seg.ends_with('"') && seg.len() >= 2 {
-                                seg.get(1..seg.len() - 1)
-                                    .unwrap_or_default()
-                                    .replace("\"\"", "\"")
+                                seg.get(1..seg.len() - 1).unwrap_or_default().replace("\"\"", "\"")
                             } else {
                                 seg.to_ascii_lowercase()
                             }
@@ -4823,8 +4795,8 @@ impl Parser {
     /// Parse `ALTER [DATABASE] BRANCH <name> {DETACH [TABLE t1, ...] [WAIT] | SET (...)}`.
     pub fn parse_alter_branch_sql(sql: &str) -> Result<super::logical_plan::LogicalPlan> {
         use super::logical_plan::{AlterBranchAction, LogicalPlan};
-        let after_branch = Self::strip_alter_branch_prefix(sql)
-            .ok_or_else(|| Error::sql_parse("Expected ALTER BRANCH statement"))?;
+        let after_branch =
+            Self::strip_alter_branch_prefix(sql).ok_or_else(|| Error::sql_parse("Expected ALTER BRANCH statement"))?;
         let (branch_name, remainder) =
             Self::parse_branch_name_token(after_branch, "ALTER BRANCH requires a branch name")?;
         let mut rest = Self::skip_branch_blanks(remainder);
@@ -4882,13 +4854,17 @@ impl Parser {
                             (t, rest.get(tend..).unwrap_or(""))
                         };
                         if tok.eq_ignore_ascii_case("WAIT") && parsed_tables.is_empty() {
-                            return Err(Error::sql_parse("ALTER BRANCH DETACH TABLE requires at least one table name"));
+                            return Err(Error::sql_parse(
+                                "ALTER BRANCH DETACH TABLE requires at least one table name",
+                            ));
                         }
                         if tok.eq_ignore_ascii_case("WAIT") {
                             break;
                         }
                         if tok.is_empty() {
-                            return Err(Error::sql_parse("ALTER BRANCH DETACH TABLE requires at least one table name"));
+                            return Err(Error::sql_parse(
+                                "ALTER BRANCH DETACH TABLE requires at least one table name",
+                            ));
                         }
                         parsed_tables.push(tok);
                         let after_comma = Self::skip_branch_blanks(after_tok);
@@ -4903,7 +4879,9 @@ impl Parser {
                         break;
                     }
                     if parsed_tables.is_empty() {
-                        return Err(Error::sql_parse("ALTER BRANCH DETACH TABLE requires at least one table name"));
+                        return Err(Error::sql_parse(
+                            "ALTER BRANCH DETACH TABLE requires at least one table name",
+                        ));
                     }
                     tables = Some(parsed_tables);
                 } else {
@@ -5129,9 +5107,7 @@ impl Parser {
         while let Some(&tok) = rest.get(idx) {
             if tok.eq_ignore_ascii_case("KEEP") {
                 let Some(&next) = rest.get(idx + 1) else {
-                    return Err(Error::query_execution(
-                        "RESET BRANCH: expected SNAPSHOT after KEEP",
-                    ));
+                    return Err(Error::query_execution("RESET BRANCH: expected SNAPSHOT after KEEP"));
                 };
                 if !next.eq_ignore_ascii_case("SNAPSHOT") {
                     return Err(Error::query_execution(format!(

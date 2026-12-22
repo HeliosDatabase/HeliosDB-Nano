@@ -242,12 +242,7 @@ impl PyDatabase {
 
     /// Execute `(branch, sql)` rollouts in parallel with per-branch `[BG001]`/timeout isolation.
     #[pyo3(signature = (steps, step_timeout_ms = 5000))]
-    fn step_batch(
-        &self,
-        py: Python<'_>,
-        steps: Vec<(String, String)>,
-        step_timeout_ms: u64,
-    ) -> PyResult<Py<PyAny>> {
+    fn step_batch(&self, py: Python<'_>, steps: Vec<(String, String)>, step_timeout_ms: u64) -> PyResult<Py<PyAny>> {
         let items = steps
             .into_iter()
             .map(|(branch, sql)| heliosdb_core::oads::core::branchgym::StepItem { branch, sql })

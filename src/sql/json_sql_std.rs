@@ -18,8 +18,8 @@ use std::sync::Arc;
 use serde_json::{Map as JsonMap, Value as JsonValue};
 use sqlparser::ast::{Expr as SqlExpr, Value as SqlValue};
 
-use crate::{Column, ColumnStorageMode, DataType, Error, Result, Schema, Tuple, Value};
 use crate::sql::jsonpath::{JsonPathArithOp, JsonPathUnaryOp};
+use crate::{Column, ColumnStorageMode, DataType, Error, Result, Schema, Tuple, Value};
 
 // ============================================================================
 // Lexical Scanner & Preprocessor
@@ -2068,8 +2068,7 @@ impl<'a> PathParser<'a> {
                         } else {
                             return Err(Error::query_execution(format!(
                                 "Unexpected trailing characters in JSON path at offset {}: {:?}",
-                                self.pos,
-                                tail
+                                self.pos, tail
                             )));
                         }
                     }
@@ -2934,10 +2933,8 @@ fn apply_method_step(items: &[JsonValue], method: PathMethod, mode: PathMode) ->
                 }
             },
             PathMethod::Keyvalue => {
-                let kv_items = crate::sql::jsonpath::apply_keyvalue_step(
-                    std::slice::from_ref(item),
-                    mode == PathMode::Strict,
-                )?;
+                let kv_items =
+                    crate::sql::jsonpath::apply_keyvalue_step(std::slice::from_ref(item), mode == PathMode::Strict)?;
                 out.extend(kv_items);
             }
         }
@@ -3232,8 +3229,10 @@ fn normalize_pg_jsonpath_input(raw: &str) -> Cow<'_, str> {
     let Some(&first) = trimmed.as_bytes().first() else {
         return Cow::Borrowed(trimmed);
     };
-    if matches!(first, b'$' | b'@' | b'!' | b'(' | b'\'' | b'"' | b'+' | b'-' | b'0'..=b'9')
-        || starts_with_ci_keyword(trimmed, "lax")
+    if matches!(
+        first,
+        b'$' | b'@' | b'!' | b'(' | b'\'' | b'"' | b'+' | b'-' | b'0'..=b'9'
+    ) || starts_with_ci_keyword(trimmed, "lax")
         || starts_with_ci_keyword(trimmed, "strict")
         || starts_with_ci_keyword(trimmed, "exists")
         || starts_with_ci_keyword(trimmed, "true")
@@ -3261,9 +3260,7 @@ fn normalize_pg_jsonpath_input(raw: &str) -> Cow<'_, str> {
 /// Returns `Ok(None)` for SQL `NULL` propagation (STRICT or suppressed error with `silent=true`).
 pub fn eval_pg_jsonpath_items(args: &[Value], fn_name: &str) -> Result<Option<(Vec<JsonValue>, bool)>> {
     if args.len() < 2 || args.len() > 4 {
-        return Err(Error::query_execution(format!(
-            "{fn_name} requires 2 to 4 arguments"
-        )));
+        return Err(Error::query_execution(format!("{fn_name} requires 2 to 4 arguments")));
     }
     if args.iter().any(|v| matches!(v, Value::Null)) {
         return Ok(None);
@@ -3273,9 +3270,7 @@ pub fn eval_pg_jsonpath_items(args: &[Value], fn_name: &str) -> Result<Option<(V
     };
     let path_raw = match args.get(1) {
         Some(Value::String(s) | Value::Json(s)) => s.as_str(),
-        Some(Value::PgScalar(sc))
-            if matches!(sc.0.as_ref(), crate::pg_scalar::PgScalar::Jsonpath(_)) =>
-        {
+        Some(Value::PgScalar(sc)) if matches!(sc.0.as_ref(), crate::pg_scalar::PgScalar::Jsonpath(_)) => {
             match sc.0.as_ref() {
                 crate::pg_scalar::PgScalar::Jsonpath(s) => s.as_str(),
                 _ => return Ok(None),

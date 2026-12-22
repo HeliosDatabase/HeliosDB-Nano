@@ -1,9 +1,4 @@
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::indexing_slicing,
-    clippy::panic
-)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -21,9 +16,11 @@ impl TempTestDir {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join(format!("tmp_nl13_15_{tag}_{}_{}", std::process::id(), nanos));
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join(format!(
+            "tmp_nl13_15_{tag}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
         std::fs::create_dir_all(&dir).expect("create temp test dir");
         Self(dir)
     }
@@ -201,7 +198,12 @@ fn nl14_indexed_topk_full_width_row_cache_and_null_guard() {
             .query("SELECT aid, abalance FROM nl14_t", &[])
             .unwrap()
             .into_iter()
-            .map(|r| (to_i64(&r.values[0]).unwrap() as i32, to_i64(&r.values[1]).map(|x| x as i32)))
+            .map(|r| {
+                (
+                    to_i64(&r.values[0]).unwrap() as i32,
+                    to_i64(&r.values[1]).map(|x| x as i32),
+                )
+            })
             .collect();
         all.sort_by(|(a_id, a_b), (b_id, b_b)| match (a_b, b_b) {
             (None, None) => a_id.cmp(b_id),
@@ -233,22 +235,25 @@ fn nl14_indexed_topk_full_width_row_cache_and_null_guard() {
             .into_iter()
             .map(|r| to_i64(&r.values[2]).unwrap() as i32)
             .collect();
-        let exp: Vec<i32> = expected_desc(true, 20)
-            .into_iter()
-            .map(|(_, b)| b.unwrap())
-            .collect();
+        let exp: Vec<i32> = expected_desc(true, 20).into_iter().map(|(_, b)| b.unwrap()).collect();
         assert_eq!(got, exp, "pass {pass} DESC LIMIT 20 mismatch");
     }
 
     // 2. Mutate top-20 via UPDATE, DELETE, INSERT -> RowCache must reflect immediately
     db.execute("UPDATE nl14_t SET abalance = 99999 WHERE aid = 1;").unwrap();
     db.execute("DELETE FROM nl14_t WHERE aid = 58;").unwrap();
-    db.execute("INSERT INTO nl14_t VALUES (201, 1, 88888, 'row-201');").unwrap();
+    db.execute("INSERT INTO nl14_t VALUES (201, 1, 88888, 'row-201');")
+        .unwrap();
     let got_after_mut: Vec<(i32, Option<i32>)> = db
         .query(desc_sql, &[])
         .unwrap()
         .into_iter()
-        .map(|r| (to_i64(&r.values[0]).unwrap() as i32, to_i64(&r.values[2]).map(|x| x as i32)))
+        .map(|r| {
+            (
+                to_i64(&r.values[0]).unwrap() as i32,
+                to_i64(&r.values[2]).map(|x| x as i32),
+            )
+        })
         .collect();
     assert_eq!(got_after_mut[0], (1, Some(99999)));
     assert_eq!(got_after_mut[1], (201, Some(88888)));
@@ -259,7 +264,8 @@ fn nl14_indexed_topk_full_width_row_cache_and_null_guard() {
 
     // 3. Uncommitted write in transaction must be visible in-txn without polluting main
     db.execute("BEGIN").unwrap();
-    db.execute("UPDATE nl14_t SET abalance = 100001 WHERE aid = 2;").unwrap();
+    db.execute("UPDATE nl14_t SET abalance = 100001 WHERE aid = 2;")
+        .unwrap();
     let in_txn = db.query(desc_sql, &[]).unwrap();
     assert_eq!(to_i64(&in_txn[0].values[0]), Some(2));
     assert_eq!(to_i64(&in_txn[0].values[2]), Some(100001));
@@ -278,11 +284,17 @@ fn nl14_indexed_topk_full_width_row_cache_and_null_guard() {
     assert_eq!(to_i64(&pg_default_desc[2].values[2]), Some(99999));
 
     let desc_nulls_last = db
-        .query("SELECT aid, abalance FROM nl14_t ORDER BY abalance DESC NULLS LAST LIMIT 20", &[])
+        .query(
+            "SELECT aid, abalance FROM nl14_t ORDER BY abalance DESC NULLS LAST LIMIT 20",
+            &[],
+        )
         .unwrap();
     assert_eq!(to_i64(&desc_nulls_last[0].values[1]), Some(99999));
     assert_eq!(
-        desc_nulls_last.iter().filter(|r| matches!(r.values[1], Value::Null)).count(),
+        desc_nulls_last
+            .iter()
+            .filter(|r| matches!(r.values[1], Value::Null))
+            .count(),
         0,
         "top 20 DESC NULLS LAST must exclude the 2 NULL rows when >20 non-NULL rows exist"
     );
@@ -315,19 +327,22 @@ fn nl15_art_covering_and_smfi_dense_scalar_aggregates() {
     db.execute("CREATE INDEX idx_nl15_b8 ON nl15_art(b8);").unwrap();
 
     let agg_s2 = db
-        .query("SELECT COUNT(*), COUNT(s2), SUM(s2), MIN(s2), MAX(s2) FROM nl15_art", &[])
+        .query(
+            "SELECT COUNT(*), COUNT(s2), SUM(s2), MIN(s2), MAX(s2) FROM nl15_art",
+            &[],
+        )
         .unwrap();
     assert_eq!(to_i64(&agg_s2[0].values[0]), Some(5));
     assert_eq!(to_i64(&agg_s2[0].values[1]), Some(4));
-    assert_eq!(
-        to_i64(&agg_s2[0].values[2]),
-        Some(i64::from(i16::MIN) + 5 - 3 + 5)
-    );
+    assert_eq!(to_i64(&agg_s2[0].values[2]), Some(i64::from(i16::MIN) + 5 - 3 + 5));
     assert_eq!(to_i64(&agg_s2[0].values[3]), Some(i64::from(i16::MIN)));
     assert_eq!(to_i64(&agg_s2[0].values[4]), Some(5));
 
     let agg_b4 = db
-        .query("SELECT COUNT(*), COUNT(b4), SUM(b4), MIN(b4), MAX(b4) FROM nl15_art", &[])
+        .query(
+            "SELECT COUNT(*), COUNT(b4), SUM(b4), MIN(b4), MAX(b4) FROM nl15_art",
+            &[],
+        )
         .unwrap();
     assert_eq!(to_i64(&agg_b4[0].values[0]), Some(5));
     assert_eq!(to_i64(&agg_b4[0].values[1]), Some(4));
@@ -336,7 +351,10 @@ fn nl15_art_covering_and_smfi_dense_scalar_aggregates() {
     assert_eq!(to_i64(&agg_b4[0].values[4]), Some(250));
 
     let agg_b8 = db
-        .query("SELECT COUNT(*), COUNT(b8), SUM(b8), MIN(b8), MAX(b8) FROM nl15_art", &[])
+        .query(
+            "SELECT COUNT(*), COUNT(b8), SUM(b8), MIN(b8), MAX(b8) FROM nl15_art",
+            &[],
+        )
         .unwrap();
     assert_eq!(to_i64(&agg_b8[0].values[0]), Some(5));
     assert_eq!(to_i64(&agg_b8[0].values[1]), Some(4));
@@ -358,15 +376,11 @@ fn nl15_art_covering_and_smfi_dense_scalar_aggregates() {
     db.execute("CREATE SOFT BRANCH b_nl15;").unwrap();
     db.execute("USE BRANCH b_nl15;").unwrap();
     db.execute("INSERT INTO nl15_art VALUES (6, 1, 1000, 0);").unwrap();
-    let branch_agg = db
-        .query("SELECT COUNT(*), SUM(b4) FROM nl15_art", &[])
-        .unwrap();
+    let branch_agg = db.query("SELECT COUNT(*), SUM(b4) FROM nl15_art", &[]).unwrap();
     assert_eq!(to_i64(&branch_agg[0].values[0]), Some(5));
     assert_eq!(to_i64(&branch_agg[0].values[1]), Some(1450));
     db.execute("USE BRANCH main;").unwrap();
-    let main_agg = db
-        .query("SELECT COUNT(*), SUM(b4) FROM nl15_art", &[])
-        .unwrap();
+    let main_agg = db.query("SELECT COUNT(*), SUM(b4) FROM nl15_art", &[]).unwrap();
     assert_eq!(to_i64(&main_agg[0].values[0]), Some(4));
     assert_eq!(to_i64(&main_agg[0].values[1]), Some(450));
 
@@ -437,14 +451,18 @@ fn nl15_art_covering_and_smfi_dense_scalar_aggregates() {
 
     // Mutate inside transactions (bypassing TableNumericAggCache stamp, hitting maintained dense_scalar!)
     db.execute("BEGIN").unwrap();
-    db.execute("UPDATE nl15_unidx SET abalance = 500 WHERE id = 1;").unwrap(); // old was (1%50)-20 = -19 -> delta +519
+    db.execute("UPDATE nl15_unidx SET abalance = 500 WHERE id = 1;")
+        .unwrap(); // old was (1%50)-20 = -19 -> delta +519
     db.execute("DELETE FROM nl15_unidx WHERE id = 2;").unwrap(); // old was (2%50)-20 = -18
     db.execute("INSERT INTO nl15_unidx VALUES (20101, 1000);").unwrap();
     db.execute("COMMIT").unwrap();
 
     expected_sum = expected_sum - (-19) + 500 - (-18) + 1000;
     let post_dml = db
-        .query("SELECT COUNT(*), COUNT(abalance), SUM(abalance), MAX(abalance) FROM nl15_unidx", &[])
+        .query(
+            "SELECT COUNT(*), COUNT(abalance), SUM(abalance), MAX(abalance) FROM nl15_unidx",
+            &[],
+        )
         .unwrap();
     assert_eq!(to_i64(&post_dml[0].values[0]), Some(total_rows)); // -1 + 1
     assert_eq!(to_i64(&post_dml[0].values[1]), Some(non_null));
@@ -624,7 +642,10 @@ fn nl15_pgbench_lifecycle_post_pk_analyze_and_tls_resilience() {
             &[],
         )
         .unwrap();
-    assert!(pre_pk_smfi.is_empty(), "pre-PK VACUUM ANALYZE must not warm dense_scalar");
+    assert!(
+        pre_pk_smfi.is_empty(),
+        "pre-PK VACUUM ANALYZE must not warm dense_scalar"
+    );
 
     db.execute("ALTER TABLE nl15_pgbench_like ADD PRIMARY KEY (aid);")
         .unwrap();
@@ -719,7 +740,10 @@ fn nl15_pgbench_lifecycle_post_pk_analyze_and_tls_resilience() {
     );
 
     let post_agg = db
-        .query("SELECT COUNT(*), COUNT(abalance), SUM(abalance) FROM nl15_pgbench_like", &[])
+        .query(
+            "SELECT COUNT(*), COUNT(abalance), SUM(abalance) FROM nl15_pgbench_like",
+            &[],
+        )
         .unwrap();
     assert_eq!(to_i64(&post_agg[0].values[0]), Some(total_rows));
     assert_eq!(to_i64(&post_agg[0].values[1]), Some(total_rows));
@@ -842,9 +866,18 @@ fn nl15_non_affine_unrelated_ddl_preserves_smfi_and_m5_embedded_and_wire() {
 
     for tbl in ["non_aff_tbl", "aff_tbl"] {
         let warmed = count_warm(tbl);
-        assert!(warmed.contains("abalance"), "{tbl}: abalance must remain warm after unrelated DDL");
-        assert!(warmed.contains("bid"), "{tbl}: bid must remain warm after unrelated DDL");
-        assert!(warmed.contains("score"), "{tbl}: score must remain warm after unrelated DDL");
+        assert!(
+            warmed.contains("abalance"),
+            "{tbl}: abalance must remain warm after unrelated DDL"
+        );
+        assert!(
+            warmed.contains("bid"),
+            "{tbl}: bid must remain warm after unrelated DDL"
+        );
+        assert!(
+            warmed.contains("score"),
+            "{tbl}: score must remain warm after unrelated DDL"
+        );
     }
 
     // M3 range exactness (cold DenseMap build + warm L2-bitmap sweep) in embedded mode (>4,096 rows triggers bitmap sweep).
@@ -899,9 +932,7 @@ fn nl15_non_affine_unrelated_ddl_preserves_smfi_and_m5_embedded_and_wire() {
         "SELECT id, score FROM non_aff_tbl WHERE id BETWEEN $1 AND $2 ORDER BY score DESC LIMIT 20",
         "SELECT id, score FROM aff_tbl WHERE id BETWEEN $1 AND $2 ORDER BY score DESC LIMIT 20",
     ] {
-        let got = db
-            .query_params(q, &[Value::Int4(10000), Value::Int4(15000)])
-            .unwrap();
+        let got = db.query_params(q, &[Value::Int4(10000), Value::Int4(15000)]).unwrap();
         assert_eq!(got.len(), 20, "embedded zero-fetch: {q}");
         let got_scores: Vec<i32> = got.iter().map(|r| to_i64(&r.values[1]).unwrap() as i32).collect();
         assert_eq!(got_scores, expected_scores, "embedded zero-fetch scores: {q}");
@@ -942,7 +973,9 @@ fn nl15_non_affine_unrelated_ddl_preserves_smfi_and_m5_embedded_and_wire() {
         assert_eq!(wire_scores, expected_scores);
 
         let stmt_arith = client
-            .prepare("SELECT id, bid, score FROM non_aff_tbl WHERE id BETWEEN $1 AND $2 + 5000 ORDER BY score DESC LIMIT 20")
+            .prepare(
+                "SELECT id, bid, score FROM non_aff_tbl WHERE id BETWEEN $1 AND $2 + 5000 ORDER BY score DESC LIMIT 20",
+            )
             .await
             .expect("prepare M5 arith");
         let rows_arith = client
@@ -968,7 +1001,8 @@ fn nl15_non_affine_unrelated_ddl_preserves_smfi_and_m5_embedded_and_wire() {
         );
 
         // Same-column bounded Top-K (1m_row.m4_desc_secidx_limit20_qps shape): both Embedded & PG-wire
-        let same_col_sql = "SELECT id, abalance FROM non_aff_tbl WHERE abalance <= $1 ORDER BY abalance DESC NULLS LAST LIMIT 20";
+        let same_col_sql =
+            "SELECT id, abalance FROM non_aff_tbl WHERE abalance <= $1 ORDER BY abalance DESC NULLS LAST LIMIT 20";
         for bound in [80_i32, -74_i32, -75_i32, -100_i32] {
             let expected_len = if bound < -75 { 0 } else { 20 };
             let emb = db.query_params(same_col_sql, &[Value::Int4(bound)]).unwrap();
@@ -977,10 +1011,7 @@ fn nl15_non_affine_unrelated_ddl_preserves_smfi_and_m5_embedded_and_wire() {
                 assert!(emb.iter().all(|r| to_i64(&r.values[1]) == Some(i64::from(bound))));
             }
         }
-        let stmt_same_col = client
-            .prepare(same_col_sql)
-            .await
-            .expect("prepare same-col Top-K");
+        let stmt_same_col = client.prepare(same_col_sql).await.expect("prepare same-col Top-K");
         let rows_sc = client
             .query(&stmt_same_col, &[&80_i32])
             .await

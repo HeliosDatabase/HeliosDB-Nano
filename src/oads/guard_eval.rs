@@ -74,11 +74,7 @@ pub fn evaluate_guards(
                 let count: u64 = comparison
                     .tables
                     .iter()
-                    .filter(|t| {
-                        table
-                            .as_deref()
-                            .is_none_or(|want| t.table.eq_ignore_ascii_case(want))
-                    })
+                    .filter(|t| table.as_deref().is_none_or(|want| t.table.eq_ignore_ascii_case(want)))
                     .map(|t| t.rows.len() as u64)
                     .sum();
                 if count <= *limit {
@@ -102,11 +98,13 @@ pub fn evaluate_guards(
                     .flat_map(|t| t.rows.iter())
                     .filter(|r| r.kind == BranchChangeKind::Delete)
                     .count() as u64;
-                let parent_total =
-                    count_table_rows_on_branch(db, &record.parent_branch, table, None)
-                        .unwrap_or(0);
+                let parent_total = count_table_rows_on_branch(db, &record.parent_branch, table, None).unwrap_or(0);
                 let ratio = if parent_total == 0 {
-                    if deleted > 0 { 1.0 } else { 0.0 }
+                    if deleted > 0 {
+                        1.0
+                    } else {
+                        0.0
+                    }
                 } else {
                     (deleted as f64) / (parent_total as f64)
                 };
@@ -142,8 +140,7 @@ pub fn evaluate_guards(
                 }
             }
             GuardKind::AssertInvariant { query_sql, .. } => {
-                let rows =
-                    run_guard_query(db, &record.branch_name, query_sql, in_txn, guard.timeout_ms)?;
+                let rows = run_guard_query(db, &record.branch_name, query_sql, in_txn, guard.timeout_ms)?;
                 let ok = extract_truthy(&rows);
                 let observed = rows
                     .first()

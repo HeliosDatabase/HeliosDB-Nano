@@ -3129,7 +3129,8 @@ impl<'a> BranchView<'a> {
                     .merge_failpoint_tick(super::branch_catalog::MergeFailSite::Materialize)?;
                 in_batch = 0;
                 if rate_limit_bytes_per_sec > 0 && bytes > 0 {
-                    let sleep_us = (bytes as u128).saturating_mul(1_000_000) / (rate_limit_bytes_per_sec as u128).max(1);
+                    let sleep_us =
+                        (bytes as u128).saturating_mul(1_000_000) / (rate_limit_bytes_per_sec as u128).max(1);
                     if sleep_us > 0 {
                         std::thread::sleep(std::time::Duration::from_micros(
                             u64::try_from(sleep_us.min(250_000)).unwrap_or(250_000),

@@ -7,19 +7,17 @@ use std::time::Instant;
 use super::core::canonical::{pk_merkle_root, sha256_hex};
 use super::core::error::OadsError;
 use super::core::spectx::{
-    BeginProposalSpec, DataPrManifest, GuardSeverity, InverseRowFingerprint, ProposalRecord,
-    ProposalState, RaceCandidateScore, RaceResult, SignMode,
+    BeginProposalSpec, DataPrManifest, GuardSeverity, InverseRowFingerprint, ProposalRecord, ProposalState,
+    RaceCandidateScore, RaceResult, SignMode,
 };
 use super::core::traits::OadsReceiptSigner;
 use super::guard_eval::evaluate_guards;
 use super::proposal_store::current_unix_ms;
 use super::OadsRuntime;
 use crate::session::IsolationLevel;
-use crate::storage::{
-    BranchOptions, BranchStorageMode, BRANCH_EXPIRES_AT_UNIX_MS, BRANCH_STORAGE_MODE,
-};
 use crate::storage::branch_diff::{self, BranchChangeKind};
 use crate::storage::dump::sql_text::quote_table_name;
+use crate::storage::{BranchOptions, BranchStorageMode, BRANCH_EXPIRES_AT_UNIX_MS, BRANCH_STORAGE_MODE};
 use crate::{EmbeddedDatabase, Value};
 
 /// Create a new proposal backed by an isolated `EPHEMERAL` (or requested mode) branch.
@@ -32,10 +30,7 @@ pub fn begin_proposal(
     let _ = runtime.proposal_store.sweep_expired_proposals(db);
     let proposal_id = format!("prop_{}", uuid::Uuid::new_v4().simple());
     let short_id: String = proposal_id.chars().take(13).collect();
-    let name = spec
-        .name
-        .clone()
-        .unwrap_or_else(|| short_id.clone());
+    let name = spec.name.clone().unwrap_or_else(|| short_id.clone());
 
     if let Some(existing) = runtime.proposal_store.get_by_id_or_name(&name) {
         if matches!(existing.state, ProposalState::Open | ProposalState::Proved) {
@@ -46,8 +41,7 @@ pub fn begin_proposal(
     }
 
     let branch_name = format!("spx_{short_id}");
-    let mode = BranchStorageMode::parse(&spec.storage_mode)
-        .unwrap_or(BranchStorageMode::Ephemeral);
+    let mode = BranchStorageMode::parse(&spec.storage_mode).unwrap_or(BranchStorageMode::Ephemeral);
     let mut metadata = std::collections::HashMap::new();
     metadata.insert(BRANCH_STORAGE_MODE.to_string(), mode.as_str().to_string());
     let now_ms = current_unix_ms();
@@ -70,15 +64,8 @@ pub fn begin_proposal(
         .create_branch(&branch_name, Some(&spec.parent), opts)
         .map_err(|e| OadsError::Internal(format!("create proposal branch failed: {e}")))?;
 
-    let base_scn = db
-        .storage
-        .snapshot_manager()
-        .current_transaction_id()
-        .saturating_sub(1);
-    let author = spec
-        .author
-        .clone()
-        .unwrap_or_else(|| current_actor_name(db));
+    let base_scn = db.storage.snapshot_manager().current_transaction_id().saturating_sub(1);
+    let author = spec.author.clone().unwrap_or_else(|| current_actor_name(db));
 
     let rec = ProposalRecord {
         proposal_id,
@@ -141,9 +128,7 @@ pub fn prove_proposal(
 
     let guards = runtime.proposal_store.list_guards();
     let verdicts = evaluate_guards(db, &rec, &guards, None, true)?;
-    let all_block_passed = verdicts
-        .iter()
-        .all(|v| v.passed || v.severity == GuardSeverity::Warn);
+    let all_block_passed = verdicts.iter().all(|v| v.passed || v.severity == GuardSeverity::Warn);
 
     let comparison = db
         .storage
@@ -188,11 +173,7 @@ pub fn prove_proposal(
     let commits = branch_commit_count(db, &rec.branch_name);
     let fingerprint = compute_state_fingerprint(&pk_root, &schema_json, commits);
 
-    let head_scn = db
-        .storage
-        .snapshot_manager()
-        .current_transaction_id()
-        .saturating_sub(1);
+    let head_scn = db.storage.snapshot_manager().current_transaction_id().saturating_sub(1);
     let mut manifest = DataPrManifest {
         spec_version: "0.1".to_string(),
         proposal_id: rec.proposal_id.clone(),
@@ -364,14 +345,10 @@ pub fn promote_proposal(
                 .unwrap_or_default();
             let matching_entry = patch_entries.iter().find(|p| {
                 p.table == tbl.table
-                    && p.primary_key_json
-                        == branch_diff::primary_key_json(&tbl.schema, img).unwrap_or_default()
+                    && p.primary_key_json == branch_diff::primary_key_json(&tbl.schema, img).unwrap_or_default()
             });
             if let Some(entry) = matching_entry {
-                let expected_post_json = row
-                    .source
-                    .as_ref()
-                    .map(|t| branch_diff::row_json(&tbl.schema, t));
+                let expected_post_json = row.source.as_ref().map(|t| branch_diff::row_json(&tbl.schema, t));
                 inverse_patch.push(InverseRowFingerprint {
                     table: tbl.table.clone(),
                     pk_where_sql: pk_where,
@@ -393,10 +370,7 @@ pub fn promote_proposal(
         for ch in &schema_changes {
             if let Err(e) = tx.execute(&ch.ddl_sql) {
                 let _ = tx.rollback();
-                return Err(OadsError::Internal(format!(
-                    "apply DDL '{}' failed: {e}",
-                    ch.ddl_sql
-                )));
+                return Err(OadsError::Internal(format!("apply DDL '{}' failed: {e}", ch.ddl_sql)));
             }
         }
         for entry in &patch_entries {
@@ -440,11 +414,7 @@ pub fn promote_proposal(
         return Err(e);
     }
 
-    let promoted_scn = db
-        .storage
-        .snapshot_manager()
-        .current_transaction_id()
-        .saturating_sub(1);
+    let promoted_scn = db.storage.snapshot_manager().current_transaction_id().saturating_sub(1);
     rec.promoted_scn = Some(promoted_scn);
     rec.inverse_patch = inverse_patch;
     rec.forward_ddl = schema_changes.into_iter().map(|c| c.ddl_sql).collect();
@@ -522,9 +492,7 @@ pub fn revert_proposal(
                 let schema = catalog
                     .get_table_schema(&fp.table)
                     .map_err(|e| OadsError::Internal(e.to_string()))?;
-                let actual_json = rows
-                    .first()
-                    .map(|t| branch_diff::row_json(&schema, t));
+                let actual_json = rows.first().map(|t| branch_diff::row_json(&schema, t));
                 if actual_json != fp.expected_post_json {
                     let _ = tx.rollback();
                     return Err(OadsError::MergeConflict(format!(
@@ -633,18 +601,19 @@ pub fn race_proposals(
                 scope.spawn(move || evaluate_race_candidate(db, runtime, &name, guards, score_sql, timeout_ms))
             })
             .collect();
-        handles
-            .into_iter()
-            .filter_map(|h| h.join().ok())
-            .collect()
+        handles.into_iter().filter_map(|h| h.join().ok()).collect()
     });
 
     candidates.sort_by(|a, b| match (a.passed, b.passed) {
         (true, false) => std::cmp::Ordering::Less,
         (false, true) => std::cmp::Ordering::Greater,
         _ => {
-            let sa = a.score.unwrap_or(if descending { f64::NEG_INFINITY } else { f64::INFINITY });
-            let sb = b.score.unwrap_or(if descending { f64::NEG_INFINITY } else { f64::INFINITY });
+            let sa = a
+                .score
+                .unwrap_or(if descending { f64::NEG_INFINITY } else { f64::INFINITY });
+            let sb = b
+                .score
+                .unwrap_or(if descending { f64::NEG_INFINITY } else { f64::INFINITY });
             let cmp = if descending {
                 sb.partial_cmp(&sa)
             } else {
@@ -718,9 +687,7 @@ fn evaluate_race_candidate(
             };
         }
     };
-    let block_ok = verdicts
-        .iter()
-        .all(|v| v.passed || v.severity == GuardSeverity::Warn);
+    let block_ok = verdicts.iter().all(|v| v.passed || v.severity == GuardSeverity::Warn);
     if !block_ok {
         return RaceCandidateScore {
             proposal: name.to_string(),
@@ -733,10 +700,7 @@ fn evaluate_race_candidate(
 
     match db.query_on_branch_with_timeout(&rec.branch_name, score_sql, timeout_ms) {
         Ok(rows) => {
-            let score = rows
-                .first()
-                .and_then(|r| r.values.first())
-                .and_then(value_to_f64);
+            let score = rows.first().and_then(|r| r.values.first()).and_then(value_to_f64);
             RaceCandidateScore {
                 proposal: name.to_string(),
                 passed: score.is_some(),
@@ -759,10 +723,7 @@ fn evaluate_race_candidate(
     }
 }
 
-pub fn require_proposal(
-    runtime: &OadsRuntime,
-    name_or_id: &str,
-) -> std::result::Result<ProposalRecord, OadsError> {
+pub fn require_proposal(runtime: &OadsRuntime, name_or_id: &str) -> std::result::Result<ProposalRecord, OadsError> {
     runtime
         .proposal_store
         .get_by_id_or_name(name_or_id)
@@ -819,14 +780,10 @@ fn branch_commit_count(db: &EmbeddedDatabase, branch_name: &str) -> u64 {
         .ok()
         .and_then(|meta| {
             let key = format!("{}{}", crate::storage::BRANCH_CNT_PREFIX, meta.branch_id);
-            db.storage
-                .get_raw_kv(key.as_bytes())
-                .ok()
-                .flatten()
-                .and_then(|b| {
-                    let arr: [u8; 8] = b.as_slice().try_into().ok()?;
-                    Some(u64::from_le_bytes(arr))
-                })
+            db.storage.get_raw_kv(key.as_bytes()).ok().flatten().and_then(|b| {
+                let arr: [u8; 8] = b.as_slice().try_into().ok()?;
+                Some(u64::from_le_bytes(arr))
+            })
         })
         .unwrap_or(0)
 }
@@ -836,10 +793,7 @@ fn compute_state_fingerprint(pk_root: &str, schema_json: &str, commits: u64) -> 
     sha256_hex(payload.as_bytes())
 }
 
-fn branch_state_fingerprint(
-    db: &EmbeddedDatabase,
-    rec: &ProposalRecord,
-) -> std::result::Result<String, OadsError> {
+fn branch_state_fingerprint(db: &EmbeddedDatabase, rec: &ProposalRecord) -> std::result::Result<String, OadsError> {
     let comparison = db
         .storage
         .compare_branches(&rec.branch_name, &rec.parent_branch, None)

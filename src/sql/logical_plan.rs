@@ -2579,10 +2579,7 @@ pub enum QuantizationType {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AlterBranchAction {
     /// Background (or synchronous with `wait = true`) full isolation of tables onto the branch.
-    Detach {
-        tables: Option<Vec<String>>,
-        wait: bool,
-    },
+    Detach { tables: Option<Vec<String>>, wait: bool },
     /// Online option/mode update (`ALTER BRANCH <name> SET (<k> = <v>, ...)`).
     Set(Vec<BranchOption>),
 }

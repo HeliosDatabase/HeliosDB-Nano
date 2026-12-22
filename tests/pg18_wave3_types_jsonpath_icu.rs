@@ -1,9 +1,4 @@
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
-)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 //! Wave 3 (`pg18-types` + `pg18-icu` + RFC-9535 `jsonpath`) pure-Rust tests.
 
 use heliosdb_nano::{DataType, EmbeddedDatabase, Value};
@@ -63,9 +58,7 @@ fn wave3_ranges_and_multiranges_canonicalization_ops_and_persistence() {
         )
         .unwrap();
 
-        let eq = db
-            .query("SELECT '[1,4]'::int4range = '[1,5)'::int4range", &[])
-            .unwrap();
+        let eq = db.query("SELECT '[1,4]'::int4range = '[1,5)'::int4range", &[]).unwrap();
         assert_eq!(eq[0].values[0], Value::Boolean(true));
 
         let ops = db
@@ -121,7 +114,10 @@ fn wave3_ranges_and_multiranges_canonicalization_ops_and_persistence() {
     // Reopen durable DB to verify prefix_decode / bincode Value::PgScalar tag 21 round-trip
     let reopened = EmbeddedDatabase::new(dir.path()).unwrap();
     let rows = reopened
-        .query("SELECT id, span::text, ms::text FROM reservations WHERE span @> 3 ORDER BY id", &[])
+        .query(
+            "SELECT id, span::text, ms::text FROM reservations WHERE span @> 3 ORDER BY id",
+            &[],
+        )
         .unwrap();
     assert_eq!(rows.len(), 1);
     assert_eq!(rows[0].values[0], Value::Int4(1));
@@ -218,8 +214,11 @@ fn wave3_jsonpath_rfc9535_subqueries_and_icu_collations() {
     assert!(db.query("SELECT '$.items[*].price'::jsonpath", &[]).is_ok());
     assert!(db.query("SELECT '$.['::jsonpath", &[]).is_err());
     assert_eq!(
-        db.query("SELECT pg_input_is_valid('$.a[*]', 'jsonpath'), pg_input_is_valid('$.[', 'jsonpath')", &[])
-            .unwrap()[0]
+        db.query(
+            "SELECT pg_input_is_valid('$.a[*]', 'jsonpath'), pg_input_is_valid('$.[', 'jsonpath')",
+            &[]
+        )
+        .unwrap()[0]
             .values,
         vec![Value::Boolean(true), Value::Boolean(false)]
     );
@@ -243,7 +242,8 @@ fn wave3_jsonpath_rfc9535_subqueries_and_icu_collations() {
     assert_eq!(jp[0].values[4], Value::String("10".to_string()));
 
     // General scalar subqueries in WHERE (`1 = (SELECT ...)` and `1 IN (SELECT ...)`) + 21000
-    db.execute("CREATE TABLE jt_src (id INT PRIMARY KEY, doc JSONB)").unwrap();
+    db.execute("CREATE TABLE jt_src (id INT PRIMARY KEY, doc JSONB)")
+        .unwrap();
     db.execute(r#"INSERT INTO jt_src VALUES (1, '{"tags":["alpha","beta"]}'), (2, '{"tags":["gamma"]}')"#)
         .unwrap();
     let eq_sub = db
@@ -251,20 +251,19 @@ fn wave3_jsonpath_rfc9535_subqueries_and_icu_collations() {
         .unwrap();
     assert_eq!(eq_sub.len(), 2);
     let in_sub = db
-        .query("SELECT id FROM jt_src WHERE id IN (SELECT id FROM jt_src WHERE id = 2)", &[])
+        .query(
+            "SELECT id FROM jt_src WHERE id IN (SELECT id FROM jt_src WHERE id = 2)",
+            &[],
+        )
         .unwrap();
     assert_eq!(in_sub.len(), 1);
     assert_eq!(in_sub[0].values[0], Value::Int4(2));
-    let multi_err = db
-        .query("SELECT (SELECT id FROM jt_src)", &[])
-        .unwrap_err();
+    let multi_err = db.query("SELECT (SELECT id FROM jt_src)", &[]).unwrap_err();
     assert_eq!(multi_err.raised_sqlstate(), Some("21000"));
 
     // pg18-icu collations
-    db.execute(
-        "CREATE COLLATION nd_ci (provider = icu, locale = 'en-u-ks-level1', deterministic = false)",
-    )
-    .unwrap();
+    db.execute("CREATE COLLATION nd_ci (provider = icu, locale = 'en-u-ks-level1', deterministic = false)")
+        .unwrap();
     let icu = db
         .query(
             "SELECT 'Apple' = 'apple' COLLATE \"C\", \
@@ -285,10 +284,7 @@ fn wave3_jsonpath_rfc9535_subqueries_and_icu_collations() {
 
     // Collation mismatch SQLSTATE 42P21
     let mismatch = db
-        .query(
-            "SELECT 'a' COLLATE \"C\" < 'b' COLLATE \"en-u-ks-level1\"",
-            &[],
-        )
+        .query("SELECT 'a' COLLATE \"C\" < 'b' COLLATE \"en-u-ks-level1\"", &[])
         .unwrap_err();
     assert_eq!(mismatch.raised_sqlstate(), Some("42P21"));
 }

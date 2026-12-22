@@ -1,9 +1,4 @@
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::indexing_slicing,
-    clippy::panic
-)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing, clippy::panic)]
 
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -20,9 +15,11 @@ impl TempTestDir {
         let nanos = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_or(0, |d| d.as_nanos());
-        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("target")
-            .join(format!("tmp_v520_{tag}_{}_{}", std::process::id(), nanos));
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("target").join(format!(
+            "tmp_v520_{tag}_{}_{}",
+            std::process::id(),
+            nanos
+        ));
         std::fs::create_dir_all(&dir).expect("create temp test dir");
         Self(dir)
     }
@@ -206,7 +203,10 @@ fn track2_bigint_widening_sst_sharding_and_zonemap_acid() {
         )
         .expect("first range scan (builds fval zone map)");
     let expected_range1_sum: i64 = (10_000..=19_999).map(|idx| (idx % 100) + 1).sum();
-    assert_eq!(range1[0].values, vec![Value::Int8(10_000), Value::Int8(expected_range1_sum)]);
+    assert_eq!(
+        range1[0].values,
+        vec![Value::Int8(10_000), Value::Int8(expected_range1_sum)]
+    );
 
     let range2 = db
         .query(
@@ -215,7 +215,10 @@ fn track2_bigint_widening_sst_sharding_and_zonemap_acid() {
         )
         .expect("second range query hits fval zone map");
     let expected_range2_sum: i64 = (30_000..34_000).map(|idx| (idx % 100) + 1).sum();
-    assert_eq!(range2[0].values, vec![Value::Int8(4_000), Value::Int8(expected_range2_sum)]);
+    assert_eq!(
+        range2[0].values,
+        vec![Value::Int8(4_000), Value::Int8(expected_range2_sum)]
+    );
 
     // 3. ACID / MVCC / Branch / DDL invalidation checks with result_cache=0
     db.execute("INSERT INTO shard_hi VALUES (2000001, 40000, 555);")
@@ -233,7 +236,10 @@ fn track2_bigint_widening_sst_sharding_and_zonemap_acid() {
     let after_upd = db
         .query("SELECT SUM(bal), MAX(bal) FROM shard_hi;", &[])
         .expect("after UPDATE");
-    assert_eq!(after_upd[0].values, vec![Value::Int8(expected_sum + 655), Value::Int8(655)]);
+    assert_eq!(
+        after_upd[0].values,
+        vec![Value::Int8(expected_sum + 655), Value::Int8(655)]
+    );
 
     db.execute("DELETE FROM shard_hi WHERE id = 2000001;")
         .expect("delete 1 row");
@@ -415,7 +421,9 @@ fn track3_simple_protocol_fast_path_parity() {
 
             // 2. Autocommit INSERT with NULL, escaped string literal, negative delta, CURRENT_TIMESTAMP / NOW(), public.
             client
-                .simple_query("INSERT INTO public.pgbench_history VALUES (1, 1, 1, (-42), CURRENT_TIMESTAMP, 'hello''world')")
+                .simple_query(
+                    "INSERT INTO public.pgbench_history VALUES (1, 1, 1, (-42), CURRENT_TIMESTAMP, 'hello''world')",
+                )
                 .await
                 .expect("autocommit insert #1");
             client
@@ -446,7 +454,9 @@ fn track3_simple_protocol_fast_path_parity() {
             .map(str::to_string);
             assert_eq!(in_txn_q_bal.as_deref(), Some("25"));
             client
-                .simple_query("INSERT INTO pgbench_history VALUES (3, NULL, 1, (-5), CURRENT_TIMESTAMP, 'in''txn, note')")
+                .simple_query(
+                    "INSERT INTO pgbench_history VALUES (3, NULL, 1, (-5), CURRENT_TIMESTAMP, 'in''txn, note')",
+                )
                 .await
                 .expect("in-txn INSERT with string+NULL+escaping");
             client.simple_query("COMMIT").await.expect("COMMIT");
@@ -538,10 +548,17 @@ fn track3_simple_protocol_fast_path_parity() {
         .query("SELECT id, note, tag FROM durable_hist ORDER BY id;", &[])
         .expect("query reopened hist");
     assert_eq!(hist.len(), 2);
-    assert_eq!(hist[0].values, vec![Value::Int4(1), Value::String("pg'bench".to_string()), Value::Null]);
+    assert_eq!(
+        hist[0].values,
+        vec![Value::Int4(1), Value::String("pg'bench".to_string()), Value::Null]
+    );
     assert_eq!(
         hist[1].values,
-        vec![Value::Int4(2), Value::String("second".to_string()), Value::String("ok".to_string())]
+        vec![
+            Value::Int4(2),
+            Value::String("second".to_string()),
+            Value::String("ok".to_string())
+        ]
     );
 }
 
@@ -638,7 +655,10 @@ fn track4_gucs_result_cache_and_durable_commit() {
             Some("alpha")
         );
         let after_off = wire_result_cache_stats();
-        assert_eq!(after_off.puts, before_off.puts, "off session must not populate wire cache");
+        assert_eq!(
+            after_off.puts, before_off.puts,
+            "off session must not populate wire cache"
+        );
 
         // Enable result_cache on this session -> populates L2 & serves hits to another opted-in session
         client.simple_query("SET result_cache = on").await.unwrap();
@@ -657,7 +677,10 @@ fn track4_gucs_result_cache_and_durable_commit() {
             Some("alpha")
         );
         let after_store = wire_result_cache_stats();
-        assert!(after_store.puts > before_on.puts, "expected wire cache put when result_cache=on");
+        assert!(
+            after_store.puts > before_on.puts,
+            "expected wire cache put when result_cache=on"
+        );
 
         let (client_b, conn_b) = connect().await;
         // Fresh session still sees server default off
@@ -677,7 +700,10 @@ fn track4_gucs_result_cache_and_durable_commit() {
             Some("alpha")
         );
         let after_hit = wire_result_cache_stats();
-        assert!(after_hit.hits > before_hit.hits, "expected L2 hit for opted-in session B");
+        assert!(
+            after_hit.hits > before_hit.hits,
+            "expected L2 hit for opted-in session B"
+        );
 
         // Turn off again -> no new puts or hits, RESET & DISCARD ALL restore server default (off)
         client.simple_query("SET result_cache = off").await.unwrap();
@@ -775,7 +801,10 @@ fn track2_pk_value_buckets_range_aggregates() {
 
     // Build PkValueBuckets for bal (col 2) & id (col 0)
     let full = db
-        .query("SELECT COUNT(*), COUNT(bal), SUM(bal), MIN(bal), MAX(bal) FROM pk_bkt_t;", &[])
+        .query(
+            "SELECT COUNT(*), COUNT(bal), SUM(bal), MIN(bal), MAX(bal) FROM pk_bkt_t;",
+            &[],
+        )
         .expect("full bal");
     let (fc, fn_, fs, fmin, fmax) = expected_stats(1, 40_000);
     assert_eq!(full[0].values[0], Value::Int8(fc));
@@ -790,7 +819,12 @@ fn track2_pk_value_buckets_range_aggregates() {
     let full_id_sum: i64 = (1..=40_000_i64).sum();
     assert_eq!(
         full_id[0].values,
-        vec![Value::Int8(40_000), Value::Int8(full_id_sum), Value::Int4(1), Value::Int4(40_000)]
+        vec![
+            Value::Int8(40_000),
+            Value::Int8(full_id_sum),
+            Value::Int4(1),
+            Value::Int4(40_000)
+        ]
     );
 
     // Wide non-boundary-aligned BETWEEN across interior buckets + boundary slices + NULLs
@@ -814,35 +848,52 @@ fn track2_pk_value_buckets_range_aggregates() {
 
     // Narrow single-bucket range (includes id=10000 where bal IS NULL)
     let narrow = db
-        .query("SELECT COUNT(*), COUNT(bal), SUM(bal) FROM pk_bkt_t WHERE id BETWEEN 9998 AND 10002;", &[])
+        .query(
+            "SELECT COUNT(*), COUNT(bal), SUM(bal) FROM pk_bkt_t WHERE id BETWEEN 9998 AND 10002;",
+            &[],
+        )
         .expect("narrow range");
     let (nc, nn, ns, _, _) = expected_stats(9998, 10002);
-    assert_eq!(narrow[0].values, vec![Value::Int8(nc), Value::Int8(nn), Value::Int8(ns)]);
+    assert_eq!(
+        narrow[0].values,
+        vec![Value::Int8(nc), Value::Int8(nn), Value::Int8(ns)]
+    );
 
     // Strict > / < inequality bounds
     let strict = db
-        .query("SELECT COUNT(*), SUM(bal) FROM pk_bkt_t WHERE id > 1000 AND id < 39000;", &[])
+        .query(
+            "SELECT COUNT(*), SUM(bal) FROM pk_bkt_t WHERE id > 1000 AND id < 39000;",
+            &[],
+        )
         .expect("strict range");
     let (sc, _, ss, _, _) = expected_stats(1001, 38999);
     assert_eq!(strict[0].values, vec![Value::Int8(sc), Value::Int8(ss)]);
 
     // Disjoint range -> empty
     let disjoint = db
-        .query("SELECT COUNT(*), SUM(bal), MIN(bal) FROM pk_bkt_t WHERE id BETWEEN 50000 AND 60000;", &[])
+        .query(
+            "SELECT COUNT(*), SUM(bal), MIN(bal) FROM pk_bkt_t WHERE id BETWEEN 50000 AND 60000;",
+            &[],
+        )
         .expect("disjoint range");
-    assert_eq!(
-        disjoint[0].values,
-        vec![Value::Int8(0), Value::Null, Value::Null]
-    );
+    assert_eq!(disjoint[0].values, vec![Value::Int8(0), Value::Null, Value::Null]);
 
     // Aggregate on col 0 with filter on col 0
     let id_range = db
-        .query("SELECT COUNT(*), SUM(id), MIN(id), MAX(id) FROM pk_bkt_t WHERE id BETWEEN 2345 AND 37654;", &[])
+        .query(
+            "SELECT COUNT(*), SUM(id), MIN(id), MAX(id) FROM pk_bkt_t WHERE id BETWEEN 2345 AND 37654;",
+            &[],
+        )
         .expect("id range");
     let id_sum: i64 = (2345..=37654_i64).sum();
     assert_eq!(
         id_range[0].values,
-        vec![Value::Int8(37654 - 2345 + 1), Value::Int8(id_sum), Value::Int4(2345), Value::Int4(37654)]
+        vec![
+            Value::Int8(37654 - 2345 + 1),
+            Value::Int8(id_sum),
+            Value::Int4(2345),
+            Value::Int4(37654)
+        ]
     );
 
     // Post-UPDATE / post-DELETE invalidation & branch isolation
@@ -851,7 +902,10 @@ fn track2_pk_value_buckets_range_aggregates() {
     db.execute("DELETE FROM pk_bkt_t WHERE id = 5002;")
         .expect("delete 5002");
     let after_mut = db
-        .query("SELECT COUNT(*), SUM(bal) FROM pk_bkt_t WHERE id BETWEEN 2345 AND 37654;", &[])
+        .query(
+            "SELECT COUNT(*), SUM(bal) FROM pk_bkt_t WHERE id BETWEEN 2345 AND 37654;",
+            &[],
+        )
         .expect("after mut");
     let expected_sum_after = ws + 1000 - ((5002 % 25) - 5);
     assert_eq!(
@@ -1025,7 +1079,12 @@ fn track5_transactional_copy_from_stdin_fast_path() {
         assert_eq!(reloaded, 2);
         client.simple_query("COMMIT").await.unwrap();
         assert_eq!(
-            first_simple_scalar(&client.simple_query("SELECT name FROM copy_pk_t WHERE id = 1").await.unwrap()),
+            first_simple_scalar(
+                &client
+                    .simple_query("SELECT name FROM copy_pk_t WHERE id = 1")
+                    .await
+                    .unwrap()
+            ),
             Some("reloaded")
         );
         assert_eq!(

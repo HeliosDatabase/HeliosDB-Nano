@@ -103,7 +103,9 @@ fn cluster_a_cursors_hold_and_intra_call_txn_control_embedded_and_wire() {
         END $$",
     )
     .unwrap();
-    let err = db.query("SELECT bad_fn_commit()", &[]).expect_err("fn COMMIT must fail");
+    let err = db
+        .query("SELECT bad_fn_commit()", &[])
+        .expect_err("fn COMMIT must fail");
     assert_eq!(sqlstate(&err).as_deref(), Some("2D000"), "{err}");
 
     db.execute(
@@ -233,18 +235,12 @@ fn cluster_b_instead_of_referencing_constraint_and_event_triggers() {
         END $$",
     )
     .unwrap();
-    db.execute(
-        "CREATE TRIGGER tr_v_ins INSTEAD OF INSERT ON v_pub FOR EACH ROW EXECUTE FUNCTION v_pub_ins()",
-    )
-    .unwrap();
-    db.execute(
-        "CREATE TRIGGER tr_v_upd INSTEAD OF UPDATE ON v_pub FOR EACH ROW EXECUTE FUNCTION v_pub_upd()",
-    )
-    .unwrap();
-    db.execute(
-        "CREATE TRIGGER tr_v_del INSTEAD OF DELETE ON v_pub FOR EACH ROW EXECUTE FUNCTION v_pub_del()",
-    )
-    .unwrap();
+    db.execute("CREATE TRIGGER tr_v_ins INSTEAD OF INSERT ON v_pub FOR EACH ROW EXECUTE FUNCTION v_pub_ins()")
+        .unwrap();
+    db.execute("CREATE TRIGGER tr_v_upd INSTEAD OF UPDATE ON v_pub FOR EACH ROW EXECUTE FUNCTION v_pub_upd()")
+        .unwrap();
+    db.execute("CREATE TRIGGER tr_v_del INSTEAD OF DELETE ON v_pub FOR EACH ROW EXECUTE FUNCTION v_pub_del()")
+        .unwrap();
 
     let (cnt, ret) = db
         .execute_returning("INSERT INTO v_pub VALUES (1, 'alice'), (-5, 'skip') RETURNING id, name")
@@ -253,9 +249,7 @@ fn cluster_b_instead_of_referencing_constraint_and_event_triggers() {
     assert_eq!(ret.len(), 1);
     assert_eq!(ret[0].values, vec![Value::Int4(1), Value::String("ALICE".to_string())]);
 
-    let upd_cnt = db
-        .execute("UPDATE v_pub SET name = 'bob' WHERE id = 1")
-        .unwrap();
+    let upd_cnt = db.execute("UPDATE v_pub SET name = 'bob' WHERE id = 1").unwrap();
     assert_eq!(upd_cnt, 1);
     assert_eq!(
         db.query("SELECT name FROM v_pub WHERE id = 1", &[]).unwrap()[0].values[0],
@@ -314,7 +308,8 @@ fn cluster_b_instead_of_referencing_constraint_and_event_triggers() {
 
     // 3. DEFERRABLE INITIALLY DEFERRED CONSTRAINT TRIGGER + SET CONSTRAINTS + ROLLBACK
     db.execute("CREATE TABLE ct_parent (id INT PRIMARY KEY)").unwrap();
-    db.execute("CREATE TABLE ct_child (id INT PRIMARY KEY, pid INT)").unwrap();
+    db.execute("CREATE TABLE ct_child (id INT PRIMARY KEY, pid INT)")
+        .unwrap();
     db.execute(
         "CREATE FUNCTION ct_check_fn() RETURNS TRIGGER LANGUAGE plpgsql AS $$
         DECLARE n INT;
@@ -366,10 +361,8 @@ fn cluster_b_instead_of_referencing_constraint_and_event_triggers() {
         "CREATE EVENT TRIGGER et_start ON ddl_command_start WHEN TAG IN ('CREATE TABLE') EXECUTE FUNCTION on_ddl_ev()",
     )
     .unwrap();
-    db.execute(
-        "CREATE EVENT TRIGGER et_drop ON sql_drop EXECUTE FUNCTION on_ddl_ev()",
-    )
-    .unwrap();
+    db.execute("CREATE EVENT TRIGGER et_drop ON sql_drop EXECUTE FUNCTION on_ddl_ev()")
+        .unwrap();
     db.execute(
         "CREATE EVENT TRIGGER et_end ON ddl_command_end WHEN TAG IN ('CREATE TABLE', 'DROP TABLE') EXECUTE FUNCTION on_ddl_ev()",
     )
@@ -394,7 +387,8 @@ fn cluster_b_instead_of_referencing_constraint_and_event_triggers() {
     );
 
     db.execute("ALTER EVENT TRIGGER et_start DISABLE").unwrap();
-    db.execute("ALTER EVENT TRIGGER et_end RENAME TO et_end_renamed").unwrap();
+    db.execute("ALTER EVENT TRIGGER et_end RENAME TO et_end_renamed")
+        .unwrap();
     db.execute("DELETE FROM ev_log").unwrap();
     db.execute("CREATE TABLE ev_tmp2 (id INT)").unwrap();
     let after_dis: Vec<(String, String)> = db
@@ -403,7 +397,10 @@ fn cluster_b_instead_of_referencing_constraint_and_event_triggers() {
         .into_iter()
         .map(|r| (val_str(&r.values[0]), val_str(&r.values[1])))
         .collect();
-    assert_eq!(after_dis, vec![("ddl_command_end".to_string(), "CREATE TABLE".to_string())]);
+    assert_eq!(
+        after_dis,
+        vec![("ddl_command_end".to_string(), "CREATE TABLE".to_string())]
+    );
     db.execute("DROP EVENT TRIGGER et_start").unwrap();
     db.execute("DROP EVENT TRIGGER et_drop").unwrap();
     db.execute("DROP EVENT TRIGGER et_end_renamed").unwrap();
@@ -433,14 +430,12 @@ fn cluster_c_where_current_of_and_engine_stacked_diagnostics() {
 
     db.execute("FETCH NEXT FROM sql_cur").unwrap();
     assert_eq!(
-        db.execute("UPDATE c_items SET qty = 111 WHERE CURRENT OF sql_cur").unwrap(),
+        db.execute("UPDATE c_items SET qty = 111 WHERE CURRENT OF sql_cur")
+            .unwrap(),
         1
     );
     db.execute("FETCH NEXT FROM sql_cur").unwrap();
-    assert_eq!(
-        db.execute("DELETE FROM c_items WHERE CURRENT OF sql_cur").unwrap(),
-        1
-    );
+    assert_eq!(db.execute("DELETE FROM c_items WHERE CURRENT OF sql_cur").unwrap(), 1);
     db.execute("CLOSE sql_cur").unwrap();
     db.execute("COMMIT").unwrap();
 
@@ -527,7 +522,10 @@ fn cluster_c_where_current_of_and_engine_stacked_diagnostics() {
     db.execute("CALL capture_diags()").unwrap();
 
     let diags = db
-        .query("SELECT case_name, st, tbl, col, con, dt FROM diag_out ORDER BY case_name", &[])
+        .query(
+            "SELECT case_name, st, tbl, col, con, dt FROM diag_out ORDER BY case_name",
+            &[],
+        )
         .unwrap();
     let by_case = |k: &str| diags.iter().find(|r| val_str(&r.values[0]) == k).unwrap().clone();
     let uq = by_case("unique");

@@ -753,7 +753,10 @@ fn unknown_nextval_and_setval_error_and_do_not_poison_later_start_with() {
         "failed nextval/setval must not create catalog sequence"
     );
     let seqs = db
-        .query(&format!("SELECT sequencename FROM pg_sequences WHERE sequencename = '{name}'"), &[])
+        .query(
+            &format!("SELECT sequencename FROM pg_sequences WHERE sequencename = '{name}'"),
+            &[],
+        )
         .unwrap();
     assert!(seqs.is_empty(), "pg_sequences must not list missing sequence: {seqs:?}");
 

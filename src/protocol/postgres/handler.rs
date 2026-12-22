@@ -6651,12 +6651,10 @@ where
                 Err(rows) => rows, // fall back to the generic SQL path
             }
         } else {
-            match self.database.copy_bulk_insert_in_session_txn_owned(
-                self.session_id,
-                &fast_table,
-                &copy.columns,
-                rows,
-            ) {
+            match self
+                .database
+                .copy_bulk_insert_in_session_txn_owned(self.session_id, &fast_table, &copy.columns, rows)
+            {
                 Ok(Ok(_)) => return Ok(Ok(total)),
                 Ok(Err(e)) => return Ok(Err(e)),
                 Err(rows) => rows,
@@ -7968,9 +7966,7 @@ where
             "BEGIN PROPOSAL".to_string()
         } else if starts_with_icase(trimmed, "PROVE PROPOSAL") {
             "PROVE PROPOSAL".to_string()
-        } else if starts_with_icase(trimmed, "PROMOTE PROPOSAL")
-            || starts_with_icase(trimmed, "COMMIT PROPOSAL")
-        {
+        } else if starts_with_icase(trimmed, "PROMOTE PROPOSAL") || starts_with_icase(trimmed, "COMMIT PROPOSAL") {
             "PROPOSAL COMMIT".to_string()
         } else if starts_with_icase(trimmed, "ABORT PROPOSAL")
             || starts_with_icase(trimmed, "ROLLBACK PROPOSAL")
@@ -7979,9 +7975,7 @@ where
             "ABORT PROPOSAL".to_string()
         } else if starts_with_icase(trimmed, "REVERT PROPOSAL") {
             "REVERT PROPOSAL".to_string()
-        } else if starts_with_icase(trimmed, "CREATE GUARD")
-            || starts_with_icase(trimmed, "CREATE OR REPLACE GUARD")
-        {
+        } else if starts_with_icase(trimmed, "CREATE GUARD") || starts_with_icase(trimmed, "CREATE OR REPLACE GUARD") {
             "CREATE GUARD".to_string()
         } else if starts_with_icase(trimmed, "DROP GUARD") {
             "DROP GUARD".to_string()
@@ -7994,10 +7988,7 @@ where
         } else if {
             #[cfg(feature = "oads")]
             {
-                let bare_commit = matches!(
-                    classify_transaction_control(trimmed),
-                    Some(TxnControl::Commit { .. })
-                );
+                let bare_commit = matches!(classify_transaction_control(trimmed), Some(TxnControl::Commit { .. }));
                 bare_commit
                     && self.database.oads_runtime.has_active_proposal_sessions()
                     && self
@@ -10580,10 +10571,7 @@ fn sqlstate_for_query_execution_message(message: &str) -> &'static str {
         return sqlstate::NUMERIC_VALUE_OUT_OF_RANGE; // 22003
     }
     if lower.starts_with("cannot cast '") {
-        if lower.contains("number too large")
-            || lower.contains("number too small")
-            || lower.contains("out of range")
-        {
+        if lower.contains("number too large") || lower.contains("number too small") || lower.contains("out of range") {
             return sqlstate::NUMERIC_VALUE_OUT_OF_RANGE; // 22003
         }
         if lower.contains(" to date") || lower.contains(" to time") || lower.contains(" to timestamp") {

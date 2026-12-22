@@ -2459,9 +2459,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
         // Spec R5.4 (P11): and for a session holding temp tables, whose bare names
         // resolve to its temp schema first. Planned here, with no session
         // installed, `INSERT INTO t` named the permanent `t` (or none at all).
-        if database.session_holds_temp_tables(session_id)
-            || database.session_null_ordering_is_legacy(session_id)
-        {
+        if database.session_holds_temp_tables(session_id) || database.session_null_ordering_is_legacy(session_id) {
             return None;
         }
         // Spec R5.6: and while the layout epochs it was built under are current; a
@@ -2489,7 +2487,12 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
     }
 
     fn pinned_plan_for(&mut self, statement: &PreparedStatement) -> Option<crate::PinnedPlan> {
-        Self::resolve_pinned_plan(&self.database, self.session_id, &mut self.prepared_statements, statement)
+        Self::resolve_pinned_plan(
+            &self.database,
+            self.session_id,
+            &mut self.prepared_statements,
+            statement,
+        )
     }
 
     /// W2.3: derive the Describe result schema for a plain row-returning query

@@ -1461,10 +1461,7 @@ impl DirectRedoLgwr {
     #[inline]
     pub fn fits_in_ring(&self, raw_batch_len: usize) -> bool {
         let max_ring_rec = self.ring.buf.len().saturating_sub(SECTOR_BYTES);
-        REC_HDR_BYTES
-            .saturating_add(raw_batch_len)
-            .next_multiple_of(SLOT_BYTES)
-            <= max_ring_rec
+        REC_HDR_BYTES.saturating_add(raw_batch_len).next_multiple_of(SLOT_BYTES) <= max_ring_rec
     }
 
     /// Prepare an oversized batch (`!fits_in_ring`) to bypass the fixed 16 MiB

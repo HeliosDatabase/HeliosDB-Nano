@@ -8,9 +8,9 @@ use std::time::Instant;
 use dashmap::DashMap;
 
 use super::core::branchgym::{
-    compute_grpo_advantages, CaptureSnapshotRequest, CaptureSnapshotResponse, ForkBatchRequest,
-    ForkBatchResponse, GymBatchRecord, ResetBranchRequest, ResetBranchResponse, RewardOutcome,
-    StepBatchRequest, StepBatchResponse, StepOutcome, VerifyBatchRequest, VerifyBatchResponse,
+    compute_grpo_advantages, CaptureSnapshotRequest, CaptureSnapshotResponse, ForkBatchRequest, ForkBatchResponse,
+    GymBatchRecord, ResetBranchRequest, ResetBranchResponse, RewardOutcome, StepBatchRequest, StepBatchResponse,
+    StepOutcome, VerifyBatchRequest, VerifyBatchResponse,
 };
 use super::core::canonical::sha256_hex;
 use super::core::error::{sqlstate_for_message, OadsError};
@@ -48,9 +48,7 @@ impl BranchGymCoordinator {
     ) -> Result<CaptureSnapshotResponse, OadsError> {
         let name = req.name.trim();
         if name.is_empty() {
-            return Err(OadsError::InvalidSyntax(
-                "snapshot name cannot be empty".into(),
-            ));
+            return Err(OadsError::InvalidSyntax("snapshot name cannot be empty".into()));
         }
         if req.branch != "main" && db.storage.resolve_active_branch(&req.branch).is_err() {
             return Err(OadsError::SnapshotNotFound(format!(
@@ -58,11 +56,7 @@ impl BranchGymCoordinator {
                 req.branch
             )));
         }
-        let scn = db
-            .storage
-            .snapshot_manager()
-            .current_transaction_id()
-            .saturating_sub(1);
+        let scn = db.storage.snapshot_manager().current_transaction_id().saturating_sub(1);
         let resp = CaptureSnapshotResponse {
             name: name.to_string(),
             branch: req.branch.clone(),
@@ -70,24 +64,20 @@ impl BranchGymCoordinator {
             captured_at_ms: current_unix_ms(),
         };
         let key = format!("{SNAP_PREFIX}{name}");
-        let encoded = serde_json::to_vec(&resp)
-            .map_err(|e| OadsError::Internal(format!("serialize gym snapshot: {e}")))?;
+        let encoded =
+            serde_json::to_vec(&resp).map_err(|e| OadsError::Internal(format!("serialize gym snapshot: {e}")))?;
         db.storage
             .put_raw_kv(key.as_bytes(), &encoded)
             .map_err(|e| OadsError::Internal(e.to_string()))?;
         Ok(resp)
     }
 
-    pub fn fork_batch(
-        &self,
-        db: &EmbeddedDatabase,
-        req: &ForkBatchRequest,
-    ) -> Result<ForkBatchResponse, OadsError> {
+    pub fn fork_batch(&self, db: &EmbeddedDatabase, req: &ForkBatchRequest) -> Result<ForkBatchResponse, OadsError> {
         if req.count == 0 {
             return Err(OadsError::InvalidSyntax("count must be >= 1".into()));
         }
-        let count_u32 = u32::try_from(req.count)
-            .map_err(|_| OadsError::InvalidSyntax("count exceeds u32::MAX".into()))?;
+        let count_u32 =
+            u32::try_from(req.count).map_err(|_| OadsError::InvalidSyntax("count exceeds u32::MAX".into()))?;
         let batch_id = req.batch_id.clone().unwrap_or_else(|| {
             let id = uuid::Uuid::new_v4().simple().to_string();
             let short: String = id.chars().take(10).collect();
@@ -96,14 +86,7 @@ impl BranchGymCoordinator {
         let start = Instant::now();
         let created = db
             .storage
-            .fork_ephemeral_batch(
-                &req.parent,
-                &batch_id,
-                count_u32,
-                req.ttl_ms,
-                None,
-                req.max_delta_bytes,
-            )
+            .fork_ephemeral_batch(&req.parent, &batch_id, count_u32, req.ttl_ms, None, req.max_delta_bytes)
             .map_err(|e| OadsError::Internal(format!("fork_ephemeral_batch failed: {e}")))?;
         let elapsed_ms = start.elapsed().as_secs_f64() * 1_000.0;
         let branches: Vec<String> = created.into_iter().map(|m| m.name).collect();
@@ -147,11 +130,7 @@ impl BranchGymCoordinator {
         })
     }
 
-    pub fn step_batch(
-        &self,
-        db: &EmbeddedDatabase,
-        req: &StepBatchRequest,
-    ) -> Result<StepBatchResponse, OadsError> {
+    pub fn step_batch(&self, db: &EmbeddedDatabase, req: &StepBatchRequest) -> Result<StepBatchResponse, OadsError> {
         let start = Instant::now();
         if req.steps.is_empty() {
             return Ok(StepBatchResponse {
@@ -173,10 +152,7 @@ impl BranchGymCoordinator {
                     })
                 })
                 .collect();
-            handles
-                .into_iter()
-                .flat_map(|h| h.join().unwrap_or_default())
-                .collect()
+            handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
         });
         // Preserve deterministic order matching req.steps (chunks preserve order).
         outcomes.shrink_to_fit();
@@ -227,10 +203,7 @@ impl BranchGymCoordinator {
                     })
                 })
                 .collect();
-            handles
-                .into_iter()
-                .flat_map(|h| h.join().unwrap_or_default())
-                .collect()
+            handles.into_iter().flat_map(|h| h.join().unwrap_or_default()).collect()
         });
 
         let rewards: Vec<f64> = outcomes.iter().map(|o| o.reward).collect();
@@ -266,15 +239,9 @@ impl BranchGymCoordinator {
         })
     }
 
-    pub fn destroy_batch(
-        &self,
-        db: &EmbeddedDatabase,
-        batch_id: &str,
-    ) -> Result<usize, OadsError> {
+    pub fn destroy_batch(&self, db: &EmbeddedDatabase, batch_id: &str) -> Result<usize, OadsError> {
         let Some((_, rec)) = self.batches.remove(batch_id) else {
-            return Err(OadsError::ProposalNotFound(format!(
-                "gym batch '{batch_id}' not found"
-            )));
+            return Err(OadsError::ProposalNotFound(format!("gym batch '{batch_id}' not found")));
         };
         let mut dropped = 0usize;
         for b in &rec.branches {
@@ -287,7 +254,11 @@ impl BranchGymCoordinator {
 
     pub fn list_batches(&self) -> Vec<GymBatchRecord> {
         let mut out: Vec<GymBatchRecord> = self.batches.iter().map(|e| e.value().clone()).collect();
-        out.sort_by(|a, b| a.created_at_ms.cmp(&b.created_at_ms).then_with(|| a.batch_id.cmp(&b.batch_id)));
+        out.sort_by(|a, b| {
+            a.created_at_ms
+                .cmp(&b.created_at_ms)
+                .then_with(|| a.batch_id.cmp(&b.batch_id))
+        });
         out
     }
 
@@ -448,15 +419,9 @@ fn run_single_verify(db: &EmbeddedDatabase, branch: &str, req: &VerifyBatchReque
                 elapsed_us: u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX),
             };
         }
-        scoped.set_guc(
-            "default_transaction_read_only",
-            crate::sql::SettingValue::Boolean(true),
-        );
+        scoped.set_guc("default_transaction_read_only", crate::sql::SettingValue::Boolean(true));
         if req.timeout_ms > 0 {
-            scoped.set_guc(
-                "statement_timeout",
-                crate::sql::SettingValue::Duration(req.timeout_ms),
-            );
+            scoped.set_guc("statement_timeout", crate::sql::SettingValue::Duration(req.timeout_ms));
         }
     }
 

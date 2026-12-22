@@ -602,11 +602,9 @@ pub(crate) fn coerce_literal_to_column_type(v: crate::Value, col_type: &crate::D
         DataType::Array(_) => matches!(v, Value::Array(_)).then_some(v),
         dt => match v {
             Value::PgScalar(ref sc) if sc.0.data_type() == *dt => Some(v),
-            Value::String(ref s) if dt.is_pg_scalar_type() => {
-                crate::pg_scalar::PgScalar::parse_for_data_type(dt, s)
-                    .ok()
-                    .map(|sc| Value::PgScalar(crate::pg_scalar::SharedPgScalar::new(sc)))
-            }
+            Value::String(ref s) if dt.is_pg_scalar_type() => crate::pg_scalar::PgScalar::parse_for_data_type(dt, s)
+                .ok()
+                .map(|sc| Value::PgScalar(crate::pg_scalar::SharedPgScalar::new(sc))),
             _ => None,
         },
     }
@@ -2069,10 +2067,7 @@ impl<'a> Executor<'a> {
         } else {
             !matches!(storage.cached_table_kind(table_name)?, crate::storage::TableKind::Table)
         };
-        if self.txn_forces_slow_reads_for_table(table_name)
-            || self.get_cte(table_name).is_some()
-            || not_plain_table
-        {
+        if self.txn_forces_slow_reads_for_table(table_name) || self.get_cte(table_name).is_some() || not_plain_table {
             return Ok(None);
         }
 
@@ -2307,9 +2302,8 @@ impl<'a> Executor<'a> {
             })
             && !art.index_has_key(&index_name, &[0u8]);
         let effective_nullable = sort_col_nullable && !null_key_absent;
-        let can_batch_row_fetch = self.transaction().is_none()
-            && !storage.is_branch_active()
-            && storage.key_manager_ref().is_none();
+        let can_batch_row_fetch =
+            self.transaction().is_none() && !storage.is_branch_active() && storage.key_manager_ref().is_none();
 
         if residual.is_none() && !effective_nullable && limit != usize::MAX {
             let row_ids = art.index_range_scan_row_ids_offset_limit(
@@ -4018,9 +4012,9 @@ impl<'a> Executor<'a> {
             | LogicalPlan::Sort { input, .. }
             | LogicalPlan::Limit { input, .. }
             | LogicalPlan::LockRows { input, .. } => Self::nested_level_names_outer(input, shadow, outer),
-            LogicalPlan::TableFunction { args, .. } => args
-                .iter()
-                .any(|a| Self::nested_expr_names_outer(a, shadow, outer)),
+            LogicalPlan::TableFunction { args, .. } => {
+                args.iter().any(|a| Self::nested_expr_names_outer(a, shadow, outer))
+            }
             _ => false,
         }
     }
@@ -8747,13 +8741,7 @@ fn handle_create_extension<'a>(
     name: &str,
     if_not_exists: bool,
 ) -> Result<Box<dyn PhysicalOperator>> {
-    crate::sql::pg_ddl_exec::install_pg_extension(
-        executor.storage_ref(),
-        name,
-        if_not_exists,
-        None,
-        None,
-    )?;
+    crate::sql::pg_ddl_exec::install_pg_extension(executor.storage_ref(), name, if_not_exists, None, None)?;
     Ok(Box::new(MaterializedOperator::new(
         vec![],
         Arc::new(Schema { columns: vec![] }),

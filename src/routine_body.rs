@@ -110,9 +110,7 @@ impl EmbeddedDatabase {
         let params = channel::take_params();
         let trimmed = body_sql.trim();
         if let Some(ctrl) = crate::sql::procedural::meta::classify_routine_txn_control(trimmed) {
-            if crate::sql::procedural::runtime::is_txn_control_forbidden()
-                || !self.rotate_active_call_txn(ctrl)?
-            {
+            if crate::sql::procedural::runtime::is_txn_control_forbidden() || !self.rotate_active_call_txn(ctrl)? {
                 return Err(Error::sql_state("2D000", "invalid transaction termination"));
             }
             channel::report(0, Vec::new());

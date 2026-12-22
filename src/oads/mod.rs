@@ -80,13 +80,8 @@ impl OadsRuntime {
             .bind_current_session_branch_for_oads(branch_name)
             .map_err(|e| OadsError::Internal(format!("bind proposal branch failed: {e}")))?;
         let pid = current_backend_pid_or_zero();
-        if self
-            .session_proposals
-            .insert(pid, proposal_name.to_string())
-            .is_none()
-        {
-            self.active_proposal_sessions
-                .fetch_add(1, Ordering::Release);
+        if self.session_proposals.insert(pid, proposal_name.to_string()).is_none() {
+            self.active_proposal_sessions.fetch_add(1, Ordering::Release);
         }
         Ok(())
     }
@@ -101,9 +96,7 @@ impl OadsRuntime {
             #[allow(deprecated)] // `try_update` needs Rust 1.95; the MSRV is 1.88
             let _ = self
                 .active_proposal_sessions
-                .fetch_update(Ordering::Release, Ordering::Relaxed, |n| {
-                    Some(n.saturating_sub(1))
-                });
+                .fetch_update(Ordering::Release, Ordering::Relaxed, |n| Some(n.saturating_sub(1)));
             let _ = db.storage.bind_current_session_branch_for_oads("main");
         }
     }
@@ -168,8 +161,7 @@ pub(crate) fn is_oads_sql_prefix(sql: &str) -> bool {
         || (w0.eq_ignore_ascii_case("SHOW")
             && (w1.eq_ignore_ascii_case("GUARDS")
                 || w1.eq_ignore_ascii_case("PROPOSALS")
-                || (w1.eq_ignore_ascii_case("GYM")
-                    && words.next().is_some_and(|w| w.eq_ignore_ascii_case("BATCHES")))))
+                || (w1.eq_ignore_ascii_case("GYM") && words.next().is_some_and(|w| w.eq_ignore_ascii_case("BATCHES")))))
         || (w0.eq_ignore_ascii_case("DIFF") && w1.eq_ignore_ascii_case("PROPOSAL"))
         || (w0.eq_ignore_ascii_case("PROVE") && w1.eq_ignore_ascii_case("PROPOSAL"))
         || ((w0.eq_ignore_ascii_case("PROMOTE") || w0.eq_ignore_ascii_case("COMMIT"))
@@ -187,23 +179,16 @@ pub(crate) fn is_oads_sql_prefix(sql: &str) -> bool {
 }
 
 fn current_backend_pid_or_zero() -> i32 {
-    crate::session_scoped_state_tls()
-        .map(|s| s.backend_pid())
-        .unwrap_or(0)
+    crate::session_scoped_state_tls().map(|s| s.backend_pid()).unwrap_or(0)
 }
 
-fn require_superuser_for_oads(
-    db: &EmbeddedDatabase,
-    action: &str,
-) -> std::result::Result<(), OadsError> {
+fn require_superuser_for_oads(db: &EmbeddedDatabase, action: &str) -> std::result::Result<(), OadsError> {
     let principal = crate::privileges::access::current_principal(&db.storage);
     let is_super = crate::privileges::catalog::snapshot(&db.storage)
         .map_err(|e| OadsError::Internal(e.to_string()))?
         .is_superuser(&principal);
     if !is_super {
-        return Err(OadsError::PermissionDenied(format!(
-            "only superuser may {action}"
-        )));
+        return Err(OadsError::PermissionDenied(format!("only superuser may {action}")));
     }
     Ok(())
 }
@@ -237,12 +222,7 @@ pub fn execute_gym_stmt(
                 },
             )?;
             Ok((
-                vec![
-                    "batch_id".into(),
-                    "parent".into(),
-                    "count".into(),
-                    "elapsed_ms".into(),
-                ],
+                vec!["batch_id".into(), "parent".into(), "count".into(), "elapsed_ms".into()],
                 vec![Tuple {
                     values: vec![
                         Value::String(resp.batch_id),
@@ -277,9 +257,7 @@ pub fn execute_gym_stmt(
                         Value::String(b.batch_id),
                         Value::String(b.parent),
                         Value::Int8(b.branches.len() as i64),
-                        b.max_delta_bytes
-                            .map(|m| Value::Int8(m as i64))
-                            .unwrap_or(Value::Null),
+                        b.max_delta_bytes.map(|m| Value::Int8(m as i64)).unwrap_or(Value::Null),
                     ],
                     row_id: None,
                     branch_id: None,
@@ -299,10 +277,7 @@ pub fn execute_gym_stmt(
 }
 
 /// Execute a parsed `SpecTxStmt` returning `(columns, rows)`.
-pub fn execute_spectx_stmt(
-    db: &EmbeddedDatabase,
-    stmt: &SpecTxStmt,
-) -> Result<(Vec<String>, Vec<Tuple>)> {
+pub fn execute_spectx_stmt(db: &EmbeddedDatabase, stmt: &SpecTxStmt) -> Result<(Vec<String>, Vec<Tuple>)> {
     let rt = &db.oads_runtime;
     match stmt {
         SpecTxStmt::BeginProposal(spec) => {
@@ -342,8 +317,7 @@ pub fn execute_spectx_stmt(
         }
         SpecTxStmt::DropGuard { name, if_exists } => {
             require_superuser_for_oads(db, "manage SpecTX guards")?;
-            rt.proposal_store
-                .drop_guard(&db.storage, name, *if_exists)?;
+            rt.proposal_store.drop_guard(&db.storage, name, *if_exists)?;
             Ok((vec![], vec![]))
         }
         SpecTxStmt::ShowGuards => {
@@ -409,9 +383,7 @@ pub fn execute_spectx_stmt(
             let patches = db
                 .storage
                 .generate_branch_patch(&rec.branch_name, &rec.parent_branch, None)?;
-            let conflicts = db
-                .storage
-                .branch_conflicts(&rec.branch_name, &rec.parent_branch)?;
+            let conflicts = db.storage.branch_conflicts(&rec.branch_name, &rec.parent_branch)?;
             let cols = vec![
                 "proposal".into(),
                 "schema_changes".into(),
@@ -455,10 +427,7 @@ pub fn execute_spectx_stmt(
                 vec![Tuple {
                     values: vec![
                         Value::String(manifest.proposal_name),
-                        manifest
-                            .manifest_sha256
-                            .map(Value::String)
-                            .unwrap_or(Value::Null),
+                        manifest.manifest_sha256.map(Value::String).unwrap_or(Value::Null),
                         Value::String(manifest.signature_alg),
                         Value::Boolean(manifest.all_block_guards_passed),
                         Value::String(json),
@@ -490,9 +459,7 @@ pub fn execute_spectx_stmt(
                     values: vec![
                         Value::String(rec.name),
                         Value::String("promoted".into()),
-                        rec.promoted_scn
-                            .map(|s| Value::Int8(s as i64))
-                            .unwrap_or(Value::Null),
+                        rec.promoted_scn.map(|s| Value::Int8(s as i64)).unwrap_or(Value::Null),
                     ],
                     row_id: None,
                     branch_id: None,
@@ -503,10 +470,7 @@ pub fn execute_spectx_stmt(
             spectx_provider::abort_proposal(db, rt, name, *if_exists)?;
             Ok((vec![], vec![]))
         }
-        SpecTxStmt::RevertProposal {
-            name,
-            approval_token,
-        } => {
+        SpecTxStmt::RevertProposal { name, approval_token } => {
             let rec = spectx_provider::revert_proposal(db, rt, name, approval_token.as_deref())?;
             Ok((
                 vec!["proposal".into(), "state".into()],

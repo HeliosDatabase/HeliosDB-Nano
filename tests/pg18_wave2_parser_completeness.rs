@@ -1,9 +1,4 @@
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
-)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 //! Wave 2 (`pg18-parser`) pure-Rust PG 18 parser, expressions & DDL completeness tests.
 
 use heliosdb_nano::{EmbeddedDatabase, Value};
@@ -20,7 +15,8 @@ fn wave2_alter_type_enum_and_composite_shell_range_types() {
         .unwrap();
     db.execute("ALTER TYPE mood ADD VALUE 'ecstatic' IF NOT EXISTS").ok(); // alternative syntax sanity
     db.execute("ALTER TYPE mood ADD VALUE 'bored' BEFORE 'sad'").unwrap();
-    db.execute("INSERT INTO people VALUES (2, 'ecstatic'), (3, 'bored')").unwrap();
+    db.execute("INSERT INTO people VALUES (2, 'ecstatic'), (3, 'bored')")
+        .unwrap();
 
     // Existing row and CHECK constraint updated cleanly on RENAME VALUE
     db.execute("ALTER TYPE mood RENAME VALUE 'ok' TO 'fine'").unwrap();
@@ -33,14 +29,16 @@ fn wave2_alter_type_enum_and_composite_shell_range_types() {
     // Shell, base I/O, composite, range, and multi-name DROP TYPE
     db.execute("CREATE TYPE shell_u").unwrap();
     db.execute("CREATE TYPE float_r AS RANGE (SUBTYPE = float8)").unwrap();
-    db.execute("CREATE TYPE pair_t AS (x INT, label TEXT COLLATE \"C\")").unwrap();
+    db.execute("CREATE TYPE pair_t AS (x INT, label TEXT COLLATE \"C\")")
+        .unwrap();
     assert!(db.storage.catalog().get_user_type("shell_u").unwrap().is_some());
     assert!(db.storage.catalog().get_user_type("float_r").unwrap().is_some());
     assert!(db.storage.catalog().get_user_type("pair_t").unwrap().is_some());
 
     db.execute("DROP TYPE shell_u, float_r, pair_t CASCADE").unwrap();
     assert!(db.storage.catalog().get_user_type("shell_u").unwrap().is_none());
-    db.execute("DROP TYPE IF EXISTS shell_u, no_such_type RESTRICT").unwrap();
+    db.execute("DROP TYPE IF EXISTS shell_u, no_such_type RESTRICT")
+        .unwrap();
 }
 
 #[test]
@@ -49,7 +47,8 @@ fn wave2_domains_enforce_default_notnull_and_check_across_tables_and_casts() {
 
     db.execute("CREATE DOMAIN pos_qty AS INT DEFAULT 1 NOT NULL CHECK (VALUE > 0 AND VALUE <= 100)")
         .unwrap();
-    db.execute("CREATE TABLE orders (id INT PRIMARY KEY, qty pos_qty)").unwrap();
+    db.execute("CREATE TABLE orders (id INT PRIMARY KEY, qty pos_qty)")
+        .unwrap();
 
     // Domain DEFAULT kicks in on omitted column
     db.execute("INSERT INTO orders (id) VALUES (1)").unwrap();
@@ -63,7 +62,10 @@ fn wave2_domains_enforce_default_notnull_and_check_across_tables_and_casts() {
     db.execute("INSERT INTO orders VALUES (2, 42)").unwrap();
 
     // Domain enforcement inside expression CAST
-    assert_eq!(db.query("SELECT 50::pos_qty", &[]).unwrap()[0].values[0], Value::Int4(50));
+    assert_eq!(
+        db.query("SELECT 50::pos_qty", &[]).unwrap()[0].values[0],
+        Value::Int4(50)
+    );
     let neg_err = db.query("SELECT (-3)::pos_qty", &[]).unwrap_err();
     assert_eq!(neg_err.raised_sqlstate(), Some("23514"));
     let null_err = db.query("SELECT NULL::pos_qty", &[]).unwrap_err();
@@ -82,7 +84,8 @@ fn wave2_domains_enforce_default_notnull_and_check_across_tables_and_casts() {
 fn wave2_rules_statistics_publications_collations_lock_cluster_and_alter_table() {
     let db = EmbeddedDatabase::new_in_memory().unwrap();
 
-    db.execute("CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT COLLATE \"C\")").unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, a INT, b TEXT COLLATE \"C\")")
+        .unwrap();
     db.execute("CREATE INDEX t_a_idx ON t (a)").unwrap();
     db.execute("CREATE RULE r_t AS ON INSERT TO t WHERE NEW.a < 0 DO INSTEAD NOTHING")
         .unwrap();
@@ -101,7 +104,12 @@ fn wave2_rules_statistics_publications_collations_lock_cluster_and_alter_table()
     let catalog = db.storage.catalog();
     assert_eq!(catalog.get_rule("t", "r_t").unwrap().unwrap().enabled, 'A');
     assert_eq!(catalog.get_statistics("s_t").unwrap().unwrap().target, Some(200));
-    assert!(catalog.get_publication("p_all").unwrap().unwrap().tables.contains(&"t".to_string()));
+    assert!(catalog
+        .get_publication("p_all")
+        .unwrap()
+        .unwrap()
+        .tables
+        .contains(&"t".to_string()));
     assert!(catalog.get_collation("custom_c").unwrap().is_some());
     assert_eq!(
         catalog.get_table_options("t").unwrap().clustered_index.as_deref(),
@@ -125,7 +133,10 @@ fn wave2_pg_expressions_at_time_zone_overlay_position_is_json_custom_ops_and_col
 
     // AT TIME ZONE
     let r1 = db
-        .query("SELECT TIMESTAMPTZ '2026-01-15 12:00:00+00' AT TIME ZONE 'America/New_York'", &[])
+        .query(
+            "SELECT TIMESTAMPTZ '2026-01-15 12:00:00+00' AT TIME ZONE 'America/New_York'",
+            &[],
+        )
         .unwrap();
     let s1 = match &r1[0].values[0] {
         Value::Timestamp(dt) => dt.format("%Y-%m-%d %H:%M:%S").to_string(),

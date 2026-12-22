@@ -115,7 +115,11 @@ pub fn routine_names(storage: &StorageEngine) -> Result<HashSet<String>> {
     let mut names = HashSet::new();
     for prefix in ["meta:function:", "meta:procedure:"] {
         for (name, _) in storage.meta_blobs_with_prefix(prefix)? {
-            let base = name.split_once("@@").map(|(b, _)| b).unwrap_or(&name).to_ascii_lowercase();
+            let base = name
+                .split_once("@@")
+                .map(|(b, _)| b)
+                .unwrap_or(&name)
+                .to_ascii_lowercase();
             names.insert(base.clone());
             if let Some((_, bare)) = base.rsplit_once('.') {
                 names.insert(bare.to_string());

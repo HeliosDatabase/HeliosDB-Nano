@@ -6338,11 +6338,7 @@ impl EmbeddedDatabase {
     /// Both are one atomic load on the common (main, no tenant) path.
     #[inline]
     fn result_cache_bypassed(&self) -> bool {
-        let session_rc = SESSION_SCOPED_STATE.with(|c| {
-            c.borrow()
-                .as_ref()
-                .and_then(|s| s.result_cache_override())
-        });
+        let session_rc = SESSION_SCOPED_STATE.with(|c| c.borrow().as_ref().and_then(|s| s.result_cache_override()));
         let cache_disabled = match session_rc {
             Some(false) => true,
             Some(true) => false,
@@ -9276,9 +9272,7 @@ impl EmbeddedDatabase {
                 }
             });
         let meta = proc_and_meta.map(|(_, m)| m).unwrap_or_default();
-        let rotator = should_rotate
-            .then(|| self.enter_call_txn_rotator())
-            .transpose()?;
+        let rotator = should_rotate.then(|| self.enter_call_txn_rotator()).transpose()?;
 
         let max_depth = self.config.session.udf_max_call_depth;
         let call_res = sql::udf_bridge::with_procedure_depth(name, max_depth, || {
@@ -9358,9 +9352,7 @@ impl EmbeddedDatabase {
             && !sql::procedural::runtime::is_txn_control_forbidden()
             && !self.has_active_call_txn()
             && sql::procedural::meta::block_may_perform_txn_control(&block);
-        let rotator = should_rotate
-            .then(|| self.enter_call_txn_rotator())
-            .transpose()?;
+        let rotator = should_rotate.then(|| self.enter_call_txn_rotator()).transpose()?;
         let sql_executor = |body_sql: &str| self.execute_routine_body_in_transaction(body_sql, txn);
         let res = self.function_registry.execute_anonymous_block(&block, sql_executor);
         match (res, rotator) {
@@ -9498,10 +9490,7 @@ impl EmbeddedDatabase {
         })
     }
 
-    pub(crate) fn rotate_active_call_txn(
-        &self,
-        ctrl: sql::procedural::meta::RoutineTxnControl,
-    ) -> Result<bool> {
+    pub(crate) fn rotate_active_call_txn(&self, ctrl: sql::procedural::meta::RoutineTxnControl) -> Result<bool> {
         let engine_id = self.storage.instance_id();
         let current = ACTIVE_CALL_TXN.with(|slot| {
             let mut guard = slot.borrow_mut();
@@ -9530,11 +9519,7 @@ impl EmbeddedDatabase {
         f: impl FnOnce(&storage::Transaction) -> Result<T>,
     ) -> Result<T> {
         let engine_id = self.storage.instance_id();
-        let matches = ACTIVE_CALL_TXN.with(|slot| {
-            slot.borrow()
-                .as_ref()
-                .is_some_and(|a| a.engine_id == engine_id)
-        });
+        let matches = ACTIVE_CALL_TXN.with(|slot| slot.borrow().as_ref().is_some_and(|a| a.engine_id == engine_id));
         if !matches {
             return f(fallback);
         }
@@ -9732,9 +9717,7 @@ impl EmbeddedDatabase {
     fn format_copy_value(v: &Value, csv: bool, delimiter: char, quote: char, null_str: &str) -> String {
         let raw = match v {
             Value::Null => return null_str.to_string(),
-            Value::Boolean(b) => {
-                if *b { "t" } else { "f" }.to_string()
-            }
+            Value::Boolean(b) => if *b { "t" } else { "f" }.to_string(),
             Value::String(s) | Value::Json(s) | Value::Numeric(s) => s.clone(),
             Value::Uuid(u) => u.to_string(),
             Value::Date(d) => d.format("%Y-%m-%d").to_string(),
@@ -9777,11 +9760,7 @@ impl EmbeddedDatabase {
         }
     }
 
-    fn execute_copy_file_plan(
-        &self,
-        plan: &sql::LogicalPlan,
-        txn: Option<&storage::Transaction>,
-    ) -> Result<u64> {
+    fn execute_copy_file_plan(&self, plan: &sql::LogicalPlan, txn: Option<&storage::Transaction>) -> Result<u64> {
         let sql::LogicalPlan::CopyFile {
             table_name,
             columns,
@@ -10248,7 +10227,14 @@ impl EmbeddedDatabase {
                 name: storage_key.clone(),
             });
         }
-        self.commit_routine_ddl(edit, Self::FUNCTION_META_PREFIX, &storage_key, before, Default::default(), ddl)
+        self.commit_routine_ddl(
+            edit,
+            Self::FUNCTION_META_PREFIX,
+            &storage_key,
+            before,
+            Default::default(),
+            ddl,
+        )
     }
 
     fn execute_drop_procedure_plan(&self, name: &str, if_exists: bool) -> Result<u64> {
@@ -10262,7 +10248,14 @@ impl EmbeddedDatabase {
                 name: storage_key.clone(),
             });
         }
-        self.commit_routine_ddl(edit, Self::PROCEDURE_META_PREFIX, &storage_key, before, Default::default(), ddl)
+        self.commit_routine_ddl(
+            edit,
+            Self::PROCEDURE_META_PREFIX,
+            &storage_key,
+            before,
+            Default::default(),
+            ddl,
+        )
     }
 
     // ---- Trigger DDL, shared by BOTH executor families ----
@@ -11295,10 +11288,7 @@ impl EmbeddedDatabase {
                 }
             }
         };
-        Ok(Some((
-            affected,
-            returning.map(|(_, rows)| rows).unwrap_or_default(),
-        )))
+        Ok(Some((affected, returning.map(|(_, rows)| rows).unwrap_or_default())))
     }
 
     /// Open-time trigger installation. Chained after `install_routine_runtime`
@@ -12479,11 +12469,8 @@ impl EmbeddedDatabase {
                                         .unwrap_or(cleaned)
                                         .to_ascii_lowercase()
                                 });
-                                if sql::procedural::srf::resolve_composite_or_relation_columns(
-                                    &self.storage,
-                                    &lookup,
-                                )
-                                .is_some()
+                                if sql::procedural::srf::resolve_composite_or_relation_columns(&self.storage, &lookup)
+                                    .is_some()
                                 {
                                     let col_norm = if col_def.name.quote_style.is_some() {
                                         col_def.name.value.clone()
@@ -13109,7 +13096,8 @@ impl EmbeddedDatabase {
         if let Some(count) = self.partition_text_statement(&plan, txn, !skip_fast_paths)? {
             return Ok(count);
         }
-        if let Some((count, _)) = crate::inherits_rules_exec::handle_inherits_or_rules_dml(self, &plan, &[], Some(txn))? {
+        if let Some((count, _)) = crate::inherits_rules_exec::handle_inherits_or_rules_dml(self, &plan, &[], Some(txn))?
+        {
             return Ok(count);
         }
         if let Some((count, _)) = self.try_handle_view_instead_of_dml(&plan, &[], Some(txn))? {
@@ -17915,11 +17903,7 @@ impl EmbeddedDatabase {
         if !Self::fast_insert_batch_can_use_direct_write(&spec.schema) {
             return Err(rows);
         }
-        if spec
-            .constraints
-            .as_deref()
-            .is_some_and(|c| !c.foreign_keys.is_empty())
-        {
+        if spec.constraints.as_deref().is_some_and(|c| !c.foreign_keys.is_empty()) {
             return Err(rows);
         }
         let has_uniqueness_checks = spec.schema.columns.iter().any(|c| c.primary_key || c.unique)
@@ -17966,8 +17950,16 @@ impl EmbeddedDatabase {
 
         if tuples.len() >= storage::sst_bulk_copy::SST_BULK_COPY_MIN_ROWS
             && !has_uniqueness_checks
-            && self.storage.art_indexes().list_table_indexes(&spec.table_name).is_empty()
-            && !spec.schema.columns.iter().any(|c| c.storage_mode != ColumnStorageMode::Default)
+            && self
+                .storage
+                .art_indexes()
+                .list_table_indexes(&spec.table_name)
+                .is_empty()
+            && !spec
+                .schema
+                .columns
+                .iter()
+                .any(|c| c.storage_mode != ColumnStorageMode::Default)
             && self.storage.key_manager_ref().is_none()
             && !self.storage.is_branch_active()
             && !self.storage.commit_bus().has_table_subscribers(&spec.table_name)
@@ -25283,8 +25275,8 @@ impl EmbeddedDatabase {
     /// Parse SQL with caching. Returns (statement, was_cached).
     pub(crate) fn parse_cached(&self, sql: &str) -> Result<(sqlparser::ast::Statement, bool)> {
         let cache_key: std::borrow::Cow<'_, str> = if sql.as_bytes().contains(&b'?') {
-            let preserve_q = sql::params::sql_dialect_is_postgres()
-                && !sql::sqlite_compat::embedded_positional_params_active();
+            let preserve_q =
+                sql::params::sql_dialect_is_postgres() && !sql::sqlite_compat::embedded_positional_params_active();
             std::borrow::Cow::Owned(format!("__pgq{}:{}", u8::from(preserve_q), sql))
         } else {
             std::borrow::Cow::Borrowed(sql)
@@ -25695,9 +25687,7 @@ impl EmbeddedDatabase {
             }
         }
         let trimmed_raw = sql.trim_start();
-        if !trimmed_raw.starts_with("--")
-            && !trimmed_raw.starts_with("/*")
-            && !starts_with_icase(trimmed_raw, "ALTER")
+        if !trimmed_raw.starts_with("--") && !trimmed_raw.starts_with("/*") && !starts_with_icase(trimmed_raw, "ALTER")
         {
             return Ok(None);
         }
@@ -25862,8 +25852,7 @@ impl EmbeddedDatabase {
                 _ => String::new(),
             }
         };
-        let (action, _kind, raw_old, arg3, if_exists_flag) =
-            (text(0), text(1), text(2), text(3), text(4));
+        let (action, _kind, raw_old, arg3, if_exists_flag) = (text(0), text(1), text(2), text(3), text(4));
         let if_exists = if_exists_flag == "1";
 
         let resolve_old_key = |raw: &str| -> Option<String> {
@@ -25923,7 +25912,9 @@ impl EmbeddedDatabase {
             _ => return Err(Error::internal(format!("unknown routine admin action: {action}"))),
         };
 
-        let moved = self.function_registry.collect_and_rename_function_keys(&old_key, &new_name)?;
+        let moved = self
+            .function_registry
+            .collect_and_rename_function_keys(&old_key, &new_name)?;
         if moved.is_empty() {
             if if_exists {
                 return Ok(0);
@@ -26163,7 +26154,10 @@ impl EmbeddedDatabase {
         }
         if self.partition_is_parent(table_name)
             || self.storage.has_uncommitted_writes_for_table(table_name)
-            || !matches!(self.storage.cached_table_kind(table_name), Ok(storage::TableKind::Table))
+            || !matches!(
+                self.storage.cached_table_kind(table_name),
+                Ok(storage::TableKind::Table)
+            )
         {
             return Ok(None);
         }
@@ -26216,8 +26210,13 @@ impl EmbeddedDatabase {
 
         let mut same_col_bounds: Option<(Option<(Vec<u8>, bool)>, Option<(Vec<u8>, bool)>, String)> = None;
         if let Some(pred) = filter_pred {
-            let Some(range_spec) =
-                sql::executor::scan::exact_indexed_range_for_topk(&self.storage, table_name, scan_schema.as_ref(), pred, params)?
+            let Some(range_spec) = sql::executor::scan::exact_indexed_range_for_topk(
+                &self.storage,
+                table_name,
+                scan_schema.as_ref(),
+                pred,
+                params,
+            )?
             else {
                 return Ok(None);
             };
@@ -26275,7 +26274,8 @@ impl EmbeddedDatabase {
                 let Some(index_name) = art.find_column_index(table_name, &sort_col.name) else {
                     return Ok(None);
                 };
-                let (Some(entry_count), Some(pk_len)) = (art.index_entry_count(&index_name), art.pk_index_len(table_name))
+                let (Some(entry_count), Some(pk_len)) =
+                    (art.index_entry_count(&index_name), art.pk_index_len(table_name))
                 else {
                     return Ok(None);
                 };
@@ -26324,9 +26324,13 @@ impl EmbeddedDatabase {
             0,
             eff_limit,
         );
-        let batch_tuples =
-            self.storage
-                .get_rows_by_ids_projected_batch(table_name, &row_ids, scan_schema.as_ref(), decode_cols, None)?;
+        let batch_tuples = self.storage.get_rows_by_ids_projected_batch(
+            table_name,
+            &row_ids,
+            scan_schema.as_ref(),
+            decode_cols,
+            None,
+        )?;
         if batch_tuples.len() != row_ids.len() || batch_tuples.iter().any(Option::is_none) {
             return Ok(None);
         }
@@ -26426,7 +26430,8 @@ impl EmbeddedDatabase {
                 Self::resolve_static_or_param_usize(*offset, *offset_param, params),
             ) {
                 if (1..=Self::BOUNDED_TOPK_READ_ROWS).contains(&eff_limit) && eff_offset == 0 {
-                    return self.plan_is_bounded_topk_read(input, params) || self.plan_is_bounded_smfi_limit_read(input);
+                    return self.plan_is_bounded_topk_read(input, params)
+                        || self.plan_is_bounded_smfi_limit_read(input);
                 }
             }
             return false;
@@ -27194,7 +27199,10 @@ impl EmbeddedDatabase {
         let _scoped = SessionScopedStateGuard::install_if_absent(&self.embedded_scoped);
         let _embedded_q = (!params.is_empty()
             && !crate::session_scoped_state_tls().is_some_and(|s| s.is_postgres_wire())
-            && !sql.as_bytes().windows(2).any(|w| w[0] == b'$' && w[1].is_ascii_digit() && w[1] != b'0'))
+            && !sql
+                .as_bytes()
+                .windows(2)
+                .any(|w| w[0] == b'$' && w[1].is_ascii_digit() && w[1] != b'0'))
         .then(|| sql::sqlite_compat::enter_embedded_positional_params(true));
         // Privileges: checked here, before any fast path or cache answers.
         self.privilege_precheck(sql)?;
@@ -27355,7 +27363,10 @@ impl EmbeddedDatabase {
         let _embedded_q = (!rows.is_empty()
             && !rows[0].is_empty()
             && !crate::session_scoped_state_tls().is_some_and(|s| s.is_postgres_wire())
-            && !sql.as_bytes().windows(2).any(|w| w[0] == b'$' && w[1].is_ascii_digit() && w[1] != b'0'))
+            && !sql
+                .as_bytes()
+                .windows(2)
+                .any(|w| w[0] == b'$' && w[1].is_ascii_digit() && w[1] != b'0'))
         .then(|| sql::sqlite_compat::enter_embedded_positional_params(true));
         // Privileges: checked here, before any fast path or cache answers.
         self.privilege_precheck(sql)?;
@@ -27493,7 +27504,10 @@ impl EmbeddedDatabase {
         let _scoped = SessionScopedStateGuard::install_if_absent(&self.embedded_scoped);
         let _embedded_q = (!params.is_empty()
             && !crate::session_scoped_state_tls().is_some_and(|s| s.is_postgres_wire())
-            && !sql.as_bytes().windows(2).any(|w| w[0] == b'$' && w[1].is_ascii_digit() && w[1] != b'0'))
+            && !sql
+                .as_bytes()
+                .windows(2)
+                .any(|w| w[0] == b'$' && w[1].is_ascii_digit() && w[1] != b'0'))
         .then(|| sql::sqlite_compat::enter_embedded_positional_params(true));
         // Privileges: checked here, before any fast path or cache answers.
         self.privilege_precheck(sql)?;
@@ -27793,11 +27807,7 @@ impl EmbeddedDatabase {
         self.execute_plan_with_params_checked(plan, params, session_txn, original_sql, None)
     }
 
-    pub(crate) fn query_sql_in_active_txn(
-        &self,
-        sql: &str,
-        txn: Option<&storage::Transaction>,
-    ) -> Result<Vec<Tuple>> {
+    pub(crate) fn query_sql_in_active_txn(&self, sql: &str, txn: Option<&storage::Transaction>) -> Result<Vec<Tuple>> {
         let stmts = sql::Parser::new().parse(sql)?;
         let Some(stmt) = stmts.into_iter().next() else {
             return Ok(Vec::new());
@@ -27811,11 +27821,7 @@ impl EmbeddedDatabase {
         self.query_plan_with_params(&plan, &[], txn)
     }
 
-    pub(crate) fn execute_sql_in_active_txn(
-        &self,
-        sql: &str,
-        txn: Option<&storage::Transaction>,
-    ) -> Result<u64> {
+    pub(crate) fn execute_sql_in_active_txn(&self, sql: &str, txn: Option<&storage::Transaction>) -> Result<u64> {
         let stmts = sql::Parser::new().parse(sql)?;
         let mut total = 0_u64;
         for stmt in stmts {
@@ -38381,7 +38387,10 @@ impl EmbeddedDatabase {
         let _scoped = SessionScopedStateGuard::install_if_absent(&self.embedded_scoped);
         let _embedded_q = (!params.is_empty()
             && !crate::session_scoped_state_tls().is_some_and(|s| s.is_postgres_wire())
-            && !sql.as_bytes().windows(2).any(|w| w[0] == b'$' && w[1].is_ascii_digit() && w[1] != b'0'))
+            && !sql
+                .as_bytes()
+                .windows(2)
+                .any(|w| w[0] == b'$' && w[1].is_ascii_digit() && w[1] != b'0'))
         .then(|| sql::sqlite_compat::enter_embedded_positional_params(true));
         // Privileges: checked here, before any fast path or cache answers.
         self.privilege_precheck(sql)?;
@@ -38776,7 +38785,10 @@ impl EmbeddedDatabase {
         let _scoped = SessionScopedStateGuard::install_if_absent(&self.embedded_scoped);
         let _embedded_q = (!params.is_empty()
             && !crate::session_scoped_state_tls().is_some_and(|s| s.is_postgres_wire())
-            && !sql.as_bytes().windows(2).any(|w| w[0] == b'$' && w[1].is_ascii_digit() && w[1] != b'0'))
+            && !sql
+                .as_bytes()
+                .windows(2)
+                .any(|w| w[0] == b'$' && w[1].is_ascii_digit() && w[1] != b'0'))
         .then(|| sql::sqlite_compat::enter_embedded_positional_params(true));
         // Privileges: checked here, before any fast path or cache answers.
         self.privilege_precheck(sql)?;
@@ -39340,12 +39352,7 @@ impl EmbeddedDatabase {
     }
 
     #[cfg(feature = "oads")]
-    pub(crate) fn query_on_branch_with_timeout(
-        &self,
-        branch: &str,
-        sql: &str,
-        timeout_ms: u64,
-    ) -> Result<Vec<Tuple>> {
+    pub(crate) fn query_on_branch_with_timeout(&self, branch: &str, sql: &str, timeout_ms: u64) -> Result<Vec<Tuple>> {
         let role = match crate::privileges::access::current_principal(&self.storage) {
             crate::privileges::Principal::Role { name, operator: false } => Some(name),
             _ => None,
@@ -39383,10 +39390,7 @@ impl EmbeddedDatabase {
         &self,
         req: crate::oads::core::branchgym::ForkBatchRequest,
     ) -> Result<crate::oads::core::branchgym::ForkBatchResponse> {
-        self.oads_runtime
-            .gym
-            .fork_batch(self, &req)
-            .map_err(Error::from)
+        self.oads_runtime.gym.fork_batch(self, &req).map_err(Error::from)
     }
 
     #[cfg(feature = "oads")]
@@ -39394,10 +39398,7 @@ impl EmbeddedDatabase {
         &self,
         req: crate::oads::core::branchgym::StepBatchRequest,
     ) -> Result<crate::oads::core::branchgym::StepBatchResponse> {
-        self.oads_runtime
-            .gym
-            .step_batch(self, &req)
-            .map_err(Error::from)
+        self.oads_runtime.gym.step_batch(self, &req).map_err(Error::from)
     }
 
     #[cfg(feature = "oads")]
@@ -39405,10 +39406,7 @@ impl EmbeddedDatabase {
         &self,
         req: crate::oads::core::branchgym::VerifyBatchRequest,
     ) -> Result<crate::oads::core::branchgym::VerifyBatchResponse> {
-        self.oads_runtime
-            .gym
-            .verify_batch(self, &req)
-            .map_err(Error::from)
+        self.oads_runtime.gym.verify_batch(self, &req).map_err(Error::from)
     }
 
     #[cfg(feature = "oads")]
@@ -39431,17 +39429,11 @@ impl EmbeddedDatabase {
 
     #[cfg(feature = "oads")]
     pub fn gym_destroy_batch(&self, batch_id: &str) -> Result<usize> {
-        self.oads_runtime
-            .gym
-            .destroy_batch(self, batch_id)
-            .map_err(Error::from)
+        self.oads_runtime.gym.destroy_batch(self, batch_id).map_err(Error::from)
     }
 
     #[cfg(feature = "oads")]
-    fn try_handle_oads_statement_with_schema(
-        &self,
-        sql: &str,
-    ) -> Result<Option<(Vec<Tuple>, std::sync::Arc<Schema>)>> {
+    fn try_handle_oads_statement_with_schema(&self, sql: &str) -> Result<Option<(Vec<Tuple>, std::sync::Arc<Schema>)>> {
         let (cols, rows) = if let Some(stmt) = crate::oads::core::spectx::try_parse_spectx_sql(sql)? {
             if self.global_txn_visible() || storage::ddl_journal::current().is_some() {
                 return Err(Error::query_execution(format!(
@@ -39462,10 +39454,7 @@ impl EmbeddedDatabase {
             return Ok(None);
         };
         let schema = std::sync::Arc::new(Schema {
-            columns: cols
-                .into_iter()
-                .map(|name| Column::new(name, DataType::Text))
-                .collect(),
+            columns: cols.into_iter().map(|name| Column::new(name, DataType::Text)).collect(),
         });
         Ok(Some((rows, schema)))
     }

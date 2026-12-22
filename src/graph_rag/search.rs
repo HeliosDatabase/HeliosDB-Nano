@@ -114,9 +114,8 @@ pub fn graph_rag_search(db: &EmbeddedDatabase, opts: &GraphRagOptions) -> Result
     }
 
     // 1. Seed collection: substring (default), BM25, or Hybrid RRF.
-    let mut seed_sql = String::from(
-        "SELECT node_id, node_kind, title, text, source_ref, extra FROM _hdb_graph_nodes WHERE 1 = 1",
-    );
+    let mut seed_sql =
+        String::from("SELECT node_id, node_kind, title, text, source_ref, extra FROM _hdb_graph_nodes WHERE 1 = 1");
     if !opts.seed_kinds.is_empty() {
         seed_sql.push_str(" AND node_kind IN (");
         for (i, k) in opts.seed_kinds.iter().enumerate() {

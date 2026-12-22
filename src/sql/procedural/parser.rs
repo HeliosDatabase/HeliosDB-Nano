@@ -446,7 +446,8 @@ impl ProceduralParser {
         }
 
         // Parse data type (RECORD, %ROWTYPE, %TYPE, composite rowtype, or composite[])
-        let (data_type, rowtype_table, copied_type, composite_array_elem) = match self.parse_special_declaration_type() {
+        let (data_type, rowtype_table, copied_type, composite_array_elem) = match self.parse_special_declaration_type()
+        {
             Some((rowtype, copied)) => (None, rowtype, copied, None),
             None => match self.try_parse_data_type() {
                 Some(dt) => {

@@ -423,12 +423,15 @@ impl Catalog<'_> {
             .get_enum_labels(&norm)?
             .ok_or_else(|| Error::sql_state("42704", format!("type \"{norm}\" does not exist")))?;
 
-        let idx = labels.iter().position(|existing| existing == old_value).ok_or_else(|| {
-            Error::sql_state(
-                "22023",
-                format!("enum label \"{old_value}\" does not exist in type \"{norm}\""),
-            )
-        })?;
+        let idx = labels
+            .iter()
+            .position(|existing| existing == old_value)
+            .ok_or_else(|| {
+                Error::sql_state(
+                    "22023",
+                    format!("enum label \"{old_value}\" does not exist in type \"{norm}\""),
+                )
+            })?;
         if old_value != new_value && labels.iter().any(|existing| existing == new_value) {
             return Err(Error::sql_state(
                 "42710",
@@ -711,13 +714,16 @@ impl Catalog<'_> {
 }
 
 fn enum_in_list_matches(expr: &LogicalExpr, old_labels: &[String]) -> bool {
-    let LogicalExpr::InList { list, negated: false, .. } = expr else {
+    let LogicalExpr::InList {
+        list, negated: false, ..
+    } = expr
+    else {
         return false;
     };
     if list.len() != old_labels.len() {
         return false;
     }
-    list.iter().zip(old_labels.iter()).all(|(item, label)| {
-        matches!(item, LogicalExpr::Literal(Value::String(s)) if s == label)
-    })
+    list.iter()
+        .zip(old_labels.iter())
+        .all(|(item, label)| matches!(item, LogicalExpr::Literal(Value::String(s)) if s == label))
 }

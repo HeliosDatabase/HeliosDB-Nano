@@ -93,11 +93,7 @@ pub fn resolve_collation_spec(raw_name: &str) -> Result<CollationSpec> {
 
     if let Some(engine) = crate::sql::sequences::current_engine() {
         if let Ok(Some(def)) = engine.catalog().get_collation(&lower) {
-            let tag_src = def
-                .locale
-                .as_deref()
-                .or(def.lc_collate.as_deref())
-                .unwrap_or(&def.name);
+            let tag_src = def.locale.as_deref().or(def.lc_collate.as_deref()).unwrap_or(&def.name);
             let tag_lower = tag_src.trim().to_ascii_lowercase();
             if is_binary_collation_name(&tag_lower)
                 && def.provider.as_deref().is_none_or(|p| !p.eq_ignore_ascii_case("icu"))
@@ -156,12 +152,7 @@ fn parse_icu_collation_tag(
     let mut numeric = false;
     let mut upper_first = false;
 
-    let validated = validate_and_extract_icu_keywords(
-        &canonical_tag,
-        &mut strength,
-        &mut numeric,
-        &mut upper_first,
-    );
+    let validated = validate_and_extract_icu_keywords(&canonical_tag, &mut strength, &mut numeric, &mut upper_first);
 
     if !validated && !from_catalog && !known_alias {
         return Err(Error::sql_state(
@@ -276,17 +267,23 @@ fn cmp_icu_multilevel(lhs: &str, rhs: &str, spec: &CollationSpec) -> Ordering {
             let cat = gc_map.get(ch);
             if matches!(
                 cat,
-                GeneralCategory::NonspacingMark
-                    | GeneralCategory::SpacingMark
-                    | GeneralCategory::EnclosingMark
+                GeneralCategory::NonspacingMark | GeneralCategory::SpacingMark | GeneralCategory::EnclosingMark
             ) {
                 secondary.push(ch as u32);
                 continue;
             }
             let t_weight = if ch.is_uppercase() {
-                if upper_first { 0u8 } else { 2u8 }
+                if upper_first {
+                    0u8
+                } else {
+                    2u8
+                }
             } else if ch.is_lowercase() {
-                if upper_first { 2u8 } else { 0u8 }
+                if upper_first {
+                    2u8
+                } else {
+                    0u8
+                }
             } else {
                 1u8
             };
@@ -358,8 +355,9 @@ fn cmp_icu_multilevel(lhs: &str, rhs: &str, spec: &CollationSpec) -> Ordering {
                 }
             }
             let ord = match (ta, tb) {
-                (BaseToken::Digit(da), BaseToken::Digit(db)) => (b'0' as u32 + u32::from(da))
-                    .cmp(&(b'0' as u32 + u32::from(db))),
+                (BaseToken::Digit(da), BaseToken::Digit(db)) => {
+                    (b'0' as u32 + u32::from(da)).cmp(&(b'0' as u32 + u32::from(db)))
+                }
                 (BaseToken::Digit(da), BaseToken::Char(cb)) => (b'0' as u32 + u32::from(da)).cmp(&cb),
                 (BaseToken::Char(ca), BaseToken::Digit(db)) => ca.cmp(&(b'0' as u32 + u32::from(db))),
                 (BaseToken::Char(ca), BaseToken::Char(cb)) => ca.cmp(&cb),
@@ -428,12 +426,10 @@ fn value_to_collated_str(val: &Value) -> Option<&str> {
 pub fn extract_explicit_collation(expr: &crate::sql::LogicalExpr) -> Option<&str> {
     use crate::sql::LogicalExpr;
     match expr {
-        LogicalExpr::ScalarFunction { fun, args } if fun == "__pg_collate" => {
-            match args.get(1) {
-                Some(LogicalExpr::Literal(Value::String(name))) => Some(name.as_str()),
-                _ => args.first().and_then(|inner| extract_explicit_collation(inner)),
-            }
-        }
+        LogicalExpr::ScalarFunction { fun, args } if fun == "__pg_collate" => match args.get(1) {
+            Some(LogicalExpr::Literal(Value::String(name))) => Some(name.as_str()),
+            _ => args.first().and_then(|inner| extract_explicit_collation(inner)),
+        },
         LogicalExpr::ScalarFunction { fun, args } if fun == "__pg_domain_enforce" => {
             args.first().and_then(|inner| extract_explicit_collation(inner))
         }
@@ -458,9 +454,7 @@ pub fn resolve_binary_expr_collation<'a>(
             } else {
                 Err(Error::sql_state(
                     "42P21",
-                    format!(
-                        "collation mismatch between explicit collations \"{l}\" and \"{r}\""
-                    ),
+                    format!("collation mismatch between explicit collations \"{l}\" and \"{r}\""),
                 ))
             }
         }

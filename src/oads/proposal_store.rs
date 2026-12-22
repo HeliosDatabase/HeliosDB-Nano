@@ -71,16 +71,13 @@ impl ProposalStore {
             if let Ok(rec) = serde_json::from_slice::<ProposalRecord>(&v) {
                 if matches!(rec.state, ProposalState::Open | ProposalState::Proved) {
                     active_props = active_props.saturating_add(1);
-                    self.by_branch
-                        .insert(rec.branch_name.clone(), rec.proposal_id.clone());
+                    self.by_branch.insert(rec.branch_name.clone(), rec.proposal_id.clone());
                 }
-                self.by_name
-                    .insert(rec.name.clone(), rec.proposal_id.clone());
+                self.by_name.insert(rec.name.clone(), rec.proposal_id.clone());
                 self.proposals.insert(rec.proposal_id.clone(), rec);
             }
         }
-        self.active_proposal_count
-            .store(active_props, Ordering::Release);
+        self.active_proposal_count.store(active_props, Ordering::Release);
 
         let mut guard_count = 0usize;
         for (_, v) in storage.scan_prefix_raw_kv(GUARD_PREFIX.as_bytes())? {
@@ -89,8 +86,7 @@ impl ProposalStore {
                 guard_count = guard_count.saturating_add(1);
             }
         }
-        self.active_guard_count
-            .store(guard_count, Ordering::Release);
+        self.active_guard_count.store(guard_count, Ordering::Release);
 
         let mut last_seq = 0u64;
         let mut last_hash = None;
@@ -128,16 +124,14 @@ impl ProposalStore {
 
         let key = format!("{PROP_PREFIX}{}", rec.proposal_id);
         let name_key = format!("{NAME_PREFIX}{}", rec.name);
-        let payload = serde_json::to_vec(&rec)
-            .map_err(|e| crate::Error::internal(format!("serialize proposal: {e}")))?;
+        let payload =
+            serde_json::to_vec(&rec).map_err(|e| crate::Error::internal(format!("serialize proposal: {e}")))?;
         storage.put_raw_kv(key.as_bytes(), &payload)?;
         storage.put_raw_kv(name_key.as_bytes(), rec.proposal_id.as_bytes())?;
 
-        self.by_name
-            .insert(rec.name.clone(), rec.proposal_id.clone());
+        self.by_name.insert(rec.name.clone(), rec.proposal_id.clone());
         if now_active {
-            self.by_branch
-                .insert(rec.branch_name.clone(), rec.proposal_id.clone());
+            self.by_branch.insert(rec.branch_name.clone(), rec.proposal_id.clone());
         } else {
             self.by_branch.remove(&rec.branch_name);
         }
@@ -149,9 +143,7 @@ impl ProposalStore {
             #[allow(deprecated)] // `try_update` needs Rust 1.95; the MSRV is 1.88
             let _ = self
                 .active_proposal_count
-                .fetch_update(Ordering::Release, Ordering::Relaxed, |n| {
-                    Some(n.saturating_sub(1))
-                });
+                .fetch_update(Ordering::Release, Ordering::Relaxed, |n| Some(n.saturating_sub(1)));
         }
         Ok(())
     }
@@ -175,11 +167,7 @@ impl ProposalStore {
         out
     }
 
-    pub fn put_guard(
-        &self,
-        storage: &StorageEngine,
-        spec: GuardSpec,
-    ) -> std::result::Result<(), OadsError> {
+    pub fn put_guard(&self, storage: &StorageEngine, spec: GuardSpec) -> std::result::Result<(), OadsError> {
         if !spec.or_replace && self.guards.contains_key(&spec.name) {
             return Err(OadsError::InvalidSyntax(format!(
                 "guard '{}' already exists (use CREATE OR REPLACE GUARD)",
@@ -188,8 +176,7 @@ impl ProposalStore {
         }
         let existed = self.guards.contains_key(&spec.name);
         let key = format!("{GUARD_PREFIX}{}", spec.name);
-        let payload = serde_json::to_vec(&spec)
-            .map_err(|e| OadsError::Internal(format!("serialize guard: {e}")))?;
+        let payload = serde_json::to_vec(&spec).map_err(|e| OadsError::Internal(format!("serialize guard: {e}")))?;
         storage
             .put_raw_kv(key.as_bytes(), &payload)
             .map_err(|e| OadsError::Internal(e.to_string()))?;
@@ -210,9 +197,7 @@ impl ProposalStore {
             if if_exists {
                 return Ok(());
             }
-            return Err(OadsError::ProposalNotFound(format!(
-                "guard '{name}' does not exist"
-            )));
+            return Err(OadsError::ProposalNotFound(format!("guard '{name}' does not exist")));
         }
         let key = format!("{GUARD_PREFIX}{name}");
         storage
@@ -222,9 +207,7 @@ impl ProposalStore {
             #[allow(deprecated)] // `try_update` needs Rust 1.95; the MSRV is 1.88
             let _ = self
                 .active_guard_count
-                .fetch_update(Ordering::Release, Ordering::Relaxed, |n| {
-                    Some(n.saturating_sub(1))
-                });
+                .fetch_update(Ordering::Release, Ordering::Relaxed, |n| Some(n.saturating_sub(1)));
         }
         Ok(())
     }
@@ -259,8 +242,7 @@ impl ProposalStore {
             prev_hash,
             hash: String::new(),
         };
-        let body = serde_json::to_vec(&entry)
-            .map_err(|e| crate::Error::internal(format!("serialize audit: {e}")))?;
+        let body = serde_json::to_vec(&entry).map_err(|e| crate::Error::internal(format!("serialize audit: {e}")))?;
         let mut h = Sha256::new();
         h.update(entry.prev_hash.as_bytes());
         h.update(&body);
@@ -268,8 +250,8 @@ impl ProposalStore {
         *prev_guard = entry.hash.clone();
 
         let key = format!("{AUDIT_PREFIX}{seq:020}");
-        let encoded = serde_json::to_vec(&entry)
-            .map_err(|e| crate::Error::internal(format!("serialize audit: {e}")))?;
+        let encoded =
+            serde_json::to_vec(&entry).map_err(|e| crate::Error::internal(format!("serialize audit: {e}")))?;
         storage.put_raw_kv(key.as_bytes(), &encoded)?;
         Ok(entry)
     }

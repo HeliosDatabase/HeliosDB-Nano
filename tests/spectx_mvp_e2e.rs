@@ -99,10 +99,12 @@ fn scalar_i64(db: &EmbeddedDatabase, sql: &str) -> i64 {
 #[test]
 fn spx_at_01_full_lifecycle_commit_stays_in_proposal() {
     let db = open_db();
-    db.execute("CREATE TABLE accounts (id INT PRIMARY KEY, balance INT)").unwrap();
+    db.execute("CREATE TABLE accounts (id INT PRIMARY KEY, balance INT)")
+        .unwrap();
     db.execute("INSERT INTO accounts VALUES (1, 100), (2, 200)").unwrap();
 
-    db.execute("BEGIN PROPOSAL reprice WITH (ttl = '10m', author = 'bot-a', reason = 'adjust')").unwrap();
+    db.execute("BEGIN PROPOSAL reprice WITH (ttl = '10m', author = 'bot-a', reason = 'adjust')")
+        .unwrap();
     db.execute("UPDATE accounts SET balance = 150 WHERE id = 1").unwrap();
     db.execute("COMMIT").unwrap();
     let notices = db.take_embedded_notices();
@@ -115,7 +117,9 @@ fn spx_at_01_full_lifecycle_commit_stays_in_proposal() {
     // Main must still be untouched before PROMOTE.
     let main_bal = {
         let sid = db.create_session("heliosdb", IsolationLevel::ReadCommitted).unwrap();
-        let (rows, _) = db.query_with_columns_for_session(sid, "SELECT balance FROM accounts WHERE id = 1").unwrap();
+        let (rows, _) = db
+            .query_with_columns_for_session(sid, "SELECT balance FROM accounts WHERE id = 1")
+            .unwrap();
         let _ = db.destroy_session(sid);
         match &rows[0].values[0] {
             Value::Int4(v) => i64::from(*v),
@@ -129,7 +133,8 @@ fn spx_at_01_full_lifecycle_commit_stays_in_proposal() {
     assert_eq!(prove_rows.len(), 1);
     assert_eq!(prove_rows[0].values[3], Value::Boolean(true));
 
-    db.execute("PROMOTE PROPOSAL reprice REQUIRE PROOF WITH REBASE").unwrap();
+    db.execute("PROMOTE PROPOSAL reprice REQUIRE PROOF WITH REBASE")
+        .unwrap();
     assert_eq!(scalar_i64(&db, "SELECT balance FROM accounts WHERE id = 1"), 150);
 }
 
@@ -137,14 +142,23 @@ fn spx_at_01_full_lifecycle_commit_stays_in_proposal() {
 fn spx_at_02_all_six_guards_warn_and_block() {
     let db = open_db();
     db.execute("CREATE TABLE items (id INT PRIMARY KEY, qty INT)").unwrap();
-    db.execute("INSERT INTO items VALUES (1, 10), (2, 20), (3, 30), (4, 40)").unwrap();
+    db.execute("INSERT INTO items VALUES (1, 10), (2, 20), (3, 30), (4, 40)")
+        .unwrap();
 
-    db.execute("CREATE GUARD g_no_drop (NO_DDL_DROP) SEVERITY BLOCK").unwrap();
-    db.execute("CREATE GUARD g_no_trunc (NO_TRUNCATE) SEVERITY BLOCK").unwrap();
-    db.execute("CREATE GUARD g_max_rows (MAX_ROWS_AFFECTED 2) SEVERITY BLOCK").unwrap();
-    db.execute("CREATE GUARD g_del_ratio ON items (MAX_DELETE_RATIO 0.25) SEVERITY BLOCK").unwrap();
-    db.execute("CREATE GUARD g_non_neg ON items CHECK (qty >= 0) SEVERITY BLOCK").unwrap();
-    db.execute("CREATE GUARD g_warn_sum (ASSERT_INVARIANT sum_gt_200 AS (SELECT SUM(qty) > 200 FROM items)) SEVERITY WARN").unwrap();
+    db.execute("CREATE GUARD g_no_drop (NO_DDL_DROP) SEVERITY BLOCK")
+        .unwrap();
+    db.execute("CREATE GUARD g_no_trunc (NO_TRUNCATE) SEVERITY BLOCK")
+        .unwrap();
+    db.execute("CREATE GUARD g_max_rows (MAX_ROWS_AFFECTED 2) SEVERITY BLOCK")
+        .unwrap();
+    db.execute("CREATE GUARD g_del_ratio ON items (MAX_DELETE_RATIO 0.25) SEVERITY BLOCK")
+        .unwrap();
+    db.execute("CREATE GUARD g_non_neg ON items CHECK (qty >= 0) SEVERITY BLOCK")
+        .unwrap();
+    db.execute(
+        "CREATE GUARD g_warn_sum (ASSERT_INVARIANT sum_gt_200 AS (SELECT SUM(qty) > 200 FROM items)) SEVERITY WARN",
+    )
+    .unwrap();
 
     // Test WARN notice when sum <= 200 but all BLOCK guards pass.
     db.execute("BEGIN PROPOSAL ok_warn").unwrap();
@@ -167,7 +181,10 @@ fn spx_at_02_all_six_guards_warn_and_block() {
     db.execute("UPDATE items SET qty = -5 WHERE id = 1").unwrap();
     db.execute("DELETE FROM items WHERE id = 2").unwrap();
     db.execute("DELETE FROM items WHERE id = 3").unwrap();
-    let err_p = db.query_with_columns("PROVE PROPOSAL bad_rows").unwrap_err().to_string();
+    let err_p = db
+        .query_with_columns("PROVE PROPOSAL bad_rows")
+        .unwrap_err()
+        .to_string();
     assert!(err_p.contains("[SX001]"), "expected [SX001], got {err_p}");
     db.execute("ABORT PROPOSAL bad_rows").unwrap();
 }
@@ -192,7 +209,14 @@ async fn spx_at_03_ed25519_signing_tamper_and_anti_swap() {
 
     let mut tampered = manifest.clone();
     tampered.rows_updated = 99;
-    let (_, v_bad) = http_json(&app, "POST", "/spectx/verify", Some(serde_json::to_value(&tampered).unwrap()), None).await;
+    let (_, v_bad) = http_json(
+        &app,
+        "POST",
+        "/spectx/verify",
+        Some(serde_json::to_value(&tampered).unwrap()),
+        None,
+    )
+    .await;
     assert_eq!(v_bad["valid"], json!(false));
 
     // SIGN WITH NONE dev mode.
@@ -223,7 +247,8 @@ async fn spx_at_03_ed25519_signing_tamper_and_anti_swap() {
 #[tokio::test]
 async fn spx_at_04_toctou_write_skew_blocked_at_promote() {
     let db = Arc::new(open_db());
-    db.execute("CREATE TABLE accounts (id INT PRIMARY KEY, balance INT)").unwrap();
+    db.execute("CREATE TABLE accounts (id INT PRIMARY KEY, balance INT)")
+        .unwrap();
     db.execute("INSERT INTO accounts VALUES (1, 60), (2, 60)").unwrap();
     db.execute("CREATE GUARD total_min (ASSERT_INVARIANT sum_ge_50 AS (SELECT SUM(balance) >= 50 FROM accounts)) SEVERITY BLOCK").unwrap();
     let app = make_app(Arc::clone(&db));
@@ -234,8 +259,22 @@ async fn spx_at_04_toctou_write_skew_blocked_at_promote() {
     assert_eq!(s2, StatusCode::OK);
 
     // Disjoint row writes: each alone leaves sum = 60 >= 50, both together yield sum = 0 < 50!
-    let (e1, _) = http_json(&app, "POST", "/proposals/p1/execute", Some(json!({"sql": "UPDATE accounts SET balance = 0 WHERE id = 1"})), None).await;
-    let (e2, _) = http_json(&app, "POST", "/proposals/p2/execute", Some(json!({"sql": "UPDATE accounts SET balance = 0 WHERE id = 2"})), None).await;
+    let (e1, _) = http_json(
+        &app,
+        "POST",
+        "/proposals/p1/execute",
+        Some(json!({"sql": "UPDATE accounts SET balance = 0 WHERE id = 1"})),
+        None,
+    )
+    .await;
+    let (e2, _) = http_json(
+        &app,
+        "POST",
+        "/proposals/p2/execute",
+        Some(json!({"sql": "UPDATE accounts SET balance = 0 WHERE id = 2"})),
+        None,
+    )
+    .await;
     assert_eq!(e1, StatusCode::OK);
     assert_eq!(e2, StatusCode::OK);
 
@@ -246,12 +285,26 @@ async fn spx_at_04_toctou_write_skew_blocked_at_promote() {
     assert_eq!(pv2, StatusCode::OK, "{b2}");
 
     // First promotes cleanly (sum = 60).
-    let (pm1, r1) = http_json(&app, "POST", "/proposals/p1/promote", Some(json!({"require_proof": true, "with_rebase": true})), None).await;
+    let (pm1, r1) = http_json(
+        &app,
+        "POST",
+        "/proposals/p1/promote",
+        Some(json!({"require_proof": true, "with_rebase": true})),
+        None,
+    )
+    .await;
     assert_eq!(pm1, StatusCode::OK, "{r1}");
     assert_eq!(scalar_i64(&db, "SELECT SUM(balance) FROM accounts"), 60);
 
     // Second hits post-rebase invariant check inside the atomic transaction -> [SX001]!
-    let (pm2, r2) = http_json(&app, "POST", "/proposals/p2/promote", Some(json!({"require_proof": true, "with_rebase": true})), None).await;
+    let (pm2, r2) = http_json(
+        &app,
+        "POST",
+        "/proposals/p2/promote",
+        Some(json!({"require_proof": true, "with_rebase": true})),
+        None,
+    )
+    .await;
     assert_ne!(pm2, StatusCode::OK, "second promote must fail: {r2}");
     let text = r2.to_string();
     assert!(text.contains("[SX001]"), "expected [SX001], got {text}");
@@ -296,8 +349,22 @@ async fn spx_at_06_race_proposals_scores_promotes_and_discards() {
     let loser_branch = b1["branch_name"].as_str().unwrap().to_string();
     let _ = b2;
 
-    http_json(&app, "POST", "/proposals/cand_low/execute", Some(json!({"sql": "UPDATE scores SET val = 25 WHERE id = 1"})), None).await;
-    http_json(&app, "POST", "/proposals/cand_high/execute", Some(json!({"sql": "UPDATE scores SET val = 95 WHERE id = 1"})), None).await;
+    http_json(
+        &app,
+        "POST",
+        "/proposals/cand_low/execute",
+        Some(json!({"sql": "UPDATE scores SET val = 25 WHERE id = 1"})),
+        None,
+    )
+    .await;
+    http_json(
+        &app,
+        "POST",
+        "/proposals/cand_high/execute",
+        Some(json!({"sql": "UPDATE scores SET val = 95 WHERE id = 1"})),
+        None,
+    )
+    .await;
 
     let (rows, _) = db
         .query_with_columns(
@@ -307,7 +374,10 @@ async fn spx_at_06_race_proposals_scores_promotes_and_discards() {
     assert_eq!(rows[0].values[0], Value::String("cand_high".into()));
     assert_eq!(rows[0].values[1], Value::Boolean(true));
     assert_eq!(scalar_i64(&db, "SELECT val FROM scores WHERE id = 1"), 95);
-    assert!(db.storage.resolve_active_branch(&loser_branch).is_err(), "loser must be discarded");
+    assert!(
+        db.storage.resolve_active_branch(&loser_branch).is_err(),
+        "loser must be discarded"
+    );
 }
 
 #[tokio::test]
@@ -319,7 +389,14 @@ async fn spx_at_07_privileges_and_detached_approval_token() {
     db.execute("GRANT SELECT, INSERT, UPDATE ON docs TO agent_u").unwrap();
     let app = make_app(Arc::clone(&db));
 
-    let (st, _) = http_json(&app, "POST", "/proposals", Some(json!({"name": "priv_p"})), Some("agent_u")).await;
+    let (st, _) = http_json(
+        &app,
+        "POST",
+        "/proposals",
+        Some(json!({"name": "priv_p"})),
+        Some("agent_u"),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let (st, ex) = http_json(
         &app,
@@ -331,7 +408,14 @@ async fn spx_at_07_privileges_and_detached_approval_token() {
     .await;
     assert_eq!(st, StatusCode::OK, "{ex}");
 
-    let (st, m_json) = http_json(&app, "POST", "/proposals/priv_p/prove", Some(json!({})), Some("agent_u")).await;
+    let (st, m_json) = http_json(
+        &app,
+        "POST",
+        "/proposals/priv_p/prove",
+        Some(json!({})),
+        Some("agent_u"),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{m_json}");
     let digest = m_json["manifest_sha256"].as_str().unwrap().to_string();
 
@@ -344,7 +428,11 @@ async fn spx_at_07_privileges_and_detached_approval_token() {
         Some("agent_u"),
     )
     .await;
-    assert_eq!(st_deny, StatusCode::FORBIDDEN, "expected 403, got {st_deny}: {deny_body}");
+    assert_eq!(
+        st_deny,
+        StatusCode::FORBIDDEN,
+        "expected 403, got {st_deny}: {deny_body}"
+    );
 
     // With valid detached HMAC-SHA256 approval token, non-superuser succeeds!
     let token = hmac_sha256_hex(TEST_APPROVAL_KEY.as_bytes(), digest.as_bytes());
@@ -404,7 +492,14 @@ async fn spx_at_08_zero_tax_100_open_proposals() {
     let baseline = measure_tps(&db);
 
     for i in 0..100 {
-        let (st, _) = http_json(&app, "POST", "/proposals", Some(json!({"name": format!("idle_p_{i}")})), None).await;
+        let (st, _) = http_json(
+            &app,
+            "POST",
+            "/proposals",
+            Some(json!({"name": format!("idle_p_{i}")})),
+            None,
+        )
+        .await;
         assert_eq!(st, StatusCode::OK);
     }
     let with_100 = measure_tps(&db);
@@ -419,13 +514,28 @@ async fn spx_at_08_zero_tax_100_open_proposals() {
 #[tokio::test]
 async fn http_and_mcp_spectx_end_to_end() {
     let db = Arc::new(open_db());
-    db.execute("CREATE TABLE orders (id INT PRIMARY KEY, amount INT)").unwrap();
+    db.execute("CREATE TABLE orders (id INT PRIMARY KEY, amount INT)")
+        .unwrap();
     db.execute("INSERT INTO orders VALUES (1, 50)").unwrap();
     let app = make_app(Arc::clone(&db));
 
-    let (st, _) = http_json(&app, "POST", "/proposals", Some(json!({"name": "http_p", "reason": "http test"})), None).await;
+    let (st, _) = http_json(
+        &app,
+        "POST",
+        "/proposals",
+        Some(json!({"name": "http_p", "reason": "http test"})),
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
-    let (st, _) = http_json(&app, "POST", "/proposals/http_p/execute", Some(json!({"sql": "INSERT INTO orders VALUES (2, 75)"})), None).await;
+    let (st, _) = http_json(
+        &app,
+        "POST",
+        "/proposals/http_p/execute",
+        Some(json!({"sql": "INSERT INTO orders VALUES (2, 75)"})),
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     let (st, m_json) = http_json(&app, "POST", "/spectx/proposals/http_p/prove", Some(json!({})), None).await;
     assert_eq!(st, StatusCode::OK);
@@ -436,7 +546,14 @@ async fn http_and_mcp_spectx_end_to_end() {
     assert_eq!(st, StatusCode::OK);
     assert_eq!(v_json["valid"], json!(true));
 
-    let (st, _) = http_json(&app, "POST", "/proposals/http_p/promote", Some(json!({"require_proof": true})), None).await;
+    let (st, _) = http_json(
+        &app,
+        "POST",
+        "/proposals/http_p/promote",
+        Some(json!({"require_proof": true})),
+        None,
+    )
+    .await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(scalar_i64(&db, "SELECT COUNT(*) FROM orders"), 2);
 
@@ -475,8 +592,17 @@ async fn http_and_mcp_spectx_end_to_end() {
     assert_eq!(scalar_i64(&db, "SELECT COUNT(*) FROM orders"), 3);
 
     let mut mcp_cfg = heliosdb_nano::config::McpConfig::default();
-    assert!(!heliosdb_nano::mcp::tools::should_route_to_proposal(&mcp_cfg, "INSERT INTO x VALUES (1)"));
+    assert!(!heliosdb_nano::mcp::tools::should_route_to_proposal(
+        &mcp_cfg,
+        "INSERT INTO x VALUES (1)"
+    ));
     mcp_cfg.proposal_by_default = true;
-    assert!(heliosdb_nano::mcp::tools::should_route_to_proposal(&mcp_cfg, "INSERT INTO x VALUES (1)"));
-    assert!(!heliosdb_nano::mcp::tools::should_route_to_proposal(&mcp_cfg, "SELECT * FROM x"));
+    assert!(heliosdb_nano::mcp::tools::should_route_to_proposal(
+        &mcp_cfg,
+        "INSERT INTO x VALUES (1)"
+    ));
+    assert!(!heliosdb_nano::mcp::tools::should_route_to_proposal(
+        &mcp_cfg,
+        "SELECT * FROM x"
+    ));
 }

@@ -149,10 +149,7 @@ impl PgWireClient {
                 .rt
                 .block_on(self.client.simple_query(sql))
                 .map_err(|e| e.to_string())?;
-            Ok(msgs
-                .iter()
-                .filter(|m| matches!(m, SimpleQueryMessage::Row(_)))
-                .count())
+            Ok(msgs.iter().filter(|m| matches!(m, SimpleQueryMessage::Row(_))).count())
         } else {
             let rows = self
                 .rt
@@ -1487,9 +1484,7 @@ fn run_all_categories(db: &NanoTarget, ora: &mut OracleClient, iters: usize) -> 
             "SET work_mem = '8192'"
         };
         let h = bench_helios_safe(db, "SET/SHOW/RESET", iters, |db, _| {
-            db.query(set_sql, &[])
-                .map(|_| ())
-                .map_err(|e| e.to_string())?;
+            db.query(set_sql, &[]).map(|_| ()).map_err(|e| e.to_string())?;
             db.query("SHOW work_mem", &[]).map(|_| ()).map_err(|e| e.to_string())?;
             db.query("RESET work_mem", &[]).map(|_| ()).map_err(|e| e.to_string())
         });
@@ -1786,7 +1781,11 @@ fn ora35_benchmark() {
     );
     println!(
         "  Mode: {} | Oracle DSN: {}",
-        if use_pgwire { "Wire-to-Wire TCP" } else { "Embedded/In-Memory vs Docker/21521" },
+        if use_pgwire {
+            "Wire-to-Wire TCP"
+        } else {
+            "Embedded/In-Memory vs Docker/21521"
+        },
         std::env::var("ORA35_DSN").unwrap_or_else(|_| "127.0.0.1:21521/FREEPDB1".to_string())
     );
     println!("{}\n", "=".repeat(105));
@@ -1810,10 +1809,7 @@ fn ora35_benchmark() {
     // Connect to or create HeliosDB-Nano (PG-Wire TCP or Embedded)
     let db = if use_pgwire {
         let client = PgWireClient::connect(connstr.trim()).expect("Failed to connect to PG-Wire target");
-        println!(
-            "  [OK] Connected to {} ({})",
-            nano_label, client.settings_summary
-        );
+        println!("  [OK] Connected to {} ({})", nano_label, client.settings_summary);
         NanoTarget::PgWire(client)
     } else {
         let emb = EmbeddedDatabase::new_in_memory().expect("Failed to create HeliosDB-Nano");
@@ -1835,7 +1831,10 @@ fn ora35_benchmark() {
     // Verify row counts
     let h_count = db.customer_count_display();
     let p_count = ora.query_count("SELECT * FROM customers").unwrap_or(0);
-    println!("  [OK] Customers: {}={} | {}={}", nano_label, h_count, ora_label, p_count);
+    println!(
+        "  [OK] Customers: {}={} | {}={}",
+        nano_label, h_count, ora_label, p_count
+    );
 
     // Run benchmarks
     let iters = ora35_iters();
@@ -1866,8 +1865,11 @@ fn ora35_benchmark() {
                     let _ = std::fs::create_dir_all(parent);
                 }
             }
-            std::fs::write(&json_out, serde_json::to_string_pretty(&payload).expect("serialize ora35 json"))
-                .expect("write ORA35_JSON_OUT");
+            std::fs::write(
+                &json_out,
+                serde_json::to_string_pretty(&payload).expect("serialize ora35 json"),
+            )
+            .expect("write ORA35_JSON_OUT");
             println!("  [OK] Wrote JSON receipt: {}", json_out);
         }
     }

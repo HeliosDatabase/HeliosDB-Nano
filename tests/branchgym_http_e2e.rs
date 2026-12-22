@@ -8,9 +8,7 @@ use axum::http::{Request as HttpRequest, StatusCode};
 use heliosdb_nano::api::routes::v1_routes;
 use heliosdb_nano::api::server::AppState;
 use heliosdb_nano::config::Config;
-use heliosdb_nano::oads::core::branchgym::{
-    ForkBatchRequest, StepBatchRequest, StepItem, VerifyBatchRequest,
-};
+use heliosdb_nano::oads::core::branchgym::{ForkBatchRequest, StepBatchRequest, StepItem, VerifyBatchRequest};
 use heliosdb_nano::{EmbeddedDatabase, Value};
 use serde_json::{json, Value as JsonValue};
 use tower::ServiceExt;
@@ -200,7 +198,11 @@ fn bgym_at_03_04_quota_bg001_and_parallel_isolation() {
         "expected [BG001], got {:?}",
         steps.outcomes[0].error
     );
-    assert!(steps.outcomes[1].ok, "sibling branch must succeed: {:?}", steps.outcomes[1].error);
+    assert!(
+        steps.outcomes[1].ok,
+        "sibling branch must succeed: {:?}",
+        steps.outcomes[1].error
+    );
 
     // After RESET, quota resets to 0 so a small write succeeds on b0.
     db.gym_reset_branch(b0, true).unwrap();
@@ -213,7 +215,11 @@ fn bgym_at_03_04_quota_bg001_and_parallel_isolation() {
             step_timeout_ms: 5_000,
         })
         .unwrap();
-    assert!(retry.outcomes[0].ok, "post-reset write should succeed: {:?}", retry.outcomes[0].error);
+    assert!(
+        retry.outcomes[0].ok,
+        "post-reset write should succeed: {:?}",
+        retry.outcomes[0].error
+    );
     let _ = db.gym_destroy_batch("quota");
 }
 
@@ -291,10 +297,22 @@ async fn bgym_at_06_sql_and_http_routes() {
 
     // HTTP /v1/gym/* full lifecycle
     let app = make_app(Arc::clone(&db));
-    let (st, cap) = http_json(&app, "POST", "/gym/snapshots/capture", Some(json!({"name": "base1", "branch": "main"}))).await;
+    let (st, cap) = http_json(
+        &app,
+        "POST",
+        "/gym/snapshots/capture",
+        Some(json!({"name": "base1", "branch": "main"})),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{cap}");
 
-    let (st, forked) = http_json(&app, "POST", "/gym/fork_batch", Some(json!({"batch_id": "hb", "count": 2}))).await;
+    let (st, forked) = http_json(
+        &app,
+        "POST",
+        "/gym/fork_batch",
+        Some(json!({"batch_id": "hb", "count": 2})),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{forked}");
     let b0 = forked["branches"][0].as_str().unwrap().to_string();
     let b1 = forked["branches"][1].as_str().unwrap().to_string();
@@ -327,7 +345,13 @@ async fn bgym_at_06_sql_and_http_routes() {
     assert_eq!(st, StatusCode::OK, "{ver}");
     assert_eq!(ver["mean_reward"], json!(30.0));
 
-    let (st, rst) = http_json(&app, "POST", "/gym/reset", Some(json!({"branch": b0, "keep_snapshot": true}))).await;
+    let (st, rst) = http_json(
+        &app,
+        "POST",
+        "/gym/reset",
+        Some(json!({"branch": b0, "keep_snapshot": true})),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "{rst}");
 
     let (st, del) = http_json(&app, "DELETE", "/gym/batches/hb", None).await;

@@ -1952,7 +1952,10 @@ fn lookup_bound_value(expr: &LogicalExpr, parameters: &[Value]) -> Option<Value>
         LogicalExpr::Parameter { index } if *index > 0 => parameters.get(index - 1).cloned(),
         LogicalExpr::Cast { expr, .. } => lookup_bound_value(expr, parameters),
         LogicalExpr::BinaryExpr { left, op, right }
-            if matches!(op, BinaryOperator::Plus | BinaryOperator::Minus | BinaryOperator::Multiply) =>
+            if matches!(
+                op,
+                BinaryOperator::Plus | BinaryOperator::Minus | BinaryOperator::Multiply
+            ) =>
         {
             let lv = lookup_bound_value(left, parameters)?;
             let rv = lookup_bound_value(right, parameters)?;
@@ -1976,7 +1979,10 @@ fn lookup_bound_value(expr: &LogicalExpr, parameters: &[Value]) -> Option<Value>
                     };
                     Some(Value::Int4(res))
                 }
-                (Value::Int2(_) | Value::Int4(_) | Value::Int8(_), Value::Int2(_) | Value::Int4(_) | Value::Int8(_)) => {
+                (
+                    Value::Int2(_) | Value::Int4(_) | Value::Int8(_),
+                    Value::Int2(_) | Value::Int4(_) | Value::Int8(_),
+                ) => {
                     let a = match lv {
                         Value::Int2(v) => i64::from(v),
                         Value::Int4(v) => i64::from(v),

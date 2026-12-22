@@ -1518,8 +1518,7 @@ fn publish_layout_change(
     schema_generation.fetch_add(1, Ordering::Release);
     write_watermarks.clear();
     for table in tables {
-        let stripe_idx =
-            (super::write_gate::WriteGate::counter_table_hash(table) as usize) & (SMFI_DDL_STRIPES - 1);
+        let stripe_idx = (super::write_gate::WriteGate::counter_table_hash(table) as usize) & (SMFI_DDL_STRIPES - 1);
         if let Some(stripe) = smfi_table_ddl_stripes.get(stripe_idx) {
             stripe.fetch_add(1, Ordering::Release);
         }
@@ -1731,8 +1730,7 @@ impl StorageEngine {
                                             cand.extend_from_slice(shared);
                                             cand.push(d0);
                                             cand.push(d1);
-                                            if cand.as_slice() > prefix_bytes
-                                                && cand.as_slice() < prefix_end.as_slice()
+                                            if cand.as_slice() > prefix_bytes && cand.as_slice() < prefix_end.as_slice()
                                             {
                                                 splits.push(cand);
                                             }
@@ -11957,9 +11955,7 @@ impl StorageEngine {
                     match aggregate.op {
                         ColumnarAggregateOp::Count | ColumnarAggregateOp::Avg
                             if primitive_numeric_data_type(&column.data_type) => {}
-                        ColumnarAggregateOp::Sum
-                        | ColumnarAggregateOp::Min
-                        | ColumnarAggregateOp::Max
+                        ColumnarAggregateOp::Sum | ColumnarAggregateOp::Min | ColumnarAggregateOp::Max
                             if primitive_integer_data_type(&column.data_type) => {}
                         _ => return None,
                     }
@@ -12629,25 +12625,22 @@ impl StorageEngine {
             Some(crate::DataType::Int8) => SimdSumMode::WideningI128,
             _ => SimdSumMode::None,
         };
-        let col0_extra_kind = if filter.is_none()
-            && agg_col.is_some_and(|c| c != 0)
-            && agg_layout.is_some()
-            && collect_zone_stats
-        {
-            schema.columns.first().and_then(|col0| {
-                if col0.storage_mode != ColumnStorageMode::Default {
-                    return None;
-                }
-                match col0.data_type {
-                    crate::DataType::Int2 => Some(super::simd_agg::FixedFieldKind::Int2),
-                    crate::DataType::Int4 => Some(super::simd_agg::FixedFieldKind::Int4),
-                    crate::DataType::Int8 => Some(super::simd_agg::FixedFieldKind::Int8),
-                    _ => None,
-                }
-            })
-        } else {
-            None
-        };
+        let col0_extra_kind =
+            if filter.is_none() && agg_col.is_some_and(|c| c != 0) && agg_layout.is_some() && collect_zone_stats {
+                schema.columns.first().and_then(|col0| {
+                    if col0.storage_mode != ColumnStorageMode::Default {
+                        return None;
+                    }
+                    match col0.data_type {
+                        crate::DataType::Int2 => Some(super::simd_agg::FixedFieldKind::Int2),
+                        crate::DataType::Int4 => Some(super::simd_agg::FixedFieldKind::Int4),
+                        crate::DataType::Int8 => Some(super::simd_agg::FixedFieldKind::Int8),
+                        _ => None,
+                    }
+                })
+            } else {
+                None
+            };
         let spec = SingleColRawSpec {
             agg_col,
             agg_layout,
@@ -12818,9 +12811,9 @@ impl StorageEngine {
                         }
                     }
 
-                    if let Some((smfi_stamp, present_rows, summary)) =
-                        self.implicit_smfi
-                            .try_aggregate_from_dense_scalar(self, table_name, &col.name)
+                    if let Some((smfi_stamp, present_rows, summary)) = self
+                        .implicit_smfi
+                        .try_aggregate_from_dense_scalar(self, table_name, &col.name)
                     {
                         if smfi_stamp == stamp {
                             if let Ok(count) = i64::try_from(present_rows) {
@@ -12903,8 +12896,7 @@ impl StorageEngine {
                     };
                     table_cols.insert(col_idx, whole_agg);
 
-                    let track_col0 = spec.col0_extra_kind.is_some()
-                        && chunks.iter().all(|(_, _, c)| c.col0_complete);
+                    let track_col0 = spec.col0_extra_kind.is_some() && chunks.iter().all(|(_, _, c)| c.col0_complete);
                     let mut whole_col0 = super::implicit_smfi::NumericColSummary::default();
                     let mut merged_pk_opt =
                         pk_bucket_bounds.and_then(|(lo, hi)| super::implicit_smfi::PkValueBuckets::new(lo, hi));
@@ -13069,8 +13061,14 @@ impl StorageEngine {
                     if super::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(self, table_name) != Some(stamp) {
                         return Ok(None);
                     }
-                    return Self::finalize_single_col_raw_plan(&SingleColRawAcc::default(), plan, is_integer_agg, schema, agg_col)
-                        .map(Some);
+                    return Self::finalize_single_col_raw_plan(
+                        &SingleColRawAcc::default(),
+                        plan,
+                        is_integer_agg,
+                        schema,
+                        agg_col,
+                    )
+                    .map(Some);
                 }
 
                 let mut total = SingleColRawAcc::default();
@@ -13134,7 +13132,8 @@ impl StorageEngine {
                                     let Some(raw_val) = self.db.get_pinned(key_buf.as_bytes())? else {
                                         return Ok(None);
                                     };
-                                    let agg_val = if let Some(v) = agg_layout.as_ref().and_then(|l| l.extract(&raw_val)) {
+                                    let agg_val = if let Some(v) = agg_layout.as_ref().and_then(|l| l.extract(&raw_val))
+                                    {
                                         v
                                     } else {
                                         let stored = self.decode_stored_ref(key_buf.as_bytes(), &raw_val)?;
@@ -13155,7 +13154,9 @@ impl StorageEngine {
                                             total.min_i64 = Some(total.min_i64.map_or(v, |m| m.min(v)));
                                             total.max_i64 = Some(total.max_i64.map_or(v, |m| m.max(v)));
                                         }
-                                        crate::storage::prefix_decode::DecodedNumericValue::Float(_) => return Ok(None),
+                                        crate::storage::prefix_decode::DecodedNumericValue::Float(_) => {
+                                            return Ok(None)
+                                        }
                                     }
                                 }
                             }
@@ -13211,15 +13212,9 @@ impl StorageEngine {
                     }
                 } else if let Some(col_idx) = agg_col {
                     if let Some(col) = schema.columns.get(col_idx) {
-                        if let Some((_smfi_stamp, present_rows, summary)) =
-                            self.implicit_smfi.try_aggregate_dense_scalar_pk_range(
-                                self,
-                                table_name,
-                                &col.name,
-                                pk_type,
-                                q_lo,
-                                q_hi,
-                            )
+                        if let Some((_smfi_stamp, present_rows, summary)) = self
+                            .implicit_smfi
+                            .try_aggregate_dense_scalar_pk_range(self, table_name, &col.name, pk_type, q_lo, q_hi)
                         {
                             if let Ok(count) = i64::try_from(present_rows) {
                                 let total = SingleColRawAcc {
@@ -13332,13 +13327,12 @@ impl StorageEngine {
         if !boundary_ranges.is_empty() {
             let missing = self.missing_values(table_name)?;
             let missing = missing.as_deref();
-            let filter_layout = super::simd_agg::FixedNumericColumnLayout::for_column(schema, range_filter.column_index);
+            let filter_layout =
+                super::simd_agg::FixedNumericColumnLayout::for_column(schema, range_filter.column_index);
             let agg_layout = agg_col
                 .filter(|&idx| idx != range_filter.column_index)
                 .and_then(|idx| super::simd_agg::FixedNumericColumnLayout::for_column(schema, idx));
-            let needs_sum = plan
-                .iter()
-                .any(|p| matches!(p, PrimitiveRowAggregate::SumInt { .. }));
+            let needs_sum = plan.iter().any(|p| matches!(p, PrimitiveRowAggregate::SumInt { .. }));
             let (spec, _) = self.build_single_col_raw_spec(
                 schema,
                 agg_col,
@@ -13478,13 +13472,9 @@ impl StorageEngine {
                         });
                     if single_int_agg {
                         let agg_col = agg_requested.first().copied();
-                        if let Some(tuple) = self.try_aggregate_range_filtered_with_zone_map(
-                            table_name,
-                            schema,
-                            agg_col,
-                            &plan,
-                            filter,
-                        )? {
+                        if let Some(tuple) =
+                            self.try_aggregate_range_filtered_with_zone_map(table_name, schema, agg_col, &plan, filter)?
+                        {
                             tracing::debug!(
                                 phase = "storage_row_aggregate_zonemap_pruned",
                                 table = table_name,
@@ -13494,13 +13484,9 @@ impl StorageEngine {
                             );
                             return Ok(Some((vec![tuple], false)));
                         }
-                        if let Some(tuple) = self.try_aggregate_primitive_single_col(
-                            table_name,
-                            schema,
-                            agg_col,
-                            &plan,
-                            Some(filter),
-                        )? {
+                        if let Some(tuple) =
+                            self.try_aggregate_primitive_single_col(table_name, schema, agg_col, &plan, Some(filter))?
+                        {
                             tracing::debug!(
                                 phase = "storage_row_aggregate_filtered_primitive",
                                 table = table_name,
@@ -15172,8 +15158,14 @@ impl StorageEngine {
             if misses.is_empty() {
                 return Ok(results);
             }
-            self.implicit_smfi
-                .observe_projected_cache_misses(self, table_name, schema, known_col_idx, cols, misses.len());
+            self.implicit_smfi.observe_projected_cache_misses(
+                self,
+                table_name,
+                schema,
+                known_col_idx,
+                cols,
+                misses.len(),
+            );
         } else {
             misses = pending;
         }
@@ -17328,12 +17320,10 @@ impl StorageEngine {
         } else {
             requested_mode
         };
-        options.metadata.insert(
-            BRANCH_STORAGE_MODE.to_string(),
-            effective_mode.as_str().to_string(),
-        );
-        if requested_mode == BranchStorageMode::Ephemeral && !options.metadata.contains_key(BRANCH_EXPIRES_AT_UNIX_MS)
-        {
+        options
+            .metadata
+            .insert(BRANCH_STORAGE_MODE.to_string(), effective_mode.as_str().to_string());
+        if requested_mode == BranchStorageMode::Ephemeral && !options.metadata.contains_key(BRANCH_EXPIRES_AT_UNIX_MS) {
             let at = chrono::Utc::now()
                 .timestamp_millis()
                 .saturating_add(self.branch_ephemeral_default_ttl_ms());
@@ -17341,9 +17331,10 @@ impl StorageEngine {
                 .metadata
                 .insert(BRANCH_EXPIRES_AT_UNIX_MS.to_string(), at.to_string());
         }
-        let detach_wait = options.metadata.get(BRANCH_DETACH_WAIT).is_some_and(|v| {
-            v.eq_ignore_ascii_case("true") || v == "1" || v.eq_ignore_ascii_case("on")
-        });
+        let detach_wait = options
+            .metadata
+            .get(BRANCH_DETACH_WAIT)
+            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1" || v.eq_ignore_ascii_case("on"));
         let detach_tables: Option<Vec<String>> = options.metadata.get(BRANCH_DETACH_TABLES).and_then(|raw| {
             let list: Vec<String> = raw
                 .split(',')
@@ -17557,7 +17548,10 @@ impl StorageEngine {
         let _creating = self
             .branch_freeze
             .as_ref()
-            .map(|f| f.creation_lock(budget()).ok_or_else(|| Error::branch_create_busy(prefix, parent_name)))
+            .map(|f| {
+                f.creation_lock(budget())
+                    .ok_or_else(|| Error::branch_create_busy(prefix, parent_name))
+            })
             .transpose()?;
 
         let mvcc_fork_ts = if parent_is_main && self.config.storage.time_travel_enabled {
@@ -22744,9 +22738,14 @@ impl StorageEngine {
                     if !self.implicit_smfi.table_has_any_filter(table_name) {
                         if let Ok(mut t) = bincode::deserialize::<Tuple>(new_bytes) {
                             if self.shape_row(table_name, width, &mut t).is_ok()
-                                && self
-                                    .implicit_smfi
-                                    .on_fast_row_mutation(self, table_name, row_id, None, Some(&t), false)
+                                && self.implicit_smfi.on_fast_row_mutation(
+                                    self,
+                                    table_name,
+                                    row_id,
+                                    None,
+                                    Some(&t),
+                                    false,
+                                )
                             {
                                 continue;
                             }
