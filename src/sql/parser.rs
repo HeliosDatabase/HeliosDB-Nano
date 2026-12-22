@@ -911,8 +911,10 @@ impl Parser {
     /// R4.3: check if SQL is a `VACUUM VERSIONS` statement (manual MVCC
     /// version-history collection pass).
     pub fn is_vacuum_versions(sql: &str) -> bool {
-        let upper = sql.trim().trim_end_matches(';').trim().to_uppercase();
-        upper == "VACUUM VERSIONS"
+        sql.trim()
+            .trim_end_matches(';')
+            .trim()
+            .eq_ignore_ascii_case("VACUUM VERSIONS")
     }
 
     /// Priority #5 of the pgrust-corpus diagnosis: does this statement begin

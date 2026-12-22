@@ -6988,7 +6988,10 @@ impl EmbeddedDatabase {
             Expr, FunctionArg, FunctionArgExpr, FunctionArguments, SelectItem, SetExpr, Statement, Value as Literal,
         };
         if !crate::starts_with_icase(sql.trim_start(), "SELECT")
-            || !Self::contains_any_ascii_case_insensitive(sql, &[b"SET_CONFIG".as_slice()])
+            || !sql
+                .as_bytes()
+                .windows(10)
+                .any(|w| w.eq_ignore_ascii_case(b"set_config"))
         {
             return None;
         }
@@ -7907,9 +7910,11 @@ impl EmbeddedDatabase {
         // allocs per Prepared benchmark iteration). Byte-identical behavior:
         // any real trace-control statement still starts with S or R, is still
         // uppercased below, and matched downstream exactly as before.
-        match trimmed.as_bytes().first().copied().map(|c| c.to_ascii_uppercase()) {
-            Some(b'S') | Some(b'R') => {}
-            _ => return Ok(None),
+        if !(starts_with_icase(trimmed, "SET ")
+            || starts_with_icase(trimmed, "SHOW ")
+            || starts_with_icase(trimmed, "RESET "))
+        {
+            return Ok(None);
         }
         let upper = trimmed.to_ascii_uppercase();
         if upper.starts_with("SET ") {
@@ -16798,19 +16803,21 @@ impl EmbeddedDatabase {
     /// entry point honors the override without needing a wrapping closure.
     /// A directive naming a branch that is not active is refused (3D000).
     ///
-    /// Always returns an owned `String` for the rewritten SQL
-    /// (whether or not the rewriter changed anything) so the entry
-    /// point can keep the borrow stable across early returns.
+    /// Returns a borrowed `Cow` on the common no-`lsp_` path so hot queries avoid
+    /// a per-statement heap allocation.
     #[cfg(feature = "code-graph")]
-    fn rewrite_and_scope(&self, sql: &str, in_txn: bool) -> Result<(String, BranchStatementScope)> {
+    fn rewrite_and_scope<'a>(&self, sql: &'a str, in_txn: bool) -> Result<(std::borrow::Cow<'a, str>, BranchStatementScope)> {
         #[cfg(feature = "graph-rag")]
         graph_rag::with_context::check_rerank_by_unsupported(sql)?;
+        if !code_graph::contains_lsp_ignore_case(sql) {
+            return Ok((std::borrow::Cow::Borrowed(sql), BranchStatementScope::inert()));
+        }
         let rewrite = code_graph::rewrite_lsp_calls_full(sql);
         let guard = match rewrite.branch_override {
             Some(target) => self.statement_branch_override(&target, in_txn)?,
             None => BranchStatementScope::inert(),
         };
-        Ok((rewrite.sql, guard))
+        Ok((std::borrow::Cow::Owned(rewrite.sql), guard))
     }
 
     /// Run a `CREATE AST INDEX …` declaration. Registers the index
@@ -30704,135 +30711,153 @@ impl EmbeddedDatabase {
         let sql: &str = sql;
         let start = std::time::Instant::now();
 
-        if let Some(rows) = self.try_handle_trace_query(sql)? {
-            return Ok(rows);
-        }
-
-        if let Some((rows, _columns)) = self.try_handle_db_setting_statement_with_schema(sql)? {
-            return Ok(rows);
-        }
-
-        if let Some((rows, _schema)) = self.try_handle_shard_query(sql)? {
-            return Ok(rows);
-        }
-
-        if let Some((rows, _schema)) = self.try_handle_config_query(sql)? {
-            return Ok(rows);
-        }
-        #[cfg(feature = "ha-tier1")]
-        if let Some((rows, _schema)) = self.try_handle_online_ha_query(sql)? {
-            return Ok(rows);
-        }
-
-        // R4.3: VACUUM VERSIONS — manual MVCC version-history collection;
-        // returns a single row with the reclaimed version count.
-        if sql::Parser::is_vacuum_versions(sql) {
-            let collected = self.storage.vacuum_versions()?;
-            return Ok(vec![Tuple {
-                values: vec![Value::Int8(collected as i64)],
-                row_id: None,
-                branch_id: None,
-            }]);
-        }
-
-        // Priority #5: standard PostgreSQL VACUUM. Matches real Postgres'
-        // command-tag-only response — no rows.
-        if let Some(_count) = self.try_handle_vacuum_statement(sql)? {
-            return Ok(Vec::new());
-        }
-
-        // Standard PostgreSQL ANALYZE / ANALYSE — command-tag-only, no rows.
-        if let Some(_count) = self.try_handle_analyze_statement(sql)? {
-            return Ok(Vec::new());
-        }
-
-        // Priority #7: CREATE TABLESPACE accept-and-ignore no-op.
-        if let Some(_count) = self.try_handle_create_tablespace_statement(sql)? {
-            return Ok(Vec::new());
-        }
-
-        // Round-2: standard PostgreSQL RESET name / RESET ALL no-op.
-        if let Some(_count) = self.try_handle_reset_statement(sql)? {
-            return Ok(Vec::new());
-        }
-
-        // Round-2: PostgreSQL REINDEX … no-op.
-        if let Some(_count) = self.try_handle_reindex_statement(sql)? {
-            return Ok(Vec::new());
-        }
-
-        // Round-3: PostgreSQL ALTER TABLE/INDEX ATTACH/DETACH PARTITION no-op.
-        if let Some(_count) = self.try_handle_partition_attach_detach(sql)? {
-            return Ok(Vec::new());
-        }
-
-        // DML belongs on the write executor.  `query()` is commonly used
-        // by client adapters as a generic SQL entry point; without this
-        // guard, INSERT/UPDATE/DELETE without RETURNING fall into the
-        // SELECT-only physical executor and fail as "Operator not yet
-        // implemented".  The RETURNING path still returns rows, while
-        // non-RETURNING DML returns an empty result set.
-        {
-            let trimmed = sql.trim_start();
-            let prefix = trimmed.as_bytes().get(..6);
-            let is_dml = prefix.is_some_and(|p| {
-                p.eq_ignore_ascii_case(b"INSERT")
-                    || p.eq_ignore_ascii_case(b"UPDATE")
-                    || p.eq_ignore_ascii_case(b"DELETE")
-            });
-            let is_call_with_outs = starts_with_icase(trimmed, "CALL") && {
-                let toks = sql::sql_scan::tokens(trimmed);
-                let proc_name = toks
-                    .get(1)
-                    .map(|t| t.text(trimmed).trim_matches('"').trim_matches('`'))
-                    .unwrap_or("");
-                self.function_registry
-                    .get_procedure_with_meta(proc_name)
-                    .is_some_and(|(p, _)| {
-                        p.params.iter().any(|param| {
-                            matches!(
-                                param.mode,
-                                sql::logical_plan::ParamMode::Out | sql::logical_plan::ParamMode::InOut
-                            )
-                        })
-                    })
-            };
-            if is_dml || merge_into::is_merge_into(sql) || is_call_with_outs {
-                let (_count, tuples) = self.execute_returning(sql)?;
-                self.invalidate_result_cache();
-                self.log_slow_query(sql, start.elapsed(), tuples.len() as u64);
-                return Ok(tuples);
-            }
-        }
-
-        if Self::is_prepared_statement_sql(sql) {
-            // HDB-008: `PREPARE` / `EXECUTE` / `DEALLOCATE` are dispatched
-            // HERE, ahead of the in-transaction branch below, and the
-            // `EXECUTE` arm attaches the global `current_transaction` itself
-            // (`execute_plan_with_params` / `query_plan_with_params`). Without
-            // this boundary an `EXECUTE ins(1)` inside an aborted block was
-            // neither refused nor recorded — the same class of hole as the
-            // batch path, on the SQL surface every ORM's
-            // `PREPARE`/`EXECUTE` emulation uses.
-            let handled = self.run_global_statement(sql, || -> Result<Option<Vec<Tuple>>> {
-                if let Some((rows, _columns)) = self.try_handle_prepared_statement_sql_fast_with_schema(sql)? {
-                    return Ok(Some(rows));
-                }
-                let (statement, _) = self.parse_cached(sql)?;
-                let catalog = self.storage.catalog();
-                let planner = sql::Planner::with_catalog(&catalog)
-                    .with_sql(sql.to_string())
-                    .with_current_schema(self.current_schema())
-                    .with_search_path(self.current_search_path());
-                let plan = planner.statement_to_plan(statement)?;
-                if let Some((rows, _columns)) = self.try_handle_prepared_query_plan_with_schema(&plan)? {
-                    return Ok(Some(rows));
-                }
-                Ok(None)
-            })?;
-            if let Some(rows) = handled {
-                self.log_slow_query(sql, start.elapsed(), rows.len() as u64);
+        let is_plain_select = {
+            let t = sql.trim_start();
+            starts_with_icase(t, "SELECT")
+                && t.as_bytes()
+                    .get(6)
+                    .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+        };
+        if is_plain_select {
+            if let Some((rows, _columns)) = self.try_handle_set_config(sql, None)? {
                 return Ok(rows);
+            }
+            if crate::runtime_config::statement::is_select_pg_reload_conf(sql) {
+                if let Some((rows, _schema)) = self.try_handle_config_query(sql)? {
+                    return Ok(rows);
+                }
+            }
+        } else {
+            if let Some(rows) = self.try_handle_trace_query(sql)? {
+                return Ok(rows);
+            }
+
+            if let Some((rows, _columns)) = self.try_handle_db_setting_statement_with_schema(sql)? {
+                return Ok(rows);
+            }
+
+            if let Some((rows, _schema)) = self.try_handle_shard_query(sql)? {
+                return Ok(rows);
+            }
+
+            if let Some((rows, _schema)) = self.try_handle_config_query(sql)? {
+                return Ok(rows);
+            }
+            #[cfg(feature = "ha-tier1")]
+            if let Some((rows, _schema)) = self.try_handle_online_ha_query(sql)? {
+                return Ok(rows);
+            }
+
+            // R4.3: VACUUM VERSIONS — manual MVCC version-history collection;
+            // returns a single row with the reclaimed version count.
+            if sql::Parser::is_vacuum_versions(sql) {
+                let collected = self.storage.vacuum_versions()?;
+                return Ok(vec![Tuple {
+                    values: vec![Value::Int8(collected as i64)],
+                    row_id: None,
+                    branch_id: None,
+                }]);
+            }
+
+            // Priority #5: standard PostgreSQL VACUUM. Matches real Postgres'
+            // command-tag-only response — no rows.
+            if let Some(_count) = self.try_handle_vacuum_statement(sql)? {
+                return Ok(Vec::new());
+            }
+
+            // Standard PostgreSQL ANALYZE / ANALYSE — command-tag-only, no rows.
+            if let Some(_count) = self.try_handle_analyze_statement(sql)? {
+                return Ok(Vec::new());
+            }
+
+            // Priority #7: CREATE TABLESPACE accept-and-ignore no-op.
+            if let Some(_count) = self.try_handle_create_tablespace_statement(sql)? {
+                return Ok(Vec::new());
+            }
+
+            // Round-2: standard PostgreSQL RESET name / RESET ALL no-op.
+            if let Some(_count) = self.try_handle_reset_statement(sql)? {
+                return Ok(Vec::new());
+            }
+
+            // Round-2: PostgreSQL REINDEX … no-op.
+            if let Some(_count) = self.try_handle_reindex_statement(sql)? {
+                return Ok(Vec::new());
+            }
+
+            // Round-3: PostgreSQL ALTER TABLE/INDEX ATTACH/DETACH PARTITION no-op.
+            if let Some(_count) = self.try_handle_partition_attach_detach(sql)? {
+                return Ok(Vec::new());
+            }
+
+            // DML belongs on the write executor.  `query()` is commonly used
+            // by client adapters as a generic SQL entry point; without this
+            // guard, INSERT/UPDATE/DELETE without RETURNING fall into the
+            // SELECT-only physical executor and fail as "Operator not yet
+            // implemented".  The RETURNING path still returns rows, while
+            // non-RETURNING DML returns an empty result set.
+            {
+                let trimmed = sql.trim_start();
+                let prefix = trimmed.as_bytes().get(..6);
+                let is_dml = prefix.is_some_and(|p| {
+                    p.eq_ignore_ascii_case(b"INSERT")
+                        || p.eq_ignore_ascii_case(b"UPDATE")
+                        || p.eq_ignore_ascii_case(b"DELETE")
+                });
+                let is_call_with_outs = starts_with_icase(trimmed, "CALL") && {
+                    let toks = sql::sql_scan::tokens(trimmed);
+                    let proc_name = toks
+                        .get(1)
+                        .map(|t| t.text(trimmed).trim_matches('"').trim_matches('`'))
+                        .unwrap_or("");
+                    self.function_registry
+                        .get_procedure_with_meta(proc_name)
+                        .is_some_and(|(p, _)| {
+                            p.params.iter().any(|param| {
+                                matches!(
+                                    param.mode,
+                                    sql::logical_plan::ParamMode::Out | sql::logical_plan::ParamMode::InOut
+                                )
+                            })
+                        })
+                };
+                if is_dml || merge_into::is_merge_into(sql) || is_call_with_outs {
+                    let (_count, tuples) = self.execute_returning(sql)?;
+                    self.invalidate_result_cache();
+                    self.log_slow_query(sql, start.elapsed(), tuples.len() as u64);
+                    return Ok(tuples);
+                }
+            }
+
+            if Self::is_prepared_statement_sql(sql) {
+                // HDB-008: `PREPARE` / `EXECUTE` / `DEALLOCATE` are dispatched
+                // HERE, ahead of the in-transaction branch below, and the
+                // `EXECUTE` arm attaches the global `current_transaction` itself
+                // (`execute_plan_with_params` / `query_plan_with_params`). Without
+                // this boundary an `EXECUTE ins(1)` inside an aborted block was
+                // neither refused nor recorded — the same class of hole as the
+                // batch path, on the SQL surface every ORM's
+                // `PREPARE`/`EXECUTE` emulation uses.
+                let handled = self.run_global_statement(sql, || -> Result<Option<Vec<Tuple>>> {
+                    if let Some((rows, _columns)) = self.try_handle_prepared_statement_sql_fast_with_schema(sql)? {
+                        return Ok(Some(rows));
+                    }
+                    let (statement, _) = self.parse_cached(sql)?;
+                    let catalog = self.storage.catalog();
+                    let planner = sql::Planner::with_catalog(&catalog)
+                        .with_sql(sql.to_string())
+                        .with_current_schema(self.current_schema())
+                        .with_search_path(self.current_search_path());
+                    let plan = planner.statement_to_plan(statement)?;
+                    if let Some((rows, _columns)) = self.try_handle_prepared_query_plan_with_schema(&plan)? {
+                        return Ok(Some(rows));
+                    }
+                    Ok(None)
+                })?;
+                if let Some(rows) = handled {
+                    self.log_slow_query(sql, start.elapsed(), rows.len() as u64);
+                    return Ok(rows);
+                }
             }
         }
 
@@ -37826,7 +37851,7 @@ impl EmbeddedDatabase {
         #[cfg(feature = "code-graph")]
         let (rewritten_owned, _branch_guard) = self.rewrite_and_scope(sql, self.global_txn_visible())?;
         #[cfg(feature = "code-graph")]
-        let plan_override = if rewritten_owned == sql { plan_override } else { None };
+        let plan_override = if rewritten_owned.as_ref() == sql { plan_override } else { None };
         #[cfg(feature = "code-graph")]
         let sql: &str = &rewritten_owned;
         #[cfg(not(feature = "code-graph"))]
@@ -38435,7 +38460,7 @@ impl EmbeddedDatabase {
         // A code-graph rewrite changes the SQL the plan must come from —
         // a pinned plan for the unrewritten text would be wrong.
         #[cfg(feature = "code-graph")]
-        let plan_override = if rewritten_owned == sql { plan_override } else { None };
+        let plan_override = if rewritten_owned.as_ref() == sql { plan_override } else { None };
         #[cfg(feature = "code-graph")]
         let sql: &str = &rewritten_owned;
         #[cfg(not(feature = "code-graph"))]

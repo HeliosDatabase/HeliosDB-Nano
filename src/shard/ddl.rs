@@ -116,6 +116,13 @@ pub fn parse_alter_shard_statement(sql: &str) -> Option<Result<AlterShardStateme
         .trim_end()
         .trim_end_matches(';')
         .trim_end();
+    if !trimmed
+        .as_bytes()
+        .get(..5)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"ALTER"))
+    {
+        return None;
+    }
     let words = top_level_words(trimmed);
     if words.len() < 4 {
         return None;

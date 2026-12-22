@@ -202,11 +202,19 @@ pub(crate) fn is_oads_sql_prefix(sql: &str) -> bool {
     let Some(&first) = trimmed.as_bytes().first() else {
         return false;
     };
+    let first_up = first.to_ascii_uppercase();
     if !matches!(
-        first.to_ascii_uppercase(),
+        first_up,
         b'B' | b'C' | b'D' | b'S' | b'P' | b'A' | b'R' | b'F' | b'E' | b'H' | b'W'
     ) {
         return false;
+    }
+    if first_up == b'S' {
+        // Only SHOW / SUBSCRIBE can match OADS prefixes; skip SELECT in O(1).
+        let second_up = trimmed.as_bytes().get(1).copied().map(|b| b.to_ascii_uppercase());
+        if !matches!(second_up, Some(b'H' | b'U')) {
+            return false;
+        }
     }
     let mut words = trimmed.split_ascii_whitespace();
     let (Some(w0), Some(w1)) = (words.next(), words.next()) else {

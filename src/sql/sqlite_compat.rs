@@ -304,8 +304,11 @@ fn rewrite_datetime_now(sql: &str) -> String {
 /// or `None`. Whitespace and case-insensitive.
 pub fn parse_pragma(sql: &str) -> Option<(String, Option<String>)> {
     let trimmed = sql.trim().trim_end_matches(';').trim();
-    let upper = trimmed.to_uppercase();
-    if !upper.starts_with("PRAGMA") {
+    if !trimmed
+        .as_bytes()
+        .get(..6)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"PRAGMA"))
+    {
         return None;
     }
     let rest = trimmed.get(6..)?.trim();

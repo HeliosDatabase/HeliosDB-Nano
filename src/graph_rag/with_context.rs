@@ -39,9 +39,17 @@ pub struct WithContextOptions {
     pub limit: Option<usize>,
 }
 
+#[inline]
+fn contains_context_icase(s: &str) -> bool {
+    s.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"context"))
+}
+
 /// Return an explicit syntax error when `sql` contains `RERANK BY` inside a
 /// `WITH CONTEXT (...)` clause.
 pub fn check_rerank_by_unsupported(sql: &str) -> crate::Result<()> {
+    if !contains_context_icase(sql) {
+        return Ok(());
+    }
     let s = sql.trim().trim_end_matches(';');
     let lower = s.to_ascii_lowercase();
     let Some(idx) = find_toplevel(&lower, s, "with context") else {
@@ -108,6 +116,9 @@ fn contains_unquoted_keyword(lower_sql: &str, keyword: &str) -> bool {
 /// `Ok(Some((stripped_sql, opts)))` on match, `Ok(None)` when the SQL has no
 /// clause, or `Err` when an unsupported clause such as `RERANK BY` is used.
 pub fn detect_with_context(sql: &str) -> crate::Result<Option<(String, WithContextOptions)>> {
+    if !contains_context_icase(sql) {
+        return Ok(None);
+    }
     check_rerank_by_unsupported(sql)?;
     let s = sql.trim().trim_end_matches(';');
     let lower = s.to_ascii_lowercase();
