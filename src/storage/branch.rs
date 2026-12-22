@@ -866,6 +866,12 @@ pub struct BranchManager {
 
     /// Per-branch runtime write generation, commit count, and cached live storage stats.
     runtime_counters: dashmap::DashMap<BranchId, Arc<BranchRuntimeCounters>>,
+
+    /// Lock-free per-branch delta byte quotas (`max_bytes`, `used_bytes`) for `[BG001]`.
+    delta_quotas: dashmap::DashMap<BranchId, (u64, std::sync::atomic::AtomicU64)>,
+
+    /// Fast-out guard: relaxed load is `false` when no branch defines `max_delta_bytes`.
+    has_delta_quotas: std::sync::atomic::AtomicBool,
 }
 
 struct BranchRuntimeCounters {
@@ -919,6 +925,8 @@ impl BranchManager {
             catalog_listings: std::sync::atomic::AtomicU64::new(0),
             meta_update_lock: parking_lot::Mutex::new(()),
             runtime_counters: dashmap::DashMap::new(),
+            delta_quotas: dashmap::DashMap::new(),
+            has_delta_quotas: std::sync::atomic::AtomicBool::new(false),
         })
     }
 
@@ -954,6 +962,15 @@ impl BranchManager {
             }
             metadata_cache.insert(*id, metadata);
         }
+        let delta_quotas = dashmap::DashMap::new();
+        for (id, meta) in &metadata_cache {
+            if meta.state == BranchState::Active {
+                if let Some(limit) = meta.max_delta_bytes() {
+                    delta_quotas.insert(*id, (limit, std::sync::atomic::AtomicU64::new(0)));
+                }
+            }
+        }
+        let has_delta_quotas = std::sync::atomic::AtomicBool::new(!delta_quotas.is_empty());
         Ok(Self {
             db,
             gate,
@@ -967,6 +984,8 @@ impl BranchManager {
             catalog_listings: std::sync::atomic::AtomicU64::new(0),
             meta_update_lock: parking_lot::Mutex::new(()),
             runtime_counters: dashmap::DashMap::new(),
+            delta_quotas,
+            has_delta_quotas,
         })
     }
 
@@ -1784,6 +1803,9 @@ impl BranchManager {
         if let Some(predecessor) = merged_predecessor {
             cache.remove(&predecessor);
         }
+        if let Some(limit) = metadata.max_delta_bytes() {
+            self.register_delta_quota(branch_id, limit);
+        }
         cache.insert(branch_id, metadata);
         drop(cache);
         // Sprinter 6bc4a4040eb7 (B4): a create with no engine in front of it (a
@@ -1926,6 +1948,7 @@ impl BranchManager {
 
         // Remove from cache
         self.metadata_cache.write().remove(&metadata.branch_id);
+        self.remove_delta_quota(metadata.branch_id);
 
         // sprinter 6bc4a4040eb7 (B1): the branch is no longer active — every
         // session bound to it fails closed from its next statement on.
@@ -2065,6 +2088,7 @@ impl BranchManager {
             super::branch_view::forget_level(freeze.engine_id(), id);
             super::StorageEngine::forget_level_records(freeze.engine_id(), id);
         }
+        self.reset_delta_quota(id);
         self.bump_branch_write_gen(id);
 
         Ok(meta)
@@ -2227,10 +2251,64 @@ impl BranchManager {
             cache.remove(&prev_id);
         }
         for meta in &created {
+            if let Some(limit) = meta.max_delta_bytes() {
+                self.register_delta_quota(meta.branch_id, limit);
+            }
             cache.insert(meta.branch_id, meta.clone());
         }
         drop(cache);
         Ok(created)
+    }
+
+    #[inline]
+    pub fn has_delta_quotas(&self) -> bool {
+        self.has_delta_quotas
+            .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    pub fn register_delta_quota(&self, branch_id: BranchId, max_bytes: u64) {
+        self.delta_quotas
+            .insert(branch_id, (max_bytes, std::sync::atomic::AtomicU64::new(0)));
+        self.has_delta_quotas
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+
+    pub fn reset_delta_quota(&self, branch_id: BranchId) {
+        if let Some(entry) = self.delta_quotas.get(&branch_id) {
+            entry.1.store(0, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    pub fn remove_delta_quota(&self, branch_id: BranchId) {
+        if self.delta_quotas.remove(&branch_id).is_some() && self.delta_quotas.is_empty() {
+            self.has_delta_quotas
+                .store(false, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    pub fn charge_delta_bytes(&self, branch_id: BranchId, added: u64) -> Result<()> {
+        let Some(entry) = self.delta_quotas.get(&branch_id) else {
+            return Ok(());
+        };
+        let (max_bytes, ref used) = *entry.value();
+        let mut current = used.load(std::sync::atomic::Ordering::Relaxed);
+        loop {
+            let next = current.saturating_add(added);
+            if next > max_bytes {
+                return Err(Error::query_execution(format!(
+                    "[BG001] branch delta quota exceeded: branch_id={branch_id} used={current} added={added} max={max_bytes}"
+                )));
+            }
+            match used.compare_exchange_weak(
+                current,
+                next,
+                std::sync::atomic::Ordering::Relaxed,
+                std::sync::atomic::Ordering::Relaxed,
+            ) {
+                Ok(_) => return Ok(()),
+                Err(actual) => current = actual,
+            }
+        }
     }
 
     /// Sprinter 6bc4a4040eb7 (B4): delete every key of level `id`, in batches of

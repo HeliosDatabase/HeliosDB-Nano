@@ -8,6 +8,8 @@ pub mod data;
 pub mod documents;
 pub mod hrana;
 #[cfg(feature = "oads")]
+pub mod gym;
+#[cfg(feature = "oads")]
 pub mod proposals;
 pub mod query;
 pub mod rest;
@@ -51,6 +53,7 @@ pub fn v1_routes() -> Router<AppState> {
         .merge(openapi::routes());
     #[cfg(feature = "oads")]
     let router = router
+        .nest("/gym", gym::routes())
         .nest("/proposals", proposals::proposals_routes())
         .nest("/spectx", proposals::spectx_routes());
     router

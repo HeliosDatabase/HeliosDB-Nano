@@ -27609,6 +27609,21 @@ impl StorageEngine {
         self.bind_session_branch(&scoped, name)
     }
 
+    #[inline]
+    pub(crate) fn has_branch_delta_quotas(&self) -> bool {
+        self.branch_manager
+            .read()
+            .as_ref()
+            .is_some_and(|mgr| mgr.has_delta_quotas())
+    }
+
+    pub(crate) fn charge_branch_delta_bytes(&self, branch_id: BranchId, added: u64) -> Result<()> {
+        if let Some(mgr) = self.branch_manager() {
+            mgr.charge_delta_bytes(branch_id, added)?;
+        }
+        Ok(())
+    }
+
     /// Get the full branch chain from main to current branch (inclusive)
     ///
     /// Returns a vector of branch IDs ordered from oldest ancestor to current.

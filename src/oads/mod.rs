@@ -3,6 +3,7 @@
 
 pub mod core;
 pub mod guard_eval;
+pub mod gym_provider;
 pub mod proposal_store;
 pub mod signer;
 pub mod spectx_provider;
@@ -23,6 +24,7 @@ use crate::{EmbeddedDatabase, Result, Tuple, Value};
 pub struct OadsRuntime {
     pub proposal_store: Arc<ProposalStore>,
     pub signer: Arc<DprSigner>,
+    pub gym: Arc<gym_provider::BranchGymCoordinator>,
     pub promote_lock: parking_lot::Mutex<()>,
     session_proposals: DashMap<i32, String>,
     active_proposal_sessions: AtomicUsize,
@@ -40,6 +42,7 @@ impl OadsRuntime {
         Self {
             proposal_store: Arc::new(ProposalStore::new()),
             signer: Arc::new(DprSigner::from_env_or_generate()),
+            gym: Arc::new(gym_provider::BranchGymCoordinator::new()),
             promote_lock: parking_lot::Mutex::new(()),
             session_proposals: DashMap::new(),
             active_proposal_sessions: AtomicUsize::new(0),
@@ -203,6 +206,96 @@ fn require_superuser_for_oads(
         )));
     }
     Ok(())
+}
+
+/// Execute a parsed `GymStmt` returning `(columns, rows)`.
+pub fn execute_gym_stmt(
+    db: &EmbeddedDatabase,
+    stmt: &self::core::branchgym::GymStmt,
+) -> Result<(Vec<String>, Vec<Tuple>)> {
+    use self::core::branchgym::{ForkBatchRequest, GymStmt};
+    match stmt {
+        GymStmt::ForkBatch {
+            batch_id,
+            count,
+            parent,
+            max_delta_bytes,
+            ttl_secs,
+        } => {
+            let resp = db.oads_runtime.gym.fork_batch(
+                db,
+                &ForkBatchRequest {
+                    batch_id: Some(batch_id.clone()),
+                    parent: parent.clone(),
+                    count: *count,
+                    ttl_ms: if *ttl_secs > 0 {
+                        Some(ttl_secs.saturating_mul(1_000))
+                    } else {
+                        None
+                    },
+                    max_delta_bytes: *max_delta_bytes,
+                },
+            )?;
+            Ok((
+                vec![
+                    "batch_id".into(),
+                    "parent".into(),
+                    "count".into(),
+                    "elapsed_ms".into(),
+                ],
+                vec![Tuple {
+                    values: vec![
+                        Value::String(resp.batch_id),
+                        Value::String(resp.parent),
+                        Value::Int8(resp.branches.len() as i64),
+                        Value::Float8(resp.elapsed_ms),
+                    ],
+                    row_id: None,
+                    branch_id: None,
+                }],
+            ))
+        }
+        GymStmt::DestroyBatch { batch_id } => {
+            let dropped = db.oads_runtime.gym.destroy_batch(db, batch_id)?;
+            Ok((
+                vec!["batch_id".into(), "dropped_branches".into()],
+                vec![Tuple {
+                    values: vec![Value::String(batch_id.clone()), Value::Int8(dropped as i64)],
+                    row_id: None,
+                    branch_id: None,
+                }],
+            ))
+        }
+        GymStmt::ShowBatches => {
+            let rows = db
+                .oads_runtime
+                .gym
+                .list_batches()
+                .into_iter()
+                .map(|b| Tuple {
+                    values: vec![
+                        Value::String(b.batch_id),
+                        Value::String(b.parent),
+                        Value::Int8(b.branches.len() as i64),
+                        b.max_delta_bytes
+                            .map(|m| Value::Int8(m as i64))
+                            .unwrap_or(Value::Null),
+                    ],
+                    row_id: None,
+                    branch_id: None,
+                })
+                .collect();
+            Ok((
+                vec![
+                    "batch_id".into(),
+                    "parent".into(),
+                    "count".into(),
+                    "max_delta_bytes".into(),
+                ],
+                rows,
+            ))
+        }
+    }
 }
 
 /// Execute a parsed `SpecTxStmt` returning `(columns, rows)`.

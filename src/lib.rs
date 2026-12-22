@@ -39379,20 +39379,88 @@ impl EmbeddedDatabase {
     }
 
     #[cfg(feature = "oads")]
+    pub fn gym_fork_batch(
+        &self,
+        req: crate::oads::core::branchgym::ForkBatchRequest,
+    ) -> Result<crate::oads::core::branchgym::ForkBatchResponse> {
+        self.oads_runtime
+            .gym
+            .fork_batch(self, &req)
+            .map_err(Error::from)
+    }
+
+    #[cfg(feature = "oads")]
+    pub fn gym_step_batch(
+        &self,
+        req: crate::oads::core::branchgym::StepBatchRequest,
+    ) -> Result<crate::oads::core::branchgym::StepBatchResponse> {
+        self.oads_runtime
+            .gym
+            .step_batch(self, &req)
+            .map_err(Error::from)
+    }
+
+    #[cfg(feature = "oads")]
+    pub fn gym_verify_batch(
+        &self,
+        req: crate::oads::core::branchgym::VerifyBatchRequest,
+    ) -> Result<crate::oads::core::branchgym::VerifyBatchResponse> {
+        self.oads_runtime
+            .gym
+            .verify_batch(self, &req)
+            .map_err(Error::from)
+    }
+
+    #[cfg(feature = "oads")]
+    pub fn gym_reset_branch(
+        &self,
+        branch: &str,
+        keep_snapshot: bool,
+    ) -> Result<crate::oads::core::branchgym::ResetBranchResponse> {
+        self.oads_runtime
+            .gym
+            .reset_branch(
+                self,
+                &crate::oads::core::branchgym::ResetBranchRequest {
+                    branch: branch.to_string(),
+                    keep_snapshot,
+                },
+            )
+            .map_err(Error::from)
+    }
+
+    #[cfg(feature = "oads")]
+    pub fn gym_destroy_batch(&self, batch_id: &str) -> Result<usize> {
+        self.oads_runtime
+            .gym
+            .destroy_batch(self, batch_id)
+            .map_err(Error::from)
+    }
+
+    #[cfg(feature = "oads")]
     fn try_handle_oads_statement_with_schema(
         &self,
         sql: &str,
     ) -> Result<Option<(Vec<Tuple>, std::sync::Arc<Schema>)>> {
-        let Some(stmt) = crate::oads::core::spectx::try_parse_spectx_sql(sql)? else {
+        let (cols, rows) = if let Some(stmt) = crate::oads::core::spectx::try_parse_spectx_sql(sql)? {
+            if self.global_txn_visible() || storage::ddl_journal::current().is_some() {
+                return Err(Error::query_execution(format!(
+                    "OADS statements cannot run inside a transaction block ({})",
+                    crate::error::CANNOT_RUN_IN_TRANSACTION_BLOCK_MARKER
+                )));
+            }
+            crate::oads::execute_spectx_stmt(self, &stmt)?
+        } else if let Some(stmt) = crate::oads::core::branchgym::try_parse_gym_sql(sql)? {
+            if self.global_txn_visible() || storage::ddl_journal::current().is_some() {
+                return Err(Error::query_execution(format!(
+                    "OADS statements cannot run inside a transaction block ({})",
+                    crate::error::CANNOT_RUN_IN_TRANSACTION_BLOCK_MARKER
+                )));
+            }
+            crate::oads::execute_gym_stmt(self, &stmt)?
+        } else {
             return Ok(None);
         };
-        if self.global_txn_visible() || storage::ddl_journal::current().is_some() {
-            return Err(Error::query_execution(format!(
-                "OADS statements cannot run inside a transaction block ({})",
-                crate::error::CANNOT_RUN_IN_TRANSACTION_BLOCK_MARKER
-            )));
-        }
-        let (cols, rows) = crate::oads::execute_spectx_stmt(self, &stmt)?;
         let schema = std::sync::Arc::new(Schema {
             columns: cols
                 .into_iter()

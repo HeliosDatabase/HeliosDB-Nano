@@ -7985,6 +7985,10 @@ where
             "CREATE GUARD".to_string()
         } else if starts_with_icase(trimmed, "DROP GUARD") {
             "DROP GUARD".to_string()
+        } else if starts_with_icase(trimmed, "FORK GYM BATCH") {
+            "FORK GYM BATCH".to_string()
+        } else if starts_with_icase(trimmed, "DESTROY GYM BATCH") {
+            "DESTROY GYM BATCH".to_string()
         } else if starts_with_icase(trimmed, "RACE ") && trimmed.to_ascii_uppercase().contains("PROPOSALS") {
             "RACE PROPOSALS".to_string()
         } else if {
