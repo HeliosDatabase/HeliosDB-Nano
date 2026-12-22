@@ -57,13 +57,25 @@ fn nl08_reset_branch_keep_snapshot_and_status() {
     assert_eq!(after_meta.created_from_snapshot, before_scn);
 
     db.execute("USE BRANCH rl_env").unwrap();
-    assert_eq!(scalar_i64(&db, "SELECT count(*) FROM accounts"), 2, "must see pre-fork 2 rows, not 3 or main's 4");
+    assert_eq!(
+        scalar_i64(&db, "SELECT count(*) FROM accounts"),
+        2,
+        "must see pre-fork 2 rows, not 3 or main's 4"
+    );
     assert_eq!(scalar_i64(&db, "SELECT balance FROM accounts WHERE id = 1"), 100);
     assert_eq!(scalar_i64(&db, "SELECT balance FROM accounts WHERE id = 2"), 200);
-    assert!(db.query("SELECT * FROM scratch", &[]).is_err(), "branch DDL table must be wiped on RESET");
+    assert!(
+        db.query("SELECT * FROM scratch", &[]).is_err(),
+        "branch DDL table must be wiped on RESET"
+    );
 
     // hdb_branch_status reports live_delta_bytes = 0 after reset
-    let status = db.query("SELECT name, storage_mode, base_scn, live_delta_bytes FROM hdb_branch_status('rl_env')", &[]).unwrap();
+    let status = db
+        .query(
+            "SELECT name, storage_mode, base_scn, live_delta_bytes FROM hdb_branch_status('rl_env')",
+            &[],
+        )
+        .unwrap();
     assert_eq!(status.len(), 1);
     assert_eq!(status[0].values[0], Value::String("rl_env".to_string()));
     assert_eq!(status[0].values[1], Value::String("ephemeral".to_string()));
@@ -80,7 +92,11 @@ fn nl08_reset_branch_keep_snapshot_and_status() {
     // RESET without KEEP SNAPSHOT refreshes to main's current rows
     db.execute("RESET BRANCH rl_env").unwrap();
     db.execute("USE BRANCH rl_env").unwrap();
-    assert_eq!(scalar_i64(&db, "SELECT count(*) FROM accounts"), 3, "refreshed reset should see dave");
+    assert_eq!(
+        scalar_i64(&db, "SELECT count(*) FROM accounts"),
+        3,
+        "refreshed reset should see dave"
+    );
 }
 
 #[test]
@@ -128,11 +144,15 @@ fn nl09_nl10_nl12_schema_diff_patch_and_conflicts() {
 
     // Concurrent conflicting write on main
     db.execute("USE BRANCH main").unwrap();
-    db.execute("UPDATE orders SET status = 'cancelled' WHERE id = 1").unwrap();
+    db.execute("UPDATE orders SET status = 'cancelled' WHERE id = 1")
+        .unwrap();
 
     // N-L09 schema diff
     let schema_rows = db
-        .query("SELECT object_type, object_name, change_kind, ddl_sql FROM hdb_branch_schema_diff('b1', 'main')", &[])
+        .query(
+            "SELECT object_type, object_name, change_kind, ddl_sql FROM hdb_branch_schema_diff('b1', 'main')",
+            &[],
+        )
         .unwrap();
     let as_str = |v: &Value| match v {
         Value::String(s) => s.clone(),
@@ -142,13 +162,25 @@ fn nl09_nl10_nl12_schema_diff_patch_and_conflicts() {
         .iter()
         .map(|r| (as_str(&r.values[0]), as_str(&r.values[1]), as_str(&r.values[2])))
         .collect();
-    assert!(summary.contains(&("TABLE".into(), "audit_new".into(), "ADD".into())), "{summary:?}");
-    assert!(summary.contains(&("TABLE".into(), "old_tmp".into(), "DROP".into())), "{summary:?}");
-    assert!(summary.contains(&("COLUMN".into(), "orders.tag".into(), "ADD".into())), "{summary:?}");
+    assert!(
+        summary.contains(&("TABLE".into(), "audit_new".into(), "ADD".into())),
+        "{summary:?}"
+    );
+    assert!(
+        summary.contains(&("TABLE".into(), "old_tmp".into(), "DROP".into())),
+        "{summary:?}"
+    );
+    assert!(
+        summary.contains(&("COLUMN".into(), "orders.tag".into(), "ADD".into())),
+        "{summary:?}"
+    );
 
     // N-L12 structured conflict rows
     let conflict_rows = db
-        .query("SELECT table_name, primary_key_json, conflict_columns FROM hdb_branch_conflicts('b1', 'main')", &[])
+        .query(
+            "SELECT table_name, primary_key_json, conflict_columns FROM hdb_branch_conflicts('b1', 'main')",
+            &[],
+        )
         .unwrap();
     assert_eq!(conflict_rows.len(), 1, "{conflict_rows:?}");
     assert_eq!(conflict_rows[0].values[0], Value::String("orders".into()));
@@ -163,14 +195,18 @@ fn nl09_nl10_nl12_schema_diff_patch_and_conflicts() {
     db.execute("CREATE BRANCH b2 AS OF NOW").unwrap();
     db.execute("USE BRANCH b2").unwrap();
     db.execute("INSERT INTO items VALUES (3, 'c', 30)").unwrap();
-    db.execute("UPDATE items SET label = 'a2', qty = 15 WHERE id = 1").unwrap();
+    db.execute("UPDATE items SET label = 'a2', qty = 15 WHERE id = 1")
+        .unwrap();
     db.execute("DELETE FROM items WHERE id = 2").unwrap();
     db.execute("USE BRANCH main").unwrap();
 
     let patch = db.storage.generate_branch_patch("b2", "main", Some("items")).unwrap();
     assert_eq!(patch.len(), 3, "{patch:?}");
     let patch_rows = db
-        .query("SELECT op, forward_sql, inverse_sql FROM hdb_branch_patch('b2', 'main', 'items')", &[])
+        .query(
+            "SELECT op, forward_sql, inverse_sql FROM hdb_branch_patch('b2', 'main', 'items')",
+            &[],
+        )
         .unwrap();
     assert_eq!(patch_rows.len(), 3);
 
@@ -194,7 +230,8 @@ fn nl09_nl10_nl12_schema_diff_patch_and_conflicts() {
 #[test]
 fn mcp_cli_auto_branch_override_wires_ttl() {
     let mut cfg = heliosdb_nano::config::McpConfig::default();
-    heliosdb_nano::mcp::serve::apply_cli_branch_overrides(&mut cfg, true, Some(300));
+    heliosdb_nano::mcp::serve::apply_cli_branch_overrides(&mut cfg, true, Some(300), true);
     assert!(cfg.auto_session_branch);
+    assert!(cfg.proposal_by_default);
     assert_eq!(cfg.session_branch_ttl_ms, Some(300_000));
 }
