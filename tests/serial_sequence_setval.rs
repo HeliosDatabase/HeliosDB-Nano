@@ -123,8 +123,13 @@ fn a_sequence_of_its_own_is_what_it_was_and_answers_to_its_schema_too() {
 #[test]
 fn a_table_made_after_the_name_was_first_used_takes_the_name_over() {
     let db = EmbeddedDatabase::new_in_memory().unwrap();
-    // No such table yet: the name is a sequence created on the spot, as before.
-    assert_eq!(scalar(&db, "SELECT nextval('later_id_seq')"), 1);
+    // No such table yet: strict PG 18 semantics reject unknown nextval with 42P01
+    // (and resolve_target still caches the miss until CREATE TABLE bumps generation).
+    let err = db.query("SELECT nextval('later_id_seq')", &[]).unwrap_err();
+    assert!(
+        err.to_string().contains("relation \"later_id_seq\" does not exist"),
+        "expected missing sequence error before table creation, got: {err}"
+    );
     db.execute("CREATE TABLE later (id SERIAL PRIMARY KEY, v TEXT)")
         .unwrap();
     assert_eq!(scalar(&db, "SELECT setval('later_id_seq', 20)"), 20);

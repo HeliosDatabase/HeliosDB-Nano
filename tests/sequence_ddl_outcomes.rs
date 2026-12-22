@@ -231,44 +231,74 @@ fn exercise(fault: Fault, changes: &[Change]) {
                     assert_eq!(next(&other, params, "target"), 705);
                     assert_eq!(image(&db), after_ddl);
                     assert_eq!(db.storage.db().latest_sequence_number(), after_seq);
-                    let expected = if !fault.applied() {
-                        107
+                    reopened_next = if fault.applied() && matches!(change, Change::Drop) {
+                        let result = if params {
+                            db.query_params("SELECT nextval('target')", &[])
+                        } else {
+                            db.query("SELECT nextval('target')", &[])
+                        };
+                        let err = result.expect_err("dropped sequence must not auto-vivify");
+                        assert!(
+                            err.to_string().contains("relation \"target\" does not exist"),
+                            "{fault:?}/{change:?}/history={history}/params={params}: unexpected error: {err}"
+                        );
+                        assert!(catalog.get_sequence("target").unwrap().is_none());
+                        assert!(catalog.get_sequence_state("target").unwrap().is_none());
+                        None
                     } else {
-                        match change {
-                            Change::Restart => 500,
-                            Change::Increment => 152,
-                            Change::Drop => 1,
-                        }
+                        let expected = if !fault.applied() {
+                            107
+                        } else {
+                            match change {
+                                Change::Restart => 500,
+                                Change::Increment => 152,
+                                Change::Drop => unreachable!("handled above"),
+                            }
+                        };
+                        assert_eq!(
+                            next(&db, params, "target"),
+                            expected,
+                            "{fault:?}/{change:?}/history={history}/params={params}"
+                        );
+                        let def = catalog.get_sequence("target").unwrap().unwrap();
+                        let state = catalog.get_sequence_state("target").unwrap().unwrap();
+                        Some(state.last_reserved + def.increment_by)
                     };
-                    assert_eq!(
-                        next(&db, params, "target"),
-                        expected,
-                        "{fault:?}/{change:?}/history={history}/params={params}"
-                    );
-                    // D7 deliberately auto-vivifies a missing sequence. The DROP control
-                    // preserves that contract; it must use fresh default1, not stale107.
-                    let def = catalog.get_sequence("target").unwrap().unwrap();
-                    let state = catalog.get_sequence_state("target").unwrap().unwrap();
-                    if fault.applied() && matches!(change, Change::Drop) {
-                        assert_eq!(def.start_value, 1);
-                        assert_eq!(def.increment_by, 1);
-                    }
-                    reopened_next = state.last_reserved + def.increment_by;
                 }
                 {
                     let ro = EmbeddedDatabase::open_read_only(path.path()).unwrap();
                     let bytes = image(&ro);
                     let seq = ro.storage.db().latest_sequence_number();
-                    assert!(ro.storage.catalog().get_sequence("target").unwrap().is_some());
+                    if reopened_next.is_none() {
+                        assert!(ro.storage.catalog().get_sequence("target").unwrap().is_none());
+                    } else {
+                        assert!(ro.storage.catalog().get_sequence("target").unwrap().is_some());
+                    }
                     assert_eq!(image(&ro), bytes);
                     assert_eq!(ro.storage.db().latest_sequence_number(), seq);
                 }
                 let reopened = open(path.path(), history);
-                assert_eq!(
-                    next(&reopened, params, "target"),
-                    reopened_next,
-                    "resume strictly after reserved high-water"
-                );
+                match reopened_next {
+                    Some(expected) => {
+                        assert_eq!(
+                            next(&reopened, params, "target"),
+                            expected,
+                            "resume strictly after reserved high-water"
+                        );
+                    }
+                    None => {
+                        let result = if params {
+                            reopened.query_params("SELECT nextval('target')", &[])
+                        } else {
+                            reopened.query("SELECT nextval('target')", &[])
+                        };
+                        let err = result.expect_err("dropped sequence must stay missing after reopen");
+                        assert!(
+                            err.to_string().contains("relation \"target\" does not exist"),
+                            "unexpected reopen error: {err}"
+                        );
+                    }
+                }
                 cells += 1;
             }
         }

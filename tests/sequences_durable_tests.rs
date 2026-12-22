@@ -682,13 +682,12 @@ fn concurrent_cache1_nextval_never_duplicates() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-// ---- regression: CREATE without IF NOT EXISTS must not reset high-water -----
+// ---- regression: CREATE without IF NOT EXISTS errors & preserves high-water ---
 
-/// A bare `CREATE SEQUENCE` (no IF NOT EXISTS) re-run on an already-advanced
-/// sequence (the common ORM "re-run the migration" pattern) must NOT reset the
-/// durable high-water back to start — doing so would re-issue already-served
-/// values and collide a `DEFAULT nextval(...)` primary key. The definition may
-/// be overwritten (lenient, spec D8) but the high-water must be preserved.
+/// Strict PostgreSQL 18 semantics (sprinter 0a67a0637345): a bare
+/// `CREATE SEQUENCE` (no IF NOT EXISTS) re-run on an already-advanced sequence
+/// errors with `relation "..." already exists` (42P07) and leaves both the
+/// definition and durable high-water intact. `IF NOT EXISTS` is a clean no-op.
 #[test]
 fn recreate_without_if_not_exists_preserves_high_water() {
     let _g = e2e_guard();
@@ -700,22 +699,103 @@ fn recreate_without_if_not_exists_preserves_high_water() {
     for expected in 1..=5 {
         assert_eq!(nextval(&db, name), expected);
     }
-    // Re-run the migration script: CREATE again WITHOUT IF NOT EXISTS.
-    db.execute(&format!("CREATE SEQUENCE {name} START WITH 1 CACHE 1"))
-        .unwrap();
+    // Re-run the migration script: CREATE again WITHOUT IF NOT EXISTS must error.
+    let err = db
+        .execute(&format!("CREATE SEQUENCE {name} START WITH 1 CACHE 1"))
+        .unwrap_err();
+    assert!(
+        err.to_string().contains(&format!("relation \"{name}\" already exists")),
+        "expected 42P07 duplicate relation error, got: {err}"
+    );
     // The next value must continue PAST 5, never re-issue 1..=5.
     let v = nextval(&db, name);
-    assert!(
-        v > 5,
-        "CREATE (no IF NOT EXISTS) re-issued an already-served value: got {v}, expected > 5 \
-         (duplicate-PK hazard)"
+    assert_eq!(
+        v, 6,
+        "failed duplicate CREATE must not reset/advance high-water: got {v}, expected 6"
     );
 
-    // IF NOT EXISTS must likewise be a no-op (never resets).
+    // IF NOT EXISTS must be a no-op (never resets or errors).
     db.execute(&format!("CREATE SEQUENCE IF NOT EXISTS {name} START WITH 1 CACHE 1"))
         .unwrap();
     let v2 = nextval(&db, name);
-    assert!(v2 > v, "IF NOT EXISTS reset/regressed the sequence: {v2} !> {v}");
+    assert_eq!(v2, 7, "IF NOT EXISTS reset/regressed the sequence: {v2} != 7");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ---- regression: sprinter 0a67a0637345 strict PG 18 sequence semantics ------
+
+/// Single-database proof-first regression for sprinter 0a67a0637345:
+/// calling `nextval` or `setval` on an unknown sequence must error with 42P01
+/// and must NOT auto-vivify catalog state that poisons a later `START WITH`.
+#[test]
+fn unknown_nextval_and_setval_error_and_do_not_poison_later_start_with() {
+    let _g = e2e_guard();
+    let dir = scratch_dir();
+    let name = "s_poison";
+    let db = open_db(&dir);
+
+    let next_err = db.query(&format!("SELECT nextval('{name}')"), &[]).unwrap_err();
+    assert!(
+        next_err
+            .to_string()
+            .contains(&format!("relation \"{name}\" does not exist")),
+        "expected 42P01 on unknown nextval, got: {next_err}"
+    );
+    let set_err = db.query(&format!("SELECT setval('{name}', 10)"), &[]).unwrap_err();
+    assert!(
+        set_err
+            .to_string()
+            .contains(&format!("relation \"{name}\" does not exist")),
+        "expected 42P01 on unknown setval, got: {set_err}"
+    );
+    assert!(
+        db.storage.catalog().get_sequence(name).unwrap().is_none(),
+        "failed nextval/setval must not create catalog sequence"
+    );
+    let seqs = db
+        .query(&format!("SELECT sequencename FROM pg_sequences WHERE sequencename = '{name}'"), &[])
+        .unwrap();
+    assert!(seqs.is_empty(), "pg_sequences must not list missing sequence: {seqs:?}");
+
+    db.execute(&format!("CREATE SEQUENCE {name} START WITH 500 CACHE 1"))
+        .unwrap();
+    assert_eq!(nextval(&db, name), 500);
+    assert_eq!(nextval(&db, name), 501);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Single-database proof-first regression for sprinter 0a67a0637345:
+/// duplicate `CREATE SEQUENCE` without `IF NOT EXISTS` errors with 42P07;
+/// `CREATE SEQUENCE IF NOT EXISTS` is a no-op; `ALTER SEQUENCE ... RESTART WITH`
+/// is the explicit way to re-seed and persists across reopen.
+#[test]
+fn duplicate_create_sequence_errors_while_if_not_exists_and_alter_restart_work() {
+    let _g = e2e_guard();
+    let dir = scratch_dir();
+    let name = "s_dup";
+    {
+        let db = open_db(&dir);
+        db.execute(&format!("CREATE SEQUENCE {name} CACHE 1")).unwrap();
+        let err = db
+            .execute(&format!("CREATE SEQUENCE {name} START WITH 500"))
+            .unwrap_err();
+        assert!(
+            err.to_string().contains(&format!("relation \"{name}\" already exists")),
+            "expected 42P07 on duplicate CREATE SEQUENCE, got: {err}"
+        );
+        db.execute(&format!("CREATE SEQUENCE IF NOT EXISTS {name} START WITH 500"))
+            .unwrap();
+        assert_eq!(nextval(&db, name), 1, "IF NOT EXISTS must not apply START WITH 500");
+
+        db.execute(&format!("ALTER SEQUENCE {name} RESTART WITH 500")).unwrap();
+        assert_eq!(nextval(&db, name), 500);
+        assert_eq!(nextval(&db, name), 501);
+    }
+    heliosdb_nano::sql::sequences::invalidate_cache(name);
+    {
+        let db = open_db(&dir);
+        assert_eq!(nextval(&db, name), 502, "restarted sequence must survive reopen");
+    }
     std::fs::remove_dir_all(&dir).ok();
 }
 

@@ -7430,11 +7430,16 @@ impl<'a> Executor<'a> {
                 #[cfg(feature = "internal-tests")]
                 crate::sql::sequences::run_before_ddl_owner();
                 let written = crate::sql::sequences::with_sequence_ddl_owner(storage, name, || {
-                    // IF NOT EXISTS: honour as a no-op when a def already exists
-                    // (do NOT overwrite/reset). Without it, re-create resets —
-                    // matching the lenient idempotent-migration behaviour.
-                    if *if_not_exists && storage.catalog().sequence_exists(name)? {
-                        return Ok(None);
+                    // Strict PostgreSQL 18 semantics (sprinter 0a67a0637345):
+                    // IF NOT EXISTS is a clean no-op preserving both definition
+                    // and durable high-water state; a duplicate CREATE without
+                    // IF NOT EXISTS fails with 42P07 (`relation "..." already
+                    // exists`). Use `ALTER SEQUENCE ... RESTART WITH` to re-seed.
+                    if storage.catalog().sequence_exists(name)? {
+                        if *if_not_exists {
+                            return Ok(None);
+                        }
+                        return Err(Error::query_execution(format!("relation \"{name}\" already exists")));
                     }
 
                     let def = Self::build_sequence_def(
@@ -7451,22 +7456,14 @@ impl<'a> Executor<'a> {
                         owned_by.clone(),
                     )?;
 
-                    // A CREATE without IF NOT EXISTS on a name that ALREADY exists is
-                    // lenient (idempotent re-migration, spec D8): we overwrite the
-                    // DEFINITION but must NOT reset the durable high-water downward —
-                    // doing so would re-issue already-served values (a duplicate-PK
-                    // hazard for `DEFAULT nextval(...)` columns when an ORM re-runs a
-                    // migration). So we seed fresh state ONLY when the sequence is
-                    // genuinely new; an existing high-water is preserved.
-                    let already_exists = storage.catalog().sequence_exists(name)?;
-                    // Spec R5.3: the definition, a new sequence's seed state and the
+                    // Spec R5.3: the definition, the new sequence's seed state and the
                     // logical-WAL entry (GH#36) are ONE write group.
-                    let seed = (!already_exists).then_some(crate::storage::PersistedSeqState {
+                    let seed = crate::storage::PersistedSeqState {
                         last_reserved: def.start_value,
                         is_called: false,
-                    });
+                    };
                     let mut ddl = crate::storage::DdlBatch::new(storage);
-                    storage.catalog().stage_sequence(&def, false, seed.as_ref(), &mut ddl)?;
+                    storage.catalog().stage_sequence(&def, false, Some(&seed), &mut ddl)?;
                     ddl.commit().map(Some)
                 })?;
                 if let Some(written) = written {

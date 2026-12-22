@@ -82,11 +82,11 @@ impl Change {
             Self::Drop => "DROP SEQUENCE target",
         }
     }
-    fn expected(self) -> i64 {
+    fn expected(self) -> Option<i64> {
         match self {
-            Self::Restart => 500,
-            Self::Increment => 152,
-            Self::Drop => 1,
+            Self::Restart => Some(500),
+            Self::Increment => Some(152),
+            Self::Drop => None,
         }
     }
 }
@@ -221,7 +221,28 @@ fn run(change: Change) {
             assert_eq!(raw.latest_sequence_number(), after);
             // Judge the public wrong-result oracle first, even if the baseline DDL
             // completed early. A generation/wait diagnostic alone is not acceptance.
-            assert_eq!(next(&db,params),change.expected(),"{change:?}/history={history}/params={params}: old decoder cannot republish its runtime after DDL completed");
+            match change.expected() {
+                Some(expected) => {
+                    assert_eq!(
+                        next(&db, params),
+                        expected,
+                        "{change:?}/history={history}/params={params}: old decoder cannot republish its runtime after DDL completed"
+                    );
+                }
+                None => {
+                    let result = if params {
+                        db.query_params("SELECT nextval('target')", &[])
+                    } else {
+                        db.query("SELECT nextval('target')", &[])
+                    };
+                    let err = result.expect_err("dropped sequence must not resurrect or auto-vivify");
+                    assert!(
+                        err.to_string().contains("relation \"target\" does not exist"),
+                        "{change:?}/history={history}/params={params}: unexpected error: {err}"
+                    );
+                    assert!(db.storage.catalog().get_sequence("target").unwrap().is_none());
+                }
+            }
             assert!(
                 !applied_early,
                 "managed DDL NativeOK must wait for factory owner release"

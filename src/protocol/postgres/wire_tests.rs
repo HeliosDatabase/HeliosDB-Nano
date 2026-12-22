@@ -13688,6 +13688,54 @@ fn sequence_parameters_out_of_range_classify_as_22023() -> std::result::Result<(
     Ok(())
 }
 
+/// Sprinter 0a67a0637345: missing sequence `nextval`/`setval` classify as 42P01
+/// and duplicate `CREATE SEQUENCE` classifies as 42P07 on both executor
+/// families, including names containing keywords like `role` and `index`.
+#[test]
+fn sequence_missing_and_duplicate_classify_as_42p01_and_42p07() -> std::result::Result<(), Box<dyn std::error::Error>> {
+    let db = EmbeddedDatabase::new_in_memory()?;
+    for name in ["missing_seq", "role_index_seq"] {
+        for sql in [
+            format!("SELECT nextval('{name}')"),
+            format!("SELECT setval('{name}', 10)"),
+        ] {
+            for params in [false, true] {
+                let Err(refused) = (if params {
+                    db.query_params(&sql, &[])
+                } else {
+                    db.query(&sql, &[])
+                }) else {
+                    return Err(format!("missing sequence unexpectedly succeeded: {sql}").into());
+                };
+                assert_eq!(
+                    super::handler::sqlstate_for_error(&refused),
+                    "42P01",
+                    "{sql} (params: {params}): {refused}"
+                );
+            }
+        }
+    }
+    for name in ["dup_seq", "role_index_dup_seq"] {
+        db.execute(&format!("CREATE SEQUENCE {name}"))?;
+        let sql = format!("CREATE SEQUENCE {name} START WITH 500");
+        for params in [false, true] {
+            let Err(refused) = (if params {
+                db.execute_params(&sql, &[])
+            } else {
+                db.execute(&sql)
+            }) else {
+                return Err(format!("duplicate CREATE SEQUENCE unexpectedly succeeded: {sql}").into());
+            };
+            assert_eq!(
+                super::handler::sqlstate_for_error(&refused),
+                "42P07",
+                "{sql} (params: {params}): {refused}"
+            );
+        }
+    }
+    Ok(())
+}
+
 /// GitHub #33: a pgvector client binds the embedding as text, either
 /// `'[1,2,3]'` or a client array `'{1,2,3}'`, and casts it with `::vector` or
 /// `::vector(3)`. Both forms must reach the evaluator and come back as the

@@ -79,17 +79,20 @@
 //! module's own unit tests exercise (no session exists there) and they never
 //! answer a SQL `currval()` call any more.
 //!
-//! ## Divergences from PostgreSQL (documented, intentional)
-//! * An unknown `nextval('x')` auto-vivifies a default (bigint, from 1)
-//!   sequence and now persists it so it becomes discoverable, preserving the
-//!   leniency SERIAL internals and aggressive migrations rely on.
-//! * `CREATE SEQUENCE` without IF NOT EXISTS overwrites/resets (Prisma
-//!   re-runs migrations); IF NOT EXISTS is honoured as a no-op.
+//! ## PostgreSQL 18 parity (sprinter 0a67a0637345)
+//! * `nextval('x')` and `setval('x', ...)` on an unknown sequence error with
+//!   `relation "x" does not exist` (SQLSTATE `42P01`) instead of
+//!   auto-vivifying a default sequence.
+//! * `CREATE SEQUENCE x` without `IF NOT EXISTS` on an existing sequence
+//!   errors with `relation "x" already exists` (SQLSTATE `42P07`);
+//!   `IF NOT EXISTS` is honoured as a no-op and `ALTER SEQUENCE ... RESTART WITH`
+//!   is the way to re-seed.
 //!
 //! ## Memory-only / storage-absent fallback
 //! When NO database exists in this process (pure in-memory expression
-//! evaluation) sequences run volatile: state lives only in the in-process
-//! atomics and no fsync is attempted. `nextval` still works and never panics.
+//! evaluation), registered sequences run volatile: state lives only in the
+//! in-process atomics and no fsync is attempted. Unregistered names still
+//! error with `relation "x" does not exist`.
 //! That is the ONLY path to the volatile branch — a registered database always
 //! resolves a namespace with a live engine, so opening a database can never
 //! silently turn its sequences volatile.
@@ -748,10 +751,8 @@ fn clamp_block_end(first: i64, incr: i64, cache: i64, min: i64, max: i64) -> i64
 /// Lazy-load order:
 /// 1. present in this database's map -> clone the `Arc`.
 /// 2. this database's engine + persisted def -> build from def + durable state.
-/// 3. this database's engine + NO def -> D7 auto-vivify: persist a default
-///    durable def + seed state, then build (so it is discoverable).
-/// 4. engine-less namespace -> volatile default runtime (no regression for pure
-///    in-memory evaluation).
+/// 3. missing def (or unregistered name in an engine-less namespace) ->
+///    strict PG 18 error `relation "{name}" does not exist` (SQLSTATE `42P01`).
 /// Resolve an exact-or-schema-qualified sequence name to its canonical key in `ns`.
 ///
 /// Sequences created via `CREATE SEQUENCE s.foo` strip non-`information_schema`
@@ -810,45 +811,15 @@ fn runtime_for(ns: &SeqNamespace, name: &str) -> Result<Arc<SeqRuntime>> {
                 Arc::new(SeqRuntime::from_persisted(&def, st, false))
             }
             None => {
-                // D7: lenient auto-vivify of an UNKNOWN sequence, now durable +
-                // discoverable. This MUST be serialized so two concurrent
-                // auto-vivifiers cannot have one write the seed {start,false}
-                // AFTER the other has already refilled+fsynced {N,true} — that
-                // would clobber a durable high-water back to the start and
-                // re-serve already-handed-out values across a crash.
-                //
-                // We serialize on THIS namespace's map lock: only the thread that
-                // wins the map entry performs the durable seed, and it does so while
-                // holding the lock and ONLY when no state record already exists
-                // (so a surviving fsynced high-water is never lowered). Losing
-                // threads adopt the winner's `Arc` and never touch durable
-                // state. Holding the lock across this catalog I/O is acceptable:
-                // auto-vivify of an unknown name is rare and off the hot path.
-                let def = PersistedSequence::default_named(name);
-                // We are the map winner. Persist the definition (idempotent —
-                // same content) and seed state ONLY IF ABSENT, never lowering an
-                // existing fsynced high-water (no-duplicate invariant).
-                // Spec R5.6: a write on behalf of no statement, as `flush_sequence_state`.
-                let st = crate::storage::layout_epochs::outside_statement(|| -> Result<PersistedSeqState> {
-                    engine.catalog().save_sequence(&def)?;
-                    Ok(match engine.catalog().get_sequence_state(name)? {
-                        Some(existing) => existing,
-                        None => {
-                            let seed = SeqRuntime::seed_state(&def);
-                            engine.catalog().save_sequence_state(name, &seed)?;
-                            seed
-                        }
-                    })
-                })?;
-                let rt = Arc::new(SeqRuntime::from_persisted(&def, Some(st), false));
-                guard.insert(name.to_string(), Arc::clone(&rt));
-                return Ok(rt);
+                // Strict PostgreSQL 18 semantics (sprinter 0a67a0637345):
+                // never auto-vivify an unknown sequence on nextval/setval.
+                return Err(Error::query_execution(format!("relation \"{name}\" does not exist")));
             }
         },
         None => {
-            // Storage-absent: volatile default.
-            let def = PersistedSequence::default_named(name);
-            Arc::new(SeqRuntime::from_persisted(&def, None, true))
+            // Registered volatile sequences live in `ns.store` and return early
+            // above; an unregistered name does not exist.
+            return Err(Error::query_execution(format!("relation \"{name}\" does not exist")));
         }
     };
 
@@ -1093,10 +1064,9 @@ fn try_nextval_in(ns: &SeqNamespace, name: &str) -> Result<i64> {
 /// as the in-process primitive the module's own unit tests use, where no session
 /// backend exists.
 ///
-/// Never advances durable state and NEVER auto-vivifies: a `currval` on a name
-/// with no live runtime returns 0 WITHOUT creating or persisting a sequence (a
-/// read-only function must not conjure a durable catalog object). Only `nextval`
-/// auto-vivifies (D7).
+/// Never advances durable state and never creates a sequence: a `currval` on a
+/// name with no live runtime returns 0 without touching the catalog. Missing
+/// sequences on `nextval` / `setval` error with SQLSTATE `42P01`.
 pub fn try_currval(name: &str) -> Result<i64> {
     let ns = namespace();
     let resolved = resolve_sequence_key(&ns, name);
@@ -1581,10 +1551,22 @@ mod tests {
     }
 
     #[test]
-    fn unknown_sequence_auto_vivifies_at_one() {
+    fn unknown_sequence_errors_instead_of_auto_vivifying() {
         let _ns = EngineScope::volatile();
-        // Preserves the lenient pre-existing behaviour SERIAL internals rely on.
-        assert_eq!(nextval("seq_never_created_xyz"), 1);
+        let next_err = try_nextval("seq_never_created_xyz").unwrap_err();
+        assert!(
+            next_err
+                .to_string()
+                .contains("relation \"seq_never_created_xyz\" does not exist"),
+            "unexpected nextval error: {next_err}"
+        );
+        let set_err = try_setval("seq_never_created_xyz", 10, true).unwrap_err();
+        assert!(
+            set_err
+                .to_string()
+                .contains("relation \"seq_never_created_xyz\" does not exist"),
+            "unexpected setval error: {set_err}"
+        );
     }
 
     #[test]
