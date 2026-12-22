@@ -117,6 +117,13 @@ pub struct CheckTaintRequest {
 }
 
 #[derive(Debug, Clone, Deserialize)]
+pub struct TagRowRequest {
+    pub table: String,
+    pub pk: String,
+    pub mask: u16,
+}
+
+#[derive(Debug, Clone, Deserialize)]
 pub struct EnvelopeRequest {
     pub action: String,
     #[serde(default)]
@@ -217,6 +224,35 @@ impl TrustTagsStore {
         Ok(merged)
     }
 
+    /// Enforce `X-Trust-Envelope` taint policies on HTTP DML writes.
+    /// Fast-exits immediately when no policies exist or no header was supplied.
+    pub fn check_write_sql_with_envelope(&self, envelope_header: Option<&str>, sql: &str) -> Result<(), OadsError> {
+        if !self.has_policies() {
+            return Ok(());
+        }
+        let Some(raw) = envelope_header.map(str::trim).filter(|s| !s.is_empty()) else {
+            return Ok(());
+        };
+        let Some(table) = extract_dml_target_table(sql) else {
+            return Ok(());
+        };
+        let mut mask = 0u16;
+        for part in raw.split(';') {
+            let p = part.trim();
+            if let Some(val) = p.strip_prefix("mask=") {
+                let cleaned = val.strip_prefix("0x").or_else(|| val.strip_prefix("0X")).unwrap_or(val);
+                if let Ok(parsed) = u16::from_str_radix(cleaned, 16) {
+                    mask |= parsed;
+                }
+            }
+        }
+        let _ = self.check_access(&CheckTaintRequest {
+            session_mask: mask,
+            table,
+        })?;
+        Ok(())
+    }
+
     pub fn check_access(&self, req: &CheckTaintRequest) -> Result<serde_json::Value, OadsError> {
         let session = TrustBitmask(req.session_mask);
         if self.has_policies() {
@@ -310,6 +346,50 @@ impl TrustTagsStore {
                 "unknown envelope action '{other}'; expected 'sign' or 'verify'"
             ))),
         }
+    }
+}
+
+fn extract_dml_target_table(sql: &str) -> Option<String> {
+    let mut toks = sql.split_ascii_whitespace();
+    let kw = toks.next()?.to_ascii_uppercase();
+    let raw = match kw.as_str() {
+        "INSERT" => {
+            let second = toks.next()?;
+            if second.eq_ignore_ascii_case("INTO") {
+                toks.next()?
+            } else {
+                second
+            }
+        }
+        "UPDATE" => toks.next()?,
+        "DELETE" => {
+            let second = toks.next()?;
+            if second.eq_ignore_ascii_case("FROM") {
+                toks.next()?
+            } else {
+                second
+            }
+        }
+        "TRUNCATE" => {
+            let second = toks.next()?;
+            if second.eq_ignore_ascii_case("TABLE") {
+                toks.next()?
+            } else {
+                second
+            }
+        }
+        _ => return None,
+    };
+    let clean = raw
+        .split('(')
+        .next()
+        .unwrap_or(raw)
+        .trim_matches('"')
+        .trim_end_matches(';');
+    if clean.is_empty() {
+        None
+    } else {
+        Some(clean.rsplit('.').next().unwrap_or(clean).to_string())
     }
 }
 

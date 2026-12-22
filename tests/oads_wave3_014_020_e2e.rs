@@ -33,11 +33,7 @@ async fn req_json(
             .header("content-type", "application/json")
             .body(Body::from(v.to_string()))
             .unwrap(),
-        None => Request::builder()
-            .method(method)
-            .uri(uri)
-            .body(Body::empty())
-            .unwrap(),
+        None => Request::builder().method(method).uri(uri).body(Body::empty()).unwrap(),
     };
     let resp = app.clone().oneshot(req).await.unwrap();
     let status = resp.status();
@@ -50,8 +46,7 @@ async fn req_json(
 async fn oads_wave3_014_020_full_stack_and_persistence() {
     let dir = tempfile::tempdir().unwrap();
     let db = open_temp_db(dir.path());
-    db.execute("CREATE TABLE metrics (id INT PRIMARY KEY, v INT)")
-        .unwrap();
+    db.execute("CREATE TABLE metrics (id INT PRIMARY KEY, v INT)").unwrap();
     db.execute("INSERT INTO metrics VALUES (1, 10)").unwrap();
     let app = ApiServer::new("127.0.0.1:0".parse().unwrap(), Arc::clone(&db)).into_router();
 
@@ -223,7 +218,9 @@ async fn oads_wave3_014_020_full_stack_and_persistence() {
     )
     .await;
     assert_eq!(st, StatusCode::OK);
-    let sid = db.create_session("heliosdb", heliosdb_nano::session::IsolationLevel::ReadCommitted).unwrap();
+    let sid = db
+        .create_session("heliosdb", heliosdb_nano::session::IsolationLevel::ReadCommitted)
+        .unwrap();
     {
         let lock = db.session_manager.get_session(sid).unwrap();
         let scoped = Arc::clone(&lock.read().scoped);
@@ -265,4 +262,106 @@ async fn oads_wave3_014_020_full_stack_and_persistence() {
     let (st, sh_list) = req_json(&app2, "GET", "/v1/shadowcut/cuts", None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(sh_list.as_array().unwrap().len(), 2);
+
+    // OADS-014: AWP hibernate/wake + blackboard filter.
+    let (st, w_hib) = req_json(&app2, "POST", "/v1/awp/worlds/w1/hibernate", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(w_hib["hibernated"], true);
+    let (st, w_wk) = req_json(&app2, "POST", "/v1/awp/worlds/w1/wake", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(w_wk["hibernated"], false);
+    let (st, bb_f) = req_json(&app2, "GET", "/v1/awp/worlds/w1/blackboard?kind=BELIEF&q=green", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(bb_f.as_array().unwrap().len(), 1);
+
+    // OADS-015: KVSQL prefix listing.
+    let (st, kv_list) = req_json(&app2, "GET", "/v1/kvsql/blocks/ns1/p1", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(kv_list.as_array().unwrap().len(), 1);
+
+    // OADS-016: CausalTrace chain verify + replay parity.
+    let (st, tv) = req_json(&app2, "GET", "/v1/causaltrace/verify", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(tv["valid"], true);
+    assert_eq!(tv["count"], 2);
+    let (st, tr_rep) = req_json(&app2, "POST", "/v1/causaltrace/t1/replay", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(tr_rep["parity"], true);
+
+    // OADS-017: BudgetSQL X-Budget-Status header.
+    let breq = Request::builder()
+        .method("POST")
+        .uri("/v1/budgetsql/evaluate")
+        .header("content-type", "application/json")
+        .body(Body::from(
+            serde_json::json!({"max_latency_ms": 50, "max_rows_scanned": 10, "estimated_rows": 100, "allow_approximate": true})
+                .to_string(),
+        ))
+        .unwrap();
+    let bresp = app2.clone().oneshot(breq).await.unwrap();
+    assert_eq!(bresp.status(), StatusCode::OK);
+    assert_eq!(
+        bresp.headers().get("x-budget-status").and_then(|v| v.to_str().ok()),
+        Some("approximate")
+    );
+
+    // OADS-018: SemanticSQL validate-row checks all constraints on table.column.
+    let (st, vr_ok) = req_json(
+        &app2,
+        "POST",
+        "/v1/semanticsql/validate-row",
+        Some(serde_json::json!({"table": "docs", "column": "emb", "vector": [1.0, 0.0]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(vr_ok["constraints_checked"], 1);
+    let (st, vr_bad) = req_json(
+        &app2,
+        "POST",
+        "/v1/semanticsql/validate-row",
+        Some(serde_json::json!({"table": "docs", "column": "emb", "vector": [0.0, 1.0]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(vr_bad["code"], "SS001");
+
+    // OADS-019: MeshSync export-branch seals real branch patch digest.
+    let (st, m_exp) = req_json(
+        &app2,
+        "POST",
+        "/v1/meshsync/export-branch",
+        Some(serde_json::json!({"source_branch": "shadow_same", "target_branch": "main", "peer_id": "p_exp", "key_id": "k1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert!(m_exp["patch_count"].as_u64().unwrap() >= 1);
+    assert_eq!(m_exp["envelope"]["status"], "accepted");
+
+    // OADS-020: ShadowCut merge_on_promote.
+    db2.execute("CREATE BRANCH shadow_merge FROM main").unwrap();
+    let (st, _) = req_json(
+        &app2,
+        "POST",
+        "/v1/shadowcut/cuts",
+        Some(serde_json::json!({"cut_id": "cut_mp", "primary_branch": "main", "shadow_branch": "shadow_merge"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = req_json(
+        &app2,
+        "POST",
+        "/v1/shadowcut/cuts/cut_mp/compare",
+        Some(serde_json::json!({"sql": "SELECT v FROM metrics WHERE id = 1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, mp) = req_json(
+        &app2,
+        "POST",
+        "/v1/shadowcut/cuts/cut_mp/promote",
+        Some(serde_json::json!({"merge_on_promote": true})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(mp["merged"], true);
 }

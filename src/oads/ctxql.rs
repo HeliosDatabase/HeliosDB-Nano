@@ -61,6 +61,12 @@ pub struct ContextCompileRequest {
     pub pinned_chunks: Vec<PinnedChunkInput>,
     #[serde(default)]
     pub delta_since_scn: Option<u64>,
+    #[serde(default)]
+    pub vector_index: Option<String>,
+    #[serde(default)]
+    pub query_vector: Option<Vec<f32>>,
+    #[serde(default)]
+    pub bm25_index: Option<String>,
 }
 
 fn default_true() -> bool {
@@ -194,6 +200,48 @@ pub fn compile_context(db: &EmbeddedDatabase, req: &ContextCompileRequest) -> Re
         }
     }
 
+    // Optional hybrid vector + BM25 retrieval folded into the Ranked knapsack tier.
+    if let (Some(ref idx_name), Some(ref qvec)) = (&req.vector_index, &req.query_vector) {
+        if let Ok(hits) = db.storage.vector_indexes().search(idx_name, qvec, 16) {
+            for (doc_id, score) in hits {
+                let content = format!("vector_hit index={idx_name} doc_id={doc_id} score={score:.4}");
+                ranked.push(ContextChunk {
+                    id: format!("vec:{idx_name}:{doc_id}"),
+                    table: idx_name.clone(),
+                    pk: doc_id.to_string(),
+                    scn,
+                    tier: ContextTier::Ranked,
+                    tokens: estimate_tokens(&content),
+                    utility_score: f64::from(score).max(0.05),
+                    citation: format!("[hdb:vec:{idx_name}:{doc_id}@scn={scn}]"),
+                    content,
+                });
+            }
+        }
+    }
+    #[cfg(feature = "mcp-endpoint")]
+    if let Some(ref bm25_name) = req.bm25_index {
+        if let Some(idx) = crate::mcp::tools::BM25_INDEXES.get(bm25_name) {
+            for hit in crate::search::hybrid::bm25_hits(idx.value(), &req.query, Some(16)) {
+                let content = format!(
+                    "bm25_hit index={bm25_name} doc_id={} score={:.4}",
+                    hit.doc_id, hit.score
+                );
+                ranked.push(ContextChunk {
+                    id: format!("bm25:{bm25_name}:{}", hit.doc_id),
+                    table: bm25_name.clone(),
+                    pk: hit.doc_id.to_string(),
+                    scn,
+                    tier: ContextTier::Ranked,
+                    tokens: estimate_tokens(&content),
+                    utility_score: f64::from(hit.score).max(0.05),
+                    citation: format!("[hdb:bm25:{bm25_name}:{}@scn={scn}]", hit.doc_id),
+                    content,
+                });
+            }
+        }
+    }
+
     pinned.sort_by(|a, b| a.id.cmp(&b.id));
     exact.sort_by(|a, b| a.id.cmp(&b.id));
     ranked.sort_by(|a, b| {
@@ -282,7 +330,10 @@ pub fn try_execute_sql(db: &EmbeddedDatabase, sql: &str) -> Option<crate::Result
     } else {
         let mut split = after.split_ascii_whitespace();
         let q = split.next().unwrap_or("").to_string();
-        (q, after.get(after.find(' ').unwrap_or(after.len())..).unwrap_or("").trim())
+        (
+            q,
+            after.get(after.find(' ').unwrap_or(after.len())..).unwrap_or("").trim(),
+        )
     };
     let toks: Vec<&str> = rest.split_ascii_whitespace().collect();
     let Some(b_idx) = toks.iter().position(|t| t.eq_ignore_ascii_case("BUDGET")) else {
@@ -315,6 +366,9 @@ pub fn try_execute_sql(db: &EmbeddedDatabase, sql: &str) -> Option<crate::Result
         tables: Vec::new(),
         pinned_chunks: Vec::new(),
         delta_since_scn,
+        vector_index: None,
+        query_vector: None,
+        bm25_index: None,
     };
     Some(
         compile_context(db, &req)

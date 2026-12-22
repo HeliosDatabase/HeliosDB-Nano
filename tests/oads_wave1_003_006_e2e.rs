@@ -33,11 +33,7 @@ async fn req_json(
             .header("content-type", "application/json")
             .body(Body::from(v.to_string()))
             .unwrap(),
-        None => Request::builder()
-            .method(method)
-            .uri(uri)
-            .body(Body::empty())
-            .unwrap(),
+        None => Request::builder().method(method).uri(uri).body(Body::empty()).unwrap(),
     };
     let resp = app.clone().oneshot(req).await.unwrap();
     let status = resp.status();
@@ -217,4 +213,111 @@ async fn oads_wave1_003_006_full_stack_and_persistence() {
     let (st, ps_list) = req_json(&app2, "GET", "/v1/polyspec/stacks", None).await;
     assert_eq!(st, StatusCode::OK);
     assert_eq!(ps_list.as_array().unwrap().len(), 1);
+
+    // N-L11: Immutable named snapshot tags (`CREATE TAG`, `AS OF TAG`, restart persistence, `DROP TAG`).
+    db2.execute("CREATE TABLE tag_demo (id INT PRIMARY KEY, v INT)")
+        .unwrap();
+    db2.execute("INSERT INTO tag_demo VALUES (1, 10)").unwrap();
+    db2.execute("CREATE TAG v1_snap FROM main").unwrap();
+    assert!(db2.execute("CREATE TAG v1_snap FROM main").is_err());
+    db2.execute("UPDATE tag_demo SET v = 99 WHERE id = 1").unwrap();
+    let (as_of_rows, _) = db2
+        .query_with_columns("SELECT v FROM tag_demo AS OF TAG v1_snap WHERE id = 1")
+        .unwrap();
+    assert_eq!(as_of_rows.len(), 1);
+    assert_eq!(as_of_rows[0].values[0], Value::Int4(10));
+    let (st, tag_list) = req_json(&app2, "GET", "/v1/tags", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(tag_list.as_array().unwrap().len(), 1);
+
+    // OADS-003: Row-level taint tag + HTTP X-Trust-Envelope write enforcement (403/TT001).
+    let (st, tagged) = req_json(
+        &app2,
+        "POST",
+        "/v1/trusttags/tag",
+        Some(serde_json::json!({"table": "payments", "pk": "42", "mask": 8})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(tagged["mask"], 8);
+    let env_req = Request::builder()
+        .method("POST")
+        .uri("/v1/databases/main/execute")
+        .header("content-type", "application/json")
+        .header("x-trust-envelope", "mask=0x0008;tags=UNTRUSTED_WEB")
+        .body(Body::from(
+            serde_json::json!({"sql": "INSERT INTO payments VALUES (1)"}).to_string(),
+        ))
+        .unwrap();
+    let env_resp = app2.clone().oneshot(env_req).await.unwrap();
+    assert_eq!(env_resp.status(), StatusCode::FORBIDDEN);
+
+    // OADS-005: Tag-pinned export + .mind archive/import + tampered digest refusal (422/SX005).
+    let (st, tagged_mind) = req_json(
+        &app2,
+        "POST",
+        "/v1/mind/export",
+        Some(serde_json::json!({"name": "brain_tag", "tag": "v1_snap"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(tagged_mind["layers"].as_array().unwrap().len(), 5);
+    let (st, arch) = req_json(
+        &app2,
+        "POST",
+        "/v1/mind/archive",
+        Some(serde_json::json!({"name": "brain_tag"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let bundle = arch["bundle_b64"].as_str().unwrap().to_string();
+    let (st, imp) = req_json(
+        &app2,
+        "POST",
+        "/v1/mind/import",
+        Some(serde_json::json!({"bundle_b64": bundle})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(imp["name"], "brain_tag");
+    let (st, bad_imp) = req_json(
+        &app2,
+        "POST",
+        "/v1/mind/import",
+        Some(serde_json::json!({"bundle_b64": "bm90LWpzb24="})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY);
+    assert_eq!(bad_imp["code"], "SX005");
+
+    // OADS-006: dbstack.yaml validator (native allowed, unsupported fails closed 501/PS001).
+    let (st, y_ok) = req_json(
+        &app2,
+        "POST",
+        "/v1/polyspec/validate-yaml",
+        Some(serde_json::json!({
+            "yaml": "name: y_ok\nengine_tier: nano\nbindings:\n  - protocol: postgres\n    port: 5432\n"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(y_ok["valid"], true);
+    let (st, y_bad) = req_json(
+        &app2,
+        "POST",
+        "/v1/polyspec/validate-yaml",
+        Some(serde_json::json!({
+            "yaml": "name: y_bad\nengine_tier: nano\nbindings:\n  - protocol: oracle\n    port: 1521\n"
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::NOT_IMPLEMENTED);
+    assert_eq!(y_bad["code"], "PS001");
+
+    // Tag drop cleanup.
+    let (st, _) = req_json(&app2, "DELETE", "/v1/tags/v1_snap", None).await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, tag_empty) = req_json(&app2, "GET", "/v1/tags", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(tag_empty.as_array().unwrap().len(), 0);
 }

@@ -127,7 +127,8 @@ pub const ALL_STANDARDS: [StandardDescriptor; 20] = [
         license: "Apache-2.0",
         spec_version: OADS_SPEC_VERSION,
         implemented: true,
-        runtime_note: "module header/limit validation (AW001); execution fails closed (0A000) without agent-wasm feature",
+        runtime_note:
+            "module header/limit validation (AW001); execution fails closed (0A000) without agent-wasm feature",
     },
     StandardDescriptor {
         id: "OADS-011",

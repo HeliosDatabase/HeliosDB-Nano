@@ -11,6 +11,7 @@ pub mod polyspec;
 pub mod proposal_store;
 pub mod signer;
 pub mod spectx_provider;
+pub mod tags;
 pub mod trusttags;
 pub mod util;
 #[cfg(feature = "agent-wasm")]
@@ -35,6 +36,7 @@ pub struct OadsRuntime {
     pub proposal_store: Arc<ProposalStore>,
     pub signer: Arc<DprSigner>,
     pub gym: Arc<gym_provider::BranchGymCoordinator>,
+    pub tags: Arc<tags::TagStore>,
     pub trusttags: Arc<trusttags::TrustTagsStore>,
     pub ocb: Arc<ocb::OcbStore>,
     pub polyspec: Arc<polyspec::PolySpecStore>,
@@ -69,6 +71,7 @@ impl OadsRuntime {
             proposal_store: Arc::new(ProposalStore::new()),
             signer: Arc::new(DprSigner::from_env_or_generate()),
             gym: Arc::new(gym_provider::BranchGymCoordinator::new()),
+            tags: Arc::new(tags::TagStore::new()),
             trusttags: Arc::new(trusttags::TrustTagsStore::new()),
             ocb: Arc::new(ocb::OcbStore::new()),
             polyspec: Arc::new(polyspec::PolySpecStore::new()),
@@ -93,6 +96,7 @@ impl OadsRuntime {
 
     pub fn load_from_storage(&self, storage: &crate::storage::StorageEngine) -> Result<()> {
         self.proposal_store.load_from_storage(storage)?;
+        self.tags.load_from_storage(storage)?;
         self.trusttags.load_from_storage(storage)?;
         self.ocb.load_from_storage(storage)?;
         self.polyspec.load_from_storage(storage)?;
@@ -211,6 +215,7 @@ pub(crate) fn is_oads_sql_prefix(sql: &str) -> bool {
     (w0.eq_ignore_ascii_case("BEGIN") && w1.eq_ignore_ascii_case("PROPOSAL"))
         || (w0.eq_ignore_ascii_case("CREATE")
             && (w1.eq_ignore_ascii_case("GUARD")
+                || w1.eq_ignore_ascii_case("TAG")
                 || w1.eq_ignore_ascii_case("TAINT")
                 || w1.eq_ignore_ascii_case("AGENT")
                 || w1.eq_ignore_ascii_case("GHOST")
@@ -229,10 +234,12 @@ pub(crate) fn is_oads_sql_prefix(sql: &str) -> bool {
             && words.next().is_some_and(|w| w.eq_ignore_ascii_case("GUARD")))
         || (w0.eq_ignore_ascii_case("DROP")
             && (w1.eq_ignore_ascii_case("GUARD")
+                || w1.eq_ignore_ascii_case("TAG")
                 || w1.eq_ignore_ascii_case("PROPOSAL")
                 || (w1.eq_ignore_ascii_case("AGENT") && words.next().is_some_and(|w| w.eq_ignore_ascii_case("TOOL")))))
         || (w0.eq_ignore_ascii_case("SHOW")
             && (w1.eq_ignore_ascii_case("GUARDS")
+                || w1.eq_ignore_ascii_case("TAGS")
                 || w1.eq_ignore_ascii_case("PROPOSALS")
                 || w1.eq_ignore_ascii_case("TAINT")
                 || (w1.eq_ignore_ascii_case("AGENT") && words.next().is_some_and(|w| w.eq_ignore_ascii_case("TOOLS")))
@@ -594,6 +601,9 @@ pub fn execute_spectx_stmt(db: &EmbeddedDatabase, stmt: &SpecTxStmt) -> Result<(
 /// Dispatch Wave 1–3 extended OADS SQL verbs (`TrustTags`, `CtxQL`, `OCB`, `ToolDDL`,
 /// `LiveBind`, `GhostBranch`, `AgentWASM`, `ContractSQL`, `BudgetSQL`).
 pub fn try_execute_extended_sql(db: &EmbeddedDatabase, sql: &str) -> Result<Option<(Vec<String>, Vec<Tuple>)>> {
+    if let Some(res) = tags::try_execute_sql(db, sql) {
+        return res.map(Some);
+    }
     if let Some(res) = trusttags::try_execute_sql(db, sql) {
         return res.map(Some);
     }
@@ -623,7 +633,12 @@ pub fn try_execute_extended_sql(db: &EmbeddedDatabase, sql: &str) -> Result<Opti
             })
             .collect();
         return Ok(Some((
-            vec!["name".into(), "source_object".into(), "read_only".into(), "max_rows".into()],
+            vec![
+                "name".into(),
+                "source_object".into(),
+                "read_only".into(),
+                "max_rows".into(),
+            ],
             rows,
         )));
     }
@@ -662,11 +677,7 @@ pub fn try_execute_extended_sql(db: &EmbeddedDatabase, sql: &str) -> Result<Opti
         )));
     }
     if upper.starts_with("DROP AGENT TOOL ") {
-        let name = trimmed
-            .split_ascii_whitespace()
-            .nth(3)
-            .unwrap_or("")
-            .trim_matches('"');
+        let name = trimmed.split_ascii_whitespace().nth(3).unwrap_or("").trim_matches('"');
         let deleted = db.oads_runtime.toolddl.delete_tool(&db.storage, name)?;
         return Ok(Some((
             vec!["name".into(), "deleted".into()],
@@ -705,10 +716,10 @@ pub fn try_execute_extended_sql(db: &EmbeddedDatabase, sql: &str) -> Result<Opti
                 kind,
             });
         }
-        let rec = db.oads_runtime.ghostbranch.create(
-            db,
-            wave2::CreateGhostBranchRequest { name, parent, masks },
-        )?;
+        let rec = db
+            .oads_runtime
+            .ghostbranch
+            .create(db, wave2::CreateGhostBranchRequest { name, parent, masks })?;
         return Ok(Some((
             vec!["name".into(), "parent".into(), "masked_rules".into()],
             vec![Tuple {
@@ -729,7 +740,11 @@ pub fn try_execute_extended_sql(db: &EmbeddedDatabase, sql: &str) -> Result<Opti
             )));
         };
         let query_sql = trimmed.get(10..as_pos).unwrap_or("").trim().to_string();
-        let tail: Vec<&str> = trimmed.get(as_pos + 4..).unwrap_or("").split_ascii_whitespace().collect();
+        let tail: Vec<&str> = trimmed
+            .get(as_pos + 4..)
+            .unwrap_or("")
+            .split_ascii_whitespace()
+            .collect();
         let name = tail.first().copied().unwrap_or("").to_string();
         let target_channel = tail
             .iter()
@@ -819,10 +834,7 @@ pub fn try_execute_extended_sql(db: &EmbeddedDatabase, sql: &str) -> Result<Opti
             .unwrap_or("");
         if crate::starts_with_icase(sql_start, "ALLOW_APPROXIMATE") {
             allow_approximate = true;
-            sql_start = sql_start
-                .get("ALLOW_APPROXIMATE".len()..)
-                .unwrap_or("")
-                .trim();
+            sql_start = sql_start.get("ALLOW_APPROXIMATE".len()..).unwrap_or("").trim();
         }
         let branch = db
             .storage

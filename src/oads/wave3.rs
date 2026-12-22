@@ -96,9 +96,7 @@ impl Default for AwpStore {
 impl AwpStore {
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            worlds: DashMap::new(),
-        }
+        Self { worlds: DashMap::new() }
     }
 
     pub fn load_from_storage(&self, storage: &StorageEngine) -> Result<(), OadsError> {
@@ -206,6 +204,48 @@ impl AwpStore {
         self.worlds.insert(rec.world_id.clone(), rec.clone());
         Ok(rec)
     }
+
+    pub fn set_hibernated(
+        &self,
+        storage: &StorageEngine,
+        world_id: &str,
+        hibernated: bool,
+    ) -> Result<AgentWorldRecord, OadsError> {
+        let mut rec = self
+            .worlds
+            .get(world_id)
+            .map(|r| r.value().clone())
+            .ok_or_else(|| OadsError::WorldProtocolError(format!("world '{world_id}' not found")))?;
+        rec.hibernated = hibernated;
+        kv_put_json(storage, &format!("{AWP_PREFIX}{}", rec.world_id), &rec)?;
+        self.worlds.insert(rec.world_id.clone(), rec.clone());
+        Ok(rec)
+    }
+
+    pub fn get_blackboard(
+        &self,
+        world_id: &str,
+        kind_filter: Option<&str>,
+        query_filter: Option<&str>,
+    ) -> Result<Vec<BlackboardEntry>, OadsError> {
+        let rec = self
+            .worlds
+            .get(world_id)
+            .map(|r| r.value().clone())
+            .ok_or_else(|| OadsError::WorldProtocolError(format!("world '{world_id}' not found")))?;
+        let out = rec
+            .blackboard
+            .into_iter()
+            .filter(|e| kind_filter.is_none_or(|k| e.kind.eq_ignore_ascii_case(k)))
+            .filter(|e| {
+                query_filter.is_none_or(|q| {
+                    let ql = q.to_ascii_lowercase();
+                    e.key.to_ascii_lowercase().contains(&ql) || e.value.to_string().to_ascii_lowercase().contains(&ql)
+                })
+            })
+            .collect();
+        Ok(out)
+    }
 }
 
 // ===========================================================================
@@ -307,6 +347,21 @@ impl KvSqlStore {
         kv_delete(storage, &format!("{KVSQL_META_PREFIX}{suffix}"))?;
         kv_delete(storage, &format!("{KVSQL_DATA_PREFIX}{suffix}"))?;
         Ok(existed)
+    }
+
+    pub fn list_prefix(
+        &self,
+        storage: &StorageEngine,
+        ns: &str,
+        prefix_hash: &str,
+    ) -> Result<Vec<KvBlockMeta>, OadsError> {
+        let prefix = format!("{KVSQL_META_PREFIX}{ns}:{prefix_hash}:");
+        let mut out: Vec<KvBlockMeta> = kv_load_prefix_json::<KvBlockMeta>(storage, &prefix)?
+            .into_iter()
+            .map(|(_, m)| m)
+            .collect();
+        out.sort_by_key(|m| m.layer_index);
+        Ok(out)
     }
 }
 
@@ -429,6 +484,62 @@ impl CausalTraceStore {
         out.sort_by_key(|r| r.seq);
         out
     }
+
+    #[must_use]
+    pub fn verify_chain(&self) -> serde_json::Value {
+        let records = self.list();
+        let mut expected_prev = GENESIS_HASH.to_string();
+        for rec in &records {
+            if rec.prev_chain_hash != expected_prev {
+                return serde_json::json!({
+                    "valid": false,
+                    "broken_at_seq": rec.seq,
+                    "trace_id": rec.trace_id,
+                    "reason": "prev_chain_hash mismatch",
+                });
+            }
+            let payload = serde_json::json!({
+                "seq": rec.seq,
+                "trace_id": rec.trace_id,
+                "branch": rec.branch,
+                "sql": rec.sql,
+                "as_of_scn": rec.as_of_scn,
+                "row_count": rec.row_count,
+                "prev_chain_hash": rec.prev_chain_hash,
+            })
+            .to_string();
+            let recomputed = oci_digest(payload.as_bytes());
+            if recomputed != rec.digest {
+                return serde_json::json!({
+                    "valid": false,
+                    "broken_at_seq": rec.seq,
+                    "trace_id": rec.trace_id,
+                    "reason": "digest mismatch",
+                });
+            }
+            expected_prev = rec.digest.clone();
+        }
+        serde_json::json!({
+            "valid": true,
+            "count": records.len(),
+            "tip_digest": expected_prev,
+        })
+    }
+
+    pub fn replay(&self, db: &EmbeddedDatabase, trace_id: &str) -> Result<serde_json::Value, OadsError> {
+        let rec = self.get(trace_id)?;
+        let (_, rows) = query_on_branch(db, &rec.branch, &rec.sql, true)
+            .map_err(|e| OadsError::CausalTraceError(format!("replay failed: {e}")))?;
+        let observed_rows = rows.len() as u64;
+        Ok(serde_json::json!({
+            "trace_id": rec.trace_id,
+            "branch": rec.branch,
+            "recorded_rows": rec.row_count,
+            "replayed_rows": observed_rows,
+            "parity": observed_rows == rec.row_count,
+            "digest": rec.digest,
+        }))
+    }
 }
 
 // ===========================================================================
@@ -453,8 +564,8 @@ pub fn evaluate_budget(db: &EmbeddedDatabase, req: &BudgetEvaluateRequest) -> Re
     let estimated = if let Some(est) = req.estimated_rows {
         est
     } else if let Some(ref sql) = req.sql {
-        let (_, rows) = query_on_branch(db, &req.branch, sql, true)
-            .map_err(|e| OadsError::InvalidSyntax(e.to_string()))?;
+        let (_, rows) =
+            query_on_branch(db, &req.branch, sql, true).map_err(|e| OadsError::InvalidSyntax(e.to_string()))?;
         rows.len() as u64
     } else {
         0
@@ -569,10 +680,7 @@ impl SemanticSqlStore {
             .as_deref()
             .or(c.reference_vector.as_deref())
             .ok_or_else(|| {
-                OadsError::SemanticConstraintViolation(format!(
-                    "constraint '{}' requires a reference_vector",
-                    req.name
-                ))
+                OadsError::SemanticConstraintViolation(format!("constraint '{}' requires a reference_vector", req.name))
             })?;
         let sim = cosine_similarity(&req.vector, reference).ok_or_else(|| {
             OadsError::SemanticConstraintViolation("vectors must be non-empty, finite, and equal length".into())
@@ -588,6 +696,34 @@ impl SemanticSqlStore {
             "constraint": c.name,
             "similarity": sim,
             "min_similarity": c.min_similarity,
+        }))
+    }
+
+    pub fn validate_row(
+        &self,
+        table: &str,
+        column: &str,
+        vector: &[f64],
+        reference_vector: Option<&[f64]>,
+    ) -> Result<serde_json::Value, OadsError> {
+        let mut checked = 0usize;
+        for entry in self.constraints.iter() {
+            let c = entry.value();
+            if !c.table.eq_ignore_ascii_case(table) || !c.column.eq_ignore_ascii_case(column) {
+                continue;
+            }
+            let _ = self.check(&SemanticCheckRequest {
+                name: c.name.clone(),
+                vector: vector.to_vec(),
+                reference_vector: reference_vector.map(|v| v.to_vec()),
+            })?;
+            checked = checked.saturating_add(1);
+        }
+        Ok(serde_json::json!({
+            "valid": true,
+            "table": table,
+            "column": column,
+            "constraints_checked": checked,
         }))
     }
 }
@@ -636,11 +772,7 @@ impl MeshSyncStore {
         Ok(())
     }
 
-    pub fn accept_delta(
-        &self,
-        storage: &StorageEngine,
-        rec: BlindDeltaRecord,
-    ) -> Result<serde_json::Value, OadsError> {
+    pub fn accept_delta(&self, storage: &StorageEngine, rec: BlindDeltaRecord) -> Result<serde_json::Value, OadsError> {
         if rec.peer_id.trim().is_empty() || rec.key_id.trim().is_empty() {
             return Err(OadsError::MeshSyncError(
                 "blind delta envelope requires non-empty peer_id and key_id".into(),
@@ -681,6 +813,38 @@ impl MeshSyncStore {
         let mut out: Vec<BlindDeltaRecord> = self.deltas.iter().map(|e| e.value().clone()).collect();
         out.sort_by(|a, b| a.peer_id.cmp(&b.peer_id).then_with(|| a.clock_seq.cmp(&b.clock_seq)));
         out
+    }
+
+    pub fn export_branch_delta(
+        &self,
+        db: &EmbeddedDatabase,
+        source_branch: &str,
+        target_branch: &str,
+        peer_id: &str,
+        key_id: &str,
+    ) -> Result<serde_json::Value, OadsError> {
+        let patches = db
+            .storage
+            .generate_branch_patch(source_branch, target_branch, None)
+            .map_err(|e| OadsError::MeshSyncError(format!("generate_branch_patch failed: {e}")))?;
+        let payload = serde_json::to_vec(&patches)
+            .map_err(|e| OadsError::MeshSyncError(format!("serialize branch patch: {e}")))?;
+        let digest = oci_digest(&payload);
+        let next_seq = self.peer_clock.get(peer_id).map(|c| c.saturating_add(1)).unwrap_or(1);
+        let accepted = self.accept_delta(
+            &db.storage,
+            BlindDeltaRecord {
+                peer_id: peer_id.to_string(),
+                clock_seq: next_seq,
+                ciphertext_digest: digest,
+                ciphertext_bytes: payload.len().max(1) as u64,
+                key_id: key_id.to_string(),
+            },
+        )?;
+        Ok(serde_json::json!({
+            "patch_count": patches.len(),
+            "envelope": accepted,
+        }))
     }
 }
 
@@ -793,7 +957,12 @@ impl ShadowCutStore {
         Ok(rec)
     }
 
-    pub fn promote(&self, storage: &StorageEngine, cut_id: &str) -> Result<serde_json::Value, OadsError> {
+    pub fn promote(
+        &self,
+        db: &EmbeddedDatabase,
+        cut_id: &str,
+        merge_on_promote: bool,
+    ) -> Result<serde_json::Value, OadsError> {
         let mut rec = self
             .cuts
             .get(cut_id)
@@ -810,12 +979,22 @@ impl ShadowCutStore {
                 rec.mismatches, rec.queries_compared
             )));
         }
+        if merge_on_promote && rec.shadow_branch != rec.primary_branch {
+            db.storage
+                .merge_branch(
+                    &rec.shadow_branch,
+                    &rec.primary_branch,
+                    crate::storage::MergeStrategy::Auto,
+                )
+                .map_err(|e| OadsError::ShadowCutMismatch(format!("merge_on_promote failed: {e}")))?;
+        }
         rec.promoted = true;
-        kv_put_json(storage, &format!("{SHADOW_PREFIX}{}", rec.cut_id), &rec)?;
+        kv_put_json(&db.storage, &format!("{SHADOW_PREFIX}{}", rec.cut_id), &rec)?;
         self.cuts.insert(rec.cut_id.clone(), rec.clone());
         Ok(serde_json::json!({
             "cut_id": rec.cut_id,
             "promoted": true,
+            "merged": merge_on_promote && rec.shadow_branch != rec.primary_branch,
             "queries_compared": rec.queries_compared,
             "mismatches": rec.mismatches,
         }))

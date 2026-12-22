@@ -31475,6 +31475,14 @@ impl EmbeddedDatabase {
         sql: &str,
         cache_epoch: ResultCacheEpoch,
     ) -> Result<(Vec<Tuple>, std::sync::Arc<Schema>)> {
+        #[cfg(feature = "oads")]
+        let tag_rewritten = if self.oads_runtime.tags.has_tags() {
+            crate::oads::tags::rewrite_as_of_tag(&self.oads_runtime.tags, sql)?
+        } else {
+            None
+        };
+        #[cfg(feature = "oads")]
+        let sql = tag_rewritten.as_deref().unwrap_or(sql);
         let cls = sql::classifier::classify_sql(sql);
         if cls.kind == sql::classifier::SqlHeadKind::Select {
             if let Some(result) = self.try_handle_config_query(cls.body)? {

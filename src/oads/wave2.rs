@@ -113,7 +113,9 @@ impl ToolDdlStore {
 
     pub fn create_tool(&self, storage: &StorageEngine, req: CreateToolRequest) -> Result<AgentToolRecord, OadsError> {
         if !is_safe_ident(&req.name) || !is_safe_ident(&req.source_object) {
-            return Err(OadsError::ToolPolicyViolation("invalid tool name or source_object".into()));
+            return Err(OadsError::ToolPolicyViolation(
+                "invalid tool name or source_object".into(),
+            ));
         }
         if req.max_rows == 0 {
             return Err(OadsError::ToolPolicyViolation("max_rows must be >= 1".into()));
@@ -151,6 +153,23 @@ impl ToolDdlStore {
         self.tools.get(name).map(|e| e.value().clone())
     }
 
+    #[must_use]
+    pub fn render_skills_markdown(&self) -> String {
+        let mut out = String::from("# HeliosDB-Nano Agent Skills (ToolDDL)\n\n");
+        let tools = self.list();
+        if tools.is_empty() {
+            out.push_str("_No agent tools registered._\n");
+            return out;
+        }
+        for t in tools {
+            out.push_str(&format!(
+                "## `{}`\n- **Source:** `{}`\n- **Read-Only:** `{}`\n- **Max Rows:** `{}`\n- **Description:** {}\n\n",
+                t.name, t.source_object, t.read_only, t.max_rows, t.description
+            ));
+        }
+        out
+    }
+
     pub fn invoke(
         &self,
         db: &EmbeddedDatabase,
@@ -161,16 +180,13 @@ impl ToolDdlStore {
             .get(name)
             .ok_or_else(|| OadsError::ToolPolicyViolation(format!("agent tool '{name}' not found")))?;
         let eff_limit = req.limit.unwrap_or(tool.max_rows).min(tool.max_rows);
-        let sql = req
-            .sql
-            .or_else(|| tool.sql_template.clone())
-            .unwrap_or_else(|| {
-                if tool.source_object.eq_ignore_ascii_case("dual") {
-                    "SELECT 1 AS ok".to_string()
-                } else {
-                    format!("SELECT * FROM \"{}\" LIMIT {eff_limit}", tool.source_object)
-                }
-            });
+        let sql = req.sql.or_else(|| tool.sql_template.clone()).unwrap_or_else(|| {
+            if tool.source_object.eq_ignore_ascii_case("dual") {
+                "SELECT 1 AS ok".to_string()
+            } else {
+                format!("SELECT * FROM \"{}\" LIMIT {eff_limit}", tool.source_object)
+            }
+        });
         if tool.read_only && !is_read_only_sql(&sql) {
             return Err(OadsError::ToolPolicyViolation(format!(
                 "read-only agent tool '{name}' rejected mutating SQL"
@@ -196,6 +212,13 @@ impl ToolDdlStore {
 // ===========================================================================
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct LiveDeltaEvent {
+    pub version: u64,
+    pub ts_secs: u64,
+    pub patches: Vec<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LiveBindingRecord {
     pub name: String,
     pub query_sql: String,
@@ -206,6 +229,8 @@ pub struct LiveBindingRecord {
     pub rls_scoped: bool,
     pub version: u64,
     pub last_rows: Vec<Vec<serde_json::Value>>,
+    #[serde(default)]
+    pub history: Vec<LiveDeltaEvent>,
     pub created_at_secs: u64,
 }
 
@@ -245,13 +270,11 @@ impl LiveBindStore {
         Ok(())
     }
 
-    pub fn create(
-        &self,
-        db: &EmbeddedDatabase,
-        req: CreateLiveBindingRequest,
-    ) -> Result<LiveBindingRecord, OadsError> {
+    pub fn create(&self, db: &EmbeddedDatabase, req: CreateLiveBindingRequest) -> Result<LiveBindingRecord, OadsError> {
         if !is_safe_ident(&req.name) || req.target_channel.trim().is_empty() {
-            return Err(OadsError::LiveBindingError("invalid binding name or target_channel".into()));
+            return Err(OadsError::LiveBindingError(
+                "invalid binding name or target_channel".into(),
+            ));
         }
         if !is_read_only_sql(&req.query_sql) {
             return Err(OadsError::LiveBindingError(
@@ -268,6 +291,7 @@ impl LiveBindStore {
             rls_scoped: req.rls_scoped,
             version: 1,
             last_rows: json_rows_from_tuples(&rows),
+            history: Vec::new(),
             created_at_secs: current_unix_secs(),
         };
         kv_put_json(&db.storage, &format!("{LIVEBIND_PREFIX}{}", rec.name), &rec)?;
@@ -295,6 +319,15 @@ impl LiveBindStore {
         if !patches.is_empty() {
             rec.version = rec.version.saturating_add(1);
             rec.last_rows = next_rows.clone();
+            rec.history.push(LiveDeltaEvent {
+                version: rec.version,
+                ts_secs: current_unix_secs(),
+                patches: patches.clone(),
+            });
+            if rec.history.len() > 64 {
+                let drop_n = rec.history.len().saturating_sub(64);
+                rec.history.drain(..drop_n);
+            }
             kv_put_json(&db.storage, &format!("{LIVEBIND_PREFIX}{}", rec.name), &rec)?;
             self.bindings.insert(rec.name.clone(), rec.clone());
         }
@@ -306,9 +339,19 @@ impl LiveBindStore {
             "rows": next_rows,
         }))
     }
+
+    pub fn events(&self, name: &str) -> Result<Vec<LiveDeltaEvent>, OadsError> {
+        self.bindings
+            .get(name)
+            .map(|r| r.value().history.clone())
+            .ok_or_else(|| OadsError::LiveBindingError(format!("live binding '{name}' not found")))
+    }
 }
 
-fn rfc6902_row_diff(old_rows: &[Vec<serde_json::Value>], new_rows: &[Vec<serde_json::Value>]) -> Vec<serde_json::Value> {
+fn rfc6902_row_diff(
+    old_rows: &[Vec<serde_json::Value>],
+    new_rows: &[Vec<serde_json::Value>],
+) -> Vec<serde_json::Value> {
     let mut ops = Vec::new();
     let shared = old_rows.len().min(new_rows.len());
     for i in 0..shared {
@@ -431,13 +474,12 @@ impl GhostBranchStore {
         Ok(())
     }
 
-    pub fn create(
-        &self,
-        db: &EmbeddedDatabase,
-        req: CreateGhostBranchRequest,
-    ) -> Result<GhostBranchRecord, OadsError> {
+    pub fn create(&self, db: &EmbeddedDatabase, req: CreateGhostBranchRequest) -> Result<GhostBranchRecord, OadsError> {
         if !is_safe_ident(&req.name) {
-            return Err(OadsError::MaskPolicyError(format!("invalid ghost branch '{}'", req.name)));
+            return Err(OadsError::MaskPolicyError(format!(
+                "invalid ghost branch '{}'",
+                req.name
+            )));
         }
         for m in &req.masks {
             let k = m.kind.to_ascii_uppercase();
@@ -483,8 +525,8 @@ impl GhostBranchStore {
             .get(name)
             .map(|r| r.value().clone())
             .ok_or_else(|| OadsError::MaskPolicyError(format!("ghost branch '{name}' not found")))?;
-        let (cols, rows) = query_on_branch(db, &rec.name, sql, true)
-            .map_err(|e| OadsError::MaskPolicyError(e.to_string()))?;
+        let (cols, rows) =
+            query_on_branch(db, &rec.name, sql, true).map_err(|e| OadsError::MaskPolicyError(e.to_string()))?;
         let mut json_rows = json_rows_from_tuples(&rows);
         for (ci, col) in cols.iter().enumerate() {
             if let Some(rule) = rec.masks.iter().find(|m| m.column.eq_ignore_ascii_case(col)) {
@@ -500,6 +542,24 @@ impl GhostBranchStore {
             "columns": cols,
             "rows": json_rows,
             "masked_rules": rec.masks.len(),
+        }))
+    }
+
+    /// Export a deterministic masked `.ghost` slice for `table` with SHA-256 digest.
+    pub fn export_slice(&self, db: &EmbeddedDatabase, name: &str, table: &str) -> Result<serde_json::Value, OadsError> {
+        if !is_safe_ident(table) {
+            return Err(OadsError::MaskPolicyError(format!("invalid table '{table}'")));
+        }
+        let sql = format!("SELECT * FROM \"{table}\" LIMIT 1000");
+        let masked = self.query(db, name, &sql)?;
+        let digest = oci_digest(masked.to_string().as_bytes());
+        Ok(serde_json::json!({
+            "magic": "OADSGHST",
+            "format_version": 1,
+            "branch": name,
+            "table": table,
+            "digest": digest,
+            "slice": masked,
         }))
     }
 }
@@ -555,11 +615,7 @@ impl AgentWasmStore {
         Ok(())
     }
 
-    pub fn register(
-        &self,
-        storage: &StorageEngine,
-        req: RegisterWasmRequest,
-    ) -> Result<WasmFunctionRecord, OadsError> {
+    pub fn register(&self, storage: &StorageEngine, req: RegisterWasmRequest) -> Result<WasmFunctionRecord, OadsError> {
         if !is_safe_ident(&req.name) {
             return Err(OadsError::WasmSandboxViolation(format!(
                 "invalid WASM function name '{}'",
@@ -659,6 +715,8 @@ pub struct SemCacheEntry {
     pub response: String,
     pub epoch: (u64, u64, u64),
     pub digest: String,
+    #[serde(default)]
+    pub embedding: Option<Vec<f64>>,
     pub stored_at_secs: u64,
 }
 
@@ -670,6 +728,8 @@ pub struct SemCachePutRequest {
     pub branch: String,
     pub query: String,
     pub response: String,
+    #[serde(default)]
+    pub embedding: Option<Vec<f64>>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -681,6 +741,8 @@ pub struct SemCacheGetRequest {
     pub query: String,
     #[serde(default = "default_sim")]
     pub min_similarity: f64,
+    #[serde(default)]
+    pub embedding: Option<Vec<f64>>,
 }
 
 fn default_sim() -> f64 {
@@ -722,9 +784,7 @@ impl SemCacheStore {
 
     pub fn put(&self, db: &EmbeddedDatabase, req: SemCachePutRequest) -> Result<serde_json::Value, OadsError> {
         if req.role.trim().is_empty() || req.tenant_id.trim().is_empty() {
-            return Err(OadsError::SemanticCacheError(
-                "role and tenant_id are required".into(),
-            ));
+            return Err(OadsError::SemanticCacheError("role and tenant_id are required".into()));
         }
         let epoch = db.result_cache_epoch().parts();
         let norm = tokenize_ascii(&req.query).join(" ");
@@ -740,6 +800,7 @@ impl SemCacheStore {
             response: req.response,
             epoch,
             digest: digest.clone(),
+            embedding: req.embedding,
             stored_at_secs: current_unix_secs(),
         };
         kv_put_json(&db.storage, &format!("{SEMCACHE_PREFIX}{key}"), &entry)?;
@@ -773,12 +834,16 @@ impl SemCacheStore {
                     "digest": e.digest,
                 }));
             }
-            let e_tokens: BTreeSet<String> = tokenize_ascii(&e.query).into_iter().collect();
-            let union = q_tokens.union(&e_tokens).count();
-            let sim = if union == 0 {
-                0.0
+            let sim = if let (Some(ref qe), Some(ref ee)) = (&req.embedding, &e.embedding) {
+                super::util::cosine_similarity(qe, ee).unwrap_or(0.0)
             } else {
-                q_tokens.intersection(&e_tokens).count() as f64 / union as f64
+                let e_tokens: BTreeSet<String> = tokenize_ascii(&e.query).into_iter().collect();
+                let union = q_tokens.union(&e_tokens).count();
+                if union == 0 {
+                    0.0
+                } else {
+                    q_tokens.intersection(&e_tokens).count() as f64 / union as f64
+                }
             };
             if sim >= req.min_similarity && best.as_ref().is_none_or(|(s, _)| sim > *s) {
                 best = Some((sim, e.clone()));
@@ -895,14 +960,14 @@ impl ContractSqlStore {
         out
     }
 
-    pub fn validate_ddl(&self, db: &EmbeddedDatabase, req: &ValidateDdlRequest) -> Result<serde_json::Value, OadsError> {
+    pub fn validate_ddl(
+        &self,
+        db: &EmbeddedDatabase,
+        req: &ValidateDdlRequest,
+    ) -> Result<serde_json::Value, OadsError> {
         if !is_safe_ident(&req.table) {
             return Err(OadsError::ContractViolation(format!("invalid table '{}'", req.table)));
         }
-        let temp_branch = format!(
-            "_oads_contract_{}",
-            uuid::Uuid::new_v4().simple().to_string().chars().take(12).collect::<String>()
-        );
         let pre_cols: Vec<String> = db
             .storage
             .catalog()
@@ -910,19 +975,42 @@ impl ContractSqlStore {
             .map(|s| s.columns.iter().map(|c| c.name.clone()).collect())
             .unwrap_or_default();
 
-        db.storage
-            .create_branch(&temp_branch, Some("main"), BranchOptions::default())
-            .map_err(|e| OadsError::ContractViolation(format!("rehearsal branch failed: {e}")))?;
+        let static_drops = extract_dropped_columns(&req.ddl_sql);
+        let post_cols = if !static_drops.is_empty() {
+            pre_cols
+                .iter()
+                .filter(|old| !static_drops.iter().any(|d| d.eq_ignore_ascii_case(old)))
+                .cloned()
+                .collect()
+        } else {
+            let temp_branch = format!(
+                "_oads_contract_{}",
+                uuid::Uuid::new_v4()
+                    .simple()
+                    .to_string()
+                    .chars()
+                    .take(12)
+                    .collect::<String>()
+            );
+            db.storage
+                .create_branch(&temp_branch, Some("main"), BranchOptions::default())
+                .map_err(|e| OadsError::ContractViolation(format!("rehearsal branch failed: {e}")))?;
 
-        let post_result = (|| -> Result<Vec<String>, OadsError> {
-            execute_on_branch(db, &temp_branch, &req.ddl_sql)
-                .map_err(|e| OadsError::ContractViolation(format!("DDL rehearsal failed: {e}")))?;
-            let (cols, _) = query_on_branch(db, &temp_branch, &format!("SELECT * FROM \"{}\" LIMIT 0", req.table), true)
+            let post_result = (|| -> Result<Vec<String>, OadsError> {
+                execute_on_branch(db, &temp_branch, &req.ddl_sql)
+                    .map_err(|e| OadsError::ContractViolation(format!("DDL rehearsal failed: {e}")))?;
+                let (cols, _) = query_on_branch(
+                    db,
+                    &temp_branch,
+                    &format!("SELECT * FROM \"{}\" LIMIT 0", req.table),
+                    true,
+                )
                 .map_err(|e| OadsError::ContractViolation(format!("post-DDL schema inspect failed: {e}")))?;
-            Ok(cols)
-        })();
-        let _ = db.storage.drop_branch(&temp_branch, true);
-        let post_cols = post_result?;
+                Ok(cols)
+            })();
+            let _ = db.storage.drop_branch(&temp_branch, true);
+            post_result?
+        };
 
         for item in self.contracts.iter() {
             let c = item.value();
@@ -954,7 +1042,8 @@ impl ContractSqlStore {
         #[cfg(feature = "code-graph")]
         if !dropped_cols.is_empty() && db.storage.catalog().get_table_schema("_hdb_code_symbols").is_ok() {
             for col in &dropped_cols {
-                if let Ok(defs) = crate::code_graph::lsp_definition(db, col, &crate::code_graph::DefinitionHint::default())
+                if let Ok(defs) =
+                    crate::code_graph::lsp_definition(db, col, &crate::code_graph::DefinitionHint::default())
                 {
                     for def in defs {
                         if let Ok(refs) = crate::code_graph::lsp_references(db, def.symbol_id) {
@@ -979,11 +1068,46 @@ impl ContractSqlStore {
         Ok(serde_json::json!({
             "valid": true,
             "table": req.table,
+            "rehearsed": static_drops.is_empty(),
             "columns_after": post_cols,
             "dropped_columns": dropped_cols,
             "code_graph_refs": ast_refs_found,
         }))
     }
+}
+
+fn extract_dropped_columns(ddl_sql: &str) -> Vec<String> {
+    let toks: Vec<&str> = ddl_sql.split_ascii_whitespace().collect();
+    let mut out = Vec::new();
+    let mut i = 0usize;
+    while let Some(tok) = toks.get(i) {
+        if tok.eq_ignore_ascii_case("DROP") {
+            let mut next = i.saturating_add(1);
+            if toks.get(next).is_some_and(|w| w.eq_ignore_ascii_case("COLUMN")) {
+                next = next.saturating_add(1);
+            } else {
+                i = i.saturating_add(1);
+                continue;
+            }
+            if toks.get(next).is_some_and(|w| w.eq_ignore_ascii_case("IF"))
+                && toks
+                    .get(next.saturating_add(1))
+                    .is_some_and(|w| w.eq_ignore_ascii_case("EXISTS"))
+            {
+                next = next.saturating_add(2);
+            }
+            if let Some(col) = toks.get(next) {
+                let clean = col.trim_matches(|c: char| matches!(c, '"' | ',' | ';'));
+                if !clean.is_empty() {
+                    out.push(clean.to_string());
+                }
+            }
+            i = next.saturating_add(1);
+        } else {
+            i = i.saturating_add(1);
+        }
+    }
+    out
 }
 
 // ===========================================================================
@@ -1037,9 +1161,7 @@ impl Default for DataLeaseStore {
 impl DataLeaseStore {
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            leases: DashMap::new(),
-        }
+        Self { leases: DashMap::new() }
     }
 
     pub fn load_from_storage(&self, storage: &StorageEngine) -> Result<(), OadsError> {
@@ -1106,7 +1228,10 @@ impl DataLeaseStore {
             return Err(OadsError::LeaseDenied(format!("lease '{}' is revoked", lease.lease_id)));
         }
         if current_unix_secs() > lease.expires_at_unix_secs {
-            return Err(OadsError::LeaseDenied(format!("lease '{}' has expired", lease.lease_id)));
+            return Err(OadsError::LeaseDenied(format!(
+                "lease '{}' has expired",
+                lease.lease_id
+            )));
         }
         if let Some(ref expected) = lease.client_key_hash {
             if req.presented_key_hash.as_deref() != Some(expected.as_str()) {
@@ -1148,4 +1273,53 @@ impl DataLeaseStore {
         self.leases.insert(lease.lease_id.clone(), lease.clone());
         Ok(lease)
     }
+
+    pub fn execute_leased(
+        &self,
+        db: &EmbeddedDatabase,
+        lease_id: &str,
+        req: &ExecuteLeaseRequest,
+    ) -> Result<serde_json::Value, OadsError> {
+        if !is_read_only_sql(&req.sql) {
+            return Err(OadsError::LeaseDenied(
+                "leased execute supports read-only SQL only".into(),
+            ));
+        }
+        let _ = self.check(&CheckLeaseRequest {
+            lease_id: lease_id.to_string(),
+            table: req.table.clone(),
+            requested_rows: 1,
+            presented_key_hash: req.presented_key_hash.clone(),
+        })?;
+        let (cols, rows) =
+            query_on_branch(db, &req.branch, &req.sql, true).map_err(|e| OadsError::LeaseDenied(e.to_string()))?;
+        let _ = self.check(&CheckLeaseRequest {
+            lease_id: lease_id.to_string(),
+            table: req.table.clone(),
+            requested_rows: rows.len() as u64,
+            presented_key_hash: req.presented_key_hash.clone(),
+        })?;
+        Ok(serde_json::json!({
+            "lease_id": lease_id,
+            "table": req.table,
+            "columns": cols,
+            "row_count": rows.len(),
+            "rows": json_rows_from_tuples(&rows),
+        }))
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct ExecuteLeaseRequest {
+    pub table: String,
+    pub sql: String,
+    #[serde(default = "default_main")]
+    pub branch: String,
+    #[serde(default)]
+    pub presented_key_hash: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct GhostExportRequest {
+    pub table: String,
 }

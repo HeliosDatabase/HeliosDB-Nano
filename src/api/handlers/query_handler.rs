@@ -157,6 +157,16 @@ pub async fn execute_database_statement(
         return Err(ApiError::from(Error::branch_not_active(&target_name)));
     };
     let role = extract_header_role(Some(&headers), &state)?;
+    #[cfg(feature = "oads")]
+    if state.db.oads_runtime.trusttags.has_policies() {
+        let env = headers.get("x-trust-envelope").and_then(|v| v.to_str().ok());
+        state
+            .db
+            .oads_runtime
+            .trusttags
+            .check_write_sql_with_envelope(env, &request.sql)
+            .map_err(|e| ApiError::from(Error::from(e)))?;
+    }
     execute_statement_inner(state, branch_name, role, request).await
 }
 
@@ -282,9 +292,22 @@ async fn execute_query_inner(
 pub async fn execute_statement(
     State(state): State<AppState>,
     Path(branch_name): Path<String>,
+    headers: HeaderMap,
     Json(request): Json<ExecuteRequest>,
 ) -> Result<Json<ExecuteResponse>, ApiError> {
     let role = crate::privileges::request::account().map(|a| a.to_string());
+    #[cfg(feature = "oads")]
+    if state.db.oads_runtime.trusttags.has_policies() {
+        let env = headers.get("x-trust-envelope").and_then(|v| v.to_str().ok());
+        state
+            .db
+            .oads_runtime
+            .trusttags
+            .check_write_sql_with_envelope(env, &request.sql)
+            .map_err(|e| ApiError::from(Error::from(e)))?;
+    }
+    #[cfg(not(feature = "oads"))]
+    let _ = headers;
     execute_statement_inner(state, branch_name, role, request).await
 }
 
@@ -532,7 +555,7 @@ mod tests {
             timeout_ms: None,
         };
 
-        let result = execute_statement(State(state), Path("main".to_string()), Json(request)).await;
+        let result = execute_statement(State(state), Path("main".to_string()), HeaderMap::new(), Json(request)).await;
         assert!(result.is_ok());
         let response = result.unwrap();
         assert_eq!(response.0.statement_type, "INSERT");

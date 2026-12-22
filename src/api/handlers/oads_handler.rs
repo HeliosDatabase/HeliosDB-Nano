@@ -573,10 +573,18 @@ pub async fn trace_get(
 pub async fn budget_evaluate(
     State(state): State<AppState>,
     Json(req): Json<crate::oads::wave3::BudgetEvaluateRequest>,
-) -> Result<Json<serde_json::Value>, ApiError> {
-    crate::oads::wave3::evaluate_budget(&state.db, &req)
-        .map(Json)
-        .map_err(|e| ApiError::from(Error::from(e)))
+) -> Result<(axum::http::HeaderMap, Json<serde_json::Value>), ApiError> {
+    let val = crate::oads::wave3::evaluate_budget(&state.db, &req).map_err(|e| ApiError::from(Error::from(e)))?;
+    let mut headers = axum::http::HeaderMap::new();
+    let mode = if val.get("approximate").and_then(serde_json::Value::as_bool).unwrap_or(false) {
+        "approximate"
+    } else {
+        "exact"
+    };
+    if let Ok(hv) = axum::http::HeaderValue::from_str(mode) {
+        headers.insert("x-budget-status", hv);
+    }
+    Ok((headers, Json(val)))
 }
 
 // ---------------------------------------------------------------------------
@@ -669,15 +677,290 @@ pub async fn shadow_compare(
         .map_err(|e| ApiError::from(Error::from(e)))
 }
 
+#[derive(Debug, Clone, serde::Deserialize, Default)]
+pub struct ShadowPromoteRequest {
+    #[serde(default)]
+    pub merge_on_promote: bool,
+}
+
 pub async fn shadow_promote(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    body: axum::body::Bytes,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let req: ShadowPromoteRequest = if body.is_empty() {
+        ShadowPromoteRequest::default()
+    } else {
+        serde_json::from_slice(&body).map_err(|e| ApiError::bad_request(format!("invalid promote body: {e}")))?
+    };
+    state
+        .db
+        .oads_runtime
+        .shadowcut
+        .promote(&state.db, &id, req.merge_on_promote)
+        .map(Json)
+        .map_err(|e| ApiError::from(Error::from(e)))
+}
+
+// ---------------------------------------------------------------------------
+// Phase 1–2 Maturity Handlers (N-L11 Tags + Wave 1–3 Extensions)
+// ---------------------------------------------------------------------------
+
+pub async fn tag_create(
+    State(state): State<AppState>,
+    Json(req): Json<crate::oads::tags::CreateTagRequest>,
+) -> Result<Json<crate::oads::tags::TagRecord>, ApiError> {
+    state
+        .db
+        .oads_runtime
+        .tags
+        .create_tag(&state.db, req)
+        .map(Json)
+        .map_err(|e| ApiError::from(Error::from(e)))
+}
+
+pub async fn tag_list(State(state): State<AppState>) -> Json<Vec<crate::oads::tags::TagRecord>> {
+    Json(state.db.oads_runtime.tags.list_tags())
+}
+
+pub async fn tag_delete(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state
+        .db
+        .oads_runtime
+        .tags
+        .drop_tag(&state.db.storage, &name, false)
+        .map(|dropped| Json(serde_json::json!({ "name": name, "dropped": dropped })))
+        .map_err(|e| ApiError::from(Error::from(e)))
+}
+
+pub async fn tt_tag_row(
+    State(state): State<AppState>,
+    Json(req): Json<crate::oads::trusttags::TagRowRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state
+        .db
+        .oads_runtime
+        .trusttags
+        .tag_row(&state.db.storage, &req.table, &req.pk, req.mask)
+        .map(|mask| Json(serde_json::json!({ "table": req.table, "pk": req.pk, "mask": mask })))
+        .map_err(|e| ApiError::from(Error::from(e)))
+}
+
+pub async fn ocb_archive(
+    State(state): State<AppState>,
+    Json(req): Json<crate::oads::ocb::MindNameRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state
+        .db
+        .oads_runtime
+        .ocb
+        .archive(&req.name)
+        .map(Json)
+        .map_err(|e| ApiError::from(Error::from(e)))
+}
+
+pub async fn ocb_import(
+    State(state): State<AppState>,
+    Json(req): Json<crate::oads::ocb::ImportMindRequest>,
+) -> Result<Json<crate::oads::ocb::MindCapsuleRecord>, ApiError> {
+    state
+        .db
+        .oads_runtime
+        .ocb
+        .import_bundle(&state.db.storage, &req)
+        .map(Json)
+        .map_err(|e| ApiError::from(Error::from(e)))
+}
+
+pub async fn polyspec_validate_yaml(
+    State(state): State<AppState>,
+    Json(req): Json<crate::oads::polyspec::PolySpecYamlRequest>,
+) -> Result<Json<crate::oads::polyspec::PolySpecStackRecord>, ApiError> {
+    state
+        .db
+        .oads_runtime
+        .polyspec
+        .validate_yaml(&state.db.storage, &req.yaml)
+        .map(Json)
+        .map_err(|e| ApiError::from(Error::from(e)))
+}
+
+pub async fn toolddl_skills_md(State(state): State<AppState>) -> String {
+    state.db.oads_runtime.toolddl.render_skills_markdown()
+}
+
+pub async fn livebind_events(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+) -> Result<Json<Vec<crate::oads::wave2::LiveDeltaEvent>>, ApiError> {
+    state
+        .db
+        .oads_runtime
+        .livebind
+        .events(&name)
+        .map(Json)
+        .map_err(|e| ApiError::from(Error::from(e)))
+}
+
+pub async fn ghost_export(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    Json(req): Json<crate::oads::wave2::GhostExportRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state
+        .db
+        .oads_runtime
+        .ghostbranch
+        .export_slice(&state.db, &name, &req.table)
+        .map(Json)
+        .map_err(|e| ApiError::from(Error::from(e)))
+}
+
+pub async fn lease_execute(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    Json(req): Json<crate::oads::wave2::ExecuteLeaseRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state
+        .db
+        .oads_runtime
+        .datalease
+        .execute_leased(&state.db, &id, &req)
+        .map(Json)
+        .map_err(|e| ApiError::from(Error::from(e)))
+}
+
+pub async fn awp_hibernate_world(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<crate::oads::wave3::AgentWorldRecord>, ApiError> {
+    state
+        .db
+        .oads_runtime
+        .awp
+        .set_hibernated(&state.db.storage, &id, true)
+        .map(Json)
+        .map_err(|e| ApiError::from(Error::from(e)))
+}
+
+pub async fn awp_wake_world(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+) -> Result<Json<crate::oads::wave3::AgentWorldRecord>, ApiError> {
+    state
+        .db
+        .oads_runtime
+        .awp
+        .set_hibernated(&state.db.storage, &id, false)
+        .map(Json)
+        .map_err(|e| ApiError::from(Error::from(e)))
+}
+
+#[derive(Debug, Clone, serde::Deserialize, Default)]
+pub struct BlackboardQuery {
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub q: Option<String>,
+}
+
+pub async fn awp_blackboard_get(
+    State(state): State<AppState>,
+    Path(id): Path<String>,
+    axum::extract::Query(params): axum::extract::Query<BlackboardQuery>,
+) -> Result<Json<Vec<crate::oads::wave3::BlackboardEntry>>, ApiError> {
+    state
+        .db
+        .oads_runtime
+        .awp
+        .get_blackboard(&id, params.kind.as_deref(), params.q.as_deref())
+        .map(Json)
+        .map_err(|e| ApiError::from(Error::from(e)))
+}
+
+pub async fn kvsql_list_prefix(
+    State(state): State<AppState>,
+    Path((namespace, prefix_hash)): Path<(String, String)>,
+) -> Result<Json<Vec<crate::oads::wave3::KvBlockMeta>>, ApiError> {
+    state
+        .db
+        .oads_runtime
+        .kvsql
+        .list_prefix(&state.db.storage, &namespace, &prefix_hash)
+        .map(Json)
+        .map_err(|e| ApiError::from(Error::from(e)))
+}
+
+pub async fn trace_verify(State(state): State<AppState>) -> Json<serde_json::Value> {
+    Json(state.db.oads_runtime.causaltrace.verify_chain())
+}
+
+pub async fn trace_replay(
     State(state): State<AppState>,
     Path(id): Path<String>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     state
         .db
         .oads_runtime
-        .shadowcut
-        .promote(&state.db.storage, &id)
+        .causaltrace
+        .replay(&state.db, &id)
+        .map(Json)
+        .map_err(|e| ApiError::from(Error::from(e)))
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct ValidateRowSemanticRequest {
+    pub table: String,
+    pub column: String,
+    pub vector: Vec<f64>,
+    #[serde(default)]
+    pub reference_vector: Option<Vec<f64>>,
+}
+
+pub async fn semconst_validate_row(
+    State(state): State<AppState>,
+    Json(req): Json<ValidateRowSemanticRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state
+        .db
+        .oads_runtime
+        .semanticsql
+        .validate_row(&req.table, &req.column, &req.vector, req.reference_vector.as_deref())
+        .map(Json)
+        .map_err(|e| ApiError::from(Error::from(e)))
+}
+
+#[derive(Debug, Clone, serde::Deserialize)]
+pub struct MeshExportBranchRequest {
+    pub source_branch: String,
+    #[serde(default = "default_mesh_main")]
+    pub target_branch: String,
+    pub peer_id: String,
+    pub key_id: String,
+}
+
+fn default_mesh_main() -> String {
+    "main".to_string()
+}
+
+pub async fn mesh_export_branch(
+    State(state): State<AppState>,
+    Json(req): Json<MeshExportBranchRequest>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    state
+        .db
+        .oads_runtime
+        .meshsync
+        .export_branch_delta(
+            &state.db,
+            &req.source_branch,
+            &req.target_branch,
+            &req.peer_id,
+            &req.key_id,
+        )
         .map(Json)
         .map_err(|e| ApiError::from(Error::from(e)))
 }

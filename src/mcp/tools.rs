@@ -675,8 +675,7 @@ fn call_tool_inner(db: Option<&EmbeddedDatabase>, name: &str, args: JsonValue) -
             #[cfg(feature = "oads")]
             if let Some(d) = db {
                 if d.oads_runtime.toolddl.get(other).is_some() {
-                    let req: crate::oads::wave2::InvokeToolRequest =
-                        serde_json::from_value(args).unwrap_or_default();
+                    let req: crate::oads::wave2::InvokeToolRequest = serde_json::from_value(args).unwrap_or_default();
                     return match d.oads_runtime.toolddl.invoke(d, other, req) {
                         Ok(v) => ToolOutcome::ok(v),
                         Err(e) => ToolOutcome::err(e),

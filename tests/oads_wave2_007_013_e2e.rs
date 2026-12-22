@@ -37,11 +37,7 @@ async fn req_json(
             .header("content-type", "application/json")
             .body(Body::from(v.to_string()))
             .unwrap(),
-        None => Request::builder()
-            .method(method)
-            .uri(uri)
-            .body(Body::empty())
-            .unwrap(),
+        None => Request::builder().method(method).uri(uri).body(Body::empty()).unwrap(),
     };
     let resp = app.clone().oneshot(req).await.unwrap();
     let status = resp.status();
@@ -56,8 +52,7 @@ async fn oads_wave2_007_013_full_stack() {
     let db = open_temp_db(dir.path());
     db.execute("CREATE TABLE users (id INT PRIMARY KEY, email TEXT)")
         .unwrap();
-    db.execute("INSERT INTO users VALUES (1, 'alice@example.com')")
-        .unwrap();
+    db.execute("INSERT INTO users VALUES (1, 'alice@example.com')").unwrap();
     let app = ApiServer::new("127.0.0.1:0".parse().unwrap(), Arc::clone(&db)).into_router();
 
     // OADS-007 ToolDDL + MCP tools/list & tools/call auto-serving + TD001 read-only guard.
@@ -174,7 +169,9 @@ async fn oads_wave2_007_013_full_stack() {
         &app,
         "POST",
         "/v1/semcache/put",
-        Some(serde_json::json!({"role": "agent", "tenant_id": "t1", "query": "list active users", "response": "alice"})),
+        Some(
+            serde_json::json!({"role": "agent", "tenant_id": "t1", "query": "list active users", "response": "alice"}),
+        ),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -273,4 +270,129 @@ async fn oads_wave2_007_013_full_stack() {
     .await;
     assert_eq!(st, StatusCode::FORBIDDEN);
     assert_eq!(dl_rev["code"], "DL001");
+
+    // OADS-007: SKILL.md emitter lists registered tools.
+    let skill_req = Request::builder()
+        .method("GET")
+        .uri("/v1/toolddl/skills.md")
+        .body(Body::empty())
+        .unwrap();
+    let skill_resp = app.clone().oneshot(skill_req).await.unwrap();
+    assert_eq!(skill_resp.status(), StatusCode::OK);
+    let skill_md = String::from_utf8(to_bytes(skill_resp.into_body(), 1024 * 1024).await.unwrap().to_vec()).unwrap();
+    assert!(skill_md.contains("get_users"));
+
+    // OADS-008: LiveBind delta event history persisted.
+    let (st, evs) = req_json(&app, "GET", "/v1/livebind/bindings/users_feed/events", None).await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(evs.as_array().unwrap().len(), 1);
+
+    // OADS-009: GhostBranch one-way merge barrier + masked .ghost export.
+    let merge_err = db.execute("MERGE BRANCH ghost_u INTO main").unwrap_err().to_string();
+    assert!(merge_err.contains("GB001"), "expected GB001, got {merge_err}");
+    let (st, gexp) = req_json(
+        &app,
+        "POST",
+        "/v1/ghostbranch/branches/ghost_u/export",
+        Some(serde_json::json!({"table": "users"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(gexp["magic"], "OADSGHST");
+    assert!(gexp["digest"].as_str().unwrap().starts_with("sha256:"));
+
+    // OADS-011: SemCacheWire embedding cosine similarity hit vs miss.
+    let (st, _) = req_json(
+        &app,
+        "POST",
+        "/v1/semcache/put",
+        Some(serde_json::json!({
+            "role": "agent",
+            "tenant_id": "t_vec",
+            "query": "revenue forecast",
+            "response": "42M",
+            "embedding": [1.0, 0.0]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, v_hit) = req_json(
+        &app,
+        "POST",
+        "/v1/semcache/get",
+        Some(serde_json::json!({
+            "role": "agent",
+            "tenant_id": "t_vec",
+            "query": "completely different wording",
+            "embedding": [0.99, 0.05]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(v_hit["hit"], true);
+
+    // OADS-012: code-graph AST guard blocks dropping column referenced in indexed source.
+    #[cfg(feature = "code-graph")]
+    {
+        db.execute("CREATE TABLE _hdb_code_files (node_id BIGINT PRIMARY KEY, path TEXT)")
+            .unwrap();
+        db.execute("CREATE TABLE _hdb_code_symbols (node_id BIGINT PRIMARY KEY, file_id BIGINT, name TEXT, qualified TEXT, kind TEXT, line_start INT, signature TEXT)")
+            .unwrap();
+        db.execute("CREATE TABLE _hdb_code_symbol_refs (file_id BIGINT, from_symbol BIGINT, to_symbol BIGINT, line INT, kind TEXT)")
+            .unwrap();
+        db.execute("INSERT INTO _hdb_code_files VALUES (1, 'src/billing.rs')")
+            .unwrap();
+        db.execute(
+            "INSERT INTO _hdb_code_symbols VALUES (10, 1, 'email', 'users.email', 'field', 12, 'email: String')",
+        )
+        .unwrap();
+        db.execute("INSERT INTO _hdb_code_symbol_refs VALUES (1, NULL, 10, 42, 'read')")
+            .unwrap();
+        db.execute("CREATE TABLE ast_tbl (id INT PRIMARY KEY, email TEXT)")
+            .unwrap();
+        let (st, ast_err) = req_json(
+            &app,
+            "POST",
+            "/v1/contractsql/validate",
+            Some(serde_json::json!({"table": "ast_tbl", "ddl_sql": "ALTER TABLE ast_tbl DROP COLUMN email"})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "ast_err={ast_err}");
+        assert_eq!(ast_err["code"], "CS001", "ast_err={ast_err}");
+        assert!(
+            ast_err["message"]
+                .as_str()
+                .unwrap_or("")
+                .contains("code-graph AST guard"),
+            "ast_err={ast_err}"
+        );
+    }
+
+    // OADS-013: Leased SQL execution enforces allowlist and max_rows.
+    let (st, _) = req_json(
+        &app,
+        "POST",
+        "/v1/datalease/leases",
+        Some(serde_json::json!({"lease_id": "l_exec", "principal": "bot", "tables": ["users"], "max_rows": 2, "ttl_secs": 60})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, le_ok) = req_json(
+        &app,
+        "POST",
+        "/v1/datalease/leases/l_exec/execute",
+        Some(serde_json::json!({"table": "users", "sql": "SELECT id FROM users LIMIT 2"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    assert_eq!(le_ok["row_count"], 2);
+    let (st, le_cap) = req_json(
+        &app,
+        "POST",
+        "/v1/datalease/leases/l_exec/execute",
+        Some(serde_json::json!({"table": "users", "sql": "SELECT id FROM users"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN);
+    assert_eq!(le_cap["code"], "DL001");
 }

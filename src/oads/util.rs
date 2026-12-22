@@ -60,7 +60,11 @@ pub fn hmac_sha256_hex(key: &[u8], message: &[u8]) -> String {
 #[must_use]
 pub fn verify_hmac_sha256_hex(key: &[u8], message: &[u8], sig_hex: &str) -> bool {
     let expected = hmac_sha256_hex(key, message);
-    expected.as_bytes().ct_eq(sig_hex.trim().to_ascii_lowercase().as_bytes()).unwrap_u8() == 1
+    expected
+        .as_bytes()
+        .ct_eq(sig_hex.trim().to_ascii_lowercase().as_bytes())
+        .unwrap_u8()
+        == 1
 }
 
 /// Current Unix epoch in milliseconds.
@@ -112,8 +116,7 @@ pub fn kv_get_json<T: DeserializeOwned>(storage: &StorageEngine, key: &str) -> R
         .map_err(|e| OadsError::Internal(format!("get {key}: {e}")))?;
     match raw {
         Some(bytes) => {
-            let val = serde_json::from_slice(&bytes)
-                .map_err(|e| OadsError::Internal(format!("decode {key}: {e}")))?;
+            let val = serde_json::from_slice(&bytes).map_err(|e| OadsError::Internal(format!("decode {key}: {e}")))?;
             Ok(Some(val))
         }
         None => Ok(None),

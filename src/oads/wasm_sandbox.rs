@@ -285,7 +285,9 @@ fn find_matching_end(code: &[u8], start_pc: usize) -> Result<usize, OadsError> {
             _ => {}
         }
     }
-    Err(OadsError::WasmSandboxViolation("unterminated block/loop in WASM body".into()))
+    Err(OadsError::WasmSandboxViolation(
+        "unterminated block/loop in WASM body".into(),
+    ))
 }
 
 fn pop_i32(stack: &mut Vec<i32>) -> Result<i32, OadsError> {
@@ -360,7 +362,9 @@ pub fn execute_module(
             ));
         }
         if locals.len().saturating_add(count) > MAX_LOCALS {
-            return Err(OadsError::WasmSandboxViolation("local count exceeds sandbox limit".into()));
+            return Err(OadsError::WasmSandboxViolation(
+                "local count exceeds sandbox limit".into(),
+            ));
         }
         locals.resize(locals.len().saturating_add(count), 0);
     }

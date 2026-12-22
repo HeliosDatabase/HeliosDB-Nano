@@ -79,9 +79,7 @@ impl Default for PolySpecStore {
 impl PolySpecStore {
     #[must_use]
     pub fn new() -> Self {
-        Self {
-            stacks: DashMap::new(),
-        }
+        Self { stacks: DashMap::new() }
     }
 
     pub fn load_from_storage(&self, storage: &StorageEngine) -> Result<(), OadsError> {
@@ -133,4 +131,68 @@ impl PolySpecStore {
         out.sort_by(|a, b| a.name.cmp(&b.name));
         out
     }
+
+    pub fn validate_yaml(&self, storage: &StorageEngine, yaml: &str) -> Result<PolySpecStackRecord, OadsError> {
+        let req = parse_dbstack_yaml(yaml)?;
+        self.validate_and_save(storage, req)
+    }
+}
+
+#[derive(Debug, Clone, Deserialize)]
+pub struct PolySpecYamlRequest {
+    pub yaml: String,
+}
+
+fn parse_dbstack_yaml(yaml: &str) -> Result<PolySpecRequest, OadsError> {
+    let mut name = String::new();
+    let mut engine_tier = "nano".to_string();
+    let mut branch_per_test = false;
+    let mut bindings = Vec::new();
+    let mut cur_proto: Option<String> = None;
+    let mut cur_port: Option<u16> = None;
+
+    let flush = |bindings: &mut Vec<BindingInput>, proto: &mut Option<String>, port: &mut Option<u16>| {
+        if let (Some(p), Some(n)) = (proto.take(), port.take()) {
+            bindings.push(BindingInput { protocol: p, port: n });
+        }
+    };
+
+    for raw_line in yaml.lines() {
+        let line = raw_line.split('#').next().unwrap_or("").trim();
+        if line.is_empty() || line == "bindings:" {
+            continue;
+        }
+        if let Some(item) = line.strip_prefix("- ") {
+            flush(&mut bindings, &mut cur_proto, &mut cur_port);
+            if let Some((k, v)) = item.split_once(':') {
+                match k.trim() {
+                    "protocol" => cur_proto = Some(v.trim().trim_matches('"').trim_matches('\'').to_string()),
+                    "port" => cur_port = v.trim().parse::<u16>().ok(),
+                    _ => {}
+                }
+            }
+            continue;
+        }
+        if let Some((k, v)) = line.split_once(':') {
+            let val = v.trim().trim_matches('"').trim_matches('\'');
+            match k.trim() {
+                "name" => name = val.to_string(),
+                "engine_tier" => engine_tier = val.to_string(),
+                "branch_per_test" => branch_per_test = val.eq_ignore_ascii_case("true"),
+                "protocol" => cur_proto = Some(val.to_string()),
+                "port" => cur_port = val.parse::<u16>().ok(),
+                _ => {}
+            }
+        }
+    }
+    flush(&mut bindings, &mut cur_proto, &mut cur_port);
+    if name.is_empty() {
+        return Err(OadsError::InvalidSyntax("dbstack.yaml requires 'name'".into()));
+    }
+    Ok(PolySpecRequest {
+        name,
+        engine_tier,
+        branch_per_test,
+        bindings,
+    })
 }

@@ -17703,6 +17703,13 @@ impl StorageEngine {
         // B3 second fix pass: this merge's own catalog writes are not refused as
         // DDL on the tables it holds.
         let _merge_scope = MergeDdlScope::enter(self.instance_id);
+        // OADS-009 GhostBranch one-way sink invariant: ghost branches can never merge back.
+        #[cfg(feature = "oads")]
+        if let Ok(Some(_)) = self.get_raw_kv(format!("oads:ghost:{source_name}").as_bytes()) {
+            return Err(Error::query_execution(format!(
+                "[GB001] ghost branch '{source_name}' cannot be merged into '{target_name}' (one-way sink invariant)"
+            )));
+        }
         let deadline = std::time::Instant::now() + super::BRANCH_DRAIN_TIMEOUT;
         let budget = || deadline.saturating_duration_since(std::time::Instant::now());
 
