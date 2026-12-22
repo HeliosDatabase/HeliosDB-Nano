@@ -57,6 +57,7 @@ pub struct McpServerConfig {
     pub rate_limit_per_minute: Option<u32>,
     pub branch_quotas: BranchQuotas,
     pub auto_session_branch: bool,
+    pub proposal_by_default: bool,
     pub tokens: Vec<crate::config::McpTokenConfig>,
     pub roles: BTreeMap<String, crate::config::McpRoleConfig>,
 }
@@ -86,6 +87,7 @@ impl McpServerConfig {
                 session_branch_ttl_ms: cfg.session_branch_ttl_ms,
             },
             auto_session_branch: cfg.auto_session_branch,
+            proposal_by_default: cfg.proposal_by_default,
             tokens: cfg.tokens.clone(),
             roles: cfg.roles.clone(),
         }
@@ -106,6 +108,7 @@ pub struct McpSession {
     rate_limiter: Option<SlidingWindowLimiter>,
     branch_quotas: BranchQuotas,
     auto_session_branch: bool,
+    proposal_by_default: bool,
     db_sessions: Mutex<BTreeMap<u64, SessionId>>,
     active_branch: Mutex<Option<SessionBranchInfo>>,
     calls: AtomicU64,
@@ -173,6 +176,7 @@ impl McpSession {
                 session_branch_ttl_ms: None,
             },
             auto_session_branch: false,
+            proposal_by_default: false,
             db_sessions: Mutex::new(BTreeMap::new()),
             active_branch: Mutex::new(None),
             calls: AtomicU64::new(0),
@@ -247,6 +251,12 @@ impl McpSession {
         self
     }
 
+    #[must_use]
+    pub fn with_proposal_by_default(mut self, enabled: bool) -> Self {
+        self.proposal_by_default = enabled;
+        self
+    }
+
     /// The session id (also the correlation scope of its calls).
     #[must_use]
     pub fn id(&self) -> &str {
@@ -282,6 +292,11 @@ impl McpSession {
     #[must_use]
     pub fn auto_session_branch(&self) -> bool {
         self.auto_session_branch
+    }
+
+    #[must_use]
+    pub fn proposal_by_default(&self) -> bool {
+        self.proposal_by_default
     }
 
     /// Currently open governed session branch, if any.
@@ -737,6 +752,29 @@ pub fn resolve_branch(db: &EmbeddedDatabase, explicit: Option<&str>) -> crate::R
             return Ok(info.branch);
         }
         if session.auto_session_branch() {
+            #[cfg(feature = "oads")]
+            if session.proposal_by_default() {
+                let spec = crate::oads::core::spectx::BeginProposalSpec {
+                    name: Some(format!("mcp_{}", session.id())),
+                    parent: "main".to_string(),
+                    ttl_secs: session
+                        .branch_quotas()
+                        .session_branch_ttl_ms
+                        .map_or(3_600, |ms| ms.div_ceil(1_000)),
+                    author: session.role().map(str::to_string),
+                    reason: Some("mcp proposal_by_default".to_string()),
+                    storage_mode: "ephemeral".to_string(),
+                    inline_guards: Vec::new(),
+                };
+                let rec = crate::oads::spectx_provider::begin_proposal(
+                    db,
+                    &db.oads_runtime,
+                    &spec,
+                    false,
+                )
+                .map_err(Error::from)?;
+                return Ok(rec.branch_name);
+            }
             let outcome = session_branch::open_for_session(db, &session, json!({}));
             if outcome.is_error {
                 let msg = outcome
@@ -1125,7 +1163,8 @@ pub fn session_from_server_config(
         .with_caps(config.caps)
         .with_limits(config.limits)
         .with_branch_quotas(config.branch_quotas)
-        .with_auto_session_branch(config.auto_session_branch);
+        .with_auto_session_branch(config.auto_session_branch)
+        .with_proposal_by_default(config.proposal_by_default);
     if let Some(ms) = config.statement_timeout_ms {
         session = session.with_statement_timeout_ms(ms);
     }

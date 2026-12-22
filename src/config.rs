@@ -5841,6 +5841,8 @@ pub struct McpConfig {
     pub allow_batches: bool,
     /// Automatically open an isolated session branch for mutating sessions.
     pub auto_session_branch: bool,
+    /// Automatically route mutating MCP tool calls into a SpecTX proposal instead of `main`.
+    pub proposal_by_default: bool,
     /// Bearer tokens of the HTTP mount, each mapped to exactly one role via file.
     pub tokens: Vec<McpTokenConfig>,
     /// Inline role-to-token map (`[mcp.role_tokens] role = "token"`).

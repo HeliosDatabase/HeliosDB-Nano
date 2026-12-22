@@ -7,6 +7,8 @@ pub mod chat;
 pub mod data;
 pub mod documents;
 pub mod hrana;
+#[cfg(feature = "oads")]
+pub mod proposals;
 pub mod query;
 pub mod rest;
 pub mod schema;
@@ -24,7 +26,7 @@ pub fn v1_routes() -> Router<AppState> {
         .route("/:name/query", post(query_handler::execute_database_query))
         .route("/:name/execute", post(query_handler::execute_database_statement));
 
-    Router::new()
+    let router = Router::new()
         // Core database routes
         .nest("/branches", branches::routes())
         .nest("/branches", query::routes())
@@ -46,5 +48,10 @@ pub fn v1_routes() -> Router<AppState> {
         // Git integration webhooks
         .nest("/webhooks", webhooks::routes())
         // OpenAPI documentation (public, no auth)
-        .merge(openapi::routes())
+        .merge(openapi::routes());
+    #[cfg(feature = "oads")]
+    let router = router
+        .nest("/proposals", proposals::proposals_routes())
+        .nest("/spectx", proposals::spectx_routes());
+    router
 }

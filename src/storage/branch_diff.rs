@@ -718,7 +718,7 @@ fn sql_eq_expr(col_name: &str, val: &Value, declared: &crate::DataType) -> Resul
     }
 }
 
-fn pk_where_clause(schema: &Schema, row: &Tuple) -> Result<Option<String>> {
+pub(crate) fn pk_where_clause(schema: &Schema, row: &Tuple) -> Result<Option<String>> {
     let mut parts = Vec::new();
     for (col, val) in schema.columns.iter().zip(row.values.iter()) {
         if col.primary_key {

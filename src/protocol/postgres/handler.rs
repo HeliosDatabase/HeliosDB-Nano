@@ -213,6 +213,10 @@ pub(crate) fn classify_transaction_control(sql: &str) -> Option<TxnControl> {
     // behaviour: everything after them is an isolation-level / access-mode
     // clause that each caller parses for itself.
     if first.eq_ignore_ascii_case("BEGIN") {
+        // SpecTX `BEGIN PROPOSAL ...` manages its own isolated branch and is not a plain SQL txn.
+        if words.next().is_some_and(|w| w.eq_ignore_ascii_case("PROPOSAL")) {
+            return None;
+        }
         return Some(TxnControl::Begin);
     }
     if first.eq_ignore_ascii_case("START") {
@@ -7960,6 +7964,51 @@ where
             "CREATE SCHEMA".to_string()
         } else if starts_with_icase(trimmed, "DROP TABLE") {
             "DROP TABLE".to_string()
+        } else if starts_with_icase(trimmed, "BEGIN PROPOSAL") {
+            "BEGIN PROPOSAL".to_string()
+        } else if starts_with_icase(trimmed, "PROVE PROPOSAL") {
+            "PROVE PROPOSAL".to_string()
+        } else if starts_with_icase(trimmed, "PROMOTE PROPOSAL")
+            || starts_with_icase(trimmed, "COMMIT PROPOSAL")
+        {
+            "PROPOSAL COMMIT".to_string()
+        } else if starts_with_icase(trimmed, "ABORT PROPOSAL")
+            || starts_with_icase(trimmed, "ROLLBACK PROPOSAL")
+            || starts_with_icase(trimmed, "DROP PROPOSAL")
+        {
+            "ABORT PROPOSAL".to_string()
+        } else if starts_with_icase(trimmed, "REVERT PROPOSAL") {
+            "REVERT PROPOSAL".to_string()
+        } else if starts_with_icase(trimmed, "CREATE GUARD")
+            || starts_with_icase(trimmed, "CREATE OR REPLACE GUARD")
+        {
+            "CREATE GUARD".to_string()
+        } else if starts_with_icase(trimmed, "DROP GUARD") {
+            "DROP GUARD".to_string()
+        } else if starts_with_icase(trimmed, "RACE ") && trimmed.to_ascii_uppercase().contains("PROPOSALS") {
+            "RACE PROPOSALS".to_string()
+        } else if {
+            #[cfg(feature = "oads")]
+            {
+                let bare_commit = matches!(
+                    classify_transaction_control(trimmed),
+                    Some(TxnControl::Commit { .. })
+                );
+                bare_commit
+                    && self.database.oads_runtime.has_active_proposal_sessions()
+                    && self
+                        .database
+                        .session_backend_pid(self.session_id)
+                        .ok()
+                        .and_then(|pid| self.database.oads_runtime.active_proposal_for_pid(pid))
+                        .is_some()
+            }
+            #[cfg(not(feature = "oads"))]
+            {
+                false
+            }
+        } {
+            "PROPOSAL COMMIT".to_string()
         } else if starts_with_icase(trimmed, "CREATE INDEX") {
             "CREATE INDEX".to_string()
         } else if starts_with_icase(trimmed, "DROP INDEX") {
@@ -10470,6 +10519,10 @@ fn sqlstate_for_query_execution_message(message: &str) -> &'static str {
     // own SQLSTATE or P0001), the nesting limit, a refused trigger form or
     // write route, a function a trigger runs. One emitter module each.
     if let Some(code) = crate::sql::trigger_exec::sqlstate_for_message(message) {
+        return code;
+    }
+    #[cfg(feature = "oads")]
+    if let Some(code) = crate::oads::core::error::sqlstate_for_message(message) {
         return code;
     }
     if message.contains(crate::trigger_runtime::TRIGGER_DEPENDS_MARKER) {

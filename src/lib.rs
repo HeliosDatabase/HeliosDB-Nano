@@ -261,6 +261,8 @@ pub mod graph; // Native graph adjacency lists & traversal (RAG-native)
 mod in_txn_fast_dml;
 pub mod network;
 pub mod notify; // GH#40: LISTEN / UNLISTEN / NOTIFY / pg_notify (process-wide registry)
+#[cfg(feature = "oads")]
+pub mod oads;
 pub mod optimizer;
 pub mod privileges; // GRANT / REVOKE enforcement: who may run which statement
 pub mod protocol;
@@ -1818,6 +1820,9 @@ pub struct EmbeddedDatabase {
     runtime_config: std::sync::Arc<runtime_config::RuntimeConfig>,
     /// Configured `[ai]` model provider runtime (none configured by default).
     ai_runtime: std::sync::Arc<crate::ai::AiRuntime>,
+    /// Shared Open Agent Data Standards runtime (`OADS-001` SpecTX + `OADS-002` BranchGym).
+    #[cfg(feature = "oads")]
+    pub(crate) oads_runtime: std::sync::Arc<crate::oads::OadsRuntime>,
     /// Current active transaction (if any). parking_lot: non-poisonable — a
     /// panic mid-statement (e.g. from a COPY row routed through the global
     /// execute() path) must not wedge every later statement on this handle
@@ -4251,6 +4256,10 @@ impl EmbeddedDatabase {
             let handled = self.apply_branch_statement(&state, statement)?;
             return Ok((Some(handled), BranchStatementScope::inert()));
         }
+        #[cfg(feature = "oads")]
+        if crate::oads::is_oads_sql_prefix(sql) {
+            return Ok((None, BranchStatementScope::inert()));
+        }
         let scope = match self.enter_branch_statement() {
             Ok(scope) => scope,
             Err(_) if Self::statement_allowed_on_gone_branch(sql) => BranchStatementScope::inert(),
@@ -4326,6 +4335,30 @@ impl EmbeddedDatabase {
         if in_txn {
             return Err(Error::branch_switch_in_transaction());
         }
+        if target == "main" {
+            return Ok(BranchStatementScope::install(
+                StatementBranch {
+                    engine_instance: engine,
+                    binding: None,
+                },
+                crate::storage::BranchHold::none(),
+            ));
+        }
+        let binding = std::sync::Arc::new(self.storage.resolve_active_branch(target)?);
+        let hold = self.storage.enter_branch(&binding)?;
+        self.storage.validate_branch_binding(&binding)?;
+        Ok(BranchStatementScope::install(
+            StatementBranch {
+                engine_instance: engine,
+                binding: Some(binding),
+            },
+            hold,
+        ))
+    }
+
+    #[cfg(feature = "oads")]
+    pub(crate) fn oads_branch_override(&self, target: &str) -> Result<BranchStatementScope> {
+        let engine = self.storage.instance_id();
         if target == "main" {
             return Ok(BranchStatementScope::install(
                 StatementBranch {
@@ -6778,6 +6811,26 @@ impl EmbeddedDatabase {
                 Ok(0)
             }
             Some(TxnControl::Commit { chain }) => {
+                #[cfg(feature = "oads")]
+                if self.oads_runtime.has_active_proposal_sessions() {
+                    let pid = session_scoped_state_tls().map(|s| s.backend_pid()).unwrap_or(0);
+                    if let Some(prop_name) = self.oads_runtime.active_proposal_for_pid(pid) {
+                        if self.in_transaction() {
+                            self.commit_internal()?;
+                        }
+                        self.emit_session_notice_for_oads(
+                            "WARNING",
+                            "01S01",
+                            &format!(
+                                "changes committed to proposal '{prop_name}'; run PROMOTE PROPOSAL to apply to main"
+                            ),
+                        );
+                        if chain {
+                            self.begin_transaction_internal()?;
+                        }
+                        return Ok(0);
+                    }
+                }
                 // sprinter 6bc4a4040eb7 (B1): a transaction whose branch was
                 // dropped or merged while it was open is rolled back and
                 // refused inside `commit_internal_locked`, against the binding
@@ -7211,6 +7264,10 @@ impl EmbeddedDatabase {
     fn try_handle_utility_statement(&self, sql: &str) -> Result<Option<u64>> {
         if self.global_txn_visible() || storage::ddl_journal::current().is_some() {
             crate::ddl_txn::check_sql_allowed_in_transaction_block(sql)?;
+        }
+        #[cfg(feature = "oads")]
+        if let Some((rows, _)) = self.try_handle_oads_statement_with_schema(sql)? {
+            return Ok(Some(rows.len() as u64));
         }
         if crate::privileges::statement::try_execute_session_role_switch(&self.storage, sql)?.is_some() {
             return Ok(Some(0));
@@ -15606,6 +15663,12 @@ impl EmbeddedDatabase {
             Some(std::sync::Arc::downgrade(&storage)),
         );
         storage.set_ai_runtime(std::sync::Arc::clone(&ai_runtime));
+        #[cfg(feature = "oads")]
+        let oads_runtime = {
+            let rt = std::sync::Arc::new(crate::oads::OadsRuntime::new());
+            let _ = rt.load_from_storage(&storage);
+            rt
+        };
         storage.set_tenant_manager(std::sync::Arc::downgrade(&tenant_manager));
         let session_txn_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         storage
@@ -15616,6 +15679,8 @@ impl EmbeddedDatabase {
             config,
             runtime_config,
             ai_runtime,
+            #[cfg(feature = "oads")]
+            oads_runtime,
             current_transaction: std::sync::Arc::new(parking_lot::Mutex::new(None)),
             global_txn_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             global_txn_owner: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -15793,6 +15858,12 @@ impl EmbeddedDatabase {
             Some(std::sync::Arc::downgrade(&storage)),
         );
         storage.set_ai_runtime(std::sync::Arc::clone(&ai_runtime));
+        #[cfg(feature = "oads")]
+        let oads_runtime = {
+            let rt = std::sync::Arc::new(crate::oads::OadsRuntime::new());
+            let _ = rt.load_from_storage(&storage);
+            rt
+        };
         storage.set_tenant_manager(std::sync::Arc::downgrade(&tenant_manager));
         let session_txn_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         storage
@@ -15803,6 +15874,8 @@ impl EmbeddedDatabase {
             config,
             runtime_config,
             ai_runtime,
+            #[cfg(feature = "oads")]
+            oads_runtime,
             current_transaction: std::sync::Arc::new(parking_lot::Mutex::new(None)),
             global_txn_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             global_txn_owner: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -16146,6 +16219,12 @@ impl EmbeddedDatabase {
             Some(std::sync::Arc::downgrade(&storage)),
         );
         storage.set_ai_runtime(std::sync::Arc::clone(&ai_runtime));
+        #[cfg(feature = "oads")]
+        let oads_runtime = {
+            let rt = std::sync::Arc::new(crate::oads::OadsRuntime::new());
+            let _ = rt.load_from_storage(&storage);
+            rt
+        };
         storage.set_tenant_manager(std::sync::Arc::downgrade(&tenant_manager));
         let session_txn_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         storage
@@ -16156,6 +16235,8 @@ impl EmbeddedDatabase {
             config,
             runtime_config,
             ai_runtime,
+            #[cfg(feature = "oads")]
+            oads_runtime,
             current_transaction: std::sync::Arc::new(parking_lot::Mutex::new(None)),
             global_txn_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             global_txn_owner: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -17204,6 +17285,11 @@ impl EmbeddedDatabase {
             // (`execute_for_session`, `execute_returning_for_session`) cannot drift.
             if let Some(count) = self.try_handle_utility_statement(sql)? {
                 return Ok(count);
+            }
+
+            #[cfg(feature = "oads")]
+            if self.oads_runtime.has_active_proposals() {
+                self.oads_runtime.record_and_check_proposal_ddl(self, sql)?;
             }
 
             // Check if this is a transaction control statement
@@ -31382,6 +31468,10 @@ impl EmbeddedDatabase {
                 return Ok(result);
             }
         } else {
+            #[cfg(feature = "oads")]
+            if let Some(result) = self.try_handle_oads_statement_with_schema(sql)? {
+                return Ok(result);
+            }
             if let Some(result) = self.try_handle_db_setting_statement_with_schema(sql)? {
                 return Ok(result);
             }
@@ -35466,6 +35556,19 @@ impl EmbeddedDatabase {
                 if had_txn {
                     self.commit_transaction_for_session(session_id)?;
                 }
+                #[cfg(feature = "oads")]
+                if self.oads_runtime.has_active_proposal_sessions() {
+                    let pid = self.session_backend_pid(session_id).unwrap_or(0);
+                    if let Some(prop_name) = self.oads_runtime.active_proposal_for_pid(pid) {
+                        self.emit_session_notice_for_oads(
+                            "WARNING",
+                            "01S01",
+                            &format!(
+                                "changes committed to proposal '{prop_name}'; run PROMOTE PROPOSAL to apply to main"
+                            ),
+                        );
+                    }
+                }
                 // `AND CHAIN` must open the next transaction immediately, or
                 // everything after it silently autocommits. Like PostgreSQL,
                 // only chain when a live transaction was actually closed.
@@ -35587,6 +35690,10 @@ impl EmbeddedDatabase {
         }
         if Self::is_transaction_control(sql) {
             return self.handle_transaction_control_for_session(session_id, sql);
+        }
+        #[cfg(feature = "oads")]
+        if self.oads_runtime.has_active_proposals() {
+            self.oads_runtime.record_and_check_proposal_ddl(self, sql)?;
         }
         // R1.3-p2: session-scoped SET/RESET synchronous_commit (the PG
         // simple-query handler intercepts SET itself; RESET and the
@@ -39222,6 +39329,79 @@ impl EmbeddedDatabase {
         Ok(())
     }
 
+    #[cfg(feature = "oads")]
+    pub(crate) fn emit_session_notice_for_oads(&self, severity: &str, code: &str, message: &str) {
+        let notice = crate::oads::guard_eval::make_proposal_notice(severity, code, message);
+        if let Some(scoped) = session_scoped_state_tls() {
+            scoped.push_notice(notice);
+        } else {
+            self.embedded_scoped.push_notice(notice);
+        }
+    }
+
+    #[cfg(feature = "oads")]
+    pub(crate) fn query_on_branch_with_timeout(
+        &self,
+        branch: &str,
+        sql: &str,
+        timeout_ms: u64,
+    ) -> Result<Vec<Tuple>> {
+        let role = match crate::privileges::access::current_principal(&self.storage) {
+            crate::privileges::Principal::Role { name, operator: false } => Some(name),
+            _ => None,
+        };
+        let sid = if let Some(ref r) = role {
+            let s = self.create_session(r, crate::session::IsolationLevel::ReadCommitted)?;
+            let _ = self.set_session_login_user(s, Some(r.to_string()));
+            s
+        } else {
+            self.create_session("heliosdb", crate::session::IsolationLevel::ReadCommitted)?
+        };
+        struct SessionDropGuard<'a> {
+            db: &'a EmbeddedDatabase,
+            sid: crate::session::SessionId,
+        }
+        impl Drop for SessionDropGuard<'_> {
+            fn drop(&mut self) {
+                let _ = self.db.destroy_session(self.sid);
+            }
+        }
+        let _guard = SessionDropGuard { db: self, sid };
+        if let Ok(lock) = self.session_manager.get_session(sid) {
+            let scoped = std::sync::Arc::clone(&lock.read().scoped);
+            self.storage.bind_session_branch(&scoped, branch)?;
+            if timeout_ms > 0 {
+                scoped.set_guc("statement_timeout", crate::sql::SettingValue::Duration(timeout_ms));
+            }
+        }
+        let (rows, _) = self.query_with_columns_for_session(sid, sql)?;
+        Ok(rows)
+    }
+
+    #[cfg(feature = "oads")]
+    fn try_handle_oads_statement_with_schema(
+        &self,
+        sql: &str,
+    ) -> Result<Option<(Vec<Tuple>, std::sync::Arc<Schema>)>> {
+        let Some(stmt) = crate::oads::core::spectx::try_parse_spectx_sql(sql)? else {
+            return Ok(None);
+        };
+        if self.global_txn_visible() || storage::ddl_journal::current().is_some() {
+            return Err(Error::query_execution(format!(
+                "OADS statements cannot run inside a transaction block ({})",
+                crate::error::CANNOT_RUN_IN_TRANSACTION_BLOCK_MARKER
+            )));
+        }
+        let (cols, rows) = crate::oads::execute_spectx_stmt(self, &stmt)?;
+        let schema = std::sync::Arc::new(Schema {
+            columns: cols
+                .into_iter()
+                .map(|name| Column::new(name, DataType::Text))
+                .collect(),
+        });
+        Ok(Some((rows, schema)))
+    }
+
     // Vector store operations - backed by VectorIndexManager
 
     /// List all vector stores
@@ -40699,6 +40879,8 @@ impl EmbeddedDatabase {
             // Shared: a reload reaches the trigger's handle too.
             runtime_config: std::sync::Arc::clone(&self.runtime_config),
             ai_runtime: std::sync::Arc::clone(&self.ai_runtime),
+            #[cfg(feature = "oads")]
+            oads_runtime: std::sync::Arc::clone(&self.oads_runtime),
             current_transaction: self.current_transaction.clone(),
             global_txn_active: self.global_txn_active.clone(),
             // Shared, not reset: a trigger / `CALL` / UDF body re-enters the

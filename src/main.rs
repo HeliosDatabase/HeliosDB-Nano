@@ -2224,6 +2224,9 @@ enum McpAction {
         /// Optional TTL in seconds for automatically created session branches.
         #[arg(long)]
         branch_ttl_secs: Option<u64>,
+        /// Route mutating MCP tool calls into a SpecTX proposal instead of mutating main.
+        #[arg(long, default_value_t = false)]
+        proposal_by_default: bool,
     },
 }
 
@@ -3031,6 +3034,7 @@ async fn run(cli: Cli) -> Result<()> {
                     config,
                     auto_branch,
                     branch_ttl_secs,
+                    proposal_by_default,
                 },
         } => {
             heliosdb_nano::mcp::serve::serve_stdio(
@@ -3039,6 +3043,7 @@ async fn run(cli: Cli) -> Result<()> {
                 &role,
                 auto_branch,
                 branch_ttl_secs,
+                proposal_by_default,
             )
             .await
         }

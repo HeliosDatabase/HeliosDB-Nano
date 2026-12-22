@@ -318,7 +318,10 @@ default = [
     "code-graph",
     "graph-rag",
     "pg18-parity",
+    "oads",
 ]
+# Open Agent Data Standards (OADS v0.1): SpecTX (`OADS-001`) and BranchGym (`OADS-002`).
+oads = []
 # Umbrella pure-Rust PostgreSQL 18 parity feature (zero C FFI, zero AGPL).
 pg18-parity = [
     "pg18-parser",

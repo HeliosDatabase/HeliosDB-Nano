@@ -24,6 +24,7 @@ pub async fn serve_stdio(
     role: &str,
     auto_branch: bool,
     branch_ttl_secs: Option<u64>,
+    proposal_by_default: bool,
 ) -> Result<()> {
     let (db, mut mcp) = match config {
         Some(path) => {
@@ -35,13 +36,14 @@ pub async fn serve_stdio(
         }
         None => (EmbeddedDatabase::new(data_dir)?, crate::config::McpConfig::default()),
     };
-    apply_cli_branch_overrides(&mut mcp, auto_branch, branch_ttl_secs);
+    apply_cli_branch_overrides(&mut mcp, auto_branch, branch_ttl_secs, proposal_by_default);
     let session = super::principal::session_from_config(&db, &mcp, role)
         .map_err(|e| Error::config(format!("MCP cannot start: {}", e.message)))?;
     tracing::info!(
         role,
         session = session.id(),
         auto_branch = mcp.auto_session_branch,
+        proposal_by_default = mcp.proposal_by_default,
         ttl_ms = ?mcp.session_branch_ttl_ms,
         "MCP stdio server bound to a role"
     );
@@ -49,13 +51,18 @@ pub async fn serve_stdio(
     server.run().await
 }
 
-/// Apply CLI `--auto-branch` / `--branch-ttl-secs` overrides to `[mcp]` config.
+/// Apply CLI `--auto-branch` / `--branch-ttl-secs` / `--proposal-by-default` overrides to `[mcp]` config.
 pub fn apply_cli_branch_overrides(
     mcp: &mut crate::config::McpConfig,
     auto_branch: bool,
     branch_ttl_secs: Option<u64>,
+    proposal_by_default: bool,
 ) {
     if auto_branch {
+        mcp.auto_session_branch = true;
+    }
+    if proposal_by_default {
+        mcp.proposal_by_default = true;
         mcp.auto_session_branch = true;
     }
     if let Some(secs) = branch_ttl_secs {
@@ -72,8 +79,10 @@ mod tests {
     fn cli_auto_branch_overrides_mcp_config() {
         let mut cfg = crate::config::McpConfig::default();
         assert!(!cfg.auto_session_branch);
-        apply_cli_branch_overrides(&mut cfg, true, Some(120));
+        assert!(!cfg.proposal_by_default);
+        apply_cli_branch_overrides(&mut cfg, true, Some(120), true);
         assert!(cfg.auto_session_branch);
+        assert!(cfg.proposal_by_default);
         assert_eq!(cfg.session_branch_ttl_ms, Some(120_000));
     }
 }

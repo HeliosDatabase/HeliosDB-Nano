@@ -16190,6 +16190,39 @@ impl StorageEngine {
         Arc::clone(&self.db)
     }
 
+    #[cfg(feature = "oads")]
+    pub(crate) fn put_raw_kv(&self, key: &[u8], value: &[u8]) -> Result<()> {
+        let mut batch = WriteBatch::default();
+        batch.put(key, value);
+        self.write_batch_through_gate(batch)
+    }
+
+    #[cfg(feature = "oads")]
+    pub(crate) fn get_raw_kv(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        Ok(self.db.get(key)?)
+    }
+
+    #[cfg(feature = "oads")]
+    pub(crate) fn delete_raw_kv(&self, key: &[u8]) -> Result<()> {
+        let mut batch = WriteBatch::default();
+        batch.delete(key);
+        self.write_batch_through_gate(batch)
+    }
+
+    #[cfg(feature = "oads")]
+    pub(crate) fn scan_prefix_raw_kv(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut out = Vec::new();
+        let iter = self.db.prefix_iterator(prefix);
+        for item in iter {
+            let (k, v) = item?;
+            if !k.starts_with(prefix) {
+                break;
+            }
+            out.push((k.to_vec(), v.to_vec()));
+        }
+        Ok(out)
+    }
+
     /// Get the timestamp counter for Git integration
     ///
     /// Used by Git integration for time tracking.
@@ -27567,6 +27600,13 @@ impl StorageEngine {
         tracing::debug!(branch = %binding.name, branch_id = binding.branch_id, "session bound to branch");
         state.bind_branch(binding);
         Ok(())
+    }
+
+    #[cfg(feature = "oads")]
+    pub(crate) fn bind_current_session_branch_for_oads(&self, name: &str) -> Result<()> {
+        let scoped = crate::session_scoped_state_tls()
+            .ok_or_else(|| Error::internal("OADS branch switch requires an active session scope"))?;
+        self.bind_session_branch(&scoped, name)
     }
 
     /// Get the full branch chain from main to current branch (inclusive)
