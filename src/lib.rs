@@ -7183,6 +7183,35 @@ impl EmbeddedDatabase {
         if let Some(rows) = self.partition_alter_statement(sql)? {
             return Ok(Some(rows));
         }
+        // `ALTER INDEX [IF EXISTS] old_name RENAME TO new_name`
+        {
+            let trimmed = sql.trim().trim_end_matches(';').trim_end();
+            if crate::starts_with_icase(trimmed, "ALTER INDEX") {
+                let mut words = trimmed.split_whitespace().skip(2).peekable();
+                let if_exists = if words.peek().is_some_and(|w| w.eq_ignore_ascii_case("IF")) {
+                    words.next();
+                    words.next();
+                    true
+                } else {
+                    false
+                };
+                if let (Some(old_raw), Some(rename_kw), Some(to_kw), Some(new_raw)) =
+                    (words.next(), words.next(), words.next(), words.next())
+                {
+                    if rename_kw.eq_ignore_ascii_case("RENAME")
+                        && to_kw.eq_ignore_ascii_case("TO")
+                        && words.peek().is_none()
+                    {
+                        let old_name = old_raw.trim_matches('"').rsplit('.').next().unwrap_or(old_raw).trim_matches('"');
+                        let new_name = new_raw.trim_matches('"').rsplit('.').next().unwrap_or(new_raw).trim_matches('"');
+                        if if_exists && self.storage.catalog().get_index_definition(old_name)?.is_none() {
+                            return Ok(Some(0));
+                        }
+                        return self.partition_alter_index_rename(old_name, new_name).map(Some);
+                    }
+                }
+            }
+        }
         if !sql::Parser::is_partition_attach_detach_statement(sql) {
             return Ok(None);
         }
@@ -7192,8 +7221,14 @@ impl EmbeddedDatabase {
             ));
         };
         if statement.is_index {
-            // `ALTER INDEX … ATTACH PARTITION`: there are no partitioned indexes
-            // to attach to; pg_dump emits it after the indexes it created.
+            let parent_idx = statement.parent.trim_matches('"').rsplit('.').next().unwrap_or(&statement.parent).trim_matches('"');
+            let child_idx = statement.child.trim_matches('"').rsplit('.').next().unwrap_or(&statement.child).trim_matches('"');
+            if self.storage.catalog().get_index_definition(parent_idx)?.is_some()
+                && self.storage.catalog().get_index_definition(child_idx)?.is_some()
+            {
+                return self.partition_alter_index_attach(parent_idx, child_idx).map(Some);
+            }
+            // pg_dump compatibility fallback when index definitions are absent.
             return Ok(Some(0));
         }
         let catalog = self.storage.catalog();
@@ -10480,6 +10515,29 @@ impl EmbeddedDatabase {
         if existing.is_none() && !if_exists {
             let msg = format!("Trigger '{}' does not exist on table '{}'", name, tbl);
             return Err(Error::query_execution(msg));
+        }
+        // Gap G: refuse direct drop of an inherited partition trigger (2BP01).
+        if !crate::partition_exec::is_propagating_partition_ddl() {
+            if let Some((_parent_tbl, parent_trig)) =
+                storage::partition_catalog::trigger_parent(&self.storage, tbl, name)?
+            {
+                return Err(Error::query_execution(format!(
+                    "cannot drop trigger \"{name}\" because trigger \"{parent_trig}\" requires it"
+                )));
+            }
+        }
+        // Gap G: dropping a trigger on a partitioned parent cascades ONLY that trigger to inherited children atomically.
+        if !crate::partition_exec::is_propagating_partition_ddl() {
+            let children = storage::partition_catalog::child_triggers_of(&self.storage, tbl, name)?;
+            if !children.is_empty() {
+                return storage::ddl_journal::run_atomic_ddl(&self.storage, || {
+                    for (ct, tn) in children {
+                        self.drop_single_inherited_trigger(&ct, &tn)?;
+                    }
+                    self.drop_single_inherited_trigger(tbl, name)?;
+                    Ok(0)
+                });
+            }
         }
 
         let mut ddl = storage::DdlBatch::new(&self.storage);
@@ -13815,6 +13873,37 @@ impl EmbeddedDatabase {
                                             sg.check_update(&pre_update_tuple, &existing_tuple, Some(txn))?;
                                         }
 
+                                        // Gap D: if DO UPDATE changed the partition key outside this child's bound
+                                        // while routed through its partitioned parent, move the row across partitions.
+                                        if let Some(root_table) = crate::partition_exec::active_partition_upsert_root() {
+                                            let belongs = sql::partition::row_belongs_in(
+                                                &self.storage,
+                                                table_name,
+                                                |col_name| {
+                                                    schema
+                                                        .columns
+                                                        .iter()
+                                                        .position(|c| c.name.eq_ignore_ascii_case(col_name))
+                                                        .and_then(|idx| existing_tuple.values.get(idx).cloned())
+                                                },
+                                            )?;
+                                            if !belongs {
+                                                self.move_upsert_row_across_partitions(
+                                                    &root_table,
+                                                    table_name,
+                                                    &schema,
+                                                    existing_row_id,
+                                                    &pre_update_tuple,
+                                                    &existing_tuple,
+                                                    txn,
+                                                )?;
+                                                if let Some(p) = &returning_projection {
+                                                    returned_tuples.push(p.project(&existing_tuple)?);
+                                                }
+                                                count += 1;
+                                                continue;
+                                            }
+                                        }
                                         // The DO UPDATE mutated an existing row —
                                         // re-validate FK / CHECK / UNIQUE exactly
                                         // as an ordinary UPDATE would, BEFORE the
@@ -29140,6 +29229,36 @@ impl EmbeddedDatabase {
                                 sg.check_update(&old_tuple_for_art, &updated_tuple, active_txn)?;
                             }
 
+                            // Gap D: if DO UPDATE changed the partition key outside this child's bound
+                            // while routed through its partitioned parent, move the row across partitions.
+                            if let (Some(root_table), Some(txn)) =
+                                (crate::partition_exec::active_partition_upsert_root(), active_txn)
+                            {
+                                let belongs = sql::partition::row_belongs_in(&self.storage, table_name, |col_name| {
+                                    schema
+                                        .columns
+                                        .iter()
+                                        .position(|c| c.name.eq_ignore_ascii_case(col_name))
+                                        .and_then(|idx| updated_tuple.values.get(idx).cloned())
+                                })?;
+                                if !belongs {
+                                    self.move_upsert_row_across_partitions(
+                                        &root_table,
+                                        table_name,
+                                        &schema,
+                                        existing_row_id,
+                                        &old_tuple_for_art,
+                                        &updated_tuple,
+                                        txn,
+                                    )?;
+                                    drop(fast_row_lock.take());
+                                    if let Some(p) = &returning_projection {
+                                        returned_tuples.push(p.project(&updated_tuple)?);
+                                    }
+                                    count += 1;
+                                    continue;
+                                }
+                            }
                             // The DO UPDATE mutated an existing row —
                             // re-validate FK / CHECK / UNIQUE exactly as an
                             // ordinary UPDATE would, BEFORE the row is

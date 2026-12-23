@@ -3682,6 +3682,64 @@ impl Parser {
             if !prefix.bytes().last().is_some_and(|b| b.is_ascii_whitespace()) {
                 out.push(' ');
             }
+            // Unwrap optional `ONLY (table)` and strip legacy `table *`.
+            let trimmed_suffix = suffix.trim_start();
+            if let Some(after_lp) = trimmed_suffix.strip_prefix('(') {
+                if let Some(close_pos) = after_lp.find(')') {
+                    let inner = after_lp[..close_pos].trim();
+                    if !inner.is_empty() && !inner.contains('(') {
+                        out.push_str(inner);
+                        let rest = after_lp[close_pos + 1..].trim_start();
+                        if let Some(after_star) = rest.strip_prefix('*') {
+                            let tail = after_star.trim_start();
+                            if !tail.is_empty() {
+                                out.push(' ');
+                                out.push_str(tail);
+                            }
+                        } else if !rest.is_empty() {
+                            out.push(' ');
+                            out.push_str(rest);
+                        }
+                        return (out, true);
+                    }
+                }
+            }
+            // Strip optional standalone `*` right after `[schema.]table`.
+            let sbytes = suffix.as_bytes();
+            let mut pos = 0usize;
+            let mut in_quote = false;
+            while pos < sbytes.len() {
+                let b = sbytes[pos];
+                if b == b'"' {
+                    in_quote = !in_quote;
+                    pos += 1;
+                } else if !in_quote && (b.is_ascii_whitespace() || b == b'*') {
+                    break;
+                } else {
+                    pos += 1;
+                }
+            }
+            let after_name = Self::skip_ws_and_comments(sbytes, pos);
+            if sbytes.get(after_name) == Some(&b'*') {
+                let after_star = Self::skip_ws_and_comments(sbytes, after_name + 1);
+                if after_star >= sbytes.len()
+                    || matches!(sbytes.get(after_star), Some(b';'))
+                    || Self::match_keyword_ci(sbytes, after_star, b"SET").is_some()
+                    || Self::match_keyword_ci(sbytes, after_star, b"WHERE").is_some()
+                    || Self::match_keyword_ci(sbytes, after_star, b"USING").is_some()
+                    || Self::match_keyword_ci(sbytes, after_star, b"RETURNING").is_some()
+                    || Self::match_keyword_ci(sbytes, after_star, b"AS").is_some()
+                {
+                    if let (Some(tbl), Some(tail)) = (suffix.get(..pos), suffix.get(after_star..)) {
+                        out.push_str(tbl);
+                        if !tail.is_empty() {
+                            out.push(' ');
+                            out.push_str(tail);
+                        }
+                        return (out, true);
+                    }
+                }
+            }
             out.push_str(suffix);
             return (out, true);
         }

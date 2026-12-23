@@ -690,6 +690,10 @@ pub fn table_touched_by_catalog_key(key: &[u8]) -> Option<String> {
         "meta:attoptions:",
         "meta:table_options:",
         "meta:inherits:",
+        "meta:partkey:",
+        "meta:partbound:",
+        "meta:partchild:",
+        "meta:partparent:",
         "meta:shardkey:",
         "meta:shardclass:",
         "table_constraints:",
@@ -699,6 +703,13 @@ pub fn table_touched_by_catalog_key(key: &[u8]) -> Option<String> {
         if let Some(rest) = s.strip_prefix(prefix) {
             if !rest.is_empty() {
                 return Some(rest.to_string());
+            }
+        }
+    }
+    if let Some(rest) = s.strip_prefix("meta:parttrig:") {
+        if let Some((tbl, _)) = rest.split_once(':') {
+            if !tbl.is_empty() {
+                return Some(tbl.to_string());
             }
         }
     }

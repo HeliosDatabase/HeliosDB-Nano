@@ -5156,6 +5156,8 @@ impl<'a> Planner<'a> {
                 | "jsonb_each_text"
                 | "jsonb_path_query"
                 | "pg_input_error_info"
+                | "pg_partition_tree"
+                | "pg_partition_ancestors"
                 | "__hdb_json_table"
                 | "json_table"
         ) || crate::sql::branch_diff_functions::is_branch_diff_function(&lower)
@@ -5338,6 +5340,8 @@ impl<'a> Planner<'a> {
             Some((_, "pg_listening_channels")) => "pg_listening_channels".to_string(),
             Some(("pg_catalog", "jsonb_path_query")) => "jsonb_path_query".to_string(),
             Some(("pg_catalog", "pg_input_error_info")) => "pg_input_error_info".to_string(),
+            Some(("pg_catalog", "pg_partition_tree")) => "pg_partition_tree".to_string(),
+            Some(("pg_catalog", "pg_partition_ancestors")) => "pg_partition_ancestors".to_string(),
             _ => lower,
         }
     }

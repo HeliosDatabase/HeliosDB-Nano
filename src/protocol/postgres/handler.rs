@@ -10913,8 +10913,10 @@ fn sqlstate_for_query_execution_message(message: &str) -> &'static str {
     } else if lower.contains("cannot be dropped because some objects depend")
         // `DROP INDEX` on a PK/UNIQUE/FK backing index, worded the way
         // PostgreSQL words it ("cannot drop index … because constraint …
-        // requires it"). Same class, same SQLSTATE.
+        // requires it"), or an inherited partition index / trigger.
         || lower.contains("because constraint")
+        || (lower.contains("cannot drop index") && lower.contains("because index") && lower.contains("requires it"))
+        || (lower.contains("cannot drop trigger") && lower.contains("because trigger") && lower.contains("requires it"))
     {
         sqlstate::DEPENDENT_OBJECTS_STILL_EXIST // 2BP01
     } else if crate::EmbeddedDatabase::is_savepoint_not_found(message) {

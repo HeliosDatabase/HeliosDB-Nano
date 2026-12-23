@@ -195,6 +195,14 @@ fn schema_for(function_name: &str) -> Option<TableFuncSpec> {
             slots: &[&["str", "source", "input"], &["type_name", "type"]],
             required: 2,
         }),
+        "pg_partition_tree" => Some(TableFuncSpec {
+            slots: &[&["relid"]],
+            required: 1,
+        }),
+        "pg_partition_ancestors" => Some(TableFuncSpec {
+            slots: &[&["relid"]],
+            required: 1,
+        }),
         "hdb_hybrid_search" => Some(TableFuncSpec {
             slots: &[
                 &["table", "table_name"],

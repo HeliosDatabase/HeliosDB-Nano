@@ -208,13 +208,9 @@ fn empty_column_inherits_is_not_treated_as_partition() -> Result<()> {
     let db = EmbeddedDatabase::new_in_memory()?;
     db.execute("CREATE TABLE base_tbl (a INT, b TEXT)")?;
     db.execute("CREATE TABLE plain_empty ()")?;
-    // `CREATE TABLE fail () INHERITS (base_tbl)` also has empty columns, but is
-    // NOT a PARTITION OF — the partition column-copy must not fire for it. The
-    // observable is the CATALOG column count: if the partition path had fired,
-    // `fail` would register base_tbl's 2 columns; it must instead register
-    // exactly what a plain zero-column CREATE registers (whatever that is on
-    // this engine — SELECT permissiveness on empty tables is pre-existing
-    // behavior this test deliberately does not pin).
+    // Wave 4 (`a00023d4`) implements real PostgreSQL `INHERITS` column inheritance,
+    // so `fail` inherits `base_tbl`'s 2 columns while `plain_empty` has 0 — yet
+    // `fail` must NOT be recorded as a declarative partition.
     if db.execute("CREATE TABLE fail () INHERITS (base_tbl)").is_ok() {
         let count = |t: &str| -> Result<usize> {
             Ok(db
@@ -224,11 +220,15 @@ fn empty_column_inherits_is_not_treated_as_partition() -> Result<()> {
                 )?
                 .len())
         };
-        assert_eq!(
-            count("fail")?,
-            count("plain_empty")?,
-            "empty INHERITS table must not gain parent columns via the partition path"
+        assert_eq!(count("fail")?, 2, "INHERITS table inherits base_tbl's 2 columns");
+        assert_eq!(count("plain_empty")?, 0, "plain empty table has 0 columns");
+        assert!(
+            heliosdb_nano::storage::partition_catalog::parent_of(&db.storage, "fail")?.is_none(),
+            "INHERITS table must not be recorded in partition_catalog"
         );
+        let is_part = db.query("SELECT relispartition FROM pg_class WHERE relname = 'fail'", &[])?;
+        assert_eq!(is_part.len(), 1);
+        assert_eq!(is_part[0].values[0], Value::Boolean(false));
     }
     Ok(())
 }

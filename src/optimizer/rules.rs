@@ -531,6 +531,14 @@ impl SelectionPushdownRule {
                     refs.insert(a.clone());
                 }
             }
+            LogicalPlan::TableFunction {
+                function_name, alias, ..
+            } => {
+                refs.insert(function_name.clone());
+                if let Some(a) = alias {
+                    refs.insert(a.clone());
+                }
+            }
             LogicalPlan::Filter { input, .. } => Self::collect_table_refs_inner(input, refs),
             LogicalPlan::Project {
                 input, source_alias, ..
@@ -1869,8 +1877,10 @@ impl JoinPredicatePushdownRule {
 
                     let touches_left = refs.iter().any(|r| left_tables.contains(r));
                     let touches_right = refs.iter().any(|r| right_tables.contains(r));
+                    let all_in_left = refs.iter().all(|r| left_tables.contains(r));
+                    let all_in_right = refs.iter().all(|r| right_tables.contains(r));
 
-                    match (touches_left, touches_right) {
+                    match (all_in_left && !touches_right, all_in_right && !touches_left) {
                         (true, false) => {
                             // Left-only. Pushing under LEFT/FULL would
                             // change preservation semantics.

@@ -4895,7 +4895,7 @@ impl SystemViewRegistry {
     fn execute_pg_inherits(storage: &StorageEngine) -> Result<Vec<Tuple>> {
         let catalog = storage.catalog();
         let tables = catalog.list_tables()?;
-        let oids = DictOids::load(storage, OidScope::Tables)?;
+        let oids = DictOids::load(storage, OidScope::Relations)?;
         let mut rows = Vec::new();
         for table in &tables {
             let Some(child_oid) = oids.table(table) else {
@@ -4912,6 +4912,30 @@ impl SystemViewRegistry {
                 Value::Int4(parent_oid),
                 Value::Int4(1),
             ]));
+        }
+        // Index inheritance rows (partition index -> parent partitioned index).
+        let idx_links = crate::storage::partition_catalog::all_index_parents(storage)?;
+        if !idx_links.is_empty() {
+            let defs = catalog.list_index_definitions()?;
+            let mut by_name: HashMap<String, String> = HashMap::with_capacity(defs.len());
+            for (name, def) in defs {
+                by_name.insert(name, def.table_name);
+            }
+            for (child_idx, parent_idx) in idx_links {
+                let (Some(child_tbl), Some(parent_tbl)) = (by_name.get(&child_idx), by_name.get(&parent_idx)) else {
+                    continue;
+                };
+                if let (Some(child_oid), Some(parent_oid)) = (
+                    oids.index(child_tbl, &child_idx),
+                    oids.index(parent_tbl, &parent_idx),
+                ) {
+                    rows.push(Tuple::new(vec![
+                        Value::Int4(child_oid),
+                        Value::Int4(parent_oid),
+                        Value::Int4(1),
+                    ]));
+                }
+            }
         }
         for (child, parents) in catalog.list_all_inherits()? {
             let Some(child_oid) = oids.table(&child) else {
@@ -5066,17 +5090,21 @@ impl SystemViewRegistry {
             let Some(oid) = oids.index(table_name, index_name) else {
                 continue;
             };
+            let is_part_root = crate::storage::partition_catalog::key_record(storage, table_name)?.is_some();
+            let is_part_child =
+                crate::storage::partition_catalog::index_parent(storage, index_name)?.is_some();
+            let relkind = if is_part_root { "I" } else { "i" };
             results.push(Tuple::new(vec![
                 Value::Int4(oid),
                 Value::String(index_name.clone()),
                 Value::Int4(PG_PUBLIC_NAMESPACE_OID),
                 Value::Int4(0),
-                Value::String("i".to_string()),
+                Value::String(relkind.to_string()),
                 Value::Int4(oid),
                 Value::Boolean(false),
                 Value::Null,                    // relpartbound
                 Value::Boolean(false),          // relforcerowsecurity
-                Value::Boolean(false),          // relispartition
+                Value::Boolean(is_part_child),  // relispartition
                 Value::Int4(10),                // relowner
                 Value::Int4(403),               // relam (btree/ART)
                 Value::Float4(0.0),             // reltuples

@@ -24,7 +24,7 @@
 //! the column order of the table. It is NOT PostgreSQL's hash, so rows land in
 //! different hash partitions than they do in PostgreSQL.
 
-use crate::{DataType, Error, Result, Value};
+use crate::{DataType, Error, Result, Tuple, Value};
 use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
@@ -1899,29 +1899,178 @@ pub fn row_belongs_in(
     Err(Error::internal("partition hierarchy is deeper than 64 levels"))
 }
 
+/// Resolve a `pg_class.oid` integer or regclass/table name string into a catalog table key.
+fn resolve_regclass_table_name(engine: &crate::storage::StorageEngine, arg: Option<&Value>) -> Option<String> {
+    match arg {
+        Some(Value::Int2(i)) => super::phase3::system_views::pg_table_name_for_oid(engine, i64::from(*i)),
+        Some(Value::Int4(i)) => super::phase3::system_views::pg_table_name_for_oid(engine, i64::from(*i)),
+        Some(Value::Int8(i)) => super::phase3::system_views::pg_table_name_for_oid(engine, *i),
+        Some(Value::String(s)) => {
+            let trimmed = s.trim();
+            match trimmed.parse::<i64>() {
+                Ok(oid) => super::phase3::system_views::pg_table_name_for_oid(engine, oid),
+                Err(_) => {
+                    let clean = trimmed.trim_matches('"');
+                    if let Some((_s, tbl)) = clean.split_once('.') {
+                        let candidate = format!("{}.{}", _s.trim_matches('"'), tbl.trim_matches('"'));
+                        if engine.catalog().table_exists(&candidate).unwrap_or(false) {
+                            return Some(candidate);
+                        }
+                        return Some(tbl.trim_matches('"').to_string());
+                    }
+                    Some(clean.to_string())
+                }
+            }
+        }
+        _ => None,
+    }
+}
+
 /// The body of `pg_get_partkeydef(oid)`: the partition key definition of the
 /// partitioned table with that `pg_class.oid` (or that name), else NULL.
 pub fn eval_partkeydef(arg: Option<&Value>) -> Result<Value> {
     let Some(engine) = super::sequences::current_engine() else {
         return Ok(Value::Null);
     };
-    let table = match arg {
-        Some(Value::Int2(i)) => super::phase3::system_views::pg_table_name_for_oid(&engine, i64::from(*i)),
-        Some(Value::Int4(i)) => super::phase3::system_views::pg_table_name_for_oid(&engine, i64::from(*i)),
-        Some(Value::Int8(i)) => super::phase3::system_views::pg_table_name_for_oid(&engine, *i),
-        Some(Value::String(s)) => match s.trim().parse::<i64>() {
-            Ok(oid) => super::phase3::system_views::pg_table_name_for_oid(&engine, oid),
-            Err(_) => Some(s.trim().trim_matches('"').to_string()),
-        },
-        _ => None,
-    };
-    let Some(table) = table else {
+    let Some(table) = resolve_regclass_table_name(&engine, arg) else {
         return Ok(Value::Null);
     };
     Ok(match crate::storage::partition_catalog::key_record(&engine, &table)? {
         Some(record) => Value::String(record.key.definition()),
         None => Value::Null,
     })
+}
+
+/// The body of `pg_partition_root(regclass)`: returns the OID of the top-most
+/// partitioned ancestor table, or the input table's OID if it is not a partition.
+pub fn eval_partition_root(arg: Option<&Value>) -> Result<Value> {
+    let Some(engine) = super::sequences::current_engine() else {
+        return Ok(Value::Null);
+    };
+    let Some(mut current) = resolve_regclass_table_name(&engine, arg) else {
+        return Ok(Value::Null);
+    };
+    if !engine.catalog().table_exists(&current).unwrap_or(false) {
+        return Ok(Value::Null);
+    }
+    for _ in 0..64 {
+        match crate::storage::partition_catalog::parent_of(&engine, &current)? {
+            Some(parent) => current = parent,
+            None => break,
+        }
+    }
+    let oids = super::dict::oid::DictOids::load(&engine, super::dict::oid::OidScope::Tables)?;
+    Ok(oids.table(&current).map_or(Value::Null, Value::Int4))
+}
+
+/// Format the partition constraint expression text of `child` for
+/// `pg_get_partition_constraintdef(oid)`, including ancestor bounds.
+pub fn format_partition_constraintdef(
+    engine: &crate::storage::StorageEngine,
+    child: &str,
+) -> Result<Option<String>> {
+    let mut parts = Vec::new();
+    let mut current = child.to_string();
+    for _ in 0..64 {
+        let Some(parent) = crate::storage::partition_catalog::parent_of(engine, &current)? else {
+            break;
+        };
+        let Some(bound) = crate::storage::partition_catalog::bound_text(engine, &current)? else {
+            break;
+        };
+        let key_def = crate::storage::partition_catalog::key_record(engine, &parent)?
+            .map(|r| r.key.definition())
+            .unwrap_or_default();
+        parts.push(if key_def.is_empty() {
+            bound
+        } else {
+            format!("{key_def} {bound}")
+        });
+        current = parent;
+    }
+    if parts.is_empty() {
+        return Ok(None);
+    }
+    parts.reverse();
+    Ok(Some(parts.join(" AND ")))
+}
+
+/// The body of `pg_get_partition_constraintdef(oid)`.
+pub fn eval_partition_constraintdef(arg: Option<&Value>) -> Result<Value> {
+    let Some(engine) = super::sequences::current_engine() else {
+        return Ok(Value::Null);
+    };
+    let Some(table) = resolve_regclass_table_name(&engine, arg) else {
+        return Ok(Value::Null);
+    };
+    Ok(format_partition_constraintdef(&engine, &table)?.map_or(Value::Null, Value::String))
+}
+
+/// Rows for `pg_partition_tree(regclass)`: `(relid, parentrelid, isleaf, level)`.
+pub fn partition_tree_rows(
+    engine: &crate::storage::StorageEngine,
+    arg: Option<&Value>,
+) -> Result<Vec<Tuple>> {
+    let Some(root) = resolve_regclass_table_name(engine, arg) else {
+        return Ok(Vec::new());
+    };
+    if !engine.catalog().table_exists(&root).unwrap_or(false) {
+        return Ok(Vec::new());
+    }
+    let oids = super::dict::oid::DictOids::load(engine, super::dict::oid::OidScope::Tables)?;
+    let mut rows = Vec::new();
+    let mut stack: Vec<(String, Option<String>, i32)> = vec![(root, None, 0)];
+    while let Some((name, parent, level)) = stack.pop() {
+        if level > 64 {
+            return Err(Error::internal("partition hierarchy is deeper than 64 levels"));
+        }
+        let Some(relid) = oids.table(&name) else {
+            continue;
+        };
+        let parent_val = match parent.as_deref().and_then(|p| oids.table(p)) {
+            Some(poid) => Value::Int4(poid),
+            None => Value::Null,
+        };
+        let children = crate::storage::partition_catalog::partitioned_table(engine, &name)?
+            .map(|t| t.partitions.iter().map(|p| p.name.clone()).collect::<Vec<_>>())
+            .unwrap_or_default();
+        let is_leaf = children.is_empty();
+        rows.push(Tuple::new(vec![
+            Value::Int4(relid),
+            parent_val,
+            Value::Boolean(is_leaf),
+            Value::Int4(level),
+        ]));
+        for child in children.into_iter().rev() {
+            stack.push((child, Some(name.clone()), level + 1));
+        }
+    }
+    Ok(rows)
+}
+
+/// Rows for `pg_partition_ancestors(regclass)`: `(relid)` from the table up to the root.
+pub fn partition_ancestors_rows(
+    engine: &crate::storage::StorageEngine,
+    arg: Option<&Value>,
+) -> Result<Vec<Tuple>> {
+    let Some(mut current) = resolve_regclass_table_name(engine, arg) else {
+        return Ok(Vec::new());
+    };
+    if !engine.catalog().table_exists(&current).unwrap_or(false) {
+        return Ok(Vec::new());
+    }
+    let oids = super::dict::oid::DictOids::load(engine, super::dict::oid::OidScope::Tables)?;
+    let mut rows = Vec::new();
+    for _ in 0..65 {
+        if let Some(oid) = oids.table(&current) {
+            rows.push(Tuple::new(vec![Value::Int4(oid)]));
+        }
+        match crate::storage::partition_catalog::parent_of(engine, &current)? {
+            Some(parent) => current = parent,
+            None => break,
+        }
+    }
+    Ok(rows)
 }
 
 // ---------------------------------------------------------------------------
@@ -1997,8 +2146,9 @@ pub fn rewrite_from_only(sql: &str) -> Option<String> {
         if at >= 2 && keyword_at(at - 1) == Some(Keyword::FROM) && keyword_at(at - 2) == Some(Keyword::DELETE) {
             return None;
         }
-        // The table name: words joined by periods.
-        let first = at + 1;
+        // Optional parenthesised table name: `FROM ONLY (s.m)` / `FROM ONLY (m)`.
+        let wrapped_parens = matches!(significant.get(at + 1).map(|t| &t.token), Some(Token::LParen));
+        let first = if wrapped_parens { at + 2 } else { at + 1 };
         if !name_at(first) || keyword_at(first) == Some(Keyword::AS) {
             return None;
         }
@@ -2009,25 +2159,52 @@ pub fn rewrite_from_only(sql: &str) -> Option<String> {
             }
             last += 2;
         }
-        // The alias, with or without AS.
-        if keyword_at(last + 1) == Some(Keyword::AS) {
-            if keyword_at(last + 2) == Some(Keyword::OF) || !name_at(last + 2) {
+        let name_end_tok = last;
+        let close_paren_tok = if wrapped_parens {
+            if !matches!(significant.get(last + 1).map(|t| &t.token), Some(Token::RParen)) {
                 return None;
             }
-            last += 2;
-        } else if name_at(last + 1) {
             last += 1;
+            Some(last)
+        } else {
+            None
+        };
+        // Optional legacy PostgreSQL descendant star: `ONLY m *`.
+        let star_tok = if matches!(significant.get(last + 1).map(|t| &t.token), Some(Token::Mul)) {
+            last += 1;
+            Some(last)
+        } else {
+            None
+        };
+        // The alias, with or without AS. (`AS OF` stays untouched right after the hint.)
+        let is_as_of = keyword_at(last + 1) == Some(Keyword::AS) && keyword_at(last + 2) == Some(Keyword::OF);
+        if !is_as_of {
+            if keyword_at(last + 1) == Some(Keyword::AS) {
+                if !name_at(last + 2) {
+                    return None;
+                }
+                last += 2;
+            } else if name_at(last + 1) {
+                last += 1;
+            }
         }
-        if matches!(
-            significant.get(last + 1).map(|t| &t.token),
-            Some(Token::LParen | Token::Mul)
-        ) {
+        if matches!(significant.get(last + 1).map(|t| &t.token), Some(Token::LParen)) {
             return None;
         }
         let only_start = offset(significant.get(at)?.span.start)?;
         let name_start = offset(significant.get(first)?.span.start)?;
         let reference_end = offset(significant.get(last)?.span.end)?;
         edits.push((only_start, name_start, ""));
+        if let Some(rp_idx) = close_paren_tok {
+            let name_end = offset(significant.get(name_end_tok)?.span.end)?;
+            let rp_end = offset(significant.get(rp_idx)?.span.end)?;
+            edits.push((name_end, rp_end, ""));
+        }
+        if let Some(st_idx) = star_tok {
+            let prev_end = offset(significant.get(st_idx - 1)?.span.end)?;
+            let st_end = offset(significant.get(st_idx)?.span.end)?;
+            edits.push((prev_end, st_end, ""));
+        }
         edits.push((reference_end, reference_end, " WITH (__heliosdb_only)"));
         at = last + 1;
     }
@@ -2081,6 +2258,18 @@ mod tests {
             rewrite_from_only("INSERT INTO c SELECT * FROM ONLY m;").unwrap(),
             "INSERT INTO c SELECT * FROM m WITH (__heliosdb_only);"
         );
+        assert_eq!(
+            rewrite_from_only("SELECT * FROM ONLY (m)").unwrap(),
+            "SELECT * FROM m WITH (__heliosdb_only)"
+        );
+        assert_eq!(
+            rewrite_from_only("SELECT * FROM ONLY m *").unwrap(),
+            "SELECT * FROM m WITH (__heliosdb_only)"
+        );
+        assert_eq!(
+            rewrite_from_only("SELECT * FROM ONLY m AS OF SCN 5").unwrap(),
+            "SELECT * FROM m WITH (__heliosdb_only) AS OF SCN 5"
+        );
         // what is not taken stays as written
         for sql in [
             "SELECT * FROM m",
@@ -2088,10 +2277,7 @@ mod tests {
             "SELECT * FROM m FETCH FIRST 5 ROWS ONLY",
             "DELETE FROM ONLY m",
             "delete from only m where id = 1",
-            "SELECT * FROM ONLY (m)",
-            "SELECT * FROM ONLY m *",
             "SELECT * FROM ONLY f(1)",
-            "SELECT * FROM ONLY m AS OF SCN 5",
             "SELECT * FROM ONLY m AS x (a, b)",
             "UPDATE ONLY m SET a = 1",
         ] {

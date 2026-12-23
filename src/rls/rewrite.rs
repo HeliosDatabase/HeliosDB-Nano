@@ -27,6 +27,41 @@ use crate::sql::{self, BinaryOperator, LogicalExpr, LogicalPlan};
 use crate::storage::StorageEngine;
 use crate::{EmbeddedDatabase, Error, Result, Schema, Tuple, Value};
 
+/// Active RLS override when DML entered through a partitioned parent table.
+/// Evaluates the parent's policies (suppressing child policies) with optional
+/// command override and phase masks for cross-partition UPDATE moves.
+#[derive(Clone)]
+pub(crate) struct RlsPartitionScope {
+    pub(crate) policy_table: String,
+    pub(crate) command_override: Option<&'static str>,
+    pub(crate) skip_using: bool,
+    pub(crate) skip_with_check: bool,
+}
+
+thread_local! {
+    static RLS_PARTITION_SCOPE: RefCell<Option<RlsPartitionScope>> = const { RefCell::new(None) };
+}
+
+pub(crate) struct RlsPartitionScopeGuard(Option<RlsPartitionScope>);
+
+impl RlsPartitionScopeGuard {
+    pub(crate) fn enter(scope: RlsPartitionScope) -> Self {
+        let prev = RLS_PARTITION_SCOPE.with(|s| s.replace(Some(scope)));
+        Self(prev)
+    }
+}
+
+impl Drop for RlsPartitionScopeGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        RLS_PARTITION_SCOPE.with(|s| *s.borrow_mut() = prev);
+    }
+}
+
+pub(crate) fn active_rls_partition_scope() -> Option<RlsPartitionScope> {
+    RLS_PARTITION_SCOPE.with(|s| s.borrow().clone())
+}
+
 /// Which clause of a policy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Side {
@@ -515,44 +550,64 @@ impl EmbeddedDatabase {
         if !self.has_effective_tenant_context() {
             return Ok(None);
         }
-        let Some(command) = PolicyCommand::from_keyword(cmd) else {
+        let partition_scope = active_rls_partition_scope();
+        let (effective_table, effective_cmd, skip_using, skip_with_check) = match &partition_scope {
+            Some(scope) => (
+                scope.policy_table.as_str(),
+                scope.command_override.unwrap_or(cmd),
+                scope.skip_using,
+                scope.skip_with_check,
+            ),
+            None => (table_name, cmd, false, false),
+        };
+        let Some(command) = PolicyCommand::from_keyword(effective_cmd) else {
             return Ok(None);
         };
         let identity = self.rls_identity();
         let rewriter = Rewriter::with_identity(self, identity);
         let identity = &rewriter.identity;
         let mut using_by_table_switch = false;
-        let using = match command {
-            PolicyCommand::Insert => None,
-            _ => match self.rls_table_predicate(table_name, command, Side::Using, identity)? {
-                Some(found) if found.by_table_switch => {
-                    using_by_table_switch = true;
-                    let select = self.rls_table_predicate(table_name, PolicyCommand::Select, Side::Using, identity)?;
-                    Some(match select {
-                        Some(select) => and(found.expr, select.expr),
-                        None => found.expr,
-                    })
-                }
-                found => found.map(|found| found.expr),
-            },
+        let using = if skip_using {
+            None
+        } else {
+            match command {
+                PolicyCommand::Insert => None,
+                _ => match self.rls_table_predicate(effective_table, command, Side::Using, identity)? {
+                    Some(found) if found.by_table_switch => {
+                        using_by_table_switch = true;
+                        let select =
+                            self.rls_table_predicate(effective_table, PolicyCommand::Select, Side::Using, identity)?;
+                        Some(match select {
+                            Some(select) => and(found.expr, select.expr),
+                            None => found.expr,
+                        })
+                    }
+                    found => found.map(|found| found.expr),
+                },
+            }
         };
-        let with_check = match command {
-            PolicyCommand::Delete => None,
-            _ => match self.rls_table_predicate(table_name, command, Side::Check, identity)? {
-                // The row an UPDATE writes must be one the role may read as
-                // well (PostgreSQL adds the SELECT policies to the check of an
-                // UPDATE that reads the table): a row is never updated out of
-                // its writer's sight, it is refused. Likewise the row an
-                // INSERT … RETURNING hands back.
-                Some(found) if found.by_table_switch && (command == PolicyCommand::Update || reads_back) => {
-                    let select = self.rls_table_predicate(table_name, PolicyCommand::Select, Side::Using, identity)?;
-                    Some(match select {
-                        Some(select) => and(found.expr, select.expr),
-                        None => found.expr,
-                    })
-                }
-                found => found.map(|found| found.expr),
-            },
+        let with_check = if skip_with_check {
+            None
+        } else {
+            match command {
+                PolicyCommand::Delete => None,
+                _ => match self.rls_table_predicate(effective_table, command, Side::Check, identity)? {
+                    // The row an UPDATE writes must be one the role may read as
+                    // well (PostgreSQL adds the SELECT policies to the check of an
+                    // UPDATE that reads the table): a row is never updated out of
+                    // its writer's sight, it is refused. Likewise the row an
+                    // INSERT … RETURNING hands back.
+                    Some(found) if found.by_table_switch && (command == PolicyCommand::Update || reads_back) => {
+                        let select =
+                            self.rls_table_predicate(effective_table, PolicyCommand::Select, Side::Using, identity)?;
+                        Some(match select {
+                            Some(select) => and(found.expr, select.expr),
+                            None => found.expr,
+                        })
+                    }
+                    found => found.map(|found| found.expr),
+                },
+            }
         };
         if using.is_none() && with_check.is_none() {
             return Ok(None);
@@ -561,17 +616,17 @@ impl EmbeddedDatabase {
             if !sql::Executor::expr_contains_subquery(&expr) {
                 return Ok(GuardExpr::Ready(expr));
             }
-            let expr = rewriter.expanded(table_name, expr)?;
-            if Self::dml_predicate_is_correlated(&expr, schema, table_name) {
+            let expr = rewriter.expanded(effective_table, expr)?;
+            if Self::dml_predicate_is_correlated(&expr, schema, effective_table) {
                 return Ok(GuardExpr::PerRow(expr));
             }
             let probe = Tuple::new(vec![Value::Null; schema.columns.len()]);
-            self.materialize_scalar_subqueries_for_row(&expr, &probe, schema, table_name, &[], None)
+            self.materialize_scalar_subqueries_for_row(&expr, &probe, schema, effective_table, &[], None)
                 .map(GuardExpr::Ready)
         };
         Ok(Some(RlsWriteGuard {
             db: self,
-            table_name: table_name.to_string(),
+            table_name: effective_table.to_string(),
             schema: schema.clone(),
             using: using.map(&prepare).transpose()?,
             with_check: with_check.map(&prepare).transpose()?,

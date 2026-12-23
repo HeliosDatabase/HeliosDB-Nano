@@ -63,16 +63,49 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
   COLUMN`, `SET` / `DROP NOT NULL`, `ADD` / `DROP CONSTRAINT`) is applied to
   every partition.
 - **Indexes.** `CREATE INDEX` (and `CREATE UNIQUE INDEX`) on the partitioned
-  table creates the index on every partition, at every level, and partitions
-  created or attached later get it too. The index of partition `p` for index
-  `i` is named `p_i`. A unique index must include every partition key column
-  (0A000 otherwise); each partition enforces it. `DROP INDEX i` drops the
-  partitions' copies. Ordinary and vector indexes can also be created on a
-  single partition.
-- **Catalogs.** `pg_class.relkind` is `p` for a partitioned table,
-  `relispartition` and `relpartbound` describe a partition, `pg_inherits` links
-  them, `pg_partitioned_table` and `pg_get_partkeydef()` give the key. `psql`'s
-  `\d` shows the partition key, the partitions and their bounds.
+  table creates the index on every partition, at every level, atomically with
+  the parent definition, and partitions created or attached later get it too.
+  The index of partition `p` for index `i` is initially named `p_i` and linked
+  to its parent index via catalog metadata (`meta:partidx:`), so
+  `ALTER INDEX … RENAME TO` and `ALTER INDEX … ATTACH PARTITION` keep the
+  hierarchy consistent across partition renames and `DETACH`/`DROP INDEX`.
+  A unique index must include every partition key column (0A000 otherwise); each
+  partition enforces it. Direct `DROP INDEX` of an inherited child partition
+  index is refused with SQLSTATE 2BP01; `DROP INDEX i` on the parent drops its
+  inherited children atomically. Ordinary and vector indexes can also be
+  created on a single partition.
+- **Catalogs & PG 18 helpers.** `pg_class.relkind` is `p` for a partitioned
+  table and `I` for a partitioned index; `relispartition` and `relpartbound`
+  describe partitions and child indexes, `pg_inherits` links both table and
+  index hierarchies, `pg_partitioned_table` and `pg_get_partkeydef()` give the
+  key, and `pg_partition_tree()`, `pg_partition_ancestors()`,
+  `pg_partition_root()`, and `pg_get_partition_constraintdef()` report the full
+  hierarchy and effective constraints. `psql`'s `\d` shows the partition key,
+  the partitions and their bounds.
+- **Triggers.** `FOR EACH STATEMENT` triggers on a partitioned parent (including
+  `REFERENCING OLD TABLE`/`NEW TABLE` transition tables) fire once per
+  statement across all affected partitions. `FOR EACH ROW` triggers on a
+  partitioned parent cascade to existing, new, and attached partitions (tracked
+  via `meta:parttrig:`). `BEFORE INSERT FOR EACH ROW` triggers execute before
+  routing so mutations to the partition key choose the destination partition.
+  `DETACH PARTITION` removes inherited triggers from the detached child, direct
+  `DROP TRIGGER` on an inherited child trigger is refused (2BP01), and dropping
+  the trigger on the parent cascades atomically.
+- **Row-level security.** Policies on the partitioned table apply to both reads
+  and writes (`INSERT`, `UPDATE`, `DELETE`) through the parent, ignoring child
+  policies on that statement (including two-phase `UPDATE USING` / `WITH CHECK`
+  across cross-partition row moves). Statements targeting a partition directly
+  apply that partition's own policies only.
+- **`ONLY` DML and syntax.** `SELECT … FROM ONLY t`, `JOIN ONLY t`,
+  `UPDATE ONLY t`, `DELETE FROM ONLY t`, `ONLY (t)`, and `ONLY t *` act on the
+  named table alone without descending into partitions (yielding zero rows on a
+  standard partitioned table, or only own rows on a converted table).
+  `TRUNCATE ONLY` of a partitioned table is refused (42809), as in PostgreSQL.
+- **`ON CONFLICT DO UPDATE` row movement.** An `INSERT … ON CONFLICT DO UPDATE`
+  through the partitioned parent that changes the partition key moves the row to
+  its new partition atomically (respecting `WHERE`, destination partition bounds,
+  destination unique constraints, parameters, and `RETURNING`). Direct writes
+  to a child partition still enforce that child's bound.
 - **Durability.** The partition key and the bounds are part of the catalog:
   they are written in the same write as the table, survive a restart, are on a
   physical standby, and are in dumps of both formats. An SQL dump writes
@@ -90,31 +123,8 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
 - **Not supported, refused with 0A000:** an expression, a collation or a
   non-default operator class semantics in the partition key (an operator class
   name after a key column is accepted and ignored); foreign keys declared
-  on a partitioned table or referencing one; triggers on a partitioned table
-  (create them on the partitions); creating or changing partitions on a branch; writing through a
-  partitioned table that has a row-level security policy for that command.
-- **`ONLY`** is read in a query: `SELECT … FROM ONLY t` and `… JOIN ONLY t`
-  read the named table and not its partitions, so a partitioned table gives no
-  rows (or the rows it still holds itself, see the last section). `TRUNCATE
-  ONLY` of a partitioned table is refused (42809), as in PostgreSQL. `UPDATE
-  ONLY`, `DELETE FROM ONLY`, `ONLY (t)` and `ONLY t *` are not supported and
-  fail with an error.
-- **Row-level security** is checked on the table the statement names, as in
-  PostgreSQL. A read through a partitioned table is filtered by the policies
-  of that table, in every partition it reads; the partitions' own policies do
-  not apply to it. A read of a partition by name is filtered by the
-  partition's own policies only: a policy declared on the partitioned table
-  does not cover it, so declare the policy on each partition too when the
-  partitions are read by name.
-- **Column changes and indexes** on a partitioned table are applied partition
-  by partition and then to the table; they are not one atomic write across all
-  of them. A statement that fails part-way (a unique index that one
-  partition's rows break) leaves the partitions it already changed changed;
-  correct the rows and run it again, it skips what is there.
-- **Partition indexes are found by name.** A partition renamed after it got
-  its copy of an index keeps the copy under the old name, and `DROP INDEX` on
-  the partitioned table's index then leaves that copy in place (drop it by its
-  own name). A detached partition keeps its copies.
+  on a partitioned table or referencing one; creating or changing partitions on
+  a branch.
 - **`MERGE BRANCH`** copies a branch's rows partition by partition. When the
   partitions changed on the target after the branch was made (a partition
   added that claims rows the branch put in the `DEFAULT` partition, say), a
@@ -130,8 +140,7 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
   checks as `INSERT`; it does not return row ids for a partitioned table or a
   partition (a request with `return_ids` is refused).
 - An `UPDATE` that changes the partition key always stores the row again
-  (delete and insert), also when it stays in its partition. `ON CONFLICT DO
-  UPDATE` cannot move a row to another partition (23514).
+  (delete and insert), also when it stays in its partition.
 - **MySQL-style partition lists** (`PARTITION BY RANGE (d) (PARTITION p0 VALUES
   LESS THAN (10), …)`, `PARTITIONS n`) are refused with 0A000: declare the key
   alone and create each partition with `CREATE TABLE … PARTITION OF`.

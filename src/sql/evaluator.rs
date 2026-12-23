@@ -1899,6 +1899,12 @@ impl Evaluator {
             "pg_get_partkeydef" | "pg_catalog.pg_get_partkeydef" => {
                 crate::sql::partition::eval_partkeydef(arg_values.first())
             }
+            "pg_partition_root" | "pg_catalog.pg_partition_root" => {
+                crate::sql::partition::eval_partition_root(arg_values.first())
+            }
+            "pg_get_partition_constraintdef" | "pg_catalog.pg_get_partition_constraintdef" => {
+                crate::sql::partition::eval_partition_constraintdef(arg_values.first())
+            }
             "__hdb_regclass_oid" => eval_regclass_oid(arg_values.first(), true),
             "to_regclass" => eval_regclass_oid(arg_values.first(), false),
             // The comment `COMMENT ON` stored for an object id, or NULL.

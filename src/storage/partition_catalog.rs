@@ -88,6 +88,14 @@ fn parent_key(child: &str) -> Vec<u8> {
     format!("meta:partparent:{child}").into_bytes()
 }
 
+fn index_parent_key(child_index: &str) -> Vec<u8> {
+    format!("meta:partidx:{child_index}").into_bytes()
+}
+
+fn trigger_parent_key(child_table: &str, trigger_name: &str) -> Vec<u8> {
+    format!("meta:parttrig:{child_table}:{trigger_name}").into_bytes()
+}
+
 fn encode<T: Serialize>(value: &T, what: &str) -> Result<Vec<u8>> {
     let mut out = vec![RECORD_VERSION];
     out.extend(bincode::serialize(value).map_err(|e| Error::storage(format!("partition {what} record: {e}")))?);
@@ -135,6 +143,9 @@ fn cached<T: Clone>(
     name: &str,
     pick: impl Fn(&EngineCache) -> &HashMap<String, Option<T>>,
 ) -> Option<Option<T>> {
+    if crate::storage::ddl_journal::current().is_some() {
+        return None;
+    }
     let guard = caches().read();
     let cache = guard.get(&engine.instance_id())?;
     if cache.generation != engine.schema_generation() {
@@ -150,6 +161,9 @@ fn store<T>(
     value: Option<T>,
     pick: impl Fn(&mut EngineCache) -> &mut HashMap<String, Option<T>>,
 ) {
+    if crate::storage::ddl_journal::current().is_some() {
+        return;
+    }
     // A read that began before a schema change is not kept.
     if engine.schema_generation() != generation {
         return;
@@ -321,6 +335,140 @@ pub fn stage_detach(parent: &str, child: &str, ddl: &mut DdlBatch<'_>) -> Result
 /// The key and bound records of `table`, for a drop: both go with the table.
 pub fn record_keys_of(table: &str) -> [Vec<u8>; 2] {
     [key_record_key(table), bound_record_key(table)]
+}
+
+/// Stage the link from a partition's index to the parent table's index.
+/// Stored out-of-band so `PersistedIndexDefinition` stays wire-compatible.
+pub fn stage_index_parent(child_index: &str, parent_index: &str, ddl: &mut DdlBatch<'_>) -> Result<()> {
+    let bytes =
+        bincode::serialize(parent_index).map_err(|e| Error::storage(format!("partition-index parent record: {e}")))?;
+    ddl.put(index_parent_key(child_index), &bytes)?;
+    publish_on_commit(ddl);
+    Ok(())
+}
+
+/// Stage deleting a partition-index parent link.
+pub fn stage_index_parent_delete(child_index: &str, ddl: &mut DdlBatch<'_>) {
+    ddl.delete(index_parent_key(child_index));
+    publish_on_commit(ddl);
+}
+
+/// Parent index name of `child_index`, if it was inherited from a partitioned table index.
+pub fn index_parent(engine: &StorageEngine, child_index: &str) -> Result<Option<String>> {
+    match engine.get(&index_parent_key(child_index))? {
+        Some(bytes) => bincode::deserialize::<String>(&bytes)
+            .map(Some)
+            .map_err(|e| Error::storage(format!("partition-index parent record of \"{child_index}\" does not decode: {e}"))),
+        None => Ok(None),
+    }
+}
+
+/// All `(child_index_name, parent_index_name)` links persisted in `engine` (overlaying active DDL journal).
+pub fn all_index_parents(engine: &StorageEngine) -> Result<Vec<(String, String)>> {
+    let mut out = Vec::new();
+    for child_index in engine.keys_with_prefix_suffixes("meta:partidx:") {
+        if let Some(bytes) = engine.get(&index_parent_key(&child_index))? {
+            if let Ok(parent_index) = bincode::deserialize::<String>(&bytes) {
+                out.push((child_index, parent_index));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Every child index name linked to `parent_index`.
+pub fn child_indexes_of_parent_index(engine: &StorageEngine, parent_index: &str) -> Result<Vec<String>> {
+    Ok(all_index_parents(engine)?
+        .into_iter()
+        .filter_map(|(child, parent)| (parent == parent_index).then_some(child))
+        .collect())
+}
+
+/// Stage the link from a partition's inherited row trigger to its parent table trigger.
+/// Stored out-of-band so `TriggerDefinition` stays bincode-positional.
+pub fn stage_trigger_parent(
+    child_table: &str,
+    trigger_name: &str,
+    parent_table: &str,
+    parent_trigger_name: &str,
+    ddl: &mut DdlBatch<'_>,
+) -> Result<()> {
+    let bytes = bincode::serialize(&(parent_table, parent_trigger_name))
+        .map_err(|e| Error::storage(format!("partition-trigger parent record: {e}")))?;
+    ddl.put(trigger_parent_key(child_table, trigger_name), &bytes)?;
+    publish_on_commit(ddl);
+    Ok(())
+}
+
+/// Stage deleting a partition-trigger parent link.
+pub fn stage_trigger_parent_delete(child_table: &str, trigger_name: &str, ddl: &mut DdlBatch<'_>) {
+    ddl.delete(trigger_parent_key(child_table, trigger_name));
+    publish_on_commit(ddl);
+}
+
+/// `(parent_table, parent_trigger_name)` for an inherited trigger on `child_table`, if any.
+pub fn trigger_parent(
+    engine: &StorageEngine,
+    child_table: &str,
+    trigger_name: &str,
+) -> Result<Option<(String, String)>> {
+    match engine.get(&trigger_parent_key(child_table, trigger_name))? {
+        Some(bytes) => bincode::deserialize::<(String, String)>(&bytes)
+            .map(Some)
+            .map_err(|e| {
+                Error::storage(format!(
+                    "partition-trigger parent record of \"{child_table}.{trigger_name}\" does not decode: {e}"
+                ))
+            }),
+        None => Ok(None),
+    }
+}
+
+/// All `(child_table, trigger_name, parent_table, parent_trigger_name)` links persisted in `engine` (overlaying active DDL journal).
+pub fn all_trigger_parents(engine: &StorageEngine) -> Result<Vec<(String, String, String, String)>> {
+    let mut out = Vec::new();
+    for rest in engine.keys_with_prefix_suffixes("meta:parttrig:") {
+        let Some((child_table, trigger_name)) = rest.split_once(':') else {
+            continue;
+        };
+        if let Some(bytes) = engine.get(&trigger_parent_key(child_table, trigger_name))? {
+            if let Ok((parent_table, parent_trigger_name)) = bincode::deserialize::<(String, String)>(&bytes) {
+                out.push((
+                    child_table.to_string(),
+                    trigger_name.to_string(),
+                    parent_table,
+                    parent_trigger_name,
+                ));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Every `(child_table, trigger_name)` inherited from `(parent_table, parent_trigger_name)`.
+pub fn child_triggers_of(
+    engine: &StorageEngine,
+    parent_table: &str,
+    parent_trigger_name: &str,
+) -> Result<Vec<(String, String)>> {
+    Ok(all_trigger_parents(engine)?
+        .into_iter()
+        .filter_map(|(ct, tn, pt, pn)| {
+            (pt == parent_table && pn == parent_trigger_name).then_some((ct, tn))
+        })
+        .collect())
+}
+
+/// All `(child_table, trigger_name)` inherited on `child_table` (from any parent table matching `parent_table`).
+pub fn triggers_on_child_from_parent(
+    engine: &StorageEngine,
+    child_table: &str,
+    parent_table: &str,
+) -> Result<Vec<(String, String)>> {
+    Ok(all_trigger_parents(engine)?
+        .into_iter()
+        .filter_map(|(ct, tn, pt, _pn)| (ct == child_table && pt == parent_table).then_some((ct, tn)))
+        .collect())
 }
 
 fn publish_on_commit(ddl: &mut DdlBatch<'_>) {

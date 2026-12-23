@@ -905,6 +905,13 @@ pub(super) fn handle_drop_index(executor: &Executor, name: &str, if_exists: bool
     // could create and never remove. Constraint-owned indexes still have NO
     // definition record, so they still land in the refusal above.
     let catalog = storage.catalog();
+    if !crate::partition_exec::is_propagating_partition_ddl() {
+        if let Some(parent_index) = crate::storage::partition_catalog::index_parent(storage, name)? {
+            return Err(Error::query_execution(format!(
+                "cannot drop index \"{name}\" because index \"{parent_index}\" requires it"
+            )));
+        }
+    }
     if let Some((kind, owner)) = constraint_index_kind(storage, name) {
         let user_created_unique = kind == "UNIQUE" && catalog.index_definition_exists(name)?;
         if !user_created_unique {
@@ -977,6 +984,7 @@ pub(super) fn handle_drop_index(executor: &Executor, name: &str, if_exists: bool
         crate::storage::Catalog::stage_persistent_index_retirement(name, definition, &mut ddl)?;
     }
     crate::storage::Catalog::stage_index_definition_drop(name, &mut ddl);
+    crate::storage::partition_catalog::stage_index_parent_delete(name, &mut ddl);
     ddl.log(crate::storage::WalOperation::DropIndex { name: name.to_string() });
     {
         let index = name.to_string();

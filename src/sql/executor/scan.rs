@@ -4583,6 +4583,59 @@ pub(super) fn handle_table_function(executor: &Executor, plan: &LogicalPlan) -> 
                 }
                 Box::new(MaterializedOperator::new(rows, Arc::new(schema)))
             }
+            "pg_partition_tree" => {
+                let storage = executor
+                    .storage()
+                    .ok_or_else(|| Error::execution("No storage engine available"))?;
+                let empty_schema = Arc::new(crate::Schema { columns: vec![] });
+                let evaluator = crate::sql::Evaluator::with_parameters(empty_schema, executor.parameters().to_vec());
+                let arg_val = match args.first() {
+                    Some(arg) => {
+                        let materialized = executor.materialize_subqueries(arg)?;
+                        Some(evaluator.evaluate(&materialized, &Tuple::new(vec![]))?)
+                    }
+                    None => {
+                        return Err(Error::query_execution(
+                            "pg_partition_tree requires exactly 1 argument",
+                        ));
+                    }
+                };
+                let rows = crate::sql::partition::partition_tree_rows(storage, arg_val.as_ref())?;
+                let schema = crate::Schema {
+                    columns: vec![
+                        crate::Column::new("relid", crate::DataType::Int4).with_source_table(&src_name),
+                        crate::Column::new("parentrelid", crate::DataType::Int4).with_source_table(&src_name),
+                        crate::Column::new("isleaf", crate::DataType::Boolean).with_source_table(&src_name),
+                        crate::Column::new("level", crate::DataType::Int4).with_source_table(&src_name),
+                    ],
+                };
+                Box::new(MaterializedOperator::new(rows, Arc::new(schema)))
+            }
+            "pg_partition_ancestors" => {
+                let storage = executor
+                    .storage()
+                    .ok_or_else(|| Error::execution("No storage engine available"))?;
+                let empty_schema = Arc::new(crate::Schema { columns: vec![] });
+                let evaluator = crate::sql::Evaluator::with_parameters(empty_schema, executor.parameters().to_vec());
+                let arg_val = match args.first() {
+                    Some(arg) => {
+                        let materialized = executor.materialize_subqueries(arg)?;
+                        Some(evaluator.evaluate(&materialized, &Tuple::new(vec![]))?)
+                    }
+                    None => {
+                        return Err(Error::query_execution(
+                            "pg_partition_ancestors requires exactly 1 argument",
+                        ));
+                    }
+                };
+                let rows = crate::sql::partition::partition_ancestors_rows(storage, arg_val.as_ref())?;
+                let schema = crate::Schema {
+                    columns: vec![
+                        crate::Column::new("relid", crate::DataType::Int4).with_source_table(&src_name),
+                    ],
+                };
+                Box::new(MaterializedOperator::new(rows, Arc::new(schema)))
+            }
             "pg_input_error_info" => {
                 let empty_schema = Arc::new(crate::Schema { columns: vec![] });
                 let evaluator = crate::sql::Evaluator::with_parameters(empty_schema, executor.parameters().to_vec());

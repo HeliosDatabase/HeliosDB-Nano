@@ -113,7 +113,8 @@ impl PgCatalog {
                         values.push(Value::Boolean(false));
                     }
                     if with_constraint {
-                        values.push(Value::Null);
+                        let constraint_def = crate::sql::partition::format_partition_constraintdef(storage, &child)?;
+                        values.push(constraint_def.map_or(Value::Null, Value::String));
                     }
                     rows.push(Tuple::new(values));
                 }

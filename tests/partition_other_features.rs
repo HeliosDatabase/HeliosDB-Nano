@@ -141,15 +141,11 @@ fn a_policy_on_the_partitioned_table_filters_reads_and_refuses_writes_through_it
     // a partition read by name is under its own policies (it has none), as in
     // PostgreSQL; the policies of `m` govern reads that name `m`
     assert_eq!(ints(&db, "SELECT id FROM m_1 ORDER BY id"), vec![1, 2]);
-    // a write through the table is refused, not run without the policy
-    for sql in [
-        "INSERT INTO m VALUES (3, 2)",
-        "UPDATE m SET v = 1 WHERE id = 2",
-        "DELETE FROM m WHERE id = 12",
-    ] {
-        let err = db.execute(sql).expect_err(sql).to_string();
-        assert!(err.contains("partitioning feature not supported"), "{sql}: {err}");
-    }
+    // writes through the parent now enforce the parent's RLS policy (v = 1)
+    let err = db.execute("INSERT INTO m VALUES (3, 2)").expect_err("INSERT v=2").to_string();
+    assert!(err.contains("row-level security"), "INSERT: {err}");
+    assert_eq!(db.execute("UPDATE m SET v = 1 WHERE id = 2").unwrap(), 0);
+    assert_eq!(db.execute("DELETE FROM m WHERE id = 12").unwrap(), 0);
     db.tenant_manager.clear_current_context();
     assert_eq!(ints(&db, "SELECT count(*) FROM m"), vec![4]);
 }
@@ -184,9 +180,9 @@ fn only_reads_the_named_table_and_not_its_partitions() {
     );
     assert_eq!(ints(&db, "SELECT count(*) FROM m"), vec![3]);
 
-    // a statement that writes does not take ONLY: refused, nothing written
-    assert!(db.execute("DELETE FROM ONLY m").is_err());
-    assert!(db.execute("UPDATE ONLY m SET v = 0").is_err());
+    // UPDATE ONLY / DELETE FROM ONLY target only the parent's own storage (0 rows on standard partitioned table)
+    assert_eq!(db.execute("DELETE FROM ONLY m").unwrap(), 0);
+    assert_eq!(db.execute("UPDATE ONLY m SET v = 0").unwrap(), 0);
     let err = db.execute("TRUNCATE ONLY m").unwrap_err().to_string();
     assert!(err.contains("cannot truncate only a partitioned table"), "{err}");
     assert_eq!(ints(&db, "SELECT count(*) FROM m"), vec![3]);

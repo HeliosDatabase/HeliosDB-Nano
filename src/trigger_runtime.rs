@@ -54,6 +54,8 @@ struct GateInner {
     /// The columns an UPDATE assigns (for `UPDATE OF`).
     updated: Vec<String>,
     set: Arc<TableTriggers>,
+    /// True when opened for a partitioned parent's statement-level triggers only.
+    statement_only: bool,
 }
 
 /// A table's triggers for one statement.
@@ -83,6 +85,33 @@ thread_local! {
     static FRAMES: RefCell<Vec<Frame>> = const { RefCell::new(Vec::new()) };
     static TRANSITION_TABLES_ACTIVE: Cell<bool> = const { Cell::new(false) };
     static ACTIVE_TRANSITION_TABLES: RefCell<Vec<(String, Arc<Schema>, Vec<Tuple>)>> = const { RefCell::new(Vec::new()) };
+    /// Active parent statement-trigger gate during partitioned-table DML fan-out.
+    static PARTITION_STATEMENT_GATE: RefCell<Option<Arc<GateInner>>> = const { RefCell::new(None) };
+    /// True while a child partition INSERT runs after parent BEFORE INSERT triggers already fired pre-routing.
+    static SUPPRESS_CHILD_BEFORE_INSERT: Cell<bool> = const { Cell::new(false) };
+}
+
+pub(crate) struct PartitionStatementGateGuard(Option<Arc<GateInner>>);
+
+impl Drop for PartitionStatementGateGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        PARTITION_STATEMENT_GATE.with(|g| *g.borrow_mut() = prev);
+    }
+}
+
+pub(crate) struct SuppressChildBeforeInsertGuard(bool);
+
+impl SuppressChildBeforeInsertGuard {
+    pub(crate) fn enter(suppress: bool) -> Self {
+        Self(SUPPRESS_CHILD_BEFORE_INSERT.with(|f| f.replace(suppress)))
+    }
+}
+
+impl Drop for SuppressChildBeforeInsertGuard {
+    fn drop(&mut self) {
+        SUPPRESS_CHILD_BEFORE_INSERT.with(|f| f.set(self.0));
+    }
 }
 
 /// Global fast-path count of queued deferred constraint triggers and active
@@ -374,12 +403,43 @@ impl TriggerGate {
             return;
         }
         FRAMES.with(|frames| {
-            if let Some(frame) = frames.borrow_mut().last_mut() {
+            let mut frames = frames.borrow_mut();
+            if self.inner.statement_only {
+                if let Some(parent_frame) = frames
+                    .iter_mut()
+                    .rev()
+                    .find(|f| f.after_statements.iter().any(|g| Arc::ptr_eq(g, &self.inner)))
+                {
+                    parent_frame.after_rows.push(AfterRow {
+                        gate: Arc::clone(&self.inner),
+                        old: old.cloned(),
+                        new: new.cloned(),
+                    });
+                }
+                return;
+            }
+            if let Some(frame) = frames.last_mut() {
                 frame.after_rows.push(AfterRow {
                     gate: Arc::clone(&self.inner),
                     old: old.cloned(),
                     new: new.cloned(),
                 });
+            }
+            // Mirror transition rows into the enclosing frame that owns the parent statement-trigger gate.
+            if let Some(parent_gate) = PARTITION_STATEMENT_GATE.with(|g| g.borrow().clone()) {
+                if !Arc::ptr_eq(&parent_gate, &self.inner) {
+                    if let Some(parent_frame) = frames
+                        .iter_mut()
+                        .rev()
+                        .find(|f| f.after_statements.iter().any(|g| Arc::ptr_eq(g, &parent_gate)))
+                    {
+                        parent_frame.after_rows.push(AfterRow {
+                            gate: parent_gate,
+                            old: old.cloned(),
+                            new: new.cloned(),
+                        });
+                    }
+                }
             }
         });
     }
@@ -482,6 +542,9 @@ impl EmbeddedDatabase {
             return Err(route_error(&table, "the statement has no transaction to run them in"));
         };
         for row in &frame.after_rows {
+            if row.gate.statement_only {
+                continue;
+            }
             for trigger in &row.gate.set.triggers {
                 let definition = &trigger.definition;
                 if definition.timing != TriggerTiming::After
@@ -553,6 +616,221 @@ impl EmbeddedDatabase {
     /// The triggers of `table` for one statement of kind `op`; fires its
     /// BEFORE STATEMENT triggers. `None`: no enabled trigger of the table
     /// fires for this statement.
+    /// Open statement-level trigger guard for a partitioned parent DML fan-out.
+    /// Fires parent `BEFORE STATEMENT` triggers once, records transition rows
+    /// across all child partitions, and fires parent `AFTER STATEMENT` once.
+    pub(crate) fn open_partition_statement_gate(
+        &self,
+        parent_table: &str,
+        op: TriggerOp,
+        updated: &[String],
+        schema: &Schema,
+        txn: Option<&storage::Transaction>,
+    ) -> Result<Option<PartitionStatementGateGuard>> {
+        let Some(set) = self.trigger_registry.firing_triggers(parent_table) else {
+            return Ok(None);
+        };
+        let mut before_stmt = false;
+        let mut after_stmt = false;
+        for trigger in &set.triggers {
+            let def = &trigger.definition;
+            if def.for_each == TriggerFor::Statement && fires(def, op, updated) {
+                match def.timing {
+                    TriggerTiming::Before => before_stmt = true,
+                    TriggerTiming::After => after_stmt = true,
+                    _ => {}
+                }
+            }
+        }
+        if !(before_stmt || after_stmt) {
+            return Ok(None);
+        }
+        let framed = FRAMES.with(|frames| frames.borrow().last().map(|f| f.armed));
+        let (Some(true), Some(txn)) = (framed, txn) else {
+            return Ok(None);
+        };
+        let inner = Arc::new(GateInner {
+            table: parent_table.to_string(),
+            schema: Arc::new(schema.clone()),
+            op,
+            updated: updated.to_vec(),
+            set,
+            statement_only: true,
+        });
+        if before_stmt {
+            for trigger in &inner.set.triggers {
+                let def = &trigger.definition;
+                if def.timing == TriggerTiming::Before
+                    && def.for_each == TriggerFor::Statement
+                    && fires(def, op, updated)
+                {
+                    self.fire_trigger(trigger, &inner, None, None, txn)?;
+                }
+            }
+        }
+        if after_stmt {
+            FRAMES.with(|frames| {
+                if let Some(frame) = frames.borrow_mut().last_mut() {
+                    frame.after_statements.push(Arc::clone(&inner));
+                }
+            });
+        }
+        let prev = PARTITION_STATEMENT_GATE.with(|g| g.replace(Some(inner)));
+        Ok(Some(PartitionStatementGateGuard(prev)))
+    }
+
+    /// Fire a partitioned parent's `BEFORE INSERT FOR EACH ROW` triggers before routing.
+    /// Returns `Ok(None)` if no such trigger exists; `Ok(Some(true))` to proceed (with `row` mutated);
+    /// `Ok(Some(false))` if a trigger returned `NULL` (skip row).
+    pub(crate) fn fire_partition_before_insert_row(
+        &self,
+        parent_table: &str,
+        schema: &Schema,
+        row: &mut Tuple,
+        txn: Option<&storage::Transaction>,
+    ) -> Result<Option<bool>> {
+        let Some(set) = self.trigger_registry.firing_triggers(parent_table) else {
+            return Ok(None);
+        };
+        let has_bi = set.triggers.iter().any(|t| {
+            t.definition.timing == TriggerTiming::Before
+                && t.definition.for_each == TriggerFor::Row
+                && fires(&t.definition, TriggerOp::Insert, &[])
+        });
+        if !has_bi {
+            return Ok(None);
+        }
+        let Some(txn) = txn else {
+            return Err(route_error(parent_table, "the statement has no transaction to run them in"));
+        };
+        let gate = TriggerGate {
+            inner: Arc::new(GateInner {
+                table: parent_table.to_string(),
+                schema: Arc::new(schema.clone()),
+                op: TriggerOp::Insert,
+                updated: Vec::new(),
+                set,
+                statement_only: false,
+            }),
+            before_row: true,
+            after_row: false,
+        };
+        let keep = self.trigger_before_row(&gate, None, Some(row), txn)?;
+        Ok(Some(keep))
+    }
+
+    /// Clone a single row trigger `(parent_table, trigger_name)` onto `child_table`
+    /// and record its `meta:parttrig:<child>:name` link in the active DDL journal/batch.
+    pub(crate) fn clone_row_trigger_to_partition(
+        &self,
+        parent_table: &str,
+        trigger_name: &str,
+        child_table: &str,
+    ) -> Result<()> {
+        let Some(parent_def) = self.trigger_registry.get_trigger(parent_table, trigger_name)? else {
+            return Ok(());
+        };
+        if parent_def.for_each != TriggerFor::Row {
+            return Ok(());
+        }
+        if self.trigger_registry.get_trigger(child_table, trigger_name)?.is_some() {
+            return Ok(());
+        }
+        let mut child_def = parent_def.clone();
+        child_def.table_name = child_table.to_string();
+        let exec_info = self.trigger_registry.exec_info(parent_table, trigger_name);
+        let recipe = self.storage.catalog().load_trigger_row_mutation(parent_table, trigger_name)?;
+        let registry = Arc::clone(&self.trigger_registry);
+        let mut ddl = storage::DdlBatch::new(&self.storage);
+        registry.register_trigger(child_def.clone())?;
+        if let Some(info) = &exec_info {
+            registry.register_exec(child_table, trigger_name, (**info).clone());
+        }
+        if let Some(r) = &recipe {
+            registry.register_row_mutation(child_table, trigger_name, r.clone());
+        }
+        {
+            let undo = Arc::clone(&registry);
+            let ct = child_table.to_string();
+            let tn = trigger_name.to_string();
+            ddl.on_abort_engine(move |_| {
+                let _ = undo.drop_trigger(&ct, &tn);
+                undo.drop_row_mutation(&ct, &tn);
+            });
+        }
+        self.storage.catalog().stage_trigger(&child_def, recipe.as_ref(), &mut ddl)?;
+        if let Some(info) = &exec_info {
+            storage::Catalog::stage_trigger_exec(child_table, trigger_name, info, &mut ddl)?;
+        }
+        crate::storage::partition_catalog::stage_trigger_parent(
+            child_table,
+            trigger_name,
+            parent_table,
+            trigger_name,
+            &mut ddl,
+        )?;
+        ddl.commit()?.wait_replicated();
+        Ok(())
+    }
+
+    /// Clone all `FOR EACH ROW` triggers of `parent_table` (and ancestors) onto `child_table`.
+    pub(crate) fn inherit_row_triggers_to_partition(&self, parent_table: &str, child_table: &str) -> Result<()> {
+        for def in self.trigger_registry.get_triggers_for_table(parent_table)? {
+            if def.for_each == TriggerFor::Row {
+                self.clone_row_trigger_to_partition(parent_table, &def.name, child_table)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Remove every inherited row trigger on `child_table` linked to `parent_table`.
+    pub(crate) fn detach_inherited_triggers_from_partition(&self, parent_table: &str, child_table: &str) -> Result<()> {
+        let links = crate::storage::partition_catalog::triggers_on_child_from_parent(
+            &self.storage,
+            child_table,
+            parent_table,
+        )?;
+        for (ct, tn) in links {
+            self.drop_single_inherited_trigger(&ct, &tn)?;
+        }
+        Ok(())
+    }
+
+    /// Drop one trigger `(table, trigger_name)` and its `meta:parttrig:` link inside the active DDL batch/journal.
+    pub(crate) fn drop_single_inherited_trigger(&self, table: &str, trigger_name: &str) -> Result<()> {
+        let existing = self.trigger_registry.get_trigger(table, trigger_name)?;
+        let existing_exec = self.trigger_registry.exec_info(table, trigger_name);
+        let existing_recipe = self.storage.catalog().load_trigger_row_mutation(table, trigger_name)?;
+        let mut ddl = storage::DdlBatch::new(&self.storage);
+        storage::Catalog::stage_trigger_drop(table, trigger_name, &mut ddl);
+        crate::storage::partition_catalog::stage_trigger_parent_delete(table, trigger_name, &mut ddl);
+        let registry = Arc::clone(&self.trigger_registry);
+        let ct_c = table.to_string();
+        let tn_c = trigger_name.to_string();
+        if ddl.is_journalled() {
+            let _ = registry.drop_trigger(table, trigger_name);
+            registry.drop_row_mutation(table, trigger_name);
+            ddl.on_abort_engine(move |_| {
+                if let Some(old) = existing {
+                    let _ = registry.register_trigger(old);
+                }
+                if let Some(exec) = existing_exec {
+                    registry.register_exec(&ct_c, &tn_c, (*exec).clone());
+                }
+                if let Some(recipe) = existing_recipe {
+                    registry.register_row_mutation(&ct_c, &tn_c, recipe);
+                }
+            });
+        } else {
+            ddl.on_commit_engine(move |_| {
+                let _ = registry.drop_trigger(&ct_c, &tn_c);
+                registry.drop_row_mutation(&ct_c, &tn_c);
+            });
+        }
+        ddl.commit()?.wait_replicated();
+        Ok(())
+    }
+
     pub(crate) fn trigger_statement(
         &self,
         table: &str,
@@ -561,7 +839,15 @@ impl EmbeddedDatabase {
         schema: &Schema,
         txn: Option<&storage::Transaction>,
     ) -> Result<Option<TriggerGate>> {
+        let parent_stmt_active = PARTITION_STATEMENT_GATE.with(|g| g.borrow().is_some());
         let Some(set) = self.trigger_registry.firing_triggers(table) else {
+            if let Some(parent_gate) = PARTITION_STATEMENT_GATE.with(|g| g.borrow().clone()) {
+                return Ok(Some(TriggerGate {
+                    inner: parent_gate,
+                    before_row: false,
+                    after_row: true,
+                }));
+            }
             return Ok(None);
         };
         let mut before_row = false;
@@ -576,8 +862,8 @@ impl EmbeddedDatabase {
             match (&definition.timing, &definition.for_each) {
                 (TriggerTiming::Before, TriggerFor::Row) => before_row = true,
                 (TriggerTiming::After, TriggerFor::Row) => after_row = true,
-                (TriggerTiming::Before, TriggerFor::Statement) => before_statement = true,
-                (TriggerTiming::After, TriggerFor::Statement) => {
+                (TriggerTiming::Before, TriggerFor::Statement) if !parent_stmt_active => before_statement = true,
+                (TriggerTiming::After, TriggerFor::Statement) if !parent_stmt_active => {
                     after_statement = true;
                     if !definition.referencing.is_empty() {
                         after_row = true;
@@ -585,6 +871,10 @@ impl EmbeddedDatabase {
                 }
                 _ => {}
             }
+        }
+        if parent_stmt_active {
+            // Child row triggers still run; ensure after_row captures rows for parent transition tables.
+            after_row = true;
         }
         if !(before_row || after_row || before_statement || after_statement) {
             return Ok(None);
@@ -606,6 +896,7 @@ impl EmbeddedDatabase {
             op,
             updated: updated.to_vec(),
             set,
+            statement_only: false,
         });
         if before_statement {
             for trigger in &inner.set.triggers {
@@ -709,6 +1000,7 @@ impl EmbeddedDatabase {
                 op,
                 updated,
                 set,
+                statement_only: false,
             }),
         };
         if !(gate.before_row || gate.after_row) {
@@ -770,6 +1062,9 @@ impl EmbeddedDatabase {
         txn: &storage::Transaction,
     ) -> Result<bool> {
         if !gate.before_row {
+            return Ok(true);
+        }
+        if gate.inner.op == TriggerOp::Insert && SUPPRESS_CHILD_BEFORE_INSERT.with(Cell::get) {
             return Ok(true);
         }
         let inner = &gate.inner;
@@ -1122,6 +1417,7 @@ impl EmbeddedDatabase {
             op,
             updated: updated.clone(),
             set: Arc::clone(&set),
+            statement_only: false,
         });
 
         for trigger in &set.triggers {

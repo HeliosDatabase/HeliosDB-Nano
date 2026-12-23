@@ -3019,7 +3019,12 @@ impl LogicalPlan {
                 }
                 if !matches!(
                     function_name.as_str(),
-                    "generate_series" | "unnest" | "pg_listening_channels" | "jsonb_path_query"
+                    "generate_series"
+                        | "unnest"
+                        | "pg_listening_channels"
+                        | "jsonb_path_query"
+                        | "pg_partition_tree"
+                        | "pg_partition_ancestors"
                 ) {
                     if let Some(schema) = crate::sql::procedural::srf::user_table_function_schema(
                         function_name,
@@ -3031,6 +3036,74 @@ impl LogicalPlan {
                 }
                 // Built-in single-column table functions
                 use crate::DataType;
+                if function_name == "pg_partition_tree" {
+                    let src = alias.clone();
+                    let schema = Schema {
+                        columns: vec![
+                            crate::Column {
+                                name: "relid".to_string(),
+                                data_type: DataType::Int4,
+                                nullable: false,
+                                primary_key: false,
+                                source_table: src.clone(),
+                                source_table_name: None,
+                                default_expr: None,
+                                unique: false,
+                                storage_mode: Default::default(),
+                            },
+                            crate::Column {
+                                name: "parentrelid".to_string(),
+                                data_type: DataType::Int4,
+                                nullable: true,
+                                primary_key: false,
+                                source_table: src.clone(),
+                                source_table_name: None,
+                                default_expr: None,
+                                unique: false,
+                                storage_mode: Default::default(),
+                            },
+                            crate::Column {
+                                name: "isleaf".to_string(),
+                                data_type: DataType::Boolean,
+                                nullable: false,
+                                primary_key: false,
+                                source_table: src.clone(),
+                                source_table_name: None,
+                                default_expr: None,
+                                unique: false,
+                                storage_mode: Default::default(),
+                            },
+                            crate::Column {
+                                name: "level".to_string(),
+                                data_type: DataType::Int4,
+                                nullable: false,
+                                primary_key: false,
+                                source_table: src,
+                                source_table_name: None,
+                                default_expr: None,
+                                unique: false,
+                                storage_mode: Default::default(),
+                            },
+                        ],
+                    };
+                    return Arc::new(schema);
+                }
+                if function_name == "pg_partition_ancestors" {
+                    let schema = Schema {
+                        columns: vec![crate::Column {
+                            name: "relid".to_string(),
+                            data_type: DataType::Int4,
+                            nullable: false,
+                            primary_key: false,
+                            source_table: alias.clone(),
+                            source_table_name: None,
+                            default_expr: None,
+                            unique: false,
+                            storage_mode: Default::default(),
+                        }],
+                    };
+                    return Arc::new(schema);
+                }
                 if function_name == "pg_input_error_info" {
                     let schema = Schema {
                         columns: vec![
