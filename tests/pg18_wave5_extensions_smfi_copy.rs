@@ -1,9 +1,4 @@
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
-)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
 //! Wave 5 verification suite (`pg18-parity`, `pg18-extensions`, `geo-pure-rust`,
 //! vectorized SMFI `GROUP BY`, and direct `SstFileWriter` bulk `COPY`).
@@ -51,10 +46,7 @@ fn wave5a_extension_ddl_and_catalog_reflection() {
 
     // Available extensions surfaced cleanly
     let avail = db
-        .query(
-            "SELECT name FROM pg_available_extensions ORDER BY name",
-            &[],
-        )
+        .query("SELECT name FROM pg_available_extensions ORDER BY name", &[])
         .unwrap();
     let names: Vec<String> = avail.iter().map(|r| val_as_str(&r.values[0])).collect();
     for expected in [
@@ -88,7 +80,11 @@ fn wave5a_extension_ddl_and_catalog_reflection() {
     assert!(dup.is_err(), "duplicate CREATE EXTENSION must error");
     assert!(
         dup.unwrap_err().to_string().contains("42710")
-            || db.query("SELECT extname FROM pg_extension WHERE extname = 'pgcrypto'", &[]).unwrap().len() == 1
+            || db
+                .query("SELECT extname FROM pg_extension WHERE extname = 'pgcrypto'", &[])
+                .unwrap()
+                .len()
+                == 1
     );
 
     // Reflected in pg_extension
@@ -131,22 +127,13 @@ fn wave5a_all_nine_pure_rust_extensions_and_operators() {
     let v1b = scalar_str(&db, "SELECT uuid_generate_v1()::text");
     assert_ne!(v1, v1b);
     assert_eq!(v1.len(), 36);
+    assert_eq!(scalar_str(&db, "SELECT uuid_generate_v1mc()::text").len(), 36);
     assert_eq!(
-        scalar_str(&db, "SELECT uuid_generate_v1mc()::text").len(),
-        36
-    );
-    assert_eq!(
-        scalar_str(
-            &db,
-            "SELECT uuid_generate_v3(uuid_ns_dns(), 'python.org')::text"
-        ),
+        scalar_str(&db, "SELECT uuid_generate_v3(uuid_ns_dns(), 'python.org')::text"),
         "6fa459ea-ee8a-3ca4-894e-db77e160355e"
     );
     assert_eq!(
-        scalar_str(
-            &db,
-            "SELECT uuid_generate_v5(uuid_ns_dns(), 'python.org')::text"
-        ),
+        scalar_str(&db, "SELECT uuid_generate_v5(uuid_ns_dns(), 'python.org')::text"),
         "886313e1-3b8a-5372-9b90-0c9aee199e5d"
     );
 
@@ -164,10 +151,7 @@ fn wave5a_all_nine_pure_rust_extensions_and_operators() {
         Value::Int4(16)
     );
     let salt = scalar_str(&db, "SELECT gen_salt('bf', 4)");
-    let hashed = scalar_str(
-        &db,
-        &format!("SELECT crypt('hunter2', '{}')", salt.replace('\'', "''")),
-    );
+    let hashed = scalar_str(&db, &format!("SELECT crypt('hunter2', '{}')", salt.replace('\'', "''")));
     assert_eq!(
         scalar_str(
             &db,
@@ -176,10 +160,7 @@ fn wave5a_all_nine_pure_rust_extensions_and_operators() {
         hashed
     );
     assert_ne!(
-        scalar_str(
-            &db,
-            &format!("SELECT crypt('wrong', '{}')", hashed.replace('\'', "''"))
-        ),
+        scalar_str(&db, &format!("SELECT crypt('wrong', '{}')", hashed.replace('\'', "''"))),
         hashed
     );
     assert_eq!(
@@ -190,10 +171,7 @@ fn wave5a_all_nine_pure_rust_extensions_and_operators() {
         "top-secret"
     );
     assert_eq!(
-        scalar_str(
-            &db,
-            "SELECT encode(dearmor(armor('pgp-armor-test')), 'escape')"
-        ),
+        scalar_str(&db, "SELECT encode(dearmor(armor('pgp-armor-test')), 'escape')"),
         "pgp-armor-test"
     );
 
@@ -204,8 +182,14 @@ fn wave5a_all_nine_pure_rust_extensions_and_operators() {
     } else {
         panic!("expected array from show_trgm, got {trgms:?}");
     }
-    assert_eq!(scalar_val(&db, "SELECT 'PostgreSQL' % 'Postgres'"), Value::Boolean(true));
-    assert_eq!(scalar_val(&db, "SELECT 'PostgreSQL' % 'zzzzzzzzzz'"), Value::Boolean(false));
+    assert_eq!(
+        scalar_val(&db, "SELECT 'PostgreSQL' % 'Postgres'"),
+        Value::Boolean(true)
+    );
+    assert_eq!(
+        scalar_val(&db, "SELECT 'PostgreSQL' % 'zzzzzzzzzz'"),
+        Value::Boolean(false)
+    );
     if let Value::Float8(dist) = scalar_val(&db, "SELECT 'PostgreSQL' <-> 'Postgres'") {
         assert!(dist > 0.0 && dist < 0.7, "unexpected trigram distance {dist}");
     } else {
@@ -271,33 +255,21 @@ fn wave5a_all_nine_pure_rust_extensions_and_operators() {
         Value::Int4(1)
     );
     assert_eq!(
-        scalar_str(
-            &db,
-            "SELECT lca('Top.Science.Astronomy', 'Top.Science.Physics')"
-        ),
+        scalar_str(&db, "SELECT lca('Top.Science.Astronomy', 'Top.Science.Physics')"),
         "Top.Science"
     );
     assert_eq!(
-        scalar_val(
-            &db,
-            "SELECT ltree_isparent('Top.Science', 'Top.Science.Astronomy')"
-        ),
+        scalar_val(&db, "SELECT ltree_isparent('Top.Science', 'Top.Science.Astronomy')"),
         Value::Boolean(true)
     );
     assert_eq!(
-        scalar_val(
-            &db,
-            "SELECT ltree_match('Top.Science.Astronomy', '*.Sci*.*')"
-        ),
+        scalar_val(&db, "SELECT ltree_match('Top.Science.Astronomy', '*.Sci*.*')"),
         Value::Boolean(true)
     );
 
     // 8. intarray
     assert_eq!(scalar_val(&db, "SELECT icount(ARRAY[10, 2, 10, 5])"), Value::Int4(4));
-    assert_eq!(
-        scalar_val(&db, "SELECT idx(ARRAY[10, 20, 30], 20)"),
-        Value::Int4(2)
-    );
+    assert_eq!(scalar_val(&db, "SELECT idx(ARRAY[10, 20, 30], 20)"), Value::Int4(2));
     if let Value::Array(sorted) = scalar_val(&db, "SELECT sort(ARRAY[3, 1, 2])") {
         assert_eq!(sorted, vec![Value::Int4(1), Value::Int4(2), Value::Int4(3)]);
     } else {
@@ -416,7 +388,10 @@ async fn read_pg_msg(stream: &mut TcpStream) -> (u8, Vec<u8>) {
     timeout(IO_TIMEOUT, stream.read_exact(&mut hdr)).await.unwrap().unwrap();
     let len = i32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]]) as usize;
     let mut body = vec![0u8; len - 4];
-    timeout(IO_TIMEOUT, stream.read_exact(&mut body)).await.unwrap().unwrap();
+    timeout(IO_TIMEOUT, stream.read_exact(&mut body))
+        .await
+        .unwrap()
+        .unwrap();
     (hdr[0], body)
 }
 
@@ -442,7 +417,10 @@ async fn pg_query_frames(stream: &mut TcpStream, sql: &str) -> Vec<(u8, Vec<u8>)
     loop {
         let f = read_pg_msg(stream).await;
         if f.0 == b'E' {
-            panic!("SQL `{sql}` failed on wire: {}", String::from_utf8_lossy(&f.1).replace('\0', " "));
+            panic!(
+                "SQL `{sql}` failed on wire: {}",
+                String::from_utf8_lossy(&f.1).replace('\0', " ")
+            );
         }
         let done = f.0 == b'Z';
         frames.push(f);
@@ -510,12 +488,8 @@ async fn wave5a_wire_non_deterministic_uuid_v1_and_random_bytes() {
     let u2 = first_cell_text(&pg_query_frames(&mut s2, "SELECT uuid_generate_v1()::text").await);
     assert_ne!(u1, u2, "uuid_generate_v1() must not be served from wire result cache");
 
-    let r1 = first_cell_text(
-        &pg_query_frames(&mut s1, "SELECT encode(gen_random_bytes(16), 'hex')").await,
-    );
-    let r2 = first_cell_text(
-        &pg_query_frames(&mut s2, "SELECT encode(gen_random_bytes(16), 'hex')").await,
-    );
+    let r1 = first_cell_text(&pg_query_frames(&mut s1, "SELECT encode(gen_random_bytes(16), 'hex')").await);
+    let r2 = first_cell_text(&pg_query_frames(&mut s2, "SELECT encode(gen_random_bytes(16), 'hex')").await);
     assert_ne!(r1, r2, "gen_random_bytes() must not be served from wire result cache");
     h.abort();
 }
@@ -637,11 +611,7 @@ async fn wave5c_sst_bulk_copy_durability_rollback_truncate_and_parallel_pk() {
         let mut s = pg_connect_raw(addr).await;
 
         // 1. Autocommit SST COPY with PK + duplicate atomic rejection
-        pg_query_frames(
-            &mut s,
-            "CREATE TABLE bulk_pk (id INT PRIMARY KEY, body TEXT)",
-        )
-        .await;
+        pg_query_frames(&mut s, "CREATE TABLE bulk_pk (id INT PRIMARY KEY, body TEXT)").await;
         pg_copy_in(&mut s, "COPY bulk_pk FROM STDIN", payload_20k.as_bytes())
             .await
             .unwrap();
@@ -694,9 +664,7 @@ async fn wave5c_sst_bulk_copy_durability_rollback_truncate_and_parallel_pk() {
             "20000"
         );
         assert_eq!(
-            first_cell_text(
-                &pg_query_frames(&mut s, "SELECT body FROM bulk_pbi WHERE id = 19999").await
-            ),
+            first_cell_text(&pg_query_frames(&mut s, "SELECT body FROM bulk_pbi WHERE id = 19999").await),
             "row-19999"
         );
         h.abort();
@@ -709,10 +677,7 @@ async fn wave5c_sst_bulk_copy_durability_rollback_truncate_and_parallel_pk() {
         scalar_val(&reopened, "SELECT COUNT(*) FROM bulk_pk"),
         Value::Int8(20_000)
     );
-    assert_eq!(
-        scalar_val(&reopened, "SELECT COUNT(*) FROM bulk_rb"),
-        Value::Int8(0)
-    );
+    assert_eq!(scalar_val(&reopened, "SELECT COUNT(*) FROM bulk_rb"), Value::Int8(0));
     assert_eq!(
         scalar_val(&reopened, "SELECT COUNT(*) FROM bulk_pbi"),
         Value::Int8(20_000)
@@ -753,10 +718,7 @@ fn wave5b_bench_200k_q1_uncached_release() {
             let lat = ((i * 7) % 150 + 5) as i32;
             let bytes = (i % 100) * 1024;
             use std::fmt::Write as _;
-            let _ = write!(
-                sql,
-                "({i},'region-{reg_idx:02}','svc-{svc_idx:02}',{lat},{bytes})"
-            );
+            let _ = write!(sql, "({i},'region-{reg_idx:02}','svc-{svc_idx:02}',{lat},{bytes})");
         }
         db.execute(&sql).unwrap();
     }

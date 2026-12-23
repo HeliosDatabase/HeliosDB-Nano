@@ -308,6 +308,134 @@ fn db_tools() -> Vec<ToolDescriptor> {
                 }
             }),
         },
+        #[cfg(feature = "oads")]
+        ToolDescriptor {
+            name: "spectx/begin_proposal",
+            description: "Begin a SpecTX speculative proposal backed by an isolated branch.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "name": { "type": "string" },
+                    "parent": { "type": "string", "default": "main" },
+                    "ttl_secs": { "type": "integer", "default": 3600 },
+                    "author": { "type": "string" },
+                    "reason": { "type": "string" },
+                    "storage_mode": { "type": "string", "default": "ephemeral" },
+                    "guards": { "type": "array", "items": { "type": "string" } }
+                }
+            }),
+        },
+        #[cfg(feature = "oads")]
+        ToolDescriptor {
+            name: "spectx/exec_in_proposal",
+            description: "Execute SQL (read or write) inside an open SpecTX proposal branch.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "proposal": { "type": "string" },
+                    "sql": { "type": "string" }
+                },
+                "required": ["proposal", "sql"]
+            }),
+        },
+        #[cfg(feature = "oads")]
+        ToolDescriptor {
+            name: "spectx/diff_proposal",
+            description: "Return schema changes, row patches, and 3-way conflicts for a SpecTX proposal.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "proposal": { "type": "string" }
+                },
+                "required": ["proposal"]
+            }),
+        },
+        #[cfg(feature = "oads")]
+        ToolDescriptor {
+            name: "spectx/prove_proposal",
+            description: "Evaluate guards, compute PK Merkle root, and sign the .dpr.json manifest.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "proposal": { "type": "string" },
+                    "sign_mode": { "type": "string", "default": "ed25519" }
+                },
+                "required": ["proposal"]
+            }),
+        },
+        #[cfg(feature = "oads")]
+        ToolDescriptor {
+            name: "spectx/race_proposals",
+            description: "Score candidate SpecTX proposals in parallel, optionally promoting the winner.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "proposals": { "type": "array", "items": { "type": "string" } },
+                    "score_expr": { "type": "string" },
+                    "descending": { "type": "boolean", "default": true },
+                    "timeout_ms": { "type": "integer", "default": 30000 },
+                    "discard_losers": { "type": "boolean", "default": false },
+                    "promote_winner": { "type": "boolean", "default": false }
+                },
+                "required": ["proposals", "score_expr"]
+            }),
+        },
+        #[cfg(feature = "oads")]
+        ToolDescriptor {
+            name: "spectx/promote_proposal",
+            description: "Atomically rebase and promote a SpecTX proposal onto its parent branch.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "proposal": { "type": "string" },
+                    "require_proof": { "type": "boolean", "default": false },
+                    "expected_sha256": { "type": "string" },
+                    "with_rebase": { "type": "boolean", "default": true },
+                    "approval_token": { "type": "string" }
+                },
+                "required": ["proposal"]
+            }),
+        },
+        #[cfg(feature = "oads")]
+        ToolDescriptor {
+            name: "spectx/revert_proposal",
+            description: "Abort an open proposal or atomically revert a promoted proposal.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "proposal": { "type": "string" },
+                    "approval_token": { "type": "string" }
+                },
+                "required": ["proposal"]
+            }),
+        },
+        #[cfg(feature = "oads")]
+        ToolDescriptor {
+            name: "trusttags/check",
+            description: "Check whether a session TrustBitmask may access a table under active TrustTags policies.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "session_mask": { "type": "integer" },
+                    "table": { "type": "string" }
+                },
+                "required": ["session_mask", "table"]
+            }),
+        },
+        #[cfg(feature = "oads")]
+        ToolDescriptor {
+            name: "ctxql/compile",
+            description: "Compile a deterministic, KV-prefix-stable, token-budgeted context packet with citations.",
+            input_schema: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string" },
+                    "budget_tokens": { "type": "integer" },
+                    "kv_prefix_stable": { "type": "boolean", "default": true }
+                },
+                "required": ["query", "budget_tokens"]
+            }),
+        },
     ]
 }
 
@@ -475,6 +603,48 @@ fn call_tool_inner(db: Option<&EmbeddedDatabase>, name: &str, args: JsonValue) -
         "session_diff" => require_db(db, "session_diff", |d| do_session_diff(d, args)),
         "session_merge" => require_db(db, "session_merge", |d| do_session_merge(d, args)),
         "session_close" => require_db(db, "session_close", |d| do_session_close(d, args)),
+        #[cfg(feature = "oads")]
+        "spectx/begin_proposal" => require_db(db, "spectx/begin_proposal", |d| do_spectx_begin(d, args)),
+        #[cfg(feature = "oads")]
+        "spectx/exec_in_proposal" => require_db(db, "spectx/exec_in_proposal", |d| do_spectx_exec(d, args)),
+        #[cfg(feature = "oads")]
+        "spectx/diff_proposal" => require_db(db, "spectx/diff_proposal", |d| do_spectx_diff(d, args)),
+        #[cfg(feature = "oads")]
+        "spectx/prove_proposal" => require_db(db, "spectx/prove_proposal", |d| do_spectx_prove(d, args)),
+        #[cfg(feature = "oads")]
+        "spectx/race_proposals" => require_db(db, "spectx/race_proposals", |d| do_spectx_race(d, args)),
+        #[cfg(feature = "oads")]
+        "spectx/promote_proposal" => require_db(db, "spectx/promote_proposal", |d| do_spectx_promote(d, args)),
+        #[cfg(feature = "oads")]
+        "spectx/revert_proposal" => require_db(db, "spectx/revert_proposal", |d| do_spectx_revert(d, args)),
+        #[cfg(feature = "oads")]
+        "trusttags/check" => require_db(db, "trusttags/check", |d| {
+            let session_mask = args.get("session_mask").and_then(|v| v.as_u64()).unwrap_or(0) as u16;
+            let Some(table) = args.get("table").and_then(|v| v.as_str()) else {
+                return ToolOutcome::err("missing 'table'");
+            };
+            match d
+                .oads_runtime
+                .trusttags
+                .check_access(&crate::oads::trusttags::CheckTaintRequest {
+                    session_mask,
+                    table: table.to_string(),
+                }) {
+                Ok(v) => ToolOutcome::ok(v),
+                Err(e) => ToolOutcome::err(e),
+            }
+        }),
+        #[cfg(feature = "oads")]
+        "ctxql/compile" => require_db(db, "ctxql/compile", |d| {
+            let req: crate::oads::ctxql::ContextCompileRequest = match serde_json::from_value(args) {
+                Ok(r) => r,
+                Err(e) => return ToolOutcome::err(format!("invalid arguments: {e}")),
+            };
+            match crate::oads::ctxql::compile_context(d, &req) {
+                Ok(c) => ToolOutcome::ok(serde_json::to_value(c).unwrap_or_else(|_| json!({}))),
+                Err(e) => ToolOutcome::err(e),
+            }
+        }),
 
         "heliosdb_bm25_index" => match db {
             Some(d) => super::durable_tools::bm25_index(d, args),
@@ -501,8 +671,20 @@ fn call_tool_inner(db: Option<&EmbeddedDatabase>, name: &str, args: JsonValue) -
             None => do_embed_and_store(args),
         },
 
-        other => super::auto_register::try_call(db, other, args)
-            .unwrap_or_else(|| ToolOutcome::err(format!("unknown tool '{other}'"))),
+        other => {
+            #[cfg(feature = "oads")]
+            if let Some(d) = db {
+                if d.oads_runtime.toolddl.get(other).is_some() {
+                    let req: crate::oads::wave2::InvokeToolRequest = serde_json::from_value(args).unwrap_or_default();
+                    return match d.oads_runtime.toolddl.invoke(d, other, req) {
+                        Ok(v) => ToolOutcome::ok(v),
+                        Err(e) => ToolOutcome::err(e),
+                    };
+                }
+            }
+            super::auto_register::try_call(db, other, args)
+                .unwrap_or_else(|| ToolOutcome::err(format!("unknown tool '{other}'")))
+        }
     }
 }
 
@@ -1419,6 +1601,217 @@ pub(crate) fn json_to_value(v: &JsonValue) -> Value {
             }
         }
         JsonValue::Object(_) => Value::String(serde_json::to_string(v).unwrap_or_default()),
+    }
+}
+
+/// Return true when `mcp.proposal_by_default` is active and `sql` is a mutating statement
+/// that should be routed into a SpecTX proposal instead of mutating `main`.
+#[cfg(feature = "oads")]
+#[must_use]
+pub fn should_route_to_proposal(mcp: &crate::config::McpConfig, sql: &str) -> bool {
+    if !mcp.proposal_by_default {
+        return false;
+    }
+    let head = sql.trim().split_ascii_whitespace().next().unwrap_or("");
+    matches!(
+        head.to_ascii_uppercase().as_str(),
+        "INSERT" | "UPDATE" | "DELETE" | "MERGE" | "CREATE" | "ALTER" | "DROP" | "TRUNCATE"
+    )
+}
+
+#[cfg(feature = "oads")]
+fn do_spectx_begin(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
+    let _scoped = crate::SessionScopedStateGuard::install_if_absent(&db.embedded_scoped);
+    let spec = crate::oads::core::spectx::BeginProposalSpec {
+        name: args.get("name").and_then(|v| v.as_str()).map(str::to_string),
+        parent: args
+            .get("parent")
+            .and_then(|v| v.as_str())
+            .unwrap_or("main")
+            .to_string(),
+        ttl_secs: args.get("ttl_secs").and_then(|v| v.as_u64()).unwrap_or(3_600),
+        author: args.get("author").and_then(|v| v.as_str()).map(str::to_string),
+        reason: args.get("reason").and_then(|v| v.as_str()).map(str::to_string),
+        storage_mode: args
+            .get("storage_mode")
+            .and_then(|v| v.as_str())
+            .unwrap_or("ephemeral")
+            .to_string(),
+        inline_guards: args
+            .get("guards")
+            .and_then(|v| v.as_array())
+            .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+            .unwrap_or_default(),
+    };
+    match crate::oads::spectx_provider::begin_proposal(db, &db.oads_runtime, &spec, false) {
+        Ok(rec) => ToolOutcome::ok(serde_json::to_value(rec).unwrap_or_else(|_| json!({}))),
+        Err(e) => ToolOutcome::err(e),
+    }
+}
+
+#[cfg(feature = "oads")]
+fn do_spectx_exec(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
+    let Some(proposal) = args.get("proposal").and_then(|v| v.as_str()) else {
+        return ToolOutcome::err("missing 'proposal'");
+    };
+    let Some(sql) = args.get("sql").and_then(|v| v.as_str()) else {
+        return ToolOutcome::err("missing 'sql'");
+    };
+    let rec = match crate::oads::spectx_provider::require_proposal(&db.oads_runtime, proposal) {
+        Ok(r) => r,
+        Err(e) => return ToolOutcome::err(e),
+    };
+    let sid = match db.create_session("heliosdb", crate::session::IsolationLevel::ReadCommitted) {
+        Ok(s) => s,
+        Err(e) => return ToolOutcome::err(e),
+    };
+    if let Ok(lock) = db.session_manager.get_session(sid) {
+        let scoped = Arc::clone(&lock.read().scoped);
+        if let Err(e) = db.storage.bind_session_branch(&scoped, &rec.branch_name) {
+            let _ = db.destroy_session(sid);
+            return ToolOutcome::err(e);
+        }
+    }
+    let is_read = crate::starts_with_icase(sql.trim_start(), "SELECT")
+        || crate::starts_with_icase(sql.trim_start(), "WITH")
+        || crate::starts_with_icase(sql.trim_start(), "SHOW");
+    let outcome = if is_read {
+        match db.query_with_columns_for_session(sid, sql) {
+            Ok((rows, cols)) => {
+                let json_rows: Vec<JsonValue> = rows
+                    .iter()
+                    .map(|t| JsonValue::Array(t.values.iter().map(crate::api::models::data::value_to_json).collect()))
+                    .collect();
+                ToolOutcome::ok(json!({
+                    "columns": cols,
+                    "row_count": json_rows.len(),
+                    "rows": json_rows,
+                }))
+            }
+            Err(e) => ToolOutcome::err(e),
+        }
+    } else {
+        match db.execute_for_session(sid, sql) {
+            Ok(affected) => ToolOutcome::ok(json!({ "affected_rows": affected })),
+            Err(e) => ToolOutcome::err(e),
+        }
+    };
+    let _ = db.destroy_session(sid);
+    outcome
+}
+
+#[cfg(feature = "oads")]
+fn do_spectx_diff(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
+    let Some(proposal) = args.get("proposal").and_then(|v| v.as_str()) else {
+        return ToolOutcome::err("missing 'proposal'");
+    };
+    let rec = match crate::oads::spectx_provider::require_proposal(&db.oads_runtime, proposal) {
+        Ok(r) => r,
+        Err(e) => return ToolOutcome::err(e),
+    };
+    let schema = db
+        .storage
+        .compare_branch_schemas(&rec.branch_name, &rec.parent_branch)
+        .unwrap_or_default();
+    let rows = match db
+        .storage
+        .generate_branch_patch(&rec.branch_name, &rec.parent_branch, None)
+    {
+        Ok(r) => r,
+        Err(e) => return ToolOutcome::err(e),
+    };
+    let conflicts = match db.storage.branch_conflicts(&rec.branch_name, &rec.parent_branch) {
+        Ok(c) => c,
+        Err(e) => return ToolOutcome::err(e),
+    };
+    ToolOutcome::ok(json!({
+        "proposal": rec.name,
+        "schema_changes": schema,
+        "row_patches": rows,
+        "conflicts": conflicts,
+    }))
+}
+
+#[cfg(feature = "oads")]
+fn do_spectx_prove(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
+    let _scoped = crate::SessionScopedStateGuard::install_if_absent(&db.embedded_scoped);
+    let Some(proposal) = args.get("proposal").and_then(|v| v.as_str()) else {
+        return ToolOutcome::err("missing 'proposal'");
+    };
+    let mode = match args.get("sign_mode").and_then(|v| v.as_str()) {
+        Some("none") | Some("sha256") => crate::oads::core::spectx::SignMode::None,
+        _ => crate::oads::core::spectx::SignMode::Ed25519,
+    };
+    match crate::oads::spectx_provider::prove_proposal(db, &db.oads_runtime, proposal, mode) {
+        Ok(m) => ToolOutcome::ok(serde_json::to_value(m).unwrap_or_else(|_| json!({}))),
+        Err(e) => ToolOutcome::err(e),
+    }
+}
+
+#[cfg(feature = "oads")]
+fn do_spectx_race(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
+    let _scoped = crate::SessionScopedStateGuard::install_if_absent(&db.embedded_scoped);
+    let proposals: Vec<String> = args
+        .get("proposals")
+        .and_then(|v| v.as_array())
+        .map(|arr| arr.iter().filter_map(|x| x.as_str().map(str::to_string)).collect())
+        .unwrap_or_default();
+    let Some(score_expr) = args.get("score_expr").and_then(|v| v.as_str()) else {
+        return ToolOutcome::err("missing 'score_expr'");
+    };
+    let descending = args.get("descending").and_then(|v| v.as_bool()).unwrap_or(true);
+    let timeout_ms = args.get("timeout_ms").and_then(|v| v.as_u64()).unwrap_or(30_000);
+    let discard_losers = args.get("discard_losers").and_then(|v| v.as_bool()).unwrap_or(false);
+    let promote_winner = args.get("promote_winner").and_then(|v| v.as_bool()).unwrap_or(false);
+    match crate::oads::spectx_provider::race_proposals(
+        db,
+        &db.oads_runtime,
+        &proposals,
+        score_expr,
+        descending,
+        timeout_ms,
+        discard_losers,
+        promote_winner,
+    ) {
+        Ok(r) => ToolOutcome::ok(serde_json::to_value(r).unwrap_or_else(|_| json!({}))),
+        Err(e) => ToolOutcome::err(e),
+    }
+}
+
+#[cfg(feature = "oads")]
+fn do_spectx_promote(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
+    let _scoped = crate::SessionScopedStateGuard::install_if_absent(&db.embedded_scoped);
+    let Some(proposal) = args.get("proposal").and_then(|v| v.as_str()) else {
+        return ToolOutcome::err("missing 'proposal'");
+    };
+    let require_proof = args.get("require_proof").and_then(|v| v.as_bool()).unwrap_or(false);
+    let expected_sha256 = args.get("expected_sha256").and_then(|v| v.as_str());
+    let with_rebase = args.get("with_rebase").and_then(|v| v.as_bool()).unwrap_or(true);
+    let approval_token = args.get("approval_token").and_then(|v| v.as_str());
+    match crate::oads::spectx_provider::promote_proposal(
+        db,
+        &db.oads_runtime,
+        proposal,
+        require_proof,
+        expected_sha256,
+        with_rebase,
+        approval_token,
+    ) {
+        Ok(rec) => ToolOutcome::ok(serde_json::to_value(rec).unwrap_or_else(|_| json!({}))),
+        Err(e) => ToolOutcome::err(e),
+    }
+}
+
+#[cfg(feature = "oads")]
+fn do_spectx_revert(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
+    let _scoped = crate::SessionScopedStateGuard::install_if_absent(&db.embedded_scoped);
+    let Some(proposal) = args.get("proposal").and_then(|v| v.as_str()) else {
+        return ToolOutcome::err("missing 'proposal'");
+    };
+    let approval_token = args.get("approval_token").and_then(|v| v.as_str());
+    match crate::oads::spectx_provider::revert_proposal(db, &db.oads_runtime, proposal, approval_token) {
+        Ok(rec) => ToolOutcome::ok(serde_json::to_value(rec).unwrap_or_else(|_| json!({}))),
+        Err(e) => ToolOutcome::err(e),
     }
 }
 

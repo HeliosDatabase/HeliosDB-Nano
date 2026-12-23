@@ -50,7 +50,13 @@ pub fn routes() -> Router<AppState> {
 /// Serve OpenAPI spec as JSON
 async fn openapi_json() -> Response {
     match serde_yaml::from_str::<serde_json::Value>(OPENAPI_YAML) {
-        Ok(spec) => {
+        Ok(mut spec) => {
+            if let Some(info) = spec.get_mut("info").and_then(serde_json::Value::as_object_mut) {
+                info.insert(
+                    "version".to_string(),
+                    serde_json::Value::String(env!("CARGO_PKG_VERSION").to_string()),
+                );
+            }
             let json = serde_json::to_string_pretty(&spec).unwrap_or_default();
             Response::builder()
                 .status(StatusCode::OK)
@@ -68,16 +74,22 @@ async fn openapi_json() -> Response {
 
 /// Serve OpenAPI spec as YAML
 async fn openapi_yaml() -> Response {
+    let yaml = OPENAPI_YAML.replacen(
+        "  version: 3.0.0",
+        &format!("  version: {}", env!("CARGO_PKG_VERSION")),
+        1,
+    );
     Response::builder()
         .status(StatusCode::OK)
         .header(header::CONTENT_TYPE, "application/x-yaml")
         .header(header::ACCESS_CONTROL_ALLOW_ORIGIN, "*")
-        .body(Body::from(OPENAPI_YAML))
+        .body(Body::from(yaml))
         .unwrap_or_else(|_| minimal_error_response())
 }
 
 /// Serve Swagger UI
 async fn swagger_ui() -> Html<String> {
+    let version = env!("CARGO_PKG_VERSION");
     let html = format!(
         r#"<!DOCTYPE html>
 <html lang="en">
@@ -129,7 +141,7 @@ async fn swagger_ui() -> Html<String> {
 <body>
     <div class="helios-header">
         <h1>HeliosDB Nano</h1>
-        <span class="version">v3.3.0</span>
+        <span class="version">v{version}</span>
     </div>
     <div id="swagger-ui"></div>
     <script src="https://unpkg.com/swagger-ui-dist@5.9.0/swagger-ui-bundle.js"></script>
@@ -165,6 +177,7 @@ async fn swagger_ui() -> Html<String> {
 
 /// Serve ReDoc documentation
 async fn redoc_ui() -> Html<String> {
+    let version = env!("CARGO_PKG_VERSION");
     let html = format!(
         r###"<!DOCTYPE html>
 <html lang="en">
@@ -220,11 +233,11 @@ async fn redoc_ui() -> Html<String> {
 <body>
     <div class="helios-header">
         <h1>HeliosDB Nano</h1>
-        <span class="version">v3.3.0</span>
+        <span class="version">v{version}</span>
         <div class="links">
             <a href="/v1/docs">Swagger UI</a>
             <a href="/v1/openapi.yaml">OpenAPI Spec</a>
-            <a href="https://github.com/HeliosDatabase/HeliosDB-Lite">GitHub</a>
+            <a href="https://github.com/HeliosDatabase/HeliosDB-Nano">GitHub</a>
         </div>
     </div>
     <redoc spec-url="/v1/openapi.json"

@@ -4043,7 +4043,11 @@ pub(crate) const AVAILABLE_PG_EXTENSIONS: &[(&str, &str, &str)] = &[
         "1.6",
         "text similarity measurement and index searching based on trigrams",
     ),
-    ("fuzzystrmatch", "1.2", "determine similarities and distance between strings"),
+    (
+        "fuzzystrmatch",
+        "1.2",
+        "determine similarities and distance between strings",
+    ),
     ("unaccent", "1.1", "text search dictionary that removes accents"),
     ("citext", "1.6", "data type for case-insensitive character strings"),
     ("hstore", "1.8", "data type for storing sets of (key, value) pairs"),
@@ -5027,8 +5031,7 @@ impl SystemViewRegistry {
                 .pk_index_len(table_name)
                 .map_or(0.0_f32, |n| n as f32);
             let tbl_lower = table_name.to_ascii_lowercase();
-            let relhasindex =
-                indexed_tables.contains(&tbl_lower) || storage.art_indexes().has_pk(table_name);
+            let relhasindex = indexed_tables.contains(&tbl_lower) || storage.art_indexes().has_pk(table_name);
             let relpersistence = if crate::sql::temp_tables::is_temp_key(table_name) {
                 "t"
             } else {
@@ -5071,15 +5074,15 @@ impl SystemViewRegistry {
                 Value::String("i".to_string()),
                 Value::Int4(oid),
                 Value::Boolean(false),
-                Value::Null,                     // relpartbound
-                Value::Boolean(false),           // relforcerowsecurity
-                Value::Boolean(false),           // relispartition
-                Value::Int4(10),                 // relowner
-                Value::Int4(403),                // relam (btree/ART)
-                Value::Float4(0.0),              // reltuples
-                Value::Boolean(false),           // relhasindex
-                Value::String("p".to_string()),  // relpersistence
-                Value::Boolean(false),           // relhasrules
+                Value::Null,                    // relpartbound
+                Value::Boolean(false),          // relforcerowsecurity
+                Value::Boolean(false),          // relispartition
+                Value::Int4(10),                // relowner
+                Value::Int4(403),               // relam (btree/ART)
+                Value::Float4(0.0),             // reltuples
+                Value::Boolean(false),          // relhasindex
+                Value::String("p".to_string()), // relpersistence
+                Value::Boolean(false),          // relhasrules
             ]));
         }
 
@@ -5104,15 +5107,15 @@ impl SystemViewRegistry {
                 Value::String("i".to_string()),
                 Value::Int4(oid),
                 Value::Boolean(false),
-                Value::Null,                     // relpartbound
-                Value::Boolean(false),           // relforcerowsecurity
-                Value::Boolean(false),           // relispartition
-                Value::Int4(10),                 // relowner
-                Value::Int4(783),                // relam
-                Value::Float4(0.0),              // reltuples
-                Value::Boolean(false),           // relhasindex
-                Value::String("p".to_string()),  // relpersistence
-                Value::Boolean(false),           // relhasrules
+                Value::Null,                    // relpartbound
+                Value::Boolean(false),          // relforcerowsecurity
+                Value::Boolean(false),          // relispartition
+                Value::Int4(10),                // relowner
+                Value::Int4(783),               // relam
+                Value::Float4(0.0),             // reltuples
+                Value::Boolean(false),          // relhasindex
+                Value::String("p".to_string()), // relpersistence
+                Value::Boolean(false),          // relhasrules
             ]));
         }
 
@@ -5164,15 +5167,15 @@ impl SystemViewRegistry {
                     Value::String("S".to_string()),
                     Value::Int4(oid),
                     Value::Boolean(false),
-                    Value::Null,                     // relpartbound
-                    Value::Boolean(false),           // relforcerowsecurity
-                    Value::Boolean(false),           // relispartition
-                    Value::Int4(10),                 // relowner
-                    Value::Int4(0),                  // relam
-                    Value::Float4(1.0),              // reltuples
-                    Value::Boolean(false),           // relhasindex
-                    Value::String("p".to_string()),  // relpersistence
-                    Value::Boolean(false),           // relhasrules
+                    Value::Null,                    // relpartbound
+                    Value::Boolean(false),          // relforcerowsecurity
+                    Value::Boolean(false),          // relispartition
+                    Value::Int4(10),                // relowner
+                    Value::Int4(0),                 // relam
+                    Value::Float4(1.0),             // reltuples
+                    Value::Boolean(false),          // relhasindex
+                    Value::String("p".to_string()), // relpersistence
+                    Value::Boolean(false),          // relhasrules
                 ]));
             }
         }
@@ -5430,15 +5433,9 @@ impl SystemViewRegistry {
                     is_defined = false;
                     ("p", "P", "-", "-")
                 }
-                crate::storage::pg_objects::UserTypeKind::Base { .. } => {
-                    ("b", "U", "base_in", "base_out")
-                }
-                crate::storage::pg_objects::UserTypeKind::Composite { .. } => {
-                    ("c", "C", "record_in", "record_out")
-                }
-                crate::storage::pg_objects::UserTypeKind::Range { .. } => {
-                    ("r", "R", "range_in", "range_out")
-                }
+                crate::storage::pg_objects::UserTypeKind::Base { .. } => ("b", "U", "base_in", "base_out"),
+                crate::storage::pg_objects::UserTypeKind::Composite { .. } => ("c", "C", "record_in", "record_out"),
+                crate::storage::pg_objects::UserTypeKind::Range { .. } => ("r", "R", "range_in", "range_out"),
             };
             results.push(Tuple::new(vec![
                 Value::Int4(oid),
@@ -5496,17 +5493,19 @@ impl SystemViewRegistry {
         ];
         let mut rows: Vec<Tuple> = BUILTIN_RANGES
             .iter()
-            .map(|&(rngtypid, rngsubtype, rngmultitypid, rngsubopc, rngcanonical, rngsubdiff)| {
-                Tuple::new(vec![
-                    Value::Int4(rngtypid),
-                    Value::Int4(rngsubtype),
-                    Value::Int4(rngmultitypid),
-                    Value::Int4(0),
-                    Value::Int4(rngsubopc),
-                    Value::Int4(rngcanonical),
-                    Value::Int4(rngsubdiff),
-                ])
-            })
+            .map(
+                |&(rngtypid, rngsubtype, rngmultitypid, rngsubopc, rngcanonical, rngsubdiff)| {
+                    Tuple::new(vec![
+                        Value::Int4(rngtypid),
+                        Value::Int4(rngsubtype),
+                        Value::Int4(rngmultitypid),
+                        Value::Int4(0),
+                        Value::Int4(rngsubopc),
+                        Value::Int4(rngcanonical),
+                        Value::Int4(rngsubdiff),
+                    ])
+                },
+            )
             .collect();
 
         for ut in ctx.storage().catalog().list_user_types()? {

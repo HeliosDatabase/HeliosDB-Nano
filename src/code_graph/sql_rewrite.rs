@@ -84,7 +84,7 @@ pub fn rewrite_lsp_calls(sql: &str) -> String {
     rewrite_lsp_calls_full(sql).sql
 }
 
-fn contains_lsp_ignore_case(s: &str) -> bool {
+pub(crate) fn contains_lsp_ignore_case(s: &str) -> bool {
     // v07.8: allocation-free prefilter (most statements never mention it);
     // `find_lsp_call` then decides, outside literals and comments.
     s.as_bytes().windows(4).any(|w| w.eq_ignore_ascii_case(b"lsp_"))

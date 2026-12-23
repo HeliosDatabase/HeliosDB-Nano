@@ -1110,7 +1110,10 @@ pub(crate) fn try_rewrite_where_current_of(db: &EmbeddedDatabase, sql: &str) -> 
         return Ok(None);
     }
     if trimmed.len() < 18
-        || !trimmed.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"current"))
+        || !trimmed
+            .as_bytes()
+            .windows(7)
+            .any(|w| w.eq_ignore_ascii_case(b"current"))
     {
         return Ok(None);
     }

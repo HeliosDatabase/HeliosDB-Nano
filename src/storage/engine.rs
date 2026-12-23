@@ -11,7 +11,6 @@ use super::bloom_filter::TableBloomFilters;
 use super::columnar::{BatchPresence, BatchStats, ColumnBatch, ColumnarStore, BATCH_SIZE};
 use super::content_addr::ContentAddressedStore;
 use super::dictionary::DictionaryManager;
-use super::filter_consolidation_worker::FilterConsolidationWorker;
 use super::filter_index_delta::{FilterIndexConfig, FilterIndexDeltaTracker};
 use super::mv_scheduler::CpuMonitor;
 use super::parallel_filter::{ParallelFilterConfig, ParallelFilterEngine};
@@ -1519,8 +1518,7 @@ fn publish_layout_change(
     schema_generation.fetch_add(1, Ordering::Release);
     write_watermarks.clear();
     for table in tables {
-        let stripe_idx =
-            (super::write_gate::WriteGate::counter_table_hash(table) as usize) & (SMFI_DDL_STRIPES - 1);
+        let stripe_idx = (super::write_gate::WriteGate::counter_table_hash(table) as usize) & (SMFI_DDL_STRIPES - 1);
         if let Some(stripe) = smfi_table_ddl_stripes.get(stripe_idx) {
             stripe.fetch_add(1, Ordering::Release);
         }
@@ -1732,8 +1730,7 @@ impl StorageEngine {
                                             cand.extend_from_slice(shared);
                                             cand.push(d0);
                                             cand.push(d1);
-                                            if cand.as_slice() > prefix_bytes
-                                                && cand.as_slice() < prefix_end.as_slice()
+                                            if cand.as_slice() > prefix_bytes && cand.as_slice() < prefix_end.as_slice()
                                             {
                                                 splits.push(cand);
                                             }
@@ -3346,8 +3343,6 @@ pub struct StorageEngine {
     parallel_filter_engine: Arc<ParallelFilterEngine>,
     /// CPU monitor for background tasks
     cpu_monitor: Arc<CpuMonitor>,
-    /// Filter consolidation worker (SMFI Phase 1)
-    consolidation_worker: Option<Arc<FilterConsolidationWorker>>,
     /// Temporary directory for in-memory mode (kept alive for RocksDB)
     _temp_dir: Option<tempfile::TempDir>,
     /// In-memory atomic counters for row IDs (table_name -> counter)
@@ -5815,7 +5810,6 @@ impl StorageEngine {
         filter_delta_tracker.set_enabled(false);
         let speculative_filter_manager = Arc::new(SpeculativeFilterManager::new(SpeculativeConfig::default()));
         let parallel_filter_engine = Arc::new(ParallelFilterEngine::new(ParallelFilterConfig::default()));
-        let consolidation_worker = None;
         debug!("SMFI components initialized (idle until enabled)");
 
         let row_counters = Arc::new(dashmap::DashMap::new());
@@ -5933,7 +5927,6 @@ impl StorageEngine {
             smfi_slab_cache: Arc::new(super::smfi_batch_agg::SmfiColumnSlabCache::new()),
             parallel_filter_engine,
             cpu_monitor,
-            consolidation_worker,
             _temp_dir: None,
             row_counters,
             bulk_load_mode: Arc::new(AtomicBool::new(false)),
@@ -6287,9 +6280,6 @@ impl StorageEngine {
         filter_delta_tracker.set_enabled(false);
         let speculative_filter_manager = Arc::new(SpeculativeFilterManager::new(SpeculativeConfig::default()));
         let parallel_filter_engine = Arc::new(ParallelFilterEngine::new(ParallelFilterConfig::default()));
-
-        // Consolidation worker - optional for in-memory (skip to reduce overhead)
-        let consolidation_worker = None;
         debug!("SMFI components initialized (in-memory)");
 
         // R4.3: MVCC version GC (also active for memory-only databases —
@@ -6378,7 +6368,6 @@ impl StorageEngine {
             smfi_slab_cache: Arc::new(super::smfi_batch_agg::SmfiColumnSlabCache::new()),
             parallel_filter_engine,
             cpu_monitor,
-            consolidation_worker,
             _temp_dir: Some(temp_dir),
             row_counters,
             bulk_load_mode: Arc::new(AtomicBool::new(false)),
@@ -11966,9 +11955,7 @@ impl StorageEngine {
                     match aggregate.op {
                         ColumnarAggregateOp::Count | ColumnarAggregateOp::Avg
                             if primitive_numeric_data_type(&column.data_type) => {}
-                        ColumnarAggregateOp::Sum
-                        | ColumnarAggregateOp::Min
-                        | ColumnarAggregateOp::Max
+                        ColumnarAggregateOp::Sum | ColumnarAggregateOp::Min | ColumnarAggregateOp::Max
                             if primitive_integer_data_type(&column.data_type) => {}
                         _ => return None,
                     }
@@ -12638,25 +12625,22 @@ impl StorageEngine {
             Some(crate::DataType::Int8) => SimdSumMode::WideningI128,
             _ => SimdSumMode::None,
         };
-        let col0_extra_kind = if filter.is_none()
-            && agg_col.is_some_and(|c| c != 0)
-            && agg_layout.is_some()
-            && collect_zone_stats
-        {
-            schema.columns.first().and_then(|col0| {
-                if col0.storage_mode != ColumnStorageMode::Default {
-                    return None;
-                }
-                match col0.data_type {
-                    crate::DataType::Int2 => Some(super::simd_agg::FixedFieldKind::Int2),
-                    crate::DataType::Int4 => Some(super::simd_agg::FixedFieldKind::Int4),
-                    crate::DataType::Int8 => Some(super::simd_agg::FixedFieldKind::Int8),
-                    _ => None,
-                }
-            })
-        } else {
-            None
-        };
+        let col0_extra_kind =
+            if filter.is_none() && agg_col.is_some_and(|c| c != 0) && agg_layout.is_some() && collect_zone_stats {
+                schema.columns.first().and_then(|col0| {
+                    if col0.storage_mode != ColumnStorageMode::Default {
+                        return None;
+                    }
+                    match col0.data_type {
+                        crate::DataType::Int2 => Some(super::simd_agg::FixedFieldKind::Int2),
+                        crate::DataType::Int4 => Some(super::simd_agg::FixedFieldKind::Int4),
+                        crate::DataType::Int8 => Some(super::simd_agg::FixedFieldKind::Int8),
+                        _ => None,
+                    }
+                })
+            } else {
+                None
+            };
         let spec = SingleColRawSpec {
             agg_col,
             agg_layout,
@@ -12827,9 +12811,9 @@ impl StorageEngine {
                         }
                     }
 
-                    if let Some((smfi_stamp, present_rows, summary)) =
-                        self.implicit_smfi
-                            .try_aggregate_from_dense_scalar(self, table_name, &col.name)
+                    if let Some((smfi_stamp, present_rows, summary)) = self
+                        .implicit_smfi
+                        .try_aggregate_from_dense_scalar(self, table_name, &col.name)
                     {
                         if smfi_stamp == stamp {
                             if let Ok(count) = i64::try_from(present_rows) {
@@ -12912,8 +12896,7 @@ impl StorageEngine {
                     };
                     table_cols.insert(col_idx, whole_agg);
 
-                    let track_col0 = spec.col0_extra_kind.is_some()
-                        && chunks.iter().all(|(_, _, c)| c.col0_complete);
+                    let track_col0 = spec.col0_extra_kind.is_some() && chunks.iter().all(|(_, _, c)| c.col0_complete);
                     let mut whole_col0 = super::implicit_smfi::NumericColSummary::default();
                     let mut merged_pk_opt =
                         pk_bucket_bounds.and_then(|(lo, hi)| super::implicit_smfi::PkValueBuckets::new(lo, hi));
@@ -13078,8 +13061,14 @@ impl StorageEngine {
                     if super::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(self, table_name) != Some(stamp) {
                         return Ok(None);
                     }
-                    return Self::finalize_single_col_raw_plan(&SingleColRawAcc::default(), plan, is_integer_agg, schema, agg_col)
-                        .map(Some);
+                    return Self::finalize_single_col_raw_plan(
+                        &SingleColRawAcc::default(),
+                        plan,
+                        is_integer_agg,
+                        schema,
+                        agg_col,
+                    )
+                    .map(Some);
                 }
 
                 let mut total = SingleColRawAcc::default();
@@ -13143,7 +13132,8 @@ impl StorageEngine {
                                     let Some(raw_val) = self.db.get_pinned(key_buf.as_bytes())? else {
                                         return Ok(None);
                                     };
-                                    let agg_val = if let Some(v) = agg_layout.as_ref().and_then(|l| l.extract(&raw_val)) {
+                                    let agg_val = if let Some(v) = agg_layout.as_ref().and_then(|l| l.extract(&raw_val))
+                                    {
                                         v
                                     } else {
                                         let stored = self.decode_stored_ref(key_buf.as_bytes(), &raw_val)?;
@@ -13164,7 +13154,9 @@ impl StorageEngine {
                                             total.min_i64 = Some(total.min_i64.map_or(v, |m| m.min(v)));
                                             total.max_i64 = Some(total.max_i64.map_or(v, |m| m.max(v)));
                                         }
-                                        crate::storage::prefix_decode::DecodedNumericValue::Float(_) => return Ok(None),
+                                        crate::storage::prefix_decode::DecodedNumericValue::Float(_) => {
+                                            return Ok(None)
+                                        }
                                     }
                                 }
                             }
@@ -13220,15 +13212,9 @@ impl StorageEngine {
                     }
                 } else if let Some(col_idx) = agg_col {
                     if let Some(col) = schema.columns.get(col_idx) {
-                        if let Some((_smfi_stamp, present_rows, summary)) =
-                            self.implicit_smfi.try_aggregate_dense_scalar_pk_range(
-                                self,
-                                table_name,
-                                &col.name,
-                                pk_type,
-                                q_lo,
-                                q_hi,
-                            )
+                        if let Some((_smfi_stamp, present_rows, summary)) = self
+                            .implicit_smfi
+                            .try_aggregate_dense_scalar_pk_range(self, table_name, &col.name, pk_type, q_lo, q_hi)
                         {
                             if let Ok(count) = i64::try_from(present_rows) {
                                 let total = SingleColRawAcc {
@@ -13341,13 +13327,12 @@ impl StorageEngine {
         if !boundary_ranges.is_empty() {
             let missing = self.missing_values(table_name)?;
             let missing = missing.as_deref();
-            let filter_layout = super::simd_agg::FixedNumericColumnLayout::for_column(schema, range_filter.column_index);
+            let filter_layout =
+                super::simd_agg::FixedNumericColumnLayout::for_column(schema, range_filter.column_index);
             let agg_layout = agg_col
                 .filter(|&idx| idx != range_filter.column_index)
                 .and_then(|idx| super::simd_agg::FixedNumericColumnLayout::for_column(schema, idx));
-            let needs_sum = plan
-                .iter()
-                .any(|p| matches!(p, PrimitiveRowAggregate::SumInt { .. }));
+            let needs_sum = plan.iter().any(|p| matches!(p, PrimitiveRowAggregate::SumInt { .. }));
             let (spec, _) = self.build_single_col_raw_spec(
                 schema,
                 agg_col,
@@ -13487,13 +13472,9 @@ impl StorageEngine {
                         });
                     if single_int_agg {
                         let agg_col = agg_requested.first().copied();
-                        if let Some(tuple) = self.try_aggregate_range_filtered_with_zone_map(
-                            table_name,
-                            schema,
-                            agg_col,
-                            &plan,
-                            filter,
-                        )? {
+                        if let Some(tuple) =
+                            self.try_aggregate_range_filtered_with_zone_map(table_name, schema, agg_col, &plan, filter)?
+                        {
                             tracing::debug!(
                                 phase = "storage_row_aggregate_zonemap_pruned",
                                 table = table_name,
@@ -13503,13 +13484,9 @@ impl StorageEngine {
                             );
                             return Ok(Some((vec![tuple], false)));
                         }
-                        if let Some(tuple) = self.try_aggregate_primitive_single_col(
-                            table_name,
-                            schema,
-                            agg_col,
-                            &plan,
-                            Some(filter),
-                        )? {
+                        if let Some(tuple) =
+                            self.try_aggregate_primitive_single_col(table_name, schema, agg_col, &plan, Some(filter))?
+                        {
                             tracing::debug!(
                                 phase = "storage_row_aggregate_filtered_primitive",
                                 table = table_name,
@@ -15181,8 +15158,14 @@ impl StorageEngine {
             if misses.is_empty() {
                 return Ok(results);
             }
-            self.implicit_smfi
-                .observe_projected_cache_misses(self, table_name, schema, known_col_idx, cols, misses.len());
+            self.implicit_smfi.observe_projected_cache_misses(
+                self,
+                table_name,
+                schema,
+                known_col_idx,
+                cols,
+                misses.len(),
+            );
         } else {
             misses = pending;
         }
@@ -16197,6 +16180,39 @@ impl StorageEngine {
     /// Used by Git integration and other internal components.
     pub fn db(&self) -> Arc<rocksdb::DB> {
         Arc::clone(&self.db)
+    }
+
+    #[cfg(feature = "oads")]
+    pub(crate) fn put_raw_kv(&self, key: &[u8], value: &[u8]) -> Result<()> {
+        let mut batch = WriteBatch::default();
+        batch.put(key, value);
+        self.write_batch_through_gate(batch)
+    }
+
+    #[cfg(feature = "oads")]
+    pub(crate) fn get_raw_kv(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+        Ok(self.db.get(key)?)
+    }
+
+    #[cfg(feature = "oads")]
+    pub(crate) fn delete_raw_kv(&self, key: &[u8]) -> Result<()> {
+        let mut batch = WriteBatch::default();
+        batch.delete(key);
+        self.write_batch_through_gate(batch)
+    }
+
+    #[cfg(feature = "oads")]
+    pub(crate) fn scan_prefix_raw_kv(&self, prefix: &[u8]) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+        let mut out = Vec::new();
+        let iter = self.db.prefix_iterator(prefix);
+        for item in iter {
+            let (k, v) = item?;
+            if !k.starts_with(prefix) {
+                break;
+            }
+            out.push((k.to_vec(), v.to_vec()));
+        }
+        Ok(out)
     }
 
     /// Get the timestamp counter for Git integration
@@ -17304,12 +17320,10 @@ impl StorageEngine {
         } else {
             requested_mode
         };
-        options.metadata.insert(
-            BRANCH_STORAGE_MODE.to_string(),
-            effective_mode.as_str().to_string(),
-        );
-        if requested_mode == BranchStorageMode::Ephemeral && !options.metadata.contains_key(BRANCH_EXPIRES_AT_UNIX_MS)
-        {
+        options
+            .metadata
+            .insert(BRANCH_STORAGE_MODE.to_string(), effective_mode.as_str().to_string());
+        if requested_mode == BranchStorageMode::Ephemeral && !options.metadata.contains_key(BRANCH_EXPIRES_AT_UNIX_MS) {
             let at = chrono::Utc::now()
                 .timestamp_millis()
                 .saturating_add(self.branch_ephemeral_default_ttl_ms());
@@ -17317,9 +17331,10 @@ impl StorageEngine {
                 .metadata
                 .insert(BRANCH_EXPIRES_AT_UNIX_MS.to_string(), at.to_string());
         }
-        let detach_wait = options.metadata.get(BRANCH_DETACH_WAIT).is_some_and(|v| {
-            v.eq_ignore_ascii_case("true") || v == "1" || v.eq_ignore_ascii_case("on")
-        });
+        let detach_wait = options
+            .metadata
+            .get(BRANCH_DETACH_WAIT)
+            .is_some_and(|v| v.eq_ignore_ascii_case("true") || v == "1" || v.eq_ignore_ascii_case("on"));
         let detach_tables: Option<Vec<String>> = options.metadata.get(BRANCH_DETACH_TABLES).and_then(|raw| {
             let list: Vec<String> = raw
                 .split(',')
@@ -17431,6 +17446,140 @@ impl StorageEngine {
         // generation, so a session bound to the dropped branch re-validates on
         // its next statement and fails closed (3D000).
         mgr.drop_branch(name, if_exists)
+    }
+
+    /// Reset an active non-main branch's overlay deltas in `O(delta)` time while
+    /// keeping the branch handle, ID, and parent link warm (`N-L08`).
+    pub fn reset_branch(&self, name: &str, keep_snapshot: bool) -> Result<BranchMetadata> {
+        let manager_lock = self.get_or_init_branch_manager()?;
+        let manager = manager_lock.read();
+        let mgr = manager
+            .as_ref()
+            .ok_or_else(|| Error::storage("BranchManager not available in read lock"))?;
+        self.gate.check()?;
+
+        let refresh = if keep_snapshot {
+            None
+        } else {
+            let meta = mgr.get_branch_by_name(name)?;
+            let parent_id = meta.parent_id.unwrap_or(MAIN_LEVEL);
+            let parent_chain: Vec<u64> = if parent_id == MAIN_LEVEL {
+                Vec::new()
+            } else {
+                self.get_branch_chain(parent_id)?
+                    .into_iter()
+                    .filter(|level| *level != MAIN_LEVEL)
+                    .collect()
+            };
+            let forked = self.fork_entries(&parent_chain)?;
+            let mvcc_ts = if parent_id == MAIN_LEVEL && self.config.storage.time_travel_enabled {
+                let ts = self.next_timestamp();
+                self.conflict_registry.repeatable_snapshot_barrier(ts);
+                Some(ts)
+            } else {
+                None
+            };
+            let snap = mvcc_ts.unwrap_or_else(|| self.next_timestamp());
+            Some((snap, mvcc_ts, forked))
+        };
+
+        let meta = mgr.reset_branch_inner(name, keep_snapshot, refresh)?;
+        self.bump_schema_generation();
+        Ok(meta)
+    }
+
+    /// Allocate and register `count` `EPHEMERAL` branches under one registry lock
+    /// and one RocksDB `WriteBatch` (`OADS-002` vectorized GRPO fan-out).
+    pub fn fork_ephemeral_batch(
+        &self,
+        parent_name: &str,
+        prefix: &str,
+        count: u32,
+        ttl_ms: Option<u64>,
+        pin_scn: Option<u64>,
+        max_delta_bytes: Option<u64>,
+    ) -> Result<Vec<BranchMetadata>> {
+        if count == 0 {
+            return Err(Error::query_execution("fork_ephemeral_batch requires count > 0"));
+        }
+        let mgr = self
+            .branch_manager()
+            .ok_or_else(|| Error::storage("BranchManager not initialized. Branch operations are unavailable."))?;
+        self.gate.check()?;
+        let deadline = std::time::Instant::now() + super::BRANCH_DRAIN_TIMEOUT;
+        let budget = || deadline.saturating_duration_since(std::time::Instant::now());
+
+        let parent_meta = match mgr.get_branch_by_name(parent_name) {
+            Ok(meta) if meta.state == super::BranchState::Active => meta,
+            _ => return Err(Error::branch_not_active(parent_name)),
+        };
+        let parent_id = parent_meta.branch_id;
+        let parent_is_main = parent_id == MAIN_LEVEL;
+        let _parent_hold = if parent_is_main {
+            super::BranchHold::none()
+        } else {
+            self.branch_drains.enter(parent_id, parent_name)?
+        };
+        mgr.refuse_if_in_unfinished_merge(parent_id, parent_name)?;
+
+        let names: Vec<String> = (0..count).map(|i| format!("{prefix}_{i}")).collect();
+        let parent_chain: Vec<u64> = if parent_is_main {
+            Vec::new()
+        } else {
+            self.get_branch_chain(parent_id)?
+                .into_iter()
+                .filter(|level| *level != MAIN_LEVEL)
+                .collect()
+        };
+
+        let _schema_statements = if let Some(freeze) = &self.branch_freeze {
+            if parent_is_main {
+                Some(
+                    freeze
+                        .hold_schema_statements(budget())
+                        .ok_or_else(|| Error::branch_create_busy(prefix, parent_name))?,
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        let _creating = self
+            .branch_freeze
+            .as_ref()
+            .map(|f| {
+                f.creation_lock(budget())
+                    .ok_or_else(|| Error::branch_create_busy(prefix, parent_name))
+            })
+            .transpose()?;
+
+        let mvcc_fork_ts = if parent_is_main && self.config.storage.time_travel_enabled {
+            let ts = pin_scn.unwrap_or_else(|| self.next_timestamp());
+            self.conflict_registry.repeatable_snapshot_barrier(ts);
+            Some(ts)
+        } else {
+            None
+        };
+        let _mvcc_pin = match mvcc_fork_ts {
+            Some(ts) => Some(self.pin_historical_snapshot(ts)?),
+            None => None,
+        };
+        let snapshot_id = pin_scn.or(mvcc_fork_ts).unwrap_or_else(|| self.next_timestamp());
+        let forked = self.fork_entries(&parent_chain)?;
+        let created = mgr.fork_ephemeral_batch_inner(
+            parent_name,
+            parent_id,
+            &names,
+            snapshot_id,
+            mvcc_fork_ts,
+            ttl_ms,
+            max_delta_bytes,
+            &forked,
+            budget(),
+        )?;
+        self.ensure_branch_bg_worker();
+        Ok(created)
     }
 
     /// Refused (2BP01) when `name` has a child branch, which a drop of it would be.
@@ -17554,6 +17703,13 @@ impl StorageEngine {
         // B3 second fix pass: this merge's own catalog writes are not refused as
         // DDL on the tables it holds.
         let _merge_scope = MergeDdlScope::enter(self.instance_id);
+        // OADS-009 GhostBranch one-way sink invariant: ghost branches can never merge back.
+        #[cfg(feature = "oads")]
+        if let Ok(Some(_)) = self.get_raw_kv(format!("oads:ghost:{source_name}").as_bytes()) {
+            return Err(Error::query_execution(format!(
+                "[GB001] ghost branch '{source_name}' cannot be merged into '{target_name}' (one-way sink invariant)"
+            )));
+        }
         let deadline = std::time::Instant::now() + super::BRANCH_DRAIN_TIMEOUT;
         let budget = || deadline.saturating_duration_since(std::time::Instant::now());
 
@@ -22308,18 +22464,6 @@ impl StorageEngine {
             .vector_indexes
             .on_row_insert_staged(table_name, row_id, schema, &tuple);
 
-        if !bulk_mode && self.filter_delta_tracker.is_enabled() {
-            // Record delta for SMFI (Self-Maintaining Filter Index)
-            self.filter_delta_tracker.on_insert(table_name, row_id, &tuple, &schema);
-
-            // Update speculative filters
-            for (i, col) in schema.columns.iter().enumerate() {
-                if let Some(value) = tuple.values.get(i) {
-                    self.speculative_filter_manager.on_insert(table_name, &col.name, value);
-                }
-            }
-        }
-
         claim.finish_vector_publication()?;
         drop(claim);
         if !bulk_mode && self.commit_bus.has_table_subscribers(table_name) {
@@ -22601,9 +22745,14 @@ impl StorageEngine {
                     if !self.implicit_smfi.table_has_any_filter(table_name) {
                         if let Ok(mut t) = bincode::deserialize::<Tuple>(new_bytes) {
                             if self.shape_row(table_name, width, &mut t).is_ok()
-                                && self
-                                    .implicit_smfi
-                                    .on_fast_row_mutation(self, table_name, row_id, None, Some(&t), false)
+                                && self.implicit_smfi.on_fast_row_mutation(
+                                    self,
+                                    table_name,
+                                    row_id,
+                                    None,
+                                    Some(&t),
+                                    false,
+                                )
                             {
                                 continue;
                             }
@@ -27459,6 +27608,28 @@ impl StorageEngine {
         Ok(())
     }
 
+    #[cfg(feature = "oads")]
+    pub(crate) fn bind_current_session_branch_for_oads(&self, name: &str) -> Result<()> {
+        let scoped = crate::session_scoped_state_tls()
+            .ok_or_else(|| Error::internal("OADS branch switch requires an active session scope"))?;
+        self.bind_session_branch(&scoped, name)
+    }
+
+    #[inline]
+    pub(crate) fn has_branch_delta_quotas(&self) -> bool {
+        self.branch_manager
+            .read()
+            .as_ref()
+            .is_some_and(|mgr| mgr.has_delta_quotas())
+    }
+
+    pub(crate) fn charge_branch_delta_bytes(&self, branch_id: BranchId, added: u64) -> Result<()> {
+        if let Some(mgr) = self.branch_manager() {
+            mgr.charge_delta_bytes(branch_id, added)?;
+        }
+        Ok(())
+    }
+
     /// Get the full branch chain from main to current branch (inclusive)
     ///
     /// Returns a vector of branch IDs ordered from oldest ancestor to current.
@@ -27848,26 +28019,13 @@ impl StorageEngine {
             }
             match new {
                 Some(new) => {
-                    let smfi_active = self.filter_delta_tracker.is_enabled();
-                    if smfi_active {
-                        self.filter_delta_tracker
-                            .on_update(table, row.row_id, &row.old, new, schema);
-                    }
                     if reconciled.is_none() {
                         let _ = self
                             .vector_indexes
                             .on_row_update(table, row.row_id, schema, Some(&row.old), new);
                     }
-                    if smfi_active {
-                        for (column, value) in schema.columns.iter().zip(&new.values) {
-                            self.speculative_filter_manager.on_insert(table, &column.name, value);
-                        }
-                    }
                 }
                 None => {
-                    if self.filter_delta_tracker.is_enabled() {
-                        self.filter_delta_tracker.on_delete(table, row.row_id, &row.old, schema);
-                    }
                     if reconciled.is_none() {
                         let _ = self
                             .vector_indexes

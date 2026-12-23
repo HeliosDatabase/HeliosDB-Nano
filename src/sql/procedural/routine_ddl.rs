@@ -852,10 +852,7 @@ fn parse_routine_params(
             }
         } else if let Some(base) = raw_type_str.trim().strip_suffix("[]").map(str::trim) {
             let upper = base.to_ascii_uppercase();
-            if upper != "REFCURSOR"
-                && upper != "RECORD"
-                && crate::sql::Planner::parse_data_type_string(base).is_err()
-            {
+            if upper != "REFCURSOR" && upper != "RECORD" && crate::sql::Planner::parse_data_type_string(base).is_err() {
                 composite_array_params.push((params.len(), base.trim_matches('"').to_ascii_lowercase()));
             }
         }
@@ -868,7 +865,13 @@ fn parse_routine_params(
         });
     }
 
-    Ok((params, close_idx + 1, saw_mysql_syntax, poly_params, composite_array_params))
+    Ok((
+        params,
+        close_idx + 1,
+        saw_mysql_syntax,
+        poly_params,
+        composite_array_params,
+    ))
 }
 
 fn classify_polymorphic_type(raw_type: &str) -> Option<&'static str> {
@@ -879,11 +882,13 @@ fn classify_polymorphic_type(raw_type: &str) -> Option<&'static str> {
 fn parse_routine_data_type(raw_type: &str) -> Result<DataType> {
     let trimmed = raw_type.trim();
     if let Some(poly) = classify_polymorphic_type(trimmed) {
-        return Ok(if matches!(poly, "ANYARRAY" | "ANYCOMPATIBLEARRAY") || trimmed.ends_with("[]") {
-            DataType::Array(Box::new(DataType::Text))
-        } else {
-            DataType::Text
-        });
+        return Ok(
+            if matches!(poly, "ANYARRAY" | "ANYCOMPATIBLEARRAY") || trimmed.ends_with("[]") {
+                DataType::Array(Box::new(DataType::Text))
+            } else {
+                DataType::Text
+            },
+        );
     }
     let (inner, is_array) = match trimmed.strip_suffix("[]") {
         Some(base) => (base.trim(), true),
@@ -1831,9 +1836,8 @@ mod tests {
         );
         assert!(poly.is_ok());
 
-        let bad_poly = try_plan_create_routine(
-            "CREATE FUNCTION bad_poly() RETURNS anyelement AS $$ SELECT 1 $$ LANGUAGE sql",
-        );
+        let bad_poly =
+            try_plan_create_routine("CREATE FUNCTION bad_poly() RETURNS anyelement AS $$ SELECT 1 $$ LANGUAGE sql");
         assert!(bad_poly.is_err());
 
         let ev = preprocess_sql("CREATE EVENT my_ev ON SCHEDULE EVERY 1 HOUR DO SELECT 1");

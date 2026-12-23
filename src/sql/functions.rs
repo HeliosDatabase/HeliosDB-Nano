@@ -277,9 +277,13 @@ fn score_value_for_param(arg: &Value, param_dt: &DataType, is_poly: Option<&str>
         (Value::Int4(_), DataType::Int4) => Some(100),
         (Value::Int8(_), DataType::Int8) => Some(100),
         (Value::Int2(_), DataType::Int4) | (Value::Int4(_), DataType::Int8) => Some(85),
-        (Value::Int2(_), DataType::Int8) | (Value::Int4(_), DataType::Int2) | (Value::Int8(_), DataType::Int4) => Some(75),
+        (Value::Int2(_), DataType::Int8) | (Value::Int4(_), DataType::Int2) | (Value::Int8(_), DataType::Int4) => {
+            Some(75)
+        }
         (Value::Int8(_), DataType::Int2) => Some(65),
-        (Value::Int2(_) | Value::Int4(_) | Value::Int8(_), DataType::Numeric | DataType::Float8 | DataType::Float4) => Some(60),
+        (Value::Int2(_) | Value::Int4(_) | Value::Int8(_), DataType::Numeric | DataType::Float8 | DataType::Float4) => {
+            Some(60)
+        }
         (Value::Float4(_), DataType::Float4) => Some(100),
         (Value::Float8(_), DataType::Float8) => Some(100),
         (Value::Float4(_), DataType::Float8) | (Value::Float8(_), DataType::Float4) => Some(85),
@@ -309,11 +313,28 @@ fn score_value_for_param(arg: &Value, param_dt: &DataType, is_poly: Option<&str>
         (Value::String(s), DataType::Float4 | DataType::Float8 | DataType::Numeric) => {
             s.trim().parse::<f64>().is_ok().then_some(25)
         }
-        (Value::String(s), DataType::Date) => {
-            chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d").is_ok().then_some(30)
-        }
-        (Value::String(_), DataType::Timestamp | DataType::Timestamptz | DataType::Time | DataType::Uuid | DataType::Json | DataType::Jsonb) => Some(25),
-        (Value::Int2(_) | Value::Int4(_) | Value::Int8(_) | Value::Float4(_) | Value::Float8(_) | Value::Numeric(_) | Value::Boolean(_), DataType::Text | DataType::Varchar(_) | DataType::Char(_)) => Some(10),
+        (Value::String(s), DataType::Date) => chrono::NaiveDate::parse_from_str(s.trim(), "%Y-%m-%d")
+            .is_ok()
+            .then_some(30),
+        (
+            Value::String(_),
+            DataType::Timestamp
+            | DataType::Timestamptz
+            | DataType::Time
+            | DataType::Uuid
+            | DataType::Json
+            | DataType::Jsonb,
+        ) => Some(25),
+        (
+            Value::Int2(_)
+            | Value::Int4(_)
+            | Value::Int8(_)
+            | Value::Float4(_)
+            | Value::Float8(_)
+            | Value::Numeric(_)
+            | Value::Boolean(_),
+            DataType::Text | DataType::Varchar(_) | DataType::Char(_),
+        ) => Some(10),
         _ => None,
     }
 }
@@ -468,10 +489,7 @@ pub(crate) fn resolve_polymorphic_return_type(
                         (false, true) => Some(DataType::Array(Box::new(concrete_in))),
                         (true, false) => {
                             if let Value::Array(items) = v {
-                                items
-                                    .iter()
-                                    .find(|it| !matches!(it, Value::Null))
-                                    .map(Value::data_type)
+                                items.iter().find(|it| !matches!(it, Value::Null)).map(Value::data_type)
                             } else {
                                 None
                             }
@@ -866,7 +884,12 @@ impl FunctionRegistry {
     /// preserving the exact stored body text for `routine_cache` lookups.
     pub fn get_function_with_meta(&self, name: &str) -> Option<(StoredFunction, super::procedural::meta::RoutineMeta)> {
         let functions = self.functions.read().ok()?;
-        let stored = self.lookup_function_entries_locked(&functions, name).into_iter().next()?.1.clone();
+        let stored = self
+            .lookup_function_entries_locked(&functions, name)
+            .into_iter()
+            .next()?
+            .1
+            .clone();
         let (_, meta) = super::procedural::meta::unpack_body(&stored.body);
         Some((stored, meta))
     }
@@ -956,7 +979,12 @@ impl FunctionRegistry {
         name: &str,
     ) -> Option<(StoredProcedure, super::procedural::meta::RoutineMeta)> {
         let procedures = self.procedures.read().ok()?;
-        let stored = self.lookup_procedure_entries_locked(&procedures, name).into_iter().next()?.1.clone();
+        let stored = self
+            .lookup_procedure_entries_locked(&procedures, name)
+            .into_iter()
+            .next()?
+            .1
+            .clone();
         let (_, meta) = super::procedural::meta::unpack_body(&stored.body);
         Some((stored, meta))
     }
@@ -1150,7 +1178,11 @@ impl FunctionRegistry {
             .functions
             .write()
             .map_err(|e| Error::internal(format!("Failed to acquire function lock: {e}")))?;
-        let old_base = old_key.split_once("@@").map(|(b, _)| b).unwrap_or(old_key).to_lowercase();
+        let old_base = old_key
+            .split_once("@@")
+            .map(|(b, _)| b)
+            .unwrap_or(old_key)
+            .to_lowercase();
         let new_base = new_name.to_lowercase();
         let mut matched_keys: Vec<String> = functions
             .keys()
@@ -1265,7 +1297,12 @@ impl FunctionRegistry {
         });
         if meta.strict_on_null && effective_args.iter().any(|v| matches!(v, Value::Null)) {
             if let Some(s) = span {
-                s.finish(|us| format!("<- EXIT FUNCTION {} => rows=0 (STRICT short-circuit, {us} us)", func.name));
+                s.finish(|us| {
+                    format!(
+                        "<- EXIT FUNCTION {} => rows=0 (STRICT short-circuit, {us} us)",
+                        func.name
+                    )
+                });
             }
             return Ok(Vec::new());
         }
@@ -1962,14 +1999,12 @@ fn default_srf_columns_from_meta(
             vec![(func.name.clone(), dt.clone())]
         }
         super::procedural::meta::RoutineReturnShape::SetOfTable(_)
-        | super::procedural::meta::RoutineReturnShape::CompositeType(_) => {
-            super::procedural::srf::resolve_srf_columns(
-                func,
-                meta,
-                &super::procedural::srf::DecodedColumnAlias::default(),
-            )
-            .unwrap_or_default()
-        }
+        | super::procedural::meta::RoutineReturnShape::CompositeType(_) => super::procedural::srf::resolve_srf_columns(
+            func,
+            meta,
+            &super::procedural::srf::DecodedColumnAlias::default(),
+        )
+        .unwrap_or_default(),
         _ => Vec::new(),
     }
 }
@@ -2017,10 +2052,7 @@ pub(crate) fn format_composite_row(values: &[Value], width: usize) -> Value {
 }
 
 pub(crate) fn parse_composite_row(raw: &str, width: usize) -> Vec<Value> {
-    let inner = raw
-        .strip_prefix('(')
-        .and_then(|s| s.strip_suffix(')'))
-        .unwrap_or(raw);
+    let inner = raw.strip_prefix('(').and_then(|s| s.strip_suffix(')')).unwrap_or(raw);
     let mut out = Vec::with_capacity(width);
     let mut chars = inner.chars().peekable();
     loop {

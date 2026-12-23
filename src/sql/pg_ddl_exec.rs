@@ -9,8 +9,8 @@ use crate::sql::pg_frontend::stmt::{
 };
 use crate::sql::{Evaluator, Parser, Planner};
 use crate::storage::pg_objects::{
-    CollationDef, CompositeFieldDef, DomainCheckDef, DomainDef, EnumAddValuePosition,
-    PublicationDef, RuleDef, StatisticsDef, UserTypeDef, UserTypeKind,
+    CollationDef, CompositeFieldDef, DomainCheckDef, DomainDef, EnumAddValuePosition, PublicationDef, RuleDef,
+    StatisticsDef, UserTypeDef, UserTypeKind,
 };
 use crate::storage::StorageEngine;
 use crate::{DataType, Error, Result, Schema, Tuple, Value};
@@ -77,10 +77,7 @@ pub fn execute_with_storage(storage: &StorageEngine, plan: &PgUtilityDdlPlan) ->
                 };
                 catalog.alter_enum_type_add_value(name, value, *if_not_exists, &pos)
             }
-            PgAlterTypeOp::RenameValue {
-                old_value,
-                new_value,
-            } => {
+            PgAlterTypeOp::RenameValue { old_value, new_value } => {
                 let touched = catalog.alter_enum_type_rename_value(name, old_value, new_value)?;
                 for (table, col_name) in touched {
                     if let Ok(schema) = catalog.get_table_schema(&table) {
@@ -141,10 +138,7 @@ pub fn execute_with_storage(storage: &StorageEngine, plan: &PgUtilityDdlPlan) ->
             checks,
         } => {
             if catalog.get_domain(name)?.is_some() {
-                return Err(Error::sql_state(
-                    "42710",
-                    format!("type \"{name}\" already exists"),
-                ));
+                return Err(Error::sql_state("42710", format!("type \"{name}\" already exists")));
             }
             let base_type = resolve_sql_type_str(&catalog, base_type_sql)?;
             if let Some(def_sql) = default_sql {
@@ -192,9 +186,7 @@ pub fn execute_with_storage(storage: &StorageEngine, plan: &PgUtilityDdlPlan) ->
                     catalog.register_domain(&domain)
                 }
                 PgAlterDomainOp::AddCheck {
-                    name: cname,
-                    expr_sql,
-                    ..
+                    name: cname, expr_sql, ..
                 } => {
                     validate_domain_expr(&catalog, expr_sql, &domain.base_type)?;
                     domain.checks.push(DomainCheckDef {
@@ -204,9 +196,7 @@ pub fn execute_with_storage(storage: &StorageEngine, plan: &PgUtilityDdlPlan) ->
                     catalog.register_domain(&domain)
                 }
                 PgAlterDomainOp::DropConstraint {
-                    name: cname,
-                    if_exists,
-                    ..
+                    name: cname, if_exists, ..
                 } => {
                     let before = domain.checks.len();
                     domain.checks.retain(|c| c.name.as_deref() != Some(cname.as_str()));
@@ -338,10 +328,7 @@ pub fn execute_with_storage(storage: &StorageEngine, plan: &PgUtilityDdlPlan) ->
             )
         }
         PgUtilityDdlPlan::AlterStatistics {
-            name,
-            target,
-            new_name,
-            ..
+            name, target, new_name, ..
         } => {
             let mut stat = catalog
                 .get_statistics(name)?
@@ -497,10 +484,7 @@ pub fn execute_with_storage(storage: &StorageEngine, plan: &PgUtilityDdlPlan) ->
         } => {
             if let Some(tbl) = table_name {
                 if !catalog.table_exists(tbl)? {
-                    return Err(Error::sql_state(
-                        "42P01",
-                        format!("relation \"{tbl}\" does not exist"),
-                    ));
+                    return Err(Error::sql_state("42P01", format!("relation \"{tbl}\" does not exist")));
                 }
                 let mut opts = catalog.get_table_options(tbl)?;
                 if let Some(idx) = index_name {
@@ -550,17 +534,14 @@ pub fn execute_with_storage(storage: &StorageEngine, plan: &PgUtilityDdlPlan) ->
             for op in ops {
                 match op {
                     PgAlterTableOp::Inherit(parent) => {
-                        let parent_schema = catalog.get_table_schema(parent).map_err(|_| {
-                            Error::sql_state("42P01", format!("relation \"{parent}\" does not exist"))
-                        })?;
+                        let parent_schema = catalog
+                            .get_table_schema(parent)
+                            .map_err(|_| Error::sql_state("42P01", format!("relation \"{parent}\" does not exist")))?;
                         for pcol in &parent_schema.columns {
                             let child_col = schema.get_column(&pcol.name).ok_or_else(|| {
                                 Error::sql_state(
                                     "42703",
-                                    format!(
-                                        "child table is missing inherited column \"{}\"",
-                                        pcol.name
-                                    ),
+                                    format!("child table is missing inherited column \"{}\"", pcol.name),
                                 )
                             })?;
                             if child_col.data_type != pcol.data_type {
@@ -874,11 +855,7 @@ pub(crate) fn install_pg_extension(
                 return Ok(());
             }
             let target_ver = version.unwrap_or(default_ver);
-            let default_schema = if *ext_name == "plpgsql" {
-                "pg_catalog"
-            } else {
-                "public"
-            };
+            let default_schema = if *ext_name == "plpgsql" { "pg_catalog" } else { "public" };
             let target_schema = schema.unwrap_or(default_schema);
             catalog.register_extension(ext_name, target_ver, target_schema)?;
         }
@@ -964,9 +941,7 @@ pub fn eval_pg_domain_enforce(args: &[Value]) -> Result<Value> {
         if matches!(res, Value::Boolean(false)) {
             return Err(Error::sql_state(
                 "23514",
-                format!(
-                    "value for domain {domain_name} violates check constraint \"{check_name}\""
-                ),
+                format!("value for domain {domain_name} violates check constraint \"{check_name}\""),
             ));
         }
         idx += 2;

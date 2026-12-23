@@ -408,10 +408,7 @@ impl SessionSettings {
             "null_ordering".to_string(),
             SettingValue::String("postgres".to_string()),
         );
-        settings.insert(
-            "sql_dialect".to_string(),
-            SettingValue::String("polyglot".to_string()),
-        );
+        settings.insert("sql_dialect".to_string(), SettingValue::String("polyglot".to_string()));
         settings.insert("hdb.allow_foreign_slots".to_string(), SettingValue::Boolean(false));
         settings.insert("hdb.expected_authority_epoch".to_string(), SettingValue::Integer(0));
         settings.insert("hdb.expected_shard_map_version".to_string(), SettingValue::Integer(0));

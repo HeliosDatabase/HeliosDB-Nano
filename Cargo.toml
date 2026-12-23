@@ -3,7 +3,7 @@ members = [".", "bindings/python"]
 
 [package]
 name = "heliosdb-nano"
-version = "5.3.1"
+version = "5.4.0"
 edition = "2021"
 rust-version = "1.88"
 authors = ["Daniel Moya <daniel.moya@HeliosDatabase.com>"]
@@ -318,7 +318,12 @@ default = [
     "code-graph",
     "graph-rag",
     "pg18-parity",
+    "oads",
 ]
+# Open Agent Data Standards (OADS v0.1): OADS-001 through OADS-020.
+oads = []
+# Optional sandboxed WASM execution runtime for OADS-010 AgentWASM (off by default: fails closed with 0A000).
+agent-wasm = []
 # Umbrella pure-Rust PostgreSQL 18 parity feature (zero C FFI, zero AGPL).
 pg18-parity = [
     "pg18-parser",

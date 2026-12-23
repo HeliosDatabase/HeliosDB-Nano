@@ -213,6 +213,10 @@ pub(crate) fn classify_transaction_control(sql: &str) -> Option<TxnControl> {
     // behaviour: everything after them is an isolation-level / access-mode
     // clause that each caller parses for itself.
     if first.eq_ignore_ascii_case("BEGIN") {
+        // SpecTX `BEGIN PROPOSAL ...` manages its own isolated branch and is not a plain SQL txn.
+        if words.next().is_some_and(|w| w.eq_ignore_ascii_case("PROPOSAL")) {
+            return None;
+        }
         return Some(TxnControl::Begin);
     }
     if first.eq_ignore_ascii_case("START") {
@@ -3552,6 +3556,7 @@ where
                 || tail_clean.eq_ignore_ascii_case("durable_commit")
                 || tail_clean.eq_ignore_ascii_case("helios.fast_autocommit")
                 || EmbeddedDatabase::is_branch_binding_statement(trimmed)
+                || crate::sql::Parser::is_reset_branch(trimmed)
                 || EmbeddedDatabase::is_search_path_statement(trimmed)
                 || EmbeddedDatabase::is_session_isolation_guc_statement(trimmed)
             {
@@ -5204,6 +5209,18 @@ where
             self.send_command_complete("RESET").await?;
             self.send_ready_for_query().await?;
             return Ok(());
+        } else if starts_with_icase(trimmed, "RESET ") && crate::sql::Parser::is_reset_branch(trimmed) {
+            let session_id = self.session_id;
+            let database = std::sync::Arc::clone(&self.database);
+            let res = crate::runtime_offload::offload_statement(|| database.execute_for_session(session_id, trimmed));
+            match res {
+                Ok(_) => self.send_command_complete_and_ready("RESET BRANCH").await?,
+                Err(e) => {
+                    self.send_error("ERROR", sqlstate_for_error(&e), &e.to_string(), None, None)
+                        .await?;
+                }
+            }
+            return Ok(());
         } else if starts_with_icase(trimmed, "RESET ") && EmbeddedDatabase::is_branch_binding_statement(trimmed) {
             // sprinter 6bc4a4040eb7 (B1): `RESET heliosdb.branch` returns THIS
             // connection to main — never another connection.
@@ -6634,12 +6651,10 @@ where
                 Err(rows) => rows, // fall back to the generic SQL path
             }
         } else {
-            match self.database.copy_bulk_insert_in_session_txn_owned(
-                self.session_id,
-                &fast_table,
-                &copy.columns,
-                rows,
-            ) {
+            match self
+                .database
+                .copy_bulk_insert_in_session_txn_owned(self.session_id, &fast_table, &copy.columns, rows)
+            {
                 Ok(Ok(_)) => return Ok(Ok(total)),
                 Ok(Err(e)) => return Ok(Err(e)),
                 Err(rows) => rows,
@@ -7947,6 +7962,48 @@ where
             "CREATE SCHEMA".to_string()
         } else if starts_with_icase(trimmed, "DROP TABLE") {
             "DROP TABLE".to_string()
+        } else if starts_with_icase(trimmed, "BEGIN PROPOSAL") {
+            "BEGIN PROPOSAL".to_string()
+        } else if starts_with_icase(trimmed, "PROVE PROPOSAL") {
+            "PROVE PROPOSAL".to_string()
+        } else if starts_with_icase(trimmed, "PROMOTE PROPOSAL") || starts_with_icase(trimmed, "COMMIT PROPOSAL") {
+            "PROPOSAL COMMIT".to_string()
+        } else if starts_with_icase(trimmed, "ABORT PROPOSAL")
+            || starts_with_icase(trimmed, "ROLLBACK PROPOSAL")
+            || starts_with_icase(trimmed, "DROP PROPOSAL")
+        {
+            "ABORT PROPOSAL".to_string()
+        } else if starts_with_icase(trimmed, "REVERT PROPOSAL") {
+            "REVERT PROPOSAL".to_string()
+        } else if starts_with_icase(trimmed, "CREATE GUARD") || starts_with_icase(trimmed, "CREATE OR REPLACE GUARD") {
+            "CREATE GUARD".to_string()
+        } else if starts_with_icase(trimmed, "DROP GUARD") {
+            "DROP GUARD".to_string()
+        } else if starts_with_icase(trimmed, "FORK GYM BATCH") {
+            "FORK GYM BATCH".to_string()
+        } else if starts_with_icase(trimmed, "DESTROY GYM BATCH") {
+            "DESTROY GYM BATCH".to_string()
+        } else if starts_with_icase(trimmed, "RACE ") && trimmed.to_ascii_uppercase().contains("PROPOSALS") {
+            "RACE PROPOSALS".to_string()
+        } else if {
+            #[cfg(feature = "oads")]
+            {
+                let bare_commit = matches!(classify_transaction_control(trimmed), Some(TxnControl::Commit { .. }));
+                bare_commit
+                    && self.database.oads_runtime.has_active_proposal_sessions()
+                    && self
+                        .database
+                        .session_backend_pid(self.session_id)
+                        .ok()
+                        .and_then(|pid| self.database.oads_runtime.active_proposal_for_pid(pid))
+                        .is_some()
+            }
+            #[cfg(not(feature = "oads"))]
+            {
+                false
+            }
+        } {
+            "PROPOSAL COMMIT".to_string()
         } else if starts_with_icase(trimmed, "CREATE INDEX") {
             "CREATE INDEX".to_string()
         } else if starts_with_icase(trimmed, "DROP INDEX") {
@@ -10459,6 +10516,10 @@ fn sqlstate_for_query_execution_message(message: &str) -> &'static str {
     if let Some(code) = crate::sql::trigger_exec::sqlstate_for_message(message) {
         return code;
     }
+    #[cfg(feature = "oads")]
+    if let Some(code) = crate::oads::core::error::sqlstate_for_message(message) {
+        return code;
+    }
     if message.contains(crate::trigger_runtime::TRIGGER_DEPENDS_MARKER) {
         return "2BP01";
     }
@@ -10510,10 +10571,7 @@ fn sqlstate_for_query_execution_message(message: &str) -> &'static str {
         return sqlstate::NUMERIC_VALUE_OUT_OF_RANGE; // 22003
     }
     if lower.starts_with("cannot cast '") {
-        if lower.contains("number too large")
-            || lower.contains("number too small")
-            || lower.contains("out of range")
-        {
+        if lower.contains("number too large") || lower.contains("number too small") || lower.contains("out of range") {
             return sqlstate::NUMERIC_VALUE_OUT_OF_RANGE; // 22003
         }
         if lower.contains(" to date") || lower.contains(" to time") || lower.contains(" to timestamp") {

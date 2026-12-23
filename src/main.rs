@@ -2218,6 +2218,15 @@ enum McpAction {
         /// Configuration file (`[mcp]` policy and caps).
         #[arg(short, long)]
         config: Option<PathBuf>,
+        /// Automatically isolate agent writes on an expiring `_mcp_<role>_<id>` branch.
+        #[arg(long, default_value_t = false)]
+        auto_branch: bool,
+        /// Optional TTL in seconds for automatically created session branches.
+        #[arg(long)]
+        branch_ttl_secs: Option<u64>,
+        /// Route mutating MCP tool calls into a SpecTX proposal instead of mutating main.
+        #[arg(long, default_value_t = false)]
+        proposal_by_default: bool,
     },
 }
 
@@ -3018,8 +3027,26 @@ async fn run(cli: Cli) -> Result<()> {
         },
         #[cfg(feature = "mcp-endpoint")]
         Commands::Mcp {
-            action: McpAction::Serve { data_dir, role, config },
-        } => heliosdb_nano::mcp::serve::serve_stdio(&data_dir, config.as_deref(), &role).await,
+            action:
+                McpAction::Serve {
+                    data_dir,
+                    role,
+                    config,
+                    auto_branch,
+                    branch_ttl_secs,
+                    proposal_by_default,
+                },
+        } => {
+            heliosdb_nano::mcp::serve::serve_stdio(
+                &data_dir,
+                config.as_deref(),
+                &role,
+                auto_branch,
+                branch_ttl_secs,
+                proposal_by_default,
+            )
+            .await
+        }
         Commands::Dev {
             data_dir,
             memory,
@@ -3049,8 +3076,7 @@ fn durability_contract(config: &Config) -> String {
         .profile
         .map(|p| format!("profile: {}; ", p.as_str()))
         .unwrap_or_default();
-    let rc = if config.performance.result_cache_max_bytes != 0 && config.performance.result_cache_max_entry_bytes != 0
-    {
+    let rc = if config.performance.result_cache_max_bytes != 0 && config.performance.result_cache_max_entry_bytes != 0 {
         "on"
     } else {
         "off"
@@ -16038,13 +16064,17 @@ mod listen_resolution_tests {
 
         // `config profiles` subcommand parsing & output rendering
         assert!(matches!(
-            Cli::try_parse_from(["nano", "config", "profiles", "--json"]).unwrap().command,
+            Cli::try_parse_from(["nano", "config", "profiles", "--json"])
+                .unwrap()
+                .command,
             Commands::Config {
                 command: ConfigCommand::Profiles { json: true, toml: None }
             }
         ));
         assert!(matches!(
-            Cli::try_parse_from(["nano", "config", "profiles", "--toml", "rag"]).unwrap().command,
+            Cli::try_parse_from(["nano", "config", "profiles", "--toml", "rag"])
+                .unwrap()
+                .command,
             Commands::Config {
                 command: ConfigCommand::Profiles {
                     json: false,

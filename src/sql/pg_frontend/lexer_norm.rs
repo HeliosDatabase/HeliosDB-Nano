@@ -685,7 +685,9 @@ fn prev_disallows_typed_literal(toks: &[Tok], idx: usize, candidate_idx: usize, 
 /// Returns `Some((end_tok_idx_inclusive, canonical_type_string, literal_token))`.
 fn match_typed_literal(toks: &[Tok], mut idx: usize, sql: &str) -> Option<(usize, String, Tok)> {
     let start_idx = idx;
-    if toks.get(idx).is_some_and(|t| t.kind == TokKind::Word && t.text(sql).eq_ignore_ascii_case("pg_catalog"))
+    if toks
+        .get(idx)
+        .is_some_and(|t| t.kind == TokKind::Word && t.text(sql).eq_ignore_ascii_case("pg_catalog"))
         && toks.get(idx + 1).is_some_and(|t| t.kind == TokKind::Dot)
     {
         idx += 2;
@@ -807,7 +809,10 @@ fn match_typed_literal(toks: &[Tok], mut idx: usize, sql: &str) -> Option<(usize
 /// Normalizes PostgreSQL surface constructs (`typed literals`, `pg_catalog.` type/fn prefixes,
 /// `OPERATOR(...)`, postfix `ISNULL`/`NOTNULL`) with zero heap allocation when unchanged.
 pub fn normalize_pg_tokens(sql: &str) -> Cow<'_, str> {
-    if !sql.bytes().any(|b| matches!(b, b'\'' | b'.' | b'(' | b'n' | b'N' | b'l' | b'L')) {
+    if !sql
+        .bytes()
+        .any(|b| matches!(b, b'\'' | b'.' | b'(' | b'n' | b'N' | b'l' | b'L'))
+    {
         return Cow::Borrowed(sql);
     }
 
@@ -827,7 +832,9 @@ pub fn normalize_pg_tokens(sql: &str) -> Cow<'_, str> {
             && toks.get(i + 1).is_some_and(|t| t.kind == TokKind::LParen)
         {
             let mut j = i + 2;
-            if toks.get(j).is_some_and(|t| matches!(t.kind, TokKind::Word | TokKind::QuotedIdent))
+            if toks
+                .get(j)
+                .is_some_and(|t| matches!(t.kind, TokKind::Word | TokKind::QuotedIdent))
                 && toks.get(j + 1).is_some_and(|t| t.kind == TokKind::Dot)
             {
                 j += 2;
@@ -875,16 +882,13 @@ pub fn normalize_pg_tokens(sql: &str) -> Cow<'_, str> {
             && tok.text(sql).eq_ignore_ascii_case("pg_catalog")
             && toks.get(i + 1).is_some_and(|t| t.kind == TokKind::Dot)
         {
-            let prev_is_target_kw = i
-                .checked_sub(1)
-                .and_then(|k| toks.get(k))
-                .is_some_and(|prev| {
-                    prev.kind == TokKind::Word
-                        && matches!(
-                            prev.text(sql).to_ascii_uppercase().as_str(),
-                            "INTO" | "COPY" | "TABLE" | "VIEW" | "INDEX" | "SEQUENCE"
-                        )
-                });
+            let prev_is_target_kw = i.checked_sub(1).and_then(|k| toks.get(k)).is_some_and(|prev| {
+                prev.kind == TokKind::Word
+                    && matches!(
+                        prev.text(sql).to_ascii_uppercase().as_str(),
+                        "INTO" | "COPY" | "TABLE" | "VIEW" | "INDEX" | "SEQUENCE"
+                    )
+            });
             if !prev_is_target_kw {
                 if let Some(&next_tok) = toks.get(i + 2) {
                     let is_fn_call = matches!(next_tok.kind, TokKind::Word | TokKind::QuotedIdent)

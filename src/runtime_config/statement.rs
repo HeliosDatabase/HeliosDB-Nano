@@ -119,6 +119,13 @@ pub fn is_select_pg_reload_conf(sql: &str) -> bool {
     if rest.len() > 64 {
         return false;
     }
+    if !rest
+        .as_bytes()
+        .windows(14)
+        .any(|w| w.eq_ignore_ascii_case(b"pg_reload_conf"))
+    {
+        return false;
+    }
     let call: String = rest
         .chars()
         .filter(|c| !c.is_whitespace())

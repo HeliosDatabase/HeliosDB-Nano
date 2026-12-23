@@ -437,13 +437,8 @@ impl SelectionPushdownRule {
                     }
                     (true, true)
                         if !lateral
-                            && matches!(
-                                join_type,
-                                crate::sql::JoinType::Cross | crate::sql::JoinType::Inner
-                            )
-                            && refs
-                                .iter()
-                                .all(|r| left_tables.contains(r) || right_tables.contains(r)) =>
+                            && matches!(join_type, crate::sql::JoinType::Cross | crate::sql::JoinType::Inner)
+                            && refs.iter().all(|r| left_tables.contains(r) || right_tables.contains(r)) =>
                     {
                         // Comma-join (`CROSS` + `WHERE a.k = b.k`) or extra inner-join predicate:
                         // promote into join `ON` so PhysicalPlanner selects HashJoin instead of O(N*M) NLJ.

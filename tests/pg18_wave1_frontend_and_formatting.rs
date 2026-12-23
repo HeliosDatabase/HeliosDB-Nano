@@ -76,10 +76,8 @@ fn test_pg18_wave1_typed_literals_operators_and_isnull() {
          $$",
     )
     .unwrap();
-    db.execute(
-        "CREATE TRIGGER tr_w1_fill BEFORE INSERT ON w1_trig_t FOR EACH ROW EXECUTE FUNCTION w1_fill_note()",
-    )
-    .unwrap();
+    db.execute("CREATE TRIGGER tr_w1_fill BEFORE INSERT ON w1_trig_t FOR EACH ROW EXECUTE FUNCTION w1_fill_note()")
+        .unwrap();
     db.execute("INSERT INTO w1_trig_t VALUES (1, NULL), (2, 'hi')").unwrap();
     let tcheck = db.query("SELECT note FROM w1_trig_t ORDER BY id", &[]).unwrap();
     assert_eq!(tcheck[0].values[0], Value::String("was_null".to_string()));
@@ -89,11 +87,10 @@ fn test_pg18_wave1_typed_literals_operators_and_isnull() {
 #[test]
 fn test_pg18_wave1_sql_dialect_and_json_operators() {
     let db = EmbeddedDatabase::new_in_memory().unwrap();
-    db.execute("CREATE TABLE w1_items (id INT PRIMARY KEY, doc JSONB)").unwrap();
-    db.execute(
-        "INSERT INTO w1_items VALUES (1, '{\"a\":1,\"b\":2,\"wait\":null}'), (2, '{\"c\":3}')",
-    )
-    .unwrap();
+    db.execute("CREATE TABLE w1_items (id INT PRIMARY KEY, doc JSONB)")
+        .unwrap();
+    db.execute("INSERT INTO w1_items VALUES (1, '{\"a\":1,\"b\":2,\"wait\":null}'), (2, '{\"c\":3}')")
+        .unwrap();
 
     // Default embedded polyglot mode keeps ? as positional placeholder
     let poly_rows = db
@@ -127,7 +124,10 @@ fn test_pg18_wave1_sql_dialect_and_json_operators() {
     let pg_op = db
         .query("SELECT doc ? 'a', doc ? 'z' FROM w1_items WHERE id = 1", &[])
         .unwrap();
-    assert_eq!(pg_op[0].values.as_slice(), &[Value::Boolean(true), Value::Boolean(false)]);
+    assert_eq!(
+        pg_op[0].values.as_slice(),
+        &[Value::Boolean(true), Value::Boolean(false)]
+    );
 
     // Parameterized $1/$2 query on embedded with ? operator ALSO keeps ? as operator!
     let pg_param = db
@@ -244,22 +244,18 @@ fn test_pg18_wave1_column_headers_named_args_json_scale_and_input_validation() {
     );
 
     let erows = db
-        .query(
-            "SELECT sql_error_code FROM pg_input_error_info('nope', 'int4')",
-            &[],
-        )
+        .query("SELECT sql_error_code FROM pg_input_error_info('nope', 'int4')", &[])
         .unwrap();
     assert_eq!(erows[0].values[0], Value::String("22P02".to_string()));
 
     let oob_rows = db
-        .query(
-            "SELECT sql_error_code FROM pg_input_error_info('99999', 'int2')",
-            &[],
-        )
+        .query("SELECT sql_error_code FROM pg_input_error_info('99999', 'int2')", &[])
         .unwrap();
     assert_eq!(oob_rows[0].values[0], Value::String("22003".to_string()));
 
-    let bad_ty = db.query("SELECT pg_input_is_valid('1', 'nonexistent_type')", &[]).unwrap_err();
+    let bad_ty = db
+        .query("SELECT pg_input_is_valid('1', 'nonexistent_type')", &[])
+        .unwrap_err();
     assert_eq!(bad_ty.raised_sqlstate(), Some("42704"));
 }
 
@@ -316,8 +312,14 @@ fn test_pg18_wave1_copy_file_sandbox_and_transactionality() {
         .unwrap();
     assert_eq!(committed, 3);
     let rows = db.query("SELECT id, name FROM w1_copy ORDER BY id", &[]).unwrap();
-    assert_eq!(rows[0].values.as_slice(), &[Value::Int4(1), Value::String("Alice".into())]);
-    assert_eq!(rows[1].values.as_slice(), &[Value::Int4(2), Value::String("Bob, Jr.".into())]);
+    assert_eq!(
+        rows[0].values.as_slice(),
+        &[Value::Int4(1), Value::String("Alice".into())]
+    );
+    assert_eq!(
+        rows[1].values.as_slice(),
+        &[Value::Int4(2), Value::String("Bob, Jr.".into())]
+    );
     assert_eq!(rows[2].values.as_slice(), &[Value::Int4(3), Value::Null]);
 
     db.execute(&format!(

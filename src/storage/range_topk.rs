@@ -204,9 +204,8 @@ impl StorageEngine {
                                     if any_missing || any_bad_pk {
                                         return;
                                     }
-                                    let Some(pk_val) = i64::try_from(offset)
-                                        .ok()
-                                        .and_then(|d| start_key.checked_add(d))
+                                    let Some(pk_val) =
+                                        i64::try_from(offset).ok().and_then(|d| start_key.checked_add(d))
                                     else {
                                         any_bad_pk = true;
                                         return;
@@ -268,13 +267,15 @@ impl StorageEngine {
                                 .copied()
                                 .filter(|&col| col != pk_col_idx)
                                 .collect();
-                            if let Some((stamp, acc)) = self.implicit_smfi().get_or_prepare_dense_int_for_topk_with_proj(
-                                self,
-                                table_name,
-                                schema,
-                                sort_column,
-                                &smfi_decode_columns,
-                            ) {
+                            if let Some((stamp, acc)) =
+                                self.implicit_smfi().get_or_prepare_dense_int_for_topk_with_proj(
+                                    self,
+                                    table_name,
+                                    schema,
+                                    sort_column,
+                                    &smfi_decode_columns,
+                                )
+                            {
                                 if let Some(dense) = acc.dense_int() {
                                     let mut any_missing = false;
                                     let mut any_bad_pk = false;
@@ -282,9 +283,8 @@ impl StorageEngine {
                                         if any_missing || any_bad_pk {
                                             return;
                                         }
-                                        let Some(pk_val) = i64::try_from(offset)
-                                            .ok()
-                                            .and_then(|d| start_key.checked_add(d))
+                                        let Some(pk_val) =
+                                            i64::try_from(offset).ok().and_then(|d| start_key.checked_add(d))
                                         else {
                                             any_bad_pk = true;
                                             return;

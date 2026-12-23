@@ -168,10 +168,7 @@ pub(crate) fn list_for_engine(engine_id: u64) -> Vec<EventTriggerDef> {
 }
 
 /// Register a newly created event trigger cleanly and durably.
-pub(crate) fn create_event_trigger(
-    storage: &StorageEngine,
-    def: EventTriggerDef,
-) -> Result<()> {
+pub(crate) fn create_event_trigger(storage: &StorageEngine, def: EventTriggerDef) -> Result<()> {
     let engine_id = storage.instance_id();
     let encoded = serde_json::to_vec(&def).map_err(|e| Error::internal(format!("serialize event trigger: {e}")))?;
     {
@@ -349,10 +346,7 @@ fn strip_single_quotes(raw: &str) -> String {
 /// Fast-path recognizer & parser for `CREATE|DROP|ALTER EVENT TRIGGER`.
 pub(crate) fn try_parse_event_trigger_ddl(sql: &str) -> Result<Option<EventTriggerDdl>> {
     let body = sql_scan::statement_text(sql);
-    let head_upper = body
-        .get(..body.len().min(64))
-        .unwrap_or(body)
-        .to_ascii_uppercase();
+    let head_upper = body.get(..body.len().min(64)).unwrap_or(body).to_ascii_uppercase();
     if !head_upper.contains("EVENT") || !head_upper.contains("TRIGGER") {
         return Ok(None);
     }
@@ -453,7 +447,9 @@ pub(crate) fn try_parse_event_trigger_ddl(sql: &str) -> Result<Option<EventTrigg
         if !toks.get(idx).is_some_and(|t| t.is_punct(body, '('))
             || !toks.get(idx + 1).is_some_and(|t| t.is_punct(body, ')'))
         {
-            return Err(syntax("CREATE EVENT TRIGGER: function arguments are not permitted; use fn()"));
+            return Err(syntax(
+                "CREATE EVENT TRIGGER: function arguments are not permitted; use fn()",
+            ));
         }
         return Ok(Some(EventTriggerDdl::Create {
             name,
@@ -492,7 +488,9 @@ pub(crate) fn try_parse_event_trigger_ddl(sql: &str) -> Result<Option<EventTrigg
             .filter(|t| is_ident(t, body))
             .map(|t| sql_scan::ident_value(t, body))
             .ok_or_else(|| syntax("ALTER EVENT TRIGGER: expected trigger name"))?;
-        let action = toks.get(4).ok_or_else(|| syntax("ALTER EVENT TRIGGER: expected action"))?;
+        let action = toks
+            .get(4)
+            .ok_or_else(|| syntax("ALTER EVENT TRIGGER: expected action"))?;
         if action.is_word(body, "DISABLE") {
             return Ok(Some(EventTriggerDdl::AlterEnable { name, enabled: false }));
         }

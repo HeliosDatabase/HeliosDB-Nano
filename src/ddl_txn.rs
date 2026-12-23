@@ -13,6 +13,7 @@ pub fn check_plan_allowed_in_transaction_block(plan: &LogicalPlan) -> Result<()>
         LogicalPlan::CreateBranch { .. } => Err(refuse("CREATE BRANCH", "a branch operation is committed on its own")),
         LogicalPlan::DropBranch { .. } => Err(refuse("DROP BRANCH", "a branch operation is committed on its own")),
         LogicalPlan::AlterBranch { .. } => Err(refuse("ALTER BRANCH", "a branch operation is committed on its own")),
+        LogicalPlan::ResetBranch { .. } => Err(refuse("RESET BRANCH", "a branch operation is committed on its own")),
         LogicalPlan::MergeBranch { .. } => Err(refuse("MERGE BRANCH", "a branch operation is committed on its own")),
         LogicalPlan::UseBranch { .. } => Err(refuse(
             "USE BRANCH",

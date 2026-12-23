@@ -186,10 +186,9 @@ pub fn schema_statement_name(plan: &LogicalPlan) -> Option<&'static str> {
                 Pg::CreateExtension { name, .. } if name.eq_ignore_ascii_case("hdb_code") => {
                     "CREATE EXTENSION hdb_code"
                 }
-                Pg::CreateExtension { .. }
-                | Pg::DropExtensions { .. }
-                | Pg::LockTable { .. }
-                | Pg::Cluster { .. } => return None,
+                Pg::CreateExtension { .. } | Pg::DropExtensions { .. } | Pg::LockTable { .. } | Pg::Cluster { .. } => {
+                    return None
+                }
             }
         }
         LogicalPlan::CreateSchema { .. } => "CREATE SCHEMA",

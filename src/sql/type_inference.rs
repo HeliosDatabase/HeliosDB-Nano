@@ -139,10 +139,9 @@ impl TypeInference for LogicalExpr {
             LogicalExpr::ScalarFunction { fun, args } => {
                 match fun.to_lowercase().as_str() {
                     "length" | "char_length" | "character_length" => Ok(DataType::Int8),
-                    "upper" | "lower" => {
-                        Ok(infer_pg_scalar_fn_type(fun.to_lowercase().as_str(), args, schema)
-                            .unwrap_or(DataType::Text))
-                    }
+                    "upper" | "lower" => Ok(
+                        infer_pg_scalar_fn_type(fun.to_lowercase().as_str(), args, schema).unwrap_or(DataType::Text)
+                    ),
                     "trim" | "ltrim" | "rtrim" => Ok(DataType::Text),
                     "substring" | "substr" => Ok(DataType::Text),
                     "concat" => Ok(DataType::Text),
@@ -296,12 +295,10 @@ impl TypeInference for LogicalExpr {
                         args.first().map_or(Ok(DataType::Text), |a| a.infer_type(schema))
                     }
                     "__pg_unary_op" => args.get(1).map_or(Ok(DataType::Int8), |a| a.infer_type(schema)),
-                    "__pg_at_time_zone" => {
-                        match args.first().and_then(|a| a.infer_type(schema).ok()) {
-                            Some(DataType::Timestamptz) => Ok(DataType::Timestamp),
-                            _ => Ok(DataType::Timestamptz),
-                        }
-                    }
+                    "__pg_at_time_zone" => match args.first().and_then(|a| a.infer_type(schema).ok()) {
+                        Some(DataType::Timestamptz) => Ok(DataType::Timestamp),
+                        _ => Ok(DataType::Timestamptz),
+                    },
                     "__pg_op" => {
                         let op_name = match args.first() {
                             Some(LogicalExpr::Literal(crate::Value::String(s))) => s.as_str(),
@@ -309,8 +306,8 @@ impl TypeInference for LogicalExpr {
                         };
                         let lhs_ty = args.get(1).and_then(|a| a.infer_type(schema).ok());
                         match op_name {
-                            "^@" | "-|-" | "&<" | "&>" | "<<=" | ">>=" | "@?" | "<<|" | ">>|" | "|>>" | "<^"
-                            | ">^" | "&<|" | "|>&" => Ok(DataType::Boolean),
+                            "^@" | "-|-" | "&<" | "&>" | "<<=" | ">>=" | "@?" | "<<|" | ">>|" | "|>>" | "<^" | ">^"
+                            | "&<|" | "|>&" => Ok(DataType::Boolean),
                             "#-" | "?-" => Ok(DataType::Jsonb),
                             "@-@" => Ok(DataType::Float8),
                             "##" => Ok(DataType::Point),
@@ -349,8 +346,7 @@ impl TypeInference for LogicalExpr {
                     }
 
                     _ => {
-                        let arg_types: Vec<Option<DataType>> =
-                            args.iter().map(|a| a.infer_type(schema).ok()).collect();
+                        let arg_types: Vec<Option<DataType>> = args.iter().map(|a| a.infer_type(schema).ok()).collect();
                         Ok(
                             crate::sql::procedural::srf::user_scalar_function_return_type_for_args(fun, &arg_types)
                                 .unwrap_or(DataType::Text),

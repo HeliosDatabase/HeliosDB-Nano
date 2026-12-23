@@ -1236,42 +1236,42 @@ impl<'a> Planner<'a> {
     }
 
     fn parse_wave3_pg_data_type_inner(upper_name: &str) -> Option<DataType> {
-    let bare = upper_name
-        .trim()
-        .strip_prefix("PG_CATALOG.")
-        .unwrap_or(upper_name.trim());
-    let unquoted = bare.trim_matches('"');
-    match unquoted {
-        "JSONPATH" => Some(DataType::Jsonpath),
-        "INT4RANGE" => Some(DataType::Int4Range),
-        "INT8RANGE" => Some(DataType::Int8Range),
-        "NUMRANGE" => Some(DataType::NumRange),
-        "TSRANGE" => Some(DataType::TsRange),
-        "TSTZRANGE" => Some(DataType::TstzRange),
-        "DATERANGE" => Some(DataType::DateRange),
-        "INT4MULTIRANGE" => Some(DataType::Int4Multirange),
-        "INT8MULTIRANGE" => Some(DataType::Int8Multirange),
-        "NUMMULTIRANGE" => Some(DataType::NumMultirange),
-        "TSMULTIRANGE" => Some(DataType::TsMultirange),
-        "TSTZMULTIRANGE" => Some(DataType::TstzMultirange),
-        "DATEMULTIRANGE" => Some(DataType::DateMultirange),
-        "INET" => Some(DataType::Inet),
-        "CIDR" => Some(DataType::Cidr),
-        "MACADDR" => Some(DataType::Macaddr),
-        "MACADDR8" => Some(DataType::Macaddr8),
-        "POINT" => Some(DataType::Point),
-        "LINE" => Some(DataType::Line),
-        "LSEG" => Some(DataType::Lseg),
-        "BOX" => Some(DataType::Box2D),
-        "PATH" => Some(DataType::GeoPath),
-        "POLYGON" => Some(DataType::Polygon),
-        "CIRCLE" => Some(DataType::Circle),
-        "OID" => Some(DataType::Oid),
-        "MONEY" => Some(DataType::Money),
-        "PG_LSN" => Some(DataType::PgLsn),
-        _ => None,
+        let bare = upper_name
+            .trim()
+            .strip_prefix("PG_CATALOG.")
+            .unwrap_or(upper_name.trim());
+        let unquoted = bare.trim_matches('"');
+        match unquoted {
+            "JSONPATH" => Some(DataType::Jsonpath),
+            "INT4RANGE" => Some(DataType::Int4Range),
+            "INT8RANGE" => Some(DataType::Int8Range),
+            "NUMRANGE" => Some(DataType::NumRange),
+            "TSRANGE" => Some(DataType::TsRange),
+            "TSTZRANGE" => Some(DataType::TstzRange),
+            "DATERANGE" => Some(DataType::DateRange),
+            "INT4MULTIRANGE" => Some(DataType::Int4Multirange),
+            "INT8MULTIRANGE" => Some(DataType::Int8Multirange),
+            "NUMMULTIRANGE" => Some(DataType::NumMultirange),
+            "TSMULTIRANGE" => Some(DataType::TsMultirange),
+            "TSTZMULTIRANGE" => Some(DataType::TstzMultirange),
+            "DATEMULTIRANGE" => Some(DataType::DateMultirange),
+            "INET" => Some(DataType::Inet),
+            "CIDR" => Some(DataType::Cidr),
+            "MACADDR" => Some(DataType::Macaddr),
+            "MACADDR8" => Some(DataType::Macaddr8),
+            "POINT" => Some(DataType::Point),
+            "LINE" => Some(DataType::Line),
+            "LSEG" => Some(DataType::Lseg),
+            "BOX" => Some(DataType::Box2D),
+            "PATH" => Some(DataType::GeoPath),
+            "POLYGON" => Some(DataType::Polygon),
+            "CIRCLE" => Some(DataType::Circle),
+            "OID" => Some(DataType::Oid),
+            "MONEY" => Some(DataType::Money),
+            "PG_LSN" => Some(DataType::PgLsn),
+            _ => None,
+        }
     }
-}
 
     /// Normalise a single identifier per the PostgreSQL rule:
     ///   - unquoted identifier → lower-cased (`Foo` → `foo`)
@@ -2745,9 +2745,7 @@ impl<'a> Planner<'a> {
             }
             Statement::Execute { name, parameters, .. } => {
                 let name_str = name.to_string();
-                if let Some(decoded) =
-                    super::pg_frontend::stmt::decode_marker_statement(&name_str, &parameters)
-                {
+                if let Some(decoded) = super::pg_frontend::stmt::decode_marker_statement(&name_str, &parameters) {
                     let pg_plan = decoded.map_err(Error::sql_parse)?;
                     return self.plan_pg_utility_ddl(pg_plan);
                 }
@@ -4818,9 +4816,16 @@ impl<'a> Planner<'a> {
                         }
                         pos_idx += 1;
                     }
-                    FunctionArg::Named { name, arg: arg_expr, operator } => {
+                    FunctionArg::Named {
+                        name,
+                        arg: arg_expr,
+                        operator,
+                    } => {
                         seen_named = true;
-                        if !matches!(operator, FunctionArgOperator::RightArrow | FunctionArgOperator::Assignment) {
+                        if !matches!(
+                            operator,
+                            FunctionArgOperator::RightArrow | FunctionArgOperator::Assignment
+                        ) {
                             return Err(Error::sql_state(
                                 "42601",
                                 format!("{bare}(): unsupported named-argument operator '{operator}'"),
@@ -4841,9 +4846,16 @@ impl<'a> Planner<'a> {
                             *slot = Some(expr);
                         }
                     }
-                    FunctionArg::ExprNamed { name, arg: arg_expr, operator } => {
+                    FunctionArg::ExprNamed {
+                        name,
+                        arg: arg_expr,
+                        operator,
+                    } => {
                         seen_named = true;
-                        if !matches!(operator, FunctionArgOperator::RightArrow | FunctionArgOperator::Assignment) {
+                        if !matches!(
+                            operator,
+                            FunctionArgOperator::RightArrow | FunctionArgOperator::Assignment
+                        ) {
                             return Err(Error::sql_state(
                                 "42601",
                                 format!("{bare}(): unsupported named-argument operator '{operator}'"),
@@ -4900,12 +4912,9 @@ impl<'a> Planner<'a> {
         }
 
         if let Some((stored_fn, _)) = super::procedural::srf::lookup_user_function(bare_public) {
-            return super::procedural::srf::resolve_routine_call_args(
-                bare_public,
-                &stored_fn.params,
-                raw_args,
-                |e| self.expr_to_logical(e),
-            );
+            return super::procedural::srf::resolve_routine_call_args(bare_public, &stored_fn.params, raw_args, |e| {
+                self.expr_to_logical(e)
+            });
         }
 
         Err(Error::sql_state(
@@ -4929,32 +4938,38 @@ impl<'a> Planner<'a> {
             })
     }
 
-    fn builtin_named_param_spec(bare_lower: &str) -> Option<&'static [(&'static [&'static str], Option<fn() -> LogicalExpr>)]> {
-        fn lit_true() -> LogicalExpr { LogicalExpr::Literal(Value::Boolean(true)) }
-        fn lit_false() -> LogicalExpr { LogicalExpr::Literal(Value::Boolean(false)) }
-        fn lit_zero() -> LogicalExpr { LogicalExpr::Literal(Value::Int4(0)) }
-        fn lit_one() -> LogicalExpr { LogicalExpr::Literal(Value::Int4(1)) }
-        fn lit_empty() -> LogicalExpr { LogicalExpr::Literal(Value::String(String::new())) }
-        fn lit_json_empty() -> LogicalExpr { LogicalExpr::Literal(Value::Json("{}".to_string())) }
+    fn builtin_named_param_spec(
+        bare_lower: &str,
+    ) -> Option<&'static [(&'static [&'static str], Option<fn() -> LogicalExpr>)]> {
+        fn lit_true() -> LogicalExpr {
+            LogicalExpr::Literal(Value::Boolean(true))
+        }
+        fn lit_false() -> LogicalExpr {
+            LogicalExpr::Literal(Value::Boolean(false))
+        }
+        fn lit_zero() -> LogicalExpr {
+            LogicalExpr::Literal(Value::Int4(0))
+        }
+        fn lit_one() -> LogicalExpr {
+            LogicalExpr::Literal(Value::Int4(1))
+        }
+        fn lit_empty() -> LogicalExpr {
+            LogicalExpr::Literal(Value::String(String::new()))
+        }
+        fn lit_json_empty() -> LogicalExpr {
+            LogicalExpr::Literal(Value::Json("{}".to_string()))
+        }
 
         static PARSE_IDENT: &[(&[&str], Option<fn() -> LogicalExpr>)] = &[
             (&["qualified_identifier", "str", "ident"], None),
             (&["strict"], Some(lit_true)),
         ];
-        static PG_INPUT_VALID: &[(&[&str], Option<fn() -> LogicalExpr>)] = &[
-            (&["str", "source", "input"], None),
-            (&["type_name", "type"], None),
-        ];
-        static MAKE_DATE: &[(&[&str], Option<fn() -> LogicalExpr>)] = &[
-            (&["year"], None),
-            (&["month"], None),
-            (&["day"], None),
-        ];
-        static MAKE_TIME: &[(&[&str], Option<fn() -> LogicalExpr>)] = &[
-            (&["hour"], None),
-            (&["min"], None),
-            (&["sec"], None),
-        ];
+        static PG_INPUT_VALID: &[(&[&str], Option<fn() -> LogicalExpr>)] =
+            &[(&["str", "source", "input"], None), (&["type_name", "type"], None)];
+        static MAKE_DATE: &[(&[&str], Option<fn() -> LogicalExpr>)] =
+            &[(&["year"], None), (&["month"], None), (&["day"], None)];
+        static MAKE_TIME: &[(&[&str], Option<fn() -> LogicalExpr>)] =
+            &[(&["hour"], None), (&["min"], None), (&["sec"], None)];
         static MAKE_TS: &[(&[&str], Option<fn() -> LogicalExpr>)] = &[
             (&["year"], None),
             (&["month"], None),
@@ -5003,10 +5018,8 @@ impl<'a> Planner<'a> {
             (&["high", "b2"], None),
             (&["count"], None),
         ];
-        static STRING_AGG: &[(&[&str], Option<fn() -> LogicalExpr>)] = &[
-            (&["val", "value"], None),
-            (&["delimiter", "sep", "separator"], None),
-        ];
+        static STRING_AGG: &[(&[&str], Option<fn() -> LogicalExpr>)] =
+            &[(&["val", "value"], None), (&["delimiter", "sep", "separator"], None)];
         match bare_lower {
             "parse_ident" => Some(PARSE_IDENT),
             "pg_input_is_valid" | "pg_input_error_info" => Some(PG_INPUT_VALID),
@@ -5014,7 +5027,10 @@ impl<'a> Planner<'a> {
             "make_time" => Some(MAKE_TIME),
             "make_timestamp" => Some(MAKE_TS),
             "set_config" => Some(SET_CONFIG),
-            "jsonb_path_exists" | "jsonb_path_match" | "jsonb_path_query" | "jsonb_path_query_array"
+            "jsonb_path_exists"
+            | "jsonb_path_match"
+            | "jsonb_path_query"
+            | "jsonb_path_query_array"
             | "jsonb_path_query_first" => Some(JSONPATH_FN),
             "regexp_count" => Some(REGEXP_COUNT),
             "regexp_substr" => Some(REGEXP_SUBSTR),
@@ -5998,13 +6014,27 @@ impl<'a> Planner<'a> {
             | SqlDataType::TinyText
             | SqlDataType::MediumText
             | SqlDataType::LongText => "text".to_string(),
-            SqlDataType::Varchar(_) | SqlDataType::CharacterVarying(_) | SqlDataType::CharVarying(_) | SqlDataType::Nvarchar(_) => "varchar".to_string(),
+            SqlDataType::Varchar(_)
+            | SqlDataType::CharacterVarying(_)
+            | SqlDataType::CharVarying(_)
+            | SqlDataType::Nvarchar(_) => "varchar".to_string(),
             SqlDataType::Char(_) | SqlDataType::Character(_) => "bpchar".to_string(),
-            SqlDataType::Bytea | SqlDataType::Blob(_) | SqlDataType::TinyBlob | SqlDataType::MediumBlob | SqlDataType::LongBlob | SqlDataType::Binary(_) | SqlDataType::Varbinary(_) => "bytea".to_string(),
+            SqlDataType::Bytea
+            | SqlDataType::Blob(_)
+            | SqlDataType::TinyBlob
+            | SqlDataType::MediumBlob
+            | SqlDataType::LongBlob
+            | SqlDataType::Binary(_)
+            | SqlDataType::Varbinary(_) => "bytea".to_string(),
             SqlDataType::Date => "date".to_string(),
-            SqlDataType::Time(_, sqlparser::ast::TimezoneInfo::Tz | sqlparser::ast::TimezoneInfo::WithTimeZone) => "timetz".to_string(),
+            SqlDataType::Time(_, sqlparser::ast::TimezoneInfo::Tz | sqlparser::ast::TimezoneInfo::WithTimeZone) => {
+                "timetz".to_string()
+            }
             SqlDataType::Time(_, _) => "time".to_string(),
-            SqlDataType::Timestamp(_, sqlparser::ast::TimezoneInfo::Tz | sqlparser::ast::TimezoneInfo::WithTimeZone) => "timestamptz".to_string(),
+            SqlDataType::Timestamp(
+                _,
+                sqlparser::ast::TimezoneInfo::Tz | sqlparser::ast::TimezoneInfo::WithTimeZone,
+            ) => "timestamptz".to_string(),
             SqlDataType::Timestamp(_, _) | SqlDataType::Datetime(_) => "timestamp".to_string(),
             SqlDataType::Interval => "interval".to_string(),
             SqlDataType::Uuid => "uuid".to_string(),
@@ -6074,7 +6104,9 @@ impl<'a> Planner<'a> {
                 format!("{} {} {}", left_name, op, right_name)
             }
             // Cast: preserve column/function names (FigureColnameInternal), else PG cast typname
-            Expr::Cast { expr: inner, data_type, .. } => {
+            Expr::Cast {
+                expr: inner, data_type, ..
+            } => {
                 if Self::cast_preserves_inner_name(inner) {
                     self.extract_expr_alias(inner, index)
                 } else {
@@ -7577,9 +7609,7 @@ impl<'a> Planner<'a> {
                             None
                         }
                     }
-                    SqlBinaryOp::Custom(op_str)
-                        if !matches!(op_str.as_str(), "<->" | "<=>" | "<#>") =>
-                    {
+                    SqlBinaryOp::Custom(op_str) if !matches!(op_str.as_str(), "<->" | "<=>" | "<#>") => {
                         Some(op_str.as_str())
                     }
                     _ => None,
@@ -7657,10 +7687,7 @@ impl<'a> Planner<'a> {
                     SqlUnaryOp::PGBitwiseNot => {
                         return Ok(LogicalExpr::ScalarFunction {
                             fun: "__pg_unary_op".to_string(),
-                            args: vec![
-                                LogicalExpr::Literal(Value::String("~".to_string())),
-                                logical_expr,
-                            ],
+                            args: vec![LogicalExpr::Literal(Value::String("~".to_string())), logical_expr],
                         });
                     }
                     _ => {}
@@ -7926,9 +7953,9 @@ impl<'a> Planner<'a> {
                             .args
                             .iter()
                             .map(|arg| match arg {
-                                sqlparser::ast::FunctionArg::Unnamed(
-                                    sqlparser::ast::FunctionArgExpr::Expr(expr),
-                                ) => self.expr_to_logical(expr),
+                                sqlparser::ast::FunctionArg::Unnamed(sqlparser::ast::FunctionArgExpr::Expr(expr)) => {
+                                    self.expr_to_logical(expr)
+                                }
                                 _ => Err(Error::query_execution("Complex ROW() argument not supported")),
                             })
                             .collect::<Result<Vec<_>>>()?,
@@ -8342,7 +8369,8 @@ impl<'a> Planner<'a> {
             // Lower to a CAST so the evaluator's existing coercion
             // machinery handles the parse.
             Expr::TypedString { data_type, value } => {
-                if matches!(data_type, sqlparser::ast::DataType::Custom(name, mods) if mods.is_empty() && name.to_string().trim().strip_prefix("pg_catalog.").unwrap_or(name.to_string().trim()) == "\"char\"") {
+                if matches!(data_type, sqlparser::ast::DataType::Custom(name, mods) if mods.is_empty() && name.to_string().trim().strip_prefix("pg_catalog.").unwrap_or(name.to_string().trim()) == "\"char\"")
+                {
                     return Ok(LogicalExpr::ScalarFunction {
                         fun: "__pg_internal_char".to_string(),
                         args: vec![LogicalExpr::Literal(Value::String(value.clone()))],
@@ -8353,7 +8381,9 @@ impl<'a> Planner<'a> {
                     expr: Box::new(LogicalExpr::Literal(Value::String(value.clone()))),
                     data_type: dt,
                 };
-                if let Some(wrapped) = self.wrap_domain_cast_if_registered(data_type, LogicalExpr::Literal(Value::String(value.clone())))? {
+                if let Some(wrapped) =
+                    self.wrap_domain_cast_if_registered(data_type, LogicalExpr::Literal(Value::String(value.clone())))?
+                {
                     return Ok(wrapped);
                 }
                 Ok(base_cast)
@@ -8428,10 +8458,7 @@ impl<'a> Planner<'a> {
             }),
             Expr::AtTimeZone { timestamp, time_zone } => Ok(LogicalExpr::ScalarFunction {
                 fun: "__pg_at_time_zone".to_string(),
-                args: vec![
-                    self.expr_to_logical(timestamp)?,
-                    self.expr_to_logical(time_zone)?,
-                ],
+                args: vec![self.expr_to_logical(timestamp)?, self.expr_to_logical(time_zone)?],
             }),
             Expr::Overlay {
                 expr,
@@ -8576,9 +8603,9 @@ impl<'a> Planner<'a> {
                         }
                         None
                     }
-                    Expr::Array(sqlparser::ast::Array { elem, .. }) => {
-                        elem.first().and_then(|first| self.infer_composite_fields_of_expr(first))
-                    }
+                    Expr::Array(sqlparser::ast::Array { elem, .. }) => elem
+                        .first()
+                        .and_then(|first| self.infer_composite_fields_of_expr(first)),
                     Expr::Identifier(_) | Expr::CompoundIdentifier(_) => self.resolve_scoped_column_composite_type(cur),
                     Expr::Function(f) => {
                         let fname = Self::normalize_object_name(&f.name);
@@ -9089,7 +9116,8 @@ impl<'a> Planner<'a> {
                                 .collect(),
                             negated: false,
                         };
-                        let check_name = format!("__hdb_enum_check__{}__{}", lookup_name.to_ascii_lowercase(), col_name);
+                        let check_name =
+                            format!("__hdb_enum_check__{}__{}", lookup_name.to_ascii_lowercase(), col_name);
                         constraints.push(TableConstraint::Check {
                             name: Some(check_name),
                             expression,
@@ -10133,7 +10161,7 @@ impl<'a> Planner<'a> {
             }
             SqlDataType::BigInt(_) | SqlDataType::Int8(_) | SqlDataType::Int64 => Ok(DataType::Int8),
             SqlDataType::Real | SqlDataType::Float32 => Ok(DataType::Float4), // REAL is Float4 in PostgreSQL
-            SqlDataType::Float(_) => Ok(DataType::Float8), // FLOAT(n) defaults to Float8
+            SqlDataType::Float(_) => Ok(DataType::Float8),                    // FLOAT(n) defaults to Float8
             SqlDataType::Float4 => Ok(DataType::Float4),
             SqlDataType::Float8 | SqlDataType::Float64 | SqlDataType::Double | SqlDataType::DoublePrecision => {
                 Ok(DataType::Float8)
@@ -10385,7 +10413,9 @@ impl<'a> Planner<'a> {
         loop {
             match expr {
                 Expr::Nested(inner) => expr = inner,
-                Expr::Cast { expr: inner, data_type, .. } if Self::is_regclass_sql_type(data_type) => {
+                Expr::Cast {
+                    expr: inner, data_type, ..
+                } if Self::is_regclass_sql_type(data_type) => {
                     return Some(inner);
                 }
                 _ => return None,
@@ -11775,10 +11805,7 @@ impl Planner<'_> {
                         _ => {}
                     }
                 }
-                if let Pg::AlterTablePg {
-                    standard_alter_sql, ..
-                } = &mut pg_plan
-                {
+                if let Pg::AlterTablePg { standard_alter_sql, .. } = &mut pg_plan {
                     if let Some(std_sql) = standard_alter_sql.take() {
                         let stmt = super::Parser::new().parse_one(&std_sql)?;
                         let std_plan = self.statement_to_plan(stmt)?;
@@ -11841,10 +11868,7 @@ impl Planner<'_> {
             let check_logical = substitute_domain_value_expr(check_logical, "value");
             let json = serde_json::to_string(&check_logical)
                 .map_err(|e| Error::storage(format!("Domain check serialize error: {e}")))?;
-            let cname = check
-                .name
-                .clone()
-                .unwrap_or_else(|| format!("check_{}", idx + 1));
+            let cname = check.name.clone().unwrap_or_else(|| format!("check_{}", idx + 1));
             args.push(LogicalExpr::Literal(Value::String(json)));
             args.push(LogicalExpr::Literal(Value::String(cname)));
         }

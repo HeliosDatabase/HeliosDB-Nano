@@ -460,10 +460,12 @@ impl PgScalar {
                 crate::sql::json_sql_std::validate_jsonpath_syntax(text)?;
                 Ok(PgScalar::Jsonpath(text.to_string()))
             }
-            DataType::Int4Range => parse_discrete_range(text, parse_i32_str, |v| v.checked_add(1))
-                .map(PgScalar::Int4Range),
-            DataType::Int8Range => parse_discrete_range(text, parse_i64_str, |v| v.checked_add(1))
-                .map(PgScalar::Int8Range),
+            DataType::Int4Range => {
+                parse_discrete_range(text, parse_i32_str, |v| v.checked_add(1)).map(PgScalar::Int4Range)
+            }
+            DataType::Int8Range => {
+                parse_discrete_range(text, parse_i64_str, |v| v.checked_add(1)).map(PgScalar::Int8Range)
+            }
             DataType::NumRange => parse_continuous_range(text, |s| {
                 s.parse::<Decimal>()
                     .map(PgNum)
@@ -472,16 +474,17 @@ impl PgScalar {
             .map(PgScalar::NumRange),
             DataType::TsRange => parse_continuous_range(text, parse_ts_micros).map(PgScalar::TsRange),
             DataType::TstzRange => parse_continuous_range(text, parse_tstz_micros).map(PgScalar::TstzRange),
-            DataType::DateRange => parse_discrete_range(text, parse_date_days, |d| d.checked_add(1))
-                .map(PgScalar::DateRange),
-            DataType::Int4Multirange => {
-                parse_multirange(text, |item| parse_discrete_range(item, parse_i32_str, |v| v.checked_add(1)))
-                    .map(PgScalar::Int4Multirange)
+            DataType::DateRange => {
+                parse_discrete_range(text, parse_date_days, |d| d.checked_add(1)).map(PgScalar::DateRange)
             }
-            DataType::Int8Multirange => {
-                parse_multirange(text, |item| parse_discrete_range(item, parse_i64_str, |v| v.checked_add(1)))
-                    .map(PgScalar::Int8Multirange)
-            }
+            DataType::Int4Multirange => parse_multirange(text, |item| {
+                parse_discrete_range(item, parse_i32_str, |v| v.checked_add(1))
+            })
+            .map(PgScalar::Int4Multirange),
+            DataType::Int8Multirange => parse_multirange(text, |item| {
+                parse_discrete_range(item, parse_i64_str, |v| v.checked_add(1))
+            })
+            .map(PgScalar::Int8Multirange),
             DataType::NumMultirange => parse_multirange(text, |item| {
                 parse_continuous_range(item, |s| {
                     s.parse::<Decimal>()
@@ -491,17 +494,14 @@ impl PgScalar {
             })
             .map(PgScalar::NumMultirange),
             DataType::TsMultirange => {
-                parse_multirange(text, |item| parse_continuous_range(item, parse_ts_micros))
-                    .map(PgScalar::TsMultirange)
+                parse_multirange(text, |item| parse_continuous_range(item, parse_ts_micros)).map(PgScalar::TsMultirange)
             }
-            DataType::TstzMultirange => {
-                parse_multirange(text, |item| parse_continuous_range(item, parse_tstz_micros))
-                    .map(PgScalar::TstzMultirange)
-            }
-            DataType::DateMultirange => {
-                parse_multirange(text, |item| parse_discrete_range(item, parse_date_days, |d| d.checked_add(1)))
-                    .map(PgScalar::DateMultirange)
-            }
+            DataType::TstzMultirange => parse_multirange(text, |item| parse_continuous_range(item, parse_tstz_micros))
+                .map(PgScalar::TstzMultirange),
+            DataType::DateMultirange => parse_multirange(text, |item| {
+                parse_discrete_range(item, parse_date_days, |d| d.checked_add(1))
+            })
+            .map(PgScalar::DateMultirange),
             DataType::Inet => PgInet::parse(text, false).map(PgScalar::Inet),
             DataType::Cidr => PgInet::parse(text, true).map(PgScalar::Cidr),
             DataType::Macaddr => parse_macaddr(text).map(PgScalar::Macaddr),
@@ -556,8 +556,9 @@ impl PgScalar {
             (PgScalar::Int4Range(a), PgScalar::Int4Range(b)) => Ok(cmp_range(a, b)),
             (PgScalar::Int8Range(a), PgScalar::Int8Range(b)) => Ok(cmp_range(a, b)),
             (PgScalar::NumRange(a), PgScalar::NumRange(b)) => Ok(cmp_range_with(a, b, |x, y| x.0.cmp(&y.0))),
-            (PgScalar::TsRange(a), PgScalar::TsRange(b))
-            | (PgScalar::TstzRange(a), PgScalar::TstzRange(b)) => Ok(cmp_range(a, b)),
+            (PgScalar::TsRange(a), PgScalar::TsRange(b)) | (PgScalar::TstzRange(a), PgScalar::TstzRange(b)) => {
+                Ok(cmp_range(a, b))
+            }
             (PgScalar::DateRange(a), PgScalar::DateRange(b)) => Ok(cmp_range(a, b)),
             (PgScalar::Int4Multirange(a), PgScalar::Int4Multirange(b)) => Ok(cmp_slice_range(a, b, cmp_range)),
             (PgScalar::Int8Multirange(a), PgScalar::Int8Multirange(b)) => Ok(cmp_slice_range(a, b, cmp_range)),
@@ -578,13 +579,11 @@ impl PgScalar {
                     .unwrap_or(Ordering::Equal)
                     .then_with(|| cmp_point(*ca, *cb)))
             }
-            (PgScalar::Box2D(ha, la), PgScalar::Box2D(hb, lb)) => {
-                Ok(area_box(*ha, *la)
-                    .partial_cmp(&area_box(*hb, *lb))
-                    .unwrap_or(Ordering::Equal)
-                    .then_with(|| cmp_point(*ha, *hb))
-                    .then_with(|| cmp_point(*la, *lb)))
-            }
+            (PgScalar::Box2D(ha, la), PgScalar::Box2D(hb, lb)) => Ok(area_box(*ha, *la)
+                .partial_cmp(&area_box(*hb, *lb))
+                .unwrap_or(Ordering::Equal)
+                .then_with(|| cmp_point(*ha, *hb))
+                .then_with(|| cmp_point(*la, *lb))),
             _ => Ok(self.to_pg_text().cmp(&other.to_pg_text())),
         }
     }
@@ -604,9 +603,7 @@ pub fn cast_pg_scalar(val: &Value, target: &DataType) -> Result<Option<Value>> {
             return Ok(None);
         };
         return match target {
-            DataType::Text | DataType::Varchar(_) | DataType::Char(_) => {
-                Ok(Some(Value::String(sc.0.to_pg_text())))
-            }
+            DataType::Text | DataType::Varchar(_) | DataType::Char(_) => Ok(Some(Value::String(sc.0.to_pg_text()))),
             DataType::Int4 => match sc.0.as_ref() {
                 PgScalar::Oid(n) => i32::try_from(*n)
                     .map(|v| Some(Value::Int4(v)))
@@ -640,69 +637,103 @@ pub fn cast_pg_scalar(val: &Value, target: &DataType) -> Result<Option<Value>> {
     match val {
         Value::PgScalar(sc) if &sc.0.data_type() == target => Ok(Some(Value::PgScalar(sc.clone()))),
         Value::PgScalar(sc) => match (sc.0.as_ref(), target) {
-            (PgScalar::Inet(ip), DataType::Cidr) => Ok(Some(Value::PgScalar(SharedPgScalar::new(PgScalar::Cidr(
-                PgInet {
+            (PgScalar::Inet(ip), DataType::Cidr) => {
+                Ok(Some(Value::PgScalar(SharedPgScalar::new(PgScalar::Cidr(PgInet {
                     addr: ip.network_addr(),
                     prefix: ip.prefix,
                     is_cidr: true,
-                },
-            ))))),
-            (PgScalar::Cidr(ip), DataType::Inet) => Ok(Some(Value::PgScalar(SharedPgScalar::new(PgScalar::Inet(
-                PgInet {
+                })))))
+            }
+            (PgScalar::Cidr(ip), DataType::Inet) => {
+                Ok(Some(Value::PgScalar(SharedPgScalar::new(PgScalar::Inet(PgInet {
                     addr: ip.addr,
                     prefix: ip.prefix,
                     is_cidr: false,
-                },
-            ))))),
+                })))))
+            }
             (PgScalar::Macaddr(b), DataType::Macaddr8) => {
                 Ok(Some(Value::PgScalar(SharedPgScalar::new(PgScalar::Macaddr8([
                     b[0], b[1], b[2], 0xff, 0xfe, b[3], b[4], b[5],
                 ])))))
             }
             (PgScalar::Int4Range(r), DataType::Int4Multirange) => {
-                let items = if matches!(r, PgRange::Empty) { vec![] } else { vec![r.clone()] };
-                Ok(Some(Value::PgScalar(SharedPgScalar::new(PgScalar::Int4Multirange(items)))))
+                let items = if matches!(r, PgRange::Empty) {
+                    vec![]
+                } else {
+                    vec![r.clone()]
+                };
+                Ok(Some(Value::PgScalar(SharedPgScalar::new(PgScalar::Int4Multirange(
+                    items,
+                )))))
             }
             (PgScalar::Int8Range(r), DataType::Int8Multirange) => {
-                let items = if matches!(r, PgRange::Empty) { vec![] } else { vec![r.clone()] };
-                Ok(Some(Value::PgScalar(SharedPgScalar::new(PgScalar::Int8Multirange(items)))))
+                let items = if matches!(r, PgRange::Empty) {
+                    vec![]
+                } else {
+                    vec![r.clone()]
+                };
+                Ok(Some(Value::PgScalar(SharedPgScalar::new(PgScalar::Int8Multirange(
+                    items,
+                )))))
             }
             (PgScalar::NumRange(r), DataType::NumMultirange) => {
-                let items = if matches!(r, PgRange::Empty) { vec![] } else { vec![r.clone()] };
-                Ok(Some(Value::PgScalar(SharedPgScalar::new(PgScalar::NumMultirange(items)))))
+                let items = if matches!(r, PgRange::Empty) {
+                    vec![]
+                } else {
+                    vec![r.clone()]
+                };
+                Ok(Some(Value::PgScalar(SharedPgScalar::new(PgScalar::NumMultirange(
+                    items,
+                )))))
             }
             (PgScalar::DateRange(r), DataType::DateMultirange) => {
-                let items = if matches!(r, PgRange::Empty) { vec![] } else { vec![r.clone()] };
-                Ok(Some(Value::PgScalar(SharedPgScalar::new(PgScalar::DateMultirange(items)))))
+                let items = if matches!(r, PgRange::Empty) {
+                    vec![]
+                } else {
+                    vec![r.clone()]
+                };
+                Ok(Some(Value::PgScalar(SharedPgScalar::new(PgScalar::DateMultirange(
+                    items,
+                )))))
             }
             (PgScalar::TsRange(r), DataType::TsMultirange) => {
-                let items = if matches!(r, PgRange::Empty) { vec![] } else { vec![r.clone()] };
-                Ok(Some(Value::PgScalar(SharedPgScalar::new(PgScalar::TsMultirange(items)))))
+                let items = if matches!(r, PgRange::Empty) {
+                    vec![]
+                } else {
+                    vec![r.clone()]
+                };
+                Ok(Some(Value::PgScalar(SharedPgScalar::new(PgScalar::TsMultirange(
+                    items,
+                )))))
             }
             (PgScalar::TstzRange(r), DataType::TstzMultirange) => {
-                let items = if matches!(r, PgRange::Empty) { vec![] } else { vec![r.clone()] };
-                Ok(Some(Value::PgScalar(SharedPgScalar::new(PgScalar::TstzMultirange(items)))))
+                let items = if matches!(r, PgRange::Empty) {
+                    vec![]
+                } else {
+                    vec![r.clone()]
+                };
+                Ok(Some(Value::PgScalar(SharedPgScalar::new(PgScalar::TstzMultirange(
+                    items,
+                )))))
             }
             _ => PgScalar::parse_for_data_type(target, &sc.0.to_pg_text())
                 .map(|parsed| Some(Value::PgScalar(SharedPgScalar::new(parsed)))),
         },
-        Value::String(s) => PgScalar::parse_for_data_type(target, s)
-            .map(|parsed| Some(Value::PgScalar(SharedPgScalar::new(parsed)))),
+        Value::String(s) => {
+            PgScalar::parse_for_data_type(target, s).map(|parsed| Some(Value::PgScalar(SharedPgScalar::new(parsed))))
+        }
         Value::Int2(n) => cast_integer_to_pg_scalar(i64::from(*n), target),
         Value::Int4(n) => cast_integer_to_pg_scalar(i64::from(*n), target),
         Value::Int8(n) => cast_integer_to_pg_scalar(*n, target),
-        Value::Float4(f) if *target == DataType::Money => {
-            Ok(Some(Value::PgScalar(SharedPgScalar::new(PgScalar::Money(
-                (f64::from(*f) * 100.0).round() as i64,
-            )))))
+        Value::Float4(f) if *target == DataType::Money => Ok(Some(Value::PgScalar(SharedPgScalar::new(
+            PgScalar::Money((f64::from(*f) * 100.0).round() as i64),
+        )))),
+        Value::Float8(f) if *target == DataType::Money => Ok(Some(Value::PgScalar(SharedPgScalar::new(
+            PgScalar::Money((*f * 100.0).round() as i64),
+        )))),
+        Value::Numeric(s) => {
+            PgScalar::parse_for_data_type(target, s).map(|parsed| Some(Value::PgScalar(SharedPgScalar::new(parsed))))
         }
-        Value::Float8(f) if *target == DataType::Money => {
-            Ok(Some(Value::PgScalar(SharedPgScalar::new(PgScalar::Money(
-                (*f * 100.0).round() as i64,
-            )))))
-        }
-        Value::Numeric(s) => PgScalar::parse_for_data_type(target, s)
-            .map(|parsed| Some(Value::PgScalar(SharedPgScalar::new(parsed)))),
         other => Err(Error::sql_state(
             "42846",
             format!("cannot cast type {} to {}", other.data_type(), target),
@@ -723,10 +754,7 @@ fn cast_integer_to_pg_scalar(n: i64, target: &DataType) -> Result<Option<Value>>
         DataType::PgLsn => u64::try_from(n)
             .map(|u| Some(Value::PgScalar(SharedPgScalar::new(PgScalar::PgLsn(u)))))
             .map_err(|_| Error::sql_state("22003", "pg_lsn out of range")),
-        _ => Err(Error::sql_state(
-            "42846",
-            format!("cannot cast integer to {}", target),
-        )),
+        _ => Err(Error::sql_state("42846", format!("cannot cast integer to {}", target))),
     }
 }
 
@@ -856,14 +884,10 @@ pub fn eval_custom_op(op: &str, lhs: &Value, rhs: &Value) -> Result<Option<Value
             Ok(Some(res))
         }
         // Range overlaps / ordering / adjacent
-        ("&&" | "<<" | ">>" | "&<" | "&>" | "-|-", Value::PgScalar(lsc), _)
-            if lsc.0.is_range_or_multirange() =>
-        {
+        ("&&" | "<<" | ">>" | "&<" | "&>" | "-|-", Value::PgScalar(lsc), _) if lsc.0.is_range_or_multirange() => {
             eval_range_rel_op(op, lsc.0.as_ref(), rhs).map(Some)
         }
-        ("&&" | "<<" | ">>" | "&<" | "&>" | "-|-", _, Value::PgScalar(rsc))
-            if rsc.0.is_range_or_multirange() =>
-        {
+        ("&&" | "<<" | ">>" | "&<" | "&>" | "-|-", _, Value::PgScalar(rsc)) if rsc.0.is_range_or_multirange() => {
             let lsc = PgScalar::parse_for_data_type(&rsc.0.data_type(), &value_unquoted_text(lhs))?;
             eval_range_rel_op(op, &lsc, rhs).map(Some)
         }
@@ -885,17 +909,17 @@ pub fn eval_distance_op(lhs: &Value, rhs: &Value) -> Result<Option<Value>> {
     let d = match (a.0.as_ref(), b.0.as_ref()) {
         (PgScalar::Point(pa), PgScalar::Point(pb)) => pa.dist(*pb),
         (PgScalar::Point(p), PgScalar::Circle { center, radius })
-        | (PgScalar::Circle { center, radius }, PgScalar::Point(p)) => {
-            (p.dist(*center) - radius.0).max(0.0)
-        }
+        | (PgScalar::Circle { center, radius }, PgScalar::Point(p)) => (p.dist(*center) - radius.0).max(0.0),
         (PgScalar::Circle { center: ca, radius: ra }, PgScalar::Circle { center: cb, radius: rb }) => {
             (ca.dist(*cb) - (ra.0 + rb.0)).max(0.0)
         }
         (PgScalar::Box2D(ha, la), PgScalar::Box2D(hb, lb)) => box_box_distance(*ha, *la, *hb, *lb),
-        (PgScalar::Point(p), PgScalar::Box2D(hi, lo))
-        | (PgScalar::Box2D(hi, lo), PgScalar::Point(p)) => point_box_distance(*p, *hi, *lo),
-        (PgScalar::Point(p), PgScalar::Lseg(a, b))
-        | (PgScalar::Lseg(a, b), PgScalar::Point(p)) => point_lseg_distance(*p, *a, *b),
+        (PgScalar::Point(p), PgScalar::Box2D(hi, lo)) | (PgScalar::Box2D(hi, lo), PgScalar::Point(p)) => {
+            point_box_distance(*p, *hi, *lo)
+        }
+        (PgScalar::Point(p), PgScalar::Lseg(a, b)) | (PgScalar::Lseg(a, b), PgScalar::Point(p)) => {
+            point_lseg_distance(*p, *a, *b)
+        }
         _ => return Ok(None),
     };
     Ok(Some(Value::Float8(d)))
@@ -915,9 +939,7 @@ pub fn eval_unary_op(op: &str, val: &Value) -> Result<Option<Value>> {
         ))))),
         ("@-@", PgScalar::Lseg(a, b)) => Ok(Some(Value::Float8(a.dist(*b)))),
         ("@-@", PgScalar::GeoPath { closed, points }) => Ok(Some(Value::Float8(path_length(*closed, points)))),
-        ("@-@", PgScalar::Circle { radius, .. }) => {
-            Ok(Some(Value::Float8(2.0 * std::f64::consts::PI * radius.0)))
-        }
+        ("@-@", PgScalar::Circle { radius, .. }) => Ok(Some(Value::Float8(2.0 * std::f64::consts::PI * radius.0))),
         ("@-@", PgScalar::Box2D(hi, lo)) => {
             let w = (hi.x.0 - lo.x.0).abs();
             let h = (hi.y.0 - lo.y.0).abs();
@@ -988,8 +1010,7 @@ pub fn eval_arith(op: char, lhs: &Value, rhs: &Value) -> Result<Option<Value>> {
                 return Ok(None);
             };
             let lsn = *lsn;
-            let delta = as_i128_opt(other)
-                .ok_or_else(|| Error::query_execution("pg_lsn + requires numeric offset"))?;
+            let delta = as_i128_opt(other).ok_or_else(|| Error::query_execution("pg_lsn + requires numeric offset"))?;
             let next = i128::from(lsn)
                 .checked_add(delta)
                 .and_then(|v| u64::try_from(v).ok())
@@ -1010,8 +1031,7 @@ pub fn eval_arith(op: char, lhs: &Value, rhs: &Value) -> Result<Option<Value>> {
                 return Ok(None);
             };
             let lsn = *lsn;
-            let delta = as_i128_opt(other)
-                .ok_or_else(|| Error::query_execution("pg_lsn - requires numeric offset"))?;
+            let delta = as_i128_opt(other).ok_or_else(|| Error::query_execution("pg_lsn - requires numeric offset"))?;
             let next = i128::from(lsn)
                 .checked_sub(delta)
                 .and_then(|v| u64::try_from(v).ok())
@@ -1043,8 +1063,7 @@ pub fn eval_arith(op: char, lhs: &Value, rhs: &Value) -> Result<Option<Value>> {
             let PgScalar::Money(c) = la.0.as_ref() else {
                 return Ok(None);
             };
-            let factor = as_f64_opt(other)
-                .ok_or_else(|| Error::query_execution("money * requires numeric factor"))?;
+            let factor = as_f64_opt(other).ok_or_else(|| Error::query_execution("money * requires numeric factor"))?;
             Ok(Some(Value::PgScalar(SharedPgScalar::new(PgScalar::Money(
                 ((*c as f64) * factor).round() as i64,
             )))))
@@ -1064,8 +1083,7 @@ pub fn eval_arith(op: char, lhs: &Value, rhs: &Value) -> Result<Option<Value>> {
             let PgScalar::Money(c) = la.0.as_ref() else {
                 return Ok(None);
             };
-            let div = as_f64_opt(other)
-                .ok_or_else(|| Error::query_execution("money / requires numeric divisor"))?;
+            let div = as_f64_opt(other).ok_or_else(|| Error::query_execution("money / requires numeric divisor"))?;
             if div == 0.0 {
                 return Err(Error::sql_state("22012", "division by zero"));
             }
@@ -1103,8 +1121,12 @@ pub fn eval_arith(op: char, lhs: &Value, rhs: &Value) -> Result<Option<Value>> {
 pub fn eval_scalar_function(fun: &str, args: &[Value]) -> Result<Option<Value>> {
     match fun {
         // Range constructors
-        "int4range" => construct_range_fn(args, |v| coerce_i32_bound(v), |v| v.checked_add(1), PgScalar::Int4Range).map(Some),
-        "int8range" => construct_range_fn(args, |v| coerce_i64_bound(v), |v| v.checked_add(1), PgScalar::Int8Range).map(Some),
+        "int4range" => {
+            construct_range_fn(args, |v| coerce_i32_bound(v), |v| v.checked_add(1), PgScalar::Int4Range).map(Some)
+        }
+        "int8range" => {
+            construct_range_fn(args, |v| coerce_i64_bound(v), |v| v.checked_add(1), PgScalar::Int8Range).map(Some)
+        }
         "numrange" => construct_continuous_range_fn(args, coerce_num_bound, PgScalar::NumRange).map(Some),
         "tsrange" => construct_continuous_range_fn(args, |v| coerce_ts_bound(v, false), PgScalar::TsRange).map(Some),
         "tstzrange" => construct_continuous_range_fn(args, |v| coerce_ts_bound(v, true), PgScalar::TstzRange).map(Some),
@@ -1126,12 +1148,36 @@ pub fn eval_scalar_function(fun: &str, args: &[Value]) -> Result<Option<Value>> 
                 return Err(Error::query_execution("multirange requires a range argument"));
             };
             let mr = match sc.0.as_ref() {
-                PgScalar::Int4Range(r) => PgScalar::Int4Multirange(if matches!(r, PgRange::Empty) { vec![] } else { vec![r.clone()] }),
-                PgScalar::Int8Range(r) => PgScalar::Int8Multirange(if matches!(r, PgRange::Empty) { vec![] } else { vec![r.clone()] }),
-                PgScalar::NumRange(r) => PgScalar::NumMultirange(if matches!(r, PgRange::Empty) { vec![] } else { vec![r.clone()] }),
-                PgScalar::TsRange(r) => PgScalar::TsMultirange(if matches!(r, PgRange::Empty) { vec![] } else { vec![r.clone()] }),
-                PgScalar::TstzRange(r) => PgScalar::TstzMultirange(if matches!(r, PgRange::Empty) { vec![] } else { vec![r.clone()] }),
-                PgScalar::DateRange(r) => PgScalar::DateMultirange(if matches!(r, PgRange::Empty) { vec![] } else { vec![r.clone()] }),
+                PgScalar::Int4Range(r) => PgScalar::Int4Multirange(if matches!(r, PgRange::Empty) {
+                    vec![]
+                } else {
+                    vec![r.clone()]
+                }),
+                PgScalar::Int8Range(r) => PgScalar::Int8Multirange(if matches!(r, PgRange::Empty) {
+                    vec![]
+                } else {
+                    vec![r.clone()]
+                }),
+                PgScalar::NumRange(r) => PgScalar::NumMultirange(if matches!(r, PgRange::Empty) {
+                    vec![]
+                } else {
+                    vec![r.clone()]
+                }),
+                PgScalar::TsRange(r) => PgScalar::TsMultirange(if matches!(r, PgRange::Empty) {
+                    vec![]
+                } else {
+                    vec![r.clone()]
+                }),
+                PgScalar::TstzRange(r) => PgScalar::TstzMultirange(if matches!(r, PgRange::Empty) {
+                    vec![]
+                } else {
+                    vec![r.clone()]
+                }),
+                PgScalar::DateRange(r) => PgScalar::DateMultirange(if matches!(r, PgRange::Empty) {
+                    vec![]
+                } else {
+                    vec![r.clone()]
+                }),
                 _ => return Err(Error::query_execution("multirange requires a range argument")),
             };
             Ok(Some(Value::PgScalar(SharedPgScalar::new(mr))))
@@ -1218,8 +1264,7 @@ pub fn eval_scalar_function(fun: &str, args: &[Value]) -> Result<Option<Value>> 
                 return Ok(Some(Value::Null));
             };
             let ip = coerce_inet(ip_arg)?;
-            let new_len = as_i128_opt(len_arg)
-                .ok_or_else(|| Error::sql_state("22P02", "invalid masklen integer"))?;
+            let new_len = as_i128_opt(len_arg).ok_or_else(|| Error::sql_state("22P02", "invalid masklen integer"))?;
             let max_bits = if matches!(ip.addr, IpAddr::V4(_)) { 32 } else { 128 };
             if !(0..=max_bits).contains(&new_len) {
                 return Err(Error::sql_state("22023", format!("invalid mask length: {new_len}")));
@@ -1255,13 +1300,13 @@ pub fn eval_scalar_function(fun: &str, args: &[Value]) -> Result<Option<Value>> 
                 PgScalar::Macaddr8(b) => Ok(Some(Value::PgScalar(SharedPgScalar::new(PgScalar::Macaddr8([
                     b[0], b[1], b[2], 0, 0, 0, 0, 0,
                 ]))))),
-                PgScalar::Inet(ip) | PgScalar::Cidr(ip) => Ok(Some(Value::PgScalar(SharedPgScalar::new(
-                    PgScalar::Inet(PgInet {
+                PgScalar::Inet(ip) | PgScalar::Cidr(ip) => {
+                    Ok(Some(Value::PgScalar(SharedPgScalar::new(PgScalar::Inet(PgInet {
                         addr: ip.network_addr(),
                         prefix: ip.prefix,
                         is_cidr: false,
-                    }),
-                )))),
+                    })))))
+                }
                 _ => Ok(None),
             }
         }
@@ -1273,12 +1318,14 @@ pub fn eval_scalar_function(fun: &str, args: &[Value]) -> Result<Option<Value>> 
             if args.iter().any(|v| matches!(v, Value::Null)) {
                 return Ok(Some(Value::Null));
             }
-            let x = args.first().and_then(as_f64_opt).ok_or_else(|| {
-                Error::query_execution("point(x, y) requires numeric coordinates")
-            })?;
-            let y = args.get(1).and_then(as_f64_opt).ok_or_else(|| {
-                Error::query_execution("point(x, y) requires numeric coordinates")
-            })?;
+            let x = args
+                .first()
+                .and_then(as_f64_opt)
+                .ok_or_else(|| Error::query_execution("point(x, y) requires numeric coordinates"))?;
+            let y = args
+                .get(1)
+                .and_then(as_f64_opt)
+                .ok_or_else(|| Error::query_execution("point(x, y) requires numeric coordinates"))?;
             Ok(Some(Value::PgScalar(SharedPgScalar::new(PgScalar::Point(
                 PgPoint::new(x, y),
             )))))
@@ -1424,22 +1471,28 @@ impl PgScalar {
             }
         }
         match self {
-            PgScalar::Int4Range(PgRange::Span { lower, .. }) => Ok(bound_val(lower).map_or(Value::Null, |v| Value::Int4(*v))),
-            PgScalar::Int8Range(PgRange::Span { lower, .. }) => Ok(bound_val(lower).map_or(Value::Null, |v| Value::Int8(*v))),
+            PgScalar::Int4Range(PgRange::Span { lower, .. }) => {
+                Ok(bound_val(lower).map_or(Value::Null, |v| Value::Int4(*v)))
+            }
+            PgScalar::Int8Range(PgRange::Span { lower, .. }) => {
+                Ok(bound_val(lower).map_or(Value::Null, |v| Value::Int8(*v)))
+            }
             PgScalar::NumRange(PgRange::Span { lower, .. }) => {
                 Ok(bound_val(lower).map_or(Value::Null, |v| Value::Numeric(v.0.normalize().to_string())))
             }
-            PgScalar::TsRange(PgRange::Span { lower, .. })
-            | PgScalar::TstzRange(PgRange::Span { lower, .. }) => {
+            PgScalar::TsRange(PgRange::Span { lower, .. }) | PgScalar::TstzRange(PgRange::Span { lower, .. }) => {
                 Ok(bound_val(lower).map_or(Value::Null, |v| Value::Timestamp(micros_to_dt(*v))))
             }
             PgScalar::DateRange(PgRange::Span { lower, .. }) => {
                 Ok(bound_val(lower).map_or(Value::Null, |v| Value::Date(days_to_date(*v))))
             }
-            PgScalar::Int4Multirange(rs) => Ok(rs.first().and_then(|r| match r {
-                PgRange::Span { lower, .. } => bound_val(lower).map(|v| Value::Int4(*v)),
-                PgRange::Empty => None,
-            }).unwrap_or(Value::Null)),
+            PgScalar::Int4Multirange(rs) => Ok(rs
+                .first()
+                .and_then(|r| match r {
+                    PgRange::Span { lower, .. } => bound_val(lower).map(|v| Value::Int4(*v)),
+                    PgRange::Empty => None,
+                })
+                .unwrap_or(Value::Null)),
             _ if self.is_range_or_multirange() => Ok(Value::Null),
             _ => Err(Error::query_execution("lower() requires a range")),
         }
@@ -1453,22 +1506,28 @@ impl PgScalar {
             }
         }
         match self {
-            PgScalar::Int4Range(PgRange::Span { upper, .. }) => Ok(bound_val(upper).map_or(Value::Null, |v| Value::Int4(*v))),
-            PgScalar::Int8Range(PgRange::Span { upper, .. }) => Ok(bound_val(upper).map_or(Value::Null, |v| Value::Int8(*v))),
+            PgScalar::Int4Range(PgRange::Span { upper, .. }) => {
+                Ok(bound_val(upper).map_or(Value::Null, |v| Value::Int4(*v)))
+            }
+            PgScalar::Int8Range(PgRange::Span { upper, .. }) => {
+                Ok(bound_val(upper).map_or(Value::Null, |v| Value::Int8(*v)))
+            }
             PgScalar::NumRange(PgRange::Span { upper, .. }) => {
                 Ok(bound_val(upper).map_or(Value::Null, |v| Value::Numeric(v.0.normalize().to_string())))
             }
-            PgScalar::TsRange(PgRange::Span { upper, .. })
-            | PgScalar::TstzRange(PgRange::Span { upper, .. }) => {
+            PgScalar::TsRange(PgRange::Span { upper, .. }) | PgScalar::TstzRange(PgRange::Span { upper, .. }) => {
                 Ok(bound_val(upper).map_or(Value::Null, |v| Value::Timestamp(micros_to_dt(*v))))
             }
             PgScalar::DateRange(PgRange::Span { upper, .. }) => {
                 Ok(bound_val(upper).map_or(Value::Null, |v| Value::Date(days_to_date(*v))))
             }
-            PgScalar::Int4Multirange(rs) => Ok(rs.last().and_then(|r| match r {
-                PgRange::Span { upper, .. } => bound_val(upper).map(|v| Value::Int4(*v)),
-                PgRange::Empty => None,
-            }).unwrap_or(Value::Null)),
+            PgScalar::Int4Multirange(rs) => Ok(rs
+                .last()
+                .and_then(|r| match r {
+                    PgRange::Span { upper, .. } => bound_val(upper).map(|v| Value::Int4(*v)),
+                    PgRange::Empty => None,
+                })
+                .unwrap_or(Value::Null)),
             _ if self.is_range_or_multirange() => Ok(Value::Null),
             _ => Err(Error::query_execution("upper() requires a range")),
         }
@@ -1500,7 +1559,10 @@ fn parse_oid(s: &str) -> Result<u32> {
     if let Ok(i) = s.trim().parse::<i64>() {
         return Ok(i as u32);
     }
-    Err(Error::sql_state("22P02", format!("invalid input syntax for type oid: \"{s}\"")))
+    Err(Error::sql_state(
+        "22P02",
+        format!("invalid input syntax for type oid: \"{s}\""),
+    ))
 }
 
 fn parse_ts_micros(s: &str) -> Result<i64> {
@@ -1508,7 +1570,12 @@ fn parse_ts_micros(s: &str) -> Result<i64> {
     if let Ok(dt) = DateTime::parse_from_rfc3339(t) {
         return Ok(dt.with_timezone(&Utc).timestamp_micros());
     }
-    for fmt in ["%Y-%m-%d %H:%M:%S%.f", "%Y-%m-%d %H:%M:%S", "%Y-%m-%dT%H:%M:%S%.f", "%Y-%m-%d"] {
+    for fmt in [
+        "%Y-%m-%d %H:%M:%S%.f",
+        "%Y-%m-%d %H:%M:%S",
+        "%Y-%m-%dT%H:%M:%S%.f",
+        "%Y-%m-%d",
+    ] {
         if let Ok(ndt) = NaiveDateTime::parse_from_str(t, fmt) {
             return Ok(ndt.and_utc().timestamp_micros());
         }
@@ -1518,7 +1585,10 @@ fn parse_ts_micros(s: &str) -> Result<i64> {
             return Ok(ndt.and_utc().timestamp_micros());
         }
     }
-    Err(Error::sql_state("22007", format!("invalid input syntax for type timestamp: \"{s}\"")))
+    Err(Error::sql_state(
+        "22007",
+        format!("invalid input syntax for type timestamp: \"{s}\""),
+    ))
 }
 
 fn parse_tstz_micros(s: &str) -> Result<i64> {
@@ -1643,13 +1713,21 @@ fn parse_range_bounds_raw<'a, T>(
         RangeBound::Unbounded
     } else {
         let v = parse_elem(unquote(lo_str))?;
-        if lo_inc { RangeBound::Inclusive(v) } else { RangeBound::Exclusive(v) }
+        if lo_inc {
+            RangeBound::Inclusive(v)
+        } else {
+            RangeBound::Exclusive(v)
+        }
     };
     let upper = if hi_str.is_empty() {
         RangeBound::Unbounded
     } else {
         let v = parse_elem(unquote(hi_str))?;
-        if hi_inc { RangeBound::Inclusive(v) } else { RangeBound::Exclusive(v) }
+        if hi_inc {
+            RangeBound::Inclusive(v)
+        } else {
+            RangeBound::Exclusive(v)
+        }
     };
     Ok((lower, upper))
 }
@@ -1661,15 +1739,15 @@ fn canonicalize_discrete<T: Ord + Clone>(
 ) -> Result<PgRange<T>> {
     validate_range_order(&lower, &upper, |a, b| a.cmp(b))?;
     let lo = match lower {
-        RangeBound::Exclusive(v) => RangeBound::Inclusive(
-            inc_step(v).ok_or_else(|| Error::sql_state("22003", "range lower bound overflow"))?,
-        ),
+        RangeBound::Exclusive(v) => {
+            RangeBound::Inclusive(inc_step(v).ok_or_else(|| Error::sql_state("22003", "range lower bound overflow"))?)
+        }
         other => other,
     };
     let hi = match upper {
-        RangeBound::Inclusive(v) => RangeBound::Exclusive(
-            inc_step(v).ok_or_else(|| Error::sql_state("22003", "range upper bound overflow"))?,
-        ),
+        RangeBound::Inclusive(v) => {
+            RangeBound::Exclusive(inc_step(v).ok_or_else(|| Error::sql_state("22003", "range upper bound overflow"))?)
+        }
         other => other,
     };
     if let (RangeBound::Inclusive(a), RangeBound::Exclusive(b)) = (&lo, &hi) {
@@ -1734,10 +1812,7 @@ fn parse_discrete_range<T: Ord + Clone>(
     canonicalize_discrete(lo, hi, inc_step)
 }
 
-fn parse_continuous_range<T: Clone + Ord>(
-    raw: &str,
-    parse_elem: impl Fn(&str) -> Result<T>,
-) -> Result<PgRange<T>> {
+fn parse_continuous_range<T: Clone + Ord>(raw: &str, parse_elem: impl Fn(&str) -> Result<T>) -> Result<PgRange<T>> {
     let Some((lo_inc, lo_str, hi_str, hi_inc)) = split_range_literal(raw)? else {
         return Ok(PgRange::Empty);
     };
@@ -1763,7 +1838,10 @@ fn parse_multirange<T: Clone + Ord>(
 ) -> Result<Vec<PgRange<T>>> {
     let t = raw.trim();
     let Some(inner) = t.strip_prefix('{').and_then(|s| s.strip_suffix('}')) else {
-        return Err(Error::sql_state("22P02", format!("malformed multirange literal: \"{raw}\"")));
+        return Err(Error::sql_state(
+            "22P02",
+            format!("malformed multirange literal: \"{raw}\""),
+        ));
     };
     let inner = inner.trim();
     if inner.is_empty() {
@@ -1839,25 +1917,43 @@ fn construct_range_fn<T: Clone + Ord>(
     let lo_inc = match chars.next() {
         Some('[') => true,
         Some('(') => false,
-        _ => return Err(Error::sql_state("22P02", format!("invalid range bounds: \"{bounds_flag}\""))),
+        _ => {
+            return Err(Error::sql_state(
+                "22P02",
+                format!("invalid range bounds: \"{bounds_flag}\""),
+            ))
+        }
     };
     let hi_inc = match chars.next() {
         Some(']') if chars.next().is_none() => true,
         Some(')') if chars.next().is_none() => false,
-        _ => return Err(Error::sql_state("22P02", format!("invalid range bounds: \"{bounds_flag}\""))),
+        _ => {
+            return Err(Error::sql_state(
+                "22P02",
+                format!("invalid range bounds: \"{bounds_flag}\""),
+            ))
+        }
     };
     let lower = match args.first() {
         Some(Value::Null) | None => RangeBound::Unbounded,
         Some(v) => {
             let val = coerce_bound(v)?;
-            if lo_inc { RangeBound::Inclusive(val) } else { RangeBound::Exclusive(val) }
+            if lo_inc {
+                RangeBound::Inclusive(val)
+            } else {
+                RangeBound::Exclusive(val)
+            }
         }
     };
     let upper = match args.get(1) {
         Some(Value::Null) | None => RangeBound::Unbounded,
         Some(v) => {
             let val = coerce_bound(v)?;
-            if hi_inc { RangeBound::Inclusive(val) } else { RangeBound::Exclusive(val) }
+            if hi_inc {
+                RangeBound::Inclusive(val)
+            } else {
+                RangeBound::Exclusive(val)
+            }
         }
     };
     let r = canonicalize_discrete(lower, upper, inc_step)?;
@@ -1885,25 +1981,43 @@ fn construct_continuous_range_fn<T: Clone + Ord>(
     let lo_inc = match chars.next() {
         Some('[') => true,
         Some('(') => false,
-        _ => return Err(Error::sql_state("22P02", format!("invalid range bounds: \"{bounds_flag}\""))),
+        _ => {
+            return Err(Error::sql_state(
+                "22P02",
+                format!("invalid range bounds: \"{bounds_flag}\""),
+            ))
+        }
     };
     let hi_inc = match chars.next() {
         Some(']') if chars.next().is_none() => true,
         Some(')') if chars.next().is_none() => false,
-        _ => return Err(Error::sql_state("22P02", format!("invalid range bounds: \"{bounds_flag}\""))),
+        _ => {
+            return Err(Error::sql_state(
+                "22P02",
+                format!("invalid range bounds: \"{bounds_flag}\""),
+            ))
+        }
     };
     let lower = match args.first() {
         Some(Value::Null) | None => RangeBound::Unbounded,
         Some(v) => {
             let val = coerce_bound(v)?;
-            if lo_inc { RangeBound::Inclusive(val) } else { RangeBound::Exclusive(val) }
+            if lo_inc {
+                RangeBound::Inclusive(val)
+            } else {
+                RangeBound::Exclusive(val)
+            }
         }
     };
     let upper = match args.get(1) {
         Some(Value::Null) | None => RangeBound::Unbounded,
         Some(v) => {
             let val = coerce_bound(v)?;
-            if hi_inc { RangeBound::Inclusive(val) } else { RangeBound::Exclusive(val) }
+            if hi_inc {
+                RangeBound::Inclusive(val)
+            } else {
+                RangeBound::Exclusive(val)
+            }
         }
     };
     let r = canonicalize_continuous(lower, upper, |a, b| a.cmp(b))?;
@@ -1966,9 +2080,7 @@ fn coerce_num_bound(v: &Value) -> Result<PgNum> {
 fn coerce_ts_bound(v: &Value, _tz: bool) -> Result<i64> {
     match v {
         Value::Timestamp(dt) => Ok(dt.timestamp_micros()),
-        Value::Date(d) => Ok(d
-            .and_hms_opt(0, 0, 0)
-            .map_or(0, |ndt| ndt.and_utc().timestamp_micros())),
+        Value::Date(d) => Ok(d.and_hms_opt(0, 0, 0).map_or(0, |ndt| ndt.and_utc().timestamp_micros())),
         Value::String(s) => parse_ts_micros(s),
         _ => Err(Error::sql_state("22007", format!("expected timestamp, got {v:?}"))),
     }
@@ -1988,8 +2100,9 @@ fn cmp_lower<T>(a: &RangeBound<T>, b: &RangeBound<T>, cmp_fn: &impl Fn(&T, &T) -
         (RangeBound::Unbounded, RangeBound::Unbounded) => Ordering::Equal,
         (RangeBound::Unbounded, _) => Ordering::Less,
         (_, RangeBound::Unbounded) => Ordering::Greater,
-        (RangeBound::Inclusive(x), RangeBound::Inclusive(y))
-        | (RangeBound::Exclusive(x), RangeBound::Exclusive(y)) => cmp_fn(x, y),
+        (RangeBound::Inclusive(x), RangeBound::Inclusive(y)) | (RangeBound::Exclusive(x), RangeBound::Exclusive(y)) => {
+            cmp_fn(x, y)
+        }
         (RangeBound::Inclusive(x), RangeBound::Exclusive(y)) => match cmp_fn(x, y) {
             Ordering::Equal => Ordering::Less,
             other => other,
@@ -2006,8 +2119,9 @@ fn cmp_upper<T>(a: &RangeBound<T>, b: &RangeBound<T>, cmp_fn: &impl Fn(&T, &T) -
         (RangeBound::Unbounded, RangeBound::Unbounded) => Ordering::Equal,
         (RangeBound::Unbounded, _) => Ordering::Greater,
         (_, RangeBound::Unbounded) => Ordering::Less,
-        (RangeBound::Inclusive(x), RangeBound::Inclusive(y))
-        | (RangeBound::Exclusive(x), RangeBound::Exclusive(y)) => cmp_fn(x, y),
+        (RangeBound::Inclusive(x), RangeBound::Inclusive(y)) | (RangeBound::Exclusive(x), RangeBound::Exclusive(y)) => {
+            cmp_fn(x, y)
+        }
         (RangeBound::Inclusive(x), RangeBound::Exclusive(y)) => match cmp_fn(x, y) {
             Ordering::Equal => Ordering::Greater,
             other => other,
@@ -2069,10 +2183,7 @@ fn range_contains_range<T: Ord>(outer: &PgRange<T>, inner: &PgRange<T>) -> bool 
     match (outer, inner) {
         (_, PgRange::Empty) => true,
         (PgRange::Empty, _) => false,
-        (
-            PgRange::Span { lower: lo, upper: uo },
-            PgRange::Span { lower: li, upper: ui },
-        ) => {
+        (PgRange::Span { lower: lo, upper: uo }, PgRange::Span { lower: li, upper: ui }) => {
             cmp_lower(lo, li, &|a, b| a.cmp(b)) != Ordering::Greater
                 && cmp_upper(uo, ui, &|a, b| a.cmp(b)) != Ordering::Less
         }
@@ -2105,8 +2216,9 @@ fn ranges_adjacent<T: Ord>(a: &PgRange<T>, b: &PgRange<T>) -> bool {
 
 fn bounds_touch<T: Ord>(upper: &RangeBound<T>, lower: &RangeBound<T>) -> bool {
     match (upper, lower) {
-        (RangeBound::Inclusive(u), RangeBound::Exclusive(l))
-        | (RangeBound::Exclusive(u), RangeBound::Inclusive(l)) => u == l,
+        (RangeBound::Inclusive(u), RangeBound::Exclusive(l)) | (RangeBound::Exclusive(u), RangeBound::Inclusive(l)) => {
+            u == l
+        }
         _ => false,
     }
 }
@@ -2276,9 +2388,7 @@ fn range_contains_i32(r: &PgRange<i32>, rhs: &Value) -> Result<bool> {
         },
         Value::Int2(n) => Ok(range_contains_elem(r, &i32::from(*n))),
         Value::Int4(n) => Ok(range_contains_elem(r, n)),
-        Value::Int8(n) => i32::try_from(*n)
-            .map(|v| range_contains_elem(r, &v))
-            .or(Ok(false)),
+        Value::Int8(n) => i32::try_from(*n).map(|v| range_contains_elem(r, &v)).or(Ok(false)),
         Value::String(s) => {
             if let Ok(elem) = parse_i32_str(s) {
                 return Ok(range_contains_elem(r, &elem));
@@ -2373,54 +2483,52 @@ fn eval_range_rel_op(op: &str, lsc: &PgScalar, rhs: &Value) -> Result<Value> {
         (PgScalar::TsRange(a), PgScalar::TsRange(b)) => eval_pair(op, a, b),
         (PgScalar::TstzRange(a), PgScalar::TstzRange(b)) => eval_pair(op, a, b),
         (PgScalar::DateRange(a), PgScalar::DateRange(b)) => eval_pair(op, a, b),
-        (PgScalar::Int4Multirange(a), PgScalar::Int4Multirange(b)) if op == "&&" => {
-            Ok(Value::Boolean(a.iter().any(|ra| b.iter().any(|rb| ranges_overlap(ra, rb)))))
-        }
+        (PgScalar::Int4Multirange(a), PgScalar::Int4Multirange(b)) if op == "&&" => Ok(Value::Boolean(
+            a.iter().any(|ra| b.iter().any(|rb| ranges_overlap(ra, rb))),
+        )),
         (PgScalar::Int4Range(r), PgScalar::Int4Multirange(ms))
         | (PgScalar::Int4Multirange(ms), PgScalar::Int4Range(r))
             if op == "&&" =>
         {
             Ok(Value::Boolean(ms.iter().any(|m| ranges_overlap(r, m))))
         }
-        (PgScalar::Int8Multirange(a), PgScalar::Int8Multirange(b)) if op == "&&" => {
-            Ok(Value::Boolean(a.iter().any(|ra| b.iter().any(|rb| ranges_overlap(ra, rb)))))
-        }
+        (PgScalar::Int8Multirange(a), PgScalar::Int8Multirange(b)) if op == "&&" => Ok(Value::Boolean(
+            a.iter().any(|ra| b.iter().any(|rb| ranges_overlap(ra, rb))),
+        )),
         (PgScalar::Int8Range(r), PgScalar::Int8Multirange(ms))
         | (PgScalar::Int8Multirange(ms), PgScalar::Int8Range(r))
             if op == "&&" =>
         {
             Ok(Value::Boolean(ms.iter().any(|m| ranges_overlap(r, m))))
         }
-        (PgScalar::NumMultirange(a), PgScalar::NumMultirange(b)) if op == "&&" => {
-            Ok(Value::Boolean(a.iter().any(|ra| b.iter().any(|rb| ranges_overlap(ra, rb)))))
-        }
-        (PgScalar::NumRange(r), PgScalar::NumMultirange(ms))
-        | (PgScalar::NumMultirange(ms), PgScalar::NumRange(r))
+        (PgScalar::NumMultirange(a), PgScalar::NumMultirange(b)) if op == "&&" => Ok(Value::Boolean(
+            a.iter().any(|ra| b.iter().any(|rb| ranges_overlap(ra, rb))),
+        )),
+        (PgScalar::NumRange(r), PgScalar::NumMultirange(ms)) | (PgScalar::NumMultirange(ms), PgScalar::NumRange(r))
             if op == "&&" =>
         {
             Ok(Value::Boolean(ms.iter().any(|m| ranges_overlap(r, m))))
         }
-        (PgScalar::TsMultirange(a), PgScalar::TsMultirange(b)) if op == "&&" => {
-            Ok(Value::Boolean(a.iter().any(|ra| b.iter().any(|rb| ranges_overlap(ra, rb)))))
-        }
-        (PgScalar::TsRange(r), PgScalar::TsMultirange(ms))
-        | (PgScalar::TsMultirange(ms), PgScalar::TsRange(r))
+        (PgScalar::TsMultirange(a), PgScalar::TsMultirange(b)) if op == "&&" => Ok(Value::Boolean(
+            a.iter().any(|ra| b.iter().any(|rb| ranges_overlap(ra, rb))),
+        )),
+        (PgScalar::TsRange(r), PgScalar::TsMultirange(ms)) | (PgScalar::TsMultirange(ms), PgScalar::TsRange(r))
             if op == "&&" =>
         {
             Ok(Value::Boolean(ms.iter().any(|m| ranges_overlap(r, m))))
         }
-        (PgScalar::TstzMultirange(a), PgScalar::TstzMultirange(b)) if op == "&&" => {
-            Ok(Value::Boolean(a.iter().any(|ra| b.iter().any(|rb| ranges_overlap(ra, rb)))))
-        }
+        (PgScalar::TstzMultirange(a), PgScalar::TstzMultirange(b)) if op == "&&" => Ok(Value::Boolean(
+            a.iter().any(|ra| b.iter().any(|rb| ranges_overlap(ra, rb))),
+        )),
         (PgScalar::TstzRange(r), PgScalar::TstzMultirange(ms))
         | (PgScalar::TstzMultirange(ms), PgScalar::TstzRange(r))
             if op == "&&" =>
         {
             Ok(Value::Boolean(ms.iter().any(|m| ranges_overlap(r, m))))
         }
-        (PgScalar::DateMultirange(a), PgScalar::DateMultirange(b)) if op == "&&" => {
-            Ok(Value::Boolean(a.iter().any(|ra| b.iter().any(|rb| ranges_overlap(ra, rb)))))
-        }
+        (PgScalar::DateMultirange(a), PgScalar::DateMultirange(b)) if op == "&&" => Ok(Value::Boolean(
+            a.iter().any(|ra| b.iter().any(|rb| ranges_overlap(ra, rb))),
+        )),
         (PgScalar::DateRange(r), PgScalar::DateMultirange(ms))
         | (PgScalar::DateMultirange(ms), PgScalar::DateRange(r))
             if op == "&&" =>
@@ -2439,9 +2547,8 @@ fn eval_range_set_op(op: char, a: &PgScalar, b: &PgScalar) -> Result<Value> {
         wrap: impl FnOnce(PgRange<T>) -> PgScalar,
     ) -> Result<Value> {
         let out = match op {
-            '+' => range_union_span(la, rb).ok_or_else(|| {
-                Error::sql_state("22000", "result of range union would not be contiguous")
-            })?,
+            '+' => range_union_span(la, rb)
+                .ok_or_else(|| Error::sql_state("22000", "result of range union would not be contiguous"))?,
             '*' => range_intersect(la, rb),
             '-' => {
                 let pieces = range_diff_pieces(la, rb);
@@ -2488,12 +2595,8 @@ fn eval_range_set_op(op: char, a: &PgScalar, b: &PgScalar) -> Result<Value> {
         (PgScalar::Int8Multirange(la), PgScalar::Int8Multirange(rb)) => {
             Ok(apply_mr(op, la, rb, PgScalar::Int8Multirange))
         }
-        (PgScalar::NumMultirange(la), PgScalar::NumMultirange(rb)) => {
-            Ok(apply_mr(op, la, rb, PgScalar::NumMultirange))
-        }
-        (PgScalar::TsMultirange(la), PgScalar::TsMultirange(rb)) => {
-            Ok(apply_mr(op, la, rb, PgScalar::TsMultirange))
-        }
+        (PgScalar::NumMultirange(la), PgScalar::NumMultirange(rb)) => Ok(apply_mr(op, la, rb, PgScalar::NumMultirange)),
+        (PgScalar::TsMultirange(la), PgScalar::TsMultirange(rb)) => Ok(apply_mr(op, la, rb, PgScalar::TsMultirange)),
         (PgScalar::TstzMultirange(la), PgScalar::TstzMultirange(rb)) => {
             Ok(apply_mr(op, la, rb, PgScalar::TstzMultirange))
         }
@@ -2551,15 +2654,18 @@ impl PgInet {
         } else {
             return Err(Error::sql_state(
                 "22P02",
-                format!("invalid input syntax for type {}: \"{raw}\"", if force_cidr { "cidr" } else { "inet" }),
+                format!(
+                    "invalid input syntax for type {}: \"{raw}\"",
+                    if force_cidr { "cidr" } else { "inet" }
+                ),
             ));
         };
         let max_bits: u8 = if matches!(addr, IpAddr::V4(_)) { 32 } else { 128 };
         let prefix = match prefix_opt {
             Some(ps) => {
-                let p = ps.parse::<u8>().map_err(|_| {
-                    Error::sql_state("22P02", format!("invalid netmask length: \"{ps}\""))
-                })?;
+                let p = ps
+                    .parse::<u8>()
+                    .map_err(|_| Error::sql_state("22P02", format!("invalid netmask length: \"{ps}\"")))?;
                 if p > max_bits {
                     return Err(Error::sql_state("22P02", format!("invalid netmask length: {p}")));
                 }
@@ -2609,11 +2715,19 @@ impl PgInet {
     }
 
     fn v4_mask(prefix: u8) -> u32 {
-        if prefix == 0 { 0 } else { u32::MAX << (32 - prefix) }
+        if prefix == 0 {
+            0
+        } else {
+            u32::MAX << (32 - prefix)
+        }
     }
 
     fn v6_mask(prefix: u8) -> u128 {
-        if prefix == 0 { 0 } else { u128::MAX << (128 - prefix) }
+        if prefix == 0 {
+            0
+        } else {
+            u128::MAX << (128 - prefix)
+        }
     }
 
     fn network_addr(&self) -> IpAddr {
@@ -2825,12 +2939,12 @@ fn coerce_inet(v: &Value) -> Result<PgInet> {
 }
 
 fn parse_macaddr(raw: &str) -> Result<[u8; 6]> {
-    let hex_chars: String = raw
-        .chars()
-        .filter(|c| !matches!(c, ':' | '-' | '.' | ' '))
-        .collect();
+    let hex_chars: String = raw.chars().filter(|c| !matches!(c, ':' | '-' | '.' | ' ')).collect();
     if hex_chars.len() != 12 {
-        return Err(Error::sql_state("22P02", format!("invalid input syntax for type macaddr: \"{raw}\"")));
+        return Err(Error::sql_state(
+            "22P02",
+            format!("invalid input syntax for type macaddr: \"{raw}\""),
+        ));
     }
     let mut bytes = [0u8; 6];
     for (idx, slot) in bytes.iter_mut().enumerate() {
@@ -2842,16 +2956,16 @@ fn parse_macaddr(raw: &str) -> Result<[u8; 6]> {
 }
 
 fn parse_macaddr8(raw: &str) -> Result<[u8; 8]> {
-    let hex_chars: String = raw
-        .chars()
-        .filter(|c| !matches!(c, ':' | '-' | '.' | ' '))
-        .collect();
+    let hex_chars: String = raw.chars().filter(|c| !matches!(c, ':' | '-' | '.' | ' ')).collect();
     if hex_chars.len() == 12 {
         let b6 = parse_macaddr(raw)?;
         return Ok([b6[0], b6[1], b6[2], 0xff, 0xfe, b6[3], b6[4], b6[5]]);
     }
     if hex_chars.len() != 16 {
-        return Err(Error::sql_state("22P02", format!("invalid input syntax for type macaddr8: \"{raw}\"")));
+        return Err(Error::sql_state(
+            "22P02",
+            format!("invalid input syntax for type macaddr8: \"{raw}\""),
+        ));
     }
     let mut bytes = [0u8; 8];
     for (idx, slot) in bytes.iter_mut().enumerate() {
@@ -2891,11 +3005,23 @@ fn parse_line(raw: &str) -> Result<PgLine> {
         if parts.len() != 3 {
             return Err(Error::sql_state("22P02", format!("invalid line \"{raw}\"")));
         }
-        let a = parts[0].trim().parse::<f64>().map_err(|_| Error::sql_state("22P02", "invalid line A"))?;
-        let b = parts[1].trim().parse::<f64>().map_err(|_| Error::sql_state("22P02", "invalid line B"))?;
-        let c = parts[2].trim().parse::<f64>().map_err(|_| Error::sql_state("22P02", "invalid line C"))?;
+        let a = parts[0]
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| Error::sql_state("22P02", "invalid line A"))?;
+        let b = parts[1]
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| Error::sql_state("22P02", "invalid line B"))?;
+        let c = parts[2]
+            .trim()
+            .parse::<f64>()
+            .map_err(|_| Error::sql_state("22P02", "invalid line C"))?;
         if a == 0.0 && b == 0.0 {
-            return Err(Error::sql_state("22P02", "invalid line specification: A and B cannot both be zero"));
+            return Err(Error::sql_state(
+                "22P02",
+                "invalid line specification: A and B cannot both be zero",
+            ));
         }
         return Ok(PgLine {
             a: OrdF64(a),
@@ -2908,7 +3034,10 @@ fn parse_line(raw: &str) -> Result<PgLine> {
     let b = p2.x.0 - p1.x.0;
     let c = p1.x.0 * p2.y.0 - p2.x.0 * p1.y.0;
     if a == 0.0 && b == 0.0 {
-        return Err(Error::sql_state("22P02", "line cannot be defined by two identical points"));
+        return Err(Error::sql_state(
+            "22P02",
+            "line cannot be defined by two identical points",
+        ));
     }
     Ok(PgLine {
         a: OrdF64(a),
@@ -2977,7 +3106,10 @@ fn parse_flat_point_coords(raw: &str, ty: &str) -> Result<Vec<PgPoint>> {
         })
         .collect::<Result<Vec<_>>>()?;
     if nums.is_empty() || nums.len() % 2 != 0 {
-        return Err(Error::sql_state("22P02", format!("invalid input syntax for type {ty}: \"{raw}\"")));
+        return Err(Error::sql_state(
+            "22P02",
+            format!("invalid input syntax for type {ty}: \"{raw}\""),
+        ));
     }
     let mut pts = Vec::with_capacity(nums.len() / 2);
     for pair in nums.chunks_exact(2) {
@@ -3036,7 +3168,9 @@ fn area_polygon(pts: &[PgPoint]) -> f64 {
     let mut sum = 0.0f64;
     for idx in 0..pts.len() {
         let Some(p1) = pts.get(idx) else { continue };
-        let Some(p2) = pts.get((idx + 1) % pts.len()) else { continue };
+        let Some(p2) = pts.get((idx + 1) % pts.len()) else {
+            continue;
+        };
         sum += p1.x.0 * p2.y.0 - p2.x.0 * p1.y.0;
     }
     (sum * 0.5).abs()
@@ -3192,13 +3326,14 @@ fn geo_bbox(sc: &PgScalar) -> Option<(PgPoint, PgPoint)> {
 
 fn eval_geo_op(op: &str, lsc: &PgScalar, rhs: &Value) -> Result<Value> {
     let Value::PgScalar(rc) = rhs else {
-        return Err(Error::sql_state("42883", format!("geometric operator {op} requires geometry operands")));
+        return Err(Error::sql_state(
+            "42883",
+            format!("geometric operator {op} requires geometry operands"),
+        ));
     };
     let rsc = rc.0.as_ref();
     if op == "##" {
-        if let (PgScalar::Point(p), PgScalar::Lseg(a, b))
-        | (PgScalar::Lseg(a, b), PgScalar::Point(p)) = (lsc, rsc)
-        {
+        if let (PgScalar::Point(p), PgScalar::Lseg(a, b)) | (PgScalar::Lseg(a, b), PgScalar::Point(p)) = (lsc, rsc) {
             let vx = b.x.0 - a.x.0;
             let vy = b.y.0 - a.y.0;
             let len2 = vx * vx + vy * vy;
@@ -3212,7 +3347,10 @@ fn eval_geo_op(op: &str, lsc: &PgScalar, rhs: &Value) -> Result<Value> {
         }
     }
     let (Some((h1, l1)), Some((h2, l2))) = (geo_bbox(lsc), geo_bbox(rsc)) else {
-        return Err(Error::sql_state("42883", format!("unsupported geometric operands for {op}")));
+        return Err(Error::sql_state(
+            "42883",
+            format!("unsupported geometric operands for {op}"),
+        ));
     };
     let ans = match op {
         "&&" => match (lsc, rsc) {
@@ -3229,7 +3367,12 @@ fn eval_geo_op(op: &str, lsc: &PgScalar, rhs: &Value) -> Result<Value> {
         ">>|" => l1.y.0 > h2.y.0,
         "<^" => h1.y.0 < l2.y.0,
         ">^" => l1.y.0 > h2.y.0,
-        _ => return Err(Error::sql_state("42883", format!("unsupported geometric operator {op}"))),
+        _ => {
+            return Err(Error::sql_state(
+                "42883",
+                format!("unsupported geometric operator {op}"),
+            ))
+        }
     };
     Ok(Value::Boolean(ans))
 }
@@ -3265,7 +3408,10 @@ fn eval_geo_fn(fun: &str, sc: &PgScalar) -> Result<Value> {
         ("height", PgScalar::Box2D(hi, lo)) => Ok(Value::Float8((hi.y.0 - lo.y.0).abs())),
         ("isclosed", PgScalar::GeoPath { closed, .. }) => Ok(Value::Boolean(*closed)),
         ("isopen", PgScalar::GeoPath { closed, .. }) => Ok(Value::Boolean(!*closed)),
-        _ => Err(Error::query_execution(format!("{fun}() does not support type {}", sc.data_type()))),
+        _ => Err(Error::query_execution(format!(
+            "{fun}() does not support type {}",
+            sc.data_type()
+        ))),
     }
 }
 
@@ -3283,10 +3429,7 @@ fn parse_money(raw: &str) -> Result<i64> {
     } else if let Some(rest) = t.strip_prefix('+') {
         t = rest.trim();
     }
-    let clean: String = t
-        .chars()
-        .filter(|c| !matches!(c, '$' | ',' | ' '))
-        .collect();
+    let clean: String = t.chars().filter(|c| !matches!(c, '$' | ',' | ' ')).collect();
     let dec = clean
         .parse::<Decimal>()
         .map_err(|_| Error::sql_state("22P02", format!("invalid input syntax for type money: \"{raw}\"")))?;
@@ -3329,7 +3472,10 @@ fn parse_pg_lsn(raw: &str) -> Result<u64> {
         .split_once('/')
         .ok_or_else(|| Error::sql_state("22P02", format!("invalid input syntax for type pg_lsn: \"{raw}\"")))?;
     if hi_s.is_empty() || lo_s.is_empty() || hi_s.len() > 8 || lo_s.len() > 8 {
-        return Err(Error::sql_state("22P02", format!("invalid input syntax for type pg_lsn: \"{raw}\"")));
+        return Err(Error::sql_state(
+            "22P02",
+            format!("invalid input syntax for type pg_lsn: \"{raw}\""),
+        ));
     }
     let hi = u32::from_str_radix(hi_s, 16)
         .map_err(|_| Error::sql_state("22P02", format!("invalid input syntax for type pg_lsn: \"{raw}\"")))?;

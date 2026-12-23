@@ -261,6 +261,8 @@ pub mod graph; // Native graph adjacency lists & traversal (RAG-native)
 mod in_txn_fast_dml;
 pub mod network;
 pub mod notify; // GH#40: LISTEN / UNLISTEN / NOTIFY / pg_notify (process-wide registry)
+#[cfg(feature = "oads")]
+pub mod oads;
 pub mod optimizer;
 pub mod privileges; // GRANT / REVOKE enforcement: who may run which statement
 pub mod protocol;
@@ -1734,6 +1736,13 @@ pub(crate) struct ResultCacheEpoch {
     generic_mutations: u64,
 }
 
+impl ResultCacheEpoch {
+    #[cfg(feature = "oads")]
+    pub(crate) fn parts(self) -> (u64, u64, u64) {
+        (self.local, self.storage, self.generic_mutations)
+    }
+}
+
 /// Spec R5.6: a cached plan and the layout epochs its planning recorded.
 #[derive(Clone)]
 struct StampedPlan {
@@ -1818,6 +1827,9 @@ pub struct EmbeddedDatabase {
     runtime_config: std::sync::Arc<runtime_config::RuntimeConfig>,
     /// Configured `[ai]` model provider runtime (none configured by default).
     ai_runtime: std::sync::Arc<crate::ai::AiRuntime>,
+    /// Shared Open Agent Data Standards runtime (`OADS-001` SpecTX + `OADS-002` BranchGym).
+    #[cfg(feature = "oads")]
+    pub(crate) oads_runtime: std::sync::Arc<crate::oads::OadsRuntime>,
     /// Current active transaction (if any). parking_lot: non-poisonable — a
     /// panic mid-statement (e.g. from a COPY row routed through the global
     /// execute() path) must not wedge every later statement on this handle
@@ -3196,6 +3208,7 @@ impl EmbeddedDatabase {
                 // caches. CreateBranch is excluded: it changes no visibility.
                 | sql::LogicalPlan::MergeBranch { .. }
                 | sql::LogicalPlan::DropBranch { .. }
+                | sql::LogicalPlan::ResetBranch { .. }
         )
     }
 
@@ -3244,6 +3257,9 @@ impl EmbeddedDatabase {
         }
 
         if let Some(rest) = strip_prefix_icase(trimmed, "RESET ") {
+            if sql::Parser::is_reset_branch(trimmed) {
+                return None;
+            }
             let name = Self::normalize_setting_name(rest);
             if !name.is_empty() {
                 return Some(DbSettingStatement::Reset { name });
@@ -4247,6 +4263,10 @@ impl EmbeddedDatabase {
             let handled = self.apply_branch_statement(&state, statement)?;
             return Ok((Some(handled), BranchStatementScope::inert()));
         }
+        #[cfg(feature = "oads")]
+        if crate::oads::is_oads_sql_prefix(sql) {
+            return Ok((None, BranchStatementScope::inert()));
+        }
         let scope = match self.enter_branch_statement() {
             Ok(scope) => scope,
             Err(_) if Self::statement_allowed_on_gone_branch(sql) => BranchStatementScope::inert(),
@@ -4322,6 +4342,30 @@ impl EmbeddedDatabase {
         if in_txn {
             return Err(Error::branch_switch_in_transaction());
         }
+        if target == "main" {
+            return Ok(BranchStatementScope::install(
+                StatementBranch {
+                    engine_instance: engine,
+                    binding: None,
+                },
+                crate::storage::BranchHold::none(),
+            ));
+        }
+        let binding = std::sync::Arc::new(self.storage.resolve_active_branch(target)?);
+        let hold = self.storage.enter_branch(&binding)?;
+        self.storage.validate_branch_binding(&binding)?;
+        Ok(BranchStatementScope::install(
+            StatementBranch {
+                engine_instance: engine,
+                binding: Some(binding),
+            },
+            hold,
+        ))
+    }
+
+    #[cfg(feature = "oads")]
+    pub(crate) fn oads_branch_override(&self, target: &str) -> Result<BranchStatementScope> {
+        let engine = self.storage.instance_id();
         if target == "main" {
             return Ok(BranchStatementScope::install(
                 StatementBranch {
@@ -6301,11 +6345,7 @@ impl EmbeddedDatabase {
     /// Both are one atomic load on the common (main, no tenant) path.
     #[inline]
     fn result_cache_bypassed(&self) -> bool {
-        let session_rc = SESSION_SCOPED_STATE.with(|c| {
-            c.borrow()
-                .as_ref()
-                .and_then(|s| s.result_cache_override())
-        });
+        let session_rc = SESSION_SCOPED_STATE.with(|c| c.borrow().as_ref().and_then(|s| s.result_cache_override()));
         let cache_disabled = match session_rc {
             Some(false) => true,
             Some(true) => false,
@@ -6774,6 +6814,26 @@ impl EmbeddedDatabase {
                 Ok(0)
             }
             Some(TxnControl::Commit { chain }) => {
+                #[cfg(feature = "oads")]
+                if self.oads_runtime.has_active_proposal_sessions() {
+                    let pid = session_scoped_state_tls().map(|s| s.backend_pid()).unwrap_or(0);
+                    if let Some(prop_name) = self.oads_runtime.active_proposal_for_pid(pid) {
+                        if self.in_transaction() {
+                            self.commit_internal()?;
+                        }
+                        self.emit_session_notice_for_oads(
+                            "WARNING",
+                            "01S01",
+                            &format!(
+                                "changes committed to proposal '{prop_name}'; run PROMOTE PROPOSAL to apply to main"
+                            ),
+                        );
+                        if chain {
+                            self.begin_transaction_internal()?;
+                        }
+                        return Ok(0);
+                    }
+                }
                 // sprinter 6bc4a4040eb7 (B1): a transaction whose branch was
                 // dropped or merged while it was open is rolled back and
                 // refused inside `commit_internal_locked`, against the binding
@@ -6928,7 +6988,10 @@ impl EmbeddedDatabase {
             Expr, FunctionArg, FunctionArgExpr, FunctionArguments, SelectItem, SetExpr, Statement, Value as Literal,
         };
         if !crate::starts_with_icase(sql.trim_start(), "SELECT")
-            || !Self::contains_any_ascii_case_insensitive(sql, &[b"SET_CONFIG".as_slice()])
+            || !sql
+                .as_bytes()
+                .windows(10)
+                .any(|w| w.eq_ignore_ascii_case(b"set_config"))
         {
             return None;
         }
@@ -7084,7 +7147,10 @@ impl EmbeddedDatabase {
     fn try_handle_reset_statement(&self, sql: &str) -> Result<Option<u64>> {
         // Privileges: `RESET ROLE` / `RESET SESSION AUTHORIZATION` are planned
         // and run, never acknowledged here.
-        if !sql::Parser::is_reset_statement(sql) || crate::privileges::statement::is_access_statement(sql) {
+        if !sql::Parser::is_reset_statement(sql)
+            || sql::Parser::is_reset_branch(sql)
+            || crate::privileges::statement::is_access_statement(sql)
+        {
             return Ok(None);
         }
         Ok(Some(0))
@@ -7204,6 +7270,10 @@ impl EmbeddedDatabase {
     fn try_handle_utility_statement(&self, sql: &str) -> Result<Option<u64>> {
         if self.global_txn_visible() || storage::ddl_journal::current().is_some() {
             crate::ddl_txn::check_sql_allowed_in_transaction_block(sql)?;
+        }
+        #[cfg(feature = "oads")]
+        if let Some((rows, _)) = self.try_handle_oads_statement_with_schema(sql)? {
+            return Ok(Some(rows.len() as u64));
         }
         if crate::privileges::statement::try_execute_session_role_switch(&self.storage, sql)?.is_some() {
             return Ok(Some(0));
@@ -7840,9 +7910,11 @@ impl EmbeddedDatabase {
         // allocs per Prepared benchmark iteration). Byte-identical behavior:
         // any real trace-control statement still starts with S or R, is still
         // uppercased below, and matched downstream exactly as before.
-        match trimmed.as_bytes().first().copied().map(|c| c.to_ascii_uppercase()) {
-            Some(b'S') | Some(b'R') => {}
-            _ => return Ok(None),
+        if !(starts_with_icase(trimmed, "SET ")
+            || starts_with_icase(trimmed, "SHOW ")
+            || starts_with_icase(trimmed, "RESET "))
+        {
+            return Ok(None);
         }
         let upper = trimmed.to_ascii_uppercase();
         if upper.starts_with("SET ") {
@@ -9212,9 +9284,7 @@ impl EmbeddedDatabase {
                 }
             });
         let meta = proc_and_meta.map(|(_, m)| m).unwrap_or_default();
-        let rotator = should_rotate
-            .then(|| self.enter_call_txn_rotator())
-            .transpose()?;
+        let rotator = should_rotate.then(|| self.enter_call_txn_rotator()).transpose()?;
 
         let max_depth = self.config.session.udf_max_call_depth;
         let call_res = sql::udf_bridge::with_procedure_depth(name, max_depth, || {
@@ -9294,9 +9364,7 @@ impl EmbeddedDatabase {
             && !sql::procedural::runtime::is_txn_control_forbidden()
             && !self.has_active_call_txn()
             && sql::procedural::meta::block_may_perform_txn_control(&block);
-        let rotator = should_rotate
-            .then(|| self.enter_call_txn_rotator())
-            .transpose()?;
+        let rotator = should_rotate.then(|| self.enter_call_txn_rotator()).transpose()?;
         let sql_executor = |body_sql: &str| self.execute_routine_body_in_transaction(body_sql, txn);
         let res = self.function_registry.execute_anonymous_block(&block, sql_executor);
         match (res, rotator) {
@@ -9434,10 +9502,7 @@ impl EmbeddedDatabase {
         })
     }
 
-    pub(crate) fn rotate_active_call_txn(
-        &self,
-        ctrl: sql::procedural::meta::RoutineTxnControl,
-    ) -> Result<bool> {
+    pub(crate) fn rotate_active_call_txn(&self, ctrl: sql::procedural::meta::RoutineTxnControl) -> Result<bool> {
         let engine_id = self.storage.instance_id();
         let current = ACTIVE_CALL_TXN.with(|slot| {
             let mut guard = slot.borrow_mut();
@@ -9466,11 +9531,7 @@ impl EmbeddedDatabase {
         f: impl FnOnce(&storage::Transaction) -> Result<T>,
     ) -> Result<T> {
         let engine_id = self.storage.instance_id();
-        let matches = ACTIVE_CALL_TXN.with(|slot| {
-            slot.borrow()
-                .as_ref()
-                .is_some_and(|a| a.engine_id == engine_id)
-        });
+        let matches = ACTIVE_CALL_TXN.with(|slot| slot.borrow().as_ref().is_some_and(|a| a.engine_id == engine_id));
         if !matches {
             return f(fallback);
         }
@@ -9668,9 +9729,7 @@ impl EmbeddedDatabase {
     fn format_copy_value(v: &Value, csv: bool, delimiter: char, quote: char, null_str: &str) -> String {
         let raw = match v {
             Value::Null => return null_str.to_string(),
-            Value::Boolean(b) => {
-                if *b { "t" } else { "f" }.to_string()
-            }
+            Value::Boolean(b) => if *b { "t" } else { "f" }.to_string(),
             Value::String(s) | Value::Json(s) | Value::Numeric(s) => s.clone(),
             Value::Uuid(u) => u.to_string(),
             Value::Date(d) => d.format("%Y-%m-%d").to_string(),
@@ -9713,11 +9772,7 @@ impl EmbeddedDatabase {
         }
     }
 
-    fn execute_copy_file_plan(
-        &self,
-        plan: &sql::LogicalPlan,
-        txn: Option<&storage::Transaction>,
-    ) -> Result<u64> {
+    fn execute_copy_file_plan(&self, plan: &sql::LogicalPlan, txn: Option<&storage::Transaction>) -> Result<u64> {
         let sql::LogicalPlan::CopyFile {
             table_name,
             columns,
@@ -10184,7 +10239,14 @@ impl EmbeddedDatabase {
                 name: storage_key.clone(),
             });
         }
-        self.commit_routine_ddl(edit, Self::FUNCTION_META_PREFIX, &storage_key, before, Default::default(), ddl)
+        self.commit_routine_ddl(
+            edit,
+            Self::FUNCTION_META_PREFIX,
+            &storage_key,
+            before,
+            Default::default(),
+            ddl,
+        )
     }
 
     fn execute_drop_procedure_plan(&self, name: &str, if_exists: bool) -> Result<u64> {
@@ -10198,7 +10260,14 @@ impl EmbeddedDatabase {
                 name: storage_key.clone(),
             });
         }
-        self.commit_routine_ddl(edit, Self::PROCEDURE_META_PREFIX, &storage_key, before, Default::default(), ddl)
+        self.commit_routine_ddl(
+            edit,
+            Self::PROCEDURE_META_PREFIX,
+            &storage_key,
+            before,
+            Default::default(),
+            ddl,
+        )
     }
 
     // ---- Trigger DDL, shared by BOTH executor families ----
@@ -11231,10 +11300,7 @@ impl EmbeddedDatabase {
                 }
             }
         };
-        Ok(Some((
-            affected,
-            returning.map(|(_, rows)| rows).unwrap_or_default(),
-        )))
+        Ok(Some((affected, returning.map(|(_, rows)| rows).unwrap_or_default())))
     }
 
     /// Open-time trigger installation. Chained after `install_routine_runtime`
@@ -12415,11 +12481,8 @@ impl EmbeddedDatabase {
                                         .unwrap_or(cleaned)
                                         .to_ascii_lowercase()
                                 });
-                                if sql::procedural::srf::resolve_composite_or_relation_columns(
-                                    &self.storage,
-                                    &lookup,
-                                )
-                                .is_some()
+                                if sql::procedural::srf::resolve_composite_or_relation_columns(&self.storage, &lookup)
+                                    .is_some()
                                 {
                                     let col_norm = if col_def.name.quote_style.is_some() {
                                         col_def.name.value.clone()
@@ -12871,6 +12934,12 @@ impl EmbeddedDatabase {
             // Parse DROP DATABASE BRANCH statement
             let (branch_name, if_exists) = sql::Parser::parse_drop_branch_sql(sql)?;
             sql::phase3::branching::BranchingParser::parse_drop_branch(branch_name, if_exists)?
+        } else if sql::Parser::is_reset_branch(sql) {
+            let (branch_name, keep_snapshot) = sql::Parser::parse_reset_branch_sql(sql)?;
+            sql::LogicalPlan::ResetBranch {
+                branch_name,
+                keep_snapshot,
+            }
         } else if sql::Parser::is_merge_branch(sql) {
             Self::plan_merge_branch(sql)?
         } else if merge_into::is_merge_into(sql) {
@@ -13039,7 +13108,8 @@ impl EmbeddedDatabase {
         if let Some(count) = self.partition_text_statement(&plan, txn, !skip_fast_paths)? {
             return Ok(count);
         }
-        if let Some((count, _)) = crate::inherits_rules_exec::handle_inherits_or_rules_dml(self, &plan, &[], Some(txn))? {
+        if let Some((count, _)) = crate::inherits_rules_exec::handle_inherits_or_rules_dml(self, &plan, &[], Some(txn))?
+        {
             return Ok(count);
         }
         if let Some((count, _)) = self.try_handle_view_instead_of_dml(&plan, &[], Some(txn))? {
@@ -15593,6 +15663,12 @@ impl EmbeddedDatabase {
             Some(std::sync::Arc::downgrade(&storage)),
         );
         storage.set_ai_runtime(std::sync::Arc::clone(&ai_runtime));
+        #[cfg(feature = "oads")]
+        let oads_runtime = {
+            let rt = std::sync::Arc::new(crate::oads::OadsRuntime::new());
+            let _ = rt.load_from_storage(&storage);
+            rt
+        };
         storage.set_tenant_manager(std::sync::Arc::downgrade(&tenant_manager));
         let session_txn_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         storage
@@ -15603,6 +15679,8 @@ impl EmbeddedDatabase {
             config,
             runtime_config,
             ai_runtime,
+            #[cfg(feature = "oads")]
+            oads_runtime,
             current_transaction: std::sync::Arc::new(parking_lot::Mutex::new(None)),
             global_txn_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             global_txn_owner: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -15780,6 +15858,12 @@ impl EmbeddedDatabase {
             Some(std::sync::Arc::downgrade(&storage)),
         );
         storage.set_ai_runtime(std::sync::Arc::clone(&ai_runtime));
+        #[cfg(feature = "oads")]
+        let oads_runtime = {
+            let rt = std::sync::Arc::new(crate::oads::OadsRuntime::new());
+            let _ = rt.load_from_storage(&storage);
+            rt
+        };
         storage.set_tenant_manager(std::sync::Arc::downgrade(&tenant_manager));
         let session_txn_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         storage
@@ -15790,6 +15874,8 @@ impl EmbeddedDatabase {
             config,
             runtime_config,
             ai_runtime,
+            #[cfg(feature = "oads")]
+            oads_runtime,
             current_transaction: std::sync::Arc::new(parking_lot::Mutex::new(None)),
             global_txn_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             global_txn_owner: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -16133,6 +16219,12 @@ impl EmbeddedDatabase {
             Some(std::sync::Arc::downgrade(&storage)),
         );
         storage.set_ai_runtime(std::sync::Arc::clone(&ai_runtime));
+        #[cfg(feature = "oads")]
+        let oads_runtime = {
+            let rt = std::sync::Arc::new(crate::oads::OadsRuntime::new());
+            let _ = rt.load_from_storage(&storage);
+            rt
+        };
         storage.set_tenant_manager(std::sync::Arc::downgrade(&tenant_manager));
         let session_txn_count = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
         storage
@@ -16143,6 +16235,8 @@ impl EmbeddedDatabase {
             config,
             runtime_config,
             ai_runtime,
+            #[cfg(feature = "oads")]
+            oads_runtime,
             current_transaction: std::sync::Arc::new(parking_lot::Mutex::new(None)),
             global_txn_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             global_txn_owner: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
@@ -16709,19 +16803,21 @@ impl EmbeddedDatabase {
     /// entry point honors the override without needing a wrapping closure.
     /// A directive naming a branch that is not active is refused (3D000).
     ///
-    /// Always returns an owned `String` for the rewritten SQL
-    /// (whether or not the rewriter changed anything) so the entry
-    /// point can keep the borrow stable across early returns.
+    /// Returns a borrowed `Cow` on the common no-`lsp_` path so hot queries avoid
+    /// a per-statement heap allocation.
     #[cfg(feature = "code-graph")]
-    fn rewrite_and_scope(&self, sql: &str, in_txn: bool) -> Result<(String, BranchStatementScope)> {
+    fn rewrite_and_scope<'a>(&self, sql: &'a str, in_txn: bool) -> Result<(std::borrow::Cow<'a, str>, BranchStatementScope)> {
         #[cfg(feature = "graph-rag")]
         graph_rag::with_context::check_rerank_by_unsupported(sql)?;
+        if !code_graph::contains_lsp_ignore_case(sql) {
+            return Ok((std::borrow::Cow::Borrowed(sql), BranchStatementScope::inert()));
+        }
         let rewrite = code_graph::rewrite_lsp_calls_full(sql);
         let guard = match rewrite.branch_override {
             Some(target) => self.statement_branch_override(&target, in_txn)?,
             None => BranchStatementScope::inert(),
         };
-        Ok((rewrite.sql, guard))
+        Ok((std::borrow::Cow::Owned(rewrite.sql), guard))
     }
 
     /// Run a `CREATE AST INDEX …` declaration. Registers the index
@@ -17191,6 +17287,11 @@ impl EmbeddedDatabase {
             // (`execute_for_session`, `execute_returning_for_session`) cannot drift.
             if let Some(count) = self.try_handle_utility_statement(sql)? {
                 return Ok(count);
+            }
+
+            #[cfg(feature = "oads")]
+            if self.oads_runtime.has_active_proposals() {
+                self.oads_runtime.record_and_check_proposal_ddl(self, sql)?;
             }
 
             // Check if this is a transaction control statement
@@ -17816,11 +17917,7 @@ impl EmbeddedDatabase {
         if !Self::fast_insert_batch_can_use_direct_write(&spec.schema) {
             return Err(rows);
         }
-        if spec
-            .constraints
-            .as_deref()
-            .is_some_and(|c| !c.foreign_keys.is_empty())
-        {
+        if spec.constraints.as_deref().is_some_and(|c| !c.foreign_keys.is_empty()) {
             return Err(rows);
         }
         let has_uniqueness_checks = spec.schema.columns.iter().any(|c| c.primary_key || c.unique)
@@ -17867,8 +17964,16 @@ impl EmbeddedDatabase {
 
         if tuples.len() >= storage::sst_bulk_copy::SST_BULK_COPY_MIN_ROWS
             && !has_uniqueness_checks
-            && self.storage.art_indexes().list_table_indexes(&spec.table_name).is_empty()
-            && !spec.schema.columns.iter().any(|c| c.storage_mode != ColumnStorageMode::Default)
+            && self
+                .storage
+                .art_indexes()
+                .list_table_indexes(&spec.table_name)
+                .is_empty()
+            && !spec
+                .schema
+                .columns
+                .iter()
+                .any(|c| c.storage_mode != ColumnStorageMode::Default)
             && self.storage.key_manager_ref().is_none()
             && !self.storage.is_branch_active()
             && !self.storage.commit_bus().has_table_subscribers(&spec.table_name)
@@ -25184,8 +25289,8 @@ impl EmbeddedDatabase {
     /// Parse SQL with caching. Returns (statement, was_cached).
     pub(crate) fn parse_cached(&self, sql: &str) -> Result<(sqlparser::ast::Statement, bool)> {
         let cache_key: std::borrow::Cow<'_, str> = if sql.as_bytes().contains(&b'?') {
-            let preserve_q = sql::params::sql_dialect_is_postgres()
-                && !sql::sqlite_compat::embedded_positional_params_active();
+            let preserve_q =
+                sql::params::sql_dialect_is_postgres() && !sql::sqlite_compat::embedded_positional_params_active();
             std::borrow::Cow::Owned(format!("__pgq{}:{}", u8::from(preserve_q), sql))
         } else {
             std::borrow::Cow::Borrowed(sql)
@@ -25540,6 +25645,13 @@ impl EmbeddedDatabase {
         if starts_with_icase(head, "MERGE") && sql::Parser::is_merge_branch(sql) {
             return Ok(Some(Self::plan_merge_branch(sql)?));
         }
+        if starts_with_icase(head, "RESET") && sql::Parser::is_reset_branch(sql) {
+            let (branch_name, keep_snapshot) = sql::Parser::parse_reset_branch_sql(sql)?;
+            return Ok(Some(sql::LogicalPlan::ResetBranch {
+                branch_name,
+                keep_snapshot,
+            }));
+        }
         if merge_into::is_merge_into(sql) {
             return Ok(Some(sql::LogicalPlan::MergeInto { sql: sql.to_string() }));
         }
@@ -25589,9 +25701,7 @@ impl EmbeddedDatabase {
             }
         }
         let trimmed_raw = sql.trim_start();
-        if !trimmed_raw.starts_with("--")
-            && !trimmed_raw.starts_with("/*")
-            && !starts_with_icase(trimmed_raw, "ALTER")
+        if !trimmed_raw.starts_with("--") && !trimmed_raw.starts_with("/*") && !starts_with_icase(trimmed_raw, "ALTER")
         {
             return Ok(None);
         }
@@ -25756,8 +25866,7 @@ impl EmbeddedDatabase {
                 _ => String::new(),
             }
         };
-        let (action, _kind, raw_old, arg3, if_exists_flag) =
-            (text(0), text(1), text(2), text(3), text(4));
+        let (action, _kind, raw_old, arg3, if_exists_flag) = (text(0), text(1), text(2), text(3), text(4));
         let if_exists = if_exists_flag == "1";
 
         let resolve_old_key = |raw: &str| -> Option<String> {
@@ -25817,7 +25926,9 @@ impl EmbeddedDatabase {
             _ => return Err(Error::internal(format!("unknown routine admin action: {action}"))),
         };
 
-        let moved = self.function_registry.collect_and_rename_function_keys(&old_key, &new_name)?;
+        let moved = self
+            .function_registry
+            .collect_and_rename_function_keys(&old_key, &new_name)?;
         if moved.is_empty() {
             if if_exists {
                 return Ok(0);
@@ -26057,7 +26168,10 @@ impl EmbeddedDatabase {
         }
         if self.partition_is_parent(table_name)
             || self.storage.has_uncommitted_writes_for_table(table_name)
-            || !matches!(self.storage.cached_table_kind(table_name), Ok(storage::TableKind::Table))
+            || !matches!(
+                self.storage.cached_table_kind(table_name),
+                Ok(storage::TableKind::Table)
+            )
         {
             return Ok(None);
         }
@@ -26110,8 +26224,13 @@ impl EmbeddedDatabase {
 
         let mut same_col_bounds: Option<(Option<(Vec<u8>, bool)>, Option<(Vec<u8>, bool)>, String)> = None;
         if let Some(pred) = filter_pred {
-            let Some(range_spec) =
-                sql::executor::scan::exact_indexed_range_for_topk(&self.storage, table_name, scan_schema.as_ref(), pred, params)?
+            let Some(range_spec) = sql::executor::scan::exact_indexed_range_for_topk(
+                &self.storage,
+                table_name,
+                scan_schema.as_ref(),
+                pred,
+                params,
+            )?
             else {
                 return Ok(None);
             };
@@ -26169,7 +26288,8 @@ impl EmbeddedDatabase {
                 let Some(index_name) = art.find_column_index(table_name, &sort_col.name) else {
                     return Ok(None);
                 };
-                let (Some(entry_count), Some(pk_len)) = (art.index_entry_count(&index_name), art.pk_index_len(table_name))
+                let (Some(entry_count), Some(pk_len)) =
+                    (art.index_entry_count(&index_name), art.pk_index_len(table_name))
                 else {
                     return Ok(None);
                 };
@@ -26218,9 +26338,13 @@ impl EmbeddedDatabase {
             0,
             eff_limit,
         );
-        let batch_tuples =
-            self.storage
-                .get_rows_by_ids_projected_batch(table_name, &row_ids, scan_schema.as_ref(), decode_cols, None)?;
+        let batch_tuples = self.storage.get_rows_by_ids_projected_batch(
+            table_name,
+            &row_ids,
+            scan_schema.as_ref(),
+            decode_cols,
+            None,
+        )?;
         if batch_tuples.len() != row_ids.len() || batch_tuples.iter().any(Option::is_none) {
             return Ok(None);
         }
@@ -26320,7 +26444,8 @@ impl EmbeddedDatabase {
                 Self::resolve_static_or_param_usize(*offset, *offset_param, params),
             ) {
                 if (1..=Self::BOUNDED_TOPK_READ_ROWS).contains(&eff_limit) && eff_offset == 0 {
-                    return self.plan_is_bounded_topk_read(input, params) || self.plan_is_bounded_smfi_limit_read(input);
+                    return self.plan_is_bounded_topk_read(input, params)
+                        || self.plan_is_bounded_smfi_limit_read(input);
                 }
             }
             return false;
@@ -27088,7 +27213,10 @@ impl EmbeddedDatabase {
         let _scoped = SessionScopedStateGuard::install_if_absent(&self.embedded_scoped);
         let _embedded_q = (!params.is_empty()
             && !crate::session_scoped_state_tls().is_some_and(|s| s.is_postgres_wire())
-            && !sql.as_bytes().windows(2).any(|w| w[0] == b'$' && w[1].is_ascii_digit() && w[1] != b'0'))
+            && !sql
+                .as_bytes()
+                .windows(2)
+                .any(|w| w[0] == b'$' && w[1].is_ascii_digit() && w[1] != b'0'))
         .then(|| sql::sqlite_compat::enter_embedded_positional_params(true));
         // Privileges: checked here, before any fast path or cache answers.
         self.privilege_precheck(sql)?;
@@ -27249,7 +27377,10 @@ impl EmbeddedDatabase {
         let _embedded_q = (!rows.is_empty()
             && !rows[0].is_empty()
             && !crate::session_scoped_state_tls().is_some_and(|s| s.is_postgres_wire())
-            && !sql.as_bytes().windows(2).any(|w| w[0] == b'$' && w[1].is_ascii_digit() && w[1] != b'0'))
+            && !sql
+                .as_bytes()
+                .windows(2)
+                .any(|w| w[0] == b'$' && w[1].is_ascii_digit() && w[1] != b'0'))
         .then(|| sql::sqlite_compat::enter_embedded_positional_params(true));
         // Privileges: checked here, before any fast path or cache answers.
         self.privilege_precheck(sql)?;
@@ -27387,7 +27518,10 @@ impl EmbeddedDatabase {
         let _scoped = SessionScopedStateGuard::install_if_absent(&self.embedded_scoped);
         let _embedded_q = (!params.is_empty()
             && !crate::session_scoped_state_tls().is_some_and(|s| s.is_postgres_wire())
-            && !sql.as_bytes().windows(2).any(|w| w[0] == b'$' && w[1].is_ascii_digit() && w[1] != b'0'))
+            && !sql
+                .as_bytes()
+                .windows(2)
+                .any(|w| w[0] == b'$' && w[1].is_ascii_digit() && w[1] != b'0'))
         .then(|| sql::sqlite_compat::enter_embedded_positional_params(true));
         // Privileges: checked here, before any fast path or cache answers.
         self.privilege_precheck(sql)?;
@@ -27687,11 +27821,7 @@ impl EmbeddedDatabase {
         self.execute_plan_with_params_checked(plan, params, session_txn, original_sql, None)
     }
 
-    pub(crate) fn query_sql_in_active_txn(
-        &self,
-        sql: &str,
-        txn: Option<&storage::Transaction>,
-    ) -> Result<Vec<Tuple>> {
+    pub(crate) fn query_sql_in_active_txn(&self, sql: &str, txn: Option<&storage::Transaction>) -> Result<Vec<Tuple>> {
         let stmts = sql::Parser::new().parse(sql)?;
         let Some(stmt) = stmts.into_iter().next() else {
             return Ok(Vec::new());
@@ -27705,11 +27835,7 @@ impl EmbeddedDatabase {
         self.query_plan_with_params(&plan, &[], txn)
     }
 
-    pub(crate) fn execute_sql_in_active_txn(
-        &self,
-        sql: &str,
-        txn: Option<&storage::Transaction>,
-    ) -> Result<u64> {
+    pub(crate) fn execute_sql_in_active_txn(&self, sql: &str, txn: Option<&storage::Transaction>) -> Result<u64> {
         let stmts = sql::Parser::new().parse(sql)?;
         let mut total = 0_u64;
         for stmt in stmts {
@@ -30585,135 +30711,153 @@ impl EmbeddedDatabase {
         let sql: &str = sql;
         let start = std::time::Instant::now();
 
-        if let Some(rows) = self.try_handle_trace_query(sql)? {
-            return Ok(rows);
-        }
-
-        if let Some((rows, _columns)) = self.try_handle_db_setting_statement_with_schema(sql)? {
-            return Ok(rows);
-        }
-
-        if let Some((rows, _schema)) = self.try_handle_shard_query(sql)? {
-            return Ok(rows);
-        }
-
-        if let Some((rows, _schema)) = self.try_handle_config_query(sql)? {
-            return Ok(rows);
-        }
-        #[cfg(feature = "ha-tier1")]
-        if let Some((rows, _schema)) = self.try_handle_online_ha_query(sql)? {
-            return Ok(rows);
-        }
-
-        // R4.3: VACUUM VERSIONS — manual MVCC version-history collection;
-        // returns a single row with the reclaimed version count.
-        if sql::Parser::is_vacuum_versions(sql) {
-            let collected = self.storage.vacuum_versions()?;
-            return Ok(vec![Tuple {
-                values: vec![Value::Int8(collected as i64)],
-                row_id: None,
-                branch_id: None,
-            }]);
-        }
-
-        // Priority #5: standard PostgreSQL VACUUM. Matches real Postgres'
-        // command-tag-only response — no rows.
-        if let Some(_count) = self.try_handle_vacuum_statement(sql)? {
-            return Ok(Vec::new());
-        }
-
-        // Standard PostgreSQL ANALYZE / ANALYSE — command-tag-only, no rows.
-        if let Some(_count) = self.try_handle_analyze_statement(sql)? {
-            return Ok(Vec::new());
-        }
-
-        // Priority #7: CREATE TABLESPACE accept-and-ignore no-op.
-        if let Some(_count) = self.try_handle_create_tablespace_statement(sql)? {
-            return Ok(Vec::new());
-        }
-
-        // Round-2: standard PostgreSQL RESET name / RESET ALL no-op.
-        if let Some(_count) = self.try_handle_reset_statement(sql)? {
-            return Ok(Vec::new());
-        }
-
-        // Round-2: PostgreSQL REINDEX … no-op.
-        if let Some(_count) = self.try_handle_reindex_statement(sql)? {
-            return Ok(Vec::new());
-        }
-
-        // Round-3: PostgreSQL ALTER TABLE/INDEX ATTACH/DETACH PARTITION no-op.
-        if let Some(_count) = self.try_handle_partition_attach_detach(sql)? {
-            return Ok(Vec::new());
-        }
-
-        // DML belongs on the write executor.  `query()` is commonly used
-        // by client adapters as a generic SQL entry point; without this
-        // guard, INSERT/UPDATE/DELETE without RETURNING fall into the
-        // SELECT-only physical executor and fail as "Operator not yet
-        // implemented".  The RETURNING path still returns rows, while
-        // non-RETURNING DML returns an empty result set.
-        {
-            let trimmed = sql.trim_start();
-            let prefix = trimmed.as_bytes().get(..6);
-            let is_dml = prefix.is_some_and(|p| {
-                p.eq_ignore_ascii_case(b"INSERT")
-                    || p.eq_ignore_ascii_case(b"UPDATE")
-                    || p.eq_ignore_ascii_case(b"DELETE")
-            });
-            let is_call_with_outs = starts_with_icase(trimmed, "CALL") && {
-                let toks = sql::sql_scan::tokens(trimmed);
-                let proc_name = toks
-                    .get(1)
-                    .map(|t| t.text(trimmed).trim_matches('"').trim_matches('`'))
-                    .unwrap_or("");
-                self.function_registry
-                    .get_procedure_with_meta(proc_name)
-                    .is_some_and(|(p, _)| {
-                        p.params.iter().any(|param| {
-                            matches!(
-                                param.mode,
-                                sql::logical_plan::ParamMode::Out | sql::logical_plan::ParamMode::InOut
-                            )
-                        })
-                    })
-            };
-            if is_dml || merge_into::is_merge_into(sql) || is_call_with_outs {
-                let (_count, tuples) = self.execute_returning(sql)?;
-                self.invalidate_result_cache();
-                self.log_slow_query(sql, start.elapsed(), tuples.len() as u64);
-                return Ok(tuples);
-            }
-        }
-
-        if Self::is_prepared_statement_sql(sql) {
-            // HDB-008: `PREPARE` / `EXECUTE` / `DEALLOCATE` are dispatched
-            // HERE, ahead of the in-transaction branch below, and the
-            // `EXECUTE` arm attaches the global `current_transaction` itself
-            // (`execute_plan_with_params` / `query_plan_with_params`). Without
-            // this boundary an `EXECUTE ins(1)` inside an aborted block was
-            // neither refused nor recorded — the same class of hole as the
-            // batch path, on the SQL surface every ORM's
-            // `PREPARE`/`EXECUTE` emulation uses.
-            let handled = self.run_global_statement(sql, || -> Result<Option<Vec<Tuple>>> {
-                if let Some((rows, _columns)) = self.try_handle_prepared_statement_sql_fast_with_schema(sql)? {
-                    return Ok(Some(rows));
-                }
-                let (statement, _) = self.parse_cached(sql)?;
-                let catalog = self.storage.catalog();
-                let planner = sql::Planner::with_catalog(&catalog)
-                    .with_sql(sql.to_string())
-                    .with_current_schema(self.current_schema())
-                    .with_search_path(self.current_search_path());
-                let plan = planner.statement_to_plan(statement)?;
-                if let Some((rows, _columns)) = self.try_handle_prepared_query_plan_with_schema(&plan)? {
-                    return Ok(Some(rows));
-                }
-                Ok(None)
-            })?;
-            if let Some(rows) = handled {
-                self.log_slow_query(sql, start.elapsed(), rows.len() as u64);
+        let is_plain_select = {
+            let t = sql.trim_start();
+            starts_with_icase(t, "SELECT")
+                && t.as_bytes()
+                    .get(6)
+                    .is_none_or(|b| !b.is_ascii_alphanumeric() && *b != b'_')
+        };
+        if is_plain_select {
+            if let Some((rows, _columns)) = self.try_handle_set_config(sql, None)? {
                 return Ok(rows);
+            }
+            if crate::runtime_config::statement::is_select_pg_reload_conf(sql) {
+                if let Some((rows, _schema)) = self.try_handle_config_query(sql)? {
+                    return Ok(rows);
+                }
+            }
+        } else {
+            if let Some(rows) = self.try_handle_trace_query(sql)? {
+                return Ok(rows);
+            }
+
+            if let Some((rows, _columns)) = self.try_handle_db_setting_statement_with_schema(sql)? {
+                return Ok(rows);
+            }
+
+            if let Some((rows, _schema)) = self.try_handle_shard_query(sql)? {
+                return Ok(rows);
+            }
+
+            if let Some((rows, _schema)) = self.try_handle_config_query(sql)? {
+                return Ok(rows);
+            }
+            #[cfg(feature = "ha-tier1")]
+            if let Some((rows, _schema)) = self.try_handle_online_ha_query(sql)? {
+                return Ok(rows);
+            }
+
+            // R4.3: VACUUM VERSIONS — manual MVCC version-history collection;
+            // returns a single row with the reclaimed version count.
+            if sql::Parser::is_vacuum_versions(sql) {
+                let collected = self.storage.vacuum_versions()?;
+                return Ok(vec![Tuple {
+                    values: vec![Value::Int8(collected as i64)],
+                    row_id: None,
+                    branch_id: None,
+                }]);
+            }
+
+            // Priority #5: standard PostgreSQL VACUUM. Matches real Postgres'
+            // command-tag-only response — no rows.
+            if let Some(_count) = self.try_handle_vacuum_statement(sql)? {
+                return Ok(Vec::new());
+            }
+
+            // Standard PostgreSQL ANALYZE / ANALYSE — command-tag-only, no rows.
+            if let Some(_count) = self.try_handle_analyze_statement(sql)? {
+                return Ok(Vec::new());
+            }
+
+            // Priority #7: CREATE TABLESPACE accept-and-ignore no-op.
+            if let Some(_count) = self.try_handle_create_tablespace_statement(sql)? {
+                return Ok(Vec::new());
+            }
+
+            // Round-2: standard PostgreSQL RESET name / RESET ALL no-op.
+            if let Some(_count) = self.try_handle_reset_statement(sql)? {
+                return Ok(Vec::new());
+            }
+
+            // Round-2: PostgreSQL REINDEX … no-op.
+            if let Some(_count) = self.try_handle_reindex_statement(sql)? {
+                return Ok(Vec::new());
+            }
+
+            // Round-3: PostgreSQL ALTER TABLE/INDEX ATTACH/DETACH PARTITION no-op.
+            if let Some(_count) = self.try_handle_partition_attach_detach(sql)? {
+                return Ok(Vec::new());
+            }
+
+            // DML belongs on the write executor.  `query()` is commonly used
+            // by client adapters as a generic SQL entry point; without this
+            // guard, INSERT/UPDATE/DELETE without RETURNING fall into the
+            // SELECT-only physical executor and fail as "Operator not yet
+            // implemented".  The RETURNING path still returns rows, while
+            // non-RETURNING DML returns an empty result set.
+            {
+                let trimmed = sql.trim_start();
+                let prefix = trimmed.as_bytes().get(..6);
+                let is_dml = prefix.is_some_and(|p| {
+                    p.eq_ignore_ascii_case(b"INSERT")
+                        || p.eq_ignore_ascii_case(b"UPDATE")
+                        || p.eq_ignore_ascii_case(b"DELETE")
+                });
+                let is_call_with_outs = starts_with_icase(trimmed, "CALL") && {
+                    let toks = sql::sql_scan::tokens(trimmed);
+                    let proc_name = toks
+                        .get(1)
+                        .map(|t| t.text(trimmed).trim_matches('"').trim_matches('`'))
+                        .unwrap_or("");
+                    self.function_registry
+                        .get_procedure_with_meta(proc_name)
+                        .is_some_and(|(p, _)| {
+                            p.params.iter().any(|param| {
+                                matches!(
+                                    param.mode,
+                                    sql::logical_plan::ParamMode::Out | sql::logical_plan::ParamMode::InOut
+                                )
+                            })
+                        })
+                };
+                if is_dml || merge_into::is_merge_into(sql) || is_call_with_outs {
+                    let (_count, tuples) = self.execute_returning(sql)?;
+                    self.invalidate_result_cache();
+                    self.log_slow_query(sql, start.elapsed(), tuples.len() as u64);
+                    return Ok(tuples);
+                }
+            }
+
+            if Self::is_prepared_statement_sql(sql) {
+                // HDB-008: `PREPARE` / `EXECUTE` / `DEALLOCATE` are dispatched
+                // HERE, ahead of the in-transaction branch below, and the
+                // `EXECUTE` arm attaches the global `current_transaction` itself
+                // (`execute_plan_with_params` / `query_plan_with_params`). Without
+                // this boundary an `EXECUTE ins(1)` inside an aborted block was
+                // neither refused nor recorded — the same class of hole as the
+                // batch path, on the SQL surface every ORM's
+                // `PREPARE`/`EXECUTE` emulation uses.
+                let handled = self.run_global_statement(sql, || -> Result<Option<Vec<Tuple>>> {
+                    if let Some((rows, _columns)) = self.try_handle_prepared_statement_sql_fast_with_schema(sql)? {
+                        return Ok(Some(rows));
+                    }
+                    let (statement, _) = self.parse_cached(sql)?;
+                    let catalog = self.storage.catalog();
+                    let planner = sql::Planner::with_catalog(&catalog)
+                        .with_sql(sql.to_string())
+                        .with_current_schema(self.current_schema())
+                        .with_search_path(self.current_search_path());
+                    let plan = planner.statement_to_plan(statement)?;
+                    if let Some((rows, _columns)) = self.try_handle_prepared_query_plan_with_schema(&plan)? {
+                        return Ok(Some(rows));
+                    }
+                    Ok(None)
+                })?;
+                if let Some(rows) = handled {
+                    self.log_slow_query(sql, start.elapsed(), rows.len() as u64);
+                    return Ok(rows);
+                }
             }
         }
 
@@ -31356,12 +31500,24 @@ impl EmbeddedDatabase {
         sql: &str,
         cache_epoch: ResultCacheEpoch,
     ) -> Result<(Vec<Tuple>, std::sync::Arc<Schema>)> {
+        #[cfg(feature = "oads")]
+        let tag_rewritten = if self.oads_runtime.tags.has_tags() {
+            crate::oads::tags::rewrite_as_of_tag(&self.oads_runtime.tags, sql)?
+        } else {
+            None
+        };
+        #[cfg(feature = "oads")]
+        let sql = tag_rewritten.as_deref().unwrap_or(sql);
         let cls = sql::classifier::classify_sql(sql);
         if cls.kind == sql::classifier::SqlHeadKind::Select {
             if let Some(result) = self.try_handle_config_query(cls.body)? {
                 return Ok(result);
             }
         } else {
+            #[cfg(feature = "oads")]
+            if let Some(result) = self.try_handle_oads_statement_with_schema(sql)? {
+                return Ok(result);
+            }
             if let Some(result) = self.try_handle_db_setting_statement_with_schema(sql)? {
                 return Ok(result);
             }
@@ -35446,6 +35602,19 @@ impl EmbeddedDatabase {
                 if had_txn {
                     self.commit_transaction_for_session(session_id)?;
                 }
+                #[cfg(feature = "oads")]
+                if self.oads_runtime.has_active_proposal_sessions() {
+                    let pid = self.session_backend_pid(session_id).unwrap_or(0);
+                    if let Some(prop_name) = self.oads_runtime.active_proposal_for_pid(pid) {
+                        self.emit_session_notice_for_oads(
+                            "WARNING",
+                            "01S01",
+                            &format!(
+                                "changes committed to proposal '{prop_name}'; run PROMOTE PROPOSAL to apply to main"
+                            ),
+                        );
+                    }
+                }
                 // `AND CHAIN` must open the next transaction immediately, or
                 // everything after it silently autocommits. Like PostgreSQL,
                 // only chain when a live transaction was actually closed.
@@ -35567,6 +35736,10 @@ impl EmbeddedDatabase {
         }
         if Self::is_transaction_control(sql) {
             return self.handle_transaction_control_for_session(session_id, sql);
+        }
+        #[cfg(feature = "oads")]
+        if self.oads_runtime.has_active_proposals() {
+            self.oads_runtime.record_and_check_proposal_ddl(self, sql)?;
         }
         // R1.3-p2: session-scoped SET/RESET synchronous_commit (the PG
         // simple-query handler intercepts SET itself; RESET and the
@@ -37678,7 +37851,7 @@ impl EmbeddedDatabase {
         #[cfg(feature = "code-graph")]
         let (rewritten_owned, _branch_guard) = self.rewrite_and_scope(sql, self.global_txn_visible())?;
         #[cfg(feature = "code-graph")]
-        let plan_override = if rewritten_owned == sql { plan_override } else { None };
+        let plan_override = if rewritten_owned.as_ref() == sql { plan_override } else { None };
         #[cfg(feature = "code-graph")]
         let sql: &str = &rewritten_owned;
         #[cfg(not(feature = "code-graph"))]
@@ -38254,7 +38427,10 @@ impl EmbeddedDatabase {
         let _scoped = SessionScopedStateGuard::install_if_absent(&self.embedded_scoped);
         let _embedded_q = (!params.is_empty()
             && !crate::session_scoped_state_tls().is_some_and(|s| s.is_postgres_wire())
-            && !sql.as_bytes().windows(2).any(|w| w[0] == b'$' && w[1].is_ascii_digit() && w[1] != b'0'))
+            && !sql
+                .as_bytes()
+                .windows(2)
+                .any(|w| w[0] == b'$' && w[1].is_ascii_digit() && w[1] != b'0'))
         .then(|| sql::sqlite_compat::enter_embedded_positional_params(true));
         // Privileges: checked here, before any fast path or cache answers.
         self.privilege_precheck(sql)?;
@@ -38284,7 +38460,7 @@ impl EmbeddedDatabase {
         // A code-graph rewrite changes the SQL the plan must come from —
         // a pinned plan for the unrewritten text would be wrong.
         #[cfg(feature = "code-graph")]
-        let plan_override = if rewritten_owned == sql { plan_override } else { None };
+        let plan_override = if rewritten_owned.as_ref() == sql { plan_override } else { None };
         #[cfg(feature = "code-graph")]
         let sql: &str = &rewritten_owned;
         #[cfg(not(feature = "code-graph"))]
@@ -38649,7 +38825,10 @@ impl EmbeddedDatabase {
         let _scoped = SessionScopedStateGuard::install_if_absent(&self.embedded_scoped);
         let _embedded_q = (!params.is_empty()
             && !crate::session_scoped_state_tls().is_some_and(|s| s.is_postgres_wire())
-            && !sql.as_bytes().windows(2).any(|w| w[0] == b'$' && w[1].is_ascii_digit() && w[1] != b'0'))
+            && !sql
+                .as_bytes()
+                .windows(2)
+                .any(|w| w[0] == b'$' && w[1].is_ascii_digit() && w[1] != b'0'))
         .then(|| sql::sqlite_compat::enter_embedded_positional_params(true));
         // Privileges: checked here, before any fast path or cache answers.
         self.privilege_precheck(sql)?;
@@ -39200,6 +39379,126 @@ impl EmbeddedDatabase {
         // Storage engine cleanup happens via Drop
         // If we're the sole Arc owner, RocksDB will flush on drop
         Ok(())
+    }
+
+    #[cfg(feature = "oads")]
+    pub(crate) fn emit_session_notice_for_oads(&self, severity: &str, code: &str, message: &str) {
+        let notice = crate::oads::guard_eval::make_proposal_notice(severity, code, message);
+        if let Some(scoped) = session_scoped_state_tls() {
+            scoped.push_notice(notice);
+        } else {
+            self.embedded_scoped.push_notice(notice);
+        }
+    }
+
+    #[cfg(feature = "oads")]
+    pub(crate) fn query_on_branch_with_timeout(&self, branch: &str, sql: &str, timeout_ms: u64) -> Result<Vec<Tuple>> {
+        let role = match crate::privileges::access::current_principal(&self.storage) {
+            crate::privileges::Principal::Role { name, operator: false } => Some(name),
+            _ => None,
+        };
+        let sid = if let Some(ref r) = role {
+            let s = self.create_session(r, crate::session::IsolationLevel::ReadCommitted)?;
+            let _ = self.set_session_login_user(s, Some(r.to_string()));
+            s
+        } else {
+            self.create_session("heliosdb", crate::session::IsolationLevel::ReadCommitted)?
+        };
+        struct SessionDropGuard<'a> {
+            db: &'a EmbeddedDatabase,
+            sid: crate::session::SessionId,
+        }
+        impl Drop for SessionDropGuard<'_> {
+            fn drop(&mut self) {
+                let _ = self.db.destroy_session(self.sid);
+            }
+        }
+        let _guard = SessionDropGuard { db: self, sid };
+        if let Ok(lock) = self.session_manager.get_session(sid) {
+            let scoped = std::sync::Arc::clone(&lock.read().scoped);
+            self.storage.bind_session_branch(&scoped, branch)?;
+            if timeout_ms > 0 {
+                scoped.set_guc("statement_timeout", crate::sql::SettingValue::Duration(timeout_ms));
+            }
+        }
+        let (rows, _) = self.query_with_columns_for_session(sid, sql)?;
+        Ok(rows)
+    }
+
+    #[cfg(feature = "oads")]
+    pub fn gym_fork_batch(
+        &self,
+        req: crate::oads::core::branchgym::ForkBatchRequest,
+    ) -> Result<crate::oads::core::branchgym::ForkBatchResponse> {
+        self.oads_runtime.gym.fork_batch(self, &req).map_err(Error::from)
+    }
+
+    #[cfg(feature = "oads")]
+    pub fn gym_step_batch(
+        &self,
+        req: crate::oads::core::branchgym::StepBatchRequest,
+    ) -> Result<crate::oads::core::branchgym::StepBatchResponse> {
+        self.oads_runtime.gym.step_batch(self, &req).map_err(Error::from)
+    }
+
+    #[cfg(feature = "oads")]
+    pub fn gym_verify_batch(
+        &self,
+        req: crate::oads::core::branchgym::VerifyBatchRequest,
+    ) -> Result<crate::oads::core::branchgym::VerifyBatchResponse> {
+        self.oads_runtime.gym.verify_batch(self, &req).map_err(Error::from)
+    }
+
+    #[cfg(feature = "oads")]
+    pub fn gym_reset_branch(
+        &self,
+        branch: &str,
+        keep_snapshot: bool,
+    ) -> Result<crate::oads::core::branchgym::ResetBranchResponse> {
+        self.oads_runtime
+            .gym
+            .reset_branch(
+                self,
+                &crate::oads::core::branchgym::ResetBranchRequest {
+                    branch: branch.to_string(),
+                    keep_snapshot,
+                },
+            )
+            .map_err(Error::from)
+    }
+
+    #[cfg(feature = "oads")]
+    pub fn gym_destroy_batch(&self, batch_id: &str) -> Result<usize> {
+        self.oads_runtime.gym.destroy_batch(self, batch_id).map_err(Error::from)
+    }
+
+    #[cfg(feature = "oads")]
+    fn try_handle_oads_statement_with_schema(&self, sql: &str) -> Result<Option<(Vec<Tuple>, std::sync::Arc<Schema>)>> {
+        let (cols, rows) = if let Some(stmt) = crate::oads::core::spectx::try_parse_spectx_sql(sql)? {
+            if self.global_txn_visible() || storage::ddl_journal::current().is_some() {
+                return Err(Error::query_execution(format!(
+                    "OADS statements cannot run inside a transaction block ({})",
+                    crate::error::CANNOT_RUN_IN_TRANSACTION_BLOCK_MARKER
+                )));
+            }
+            crate::oads::execute_spectx_stmt(self, &stmt)?
+        } else if let Some(stmt) = crate::oads::core::branchgym::try_parse_gym_sql(sql)? {
+            if self.global_txn_visible() || storage::ddl_journal::current().is_some() {
+                return Err(Error::query_execution(format!(
+                    "OADS statements cannot run inside a transaction block ({})",
+                    crate::error::CANNOT_RUN_IN_TRANSACTION_BLOCK_MARKER
+                )));
+            }
+            crate::oads::execute_gym_stmt(self, &stmt)?
+        } else if let Some(res) = crate::oads::try_execute_extended_sql(self, sql)? {
+            res
+        } else {
+            return Ok(None);
+        };
+        let schema = std::sync::Arc::new(Schema {
+            columns: cols.into_iter().map(|name| Column::new(name, DataType::Text)).collect(),
+        });
+        Ok(Some((rows, schema)))
     }
 
     // Vector store operations - backed by VectorIndexManager
@@ -40679,6 +40978,8 @@ impl EmbeddedDatabase {
             // Shared: a reload reaches the trigger's handle too.
             runtime_config: std::sync::Arc::clone(&self.runtime_config),
             ai_runtime: std::sync::Arc::clone(&self.ai_runtime),
+            #[cfg(feature = "oads")]
+            oads_runtime: std::sync::Arc::clone(&self.oads_runtime),
             current_transaction: self.current_transaction.clone(),
             global_txn_active: self.global_txn_active.clone(),
             // Shared, not reset: a trigger / `CALL` / UDF body re-enters the

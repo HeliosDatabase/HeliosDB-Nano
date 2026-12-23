@@ -28,20 +28,33 @@ fn enforce_admin(storage: &StorageEngine, action: &str) -> Result<()> {
     Ok(())
 }
 
-/// Fast prefix check before normalizing or parsing `sql`.
 #[inline]
+fn starts_with_ascii_icase(s: &str, prefix: &[u8]) -> bool {
+    s.as_bytes()
+        .get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
+
+#[inline]
+fn contains_ascii_icase(s: &str, needle: &[u8]) -> bool {
+    !needle.is_empty()
+        && s.as_bytes()
+            .windows(needle.len())
+            .any(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// Fast prefix check before normalizing or parsing `sql`.
 pub fn might_be_backup_or_rotation_sql(sql: &str) -> bool {
     let trimmed = sql.trim_start();
     if trimmed.len() < 4 {
         return false;
     }
-    let head: String = trimmed.chars().take(32).collect::<String>().to_ascii_uppercase();
-    head.starts_with("BACKUP ")
-        || head.starts_with("RESTORE ")
-        || head.starts_with("COMPACT ")
-        || head.starts_with("SHOW HISTORY_HORIZON")
-        || (head.starts_with("ALTER SYSTEM") && trimmed.to_ascii_uppercase().contains("ROTATE "))
-        || (head.starts_with("ALTER TABLE") && trimmed.to_ascii_lowercase().contains("history_retention"))
+    starts_with_ascii_icase(trimmed, b"BACKUP ")
+        || starts_with_ascii_icase(trimmed, b"RESTORE ")
+        || starts_with_ascii_icase(trimmed, b"COMPACT ")
+        || starts_with_ascii_icase(trimmed, b"SHOW HISTORY_HORIZON")
+        || (starts_with_ascii_icase(trimmed, b"ALTER SYSTEM") && contains_ascii_icase(trimmed, b"ROTATE "))
+        || (starts_with_ascii_icase(trimmed, b"ALTER TABLE") && contains_ascii_icase(trimmed, b"history_retention"))
 }
 
 /// True when `sql` is a backup / key-rotation / history-budget statement handled by [`try_execute_sql`].

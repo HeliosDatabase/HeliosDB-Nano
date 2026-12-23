@@ -1231,7 +1231,7 @@ impl StorageEngine {
         Ok(out)
     }
 
-/// Level `level`'s fork record; `None` for a branch created without one.
+    /// Level `level`'s fork record; `None` for a branch created without one.
     pub(crate) fn branch_fork_record(&self, level: u64) -> Result<Option<BTreeMap<String, ForkEntry>>> {
         match self.get(&branch_fork_key(level))? {
             Some(bytes) => Ok(Some(decode_fork_record(&bytes)?)),

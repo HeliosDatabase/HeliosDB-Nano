@@ -359,11 +359,7 @@ fn parse_insert_simple_literals(sql: &str) -> Option<(String, Vec<Value>)> {
     let (col_clause, after_cols) = if rest.starts_with('(') {
         let close = rest.find(')')?;
         let col_body = rest.get(1..close)?;
-        if col_body.contains('\'')
-            || col_body
-                .split(',')
-                .any(|c| !is_valid_simple_ident_token(c))
-        {
+        if col_body.contains('\'') || col_body.split(',').any(|c| !is_valid_simple_ident_token(c)) {
             return None;
         }
         (Some(rest.get(..=close)?), rest.get(close + 1..)?.trim_start())

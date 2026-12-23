@@ -61,17 +61,12 @@ fn hdb_branch_row(db: &EmbeddedDatabase, name: &str) -> Tuple {
 fn seed_two_tables(db: &EmbeddedDatabase, rows_each: i64) {
     db.execute("CREATE TABLE t_survive (id INT PRIMARY KEY, v TEXT)")
         .unwrap();
-    db.execute("CREATE TABLE t_drop (id INT PRIMARY KEY, v TEXT)")
-        .unwrap();
+    db.execute("CREATE TABLE t_drop (id INT PRIMARY KEY, v TEXT)").unwrap();
     for id in 1..=rows_each {
-        db.execute(&format!(
-            "INSERT INTO t_survive (id, v) VALUES ({id}, 'init_{id}')"
-        ))
-        .unwrap();
-        db.execute(&format!(
-            "INSERT INTO t_drop (id, v) VALUES ({id}, 'drop_{id}')"
-        ))
-        .unwrap();
+        db.execute(&format!("INSERT INTO t_survive (id, v) VALUES ({id}, 'init_{id}')"))
+            .unwrap();
+        db.execute(&format!("INSERT INTO t_drop (id, v) VALUES ({id}, 'drop_{id}')"))
+            .unwrap();
     }
 }
 
@@ -149,16 +144,10 @@ fn session_guc_and_time_travel_off_fallback() {
     assert_eq!(get_string(&rows[0], 0), "adaptive");
 
     db.execute("SET branch_mode = 'mvcc'").unwrap();
-    assert_eq!(
-        get_string(&db.query("SHOW branch_mode", &[]).unwrap()[0], 0),
-        "soft"
-    );
+    assert_eq!(get_string(&db.query("SHOW branch_mode", &[]).unwrap()[0], 0), "soft");
 
     db.execute("SET branch_mode = 'detached'").unwrap();
-    assert_eq!(
-        get_string(&db.query("SHOW branch_mode", &[]).unwrap()[0], 0),
-        "hard"
-    );
+    assert_eq!(get_string(&db.query("SHOW branch_mode", &[]).unwrap()[0], 0), "hard");
 
     db.execute("SET heliosdb.branch_mode = 'eager'").unwrap();
     db.execute("CREATE BRANCH guc_eager FROM main").unwrap();
@@ -241,8 +230,7 @@ fn hard_detach_survives_main_drop_supports_diff_and_three_way_merge_and_alter_de
 
     // Drop a table on main AND mutate id=1 on main: detached hard_b keeps t_drop untouched.
     db.execute("DROP TABLE t_drop").unwrap();
-    db.execute("UPDATE t_survive SET v = 'main_1' WHERE id = 1")
-        .unwrap();
+    db.execute("UPDATE t_survive SET v = 'main_1' WHERE id = 1").unwrap();
 
     let drop_count = db
         .with_request_branch_scope("hard_b", || {
@@ -257,10 +245,7 @@ fn hard_detach_survives_main_drop_supports_diff_and_three_way_merge_and_alter_de
     let diff = db
         .query("SELECT * FROM hdb_branch_diff('hard_b', 'main')", &[])
         .unwrap();
-    let t_survive_diffs: Vec<_> = diff
-        .iter()
-        .filter(|r| get_string(r, 0) == "t_survive")
-        .collect();
+    let t_survive_diffs: Vec<_> = diff.iter().filter(|r| get_string(r, 0) == "t_survive").collect();
     assert_eq!(
         t_survive_diffs.len(),
         1,
@@ -271,25 +256,18 @@ fn hard_detach_survives_main_drop_supports_diff_and_three_way_merge_and_alter_de
     // Re-check exact behavior: if hard_b did NOT mutate t_drop, MERGE BRANCH merges t_survive changes cleanly.
     db.execute("MERGE BRANCH hard_b INTO main").unwrap();
     assert_eq!(
-        get_string(
-            &db.query("SELECT v FROM t_survive WHERE id = 1", &[]).unwrap()[0],
-            0
-        ),
+        get_string(&db.query("SELECT v FROM t_survive WHERE id = 1", &[]).unwrap()[0], 0),
         "main_1"
     );
     assert_eq!(
-        get_string(
-            &db.query("SELECT v FROM t_survive WHERE id = 2", &[]).unwrap()[0],
-            0
-        ),
+        get_string(&db.query("SELECT v FROM t_survive WHERE id = 2", &[]).unwrap()[0], 0),
         "hard_2"
     );
 
     // Verify conflict detection & strategy='source_wins' on a HARD branch too.
     db.execute("CREATE HARD BRANCH hard_c FROM main WITH (detach_wait = true)")
         .unwrap();
-    db.execute("UPDATE t_survive SET v = 'main_3' WHERE id = 3")
-        .unwrap();
+    db.execute("UPDATE t_survive SET v = 'main_3' WHERE id = 3").unwrap();
     db.with_request_branch_scope("hard_c", || {
         db.execute("UPDATE t_survive SET v = 'hard_3' WHERE id = 3")
     })
@@ -301,10 +279,7 @@ fn hard_detach_survives_main_drop_supports_diff_and_three_way_merge_and_alter_de
     db.execute("MERGE BRANCH hard_c INTO main WITH (strategy = 'source_wins')")
         .unwrap();
     assert_eq!(
-        get_string(
-            &db.query("SELECT v FROM t_survive WHERE id = 3", &[]).unwrap()[0],
-            0
-        ),
+        get_string(&db.query("SELECT v FROM t_survive WHERE id = 3", &[]).unwrap()[0], 0),
         "hard_3"
     );
 }
@@ -316,15 +291,11 @@ fn adaptive_mode_hydrates_only_hot_table_in_background_upon_scan() {
     config.storage.branch_detach_rate_limit_mb_sec = 0;
     let db = EmbeddedDatabase::with_config(config).unwrap();
 
-    db.execute("CREATE TABLE t_hot (id INT PRIMARY KEY, v INT)")
-        .unwrap();
-    db.execute("CREATE TABLE t_cold (id INT PRIMARY KEY, v INT)")
-        .unwrap();
+    db.execute("CREATE TABLE t_hot (id INT PRIMARY KEY, v INT)").unwrap();
+    db.execute("CREATE TABLE t_cold (id INT PRIMARY KEY, v INT)").unwrap();
     for i in 1..=10 {
-        db.execute(&format!("INSERT INTO t_hot VALUES ({i}, 10)"))
-            .unwrap();
-        db.execute(&format!("INSERT INTO t_cold VALUES ({i}, 20)"))
-            .unwrap();
+        db.execute(&format!("INSERT INTO t_hot VALUES ({i}, 10)")).unwrap();
+        db.execute(&format!("INSERT INTO t_cold VALUES ({i}, 20)")).unwrap();
     }
 
     db.execute("CREATE ADAPTIVE BRANCH adap_b FROM main WITH (hydrate_threshold_rows = 3)")
@@ -383,11 +354,9 @@ fn ephemeral_mode_fails_closed_without_rescue_when_version_gc_advances() {
     config.storage.branch_ephemeral_default_ttl = "30m".to_string();
     let db = EmbeddedDatabase::with_config(config).unwrap();
 
-    db.execute("CREATE TABLE t_gc (id INT PRIMARY KEY, val INT)")
-        .unwrap();
+    db.execute("CREATE TABLE t_gc (id INT PRIMARY KEY, val INT)").unwrap();
     for id in 1..=5 {
-        db.execute(&format!("INSERT INTO t_gc VALUES ({id}, 0)"))
-            .unwrap();
+        db.execute(&format!("INSERT INTO t_gc VALUES ({id}, 0)")).unwrap();
     }
 
     db.execute("CREATE EPHEMERAL BRANCH eph_b FROM main").unwrap();
@@ -413,11 +382,7 @@ fn ephemeral_mode_fails_closed_without_rescue_when_version_gc_advances() {
     // EPHEMERAL branch must NOT rescue-copy bytes and must fail closed with SQLSTATE 55000.
     let eph_row = hdb_branch_row(&db, "eph_b");
     assert_eq!(get_string(&eph_row, 13), "expired_gc");
-    assert_eq!(
-        opt_i64(&eph_row, 15),
-        Some(0),
-        "ephemeral delta_bytes must stay 0"
-    );
+    assert_eq!(opt_i64(&eph_row, 15), Some(0), "ephemeral delta_bytes must stay 0");
     assert_eq!(
         opt_i64(&eph_row, 16),
         Some(0),
@@ -477,10 +442,8 @@ fn live_storage_stats_and_durable_hwm_survive_shrink_restart_and_merge() {
         db.execute("USE BRANCH stat_b").unwrap();
         db.execute("BEGIN").unwrap();
         for id in 1..=50 {
-            db.execute(&format!(
-                "INSERT INTO t_stat (id, payload) VALUES ({id}, '{payload}')"
-            ))
-            .unwrap();
+            db.execute(&format!("INSERT INTO t_stat (id, payload) VALUES ({id}, '{payload}')"))
+                .unwrap();
         }
         db.execute("COMMIT").unwrap();
         db.execute("USE BRANCH main").unwrap();
@@ -495,18 +458,12 @@ fn live_storage_stats_and_durable_hwm_survive_shrink_restart_and_merge() {
 
         // pg_branch_stats() preserves 6 columns with NULL for main and positive counts for stat_b.
         let pg_stats = db.query("SELECT * FROM pg_branch_stats()", &[]).unwrap();
-        let main_stat = pg_stats
-            .iter()
-            .find(|r| get_string(r, 0) == "main")
-            .unwrap();
+        let main_stat = pg_stats.iter().find(|r| get_string(r, 0) == "main").unwrap();
         assert_eq!(main_stat.values[1], Value::Null);
         assert_eq!(main_stat.values[2], Value::Null);
         assert_eq!(main_stat.values[3], Value::Null);
 
-        let b_stat = pg_stats
-            .iter()
-            .find(|r| get_string(r, 0) == "stat_b")
-            .unwrap();
+        let b_stat = pg_stats.iter().find(|r| get_string(r, 0) == "stat_b").unwrap();
         assert_eq!(b_stat.values.len(), 6);
         assert!(get_i64(b_stat, 1) >= 50, "modified_keys={b_stat:?}");
         assert!(get_i64(b_stat, 2) > 40_000, "storage_bytes={b_stat:?}");

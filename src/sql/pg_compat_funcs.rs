@@ -59,9 +59,23 @@ pub fn infer_pg_compat_return_type(name_lower: &str) -> Option<DataType> {
         "pg_conf_load_time" | "pg_postmaster_start_time" | "uuid_extract_timestamp" | "date_bin" => {
             Some(DataType::Timestamptz)
         }
-        "array_dims" | "regexp_substr" | "format" | "quote_ident" | "quote_literal" | "quote_nullable" | "chr"
-        | "translate" | "overlay" | "md5" | "to_hex" | "encode" | "pg_current_logfile" | "set_config"
-        | "pg_input_error_info" | "helios.pipe_sql" | "pipe_sql" => Some(DataType::Text),
+        "array_dims"
+        | "regexp_substr"
+        | "format"
+        | "quote_ident"
+        | "quote_literal"
+        | "quote_nullable"
+        | "chr"
+        | "translate"
+        | "overlay"
+        | "md5"
+        | "to_hex"
+        | "encode"
+        | "pg_current_logfile"
+        | "set_config"
+        | "pg_input_error_info"
+        | "helios.pipe_sql"
+        | "pipe_sql" => Some(DataType::Text),
         "trim_array" | "array_fill" | "array_sort" | "array_reverse" | "array_shuffle" | "array_sample"
         | "string_to_table" | "regexp_match" | "regexp_matches" | "parse_ident" => {
             Some(DataType::Array(Box::new(DataType::Text)))
@@ -3157,33 +3171,18 @@ fn check_pg_input_validity(input: &str, raw_type_name: &str) -> Result<Option<(S
             ) {
                 None
             } else {
-                Some((
-                    format!("invalid input syntax for type boolean: \"{input}\""),
-                    "22P02",
-                ))
+                Some((format!("invalid input syntax for type boolean: \"{input}\""), "22P02"))
             }
         }
         "int2" | "smallint" => match trimmed.parse::<i128>() {
             Ok(v) if i16::try_from(v).is_ok() => None,
-            Ok(_) => Some((
-                format!("value \"{input}\" is out of range for type smallint"),
-                "22003",
-            )),
-            Err(_) => Some((
-                format!("invalid input syntax for type smallint: \"{input}\""),
-                "22P02",
-            )),
+            Ok(_) => Some((format!("value \"{input}\" is out of range for type smallint"), "22003")),
+            Err(_) => Some((format!("invalid input syntax for type smallint: \"{input}\""), "22P02")),
         },
         "int4" | "int" | "integer" => match trimmed.parse::<i128>() {
             Ok(v) if i32::try_from(v).is_ok() => None,
-            Ok(_) => Some((
-                format!("value \"{input}\" is out of range for type integer"),
-                "22003",
-            )),
-            Err(_) => Some((
-                format!("invalid input syntax for type integer: \"{input}\""),
-                "22P02",
-            )),
+            Ok(_) => Some((format!("value \"{input}\" is out of range for type integer"), "22003")),
+            Err(_) => Some((format!("invalid input syntax for type integer: \"{input}\""), "22P02")),
         },
         "oid" => match trimmed.parse::<i128>() {
             Ok(v) if u32::try_from(v).is_ok() => None,
@@ -3192,31 +3191,28 @@ fn check_pg_input_validity(input: &str, raw_type_name: &str) -> Result<Option<(S
         },
         "int8" | "bigint" => match trimmed.parse::<i128>() {
             Ok(v) if i64::try_from(v).is_ok() => None,
-            Ok(_) => Some((
-                format!("value \"{input}\" is out of range for type bigint"),
-                "22003",
-            )),
-            Err(_) => Some((
-                format!("invalid input syntax for type bigint: \"{input}\""),
-                "22P02",
-            )),
+            Ok(_) => Some((format!("value \"{input}\" is out of range for type bigint"), "22003")),
+            Err(_) => Some((format!("invalid input syntax for type bigint: \"{input}\""), "22P02")),
         },
         "float4" | "real" => {
             let low = trimmed.to_ascii_lowercase();
-            if matches!(low.as_str(), "nan" | "inf" | "+inf" | "-inf" | "infinity" | "+infinity" | "-infinity") {
+            if matches!(
+                low.as_str(),
+                "nan" | "inf" | "+inf" | "-inf" | "infinity" | "+infinity" | "-infinity"
+            ) {
                 None
             } else if trimmed.is_empty() || trimmed.parse::<f32>().is_err() {
-                Some((
-                    format!("invalid input syntax for type real: \"{input}\""),
-                    "22P02",
-                ))
+                Some((format!("invalid input syntax for type real: \"{input}\""), "22P02"))
             } else {
                 None
             }
         }
         "float8" | "double precision" => {
             let low = trimmed.to_ascii_lowercase();
-            if matches!(low.as_str(), "nan" | "inf" | "+inf" | "-inf" | "infinity" | "+infinity" | "-infinity") {
+            if matches!(
+                low.as_str(),
+                "nan" | "inf" | "+inf" | "-inf" | "infinity" | "+infinity" | "-infinity"
+            ) {
                 None
             } else if trimmed.is_empty() || trimmed.parse::<f64>().is_err() {
                 Some((
@@ -3235,10 +3231,7 @@ fn check_pg_input_validity(input: &str, raw_type_name: &str) -> Result<Option<(S
                 || trimmed.contains('_')
                 || (Decimal::from_str_exact(trimmed).is_err() && Decimal::from_scientific(trimmed).is_err())
             {
-                Some((
-                    format!("invalid input syntax for type numeric: \"{input}\""),
-                    "22P02",
-                ))
+                Some((format!("invalid input syntax for type numeric: \"{input}\""), "22P02"))
             } else if let Some(mods) = mod_str {
                 let parts: Vec<i32> = mods.split(',').filter_map(|p| p.trim().parse::<i32>().ok()).collect();
                 if let Some(&prec) = parts.first() {
@@ -3269,8 +3262,10 @@ fn check_pg_input_validity(input: &str, raw_type_name: &str) -> Result<Option<(S
         }
         "date" => {
             let low = trimmed.to_ascii_lowercase();
-            if matches!(low.as_str(), "today" | "tomorrow" | "yesterday" | "now" | "epoch" | "infinity" | "+infinity" | "-infinity")
-                || NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").is_ok()
+            if matches!(
+                low.as_str(),
+                "today" | "tomorrow" | "yesterday" | "now" | "epoch" | "infinity" | "+infinity" | "-infinity"
+            ) || NaiveDate::parse_from_str(trimmed, "%Y-%m-%d").is_ok()
                 || NaiveDate::parse_from_str(trimmed, "%Y/%m/%d").is_ok()
             {
                 None
@@ -3292,8 +3287,10 @@ fn check_pg_input_validity(input: &str, raw_type_name: &str) -> Result<Option<(S
         }
         "timestamp" | "timestamp without time zone" | "timestamptz" | "timestamp with time zone" => {
             let low = trimmed.to_ascii_lowercase();
-            if matches!(low.as_str(), "now" | "today" | "tomorrow" | "yesterday" | "epoch" | "infinity" | "+infinity" | "-infinity")
-                || DateTime::parse_from_rfc3339(trimmed).is_ok()
+            if matches!(
+                low.as_str(),
+                "now" | "today" | "tomorrow" | "yesterday" | "epoch" | "infinity" | "+infinity" | "-infinity"
+            ) || DateTime::parse_from_rfc3339(trimmed).is_ok()
                 || DateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%.f%#z").is_ok()
                 || DateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%#z").is_ok()
                 || NaiveDateTime::parse_from_str(trimmed, "%Y-%m-%d %H:%M:%S%.f").is_ok()
@@ -3303,7 +3300,10 @@ fn check_pg_input_validity(input: &str, raw_type_name: &str) -> Result<Option<(S
             {
                 None
             } else {
-                Some((format!("invalid input syntax for type {base_raw}: \"{input}\""), "22007"))
+                Some((
+                    format!("invalid input syntax for type {base_raw}: \"{input}\""),
+                    "22007",
+                ))
             }
         }
         "interval" => match crate::sql::Planner::parse_interval_text(trimmed) {
@@ -3312,7 +3312,10 @@ fn check_pg_input_validity(input: &str, raw_type_name: &str) -> Result<Option<(S
         },
         "json" | "jsonb" => match serde_json::from_str::<serde_json::Value>(input) {
             Ok(_) => None,
-            Err(_) => Some((format!("invalid input syntax for type {base_raw}: \"{input}\""), "22P02")),
+            Err(_) => Some((
+                format!("invalid input syntax for type {base_raw}: \"{input}\""),
+                "22P02",
+            )),
         },
         "bytea" => {
             if let Some(hex) = trimmed.strip_prefix("\\x") {

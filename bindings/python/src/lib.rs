@@ -212,6 +212,120 @@ impl PyDatabase {
         py.detach(|| self.inner.flush()).map_err(rt_err)
     }
 
+    /// Vectorized `OADS-002` BranchGym: fork `count` isolated `EPHEMERAL` branches.
+    #[pyo3(signature = (count, parent = "main", batch_id = None, ttl_ms = None, max_delta_bytes = None))]
+    fn fork_batch(
+        &self,
+        py: Python<'_>,
+        count: usize,
+        parent: &str,
+        batch_id: Option<String>,
+        ttl_ms: Option<u64>,
+        max_delta_bytes: Option<u64>,
+    ) -> PyResult<Py<PyAny>> {
+        let req = heliosdb_core::oads::core::branchgym::ForkBatchRequest {
+            batch_id,
+            parent: parent.to_string(),
+            count,
+            ttl_ms,
+            max_delta_bytes,
+        };
+        let resp = py.detach(|| self.inner.gym_fork_batch(req)).map_err(rt_err)?;
+        let out = PyDict::new(py);
+        out.set_item("batch_id", resp.batch_id)?;
+        out.set_item("parent", resp.parent)?;
+        out.set_item("branches", resp.branches)?;
+        out.set_item("elapsed_ms", resp.elapsed_ms)?;
+        out.set_item("max_delta_bytes", resp.max_delta_bytes)?;
+        out.into_py_any(py)
+    }
+
+    /// Execute `(branch, sql)` rollouts in parallel with per-branch `[BG001]`/timeout isolation.
+    #[pyo3(signature = (steps, step_timeout_ms = 5000))]
+    fn step_batch(&self, py: Python<'_>, steps: Vec<(String, String)>, step_timeout_ms: u64) -> PyResult<Py<PyAny>> {
+        let items = steps
+            .into_iter()
+            .map(|(branch, sql)| heliosdb_core::oads::core::branchgym::StepItem { branch, sql })
+            .collect();
+        let req = heliosdb_core::oads::core::branchgym::StepBatchRequest {
+            steps: items,
+            step_timeout_ms,
+        };
+        let resp = py.detach(|| self.inner.gym_step_batch(req)).map_err(rt_err)?;
+        let outcomes = PyList::empty(py);
+        for o in resp.outcomes {
+            let d = PyDict::new(py);
+            d.set_item("branch", o.branch)?;
+            d.set_item("ok", o.ok)?;
+            d.set_item("affected_rows", o.affected_rows)?;
+            d.set_item("error", o.error)?;
+            d.set_item("sqlstate", o.sqlstate)?;
+            d.set_item("elapsed_us", o.elapsed_us)?;
+            outcomes.append(d)?;
+        }
+        let out = PyDict::new(py);
+        out.set_item("outcomes", outcomes)?;
+        out.set_item("elapsed_ms", resp.elapsed_ms)?;
+        out.into_py_any(py)
+    }
+
+    /// Score branches read-only and compute GRPO group-normalized advantages.
+    #[pyo3(signature = (branches, verifier_sql, timeout_ms = 5000, include_diff_hash = false, base_branch = "main"))]
+    fn verify_batch(
+        &self,
+        py: Python<'_>,
+        branches: Vec<String>,
+        verifier_sql: &str,
+        timeout_ms: u64,
+        include_diff_hash: bool,
+        base_branch: &str,
+    ) -> PyResult<Py<PyAny>> {
+        let req = heliosdb_core::oads::core::branchgym::VerifyBatchRequest {
+            branches,
+            verifier_sql: verifier_sql.to_string(),
+            timeout_ms,
+            include_diff_hash,
+            base_branch: base_branch.to_string(),
+        };
+        let resp = py.detach(|| self.inner.gym_verify_batch(req)).map_err(rt_err)?;
+        let outcomes = PyList::empty(py);
+        for o in resp.outcomes {
+            let d = PyDict::new(py);
+            d.set_item("branch", o.branch)?;
+            d.set_item("ok", o.ok)?;
+            d.set_item("reward", o.reward)?;
+            d.set_item("advantage", o.advantage)?;
+            d.set_item("diff_hash", o.diff_hash)?;
+            d.set_item("error", o.error)?;
+            d.set_item("elapsed_us", o.elapsed_us)?;
+            outcomes.append(d)?;
+        }
+        let out = PyDict::new(py);
+        out.set_item("outcomes", outcomes)?;
+        out.set_item("mean_reward", resp.mean_reward)?;
+        out.set_item("std_reward", resp.std_reward)?;
+        out.set_item("elapsed_ms", resp.elapsed_ms)?;
+        out.into_py_any(py)
+    }
+
+    /// Reset an episode branch's overlay deltas in `O(delta)` time.
+    #[pyo3(signature = (branch, keep_snapshot = true))]
+    fn reset_branch(&self, py: Python<'_>, branch: &str, keep_snapshot: bool) -> PyResult<Py<PyAny>> {
+        let resp = py
+            .detach(|| self.inner.gym_reset_branch(branch, keep_snapshot))
+            .map_err(rt_err)?;
+        let out = PyDict::new(py);
+        out.set_item("branch", resp.branch)?;
+        out.set_item("keep_snapshot", resp.keep_snapshot)?;
+        out.set_item("elapsed_us", resp.elapsed_us)?;
+        out.into_py_any(py)
+    }
+
+    /// Drop every branch belonging to a BranchGym batch.
+    fn destroy_batch(&self, py: Python<'_>, batch_id: &str) -> PyResult<usize> {
+        py.detach(|| self.inner.gym_destroy_batch(batch_id)).map_err(rt_err)
+    }
+
     fn __repr__(&self) -> String {
         "<heliosdb_nano.EmbeddedDatabase>".to_string()
     }

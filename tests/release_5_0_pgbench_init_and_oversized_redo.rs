@@ -1,9 +1,4 @@
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
-)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
 //! Release v5.0.0 verification tests:
 //! 1. `pg_catalog.regclass` OID resolution for `pgbench -i` (`pg_class.oid = $1::pg_catalog.regclass`),
@@ -28,9 +23,7 @@ fn pg_catalog_regclass_resolves_pg_class_oids_and_preserves_sequences() {
 
     // Exact query executed by upstream PostgreSQL `pgbench -i -s 1`.
     let q = "SELECT relkind FROM pg_catalog.pg_class WHERE oid = $1::pg_catalog.regclass";
-    let r_tbl = db
-        .query_params(q, &[Value::String("my_tbl".to_string())])
-        .unwrap();
+    let r_tbl = db.query_params(q, &[Value::String("my_tbl".to_string())]).unwrap();
     assert_eq!(r_tbl.len(), 1);
     assert_eq!(r_tbl[0].values[0], Value::String("r".to_string()));
 
@@ -42,13 +35,19 @@ fn pg_catalog_regclass_resolves_pg_class_oids_and_preserves_sequences() {
 
     // Literal and quoted casts + to_regclass() + ::regclass::int4
     let r_lit = db
-        .query("SELECT relkind FROM pg_catalog.pg_class WHERE oid = '\"my_tbl\"'::regclass", &[])
+        .query(
+            "SELECT relkind FROM pg_catalog.pg_class WHERE oid = '\"my_tbl\"'::regclass",
+            &[],
+        )
         .unwrap();
     assert_eq!(r_lit.len(), 1);
     assert_eq!(r_lit[0].values[0], Value::String("r".to_string()));
 
     let r_to = db
-        .query("SELECT to_regclass('my_tbl') IS NOT NULL, to_regclass('does_not_exist_xyz') IS NULL", &[])
+        .query(
+            "SELECT to_regclass('my_tbl') IS NOT NULL, to_regclass('does_not_exist_xyz') IS NULL",
+            &[],
+        )
         .unwrap();
     assert_eq!(r_to[0].values, vec![Value::Boolean(true), Value::Boolean(true)]);
 

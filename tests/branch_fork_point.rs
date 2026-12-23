@@ -3563,7 +3563,12 @@ fn mvcc_branch_indexed_lookup_handles_post_fork_key_moving_update_and_delete() {
         fork(&db, "r");
 
         // Post-fork key-moving UPDATE (moves PK & UNIQUE) and DELETE on main.
-        ok(&db, family, "UPDATE idx_t SET id = $1, code = $2 WHERE id = $3", &[i(10), i(999), i(1)]);
+        ok(
+            &db,
+            family,
+            "UPDATE idx_t SET id = $1, code = $2 WHERE id = $3",
+            &[i(10), i(999), i(1)],
+        );
         ok(&db, family, "DELETE FROM idx_t WHERE id = $1", &[i(2)]);
         ok(&db, family, "INSERT INTO idx_t VALUES ($1, $2, 'd')", &[i(4), i(104)]);
 
@@ -3590,10 +3595,21 @@ fn mvcc_branch_indexed_lookup_handles_post_fork_key_moving_update_and_delete() {
         assert!(rows_on(&db, "r", family, "SELECT id FROM idx_t WHERE code = 104").is_empty());
 
         // Branch can claim the post-fork main key (999) and is blocked on old key (102).
-        on(&db, "r", family, "INSERT INTO idx_t VALUES ($1, $2, 'br')", &[i(10), i(999)]);
+        on(
+            &db,
+            "r",
+            family,
+            "INSERT INTO idx_t VALUES ($1, $2, 'br')",
+            &[i(10), i(999)],
+        );
         let dup = db
             .with_request_branch_scope("r", || {
-                exec(&db, family, "INSERT INTO idx_t VALUES ($1, $2, 'dup')", &[i(20), i(102)])
+                exec(
+                    &db,
+                    family,
+                    "INSERT INTO idx_t VALUES ($1, $2, 'dup')",
+                    &[i(20), i(102)],
+                )
             })
             .expect_err("deleted-on-main key 102 is still taken on branch");
         assert!(dup.to_string().contains("Duplicate key"), "[{family:?}] {dup}");
@@ -3705,7 +3721,10 @@ fn mvcc_branch_reopen_keeps_zero_hook_and_fork_isolation() {
     let db = on_disk(dir.path());
     assert!(db.storage.get_branch("r").unwrap().mvcc_fork_ts().is_some());
     let before = db.storage.write_gate().debug_freeze_runs();
-    assert_eq!(before, 0, "reopen with only Zero-Hook MVCC branches keeps freeze inactive");
+    assert_eq!(
+        before, 0,
+        "reopen with only Zero-Hook MVCC branches keeps freeze inactive"
+    );
     db.execute("UPDATE t SET v = 22 WHERE id = 2").unwrap();
     db.execute("INSERT INTO t VALUES (4, 40)").unwrap();
     assert_eq!(db.storage.write_gate().debug_freeze_runs(), before);

@@ -76,8 +76,7 @@ pub(crate) fn embedded_positional_params_active() -> bool {
 /// the renumbering would otherwise silently corrupt parameter binding.
 pub fn rewrite_question_placeholders(sql: &str) -> Result<String> {
     let bytes = sql.as_bytes();
-    let preserve_bare_question =
-        crate::sql::params::sql_dialect_is_postgres() && !embedded_positional_params_active();
+    let preserve_bare_question = crate::sql::params::sql_dialect_is_postgres() && !embedded_positional_params_active();
     let mut out = String::with_capacity(sql.len() + 8);
     let mut i = 0_usize;
     let mut next_idx = 1_usize;
@@ -305,8 +304,11 @@ fn rewrite_datetime_now(sql: &str) -> String {
 /// or `None`. Whitespace and case-insensitive.
 pub fn parse_pragma(sql: &str) -> Option<(String, Option<String>)> {
     let trimmed = sql.trim().trim_end_matches(';').trim();
-    let upper = trimmed.to_uppercase();
-    if !upper.starts_with("PRAGMA") {
+    if !trimmed
+        .as_bytes()
+        .get(..6)
+        .is_some_and(|b| b.eq_ignore_ascii_case(b"PRAGMA"))
+    {
         return None;
     }
     let rest = trimmed.get(6..)?.trim();

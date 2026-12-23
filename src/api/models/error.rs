@@ -180,6 +180,22 @@ impl From<Error> for ApiError {
                 }
             }
             Error::SqlParse(msg) => ApiError::bad_request(msg),
+            #[cfg(feature = "oads")]
+            Error::QueryExecution(ref msg) if crate::oads::core::error::http_mapping_for_message(msg).is_some() => {
+                if let Some((status_u16, err_name, code, retryable)) =
+                    crate::oads::core::error::http_mapping_for_message(msg)
+                {
+                    let status = StatusCode::from_u16(status_u16).unwrap_or(StatusCode::UNPROCESSABLE_ENTITY);
+                    let mut api_err = ApiError::with_details(status, err_name, msg.clone(), code);
+                    api_err.code = Some(code.to_string());
+                    if retryable {
+                        api_err.retryable = Some(true);
+                    }
+                    api_err
+                } else {
+                    ApiError::unprocessable_entity(msg.clone())
+                }
+            }
             Error::QueryExecution(msg) => ApiError::unprocessable_entity(msg),
             Error::QueryTimeout(msg) => ApiError::new(StatusCode::REQUEST_TIMEOUT, "QueryTimeout", msg),
             Error::QueryCancelled(msg) => ApiError::new(

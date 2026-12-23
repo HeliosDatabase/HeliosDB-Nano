@@ -2733,12 +2733,21 @@ impl<'a> BranchView<'a> {
                 self.with_staged(txn, table, |_| ())?;
                 match image {
                     Some(tuple) => {
-                        txn.put(row_key, serialize_tuple(tuple)?)?;
+                        let bytes = serialize_tuple(tuple)?;
+                        if self.engine.has_branch_delta_quotas() {
+                            self.engine
+                                .charge_branch_delta_bytes(self.branch_id, (row_key.len() + bytes.len()) as u64)?;
+                        }
+                        txn.put(row_key, bytes)?;
                         if clear_tombstone {
                             txn.delete(tombstone_key)?;
                         }
                     }
                     None => {
+                        if self.engine.has_branch_delta_quotas() {
+                            self.engine
+                                .charge_branch_delta_bytes(self.branch_id, tombstone_key.len() as u64)?;
+                        }
                         txn.delete(row_key)?;
                         txn.put(tombstone_key, Vec::new())?;
                     }
@@ -2768,6 +2777,10 @@ impl<'a> BranchView<'a> {
                 match image {
                     Some(tuple) => {
                         let value = serialize_tuple(tuple)?;
+                        if self.engine.has_branch_delta_quotas() {
+                            self.engine
+                                .charge_branch_delta_bytes(self.branch_id, (row_key.len() + value.len()) as u64)?;
+                        }
                         let sealed = crate::storage::tde::seal(self.engine.key_manager_ref(), &value)?;
                         batch.put(&row_key, sealed.as_ref());
                         if clear_tombstone {
@@ -2787,6 +2800,10 @@ impl<'a> BranchView<'a> {
                         }
                     }
                     None => {
+                        if self.engine.has_branch_delta_quotas() {
+                            self.engine
+                                .charge_branch_delta_bytes(self.branch_id, tombstone_key.len() as u64)?;
+                        }
                         batch.delete(&row_key);
                         batch.put(&tombstone_key, b"");
                         if self.engine.time_travel_enabled() {
@@ -2960,6 +2977,10 @@ impl<'a> BranchView<'a> {
                 targets.push(*row_id);
             }
         }
+        if self.engine.has_branch_delta_quotas() && !targets.is_empty() {
+            let approx = (targets.len() as u64).saturating_mul(64);
+            self.engine.charge_branch_delta_bytes(self.branch_id, approx)?;
+        }
         match txn {
             Some(txn) => {
                 for row_id in &targets {
@@ -3108,7 +3129,8 @@ impl<'a> BranchView<'a> {
                     .merge_failpoint_tick(super::branch_catalog::MergeFailSite::Materialize)?;
                 in_batch = 0;
                 if rate_limit_bytes_per_sec > 0 && bytes > 0 {
-                    let sleep_us = (bytes as u128).saturating_mul(1_000_000) / (rate_limit_bytes_per_sec as u128).max(1);
+                    let sleep_us =
+                        (bytes as u128).saturating_mul(1_000_000) / (rate_limit_bytes_per_sec as u128).max(1);
                     if sleep_us > 0 {
                         std::thread::sleep(std::time::Duration::from_micros(
                             u64::try_from(sleep_us.min(250_000)).unwrap_or(250_000),

@@ -1,6 +1,6 @@
 [package]
 name = "heliosdb-nano-py"
-version = "5.3.1"
+version = "5.4.0"
 edition = "2021"
 rust-version = "1.85"
 license = "Apache-2.0"
@@ -15,7 +15,7 @@ crate-type = ["cdylib"]
 [dependencies]
 # Aliased: the importable Python module (and the `#[pymodule]` fn) is `heliosdb_nano`,
 # which would otherwise collide with the crate name.
-heliosdb_core = { package = "heliosdb-nano", path = "../..", default-features = false, features = ["embedded"] }
+heliosdb_core = { package = "heliosdb-nano", path = "../..", default-features = false, features = ["embedded", "oads"] }
 # abi3-py38: one wheel for CPython >= 3.8. extension-module: don't link libpython
 # (symbols are resolved by the interpreter at import), which also lets plain
 # `cargo build` produce the cdylib without Python dev headers.

@@ -302,7 +302,10 @@ impl Clone for AdaptiveRadixTree {
 /// Result of resolving a contiguous single-column integer PK range `[lower, upper]` to row IDs.
 pub enum PkIntRangeRowIds {
     Empty,
-    Contiguous { start_row_id: RowId, end_row_id: RowId },
+    Contiguous {
+        start_row_id: RowId,
+        end_row_id: RowId,
+    },
     DenseMapSlice {
         map: Arc<DenseIntRowMap>,
         start_idx: usize,
@@ -1919,11 +1922,7 @@ impl AdaptiveRadixTree {
 
     /// Resolve all live `RowId`s in `[lower, upper]` (both inclusive) for a single-column integer
     /// primary-key index, returning an `O(1)` contiguous span whenever `affine_base_row_id` holds.
-    pub fn resolve_pk_int_range_row_ids(
-        &self,
-        lower: Option<&[u8]>,
-        upper: Option<&[u8]>,
-    ) -> Option<PkIntRangeRowIds> {
+    pub fn resolve_pk_int_range_row_ids(&self, lower: Option<&[u8]>, upper: Option<&[u8]>) -> Option<PkIntRangeRowIds> {
         if self.index_type == ArtIndexType::PrimaryKey
             && self.columns.len() == 1
             && (8..=2_000_000).contains(&self.size)

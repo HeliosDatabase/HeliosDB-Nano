@@ -47,6 +47,7 @@ pub use lsp::{
     lsp_call_hierarchy, lsp_definition, lsp_hover, lsp_references, CallDirection, CallHierarchyRow, DefinitionHint,
     DefinitionRow, HoverRow, ReferenceRow,
 };
+pub(crate) use sql_rewrite::contains_lsp_ignore_case;
 pub use sql_rewrite::{
     detect_create_ast_index, detect_create_semantic_hash_index, detect_pause_resume, rewrite_lsp_calls,
     rewrite_lsp_calls_full, AstIndexDdl, LspRewrite, PauseResume, SemanticHashIndexDdl,

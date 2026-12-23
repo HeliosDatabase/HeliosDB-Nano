@@ -508,7 +508,10 @@ fn mask_where_current_of(ctx: &ExecutionContext<'_>, sql: &str) -> Option<(Strin
     let &first = trimmed.as_bytes().first()?;
     if !matches!(first, b'U' | b'u' | b'D' | b'd')
         || trimmed.len() < 18
-        || !trimmed.as_bytes().windows(7).any(|w| w.eq_ignore_ascii_case(b"current"))
+        || !trimmed
+            .as_bytes()
+            .windows(7)
+            .any(|w| w.eq_ignore_ascii_case(b"current"))
     {
         return None;
     }
@@ -773,7 +776,11 @@ fn bind_bare_names(ctx: &mut ExecutionContext<'_>, sql: &str, column_first: bool
         TokKind::Word => {
             let word = tok.text(sql).to_lowercase();
             ctx.scope.find(&word, false).is_some()
-                || ctx.pg.composite_array_types.keys().any(|k| k.eq_ignore_ascii_case(&word))
+                || ctx
+                    .pg
+                    .composite_array_types
+                    .keys()
+                    .any(|k| k.eq_ignore_ascii_case(&word))
                 || ctx.pg.labels.contains(&word)
                 || ctx.pg.routine_name.as_deref() == Some(word.as_str())
         }
@@ -1467,7 +1474,16 @@ fn infer_error_datatype(sqlstate: &str, message: &str, sql: Option<&str>) -> Opt
             }
         }
     }
-    for kw in ["integer", "bigint", "smallint", "numeric", "boolean", "date", "timestamp", "uuid"] {
+    for kw in [
+        "integer",
+        "bigint",
+        "smallint",
+        "numeric",
+        "boolean",
+        "date",
+        "timestamp",
+        "uuid",
+    ] {
         if lower.contains(kw) {
             return Some(kw.to_string());
         }

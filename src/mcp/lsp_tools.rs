@@ -122,7 +122,9 @@ fn lsp_references_handler(db: Option<&EmbeddedDatabase>, args: JsonValue) -> Too
         Ok(v) => v,
         Err(e) => return ToolOutcome::err(format!("invalid arguments: {e}")),
     };
-    match with_optional_branch(db, input.branch.as_deref(), |d| code_graph::lsp_references(d, input.symbol_id)) {
+    match with_optional_branch(db, input.branch.as_deref(), |d| {
+        code_graph::lsp_references(d, input.symbol_id)
+    }) {
         Ok(rows) => ToolOutcome::ok(json!({
             "symbol_id": input.symbol_id,
             "count": rows.len(),
@@ -256,7 +258,9 @@ fn lsp_hover_handler(db: Option<&EmbeddedDatabase>, args: JsonValue) -> ToolOutc
         Ok(v) => v,
         Err(e) => return ToolOutcome::err(format!("invalid arguments: {e}")),
     };
-    match with_optional_branch(db, input.branch.as_deref(), |d| code_graph::lsp_hover(d, input.symbol_id)) {
+    match with_optional_branch(db, input.branch.as_deref(), |d| {
+        code_graph::lsp_hover(d, input.symbol_id)
+    }) {
         Ok(Some(h)) => ToolOutcome::ok(json!({
             "symbol_id": input.symbol_id,
             "signature": h.signature,
@@ -797,9 +801,7 @@ fn ast_diff_handler(db: Option<&EmbeddedDatabase>, args: JsonValue) -> ToolOutco
         Ok(x) => x,
         Err(e) => return ToolOutcome::err(e),
     };
-    match with_optional_branch(db, input.branch.as_deref(), |d| {
-        ast_diff(d, &input.path, &a, &b)
-    }) {
+    match with_optional_branch(db, input.branch.as_deref(), |d| ast_diff(d, &input.path, &a, &b)) {
         Ok(rows) => ToolOutcome::ok(json!({
             "path": input.path,
             "count": rows.len(),

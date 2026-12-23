@@ -776,6 +776,14 @@ pub enum LogicalPlan {
         action: AlterBranchAction,
     },
 
+    /// Reset a branch's overlay deltas in `O(delta)` time (`N-L08`).
+    ResetBranch {
+        /// Target branch name (`None` = current session branch).
+        branch_name: Option<String>,
+        /// Preserve original fork snapshot & `bmeta:{id}:fork` when true.
+        keep_snapshot: bool,
+    },
+
     /// Merge a branch into another
     MergeBranch {
         /// Source branch
@@ -2571,10 +2579,7 @@ pub enum QuantizationType {
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub enum AlterBranchAction {
     /// Background (or synchronous with `wait = true`) full isolation of tables onto the branch.
-    Detach {
-        tables: Option<Vec<String>>,
-        wait: bool,
-    },
+    Detach { tables: Option<Vec<String>>, wait: bool },
     /// Online option/mode update (`ALTER BRANCH <name> SET (<k> = <v>, ...)`).
     Set(Vec<BranchOption>),
 }
@@ -2884,8 +2889,10 @@ impl LogicalPlan {
                 // CreateBranch doesn't have output schema
                 Arc::new(Schema { columns: vec![] })
             }
-            LogicalPlan::DropBranch { .. } | LogicalPlan::AlterBranch { .. } => {
-                // DropBranch / AlterBranch don't have output schema
+            LogicalPlan::DropBranch { .. }
+            | LogicalPlan::AlterBranch { .. }
+            | LogicalPlan::ResetBranch { .. } => {
+                // DropBranch / AlterBranch / ResetBranch don't have output schema
                 Arc::new(Schema { columns: vec![] })
             }
             LogicalPlan::MergeBranch { .. } => {

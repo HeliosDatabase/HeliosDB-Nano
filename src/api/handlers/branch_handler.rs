@@ -369,6 +369,89 @@ pub async fn diff_branch(
     Ok(Json(crate::sql::branch_diff_functions::diff_json(&comparison)))
 }
 
+#[derive(Debug, Default, serde::Deserialize)]
+pub struct ResetBranchRequest {
+    #[serde(default)]
+    pub keep_snapshot: bool,
+}
+
+/// Reset an active branch's overlay deltas in `O(delta)` time (`POST /v1/branches/:name/reset`).
+pub async fn reset_branch(
+    State(state): State<AppState>,
+    Path(name): Path<String>,
+    body: Option<Json<ResetBranchRequest>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let keep_snapshot = body.is_some_and(|b| b.keep_snapshot);
+    let started = std::time::Instant::now();
+    let meta = crate::runtime_offload::offload_statement(|| state.db.storage.reset_branch(&name, keep_snapshot))
+        .map_err(ApiError::from)?;
+    let reset_us = u64::try_from(started.elapsed().as_micros()).unwrap_or(u64::MAX);
+    Ok(Json(serde_json::json!({
+        "branch": meta.name,
+        "branch_id": meta.branch_id,
+        "base_scn": meta.created_from_snapshot,
+        "keep_snapshot": keep_snapshot,
+        "reset_us": reset_us,
+    })))
+}
+
+/// List non-frozen DDL changes on a branch (`GET /v1/branches/:name/schema-diff?target=main`).
+pub async fn schema_diff_branch(
+    State(state): State<AppState>,
+    Path(source_name): Path<String>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let target = params.get("target").map_or("main", String::as_str).to_string();
+    let changes =
+        crate::runtime_offload::offload_statement(|| state.db.storage.compare_branch_schemas(&source_name, &target))
+            .map_err(ApiError::from)?;
+    Ok(Json(serde_json::json!({
+        "source": source_name,
+        "target": target,
+        "ddl_changes": changes,
+    })))
+}
+
+/// Generate deterministic forward & inverse SQL/JSON patch (`GET /v1/branches/:name/patch?target=main[&table=t]`).
+pub async fn patch_branch(
+    State(state): State<AppState>,
+    Path(source_name): Path<String>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let target = params.get("target").map_or("main", String::as_str).to_string();
+    let table = params.get("table").cloned();
+    let entries = crate::runtime_offload::offload_statement(|| {
+        state
+            .db
+            .storage
+            .generate_branch_patch(&source_name, &target, table.as_deref())
+    })
+    .map_err(ApiError::from)?;
+    Ok(Json(serde_json::json!({
+        "source": source_name,
+        "target": target,
+        "entries": entries,
+    })))
+}
+
+/// List 3-way merge conflict rows (`GET /v1/branches/:name/conflicts?target=main`).
+pub async fn conflicts_branch(
+    State(state): State<AppState>,
+    Path(source_name): Path<String>,
+    axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
+) -> Result<Json<serde_json::Value>, ApiError> {
+    let target = params.get("target").map_or("main", String::as_str).to_string();
+    let conflicts =
+        crate::runtime_offload::offload_statement(|| state.db.storage.branch_conflicts(&source_name, &target))
+            .map_err(ApiError::from)?;
+    Ok(Json(serde_json::json!({
+        "source": source_name,
+        "target": target,
+        "conflict_count": conflicts.len(),
+        "conflicts": conflicts,
+    })))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {

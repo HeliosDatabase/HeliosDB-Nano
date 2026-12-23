@@ -39,7 +39,7 @@ mod session;
 // ============================================================================
 
 const PROTOCOL_VERSION: u8 = 10;
-const SERVER_VERSION: &str = "8.0.35-HeliosDB-Nano";
+const SERVER_VERSION: &str = concat!("8.0.35-HeliosDB-Nano-", env!("CARGO_PKG_VERSION"));
 
 /// Default character set: utf8mb4_general_ci.
 pub(crate) const UTF8MB4_GENERAL_CI: u8 = 45;
@@ -1235,10 +1235,7 @@ fn view_is_query(view: &str) -> bool {
                 .get(w.len())
                 .is_some_and(|b| b.is_ascii_alphanumeric() || *b == b'_')
     };
-    word_is("SELECT")
-        || word_is("WITH")
-        || t.starts_with('(')
-        || crate::repl::pipe_syntax::looks_like_pipe_query(t)
+    word_is("SELECT") || word_is("WITH") || t.starts_with('(') || crate::repl::pipe_syntax::looks_like_pipe_query(t)
 }
 
 /// A query reading `information_schema` — answered by the catalog handler.
@@ -4475,11 +4472,7 @@ fn extract_call_uvar_slots(sql: &str) -> Vec<(usize, String)> {
                     .strip_prefix(char::from(q))
                     .and_then(|s| s.strip_suffix(char::from(q)))
                     .map(str::to_string),
-                _ if !after_at.is_empty()
-                    && after_at
-                        .bytes()
-                        .all(|b| b.is_ascii_alphanumeric() || b == b'_') =>
-                {
+                _ if !after_at.is_empty() && after_at.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_') => {
                     Some(after_at.to_string())
                 }
                 _ => None,
@@ -5403,5 +5396,12 @@ mod tests {
         let unarmed = tokio::time::timeout(budget * 3, read_packet_deadlined(&mut server, None)).await;
         assert!(unarmed.is_err(), "an unarmed wait must not expire on its own");
         drop(client);
+    }
+
+    #[test]
+    fn mysql_server_version_tracks_package_version() {
+        assert!(SERVER_VERSION.starts_with("8.0.35-HeliosDB-Nano-"));
+        assert!(SERVER_VERSION.ends_with(env!("CARGO_PKG_VERSION")));
+        assert!(!SERVER_VERSION.contains("4.42.2"));
     }
 }

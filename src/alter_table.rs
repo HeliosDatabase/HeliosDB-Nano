@@ -1161,42 +1161,41 @@ impl EmbeddedDatabase {
             let missing = self.storage.missing_values(&st.table)?;
             let prefix = format!("data:{}:", st.table);
             let total_cols = st.schema.columns.len();
-            let shard_batches: Vec<Vec<(u64, Vec<u8>)>> =
-                self.storage.par_prefix_shard_results(&prefix, |iter| {
-                    let mut out = Vec::new();
-                    let mut decoded = Vec::with_capacity(sorted_pos.len());
-                    for item in iter {
-                        let (key, raw_val) = item.map_err(|e| Error::storage(format!("Iterator error: {e}")))?;
-                        let row_id: u64 = std::str::from_utf8(key.get(prefix.len()..).unwrap_or_default())
-                            .ok()
-                            .and_then(|s| s.parse().ok())
-                            .ok_or_else(|| Error::storage("invalid row key during PRIMARY KEY backfill"))?;
-                        self.storage.decode_rowstore_column_values_into(
-                            &raw_val,
-                            &sorted_pos,
-                            total_cols,
-                            missing.as_deref(),
-                            &mut decoded,
-                        )?;
-                        let mut ordered = Vec::with_capacity(positions.len());
-                        for (idx_in_pk, &mapped_idx) in pos_map.iter().enumerate() {
-                            let val = decoded.get(mapped_idx).unwrap_or(&Value::Null);
-                            if matches!(val, Value::Null) {
-                                let col_name = resolved.get(idx_in_pk).map_or("", String::as_str);
-                                return Err(Error::ConstraintViolation(format!(
-                                    "column \"{}\" of relation \"{}\" contains null values: the primary key {}",
-                                    col_name,
-                                    st.table,
-                                    crate::error::NOT_NULL_VIOLATION_MARKER
-                                )));
-                            }
-                            ordered.push(val);
+            let shard_batches: Vec<Vec<(u64, Vec<u8>)>> = self.storage.par_prefix_shard_results(&prefix, |iter| {
+                let mut out = Vec::new();
+                let mut decoded = Vec::with_capacity(sorted_pos.len());
+                for item in iter {
+                    let (key, raw_val) = item.map_err(|e| Error::storage(format!("Iterator error: {e}")))?;
+                    let row_id: u64 = std::str::from_utf8(key.get(prefix.len()..).unwrap_or_default())
+                        .ok()
+                        .and_then(|s| s.parse().ok())
+                        .ok_or_else(|| Error::storage("invalid row key during PRIMARY KEY backfill"))?;
+                    self.storage.decode_rowstore_column_values_into(
+                        &raw_val,
+                        &sorted_pos,
+                        total_cols,
+                        missing.as_deref(),
+                        &mut decoded,
+                    )?;
+                    let mut ordered = Vec::with_capacity(positions.len());
+                    for (idx_in_pk, &mapped_idx) in pos_map.iter().enumerate() {
+                        let val = decoded.get(mapped_idx).unwrap_or(&Value::Null);
+                        if matches!(val, Value::Null) {
+                            let col_name = resolved.get(idx_in_pk).map_or("", String::as_str);
+                            return Err(Error::ConstraintViolation(format!(
+                                "column \"{}\" of relation \"{}\" contains null values: the primary key {}",
+                                col_name,
+                                st.table,
+                                crate::error::NOT_NULL_VIOLATION_MARKER
+                            )));
                         }
-                        let encoded_key = crate::storage::ArtIndexManager::encode_key_from_values(ordered.iter().copied());
-                        out.push((row_id, encoded_key));
+                        ordered.push(val);
                     }
-                    Ok(out)
-                })?;
+                    let encoded_key = crate::storage::ArtIndexManager::encode_key_from_values(ordered.iter().copied());
+                    out.push((row_id, encoded_key));
+                }
+                Ok(out)
+            })?;
 
             let total_rows: usize = shard_batches.iter().map(Vec::len).sum();
             let mut encoded_rows = Vec::with_capacity(total_rows);

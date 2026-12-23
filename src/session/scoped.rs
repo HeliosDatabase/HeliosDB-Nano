@@ -1398,7 +1398,13 @@ impl SessionScopedState {
             "plpgsql.trace" => {
                 let mode = match value {
                     None => 0,
-                    Some(SettingValue::Boolean(b)) => if *b { 2 } else { 0 },
+                    Some(SettingValue::Boolean(b)) => {
+                        if *b {
+                            2
+                        } else {
+                            0
+                        }
+                    }
                     Some(SettingValue::Integer(i)) => match *i {
                         1 => 1,
                         i if i >= 2 => 2,

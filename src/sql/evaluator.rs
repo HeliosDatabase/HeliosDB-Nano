@@ -332,7 +332,10 @@ fn scale_numeric_decimal(d: Decimal, precision: i32, round: bool) -> Decimal {
 }
 
 fn contains_ascii_tag(haystack: &str, tag: &[u8]) -> bool {
-    haystack.as_bytes().windows(tag.len()).any(|w| w.eq_ignore_ascii_case(tag))
+    haystack
+        .as_bytes()
+        .windows(tag.len())
+        .any(|w| w.eq_ignore_ascii_case(tag))
 }
 
 fn session_prefers_dmy() -> bool {
@@ -657,8 +660,7 @@ impl Evaluator {
                         let _ = crate::sql::collation::resolve_collation_spec(coll_name)?;
                         return Ok(Value::Null);
                     }
-                    if let Some(ord) =
-                        crate::sql::collation::compare_values_collated(&left_val, &right_val, coll_name)?
+                    if let Some(ord) = crate::sql::collation::compare_values_collated(&left_val, &right_val, coll_name)?
                     {
                         use std::cmp::Ordering;
                         let matched = match op {
@@ -1103,19 +1105,33 @@ impl Evaluator {
                 match arg {
                     Value::Null => Ok(Value::Null),
                     Value::Int2(n) => Ok(Value::String(
-                        u8::try_from(*n).ok().filter(|&b| b > 0).map(|b| (b as char).to_string()).unwrap_or_default(),
+                        u8::try_from(*n)
+                            .ok()
+                            .filter(|&b| b > 0)
+                            .map(|b| (b as char).to_string())
+                            .unwrap_or_default(),
                     )),
                     Value::Int4(n) => Ok(Value::String(
-                        u8::try_from(*n).ok().filter(|&b| b > 0).map(|b| (b as char).to_string()).unwrap_or_default(),
+                        u8::try_from(*n)
+                            .ok()
+                            .filter(|&b| b > 0)
+                            .map(|b| (b as char).to_string())
+                            .unwrap_or_default(),
                     )),
                     Value::Int8(n) => Ok(Value::String(
-                        u8::try_from(*n).ok().filter(|&b| b > 0).map(|b| (b as char).to_string()).unwrap_or_default(),
+                        u8::try_from(*n)
+                            .ok()
+                            .filter(|&b| b > 0)
+                            .map(|b| (b as char).to_string())
+                            .unwrap_or_default(),
                     )),
                     Value::Boolean(true) => Ok(Value::String("t".to_string())),
                     Value::Boolean(false) => Ok(Value::String("f".to_string())),
                     other => {
                         let s = Self::cast_text_repr(other.clone());
-                        Ok(Value::String(s.chars().next().map(|c| c.to_string()).unwrap_or_default()))
+                        Ok(Value::String(
+                            s.chars().next().map(|c| c.to_string()).unwrap_or_default(),
+                        ))
                     }
                 }
             }
@@ -2400,9 +2416,7 @@ impl Evaluator {
             let t = s.trim_start();
             t.starts_with('$') || t.starts_with("strict ") || t.starts_with("lax ")
         });
-        if is_rhs_jsonpath_scalar
-            || (matches!(left, Value::Json(_)) && !is_fts_right && is_rhs_jsonpath_text)
-        {
+        if is_rhs_jsonpath_scalar || (matches!(left, Value::Json(_)) && !is_fts_right && is_rhs_jsonpath_text) {
             return self.jsonb_path_match(&[left.clone(), right.clone()]);
         }
         // Commutative tsquery @@ tsvector
@@ -3511,8 +3525,7 @@ impl Evaluator {
     /// jsonb_path_query_array(target, path [, vars [, silent]])
     /// Query JSON using path and return results as an array
     fn jsonb_path_query_array(&self, args: &[Value]) -> Result<Value> {
-        let Some((items, _)) = crate::sql::json_sql_std::eval_pg_jsonpath_items(args, "jsonb_path_query_array")?
-        else {
+        let Some((items, _)) = crate::sql::json_sql_std::eval_pg_jsonpath_items(args, "jsonb_path_query_array")? else {
             return Ok(Value::Null);
         };
         Ok(Value::Array(
@@ -3523,8 +3536,7 @@ impl Evaluator {
     /// jsonb_path_query_first(target, path [, vars [, silent]])
     /// Query JSON using path and return first result
     fn jsonb_path_query_first(&self, args: &[Value]) -> Result<Value> {
-        let Some((items, _)) = crate::sql::json_sql_std::eval_pg_jsonpath_items(args, "jsonb_path_query_first")?
-        else {
+        let Some((items, _)) = crate::sql::json_sql_std::eval_pg_jsonpath_items(args, "jsonb_path_query_first")? else {
             return Ok(Value::Null);
         };
         Ok(items
@@ -6711,13 +6723,9 @@ impl Evaluator {
                     value, target_type
                 ))),
             },
-            other if other.is_pg_scalar_type() => crate::pg_scalar::cast_pg_scalar(&value, other)?
-                .ok_or_else(|| {
-                    Error::sql_state(
-                        "42846",
-                        format!("cannot cast type {} to {}", value.data_type(), other),
-                    )
-                }),
+            other if other.is_pg_scalar_type() => crate::pg_scalar::cast_pg_scalar(&value, other)?.ok_or_else(|| {
+                Error::sql_state("42846", format!("cannot cast type {} to {}", value.data_type(), other))
+            }),
             other => Err(Error::query_execution(format!(
                 "Cannot cast {:?} to {:?}",
                 value, other
@@ -7508,9 +7516,7 @@ impl Evaluator {
                     .map(Value::Int8)
                     .ok_or_else(|| Error::query_execution("integer overflow: BIGINT modulo"))
             }
-            (Value::String(a), Value::String(b)) => Ok(Value::Boolean(
-                crate::sql::extensions::trigram_match(a, b),
-            )),
+            (Value::String(a), Value::String(b)) => Ok(Value::Boolean(crate::sql::extensions::trigram_match(a, b))),
             _ => Err(Error::query_execution(format!(
                 "Modulo requires integer operands, got {:?} % {:?}",
                 left, right
@@ -8636,7 +8642,9 @@ fn eval_regclass_oid(arg: Option<&Value>, strict: bool) -> Result<Value> {
         }
     }
     if strict {
-        Err(Error::query_execution(format!("relation \"{raw_name}\" does not exist")))
+        Err(Error::query_execution(format!(
+            "relation \"{raw_name}\" does not exist"
+        )))
     } else {
         Ok(Value::Null)
     }

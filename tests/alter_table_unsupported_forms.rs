@@ -35,7 +35,10 @@ const UNSUPPORTED_FORMS: &[(&str, &str)] = &[
     ("ALTER TABLE u SET ACCESS METHOD heap", "SET ACCESS METHOD"),
     ("ALTER TABLE u OF my_type", "OF"),
     ("ALTER TABLE u NOT OF", "NOT OF"),
-    ("ALTER TABLE u ADD COLUMN nope INT, SET TABLESPACE fast", "SET TABLESPACE"),
+    (
+        "ALTER TABLE u ADD COLUMN nope INT, SET TABLESPACE fast",
+        "SET TABLESPACE",
+    ),
 ];
 
 const SETUP: &[&str] = &[

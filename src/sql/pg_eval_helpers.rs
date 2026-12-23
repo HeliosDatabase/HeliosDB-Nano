@@ -5,7 +5,7 @@
 
 use std::collections::HashSet;
 
-use chrono::{Datelike, DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Timelike, Utc};
+use chrono::{DateTime, Datelike, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Timelike, Utc};
 
 use crate::{DataType, Error, Result, Value};
 
@@ -296,12 +296,8 @@ pub fn eval_pg_custom_op(args: &[Value]) -> Result<Value> {
         "<<" | ">>" => eval_pg_bitshift(op.as_str(), lhs, rhs),
         "@@" => crate::sql::Evaluator::evaluate_ts_or_jsonpath_match(lhs, rhs),
         "^" => {
-            let lnum = value_as_f64(lhs).ok_or_else(|| {
-                Error::query_execution("^ requires numeric left operand")
-            })?;
-            let rnum = value_as_f64(rhs).ok_or_else(|| {
-                Error::query_execution("^ requires numeric right operand")
-            })?;
+            let lnum = value_as_f64(lhs).ok_or_else(|| Error::query_execution("^ requires numeric left operand"))?;
+            let rnum = value_as_f64(rhs).ok_or_else(|| Error::query_execution("^ requires numeric right operand"))?;
             let res = lnum.powf(rnum);
             if !res.is_finite() {
                 return Err(Error::sql_state("22003", "value out of range: overflow"));
@@ -324,10 +320,7 @@ pub fn eval_pg_custom_op(args: &[Value]) -> Result<Value> {
             )),
         },
         "@?" => {
-            let Some((items, _)) = crate::sql::json_sql_std::eval_pg_jsonpath_items(
-                &[lhs.clone(), rhs.clone()],
-                "@?",
-            )?
+            let Some((items, _)) = crate::sql::json_sql_std::eval_pg_jsonpath_items(&[lhs.clone(), rhs.clone()], "@?")?
             else {
                 return Ok(Value::Null);
             };
@@ -381,17 +374,13 @@ fn eval_pg_bitwise(op: &str, lhs: &Value, rhs: &Value) -> Result<Value> {
 }
 
 fn eval_pg_bitshift(op: &str, lhs: &Value, rhs: &Value) -> Result<Value> {
-    let (Some((lv, lw)), Some((shift, _))) = (value_as_int_width(lhs), value_as_int_width(rhs))
-    else {
+    let (Some((lv, lw)), Some((shift, _))) = (value_as_int_width(lhs), value_as_int_width(rhs)) else {
         return Err(Error::query_execution(format!(
             "bit-shift operator \"{op}\" requires integer operands"
         )));
     };
     if shift < 0 {
-        return Err(Error::sql_state(
-            "22023",
-            "negative shift count in bit-shift operator",
-        ));
+        return Err(Error::sql_state("22023", "negative shift count in bit-shift operator"));
     }
     let shift_u32 = u32::try_from(shift).unwrap_or(u32::MAX);
     match lw {
@@ -450,10 +439,7 @@ pub fn eval_pg_unary_op(args: &[Value]) -> Result<Value> {
 }
 
 /// Evaluate `<ts> AT TIME ZONE <tz>` using pure-Rust offset/DST rules.
-pub fn eval_pg_at_time_zone(
-    ts_static_type: Option<&DataType>,
-    args: &[Value],
-) -> Result<Value> {
+pub fn eval_pg_at_time_zone(ts_static_type: Option<&DataType>, args: &[Value]) -> Result<Value> {
     let (Some(ts_val), Some(tz_val)) = (args.first(), args.get(1)) else {
         return Err(Error::query_execution("AT TIME ZONE requires 2 arguments"));
     };
@@ -569,32 +555,64 @@ fn resolve_tz_offset_seconds(zone: &str, instant: DateTime<Utc>) -> Result<i32> 
         "IST" => 5 * 3600 + 1800,
         "CST8" => 8 * 3600,
         "EST5EDT" | "US/EASTERN" | "AMERICA/NEW_YORK" | "AMERICA/TORONTO" | "AMERICA/DETROIT" => {
-            if us_dst { -4 * 3600 } else { -5 * 3600 }
+            if us_dst {
+                -4 * 3600
+            } else {
+                -5 * 3600
+            }
         }
         "CST6CDT" | "US/CENTRAL" | "AMERICA/CHICAGO" | "AMERICA/WINNIPEG" => {
-            if us_dst { -5 * 3600 } else { -6 * 3600 }
+            if us_dst {
+                -5 * 3600
+            } else {
+                -6 * 3600
+            }
         }
         "MST7MDT" | "US/MOUNTAIN" | "AMERICA/DENVER" | "AMERICA/EDMONTON" => {
-            if us_dst { -6 * 3600 } else { -7 * 3600 }
+            if us_dst {
+                -6 * 3600
+            } else {
+                -7 * 3600
+            }
         }
         "PST8PDT" | "US/PACIFIC" | "AMERICA/LOS_ANGELES" | "AMERICA/VANCOUVER" => {
-            if us_dst { -7 * 3600 } else { -8 * 3600 }
+            if us_dst {
+                -7 * 3600
+            } else {
+                -8 * 3600
+            }
         }
         "AMERICA/PHOENIX" => -7 * 3600,
         "AMERICA/ANCHORAGE" => {
-            if us_dst { -8 * 3600 } else { -9 * 3600 }
+            if us_dst {
+                -8 * 3600
+            } else {
+                -9 * 3600
+            }
         }
         "PACIFIC/HONOLULU" => -10 * 3600,
         "AMERICA/SAO_PAULO" => -3 * 3600,
         "EUROPE/LONDON" | "EUROPE/DUBLIN" | "EUROPE/LISBON" => {
-            if eu_dst { 3600 } else { 0 }
+            if eu_dst {
+                3600
+            } else {
+                0
+            }
         }
-        "EUROPE/BERLIN" | "EUROPE/PARIS" | "EUROPE/AMSTERDAM" | "EUROPE/MADRID" | "EUROPE/ROME"
-        | "EUROPE/ZURICH" | "EUROPE/VIENNA" | "EUROPE/WARSAW" => {
-            if eu_dst { 2 * 3600 } else { 3600 }
+        "EUROPE/BERLIN" | "EUROPE/PARIS" | "EUROPE/AMSTERDAM" | "EUROPE/MADRID" | "EUROPE/ROME" | "EUROPE/ZURICH"
+        | "EUROPE/VIENNA" | "EUROPE/WARSAW" => {
+            if eu_dst {
+                2 * 3600
+            } else {
+                3600
+            }
         }
         "EUROPE/ATHENS" | "EUROPE/HELSINKI" | "EUROPE/BUCHAREST" => {
-            if eu_dst { 3 * 3600 } else { 2 * 3600 }
+            if eu_dst {
+                3 * 3600
+            } else {
+                2 * 3600
+            }
         }
         "EUROPE/MOSCOW" | "EUROPE/ISTANBUL" => 3 * 3600,
         "ASIA/DUBAI" => 4 * 3600,

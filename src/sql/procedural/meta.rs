@@ -398,9 +398,7 @@ fn stmts_may_perform_txn_control(stmts: &[ProceduralStatement]) -> bool {
             ..
         } => {
             stmts_may_perform_txn_control(then_block)
-                || elsif_branches
-                    .iter()
-                    .any(|(_, b)| stmts_may_perform_txn_control(b))
+                || elsif_branches.iter().any(|(_, b)| stmts_may_perform_txn_control(b))
                 || else_block.as_deref().is_some_and(stmts_may_perform_txn_control)
         }
         ProceduralStatement::Case {
@@ -412,9 +410,7 @@ fn stmts_may_perform_txn_control(stmts: &[ProceduralStatement]) -> bool {
             else_block,
             ..
         } => {
-            when_branches
-                .iter()
-                .any(|(_, b)| stmts_may_perform_txn_control(b))
+            when_branches.iter().any(|(_, b)| stmts_may_perform_txn_control(b))
                 || else_block.as_deref().is_some_and(stmts_may_perform_txn_control)
         }
         ProceduralStatement::Loop { body, .. }

@@ -474,7 +474,11 @@ impl ProceduralExecutor {
             if let Some(ref table) = decl.rowtype_table {
                 pg_ext::init_rowtype(ctx, &decl.name, table);
                 if decl.default.is_some() {
-                    let cur_val = ctx.scope.get(&decl.name).map(|v| v.value.clone()).unwrap_or(Value::Null);
+                    let cur_val = ctx
+                        .scope
+                        .get(&decl.name)
+                        .map(|v| v.value.clone())
+                        .unwrap_or(Value::Null);
                     pg_ext::assign_rowtype_or_forget(ctx, &decl.name, &cur_val);
                 }
             } else {
@@ -799,9 +803,7 @@ impl ProceduralExecutor {
                         }
                     } else {
                         let val = Self::eval_expr(value, ctx, "assignment")?;
-                        super::trace::emit_stmt(|| {
-                            format!("ASSIGN {target} := {}", super::trace::preview_value(&val))
-                        });
+                        super::trace::emit_stmt(|| format!("ASSIGN {target} := {}", super::trace::preview_value(&val)));
                         pg_ext::set_record_field(ctx, rec_name, field_name, val)?;
                     }
                 } else {
@@ -822,9 +824,7 @@ impl ProceduralExecutor {
                         });
                         ctx.scope.set(target, val_casted)?;
                     } else {
-                        super::trace::emit_stmt(|| {
-                            format!("ASSIGN {target} := {}", super::trace::preview_value(&val))
-                        });
+                        super::trace::emit_stmt(|| format!("ASSIGN {target} := {}", super::trace::preview_value(&val)));
                     }
                 }
             }
@@ -837,10 +837,7 @@ impl ProceduralExecutor {
             } => {
                 if Self::eval_condition(condition, ctx, "IF")? {
                     super::trace::emit_stmt(|| {
-                        format!(
-                            "IF {} => true (THEN)",
-                            super::trace::preview_text(&condition.text, 100)
-                        )
+                        format!("IF {} => true (THEN)", super::trace::preview_text(&condition.text, 100))
                     });
                     Self::execute_statements(then_block, ctx)?;
                 } else {
@@ -848,10 +845,7 @@ impl ProceduralExecutor {
                     for (elsif_cond, elsif_stmts) in elsif_branches {
                         if Self::eval_condition(elsif_cond, ctx, "ELSIF")? {
                             super::trace::emit_stmt(|| {
-                                format!(
-                                    "ELSIF {} => true",
-                                    super::trace::preview_text(&elsif_cond.text, 100)
-                                )
+                                format!("ELSIF {} => true", super::trace::preview_text(&elsif_cond.text, 100))
                             });
                             Self::execute_statements(elsif_stmts, ctx)?;
                             executed = true;
@@ -1064,9 +1058,8 @@ impl ProceduralExecutor {
                 }
                 // A statement of the routine, or a DML statement with
                 // `RETURNING … INTO [STRICT]`. It sets the row count and FOUND.
-                let capture_select = ctx.capture_unbound_selects
-                    && into_variables.is_empty()
-                    && is_unbound_select_head(head);
+                let capture_select =
+                    ctx.capture_unbound_selects && into_variables.is_empty() && is_unbound_select_head(head);
                 let outcome = Self::run_sql_traced(ctx, "SQL", sql)?;
                 if let Some(ctrl) = txn_ctrl {
                     cursor_vars::on_transaction_end(ctx, matches!(ctrl, super::meta::RoutineTxnControl::Commit));
@@ -1113,10 +1106,7 @@ impl ProceduralExecutor {
                 for (condition, statements) in when_branches {
                     if Self::eval_condition(condition, ctx, "CASE WHEN")? {
                         super::trace::emit_stmt(|| {
-                            format!(
-                                "CASE matched WHEN {}",
-                                super::trace::preview_text(&condition.text, 100)
-                            )
+                            format!("CASE matched WHEN {}", super::trace::preview_text(&condition.text, 100))
                         });
                         Self::execute_statements(statements, ctx)?;
                         executed = true;
@@ -1156,12 +1146,7 @@ impl ProceduralExecutor {
                     }
                 }
                 if !executed {
-                    super::trace::emit_stmt(|| {
-                        format!(
-                            "CASE {} -> ELSE",
-                            super::trace::preview_value(&operand_val)
-                        )
-                    });
+                    super::trace::emit_stmt(|| format!("CASE {} -> ELSE", super::trace::preview_value(&operand_val)));
                     Self::run_case_else(else_block.as_deref(), ctx)?;
                 }
             }
@@ -1295,20 +1280,16 @@ impl ProceduralExecutor {
                         let trimmed = expr.text.trim();
                         if let Some(rec_vals) = pg_ext::record_values(ctx, trimmed) {
                             Self::push_srf_row(ctx, rec_vals)?;
-                        } else if let Some(fn_head) =
-                            extract_call_head(trimmed).filter(|fn_head| {
-                                crate::sql::procedural::srf::lookup_user_function(fn_head).is_some_and(
-                                    |(_, meta)| {
-                                        meta.return_shape.is_set_returning()
-                                            || matches!(
-                                                meta.return_shape,
-                                                crate::sql::procedural::meta::RoutineReturnShape::CompositeOut(_)
-                                                    | crate::sql::procedural::meta::RoutineReturnShape::CompositeType(_)
-                                            )
-                                    },
-                                )
+                        } else if let Some(fn_head) = extract_call_head(trimmed).filter(|fn_head| {
+                            crate::sql::procedural::srf::lookup_user_function(fn_head).is_some_and(|(_, meta)| {
+                                meta.return_shape.is_set_returning()
+                                    || matches!(
+                                        meta.return_shape,
+                                        crate::sql::procedural::meta::RoutineReturnShape::CompositeOut(_)
+                                            | crate::sql::procedural::meta::RoutineReturnShape::CompositeType(_)
+                                    )
                             })
-                        {
+                        }) {
                             let _ = fn_head;
                             let sql = format!("SELECT * FROM {trimmed}");
                             let outcome = Self::run_sql_traced(ctx, "SQL", &sql)?;
@@ -1489,7 +1470,9 @@ impl ProceduralExecutor {
         let preview = super::trace::preview_text(sql, 160);
         match res {
             Ok(outcome) => {
-                super::trace::emit_stmt(|| format!("{label}: {preview} => rows={} ({elapsed_us} us)", outcome.row_count));
+                super::trace::emit_stmt(|| {
+                    format!("{label}: {preview} => rows={} ({elapsed_us} us)", outcome.row_count)
+                });
             }
             Err(err) => {
                 super::trace::emit_stmt(|| format!("{label}: {preview} => ERROR: {err} ({elapsed_us} us)"));
@@ -1829,9 +1812,9 @@ fn value_to_i64(value: &Value) -> Result<i64> {
             let dec = s.trim().parse::<Decimal>().map_err(|_| {
                 Error::type_conversion(format!("Cannot convert NUMERIC '{}' to integer for loop iteration", s))
             })?;
-            dec.round().to_i64().ok_or_else(|| {
-                Error::type_conversion(format!("NUMERIC '{}' out of range for loop iteration", s))
-            })
+            dec.round()
+                .to_i64()
+                .ok_or_else(|| Error::type_conversion(format!("NUMERIC '{}' out of range for loop iteration", s)))
         }
         _ => Err(Error::type_conversion(format!(
             "Cannot convert {} to integer for loop iteration",

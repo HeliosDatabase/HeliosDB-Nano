@@ -730,7 +730,10 @@ impl BranchFreeze {
             bitset.write().insert(row);
             return;
         }
-        let bitset = self.known_rows.entry(key).or_insert_with(|| RwLock::new(CompactRowBitset::default()));
+        let bitset = self
+            .known_rows
+            .entry(key)
+            .or_insert_with(|| RwLock::new(CompactRowBitset::default()));
         bitset.write().insert(row);
     }
 
@@ -740,7 +743,10 @@ impl BranchFreeze {
             return;
         }
         let key = (level, table.to_string());
-        let bitset = self.known_rows.entry(key).or_insert_with(|| RwLock::new(CompactRowBitset::default()));
+        let bitset = self
+            .known_rows
+            .entry(key)
+            .or_insert_with(|| RwLock::new(CompactRowBitset::default()));
         let mut guard = bitset.write();
         for row in iter {
             guard.insert(row);
@@ -1520,7 +1526,9 @@ fn resolve_tuple_references(
             break;
         };
         let resolved = match value {
-            Value::DictRef { dict_id } => Some(Value::String(dictionaries.decode(db, table, &column.name, *dict_id)?)),
+            Value::DictRef { dict_id } => {
+                Some(Value::String(dictionaries.decode(db, table, &column.name, *dict_id)?))
+            }
             Value::CasRef { hash } => Some(ContentAddressedStore::resolve(db, hash, &column.data_type)?),
             Value::ColumnarRef => ColumnarStore::get(db, table, &column.name, row)?,
             _ => None,
@@ -2209,9 +2217,7 @@ impl StorageEngine {
         let deadline = Instant::now() + BRANCH_DRAIN_TIMEOUT;
         let was_active = freeze.enable_eager_freeze_for_mvcc_root(root_id);
         if !was_active && !self.write_gate().wait_for_unhooked_writes(deadline) {
-            let name = manager
-                .get_branch_name(root_id)
-                .unwrap_or_else(|| root_id.to_string());
+            let name = manager.get_branch_name(root_id).unwrap_or_else(|| root_id.to_string());
             return Err(Error::branch_create_busy(&name, "main"));
         }
         for table in &tables {
@@ -2247,9 +2253,7 @@ impl StorageEngine {
                     Ok(m) if m.state == super::branch::BranchState::Active => m,
                     _ => continue,
                 };
-                if meta.is_ephemeral_horizon_expired()
-                    || meta.is_expired_at(chrono::Utc::now().timestamp_millis())
-                {
+                if meta.is_ephemeral_horizon_expired() || meta.is_expired_at(chrono::Utc::now().timestamp_millis()) {
                     continue;
                 }
                 if let Some(existing) = self.branch_table_record(root_id, table)? {
@@ -2257,9 +2261,7 @@ impl StorageEngine {
                         continue;
                     }
                 }
-                let in_fork = self
-                    .branch_fork_record(root_id)?
-                    .is_none_or(|f| f.contains_key(table));
+                let in_fork = self.branch_fork_record(root_id)?.is_none_or(|f| f.contains_key(table));
                 if !in_fork {
                     let record = frozen_record(None, true);
                     self.put_branch_table_record(root_id, table, &record, Default::default(), false)?;
@@ -2423,13 +2425,8 @@ impl StorageEngine {
                     };
                     resolve_tuple_references(&self.db, &freeze.dictionaries, table, row, &loaded, &mut current_tuple)?;
                 }
-                let at_fork = snapshots.read_row_tuple_at_snapshot_until(
-                    table,
-                    row,
-                    fork_ts,
-                    fork_ts,
-                    fork_schema.as_ref(),
-                )?;
+                let at_fork =
+                    snapshots.read_row_tuple_at_snapshot_until(table, row, fork_ts, fork_ts, fork_schema.as_ref())?;
                 if at_fork
                     .as_ref()
                     .is_some_and(|fork_tuple| fork_tuple.values == current_tuple.values)
@@ -2458,13 +2455,9 @@ impl StorageEngine {
                 if row_already_held(row)? {
                     continue;
                 }
-                if let Some(at_fork) = snapshots.read_row_tuple_at_snapshot_until(
-                    table,
-                    row,
-                    fork_ts,
-                    fork_ts,
-                    fork_schema.as_ref(),
-                )? {
+                if let Some(at_fork) =
+                    snapshots.read_row_tuple_at_snapshot_until(table, row, fork_ts, fork_ts, fork_schema.as_ref())?
+                {
                     stage_diff(
                         &mut chunk_batch,
                         &mut staged_rows,

@@ -3115,13 +3115,7 @@ impl ArtIndexManager {
     }
 
     /// Return all `RowId`s in `[lo, hi]` (inclusive) from a single-column integer PK ART index.
-    pub fn pk_index_int_range_row_ids(
-        &self,
-        table: &str,
-        pk_type: &DataType,
-        lo: i64,
-        hi: i64,
-    ) -> Option<Vec<RowId>> {
+    pub fn pk_index_int_range_row_ids(&self, table: &str, pk_type: &DataType, lo: i64, hi: i64) -> Option<Vec<RowId>> {
         match self.pk_index_int_range_resolved(table, pk_type, lo, hi)? {
             super::art_index::PkIntRangeRowIds::Empty => Some(Vec::new()),
             super::art_index::PkIntRangeRowIds::Contiguous {

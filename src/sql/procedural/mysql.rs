@@ -1393,7 +1393,10 @@ impl<'a> Translator<'a> {
         let (s, e, _) = self.read_to_semi()?;
         let raw_expr = self.src.get(s..e).unwrap_or("").trim().to_string();
         if raw_expr.is_empty() {
-            return Err(syntax_err(self.ctx, "PREPARE expects a SQL string or variable expression"));
+            return Err(syntax_err(
+                self.ctx,
+                "PREPARE expects a SQL string or variable expression",
+            ));
         }
         let prep_var = self.record_prepared_stmt(&stmt_name);
         let norm = self.normalize_fragment(&raw_expr);
@@ -1417,7 +1420,10 @@ impl<'a> Translator<'a> {
                 .filter(|a| !a.is_empty())
                 .collect();
             if args.is_empty() {
-                return Err(syntax_err(self.ctx, "EXECUTE ... USING expects at least one expression"));
+                return Err(syntax_err(
+                    self.ctx,
+                    "EXECUTE ... USING expects at least one expression",
+                ));
             }
             Ok(format!("EXECUTE __hdb_prep_{prep_var} USING {};", args.join(", ")))
         } else {

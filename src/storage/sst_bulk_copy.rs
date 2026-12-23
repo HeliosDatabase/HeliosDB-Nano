@@ -1,10 +1,5 @@
 #![forbid(unsafe_code)]
-#![deny(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
-)]
+#![deny(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 //! Direct `rocksdb::SstFileWriter` bulk `COPY` engine (Wave 5C).
 //!
 //! Serializes and sorts large `COPY FROM STDIN` batches (`>= 16_384` rows) across all cores

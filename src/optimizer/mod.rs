@@ -249,16 +249,15 @@ impl Optimizer {
                 source_alias,
             } => {
                 let optimized_input = self.optimize_recursive_inner(*input, depth)?;
-                let opt_exprs = if matches!(&optimized_input, LogicalPlan::DualScan)
-                    && exprs.iter().any(Self::expr_has_subquery)
-                {
-                    exprs
-                        .into_iter()
-                        .map(|e| self.optimize_expr_subqueries(e, depth))
-                        .collect::<Result<Vec<_>>>()?
-                } else {
-                    exprs
-                };
+                let opt_exprs =
+                    if matches!(&optimized_input, LogicalPlan::DualScan) && exprs.iter().any(Self::expr_has_subquery) {
+                        exprs
+                            .into_iter()
+                            .map(|e| self.optimize_expr_subqueries(e, depth))
+                            .collect::<Result<Vec<_>>>()?
+                    } else {
+                        exprs
+                    };
                 LogicalPlan::Project {
                     input: Box::new(optimized_input),
                     exprs: opt_exprs,
@@ -447,9 +446,9 @@ impl Optimizer {
             LogicalExpr::BinaryExpr { left, right, .. } => {
                 Self::expr_has_subquery(left) || Self::expr_has_subquery(right)
             }
-            LogicalExpr::UnaryExpr { expr, .. }
-            | LogicalExpr::Cast { expr, .. }
-            | LogicalExpr::IsNull { expr, .. } => Self::expr_has_subquery(expr),
+            LogicalExpr::UnaryExpr { expr, .. } | LogicalExpr::Cast { expr, .. } | LogicalExpr::IsNull { expr, .. } => {
+                Self::expr_has_subquery(expr)
+            }
             LogicalExpr::Between { expr, low, high, .. } => {
                 Self::expr_has_subquery(expr) || Self::expr_has_subquery(low) || Self::expr_has_subquery(high)
             }
@@ -561,11 +560,7 @@ impl Optimizer {
                     .map(|a| self.optimize_expr_subqueries(a, depth))
                     .collect::<Result<Vec<_>>>()?,
             }),
-            LogicalExpr::AggregateFunction {
-                fun,
-                args,
-                distinct,
-            } => Ok(LogicalExpr::AggregateFunction {
+            LogicalExpr::AggregateFunction { fun, args, distinct } => Ok(LogicalExpr::AggregateFunction {
                 fun,
                 args: args
                     .into_iter()

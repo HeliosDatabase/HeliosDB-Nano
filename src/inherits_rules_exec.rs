@@ -144,10 +144,7 @@ pub fn merge_inherits_column_defs(
         resolved_parents.push(parent_name);
 
         for pcol in &parent_schema.columns {
-            if let Some(existing) = merged
-                .iter_mut()
-                .find(|c| c.name.eq_ignore_ascii_case(&pcol.name))
-            {
+            if let Some(existing) = merged.iter_mut().find(|c| c.name.eq_ignore_ascii_case(&pcol.name)) {
                 if existing.data_type != pcol.data_type {
                     return Err(Error::sql_state(
                         "42804",
@@ -171,10 +168,7 @@ pub fn merge_inherits_column_defs(
     }
 
     for ccol in child_columns {
-        if let Some(existing) = merged
-            .iter_mut()
-            .find(|c| c.name.eq_ignore_ascii_case(&ccol.name))
-        {
+        if let Some(existing) = merged.iter_mut().find(|c| c.name.eq_ignore_ascii_case(&ccol.name)) {
             if existing.data_type != ccol.data_type {
                 return Err(Error::sql_state(
                     "42804",
@@ -230,7 +224,10 @@ pub fn stage_create_table_inherits(
                 .ok_or_else(|| {
                     Error::sql_state(
                         "42703",
-                        format!("child table \"{child_table_name}\" missing inherited column \"{}\"", pcol.name),
+                        format!(
+                            "child table \"{child_table_name}\" missing inherited column \"{}\"",
+                            pcol.name
+                        ),
                     )
                 })?;
             if child_col.data_type != pcol.data_type {
@@ -249,8 +246,7 @@ pub fn stage_create_table_inherits(
     let child_norm = child_table_name.trim().to_ascii_lowercase();
     let child_norm = child_norm.strip_prefix("public.").unwrap_or(&child_norm);
     let key = format!("meta:inherits:{child_norm}").into_bytes();
-    let bytes = bincode::serialize(&resolved)
-        .map_err(|e| Error::storage(format!("inherits serialize error: {e}")))?;
+    let bytes = bincode::serialize(&resolved).map_err(|e| Error::storage(format!("inherits serialize error: {e}")))?;
     ddl.put(key, &bytes)?;
     ddl.on_commit_engine(|s| {
         s.refresh_inherits_and_rules_flags();
@@ -468,12 +464,7 @@ fn read_sql_ident(sql: &str, bytes: &[u8], start: usize) -> Option<(String, usiz
     Some((ident, i))
 }
 
-fn substitute_rule_row_refs(
-    sql: &str,
-    schema: &Schema,
-    old_row: Option<&Tuple>,
-    new_row: Option<&Tuple>,
-) -> String {
+fn substitute_rule_row_refs(sql: &str, schema: &Schema, old_row: Option<&Tuple>, new_row: Option<&Tuple>) -> String {
     let bytes = sql.as_bytes();
     let mut out = String::with_capacity(sql.len() + 16);
     let mut i = 0usize;
@@ -630,9 +621,9 @@ fn build_insert_candidate_tuples(
         let mut tuple_vals = vec![Value::Null; schema.columns.len()];
         for (pos, expr) in row_exprs.iter().enumerate() {
             let target_idx = match &col_indices {
-                Some(map) => *map.get(pos).ok_or_else(|| {
-                    Error::query_execution("INSERT VALUES column count exceeds target columns")
-                })?,
+                Some(map) => *map
+                    .get(pos)
+                    .ok_or_else(|| Error::query_execution("INSERT VALUES column count exceeds target columns"))?,
                 None => pos,
             };
             let val = if matches!(expr, LogicalExpr::DefaultValue) {
@@ -663,7 +654,11 @@ fn build_insert_candidate_tuples(
                     if let Some(def_expr) = default_exprs.get(idx).and_then(|d| d.as_ref()) {
                         let v = evaluator.evaluate(def_expr, &empty_tuple)?;
                         if v != Value::Null {
-                            let col_type = &schema.columns.get(idx).ok_or_else(|| Error::internal("col idx"))?.data_type;
+                            let col_type = &schema
+                                .columns
+                                .get(idx)
+                                .ok_or_else(|| Error::internal("col idx"))?
+                                .data_type;
                             *slot = evaluator.cast_value(v, col_type)?;
                         }
                     }
@@ -758,9 +753,7 @@ fn with_table_and_only(plan: &LogicalPlan, target_table: &str, only_flag: bool) 
             only: only_flag,
         },
         LogicalPlan::Delete {
-            selection,
-            returning,
-            ..
+            selection, returning, ..
         } => LogicalPlan::Delete {
             table_name: target_table.to_string(),
             selection: selection.clone(),
@@ -837,9 +830,7 @@ fn process_update_or_delete_rules(
             ..
         } => (selection.as_ref(), Some(assignments.as_slice()), returning),
         LogicalPlan::Delete {
-            selection,
-            returning,
-            ..
+            selection, returning, ..
         } => (selection.as_ref(), None, returning),
         _ => return Ok(None),
     };
@@ -849,15 +840,13 @@ fn process_update_or_delete_rules(
 
     let mut suppressed_pk_preds: Vec<LogicalExpr> = Vec::new();
     let mut keep_rows = 0usize;
-    let pk_col = schema
-        .columns
-        .iter()
-        .enumerate()
-        .find(|(_, c)| c.primary_key);
+    let pk_col = schema.columns.iter().enumerate().find(|(_, c)| c.primary_key);
 
     for old_row in &candidates {
         let new_row = match assignments_opt {
-            Some(assigns) => Some(apply_update_assignments_preview(old_row, &schema, table_name, assigns, params)?),
+            Some(assigns) => Some(apply_update_assignments_preview(
+                old_row, &schema, table_name, assigns, params,
+            )?),
             None => None,
         };
         let mut row_suppressed = false;
@@ -1028,9 +1017,7 @@ pub fn handle_inherits_or_rules_dml(
             }
             process_insert_rules(db, plan, table_name, &rules, params, txn)
         }
-        LogicalPlan::Update {
-            table_name, only, ..
-        } => {
+        LogicalPlan::Update { table_name, only, .. } => {
             let catalog = db.storage.catalog();
             if !*only && db.storage.has_any_inherits() {
                 let descendants = catalog.get_inherits_descendants(table_name)?;
@@ -1050,9 +1037,7 @@ pub fn handle_inherits_or_rules_dml(
             }
             Ok(None)
         }
-        LogicalPlan::Delete {
-            table_name, only, ..
-        } => {
+        LogicalPlan::Delete { table_name, only, .. } => {
             let catalog = db.storage.catalog();
             if !*only && db.storage.has_any_inherits() {
                 let descendants = catalog.get_inherits_descendants(table_name)?;

@@ -1692,11 +1692,7 @@ impl PagedScalarColumn {
     /// Scan an explicit mapped slice of `row_ids` (skipping holes `rid == 0`) with a single
     /// page snapshot and emit `(offset_from_start, row_id, DenseIntSlot)`.
     #[inline]
-    pub fn for_each_int_mapped_pk_range(
-        &self,
-        row_ids: &[u64],
-        mut visit: impl FnMut(usize, u64, DenseIntSlot),
-    ) {
+    pub fn for_each_int_mapped_pk_range(&self, row_ids: &[u64], mut visit: impl FnMut(usize, u64, DenseIntSlot)) {
         if row_ids.is_empty() {
             return;
         }
@@ -2050,7 +2046,10 @@ impl PagedScalarColumn {
     }
 
     /// Aggregate an explicit list of `row_ids` from this integer `PagedScalarColumn`.
-    pub fn aggregate_int_selected_row_ids(&self, row_ids: &[u64]) -> Option<(u64, u64, i128, Option<i64>, Option<i64>)> {
+    pub fn aggregate_int_selected_row_ids(
+        &self,
+        row_ids: &[u64],
+    ) -> Option<(u64, u64, i128, Option<i64>, Option<i64>)> {
         let (expected, present, non_null, sum_i128, min_i64, max_i64) =
             self.aggregate_int_dense_map_slice(row_ids, false)?;
         if present != expected {
@@ -2762,8 +2761,7 @@ impl PkValueBuckets {
         let target = Self::NUM_BUCKETS as i128;
         let width_i128 = ((span + target - 1) / target).max(1);
         let bucket_width = u64::try_from(width_i128).ok()?;
-        let count_u128 =
-            ((span as u128).saturating_add(u128::from(bucket_width) - 1)) / u128::from(bucket_width);
+        let count_u128 = ((span as u128).saturating_add(u128::from(bucket_width) - 1)) / u128::from(bucket_width);
         let count = usize::try_from(count_u128).ok()?.clamp(1, Self::NUM_BUCKETS);
         Some(Self {
             pk_min,
@@ -3064,20 +3062,14 @@ impl ImplicitSmfiManager {
                     }
                 }
                 for (&col_idx, buckets) in &existing.pk_buckets {
-                    incoming
-                        .pk_buckets
-                        .entry(col_idx)
-                        .or_insert_with(|| buckets.clone());
+                    incoming.pk_buckets.entry(col_idx).or_insert_with(|| buckets.clone());
                 }
             } else if existing.stamp == pre_stamp && existing.row_count == incoming.row_count {
                 if incoming.segments.is_empty() && !existing.segments.is_empty() {
                     incoming.segments = existing.segments.clone();
                 }
                 for (&col_idx, buckets) in &existing.pk_buckets {
-                    incoming
-                        .pk_buckets
-                        .entry(col_idx)
-                        .or_insert_with(|| buckets.clone());
+                    incoming.pk_buckets.entry(col_idx).or_insert_with(|| buckets.clone());
                 }
             }
         }
@@ -3165,7 +3157,10 @@ impl ImplicitSmfiManager {
                 end_row_id,
             } => {
                 let count = end_row_id.checked_sub(start_row_id)?.checked_add(1)?;
-                (count, dense_scalar.aggregate_int_contiguous_row_ids(start_row_id, end_row_id)?)
+                (
+                    count,
+                    dense_scalar.aggregate_int_contiguous_row_ids(start_row_id, end_row_id)?,
+                )
             }
             super::art_index::PkIntRangeRowIds::DenseMapSlice {
                 map,
@@ -3215,10 +3210,7 @@ impl ImplicitSmfiManager {
         if pk_len == 0 || pk_len > 2_000_000 {
             return;
         }
-        let pk_cols: Vec<String> = engine
-            .art_indexes()
-            .pk_index_columns(table_name)
-            .unwrap_or_default();
+        let pk_cols: Vec<String> = engine.art_indexes().pk_index_columns(table_name).unwrap_or_default();
         let existing_table = self
             .tables
             .get(table_name)
@@ -4656,7 +4648,10 @@ impl ImplicitSmfiManager {
         }
         self.tables.get(table_name).is_some_and(|t| {
             !t.invalidated.load(Ordering::Acquire)
-                && t.columns.read().values().any(|acc| acc.has_filter.load(Ordering::Acquire))
+                && t.columns
+                    .read()
+                    .values()
+                    .any(|acc| acc.has_filter.load(Ordering::Acquire))
         })
     }
 

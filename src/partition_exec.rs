@@ -1307,9 +1307,7 @@ impl EmbeddedDatabase {
             })
             .transpose()?;
         Ok(Some(match plan {
-            LogicalPlan::Update {
-                table_name, only, ..
-            } => LogicalPlan::Update {
+            LogicalPlan::Update { table_name, only, .. } => LogicalPlan::Update {
                 table_name: table_name.clone(),
                 assignments: assignments
                     .iter()
@@ -1319,9 +1317,7 @@ impl EmbeddedDatabase {
                 returning,
                 only: *only,
             },
-            LogicalPlan::Delete {
-                table_name, only, ..
-            } => LogicalPlan::Delete {
+            LogicalPlan::Delete { table_name, only, .. } => LogicalPlan::Delete {
                 table_name: table_name.clone(),
                 selection,
                 returning,

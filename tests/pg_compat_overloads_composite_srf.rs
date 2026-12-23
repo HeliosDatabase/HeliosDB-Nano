@@ -124,8 +124,10 @@ fn routine_overloads_and_polymorphic_pseudotypes() {
 #[test]
 fn non_public_schema_search_path_routines_triggers_sequences_and_admin() {
     let d = db();
-    d.execute("CREATE USER app_owner WITH LOGIN SUPERUSER NOCREATEDB CREATEROLE INHERIT REPLICATION CONNECTION LIMIT -1")
-        .unwrap();
+    d.execute(
+        "CREATE USER app_owner WITH LOGIN SUPERUSER NOCREATEDB CREATEROLE INHERIT REPLICATION CONNECTION LIMIT -1",
+    )
+    .unwrap();
     d.execute(
         "CREATE DATABASE compat_db WITH OWNER = app_owner ENCODING = 'UTF8' TABLESPACE = pg_default CONNECTION LIMIT = -1",
     )
@@ -153,10 +155,8 @@ fn non_public_schema_search_path_routines_triggers_sequences_and_admin() {
          BEGIN NEW.note := 'v=' || NEW.v; RETURN NEW; END $$",
     )
     .unwrap();
-    d.execute(
-        "CREATE TRIGGER items_stamp BEFORE INSERT ON items FOR EACH ROW EXECUTE FUNCTION u1.stamp_note()",
-    )
-    .unwrap();
+    d.execute("CREATE TRIGGER items_stamp BEFORE INSERT ON items FOR EACH ROW EXECUTE FUNCTION u1.stamp_note()")
+        .unwrap();
     d.execute("INSERT INTO items (id, v, note) VALUES (1, 77, '')").unwrap();
     assert_eq!(scalar_str(&d, "SELECT note FROM items WHERE id = 1"), "v=77");
 
@@ -236,7 +236,10 @@ fn scalar_operators_iso_to_char_and_comma_join_hash_plan() {
     // DateStyle DMY input parsing for DATE and TIMESTAMPTZ
     d.execute("SET datestyle = \"ISO, DMY\"").unwrap();
     let dmy_rows = d
-        .query("SELECT '18-12-2013'::timestamptz::date::text, '04-08-2014'::date::text", &[])
+        .query(
+            "SELECT '18-12-2013'::timestamptz::date::text, '04-08-2014'::date::text",
+            &[],
+        )
         .unwrap();
     assert_eq!(dmy_rows[0].values[0], Value::String("2013-12-18".into()));
     assert_eq!(dmy_rows[0].values[1], Value::String("2014-08-04".into()));
@@ -250,10 +253,7 @@ fn scalar_operators_iso_to_char_and_comma_join_hash_plan() {
         &d,
         "SELECT to_tsvector('english', 'helios fast database') @@ to_tsquery('english', 'database')"
     ));
-    assert!(scalar_bool(
-        &d,
-        "SELECT '{\"x\": 42}'::jsonb @@ '$.x == 42'::jsonpath"
-    ));
+    assert!(scalar_bool(&d, "SELECT '{\"x\": 42}'::jsonb @@ '$.x == 42'::jsonpath"));
 
     // range && multirange + non-literal ARRAY[...]
     assert!(scalar_bool(
@@ -297,14 +297,15 @@ fn scalar_operators_iso_to_char_and_comma_join_hash_plan() {
     )
     .unwrap();
     assert_eq!(scalar_str(&d, "SELECT rtrim(roots, '-') FROM srf_ns.roots(1)"), "a");
-    assert_eq!(scalar_str(&d, "SELECT rtrim(roots, '-') FROM srf_ns.roots(1, 'b')"), "b");
+    assert_eq!(
+        scalar_str(&d, "SELECT rtrim(roots, '-') FROM srf_ns.roots(1, 'b')"),
+        "b"
+    );
 
     // DISTINCT ON referencing SELECT output alias with positional ORDER BY
     d.execute("CREATE TABLE tree_edges (leaf TEXT, score INT)").unwrap();
-    d.execute(
-        "INSERT INTO tree_edges VALUES ('a-b', 5), ('a-b', 20), ('c-d-e', 10)",
-    )
-    .unwrap();
+    d.execute("INSERT INTO tree_edges VALUES ('a-b', 5), ('a-b', 20), ('c-d-e', 10)")
+        .unwrap();
     let distinct_rows = d
         .query(
             "SELECT DISTINCT ON (eff_lvl, leaf) \
@@ -362,10 +363,8 @@ fn select_into_fewer_cols_composite_return_and_overload_type_inference() {
     assert_eq!(pl_rows[0].values[1], Value::Int4(77));
 
     // 3. Overloaded scalar return type inference chooses matching argument types.
-    d.execute(
-        "CREATE FUNCTION ov_gc(k TEXT, v INT) RETURNS BOOLEAN LANGUAGE plpgsql AS $$ BEGIN RETURN v > 0; END $$",
-    )
-    .unwrap();
+    d.execute("CREATE FUNCTION ov_gc(k TEXT, v INT) RETURNS BOOLEAN LANGUAGE plpgsql AS $$ BEGIN RETURN v > 0; END $$")
+        .unwrap();
     d.execute(
         "CREATE FUNCTION ov_gc(k TEXT, scope TEXT) RETURNS NUMERIC LANGUAGE plpgsql AS $$ BEGIN RETURN 2; END $$",
     )
@@ -381,7 +380,8 @@ fn select_into_fewer_cols_composite_return_and_overload_type_inference() {
 fn plpgsql_trace_guc_streams_call_exception_and_trigger_execution() {
     let d = db();
 
-    d.execute("CREATE TABLE tr_items (id INT PRIMARY KEY, qty INT, tag TEXT)").unwrap();
+    d.execute("CREATE TABLE tr_items (id INT PRIMARY KEY, qty INT, tag TEXT)")
+        .unwrap();
     d.execute(
         "CREATE FUNCTION tr_items_guard() RETURNS trigger LANGUAGE plpgsql AS $$ \
          BEGIN \
@@ -390,10 +390,8 @@ fn plpgsql_trace_guc_streams_call_exception_and_trigger_execution() {
          END $$",
     )
     .unwrap();
-    d.execute(
-        "CREATE TRIGGER tr_items_biu BEFORE UPDATE ON tr_items FOR EACH ROW EXECUTE PROCEDURE tr_items_guard()",
-    )
-    .unwrap();
+    d.execute("CREATE TRIGGER tr_items_biu BEFORE UPDATE ON tr_items FOR EACH ROW EXECUTE PROCEDURE tr_items_guard()")
+        .unwrap();
     d.execute(
         "CREATE FUNCTION upsert_item(p_id INT, p_qty INT) RETURNS VOID LANGUAGE plpgsql AS $$ \
          BEGIN \
@@ -417,13 +415,11 @@ fn plpgsql_trace_guc_streams_call_exception_and_trigger_execution() {
     d.execute("SET plpgsql.trace = 'all'").unwrap();
     assert_eq!(scalar_str(&d, "SHOW plpgsql.trace"), "all");
     d.execute("SELECT upsert_item(1, -5)").unwrap();
-    let all_notices: Vec<String> = d
-        .take_embedded_notices()
-        .into_iter()
-        .map(|n| n.message)
-        .collect();
+    let all_notices: Vec<String> = d.take_embedded_notices().into_iter().map(|n| n.message).collect();
     assert!(
-        all_notices.iter().any(|m| m.contains("[TRACE d=1] -> CALL FUNCTION upsert_item")),
+        all_notices
+            .iter()
+            .any(|m| m.contains("[TRACE d=1] -> CALL FUNCTION upsert_item")),
         "missing d=1 call trace: {all_notices:?}"
     );
     assert!(
@@ -431,7 +427,9 @@ fn plpgsql_trace_guc_streams_call_exception_and_trigger_execution() {
         "missing exception catch trace: {all_notices:?}"
     );
     assert!(
-        all_notices.iter().any(|m| m.contains("[TRACE d=2]") && m.contains("FIRE TRIGGER tr_items_biu")),
+        all_notices
+            .iter()
+            .any(|m| m.contains("[TRACE d=2]") && m.contains("FIRE TRIGGER tr_items_biu")),
         "missing d=2 trigger trace: {all_notices:?}"
     );
     assert!(
@@ -449,11 +447,7 @@ fn plpgsql_trace_guc_streams_call_exception_and_trigger_execution() {
     d.execute("SET plpgsql.trace = 'calls'").unwrap();
     assert_eq!(scalar_str(&d, "SHOW plpgsql.trace"), "calls");
     d.execute("SELECT upsert_item(1, -2)").unwrap();
-    let calls_notices: Vec<String> = d
-        .take_embedded_notices()
-        .into_iter()
-        .map(|n| n.message)
-        .collect();
+    let calls_notices: Vec<String> = d.take_embedded_notices().into_iter().map(|n| n.message).collect();
     assert!(calls_notices.iter().any(|m| m.contains("CALL FUNCTION upsert_item")));
     assert!(calls_notices.iter().any(|m| m.contains("FIRE TRIGGER tr_items_biu")));
     assert!(
