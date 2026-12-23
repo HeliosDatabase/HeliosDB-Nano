@@ -5,6 +5,26 @@ All notable changes to HeliosDB Nano will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.5.0] - 2026-12-23
+
+Full release notes: [`docs/release-notes/v5.5.0.md`](docs/release-notes/v5.5.0.md).
+
+### Added
+- **Four HTTP Wire-Compatibility Protocols (`#![forbid(unsafe_code)]`, zero new crate dependencies, fail-closed `501` boundaries, documented in [`docs/HTTP_PROTOCOLS.md`](docs/HTTP_PROTOCOLS.md)):**
+  - **Pinecone HTTP API (`N-P03`):** Control plane (`/indexes`, `PATCH`/`DELETE` with `deletion_protection`) and data plane (`/vectors/{upsert,fetch,update,delete,list}`, `/query`, `/describe_index_stats` on path-scoped and root host aliases via `X-Pinecone-Index`). Backed by real persistent SQL tables (`pinecone_<sanitized_name>`) + persistent HNSW + TDE, SQL `JOIN` interoperability, full `$eq/$ne/$gt/$gte/$lt/$lte/$in/$nin/$exists/$and/$or` metadata filters, sparse vectors, BM25 `hybridText` fusion, repeated `?ids=...` `RawQuery` fetch, and fail-closed `501` on `/collections`, `/bulk/imports`, `/assistants`, sparse-only indexes, and pod scaling (`tests/pinecone_http_e2e.rs` 2/2).
+  - **libSQL / Hrana HTTP `/v2` + `/v3` Pipeline Hardening (`N-P06`):** Mounted `/v3` and `/v3/pipeline` alongside `/v2`, populated `last_insert_rowid`, `rows_read`, and `rows_written`, deduplicated repeated named parameters (`:name`/`@name`/`$name`), upgraded `describe` for positional/named placeholders and `PRAGMA`, added branch-scoped `PRAGMA table_info`, added SQLite scalar helpers (`last_insert_rowid()`, `typeof()`, `json_extract()`, and `DATETIME('now', '+/-N unit')`), fail-closed `HRANA_UNSUPPORTED` on streaming cursors, and verified 16 concurrent HTTP writers with no single-writer lock (`tests/hrana_v3_conformance.rs` 2/2, `tests/libsql_hrana_pipeline.rs` 4/4).
+  - **DynamoDB HTTP JSON API (`N-P04`):** Dispatches `X-Amz-Target: DynamoDB_20120810.*` on `POST /` (coexisting with `GET /` health check), `POST /dynamodb`, and `POST /dynamodb/v1` accepting raw `application/x-amz-json-1.0` and `application/json`. Implements 16 actions (`CreateTable`, `DeleteTable`, `DescribeTable`, `ListTables`, `PutItem`, `GetItem`, `UpdateItem`, `DeleteItem`, `BatchGetItem`, `BatchWriteItem`, `Query` on base/GSI/LSI, `Scan`, ACID `TransactWriteItems` / `TransactGetItems` with atomic rollback & `CancellationReasons`, `UpdateTimeToLive`, `DescribeTimeToLive`), exact `rust_decimal::Decimal` numbers, live SQL visibility, disk persistence, and fail-closed `501 UnsupportedOperationException` (`tests/dynamodb_http_e2e.rs` 2/2).
+  - **GraphQL `/graphql/v1` (`N-P07`):** Pure-Rust recursive-descent parser + live branch-scoped `Catalog` reflection (hiding internal `_hdb_*`, `_auth_*`, `hdb_app.*`, `pg_*`, `information_schema.*` tables), `__typename`/`__schema`/`__type` introspection, `where`/`order_by`/`limit`/`offset`/keyset `after` cursor, bidirectional FK nested relations, all 6 mutation forms, native vector `near` kNN & BM25 `search`, catalog-role `CREATE POLICY` RLS + BaaS JWT `owner_id` & `service_role` bypass, and fail-closed `501` on `subscription` (`tests/graphql_v1_e2e.rs` 3/3).
+- **Shared Per-Request Protocol Isolation (`src/api/protocol_common.rs`):** Every new/hardened protocol binds `X-Helios-Branch` / `X-HeliosDB-Branch` per request via `ProtocolSessionGuard` without mutating shared handle state; updated CORS `allow_headers` (`src/api/server.rs`, `src/api/http_auth.rs`) and `is_statement_endpoint` (`src/privileges/request.rs`).
+
+### Fixed
+- **macOS `universal2` Wheel Build (`.github/workflows/python-wheel.yml`):** Exported `MACOSX_DEPLOYMENT_TARGET: "11.0"` on the wheel build step (matching `.github/workflows/release.yml`) so `librocksdb-sys` compiles with C++17 aligned allocation on `x86_64-apple-darwin` instead of maturin's `10.12` default.
+- **`cargo-deny` CI Command (`.github/workflows/tests.yml`):** Fixed flag placement to `cargo deny --all-features --locked check` (resolving exit code 2 argument parsing failure).
+
+### Verification
+- `benches/public/ci_perf_smoke.sh`: **12 / 12 PASS** (`point_lookup_hot` `1,092,096 ops/s` [`0.88×`], `point_lookup_pk` `150,201 ops/s` [`1.05×`], `order_by_limit10` `7,983 ops/s` [`4.62×`], `bulk_insert_users(txn)` `135,969 ops/s` [`1.49×`], `join_users_orders` `446 ops/s` [`1.00×`]).
+- `spectx_mvp_e2e`: **9 / 9 PASS** (`SPX-AT-08` `1.004×`), `pg35_capability_regressions`: **5 / 5 PASS**, `baas_http_surface_tests`: **17 / 17 PASS**, `http_auth_tests`: **9 / 9 PASS**, `privilege_http`: **8 / 8 PASS**.
+
 ## [5.4.0] - 2026-12-23
 
 Full release notes: [`docs/release-notes/v5.4.0.md`](docs/release-notes/v5.4.0.md).

@@ -1,0 +1,415 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+//! End-to-end HTTP tests for GraphQL `/graphql/v1` (`N-P07`).
+
+use axum::{
+    body::Body,
+    http::{Method, Request, StatusCode},
+};
+use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
+use heliosdb_nano::{api::ApiServer, config::ApiConfig, EmbeddedDatabase};
+use serde_json::{json, Value as JsonValue};
+use std::sync::Arc;
+use tower::ServiceExt;
+
+fn test_router(db: Arc<EmbeddedDatabase>) -> axum::Router {
+    let addr = "127.0.0.1:0".parse().unwrap();
+    let mut cfg = ApiConfig::default();
+    cfg.jwt_secret = "test-gql-secret-key-at-least-32-bytes!!!!".to_string();
+    let (server, _) = ApiServer::from_config(addr, Arc::clone(&db), &cfg);
+    heliosdb_nano::privileges::request::attach_role_gate(server.into_router(), db)
+}
+
+async fn gql_post(
+    app: &axum::Router,
+    headers: &[(&str, &str)],
+    body: JsonValue,
+) -> (StatusCode, JsonValue) {
+    let mut builder = Request::builder()
+        .method(Method::POST)
+        .uri("/graphql/v1")
+        .header("content-type", "application/json");
+    for (k, v) in headers {
+        builder = builder.header(*k, *v);
+    }
+    let req = builder.body(Body::from(serde_json::to_vec(&body).unwrap())).unwrap();
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let status = resp.status();
+    let bytes = axum::body::to_bytes(resp.into_body(), 4 * 1024 * 1024).await.unwrap();
+    let parsed: JsonValue = serde_json::from_slice(&bytes).unwrap_or_else(|_| json!({}));
+    (status, parsed)
+}
+
+#[tokio::test]
+async fn graphql_introspection_relations_pagination_mutations_vector_bm25_and_501() {
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+    db.execute("CREATE TABLE authors (id INT PRIMARY KEY, name TEXT NOT NULL)").unwrap();
+    db.execute(
+        "CREATE TABLE posts (\
+            id INT PRIMARY KEY, \
+            author_id INT REFERENCES authors(id), \
+            title TEXT NOT NULL, \
+            body TEXT, \
+            embedding VECTOR(3)\
+        )",
+    )
+    .unwrap();
+    db.execute("INSERT INTO authors VALUES (1, 'Ada'), (2, 'Grace')").unwrap();
+    db.execute(
+        "INSERT INTO posts VALUES \
+            (1, 1, 'Analytical Engine', 'early computing math notes', '[1.0, 0.0, 0.0]'), \
+            (2, 1, 'Algorithm Notes', 'bernoulli numbers program', '[0.9, 0.1, 0.0]'), \
+            (3, 2, 'COBOL Compiler', 'compiler linker natural language', '[0.0, 1.0, 0.0]')",
+    )
+    .unwrap();
+    // Create an internal table that must be hidden from GraphQL introspection
+    db.execute("CREATE TABLE _hdb_internal_secret (id INT PRIMARY KEY)").unwrap();
+
+    let app = test_router(Arc::clone(&db));
+
+    // 1. Fail-closed 501 on subscription
+    let (st, sub_err) = gql_post(&app, &[], json!({ "query": "subscription { posts { id } }" })).await;
+    assert_eq!(st, StatusCode::NOT_IMPLEMENTED, "{sub_err}");
+
+    // 2. __schema + __type introspection (internal tables hidden!)
+    let (st, intro) = gql_post(
+        &app,
+        &[],
+        json!({
+            "query": "{ __schema { queryType { name } types { name } } __type(name: \"posts\") { name fields { name } } }"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{intro}");
+    assert!(intro.get("errors").is_none(), "{intro}");
+    let type_names: Vec<&str> = intro["data"]["__schema"]["types"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    assert!(type_names.contains(&"authors"));
+    assert!(type_names.contains(&"posts"));
+    assert!(!type_names.contains(&"_hdb_internal_secret"));
+    assert!(!type_names.contains(&"_auth_users"));
+
+    // 3. GET read-only query works; GET mutation rejected
+    let get_resp = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/graphql/v1?query=%7B%20authors(order_by:%20%7B%20id:%20asc%20%7D)%20%7B%20id%20name%20%7D%20%7D")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_resp.status(), StatusCode::OK);
+    let get_mut = app
+        .clone()
+        .oneshot(
+            Request::builder()
+                .method(Method::GET)
+                .uri("/graphql/v1?query=mutation%20%7B%20insert_authors_one(object:%20%7Bid:%209%20name:%20%22X%22%7D)%20%7B%20id%20%7D%20%7D")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(get_mut.status(), StatusCode::METHOD_NOT_ALLOWED);
+
+    // 4. Nested FK relations + aliases + fragments + @include/@skip + variables + defaults
+    let (st, q_rel) = gql_post(
+        &app,
+        &[],
+        json!({
+            "query": "
+                fragment AuthorCore on authors { id name }
+                query GetAuthors($withPosts: Boolean = true, $skipExtra: Boolean = true) {
+                    writers: authors(order_by: { id: asc }) {
+                        ...AuthorCore
+                        posts(order_by: { id: asc }) @include(if: $withPosts) {
+                            id
+                            title
+                            author { name }
+                        }
+                        extra: name @skip(if: $skipExtra)
+                    }
+                    one: posts_by_pk(id: 3) { title author { name } }
+                    stats: posts_aggregate(where: { author_id: { _eq: 1 } }) { aggregate { count } }
+                }
+            "
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{q_rel}");
+    assert!(q_rel.get("errors").is_none(), "{q_rel}");
+    let writers = q_rel["data"]["writers"].as_array().unwrap();
+    assert_eq!(writers.len(), 2);
+    assert_eq!(writers[0]["posts"].as_array().unwrap().len(), 2);
+    assert_eq!(writers[0]["posts"][0]["author"]["name"], "Ada");
+    assert!(writers[0].get("extra").is_none());
+    assert_eq!(q_rel["data"]["one"]["author"]["name"], "Grace");
+    assert_eq!(q_rel["data"]["stats"]["aggregate"]["count"], 2);
+
+    // 5. Keyset cursor `after` pagination + where operators
+    let cursor = BASE64.encode("1");
+    let (st, q_cur) = gql_post(
+        &app,
+        &[],
+        json!({
+            "query": format!("{{ posts(after: \"{cursor}\", limit: 2, where: {{ title: {{ _ilike: \"%\" }} }}) {{ id title }} }}")
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{q_cur}");
+    assert!(q_cur.get("errors").is_none(), "{q_cur}");
+    let p_rows = q_cur["data"]["posts"].as_array().unwrap();
+    assert_eq!(p_rows.len(), 2);
+    assert_eq!(p_rows[0]["id"], 2);
+    assert_eq!(p_rows[1]["id"], 3);
+
+    // 6. Native vector kNN `near` & BM25 `search`
+    let (st, q_vec) = gql_post(
+        &app,
+        &[],
+        json!({
+            "query": "{ posts(near: { column: \"embedding\", vector: [0.0, 1.0, 0.0], metric: \"cosine\" }, limit: 1) { id title } }"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{q_vec}");
+    assert!(q_vec.get("errors").is_none(), "{q_vec}");
+    assert_eq!(q_vec["data"]["posts"][0]["id"], 3);
+
+    let (st, q_bm25) = gql_post(
+        &app,
+        &[],
+        json!({
+            "query": "{ posts(search: { column: \"body\", query: \"compiler linker\" }, limit: 1) { id } }"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{q_bm25}");
+    assert!(q_bm25.get("errors").is_none(), "{q_bm25}");
+    assert_eq!(q_bm25["data"]["posts"][0]["id"], 3);
+
+    // 7. All 6 mutation forms
+    let (st, m1) = gql_post(
+        &app,
+        &[],
+        json!({
+            "query": "mutation { insert_authors(objects: [{ id: 10, name: \"Linus\" }, { id: 11, name: \"Ken\" }]) { affected_rows returning { id } } }"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{m1}");
+    assert_eq!(m1["data"]["insert_authors"]["affected_rows"], 2);
+
+    let (st, m2) = gql_post(
+        &app,
+        &[],
+        json!({
+            "query": "mutation { insert_authors_one(object: { id: 12, name: \"Dennis\" }) { id name } }"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{m2}");
+    assert_eq!(m2["data"]["insert_authors_one"]["name"], "Dennis");
+
+    let (st, m3) = gql_post(
+        &app,
+        &[],
+        json!({
+            "query": "mutation { update_authors(where: { id: { _in: [10, 11] } }, _set: { name: \"Updated\" }) { affected_rows } }"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{m3}");
+    assert_eq!(m3["data"]["update_authors"]["affected_rows"], 2);
+
+    let (st, m4) = gql_post(
+        &app,
+        &[],
+        json!({
+            "query": "mutation { update_authors_by_pk(pk_columns: { id: 12 }, _set: { name: \"DMR\" }) { name } }"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{m4}");
+    assert_eq!(m4["data"]["update_authors_by_pk"]["name"], "DMR");
+
+    let (st, m5) = gql_post(
+        &app,
+        &[],
+        json!({
+            "query": "mutation { delete_authors_by_pk(id: 12) { id } }"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{m5}");
+    assert_eq!(m5["data"]["delete_authors_by_pk"]["id"], 12);
+
+    let (st, m6) = gql_post(
+        &app,
+        &[],
+        json!({
+            "query": "mutation { delete_authors(where: { id: { _gte: 10 } }) { affected_rows } }"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{m6}");
+    assert_eq!(m6["data"]["delete_authors"]["affected_rows"], 2);
+}
+
+#[tokio::test]
+async fn graphql_rls_and_branch_isolation() {
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+    db.execute("CREATE ROLE alice LOGIN").unwrap();
+    db.execute("CREATE TABLE secrets (id INT PRIMARY KEY, owner TEXT, val TEXT)").unwrap();
+    db.execute("INSERT INTO secrets VALUES (1, 'alice', 'a_secret'), (2, 'bob', 'b_secret')")
+        .unwrap();
+    db.execute("ALTER TABLE secrets ENABLE ROW LEVEL SECURITY").unwrap();
+    db.execute("ALTER TABLE secrets FORCE ROW LEVEL SECURITY").unwrap();
+    db.execute("CREATE POLICY own_sec ON secrets FOR SELECT USING (owner = current_user)")
+        .unwrap();
+    db.execute("CREATE POLICY ins_sec ON secrets FOR INSERT WITH CHECK (true)")
+        .unwrap();
+    db.execute("GRANT SELECT ON secrets TO alice").unwrap();
+
+    db.create_branch("pr-42").unwrap();
+    let app = test_router(Arc::clone(&db));
+
+    // Catalog-role RLS enforcement
+    let (st, r_alice) = heliosdb_nano::privileges::request::scope(
+        Some("alice"),
+        gql_post(&app, &[], json!({ "query": "{ secrets { id val } }" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{r_alice}");
+    assert!(r_alice.get("errors").is_none(), "{r_alice}");
+    let srows = r_alice["data"]["secrets"].as_array().unwrap();
+    assert_eq!(srows.len(), 1);
+    assert_eq!(srows[0]["val"], "a_secret");
+
+    // Branch isolation via X-Helios-Branch header (owner matches unauthenticated current_user for RETURNING *)
+    let (st, br_ins) = gql_post(
+        &app,
+        &[("x-helios-branch", "pr-42")],
+        json!({
+            "query": "mutation { insert_secrets_one(object: { id: 99, owner: \"heliosdb\", val: \"branch_only\" }) { id } }"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{br_ins}");
+    assert!(br_ins.get("errors").is_none(), "{br_ins}");
+
+    let (_, main_agg) = gql_post(&app, &[], json!({ "query": "{ secrets_aggregate { aggregate { count } } }" })).await;
+    let (_, br_agg) = gql_post(
+        &app,
+        &[("x-helios-branch", "pr-42")],
+        json!({ "query": "{ secrets_aggregate { aggregate { count } } }" }),
+    )
+    .await;
+    // Under FORCE ROW LEVEL SECURITY, unauthenticated `heliosdb` sees only rows owned by `heliosdb`:
+    // 0 on main, 1 on branch pr-42.
+    assert_eq!(main_agg["data"]["secrets_aggregate"]["aggregate"]["count"], 0);
+    assert_eq!(br_agg["data"]["secrets_aggregate"]["aggregate"]["count"], 1);
+}
+
+#[tokio::test]
+async fn graphql_baas_jwt_owner_rls_and_service_role_bypass() {
+    let secret = "test-gql-secret-key-at-least-32-bytes!!!!";
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+    db.execute("CREATE TABLE notes (id INT PRIMARY KEY, owner_id TEXT NOT NULL, title TEXT NOT NULL)")
+        .unwrap();
+    let app = test_router(Arc::clone(&db));
+
+    // Sign up two BaaS users via /auth/v1/signup
+    let signup = |email: &str| {
+        let app_c = app.clone();
+        let email_s = email.to_string();
+        async move {
+            let req = Request::builder()
+                .method(Method::POST)
+                .uri("/auth/v1/signup")
+                .header("content-type", "application/json")
+                .body(Body::from(
+                    serde_json::to_vec(&json!({ "email": email_s, "password": "StrongPassword123!" })).unwrap(),
+                ))
+                .unwrap();
+            let resp = app_c.oneshot(req).await.unwrap();
+            assert_eq!(resp.status(), StatusCode::OK);
+            let bytes = axum::body::to_bytes(resp.into_body(), 65536).await.unwrap();
+            let body: JsonValue = serde_json::from_slice(&bytes).unwrap();
+            let token = body["access_token"].as_str().unwrap().to_string();
+            let uid = body["user"]["id"].as_str().unwrap().to_string();
+            (token, uid)
+        }
+    };
+    let (tok_a, uid_a) = signup("alice@example.com").await;
+    let (tok_b, uid_b) = signup("bob@example.com").await;
+
+    // Seed rows via service_role JWT or directly
+    db.execute(&format!(
+        "INSERT INTO notes VALUES (1, '{uid_a}', 'Alice Note'), (2, '{uid_b}', 'Bob Note')"
+    ))
+    .unwrap();
+
+    // Alice sees only her own note
+    let auth_a = format!("Bearer {tok_a}");
+    let (st, ra) = gql_post(&app, &[("authorization", &auth_a)], json!({ "query": "{ notes { id title } }" })).await;
+    assert_eq!(st, StatusCode::OK, "{ra}");
+    assert!(ra.get("errors").is_none(), "{ra}");
+    assert_eq!(ra["data"]["notes"].as_array().unwrap().len(), 1);
+    assert_eq!(ra["data"]["notes"][0]["title"], "Alice Note");
+
+    // Alice inserts without specifying owner_id -> auto-stamped to uid_a
+    let (st, ins_a) = gql_post(
+        &app,
+        &[("authorization", &auth_a)],
+        json!({ "query": "mutation { insert_notes_one(object: { id: 3, title: \"Alice Two\" }) { id owner_id } }" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ins_a}");
+    assert_eq!(ins_a["data"]["insert_notes_one"]["owner_id"], uid_a);
+
+    // Bob sees only his 1 note
+    let auth_b = format!("Bearer {tok_b}");
+    let (st, rb) = gql_post(&app, &[("authorization", &auth_b)], json!({ "query": "{ notes { id title } }" })).await;
+    assert_eq!(st, StatusCode::OK, "{rb}");
+    assert_eq!(rb["data"]["notes"].as_array().unwrap().len(), 1);
+    assert_eq!(rb["data"]["notes"][0]["title"], "Bob Note");
+
+    // service_role apikey bypasses BaaS RLS and sees all 3 rows
+    let now = chrono::Utc::now().timestamp() as u64;
+    let sr_claims = heliosdb_nano::api::auth_bridge::Claims {
+        sub: "service-role".to_string(),
+        email: "service@heliosdb.local".to_string(),
+        role: "service_role".to_string(),
+        aud: "heliosdb".to_string(),
+        exp: now + 3600,
+        iat: now,
+        jti: uuid::Uuid::new_v4().to_string(),
+    };
+    let sr_key = jsonwebtoken::encode(
+        &jsonwebtoken::Header::default(),
+        &sr_claims,
+        &jsonwebtoken::EncodingKey::from_secret(secret.as_bytes()),
+    )
+    .unwrap();
+    let (st, rs) = gql_post(
+        &app,
+        &[("apikey", &sr_key)],
+        json!({ "query": "{ notes(order_by: { id: asc }) { id title } }" }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{rs}");
+    assert!(rs.get("errors").is_none(), "{rs}");
+    assert_eq!(rs["data"]["notes"].as_array().unwrap().len(), 3);
+}

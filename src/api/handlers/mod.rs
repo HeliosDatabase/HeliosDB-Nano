@@ -8,12 +8,15 @@ pub mod chat_handler;
 pub mod data_handler;
 mod data_trigger_route;
 pub mod document_handler;
+pub mod dynamodb_handler;
+pub mod graphql_handler;
 #[cfg(feature = "oads")]
 pub mod gym_handler;
 pub mod hrana_handler;
 #[cfg(feature = "oads")]
 pub mod oads_handler;
 pub mod oauth_handler;
+pub mod pinecone_handler;
 #[cfg(feature = "oads")]
 pub mod proposal_handler;
 pub mod query_handler;

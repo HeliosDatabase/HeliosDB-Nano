@@ -1,0 +1,46 @@
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "SoftwareApplication",
+      "@id": "https://github.com/HeliosDatabase/HeliosDB-Nano#software",
+      "name": "HeliosDB-Nano",
+      "applicationCategory": "DatabaseApplication",
+      "operatingSystem": "Linux (x86_64, aarch64), macOS (Apple Silicon), Windows (x86_64)",
+      "softwareVersion": "5.5.0",
+      "datePublished": "2026-12-23",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "url": "https://www.heliosdb.com",
+      "codeRepository": "https://github.com/HeliosDatabase/HeliosDB-Nano",
+      "releaseNotes": "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/main/docs/release-notes/v5.5.0.md",
+      "description": "Single-binary or embeddable Rust ACID database unifying PostgreSQL 18 (~99% practical PG app and PL/pgSQL compatibility), MySQL, HTTP BaaS (/auth/v1, /rest/v1, /realtime/v1), Pinecone HTTP, libSQL/Hrana (/v2, /v3), DynamoDB HTTP JSON (16 actions, POST /), GraphQL (/graphql/v1), and OADS v0.1 (OADS-001..020) with 0.45 ms zero-tax branching, persistent PQ-HNSW vector search, BM25/Hybrid-RRF, AES-256-GCM TDE, physical HA standbys, 16,384-slot sharding, and role-governed MCP."
+    },
+    {
+      "@type": "TechArticle",
+      "@id": "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/main/docs/release-notes/v5.5.0.md",
+      "headline": "HeliosDB-Nano 5.5.0 release notes: Pinecone HTTP, libSQL/Hrana v2+v3, DynamoDB HTTP JSON, and GraphQL /graphql/v1",
+      "datePublished": "2026-12-23",
+      "about": {
+        "@id": "https://github.com/HeliosDatabase/HeliosDB-Nano#software"
+      },
+      "isBasedOn": [
+        "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/main/CHANGELOG.md",
+        "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/main/docs/HTTP_PROTOCOLS.md",
+        "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/main/docs/PERFORMANCE.md"
+      ]
+    },
+    {
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "What is new in HeliosDB-Nano v5.5.0?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "HeliosDB-Nano v5.5.0 adds four zero-new-dependency HTTP wire-compatibility protocols — Pinecone HTTP (/indexes, /vectors/*, /query, /describe_index_stats), hardened libSQL/Hrana /v2 + /v3 pipelines, 16-action DynamoDB HTTP JSON (POST /, /dynamodb) with ACID transactions and TTL, and live Catalog-reflected GraphQL /graphql/v1 with dual RLS, keyset cursors, vector near, and BM25 search — all with per-request X-Helios-Branch isolation, fail-closed 501 boundaries, and verified zero perf regression (ci_perf_smoke.sh 12/12 PASS, point_lookup_hot 1,092,096 ops/s, SPX-AT-08 1.004x). It also fixes macOS universal2 wheel builds (MACOSX_DEPLOYMENT_TARGET=11.0) and cargo-deny CI flag ordering."
+          }
+        }
+      ]
+    }
+  ]
+}

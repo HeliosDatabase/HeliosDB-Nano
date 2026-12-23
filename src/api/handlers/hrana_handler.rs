@@ -107,6 +107,10 @@ pub enum StreamRequest {
         sql_id: i32,
     },
     GetAutocommit,
+    /// Hrana v3 streaming cursor requests (fail-closed `HRANA_UNSUPPORTED`).
+    OpenCursor,
+    CloseCursor,
+    FetchCursor,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -201,6 +205,8 @@ pub struct HranaStmtResult {
     pub affected_row_count: u64,
     pub last_insert_rowid: Option<String>,
     pub replication_index: Option<String>,
+    pub rows_read: u64,
+    pub rows_written: u64,
 }
 
 #[derive(Debug, Serialize)]
@@ -242,14 +248,11 @@ fn extract_caller_role(headers: &HeaderMap, state: &AppState) -> Result<Option<S
 }
 
 fn resolve_branch(headers: &HeaderMap, db: &crate::EmbeddedDatabase) -> Result<String, ApiError> {
-    if let Some(raw) = headers.get("x-heliosdb-branch").and_then(|v| v.to_str().ok()) {
-        let name = raw.trim();
-        if !name.is_empty() {
-            if !db.storage.active_branch_exists(name) {
-                return Err(ApiError::from(Error::branch_not_active(name)));
-            }
-            return Ok(name.to_string());
+    if let Some(name) = crate::api::protocol_common::extract_branch_header(headers)? {
+        if name != "main" && !db.storage.active_branch_exists(&name) {
+            return Err(ApiError::from(Error::branch_not_active(&name)));
         }
+        return Ok(name);
     }
     Ok("main".to_string())
 }
@@ -420,6 +423,7 @@ fn prepare_hrana_sql_and_params(raw_sql: &str, stmt: &HranaStmt) -> Result<(Stri
         let trimmed = na.name.trim_start_matches([':', '@', '$']).to_string();
         named_map.insert(trimmed, hrana_to_value(&na.value)?);
     }
+    let mut named_slots: HashMap<String, usize> = HashMap::with_capacity(stmt.named_args.len());
 
     let bytes = raw_sql.as_bytes();
     let mut out = String::with_capacity(raw_sql.len() + 16);
@@ -519,8 +523,14 @@ fn prepare_hrana_sql_and_params(raw_sql: &str, stmt: &HranaStmt) -> Result<(Stri
             }
             let name = raw_sql.get(i + 1..j).unwrap_or("");
             if let Some(val) = named_map.get(name) {
-                bound.push(val.clone());
-                let slot = bound.len();
+                let slot = if let Some(&existing) = named_slots.get(name) {
+                    existing
+                } else {
+                    bound.push(val.clone());
+                    let s = bound.len();
+                    named_slots.insert(name.to_string(), s);
+                    s
+                };
                 out.push('$');
                 out.push_str(&slot.to_string());
                 i = j;
@@ -594,6 +604,88 @@ fn run_one_hrana_stmt(
     let want_rows = stmt.want_rows.unwrap_or(true);
     let _pin = catalog_role.map(crate::privileges::request::pin_account);
 
+    let upper_start = rewritten_sql.trim_start().to_ascii_uppercase();
+    let is_insert = upper_start.starts_with("INSERT");
+    let prev_lastval = if is_insert {
+        db.session_manager
+            .get_session(sid)
+            .ok()
+            .and_then(|l| l.read().scoped.lastval())
+    } else {
+        None
+    };
+
+    if let Some((pragma_name, pragma_arg)) = crate::sql::sqlite_compat::parse_pragma(&rewritten_sql) {
+        if pragma_name.eq_ignore_ascii_case("table_info") {
+            let table = pragma_arg
+                .unwrap_or_default()
+                .trim()
+                .trim_matches(|c| c == '\'' || c == '"' || c == '`')
+                .to_string();
+            let cols = vec![
+                HranaCol { name: Some("cid".to_string()), decltype: Some("INTEGER".to_string()) },
+                HranaCol { name: Some("name".to_string()), decltype: Some("TEXT".to_string()) },
+                HranaCol { name: Some("type".to_string()), decltype: Some("TEXT".to_string()) },
+                HranaCol { name: Some("notnull".to_string()), decltype: Some("INTEGER".to_string()) },
+                HranaCol { name: Some("dflt_value".to_string()), decltype: Some("TEXT".to_string()) },
+                HranaCol { name: Some("pk".to_string()), decltype: Some("INTEGER".to_string()) },
+            ];
+            let rows_res = if table.is_empty() {
+                Ok(Vec::new())
+            } else {
+                db.with_request_branch_scope(branch, || {
+                    let catalog = db.storage.catalog();
+                    let schema = catalog.get_table_schema(&table)?;
+                    let mut out_rows = Vec::with_capacity(schema.columns.len());
+                    for (idx, col) in schema.columns.iter().enumerate() {
+                        out_rows.push(vec![
+                            HranaValue::Integer { value: idx.to_string() },
+                            HranaValue::Text { value: col.name.clone() },
+                            HranaValue::Text { value: decltype_for(&col.data_type).to_string() },
+                            HranaValue::Integer { value: if col.nullable { "0" } else { "1" }.to_string() },
+                            match col.default_expr {
+                                Some(ref d) => HranaValue::Text { value: d.clone() },
+                                None => HranaValue::Null,
+                            },
+                            HranaValue::Integer { value: if col.primary_key { "1" } else { "0" }.to_string() },
+                        ]);
+                    }
+                    Ok(out_rows)
+                })
+            };
+            return match rows_res {
+                Ok(rows) => {
+                    let row_count = rows.len() as u64;
+                    record_hrana_audit(pid, owner_role, branch, raw_sql, "ok", row_count);
+                    Ok(HranaStmtResult {
+                        cols,
+                        rows: if want_rows { rows } else { Vec::new() },
+                        affected_row_count: 0,
+                        last_insert_rowid: None,
+                        replication_index: Some(db.storage.current_wal_lsn().to_string()),
+                        rows_read: row_count,
+                        rows_written: 0,
+                    })
+                }
+                Err(e) => {
+                    let herr = hrana_error_from_engine(&e);
+                    record_hrana_audit(pid, owner_role, branch, raw_sql, &herr.code, 0);
+                    Err(herr)
+                }
+            };
+        }
+        record_hrana_audit(pid, owner_role, branch, raw_sql, "ok", 0);
+        return Ok(HranaStmtResult {
+            cols: Vec::new(),
+            rows: Vec::new(),
+            affected_row_count: 0,
+            last_insert_rowid: None,
+            replication_index: Some(db.storage.current_wal_lsn().to_string()),
+            rows_read: 0,
+            rows_written: 0,
+        });
+    }
+
     if statement_returns_rows(&rewritten_sql) {
         let res = if params.is_empty() {
             db.query_with_schema_for_session(sid, &rewritten_sql)
@@ -620,16 +712,27 @@ fn run_one_hrana_stmt(
                 } else {
                     Vec::new()
                 };
-                let is_dml_returning = {
-                    let u = rewritten_sql.trim_start().to_ascii_uppercase();
-                    u.starts_with("INSERT") || u.starts_with("UPDATE") || u.starts_with("DELETE")
+                let is_dml_returning =
+                    is_insert || upper_start.starts_with("UPDATE") || upper_start.starts_with("DELETE");
+                let last_insert_rowid = if is_insert {
+                    db.session_manager
+                        .get_session(sid)
+                        .ok()
+                        .and_then(|l| l.read().scoped.lastval())
+                        .filter(|v| Some(*v) != prev_lastval || row_count > 0)
+                        .map(|v| v.to_string())
+                } else {
+                    None
                 };
+                let affected_row_count = if is_dml_returning { row_count } else { 0 };
                 Ok(HranaStmtResult {
                     cols,
                     rows,
-                    affected_row_count: if is_dml_returning { row_count } else { 0 },
-                    last_insert_rowid: None,
+                    affected_row_count,
+                    last_insert_rowid,
                     replication_index: Some(db.storage.current_wal_lsn().to_string()),
+                    rows_read: if is_dml_returning { 0 } else { row_count },
+                    rows_written: affected_row_count,
                 })
             }
             Err(e) => {
@@ -647,12 +750,24 @@ fn run_one_hrana_stmt(
         match res {
             Ok(affected) => {
                 record_hrana_audit(pid, owner_role, branch, raw_sql, "ok", affected);
+                let last_insert_rowid = if is_insert {
+                    db.session_manager
+                        .get_session(sid)
+                        .ok()
+                        .and_then(|l| l.read().scoped.lastval())
+                        .filter(|v| Some(*v) != prev_lastval || affected > 0)
+                        .map(|v| v.to_string())
+                } else {
+                    None
+                };
                 Ok(HranaStmtResult {
                     cols: Vec::new(),
                     rows: Vec::new(),
                     affected_row_count: affected,
-                    last_insert_rowid: None,
+                    last_insert_rowid,
                     replication_index: Some(db.storage.current_wal_lsn().to_string()),
+                    rows_read: 0,
+                    rows_written: affected,
                 })
             }
             Err(e) => {
@@ -693,47 +808,137 @@ fn describe_hrana_sql(db: &crate::EmbeddedDatabase, raw_sql: &str) -> Result<Hra
         || upper.starts_with("SHOW")
         || upper.starts_with("VALUES")
         || upper.starts_with("EXPLAIN")
+        || upper.starts_with("PRAGMA")
         || (upper.starts_with("WITH")
             && !upper.contains(" INSERT ")
             && !upper.contains(" UPDATE ")
             && !upper.contains(" DELETE "));
 
-    let mut max_param = 0usize;
+    let mut params: Vec<HranaDescribeParam> = Vec::new();
+    let mut named_slots: HashMap<String, usize> = HashMap::new();
+    let mut next_qmark = 0usize;
+    let mut rewritten = String::with_capacity(raw_sql.len() + 16);
     let bytes = raw_sql.as_bytes();
     let mut i = 0usize;
     while let Some(&b) = bytes.get(i) {
         if b == b'\'' || b == b'"' {
             let q = b;
+            let start = i;
             i += 1;
             while let Some(&c) = bytes.get(i) {
                 if c == q {
+                    if bytes.get(i + 1) == Some(&q) {
+                        i += 2;
+                        continue;
+                    }
                     i += 1;
                     break;
                 }
                 i += 1;
             }
+            if let Some(slice) = raw_sql.get(start..i) {
+                rewritten.push_str(slice);
+            }
             continue;
         }
-        if b == b'?' {
-            max_param += 1;
-        } else if b == b'$' {
+        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            let start = i;
+            while bytes.get(i).is_some_and(|c| *c != b'\n') {
+                i += 1;
+            }
+            if let Some(slice) = raw_sql.get(start..i) {
+                rewritten.push_str(slice);
+            }
+            continue;
+        }
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            let start = i;
+            i += 2;
+            while i < bytes.len() && !(bytes.get(i) == Some(&b'*') && bytes.get(i + 1) == Some(&b'/')) {
+                i += 1;
+            }
+            i = (i + 2).min(bytes.len());
+            if let Some(slice) = raw_sql.get(start..i) {
+                rewritten.push_str(slice);
+            }
+            continue;
+        }
+        if b == b'?' && bytes.get(i + 1) != Some(&b'|') && bytes.get(i + 1) != Some(&b'&') {
+            let prev = i.checked_sub(1).and_then(|p| bytes.get(p)).copied();
+            if prev == Some(b'?') {
+                rewritten.push('?');
+                i += 1;
+                continue;
+            }
             let mut j = i + 1;
             while bytes.get(j).is_some_and(u8::is_ascii_digit) {
                 j += 1;
             }
-            if j > i + 1 {
-                if let Ok(n) = raw_sql.get(i + 1..j).unwrap_or("0").parse::<usize>() {
-                    max_param = max_param.max(n);
-                }
+            let slot = if j > i + 1 {
+                let n = raw_sql.get(i + 1..j).unwrap_or("1").parse::<usize>().unwrap_or(1).max(1);
                 i = j;
-                continue;
+                n
+            } else {
+                next_qmark += 1;
+                i += 1;
+                next_qmark
+            };
+            while params.len() < slot {
+                params.push(HranaDescribeParam { name: None });
             }
+            rewritten.push('$');
+            rewritten.push_str(&slot.to_string());
+            continue;
         }
-        i += 1;
+        if b == b'$' && bytes.get(i + 1).is_some_and(u8::is_ascii_digit) {
+            let mut j = i + 1;
+            while bytes.get(j).is_some_and(u8::is_ascii_digit) {
+                j += 1;
+            }
+            if let Ok(n) = raw_sql.get(i + 1..j).unwrap_or("0").parse::<usize>() {
+                while params.len() < n {
+                    params.push(HranaDescribeParam { name: None });
+                }
+            }
+            if let Some(slice) = raw_sql.get(i..j) {
+                rewritten.push_str(slice);
+            }
+            i = j;
+            continue;
+        }
+        if matches!(b, b':' | b'@' | b'$')
+            && !(b == b':'
+                && (bytes.get(i + 1) == Some(&b':') || i.checked_sub(1).and_then(|p| bytes.get(p)) == Some(&b':')))
+            && bytes.get(i + 1).is_some_and(|c| c.is_ascii_alphabetic() || *c == b'_')
+        {
+            let mut j = i + 1;
+            while bytes.get(j).is_some_and(|c| c.is_ascii_alphanumeric() || *c == b'_') {
+                j += 1;
+            }
+            let full_name = raw_sql.get(i..j).unwrap_or("").to_string();
+            let key = raw_sql.get(i + 1..j).unwrap_or("").to_string();
+            let slot = if let Some(&existing) = named_slots.get(&key) {
+                existing
+            } else {
+                params.push(HranaDescribeParam { name: Some(full_name) });
+                let s = params.len();
+                named_slots.insert(key, s);
+                s
+            };
+            rewritten.push('$');
+            rewritten.push_str(&slot.to_string());
+            i = j;
+            continue;
+        }
+        if let Some(ch) = raw_sql.get(i..).and_then(|s| s.chars().next()) {
+            rewritten.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
     }
 
-    let params = (0..max_param).map(|_| HranaDescribeParam { name: None }).collect();
-    let cols = match crate::sql::Parser::new().parse(raw_sql).and_then(|stmts| {
+    let cols = match crate::sql::Parser::new().parse(&rewritten).and_then(|stmts| {
         let stmt = stmts
             .into_iter()
             .next()
@@ -958,6 +1163,14 @@ pub async fn execute_pipeline(
                             }),
                             Err(error) => out.push(StreamResult::Error { error }),
                         }
+                    }
+                    StreamRequest::OpenCursor | StreamRequest::CloseCursor | StreamRequest::FetchCursor => {
+                        out.push(StreamResult::Error {
+                            error: HranaError {
+                                message: "Hrana streaming cursors are not implemented in HeliosDB-Nano".to_string(),
+                                code: "HRANA_UNSUPPORTED".to_string(),
+                            },
+                        });
                     }
                 }
             }

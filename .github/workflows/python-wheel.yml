@@ -81,6 +81,8 @@ jobs:
 
       - name: Build wheel (${{ matrix.label }})
         uses: PyO3/maturin-action@v1
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
         with:
           working-directory: bindings/python
           command: build

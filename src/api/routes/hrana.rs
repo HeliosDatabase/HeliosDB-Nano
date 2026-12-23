@@ -1,4 +1,4 @@
-//! Hrana / libSQL v2 HTTP SQL pipeline routes (`/v2` and `/v2/pipeline`).
+//! Hrana / libSQL v2 & v3 HTTP SQL pipeline routes (`/v2`, `/v2/pipeline`, `/v3`, `/v3/pipeline`).
 
 use axum::{
     routing::{get, post},

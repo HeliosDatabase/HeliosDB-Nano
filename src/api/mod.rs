@@ -5,6 +5,9 @@
 pub mod app_store;
 pub mod auth_bridge;
 pub mod change_notifier;
+pub mod dynamodb_expr;
+pub mod graphql_parser;
+pub mod graphql_schema;
 pub mod handlers;
 pub mod http_auth;
 pub mod jwt;
@@ -14,6 +17,7 @@ pub mod models;
 pub mod oauth;
 pub mod openapi;
 pub mod postgrest;
+pub mod protocol_common;
 pub mod rest_executor;
 pub mod routes;
 pub mod server;

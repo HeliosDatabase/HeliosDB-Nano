@@ -292,11 +292,28 @@ fn rewrite_autoincrement(sql: &str) -> String {
     out
 }
 
-/// `DATETIME('now')` (and case variants) → `CURRENT_TIMESTAMP`.
+/// `DATETIME('now')` and `DATETIME('now', '+/-N unit')` → `CURRENT_TIMESTAMP` expressions.
 fn rewrite_datetime_now(sql: &str) -> String {
     static RE: OnceLock<Regex> = OnceLock::new();
-    let re = RE.get_or_init(|| init_regex(r"(?i)\bDATETIME\s*\(\s*'now'\s*\)"));
-    re.replace_all(sql, "CURRENT_TIMESTAMP").to_string()
+    let re = RE.get_or_init(|| {
+        init_regex(r"(?i)\bDATETIME\s*\(\s*'now'\s*(?:,\s*'([+-]?\d+)\s+(seconds?|minutes?|hours?|days?)'\s*)?\)")
+    });
+    re.replace_all(sql, |caps: &regex::Captures<'_>| {
+        match (caps.get(1), caps.get(2)) {
+            (Some(num_m), Some(unit_m)) => {
+                let raw_n = num_m.as_str();
+                let unit = unit_m.as_str().to_ascii_lowercase();
+                if let Some(neg) = raw_n.strip_prefix('-') {
+                    format!("(CURRENT_TIMESTAMP - INTERVAL '{neg} {unit}')")
+                } else {
+                    let pos = raw_n.strip_prefix('+').unwrap_or(raw_n);
+                    format!("(CURRENT_TIMESTAMP + INTERVAL '{pos} {unit}')")
+                }
+            }
+            _ => "CURRENT_TIMESTAMP".to_string(),
+        }
+    })
+    .to_string()
 }
 
 /// Detect a `PRAGMA …` statement (used by the parser/protocol layer to short-
