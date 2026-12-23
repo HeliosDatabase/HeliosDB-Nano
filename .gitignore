@@ -77,6 +77,7 @@ perf/baseline_runs/bins/
 
 # Local planning notes (not tracked)
 BACKLOG.local.md
+plans.local/
 
 # Hand-over notes for another agent (local only)
 /handover/
