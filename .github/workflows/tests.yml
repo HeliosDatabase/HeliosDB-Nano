@@ -69,7 +69,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       - uses: taiki-e/install-action@cargo-deny
       - name: Run cargo deny check (all-features)
-        run: cargo deny check --all-features --locked
+        run: cargo deny --all-features --locked check
 
   minimum-compiler:
     name: minimum compiler (${{ matrix.surface }}, Rust ${{ matrix.toolchain }})
