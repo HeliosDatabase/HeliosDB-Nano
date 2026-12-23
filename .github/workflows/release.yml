@@ -232,7 +232,7 @@ jobs:
       matrix:
         include:
           - target: aarch64-apple-darwin
-            os: macos-15
+            os: macos-15-intel
             archive: tar.gz
           - target: x86_64-pc-windows-msvc
             os: windows-2022
@@ -351,8 +351,9 @@ jobs:
     name: Update Homebrew tap
     needs: [publish, attach-binaries]
     if: >-
-      ${{ !cancelled() && github.event_name == 'push' && needs.publish.result == 'success'
-          && needs.attach-binaries.result == 'success' && !contains(github.ref_name, '-') }}
+      ${{ !cancelled() && !contains(github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name, '-')
+          && ((github.event_name == 'push' && needs.publish.result == 'success' && needs.attach-binaries.result == 'success')
+              || (github.event_name == 'workflow_dispatch' && inputs.build_binaries && needs.attach-binaries.result == 'success')) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 10
     steps:
@@ -360,7 +361,7 @@ jobs:
         env:
           GH_TOKEN: ${{ github.token }}
           TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
-          RELEASE_TAG: ${{ github.ref_name }}
+          RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.version || github.ref_name }}
         run: |
           set -euo pipefail
           if [ -z "${TAP_TOKEN:-}" ]; then
@@ -373,6 +374,7 @@ jobs:
           sha_mac=$(grep "aarch64-apple-darwin.tar.gz$" dl/SHA256SUMS | awk '{print $1}')
           sha_x64=$(grep "x86_64-unknown-linux-gnu.tar.gz$" dl/SHA256SUMS | awk '{print $1}')
           sha_arm=$(grep "aarch64-unknown-linux-gnu.tar.gz$" dl/SHA256SUMS | awk '{print $1}')
+          [ -n "$sha_mac" ] && [ -n "$sha_x64" ] && [ -n "$sha_arm" ] || { echo "::error::Missing binary checksum in SHA256SUMS"; exit 1; }
           git clone "https://x-access-token:${TAP_TOKEN}@github.com/HeliosDatabase/homebrew-tap.git" tap
           mkdir -p tap/Formula
           VERSION="$version" SHA_MAC="$sha_mac" SHA_ARM="$sha_arm" SHA_X64="$sha_x64" python3 - <<'PY' > tap/Formula/heliosdb-nano.rb
@@ -385,19 +387,20 @@ jobs:
             license "Apache-2.0"
 
             on_macos do
-              if Hardware::CPU.arm?
+              on_arm do
                 url "https://github.com/HeliosDatabase/HeliosDB-Nano/releases/download/v{v}/heliosdb-nano-v{v}-aarch64-apple-darwin.tar.gz"
                 sha256 "{mac}"
               end
             end
 
             on_linux do
-              if Hardware::CPU.arm?
-                url "https://github.com/HeliosDatabase/HeliosDB-Nano/releases/download/v{v}/heliosdb-nano-v{v}-aarch64-unknown-linux-gnu.tar.gz"
-                sha256 "{arm}"
-              else
+              on_intel do
                 url "https://github.com/HeliosDatabase/HeliosDB-Nano/releases/download/v{v}/heliosdb-nano-v{v}-x86_64-unknown-linux-gnu.tar.gz"
                 sha256 "{x64}"
+              end
+              on_arm do
+                url "https://github.com/HeliosDatabase/HeliosDB-Nano/releases/download/v{v}/heliosdb-nano-v{v}-aarch64-unknown-linux-gnu.tar.gz"
+                sha256 "{arm}"
               end
             end
 
@@ -405,8 +408,15 @@ jobs:
               bin.install "heliosdb-nano"
             end
 
+            def caveats
+              <<~EOS
+                On Intel macOS or older Linux distributions, build from source:
+                  cargo install heliosdb-nano --locked
+              EOS
+            end
+
             test do
-              assert_match version.to_s, shell_output("#{{bin}}/heliosdb-nano --version")
+              assert_match version.to_s, shell_output("#{{bin}}/heliosdb-nano --version 2>&1")
             end
           end'''.format(v=v, mac=os.environ["SHA_MAC"], arm=os.environ["SHA_ARM"], x64=os.environ["SHA_X64"])))
           PY
