@@ -105,16 +105,14 @@ impl<'a> Reader<'a> {
     fn read_leb_i32(&mut self) -> Result<i32, OadsError> {
         let mut result = 0i32;
         let mut shift = 0u32;
-        let mut last = 0u8;
         for _ in 0..5 {
             let byte = self.read_u8()?;
-            last = byte;
             if shift < 32 {
                 result |= i32::from(byte & 0x7f) << shift;
             }
             shift = shift.saturating_add(7);
             if (byte & 0x80) == 0 {
-                if shift < 32 && (last & 0x40) != 0 {
+                if shift < 32 && (byte & 0x40) != 0 {
                     result |= !0i32 << shift;
                 }
                 return Ok(result);
