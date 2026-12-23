@@ -6,11 +6,14 @@ pub mod cancellation;
 pub mod chat;
 pub mod data;
 pub mod documents;
+pub mod dynamodb;
+pub mod graphql;
 #[cfg(feature = "oads")]
 pub mod gym;
 pub mod hrana;
 #[cfg(feature = "oads")]
 pub mod oads;
+pub mod pinecone;
 #[cfg(feature = "oads")]
 pub mod proposals;
 pub mod query;

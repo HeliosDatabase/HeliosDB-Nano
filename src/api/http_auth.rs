@@ -533,7 +533,9 @@ fn fixed_preflight_response() -> Response {
     );
     headers.insert(
         header::ACCESS_CONTROL_ALLOW_HEADERS,
-        HeaderValue::from_static("authorization, x-heliosdb-authorization, content-type"),
+        HeaderValue::from_static(
+            "authorization, x-heliosdb-authorization, content-type, accept, apikey, x-api-key, api-key, x-amz-target, x-amz-date, x-amz-security-token, x-helios-branch, x-heliosdb-branch, x-pinecone-index, x-pinecone-api-version",
+        ),
     );
     headers.insert(header::ACCESS_CONTROL_MAX_AGE, HeaderValue::from_static("600"));
     response

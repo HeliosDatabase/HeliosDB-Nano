@@ -20,3 +20,23 @@ GET branches /:name | branches | 501 only when the branch manager is not availab
 GET branches /:name/diff | branches | 501 only when the branch manager is not available
 DELETE branches /:name | branches | 501 only when the branch manager is not available
 POST branches /:name/merge | branches | 501 only when the branch manager is not available; the strategies the merge cannot honour are refused
+POST hrana /pipeline | hrana | HRANA_UNSUPPORTED error only for streaming cursor requests (open_cursor/fetch_cursor/close_cursor)
+POST dynamodb / | dynamodb | 501 only for unsupported X-Amz-Target actions
+POST dynamodb /dynamodb | dynamodb | 501 only for unsupported X-Amz-Target actions
+POST dynamodb /dynamodb/v1 | dynamodb | 501 only for unsupported X-Amz-Target actions
+GET pinecone /collections | pinecone | intentional fail-closed 501 for unsupported Pinecone collections API
+POST pinecone /collections | pinecone | intentional fail-closed 501 for unsupported Pinecone collections API
+GET pinecone /collections/*rest | pinecone | intentional fail-closed 501 for unsupported Pinecone collections API
+POST pinecone /collections/*rest | pinecone | intentional fail-closed 501 for unsupported Pinecone collections API
+DELETE pinecone /collections/*rest | pinecone | intentional fail-closed 501 for unsupported Pinecone collections API
+GET pinecone /bulk/imports | pinecone | intentional fail-closed 501 for unsupported Pinecone bulk imports API
+POST pinecone /bulk/imports | pinecone | intentional fail-closed 501 for unsupported Pinecone bulk imports API
+GET pinecone /bulk/imports/*rest | pinecone | intentional fail-closed 501 for unsupported Pinecone bulk imports API
+POST pinecone /bulk/imports/*rest | pinecone | intentional fail-closed 501 for unsupported Pinecone bulk imports API
+DELETE pinecone /bulk/imports/*rest | pinecone | intentional fail-closed 501 for unsupported Pinecone bulk imports API
+GET pinecone /assistants | pinecone | intentional fail-closed 501 for unsupported Pinecone assistants API
+POST pinecone /assistants | pinecone | intentional fail-closed 501 for unsupported Pinecone assistants API
+GET pinecone /assistants/*rest | pinecone | intentional fail-closed 501 for unsupported Pinecone assistants API
+POST pinecone /assistants/*rest | pinecone | intentional fail-closed 501 for unsupported Pinecone assistants API
+PATCH pinecone /assistants/*rest | pinecone | intentional fail-closed 501 for unsupported Pinecone assistants API
+DELETE pinecone /assistants/*rest | pinecone | intentional fail-closed 501 for unsupported Pinecone assistants API

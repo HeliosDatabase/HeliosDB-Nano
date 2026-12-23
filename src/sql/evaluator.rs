@@ -1081,6 +1081,8 @@ impl Evaluator {
             // JSONB extraction functions
             "jsonb_extract_path" | "json_extract_path" => self.jsonb_extract_path(&arg_values),
             "jsonb_extract_path_text" | "json_extract_path_text" => self.jsonb_extract_path_text(&arg_values),
+            // SQLite-compatible `json_extract(doc, '$.a.b[0]')`
+            "json_extract" => sqlite_json_extract(&arg_values),
 
             // JSONB array functions
             "jsonb_array_elements" => self.jsonb_array_elements(&arg_values),
@@ -1534,6 +1536,27 @@ impl Evaluator {
                         crate::session::scoped::LASTVAL_UNDEFINED_MESSAGE,
                     )),
                 }
+            }
+            // SQLite-compatible `last_insert_rowid()`: returns 0 if no sequence value produced yet.
+            "last_insert_rowid" => {
+                let v = crate::session_scoped_state_tls()
+                    .and_then(|state| state.lastval())
+                    .unwrap_or(0);
+                Ok(Value::Int8(v))
+            }
+            // SQLite-compatible `typeof(x)`: returns null|integer|real|text|blob.
+            "typeof" => {
+                let val = arg_values
+                    .first()
+                    .ok_or_else(|| Error::query_execution("typeof() requires 1 argument"))?;
+                let ty = match val {
+                    Value::Null => "null",
+                    Value::Boolean(_) | Value::Int2(_) | Value::Int4(_) | Value::Int8(_) => "integer",
+                    Value::Float4(_) | Value::Float8(_) | Value::Numeric(_) => "real",
+                    Value::Bytes(_) => "blob",
+                    _ => "text",
+                };
+                Ok(Value::String(ty.to_string()))
             }
             // sprinter f4f5d450e816: `pg_backend_pid()` — the stable, unique
             // identifier of THIS connection, which is how a pool proves that
@@ -9195,6 +9218,109 @@ fn json_contains(left: &serde_json::Value, right: &serde_json::Value) -> bool {
 
         // Otherwise, no containment
         _ => false,
+    }
+}
+
+/// SQLite-compatible `json_extract(doc, path1, ...)` supporting `$`, `$.key`, `$.a.b[0]`, and `$[idx]`.
+fn sqlite_json_extract(args: &[Value]) -> Result<Value> {
+    if args.len() < 2 {
+        return Err(Error::query_execution(format!(
+            "json_extract() requires at least 2 arguments, got {}",
+            args.len()
+        )));
+    }
+    let Some(doc_val) = args.first() else {
+        return Ok(Value::Null);
+    };
+    let doc: serde_json::Value = match doc_val {
+        Value::Null => return Ok(Value::Null),
+        Value::Json(s) | Value::String(s) => match serde_json::from_str(s) {
+            Ok(v) => v,
+            Err(_) => return Ok(Value::Null),
+        },
+        other => serde_json::Value::from(other),
+    };
+    if args.len() == 2 {
+        let Some(path_val) = args.get(1) else {
+            return Ok(Value::Null);
+        };
+        let path_str = match path_val {
+            Value::Null => return Ok(Value::Null),
+            Value::String(s) => s.as_str(),
+            _ => return Ok(Value::Null),
+        };
+        return Ok(sqlite_walk_json_path(&doc, path_str)
+            .map(serde_to_sql_value)
+            .unwrap_or(Value::Null));
+    }
+    let mut results = Vec::with_capacity(args.len() - 1);
+    for path_val in args.iter().skip(1) {
+        let found = match path_val {
+            Value::String(s) => sqlite_walk_json_path(&doc, s).cloned().unwrap_or(serde_json::Value::Null),
+            _ => serde_json::Value::Null,
+        };
+        results.push(found);
+    }
+    Ok(Value::Json(
+        serde_json::Value::Array(results).to_string(),
+    ))
+}
+
+fn sqlite_walk_json_path<'a>(mut cur: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {
+    let rest = path.strip_prefix('$')?;
+    let bytes = rest.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let &b = bytes.get(i)?;
+        if b == b'.' {
+            i += 1;
+            let key = if bytes.get(i) == Some(&b'"') {
+                i += 1;
+                let start = i;
+                while i < bytes.len() && bytes.get(i) != Some(&b'"') {
+                    i += 1;
+                }
+                let k = rest.get(start..i)?;
+                i = (i + 1).min(bytes.len());
+                k
+            } else {
+                let start = i;
+                while i < bytes.len() && bytes.get(i) != Some(&b'.') && bytes.get(i) != Some(&b'[') {
+                    i += 1;
+                }
+                rest.get(start..i)?
+            };
+            cur = cur.as_object()?.get(key)?;
+        } else if b == b'[' {
+            i += 1;
+            let start = i;
+            while i < bytes.len() && bytes.get(i) != Some(&b']') {
+                i += 1;
+            }
+            let idx: usize = rest.get(start..i)?.trim().parse().ok()?;
+            if bytes.get(i) != Some(&b']') {
+                return None;
+            }
+            i += 1;
+            cur = cur.as_array()?.get(idx)?;
+        } else {
+            return None;
+        }
+    }
+    Some(cur)
+}
+
+fn serde_to_sql_value(v: &serde_json::Value) -> Value {
+    match v {
+        serde_json::Value::Null => Value::Null,
+        serde_json::Value::Bool(b) => Value::Boolean(*b),
+        serde_json::Value::Number(n) => n
+            .as_i64()
+            .map(Value::Int8)
+            .or_else(|| n.as_f64().map(Value::Float8))
+            .unwrap_or(Value::Null),
+        serde_json::Value::String(s) => Value::String(s.clone()),
+        serde_json::Value::Array(_) | serde_json::Value::Object(_) => Value::Json(v.to_string()),
     }
 }
 

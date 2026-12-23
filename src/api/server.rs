@@ -6,7 +6,7 @@ use axum::{
     extract::Request,
     http::{
         header::{ACCEPT, AUTHORIZATION, CONTENT_TYPE},
-        Method, StatusCode,
+        HeaderName, Method, StatusCode,
     },
     middleware::Next,
     response::Html,
@@ -307,7 +307,22 @@ impl ApiServer {
                 Method::PATCH,
                 Method::OPTIONS,
             ])
-            .allow_headers([ACCEPT, AUTHORIZATION, CONTENT_TYPE]);
+            .allow_headers([
+                ACCEPT,
+                AUTHORIZATION,
+                CONTENT_TYPE,
+                HeaderName::from_static("x-heliosdb-authorization"),
+                HeaderName::from_static("apikey"),
+                HeaderName::from_static("x-api-key"),
+                HeaderName::from_static("api-key"),
+                HeaderName::from_static("x-amz-target"),
+                HeaderName::from_static("x-amz-date"),
+                HeaderName::from_static("x-amz-security-token"),
+                HeaderName::from_static("x-helios-branch"),
+                HeaderName::from_static("x-heliosdb-branch"),
+                HeaderName::from_static("x-pinecone-index"),
+                HeaderName::from_static("x-pinecone-api-version"),
+            ]);
 
         // Create base middleware stack (applied to all routes)
         let base_middleware = ServiceBuilder::new()
@@ -387,10 +402,32 @@ impl ApiServer {
             admit_statement(Arc::clone(&admitted_rest), req, next)
         }));
 
-        // Build Hrana / libSQL v2 HTTP SQL pipeline routes
+        // Build Hrana / libSQL v2 and v3 HTTP SQL pipeline routes
         let admitted_v2 = Arc::clone(&in_flight);
         let v2_router = routes::hrana::routes().layer(axum::middleware::from_fn(move |req, next| {
             admit_statement(Arc::clone(&admitted_v2), req, next)
+        }));
+        let admitted_v3 = Arc::clone(&in_flight);
+        let v3_router = routes::hrana::routes().layer(axum::middleware::from_fn(move |req, next| {
+            admit_statement(Arc::clone(&admitted_v3), req, next)
+        }));
+
+        // Build Pinecone-compatible HTTP vector routes
+        let admitted_pinecone = Arc::clone(&in_flight);
+        let pinecone_router = routes::pinecone::routes().layer(axum::middleware::from_fn(move |req, next| {
+            admit_statement(Arc::clone(&admitted_pinecone), req, next)
+        }));
+
+        // Build DynamoDB-compatible HTTP JSON routes (`POST /`, `POST /dynamodb`, `POST /dynamodb/v1`)
+        let admitted_ddb = Arc::clone(&in_flight);
+        let ddb_router = routes::dynamodb::routes().layer(axum::middleware::from_fn(move |req, next| {
+            admit_statement(Arc::clone(&admitted_ddb), req, next)
+        }));
+
+        // Build GraphQL `/graphql/v1` routes
+        let admitted_gql = Arc::clone(&in_flight);
+        let gql_router = routes::graphql::routes().layer(axum::middleware::from_fn(move |req, next| {
+            admit_statement(Arc::clone(&admitted_gql), req, next)
         }));
 
         // Build auth routes (public - no auth middleware required)
@@ -408,7 +445,11 @@ impl ApiServer {
         let router = Router::new()
             .nest("/v1", v1_router)
             .nest("/v2", v2_router)
+            .nest("/v3", v3_router)
             .nest("/rest/v1", rest_router)
+            .nest("/graphql", gql_router)
+            .merge(pinecone_router)
+            .merge(ddb_router)
             .merge(auth_router)
             .route(
                 "/realtime/v1/websocket",

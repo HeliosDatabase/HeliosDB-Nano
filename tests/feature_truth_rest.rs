@@ -132,6 +132,17 @@ fn route_files() -> Vec<String> {
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
         .filter_map(|n| n.strip_suffix(".rs").map(str::to_string))
         .filter(|n| n != "mod")
+        .filter(|n| {
+            #[cfg(not(feature = "oads"))]
+            {
+                !matches!(n.as_str(), "gym" | "oads" | "proposals")
+            }
+            #[cfg(feature = "oads")]
+            {
+                let _ = n;
+                true
+            }
+        })
         .collect();
     files.sort();
     files
@@ -146,7 +157,16 @@ fn router_of(file: &str) -> axum::Router<AppState> {
         "chat" => routes::chat::routes(),
         "data" => routes::data::routes(),
         "documents" => routes::documents::routes(),
+        "dynamodb" => routes::dynamodb::routes(),
+        "graphql" => routes::graphql::routes(),
+        #[cfg(feature = "oads")]
+        "gym" => routes::gym::routes(),
         "hrana" => routes::hrana::routes(),
+        #[cfg(feature = "oads")]
+        "oads" => routes::oads::mount_v1(axum::Router::new()),
+        "pinecone" => routes::pinecone::routes(),
+        #[cfg(feature = "oads")]
+        "proposals" => routes::proposals::proposals_routes().merge(routes::proposals::spectx_routes()),
         "query" => routes::query::routes(),
         "rest" => routes::rest::routes(),
         "schema" => routes::schema::routes(),
@@ -223,10 +243,18 @@ fn request_for(route: &Route) -> Request<Body> {
         })
         .collect::<Vec<_>>()
         .join("/");
+    let uri = if route.file == "graphql" && route.method == "GET" {
+        format!("{uri}?query=%7B%20__typename%20%7D")
+    } else {
+        uri
+    };
     let body = valid_body(route);
     let mut builder = Request::builder().method(route.method.as_str()).uri(uri);
     if route.file == "webhooks" && route.path == "/github" {
         builder = builder.header("x-github-event", "pull_request");
+    }
+    if route.file == "dynamodb" && route.method == "POST" {
+        builder = builder.header("x-amz-target", "DynamoDB_20120810.ListTables");
     }
     if !body.is_empty() {
         builder = builder.header("content-type", "application/json");
@@ -243,6 +271,15 @@ fn valid_body(route: &Route) -> &'static str {
         ("hrana", "POST", "/pipeline") => {
             r#"{"requests":[{"type":"execute","stmt":{"sql":"SELECT 1"}},{"type":"close"}]}"#
         }
+        ("dynamodb", "POST", _) => r#"{"TableName":"ft_items"}"#,
+        ("graphql", "POST", "/v1") => r#"{"query":"{ __typename }"}"#,
+        ("pinecone", "POST", "/indexes") => r#"{"name":"ft-idx","dimension":3,"metric":"cosine"}"#,
+        ("pinecone", "PATCH", "/indexes/:index_name") => r#"{"deletion_protection":"disabled"}"#,
+        ("pinecone", "POST", path) if path.ends_with("/vectors/upsert") => r#"{"vectors":[]}"#,
+        ("pinecone", "POST", path) if path.ends_with("/query") => r#"{"vector":[1.0,0.0,0.0],"topK":1}"#,
+        ("pinecone", "POST", path) if path.ends_with("/vectors/update") => r#"{"id":"x1"}"#,
+        ("pinecone", "POST", path) if path.ends_with("/vectors/delete") => r#"{"ids":["x1"]}"#,
+        ("pinecone", "POST", _) => "{}",
         ("query", "POST", _) => r#"{"sql":"SELECT 1"}"#,
         ("data", "DELETE", _) => "{}",
         (_, "GET" | "DELETE", _) => "",
