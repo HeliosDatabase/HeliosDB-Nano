@@ -5,6 +5,27 @@ All notable changes to HeliosDB Nano will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.4.0] - 2026-12-23
+
+Full release notes: [`docs/release-notes/v5.4.0.md`](docs/release-notes/v5.4.0.md).
+
+### Added
+- **Open Agent Data Standards (`OADS v0.1`, `OADS-001`–`OADS-020`) — `#![forbid(unsafe_code)]`:**
+  - Full-stack SQL, PostgreSQL-wire, HTTP (`/v1/oads/*`, `/v1/proposals/*`, `/v1/gym/*`), and MCP implementation across all 20 standards, passing live black-box `oads-tck --suite ALL` (**`22 / 22` PASS** on release).
+  - **`SpecTX` (`OADS-001`):** Speculative branch transactions with Ed25519/SHA-256 `.dpr.json` manifests, TOCTOU write-skew guards, `RACE`, and zero-tax **`1.015×`** throughput at `100` open proposals (`925,115` baseline vs. `938,936 qps`).
+  - **`BranchGym` (`OADS-002`):** `1.47 ms` 64-branch batch fork, **`p50 72 µs` / `p99 189 µs`** `reset_branch`, `BG001` delta quota, `/v1/gym/*` routes, and PyO3 Python bindings (`heliosdb-nano-embedded`).
+  - **Waves 1–3 (`OADS-003`–`020`):** `TrustTags` (`X-Trust-Envelope` write-path taint enforcement), `CtxQL` (hybrid vector/BM25 KV-stable context compilation), `OCB .mind` (SHA-256 tamper-checked archives/imports), `PolySpec` (fail-closed `501/PS001`), `ToolDDL` (MCP + `skills.md`), `LiveBind` (bounded RFC-6902 deltas), `GhostBranch` (`GB001` one-way merge barrier + masked export), `AgentWASM` (fail-closed `0A000`/`501` by default; optional `--features agent-wasm` pure-Rust fuel/memory-bounded WASM 1.0 sandbox), `SemCacheWire`, `ContractSQL` (AST `code-graph` DDL guard), `DataLease`, and `AWP`..`ShadowCut`.
+- **`N-L11` Immutable Named Snapshot Tags:** Added `CREATE TAG`, `DROP TAG`, `SHOW TAGS`, `AS OF TAG <tag>` (fast zero-overhead rewrite behind `AtomicUsize::load(Relaxed)`), and `/v1/tags` (`src/oads/tags.rs`).
+- **Branch & API Ergonomics (Sprint 0):** Added `RESET BRANCH`, `N-P01` Option B HTTP contract (`/v1/{branches,databases}/:name/{query,execute}`), and MCP `--auto-branch` / `--branch-ttl-secs`.
+
+### Changed & Improved
+- **Query Hot-Path Allocation Removal (`27c660a0`):** Eliminated per-`SELECT` pre-cache heap allocations and skipped non-`SELECT` utility probes across `src/storage/backup_sql.rs`, `src/graph_rag/with_context.rs`, `src/code_graph/{mod,sql_rewrite}.rs`, `src/runtime_config/statement.rs`, `src/shard/ddl.rs`, `src/sql/{parser,sqlite_compat}.rs`, `src/oads/mod.rs`, and `src/lib.rs` — lifting `ci_perf_smoke.sh` `point_lookup_hot` **`3.04×`** (`359,230` → **`1,090,780 ops/s`**, `0.92 µs/op`, `0.88×`, **`12 / 12` PASS**) and `point_lookup_pk` **`+37.7%`** (`112,162` → **`154,432 ops/s`**, `1.08×`).
+- **Auto-Synced Runtime Version Surfaces:** Wired MySQL handshake / `SELECT version()` (`8.0.35-HeliosDB-Nano-<pkg_version>`), OpenAPI JSON/YAML (`/v1/openapi.{json,yaml}`, `/openapi.json`), Swagger UI, and ReDoc badges directly to `env!("CARGO_PKG_VERSION")`, alongside regression guards confirming PostgreSQL `SELECT version()` / `server_version` stay automatically synced to `Cargo.toml` (fixing stale `3.0.0`/`3.3.0`/`HeliosDB-Lite` links).
+
+### Fixed
+- **Strict PostgreSQL 18 Sequence Semantics (`90022199`):** Enforced strict `42P01` / `42P07` semantics across sequence DDL, `setval`/`nextval`, and cold sequence loading.
+- **`agent-wasm` Cleanliness:** Removed redundant assignment in `src/oads/wasm_sandbox.rs` (`0` clippy diagnostics across `src/oads/` under default, `--features agent-wasm`, and `--no-default-features --features embedded,oads`).
+
 ## [5.3.1] - 2026-12-17
 
 ### Added & Improved

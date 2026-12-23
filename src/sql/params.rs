@@ -1231,6 +1231,8 @@ mod tests {
     fn server_version_is_one_string() {
         assert_eq!(current_value("server_version"), Some(pg_server_version_string()));
         assert!(pg_version_function_string().contains(&pg_server_version_string()));
+        assert!(pg_version_function_string().contains(env!("CARGO_PKG_VERSION")));
+        assert!(!pg_version_function_string().contains("4.42.2"));
         assert_eq!(current_value("server_version_num").as_deref(), Some("160000"));
         assert!(pg_server_version_string().starts_with(PG_COMPAT_VERSION));
     }

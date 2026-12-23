@@ -584,7 +584,14 @@ async fn swagger_ui() -> Html<&'static str> {
 /// Serve the OpenAPI spec as JSON (converted from the bundled YAML)
 async fn openapi_json() -> std::result::Result<axum::Json<serde_json::Value>, StatusCode> {
     let yaml_bytes = include_str!("openapi/openapi.yaml");
-    let value: serde_json::Value = serde_yaml::from_str(yaml_bytes).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let mut value: serde_json::Value =
+        serde_yaml::from_str(yaml_bytes).map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    if let Some(info) = value.get_mut("info").and_then(serde_json::Value::as_object_mut) {
+        info.insert(
+            "version".to_string(),
+            serde_json::Value::String(env!("CARGO_PKG_VERSION").to_string()),
+        );
+    }
     Ok(axum::Json(value))
 }
 

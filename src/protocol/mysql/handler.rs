@@ -39,7 +39,7 @@ mod session;
 // ============================================================================
 
 const PROTOCOL_VERSION: u8 = 10;
-const SERVER_VERSION: &str = "8.0.35-HeliosDB-Nano";
+const SERVER_VERSION: &str = concat!("8.0.35-HeliosDB-Nano-", env!("CARGO_PKG_VERSION"));
 
 /// Default character set: utf8mb4_general_ci.
 pub(crate) const UTF8MB4_GENERAL_CI: u8 = 45;
@@ -5396,5 +5396,12 @@ mod tests {
         let unarmed = tokio::time::timeout(budget * 3, read_packet_deadlined(&mut server, None)).await;
         assert!(unarmed.is_err(), "an unarmed wait must not expire on its own");
         drop(client);
+    }
+
+    #[test]
+    fn mysql_server_version_tracks_package_version() {
+        assert!(SERVER_VERSION.starts_with("8.0.35-HeliosDB-Nano-"));
+        assert!(SERVER_VERSION.ends_with(env!("CARGO_PKG_VERSION")));
+        assert!(!SERVER_VERSION.contains("4.42.2"));
     }
 }

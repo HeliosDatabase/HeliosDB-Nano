@@ -1,0 +1,46 @@
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "SoftwareApplication",
+      "@id": "https://github.com/HeliosDatabase/HeliosDB-Nano#software",
+      "name": "HeliosDB-Nano",
+      "applicationCategory": "DatabaseApplication",
+      "operatingSystem": "Linux (x86_64, aarch64), macOS (Apple Silicon), Windows (x86_64)",
+      "softwareVersion": "5.4.0",
+      "datePublished": "2026-12-23",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "url": "https://www.heliosdb.com",
+      "codeRepository": "https://github.com/HeliosDatabase/HeliosDB-Nano",
+      "releaseNotes": "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/main/docs/release-notes/v5.4.0.md",
+      "description": "Single-binary or embeddable Rust ACID database unifying PostgreSQL 18 (~99% practical PG app and PL/pgSQL compatibility), MySQL, HTTP BaaS (/auth/v1, /rest/v1, /realtime/v1), and full-stack Open Agent Data Standards (OADS v0.1, OADS-001..020) with 0.45 ms zero-tax branching, immutable snapshot tags, persistent PQ-HNSW vector search (0 B RAM), BM25/Hybrid-RRF Graph-RAG, Code-Graph LSP/diff tools, AES-256-GCM TDE, physical HA standbys, 16,384-slot sharding, and a built-in role-governed MCP server."
+    },
+    {
+      "@type": "TechArticle",
+      "@id": "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/main/docs/release-notes/v5.4.0.md",
+      "headline": "HeliosDB-Nano 5.4.0 release notes: OADS v0.1 (OADS-001..020), immutable snapshot tags, hot-path SELECT speedup, and auto-synced version surfaces",
+      "datePublished": "2026-12-23",
+      "about": {
+        "@id": "https://github.com/HeliosDatabase/HeliosDB-Nano#software"
+      },
+      "isBasedOn": [
+        "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/main/CHANGELOG.md",
+        "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/main/docs/benchmarks/RELEASE_5_3_1.md",
+        "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/main/docs/PERFORMANCE.md"
+      ]
+    },
+    {
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "What is new in HeliosDB-Nano v5.4.0?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "HeliosDB-Nano v5.4.0 ships full-stack Open Agent Data Standards (OADS v0.1, OADS-001..020) passing live oads-tck 22/22 on release (including zero-tax SpecTX 1.015x at 100 open proposals, BranchGym 1.47 ms 64-branch fork and p50 72 us / p99 189 us reset_branch, TrustTags X-Trust-Envelope, GhostBranch GB001 barrier, ContractSQL AST guard, and optional pure-Rust bounded AgentWASM), N-L11 immutable named snapshot tags, strict PostgreSQL 18 sequence semantics (42P01/42P07), per-SELECT allocation removal lifting point_lookup_hot 3.04x to 1,090,780 ops/s (ci_perf_smoke.sh 12/12 PASS), and auto-synced runtime version banners via CARGO_PKG_VERSION."
+          }
+        }
+      ]
+    }
+  ]
+}
