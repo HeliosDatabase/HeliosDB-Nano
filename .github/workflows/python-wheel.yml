@@ -119,7 +119,10 @@ jobs:
           python -m pip install --upgrade pip pytest abi3audit
           python -m abi3audit bindings/python/dist/*.whl || true
           if [ "${{ matrix.also_universal2 }}" = "true" ]; then
-            python -m pip install --force-reinstall bindings/python/dist/*universal2.whl
+            shopt -s nullglob
+            whls=(bindings/python/dist/*universal2*.whl)
+            [ "${#whls[@]}" -eq 1 ] || { echo "::error::expected 1 universal2 wheel, found ${#whls[@]}"; exit 1; }
+            python -m pip install --force-reinstall "${whls[0]}"
           else
             python -m pip install --force-reinstall bindings/python/dist/*.whl
           fi
