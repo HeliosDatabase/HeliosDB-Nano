@@ -25,7 +25,7 @@ jobs:
   build:
     name: Build cp310-abi3 wheel (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
-    timeout-minutes: 90
+    timeout-minutes: 150
     strategy:
       fail-fast: false
       matrix:
@@ -40,15 +40,11 @@ jobs:
             manylinux: '2_28'
             target: aarch64-unknown-linux-gnu
             args: --release --out dist --interpreter python3.10
-          - label: macos-arm64
-            os: macos-26
-            manylinux: ''
-            target: aarch64-apple-darwin
-            args: --release --out dist --interpreter python3.10
-          - label: macos-universal2
+          - label: macos-arm64-and-universal2
             os: macos-15-intel
             manylinux: ''
-            target: universal2-apple-darwin
+            target: aarch64-apple-darwin
+            also_universal2: true
             args: --release --out dist --interpreter python3.10
           - label: windows-x86_64
             os: windows-latest
@@ -77,12 +73,14 @@ jobs:
       - name: Install Rust targets
         uses: dtolnay/rust-toolchain@stable
         with:
-          targets: ${{ matrix.target == 'universal2-apple-darwin' && 'x86_64-apple-darwin,aarch64-apple-darwin' || matrix.target }}
+          targets: ${{ matrix.also_universal2 && 'x86_64-apple-darwin,aarch64-apple-darwin' || matrix.target }}
 
       - name: Build wheel (${{ matrix.label }})
         uses: PyO3/maturin-action@v1
         env:
           MACOSX_DEPLOYMENT_TARGET: "11.0"
+          CARGO_PROFILE_RELEASE_LTO: thin
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
         with:
           working-directory: bindings/python
           command: build
@@ -92,14 +90,39 @@ jobs:
             if command -v dnf >/dev/null 2>&1; then PM=dnf; else PM=yum; fi
             $PM install -y clang llvm-devel perl perl-IPC-Cmd make gcc gcc-c++ || true
 
+      - name: Build universal2 wheel (reusing aarch64 release artifacts)
+        if: matrix.also_universal2
+        uses: PyO3/maturin-action@v1
+        env:
+          MACOSX_DEPLOYMENT_TARGET: "11.0"
+          CARGO_PROFILE_RELEASE_LTO: thin
+          CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "4"
+        with:
+          working-directory: bindings/python
+          command: build
+          args: ${{ matrix.args }} --target universal2-apple-darwin
+          manylinux: ${{ matrix.manylinux }}
+
       - name: Inspect wheel and run smoke tests
         shell: bash
         run: |
           set -euo pipefail
           ls -la bindings/python/dist/
+          if [ "${{ matrix.also_universal2 }}" = "true" ]; then
+            expected=2
+          else
+            expected=1
+          fi
+          actual=$(ls -1 bindings/python/dist/*.whl | wc -l | tr -d ' ')
+          echo "wheels: actual=${actual} expected=${expected}"
+          [ "$actual" -eq "$expected" ]
           python -m pip install --upgrade pip pytest abi3audit
           python -m abi3audit bindings/python/dist/*.whl || true
-          python -m pip install --force-reinstall bindings/python/dist/*.whl
+          if [ "${{ matrix.also_universal2 }}" = "true" ]; then
+            python -m pip install --force-reinstall bindings/python/dist/*universal2.whl
+          else
+            python -m pip install --force-reinstall bindings/python/dist/*.whl
+          fi
           python -m pytest -v bindings/python/tests/
 
       - uses: actions/upload-artifact@v7
