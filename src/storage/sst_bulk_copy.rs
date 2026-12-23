@@ -100,6 +100,8 @@ pub fn build_sorted_table_sst(
     let sst_file = SstTempFile::new(stage_dir);
     let mut opts = rocksdb::Options::default();
     opts.set_compression_type(rocksdb::DBCompressionType::Lz4);
+    opts.set_prefix_extractor(rocksdb::SliceTransform::create_fixed_prefix(5));
+    opts.set_block_based_table_factory(&super::StorageEngine::build_oltp_block_options(None));
     let mut writer = rocksdb::SstFileWriter::create(&opts);
     writer
         .open(&sst_file.path)

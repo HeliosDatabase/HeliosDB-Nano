@@ -15,6 +15,10 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use tracing::info;
 
+#[cfg(feature = "mimalloc")]
+#[global_allocator]
+static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
 #[cfg(feature = "ha-tier1")]
 mod server_ha_ops;
 

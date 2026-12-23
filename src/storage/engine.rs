@@ -5055,29 +5055,14 @@ impl StorageEngine {
 
         // Create LRU block cache for optimized read performance
         let block_cache = Cache::new_lru_cache(block_cache_size);
-        let mut block_opts = BlockBasedOptions::default();
-        block_opts.set_block_cache(&block_cache);
-        block_opts.set_block_size(16 * 1024); // 16KB blocks (optimized for SSD)
-        block_opts.set_cache_index_and_filter_blocks(true); // Cache index/filter for faster lookups
-        block_opts.set_pin_l0_filter_and_index_blocks_in_cache(true); // Pin L0 blocks
-
-        // Hybrid Ribbon filter: 14 bloom-equivalent bits/key, Bloom in L0 (< level 1) and Ribbon in L1+
-        block_opts.set_hybrid_ribbon_filter(14.0, 1);
-        // Whole-key filtering: bloom checks exact key, not just 5-byte "data:" prefix
-        // A prefix-only bloom matches ALL rows (zero selectivity for Get())
-        block_opts.set_whole_key_filtering(true);
-        // Partition index & filter blocks into 4 KiB chunks so large L1+ SST Ribbon
-        // filters never exceed a single LRU block-cache shard (4 MiB by default).
-        block_opts.set_index_type(rocksdb::BlockBasedIndexType::TwoLevelIndexSearch);
-        block_opts.set_partition_filters(true);
-        block_opts.set_metadata_block_size(4 * 1024);
-        block_opts.set_pin_top_level_index_and_filter(true);
-        block_opts.set_optimize_filters_for_memory(true);
+        let block_opts = Self::build_oltp_block_options(Some(&block_cache));
 
         // Prefix extractor still used for prefix-based iteration (table scans)
         opts.set_prefix_extractor(rocksdb::SliceTransform::create_fixed_prefix(5));
 
         opts.set_block_based_table_factory(&block_opts);
+        opts.set_level_compaction_dynamic_level_bytes(true);
+        opts.set_optimize_filters_for_hits(true);
 
         opts.set_write_buffer_size(write_buffer_size);
         // Write path performance tuning (item 8: config-overridable; None = the
@@ -5110,6 +5095,7 @@ impl StorageEngine {
         }
         if allow_direct_io && !sc.memory_only {
             opts.set_use_direct_io_for_flush_and_compaction(true);
+            opts.set_use_direct_reads(true);
         }
 
         // Online physical replication needs archived RocksDB WAL beyond the
@@ -5141,6 +5127,45 @@ impl StorageEngine {
             ));
         }
         Ok((opts, families))
+    }
+
+    /// Shared OLTP block-based table options used by disk-backed stores,
+    /// in-memory stores, and external bulk-`COPY` SST writers so every SST
+    /// carries format v5, BinaryAndHash data-block indexes, hybrid Ribbon
+    /// filters, and 2-level partitioned indexes/filters.
+    pub(crate) fn build_oltp_block_options(block_cache: Option<&Cache>) -> BlockBasedOptions {
+        let mut block_opts = BlockBasedOptions::default();
+        block_opts.set_block_size(8 * 1024);
+        block_opts.set_format_version(5);
+        block_opts.set_data_block_index_type(rocksdb::DataBlockIndexType::BinaryAndHash);
+        block_opts.set_data_block_hash_ratio(0.75);
+        block_opts.set_hybrid_ribbon_filter(14.0, 1);
+        block_opts.set_whole_key_filtering(true);
+        block_opts.set_index_type(rocksdb::BlockBasedIndexType::TwoLevelIndexSearch);
+        block_opts.set_partition_filters(true);
+        block_opts.set_metadata_block_size(4 * 1024);
+        block_opts.set_optimize_filters_for_memory(true);
+        if let Some(cache) = block_cache {
+            block_opts.set_block_cache(cache);
+            block_opts.set_cache_index_and_filter_blocks(true);
+            block_opts.set_pin_l0_filter_and_index_blocks_in_cache(true);
+            block_opts.set_pin_top_level_index_and_filter(true);
+        }
+        block_opts
+    }
+
+    #[inline]
+    fn prefix_scan_read_opts(prefix: &[u8], fill_cache: bool, readahead_bytes: usize) -> ReadOptions {
+        let mut read_opts = ReadOptions::default();
+        read_opts.set_total_order_seek(true);
+        read_opts.fill_cache(fill_cache);
+        if readahead_bytes > 0 {
+            if let Some(end) = super::time_travel::prefix_end(prefix) {
+                read_opts.set_iterate_upper_bound(end);
+            }
+            read_opts.set_readahead_size(readahead_bytes);
+        }
+        read_opts
     }
 
     #[cfg(target_os = "linux")]
@@ -6114,6 +6139,8 @@ impl StorageEngine {
 
         let mut opts = Options::default();
         opts.create_if_missing(true);
+        // Ephemeral in-memory tmpfs store: skip Snappy/LZ4 CPU cost on flush.
+        opts.set_compression_type(rocksdb::DBCompressionType::None);
         // In-memory optimizations: maximize write speed, minimize fsync
         opts.set_write_buffer_size(64 * 1024 * 1024); // 64MB write buffer (large for in-memory)
         opts.set_max_write_buffer_number(4);
@@ -6122,25 +6149,9 @@ impl StorageEngine {
         opts.set_max_background_jobs(2);
         opts.set_enable_pipelined_write(true);
 
-        // Hybrid Ribbon filter for point lookups (same config as disk-backed mode)
+        // Shared OLTP block options (Ribbon filter + 2-level index + BinaryAndHash)
         let block_cache = Cache::new_lru_cache(64 * 1024 * 1024);
-        let mut block_opts = BlockBasedOptions::default();
-        block_opts.set_block_cache(&block_cache);
-        block_opts.set_block_size(16 * 1024);
-        block_opts.set_hybrid_ribbon_filter(14.0, 1);
-        block_opts.set_whole_key_filtering(true);
-        block_opts.set_cache_index_and_filter_blocks(true);
-        // Pin the L0 files' index and filter blocks, as disk-backed mode does. Every
-        // iterator opens each L0 file through its index block; unpinned, the small
-        // default cache let them go, and a store past its first flush read and
-        // decompressed them again for each iterator — once per UPDATE and DELETE,
-        // whose row-history check is an iterator.
-        block_opts.set_pin_l0_filter_and_index_blocks_in_cache(true);
-        block_opts.set_index_type(rocksdb::BlockBasedIndexType::TwoLevelIndexSearch);
-        block_opts.set_partition_filters(true);
-        block_opts.set_metadata_block_size(4 * 1024);
-        block_opts.set_pin_top_level_index_and_filter(true);
-        block_opts.set_optimize_filters_for_memory(true);
+        let block_opts = Self::build_oltp_block_options(Some(&block_cache));
         opts.set_prefix_extractor(rocksdb::SliceTransform::create_fixed_prefix(5));
         opts.set_block_based_table_factory(&block_opts);
 
@@ -7394,6 +7405,37 @@ impl StorageEngine {
         match encrypted_data {
             Some(data) => Ok(Some(self.decode_stored(key, data)?)),
             None => Ok(None),
+        }
+    }
+
+    /// Borrowed/pinned read directly from committed RocksDB storage (`get_pinned`),
+    /// avoiding a heap `Vec<u8>` copy on unencrypted point reads.
+    #[inline]
+    pub(crate) fn get_committed_pinned_with<R>(
+        &self,
+        key: &[u8],
+        f: impl FnOnce(&[u8]) -> Result<R>,
+    ) -> Result<Option<R>> {
+        let Some(pinned) = self
+            .db
+            .get_pinned(key)
+            .map_err(|e| Error::storage(format!("Get failed: {}", e)))?
+        else {
+            return Ok(None);
+        };
+        let decoded = self.decode_stored_ref(key, pinned.as_ref())?;
+        Ok(Some(f(decoded.as_ref())?))
+    }
+
+    /// Build a branch-aware row data key without heap allocation on main.
+    #[inline]
+    fn with_branch_aware_data_key<R>(&self, table_name: &str, row_id: u64, f: impl FnOnce(&[u8]) -> R) -> R {
+        if let Some(binding) = self.active_branch() {
+            let key = format!("bdata:{}:{}:{}", binding.branch_id, table_name, row_id);
+            f(key.as_bytes())
+        } else {
+            let key = StackDataKey::build(table_name, row_id);
+            f(key.as_slice())
         }
     }
 
@@ -14079,21 +14121,29 @@ impl StorageEngine {
                 .map(|count| count >= PAR_DECODE_THRESHOLD)
                 .unwrap_or(false);
 
-        let mut read_opts = ReadOptions::default();
-        read_opts.set_total_order_seek(true);
-        let iter = self
-            .db
-            .iterator_opt(IteratorMode::From(prefix_bytes, rocksdb::Direction::Forward), read_opts);
+        let fill_cache = row_count_hint.map(|c| c < 16_384).unwrap_or(true);
+        let readahead_bytes = if fill_cache || self.config.storage.memory_only {
+            0
+        } else {
+            2 * 1024 * 1024
+        };
+        let read_opts = Self::prefix_scan_read_opts(prefix_bytes, fill_cache, readahead_bytes);
+        let mut iter = self.db.raw_iterator_opt(read_opts);
+        iter.seek(prefix_bytes);
 
         let tuples: Vec<Tuple> = if parallel_decode {
-            let mut raw_rows: Vec<(Box<[u8]>, Box<[u8]>)> = Vec::with_capacity(row_count_hint.unwrap_or_default());
-            for item in iter {
-                let (key, raw_value) = item.map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
+            let mut raw_rows: Vec<(Vec<u8>, Vec<u8>)> = Vec::with_capacity(row_count_hint.unwrap_or_default());
+            while iter.valid() {
+                let Some(key) = iter.key() else { break };
                 if !key.starts_with(prefix_bytes) {
                     break; // past the prefix range
                 }
-                raw_rows.push((key, raw_value));
+                let Some(raw_value) = iter.value() else { break };
+                raw_rows.push((key.to_vec(), raw_value.to_vec()));
+                iter.next();
             }
+            iter.status()
+                .map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
             use rayon::prelude::*;
             raw_rows
                 .par_iter()
@@ -14101,13 +14151,17 @@ impl StorageEngine {
                 .collect::<Result<Vec<_>>>()?
         } else {
             let mut tuples = Vec::with_capacity(row_count_hint.unwrap_or(256));
-            for item in iter {
-                let (key, raw_value) = item.map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
+            while iter.valid() {
+                let Some(key) = iter.key() else { break };
                 if !key.starts_with(prefix_bytes) {
                     break; // past the prefix range
                 }
-                tuples.push(decode(&key, &raw_value)?);
+                let Some(raw_value) = iter.value() else { break };
+                tuples.push(decode(key, raw_value)?);
+                iter.next();
             }
+            iter.status()
+                .map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
             tuples
         };
 
@@ -14684,16 +14738,16 @@ impl StorageEngine {
         // (spec R5.4, review F1).
         let fill_ticket =
             use_row_cache.then(|| self.row_cache.fill_ticket(table_name, row_id, &self.schema_generation));
-        // Construct the storage key and fetch directly
-        let storage_key = self.branch_aware_data_key(table_name, row_id);
-        let raw_value = match self.get(&storage_key)? {
-            Some(v) => v,
+        // Fetch directly using stack key + pinned slice (zero heap copy when unencrypted)
+        let mut tuple: Tuple = match self.with_branch_aware_data_key(table_name, row_id, |storage_key| {
+            self.get_committed_pinned_with(storage_key, |raw_value| {
+                bincode::deserialize::<Tuple>(raw_value)
+                    .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {}", e)))
+            })
+        })? {
+            Some(t) => t,
             None => return Ok(None),
         };
-
-        // Deserialize the tuple
-        let mut tuple: Tuple = bincode::deserialize(&raw_value)
-            .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {}", e)))?;
         tuple.row_id = Some(row_id);
 
         // Resolve per-column storage references
@@ -14823,27 +14877,30 @@ impl StorageEngine {
             return Ok(Some((*shaped).clone()));
         }
 
-        let storage_key = self.branch_aware_data_key(table_name, row_id);
-        let Some(raw_value) = self.get(&storage_key)? else {
-            return Ok(None);
-        };
-
-        let missing = self.missing_values(table_name)?;
-        let decoded = if let Some(cols) = partial_cols {
-            super::prefix_decode::decode_tuple_columns(&raw_value, cols, width, missing.as_deref())
-        } else if let Some(plen) = partial_prefix {
-            super::prefix_decode::decode_tuple_prefix(&raw_value, plen, width, missing.as_deref())
-        } else {
+        if partial_cols.is_none() && partial_prefix.is_none() {
             return self.get_row_by_id(table_name, row_id, schema);
-        };
-        let mut tuple = match decoded {
-            Ok(t) => t,
-            Err(_) => {
-                let mut full: Tuple = bincode::deserialize(&raw_value)
-                    .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
-                self.shape_row(table_name, width, &mut full)?;
-                full
-            }
+        }
+        let missing = self.missing_values(table_name)?;
+        let Some(mut tuple) = self.with_branch_aware_data_key(table_name, row_id, |storage_key| {
+            self.get_committed_pinned_with(storage_key, |raw_value| {
+                let decoded = if let Some(cols) = partial_cols {
+                    super::prefix_decode::decode_tuple_columns(raw_value, cols, width, missing.as_deref())
+                } else {
+                    let plen = partial_prefix.unwrap_or(width);
+                    super::prefix_decode::decode_tuple_prefix(raw_value, plen, width, missing.as_deref())
+                };
+                match decoded {
+                    Ok(t) => Ok(t),
+                    Err(_) => {
+                        let mut full: Tuple = bincode::deserialize(raw_value)
+                            .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                        self.shape_row(table_name, width, &mut full)?;
+                        Ok(full)
+                    }
+                }
+            })
+        })? else {
+            return Ok(None);
         };
         tuple.row_id = Some(row_id);
 
@@ -14920,12 +14977,19 @@ impl StorageEngine {
         schema: &crate::Schema,
     ) -> Result<Option<(Tuple, Vec<u8>)>> {
         self.check_table_readable(table_name)?;
-        let storage_key = super::transaction::escrow_data_key(table_name, row_id);
-        let Some(raw_value) = self.get_committed_bypass_journal(&storage_key)? else {
+        let storage_key_buf = StackDataKey::build(table_name, row_id);
+        let storage_key = storage_key_buf.as_slice();
+        let Some(pinned) = self
+            .db
+            .get_pinned(storage_key)
+            .map_err(|e| Error::storage(format!("Get failed: {e}")))?
+        else {
             return Ok(None);
         };
-        let mut tuple: Tuple = bincode::deserialize(&raw_value)
+        let decoded = self.decode_stored_ref(storage_key, pinned.as_ref())?;
+        let mut tuple: Tuple = bincode::deserialize(decoded.as_ref())
             .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+        let raw_value = decoded.into_owned();
         tuple.row_id = Some(row_id);
         if schema_uses_column_storage(schema) {
             for (idx, column) in schema.columns.iter().enumerate() {
@@ -15187,19 +15251,41 @@ impl StorageEngine {
             })
             .collect();
 
-        let mut keys: Vec<Vec<u8>> = Vec::with_capacity(misses.len());
-        let mut itoa_buf = itoa::Buffer::new();
-        for &(_, rid) in &misses {
-            let mut k = Vec::with_capacity(6 + table_name.len() + 20);
-            k.extend_from_slice(b"data:");
-            k.extend_from_slice(table_name.as_bytes());
-            k.push(b':');
-            k.extend_from_slice(itoa_buf.format(rid).as_bytes());
-            keys.push(k);
-        }
+        let keys: Vec<StackDataKey> = misses
+            .iter()
+            .map(|&(_, rid)| StackDataKey::build(table_name, rid))
+            .collect();
+        let mut order: Vec<usize> = (0..keys.len()).collect();
+        order.sort_unstable_by(|&a, &b| {
+            let ka = keys.get(a).map_or(&[][..], StackDataKey::as_slice);
+            let kb = keys.get(b).map_or(&[][..], StackDataKey::as_slice);
+            ka.cmp(kb)
+        });
 
-        let raw_batch = self.db.multi_get(keys.iter());
         let missing = self.missing_values(table_name)?;
+        let default_cf = self.db.cf_handle(rocksdb::DEFAULT_COLUMN_FAMILY_NAME);
+        let mut ordered_raw: Vec<std::result::Result<Option<Vec<u8>>, rocksdb::Error>> =
+            Vec::with_capacity(keys.len());
+        if let Some(cf) = default_cf.as_ref() {
+            let sorted_keys: Vec<&[u8]> = order
+                .iter()
+                .filter_map(|&idx| keys.get(idx).map(StackDataKey::as_slice))
+                .collect();
+            let raw_sorted = self.db.batched_multi_get_cf(cf, sorted_keys, true);
+            ordered_raw.resize_with(keys.len(), || Ok(None));
+            for (sorted_pos, orig_idx) in order.into_iter().enumerate() {
+                if let (Some(slot), Some(res)) = (ordered_raw.get_mut(orig_idx), raw_sorted.get(sorted_pos)) {
+                    *slot = match res {
+                        Ok(Some(pinned)) => Ok(Some(pinned.as_ref().to_vec())),
+                        Ok(None) => Ok(None),
+                        Err(e) => Err(e.clone()),
+                    };
+                }
+            }
+        } else {
+            ordered_raw = self.db.multi_get(keys.iter().map(StackDataKey::as_slice));
+        }
+        let raw_batch = ordered_raw;
 
         for (((pos, rid), ticket_opt), raw_res) in misses
             .iter()
@@ -15430,10 +15516,14 @@ impl StorageEngine {
         // (spec R5.4, review F1).
         let fill_ticket = (populate_cache_on_miss && use_row_cache)
             .then(|| self.row_cache.fill_ticket(table_name, row_id, &self.schema_generation));
-        // Construct the storage key and fetch directly
-        let storage_key = self.branch_aware_data_key(table_name, row_id);
-        let raw_value = match self.get(&storage_key)? {
-            Some(v) => v,
+        // Fetch directly using stack key + pinned slice (zero heap copy when unencrypted)
+        let mut tuple: Tuple = match self.with_branch_aware_data_key(table_name, row_id, |storage_key| {
+            self.get_committed_pinned_with(storage_key, |raw_value| {
+                bincode::deserialize::<Tuple>(raw_value)
+                    .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {}", e)))
+            })
+        })? {
+            Some(t) => t,
             // sprinter 5a78b8288153: "not in storage" is no longer only a
             // corruption signal — it is also the brief, legitimate window in
             // which a concurrent INSERT has CLAIMED this key in the tree but has
@@ -15444,10 +15534,6 @@ impl StorageEngine {
             // for a row that was already durable.)
             None => return Ok(None),
         };
-
-        // Deserialize the tuple
-        let mut tuple: Tuple = bincode::deserialize(&raw_value)
-            .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {}", e)))?;
         tuple.row_id = Some(row_id);
 
         // Resolve per-column storage references
@@ -25150,20 +25236,26 @@ impl StorageEngine {
         let prefix = format!("data:{}:", table_name);
         let prefix_bytes = prefix.as_bytes();
         let mut seen_rows = std::collections::HashSet::new();
-        let mut read_opts = ReadOptions::default();
-        read_opts.set_total_order_seek(true);
-        let iter = self
-            .db
-            .iterator_opt(IteratorMode::From(prefix_bytes, rocksdb::Direction::Forward), read_opts);
-        for item in iter {
-            let (key, _) = item.map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
+        let readahead_bytes = if self.config.storage.memory_only {
+            0
+        } else {
+            2 * 1024 * 1024
+        };
+        let read_opts = Self::prefix_scan_read_opts(prefix_bytes, false, readahead_bytes);
+        let mut iter = self.db.raw_iterator_opt(read_opts);
+        iter.seek(prefix_bytes);
+        while iter.valid() {
+            let Some(key) = iter.key() else { break };
             if !key.starts_with(prefix_bytes) {
                 break;
             }
-            if let Some(row_id) = Self::parse_row_id_after_prefix(&key, prefix_bytes.len()) {
+            if let Some(row_id) = Self::parse_row_id_after_prefix(key, prefix_bytes.len()) {
                 seen_rows.insert(row_id);
             }
+            iter.next();
         }
+        iter.status()
+            .map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
         seen_rows.extend(self.snapshot_manager.rows_deleted_after(table_name, snapshot_ts)?);
 
         let mut tuples = Vec::with_capacity(seen_rows.len());
@@ -25260,28 +25352,33 @@ impl StorageEngine {
 
         // First, scan current data to discover all row IDs
         // This gives us the universe of rows that might have versions
-        let mut read_opts = ReadOptions::default();
-        read_opts.set_total_order_seek(true);
+        let readahead_bytes = if self.config.storage.memory_only {
+            0
+        } else {
+            2 * 1024 * 1024
+        };
+        let read_opts = Self::prefix_scan_read_opts(prefix_bytes, false, readahead_bytes);
         // W2.2(a): seek straight to the `data:{table}:` prefix instead of
         // walking the whole keyspace from the start, and stop at the first key
         // past the prefix. A single-table recovery/AS-OF scan no longer pays
         // for every earlier key in sort order (mirrors the prefix-seek idiom in
         // materialize_copy_markers_for_table above).
-        let iter = self
-            .db
-            .iterator_opt(IteratorMode::From(prefix_bytes, rocksdb::Direction::Forward), read_opts);
-        for item in iter {
-            let (key, _) = item.map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
-
+        let mut iter = self.db.raw_iterator_opt(read_opts);
+        iter.seek(prefix_bytes);
+        while iter.valid() {
+            let Some(key) = iter.key() else { break };
             if !key.starts_with(prefix_bytes) {
                 // Past the prefix range — every remaining key sorts higher.
                 break;
             }
             // Parse row ID from key: data:{table}:{row_id}
-            if let Some(row_id) = Self::parse_row_id_after_prefix(&key, prefix_bytes.len()) {
+            if let Some(row_id) = Self::parse_row_id_after_prefix(key, prefix_bytes.len()) {
                 seen_rows.insert(row_id);
             }
+            iter.next();
         }
+        iter.status()
+            .map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
         seen_rows.extend(self.snapshot_manager.rows_deleted_after(table_name, snapshot_ts)?);
 
         // W3.5 Stage 1 + spec R5.2: the query plan is built against the CURRENT

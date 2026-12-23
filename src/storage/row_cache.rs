@@ -20,7 +20,52 @@ use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::OnceLock;
 use std::time::{Duration, Instant};
+
+const COARSE_CLOCK_TTL_THRESHOLD: Duration = Duration::from_millis(250);
+const COARSE_CLOCK_TICK: Duration = Duration::from_millis(50);
+
+static COARSE_EPOCH: OnceLock<Instant> = OnceLock::new();
+static COARSE_MS: AtomicU64 = AtomicU64::new(0);
+static COARSE_TICKER_STARTED: OnceLock<()> = OnceLock::new();
+
+#[inline]
+fn coarse_elapsed_ms() -> u64 {
+    let epoch = COARSE_EPOCH.get_or_init(Instant::now);
+    epoch.elapsed().as_millis().min(u128::from(u64::MAX)) as u64
+}
+
+fn ensure_coarse_ticker() {
+    let _ = COARSE_EPOCH.get_or_init(Instant::now);
+    COARSE_TICKER_STARTED.get_or_init(|| {
+        let _ = std::thread::Builder::new()
+            .name("hdb-coarse-clock".to_string())
+            .spawn(|| loop {
+                std::thread::sleep(COARSE_CLOCK_TICK);
+                COARSE_MS.store(coarse_elapsed_ms(), Ordering::Relaxed);
+            });
+    });
+}
+
+#[inline]
+fn refresh_coarse_ms() -> u64 {
+    ensure_coarse_ticker();
+    let now_ms = coarse_elapsed_ms();
+    COARSE_MS.store(now_ms, Ordering::Relaxed);
+    now_ms
+}
+
+#[inline]
+fn read_coarse_ms() -> u64 {
+    COARSE_MS.load(Ordering::Relaxed)
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ExpiryClock {
+    CoarseMs { expires_at_ms: u64 },
+    Exact { cached_at: Instant, ttl: Duration },
+}
 
 /// Cache key for row lookups
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -99,10 +144,9 @@ struct CachedRow {
     table_epoch_ref: Arc<AtomicU64>,
     /// Table invalidation epoch observed when this entry was inserted.
     table_epoch: u64,
-    /// When this entry was cached
-    cached_at: Instant,
-    /// Time-to-live for this entry
-    ttl: Duration,
+    /// Expiry tracker: coarse atomic ms tick for normal TTLs (>= 250ms), exact
+    /// `Instant` for sub-250ms TTLs so short-TTL tests stay deterministic.
+    expiry: ExpiryClock,
     /// Number of times this entry has been accessed
     access_count: u64,
 }
@@ -110,12 +154,23 @@ struct CachedRow {
 impl CachedRow {
     /// Create a cached row from an already-shared tuple (no deep copy).
     fn from_arc(tuple: Arc<Tuple>, ttl: Duration, table_epoch_ref: Arc<AtomicU64>, table_epoch: u64) -> Self {
+        let expiry = if ttl >= COARSE_CLOCK_TTL_THRESHOLD {
+            let now_ms = refresh_coarse_ms();
+            let ttl_ms = ttl.as_millis().min(u128::from(u64::MAX)) as u64;
+            ExpiryClock::CoarseMs {
+                expires_at_ms: now_ms.saturating_add(ttl_ms),
+            }
+        } else {
+            ExpiryClock::Exact {
+                cached_at: Instant::now(),
+                ttl,
+            }
+        };
         Self {
             tuple,
             table_epoch_ref,
             table_epoch,
-            cached_at: Instant::now(),
-            ttl,
+            expiry,
             access_count: 1,
         }
     }
@@ -127,8 +182,12 @@ impl CachedRow {
     }
 
     /// Check if this entry has expired
+    #[inline]
     fn is_expired(&self) -> bool {
-        self.cached_at.elapsed() > self.ttl
+        match self.expiry {
+            ExpiryClock::CoarseMs { expires_at_ms } => read_coarse_ms() > expires_at_ms,
+            ExpiryClock::Exact { cached_at, ttl } => cached_at.elapsed() > ttl,
+        }
     }
 
     /// Record an access and return a shared handle to the tuple.

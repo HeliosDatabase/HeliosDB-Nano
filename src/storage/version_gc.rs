@@ -616,31 +616,32 @@ impl VersionGc {
 
     fn enforce_per_table_retentions_locked(&self) -> Result<u64> {
         let mut deleted_total = 0u64;
-        let iter = self.db.iterator_opt(
-            rocksdb::IteratorMode::From(TABLE_RETENTION_PREFIX, rocksdb::Direction::Forward),
-            super::time_travel::bounded_read_options(TABLE_RETENTION_PREFIX),
-        );
+        let mut opts = super::time_travel::bounded_read_options(TABLE_RETENTION_PREFIX);
+        opts.fill_cache(false);
+        opts.set_readahead_size(2 * 1024 * 1024);
+        let mut iter = self.db.raw_iterator_opt(opts);
+        iter.seek(TABLE_RETENTION_PREFIX);
         let mut overrides: Vec<(String, u64)> = Vec::new();
-        for item in iter {
-            let (key, val) = item.map_err(|e| Error::storage(format!("version-gc table retention scan: {e}")))?;
+        while iter.valid() {
+            let Some(key) = iter.key() else { break };
             if !key.starts_with(TABLE_RETENTION_PREFIX) {
                 break;
             }
-            let Some(tbl) = key
+            let Some(val) = iter.value() else { break };
+            let tbl = key
                 .get(TABLE_RETENTION_PREFIX.len()..)
-                .and_then(|b| std::str::from_utf8(b).ok())
-            else {
-                continue;
-            };
-            let Some(secs) = val
+                .and_then(|b| std::str::from_utf8(b).ok());
+            let secs = val
                 .get(0..8)
                 .and_then(|b| <[u8; 8]>::try_from(b).ok())
-                .map(u64::from_be_bytes)
-            else {
-                continue;
-            };
-            overrides.push((tbl.to_string(), secs));
+                .map(u64::from_be_bytes);
+            if let (Some(tbl), Some(secs)) = (tbl, secs) {
+                overrides.push((tbl.to_string(), secs));
+            }
+            iter.next();
         }
+        iter.status()
+            .map_err(|e| Error::storage(format!("version-gc table retention scan: {e}")))?;
 
         let _allowed = super::table_locks::allow_unlocked_row_writes("version GC per-table retention");
         for (table, secs) in overrides {
@@ -689,15 +690,17 @@ impl VersionGc {
             ..Default::default()
         };
         let v_prefix = format!("v:{table}:").into_bytes();
-        let iter = self.db.iterator_opt(
-            rocksdb::IteratorMode::From(&v_prefix, rocksdb::Direction::Forward),
-            super::time_travel::bounded_read_options(&v_prefix),
-        );
-        for item in iter {
-            let (key, val) = item.map_err(|e| Error::storage(format!("table history stats scan: {e}")))?;
+        let mut v_opts = super::time_travel::bounded_read_options(&v_prefix);
+        v_opts.fill_cache(false);
+        v_opts.set_readahead_size(2 * 1024 * 1024);
+        let mut iter = self.db.raw_iterator_opt(v_opts);
+        iter.seek(&v_prefix);
+        while iter.valid() {
+            let Some(key) = iter.key() else { break };
             if !key.starts_with(&v_prefix) {
                 break;
             }
+            let Some(val) = iter.value() else { break };
             stats.version_keys += 1;
             stats.approx_bytes += (key.len() + val.len()) as u64;
             if let Some(colon) = key.iter().rposition(|b| *b == b':') {
@@ -711,20 +714,29 @@ impl VersionGc {
                     }
                 }
             }
+            iter.next();
         }
+        iter.status()
+            .map_err(|e| Error::storage(format!("table history stats scan: {e}")))?;
         let idx_prefix = format!("v_idx:{table}:").into_bytes();
-        let idx_iter = self.db.iterator_opt(
-            rocksdb::IteratorMode::From(&idx_prefix, rocksdb::Direction::Forward),
-            super::time_travel::bounded_read_options(&idx_prefix),
-        );
-        for item in idx_iter {
-            let (key, val) = item.map_err(|e| Error::storage(format!("table history idx scan: {e}")))?;
+        let mut idx_opts = super::time_travel::bounded_read_options(&idx_prefix);
+        idx_opts.fill_cache(false);
+        idx_opts.set_readahead_size(2 * 1024 * 1024);
+        let mut idx_iter = self.db.raw_iterator_opt(idx_opts);
+        idx_iter.seek(&idx_prefix);
+        while idx_iter.valid() {
+            let Some(key) = idx_iter.key() else { break };
             if !key.starts_with(&idx_prefix) {
                 break;
             }
+            let Some(val) = idx_iter.value() else { break };
             stats.version_index_keys += 1;
             stats.approx_bytes += (key.len() + val.len()) as u64;
+            idx_iter.next();
         }
+        idx_iter
+            .status()
+            .map_err(|e| Error::storage(format!("table history idx scan: {e}")))?;
         Ok(stats)
     }
 
@@ -814,20 +826,26 @@ impl VersionGc {
         // Persisted anchors (survive restarts; keys sort by unix seconds).
         let mut stale_anchor_keys: Vec<Vec<u8>> = Vec::new();
         let mut best_anchor: Option<(Vec<u8>, u64)> = None;
-        let iter = self.db.iterator_opt(
-            rocksdb::IteratorMode::From(ANCHOR_PREFIX, rocksdb::Direction::Forward),
-            super::time_travel::bounded_read_options(ANCHOR_PREFIX),
-        );
-        for item in iter {
-            let (key, value) = item.map_err(|e| Error::storage(format!("version-gc anchor scan: {}", e)))?;
+        let mut anchor_opts = super::time_travel::bounded_read_options(ANCHOR_PREFIX);
+        anchor_opts.fill_cache(false);
+        anchor_opts.set_readahead_size(2 * 1024 * 1024);
+        let mut iter = self.db.raw_iterator_opt(anchor_opts);
+        iter.seek(ANCHOR_PREFIX);
+        while iter.valid() {
+            let Some(key) = iter.key() else { break };
             if !key.starts_with(ANCHOR_PREFIX) {
                 break;
             }
-            let Some(secs) = parse_anchor_secs(&key) else { continue };
+            let Some(secs) = parse_anchor_secs(key) else {
+                iter.next();
+                continue;
+            };
             if secs > cutoff_secs {
                 break;
             }
+            let Some(value) = iter.value() else { break };
             let Some(bytes) = value.get(0..8).and_then(|b| <[u8; 8]>::try_from(b).ok()) else {
+                iter.next();
                 continue;
             };
             let ts = u64::from_be_bytes(bytes);
@@ -835,7 +853,10 @@ impl VersionGc {
                 stale_anchor_keys.push(prev_key);
             }
             best_anchor = Some((key.to_vec(), ts));
+            iter.next();
         }
+        iter.status()
+            .map_err(|e| Error::storage(format!("version-gc anchor scan: {}", e)))?;
         if let Some((_, ts)) = &best_anchor {
             best = Some(best.map_or(*ts, |b| b.max(*ts)));
         }
@@ -876,26 +897,37 @@ impl VersionGc {
         index_prefix.extend_from_slice(row);
         let mut seek = index_prefix.clone();
         seek.extend_from_slice(format!("{:020}", u64::MAX - horizon).as_bytes());
-        let mut iter = self.db.iterator_opt(
-            rocksdb::IteratorMode::From(&seek, rocksdb::Direction::Forward),
-            super::time_travel::bounded_read_options(&index_prefix),
-        );
-        let Some(first) = iter.next() else {
-            return Ok(RowIndexProbe::Unindexed);
-        };
-        let (first_key, first_val) = first.map_err(|e| Error::storage(format!("version-gc index scan: {}", e)))?;
-        if !first_key.starts_with(&index_prefix) {
+        let mut idx_opts = super::time_travel::bounded_read_options(&index_prefix);
+        idx_opts.fill_cache(false);
+        let mut iter = self.db.raw_iterator_opt(idx_opts);
+        iter.seek(&seek);
+        if !iter.valid() {
+            iter.status()
+                .map_err(|e| Error::storage(format!("version-gc index scan: {}", e)))?;
             return Ok(RowIndexProbe::Unindexed);
         }
-        if super::time_travel::is_delete_event(&first_val) {
+        let Some(first_key) = iter.key() else {
+            return Ok(RowIndexProbe::Unindexed);
+        };
+        if !first_key.starts_with(&index_prefix) {
+            iter.status()
+                .map_err(|e| Error::storage(format!("version-gc index scan: {}", e)))?;
+            return Ok(RowIndexProbe::Unindexed);
+        }
+        let first_val = iter.value().unwrap_or(&[]);
+        if super::time_travel::is_delete_event(first_val) {
             let mut events = vec![first_key.to_vec()];
-            for item in iter {
-                let (key, _val) = item.map_err(|e| Error::storage(format!("version-gc index scan: {}", e)))?;
+            iter.next();
+            while iter.valid() {
+                let Some(key) = iter.key() else { break };
                 if !key.starts_with(&index_prefix) {
                     break;
                 }
                 events.push(key.to_vec());
+                iter.next();
             }
+            iter.status()
+                .map_err(|e| Error::storage(format!("version-gc index scan: {}", e)))?;
             return Ok(RowIndexProbe::DeletedRow { events });
         }
         let Some(keep_indexed) = first_key
@@ -907,8 +939,9 @@ impl VersionGc {
             return Ok(RowIndexProbe::Unindexed);
         };
         let mut older_index_keys = Vec::new();
-        for item in iter {
-            let (key, _val) = item.map_err(|e| Error::storage(format!("version-gc index scan: {}", e)))?;
+        iter.next();
+        while iter.valid() {
+            let Some(key) = iter.key() else { break };
             if !key.starts_with(&index_prefix) {
                 break;
             }
@@ -916,7 +949,10 @@ impl VersionGc {
             if older_index_keys.len() >= max_older_idx {
                 break;
             }
+            iter.next();
         }
+        iter.status()
+            .map_err(|e| Error::storage(format!("version-gc index scan: {}", e)))?;
         Ok(RowIndexProbe::Live {
             keep_indexed,
             older_index_keys,
@@ -942,10 +978,11 @@ impl VersionGc {
         // total_order_seek: the column family uses a fixed 5-byte prefix
         // extractor; a cross-prefix scan over the whole `v:` range needs
         // total-order iteration.
-        let iter = self.db.iterator_opt(
-            rocksdb::IteratorMode::From(&start_key, rocksdb::Direction::Forward),
-            super::time_travel::bounded_read_options(b"v:"),
-        );
+        let mut scan_opts = super::time_travel::bounded_read_options(b"v:");
+        scan_opts.fill_cache(false);
+        scan_opts.set_readahead_size(2 * 1024 * 1024);
+        let mut iter = self.db.raw_iterator_opt(scan_opts);
+        iter.seek(&start_key);
 
         let mut batch = WriteBatch::default();
         let mut batch_keys = 0usize;
@@ -985,8 +1022,8 @@ impl VersionGc {
             Ok(())
         };
 
-        for item in iter {
-            let (key, _value) = item.map_err(|e| Error::storage(format!("version-gc scan: {}", e)))?;
+        while iter.valid() {
+            let Some(key) = iter.key() else { break };
             if !key.starts_with(b"v:") {
                 // End of the `v:` range (`v_idx:` sorts after `v:`).
                 break;
@@ -994,12 +1031,15 @@ impl VersionGc {
 
             // Split `v:{table}:{row_id}:{ts}` at the LAST ':'.
             let Some(last_colon) = key.iter().rposition(|b| *b == b':') else {
+                iter.next();
                 continue;
             };
             let (Some(prefix), Some(ts_bytes)) = (key.get(..=last_colon), key.get(last_colon + 1..)) else {
+                iter.next();
                 continue;
             };
             let Some(ts) = std::str::from_utf8(ts_bytes).ok().and_then(|s| s.parse::<u64>().ok()) else {
+                iter.next();
                 continue; // never touch keys we can't parse
             };
 
@@ -1047,7 +1087,7 @@ impl VersionGc {
             if ts <= horizon {
                 match &probe {
                     RowIndexProbe::DeletedRow { .. } => {
-                        batch.delete(&key);
+                        batch.delete(key);
                         stats.versions_deleted += 1;
                         batch_keys += 1;
                     }
@@ -1063,13 +1103,13 @@ impl VersionGc {
                             }
                             *anc_ts = ts;
                             anc_key.clear();
-                            anc_key.extend_from_slice(&key);
+                            anc_key.extend_from_slice(key);
                         }
                         Some((anc_ts, anc_key)) if anc_key.is_empty() && ts == *anc_ts => {
                             // `ts == keep_indexed`; retained via `keep_indexed` above.
                         }
                         Some(_) => {
-                            batch.delete(&key);
+                            batch.delete(key);
                             stats.versions_deleted += 1;
                             batch_keys += 1;
                         }
@@ -1079,7 +1119,10 @@ impl VersionGc {
                     flush(&mut batch, &mut batch_keys, &self.db, &self.gate)?;
                 }
             }
+            iter.next();
         }
+        iter.status()
+            .map_err(|e| Error::storage(format!("version-gc scan: {}", e)))?;
 
         if finished_pass && !group_prefix.is_empty() {
             delete_events(&mut probe, &mut batch, &mut batch_keys, &mut stats)?;
@@ -1107,15 +1150,17 @@ enum RowIndexProbe {
 pub fn version_storage_stats(db: &DB) -> Result<VersionStorageStats> {
     let mut stats = VersionStorageStats::default();
     for (prefix, counter) in [(b"v:".as_slice(), 0usize), (b"v_idx:".as_slice(), 1usize)] {
-        let iter = db.iterator_opt(
-            rocksdb::IteratorMode::From(prefix, rocksdb::Direction::Forward),
-            super::time_travel::bounded_read_options(prefix),
-        );
-        for item in iter {
-            let (key, value) = item.map_err(|e| Error::storage(format!("version stats scan: {}", e)))?;
+        let mut opts = super::time_travel::bounded_read_options(prefix);
+        opts.fill_cache(false);
+        opts.set_readahead_size(2 * 1024 * 1024);
+        let mut iter = db.raw_iterator_opt(opts);
+        iter.seek(prefix);
+        while iter.valid() {
+            let Some(key) = iter.key() else { break };
             if !key.starts_with(prefix) {
                 break;
             }
+            let Some(value) = iter.value() else { break };
             // The `v:` range scan must not double-count `v_idx:` (it
             // doesn't: `v_idx:` does not start with `v:`).
             if counter == 0 {
@@ -1124,7 +1169,10 @@ pub fn version_storage_stats(db: &DB) -> Result<VersionStorageStats> {
                 stats.version_index_keys += 1;
             }
             stats.approx_bytes += (key.len() + value.len()) as u64;
+            iter.next();
         }
+        iter.status()
+            .map_err(|e| Error::storage(format!("version stats scan: {}", e)))?;
     }
     Ok(stats)
 }
@@ -1171,23 +1219,30 @@ fn volume_percent_bytes(path: Option<&std::path::Path>, pct: f64) -> Option<u64>
 
 fn list_version_tables(db: &DB) -> Result<Vec<String>> {
     let mut out = std::collections::BTreeSet::new();
-    let iter = db.iterator_opt(
-        rocksdb::IteratorMode::From(b"v:", rocksdb::Direction::Forward),
-        super::time_travel::bounded_read_options(b"v:"),
-    );
-    for item in iter {
-        let (key, _) = item.map_err(|e| Error::storage(format!("version table scan: {e}")))?;
+    let mut opts = super::time_travel::bounded_read_options(b"v:");
+    opts.fill_cache(false);
+    opts.set_readahead_size(2 * 1024 * 1024);
+    let mut iter = db.raw_iterator_opt(opts);
+    iter.seek(b"v:");
+    while iter.valid() {
+        let Some(key) = iter.key() else { break };
         if !key.starts_with(b"v:") {
             break;
         }
-        let Some(rest) = key.get(2..) else { continue };
+        let Some(rest) = key.get(2..) else {
+            iter.next();
+            continue;
+        };
         let Some(last_colon) = rest.iter().rposition(|b| *b == b':') else {
+            iter.next();
             continue;
         };
         let Some(without_ts) = rest.get(..last_colon) else {
+            iter.next();
             continue;
         };
         let Some(row_colon) = without_ts.iter().rposition(|b| *b == b':') else {
+            iter.next();
             continue;
         };
         if let Some(tbl) = without_ts.get(..row_colon).and_then(|b| std::str::from_utf8(b).ok()) {
@@ -1195,7 +1250,10 @@ fn list_version_tables(db: &DB) -> Result<Vec<String>> {
                 out.insert(tbl.to_string());
             }
         }
+        iter.next();
     }
+    iter.status()
+        .map_err(|e| Error::storage(format!("version table scan: {e}")))?;
     Ok(out.into_iter().collect())
 }
 
@@ -1207,20 +1265,23 @@ fn collect_table_purgeable_versions(
     max_pin: u64,
 ) -> Result<std::collections::VecDeque<(u64, Vec<u8>, u64)>> {
     let prefix_bytes = format!("v:{table}:").into_bytes();
-    let iter = db.iterator_opt(
-        rocksdb::IteratorMode::From(&prefix_bytes, rocksdb::Direction::Forward),
-        super::time_travel::bounded_read_options(&prefix_bytes),
-    );
+    let mut opts = super::time_travel::bounded_read_options(&prefix_bytes);
+    opts.fill_cache(false);
+    opts.set_readahead_size(2 * 1024 * 1024);
+    let mut iter = db.raw_iterator_opt(opts);
+    iter.seek(&prefix_bytes);
     let mut groups: Vec<(Vec<u8>, Vec<u64>)> = Vec::new();
-    for item in iter {
-        let (key, _) = item.map_err(|e| Error::storage(format!("version purge scan: {e}")))?;
+    while iter.valid() {
+        let Some(key) = iter.key() else { break };
         if !key.starts_with(&prefix_bytes) {
             break;
         }
         let Some(last_colon) = key.iter().rposition(|b| *b == b':') else {
+            iter.next();
             continue;
         };
         let Some(row_prefix) = key.get(..=last_colon) else {
+            iter.next();
             continue;
         };
         let Some(ts) = key
@@ -1228,16 +1289,21 @@ fn collect_table_purgeable_versions(
             .and_then(|b| std::str::from_utf8(b).ok())
             .and_then(|s| s.parse::<u64>().ok())
         else {
+            iter.next();
             continue;
         };
         if let Some((last_prefix, versions)) = groups.last_mut() {
             if last_prefix.as_slice() == row_prefix {
                 versions.push(ts);
+                iter.next();
                 continue;
             }
         }
         groups.push((row_prefix.to_vec(), vec![ts]));
+        iter.next();
     }
+    iter.status()
+        .map_err(|e| Error::storage(format!("version purge scan: {e}")))?;
 
     let mut candidates: Vec<(u64, Vec<u8>, u64)> = Vec::new();
     for (row_prefix, mut versions) in groups {

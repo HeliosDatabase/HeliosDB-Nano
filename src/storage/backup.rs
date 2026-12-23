@@ -164,19 +164,25 @@ pub fn cancel_active_backup(storage: &StorageEngine, backup_id: Option<u64>) -> 
 pub fn list_backup_history(storage: &StorageEngine) -> Result<Vec<BackupHistoryRecord>> {
     let db = storage.db();
     let mut out = Vec::new();
-    for item in db.iterator_opt(
-        rocksdb::IteratorMode::From(BACKUP_RECORD_PREFIX, rocksdb::Direction::Forward),
-        bounded_read_options(BACKUP_RECORD_PREFIX),
-    ) {
-        let (k, raw_v) = item.map_err(|e| Error::storage(format!("backup history scan failed: {e}")))?;
+    let mut opts = bounded_read_options(BACKUP_RECORD_PREFIX);
+    opts.fill_cache(false);
+    opts.set_readahead_size(2 * 1024 * 1024);
+    let mut iter = db.raw_iterator_opt(opts);
+    iter.seek(BACKUP_RECORD_PREFIX);
+    while iter.valid() {
+        let Some(k) = iter.key() else { break };
         if !k.starts_with(BACKUP_RECORD_PREFIX) {
             break;
         }
-        let plain = tde::open(storage.key_manager_ref(), &raw_v)?;
+        let Some(raw_v) = iter.value() else { break };
+        let plain = tde::open(storage.key_manager_ref(), raw_v)?;
         if let Ok(rec) = serde_json::from_slice::<BackupHistoryRecord>(&plain) {
             out.push(rec);
         }
+        iter.next();
     }
+    iter.status()
+        .map_err(|e| Error::storage(format!("backup history scan failed: {e}")))?;
     out.sort_by_key(|r| r.backup_id);
     Ok(out)
 }

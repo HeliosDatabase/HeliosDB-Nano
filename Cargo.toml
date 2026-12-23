@@ -280,6 +280,10 @@ colored = "2"
 terminal_size = "0.4"
 indicatif = "0.17"
 
+# Optional global allocator for the standalone server/CLI binary (NOT in `embedded`
+# so Python/FFI cdylibs never override the host process allocator).
+mimalloc = { version = "0.1", default-features = false, optional = true }
+
 [target.'cfg(unix)'.dependencies]
 # Refuse symlink/FIFO substitutions when opening replication identity records.
 libc = "0.2"
@@ -319,7 +323,9 @@ default = [
     "graph-rag",
     "pg18-parity",
     "oads",
+    "mimalloc",
 ]
+mimalloc = ["dep:mimalloc"]
 # Open Agent Data Standards (OADS v0.1): OADS-001 through OADS-020.
 oads = []
 # Optional sandboxed WASM execution runtime for OADS-010 AgentWASM (off by default: fails closed with 0A000).

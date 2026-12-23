@@ -824,13 +824,17 @@ mod worker_write {
     }
 
     /// `DB::write` of a statement's group, in a worker-write scope.
-    pub(super) fn write(db: &DB, batch: WriteBatch, redo: Option<&DirectRedoLgwr>) -> Result<(), rocksdb::Error> {
-        let nowait_opts = if redo.is_some() {
+    pub(super) fn write(
+        db: &DB,
+        batch: WriteBatch,
+        memtable_only: bool,
+    ) -> Result<(), rocksdb::Error> {
+        let nowait_opts = if memtable_only {
             memtable_only_no_wait()
         } else {
             no_wait()
         };
-        let retry_opts = if redo.is_some() {
+        let retry_opts = if memtable_only {
             super::memtable_only_batch_write_opts()
         } else {
             super::default_batch_write_opts()
@@ -1846,7 +1850,7 @@ impl WriteGate {
         match opts {
             Some(opts) => Self::run_sync_write_opt(|| db.write_opt(batch, opts)),
             // 4.42.0 R1: on the async worker, never a stalled wait (`worker_write`).
-            None if worker_write::applies(opts) => worker_write::write(db, batch, None).map_err(Error::from),
+            None if worker_write::applies(opts) => worker_write::write(db, batch, false).map_err(Error::from),
             None => db.write_opt(batch, default_batch_write_opts()).map_err(Error::from),
         }
     }
@@ -2619,8 +2623,14 @@ impl WriteGate {
         // Checkpoint and serialize oversized batches BEFORE marking `attempt`
         // started so any pre-write failure stays `NotWritten` instead of
         // quarantining the table as `Unknown`.
-        let oversized_redo_guard = match redo_engine {
-            Some(redo) if !batch.is_empty() && !redo.fits_in_ring(batch.data().len()) => {
+        // Fetch serialized batch bytes once when redo is active (avoiding duplicate FFI calls).
+        let batch_is_empty = batch.is_empty();
+        let redo_batch_bytes = match redo_engine {
+            Some(_) if !batch_is_empty => Some(batch.data()),
+            _ => None,
+        };
+        let oversized_redo_guard = match (redo_engine, redo_batch_bytes) {
+            (Some(redo), Some(bytes)) if !redo.fits_in_ring(bytes.len()) => {
                 Some(Self::prepare_oversized_redo_wal(redo, db)?)
             }
             _ => None,
@@ -2635,13 +2645,13 @@ impl WriteGate {
             ));
         }
         let applied = if let Some(redo) = redo_engine.filter(|_| oversized_redo_guard.is_none()) {
-            let redo_lsn = if batch.is_empty() {
-                None
+            let redo_lsn = if let Some(bytes) = redo_batch_bytes {
+                Some(redo.stage_batch(bytes)?)
             } else {
-                Some(redo.stage_batch(batch.data())?)
+                None
             };
             let mem_applied = if crate::runtime_offload::in_worker_write() {
-                worker_write::write(db, batch, Some(redo))
+                worker_write::write(db, batch, true)
             } else {
                 db.write_opt(batch, memtable_only_batch_write_opts())
             }
