@@ -70,7 +70,7 @@ jobs:
           echo "tag=$tag binding-version=$ver"
           [ "$tag" = "$ver" ] || { echo "::error::tag $tag != bindings/python/Cargo.toml version $ver"; exit 1; }
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: '3.10'
 
@@ -102,7 +102,7 @@ jobs:
           python -m pip install --force-reinstall bindings/python/dist/*.whl
           python -m pytest -v bindings/python/tests/
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: wheel-${{ matrix.label }}
           path: bindings/python/dist/*.whl
@@ -114,7 +114,7 @@ jobs:
     permissions:
       id-token: write   # PyPI Trusted Publishing (OIDC)
     steps:
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           pattern: wheel-*
           path: dist
