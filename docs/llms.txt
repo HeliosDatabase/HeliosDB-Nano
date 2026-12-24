@@ -171,9 +171,8 @@ Full recipes: `.claude/skills/heliosdb-nano-mcp/SKILL.md` and `docs/guides/agent
   names (`FROM t JOIN (SELECT id FROM t) s ON s.id = t.id`, `SELECT s.* FROM
   (…) s JOIN t …`), and a column-alias list renames the output (`FROM (…) AS
   s(a, b)`, `(VALUES …) AS v(id, name)`; a list longer than the output is
-  `42P10`). `UPDATE … FROM s` / `DELETE … USING s` entries are in scope for
-  `SET` / `WHERE`, though the DML executor still evaluates against the target
-  row only. `UPDATE … SET col = DEFAULT` applies the column's declared default
+  `42P10`). `UPDATE … FROM s` and `DELETE … USING s` are refused (`0A000`):
+  write them with a sub-select or as `MERGE INTO`. `UPDATE … SET col = DEFAULT` applies the column's declared default
   (NULL when none); `GROUP BY <output alias>` groups by that item's
   expression (a FROM column of the same name wins), while `HAVING` never
   accepts an output alias (`42703`). A materialized view may reference a

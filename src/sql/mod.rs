@@ -11,6 +11,7 @@ pub(crate) mod ai_fold;
 pub(crate) mod alter_column_plan; // ALTER TABLE … ALTER COLUMN forms and the 0A000 of forms with no plan
 pub mod branch_diff_functions; // hdb_branch_diff / _summary and MERGE BRANCH strategies
 pub mod classifier; // Single-pass zero-alloc SQL head keyword classifier
+pub(crate) mod clause_checks; // Clauses the parser reads and the planner refuses
 pub mod collation; // Pure-Rust PG 18 / icu4x multi-level collations
 pub mod compiled; // RAG-native compiled query plan cache (idea 4)
 pub mod constraints;

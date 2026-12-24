@@ -7,7 +7,8 @@
 )]
 //! Integration tests for SQL forms: multi-table TRUNCATE (IDENTITY/CASCADE/RESTRICT),
 //! aliased parenthesized joins, named table-function arguments, UPDATE SET serial = DEFAULT,
-//! quantified ANY/ALL forms (subqueries, LIKE/ILIKE, row constructors), and window FILTER.
+//! quantified ANY/ALL forms (subqueries, LIKE/ILIKE, row constructors), window FILTER,
+//! `FETCH FIRST n ROWS`, and the refusal of clauses the engine does not carry out.
 
 use heliosdb_nano::{
     protocol::postgres::server::{PgServer, PgServerConfig},
@@ -931,4 +932,186 @@ async fn restart_identity_is_rolled_back_over_the_wire() {
         .map(|row| row.get(0))
         .collect();
     assert_eq!(ids, vec![1, 2, 3, 4]);
+}
+
+// ---------------------------------------------------------------------------
+// 7. FETCH FIRST, and clauses that are refused instead of left out
+// ---------------------------------------------------------------------------
+
+/// Table `f`: `(1, 10), (2, 20), (3, 30), (4, 40)`.
+const FOUR_ROWS: [&str; 2] = [
+    "CREATE TABLE f (id INT PRIMARY KEY, v INT)",
+    "INSERT INTO f VALUES (1, 10), (2, 20), (3, 30), (4, 40)",
+];
+
+/// Queries over [`FOUR_ROWS`] with a FETCH clause and their rows, as
+/// PostgreSQL 18 answers them.
+const FETCH_QUERIES: [(&str, &[i64]); 10] = [
+    ("SELECT id FROM f ORDER BY id FETCH FIRST 2 ROWS ONLY", &[1, 2]),
+    ("SELECT id FROM f ORDER BY id DESC FETCH NEXT ROW ONLY", &[4]),
+    (
+        "SELECT id FROM f ORDER BY id OFFSET 1 ROW FETCH NEXT 2 ROWS ONLY",
+        &[2, 3],
+    ),
+    ("SELECT id FROM f WHERE id = 1 FETCH FIRST 0 ROWS ONLY", &[]),
+    (
+        "SELECT id FROM f WHERE id > 1 ORDER BY id FETCH FIRST '1' ROWS ONLY",
+        &[2],
+    ),
+    (
+        "SELECT id FROM (SELECT id FROM f ORDER BY id FETCH FIRST 3 ROWS ONLY) s ORDER BY id",
+        &[1, 2, 3],
+    ),
+    (
+        "WITH c AS (SELECT id FROM f ORDER BY v DESC FETCH FIRST 2 ROWS ONLY) SELECT id FROM c ORDER BY id",
+        &[3, 4],
+    ),
+    (
+        "(SELECT id FROM f ORDER BY id FETCH FIRST 1 ROW ONLY) UNION ALL \
+         (SELECT id FROM f ORDER BY id DESC FETCH FIRST 1 ROW ONLY) ORDER BY 1",
+        &[1, 4],
+    ),
+    (
+        "SELECT id FROM f WHERE v = (SELECT max(v) FROM f FETCH FIRST 1 ROW ONLY)",
+        &[4],
+    ),
+    ("SELECT id FROM f ORDER BY id FETCH FIRST 1 ROW ONLY FOR UPDATE", &[1]),
+];
+
+/// Statements over [`FOUR_ROWS`] with a clause that is not carried out, and
+/// the SQLSTATE each is refused with.
+const REFUSED: [(&str, &str); 19] = [
+    ("SELECT id FROM f ORDER BY id FETCH FIRST 1 ROW WITH TIES", "0A000"),
+    ("SELECT id FROM f ORDER BY id FETCH FIRST 50 PERCENT ROWS ONLY", "0A000"),
+    ("SELECT id FROM f LIMIT 1 FETCH FIRST 2 ROWS ONLY", "42601"),
+    ("SELECT TOP 2 id FROM f", "0A000"),
+    ("SELECT id FROM f GROUP BY ALL", "0A000"),
+    ("SELECT id FROM f SORT BY id", "0A000"),
+    ("SELECT id FROM f CLUSTER BY id", "0A000"),
+    ("SELECT id FROM f DISTRIBUTE BY id", "0A000"),
+    ("SELECT id FROM f QUALIFY row_number() OVER (ORDER BY id) = 1", "0A000"),
+    ("SELECT id FROM f FOR JSON AUTO", "0A000"),
+    ("SELECT id INTO f_copy FROM f UNION SELECT id FROM f", "0A000"),
+    (
+        "UPDATE f SET v = s.v FROM f AS s WHERE s.id = f.id AND s.id = 2",
+        "0A000",
+    ),
+    ("UPDATE f SET v = 0 FROM other WHERE other.id = f.id", "0A000"),
+    ("UPDATE f JOIN f AS s ON s.id = f.id SET v = 0", "0A000"),
+    ("UPDATE OR IGNORE f SET v = 0 WHERE id = 1", "0A000"),
+    ("DELETE FROM f USING f AS s WHERE s.id = f.id AND s.id = 2", "0A000"),
+    ("DELETE FROM f USING other WHERE other.id = f.id", "0A000"),
+    ("DELETE FROM f JOIN f AS s ON s.id = f.id WHERE s.id = 2", "0A000"),
+    ("DELETE FROM f USING f AS s WHERE s.id = f.id RETURNING f.id", "0A000"),
+];
+
+#[test]
+fn fetch_first_limits_the_rows_embedded() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    for sql in FOUR_ROWS {
+        db.execute(sql).unwrap();
+    }
+    for (sql, want) in FETCH_QUERIES {
+        let rows = db.query(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(ints(&rows), want, "query: {sql}");
+        let rows = db.query_params(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(ints(&rows), want, "query_params: {sql}");
+    }
+    // The count as a parameter, and through SQL-level PREPARE.
+    let sql = "SELECT id FROM f ORDER BY id FETCH FIRST $1 ROWS ONLY";
+    let counts: [(i32, &[i64]); 3] = [(0, &[]), (1, &[1]), (3, &[1, 2, 3])];
+    for (count, want) in counts {
+        assert_eq!(ints(&db.query_params(sql, &[Value::Int4(count)]).unwrap()), want);
+    }
+    db.execute(&format!("PREPARE firsts AS {sql}")).unwrap();
+    assert_eq!(ints(&db.query("EXECUTE firsts(3)", &[]).unwrap()), vec![1, 2, 3]);
+    // What a query stores or changes goes by the same rows.
+    db.execute("CREATE TABLE top2 AS SELECT id FROM f ORDER BY id DESC FETCH FIRST 2 ROWS ONLY")
+        .unwrap();
+    assert_eq!(
+        ints(&db.query("SELECT id FROM top2 ORDER BY id", &[]).unwrap()),
+        vec![3, 4]
+    );
+    let deleted = db
+        .execute("DELETE FROM f WHERE id IN (SELECT id FROM f ORDER BY id FETCH FIRST 1 ROW ONLY)")
+        .unwrap();
+    assert_eq!(deleted, 1);
+    assert_eq!(
+        ints(&db.query("SELECT id FROM f ORDER BY id", &[]).unwrap()),
+        vec![2, 3, 4]
+    );
+}
+
+#[test]
+fn a_clause_that_is_not_carried_out_is_refused_embedded() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    for sql in FOUR_ROWS {
+        db.execute(sql).unwrap();
+    }
+    for (sql, code) in REFUSED {
+        let runs: [heliosdb_nano::Result<u64>; 3] = [
+            db.execute(sql),
+            db.execute_params(sql, &[]),
+            db.query(sql, &[]).map(|rows| rows.len() as u64),
+        ];
+        for (route, run) in ["execute", "execute_params", "query"].into_iter().zip(runs) {
+            let err = run.err().unwrap_or_else(|| panic!("{route}: `{sql}` must be refused"));
+            assert_eq!(err.raised_sqlstate(), Some(code), "{route}: {sql}: {err}");
+        }
+    }
+    // Nothing was changed on the way.
+    let rows = db.query("SELECT v FROM f ORDER BY id", &[]).unwrap();
+    assert_eq!(ints(&rows), vec![10, 20, 30, 40]);
+}
+
+#[tokio::test]
+async fn pg_wire_fetch_first_and_refused_clauses() {
+    let client = pg_connect().await;
+    for sql in FOUR_ROWS {
+        client.batch_execute(sql).await.unwrap();
+    }
+    for (sql, want) in FETCH_QUERIES {
+        // Extended protocol, then the simple one.
+        let rows = client.query(sql, &[]).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let got: Vec<i64> = rows.iter().map(|r| i64::from(r.get::<_, i32>(0))).collect();
+        assert_eq!(got, want, "extended: {sql}");
+        let messages = client.simple_query(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let got: Vec<i64> = messages
+            .iter()
+            .filter_map(|m| match m {
+                tokio_postgres::SimpleQueryMessage::Row(row) => Some(row.get(0).unwrap().parse().unwrap()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(got, want, "simple: {sql}");
+    }
+    let firsts = client
+        .prepare_typed(
+            "SELECT id FROM f ORDER BY id FETCH FIRST $1 ROWS ONLY",
+            &[tokio_postgres::types::Type::INT8],
+        )
+        .await
+        .unwrap();
+    for count in [2i64, 1, 4] {
+        assert_eq!(client.query(&firsts, &[&count]).await.unwrap().len() as i64, count);
+    }
+
+    let refused = REFUSED.into_iter().chain([
+        ("DELETE FROM f WHERE id > 0 LIMIT 1", "42601"),
+        ("DELETE FROM f ORDER BY id LIMIT 1", "42601"),
+        ("DELETE FROM f ORDER BY id", "42601"),
+        ("UPDATE f SET v = 0 LIMIT 1", "42601"),
+        ("UPDATE f SET v = 0 ORDER BY id LIMIT 1", "42601"),
+    ]);
+    for (sql, code) in refused {
+        let simple = client.simple_query(sql).await.err();
+        let extended = client.query(sql, &[]).await.err();
+        for (protocol, err) in [("simple", simple), ("extended", extended)] {
+            let err = err.unwrap_or_else(|| panic!("{protocol}: `{sql}` must be refused"));
+            assert_eq!(err.code().map(|c| c.code()), Some(code), "{protocol}: {sql}: {err}");
+        }
+    }
+    let rows = client.query("SELECT v FROM f ORDER BY id", &[]).await.unwrap();
+    let got: Vec<i32> = rows.iter().map(|r| r.get(0)).collect();
+    assert_eq!(got, vec![10, 20, 30, 40]);
 }

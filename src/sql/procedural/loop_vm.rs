@@ -339,7 +339,7 @@ impl LoopCompiler {
         let Statement::Query(q) = stmt else {
             return None;
         };
-        if q.with.is_some() || q.order_by.is_some() || q.limit.is_some() || q.offset.is_some() {
+        if q.with.is_some() || q.order_by.is_some() || q.limit.is_some() || q.offset.is_some() || q.fetch.is_some() {
             return None;
         }
         let SetExpr::Select(sel) = *q.body else {

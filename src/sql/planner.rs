@@ -2333,8 +2333,9 @@ impl<'a> Planner<'a> {
                 from,
                 selection,
                 returning,
-                ..
+                or,
             } => {
+                super::clause_checks::update(&table, from.as_ref(), or)?;
                 // Extract RETURNING clause if present (GH#29: qualifiers must
                 // name the target — alias, key or bare component).
                 let update_target = self.dml_target_names(&table.relation);
@@ -2342,7 +2343,7 @@ impl<'a> Planner<'a> {
                     .as_ref()
                     .map(|ret_items| self.convert_returning(ret_items, update_target.as_deref()))
                     .transpose()?;
-                self.update_to_plan(table, assignments, from.as_ref(), selection, returning_items)
+                self.update_to_plan(table, assignments, selection, returning_items)
             }
             Statement::Delete(delete_stmt) => {
                 // MySQL's `DELETE a, b FROM ...` names the tables to delete from
@@ -2373,6 +2374,7 @@ impl<'a> Planner<'a> {
                             .clone()
                     }
                 };
+                super::clause_checks::delete(&delete_stmt, &table)?;
                 // Extract RETURNING clause if present (GH#29: qualifiers must
                 // name the target — alias, key or bare component).
                 let delete_target = self.dml_target_names(&table.relation);
@@ -2381,12 +2383,7 @@ impl<'a> Planner<'a> {
                     .as_ref()
                     .map(|ret_items| self.convert_returning(ret_items, delete_target.as_deref()))
                     .transpose()?;
-                self.delete_to_plan(
-                    table,
-                    delete_stmt.using.as_deref(),
-                    delete_stmt.selection.clone(),
-                    returning,
-                )
+                self.delete_to_plan(table, delete_stmt.selection.clone(), returning)
             }
             Statement::CreateIndex(create_index) => {
                 // Extract table name (the index NAME below stays a plain
@@ -3735,6 +3732,7 @@ impl<'a> Planner<'a> {
     /// Convert a Query to a logical plan
     pub(crate) fn query_to_plan(&self, query: Query) -> Result<LogicalPlan> {
         crate::stack_guard::check()?;
+        super::clause_checks::query(&query)?;
         // GH#29: one range-table level per query level. Pushed HERE rather
         // than in `select_to_plan` because ORDER BY is planned below, after
         // the set expression, and must see the same FROM scope.
@@ -3982,11 +3980,16 @@ impl<'a> Planner<'a> {
             plan = self.apply_row_lock_clauses(plan, &query.locks, &cte_plans)?;
         }
 
-        // Handle LIMIT and OFFSET
-        if query.limit.is_some() || query.offset.is_some() {
-            let (limit, limit_param) = match query.limit {
-                Some(expr) => self.expr_to_limit_bound(&expr)?,
-                None => (usize::MAX, None),
+        // Handle LIMIT (or its standard spelling, FETCH FIRST) and OFFSET
+        if query.limit.is_some() || query.offset.is_some() || query.fetch.is_some() {
+            let (limit, limit_param) = match (query.limit, query.fetch) {
+                (Some(expr), _) => self.expr_to_limit_bound(&expr)?,
+                (None, Some(fetch)) => match fetch.quantity {
+                    Some(expr) => self.expr_to_limit_bound(&expr)?,
+                    // `FETCH FIRST ROW ONLY` is one row.
+                    None => (1, None),
+                },
+                (None, None) => (usize::MAX, None),
             };
             let (offset, offset_param) = match &query.offset {
                 Some(offset) => self.expr_to_limit_bound(&offset.value)?,
@@ -4263,6 +4266,7 @@ impl<'a> Planner<'a> {
         if relations > super::stmt_depth::levels_left() {
             return Err(crate::stack_guard::too_deep());
         }
+        super::clause_checks::select(&select)?;
         // GH#29: each side of a set operation resolves against its own FROM.
         self.reset_top_scope();
         // Start with FROM clause
@@ -10691,20 +10695,13 @@ impl<'a> Planner<'a> {
         Ok(options)
     }
 
-    /// Convert UPDATE statement to logical plan.
-    ///
-    /// GH#29 (c2): `from` is the statement's `FROM` list (`UPDATE t SET v =
-    /// s.v FROM s WHERE s.id = t.id`). Its entries are planned for their
-    /// range entries only — they are in scope for `SET` and `WHERE` exactly
-    /// as in PostgreSQL — while the DML executor keeps evaluating against the
-    /// target's row as it always did (no join support in the DML executor;
-    /// unchanged from v4.31.1). Without this, candidate 1 refused the
-    /// statement at plan time with `42P01` for `s`.
+    /// Convert UPDATE statement to logical plan. The target is its only table:
+    /// `UPDATE ... FROM` was refused before (`clause_checks::update`), for the
+    /// DML executor evaluates against the target's row and has no join.
     fn update_to_plan(
         &self,
         table: sqlparser::ast::TableWithJoins,
         assignments: Vec<sqlparser::ast::Assignment>,
-        from: Option<&TableWithJoins>,
         selection: Option<Expr>,
         returning: Option<Vec<ReturningItem>>,
     ) -> Result<LogicalPlan> {
@@ -10722,9 +10719,6 @@ impl<'a> Planner<'a> {
         // may reference; popped when this function returns.
         let _scope = self.push_scope();
         self.record_dml_target(&table.relation, &table_name);
-        if let Some(from) = from {
-            self.table_with_joins_to_plan(from)?;
-        }
 
         // Convert assignments to (column_name, value_expr) pairs
         let assignments: Result<Vec<_>> = assignments
@@ -11334,15 +11328,11 @@ impl<'a> Planner<'a> {
         }
     }
 
-    /// Convert DELETE statement to logical plan.
-    ///
-    /// GH#29 (c2): `using` is the statement's `USING` list (`DELETE FROM t
-    /// USING s WHERE s.id = t.id`), in scope for `WHERE` like `UPDATE … FROM`
+    /// Convert DELETE statement to logical plan. The target is its only table
     /// (see [`Self::update_to_plan`]).
     fn delete_to_plan(
         &self,
         table: sqlparser::ast::TableWithJoins,
-        using: Option<&[TableWithJoins]>,
         selection: Option<Expr>,
         returning: Option<Vec<ReturningItem>>,
     ) -> Result<LogicalPlan> {
@@ -11359,9 +11349,6 @@ impl<'a> Planner<'a> {
         // scope for the WHERE clause and its correlated subqueries.
         let _scope = self.push_scope();
         self.record_dml_target(&table.relation, &table_name);
-        for item in using.unwrap_or(&[]) {
-            self.table_with_joins_to_plan(item)?;
-        }
 
         // Convert WHERE clause if present
         let selection = if let Some(expr) = selection {

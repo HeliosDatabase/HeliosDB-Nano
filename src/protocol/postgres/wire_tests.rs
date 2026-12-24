@@ -11175,7 +11175,7 @@ fn gh29_c1_scope_refusals_classify_by_marker_const() {
 // SQLAlchemy `anon_1` / Prisma `_count` join shapes that candidate 1 refused
 // with 42702 return rows — the RIGHT rows — and a column-alias list
 // `AS s(x)` / `(VALUES …) AS v(id, name)` is honoured (a list longer than the
-// output is 42P10). (4a) `UPDATE … FROM` / `DELETE … USING` plan again.
+// output is 42P10). `UPDATE … FROM` / `DELETE … USING` are refused (0A000).
 // (4b) `ORDER BY total` finds `AS Total` without folding the RowDescription.
 // (4c) The 42712 classifier arm needs both halves of its message, so the
 // CTAS `column "x" specified more than once` is no longer reclassified.
@@ -11185,8 +11185,8 @@ fn gh29_c1_scope_refusals_classify_by_marker_const() {
 
 /// Simple protocol: DML on an EMPTY table refuses an unknown column in a SET
 /// value or a WHERE clause (candidate 1 closed this for SELECT only), the
-/// legal shapes still plan, and `UPDATE … FROM` / `DELETE … USING` entries
-/// are in scope again — validated like any other range entry.
+/// legal shapes still plan, and `UPDATE … FROM` / `DELETE … USING`, which the
+/// engine has no join for, are refused.
 #[tokio::test]
 async fn gh29_c2_simple_dml_unknown_column_on_empty_table_is_42703() {
     let db = Arc::new(EmbeddedDatabase::new_in_memory().expect("db"));
@@ -11199,23 +11199,14 @@ async fn gh29_c2_simple_dml_unknown_column_on_empty_table_is_42703() {
     assert_wire_sqlstate(&mut h, &mut c, "UPDATE t SET v = 'x' WHERE nosuch = 1", "42703").await;
     assert_wire_sqlstate(&mut h, &mut c, "DELETE FROM t WHERE nosuch = 1", "42703").await;
     assert_wire_sqlstate(&mut h, &mut c, "DELETE FROM t AS x WHERE x.nosuch = 1", "42703").await;
-    // FIX 4a: the FROM / USING entries resolve — and are validated.
-    assert_wire_sqlstate(
-        &mut h,
-        &mut c,
-        "UPDATE t SET v = s.nosuch FROM s WHERE s.id = t.id",
-        "42703",
-    )
-    .await;
-    assert_wire_sqlstate(&mut h, &mut c, "DELETE FROM t USING s WHERE bogus.id = t.id", "42P01").await;
+    assert_wire_sqlstate(&mut h, &mut c, "UPDATE t SET v = s.v FROM s WHERE s.id = t.id", "0A000").await;
+    assert_wire_sqlstate(&mut h, &mut c, "DELETE FROM t USING s WHERE s.id = t.id", "0A000").await;
 
     // Positive controls on the same empty tables.
     for (sql, tag) in [
         ("UPDATE t SET v = 'x' WHERE id = 1", "UPDATE 0"),
         ("UPDATE t AS x SET v = x.v WHERE x.id = 1", "UPDATE 0"),
-        ("UPDATE t SET v = s.v FROM s WHERE s.id = t.id", "UPDATE 0"),
         ("DELETE FROM t WHERE id = 1", "DELETE 0"),
-        ("DELETE FROM t USING s WHERE s.id = t.id", "DELETE 0"),
     ] {
         let out = wire_query(&mut h, &mut c, sql).await;
         assert!(

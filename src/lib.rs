@@ -7015,7 +7015,12 @@ impl EmbeddedDatabase {
         let Statement::Query(query) = sql::Parser::new().parse_one(sql).ok()? else {
             return None;
         };
-        if query.with.is_some() || query.order_by.is_some() || query.limit.is_some() || query.offset.is_some() {
+        if query.with.is_some()
+            || query.order_by.is_some()
+            || query.limit.is_some()
+            || query.offset.is_some()
+            || query.fetch.is_some()
+        {
             return None;
         }
         let SetExpr::Select(select) = query.body.as_ref() else {
