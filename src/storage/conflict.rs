@@ -380,20 +380,26 @@ impl WriteConflictRegistry {
                 return;
             }
         }
-        let mut guard = self.barrier_lock.lock();
-        self.barrier_waiters.fetch_add(1, Ordering::Relaxed);
-        loop {
-            // SeqCst handoff with `end_commit`: either the ender sees our
-            // waiter registration (and takes the lock + notifies), or this
-            // fence orders after its fence and the re-check below sees its
-            // applied mark. Either way no wakeup is lost.
-            fence(Ordering::SeqCst);
-            if !self.has_pending_at_or_below(snapshot_ts) {
-                break;
+        // The commit waited for may be a session's task on the very async worker
+        // this thread is: its batch is written by the combiner, but only the task
+        // itself ends the announcement, and it must be polled for that. Parked on
+        // the worker, this thread would keep it from ever being polled.
+        crate::runtime_offload::off_worker(|| {
+            let mut guard = self.barrier_lock.lock();
+            self.barrier_waiters.fetch_add(1, Ordering::Relaxed);
+            loop {
+                // SeqCst handoff with `end_commit`: either the ender sees our
+                // waiter registration (and takes the lock + notifies), or this
+                // fence orders after its fence and the re-check below sees its
+                // applied mark. Either way no wakeup is lost.
+                fence(Ordering::SeqCst);
+                if !self.has_pending_at_or_below(snapshot_ts) {
+                    break;
+                }
+                self.barrier_cv.wait(&mut guard);
             }
-            self.barrier_cv.wait(&mut guard);
-        }
-        self.barrier_waiters.fetch_sub(1, Ordering::Relaxed);
+            self.barrier_waiters.fetch_sub(1, Ordering::Relaxed);
+        });
     }
 
     /// Is any announced-but-unapplied commit at or below `snapshot_ts`?
@@ -561,22 +567,26 @@ impl WriteConflictRegistry {
     /// one (a committer stalled mid-apply for the time it took
     /// `INFLIGHT_RING_SIZE` later commits to be announced). Wait it out;
     /// cannot deadlock — reclamation is driven by `end_commit`, which never
-    /// takes the engine timestamp lock this thread holds.
+    /// takes the engine timestamp lock this thread holds. The straggler may be
+    /// a task of this thread's own async worker, so the long part of the wait
+    /// leaves the worker (see `snapshot_barrier_slow`).
     #[cold]
     fn wait_for_ring_space(&self, h: u64) {
-        let mut spins: u32 = 0;
-        loop {
+        let has_space = || {
             self.try_reclaim();
-            if h.wrapping_sub(self.tail.load(Ordering::Acquire)) < INFLIGHT_RING_SIZE as u64 {
+            h.wrapping_sub(self.tail.load(Ordering::Acquire)) < INFLIGHT_RING_SIZE as u64
+        };
+        for _ in 0..64 {
+            if has_space() {
                 return;
             }
-            spins += 1;
-            if spins < 64 {
-                std::thread::yield_now();
-            } else {
+            std::thread::yield_now();
+        }
+        crate::runtime_offload::off_worker(|| {
+            while !has_space() {
                 std::thread::sleep(std::time::Duration::from_micros(50));
             }
-        }
+        });
     }
 
     /// The commit's RocksDB write has been applied (or the commit aborted).
@@ -991,6 +1001,58 @@ mod tests {
         reg.begin_commit(100);
         reg.snapshot_barrier(50);
         reg.end_commit(100);
+    }
+
+    /// The commit a snapshot waits for is a task of the only worker, which the snapshot's
+    /// own thread is, and its batch is written by another thread: the wait must let the
+    /// worker poll it.
+    #[test]
+    fn snapshot_barrier_lets_its_own_worker_finish_the_commit() {
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        let reg = Arc::new(WriteConflictRegistry::new());
+        reg.begin_commit(10);
+        let (done, seen) = std::sync::mpsc::channel();
+        let on_runtime = reg.clone();
+        let server = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_multi_thread()
+                .worker_threads(1)
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async move {
+                let written = Arc::new(tokio::sync::Notify::new());
+                let committer = {
+                    let (reg, written) = (on_runtime.clone(), written.clone());
+                    tokio::spawn(async move {
+                        written.notified().await;
+                        reg.end_commit(10);
+                    })
+                };
+                let reader = tokio::spawn(async move {
+                    std::thread::spawn(move || {
+                        std::thread::sleep(Duration::from_millis(50));
+                        written.notify_one();
+                    });
+                    on_runtime.snapshot_barrier(15);
+                    on_runtime.applied_watermark()
+                });
+                let watermark = reader.await.unwrap();
+                committer.await.unwrap();
+                done.send(watermark).unwrap();
+            });
+        });
+        let watermark = seen.recv_timeout(Duration::from_secs(20));
+        if watermark.is_err() {
+            reg.end_commit(10);
+        }
+        assert_eq!(
+            watermark,
+            Ok(10),
+            "the snapshot kept the commit it waits for from ending"
+        );
+        server.join().unwrap();
     }
 
     #[test]

@@ -194,6 +194,9 @@ pub struct Transaction {
     /// Ring sequence returned by `begin_commit_with_seq` / `begin_insert_commit_with_seq`
     /// (`u64::MAX` when absent) for `O(1)` cross-thread completion.
     announced_seq: AtomicU64,
+    /// The announced timestamp, for a commit that unwound before it could retire it
+    /// (`Drop`). Meaningful only while `announced` says so.
+    announced_ts: AtomicU64,
     /// Latest row-counter values staged by fast transactional inserts.
     ///
     /// Only the final counter value per table needs to be persisted at commit,
@@ -553,6 +556,75 @@ enum CommitPrepareOutcome {
     },
 }
 
+/// What [`Transaction::finish_commit_after_gate`] leaves for its caller to wait for.
+type DeferredCommitWaits = (Option<Error>, Option<u64>, u64);
+
+/// A commit whose batch the combiner holds. The task that commits may go away while
+/// it waits (its session is told to end and then closed, its runtime shuts down),
+/// and the batch is written all the same. What follows the write must not be lost
+/// with the task: the commit's timestamp stays announced until then, and every later
+/// snapshot waits for it. Dropped before [`Self::finish`], this waits for the write
+/// and finishes the commit.
+struct QueuedCommit<'a, F>
+where
+    F: FnOnce(&Transaction, super::write_outcome::WriteOutcome, bool),
+{
+    txn: &'a Transaction,
+    commit_ts: u64,
+    attempt: &'a super::write_outcome::WriteAttempt,
+    engine_hint: Option<&'a Arc<super::engine::StorageEngine>>,
+    follower: super::write_gate::PendingCombineFollower,
+    /// `None` once the commit was finished.
+    ctx: Option<CommitPostGateCtx>,
+    settle: Option<F>,
+}
+
+impl<F> QueuedCommit<'_, F>
+where
+    F: FnOnce(&Transaction, super::write_outcome::WriteOutcome, bool),
+{
+    fn finish(&mut self, written: Result<()>) -> Result<Option<DeferredCommitWaits>> {
+        let Some(ctx) = self.ctx.take() else {
+            return Ok(None);
+        };
+        let settle = &mut self.settle;
+        self.txn.finish_commit_after_gate(
+            self.commit_ts,
+            Some(self.attempt),
+            written,
+            ctx,
+            None,
+            self.engine_hint,
+            true,
+            &mut |txn, outcome, succeeded| {
+                if let Some(settle) = settle.take() {
+                    settle(txn, outcome, succeeded);
+                }
+            },
+        )
+    }
+}
+
+impl<F> Drop for QueuedCommit<'_, F>
+where
+    F: FnOnce(&Transaction, super::write_outcome::WriteOutcome, bool),
+{
+    fn drop(&mut self) {
+        if self.ctx.is_none() {
+            return;
+        }
+        let written = self.follower.wait_blocking(Some(self.attempt));
+        let finished = self.finish(written);
+        if let Some(settle) = self.settle.take() {
+            settle(self.txn, self.attempt.outcome(), finished.is_ok());
+        }
+        // The caller that would have emptied the result cache is gone.
+        if let Some(engine) = self.engine_hint {
+            engine.bump_generic_mutation_generation();
+        }
+    }
+}
+
 pub fn escrow_data_key(table_name: &str, row_id: u64) -> Key {
     let mut key = Vec::with_capacity(6 + table_name.len() + 20);
     key.extend_from_slice(b"data:");
@@ -750,6 +822,12 @@ impl Drop for Transaction {
             self.pending_sst_copies.write().clear();
         }
         self.row_counter_stages.write().clear();
+        // A commit that unwound between its announcement and its end: nothing else
+        // would retire the timestamp, and every later snapshot would wait for it. Its
+        // batch is not on its way any more ([`QueuedCommit`] ends before this does).
+        if self.announced.load(Ordering::Acquire) != ANNOUNCED_NONE {
+            self.retire_announcement(self.announced_ts.load(Ordering::Relaxed));
+        }
         self.reconcile_rollback_actions_from(0);
         for action in std::mem::take(&mut *self.end_actions.lock()) {
             action();
@@ -1868,6 +1946,7 @@ impl Transaction {
             insert_log: RwLock::new(Vec::new()),
             announced: AtomicU8::new(ANNOUNCED_NONE),
             announced_seq: AtomicU64::new(u64::MAX),
+            announced_ts: AtomicU64::new(0),
             row_counter_stages: RwLock::new(std::collections::HashMap::new()),
             written_tables: TxnSet::new(),
             has_unattributed_writes: AtomicBool::new(false),
@@ -2532,10 +2611,12 @@ impl Transaction {
         if self.write_set_nonempty.load(Ordering::Acquire) || self.has_staged_deltas.load(Ordering::Acquire) {
             let seq = registry.begin_commit_with_seq(commit_ts);
             self.announced_seq.store(seq, Ordering::Relaxed);
+            self.announced_ts.store(commit_ts, Ordering::Relaxed);
             self.announced.store(ANNOUNCED_WRITES, Ordering::Release);
         } else if !self.insert_log.read().is_empty() || self.has_pending_sst.load(Ordering::Acquire) {
             let seq = registry.begin_insert_commit_with_seq(commit_ts).unwrap_or(u64::MAX);
             self.announced_seq.store(seq, Ordering::Relaxed);
+            self.announced_ts.store(commit_ts, Ordering::Relaxed);
             self.announced.store(ANNOUNCED_INSERTS, Ordering::Release);
         }
     }
@@ -2554,6 +2635,7 @@ impl Transaction {
         if self.has_staged_row_writes() {
             let seq = registry.begin_insert_commit_with_seq(commit_ts).unwrap_or(u64::MAX);
             self.announced_seq.store(seq, Ordering::Relaxed);
+            self.announced_ts.store(commit_ts, Ordering::Relaxed);
             self.announced.store(ANNOUNCED_INSERTS, Ordering::Release);
         }
     }
@@ -2925,6 +3007,7 @@ impl Transaction {
             insert_log: RwLock::new(Vec::new()),
             announced: AtomicU8::new(ANNOUNCED_NONE),
             announced_seq: AtomicU64::new(u64::MAX),
+            announced_ts: AtomicU64::new(0),
             row_counter_stages: RwLock::new(std::collections::HashMap::new()),
             written_tables: TxnSet::new(),
             has_unattributed_writes: AtomicBool::new(false),
@@ -3862,22 +3945,19 @@ impl Transaction {
             Ok(CommitPrepareOutcome::PendingAsync { pending, ctx }) => {
                 let commit_start = ctx.commit_start;
                 let write_count = ctx.write_count;
-                let gate_res = pending.wait_async(Some(attempt)).await;
-                self.finish_commit_after_gate(
+                let mut queued = QueuedCommit {
+                    txn: self,
                     commit_ts,
-                    Some(attempt),
-                    gate_res,
-                    ctx,
-                    None,
+                    attempt,
                     engine_hint,
-                    true,
-                    &mut |txn, outcome, succeeded| {
-                        if let Some(settle) = settle.take() {
-                            settle(txn, outcome, succeeded);
-                        }
-                    },
-                )
-                .map(|deferred| (deferred, commit_start, write_count))
+                    follower: pending,
+                    ctx: Some(ctx),
+                    settle: settle.take(),
+                };
+                let written = queued.follower.wait_async(Some(attempt)).await;
+                let finished = queued.finish(written);
+                settle = queued.settle.take();
+                finished.map(|deferred| (deferred, commit_start, write_count))
             }
             Ok(CommitPrepareOutcome::Ready { result, ctx }) => {
                 let commit_start = ctx.commit_start;
@@ -5443,7 +5523,7 @@ impl Transaction {
         engine_hint: Option<&Arc<super::engine::StorageEngine>>,
         defer_group_fsync: bool,
         settle: &mut dyn FnMut(&Transaction, super::write_outcome::WriteOutcome, bool),
-    ) -> Result<Option<(Option<Error>, Option<u64>, u64)>> {
+    ) -> Result<Option<DeferredCommitWaits>> {
         let upgraded_engine;
         let engine_ref: Option<&Arc<super::engine::StorageEngine>> = match engine_hint {
             Some(e) => Some(e),

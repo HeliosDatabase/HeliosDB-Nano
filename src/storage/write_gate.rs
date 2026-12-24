@@ -256,9 +256,20 @@ impl PendingCombineFollower {
         Self { wait_slot }
     }
 
-    pub(crate) async fn wait_async(self, attempt: Option<&WriteAttempt>) -> Result<()> {
-        let Self { wait_slot } = self;
-        let tag = wait_slot.wait_ready_async().await;
+    pub(crate) async fn wait_async(&self, attempt: Option<&WriteAttempt>) -> Result<()> {
+        let tag = self.wait_slot.wait_ready_async().await;
+        self.outcome(tag, attempt)
+    }
+
+    /// [`Self::wait_async`] for a writer whose task went away while it waited: blocks
+    /// until the combiner's own thread has written the batch or refused it.
+    pub(crate) fn wait_blocking(&self, attempt: Option<&WriteAttempt>) -> Result<()> {
+        let tag = self.wait_slot.wait_ready();
+        self.outcome(tag, attempt)
+    }
+
+    fn outcome(&self, tag: u8, attempt: Option<&WriteAttempt>) -> Result<()> {
+        let wait_slot = &self.wait_slot;
         match tag {
             SLOT_DONE_OK => {
                 if let Some(attempt) = attempt {

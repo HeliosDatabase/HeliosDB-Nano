@@ -373,13 +373,30 @@ struct PgIoShards {
     has_domain_affinity: bool,
     created_at: std::time::Instant,
     idle_retire_secs: u64,
+    /// Threads a shard may have besides its worker ([`Self::new`]).
+    blocking_threads: usize,
 }
 
+/// Fewest threads a shard may have besides its worker.
+const MIN_SHARD_BLOCKING_THREADS: usize = 32;
+
 impl PgIoShards {
-    fn new() -> Self {
+    /// `max_connections`: the listener's limit, and so the most sessions one shard can
+    /// serve. A session that waits (for a row, a table, a commit another session has
+    /// to finish) does it on a thread of its own, and the shard goes on with its other
+    /// sessions on another one. The session waited for may be one of them, so there
+    /// must be a thread left when all the others wait: a session holds one at most.
+    /// Idle threads end by themselves.
+    fn new(max_connections: usize) -> Self {
         let domains = linux_ccx::domain_count();
         let count = Self::configured_shard_count(domains);
-        Self::with_shard_count_and_idle_secs(count, domains >= 2 && count == domains, DEFAULT_SHARD_IDLE_RETIRE_SECS)
+        let mut shards = Self::with_shard_count_and_idle_secs(
+            count,
+            domains >= 2 && count == domains,
+            DEFAULT_SHARD_IDLE_RETIRE_SECS,
+        );
+        shards.blocking_threads = max_connections.max(MIN_SHARD_BLOCKING_THREADS);
+        shards
     }
 
     fn with_shard_count_and_idle_secs(count: usize, has_domain_affinity: bool, idle_retire_secs: u64) -> Self {
@@ -400,6 +417,7 @@ impl PgIoShards {
             has_domain_affinity,
             created_at: std::time::Instant::now(),
             idle_retire_secs,
+            blocking_threads: MIN_SHARD_BLOCKING_THREADS,
         }
     }
 
@@ -528,7 +546,7 @@ impl PgIoShards {
                 let mut builder = tokio::runtime::Builder::new_multi_thread();
                 builder
                     .worker_threads(1)
-                    .max_blocking_threads(32)
+                    .max_blocking_threads(self.blocking_threads)
                     .thread_name(format!("pgwire-io-{idx}"))
                     .enable_all();
                 if pin_on_start {
@@ -667,6 +685,7 @@ impl PgServer {
         // v07.2: `pg_settings` / `current_setting('max_connections')` report the
         // limit this listener enforces, as `SHOW max_connections` does.
         database.publish_listener_limit(config.max_connections);
+        let io_shards = PgIoShards::new(config.max_connections);
 
         Ok(Self {
             config,
@@ -676,7 +695,7 @@ impl PgServer {
             connection_limiter,
             cancel_probes: Arc::new(Semaphore::new(CANCEL_PROBES)),
             utilisation_warned: AtomicBool::new(false),
-            io_shards: PgIoShards::new(),
+            io_shards,
         })
     }
 
@@ -716,6 +735,7 @@ impl PgServer {
         // v07.2: `pg_settings` / `current_setting('max_connections')` report the
         // limit this listener enforces, as `SHOW max_connections` does.
         database.publish_listener_limit(config.max_connections);
+        let io_shards = PgIoShards::new(config.max_connections);
 
         Ok(Self {
             config,
@@ -725,7 +745,7 @@ impl PgServer {
             connection_limiter,
             cancel_probes: Arc::new(Semaphore::new(CANCEL_PROBES)),
             utilisation_warned: AtomicBool::new(false),
-            io_shards: PgIoShards::new(),
+            io_shards,
         })
     }
 
@@ -1447,5 +1467,51 @@ mod tests {
         assert!(shards.slots.get(2).is_some_and(|s| s.has_rt.load(Ordering::Acquire)));
         tickets.clear();
         clients.clear();
+    }
+
+    /// Every session of a shard but one waits for that one: it must still be served.
+    #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+    async fn a_shard_serves_the_session_all_its_others_wait_for() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use std::time::{Duration, Instant};
+
+        const SESSIONS: usize = 48;
+        let config = PgServerConfig::default().with_max_connections(SESSIONS);
+        let server = PgServer::new(config, Arc::new(EmbeddedDatabase::new_in_memory().unwrap())).unwrap();
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let _client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();
+        let (stream, _) = listener.accept().await.unwrap();
+        let Some((shard, _ticket)) = server.io_shards.pick_handle(&stream) else {
+            return; // The environment switches the shards off.
+        };
+
+        let waiting = Arc::new(AtomicUsize::new(0));
+        let released = Arc::new(AtomicBool::new(false));
+        let mut waiters = Vec::new();
+        for _ in 1..SESSIONS {
+            let (waiting, released) = (Arc::clone(&waiting), Arc::clone(&released));
+            waiters.push(shard.spawn(async move {
+                crate::runtime_offload::off_worker(|| {
+                    waiting.fetch_add(1, Ordering::SeqCst);
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    while !released.load(Ordering::SeqCst) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    released.load(Ordering::SeqCst)
+                })
+            }));
+        }
+        shard.spawn(async move {
+            while waiting.load(Ordering::SeqCst) < SESSIONS - 1 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+            released.store(true, Ordering::SeqCst);
+        });
+        for waiter in waiters {
+            assert!(
+                waiter.await.unwrap(),
+                "a waiting session was not released: the shard had no thread left for the one it waits for"
+            );
+        }
     }
 }

@@ -384,6 +384,79 @@ fn rr_snapshot_stable_across_copy() {
     assert_stable("COPY", "fast_batch", &o, BATCH);
 }
 
+/// Committers and REPEATABLE READ readers whose connections one I/O worker serves. A
+/// BEGIN waits for the commits in flight; these must still be able to finish, or the
+/// server answers nobody any more.
+#[test]
+fn rr_begin_and_commits_on_one_io_worker_do_not_hang() {
+    const WRITERS: i64 = 8;
+    const READERS: usize = 4;
+    const ROUNDS: i64 = 200;
+    const SHARDS: &str = "HELIOSDB_NANO_PGWIRE_IO_SHARDS";
+    let _serial = serial();
+    let dir = tempfile::tempdir().expect("dir");
+    let db = Arc::new(EmbeddedDatabase::new(dir.path()).expect("db"));
+    db.execute("CREATE TABLE h (id INT PRIMARY KEY, v INT)")
+        .expect("create");
+    db.execute("INSERT INTO h VALUES (0, 0), (1, 0), (2, 0), (3, 0), (4, 0), (5, 0), (6, 0), (7, 0)")
+        .expect("seed");
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(4)
+        .enable_all()
+        .build()
+        .expect("runtime");
+    std::env::set_var(SHARDS, "1");
+    let (conn, _) = start_server(&db, &rt);
+    std::env::remove_var(SHARDS);
+
+    let finished = rt.block_on(async {
+        let mut clients = Vec::new();
+        for w in 0..WRITERS {
+            let conn = conn.clone();
+            clients.push(tokio::spawn(async move {
+                let c = connect(&conn).await;
+                for round in 0..ROUNDS {
+                    let update = format!("UPDATE h SET v = v + 1 WHERE id = {w}");
+                    if round % 2 == 0 {
+                        c.batch_execute(&update).await.expect("autocommit increment");
+                    } else {
+                        c.batch_execute("BEGIN").await.expect("begin");
+                        c.batch_execute(&update).await.expect("increment");
+                        c.batch_execute("COMMIT").await.expect("commit");
+                    }
+                }
+            }));
+        }
+        for _ in 0..READERS {
+            let conn = conn.clone();
+            clients.push(tokio::spawn(async move {
+                let c = connect(&conn).await;
+                for _ in 0..ROUNDS {
+                    c.batch_execute("BEGIN ISOLATION LEVEL REPEATABLE READ")
+                        .await
+                        .expect("begin");
+                    assert_eq!(wire_count(&c, "h").await, WRITERS);
+                    c.batch_execute("COMMIT").await.expect("commit");
+                }
+            }));
+        }
+        tokio::time::timeout(Duration::from_secs(90), async {
+            for client in clients {
+                client.await.expect("client");
+            }
+        })
+        .await
+        .is_ok()
+    });
+    if !finished {
+        // The hung sessions hold the database: do not wait for them.
+        rt.shutdown_background();
+        std::mem::forget((db, dir));
+        panic!("commits and REPEATABLE READ transactions on one I/O worker hung");
+    }
+    assert_eq!(count(&db, &format!("h WHERE v = {ROUNDS}")), WRITERS);
+}
+
 /// The reported shape, short: PostgreSQL wire clients commit autocommit multi-row
 /// INSERTs and COPYs while a REPEATABLE READ reader counts three times per
 /// transaction. Every write adds exactly `BATCH` rows.
