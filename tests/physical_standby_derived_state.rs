@@ -998,6 +998,52 @@ fn drop_table_retires_its_indexes() {
     assert_no_fallback(&pair);
 }
 
+/// The key `engine` would generate next for `table`: the next row id, counted from the
+/// table's last `RESTART IDENTITY`.
+fn next_generated_key(engine: &StorageEngine, table: &str) -> u64 {
+    let base = engine
+        .row_counter_high_water(&format!("{table}\0identity_base"))
+        .unwrap_or(0);
+    engine.row_counter_high_water(table).unwrap_or(0) + 1 - base
+}
+
+/// `TRUNCATE ... RESTART IDENTITY` stores where a table's keys count from. The table is
+/// then renamed away and another takes its name: a new one, or one with a lower start of
+/// its own. A standby that kept the first one's start would, once promoted, generate keys
+/// the new table already has.
+#[test]
+fn a_restarted_numbering_leaves_with_its_table() {
+    let mut pair = Pair::new(&[
+        "CREATE TABLE a (id SERIAL PRIMARY KEY, v TEXT)",
+        "INSERT INTO a (v) SELECT 'old' FROM generate_series(1, 50)",
+        "CREATE TABLE b (id SERIAL PRIMARY KEY, v TEXT)",
+        "INSERT INTO b (v) VALUES ('one'), ('two')",
+        "TRUNCATE b RESTART IDENTITY",
+        "INSERT INTO b (v) SELECT 'b' FROM generate_series(1, 9)",
+    ]);
+    pair.run(&["TRUNCATE a RESTART IDENTITY", "INSERT INTO a (v) VALUES ('x'), ('y')"]);
+    let reference = pair.settle();
+    assert_same(&pair, &reference, &["a", "b"], true);
+    assert_eq!(next_generated_key(&pair.standby, "a"), 3);
+
+    pair.run(&[
+        "ALTER TABLE a RENAME TO a_old",
+        "CREATE TABLE a (id SERIAL PRIMARY KEY, v TEXT)",
+        "INSERT INTO a (v) VALUES ('1'), ('2'), ('3'), ('4'), ('5')",
+    ]);
+    let reference = pair.settle();
+    assert_same(&pair, &reference, &["a", "a_old", "b"], true);
+    let next = next_generated_key(&pair.standby, "a");
+    assert!(next > 5, "a promoted standby would generate key {next} again");
+    assert_eq!(next_generated_key(&pair.standby, "a_old"), 3, "it went along");
+
+    pair.run(&["DROP TABLE a_old", "ALTER TABLE b RENAME TO a_old"]);
+    let reference = pair.settle();
+    assert_same(&pair, &reference, &["a", "a_old"], true);
+    let next = next_generated_key(&pair.standby, "a_old");
+    assert!(next > 9, "a promoted standby would generate key {next} again");
+}
+
 // ---------------------------------------------------------------------------
 // Transactions and time travel
 // ---------------------------------------------------------------------------

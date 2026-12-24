@@ -11,9 +11,14 @@
 //!
 //! As two more counters beside the table's own `counter:{table}`: `{table}\0identity_base`
 //! and `{table}\0identity_since`, the timestamp of the commit that restarted. A restart on
-//! a branch adds `@{branch id}` to both names. The commit, the logical log, recovery and a
-//! physical standby treat them like any row counter. Like one they only go up, and a base
-//! that is missing or too low is safe: the keys then go on above every key given out.
+//! a branch adds `@{branch id}` to both names. The commit, the logical log and recovery
+//! treat them like any row counter. A base that is missing or too low is safe: the keys
+//! then go on above every key given out.
+//!
+//! A base belongs to the table that has the name now: a rename takes it along, a drop
+//! deletes it. So a physical standby takes these two as they are stored, down or gone too,
+//! where a table's own counter only goes up. A base that stayed too high would number the
+//! next rows from 1 again, over the keys of the table that took the name.
 //!
 //! # Branches
 //!
@@ -31,6 +36,7 @@ use super::table_locks::MAIN_LEVEL;
 use super::transaction::Transaction;
 use crate::{Error, Result};
 use dashmap::DashMap;
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 
@@ -67,6 +73,11 @@ fn counter_name(table: &str, level: u64, part: &str) -> String {
     } else {
         format!("{table}\0{part}@{level}")
     }
+}
+
+/// Is `name` a counter of a restart, not a table's own?
+fn is_restart_counter(name: &str) -> bool {
+    name.contains('\0')
 }
 
 /// Is `name` the counter that takes the commit timestamp of the commit that writes it?
@@ -307,12 +318,64 @@ impl StorageEngine {
         let found: Vec<(String, u64)> = self
             .row_counters
             .iter()
-            .filter(|entry| entry.key().contains('\0'))
+            .filter(|entry| is_restart_counter(entry.key()))
             .map(|entry| (entry.key().clone(), entry.value().load(Ordering::Acquire)))
             .collect();
         for (name, value) in found {
             self.note_restart_counter(&name, value);
         }
+    }
+
+    /// The store of a physical standby now holds `value` under counter `name`, or nothing.
+    pub(crate) fn publish_replicated_counter(&self, name: &str, value: Option<u64>) {
+        let Some((table, _)) = name.split_once('\0') else {
+            // DROP TABLE deletes it; the one in memory only moves forward.
+            if let Some(value) = value {
+                self.raise_row_counter_to(name, value);
+            }
+            return;
+        };
+        if value.is_some() {
+            self.identity_restarts.any.store(true, Ordering::Release);
+        }
+        put_back(&self.row_counters, name, value);
+        let floor = self.identity_floor(table);
+        if floor > 0 {
+            self.raise_row_counter_to(table, floor);
+        }
+    }
+
+    /// [`Self::publish_replicated_counter`] for every counter the store of a physical
+    /// standby holds, and for every restart it no longer holds.
+    pub(crate) fn publish_replicated_counters(&self) -> Result<()> {
+        const PREFIX: &[u8] = b"counter:";
+        let mut read = rocksdb::ReadOptions::default();
+        read.set_total_order_seek(true);
+        let from = rocksdb::IteratorMode::From(PREFIX, rocksdb::Direction::Forward);
+        let mut stored = HashSet::new();
+        for item in self.db.iterator_opt(from, read) {
+            let (key, value) = item.map_err(|e| Error::storage(format!("Iterator error: {e}")))?;
+            let Some(name) = key.strip_prefix(PREFIX) else {
+                break;
+            };
+            let name = std::str::from_utf8(name).map_err(|_| Error::storage("invalid UTF-8 row counter table"))?;
+            let value: u64 = bincode::deserialize(&self.decrypt_value(&key, &value)?)
+                .map_err(|e| Error::storage(format!("Failed to deserialize counter: {e}")))?;
+            self.publish_replicated_counter(name, Some(value));
+            if is_restart_counter(name) {
+                stored.insert(name.to_string());
+            }
+        }
+        let gone: Vec<String> = self
+            .row_counters
+            .iter()
+            .filter(|entry| is_restart_counter(entry.key()) && !stored.contains(entry.key()))
+            .map(|entry| entry.key().clone())
+            .collect();
+        for name in gone {
+            self.publish_replicated_counter(&name, None);
+        }
+        Ok(())
     }
 
     /// Main's table `old` becomes `new`: its numbering goes with its row counter, which
@@ -377,7 +440,7 @@ impl StorageEngine {
         let names: Vec<String> = self
             .row_counters
             .iter()
-            .filter(|entry| entry.key().contains('\0') && entry.key().ends_with(&suffix))
+            .filter(|entry| is_restart_counter(entry.key()) && entry.key().ends_with(&suffix))
             .map(|entry| entry.key().clone())
             .collect();
         for name in names {
@@ -425,6 +488,33 @@ mod tests {
         // Another table is not touched, whatever its name begins with.
         assert_eq!(db.storage.identity_floor("t2"), 0);
         assert_eq!(db.storage.generated_identity("t2", 5).unwrap(), 5);
+    }
+
+    /// A table was restarted and renamed away, and another one took its name: a physical
+    /// standby has to give up the base with the record, one by one or in a full rebuild.
+    #[test]
+    fn a_replicated_base_that_goes_or_falls_is_followed() {
+        let db = EmbeddedDatabase::new_in_memory().unwrap();
+        let base = counter_name("t", MAIN_LEVEL, BASE);
+        for full_rebuild in [false, true] {
+            db.storage.publish_replicated_counter(&base, Some(40));
+            assert_eq!(db.storage.generated_identity("t", 41).unwrap(), 1);
+            if full_rebuild {
+                db.storage.publish_replicated_counters().unwrap();
+            } else {
+                db.storage.publish_replicated_counter(&base, None);
+            }
+            assert_eq!(db.storage.row_counter_high_water(&base), None);
+            assert_eq!(db.storage.generated_identity("t", 41).unwrap(), 41);
+        }
+        db.storage.publish_replicated_counter(&base, Some(60));
+        db.storage.publish_replicated_counter(&base, Some(50));
+        assert_eq!(db.storage.identity_floor("t"), 50);
+        // A table's own counter never falls.
+        assert_eq!(db.storage.row_counter_high_water("t"), Some(60));
+        db.storage.publish_replicated_counter("t", Some(7));
+        db.storage.publish_replicated_counter("t", None);
+        assert_eq!(db.storage.row_counter_high_water("t"), Some(60));
     }
 
     #[test]

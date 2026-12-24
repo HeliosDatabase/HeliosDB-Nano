@@ -67,7 +67,7 @@
 //! | `MetaIndex` put | ART family: `register_index_definition` + backfill of that index (a definition more than one batch of the run wrote: its registration is dropped and the table it names re-derived, which registers it); vector family: vector hook |
 //! | `Snapshot` | `ingest_snapshot_record` + `raise_timestamp`; delete → `forget_snapshots` (the run's deletions at once) + `clear_cache` |
 //! | `VersionIdx` / `Version` / `Vmeta` | timestamp raised past `u64::MAX - rev` and past a COPY marker's timestamp; COPY markers ingested / forgotten; the table's cached `AS OF` answers invalidated |
-//! | `Counter` | `raise_row_counter_to(decoded value)` |
+//! | `Counter` | `publish_replicated_counter(decoded value or gone)`: a table's own counter is raised, those of a `RESTART IDENTITY` are taken as stored |
 //! | `VgcWatermark` | `set_gc_low_watermark` + `raise_timestamp` |
 //! | `Branch` / `Git` | `reload_branch_manager` (retried on the next batch while a registry names metadata not yet arrived) |
 //! | `Statistics`, `Columnar*`, branch rows | statistics / row caches of the table |
@@ -1866,14 +1866,13 @@ impl PhysicalApplier {
             // `counter:` values are sealed (`put_internal`); `get` opens them.
             match self.engine.get(&format!("counter:{table}").into_bytes()) {
                 Ok(Some(bytes)) => match bincode::deserialize::<u64>(&bytes) {
-                    Ok(value) => self.engine.raise_row_counter_to(table, value),
+                    Ok(value) => self.engine.publish_replicated_counter(table, Some(value)),
                     Err(e) => warn!(
                         "physical applier: the row counter of '{}' does not decode: {}",
                         table, e
                     ),
                 },
-                // DROP TABLE deleted it; the in-memory counter only moves forward.
-                Ok(None) => {}
+                Ok(None) => self.engine.publish_replicated_counter(table, None),
                 Err(e) => warn!("physical applier: reading the row counter of '{}' failed: {}", table, e),
             }
         }
@@ -2100,6 +2099,7 @@ impl PhysicalApplier {
         let mut targets = tables;
         targets.extend(state.pending.keys().cloned());
         self.rederive_tables(targets.clone(), &targets, state);
+        engine.publish_replicated_counters()?;
 
         // The snapshot map as a fresh open builds it from the records, and
         // everything raised from it. Every record is ingested, and every

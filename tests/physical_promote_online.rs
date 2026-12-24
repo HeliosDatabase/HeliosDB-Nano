@@ -813,6 +813,31 @@ async fn the_exact_forms_proxy_sends_are_answered() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wait_false_answers_at_once_and_the_promotion_completes() {
     let c = promotable(10, ARCHIVE, Vec::new()).await;
+    // A table with a restarted numbering that the standby has applied, renamed away for a
+    // new one: the promoted server must number the new one's rows past those it has.
+    let p = connect(c.pair.pg_p).await;
+    for sql in [
+        "CREATE TABLE r (id SERIAL PRIMARY KEY, v TEXT)",
+        "INSERT INTO r (v) SELECT 'old' FROM generate_series(1, 50)",
+        "TRUNCATE r RESTART IDENTITY",
+        "INSERT INTO r (v) VALUES ('restarted')",
+    ] {
+        p.batch_execute(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    assert_eq!(insert(&p, 11..=11, "after the restart").await, 0);
+    let rows: Vec<i32> = (1..=11).collect();
+    assert_eq!(
+        settle(c.pair.pg_s, &rows, Duration::from_secs(60)).await,
+        Ok(rows.clone())
+    );
+    for sql in [
+        "ALTER TABLE r RENAME TO r_old",
+        "CREATE TABLE r (id SERIAL PRIMARY KEY, v TEXT)",
+        "INSERT INTO r (v) VALUES ('1'), ('2'), ('3')",
+    ] {
+        p.batch_execute(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    drop(p);
     let s = connect_admin(&c.s_data).await;
     let started = Instant::now();
     let (_, answer) = promote_answer(&s, "SELECT pg_promote(false, 60)").await.unwrap();
@@ -830,7 +855,10 @@ async fn wait_false_answers_at_once_and_the_promotion_completes() {
             .as_deref(),
         Some("2")
     );
-    assert_eq!(ids(&fresh).await, Ok(c.rows.clone()));
+    assert_eq!(ids(&fresh).await, Ok(rows));
+    let sql = "INSERT INTO r (v) VALUES ('promoted')";
+    fresh.batch_execute(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    assert_eq!(value(&fresh, "SELECT count(v) FROM r").await.as_deref(), Some("4"));
     let final_sequence = fenced_final(&c.p_data, &c.primary).await;
     assert_eq!(epoch_record(&c.s_data), (2, true, Some(final_sequence)));
 }
