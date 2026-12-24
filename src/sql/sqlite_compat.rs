@@ -17,8 +17,11 @@
 //! `sqlite_master` is handled as a system view (see `system_views.rs`).
 //! `PRAGMA …` is intercepted at the protocol layer / parser entry.
 
+use crate::sql::sql_scan::{self, TokKind};
 use crate::{Error, Result};
 use regex::Regex;
+use sqlparser::ast::{visit_expressions_mut, Expr, Value as SqlValue, VisitMut};
+use std::ops::ControlFlow;
 use std::sync::OnceLock;
 
 #[allow(clippy::expect_used)]
@@ -34,6 +37,7 @@ fn init_regex(pattern: &str) -> Regex {
 /// the canonical diagnostic.
 pub fn translate(sql: &str) -> Result<String> {
     let s = rewrite_question_placeholders(sql)?;
+    let s = if s.is_ascii() { s } else { spell_names_as_stored(&s) };
     let s = rewrite_autoincrement(&s);
     let s = rewrite_datetime_now(&s);
     Ok(s)
@@ -67,190 +71,150 @@ pub(crate) fn embedded_positional_params_active() -> bool {
     EMBEDDED_POSITIONAL_PARAMS.with(std::cell::Cell::get)
 }
 
-/// Quote-aware replacement of `?` placeholders with PostgreSQL-style
-/// `$1, $2, ...` markers. Preserves `?` inside single-quoted strings,
-/// double-quoted identifiers, dollar-quoted strings, line comments
-/// (`-- ...`) and block comments (`/* ... */`).
+/// Replace `?` placeholders with PostgreSQL-style `$1, $2, ...` markers.
+/// Everything else is copied as it is; a `?` in a literal, a quoted name or a
+/// comment is not a placeholder.
 ///
 /// Errors if the input mixes both `?` and `$N` placeholders, since
 /// the renumbering would otherwise silently corrupt parameter binding.
 pub fn rewrite_question_placeholders(sql: &str) -> Result<String> {
-    let bytes = sql.as_bytes();
+    if !sql.contains('?') {
+        return Ok(sql.to_string());
+    }
+    // When `sql_dialect = 'postgres'` (including PG wire by default unless
+    // an embedded call passes positional params without `$1`), a standalone
+    // `?` is PostgreSQL's jsonb key-existence operator.
     let preserve_bare_question = crate::sql::params::sql_dialect_is_postgres() && !embedded_positional_params_active();
+    let bytes = sql.as_bytes();
+    let toks = sql_scan::tokens(sql);
     let mut out = String::with_capacity(sql.len() + 8);
-    let mut i = 0_usize;
+    let mut copied = 0_usize;
     let mut next_idx = 1_usize;
     let mut saw_dollar_n = false;
-    let mut saw_question = false;
 
-    while i < bytes.len() {
-        let c = bytes[i];
-
-        // -- line comment
-        if c == b'-' && bytes.get(i + 1) == Some(&b'-') {
-            while i < bytes.len() && bytes[i] != b'\n' {
-                out.push(bytes[i] as char);
-                i += 1;
-            }
+    for (at, tok) in toks.iter().enumerate() {
+        // $N (PG positional placeholder)
+        if tok.is_punct(sql, '$')
+            && toks
+                .get(at + 1)
+                .is_some_and(|next| next.start == tok.end && next.kind == TokKind::Number)
+        {
+            saw_dollar_n = true;
             continue;
         }
-
-        // /* block comment */
-        if c == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            out.push('/');
-            out.push('*');
-            i += 2;
-            while i + 1 < bytes.len() && !(bytes[i] == b'*' && bytes[i + 1] == b'/') {
-                out.push(bytes[i] as char);
-                i += 1;
-            }
-            if i + 1 < bytes.len() {
-                out.push('*');
-                out.push('/');
-                i += 2;
-            }
+        if !tok.is_punct(sql, '?') {
             continue;
         }
-
-        // 'single-quoted string' (with '' escape)
-        if c == b'\'' {
-            out.push('\'');
-            i += 1;
-            while i < bytes.len() {
-                let cc = bytes[i];
-                if cc == b'\'' {
-                    out.push('\'');
-                    i += 1;
-                    if bytes.get(i) == Some(&b'\'') {
-                        out.push('\'');
-                        i += 1;
-                        continue;
-                    }
-                    break;
-                }
-                out.push(cc as char);
-                i += 1;
-            }
-            continue;
-        }
-
-        // "double-quoted identifier"
-        if c == b'"' {
-            out.push('"');
-            i += 1;
-            while i < bytes.len() {
-                let cc = bytes[i];
-                out.push(cc as char);
-                i += 1;
-                if cc == b'"' {
-                    break;
-                }
-            }
-            continue;
-        }
-
-        // $tag$ ... $tag$ dollar-quoted string OR $N positional placeholder
-        if c == b'$' {
-            let tag_start = i + 1;
-            let mut tag_end = tag_start;
-            while tag_end < bytes.len() && (bytes[tag_end].is_ascii_alphanumeric() || bytes[tag_end] == b'_') {
-                tag_end += 1;
-            }
-
-            // Empty tag ($$ … $$) or tag followed by another `$` → dollar-quoted string
-            if bytes.get(tag_end) == Some(&b'$') {
-                let tag = &bytes[tag_start..tag_end];
-                let close_total = (tag_end - tag_start) + 2; // `$tag$`
-                let mut j = tag_end + 1;
-                let mut closed_at: Option<usize> = None;
-                while j < bytes.len() {
-                    if bytes[j] == b'$'
-                        && j + 1 + tag.len() <= bytes.len()
-                        && &bytes[j + 1..j + 1 + tag.len()] == tag
-                        && bytes.get(j + 1 + tag.len()) == Some(&b'$')
-                    {
-                        closed_at = Some(j + close_total);
-                        break;
-                    }
-                    j += 1;
-                }
-                if let Some(close) = closed_at {
-                    out.push_str(&sql[i..close]);
-                    i = close;
-                    continue;
-                }
-            }
-
-            // $N (PG positional placeholder)
-            if tag_end > tag_start && bytes[tag_start..tag_end].iter().all(|b| b.is_ascii_digit()) {
-                saw_dollar_n = true;
-            }
-            out.push_str(&sql[i..tag_end]);
-            i = tag_end;
-            continue;
-        }
-
-        // ? positional placeholder.
-        //
         // `?|` and `?&` are PostgreSQL's jsonb key-existence operators, never
         // placeholders — a `$N` cannot be followed by `|`/`&` in any valid
-        // statement. Rewriting them produced `$1|` / `$1&`, so those operators
-        // could never reach the parser at all. This translate() runs on EVERY
-        // statement, not only SQLite-dialect ones, so the rewrite has to leave
-        // them alone.
+        // statement. `@?`, `?-`, `?#`, `?||` are likewise jsonpath / jsonb
+        // operators and must never be rewritten into `$N`.
         //
         // The bare `?` key-existence operator stays ambiguous with a positional
-        // placeholder and is still rewritten: that ambiguity is real in
-        // PostgreSQL too, and SQLite placeholder compatibility is this
-        // function's whole purpose.
-        //
-        // Workaround for the single-key form: `col ?| ARRAY['key']`, which is
-        // exempted above and means the same thing. (PostgreSQL's own escape
-        // hatch, `jsonb_exists(col, 'key')`, is NOT implemented here — do not
-        // recommend it until it is.)
-        // `?|` and `?&` are PostgreSQL's jsonb key-existence operators, never
-        // placeholders. `@?`, `?-`, `?#`, `?||` are likewise PG jsonpath / jsonb
-        // operators and must never be rewritten into `$N`.
-        // When `sql_dialect = 'postgres'` (including PG wire by default unless
-        // an embedded call passes positional params without `$1`), preserve
-        // standalone `?` as PostgreSQL's jsonb key-existence operator too.
-        if c == b'?' {
-            let prev = i.checked_sub(1).and_then(|k| bytes.get(k)).copied();
-            let next = bytes.get(i + 1).copied();
-            if prev == Some(b'@') || matches!(next, Some(b'|' | b'&' | b'-' | b'#')) {
-                out.push('?');
-                if matches!(next, Some(b'|' | b'&' | b'-' | b'#')) {
-                    out.push(next.unwrap_or(b'?') as char);
-                    i += 2;
-                } else {
-                    i += 1;
-                }
-                continue;
-            }
-            if preserve_bare_question {
-                out.push('?');
-                i += 1;
-                continue;
-            }
-            saw_question = true;
-            out.push('$');
-            out.push_str(&next_idx.to_string());
-            next_idx += 1;
-            i += 1;
+        // placeholder and is rewritten outside the PostgreSQL dialect: that
+        // ambiguity is real in PostgreSQL too, and SQLite placeholder
+        // compatibility is this function's whole purpose. For the single-key
+        // form use `col ?| ARRAY['key']`, which means the same thing.
+        let prev = tok.start.checked_sub(1).and_then(|k| bytes.get(k)).copied();
+        let next = bytes.get(tok.end).copied();
+        if preserve_bare_question || prev == Some(b'@') || matches!(next, Some(b'|' | b'&' | b'-' | b'#')) {
             continue;
         }
-
-        out.push(c as char);
-        i += 1;
+        out.push_str(sql.get(copied..tok.start).unwrap_or(""));
+        out.push('$');
+        out.push_str(&next_idx.to_string());
+        next_idx += 1;
+        copied = tok.end;
     }
 
-    if saw_question && saw_dollar_n {
+    if next_idx > 1 && saw_dollar_n {
         return Err(Error::sql_parse(
             "Cannot mix `?` and `$N` placeholders in the same statement".to_string(),
         ));
     }
-
+    out.push_str(sql.get(copied..).unwrap_or(""));
     Ok(out)
+}
+
+/// Spell names with characters outside ASCII as the catalog holds them.
+///
+/// The catalog has always stored such a name with each byte of its UTF-8 text
+/// as one character (`año` as `aÃ±o`). Statements must keep that spelling to
+/// find the tables and columns that exist. Literals are values, not names, and
+/// are left as they are. A name that already has the stored spelling keeps it.
+fn spell_names_as_stored(sql: &str) -> String {
+    let mut out = String::with_capacity(sql.len() + 16);
+    let mut copied = 0_usize;
+    for tok in sql_scan::tokens(sql) {
+        match tok.kind {
+            TokKind::Str => {
+                spell_code(sql.get(copied..tok.start).unwrap_or(""), &mut out);
+                out.push_str(tok.text(sql));
+            }
+            TokKind::Quoted => {
+                spell_code(sql.get(copied..tok.start).unwrap_or(""), &mut out);
+                spell_name(tok.text(sql), &mut out);
+            }
+            TokKind::Word | TokKind::Number | TokKind::Punct => continue,
+        }
+        copied = tok.end;
+    }
+    spell_code(sql.get(copied..).unwrap_or(""), &mut out);
+    out
+}
+
+/// Append `code`, a stretch without literals and quoted names, to `out`: each
+/// run of letters, digits, `_`, `$` and characters outside ASCII is a name.
+fn spell_code(code: &str, out: &mut String) {
+    let in_name = |c: char| c.is_ascii_alphanumeric() || c == '_' || c == '$' || !c.is_ascii();
+    let mut rest = code;
+    while !rest.is_empty() {
+        let name_end = rest.find(|c: char| !in_name(c)).unwrap_or(rest.len());
+        let (name, after) = rest.split_at(name_end);
+        spell_name(name, out);
+        let next_name = after.find(in_name).unwrap_or(after.len());
+        let (between, after) = after.split_at(next_name);
+        out.push_str(between);
+        rest = after;
+    }
+}
+
+fn spell_name(name: &str, out: &mut String) {
+    if name.is_ascii() || narrowed(name).is_some() {
+        out.push_str(name);
+    } else {
+        out.extend(name.bytes().map(char::from));
+    }
+}
+
+/// The text whose UTF-8 bytes are the characters of `text` (`año` for `aÃ±o`),
+/// or `None` when `text` is not of that kind.
+fn narrowed(text: &str) -> Option<String> {
+    if text.is_ascii() {
+        return None;
+    }
+    let bytes: Option<Vec<u8>> = text.chars().map(|c| u8::try_from(c).ok()).collect();
+    String::from_utf8(bytes?).ok()
+}
+
+/// Give the literals of an expression that was stored as text their characters
+/// back. Up to version 5.5.0 a literal with characters outside ASCII was
+/// stored with each byte of its UTF-8 text as one character. Index predicates,
+/// index keys and CHECK constraints of that time still are.
+pub fn repair_stored_literals<V: VisitMut>(node: &mut V) {
+    let _ = visit_expressions_mut(node, |expr: &mut Expr| {
+        let text = match expr {
+            Expr::Value(SqlValue::SingleQuotedString(text)) => Some(text),
+            Expr::Value(SqlValue::DollarQuotedString(quoted)) => Some(&mut quoted.value),
+            _ => None,
+        };
+        if let Some(text) = text {
+            if let Some(repaired) = narrowed(text) {
+                *text = repaired;
+            }
+        }
+        ControlFlow::<()>::Continue(())
+    });
 }
 
 /// `INTEGER PRIMARY KEY AUTOINCREMENT` → `BIGSERIAL PRIMARY KEY`.
@@ -259,8 +223,8 @@ pub fn rewrite_question_placeholders(sql: &str) -> Result<String> {
 /// PK. Map it to PostgreSQL's `BIGSERIAL`. Other AUTOINCREMENT forms (e.g.
 /// MySQL `AUTO_INCREMENT`) are handled separately in the MySQL translator.
 fn rewrite_autoincrement(sql: &str) -> String {
-    // A column clause: only CREATE / ALTER statements, and never inside a quoted
-    // region (`SELECT 'x INTEGER PRIMARY KEY AUTOINCREMENT y'` is data).
+    // A column clause: only CREATE / ALTER statements, and only in their code
+    // (`SELECT 'x INTEGER PRIMARY KEY AUTOINCREMENT y'` is data).
     let head = sql.trim_start();
     let first: String = head.chars().take_while(char::is_ascii_alphabetic).collect();
     if !(first.eq_ignore_ascii_case("CREATE") || first.eq_ignore_ascii_case("ALTER")) {
@@ -268,28 +232,10 @@ fn rewrite_autoincrement(sql: &str) -> String {
     }
     static RE: OnceLock<Regex> = OnceLock::new();
     let re = RE.get_or_init(|| init_regex(r"(?i)\b(?:INTEGER|INT|BIGINT)\s+PRIMARY\s+KEY\s+AUTOINCREMENT\b"));
-    let mut out = String::with_capacity(sql.len());
-    let mut segment = String::new();
-    let mut quote: Option<char> = None;
-    for ch in sql.chars() {
-        match quote {
-            Some(q) => {
-                out.push(ch);
-                if ch == q {
-                    quote = None;
-                }
-            }
-            None if ch == '\'' || ch == '"' => {
-                out.push_str(&re.replace_all(&segment, "BIGSERIAL PRIMARY KEY"));
-                segment.clear();
-                out.push(ch);
-                quote = Some(ch);
-            }
-            None => segment.push(ch),
-        }
+    if !re.is_match(sql) {
+        return sql.to_string();
     }
-    out.push_str(&re.replace_all(&segment, "BIGSERIAL PRIMARY KEY"));
-    out
+    sql_scan::rewrite_code(sql, |code| re.replace_all(code, "BIGSERIAL PRIMARY KEY").into_owned())
 }
 
 /// `DATETIME('now')` and `DATETIME('now', '+/-N unit')` → `CURRENT_TIMESTAMP` expressions.
@@ -298,7 +244,25 @@ fn rewrite_datetime_now(sql: &str) -> String {
     let re = RE.get_or_init(|| {
         init_regex(r"(?i)\bDATETIME\s*\(\s*'now'\s*(?:,\s*'([+-]?\d+)\s+(seconds?|minutes?|hours?|days?)'\s*)?\)")
     });
+    if !re.is_match(sql) {
+        return sql.to_string();
+    }
+    // The call itself holds a literal, so what must not be touched is a match
+    // that starts inside one.
+    let quoted: Vec<(usize, usize)> = sql_scan::tokens(sql)
+        .iter()
+        .filter(|tok| matches!(tok.kind, TokKind::Str | TokKind::Quoted))
+        .map(|tok| (tok.start, tok.end))
+        .collect();
     re.replace_all(sql, |caps: &regex::Captures<'_>| {
+        if let Some(call) = caps.get(0) {
+            if quoted
+                .iter()
+                .any(|&(from, to)| from <= call.start() && call.start() < to)
+            {
+                return call.as_str().to_string();
+            }
+        }
         match (caps.get(1), caps.get(2)) {
             (Some(num_m), Some(unit_m)) => {
                 let raw_n = num_m.as_str();
@@ -609,6 +573,38 @@ mod tests {
     }
 
     #[test]
+    fn question_placeholders_leave_every_character_alone() {
+        let sql = "SELECT E'é\\'?', 'é ? ''', \"é?\", $x$é ?$x$ /* é ? */ WHERE é = ?";
+        assert_eq!(
+            rewrite_question_placeholders(sql).unwrap(),
+            format!("{}$1", sql.strip_suffix('?').unwrap())
+        );
+        let sql = "SELECT E'é\\'', 'é', $x$é$x$";
+        assert_eq!(translate(sql).unwrap(), sql);
+    }
+
+    #[test]
+    fn names_keep_the_spelling_the_catalog_has() {
+        // `ñ` is the bytes C3 B1.
+        assert_eq!(
+            translate("SELECT año, \"ñ\", 'año' FROM t").unwrap(),
+            "SELECT aÃ±o, \"Ã±\", 'año' FROM t"
+        );
+        // A name read back from the catalog is found again.
+        assert_eq!(translate("SELECT aÃ±o, \"Ã±\"").unwrap(), "SELECT aÃ±o, \"Ã±\"");
+    }
+
+    #[test]
+    fn stored_literals_get_their_characters_back() {
+        let mut parser = sqlparser::parser::Parser::new(&crate::sql::pg_dialect::PgDialect)
+            .try_with_sql("a = 'aÃ±o' OR a = 'año' OR a = 'plain' OR a = '日本'")
+            .unwrap();
+        let mut expr = parser.parse_expr().unwrap();
+        repair_stored_literals(&mut expr);
+        assert_eq!(expr.to_string(), "a = 'año' OR a = 'año' OR a = 'plain' OR a = '日本'");
+    }
+
+    #[test]
     fn question_placeholder_mixed_rejected() {
         let err = rewrite_question_placeholders("SELECT $1, ?").unwrap_err();
         let msg = format!("{err}");
@@ -634,6 +630,17 @@ mod tests {
             translate(sql).unwrap(),
             "INSERT OR REPLACE INTO files (path, mtime) VALUES ($1, $2)"
         );
+    }
+
+    #[test]
+    fn sqlite_spellings_inside_quoted_text_stay() {
+        for sql in [
+            "CREATE TABLE t (a TEXT DEFAULT E'x\\'INTEGER PRIMARY KEY AUTOINCREMENT')",
+            "CREATE FUNCTION f() RETURNS text LANGUAGE sql AS $$ SELECT 'INTEGER PRIMARY KEY AUTOINCREMENT' $$",
+            "INSERT INTO t VALUES ('use datetime(''now'') here', \"datetime('now')\", $$datetime('now')$$)",
+        ] {
+            assert_eq!(translate(sql).unwrap(), sql);
+        }
     }
 
     #[test]

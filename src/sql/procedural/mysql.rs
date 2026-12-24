@@ -311,9 +311,15 @@ fn normalize_mysql_fragment_with_uvars(fragment: &str, mut user_vars: Option<&mu
                                 i += 2;
                                 continue;
                             }
-                            Some(other) => {
-                                out.push(char::from(other));
-                                i += 2;
+                            // `\x` is `x` for every other character.
+                            Some(_) => {
+                                i += 1;
+                                if let Some(ch) = fragment.get(i..).and_then(|s| s.chars().next()) {
+                                    out.push(ch);
+                                    i += ch.len_utf8();
+                                } else {
+                                    i += 1;
+                                }
                                 continue;
                             }
                             None => {

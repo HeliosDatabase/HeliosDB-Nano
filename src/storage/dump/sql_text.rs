@@ -151,12 +151,8 @@ pub fn quote_constraint_name(name: &str) -> String {
 
 /// True when `s` needs the `E'…'` escape form to stay on one line.
 fn needs_escape_string(s: &str) -> bool {
-    // Plain `'…'` for everything else — including non-ASCII text, which the
-    // `E'…'` path does NOT carry intact (the escape processor works on bytes
-    // and Latin-1-expands multi-byte characters). The plain form round-trips
-    // `日本語 café 🎉`; the residual mojibake-shaped input (`Ã©`) that the
-    // planner's `repair_sqlparser_string` heuristic rewrites is a filed,
-    // pre-existing planner issue, not something the exporter can route around.
+    // Plain `'…'` for everything else, non-ASCII text (`日本語 café 🎉`)
+    // included. Versions up to 5.5.0 read such text right in this form only.
     s.chars().any(|c| matches!(c, '\\' | '\n' | '\r' | '\t'))
 }
 

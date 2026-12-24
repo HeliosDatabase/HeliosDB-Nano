@@ -354,7 +354,13 @@ pub(crate) fn normalize_select_literals(sql: &str) -> Option<(String, Vec<Value>
             break;
         }
 
-        // Default: copy this byte through. (ASCII operators, commas, spaces.)
+        // A name with characters outside ASCII: the word reader above takes
+        // ASCII letters only and would split it. Leave it to the parser.
+        if !b.is_ascii() {
+            return None;
+        }
+
+        // Default: copy this byte through. (Operators, commas, spaces.)
         out.push(b as char);
         i += 1;
     }
@@ -629,6 +635,14 @@ mod tests {
         let (s, p) = norm("SELECT x FROM t WHERE name = 'O''Brien'").unwrap();
         assert_eq!(s, "SELECT x FROM t WHERE name = $1");
         assert_eq!(p, vec![Value::String("O'Brien".to_string())]);
+    }
+
+    #[test]
+    fn a_name_outside_ascii_is_left_to_the_parser() {
+        assert_eq!(norm("SELECT x FROM t WHERE ñ2 = 1"), None);
+        let (s, p) = norm("SELECT x FROM t WHERE \"ñ2\" = 'ñ'").unwrap();
+        assert_eq!(s, "SELECT x FROM t WHERE \"ñ2\" = $1");
+        assert_eq!(p, vec![Value::String("ñ".to_string())]);
     }
 
     #[test]

@@ -1115,3 +1115,135 @@ async fn pg_wire_fetch_first_and_refused_clauses() {
     let got: Vec<i32> = rows.iter().map(|r| r.get(0)).collect();
     assert_eq!(got, vec![10, 20, 30, 40]);
 }
+
+// ---------------------------------------------------------------------------
+// 8. Text in a literal is data, whatever it looks like
+// ---------------------------------------------------------------------------
+
+/// Literals and the text each one is.
+const TEXTS: [(&str, &str); 10] = [
+    ("'please select from the menu'", "please select from the menu"),
+    ("'function is SECURITY DEFINER now'", "function is SECURITY DEFINER now"),
+    ("E'José\\'s'", "José's"),
+    ("'José 日本 🎉'", "José 日本 🎉"),
+    // The characters of a text that was read with a wrong encoding elsewhere.
+    ("'Ã©'", "Ã©"),
+    ("$$a DECIMAL and b IS JSON$$", "a DECIMAL and b IS JSON"),
+    ("$q$select from é$q$", "select from é"),
+    (
+        "'CREATE INDEX i ON t USING btree (a)'",
+        "CREATE INDEX i ON t USING btree (a)",
+    ),
+    (
+        "'CREATE SEQUENCE s START 5 INCREMENT 2;'",
+        "CREATE SEQUENCE s START 5 INCREMENT 2;",
+    ),
+    (
+        "'id INT GENERATED ALWAYS AS IDENTITY (START 5)'",
+        "id INT GENERATED ALWAYS AS IDENTITY (START 5)",
+    ),
+];
+
+/// One INSERT of all [`TEXTS`] into `s (id, t)`, numbered from 0.
+fn insert_all_texts() -> String {
+    let rows: Vec<String> = TEXTS
+        .iter()
+        .enumerate()
+        .map(|(id, (literal, _))| format!("({id}, {literal})"))
+        .collect();
+    format!("INSERT INTO s VALUES {}", rows.join(", "))
+}
+
+/// Statements that define objects with such texts in them.
+const TEXT_OBJECTS: [&str; 5] = [
+    "CREATE TABLE d (id INT, a TEXT DEFAULT 'a STORAGE COLUMNAR b', b TEXT DEFAULT E'select from é')",
+    "INSERT INTO d (id) VALUES (1)",
+    "CREATE FUNCTION menu() RETURNS TEXT LANGUAGE sql AS $$ SELECT 'please select from the menu, é' $$",
+    // A query without columns still works in a function's body.
+    "CREATE FUNCTION any_d() RETURNS BOOLEAN LANGUAGE sql AS $$ SELECT EXISTS (SELECT FROM d WHERE id = 1) $$",
+    "CREATE TABLE \"señal\" (id INT, año INT)",
+];
+
+#[test]
+fn text_in_a_literal_is_not_changed_embedded() {
+    let text = |rows: &[Tuple], column: usize| -> Vec<String> {
+        rows.iter()
+            .map(|row| match row.get(column).unwrap() {
+                Value::String(s) => s.clone(),
+                other => panic!("a text expected, got {other:?}"),
+            })
+            .collect()
+    };
+    let want: Vec<&str> = TEXTS.iter().map(|(_, want)| *want).collect();
+
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    db.execute("CREATE TABLE s (id INT, t TEXT)").unwrap();
+    db.execute(&insert_all_texts()).unwrap();
+    assert_eq!(text(&db.query("SELECT t FROM s ORDER BY id", &[]).unwrap(), 0), want);
+    db.execute("DELETE FROM s").unwrap();
+    for (id, (literal, _)) in TEXTS.iter().enumerate() {
+        db.execute_params(&format!("INSERT INTO s VALUES ({id}, {literal})"), &[])
+            .unwrap_or_else(|e| panic!("{literal}: {e}"));
+    }
+    assert_eq!(text(&db.query("SELECT t FROM s ORDER BY id", &[]).unwrap(), 0), want);
+    for (id, (literal, want)) in TEXTS.iter().enumerate() {
+        let rows = db.query(&format!("SELECT {literal}"), &[]).unwrap();
+        assert_eq!(text(&rows, 0), vec![*want], "SELECT {literal}");
+        let rows = db.query(&format!("SELECT id FROM s WHERE t = {literal}"), &[]).unwrap();
+        assert_eq!(ints(&rows), vec![id as i64], "WHERE t = {literal}");
+    }
+
+    for sql in TEXT_OBJECTS {
+        db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let rows = db.query("SELECT a, b, menu() FROM d", &[]).unwrap();
+    assert_eq!(text(&rows, 0), vec!["a STORAGE COLUMNAR b"]);
+    assert_eq!(text(&rows, 1), vec!["select from é"]);
+    assert_eq!(text(&rows, 2), vec!["please select from the menu, é"]);
+    let rows = db.query("SELECT any_d()", &[]).unwrap();
+    assert_eq!(rows[0].get(0).unwrap(), &Value::Boolean(true));
+    // A name with such letters is found in every spelling of it.
+    db.execute("INSERT INTO señal (id, año) VALUES (1, 2026)").unwrap();
+    let rows = db
+        .query("SELECT \"año\" FROM \"señal\" WHERE año > 2000 AND 'año' = 'año'", &[])
+        .unwrap();
+    assert_eq!(ints(&rows), vec![2026]);
+}
+
+#[tokio::test]
+async fn pg_wire_text_in_a_literal_is_not_changed() {
+    let client = pg_connect().await;
+    let want: Vec<&str> = TEXTS.iter().map(|(_, want)| *want).collect();
+    client.batch_execute("CREATE TABLE s (id INT, t TEXT)").await.unwrap();
+    // The simple protocol, then the extended one.
+    for extended in [false, true] {
+        client.batch_execute("DELETE FROM s").await.unwrap();
+        if extended {
+            client.execute(&insert_all_texts(), &[]).await.unwrap();
+        } else {
+            client.batch_execute(&insert_all_texts()).await.unwrap();
+        }
+        let rows = client.query("SELECT t FROM s ORDER BY id", &[]).await.unwrap();
+        let got: Vec<String> = rows.iter().map(|r| r.get(0)).collect();
+        assert_eq!(got, want, "extended: {extended}");
+    }
+
+    for sql in TEXT_OBJECTS {
+        client.batch_execute(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let row = client
+        .query_one("SELECT a, b, menu(), any_d() FROM d", &[])
+        .await
+        .unwrap();
+    assert_eq!(row.get::<_, String>(0), "a STORAGE COLUMNAR b");
+    assert_eq!(row.get::<_, String>(1), "select from é");
+    assert_eq!(row.get::<_, String>(2), "please select from the menu, é");
+    assert!(row.get::<_, bool>(3));
+    // The shorthand itself still works, also with a comment in it.
+    for sql in [
+        "SELECT id FROM d WHERE EXISTS (SELECT FROM s)",
+        "SELECT id FROM d WHERE EXISTS (SELECT /* nothing */ FROM s)",
+    ] {
+        assert_eq!(client.query(sql, &[]).await.unwrap().len(), 1, "{sql}");
+    }
+}

@@ -374,7 +374,7 @@ fn parse_expr(sql: &str) -> Result<sqlparser::ast::Expr> {
     let dialect = crate::sql::pg_dialect::PgDialect;
     let mut parser = crate::sql::stmt_depth::parser(&dialect, sql)
         .map_err(|e| Error::query_execution(format!("index expression '{sql}' does not parse: {e}")))?;
-    let expr = parser
+    let mut expr = parser
         .parse_expr()
         .map_err(|e| Error::query_execution(format!("index expression '{sql}' does not parse: {e}")))?;
     if parser.peek_token().token != sqlparser::tokenizer::Token::EOF {
@@ -382,6 +382,7 @@ fn parse_expr(sql: &str) -> Result<sqlparser::ast::Expr> {
             "index expression '{sql}' does not parse: unexpected text after the expression"
         )));
     }
+    crate::sql::sqlite_compat::repair_stored_literals(&mut expr);
     Ok(expr)
 }
 
@@ -390,7 +391,7 @@ fn parse_key_list(sql: &str) -> Result<Vec<sqlparser::ast::Expr>> {
     let dialect = crate::sql::pg_dialect::PgDialect;
     let mut parser = crate::sql::stmt_depth::parser(&dialect, sql)
         .map_err(|e| Error::query_execution(format!("index key '{sql}' does not parse: {e}")))?;
-    let exprs = parser
+    let mut exprs = parser
         .parse_comma_separated(|parser| parser.parse_expr())
         .map_err(|e| Error::query_execution(format!("index key '{sql}' does not parse: {e}")))?;
     if parser.peek_token().token != sqlparser::tokenizer::Token::EOF {
@@ -398,6 +399,7 @@ fn parse_key_list(sql: &str) -> Result<Vec<sqlparser::ast::Expr>> {
             "index key '{sql}' does not parse: unexpected text after the key"
         )));
     }
+    crate::sql::sqlite_compat::repair_stored_literals(&mut exprs);
     Ok(exprs)
 }
 

@@ -1,6 +1,7 @@
 //! SQL parser using sqlparser-rs
 
 use super::pg_dialect::PgDialect;
+use super::sql_scan;
 use crate::{ColumnStorageMode, Error, Result};
 use sqlparser::ast::Statement;
 use sqlparser::parser::Parser as SqlParser;
@@ -462,37 +463,17 @@ impl Parser {
         }
     }
 
-    /// Parse a SQL statement
-    pub fn parse(&self, sql: &str) -> Result<Vec<Statement>> {
-        // Strip SQL comments first
-        let sql_no_comments = Self::strip_sql_comments(sql);
-
-        // If the result is only whitespace (comment-only line), return empty vec
-        if sql_no_comments.trim().is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Wire Pipe SQL (`|>`, FROM-first) across all frontends (`EmbeddedDatabase`, PG wire,
-        // MySQL wire, REST). Fast byte check skips allocation for standard queries.
-        let sql_pipe_expanded = Self::preprocess_pipe_sql_if_needed(&sql_no_comments)?;
-
-        // SQLite-compat preprocessing: ?-placeholders, INSERT OR REPLACE/IGNORE,
-        // INTEGER PRIMARY KEY AUTOINCREMENT, DATETIME('now'). Runs before any
-        // other rewrite so downstream stages see canonical PostgreSQL syntax.
-        // Trigger statements the grammar cannot take as written (literal
-        // EXECUTE FUNCTION arguments, inline bodies, ALTER TRIGGER): see
-        // `trigger_syntax`. First, so no later rewrite reads a trigger body.
-        let sql_triggers = crate::sql::trigger_syntax::preprocess(&sql_pipe_expanded)?;
-        let sql_compat = crate::sql::sqlite_compat::translate(&sql_triggers)?;
-        let sql_pg_norm = crate::sql::pg_frontend::lexer_norm::normalize_pg_tokens(&sql_compat);
-
+    /// The rewrites of a statement that come first: `USER` to `ROLE`, time
+    /// travel clauses, `DECIMAL`, `UNLOGGED`, row lock clauses and `IS JSON`.
+    /// `code` is the statement as [`sql_scan::rewrite_code`] shows it.
+    fn rewrite_statement_head(&self, code: &str) -> String {
         // HC4: `CREATE/ALTER/DROP USER` → `CREATE/ALTER/DROP ROLE`. sqlparser
         // 0.53 has no USER grammar in its CREATE/ALTER/DROP dispatch at all, so
         // the standard PostgreSQL spelling died at the parse stage
         // ("Expected: an object type after CREATE, found: USER") before the
         // planner ever saw it. PostgreSQL defines CREATE USER as CREATE ROLE …
         // LOGIN, which is exactly what this produces.
-        let sql_compat = Self::preprocess_user_to_role(sql_pg_norm.into_owned());
+        let sql_compat = Self::preprocess_user_to_role(code.to_string());
 
         // Preprocess to remove time-travel syntax for parsing
         let mut processed_sql = self.preprocess_time_travel_sql(&sql_compat);
@@ -516,30 +497,15 @@ impl Parser {
         // Oracle->HeliosDB migrate emitting `CHECK (mfa IS JSON)` otherwise
         // fails to parse before the planner is ever reached.
         processed_sql = Self::preprocess_is_json(&processed_sql);
-        if let std::borrow::Cow::Owned(rewritten) = super::json_sql_std::preprocess_sql_json_std(&processed_sql) {
-            processed_sql = rewritten;
-        }
+        processed_sql
+    }
 
-        // Preprocess: strip a trailing comma sitting immediately before the
-        // closing `)` of a CREATE TABLE column/constraint list. a2h's
-        // Oracle->HeliosDB export emits `... , PRIMARY KEY (id), )`; sqlparser
-        // 0.53 (like PostgreSQL) rejects the dangling comma. Scoped to CREATE
-        // TABLE and quote-aware so string literals / multi-row VALUES are safe.
-        processed_sql = Self::preprocess_strip_trailing_commas(&processed_sql);
-
-        // Preprocess SHOW CREATE PROCEDURE/FUNCTION, SHOW PROCEDURE/FUNCTION STATUS,
-        // CREATE/ALTER/DROP EVENT refusal, and LATERAL fn(...) WITH ORDINALITY.
-        if let std::borrow::Cow::Owned(rewritten) = super::procedural::routine_ddl::preprocess_sql(&processed_sql)? {
-            processed_sql = rewritten;
-        }
-
-        // SECURITY DEFINER on ALTER FUNCTION/PROCEDURE remains refused; CREATE
-        // FUNCTION/PROCEDURE handles SECURITY DEFINER via RoutineMeta.
-        if crate::starts_with_icase(processed_sql.trim_start(), "ALTER") {
-            crate::privileges::statement::refuse_security_definer(&processed_sql)?;
-        }
+    /// The rewrites of clauses the grammar does not have, and the index method
+    /// of a `CREATE INDEX ... USING`, which is taken out of the text. `code` is
+    /// the statement as [`sql_scan::rewrite_code`] shows it.
+    fn rewrite_statement_clauses(code: &str) -> (String, Option<String>) {
         // Preprocess to remove SECURITY INVOKER / DEFINER (not supported by sqlparser)
-        processed_sql = Self::preprocess_remove_security_clause(&processed_sql);
+        let mut processed_sql = Self::preprocess_remove_security_clause(code);
 
         // Preprocess to remove STORAGE clauses from column definitions (not supported by sqlparser)
         processed_sql = Self::preprocess_remove_storage_clauses(&processed_sql);
@@ -613,6 +579,69 @@ impl Parser {
                 processed_sql = rewritten;
             }
         }
+        (processed_sql, index_type_override)
+    }
+
+    /// Parse a SQL statement
+    pub fn parse(&self, sql: &str) -> Result<Vec<Statement>> {
+        // Strip SQL comments first
+        let sql_no_comments = Self::strip_sql_comments(sql);
+
+        // If the result is only whitespace (comment-only line), return empty vec
+        if sql_no_comments.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Wire Pipe SQL (`|>`, FROM-first) across all frontends (`EmbeddedDatabase`, PG wire,
+        // MySQL wire, REST). Fast byte check skips allocation for standard queries.
+        let sql_pipe_expanded = Self::preprocess_pipe_sql_if_needed(&sql_no_comments)?;
+
+        // SQLite-compat preprocessing: ?-placeholders, INSERT OR REPLACE/IGNORE,
+        // INTEGER PRIMARY KEY AUTOINCREMENT, DATETIME('now'). Runs before any
+        // other rewrite so downstream stages see canonical PostgreSQL syntax.
+        // Trigger statements the grammar cannot take as written (literal
+        // EXECUTE FUNCTION arguments, inline bodies, ALTER TRIGGER): see
+        // `trigger_syntax`. First, so no later rewrite reads a trigger body.
+        let sql_triggers = crate::sql::trigger_syntax::preprocess(&sql_pipe_expanded)?;
+        // `SELECT FROM t` (no columns). A function's body reaches this point
+        // when it runs, statement by statement.
+        let sql_projected = sql_scan::fill_empty_projection(&sql_triggers);
+        let sql_compat = crate::sql::sqlite_compat::translate(&sql_projected)?;
+        let sql_pg_norm = crate::sql::pg_frontend::lexer_norm::normalize_pg_tokens(&sql_compat);
+
+        // The rewrites below edit text. `rewrite_code` keeps what literals and
+        // quoted names hold out of their sight, so none of them can change data.
+        let mut processed_sql = sql_scan::rewrite_code(&sql_pg_norm, |code| self.rewrite_statement_head(code));
+        if let std::borrow::Cow::Owned(rewritten) = super::json_sql_std::preprocess_sql_json_std(&processed_sql) {
+            processed_sql = rewritten;
+        }
+
+        // Preprocess: strip a trailing comma sitting immediately before the
+        // closing `)` of a CREATE TABLE column/constraint list. a2h's
+        // Oracle->HeliosDB export emits `... , PRIMARY KEY (id), )`; sqlparser
+        // 0.53 (like PostgreSQL) rejects the dangling comma. Scoped to CREATE
+        // TABLE.
+        if crate::starts_with_icase(processed_sql.trim_start(), "CREATE TABLE") {
+            processed_sql = sql_scan::rewrite_code(&processed_sql, Self::preprocess_strip_trailing_commas);
+        }
+
+        // Preprocess SHOW CREATE PROCEDURE/FUNCTION, SHOW PROCEDURE/FUNCTION STATUS,
+        // CREATE/ALTER/DROP EVENT refusal, and LATERAL fn(...) WITH ORDINALITY.
+        if let std::borrow::Cow::Owned(rewritten) = super::procedural::routine_ddl::preprocess_sql(&processed_sql)? {
+            processed_sql = rewritten;
+        }
+
+        // SECURITY DEFINER on ALTER FUNCTION/PROCEDURE remains refused; CREATE
+        // FUNCTION/PROCEDURE handles SECURITY DEFINER via RoutineMeta.
+        if crate::starts_with_icase(processed_sql.trim_start(), "ALTER") {
+            crate::privileges::statement::refuse_security_definer(&processed_sql)?;
+        }
+        let mut index_type_override = None;
+        processed_sql = sql_scan::rewrite_code(&processed_sql, |code| {
+            let (rewritten, index_type) = Self::rewrite_statement_clauses(code);
+            index_type_override = index_type;
+            rewritten
+        });
 
         // `FROM ONLY t` / `JOIN ONLY t`: the grammar reads `ONLY` as the table
         // and `t` as its alias. Take the `ONLY` out and mark the reference, so
@@ -681,19 +710,22 @@ impl Parser {
                         None
                     }
                 };
-                let rewritten = Self::rewrite_partition_syntax(&processed_sql)
+                let rewritten = sql_scan::rewrite_code_if(&processed_sql, Self::rewrite_partition_syntax)
                     .or_else(|| Self::rewrite_delete_returning(&processed_sql))
                     .or_else(|| Self::rewrite_drop_index_on(&processed_sql))
                     .or_else(|| Self::rewrite_replace_into(&processed_sql))
-                    .or_else(|| crate::rls::command::rewrite_force_syntax(&processed_sql))
+                    .or_else(|| sql_scan::rewrite_code_if(&processed_sql, crate::rls::command::rewrite_force_syntax))
                     .or_else(|| crate::rls::command::rewrite_alter_view_owner(&processed_sql))
                     .or_else(|| super::alter_column_plan::rewrite_unparsed_forms(&processed_sql))
                     .or_else(|| crate::generated_columns::rewrite_virtual(&processed_sql))
-                    .or_else(|| super::quantified::rewrite_like_all(&processed_sql))
+                    .or_else(|| sql_scan::rewrite_code_if(&processed_sql, super::quantified::rewrite_like_all))
                     .or_else(|| super::table_func_args::rewrite_colon_assign_named_args(&processed_sql))
                     .or_else(pg_pratt_rewrite)
                     .map(|s| (s, false))
-                    .or_else(|| Self::rewrite_fk_default_referenced_columns(&processed_sql).map(|s| (s, true)));
+                    .or_else(|| {
+                        sql_scan::rewrite_code_if(&processed_sql, Self::rewrite_fk_default_referenced_columns)
+                            .map(|s| (s, true))
+                    });
                 match rewritten {
                     Some((rewritten, injected_fk_sentinel)) => {
                         let mut stmts = super::stmt_depth::parse_sql(&self.dialect, &rewritten)
@@ -2346,10 +2378,10 @@ impl Parser {
         let mut i = 0;
         let mut in_quote = false;
         while i < bytes.len() {
-            let c = bytes[i] as char;
-            if c == '"' {
+            let c = bytes[i];
+            if c == b'"' {
                 in_quote = !in_quote;
-            } else if c.is_whitespace() && !in_quote {
+            } else if c.is_ascii_whitespace() && !in_quote {
                 break;
             }
             i += 1;
@@ -2664,7 +2696,7 @@ impl Parser {
     }
 
     pub fn preprocess_strip_identity_options(sql: &str) -> String {
-        let upper = sql.to_uppercase();
+        let upper = sql.to_ascii_uppercase();
         let bytes = sql.as_bytes();
         let mut result = String::with_capacity(sql.len());
         let mut i = 0;
@@ -2738,7 +2770,7 @@ impl Parser {
     }
 
     pub fn preprocess_remove_storage_clauses(sql: &str) -> String {
-        let upper = sql.to_uppercase();
+        let upper = sql.to_ascii_uppercase();
 
         // Only process CREATE TABLE statements
         if !upper.trim_start().starts_with("CREATE TABLE") {
@@ -2755,7 +2787,7 @@ impl Parser {
             "STORAGE DEFAULT",
         ] {
             loop {
-                let upper_result = result.to_uppercase();
+                let upper_result = result.to_ascii_uppercase();
                 if let Some(pos) = upper_result.find(mode) {
                     // Remove the STORAGE clause and any following whitespace
                     let end_pos = pos + mode.len();
@@ -2803,7 +2835,7 @@ impl Parser {
     /// PostgreSQL supports SECURITY DEFINER and SECURITY INVOKER clauses on functions,
     /// but sqlparser doesn't parse these. We remove them to allow parsing.
     fn preprocess_remove_security_clause(sql: &str) -> String {
-        let upper = sql.to_uppercase();
+        let upper = sql.to_ascii_uppercase();
 
         // Check if SECURITY clause exists
         if !upper.contains("SECURITY DEFINER") && !upper.contains("SECURITY INVOKER") {
@@ -2813,12 +2845,12 @@ impl Parser {
         let mut result = sql.to_string();
 
         // Remove SECURITY DEFINER (case-insensitive)
-        if let Some(pos) = result.to_uppercase().find("SECURITY DEFINER") {
+        if let Some(pos) = result.to_ascii_uppercase().find("SECURITY DEFINER") {
             result = format!("{}{}", &result[..pos].trim_end(), &result[pos + 16..]);
         }
 
         // Remove SECURITY INVOKER (case-insensitive)
-        if let Some(pos) = result.to_uppercase().find("SECURITY INVOKER") {
+        if let Some(pos) = result.to_ascii_uppercase().find("SECURITY INVOKER") {
             result = format!("{}{}", &result[..pos].trim_end(), &result[pos + 16..]);
         }
 
@@ -3036,8 +3068,15 @@ impl Parser {
 
     /// Check if SQL is a CREATE INDEX with USING clause
     pub fn is_create_index_using(sql: &str) -> bool {
-        let upper = sql.trim().to_uppercase();
-        upper.contains("CREATE INDEX") && upper.contains(" USING ")
+        Self::create_index_using_pos(&sql.to_ascii_uppercase()).is_some()
+    }
+
+    /// Where the `USING` of a `CREATE INDEX … USING …` stands in `upper`, the
+    /// upper-cased text: in the same statement, after its `CREATE INDEX`.
+    fn create_index_using_pos(upper: &str) -> Option<usize> {
+        let create = upper.find("CREATE INDEX")?;
+        let statement = upper.get(create..)?.split(';').next()?;
+        statement.find(" USING ").map(|at| create + at + 1)
     }
 
     /// Remove USING clause from CREATE INDEX statement for sqlparser compatibility
@@ -3050,22 +3089,15 @@ impl Parser {
     ///
     /// The index type is stored and can be extracted separately
     pub fn preprocess_create_index_using(sql: &str) -> (String, Option<String>) {
-        let upper = sql.to_uppercase();
-
-        if !upper.contains("USING") {
+        let Some(using_pos) = Self::create_index_using_pos(&sql.to_ascii_uppercase()) else {
             return (sql.to_string(), None);
-        }
-
-        let using_pos = match upper.find("USING") {
-            Some(pos) => pos,
-            None => return (sql.to_string(), None),
         };
 
         let before_using = sql[..using_pos].trim_end();
         let after_using = sql[using_pos + 5..].trim_start(); // Skip "USING"
 
         // Check if there's a parenthesis before USING (SQLite style: ON table(col) USING hnsw)
-        let has_paren_before = before_using.contains('(');
+        let has_paren_before = before_using.rsplit(';').next().unwrap_or("").contains('(');
 
         if has_paren_before {
             // SQLite style: CREATE INDEX idx ON table(col) USING hnsw
@@ -3075,14 +3107,20 @@ impl Parser {
                 .unwrap_or(after_using.len());
             let index_type = after_using[..index_type_end].trim().to_string();
             let remaining = after_using[index_type_end..].trim();
+            // What follows the statement stays.
+            let (tail, next) = remaining.split_once(';').unwrap_or((remaining, ""));
 
-            // Check for WITH clause
-            let cleaned_sql = if remaining.is_empty() || remaining == ";" {
-                format!("{};", before_using)
-            } else if remaining.to_uppercase().starts_with("WITH") {
-                format!("{} {};", before_using, remaining.trim_end_matches(';'))
+            // MySQL's index options change no result and are left out. Every
+            // other clause is the grammar's to read or to refuse.
+            const MYSQL_INDEX_OPTIONS: &[&str] =
+                &["COMMENT", "ALGORITHM", "LOCK", "KEY_BLOCK_SIZE", "VISIBLE", "INVISIBLE"];
+            let left_out = MYSQL_INDEX_OPTIONS
+                .iter()
+                .any(|option| crate::starts_with_icase(tail, option));
+            let cleaned_sql = if tail.is_empty() || left_out {
+                format!("{before_using};{next}")
             } else {
-                format!("{};", before_using)
+                format!("{before_using} {};{next}", tail.trim_end())
             };
 
             (cleaned_sql, Some(index_type))
@@ -5931,6 +5969,44 @@ mod tests {
         for sql in not_branch {
             assert!(!Parser::is_use_branch(sql), "{sql:?} must not be a branch statement");
         }
+    }
+
+    /// The method of `CREATE INDEX … USING …` is taken out of its own statement
+    /// only, and no other clause goes with it.
+    #[test]
+    fn create_index_using_leaves_the_rest_of_the_text() {
+        for (sql, text, method) in [
+            (
+                "CREATE INDEX i ON t(a) USING btree WHERE a > 0",
+                "CREATE INDEX i ON t(a) WHERE a > 0;",
+                "btree",
+            ),
+            (
+                "CREATE INDEX i ON t(a) USING btree; SELECT 1",
+                "CREATE INDEX i ON t(a); SELECT 1",
+                "btree",
+            ),
+            (
+                "CREATE INDEX i ON t(a) USING btree COMMENT 'x'",
+                "CREATE INDEX i ON t(a);",
+                "btree",
+            ),
+            (
+                "CREATE TABLE t (v INT); CREATE INDEX using_i ON t USING hnsw (v)",
+                "CREATE TABLE t (v INT); CREATE INDEX using_i ON t (v);",
+                "hnsw",
+            ),
+        ] {
+            assert!(Parser::is_create_index_using(sql), "{sql}");
+            assert_eq!(
+                Parser::preprocess_create_index_using(sql),
+                (text.to_string(), Some(method.to_string())),
+                "{sql}"
+            );
+        }
+        assert!(!Parser::is_create_index_using(
+            "CREATE INDEX i ON t(a); SELECT 1 FROM t JOIN u USING (a)"
+        ));
     }
 
     #[test]

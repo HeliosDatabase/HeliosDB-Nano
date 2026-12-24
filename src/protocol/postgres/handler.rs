@@ -9088,9 +9088,7 @@ pub(super) fn has_top_level_returning_clause(sql: &str) -> bool {
 /// non-ASCII byte is copied through as the WHOLE character it starts:
 /// the loop used to do `current.push(b as char)` per byte, which
 /// Latin-1-expanded each UTF-8 continuation byte and turned `'café'`
-/// into `'cafÃ©'`. Single-quoted literals happened to survive that —
-/// `Planner::repair_sqlparser_string` re-decodes exactly this mangling —
-/// but identifiers and `E'…'` literals did not.
+/// into `'cafÃ©'`.
 pub(crate) fn pg_split_sql_respecting_quotes(sql: &str) -> Vec<String> {
     let mut statements = Vec::new();
     let mut current = String::new();
@@ -9646,50 +9644,21 @@ fn pg_looks_like_do_block(trimmed: &str) -> bool {
     upper.starts_with("DO $") || upper.starts_with("DO LANGUAGE ")
 }
 
+/// Rewrite PG's `SELECT FROM …` empty-projection shorthand to `SELECT 1 FROM …`
+/// so the SQL parser can read it. drizzle-kit's getColumnsInfoQuery uses the
+/// empty form inside `EXISTS (SELECT FROM pg_attrdef ad WHERE …)`. Only code is
+/// changed: text in a literal, a quoted name, a function body or a comment that
+/// holds these words stays as it is.
+pub(crate) fn pg_rewrite_empty_projection(query: &str) -> String {
+    crate::sql::sql_scan::fill_empty_projection(query).into_owned()
+}
+
 /// Split a DO-block body into its main BEGIN body and the list of
 /// exception names declared in the trailing `EXCEPTION` clause.
 ///
 /// drizzle-kit emits this exact shape and nothing else for the
 /// EXCEPTION case — we don't try to parse the THEN action since
 /// it's always `null` (a no-op).
-/// KanttBan #23 (v3.31.1 phase 2.2): rewrite PG's `SELECT FROM …`
-/// empty-projection shorthand to `SELECT 1 FROM …` so sqlparser-rs
-/// can parse it. drizzle-kit's getColumnsInfoQuery uses the empty
-/// form inside `EXISTS (SELECT FROM pg_attrdef ad WHERE …)` — valid
-/// in PG, rejected by our parser.
-///
-/// Scope: only matches `SELECT` followed by whitespace then `FROM`.
-/// `SELECT *` / `SELECT col` / `SELECT 1` are untouched. Comments and
-/// string literals containing `SELECT FROM` would be falsely rewritten
-/// — that's a known sharp edge but no real driver query has that
-/// shape inside a string. The substitution is idempotent and case-
-/// preserving on the matched tokens.
-pub(crate) fn pg_rewrite_empty_projection(query: &str) -> String {
-    let needle_lower = "select from ";
-    let mut out = String::with_capacity(query.len() + 16);
-    let mut remaining = query;
-    loop {
-        let lower = remaining.to_ascii_lowercase();
-        match lower.find(needle_lower) {
-            None => {
-                out.push_str(remaining);
-                break;
-            }
-            Some(idx) => {
-                let after = idx + needle_lower.len();
-                // Preserve the original case of "SELECT" / "select" / "FROM"
-                // by slicing remaining (the actual text) rather than `lower`.
-                out.push_str(&remaining[..idx]);
-                out.push_str(&remaining[idx..idx + 6]); // "SELECT" / "select"
-                out.push_str(" 1 ");
-                out.push_str(&remaining[idx + 7..after]); // "FROM " / "from "
-                remaining = &remaining[after..];
-            }
-        }
-    }
-    out
-}
-
 fn pg_split_exception(body: &str) -> (&str, Vec<String>) {
     let upper = body.to_ascii_uppercase();
     // KanttBan #14 (v3.30.1 smoke): the previous needle `" EXCEPTION "`

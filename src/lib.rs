@@ -42742,12 +42742,13 @@ impl EmbeddedDatabase {
                 None
             };
 
-            let selection = selection.ok_or_else(|| {
+            let mut selection = selection.ok_or_else(|| {
                 Error::query_execution(format!(
                     "Failed to extract expression from CHECK constraint: {}",
                     expression
                 ))
             })?;
+            sql::sqlite_compat::repair_stored_literals(&mut selection);
 
             // Use the planner to convert the SQL expression to LogicalExpr
             let catalog = self.storage.catalog();

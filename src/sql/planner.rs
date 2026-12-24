@@ -3600,21 +3600,13 @@ impl<'a> Planner<'a> {
 
         let body = match cf.function_body {
             Some(sqlparser::ast::CreateFunctionBody::AsBeforeOptions(expr)) => match expr {
-                sqlparser::ast::Expr::Value(sqlparser::ast::Value::DollarQuotedString(dqs)) => {
-                    Self::repair_sqlparser_string(&dqs.value)
-                }
-                sqlparser::ast::Expr::Value(sqlparser::ast::Value::SingleQuotedString(s)) => {
-                    Self::repair_sqlparser_string(&s)
-                }
+                sqlparser::ast::Expr::Value(sqlparser::ast::Value::DollarQuotedString(dqs)) => dqs.value,
+                sqlparser::ast::Expr::Value(sqlparser::ast::Value::SingleQuotedString(s)) => s,
                 other => format!("{}", other),
             },
             Some(sqlparser::ast::CreateFunctionBody::AsAfterOptions(expr)) => match expr {
-                sqlparser::ast::Expr::Value(sqlparser::ast::Value::DollarQuotedString(dqs)) => {
-                    Self::repair_sqlparser_string(&dqs.value)
-                }
-                sqlparser::ast::Expr::Value(sqlparser::ast::Value::SingleQuotedString(s)) => {
-                    Self::repair_sqlparser_string(&s)
-                }
+                sqlparser::ast::Expr::Value(sqlparser::ast::Value::DollarQuotedString(dqs)) => dqs.value,
+                sqlparser::ast::Expr::Value(sqlparser::ast::Value::SingleQuotedString(s)) => s,
                 other => format!("{}", other),
             },
             Some(sqlparser::ast::CreateFunctionBody::Return(expr)) => format!("RETURN {}", expr),
@@ -6136,12 +6128,8 @@ impl<'a> Planner<'a> {
             // Literal values: use the value representation
             Expr::Value(val) => match val {
                 sqlparser::ast::Value::Number(n, _) => n.clone(),
-                sqlparser::ast::Value::SingleQuotedString(s) => {
-                    format!("'{}'", Self::repair_sqlparser_string(s))
-                }
-                sqlparser::ast::Value::DoubleQuotedString(s) => {
-                    format!("\"{}\"", Self::repair_sqlparser_string(s))
-                }
+                sqlparser::ast::Value::SingleQuotedString(s) => format!("'{s}'"),
+                sqlparser::ast::Value::DoubleQuotedString(s) => format!("\"{s}\""),
                 sqlparser::ast::Value::Boolean(b) => b.to_string(),
                 sqlparser::ast::Value::Null => "NULL".to_string(),
                 _ => "?column?".to_string(),
@@ -7207,7 +7195,7 @@ impl<'a> Planner<'a> {
                 expr: inner, data_type, ..
             } => {
                 let s = match inner.as_ref() {
-                    SqlExpr::Value(SqlValue::SingleQuotedString(s)) => Self::repair_sqlparser_string(s),
+                    SqlExpr::Value(SqlValue::SingleQuotedString(s)) => s.clone(),
                     _ => {
                         return Err(Error::query_execution(format!(
                             "ANY(array): only literal-array cast supported, got {:?}",
@@ -8074,7 +8062,7 @@ impl<'a> Planner<'a> {
                                 }
                             }
                             Expr::Value(sqlparser::ast::Value::SingleQuotedString(s)) => {
-                                literal_elems.push(Value::String(Self::repair_sqlparser_string(s)));
+                                literal_elems.push(Value::String(s.clone()));
                             }
                             Expr::Value(sqlparser::ast::Value::Boolean(b)) => literal_elems.push(Value::Boolean(*b)),
                             Expr::Value(sqlparser::ast::Value::Null) => literal_elems.push(Value::Null),
@@ -8645,29 +8633,9 @@ impl<'a> Planner<'a> {
         }
     }
 
-    /// sqlparser currently returns non-ASCII string literals as UTF-8 bytes
-    /// widened through Latin-1 in some paths (for example `a—b` becomes
-    /// `aâ\u{80}\u{94}b`). Collapse that representation back to UTF-8 when
-    /// it is present, while leaving already-correct Unicode and plain ASCII
-    /// untouched.
-    fn repair_sqlparser_string(s: &str) -> String {
-        let mut bytes = Vec::with_capacity(s.len());
-        for ch in s.chars() {
-            let code = ch as u32;
-            if code > u8::MAX as u32 {
-                return s.to_string();
-            }
-            bytes.push(code as u8);
-        }
-        match String::from_utf8(bytes) {
-            Ok(decoded) if decoded != s => decoded,
-            _ => s.to_string(),
-        }
-    }
-
     fn interval_to_micros(interval: &sqlparser::ast::Interval) -> Result<i64> {
         let value = match interval.value.as_ref() {
-            Expr::Value(sqlparser::ast::Value::SingleQuotedString(s)) => Self::repair_sqlparser_string(s),
+            Expr::Value(sqlparser::ast::Value::SingleQuotedString(s)) => s.clone(),
             Expr::Value(sqlparser::ast::Value::Number(n, _)) => n.clone(),
             other => {
                 return Err(Error::query_execution(format!(
@@ -8786,7 +8754,7 @@ impl<'a> Planner<'a> {
     /// Wrap already-unquoted single-quoted-string content into a `Value`,
     /// exactly as `sql_value_to_value` does. Shared with the query-normalizer.
     pub(crate) fn single_quoted_content_to_value(content: &str) -> Value {
-        Value::String(Self::repair_sqlparser_string(content))
+        Value::String(content.to_string())
     }
 
     fn sql_value_to_value(&self, value: &sqlparser::ast::Value) -> Result<Value> {
@@ -8795,8 +8763,7 @@ impl<'a> Planner<'a> {
             sqlparser::ast::Value::SingleQuotedString(s) => Ok(Self::single_quoted_content_to_value(s)),
             // C-style escaped string `E'...'` and unicode string `U&'...'`.
             // sqlparser has already processed their escape sequences, so the
-            // stored content is the final text — lift it straight to a String
-            // (no `repair_sqlparser_string`, which is for doubled `''` quotes).
+            // stored content is the final text — lift it straight to a String.
             // Needed because psycopg renders bytea parameters as escaped
             // literals (e.g. `E'\\x89504e470001'`), which the CDC replicat's
             // INSERT ... ON CONFLICT upsert emits — previously rejected with
@@ -8808,9 +8775,7 @@ impl<'a> Planner<'a> {
             // content is already safely delimited by the parser, so we
             // just lift it to a plain String value — the tag is
             // discarded.
-            sqlparser::ast::Value::DollarQuotedString(dqs) => {
-                Ok(Value::String(Self::repair_sqlparser_string(&dqs.value)))
-            }
+            sqlparser::ast::Value::DollarQuotedString(dqs) => Ok(Value::String(dqs.value.clone())),
             sqlparser::ast::Value::Boolean(b) => Ok(Value::Boolean(*b)),
             sqlparser::ast::Value::Null => Ok(Value::Null),
             _ => Err(Error::query_execution(format!(

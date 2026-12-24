@@ -636,13 +636,10 @@ fn compile_sql_value(val: &SqlValue) -> Option<ExprNode> {
             }
             parse_number_literal(text).map(ExprNode::Literal)
         }
-        SqlValue::SingleQuotedString(s) => Some(ExprNode::Literal(Value::String(repair_sqlparser_string(s)))),
-        SqlValue::EscapedStringLiteral(s) | SqlValue::UnicodeStringLiteral(s) => {
+        SqlValue::SingleQuotedString(s) | SqlValue::EscapedStringLiteral(s) | SqlValue::UnicodeStringLiteral(s) => {
             Some(ExprNode::Literal(Value::String(s.clone())))
         }
-        SqlValue::DollarQuotedString(dqs) => {
-            Some(ExprNode::Literal(Value::String(repair_sqlparser_string(&dqs.value))))
-        }
+        SqlValue::DollarQuotedString(dqs) => Some(ExprNode::Literal(Value::String(dqs.value.clone()))),
         SqlValue::Placeholder(ph) => {
             let rest = ph.strip_prefix('$')?;
             if rest.is_empty() {
@@ -818,21 +815,6 @@ fn is_valid_ident_name(s: &str) -> bool {
         return false;
     };
     (first.is_alphabetic() || first == '_') && chars.all(|c| c.is_alphanumeric() || c == '_')
-}
-
-fn repair_sqlparser_string(s: &str) -> String {
-    let mut bytes = Vec::with_capacity(s.len());
-    for ch in s.chars() {
-        let code = ch as u32;
-        if code > u32::from(u8::MAX) {
-            return s.to_string();
-        }
-        bytes.push(code as u8);
-    }
-    match String::from_utf8(bytes) {
-        Ok(decoded) if decoded != s => decoded,
-        _ => s.to_string(),
-    }
 }
 
 enum EvalErr<'a> {

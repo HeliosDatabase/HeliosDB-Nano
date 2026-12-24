@@ -6,6 +6,10 @@
 //! comments. The statements whose grammar the SQL parser does not have
 //! (`MERGE … DO NOTHING … RETURNING`, `DECLARE … CURSOR`, `FETCH`, `MOVE`)
 //! are split with it, so a keyword inside a literal is never taken for one.
+//!
+//! The rewrites of a statement's text that run before the parser use it too:
+//! [`rewrite_code`] shows them the statement without what its literals and
+//! quoted names hold, so that they can only change code.
 
 /// What a token is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -280,6 +284,166 @@ pub fn statement_text(sql: &str) -> &str {
     sql.get(first.start..end).unwrap_or("").trim_end()
 }
 
+/// Stands on both sides of the number of a content in a [`Lifted`] text.
+const MARK: char = '\u{1}';
+
+/// A statement whose literals and quoted names have a number in the place of
+/// what they hold: `SELECT 'a b', "c"` is `SELECT '␁0␁', "␁1␁"`. The quotes
+/// stay, so a text rewrite still sees a literal and a name where they stand.
+struct Lifted<'a> {
+    source: &'a str,
+    /// `None` when `source` holds nothing to take out.
+    text: Option<String>,
+    contents: Vec<&'a str>,
+}
+
+impl<'a> Lifted<'a> {
+    fn new(source: &'a str) -> Self {
+        let mut contents: Vec<&'a str> = Vec::new();
+        let mut text = String::new();
+        // A mark in the code of a statement is a syntax error, reported by the parser.
+        if !source.contains(MARK) && source.contains(['\'', '"', '$']) {
+            let mut copied = 0usize;
+            for tok in tokens(source) {
+                let Some((from, to)) = content_range(&tok, source) else {
+                    continue;
+                };
+                let (Some(before), Some(content)) = (source.get(copied..from), source.get(from..to)) else {
+                    continue;
+                };
+                if content.is_empty() {
+                    continue;
+                }
+                text.push_str(before);
+                text.push(MARK);
+                text.push_str(&contents.len().to_string());
+                text.push(MARK);
+                contents.push(content);
+                copied = to;
+            }
+            text.push_str(source.get(copied..).unwrap_or(""));
+        }
+        Self {
+            source,
+            text: (!contents.is_empty()).then_some(text),
+            contents,
+        }
+    }
+
+    fn text(&self) -> &str {
+        self.text.as_deref().unwrap_or(self.source)
+    }
+
+    /// `rewritten`, a text made from [`Self::text`], with the contents back in
+    /// their places.
+    fn restore(&self, rewritten: String) -> String {
+        if self.contents.is_empty() {
+            return rewritten;
+        }
+        let mut out = String::with_capacity(self.source.len() + 32);
+        let mut rest = rewritten.as_str();
+        while let Some((before, marked)) = rest.split_once(MARK) {
+            out.push_str(before);
+            let Some((number, after)) = marked.split_once(MARK) else {
+                rest = marked;
+                break;
+            };
+            if let Some(content) = number.parse::<usize>().ok().and_then(|n| self.contents.get(n)) {
+                out.push_str(content);
+            }
+            rest = after;
+        }
+        out.push_str(rest);
+        out
+    }
+}
+
+/// The bytes between the quotes of a literal or a quoted name.
+fn content_range(tok: &Tok, sql: &str) -> Option<(usize, usize)> {
+    if !matches!(tok.kind, TokKind::Str | TokKind::Quoted) {
+        return None;
+    }
+    let text = tok.text(sql);
+    let (open, close) = match text.chars().next()? {
+        '$' => {
+            let tag = dollar_tag_end(text, 0)?;
+            (tag, tag)
+        }
+        '\'' | '"' => (1, 1),
+        // `E'…'`
+        _ => (2, 1),
+    };
+    Some((tok.start + open, tok.end.checked_sub(close)?))
+}
+
+/// Run a rewrite of a statement's text on its code only: `rewrite` sees every
+/// literal (`'…'`, `E'…'`, `$tag$…$tag$`) and every quoted name with a short
+/// mark in the place of what it holds, and what they hold is put back after.
+pub fn rewrite_code(sql: &str, rewrite: impl FnOnce(&str) -> String) -> String {
+    let lifted = Lifted::new(sql);
+    let rewritten = rewrite(lifted.text());
+    lifted.restore(rewritten)
+}
+
+/// [`rewrite_code`] for a rewrite that may decline.
+pub fn rewrite_code_if(sql: &str, rewrite: impl FnOnce(&str) -> Option<String>) -> Option<String> {
+    let lifted = Lifted::new(sql);
+    rewrite(lifted.text()).map(|rewritten| lifted.restore(rewritten))
+}
+
+/// `SELECT FROM t`, PostgreSQL's query without columns, as `SELECT 1 FROM t`,
+/// which the parser reads. Only code is changed, never a literal, a quoted
+/// name or a comment that holds these words.
+pub fn fill_empty_projection(sql: &str) -> std::borrow::Cow<'_, str> {
+    // `SELECT` before `FROM` or a comment, by its bytes: most statements stop here.
+    let bytes = sql.as_bytes();
+    let candidate = bytes.windows(6).enumerate().any(|(at, word)| {
+        word.eq_ignore_ascii_case(b"SELECT")
+            && bytes.get(at + 6..).is_some_and(|rest| {
+                let rest = rest.trim_ascii_start();
+                rest.get(..4).is_some_and(|w| w.eq_ignore_ascii_case(b"FROM"))
+                    || rest.starts_with(b"--")
+                    || rest.starts_with(b"/*")
+            })
+    });
+    if !candidate {
+        return std::borrow::Cow::Borrowed(sql);
+    }
+    let toks = tokens(sql);
+    let mut out = String::with_capacity(sql.len() + 16);
+    let mut copied = 0usize;
+    for (at, (select, from)) in toks.iter().zip(toks.iter().skip(1)).enumerate() {
+        if select.is_word(sql, "SELECT") && from.is_word(sql, "FROM") && !is_label(&toks, at, sql) {
+            out.push_str(sql.get(copied..select.end).unwrap_or(""));
+            out.push_str(" 1");
+            copied = select.end;
+        }
+    }
+    if copied == 0 {
+        return std::borrow::Cow::Borrowed(sql);
+    }
+    out.push_str(sql.get(copied..).unwrap_or(""));
+    std::borrow::Cow::Owned(out)
+}
+
+/// Is the word at `at` a name although it is spelled like a keyword: a column
+/// after a dot (`t.select`), or a label (`SELECT a AS select FROM t`)? The
+/// `SELECT` of `CREATE VIEW v AS SELECT …` is none: its query starts there.
+fn is_label(toks: &[Tok], at: usize, sql: &str) -> bool {
+    let Some((previous, before)) = toks.get(..at).and_then(<[Tok]>::split_last) else {
+        return false;
+    };
+    if previous.is_punct(sql, '.') {
+        return true;
+    }
+    previous.is_word(sql, "AS")
+        && before
+            .iter()
+            .rev()
+            .take_while(|tok| !tok.is_punct(sql, ';'))
+            .any(|tok| tok.depth == previous.depth && tok.is_word(sql, "SELECT"))
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
@@ -319,6 +483,60 @@ mod tests {
     #[test]
     fn statement_text_drops_the_semicolon_and_leading_comment() {
         assert_eq!(statement_text("  -- c\n MERGE INTO t ; "), "MERGE INTO t");
+    }
+
+    #[test]
+    fn a_rewrite_sees_code_only() {
+        let sql = "SELECT 'x é', E'x\\'x', $q$ x $q$, \"x\", x, '' FROM t -- x";
+        let mut seen = String::new();
+        let out = rewrite_code(sql, |code| {
+            seen.push_str(code);
+            code.replace('x', "longer")
+        });
+        assert_eq!(
+            out,
+            "SELECT 'x é', E'x\\'x', $q$ x $q$, \"x\", longer, '' FROM t -- longer"
+        );
+        assert!(!seen.contains('é'));
+        // What the rewrite drops stays dropped, and what it repeats is repeated.
+        let first = rewrite_code("a 'one' b 'two'", |code| code.split(" b").next().unwrap().to_string());
+        assert_eq!(first, "a 'one'");
+        assert_eq!(
+            rewrite_code("a 'one'", |code| format!("{code} {code}")),
+            "a 'one' a 'one'"
+        );
+        assert_eq!(rewrite_code_if("a 'one'", |_| None), None);
+        // Unterminated text goes through unchanged.
+        for sql in ["a 'one", "a $x$ é", "a \"é", "a E'é", "a '"] {
+            assert_eq!(rewrite_code(sql, str::to_string), sql);
+        }
+    }
+
+    #[test]
+    fn an_empty_projection_is_filled_in_code_only() {
+        for (sql, want) in [
+            ("SELECT FROM t", "SELECT 1 FROM t"),
+            (
+                "select 1 where exists (select\n from t)",
+                "select 1 where exists (select 1\n from t)",
+            ),
+            ("SELECT /* c */ FROM t", "SELECT 1 /* c */ FROM t"),
+            (
+                "SELECT 'select from x', $$select from y$$",
+                "SELECT 'select from x', $$select from y$$",
+            ),
+            (
+                "SELECT E'\\'select from x' -- select from y",
+                "SELECT E'\\'select from x' -- select from y",
+            ),
+            ("SELECT \"select from x\" FROM t", "SELECT \"select from x\" FROM t"),
+            ("SELECT a FROM t", "SELECT a FROM t"),
+            ("SELECT a AS select FROM t", "SELECT a AS select FROM t"),
+            ("SELECT t.select FROM t", "SELECT t.select FROM t"),
+            ("CREATE VIEW v AS SELECT FROM t", "CREATE VIEW v AS SELECT 1 FROM t"),
+        ] {
+            assert_eq!(fill_empty_projection(sql), want);
+        }
     }
 
     #[test]
