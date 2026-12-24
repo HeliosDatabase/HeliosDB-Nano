@@ -144,7 +144,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
         // What the statement itself says about its parameters (a cast, a
         // comparison with a column), where the SQL parser can read it: a
         // cursor's query, or the MERGE as written.
-        let count = Self::count_parameters(query).max(param_types.len());
+        let count = Self::prepared_parameter_count(query)?.max(param_types.len());
         let inferred: Vec<i32> = if count == 0 {
             Vec::new()
         } else {

@@ -424,7 +424,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
         // decline. Length is never changed: `handle_bind_extended` validates
         // the client's parameter count against it.
         let inferred_param_types = if param_types.is_empty() {
-            let param_count = Self::count_parameters(&query);
+            let param_count = Self::prepared_parameter_count(&query)?;
             self.infer_param_types(&statement, param_count)
         } else if param_types.contains(&0) {
             let resolved = self.infer_param_types(&statement, param_types.len());
@@ -3162,6 +3162,21 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
         }
     }
 
+    /// [`Self::count_parameters`] for a statement a client prepares. Bind counts
+    /// its values in 16 bits, so a statement that names a later parameter can
+    /// never run, and the number is only text of the client: it must not size
+    /// the list of types.
+    pub(super) fn prepared_parameter_count(query: &str) -> Result<usize> {
+        let count = Self::count_parameters(query);
+        if count > usize::from(u16::MAX) {
+            return Err(Error::sql_state(
+                "42P18",
+                format!("could not determine data type of parameter ${count}"),
+            ));
+        }
+        Ok(count)
+    }
+
     /// Count the number of $N placeholders in a SQL query
     /// Returns the highest parameter number found (e.g., "$7" means 7 parameters)
     ///
@@ -3292,6 +3307,20 @@ mod count_parameters_tests {
         assert_eq!(n("SELECT /* $8 /* $8 */ $8 */ 1"), 0);
         assert_eq!(n("SELECT a$1 FROM t"), 0);
         assert_eq!(n("INSERT INTO u VALUES ('$argon2id$v=19$m=65536', $1)"), 1);
+    }
+
+    /// Bind carries at most 65,535 values: a later parameter is refused when the
+    /// statement is prepared, before its number sizes anything.
+    #[test]
+    fn a_parameter_that_no_bind_can_carry_is_refused() {
+        let prepared = |sql: &str| PgConnectionHandler::<DuplexStream>::prepared_parameter_count(sql);
+        assert_eq!(prepared("SELECT $1, $65535").ok(), Some(65_535));
+        for sql in ["SELECT $65536", "SELECT $100000000000", "SELECT $18446744073709551615"] {
+            assert!(
+                matches!(prepared(sql), Err(crate::Error::Raised { sqlstate, .. }) if sqlstate == "42P18"),
+                "{sql}"
+            );
+        }
     }
 
     #[test]

@@ -17,7 +17,7 @@ pub(super) fn decode_text(text: &str, elem_oid: i32) -> Result<Value> {
     }
     let chars: Vec<char> = s.chars().collect();
     let mut pos = 0;
-    let value = parse_level(&chars, &mut pos, elem_oid)?;
+    let value = parse_level(&chars, &mut pos, elem_oid, 1)?;
     if chars
         .get(pos..)
         .is_some_and(|rest| rest.iter().any(|c| !c.is_whitespace()))
@@ -27,7 +27,16 @@ pub(super) fn decode_text(text: &str, elem_oid: i32) -> Result<Value> {
     Ok(value)
 }
 
-fn parse_level(chars: &[char], pos: &mut usize, elem_oid: i32) -> Result<Value> {
+/// PostgreSQL's MAXDIM: no array has more dimensions than this.
+const MAX_DIMENSIONS: usize = 6;
+
+fn parse_level(chars: &[char], pos: &mut usize, elem_oid: i32, dimension: usize) -> Result<Value> {
+    if dimension > MAX_DIMENSIONS {
+        return Err(Error::sql_state(
+            "54000",
+            format!("number of array dimensions exceeds the maximum allowed ({MAX_DIMENSIONS})"),
+        ));
+    }
     if chars.get(*pos) != Some(&'{') {
         return Err(Error::protocol("Array value must start with \"{\""));
     }
@@ -46,7 +55,7 @@ fn parse_level(chars: &[char], pos: &mut usize, elem_oid: i32) -> Result<Value> 
             Some(',') => {
                 *pos += 1;
             }
-            Some('{') => items.push(parse_level(chars, pos, elem_oid)?),
+            Some('{') => items.push(parse_level(chars, pos, elem_oid, dimension + 1)?),
             Some('"') => {
                 *pos += 1;
                 let mut buf = String::new();
@@ -178,6 +187,18 @@ mod tests {
         );
         assert_eq!(decode_parameter(b"{}", 0, 1016).unwrap(), Value::Array(vec![]));
         assert!(decode_parameter(b"{1,2", 0, 1016).is_err());
+    }
+
+    /// PostgreSQL 18.4: six dimensions are read, a seventh is `54000 number of
+    /// array dimensions exceeds the maximum allowed (6)`, whatever follows it.
+    #[test]
+    fn a_text_array_has_at_most_six_dimensions() {
+        let nested = |n: usize| format!("{}1{}", "{".repeat(n), "}".repeat(n));
+        assert!(decode_parameter(nested(6).as_bytes(), 0, 1007).is_ok());
+        for text in [nested(7), "{".repeat(1_000_000)] {
+            let answer = decode_parameter(text.as_bytes(), 0, 1007);
+            assert!(matches!(answer, Err(Error::Raised { sqlstate, .. }) if sqlstate == "54000"));
+        }
     }
 
     #[test]
