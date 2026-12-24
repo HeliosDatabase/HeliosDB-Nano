@@ -9717,7 +9717,8 @@ impl StorageEngine {
             .db
             .iterator_opt(IteratorMode::From(prefix_bytes, rocksdb::Direction::Forward), read_opts);
 
-        let mut heap = std::collections::BinaryHeap::with_capacity(k.saturating_add(1));
+        // `k` comes from the statement: it bounds the heap, it does not size it.
+        let mut heap = std::collections::BinaryHeap::with_capacity(k.saturating_add(1).min(1024));
         for item in iter {
             let (key, raw_value) = item.map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
             if !key.starts_with(prefix_bytes) {
@@ -9876,7 +9877,8 @@ impl StorageEngine {
             .db
             .iterator_opt(IteratorMode::From(prefix_bytes, rocksdb::Direction::Forward), read_opts);
 
-        let mut heap = std::collections::BinaryHeap::with_capacity(k.saturating_add(1));
+        // `k` comes from the statement: it bounds the heap, it does not size it.
+        let mut heap = std::collections::BinaryHeap::with_capacity(k.saturating_add(1).min(1024));
         let mut values = Vec::with_capacity(requested.len());
         for item in iter {
             let (key, raw_value) = item.map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
@@ -10086,7 +10088,8 @@ impl StorageEngine {
             .collect::<Result<Vec<_>>>()?;
         let asc = Arc::new(asc.to_vec());
 
-        let mut heap = std::collections::BinaryHeap::with_capacity(k.saturating_add(1));
+        // `k` comes from the statement: it bounds the heap, it does not size it.
+        let mut heap = std::collections::BinaryHeap::with_capacity(k.saturating_add(1).min(1024));
         let mut values = Vec::with_capacity(requested.len());
         let mut consider_row = |batch_id: u64, offset: usize| {
             values.clear();
@@ -14328,7 +14331,8 @@ impl StorageEngine {
 
         let prefix = format!("data:{}:", table_name);
         let prefix_bytes = prefix.as_bytes();
-        let mut tuples = Vec::with_capacity(limit);
+        // `limit` comes from the statement and can be larger than any table.
+        let mut tuples = Vec::with_capacity(limit.min(1024));
 
         let mut read_opts = ReadOptions::default();
         read_opts.set_total_order_seek(true);
@@ -14451,7 +14455,8 @@ impl StorageEngine {
         let prefix_bytes = prefix.as_bytes();
         let catalog = Catalog::new(self);
         let schema = catalog.get_table_schema(table_name)?;
-        let mut tuples = Vec::with_capacity(limit);
+        // `limit` comes from the statement and can be larger than any table.
+        let mut tuples = Vec::with_capacity(limit.min(1024));
 
         let mut read_opts = ReadOptions::default();
         read_opts.set_total_order_seek(true);

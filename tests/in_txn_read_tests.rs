@@ -249,6 +249,62 @@ fn rr_txn_does_not_see_later_commits() {
     assert_eq!(db.query("SELECT * FROM t WHERE id = 999", &[]).unwrap().len(), 1);
 }
 
+/// `SELECT … LIMIT n` without ORDER BY or WHERE reads the rows of the
+/// transaction like every other read: what it staged is in, what it deleted is
+/// out, and a REPEATABLE READ snapshot holds.
+#[test]
+fn limit_on_a_plain_scan_reads_the_rows_of_the_transaction() {
+    fn count(db: &EmbeddedDatabase, session: heliosdb_nano::session::SessionId, sql: &str) -> usize {
+        let (rows, _) = db.query_with_columns_for_session(session, sql).unwrap();
+        let (bound, _) = db.query_params_with_columns_for_session(session, sql, &[]).unwrap();
+        assert_eq!(sorted_debug(&rows), sorted_debug(&bound), "{sql}");
+        for row in &rows {
+            if let Some(Value::Int4(id)) = row.get(0) {
+                assert!(*id >= 98, "{sql} answered with the deleted row {id}");
+            }
+        }
+        rows.len()
+    }
+
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    setup_rows(&db, 100);
+
+    // READ COMMITTED, with writes of its own.
+    let a = db.create_wire_session("a").unwrap();
+    db.execute_for_session(a, "BEGIN").unwrap();
+    db.execute_for_session(a, "DELETE FROM t WHERE id < 98").unwrap();
+    db.execute_for_session(a, "INSERT INTO t VALUES (1000, 'staged')")
+        .unwrap();
+    for (sql, rows) in [
+        ("SELECT id FROM t LIMIT 10", 4),
+        ("SELECT * FROM t LIMIT 10", 4),
+        ("SELECT id FROM t LIMIT 2", 2),
+        ("SELECT id FROM t LIMIT 10 OFFSET 1", 3),
+        ("SELECT id FROM t OFFSET 3", 1),
+        ("SELECT s.id FROM (SELECT id FROM t LIMIT 10) s", 4),
+        ("WITH c AS (SELECT id FROM t LIMIT 10) SELECT id FROM c", 4),
+    ] {
+        assert_eq!(count(&db, a, sql), rows, "{sql}");
+    }
+    db.execute_for_session(a, "ROLLBACK").unwrap();
+    db.destroy_session(a).unwrap();
+
+    // REPEATABLE READ, with commits of others after its snapshot.
+    let s = db.create_session("rr", IsolationLevel::RepeatableRead).unwrap();
+    db.begin_transaction_for_session(s).unwrap();
+    let (rows, _) = db.query_with_columns_for_session(s, "SELECT * FROM t").unwrap();
+    assert_eq!(rows.len(), 100);
+    db.execute("INSERT INTO t VALUES (2000, 'later')").unwrap();
+    for sql in ["SELECT id FROM t LIMIT 1000", "SELECT * FROM t LIMIT 1000 OFFSET 0"] {
+        let (rows, _) = db.query_with_columns_for_session(s, sql).unwrap();
+        assert_eq!(rows.len(), 100, "{sql}");
+        assert!(rows.iter().all(|r| r.get(0) != Some(&Value::Int4(2000))), "{sql}");
+    }
+    db.rollback_transaction_for_session(s).unwrap();
+    db.destroy_session(s).unwrap();
+    assert_eq!(db.query("SELECT id FROM t LIMIT 1000", &[]).unwrap().len(), 101);
+}
+
 // ---------------------------------------------------------------------------
 // (d) HAVING: identical results in and out of transactions
 // ---------------------------------------------------------------------------

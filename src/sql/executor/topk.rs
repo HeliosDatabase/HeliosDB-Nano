@@ -113,7 +113,8 @@ impl TopKOperator {
             });
         }
 
-        let mut heap: BinaryHeap<HeapEntry> = BinaryHeap::with_capacity(k + 1);
+        // `k` is LIMIT plus OFFSET of the statement: it bounds the heap, it does not size it.
+        let mut heap: BinaryHeap<HeapEntry> = BinaryHeap::with_capacity(k.saturating_add(1).min(1024));
         while let Some(tuple) = input.next()? {
             if let Some(ref ctx) = timeout_ctx {
                 ctx.check_timeout()?;

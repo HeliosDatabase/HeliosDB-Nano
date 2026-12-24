@@ -163,7 +163,8 @@ impl StorageEngine {
 
         let missing = self.missing_values(table_name)?;
         let missing_ref = missing.as_deref();
-        let mut heap: BinaryHeap<RangeTopKItem> = BinaryHeap::with_capacity(k.saturating_add(1));
+        // `k` comes from the statement: it bounds the heap, it does not size it.
+        let mut heap: BinaryHeap<RangeTopKItem> = BinaryHeap::with_capacity(k.saturating_add(1).min(1024));
         let mut key_buf = Vec::with_capacity(16 + table_name.len() + 20);
         let mut used_smfi_stamp: Option<(u64, u64)> = None;
         let mut used_pk_col: Option<(usize, DataType)> = None;

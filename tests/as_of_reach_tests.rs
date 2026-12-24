@@ -130,3 +130,29 @@ fn as_of_and_an_anchored_branch_reach_past_thousands_of_commits() {
         .collect();
     check(&db, &anchors, "after_restart_", &forked_before);
 }
+
+/// `AS OF` with a LIMIT and no ORDER BY reads the same past as without it.
+#[test]
+fn as_of_with_a_limit_reads_the_past() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)").unwrap();
+    db.execute("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)").unwrap();
+    let anchor = anchor_between_commits();
+    db.execute("UPDATE t SET v = v + 1000").unwrap();
+    db.execute("INSERT INTO t VALUES (4, 5000)").unwrap();
+
+    for source in [
+        format!("(SELECT v FROM t AS OF TIMESTAMP '{anchor}' LIMIT 10)"),
+        format!("(SELECT * FROM t AS OF TIMESTAMP '{anchor}' LIMIT 10)"),
+        format!("(SELECT v FROM t AS OF TIMESTAMP '{anchor}' OFFSET 0)"),
+    ] {
+        assert_eq!(
+            sum(&db, &format!("SELECT sum(v) FROM {source} AS past")),
+            60,
+            "{source}"
+        );
+    }
+    let sql = format!("SELECT v FROM t AS OF TIMESTAMP '{anchor}' LIMIT 1 OFFSET 2");
+    let rows = db.query(&sql, &[]).unwrap();
+    assert!([10, 20, 30].contains(&single_int(&rows, &sql)), "{rows:?}");
+}

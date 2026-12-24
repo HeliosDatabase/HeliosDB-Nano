@@ -1393,7 +1393,7 @@ fn do_hybrid_search(args: JsonValue) -> ToolOutcome {
             input.index_name
         ));
     };
-    let bm25 = bm25_hits(idx.value(), &input.query_text, Some(input.limit * 4));
+    let bm25 = bm25_hits(idx.value(), &input.query_text, Some(input.limit.saturating_mul(4)));
     let vec_hits: Vec<ScoredHit> = input
         .vector_hits
         .into_iter()

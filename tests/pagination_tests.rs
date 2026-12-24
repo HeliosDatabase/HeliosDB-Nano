@@ -269,3 +269,95 @@ fn large_offset_is_bounded_and_correct() -> Result<()> {
     assert_eq!(rows.len(), 5);
     Ok(())
 }
+
+/// LIMIT and OFFSET say how many rows are wanted, not how many there are: a
+/// number far above the table answers with the table on every path that keeps
+/// rows for a LIMIT (plain scan, top-N on a column, an expression or an index,
+/// aggregates, inside a transaction).
+#[test]
+fn a_limit_far_above_the_table_answers_with_the_rows_there_are() -> Result<()> {
+    let db = EmbeddedDatabase::new_in_memory()?;
+    seed(&db, 40)?;
+    db.execute("CREATE INDEX t_created ON t (created_at)")?;
+    db.execute("CREATE TABLE wide (id INT PRIMARY KEY, a INT STORAGE COLUMNAR, b INT STORAGE COLUMNAR)")?;
+    db.execute("INSERT INTO wide SELECT g, g % 7, g FROM generate_series(1, 40) g")?;
+
+    for limit in ["3000000000000", "9223372036854775807"] {
+        for from in [
+            "FROM t",
+            "FROM t ORDER BY id",
+            "FROM t ORDER BY created_at",
+            "FROM t ORDER BY created_at DESC, id",
+            "FROM t ORDER BY name",
+            "FROM t ORDER BY created_at % 7, id",
+            "FROM t WHERE id > 0 ORDER BY created_at",
+            "FROM t WHERE id BETWEEN 1 AND 40 ORDER BY created_at",
+            "FROM wide",
+            "FROM wide ORDER BY a",
+            "FROM wide ORDER BY a, b DESC",
+        ] {
+            let sql = format!("SELECT id {from} LIMIT {limit}");
+            assert_eq!(db.query(&sql, &[])?.len(), 40, "{sql}");
+            let sql = format!("SELECT id {from} LIMIT {limit} OFFSET 30");
+            assert_eq!(db.query(&sql, &[])?.len(), 10, "{sql}");
+            let sql = format!("SELECT * {from} LIMIT $1 OFFSET $2");
+            let rows = db.query_params(&sql, &[Value::Int8(i64::MAX), Value::Int8(39)])?;
+            assert_eq!(rows.len(), 1, "{sql}");
+        }
+    }
+    assert!(db
+        .query("SELECT id FROM t ORDER BY name LIMIT 5 OFFSET 9223372036854775807", &[])?
+        .is_empty());
+
+    db.execute("BEGIN")?;
+    db.execute("DELETE FROM t WHERE id > 35")?;
+    let rows = db.query("SELECT id FROM t ORDER BY name LIMIT 3000000000000", &[])?;
+    assert_eq!(rows.len(), 35);
+    db.execute("ROLLBACK")?;
+    Ok(())
+}
+
+/// The LIMIT of a DISTINCT query counts the rows DISTINCT leaves, and an OFFSET
+/// without LIMIT skips those rows only.
+#[test]
+fn limit_and_offset_count_the_rows_distinct_leaves() -> Result<()> {
+    let db = EmbeddedDatabase::new_in_memory()?;
+    db.execute("CREATE TABLE d (id INT PRIMARY KEY, a INT)")?;
+    db.execute("INSERT INTO d SELECT g, g / 10 FROM generate_series(1, 100) g")?;
+    for (sql, rows) in [
+        ("SELECT DISTINCT a FROM d LIMIT 5", 5),
+        ("SELECT DISTINCT a FROM d LIMIT 5 OFFSET 8", 3),
+        ("SELECT DISTINCT a FROM d OFFSET 3", 8),
+        ("SELECT DISTINCT ON (a) id, a FROM d LIMIT 5", 5),
+        ("SELECT id FROM d OFFSET 97", 3),
+    ] {
+        assert_eq!(db.query(sql, &[])?.len(), rows, "{sql}");
+        assert_eq!(db.query_params(sql, &[])?.len(), rows, "{sql} with parameters");
+    }
+    Ok(())
+}
+
+/// The same for the nearest-neighbour search of a vector index.
+#[test]
+fn a_vector_search_with_a_limit_far_above_the_index_answers_with_its_rows() -> Result<()> {
+    let db = EmbeddedDatabase::new_in_memory()?;
+    db.execute("CREATE TABLE v (id INT PRIMARY KEY, e VECTOR(3))")?;
+    for chunk in (0..600).collect::<Vec<i32>>().chunks(100) {
+        let rows: Vec<String> = chunk.iter().map(|i| format!("({i}, '[{i}, 1, 0]')")).collect();
+        db.execute(&format!("INSERT INTO v VALUES {}", rows.join(", ")))?;
+    }
+    db.execute("CREATE INDEX v_e ON v USING hnsw (e vector_l2_ops)")?;
+    for sql in [
+        "SELECT id FROM v ORDER BY e <-> '[0, 1, 0]' LIMIT 3000000000000",
+        "SELECT id FROM v WHERE id >= 0 ORDER BY e <-> '[0, 1, 0]' LIMIT 3000000000000",
+    ] {
+        let rows = db.query(sql, &[])?;
+        assert_eq!(rows.len(), 600, "{sql}");
+        assert_eq!(
+            rows.first().and_then(|r| r.values.first()),
+            Some(&Value::Int4(0)),
+            "{sql}"
+        );
+    }
+    Ok(())
+}

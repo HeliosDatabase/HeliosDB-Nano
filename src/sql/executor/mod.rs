@@ -6923,24 +6923,30 @@ impl<'a> Executor<'a> {
                 }
                 let limit = &limit;
                 let offset = &offset;
-                // LIMIT pushdown: detect Scan or Project(Scan) with no filter/sort
+                // LIMIT pushdown: detect Scan or Project(Scan) with no filter/sort.
+                // Not with DISTINCT, whose LIMIT counts the rows that are left,
+                // and not with AS OF, which reads the version rows.
                 let scan_info = match input.as_ref() {
                     LogicalPlan::Scan {
                         table_name,
                         alias,
                         schema,
                         projection,
-                        ..
+                        as_of: None,
                     } => Some((table_name, alias.as_ref(), schema, projection, None)),
                     LogicalPlan::Project {
-                        input: inner, exprs, ..
+                        input: inner,
+                        exprs,
+                        distinct: false,
+                        distinct_on: None,
+                        ..
                     } => {
                         if let LogicalPlan::Scan {
                             table_name,
                             alias,
                             schema,
                             projection,
-                            ..
+                            as_of: None,
                         } = inner.as_ref()
                         {
                             Some((table_name, alias.as_ref(), schema, projection, Some(exprs.as_slice())))
@@ -6964,8 +6970,13 @@ impl<'a> Executor<'a> {
                         // view's: its own, its deletions and what it inherits, so
                         // `SELECT … LIMIT n` there takes the generic path below. It
                         // used to answer with main's rows.
+                        //
+                        // The same holds in a transaction that has written the
+                        // table, or that reads a snapshot of its own: those rows
+                        // are its write set over that snapshot.
                         if !correlated_project
                             && self.get_cte(table_name).is_none()
+                            && !self.txn_forces_slow_reads_for_table(table_name)
                             && !storage.is_branch_active()
                             && !Self::is_registry_backed_system_view(table_name)
                         {
