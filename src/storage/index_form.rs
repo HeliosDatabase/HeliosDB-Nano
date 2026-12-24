@@ -1034,6 +1034,15 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
     use super::*;
 
+    /// An earlier version accepted this without parentheses, and stored it so.
+    #[test]
+    fn a_stored_text_only_the_library_dialect_reads_still_compiles() {
+        let chained = parse_expr("a IS DISTINCT FROM b IS NULL").unwrap();
+        assert!(matches!(chained, sqlparser::ast::Expr::IsDistinctFrom(..)));
+        assert_eq!(parse_key_list("a IS DISTINCT FROM b IS NULL, c").unwrap().len(), 2);
+        assert!(parse_expr("a IS DISTINCT FROM").is_err());
+    }
+
     #[test]
     fn shape_reads_composite_partial_and_expression_definitions() {
         let plain = IndexShape::of("a", Some("art"), &[]);
