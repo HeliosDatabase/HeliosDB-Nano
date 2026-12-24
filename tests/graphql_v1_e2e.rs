@@ -422,71 +422,138 @@ fn authors_router() -> axum::Router {
     test_router(db)
 }
 
-/// A document that contains itself or nests without end is refused, and the
-/// requests after it are answered.
+/// A document that nests without end is refused, and the requests after it are
+/// answered.
 #[tokio::test]
 async fn graphql_documents_nested_too_deep_are_refused() {
     let app = authors_router();
     let deep = 100_000;
-    for (query, reason) in [
-        (
-            "{ authors { ...f } } fragment f on authors { id ...f }".to_string(),
-            "within itself",
+    for query in [
+        format!("{}{}", "{ a ".repeat(deep), "}".repeat(deep)),
+        format!(
+            "{{ authors {}id{} }}",
+            "{ ... on authors ".repeat(deep),
+            "}".repeat(deep)
         ),
-        (
-            "{ authors { ...f } } fragment f on authors { ...g } fragment g on authors { id ... on authors { ...f } }"
-                .to_string(),
-            "within itself",
+        format!(
+            "{{ authors(where: {}1{}) {{ id }} }}",
+            "[".repeat(deep),
+            "]".repeat(deep)
         ),
-        (format!("{}{}", "{ a ".repeat(deep), "}".repeat(deep)), "nested deeper"),
-        (
-            format!(
-                "{{ authors {}id{} }}",
-                "{ ... on authors ".repeat(deep),
-                "}".repeat(deep)
-            ),
-            "nested deeper",
+        format!(
+            "{{ authors(where: {}1{}) {{ id }} }}",
+            "{ a: ".repeat(deep),
+            "}".repeat(deep)
         ),
-        (
-            format!(
-                "{{ authors(where: {}1{}) {{ id }} }}",
-                "[".repeat(deep),
-                "]".repeat(deep)
-            ),
-            "nested deeper",
-        ),
-        (
-            format!(
-                "{{ authors(where: {}1{}) {{ id }} }}",
-                "{ a: ".repeat(deep),
-                "}".repeat(deep)
-            ),
-            "nested deeper",
-        ),
-        (
-            format!(
-                "query q($a: {}Int{}) {{ authors {{ id }} }}",
-                "[".repeat(deep),
-                "]".repeat(deep)
-            ),
-            "nested deeper",
-        ),
-        (
-            "query q($a: Int = $a) { authors(limit: $a) { id } }".to_string(),
-            "cannot contain a variable",
+        format!(
+            "query q($a: {}Int{}) {{ authors {{ id }} }}",
+            "[".repeat(deep),
+            "]".repeat(deep)
         ),
     ] {
         let start: String = query.chars().take(60).collect();
         let (st, refused) = gql_post(&app, &[], json!({ "query": query })).await;
         assert_eq!(st, StatusCode::BAD_REQUEST, "{start}: {refused}");
-        assert!(refused["errors"].to_string().contains(reason), "{start}: {refused}");
+        assert!(
+            refused["errors"].to_string().contains("nested too deeply"),
+            "{start}: {refused}"
+        );
     }
+
+    // Each fragment spreads the next one, ten thousand times.
+    let mut query = "{ authors { ...f0 } }".to_string();
+    for step in 0..10_000 {
+        query.push_str(&format!(" fragment f{step} on authors {{ ...f{} }}", step + 1));
+    }
+    let (_, refused) = gql_post(&app, &[], json!({ "query": query })).await;
+    assert!(refused["errors"].to_string().contains("nested too deeply"), "{refused}");
 
     let query =
         "{ authors { ...f } } fragment f on authors { id ... on authors { ...g } } fragment g on authors { name }";
     let (st, answer) = gql_post(&app, &[], json!({ "query": query })).await;
     assert_eq!(st, StatusCode::OK, "{answer}");
     assert_eq!(answer["data"]["authors"], json!([{ "id": 1, "name": "Ada" }]));
+}
+
+/// The specification does not allow a fragment that contains itself, or a variable
+/// in the default of another. Both have always been answered where the data or the
+/// document ends them, and still are.
+#[tokio::test]
+async fn graphql_documents_the_specification_refuses_are_answered_as_before() {
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+    db.execute("CREATE TABLE staff (id INT PRIMARY KEY, manager_id INT REFERENCES staff(id))")
+        .unwrap();
+    db.execute("INSERT INTO staff VALUES (1, NULL)").unwrap();
+    db.execute("INSERT INTO staff VALUES (2, 1)").unwrap();
+    db.execute("INSERT INTO staff VALUES (3, 2)").unwrap();
+    let app = test_router(db);
+    let chain = json!({ "id": 3, "manager": { "id": 2, "manager": { "id": 1, "manager": null } } });
+    for query in [
+        // Ended by the row that has no manager.
+        "{ staff_by_pk(id: 3) { ...f } } fragment f on staff { id manager { ...f } }",
+        // Spread within itself in the same selection set: that adds nothing.
+        "{ staff_by_pk(id: 3) { ...f } } fragment f on staff { id manager { ...f } ...f }",
+        // Never spread.
+        "{ staff_by_pk(id: 3) { id manager { id manager { id manager { id } } } } } fragment g on staff { ...g }",
+        "query q($a: Int = 3, $b: Int = $a) { staff_by_pk(id: $b) { ...f } } fragment f on staff { id manager { ...f } }",
+    ] {
+        let (st, answer) = gql_post(&app, &[], json!({ "query": query })).await;
+        assert_eq!(st, StatusCode::OK, "{query}: {answer}");
+        assert!(answer.get("errors").is_none(), "{query}: {answer}");
+        assert_eq!(answer["data"]["staff_by_pk"], chain, "{query}");
+    }
+    let query = "query q($a: Int = 2, $w: Filter = { _or: [{ id: { _eq: $a } }, { id: { _eq: 3 } }] }) \
+                 { staff(where: $w, order_by: { id: asc }) { id } }";
+    let (st, answer) = gql_post(&app, &[], json!({ "query": query })).await;
+    assert_eq!(st, StatusCode::OK, "{answer}");
+    assert_eq!(answer["data"]["staff"], json!([{ "id": 2 }, { "id": 3 }]), "{answer}");
+}
+
+/// Data that goes round in a circle does not end a fragment that contains itself,
+/// and defaults that repeat the one before them double with each variable.
+#[test]
+fn graphql_answers_without_end_are_refused() {
+    let thread = std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            runtime.block_on(async {
+                let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+                db.execute("CREATE TABLE staff (id INT PRIMARY KEY, manager_id INT REFERENCES staff(id))")
+                    .unwrap();
+                db.execute("INSERT INTO staff VALUES (1, NULL)").unwrap();
+                db.execute("INSERT INTO staff VALUES (2, 1)").unwrap();
+                db.execute("UPDATE staff SET manager_id = 2 WHERE id = 1").unwrap();
+                let app = test_router(db);
+                for query in [
+                    "{ staff_by_pk(id: 1) { ...f } } fragment f on staff { id manager { ...f } }",
+                    "{ staff { ...f } } fragment f on staff { id staff { ...f } manager { ...f } }",
+                ] {
+                    let (_, refused) = gql_post(&app, &[], json!({ "query": query })).await;
+                    assert!(refused["errors"][0]["message"].is_string(), "{query}: {refused}");
+                }
+
+                let mut variables = "$v0: T = [1, 1]".to_string();
+                for step in 1..60 {
+                    let before = step - 1;
+                    variables.push_str(&format!(", $v{step}: T = [$v{before}, $v{before}]"));
+                }
+                let query = format!("query q({variables}) {{ staff(limit: 1) {{ id }} }}");
+                let (st, refused) = gql_post(&app, &[], json!({ "query": query })).await;
+                assert_eq!(st, StatusCode::BAD_REQUEST, "{refused}");
+                assert!(refused["errors"].to_string().contains("too large"), "{refused}");
+
+                let query = "{ staff_by_pk(id: 1) { id } }";
+                let (st, answer) = gql_post(&app, &[], json!({ "query": query })).await;
+                assert_eq!(st, StatusCode::OK, "{answer}");
+                assert_eq!(answer["data"]["staff_by_pk"], json!({ "id": 1 }));
+            });
+        })
+        .unwrap();
+    thread.join().unwrap();
 }
 
 /// A fragment counts once in a selection set (GraphQL, 6.3.2). Fragments that

@@ -18,11 +18,12 @@ use axum::{
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::Deserialize;
 use serde_json::{json, Map, Value as JsonValue};
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::api::graphql_parser::{
-    parse_document, Directive, Document, Field, InputValue, Operation, OperationKind, Selection,
+    parse_document, Directive, Document, Field, InputValue, Operation, OperationKind, Selection, MAX_DEPTH,
 };
 use crate::api::graphql_schema::{
     build_introspection_schema, reflect_catalog, ReflectedSchema, TableMeta,
@@ -97,6 +98,73 @@ struct ExecCtx<'a> {
     vars: &'a Map<String, JsonValue>,
     baas_user_id: Option<&'a str>,
     bypass_rls: bool,
+    /// Rows, relations and fragments the answer is inside of at the moment.
+    levels: Cell<usize>,
+}
+
+/// Read something one level further down. A fragment may contain itself: then the
+/// data ends it (the children of a leaf), or this does.
+fn one_level_down<T>(ctx: &ExecCtx<'_>, read: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let levels = ctx.levels.get();
+    if levels >= MAX_DEPTH || crate::stack_guard::check().is_err() {
+        return Err("The answer is nested too deeply".to_string());
+    }
+    ctx.levels.set(levels + 1);
+    let result = read();
+    ctx.levels.set(levels);
+    result
+}
+
+/// How many values the defaults of all variables of an operation may hold. A default
+/// can repeat the variable before it several times, so a few can ask for any amount.
+const MOST_DEFAULT_VALUES: usize = 1_000_000;
+
+/// The levels of `value` with its variables filled in, after its values were taken
+/// off `left`. `None` when that is too much.
+fn levels_of_default(value: &InputValue, vars: &Map<String, JsonValue>, left: &mut usize) -> Option<usize> {
+    crate::stack_guard::check().ok()?;
+    let mut below = 0;
+    match value {
+        InputValue::Variable(name) => {
+            return match vars.get(name) {
+                Some(filled_in) => levels_of_json(filled_in, left).filter(|levels| *levels <= MAX_DEPTH),
+                None => Some(1),
+            };
+        }
+        InputValue::List(items) => {
+            for item in items {
+                below = levels_of_default(item, vars, left)?.max(below);
+            }
+        }
+        InputValue::Object(entries) => {
+            for (_, item) in entries {
+                below = levels_of_default(item, vars, left)?.max(below);
+            }
+        }
+        _ => {}
+    }
+    *left = left.checked_sub(1)?;
+    Some(below + 1)
+}
+
+fn levels_of_json(value: &JsonValue, left: &mut usize) -> Option<usize> {
+    crate::stack_guard::check().ok()?;
+    let mut below = 0;
+    match value {
+        JsonValue::Array(items) => {
+            for item in items {
+                below = levels_of_json(item, left)?.max(below);
+            }
+        }
+        JsonValue::Object(entries) => {
+            for item in entries.values() {
+                below = levels_of_json(item, left)?.max(below);
+            }
+        }
+        _ => {}
+    }
+    *left = left.checked_sub(1)?;
+    Some(below + 1)
 }
 
 fn execute_graphql(
@@ -146,9 +214,16 @@ fn execute_graphql(
 
     // Merge declared variable defaults with provided variables
     let mut vars = raw_vars.clone();
+    let mut left = MOST_DEFAULT_VALUES;
     for vdef in &op.variables {
         if !vars.contains_key(&vdef.name) {
             if let Some(ref dv) = vdef.default_value {
+                if levels_of_default(dv, &vars, &mut left).is_none() {
+                    return gql_err_resp(
+                        StatusCode::BAD_REQUEST,
+                        "The default values of the variables are too large",
+                    );
+                }
                 if let Ok(resolved) = input_to_json(dv, &vars) {
                     vars.insert(vdef.name.clone(), resolved);
                 }
@@ -171,9 +246,21 @@ fn execute_graphql(
         vars: &vars,
         baas_user_id: if guard.catalog_role().is_some() { None } else { baas_user_id.as_deref() },
         bypass_rls,
+        levels: Cell::new(0),
     };
 
-    let fields = collect_fields(&ctx, &op.selection_set, if op.kind == OperationKind::Query { "Query" } else { "Mutation" });
+    let fields = match collect_fields(
+        &ctx,
+        &op.selection_set,
+        if op.kind == OperationKind::Query {
+            "Query"
+        } else {
+            "Mutation"
+        },
+    ) {
+        Ok(fields) => fields,
+        Err(msg) => return gql_err_resp(StatusCode::BAD_REQUEST, msg),
+    };
     let mut data = Map::new();
     let mut errors: Vec<JsonValue> = Vec::new();
     for f in fields {
@@ -233,10 +320,10 @@ fn should_include(dirs: &[Directive], vars: &Map<String, JsonValue>) -> bool {
     true
 }
 
-fn collect_fields<'a>(ctx: &ExecCtx<'a>, sels: &'a [Selection], runtime_type: &str) -> Vec<&'a Field> {
+fn collect_fields<'a>(ctx: &ExecCtx<'a>, sels: &'a [Selection], runtime_type: &str) -> Result<Vec<&'a Field>, String> {
     let mut out = Vec::new();
-    collect_fields_into(ctx, sels, runtime_type, &mut HashSet::new(), &mut out);
-    out
+    collect_fields_into(ctx, sels, runtime_type, &mut HashSet::new(), &mut out)?;
+    Ok(out)
 }
 
 /// Every fragment counts once per selection set, however often it is spread
@@ -247,7 +334,7 @@ fn collect_fields_into<'a>(
     runtime_type: &str,
     visited: &mut HashSet<&'a str>,
     out: &mut Vec<&'a Field>,
-) {
+) -> Result<(), String> {
     for sel in sels {
         match sel {
             Selection::Field(f) => {
@@ -267,7 +354,9 @@ fn collect_fields_into<'a>(
                     .as_deref()
                     .is_none_or(|tc| tc == runtime_type)
                 {
-                    collect_fields_into(ctx, selection_set, runtime_type, visited, out);
+                    one_level_down(ctx, || {
+                        collect_fields_into(ctx, selection_set, runtime_type, visited, out)
+                    })?;
                 }
             }
             Selection::FragmentSpread { name, directives } => {
@@ -279,15 +368,19 @@ fn collect_fields_into<'a>(
                 }
                 if let Some(frag) = ctx.doc.fragments.get(name) {
                     if frag.type_condition == runtime_type {
-                        collect_fields_into(ctx, &frag.selection_set, runtime_type, visited, out);
+                        one_level_down(ctx, || {
+                            collect_fields_into(ctx, &frag.selection_set, runtime_type, visited, out)
+                        })?;
                     }
                 }
             }
         }
     }
+    Ok(())
 }
 
 fn input_to_json(val: &InputValue, vars: &Map<String, JsonValue>) -> Result<JsonValue, String> {
+    crate::stack_guard::check().map_err(|e| e.to_string())?;
     match val {
         InputValue::Variable(name) => Ok(vars.get(name).cloned().unwrap_or(JsonValue::Null)),
         InputValue::Int(i) => Ok(json!(i)),
@@ -408,6 +501,7 @@ fn build_where_clause(
 }
 
 fn compile_bool_exp(tm: &TableMeta, expr: &JsonValue, params: &mut Vec<Value>) -> Result<String, String> {
+    crate::stack_guard::check().map_err(|e| e.to_string())?;
     let JsonValue::Object(map) = expr else {
         return Err("where expression must be an object".to_string());
     };
@@ -538,7 +632,7 @@ fn resolve_query_field(ctx: &ExecCtx<'_>, field: &Field) -> Result<JsonValue, St
         "__typename" => return Ok(JsonValue::String("Query".to_string())),
         "__schema" => {
             let schema_json = build_introspection_schema(ctx.schema);
-            return Ok(project_json(ctx, &schema_json, &field.selection_set, "__Schema"));
+            return project_json(ctx, &schema_json, &field.selection_set, "__Schema");
         }
         "__type" => {
             let want = get_arg_json(ctx, field, "name")?
@@ -549,10 +643,10 @@ fn resolve_query_field(ctx: &ExecCtx<'_>, field: &Field) -> Result<JsonValue, St
                 .get("types")
                 .and_then(JsonValue::as_array)
                 .and_then(|arr| arr.iter().find(|t| t.get("name").and_then(JsonValue::as_str) == Some(want.as_str())));
-            return Ok(match found {
+            return match found {
                 Some(t) => project_json(ctx, t, &field.selection_set, "__Type"),
-                None => JsonValue::Null,
-            });
+                None => Ok(JsonValue::Null),
+            };
         }
         _ => {}
     }
@@ -619,7 +713,7 @@ fn resolve_query_field(ctx: &ExecCtx<'_>, field: &Field) -> Result<JsonValue, St
                 _ => 0,
             });
         let full = json!({ "aggregate": { "count": count } });
-        return Ok(project_json(ctx, &full, &field.selection_set, &field.name));
+        return project_json(ctx, &full, &field.selection_set, &field.name);
     }
 
     let tm = ctx
@@ -814,7 +908,7 @@ fn project_row(
     row: &Map<String, JsonValue>,
     selection_set: &[Selection],
 ) -> Result<JsonValue, String> {
-    let fields = collect_fields(ctx, selection_set, &tm.name);
+    let fields = collect_fields(ctx, selection_set, &tm.name)?;
     let mut obj = Map::new();
     for f in fields {
         if f.name == "__typename" {
@@ -849,7 +943,7 @@ fn project_row(
                 let sql = format!("SELECT * FROM {qtable} WHERE {where_sql} LIMIT 1");
                 let rows = query_rows_as_maps(ctx, target_tm, &sql, &params)?;
                 let nested = match rows.first() {
-                    Some(parent) => project_row(ctx, target_tm, parent, &f.selection_set)?,
+                    Some(parent) => one_level_down(ctx, || project_row(ctx, target_tm, parent, &f.selection_set))?,
                     None => JsonValue::Null,
                 };
                 obj.insert(f.response_key().to_string(), nested);
@@ -867,19 +961,21 @@ fn project_row(
                 let limit = get_arg_json(ctx, f, "limit")?.and_then(|v| v.as_u64()).map(|n| n as usize);
                 let offset = get_arg_json(ctx, f, "offset")?.and_then(|v| v.as_u64()).map(|n| n as usize);
                 let extra_val = json_to_sql_value(local_val, col_type(child_tm, &fk.child_col));
-                let list = resolve_table_list(
-                    ctx,
-                    child_tm,
-                    where_j.as_ref(),
-                    order_j.as_ref(),
-                    limit,
-                    offset,
-                    None,
-                    None,
-                    None,
-                    Some((&fk.child_col, extra_val)),
-                    &f.selection_set,
-                )?;
+                let list = one_level_down(ctx, || {
+                    resolve_table_list(
+                        ctx,
+                        child_tm,
+                        where_j.as_ref(),
+                        order_j.as_ref(),
+                        limit,
+                        offset,
+                        None,
+                        None,
+                        None,
+                        Some((&fk.child_col, extra_val)),
+                        &f.selection_set,
+                    )
+                })?;
                 obj.insert(f.response_key().to_string(), list);
                 continue;
             }
@@ -889,18 +985,23 @@ fn project_row(
     Ok(JsonValue::Object(obj))
 }
 
-fn project_json(ctx: &ExecCtx<'_>, val: &JsonValue, selection_set: &[Selection], runtime_type: &str) -> JsonValue {
+fn project_json(
+    ctx: &ExecCtx<'_>,
+    val: &JsonValue,
+    selection_set: &[Selection],
+    runtime_type: &str,
+) -> Result<JsonValue, String> {
     if selection_set.is_empty() {
-        return val.clone();
+        return Ok(val.clone());
     }
-    match val {
+    Ok(match val {
         JsonValue::Array(arr) => JsonValue::Array(
             arr.iter()
                 .map(|el| project_json(ctx, el, selection_set, runtime_type))
-                .collect(),
+                .collect::<Result<Vec<_>, _>>()?,
         ),
         JsonValue::Object(map) => {
-            let fields = collect_fields(ctx, selection_set, runtime_type);
+            let fields = collect_fields(ctx, selection_set, runtime_type)?;
             let mut out = Map::new();
             for f in fields {
                 if f.name == "__typename" {
@@ -908,7 +1009,7 @@ fn project_json(ctx: &ExecCtx<'_>, val: &JsonValue, selection_set: &[Selection],
                 } else if let Some(inner) = map.get(&f.name) {
                     out.insert(
                         f.response_key().to_string(),
-                        project_json(ctx, inner, &f.selection_set, &f.name),
+                        one_level_down(ctx, || project_json(ctx, inner, &f.selection_set, &f.name))?,
                     );
                 } else {
                     out.insert(f.response_key().to_string(), JsonValue::Null);
@@ -917,7 +1018,7 @@ fn project_json(ctx: &ExecCtx<'_>, val: &JsonValue, selection_set: &[Selection],
             JsonValue::Object(out)
         }
         other => other.clone(),
-    }
+    })
 }
 
 // ── Mutation resolvers ───────────────────────────────────────────────────────
@@ -1115,7 +1216,7 @@ fn project_mutation_response(
     rows: &[Map<String, JsonValue>],
     selection_set: &[Selection],
 ) -> Result<JsonValue, String> {
-    let fields = collect_fields(ctx, selection_set, &format!("{}_mutation_response", tm.name));
+    let fields = collect_fields(ctx, selection_set, &format!("{}_mutation_response", tm.name))?;
     let mut obj = Map::new();
     for f in fields {
         match f.name.as_str() {

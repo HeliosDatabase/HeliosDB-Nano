@@ -9,9 +9,9 @@
 
 use std::collections::HashMap;
 
-/// How deep selection sets, input values and types may nest, with the fragments
-/// of the document filled in. As much as a JSON document of variables may.
-const MAX_DEPTH: usize = 128;
+/// How deep selection sets, input values and types may nest, and how deep the
+/// answer to a document may, with its fragments filled in.
+pub const MAX_DEPTH: usize = 500;
 
 #[derive(Debug, Clone)]
 pub struct ParseError {
@@ -28,7 +28,7 @@ impl ParseError {
     }
 
     fn too_deep() -> Self {
-        Self::syntax(format!("The document is nested deeper than {MAX_DEPTH} levels"))
+        Self::syntax("The document is nested too deeply")
     }
 
     fn unsupported(msg: impl Into<String>) -> Self {
@@ -311,8 +311,6 @@ struct Parser<'a> {
     pos: usize,
     /// Selection sets, lists, objects and list types that are open.
     depth: usize,
-    /// The value that is being read is the default of a variable.
-    in_default: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -328,7 +326,7 @@ impl<'a> Parser<'a> {
 
     /// Read something that can contain itself.
     fn nested<T>(&mut self, read: impl FnOnce(&mut Self) -> Result<T, ParseError>) -> Result<T, ParseError> {
-        if self.depth >= MAX_DEPTH {
+        if self.depth >= MAX_DEPTH || crate::stack_guard::check().is_err() {
             return Err(ParseError::too_deep());
         }
         self.depth += 1;
@@ -436,10 +434,7 @@ impl<'a> Parser<'a> {
             self.skip_type_ref()?;
             let default_value = if matches!(self.peek(), Some(Tok::Equals)) {
                 self.next();
-                self.in_default = true;
-                let value = self.parse_value();
-                self.in_default = false;
-                Some(value?)
+                Some(self.parse_value()?)
             } else {
                 None
             };
@@ -570,9 +565,6 @@ impl<'a> Parser<'a> {
 
     fn parse_one_value(&mut self) -> Result<InputValue, ParseError> {
         match self.next() {
-            Some(Tok::Dollar) if self.in_default => Err(ParseError::syntax(
-                "The default value of a variable cannot contain a variable",
-            )),
             Some(Tok::Dollar) => Ok(InputValue::Variable(self.take_name("variable name")?)),
             Some(Tok::Int(n)) => Ok(InputValue::Int(*n)),
             Some(Tok::Float(f)) => Ok(InputValue::Float(*f)),
@@ -612,74 +604,6 @@ pub fn parse_document(source: &str) -> Result<Document, ParseError> {
         toks: &toks,
         pos: 0,
         depth: 0,
-        in_default: false,
     };
-    let document = parser.parse_doc()?;
-    check_fragments(&document)?;
-    Ok(document)
-}
-
-/// Refuse a fragment that contains itself, and a document that is too deep once
-/// its fragments are filled in.
-fn check_fragments(document: &Document) -> Result<(), ParseError> {
-    let mut nesting = Nesting {
-        fragments: &document.fragments,
-        levels: HashMap::new(),
-    };
-    for name in document.fragments.keys() {
-        nesting.levels_of_fragment(name, 0)?;
-    }
-    for operation in &document.operations {
-        nesting.levels_of(&operation.selection_set, 0)?;
-    }
-    Ok(())
-}
-
-struct Nesting<'a> {
-    fragments: &'a HashMap<String, FragmentDef>,
-    /// The levels of every fragment that was read, `None` while it is being read.
-    levels: HashMap<&'a str, Option<usize>>,
-}
-
-impl<'a> Nesting<'a> {
-    /// The levels of `selections`, which are inside `above` others.
-    fn levels_of(&mut self, selections: &'a [Selection], above: usize) -> Result<usize, ParseError> {
-        if above >= MAX_DEPTH {
-            return Err(ParseError::too_deep());
-        }
-        let mut below = 0usize;
-        for selection in selections {
-            let levels = match selection {
-                Selection::Field(field) if field.selection_set.is_empty() => 0,
-                Selection::Field(field) => self.levels_of(&field.selection_set, above + 1)?,
-                Selection::InlineFragment { selection_set, .. } => self.levels_of(selection_set, above + 1)?,
-                Selection::FragmentSpread { name, .. } => self.levels_of_fragment(name, above + 1)?,
-            };
-            below = below.max(levels);
-        }
-        if above + below >= MAX_DEPTH {
-            return Err(ParseError::too_deep());
-        }
-        Ok(below + 1)
-    }
-
-    fn levels_of_fragment(&mut self, name: &'a str, above: usize) -> Result<usize, ParseError> {
-        match self.levels.get(name) {
-            Some(Some(levels)) => return Ok(*levels),
-            Some(None) => {
-                return Err(ParseError::syntax(format!(
-                    "Cannot spread fragment '{name}' within itself"
-                )))
-            }
-            None => {}
-        }
-        let fragments = self.fragments;
-        let Some(fragment) = fragments.get(name) else {
-            return Ok(0);
-        };
-        self.levels.insert(name, None);
-        let levels = self.levels_of(&fragment.selection_set, above)?;
-        self.levels.insert(name, Some(levels));
-        Ok(levels)
-    }
+    parser.parse_doc()
 }
