@@ -51,6 +51,8 @@ pub const INVALID_BOUND_MARKER: &str = "invalid partition bound:";
 pub const UNSUPPORTED_PARTITIONING_MARKER: &str = "partitioning feature not supported:";
 /// Marker of a wrong-object error (SQLSTATE 42809).
 pub const WRONG_OBJECT_MARKER: &str = "partitioning wrong object:";
+/// Marker of an object-not-in-prerequisite-state error (SQLSTATE 55000).
+pub const OBJECT_STATE_MARKER: &str = "partitioning object state:";
 
 /// True for the constraint names this module owns. They are hidden from the
 /// catalogs and from dumps: the partition records describe them.
@@ -71,6 +73,8 @@ pub fn sqlstate_for_message(message: &str) -> Option<&'static str> {
         Some("0A000")
     } else if message.contains(WRONG_OBJECT_MARKER) {
         Some("42809")
+    } else if message.contains(OBJECT_STATE_MARKER) {
+        Some("55000")
     } else {
         None
     }
@@ -105,6 +109,11 @@ pub fn invalid_bound(what: impl std::fmt::Display) -> Error {
 /// A statement aimed at the wrong kind of relation (SQLSTATE 42809).
 pub fn wrong_object(what: impl std::fmt::Display) -> Error {
     Error::query_execution(format!("{WRONG_OBJECT_MARKER} {what}"))
+}
+
+/// A partition operation refused because the object is not in the required state (SQLSTATE 55000).
+pub fn object_not_in_prerequisite_state(what: impl std::fmt::Display) -> Error {
+    Error::query_execution(format!("{OBJECT_STATE_MARKER} {what}"))
 }
 
 /// How a partitioned table divides its rows.

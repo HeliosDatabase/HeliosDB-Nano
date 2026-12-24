@@ -13896,6 +13896,7 @@ impl EmbeddedDatabase {
                                                     &pre_update_tuple,
                                                     &existing_tuple,
                                                     txn,
+                                                    true,
                                                 )?;
                                                 if let Some(p) = &returning_projection {
                                                     returned_tuples.push(p.project(&existing_tuple)?);
@@ -20610,7 +20611,7 @@ impl EmbeddedDatabase {
             }
         }
         if fk_mode != FkValidationMode::Off && fk_source != FkValidationSource::Proxy {
-            match catalog.get_referencing_fks(table_name) {
+            match catalog.get_referencing_fks_with_ancestors(table_name) {
                 Ok(referencing_fks) if referencing_fks.is_empty() => {}
                 Ok(_) => return None,
                 Err(e) => return Some(Err(e)),
@@ -22789,7 +22790,7 @@ impl EmbeddedDatabase {
             }
         }
         if fk_mode != FkValidationMode::Off && fk_source != FkValidationSource::Proxy {
-            match catalog.get_referencing_fks(table_name) {
+            match catalog.get_referencing_fks_with_ancestors(table_name) {
                 Ok(referencing_fks) if referencing_fks.is_empty() => {}
                 Ok(_) => return None,
                 Err(e) => return Some(Err(e)),
@@ -29250,6 +29251,7 @@ impl EmbeddedDatabase {
                                         &old_tuple_for_art,
                                         &updated_tuple,
                                         txn,
+                                        true,
                                     )?;
                                     drop(fast_row_lock.take());
                                     if let Some(p) = &returning_projection {
@@ -42070,16 +42072,24 @@ impl EmbeddedDatabase {
         in_explicit_txn: bool,
     ) -> Result<()> {
         // Validate FK constraints - check if any other table references this row
+        if crate::partition_exec::is_suppress_delete_fk_for_partition_move() {
+            return Ok(());
+        }
         let referencing_fks = if self.session_fk_mode() == FkValidationMode::Off
             || *self.fk_validation_source.read() == FkValidationSource::Proxy
         {
             Vec::new()
         } else {
-            catalog.get_referencing_fks(table_name)?
+            catalog.get_referencing_fks_with_ancestors(table_name)?
         };
         for fk in &referencing_fks {
             if fk.enforcement != sql::ConstraintEnforcement::Immediate {
                 continue;
+            }
+            if let Some(pt) = storage::partition_catalog::partitioned_table(&self.storage, &fk.table_name)? {
+                if !pt.unrouted_rows {
+                    continue;
+                }
             }
             // Get the referenced column values from the tuple being deleted
             let ref_values: Vec<Value> = fk
@@ -43188,6 +43198,60 @@ impl EmbeddedDatabase {
             values
         };
 
+        if let Some(pt) = storage::partition_catalog::partitioned_table(&self.storage, table_name)? {
+            let mut key = Vec::with_capacity(pt.key.columns.len());
+            let mut covers_key = true;
+            for (kcol, ktype) in pt.key.columns.iter().zip(pt.key_types.iter()) {
+                let Some(pos) = column_names.iter().position(|c| c.eq_ignore_ascii_case(kcol)) else {
+                    covers_key = false;
+                    break;
+                };
+                let Some(val) = values.get(pos) else {
+                    covers_key = false;
+                    break;
+                };
+                match sql::partition::KeyDatum::from_value(val, ktype) {
+                    Ok(datum) => key.push(datum),
+                    Err(_) => {
+                        covers_key = false;
+                        break;
+                    }
+                }
+            }
+            if covers_key {
+                if let Some(idx) = sql::partition::route(pt.partitions.iter().map(|p| &p.bound), &key) {
+                    if let Some(p) = pt.partitions.get(idx) {
+                        if self.check_referencing_rows_exist(&p.name, column_names, values, active_txn)? {
+                            return Ok(true);
+                        }
+                    }
+                }
+                if pt.unrouted_rows {
+                    return self.check_ordinary_referencing_rows_exist(table_name, column_names, values, active_txn);
+                }
+                return Ok(false);
+            }
+            for p in &pt.partitions {
+                if self.check_referencing_rows_exist(&p.name, column_names, values, active_txn)? {
+                    return Ok(true);
+                }
+            }
+            if pt.unrouted_rows {
+                return self.check_ordinary_referencing_rows_exist(table_name, column_names, values, active_txn);
+            }
+            return Ok(false);
+        }
+
+        self.check_ordinary_referencing_rows_exist(table_name, column_names, values, active_txn)
+    }
+
+    fn check_ordinary_referencing_rows_exist(
+        &self,
+        table_name: &str,
+        column_names: &[String],
+        values: &[Value],
+        active_txn: Option<&storage::Transaction>,
+    ) -> Result<bool> {
         // sprinter 6bc4a4040eb7 (phase B2): on a branch the question is "does
         // a row the BRANCH sees match?" — a FOREIGN KEY's parent must be visible
         // on the branch, and RESTRICT / CASCADE act on the branch's children.

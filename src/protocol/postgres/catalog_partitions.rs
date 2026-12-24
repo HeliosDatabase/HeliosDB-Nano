@@ -78,7 +78,7 @@ impl PgCatalog {
                     };
                     let mut values = vec![Value::String(display(&partition.name)), Value::String(kind.into())];
                     if detach_pending {
-                        values.push(Value::Boolean(false));
+                        values.push(Value::Boolean(partition.detach_pending));
                     }
                     values.push(Value::String(partition.bound.to_sql()));
                     rows.push(Tuple::new(values));
@@ -110,7 +110,8 @@ impl PgCatalog {
                     let bound = partition_catalog::bound_text(storage, &child)?.unwrap_or_default();
                     let mut values = vec![Value::String(display(&parent)), Value::String(bound)];
                     if detach_pending {
-                        values.push(Value::Boolean(false));
+                        let pending = partition_catalog::detach_pending_ts(storage, &child)?.is_some();
+                        values.push(Value::Boolean(pending));
                     }
                     if with_constraint {
                         let constraint_def = crate::sql::partition::format_partition_constraintdef(storage, &child)?;

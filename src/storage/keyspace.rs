@@ -374,6 +374,10 @@ pub const PREFIXES: &[(&[u8], KeyClass)] = &[
     (b"meta:partidx:", KeyClass::MetaPartition),
     // storage/partition_catalog.rs `trigger_parent_key`: parent trigger of an inherited row trigger
     (b"meta:parttrig:", KeyClass::MetaPartition),
+    // storage/partition_catalog.rs `fk_parent_key`: parent FK of an inherited partition FK
+    (b"meta:partfk:", KeyClass::MetaPartition),
+    // storage/partition_catalog.rs `detach_pending_key`: 2-phase DETACH CONCURRENTLY marker
+    (b"meta:partdetach:", KeyClass::MetaPartition),
     // storage/shard_catalog.rs `shard_key_record_key` & `shard_class_record_key`
     (b"meta:shardkey:", KeyClass::MetaShardKey),
     (b"meta:shardclass:", KeyClass::MetaShardKey),

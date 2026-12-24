@@ -867,6 +867,22 @@ impl WriteConflictRegistry {
         }
     }
 
+    /// True when any active validating transaction or GC snapshot pin holds a
+    /// snapshot timestamp `<= ts`. Fast-outs via atomic counters when idle.
+    pub fn has_active_snapshot_at_or_below(&self, ts: u64) -> bool {
+        if self.active_snapshot_count.load(Ordering::Acquire) > 0
+            && self.active_snapshots.iter().any(|e| *e.value() <= ts)
+        {
+            return true;
+        }
+        self.gc_pins
+            .iter()
+            .any(|e| {
+                let pin_ts = e.value().load(Ordering::Acquire);
+                pin_ts != GC_PIN_IDLE && pin_ts <= ts
+            })
+    }
+
     /// Test/diagnostic surface: number of live GC pins.
     pub fn gc_pin_count(&self) -> usize {
         self.gc_pins

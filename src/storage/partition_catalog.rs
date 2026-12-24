@@ -17,8 +17,39 @@
 //! parent's key columns when it is read, so the record does not depend on how
 //! values are encoded in memory.
 
+use std::cell::Cell;
 use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
+
+thread_local! {
+    static CURRENT_READ_SNAPSHOT_TS: Cell<Option<u64>> = const { Cell::new(None) };
+}
+
+/// Scoped reader snapshot timestamp consulted when deciding whether a
+/// `detach_pending` partition is still visible to a parent table scan.
+pub struct ReadSnapshotScope {
+    prev: Option<u64>,
+}
+
+impl ReadSnapshotScope {
+    /// Enter a reader snapshot scope, restoring the prior timestamp on drop.
+    pub fn enter(snapshot_ts: Option<u64>) -> Self {
+        let prev = CURRENT_READ_SNAPSHOT_TS.with(|c| c.replace(snapshot_ts));
+        Self { prev }
+    }
+}
+
+impl Drop for ReadSnapshotScope {
+    fn drop(&mut self) {
+        CURRENT_READ_SNAPSHOT_TS.with(|c| c.set(self.prev));
+    }
+}
+
+/// Active reader snapshot timestamp for the current thread, if any.
+#[inline]
+pub fn current_read_snapshot_ts() -> Option<u64> {
+    CURRENT_READ_SNAPSHOT_TS.with(Cell::get)
+}
 
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
@@ -46,6 +77,10 @@ pub struct Partition {
     pub name: String,
     /// Its typed bound.
     pub bound: PartitionBound,
+    /// True during Phase 1/1b of `DETACH PARTITION … CONCURRENTLY` before `FINALIZE`.
+    pub detach_pending: bool,
+    /// Snapshot commit timestamp at which Phase 1a marked this partition pending detach.
+    pub detach_commit_ts: Option<u64>,
 }
 
 /// A partitioned table as statements see it.
@@ -69,6 +104,17 @@ impl PartitionedTable {
     /// The partition named `name`.
     pub fn partition(&self, name: &str) -> Option<&Partition> {
         self.partitions.iter().find(|p| p.name == name)
+    }
+
+    /// Route a write key to an active (non-`detach_pending`) partition.
+    /// If the matching partition is `detach_pending`, returns `None` so writes
+    /// fail with 23514 instead of entering the pending partition or `DEFAULT`.
+    pub fn route_active_write(&self, key: &[crate::sql::partition::KeyDatum]) -> Option<usize> {
+        let idx = crate::sql::partition::route(self.partitions.iter().map(|p| &p.bound), key)?;
+        if self.partitions.get(idx).is_some_and(|p| p.detach_pending) {
+            return None;
+        }
+        Some(idx)
     }
 }
 
@@ -94,6 +140,14 @@ fn index_parent_key(child_index: &str) -> Vec<u8> {
 
 fn trigger_parent_key(child_table: &str, trigger_name: &str) -> Vec<u8> {
     format!("meta:parttrig:{child_table}:{trigger_name}").into_bytes()
+}
+
+fn fk_parent_key(child_table: &str, fk_name: &str) -> Vec<u8> {
+    format!("meta:partfk:{child_table}:{fk_name}").into_bytes()
+}
+
+fn detach_pending_key(child: &str) -> Vec<u8> {
+    format!("meta:partdetach:{child}").into_bytes()
 }
 
 fn encode<T: Serialize>(value: &T, what: &str) -> Result<Vec<u8>> {
@@ -274,7 +328,13 @@ fn load_partitioned_table(engine: &StorageEngine, name: &str) -> Result<Option<P
             continue;
         };
         let bound = parse_bound(&text, &record.key, &key_types)?;
-        partitions.push(Partition { name: child, bound });
+        let detach_commit_ts = detach_pending_ts(engine, &child)?;
+        partitions.push(Partition {
+            name: child,
+            bound,
+            detach_pending: detach_commit_ts.is_some(),
+            detach_commit_ts,
+        });
     }
     Ok(Some(PartitionedTable {
         name: name.to_string(),
@@ -471,6 +531,81 @@ pub fn triggers_on_child_from_parent(
         .collect())
 }
 
+/// Stage the link from a partition's inherited foreign key to its parent table's FK.
+/// Stored out-of-band so `ForeignKeyConstraint` stays bincode-compatible.
+pub fn stage_fk_parent(
+    child_table: &str,
+    fk_name: &str,
+    parent_table: &str,
+    parent_fk_name: &str,
+    ddl: &mut DdlBatch<'_>,
+) -> Result<()> {
+    let bytes = bincode::serialize(&(parent_table, parent_fk_name))
+        .map_err(|e| Error::storage(format!("partition-fk parent record: {e}")))?;
+    ddl.put(fk_parent_key(child_table, fk_name), &bytes)?;
+    publish_on_commit(ddl);
+    Ok(())
+}
+
+/// Stage deleting a partition-FK parent link (e.g. on `DETACH PARTITION` or parent `DROP CONSTRAINT`).
+pub fn stage_fk_parent_delete(child_table: &str, fk_name: &str, ddl: &mut DdlBatch<'_>) {
+    ddl.delete(fk_parent_key(child_table, fk_name));
+    publish_on_commit(ddl);
+}
+
+/// `(parent_table, parent_fk_name)` for an inherited FK on `child_table`, if any.
+pub fn fk_parent(engine: &StorageEngine, child_table: &str, fk_name: &str) -> Result<Option<(String, String)>> {
+    match engine.get(&fk_parent_key(child_table, fk_name))? {
+        Some(bytes) => bincode::deserialize::<(String, String)>(&bytes)
+            .map(Some)
+            .map_err(|e| {
+                Error::storage(format!(
+                    "partition-fk parent record of \"{child_table}.{fk_name}\" does not decode: {e}"
+                ))
+            }),
+        None => Ok(None),
+    }
+}
+
+/// All `(child_fk_name, parent_table, parent_fk_name)` links persisted for `child_table`.
+pub fn all_fk_parents_for_table(engine: &StorageEngine, child_table: &str) -> Result<Vec<(String, String, String)>> {
+    let prefix = format!("meta:partfk:{child_table}:");
+    let mut out = Vec::new();
+    for fk_name in engine.keys_with_prefix_suffixes(&prefix) {
+        if let Some(bytes) = engine.get(&fk_parent_key(child_table, &fk_name))? {
+            if let Ok((parent_table, parent_fk_name)) = bincode::deserialize::<(String, String)>(&bytes) {
+                out.push((fk_name, parent_table, parent_fk_name));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// Snapshot commit timestamp at which `child` entered `DETACH PARTITION … CONCURRENTLY`, or `None`.
+pub fn detach_pending_ts(engine: &StorageEngine, child: &str) -> Result<Option<u64>> {
+    match engine.get(&detach_pending_key(child))? {
+        Some(bytes) => bincode::deserialize::<u64>(&bytes)
+            .map(Some)
+            .map_err(|e| Error::storage(format!("partition-detach record of \"{child}\" does not decode: {e}"))),
+        None => Ok(None),
+    }
+}
+
+/// Stage marking `child` as pending concurrent detach at `commit_ts`.
+pub fn stage_detach_pending(child: &str, commit_ts: u64, ddl: &mut DdlBatch<'_>) -> Result<()> {
+    let bytes = bincode::serialize(&commit_ts)
+        .map_err(|e| Error::storage(format!("partition-detach record: {e}")))?;
+    ddl.put(detach_pending_key(child), &bytes)?;
+    publish_on_commit(ddl);
+    Ok(())
+}
+
+/// Stage clearing the `detach_pending` marker for `child`.
+pub fn stage_detach_pending_clear(child: &str, ddl: &mut DdlBatch<'_>) {
+    ddl.delete(detach_pending_key(child));
+    publish_on_commit(ddl);
+}
+
 fn publish_on_commit(ddl: &mut DdlBatch<'_>) {
     ddl.on_commit_engine(|engine| {
         engine.bump_schema_generation();
@@ -515,11 +650,25 @@ pub fn tables_with_unrouted_rows(engine: &StorageEngine) -> Result<Vec<String>> 
 /// is itself partitioned is replaced by its own leaves), in order.
 pub fn leaves(engine: &StorageEngine, name: &str) -> Result<Vec<String>> {
     let mut out = Vec::new();
-    collect_leaves(engine, name, 0, &mut out)?;
+    collect_leaves(engine, name, 0, None, &mut out)?;
     Ok(out)
 }
 
-fn collect_leaves(engine: &StorageEngine, name: &str, depth: usize, out: &mut Vec<String>) -> Result<()> {
+/// Like [`leaves`], but excludes `detach_pending` partitions unless the reader's
+/// `snapshot_ts` is `<= detach_commit_ts` (PG 2-phase `DETACH CONCURRENTLY`).
+pub fn leaves_visible(engine: &StorageEngine, name: &str, reader_snapshot_ts: Option<u64>) -> Result<Vec<String>> {
+    let mut out = Vec::new();
+    collect_leaves(engine, name, 0, Some(reader_snapshot_ts), &mut out)?;
+    Ok(out)
+}
+
+fn collect_leaves(
+    engine: &StorageEngine,
+    name: &str,
+    depth: usize,
+    filter_detach: Option<Option<u64>>,
+    out: &mut Vec<String>,
+) -> Result<()> {
     if depth > 64 {
         return Err(Error::internal("partition hierarchy is deeper than 64 levels"));
     }
@@ -529,7 +678,16 @@ fn collect_leaves(engine: &StorageEngine, name: &str, depth: usize, out: &mut Ve
                 out.push(table.name.clone());
             }
             for partition in &table.partitions {
-                collect_leaves(engine, &partition.name, depth + 1, out)?;
+                if let Some(reader_ts) = filter_detach {
+                    if partition.detach_pending {
+                        let visible = reader_ts
+                            .is_some_and(|ts| partition.detach_commit_ts.is_none_or(|cts| ts <= cts));
+                        if !visible {
+                            continue;
+                        }
+                    }
+                }
+                collect_leaves(engine, &partition.name, depth + 1, filter_detach, out)?;
             }
         }
         None => out.push(name.to_string()),

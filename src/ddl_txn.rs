@@ -150,6 +150,20 @@ pub fn check_sql_allowed_in_transaction_block(sql: &str) -> Result<()> {
             t0,
             "cluster role transitions cannot run inside a transaction block",
         )),
+        ("ALTER", "TABLE") => {
+            let all = leading_upper_tokens(sql, 12);
+            if let Some(pos) = all.windows(2).position(|w| w.first().map(String::as_str) == Some("DETACH") && w.get(1).map(String::as_str) == Some("PARTITION")) {
+                if let Some(tail) = all.get(pos + 3) {
+                    if tail == "CONCURRENTLY" || tail == "FINALIZE" {
+                        return Err(refuse(
+                            &format!("ALTER TABLE ... DETACH PARTITION {tail}"),
+                            "cannot run inside a transaction block",
+                        ));
+                    }
+                }
+            }
+            Ok(())
+        }
         _ => Ok(()),
     }
 }

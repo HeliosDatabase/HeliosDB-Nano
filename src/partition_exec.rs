@@ -39,6 +39,86 @@ thread_local! {
     static PROPAGATING: Cell<bool> = const { Cell::new(false) };
     /// Root partitioned table name when `ON CONFLICT DO UPDATE` runs through a parent.
     static PARTITION_UPSERT_ROOT: RefCell<Option<String>> = const { RefCell::new(None) };
+    /// Suppress delete-side FK enforcement/actions while a cross-partition move
+    /// (`UPDATE` changing the partition key, `REDISTRIBUTE`, or `ON CONFLICT DO UPDATE`
+    /// move) deletes the row from its source partition before reinserting it.
+    static SUPPRESS_DELETE_FK_FOR_PARTITION_MOVE: Cell<bool> = const { Cell::new(false) };
+}
+
+struct SuppressDeleteFkForPartitionMoveGuard(bool);
+
+impl SuppressDeleteFkForPartitionMoveGuard {
+    fn enter() -> Self {
+        Self(SUPPRESS_DELETE_FK_FOR_PARTITION_MOVE.with(|f| f.replace(true)))
+    }
+}
+
+impl Drop for SuppressDeleteFkForPartitionMoveGuard {
+    fn drop(&mut self) {
+        SUPPRESS_DELETE_FK_FOR_PARTITION_MOVE.with(|f| f.set(self.0));
+    }
+}
+
+/// True while a cross-partition row move is removing the row from its source partition.
+pub(crate) fn is_suppress_delete_fk_for_partition_move() -> bool {
+    SUPPRESS_DELETE_FK_FOR_PARTITION_MOVE.with(Cell::get)
+}
+
+fn to_logical_referential_action(
+    action: sql::constraints::ReferentialAction,
+) -> sql::logical_plan::ReferentialAction {
+    match action {
+        sql::constraints::ReferentialAction::NoAction => sql::logical_plan::ReferentialAction::NoAction,
+        sql::constraints::ReferentialAction::Restrict => sql::logical_plan::ReferentialAction::Restrict,
+        sql::constraints::ReferentialAction::Cascade => sql::logical_plan::ReferentialAction::Cascade,
+        sql::constraints::ReferentialAction::SetNull => sql::logical_plan::ReferentialAction::SetNull,
+        sql::constraints::ReferentialAction::SetDefault => sql::logical_plan::ReferentialAction::SetDefault,
+    }
+}
+
+fn same_fk_definition(a: &sql::ForeignKeyConstraint, b: &sql::ForeignKeyConstraint) -> bool {
+    a.references_table.eq_ignore_ascii_case(&b.references_table)
+        && a.columns.len() == b.columns.len()
+        && a.columns
+            .iter()
+            .zip(b.columns.iter())
+            .all(|(x, y)| x.eq_ignore_ascii_case(y))
+        && a.references_columns.len() == b.references_columns.len()
+        && a.references_columns
+            .iter()
+            .zip(b.references_columns.iter())
+            .all(|(x, y)| x.eq_ignore_ascii_case(y))
+        && a.on_delete == b.on_delete
+        && a.on_update == b.on_update
+}
+
+fn non_colliding_fk_name(constraints: &sql::TableConstraints, table: &str, desired: &str) -> String {
+    let exists = |cand: &str| {
+        constraints
+            .foreign_keys
+            .iter()
+            .map(|c| c.name.as_str())
+            .chain(constraints.check_constraints.iter().map(|c| c.name.as_str()))
+            .chain(constraints.unique_constraints.iter().map(|c| c.name.as_str()))
+            .any(|name| name.eq_ignore_ascii_case(cand))
+    };
+    if !exists(desired) {
+        return desired.to_string();
+    }
+    for n in 1u32.. {
+        let candidate = format!("{}_{}_{n}", display_name(table), desired);
+        if !exists(&candidate) {
+            return candidate;
+        }
+    }
+    unreachable!()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DetachMode {
+    Plain,
+    Concurrently,
+    Finalize,
 }
 
 struct PartitionUpsertRootGuard(Option<String>);
@@ -108,6 +188,8 @@ pub struct PartitionCreate<'a> {
     pub(crate) plan: LogicalPlan,
     key: Option<PartitionKeyRecord>,
     partition_of: Option<(String, String)>,
+    /// Inherited foreign keys to link in `meta:partfk:` on commit: `(child_fk, parent_table, parent_fk)`.
+    inherited_fks: Vec<(String, String, String)>,
     /// `… PARTITION OF parent`: the parent's catalog lock, taken before the
     /// bound is checked against the other partitions and held until this
     /// value drops, after the statement's records are written. Concurrent
@@ -384,7 +466,7 @@ impl EmbeddedDatabase {
 
     /// The partitioned table at the top of `table`'s hierarchy, else `table`
     /// itself.
-    fn partition_root(&self, table: &str) -> String {
+    pub(crate) fn partition_root(&self, table: &str) -> String {
         let mut current = table.to_string();
         for _ in 0..64 {
             match catalog::parent_of(&self.storage, &current) {
@@ -517,16 +599,6 @@ impl EmbeddedDatabase {
         else {
             return Ok(None);
         };
-        for constraint in constraints {
-            if let TableConstraint::ForeignKey { references_table, .. } = constraint {
-                if references_table != name && catalog::partitioned_table(&self.storage, references_table)?.is_some() {
-                    return Err(partition::unsupported(format!(
-                        "a foreign key that references partitioned table \"{}\"",
-                        display_name(references_table)
-                    )));
-                }
-            }
-        }
         let Some(sql_text) = original_sql else {
             return Ok(None);
         };
@@ -546,6 +618,7 @@ impl EmbeddedDatabase {
         }
         let mut new_columns = columns.clone();
         let mut new_constraints = constraints.clone();
+        let mut inherited_fks: Vec<(String, String, String)> = Vec::new();
         let mut parent_lock = None;
         let partition_of = if let Some(spec) = &spec {
             let parent = self.partition_planner_name(&spec.parent);
@@ -553,8 +626,22 @@ impl EmbeddedDatabase {
                 gate.require_relation_owner(&parent)?;
             }
             // The bound is checked against the partitions the parent has while
-            // no other statement can add one.
-            parent_lock = Some(self.partition_lock(&[parent.as_str()], "CREATE TABLE … PARTITION OF")?);
+            // no other statement can add one. Include `name` and any FK
+            // referenced tables in sorted order so `stage_table_constraints`
+            // sees every owner lock already held by this statement.
+            let mut lock_tables: Vec<String> = vec![parent.clone(), name.clone()];
+            if let Ok(pc) = meta.load_table_constraints(&parent) {
+                for fk in &pc.foreign_keys {
+                    lock_tables.push(fk.references_table.clone());
+                }
+            }
+            for c in constraints {
+                if let TableConstraint::ForeignKey { references_table, .. } = c {
+                    lock_tables.push(references_table.clone());
+                }
+            }
+            let lock_refs: Vec<&str> = lock_tables.iter().map(String::as_str).collect();
+            parent_lock = Some(self.partition_lock(&lock_refs, "CREATE TABLE … PARTITION OF")?);
             let Some(table) = catalog::partitioned_table(&self.storage, &parent)? else {
                 return Err(partition::wrong_object(format!(
                     "\"{}\" is not partitioned. A table that was given partitions by an older release has no \
@@ -652,6 +739,21 @@ impl EmbeddedDatabase {
                     expression,
                 });
             }
+            // Inherit parent foreign keys (keeping references_table unchanged, including self-refs).
+            for fk in &parent_constraints.foreign_keys {
+                new_constraints.push(TableConstraint::ForeignKey {
+                    name: Some(fk.name.clone()),
+                    columns: fk.columns.clone(),
+                    references_table: fk.references_table.clone(),
+                    references_columns: fk.references_columns.clone(),
+                    on_delete: Some(to_logical_referential_action(fk.on_delete)),
+                    on_update: Some(to_logical_referential_action(fk.on_update)),
+                    deferrable: fk.deferrable,
+                    initially_deferred: fk.initially_deferred,
+                    enforcement: fk.enforcement,
+                });
+                inherited_fks.push((fk.name.clone(), parent.clone(), fk.name.clone()));
+            }
             let key_columns = catalog::ancestor_key_columns(&self.storage, &parent, &table.key)?;
             new_constraints.push(TableConstraint::Check {
                 name: Some(BOUND_CONSTRAINT_NAME.to_string()),
@@ -718,10 +820,7 @@ impl EmbeddedDatabase {
                     TableConstraint::Unique { columns, .. } => {
                         Self::partition_refuse_unique_without_key(&key_columns, columns, "UNIQUE")?;
                     }
-                    TableConstraint::ForeignKey { .. } => {
-                        return Err(partition::unsupported("a foreign key declared on a partitioned table"));
-                    }
-                    TableConstraint::Check { .. } => {}
+                    TableConstraint::ForeignKey { .. } | TableConstraint::Check { .. } => {}
                 }
             }
             new_constraints.push(TableConstraint::Check {
@@ -748,6 +847,7 @@ impl EmbeddedDatabase {
             },
             key: key_record,
             partition_of,
+            inherited_fks,
             _parent_lock: parent_lock,
         }))
     }
@@ -780,6 +880,9 @@ impl EmbeddedDatabase {
         if let Some((parent, bound_sql)) = &create.partition_of {
             catalog::stage_partition(parent, name, bound_sql, ddl)?;
         }
+        for (fk_name, parent_table, parent_fk_name) in &create.inherited_fks {
+            catalog::stage_fk_parent(name, fk_name, parent_table, parent_fk_name, ddl)?;
+        }
         Ok(())
     }
 
@@ -810,6 +913,12 @@ impl EmbeddedDatabase {
                 display_name(parent)
             )));
         };
+        if catalog::detach_pending_ts(&self.storage, child)?.is_some() {
+            return Err(partition::object_not_in_prerequisite_state(format!(
+                "cannot attach \"{}\" while it is pending detach; run DETACH PARTITION ... FINALIZE first",
+                display_name(child)
+            )));
+        }
         if catalog::parent_of(&self.storage, child)?.is_some() {
             return Err(partition::wrong_object(format!(
                 "\"{}\" is already a partition",
@@ -860,12 +969,6 @@ impl EmbeddedDatabase {
             )));
         }
         let mut constraints = meta.load_table_constraints(child)?;
-        if !constraints.foreign_keys.is_empty() {
-            return Err(partition::unsupported(format!(
-                "attaching \"{}\", which has foreign keys",
-                display_name(child)
-            )));
-        }
         let parent_constraints = meta.load_table_constraints(parent)?;
         let child_keys = table_keys(&child_schema, &constraints);
         for (columns, primary) in table_keys(&parent_schema, &parent_constraints) {
@@ -908,6 +1011,35 @@ impl EmbeddedDatabase {
         }
         self.partition_default_has_no_row_for(&table, &bound)?;
 
+        // Validate parent foreign keys against existing rows of `child` (and link/clone them).
+        let mut fk_links: Vec<(String, String, String, String)> = Vec::new();
+        let mut child_fk_specs: Vec<(String, sql::ForeignKeyConstraint)> = Vec::new();
+        for pfk in &parent_constraints.foreign_keys {
+            if let Some(existing) = constraints
+                .foreign_keys
+                .iter()
+                .find(|cfk| same_fk_definition(cfk, pfk))
+            {
+                fk_links.push((child.to_string(), existing.name.clone(), parent.to_string(), pfk.name.clone()));
+                child_fk_specs.push((existing.name.clone(), pfk.clone()));
+            } else {
+                self.partition_validate_fk_rows(
+                    child,
+                    &pfk.columns,
+                    &pfk.references_table,
+                    &pfk.references_columns,
+                    pfk.enforcement,
+                )?;
+                let cloned_name = non_colliding_fk_name(&constraints, child, &pfk.name);
+                let mut cloned = pfk.clone();
+                cloned.name = cloned_name.clone();
+                cloned.table_name = child.to_string();
+                constraints.foreign_keys.push(cloned);
+                fk_links.push((child.to_string(), cloned_name.clone(), parent.to_string(), pfk.name.clone()));
+                child_fk_specs.push((cloned_name, pfk.clone()));
+            }
+        }
+
         let key_columns = catalog::ancestor_key_columns(&self.storage, parent, &table.key)?;
         constraints
             .check_constraints
@@ -918,10 +1050,12 @@ impl EmbeddedDatabase {
             serde_json::to_string(&partition::bound_check_expr(child, &key_columns)).unwrap_or_default(),
         ));
         // The partitions below the attached table, at every level: their bound
-        // constraints now also have to see the key columns of the tables above it.
+        // constraints now also have to see the key columns of the tables above it,
+        // and any inherited parent FKs propagate downward too.
         let mut below: Vec<(String, sql::TableConstraints)> = Vec::new();
-        let mut frontier = vec![child.to_string()];
-        while let Some(name) = frontier.pop() {
+        let mut frontier: Vec<(String, Vec<(String, sql::ForeignKeyConstraint)>)> =
+            vec![(child.to_string(), child_fk_specs)];
+        while let Some((name, parent_fks)) = frontier.pop() {
             let Some(level) = catalog::partitioned_table(&self.storage, &name)? else {
                 continue;
             };
@@ -939,11 +1073,40 @@ impl EmbeddedDatabase {
                     partition.name.clone(),
                     serde_json::to_string(&partition::bound_check_expr(&partition.name, &columns)).unwrap_or_default(),
                 ));
+                let mut next_fks = Vec::new();
+                for (parent_fk_name, pfk) in &parent_fks {
+                    if let Some(existing) = theirs
+                        .foreign_keys
+                        .iter()
+                        .find(|cfk| same_fk_definition(cfk, pfk))
+                    {
+                        fk_links.push((
+                            partition.name.clone(),
+                            existing.name.clone(),
+                            name.clone(),
+                            parent_fk_name.clone(),
+                        ));
+                        next_fks.push((existing.name.clone(), pfk.clone()));
+                    } else {
+                        let cloned_name = non_colliding_fk_name(&theirs, &partition.name, parent_fk_name);
+                        let mut cloned = pfk.clone();
+                        cloned.name = cloned_name.clone();
+                        cloned.table_name = partition.name.clone();
+                        theirs.foreign_keys.push(cloned);
+                        fk_links.push((
+                            partition.name.clone(),
+                            cloned_name.clone(),
+                            name.clone(),
+                            parent_fk_name.clone(),
+                        ));
+                        next_fks.push((cloned_name, pfk.clone()));
+                    }
+                }
                 below.push((partition.name.clone(), theirs));
-                frontier.push(partition.name.clone());
+                frontier.push((partition.name.clone(), next_fks));
             }
         }
-        // Gap H: index inheritance, trigger inheritance, bound constraints, and catalog link commit atomically.
+        // Gap H: index inheritance, trigger inheritance, bound constraints, FK links, and catalog link commit atomically.
         storage::ddl_journal::run_atomic_ddl(&self.storage, || {
             self.partition_inherit_indexes(parent, child, None)?;
             self.inherit_row_triggers_to_partition(parent, child)?;
@@ -953,6 +1116,14 @@ impl EmbeddedDatabase {
             ddl.hold_until_published(scope);
             let mut written: Vec<&str> = vec![parent, child];
             written.extend(below.iter().map(|(name, _)| name.as_str()));
+            for fk in &constraints.foreign_keys {
+                written.push(fk.references_table.as_str());
+            }
+            for (_, theirs) in &below {
+                for fk in &theirs.foreign_keys {
+                    written.push(fk.references_table.as_str());
+                }
+            }
             written.sort_unstable();
             written.dedup();
             let guard = self
@@ -964,6 +1135,9 @@ impl EmbeddedDatabase {
             for (name, theirs) in &below {
                 meta.stage_table_constraints(name, theirs, &mut ddl)?;
             }
+            for (child_tbl, child_fk, parent_tbl, parent_fk) in &fk_links {
+                catalog::stage_fk_parent(child_tbl, child_fk, parent_tbl, parent_fk, &mut ddl)?;
+            }
             ddl.commit()?.wait_replicated();
             Ok(())
         })?;
@@ -971,37 +1145,248 @@ impl EmbeddedDatabase {
         Ok(0)
     }
 
-    /// `ALTER TABLE parent DETACH PARTITION child`: the partition becomes an
-    /// ordinary table again and keeps its rows.
+    /// Validate existing rows in `table_or_child` (and its leaves if partitioned)
+    /// against an outbound foreign key (MATCH SIMPLE: rows with any NULL key column pass).
+    fn partition_validate_fk_rows(
+        &self,
+        table_or_child: &str,
+        fk_columns: &[String],
+        references_table: &str,
+        references_columns: &[String],
+        enforcement: sql::ConstraintEnforcement,
+    ) -> Result<()> {
+        if enforcement == sql::ConstraintEnforcement::NotEnforced
+            || self.session_fk_mode() == crate::FkValidationMode::Off
+            || *self.fk_validation_source.read() == crate::FkValidationSource::Proxy
+        {
+            return Ok(());
+        }
+        let catalog = self.storage.catalog();
+        let ref_cols = Self::resolve_fk_referenced_columns(&catalog, references_table, references_columns)?;
+        for holder in self.partition_row_holders(table_or_child)? {
+            let (rows, schema) = self.partition_table_rows(&holder, None)?;
+            for row in &rows {
+                let mut probe = Vec::with_capacity(fk_columns.len());
+                let mut has_null = false;
+                for col in fk_columns {
+                    let Some(idx) = schema.get_column_index(col) else {
+                        return Err(Self::fk_column_does_not_exist(col));
+                    };
+                    let val = row.values.get(idx).cloned().unwrap_or(Value::Null);
+                    if matches!(val, Value::Null) {
+                        has_null = true;
+                        break;
+                    }
+                    probe.push(val);
+                }
+                if has_null {
+                    continue;
+                }
+                if !self.check_referencing_rows_exist(references_table, &ref_cols, &probe, None)? {
+                    return Err(Error::constraint_violation(format!(
+                        "foreign key constraint on table \"{}\" referencing \"{}\" violated by existing row",
+                        display_name(table_or_child),
+                        display_name(references_table)
+                    )));
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// Refuse `DETACH PARTITION` if any inbound FK referencing `parent` (or its
+    /// ancestors) still has referencing rows matching rows held in `child`.
+    fn partition_check_detach_inbound_fks(&self, parent: &str, child: &str) -> Result<()> {
+        if self.session_fk_mode() == crate::FkValidationMode::Off
+            || *self.fk_validation_source.read() == crate::FkValidationSource::Proxy
+        {
+            return Ok(());
+        }
+        let referencing = self.storage.catalog().get_referencing_fks_with_ancestors(parent)?;
+        if referencing.is_empty() {
+            return Ok(());
+        }
+        let mut child_tree: std::collections::HashSet<String> = std::collections::HashSet::new();
+        let mut frontier = vec![child.to_string()];
+        while let Some(cur) = frontier.pop() {
+            if child_tree.insert(cur.clone()) {
+                if let Some(pt) = catalog::partitioned_table(&self.storage, &cur)? {
+                    frontier.extend(pt.partitions.iter().map(|p| p.name.clone()));
+                }
+            }
+        }
+        let holders = self.partition_row_holders(child)?;
+        for fk in &referencing {
+            if fk.enforcement == sql::ConstraintEnforcement::NotEnforced
+                || child_tree.contains(&fk.table_name)
+            {
+                continue;
+            }
+            if let Some(pt) = catalog::partitioned_table(&self.storage, &fk.table_name)? {
+                if !pt.unrouted_rows {
+                    continue;
+                }
+            }
+            for holder in &holders {
+                let (rows, schema) = self.partition_table_rows(holder, None)?;
+                for row in &rows {
+                    let mut ref_vals = Vec::with_capacity(fk.references_columns.len());
+                    let mut has_null = false;
+                    for col in &fk.references_columns {
+                        let val = schema
+                            .get_column_index(col)
+                            .and_then(|idx| row.values.get(idx).cloned())
+                            .unwrap_or(Value::Null);
+                        if matches!(val, Value::Null) {
+                            has_null = true;
+                            break;
+                        }
+                        ref_vals.push(val);
+                    }
+                    if has_null {
+                        continue;
+                    }
+                    if self.check_referencing_rows_exist(&fk.table_name, &fk.columns, &ref_vals, None)? {
+                        return Err(Error::constraint_violation(format!(
+                            "removing partition \"{}\" violates foreign key constraint \"{}\" on table \"{}\"",
+                            display_name(child),
+                            fk.name,
+                            display_name(&fk.table_name)
+                        )));
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn partition_wait_detach_snapshots(&self, child: &str, step1a_commit_ts: u64) -> Result<()> {
+        let timeout_ms = crate::session_lock_timeout_tls()
+            .filter(|&ms| ms > 0)
+            .or_else(|| self.effective_statement_timeout_ms());
+        let started = std::time::Instant::now();
+        let conflict = self.storage.conflict_registry();
+        while conflict.has_active_snapshot_at_or_below(step1a_commit_ts) {
+            if crate::session_take_cancel_request() {
+                return Err(Error::query_cancelled("DETACH PARTITION CONCURRENTLY cancelled"));
+            }
+            let waited = started.elapsed();
+            if let Some(limit_ms) = timeout_ms {
+                if waited >= std::time::Duration::from_millis(limit_ms) {
+                    return Err(Error::table_lock_timeout(
+                        child,
+                        "an active transaction holds a snapshot from before DETACH CONCURRENTLY",
+                        waited,
+                    ));
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        Ok(())
+    }
+
+    /// `ALTER TABLE parent DETACH PARTITION child [CONCURRENTLY | FINALIZE]`:
+    /// the partition becomes an ordinary table again and keeps its rows.
+    /// `CONCURRENTLY` executes the PostgreSQL 2-phase protocol using
+    /// `meta:partdetach:<child>` and `WriteConflictRegistry::has_active_snapshot_at_or_below`.
     pub(crate) fn partition_detach(&self, parent: &str, child: &str, statement: &str) -> Result<u64> {
         if let Some(gate) = crate::privileges::gate::Gate::current(&self.storage)? {
             gate.require_relation_owner(parent)?;
         }
         let tail = text_after_partition_name(statement);
-        if tail.eq_ignore_ascii_case("CONCURRENTLY") || tail.eq_ignore_ascii_case("FINALIZE") {
-            self.partition_notice(
-                "NOTICE",
-                format!(
-                    "DETACH PARTITION … {} is run as a plain DETACH PARTITION",
-                    tail.to_uppercase()
-                ),
-            );
-        } else if !tail.is_empty() {
+        let mode = if tail.is_empty() {
+            DetachMode::Plain
+        } else if tail.eq_ignore_ascii_case("CONCURRENTLY") {
+            DetachMode::Concurrently
+        } else if tail.eq_ignore_ascii_case("FINALIZE") {
+            DetachMode::Finalize
+        } else {
             return Err(Error::sql_parse(format!(
                 "unexpected text after DETACH PARTITION: {tail}"
             )));
-        }
-        let meta = self.storage.catalog();
+        };
         if self.storage.is_branch_active() {
             return Err(partition::unsupported("DETACH PARTITION on a branch"));
         }
+        let meta = self.storage.catalog();
+        if catalog::parent_of(&self.storage, child)?.as_deref() != Some(parent) {
+            return Err(Error::query_execution(format!(
+                "relation \"{}\" is not a partition of relation \"{}\"",
+                display_name(child),
+                display_name(parent)
+            )));
+        }
+        let pending_ts = catalog::detach_pending_ts(&self.storage, child)?;
+        match (mode, pending_ts) {
+            (DetachMode::Plain | DetachMode::Concurrently, Some(_)) => {
+                return Err(partition::object_not_in_prerequisite_state(format!(
+                    "partition \"{}\" is already pending detach; run ALTER TABLE {} DETACH PARTITION {} FINALIZE",
+                    display_name(child),
+                    display_name(parent),
+                    display_name(child)
+                )));
+            }
+            (DetachMode::Finalize, None) => {
+                return Err(partition::object_not_in_prerequisite_state(format!(
+                    "partition \"{}\" is not pending detach",
+                    display_name(child)
+                )));
+            }
+            _ => {}
+        }
+
+        // Phase 1a + 1b for CONCURRENTLY / FINALIZE.
+        match mode {
+            DetachMode::Plain => {
+                self.partition_check_detach_inbound_fks(parent, child)?;
+            }
+            DetachMode::Concurrently => {
+                self.partition_check_detach_inbound_fks(parent, child)?;
+                let step1a_commit_ts = storage::ddl_journal::run_atomic_ddl(&self.storage, || {
+                    let mut ddl = storage::DdlBatch::new(&self.storage);
+                    let scope = self.storage.table_locks().statement_scope();
+                    ddl.hold_until_published(scope);
+                    let mut tables_lock = [parent, child];
+                    tables_lock.sort_unstable();
+                    let guard = self
+                        .storage
+                        .main_catalog_write(&tables_lock, "ALTER TABLE … DETACH PARTITION CONCURRENTLY")?;
+                    ddl.hold_until_published(guard);
+                    let ts = self.storage.current_timestamp();
+                    let _ = self.storage.next_timestamp();
+                    catalog::stage_detach_pending(child, ts, &mut ddl)?;
+                    ddl.commit()?.wait_replicated();
+                    Ok(ts)
+                })?;
+                self.partition_after_ddl();
+                // Wait outside any catalog lock; on timeout meta:partdetach:<child> stays persisted.
+                self.partition_wait_detach_snapshots(child, step1a_commit_ts)?;
+            }
+            DetachMode::Finalize => {
+                if let Some(ts) = pending_ts {
+                    self.partition_wait_detach_snapshots(child, ts)?;
+                }
+            }
+        }
+
+        // Phase 2: finalize detach atomically.
         storage::ddl_journal::run_atomic_ddl(&self.storage, || {
+            self.partition_check_detach_inbound_fks(parent, child)?;
             let mut ddl = storage::DdlBatch::new(&self.storage);
-            // The parent's list of partitions is read and written back under its lock.
             let scope = self.storage.table_locks().statement_scope();
             ddl.hold_until_published(scope);
-            let mut tables_lock = [parent, child];
+            let fk_refs: Vec<String> = meta
+                .load_table_constraints(child)?
+                .foreign_keys
+                .into_iter()
+                .map(|fk| fk.references_table)
+                .collect();
+            let mut tables_lock: Vec<&str> = vec![parent, child];
+            for r in &fk_refs {
+                tables_lock.push(r.as_str());
+            }
             tables_lock.sort_unstable();
+            tables_lock.dedup();
             let guard = self
                 .storage
                 .main_catalog_write(&tables_lock, "ALTER TABLE … DETACH PARTITION")?;
@@ -1013,6 +1398,7 @@ impl EmbeddedDatabase {
                     display_name(parent)
                 )));
             }
+            catalog::stage_detach_pending_clear(child, &mut ddl);
             let mut constraints = meta.load_table_constraints(child)?;
             let before = constraints.check_constraints.len();
             constraints
@@ -1023,11 +1409,13 @@ impl EmbeddedDatabase {
             }
             // Detached partition keeps its indexes as independent standalone indexes.
             for (idx_name, def) in meta.list_index_definitions()? {
-                if def.table_name == child {
-                    if catalog::index_parent(&self.storage, &idx_name)?.is_some() {
-                        catalog::stage_index_parent_delete(&idx_name, &mut ddl);
-                    }
+                if def.table_name == child && catalog::index_parent(&self.storage, &idx_name)?.is_some() {
+                    catalog::stage_index_parent_delete(&idx_name, &mut ddl);
                 }
+            }
+            // Detached partition keeps its foreign keys as standalone FKs.
+            for (fk_name, _, _) in catalog::all_fk_parents_for_table(&self.storage, child)? {
+                catalog::stage_fk_parent_delete(child, &fk_name, &mut ddl);
             }
             ddl.commit()?.wait_replicated();
             // Gap G: remove inherited row triggers linked to this parent.
@@ -1137,29 +1525,6 @@ impl EmbeddedDatabase {
             }
             if let Some(columns) = unique_index_key(&definition.options, &definition.column_name) {
                 Self::partition_refuse_unique_without_key(&key_columns, &columns, "UNIQUE")?;
-            }
-        }
-        if !constraints.foreign_keys.is_empty() {
-            return Err(partition::unsupported(format!(
-                "partitioning \"{}\", which has foreign keys",
-                display_name(&name)
-            )));
-        }
-        for other in meta.list_tables()? {
-            if other == name {
-                continue;
-            }
-            if meta
-                .load_table_constraints(&other)?
-                .foreign_keys
-                .iter()
-                .any(|fk| fk.references_table == name)
-            {
-                return Err(partition::unsupported(format!(
-                    "partitioning \"{}\", which a foreign key of \"{}\" references",
-                    display_name(&name),
-                    display_name(&other)
-                )));
             }
         }
         if self.trigger_registry.has_triggers_for_table(&name) {
@@ -1443,7 +1808,6 @@ impl EmbeddedDatabase {
                 | LogicalPlan::InsertSelect { .. }
                 | LogicalPlan::Update { .. }
                 | LogicalPlan::Delete { .. }
-                | LogicalPlan::Truncate { .. }
         ) {
             return self
                 .partition_dml(plan, &[], Some(txn))
@@ -1455,9 +1819,8 @@ impl EmbeddedDatabase {
         if OwnStorage::is(&target) || catalog::partitioned_table(&self.storage, &target)?.is_none() {
             return Ok(None);
         }
-        if autocommit && !matches!(plan, LogicalPlan::Truncate { .. }) {
-            // The statements on the partitions stage their rows; the commit logs
-            // them. (TRUNCATE logs its own entry with the commit.)
+        if autocommit {
+            // The statements on the partitions stage their rows; the commit logs them.
             txn.log_staged_writes_at_commit(self.storage.logical_wal_per_statement());
         }
         self.partition_dml(plan, &[], Some(txn))
@@ -1477,8 +1840,7 @@ impl EmbeddedDatabase {
             LogicalPlan::Insert { table_name, .. }
             | LogicalPlan::InsertSelect { table_name, .. }
             | LogicalPlan::Update { table_name, .. }
-            | LogicalPlan::Delete { table_name, .. }
-            | LogicalPlan::Truncate { table_name } => {
+            | LogicalPlan::Delete { table_name, .. } => {
                 if OwnStorage::is(table_name) {
                     return Ok(None);
                 }
@@ -1666,12 +2028,30 @@ impl EmbeddedDatabase {
                         let mut lock_targets = vec![root.clone()];
                         let mut frontier = vec![root];
                         while let Some(cur) = frontier.pop() {
+                            if let Ok(tc) = self.storage.catalog().load_table_constraints(&cur) {
+                                for fk in &tc.foreign_keys {
+                                    lock_targets.push(fk.references_table.clone());
+                                }
+                            }
                             if let Some(pt) = catalog::partitioned_table(&self.storage, &cur)? {
                                 for p in &pt.partitions {
                                     lock_targets.push(p.name.clone());
                                     frontier.push(p.name.clone());
                                 }
                             }
+                        }
+                        match plan {
+                            LogicalPlan::AlterTableAddForeignKey { references_table, .. } => {
+                                lock_targets.push(references_table.clone());
+                            }
+                            LogicalPlan::AlterTableMulti { operations } => {
+                                for op in operations {
+                                    if let LogicalPlan::AlterTableAddForeignKey { references_table, .. } = op {
+                                        lock_targets.push(references_table.clone());
+                                    }
+                                }
+                            }
+                            _ => {}
                         }
                         lock_targets.sort();
                         lock_targets.dedup();
@@ -1719,10 +2099,19 @@ impl EmbeddedDatabase {
         if table.unrouted_rows {
             sources.push((table.name.clone(), true));
         }
+        let reader_ts = catalog::current_read_snapshot_ts();
         for (partition, kept) in table.partitions.iter().zip(keep.iter()) {
-            if *kept {
-                sources.push((partition.name.clone(), false));
+            if !*kept {
+                continue;
             }
+            if partition.detach_pending {
+                let visible =
+                    reader_ts.is_some_and(|ts| partition.detach_commit_ts.is_none_or(|cts| ts <= cts));
+                if !visible {
+                    continue;
+                }
+            }
+            sources.push((partition.name.clone(), false));
         }
         sources
     }
@@ -1824,7 +2213,12 @@ impl EmbeddedDatabase {
             ));
         }
         let schema = self.storage.catalog().get_table_schema(&table.name)?;
-        let new_row: Vec<ReturningItem> = schema
+        let has_inbound_fks = !self
+            .storage
+            .catalog()
+            .get_referencing_fks_with_ancestors(&table.name)?
+            .is_empty();
+        let mut returning_exprs: Vec<ReturningItem> = schema
             .columns
             .iter()
             .map(|column| {
@@ -1842,17 +2236,29 @@ impl EmbeddedDatabase {
                 }
             })
             .collect();
+        if has_inbound_fks {
+            returning_exprs.extend(schema.columns.iter().map(|column| ReturningItem::Expression {
+                expr: LogicalExpr::Column {
+                    table: None,
+                    name: column.name.clone(),
+                },
+                alias: format!("_old_{}", column.name),
+            }));
+        }
         let take = LogicalPlan::Delete {
             table_name: table.name.clone(),
             selection: selection.clone(),
-            returning: Some(new_row),
+            returning: Some(returning_exprs),
             only: false,
         };
         let sources = self.partition_sources(table, selection.as_ref(), params);
         let columns: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
+        let width = schema.columns.len();
         self.partition_atomic(txn, || {
             let mut moved: Vec<Vec<LogicalExpr>> = Vec::new();
+            let mut fk_changes: Vec<(u64, Tuple, Tuple)> = Vec::new();
             {
+                let _suppress_fk = SuppressDeleteFkForPartitionMoveGuard::enter();
                 // Gap E: take-phase evaluates parent UPDATE USING (not DELETE USING).
                 let _rls_take = crate::rls::rewrite::RlsPartitionScopeGuard::enter(
                     crate::rls::rewrite::RlsPartitionScope {
@@ -1864,25 +2270,40 @@ impl EmbeddedDatabase {
                 );
                 for (source, own_storage) in &sources {
                     let (_, rows) = self.partition_run_on(table, &take, source, *own_storage, params, txn)?;
-                    moved.extend(
-                        rows.into_iter()
-                            .map(|row| row.values.into_iter().map(LogicalExpr::Literal).collect()),
-                    );
+                    for row in rows {
+                        if has_inbound_fks && row.values.len() >= width * 2 {
+                            let mut vals = row.values;
+                            let old_vals = vals.split_off(width);
+                            let idx = fk_changes.len() as u64;
+                            fk_changes.push((idx, Tuple::new(old_vals), Tuple::new(vals.clone())));
+                            moved.push(vals.into_iter().map(LogicalExpr::Literal).collect());
+                        } else {
+                            moved.push(row.values.into_iter().map(LogicalExpr::Literal).collect());
+                        }
+                    }
                 }
             }
             if moved.is_empty() {
                 return Ok((0, Vec::new()));
             }
             // Gap E: reinsert-phase evaluates parent UPDATE WITH CHECK (+ SELECT USING).
-            let _rls_put = crate::rls::rewrite::RlsPartitionScopeGuard::enter(
-                crate::rls::rewrite::RlsPartitionScope {
-                    policy_table: table.name.clone(),
-                    command_override: Some("UPDATE"),
-                    skip_using: true,
-                    skip_with_check: false,
-                },
-            );
-            self.partition_insert(table, Some(columns.as_slice()), &moved, returning, &None, &[], txn)
+            let res = {
+                let _rls_put = crate::rls::rewrite::RlsPartitionScopeGuard::enter(
+                    crate::rls::rewrite::RlsPartitionScope {
+                        policy_table: table.name.clone(),
+                        command_override: Some("UPDATE"),
+                        skip_using: true,
+                        skip_with_check: false,
+                    },
+                );
+                self.partition_insert(table, Some(columns.as_slice()), &moved, returning, &None, &[], txn)?
+            };
+            if !fk_changes.is_empty() {
+                if let Some(t) = txn {
+                    self.apply_fk_parent_updates(t, &table.name, &schema, &fk_changes)?;
+                }
+            }
+            Ok(res)
         })
     }
 
@@ -1903,7 +2324,10 @@ impl EmbeddedDatabase {
             only: false,
         };
         self.partition_atomic(txn, || {
-            let (_, rows) = self.partition_run_on(table, &take, &table.name, true, params, txn)?;
+            let rows = {
+                let _suppress_fk = SuppressDeleteFkForPartitionMoveGuard::enter();
+                self.partition_run_on(table, &take, &table.name, true, params, txn)?.1
+            };
             if rows.is_empty() {
                 return Ok((0, Vec::new()));
             }
@@ -2056,7 +2480,7 @@ impl EmbeddedDatabase {
                 key.push(KeyDatum::from_value(&value, data_type)?);
                 *cell = LogicalExpr::Literal(value);
             }
-            match partition::route(table.partitions.iter().map(|p| &p.bound), &key) {
+            match table.route_active_write(&key) {
                 Some(index) => targets.push(index),
                 None => {
                     return Err(partition::no_partition_error(
@@ -2450,10 +2874,12 @@ impl EmbeddedDatabase {
         pre_update_tuple: &Tuple,
         updated_tuple: &Tuple,
         txn: &storage::Transaction,
+        run_parent_fk_updates: bool,
     ) -> Result<()> {
         let Some(root_pt) = catalog::partitioned_table(&self.storage, root_table)? else {
             return Err(Error::internal("upsert root is not a partitioned table"));
         };
+        let _suppress_fk = SuppressDeleteFkForPartitionMoveGuard::enter();
         // Delete old row from source partition + ART + columnar/vector state.
         let key = self.storage.branch_aware_data_key(source_partition, existing_row_id);
         txn.delete(key)?;
@@ -2495,7 +2921,16 @@ impl EmbeddedDatabase {
             Some(txn),
         );
         PARTITION_UPSERT_ROOT.with(|r| *r.borrow_mut() = _clear_upsert);
-        res.map(|_| ())
+        res?;
+        if run_parent_fk_updates {
+            self.apply_fk_parent_updates(
+                txn,
+                &root_pt.name,
+                source_schema,
+                &[(existing_row_id, pre_update_tuple.clone(), updated_tuple.clone())],
+            )?;
+        }
+        Ok(())
     }
 
     /// True if `plan` is a schema change targeting a partitioned table (wrapped atomically in `partition_dml`).
@@ -2690,14 +3125,6 @@ impl EmbeddedDatabase {
         if PROPAGATING.with(Cell::get) {
             return Ok(());
         }
-        if let LogicalPlan::AlterTableAddForeignKey { references_table, .. } = plan {
-            if catalog::partitioned_table(&self.storage, references_table)?.is_some() {
-                return Err(partition::unsupported(format!(
-                    "a foreign key that references partitioned table \"{}\"",
-                    display_name(references_table)
-                )));
-            }
-        }
         let Some(target) = plan_table_name(plan) else {
             if let LogicalPlan::AlterTableMulti { operations } = plan {
                 // Every clause names the same table.
@@ -2731,9 +3158,6 @@ impl EmbeddedDatabase {
                         return Ok(());
                     }
                 }
-                LogicalPlan::AlterTableAddForeignKey { .. } if table.is_some() => {
-                    return Err(partition::unsupported("a foreign key declared on a partitioned table"));
-                }
                 LogicalPlan::AlterTableAddColumn { .. }
                 | LogicalPlan::AlterTableDropColumn { .. }
                 | LogicalPlan::AlterTableRenameColumn { .. }
@@ -2750,6 +3174,18 @@ impl EmbeddedDatabase {
                     return Err(partition::wrong_object(
                         "the partition constraint is dropped by DETACH PARTITION, not by DROP CONSTRAINT",
                     ));
+                }
+                LogicalPlan::AlterTableDropConstraint { constraint_name, .. } if is_partition => {
+                    if let Some((_, parent_tbl, _)) = catalog::all_fk_parents_for_table(&self.storage, target)?
+                        .into_iter()
+                        .find(|(fk_name, _, _)| fk_name.eq_ignore_ascii_case(constraint_name))
+                    {
+                        return Err(partition::wrong_object(format!(
+                            "cannot drop inherited constraint \"{constraint_name}\" of partition \"{}\"; drop it from \"{}\"",
+                            display_name(target),
+                            display_name(&parent_tbl)
+                        )));
+                    }
                 }
                 _ => {}
             }
@@ -2775,14 +3211,184 @@ impl EmbeddedDatabase {
                 LogicalPlan::AlterTableAddPrimaryKey { columns, .. } => {
                     Self::partition_refuse_unique_without_key(&table.key.columns, columns, "PRIMARY KEY")?;
                 }
+                LogicalPlan::AlterTableAddForeignKey {
+                    columns,
+                    references_table,
+                    references_columns,
+                    enforcement,
+                    ..
+                } => {
+                    self.partition_validate_fk_rows(
+                        target,
+                        columns,
+                        references_table,
+                        references_columns,
+                        *enforcement,
+                    )?;
+                }
                 _ => {}
             }
         }
         let Some(table) = table else {
             return Ok(());
         };
-        // The partitions first, then (by the caller) the table itself.
+        // Propagate FK ADD / DROP clauses with exact link tracking; handle other clauses normally.
         let _propagating = Propagating::enter();
+        let has_fk_or_drop_clause = clauses.iter().any(|c| {
+            matches!(
+                c,
+                LogicalPlan::AlterTableAddForeignKey { .. } | LogicalPlan::AlterTableDropConstraint { .. }
+            )
+        });
+        if has_fk_or_drop_clause {
+            let mut existing_parent_fks: Vec<String> = self
+                .storage
+                .catalog()
+                .load_table_constraints(target)?
+                .foreign_keys
+                .into_iter()
+                .map(|f| f.name)
+                .collect();
+            for clause in clauses {
+                match clause {
+                    LogicalPlan::AlterTableAddForeignKey {
+                        constraint_name,
+                        columns,
+                        references_table,
+                        references_columns,
+                        on_delete,
+                        on_update,
+                        deferrable,
+                        initially_deferred,
+                        enforcement,
+                        ..
+                    } => {
+                        let resolved_name = constraint_name.clone().unwrap_or_else(|| {
+                            sql::ForeignKeyConstraint::generate_unique_name(
+                                target,
+                                columns,
+                                references_table,
+                                &existing_parent_fks,
+                            )
+                        });
+                        existing_parent_fks.push(resolved_name.clone());
+                        let mut frontier: Vec<(String, String)> = table
+                            .partitions
+                            .iter()
+                            .map(|p| (target.to_string(), p.name.clone()))
+                            .collect();
+                        while let Some((cur_parent, cur_child)) = frontier.pop() {
+                            let child_plan = LogicalPlan::AlterTableAddForeignKey {
+                                table_name: cur_child.clone(),
+                                constraint_name: Some(resolved_name.clone()),
+                                columns: columns.clone(),
+                                references_table: references_table.clone(),
+                                references_columns: references_columns.clone(),
+                                on_delete: *on_delete,
+                                on_update: *on_update,
+                                deferrable: *deferrable,
+                                initially_deferred: *initially_deferred,
+                                enforcement: *enforcement,
+                            };
+                            self.partition_run(&child_plan, params, txn)?;
+                            let mut ddl = storage::DdlBatch::new(&self.storage);
+                            catalog::stage_fk_parent(
+                                &cur_child,
+                                &resolved_name,
+                                &cur_parent,
+                                &resolved_name,
+                                &mut ddl,
+                            )?;
+                            ddl.commit()?.wait_replicated();
+                            if let Some(sub) = catalog::partitioned_table(&self.storage, &cur_child)? {
+                                for p in &sub.partitions {
+                                    frontier.push((cur_child.clone(), p.name.clone()));
+                                }
+                            }
+                        }
+                    }
+                    LogicalPlan::AlterTableDropConstraint {
+                        constraint_name,
+                        if_exists,
+                        ..
+                    } => {
+                        let is_parent_fk = self
+                            .storage
+                            .catalog()
+                            .load_table_constraints(target)?
+                            .foreign_keys
+                            .iter()
+                            .any(|fk| fk.name.eq_ignore_ascii_case(constraint_name));
+                        if is_parent_fk {
+                            let mut frontier: Vec<(String, String, String)> = table
+                                .partitions
+                                .iter()
+                                .map(|p| (target.to_string(), constraint_name.clone(), p.name.clone()))
+                                .collect();
+                            while let Some((cur_parent, cur_fk, cur_child)) = frontier.pop() {
+                                let linked = catalog::all_fk_parents_for_table(&self.storage, &cur_child)?
+                                    .into_iter()
+                                    .find(|(_, ptbl, pfk)| {
+                                        ptbl == &cur_parent && pfk.eq_ignore_ascii_case(&cur_fk)
+                                    });
+                                let Some((child_fk, _, _)) = linked else {
+                                    continue;
+                                };
+                                let drop_child = LogicalPlan::AlterTableDropConstraint {
+                                    table_name: cur_child.clone(),
+                                    constraint_name: child_fk.clone(),
+                                    if_exists: true,
+                                };
+                                self.partition_run(&drop_child, params, txn)?;
+                                let mut ddl = storage::DdlBatch::new(&self.storage);
+                                catalog::stage_fk_parent_delete(&cur_child, &child_fk, &mut ddl);
+                                ddl.commit()?.wait_replicated();
+                                if let Some(sub) = catalog::partitioned_table(&self.storage, &cur_child)? {
+                                    for p in &sub.partitions {
+                                        frontier.push((cur_child.clone(), child_fk.clone(), p.name.clone()));
+                                    }
+                                }
+                            }
+                        } else {
+                            let _ = if_exists;
+                            let mut below: Vec<String> = Vec::new();
+                            let mut frontier: Vec<String> =
+                                table.partitions.iter().map(|p| p.name.clone()).collect();
+                            while let Some(name) = frontier.pop() {
+                                if let Some(sub) = catalog::partitioned_table(&self.storage, &name)? {
+                                    frontier.extend(sub.partitions.iter().map(|p| p.name.clone()));
+                                }
+                                below.push(name);
+                            }
+                            below.sort();
+                            below.dedup();
+                            for partition_name in below {
+                                let on_partition = plan_with_table_name(clause, &partition_name)?;
+                                self.partition_run(&on_partition, params, txn)?;
+                            }
+                        }
+                    }
+                    other => {
+                        let mut below: Vec<String> = Vec::new();
+                        let mut frontier: Vec<String> = table.partitions.iter().map(|p| p.name.clone()).collect();
+                        while let Some(name) = frontier.pop() {
+                            if let Some(sub) = catalog::partitioned_table(&self.storage, &name)? {
+                                frontier.extend(sub.partitions.iter().map(|p| p.name.clone()));
+                            }
+                            below.push(name);
+                        }
+                        below.sort();
+                        below.dedup();
+                        for partition_name in below {
+                            let on_partition = plan_with_table_name(other, &partition_name)?;
+                            self.partition_run(&on_partition, params, txn)?;
+                        }
+                    }
+                }
+            }
+            return Ok(());
+        }
+        // The partitions first, then (by the caller) the table itself.
         let mut below: Vec<String> = Vec::new();
         let mut frontier: Vec<String> = table.partitions.iter().map(|p| p.name.clone()).collect();
         while let Some(name) = frontier.pop() {

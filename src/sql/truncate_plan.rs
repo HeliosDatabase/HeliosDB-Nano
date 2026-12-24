@@ -22,11 +22,32 @@ pub fn expand_truncate_targets(storage: &StorageEngine, requested: &[String], ca
         }
     }
 
+    // Expand every requested partitioned table recursively into all its partitions
+    // for both CASCADE and non-CASCADE TRUNCATE (matching PostgreSQL).
+    let mut part_cursor = 0usize;
+    while let Some(table) = ordered.get(part_cursor).cloned() {
+        part_cursor += 1;
+        if let Some(pt) = crate::storage::partition_catalog::partitioned_table(storage, &table)? {
+            for p in &pt.partitions {
+                if seen.insert(p.name.clone()) {
+                    ordered.push(p.name.clone());
+                }
+            }
+        }
+    }
+
     if cascade {
         let mut cursor = 0usize;
         while let Some(table) = ordered.get(cursor).cloned() {
             cursor += 1;
-            for fk in catalog.get_referencing_fks(&table)? {
+            if let Some(pt) = crate::storage::partition_catalog::partitioned_table(storage, &table)? {
+                for p in &pt.partitions {
+                    if seen.insert(p.name.clone()) {
+                        ordered.push(p.name.clone());
+                    }
+                }
+            }
+            for fk in catalog.get_referencing_fks_with_ancestors(&table)? {
                 if fk.table_name != table && seen.insert(fk.table_name.clone()) {
                     ordered.push(fk.table_name);
                 }
@@ -34,8 +55,8 @@ pub fn expand_truncate_targets(storage: &StorageEngine, requested: &[String], ca
         }
     } else {
         for table in &ordered {
-            for fk in catalog.get_referencing_fks(table)? {
-                if fk.table_name != *table && !seen.contains(&fk.table_name) {
+            for fk in catalog.get_referencing_fks_with_ancestors(table)? {
+                if !seen.contains(&fk.table_name) {
                     return Err(Error::query_execution(format!(
                         "cannot truncate a table referenced in a foreign key constraint: table \"{}\" references \"{}\"",
                         fk.table_name, table

@@ -2737,6 +2737,7 @@ impl SystemViewRegistry {
                     sv_col("inhrelid", DataType::Int4),
                     sv_col("inhparent", DataType::Int4),
                     sv_col("inhseqno", DataType::Int4),
+                    sv_col("inhdetachpending", DataType::Boolean),
                 ],
             },
             description: "PG-compat inheritance catalogue: one row per partition of a partitioned table".to_string(),
@@ -4907,10 +4908,12 @@ impl SystemViewRegistry {
             let Some(parent_oid) = oids.table(&parent) else {
                 continue;
             };
+            let is_pending = crate::storage::partition_catalog::detach_pending_ts(storage, table)?.is_some();
             rows.push(Tuple::new(vec![
                 Value::Int4(child_oid),
                 Value::Int4(parent_oid),
                 Value::Int4(1),
+                Value::Boolean(is_pending),
             ]));
         }
         // Index inheritance rows (partition index -> parent partitioned index).
@@ -4933,6 +4936,7 @@ impl SystemViewRegistry {
                         Value::Int4(child_oid),
                         Value::Int4(parent_oid),
                         Value::Int4(1),
+                        Value::Boolean(false),
                     ]));
                 }
             }
@@ -4950,6 +4954,7 @@ impl SystemViewRegistry {
                     Value::Int4(child_oid),
                     Value::Int4(parent_oid),
                     Value::Int4(seqno),
+                    Value::Boolean(false),
                 ]));
             }
         }

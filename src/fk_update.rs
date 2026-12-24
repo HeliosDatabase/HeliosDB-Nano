@@ -83,6 +83,28 @@ fn rows_at(
     table: &str,
     schema: &Schema,
 ) -> Result<Vec<Tuple>> {
+    if let Some(pt) = storage::partition_catalog::partitioned_table(storage, table)? {
+        let mut out = Vec::new();
+        if pt.unrouted_rows {
+            out.extend(ordinary_rows_at(storage, txn, branch, table, schema)?);
+        }
+        let catalog = storage.catalog();
+        for leaf in storage::partition_catalog::leaves(storage, table)? {
+            let leaf_schema = catalog.get_table_schema(&leaf)?;
+            out.extend(ordinary_rows_at(storage, txn, branch, &leaf, &leaf_schema)?);
+        }
+        return Ok(out);
+    }
+    ordinary_rows_at(storage, txn, branch, table, schema)
+}
+
+fn ordinary_rows_at(
+    storage: &storage::StorageEngine,
+    txn: &storage::Transaction,
+    branch: Option<&crate::session::BranchBinding>,
+    table: &str,
+    schema: &Schema,
+) -> Result<Vec<Tuple>> {
     if let Some(branch) = branch {
         return storage::BranchView::from_binding(storage, branch).scan(Some(txn), table, schema);
     }
@@ -323,7 +345,7 @@ impl EmbeddedDatabase {
         let mut found = BTreeSet::new();
         let mut pending = vec![table.to_string()];
         while let Some(parent) = pending.pop() {
-            for fk in catalog.get_referencing_fks(&parent)? {
+            for fk in catalog.get_referencing_fks_with_ancestors(&parent)? {
                 if fk.enforcement == ConstraintEnforcement::NotEnforced {
                     continue;
                 }
@@ -568,7 +590,7 @@ impl EmbeddedDatabase {
             return Ok(false);
         }
         let catalog = self.storage.catalog();
-        Ok(!catalog.get_referencing_fks(table)?.is_empty()
+        Ok(!catalog.get_referencing_fks_with_ancestors(table)?.is_empty()
             || (include_outgoing && !catalog.load_table_constraints(table)?.foreign_keys.is_empty()))
     }
 
@@ -601,6 +623,9 @@ impl EmbeddedDatabase {
         schema: &Schema,
         deleted: &[(u64, Tuple)],
     ) -> Result<()> {
+        if crate::partition_exec::is_suppress_delete_fk_for_partition_move() {
+            return Ok(());
+        }
         if deleted.is_empty() || !self.fk_actions_needed(table, false)? {
             return Ok(());
         }
@@ -703,9 +728,14 @@ impl EmbeddedDatabase {
             )) {
                 continue;
             }
-            for fk in self.storage.catalog().get_referencing_fks(&parent)? {
+            for fk in self.storage.catalog().get_referencing_fks_with_ancestors(&parent)? {
                 if fk.enforcement == ConstraintEnforcement::NotEnforced {
                     continue;
+                }
+                if let Some(pt) = storage::partition_catalog::partitioned_table(&self.storage, &fk.table_name)? {
+                    if !pt.unrouted_rows {
+                        continue;
+                    }
                 }
                 let old_key = key(&parent_schema, &old, &fk.references_columns)?;
                 let new_key = new
@@ -931,19 +961,44 @@ impl EmbeddedDatabase {
                                 continue;
                             }
                             Self::check_not_null_for_materialized_insert(&updated.values, &child_schema)?;
-                            // Reuse ordinary UPDATE's CHECK and uniqueness validation;
-                            // outgoing FKs wait until the entire graph is staged.
-                            let constraints = self.storage.catalog().load_table_constraints(&fk.table_name)?;
-                            self.validate_on_conflict_updated_row(
-                                &fk.table_name,
-                                &child_schema,
-                                &constraints,
-                                &current_child,
-                                &updated,
-                                Some(txn),
-                            )?;
+                            let escaped_partition = if view.is_none()
+                                && storage::partition_catalog::parent_of(&self.storage, &fk.table_name)?.is_some()
+                            {
+                                !sql::partition::row_belongs_in(&self.storage, &fk.table_name, |col| {
+                                    child_schema.get_column_index(col).and_then(|i| updated.values.get(i).cloned())
+                                })?
+                            } else {
+                                false
+                            };
+                            if !escaped_partition {
+                                // Reuse ordinary UPDATE's CHECK and uniqueness validation;
+                                // outgoing FKs wait until the entire graph is staged.
+                                // When escaping a partition, skip source-partition bound validation;
+                                // `move_upsert_row_across_partitions` validates on the destination.
+                                let constraints = self.storage.catalog().load_table_constraints(&fk.table_name)?;
+                                self.validate_on_conflict_updated_row(
+                                    &fk.table_name,
+                                    &child_schema,
+                                    &constraints,
+                                    &current_child,
+                                    &updated,
+                                    Some(txn),
+                                )?;
+                            }
                             if let Some(view) = &view {
                                 view.put(Some(txn), &fk.table_name, row_id, &updated)?;
+                            } else if escaped_partition {
+                                let root = self.partition_root(&fk.table_name);
+                                self.move_upsert_row_across_partitions(
+                                    &root,
+                                    &fk.table_name,
+                                    &child_schema,
+                                    row_id,
+                                    &current_child,
+                                    &updated,
+                                    txn,
+                                    false,
+                                )?;
                             } else {
                                 self.stage_upsert_update(
                                     txn,

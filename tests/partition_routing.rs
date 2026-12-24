@@ -441,11 +441,10 @@ fn what_is_refused_on_a_partitioned_table_is_refused_out_loud() {
         .unwrap();
     for sql in [
         // (CREATE INDEX on a partitioned table was refused here; it now indexes
-        // every partition: tests/partition_indexes.rs)
+        // every partition: tests/partition_indexes.rs; foreign keys on and
+        // referencing partitioned tables are now supported:
+        // tests/partition_foreign_keys.rs)
         "CREATE UNIQUE INDEX m_v ON m (v)",
-        "CREATE TABLE ref (id INT REFERENCES pkp (id))",
-        "ALTER TABLE other ADD CONSTRAINT other_fk FOREIGN KEY (id) REFERENCES pkp (id)",
-        "CREATE TABLE fkp (id INT REFERENCES other (id)) PARTITION BY RANGE (id)",
         "CREATE TABLE e (a INT) PARTITION BY RANGE ((a + 1))",
         "CREATE TABLE my (d INT) PARTITION BY RANGE (d) (PARTITION p0 VALUES LESS THAN (10))",
         "ALTER TABLE m DROP COLUMN id",
@@ -458,7 +457,7 @@ fn what_is_refused_on_a_partitioned_table_is_refused_out_loud() {
         );
     }
     // the statements above left nothing behind
-    for table in ["ref", "fkp", "e", "my"] {
+    for table in ["e", "my"] {
         assert!(
             db.query(&format!("SELECT * FROM {table}"), &[]).is_err(),
             "{table} exists"

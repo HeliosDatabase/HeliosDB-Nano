@@ -14444,9 +14444,8 @@ fn notices(bytes: &[u8]) -> Vec<(String, String)> {
 }
 
 /// Partitioning DDL does what it says now, so it warns of nothing (it used to
-/// deliver a "schema only" WARNING with every statement). The one notice left:
-/// `DETACH PARTITION … CONCURRENTLY` says it ran as a plain DETACH, before its
-/// CommandComplete.
+/// deliver a "schema only" WARNING with every statement). `DETACH PARTITION …
+/// CONCURRENTLY` now runs the real 2-phase concurrent detach without a shim notice.
 #[tokio::test]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 async fn partition_ddl_delivers_no_warning_and_detach_concurrently_a_notice() {
@@ -14470,14 +14469,8 @@ async fn partition_ddl_delivers_no_warning_and_detach_concurrently_a_notice() {
         .await
         .unwrap();
     let out = drain(&mut client).await;
-    let got = notices(&out);
-    assert_eq!(got.len(), 1, "{got:?}");
-    assert_eq!(got[0].0, "NOTICE");
-    assert!(got[0].1.contains("plain DETACH PARTITION"), "{got:?}");
-    let kinds: Vec<u8> = parse_messages(&out).into_iter().map(|(t, _)| t).collect();
-    let n = kinds.iter().position(|k| *k == b'N').unwrap();
-    let c = kinds.iter().position(|k| *k == b'C').unwrap();
-    assert!(n < c, "notice after CommandComplete {kinds:?}");
+    assert!(notices(&out).is_empty(), "{:?}", notices(&out));
+    assert!(error_fields(&out).is_empty(), "{:?}", error_fields(&out));
     // Extended protocol: no notice either.
     handler
         .handle_parse_extended(

@@ -694,6 +694,7 @@ pub fn table_touched_by_catalog_key(key: &[u8]) -> Option<String> {
         "meta:partbound:",
         "meta:partchild:",
         "meta:partparent:",
+        "meta:partdetach:",
         "meta:shardkey:",
         "meta:shardclass:",
         "table_constraints:",
@@ -707,6 +708,13 @@ pub fn table_touched_by_catalog_key(key: &[u8]) -> Option<String> {
         }
     }
     if let Some(rest) = s.strip_prefix("meta:parttrig:") {
+        if let Some((tbl, _)) = rest.split_once(':') {
+            if !tbl.is_empty() {
+                return Some(tbl.to_string());
+            }
+        }
+    }
+    if let Some(rest) = s.strip_prefix("meta:partfk:") {
         if let Some((tbl, _)) = rest.split_once(':') {
             if !tbl.is_empty() {
                 return Some(tbl.to_string());

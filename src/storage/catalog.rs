@@ -9246,6 +9246,31 @@ impl<'a> Catalog<'a> {
         self.main_referencing_fks(referenced_table)
     }
 
+    /// Foreign keys referencing `table` OR any partitioned ancestor above it
+    /// (PG 12+ inbound FKs declared against a partitioned parent).
+    /// Zero extra allocations/lookups for ordinary non-partitioned tables.
+    pub fn get_referencing_fks_with_ancestors(&self, table: &str) -> Result<Vec<crate::sql::ForeignKeyConstraint>> {
+        let mut fks = self.get_referencing_fks(table)?;
+        let Some(mut parent) = super::partition_catalog::parent_of(self.storage, table)? else {
+            return Ok(fks);
+        };
+        for _ in 0..64 {
+            for fk in self.get_referencing_fks(&parent)? {
+                if !fks
+                    .iter()
+                    .any(|existing| existing.table_name == fk.table_name && existing.name == fk.name)
+                {
+                    fks.push(fk);
+                }
+            }
+            match super::partition_catalog::parent_of(self.storage, &parent)? {
+                Some(next) => parent = next,
+                None => break,
+            }
+        }
+        Ok(fks)
+    }
+
     /// Main's foreign keys that reference `referenced_table`.
     fn main_referencing_fks(&self, referenced_table: &str) -> Result<Vec<crate::sql::ForeignKeyConstraint>> {
         if let Some(cached) = self.storage.get_cached_referencing_fks(referenced_table) {

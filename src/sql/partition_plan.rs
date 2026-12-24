@@ -84,7 +84,11 @@ fn row_holders(storage: &StorageEngine, table: &PartitionedTable) -> Result<Vec<
     if table.unrouted_rows {
         sources.push(table.name.clone());
     }
-    sources.extend(catalog::leaves(storage, &table.name)?);
+    sources.extend(catalog::leaves_visible(
+        storage,
+        &table.name,
+        catalog::current_read_snapshot_ts(),
+    )?);
     if storage.is_branch_active() {
         // A partition added on main after the branch forked is not a table there.
         let meta = storage.catalog();

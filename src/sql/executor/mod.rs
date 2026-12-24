@@ -1316,6 +1316,9 @@ impl<'a> Executor<'a> {
             .map(|rt| crate::ai::AiRuntime::enter_scope(&rt));
         let build_start = Instant::now();
         // Partitions the predicates on the partition key exclude are not scanned.
+        let _snap = crate::storage::partition_catalog::ReadSnapshotScope::enter(
+            self.transaction.map(|t| t.snapshot_id()),
+        );
         let pruned = crate::sql::partition_plan::prune_plan(plan, self.storage, &self.parameters);
         let plan = pruned.as_deref().unwrap_or(plan);
         let guarded = crate::shard::plan::guard_plan(plan, self.storage, &self.parameters)?;
@@ -1377,6 +1380,9 @@ impl<'a> Executor<'a> {
             .storage
             .and_then(crate::storage::StorageEngine::ai_runtime)
             .map(|rt| crate::ai::AiRuntime::enter_scope(&rt));
+        let _snap = crate::storage::partition_catalog::ReadSnapshotScope::enter(
+            self.transaction.map(|t| t.snapshot_id()),
+        );
         let pruned = crate::sql::partition_plan::prune_plan(plan, self.storage, &self.parameters);
         let plan = pruned.as_deref().unwrap_or(plan);
         let guarded = crate::shard::plan::guard_plan(plan, self.storage, &self.parameters)?;
