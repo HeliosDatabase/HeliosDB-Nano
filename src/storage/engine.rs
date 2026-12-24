@@ -61,6 +61,12 @@ thread_local! {
     static KEY_BUFFER: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(256));
 }
 
+#[cfg(test)]
+thread_local! {
+    /// The keys of rows that scans of a snapshot went over on this thread.
+    pub(crate) static SNAPSHOT_ROWS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+}
+
 #[cfg(feature = "internal-tests")]
 thread_local! {
     static NEXT_GENERIC_AFTER_CLAIM: RefCell<Option<Box<dyn FnOnce()>>> = RefCell::new(None);
@@ -25167,17 +25173,67 @@ impl StorageEngine {
     /// Logical history crosses DROP COLUMN and storage representation changes.
     /// Renames and replacing refreshes remain explicit history cuts.
     pub fn scan_table_at_snapshot(&self, table_name: &str, snapshot_ts: u64) -> Result<Vec<Tuple>> {
+        self.scan_first_at_snapshot(table_name, snapshot_ts, usize::MAX)
+    }
+
+    /// The first `most` rows (at least one) of [`Self::scan_table_at_snapshot`],
+    /// without reading the rows after them.
+    pub(crate) fn scan_first_at_snapshot(&self, table_name: &str, snapshot_ts: u64, most: usize) -> Result<Vec<Tuple>> {
         if self.config.storage.time_travel_enabled
             && self.versioned_snapshot_schema()
             && super::catalog_history::read_catalog_history_since(self)?.is_some_and(|since| snapshot_ts >= since)
         {
-            return self.scan_snapshot_versioned(table_name, snapshot_ts);
+            return self.scan_snapshot_versioned(table_name, snapshot_ts, most);
         }
         self.refuse_history_before_cuts(table_name, snapshot_ts)?;
-        self.scan_snapshot(table_name, snapshot_ts)
+        self.scan_snapshot(table_name, snapshot_ts, most)
     }
 
-    fn scan_snapshot_versioned(&self, table_name: &str, snapshot_ts: u64) -> Result<Vec<Tuple>> {
+    /// Call `read` with every row of `table_name` that may have an image at
+    /// `snapshot_ts`, until it answers `false`: the rows of now in the order of
+    /// their keys, then the rows deleted since. The order is the same each time, so
+    /// the pages of `LIMIT … OFFSET …` fit together.
+    fn each_row_of_snapshot(
+        &self,
+        table_name: &str,
+        snapshot_ts: u64,
+        mut read: impl FnMut(u64) -> Result<bool>,
+    ) -> Result<()> {
+        let prefix = format!("data:{}:", table_name);
+        let prefix_bytes = prefix.as_bytes();
+        let mut seen_rows = std::collections::HashSet::new();
+        let mut read_opts = ReadOptions::default();
+        read_opts.set_total_order_seek(true);
+        // W2.2(a): seek straight to the `data:{table}:` prefix and stop at the first
+        // key past it, instead of walking the whole keyspace.
+        let iter = self
+            .db
+            .iterator_opt(IteratorMode::From(prefix_bytes, rocksdb::Direction::Forward), read_opts);
+        for item in iter {
+            let (key, _) = item.map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
+            if !key.starts_with(prefix_bytes) {
+                break;
+            }
+            if let Some(row_id) = Self::parse_row_id_after_prefix(&key, prefix_bytes.len()) {
+                #[cfg(test)]
+                SNAPSHOT_ROWS_READ.with(|count| count.set(count.get() + 1));
+                if seen_rows.insert(row_id) && !read(row_id)? {
+                    return Ok(());
+                }
+            }
+        }
+        let mut deleted = self.snapshot_manager.rows_deleted_after(table_name, snapshot_ts)?;
+        deleted.sort_unstable();
+        for row_id in deleted {
+            if seen_rows.insert(row_id) && !read(row_id)? {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    /// `most` ends the scan after that many rows, as in [`Self::scan_snapshot`].
+    fn scan_snapshot_versioned(&self, table_name: &str, snapshot_ts: u64, most: usize) -> Result<Vec<Tuple>> {
         self.check_table_readable(table_name)?;
         if let Some((_, epoch_idx, epochs)) =
             super::rename_lineage::find_epoch_for_as_of(self, table_name, snapshot_ts)?
@@ -25194,27 +25250,8 @@ impl StorageEngine {
             .catalog()
             .missing_values_as_of(table_name, snapshot_ts, &hist_schema)?;
 
-        let prefix = format!("data:{}:", table_name);
-        let prefix_bytes = prefix.as_bytes();
-        let mut seen_rows = std::collections::HashSet::new();
-        let mut read_opts = ReadOptions::default();
-        read_opts.set_total_order_seek(true);
-        let iter = self
-            .db
-            .iterator_opt(IteratorMode::From(prefix_bytes, rocksdb::Direction::Forward), read_opts);
-        for item in iter {
-            let (key, _) = item.map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
-            if !key.starts_with(prefix_bytes) {
-                break;
-            }
-            if let Some(row_id) = Self::parse_row_id_after_prefix(&key, prefix_bytes.len()) {
-                seen_rows.insert(row_id);
-            }
-        }
-        seen_rows.extend(self.snapshot_manager.rows_deleted_after(table_name, snapshot_ts)?);
-
-        let mut tuples = Vec::with_capacity(seen_rows.len());
-        for row_id in seen_rows {
+        let mut tuples = Vec::new();
+        self.each_row_of_snapshot(table_name, snapshot_ts, |row_id| {
             if let Some(layout) = layout.as_deref() {
                 self.snapshot_manager
                     .refuse_lost_history(layout, table_name, row_id, snapshot_ts)?;
@@ -25240,7 +25277,8 @@ impl StorageEngine {
                 super::row_shape::shape_tuple(&mut tuple, target_width, missing.as_ref());
                 tuples.push(tuple);
             }
-        }
+            Ok(tuples.len() < most)
+        })?;
         Ok(tuples)
     }
 
@@ -25252,7 +25290,19 @@ impl StorageEngine {
     /// storage, not this scan, and a write to a row deleted since conflicts as any
     /// write to a row changed since does.
     pub(crate) fn scan_table_at_transaction_snapshot(&self, table_name: &str, snapshot_ts: u64) -> Result<Vec<Tuple>> {
-        self.scan_snapshot(table_name, snapshot_ts)
+        self.scan_snapshot(table_name, snapshot_ts, usize::MAX)
+    }
+
+    /// The first `most` rows (at least one) of
+    /// [`Self::scan_table_at_transaction_snapshot`], without reading the rows after
+    /// them. Fewer than `most` are all there are.
+    pub(crate) fn scan_first_at_transaction_snapshot(
+        &self,
+        table_name: &str,
+        snapshot_ts: u64,
+        most: usize,
+    ) -> Result<Vec<Tuple>> {
+        self.scan_snapshot(table_name, snapshot_ts, most)
     }
 
     /// Reconstruct and shape a single row's `Tuple` at `snapshot_ts` for `SERIALIZABLE`
@@ -25290,46 +25340,18 @@ impl StorageEngine {
         }
     }
 
-    fn scan_snapshot(&self, table_name: &str, snapshot_ts: u64) -> Result<Vec<Tuple>> {
+    fn scan_snapshot(&self, table_name: &str, snapshot_ts: u64, most: usize) -> Result<Vec<Tuple>> {
         self.check_table_readable(table_name)?;
         // P0#1 read-side gate: when versioning is disabled (time_travel_enabled=false),
         // the commit path stops writing v:/v_idx:, so any pre-existing version
         // history is stale (older than the advanced `data:` value). Mirror the
         // write-gate and return the current committed state instead of stale versions.
         if !self.config.storage.time_travel_enabled {
-            return self.scan_table_branch_aware(table_name);
-        }
-        let prefix = format!("data:{}:", table_name);
-        let prefix_bytes = prefix.as_bytes();
-
-        let mut tuples = Vec::new();
-        let mut seen_rows = std::collections::HashSet::new();
-
-        // First, scan current data to discover all row IDs
-        // This gives us the universe of rows that might have versions
-        let mut read_opts = ReadOptions::default();
-        read_opts.set_total_order_seek(true);
-        // W2.2(a): seek straight to the `data:{table}:` prefix instead of
-        // walking the whole keyspace from the start, and stop at the first key
-        // past the prefix. A single-table recovery/AS-OF scan no longer pays
-        // for every earlier key in sort order (mirrors the prefix-seek idiom in
-        // materialize_copy_markers_for_table above).
-        let iter = self
-            .db
-            .iterator_opt(IteratorMode::From(prefix_bytes, rocksdb::Direction::Forward), read_opts);
-        for item in iter {
-            let (key, _) = item.map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
-
-            if !key.starts_with(prefix_bytes) {
-                // Past the prefix range — every remaining key sorts higher.
-                break;
+            if most == usize::MAX {
+                return self.scan_table_branch_aware(table_name);
             }
-            // Parse row ID from key: data:{table}:{row_id}
-            if let Some(row_id) = Self::parse_row_id_after_prefix(&key, prefix_bytes.len()) {
-                seen_rows.insert(row_id);
-            }
+            return self.scan_table_with_offset_limit(table_name, 0, most);
         }
-        seen_rows.extend(self.snapshot_manager.rows_deleted_after(table_name, snapshot_ts)?);
 
         // W3.5 Stage 1 + spec R5.2: the query plan is built against the CURRENT
         // catalog, so a resolved version written under an older schema is shaped
@@ -25354,7 +25376,8 @@ impl StorageEngine {
         // For each row, read the version at the snapshot timestamp
         // This implements MVCC snapshot isolation: we see the most recent
         // version <= snapshot_ts
-        for row_id in seen_rows {
+        let mut tuples = Vec::new();
+        self.each_row_of_snapshot(table_name, snapshot_ts, |row_id| {
             // Spec R5.5: a row a rename moved here without its history, which existed at
             // the snapshot and changed since, has nothing right to read there: refused
             // (phase B4's rule for an anchor). Asked before the read, whatever it finds
@@ -25395,7 +25418,8 @@ impl StorageEngine {
             }
             // If read_at_snapshot returns None, the row didn't exist at snapshot_ts
             // (it was created after the snapshot), so we skip it.
-        }
+            Ok(tuples.len() < most)
+        })?;
 
         Ok(tuples)
     }

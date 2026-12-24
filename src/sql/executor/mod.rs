@@ -6681,10 +6681,17 @@ impl<'a> Executor<'a> {
                 if self.expr_has_correlated_subquery(predicate, &input_schema) {
                     let evaluator =
                         crate::sql::Evaluator::with_parameters(input_schema.clone(), self.parameters.clone());
+                    let mut long = scan::LongCondition::new(self, &evaluator, &input_schema, predicate);
                     let mut matched: Vec<Tuple> = Vec::new();
                     while let Some(row) = input_op.next()? {
                         if let Some(ref ctx) = self.timeout_ctx {
                             ctx.check_timeout()?;
+                        }
+                        if let Some(condition) = &mut long {
+                            if condition.matches(self, &evaluator, &input_schema, &row)? {
+                                matched.push(row);
+                            }
+                            continue;
                         }
                         let bound = self.materialize_subqueries_with_outer(predicate, &input_schema, &row)?;
                         if let crate::Value::Boolean(true) = evaluator.evaluate(&bound, &row)? {
@@ -6926,39 +6933,57 @@ impl<'a> Executor<'a> {
                 let limit = &limit;
                 let offset = &offset;
                 // LIMIT pushdown: detect Scan or Project(Scan) with no filter/sort.
-                // Not with DISTINCT, whose LIMIT counts the rows that are left,
-                // and not with AS OF, which reads the version rows.
+                // A LIMIT over DISTINCT counts the rows that are left, so the rows
+                // read for it are the answer only while no two are equal.
                 let scan_info = match input.as_ref() {
                     LogicalPlan::Scan {
                         table_name,
                         alias,
                         schema,
                         projection,
-                        as_of: None,
-                    } => Some((table_name, alias.as_ref(), schema, projection, None)),
+                        as_of,
+                    } => Some((table_name, alias.as_ref(), schema, projection, as_of, None, false)),
                     LogicalPlan::Project {
                         input: inner,
                         exprs,
-                        distinct: false,
-                        distinct_on: None,
+                        distinct,
+                        distinct_on,
                         ..
                     } => {
-                        if let LogicalPlan::Scan {
-                            table_name,
-                            alias,
-                            schema,
-                            projection,
-                            as_of: None,
-                        } = inner.as_ref()
-                        {
-                            Some((table_name, alias.as_ref(), schema, projection, Some(exprs.as_slice())))
-                        } else {
-                            None
+                        let distinct = *distinct || distinct_on.is_some();
+                        // What DISTINCT reads twice has to be the same both times.
+                        let columns_only = || {
+                            exprs.iter().chain(distinct_on.iter().flatten()).all(|expr| {
+                                matches!(
+                                    expr,
+                                    crate::sql::LogicalExpr::Column { .. }
+                                        | crate::sql::LogicalExpr::BoundColumn { .. }
+                                )
+                            })
+                        };
+                        match inner.as_ref() {
+                            LogicalPlan::Scan {
+                                table_name,
+                                alias,
+                                schema,
+                                projection,
+                                as_of,
+                            } if !distinct || columns_only() => Some((
+                                table_name,
+                                alias.as_ref(),
+                                schema,
+                                projection,
+                                as_of,
+                                Some(exprs.as_slice()),
+                                distinct,
+                            )),
+                            _ => None,
                         }
                     }
                     _ => None,
                 };
-                if let Some((table_name, alias, schema, projection, proj_exprs)) = scan_info {
+                if let Some((table_name, alias, schema, projection, as_of, proj_exprs, distinct)) = scan_info {
+                    use crate::sql::logical_plan::AsOfClause;
                     let source_name = alias.unwrap_or(table_name);
                     let actual_schema = scan::schema_with_source(schema.as_ref(), source_name, table_name);
                     let correlated_project = proj_exprs.is_some_and(|exprs| {
@@ -6973,12 +6998,12 @@ impl<'a> Executor<'a> {
                         // `SELECT … LIMIT n` there takes the generic path below. It
                         // used to answer with main's rows.
                         //
-                        // The same holds in a transaction that has written the
-                        // table, or that reads a snapshot of its own: those rows
-                        // are its write set over that snapshot.
+                        // A transaction that has written the table or reads a
+                        // snapshot of its own, and AS OF, have rows of their own
+                        // too: `first_rows_of_view` reads those, as far as needed.
                         if !correlated_project
                             && self.get_cte(table_name).is_none()
-                            && !self.txn_forces_slow_reads_for_table(table_name)
+                            && !matches!(as_of, Some(AsOfClause::VersionsBetween { .. }))
                             && !storage.is_branch_active()
                             && !Self::is_registry_backed_system_view(table_name)
                         {
@@ -6986,11 +7011,33 @@ impl<'a> Executor<'a> {
                             // `offset` rows without deserialising them, then
                             // fetch the next `limit` fully. Cheaper than the
                             // old "fetch limit+offset, discard offset" path.
-                            let tuples = storage.scan_table_with_offset_limit(table_name, *offset, *limit)?;
+                            let (skip, most) = if distinct {
+                                (0, offset.saturating_add(*limit))
+                            } else {
+                                (*offset, *limit)
+                            };
+                            let rows_of_now = matches!(as_of, None | Some(AsOfClause::Now))
+                                && !self.txn_forces_slow_reads_for_table(table_name);
+                            let (tuples, scan_schema) = if rows_of_now {
+                                let tuples = storage.scan_table_with_offset_limit(table_name, skip, most)?;
+                                (tuples, schema.clone())
+                            } else {
+                                let tuples = scan::first_rows_of_view(
+                                    self,
+                                    storage,
+                                    table_name,
+                                    schema.as_ref(),
+                                    as_of.as_ref(),
+                                    skip,
+                                    most,
+                                )?;
+                                (tuples, Arc::new(actual_schema))
+                            };
+                            let whole_table = tuples.len() < most;
                             let scan_op = Box::new(
                                 ScanOperator::new(
                                     table_name.clone(),
-                                    schema.clone(),
+                                    scan_schema,
                                     projection.clone(),
                                     tuples,
                                     self.parameters.clone(),
@@ -6998,7 +7045,7 @@ impl<'a> Executor<'a> {
                                 .with_timeout(self.timeout_ctx.clone()),
                             );
                             // If original input was Project(Scan), wrap with ProjectOperator
-                            let final_input: Box<dyn PhysicalOperator> = if let LogicalPlan::Project {
+                            let mut final_input: Box<dyn PhysicalOperator> = if let LogicalPlan::Project {
                                 exprs,
                                 aliases,
                                 distinct,
@@ -7024,11 +7071,24 @@ impl<'a> Executor<'a> {
                             } else {
                                 scan_op
                             };
-                            // Storage already applied the offset, so the outer
-                            // LimitOperator gets offset=0 and just caps at `limit`.
-                            return Ok(Box::new(
-                                LimitOperator::new(final_input, *limit, 0).with_timeout(self.timeout_ctx.clone()),
-                            ));
+                            if !distinct {
+                                // Storage already applied the offset, so the outer
+                                // LimitOperator gets offset=0 and just caps at `limit`.
+                                return Ok(Box::new(
+                                    LimitOperator::new(final_input, *limit, 0).with_timeout(self.timeout_ctx.clone()),
+                                ));
+                            }
+                            let mut left = Vec::new();
+                            while let Some(row) = final_input.next()? {
+                                left.push(row);
+                            }
+                            if whole_table || left.len() >= most {
+                                let left = Box::new(MaterializedOperator::new(left, final_input.schema()));
+                                return Ok(Box::new(
+                                    LimitOperator::new(left, *limit, *offset).with_timeout(self.timeout_ctx.clone()),
+                                ));
+                            }
+                            // Some were equal: DISTINCT has to read on, below.
                         }
                     }
                 }

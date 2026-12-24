@@ -264,6 +264,101 @@ fn txn_base_tuples(
     txn.merge_with_write_set_shaped(actual_table_name, base_tuples, &shape)
 }
 
+/// Rows `offset + 1` to `offset + limit` of a table, for a `LIMIT` that nothing
+/// sorts or filters, where the rows of now may not be the ones to read: `AS OF`
+/// names a time, or the transaction has a view of its own. Reads no further than
+/// it has to.
+pub(super) fn first_rows_of_view(
+    executor: &Executor,
+    storage: &crate::storage::StorageEngine,
+    table_name: &str,
+    plan_schema: &Schema,
+    as_of: Option<&crate::sql::logical_plan::AsOfClause>,
+    offset: usize,
+    limit: usize,
+) -> Result<Vec<Tuple>> {
+    let actual_table_name = executor.fast_path_storage_table_name(table_name)?;
+    if let Some(txn) = transaction_for_scan(executor, as_of) {
+        let schema = storage.catalog().get_table_schema(&actual_table_name)?;
+        refuse_plan_of_another_layout(storage, table_name, &actual_table_name, plan_schema, &schema)?;
+        let rows = first_txn_tuples(storage, txn, &actual_table_name, table_name, &schema, offset, limit)?;
+        if let Some(ser) = txn.serializable_txn() {
+            ser.record_whole(crate::storage::table_locks::MAIN_LEVEL, &actual_table_name, false);
+        }
+        return Ok(rows);
+    }
+    let Some(as_of) = as_of else {
+        return storage.scan_table_with_offset_limit(table_name, offset, limit);
+    };
+    let as_of = evaluate_as_of_anchor(executor, as_of)?;
+    if !storage.time_travel_enabled() {
+        return Err(Error::query_execution(
+            "AS OF / time-travel queries require time_travel_enabled = true",
+        ));
+    }
+    let snapshot = storage.snapshot_manager().resolve_as_of(&as_of)?;
+    let _gc_pin = storage.pin_historical_snapshot(snapshot)?;
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let rows = storage.scan_first_at_snapshot(&actual_table_name, snapshot, offset.saturating_add(limit))?;
+    Ok(rows.into_iter().skip(offset).take(limit).collect())
+}
+
+/// [`txn_base_tuples`] for the rows after `offset`, up to `limit`. Not on a branch.
+///
+/// The rows of the table come first, in the order of their keys, and the rows the
+/// transaction added after them.
+fn first_txn_tuples(
+    storage: &crate::storage::StorageEngine,
+    txn: &crate::storage::Transaction,
+    actual_table_name: &str,
+    table_name: &str,
+    schema: &Schema,
+    offset: usize,
+    limit: usize,
+) -> Result<Vec<Tuple>> {
+    if limit == 0 {
+        return Ok(Vec::new());
+    }
+    let snapshot = txn.snapshot_id();
+    // The rows of now are the rows of the snapshot: asked before and after the
+    // read, for the reason `txn_base_tuples` gives.
+    let unchanged = || {
+        actual_table_name == table_name
+            && !txn.has_writes_for_table(actual_table_name)
+            && storage.table_unchanged_since(actual_table_name, snapshot)
+    };
+    if unchanged() {
+        let tuples = storage.scan_table_with_offset_limit(actual_table_name, offset, limit)?;
+        if unchanged() {
+            return Ok(tuples);
+        }
+    }
+    if !txn.made_history_cut(actual_table_name) {
+        storage.refuse_history_before_cuts(actual_table_name, snapshot)?;
+    }
+    let shape = storage.row_shape(actual_table_name, schema.columns.len())?;
+    let wanted = offset.saturating_add(limit);
+    let mut most = wanted;
+    loop {
+        let base = storage.scan_first_at_transaction_snapshot(actual_table_name, snapshot, most)?;
+        let rows = if base.len() < most {
+            // That was the whole table.
+            txn.merge_with_write_set_shaped(actual_table_name, base, &shape)?
+        } else {
+            let rows = txn.staged_view_of_rows(actual_table_name, base, &shape)?;
+            if rows.len() < wanted {
+                // The transaction deleted some of them.
+                most = most.saturating_mul(4);
+                continue;
+            }
+            rows
+        };
+        return Ok(rows.into_iter().skip(offset).take(limit).collect());
+    }
+}
+
 /// The transaction a table scan reads through, or `None` when the scan reads
 /// history.
 ///
@@ -474,12 +569,115 @@ fn correlated_candidate_matches(
         context.check_timeout()?;
     }
     let bound = executor.materialize_subqueries_with_outer(predicate, schema, tuple)?;
-    match evaluator.evaluate(&bound, tuple)? {
+    is_true(evaluator.evaluate(&bound, tuple)?)
+}
+
+/// What a condition says about a row.
+fn is_true(answer: Value) -> Result<bool> {
+    match answer {
         Value::Boolean(true) => Ok(true),
         Value::Boolean(false) | Value::Null => Ok(false),
         result => Err(Error::query_execution(format!(
             "Filter predicate must evaluate to boolean, got: {result:?}"
         ))),
+    }
+}
+
+/// A long `AND` list with a correlated subquery in it.
+///
+/// Binding a subquery to a row runs it, whatever the other parts say about the row.
+/// A short list is a filter for each part, so the parts without a subquery remove
+/// rows before one runs. The optimizer keeps a longer list in one filter, and this
+/// evaluates its parts in that order: first the ones that need no subquery, then
+/// the ones whose subquery has one answer for all rows, then the others one by one,
+/// each group as it was written.
+pub(super) struct LongCondition<'p> {
+    whole: &'p LogicalExpr,
+    plain: Vec<LogicalExpr>,
+    /// Parts with subqueries that do not depend on the row. The first row that gets
+    /// this far runs them, and they are in `answered` from then on.
+    once: Vec<&'p LogicalExpr>,
+    answered: Vec<LogicalExpr>,
+    each_row: Vec<&'p LogicalExpr>,
+}
+
+impl<'p> LongCondition<'p> {
+    /// `None` for a condition the optimizer splits.
+    pub(super) fn new(
+        executor: &Executor,
+        evaluator: &crate::sql::Evaluator,
+        schema: &Schema,
+        whole: &'p LogicalExpr,
+    ) -> Option<Self> {
+        let mut parts = Vec::new();
+        flatten_and(whole, &mut parts);
+        if parts.len() <= crate::optimizer::rules::SelectionPushdownRule::MOST_PARTS {
+            return None;
+        }
+        let mut condition = Self {
+            whole,
+            plain: Vec::new(),
+            once: Vec::new(),
+            answered: Vec::new(),
+            each_row: Vec::new(),
+        };
+        for part in parts {
+            if !Executor::expr_contains_subquery(part) {
+                condition.plain.push(evaluator.bind(part.clone()));
+            } else if executor.expr_has_correlated_subquery(part, schema) {
+                condition.each_row.push(part);
+            } else {
+                condition.once.push(part);
+            }
+        }
+        Some(condition)
+    }
+
+    pub(super) fn matches(
+        &mut self,
+        executor: &Executor,
+        evaluator: &crate::sql::Evaluator,
+        schema: &Schema,
+        tuple: &Tuple,
+    ) -> Result<bool> {
+        for part in &self.plain {
+            match evaluator.evaluate(part, tuple) {
+                Ok(Value::Boolean(true)) => {}
+                Ok(Value::Boolean(false) | Value::Null) => return Ok(false),
+                // A part written before this one may keep the row away from it.
+                _ => return correlated_candidate_matches(executor, evaluator, schema, self.whole, tuple),
+            }
+        }
+        for part in std::mem::take(&mut self.once) {
+            let answered = executor.materialize_subqueries_with_outer(part, schema, tuple)?;
+            self.answered.push(match answered {
+                // As `materialize_subqueries` does: a set finds a value at once.
+                LogicalExpr::InList { expr, list, negated }
+                    if matches!(part, LogicalExpr::InSubquery { .. }) && list.len() > 16 =>
+                {
+                    let values = list
+                        .into_iter()
+                        .filter_map(|item| match item {
+                            LogicalExpr::Literal(value) => Some(value),
+                            _ => None,
+                        })
+                        .collect();
+                    LogicalExpr::InSet { expr, values, negated }
+                }
+                other => other,
+            });
+        }
+        for part in &self.answered {
+            if !is_true(evaluator.evaluate(part, tuple)?)? {
+                return Ok(false);
+            }
+        }
+        for part in &self.each_row {
+            if !correlated_candidate_matches(executor, evaluator, schema, part, tuple)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 }
 
@@ -493,9 +691,14 @@ pub(super) fn filter_scan_candidates(
         return filter_tuples_with_evaluator(tuples, schema, predicate, executor.parameters());
     }
     let evaluator = crate::sql::Evaluator::with_parameters(schema.clone(), executor.parameters().to_vec());
+    let mut long = LongCondition::new(executor, &evaluator, &schema, predicate);
     let mut filtered = Vec::with_capacity(tuples.len());
     for tuple in tuples {
-        if correlated_candidate_matches(executor, &evaluator, &schema, predicate, &tuple)? {
+        let keep = match &mut long {
+            Some(condition) => condition.matches(executor, &evaluator, &schema, &tuple)?,
+            None => correlated_candidate_matches(executor, &evaluator, &schema, predicate, &tuple)?,
+        };
+        if keep {
             filtered.push(tuple);
         }
     }
@@ -3570,9 +3773,14 @@ pub(super) fn handle_filtered_scan(executor: &Executor, plan: &LogicalPlan) -> R
                 let mut input = handle_scan(executor, &scan)?;
                 let schema = input.schema();
                 let evaluator = crate::sql::Evaluator::with_parameters(schema.clone(), executor.parameters().to_vec());
+                let mut long = LongCondition::new(executor, &evaluator, &schema, predicate);
                 let mut tuples = Vec::new();
                 while let Some(tuple) = input.next()? {
-                    if correlated_candidate_matches(executor, &evaluator, &schema, predicate, &tuple)? {
+                    let keep = match &mut long {
+                        Some(condition) => condition.matches(executor, &evaluator, &schema, &tuple)?,
+                        None => correlated_candidate_matches(executor, &evaluator, &schema, predicate, &tuple)?,
+                    };
+                    if keep {
                         tuples.push(tuple);
                     }
                 }
@@ -4686,6 +4894,92 @@ mod tests {
     use crate::Column;
     use crate::DataType;
     use crate::Value;
+
+    /// The rows `sql` answers with, and how many rows a scan of a snapshot went over
+    /// for them.
+    fn rows_and_reads(
+        db: &crate::EmbeddedDatabase,
+        session: crate::session::SessionId,
+        sql: &str,
+    ) -> (Vec<i32>, usize) {
+        crate::storage::SNAPSHOT_ROWS_READ.with(|count| count.set(0));
+        let (rows, _) = db.query_with_columns_for_session(session, sql).unwrap();
+        let ids = rows
+            .iter()
+            .map(|row| match row.values.first() {
+                Some(Value::Int4(id)) => *id,
+                other => unreachable!("{sql}: {other:?}"),
+            })
+            .collect();
+        (ids, crate::storage::SNAPSHOT_ROWS_READ.with(std::cell::Cell::get))
+    }
+
+    /// A LIMIT that nothing sorts or filters reads the rows it needs and not the
+    /// table, also in a transaction whose view is not the rows of now, and its pages
+    /// fit together there.
+    #[test]
+    fn a_limit_in_a_transaction_does_not_read_the_whole_table() {
+        const ROWS: usize = 3_000;
+        let db = crate::EmbeddedDatabase::new_in_memory().unwrap();
+        db.execute("CREATE TABLE big (id INT PRIMARY KEY, v INT)").unwrap();
+        db.execute(&format!(
+            "INSERT INTO big SELECT g, g FROM generate_series(1, {ROWS}) g"
+        ))
+        .unwrap();
+
+        // A snapshot that another transaction has gone past.
+        let session = db
+            .create_session("reader", crate::session::IsolationLevel::RepeatableRead)
+            .unwrap();
+        db.begin_transaction_for_session(session).unwrap();
+        assert_eq!(rows_and_reads(&db, session, "SELECT id FROM big").0.len(), ROWS);
+        db.execute("DELETE FROM big WHERE id = 1").unwrap();
+        db.execute("INSERT INTO big VALUES (900000, 0)").unwrap();
+
+        let (all, reads) = rows_and_reads(&db, session, "SELECT id FROM big");
+        assert_eq!(all.len(), ROWS);
+        assert!(reads >= ROWS - 1, "{reads}: the count of rows read is not kept");
+        let mut paged = Vec::new();
+        for page in 0..5 {
+            let sql = format!("SELECT id FROM big LIMIT 10 OFFSET {}", page * 10);
+            let (rows, reads) = rows_and_reads(&db, session, &sql);
+            assert!(reads <= 60, "{sql}: {reads} rows read");
+            paged.extend(rows);
+        }
+        assert_eq!(paged, all.iter().copied().take(50).collect::<Vec<_>>());
+        for sql in ["SELECT * FROM big LIMIT 10", "SELECT DISTINCT id FROM big LIMIT 10"] {
+            let (rows, reads) = rows_and_reads(&db, session, sql);
+            assert_eq!(rows.len(), 10, "{sql}");
+            assert!(reads <= 20, "{sql}: {reads} rows read");
+        }
+        // The row deleted since is one of the snapshot, and the new one is not.
+        let (rows, _) = rows_and_reads(&db, session, "SELECT id FROM big LIMIT 100000");
+        assert_eq!(rows, all);
+        assert!(rows.contains(&1) && !rows.contains(&900_000));
+        assert!(rows_and_reads(&db, session, "SELECT id FROM big LIMIT 0").0.is_empty());
+
+        // Its own writes: what it deleted is out and what it added is in.
+        db.execute_for_session(session, "DELETE FROM big WHERE id BETWEEN 2 AND 21")
+            .unwrap();
+        db.execute_for_session(session, "INSERT INTO big VALUES (800000, 0)")
+            .unwrap();
+        let (rows, reads) = rows_and_reads(&db, session, "SELECT id FROM big LIMIT 10");
+        assert_eq!(rows.len(), 10);
+        assert!(!rows.iter().any(|id| (2..=21).contains(id)), "{rows:?}");
+        assert!(reads < ROWS / 2, "{reads} rows read");
+        let (rows, _) = rows_and_reads(&db, session, "SELECT id FROM big LIMIT 100000");
+        assert_eq!(rows.len(), ROWS - 20 + 1);
+        assert!(rows.contains(&800_000));
+        db.rollback_transaction_for_session(session).unwrap();
+        db.destroy_session(session).unwrap();
+
+        // The scan that AS OF uses.
+        let now = db.storage.current_timestamp();
+        crate::storage::SNAPSHOT_ROWS_READ.with(|count| count.set(0));
+        let rows = db.storage.scan_first_at_snapshot("big", now, 10).unwrap();
+        assert_eq!(rows.len(), 10);
+        assert!(crate::storage::SNAPSHOT_ROWS_READ.with(std::cell::Cell::get) <= 20);
+    }
 
     #[test]
     fn correlated_filtered_scan_binds_qualified_outer_rows_before_output_projection() {

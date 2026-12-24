@@ -41,6 +41,8 @@ mod dirty_tracker;
 pub(crate) mod disk;
 pub mod dump;
 mod engine;
+#[cfg(test)]
+pub(crate) use engine::SNAPSHOT_ROWS_READ;
 mod gin_index;
 // Where the generated keys of a table count from after `TRUNCATE … RESTART IDENTITY`.
 mod identity_restart;

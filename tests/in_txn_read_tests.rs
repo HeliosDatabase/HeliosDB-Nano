@@ -555,3 +555,68 @@ fn run_in_txn_read_ab() {
         per(with_write) / per(no_writes)
     );
 }
+
+/// The same LIMIT in the other kinds of transaction, on a materialized view, and as
+/// of now. Pages follow each other without a gap, and the rows the transaction added
+/// come last.
+#[test]
+fn pages_of_limit_and_offset_fit_together_in_a_transaction() {
+    fn ids(rows: &[Tuple]) -> Vec<i32> {
+        rows.iter()
+            .map(|row| match row.get(0) {
+                Some(Value::Int4(id)) => *id,
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    setup_rows(&db, 100);
+    db.execute("CREATE MATERIALIZED VIEW m AS SELECT id FROM t").unwrap();
+
+    let writes = [
+        "DELETE FROM t WHERE id < 40",
+        "UPDATE t SET v = 'changed' WHERE id = 50",
+        "INSERT INTO t VALUES (1000, 'staged'), (1001, 'staged')",
+    ];
+    let check = |read: &dyn Fn(&str) -> Vec<i32>| {
+        let mut paged = Vec::new();
+        for page in 0..10 {
+            paged.extend(read(&format!("SELECT id FROM t LIMIT 7 OFFSET {}", page * 7)));
+        }
+        let expected = read("SELECT id FROM t ORDER BY id");
+        assert_eq!(expected.len(), paged.len(), "{paged:?}");
+        assert_eq!(
+            paged.iter().rev().take(2).filter(|id| **id >= 1000).count(),
+            2,
+            "{paged:?}"
+        );
+        paged.sort_unstable();
+        assert_eq!(paged, expected);
+        assert_eq!(read("SELECT id FROM m LIMIT 7").len(), 7);
+        assert_eq!(read("SELECT DISTINCT id FROM t LIMIT 7").len(), 7);
+    };
+
+    db.execute("BEGIN").unwrap();
+    for sql in writes {
+        db.execute(sql).unwrap();
+    }
+    check(&|sql| ids(&db.query(sql, &[]).unwrap()));
+    db.execute("ROLLBACK").unwrap();
+
+    for isolation in [IsolationLevel::ReadCommitted, IsolationLevel::Serializable] {
+        let session = db.create_session("pages", isolation).unwrap();
+        db.begin_transaction_for_session(session).unwrap();
+        for sql in writes {
+            db.execute_for_session(session, sql).unwrap();
+        }
+        check(&|sql| ids(&db.query_with_columns_for_session(session, sql).unwrap().0));
+        db.rollback_transaction_for_session(session).unwrap();
+        db.destroy_session(session).unwrap();
+    }
+
+    assert_eq!(
+        ids(&db.query("SELECT id FROM t AS OF NOW LIMIT 7", &[]).unwrap()).len(),
+        7
+    );
+}

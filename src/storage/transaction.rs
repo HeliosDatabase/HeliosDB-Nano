@@ -7296,7 +7296,7 @@ impl Transaction {
     /// This ensures "read-your-own-writes" consistency for scans.
     /// It replaces tuples with newer versions in the write set and adds new tuples.
     pub fn merge_with_write_set(&self, table_name: &str, tuples: Vec<Tuple>) -> Result<Vec<Tuple>> {
-        self.merge_with_write_set_inner(table_name, tuples, None)
+        self.merge_with_write_set_inner(table_name, tuples, None, true)
     }
 
     /// Forget every row this transaction staged for `table_name` (GH#62).
@@ -7336,7 +7336,18 @@ impl Transaction {
         tuples: Vec<Tuple>,
         shape: &super::row_shape::RowShape,
     ) -> Result<Vec<Tuple>> {
-        self.merge_with_write_set_inner(table_name, tuples, Some(shape))
+        self.merge_with_write_set_inner(table_name, tuples, Some(shape), true)
+    }
+
+    /// [`Self::merge_with_write_set_shaped`] for some rows of the table only: what
+    /// this transaction staged for them, and none of the rows it added.
+    pub(crate) fn staged_view_of_rows(
+        &self,
+        table_name: &str,
+        tuples: Vec<Tuple>,
+        shape: &super::row_shape::RowShape,
+    ) -> Result<Vec<Tuple>> {
+        self.merge_with_write_set_inner(table_name, tuples, Some(shape), false)
     }
 
     /// Does this transaction hold a staged image of a row of `table_name`?
@@ -8494,6 +8505,7 @@ impl Transaction {
         table_name: &str,
         mut tuples: Vec<Tuple>,
         shape: Option<&super::row_shape::RowShape>,
+        with_new_rows: bool,
     ) -> Result<Vec<Tuple>> {
         let pad = |t: &mut Tuple| {
             if let Some(shape) = shape {
@@ -8561,6 +8573,10 @@ impl Transaction {
                 } else {
                     i += 1;
                 }
+            }
+
+            if !with_new_rows {
+                return Ok(tuples);
             }
 
             // Include pre-statement write_set inserts (shadow overrides current statement writes)
@@ -8679,6 +8695,10 @@ impl Transaction {
             } else {
                 i += 1;
             }
+        }
+
+        if !with_new_rows {
+            return Ok(tuples);
         }
 
         // 2. Add new tuples from write set that weren't in the base set
