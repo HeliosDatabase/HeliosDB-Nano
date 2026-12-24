@@ -3110,17 +3110,22 @@ impl Parser {
             // What follows the statement stays.
             let (tail, next) = remaining.split_once(';').unwrap_or((remaining, ""));
 
-            // MySQL's index options change no result and are left out. Every
-            // other clause is the grammar's to read or to refuse.
-            const MYSQL_INDEX_OPTIONS: &[&str] =
-                &["COMMENT", "ALGORITHM", "LOCK", "KEY_BLOCK_SIZE", "VISIBLE", "INVISIBLE"];
-            let left_out = MYSQL_INDEX_OPTIONS
-                .iter()
-                .any(|option| crate::starts_with_icase(tail, option));
-            let cleaned_sql = if tail.is_empty() || left_out {
+            // `WITH` and `WHERE` are the grammar's to read. Other clauses
+            // (`TABLESPACE`, MySQL's index options) are left out.
+            let kept = if crate::starts_with_icase(tail, "WITH") {
+                tail.trim_end()
+            } else {
+                sql_scan::tokens(tail)
+                    .iter()
+                    .find(|tok| tok.depth == 0 && tok.is_word(tail, "WHERE"))
+                    .and_then(|tok| tail.get(tok.start..))
+                    .unwrap_or("")
+                    .trim_end()
+            };
+            let cleaned_sql = if kept.is_empty() {
                 format!("{before_using};{next}")
             } else {
-                format!("{before_using} {};{next}", tail.trim_end())
+                format!("{before_using} {kept};{next}")
             };
 
             (cleaned_sql, Some(index_type))
@@ -5990,6 +5995,21 @@ mod tests {
                 "CREATE INDEX i ON t(a) USING btree COMMENT 'x'",
                 "CREATE INDEX i ON t(a);",
                 "btree",
+            ),
+            (
+                "CREATE INDEX i ON t(a) USING btree TABLESPACE fast; SELECT 1",
+                "CREATE INDEX i ON t(a); SELECT 1",
+                "btree",
+            ),
+            (
+                "CREATE INDEX i ON t(a) USING btree TABLESPACE fast WHERE a > 0",
+                "CREATE INDEX i ON t(a) WHERE a > 0;",
+                "btree",
+            ),
+            (
+                "CREATE INDEX i ON t(a) USING hnsw WITH (m = 8)",
+                "CREATE INDEX i ON t(a) WITH (m = 8);",
+                "hnsw",
             ),
             (
                 "CREATE TABLE t (v INT); CREATE INDEX using_i ON t USING hnsw (v)",
