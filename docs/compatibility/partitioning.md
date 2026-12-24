@@ -18,10 +18,19 @@ SELECT * FROM events WHERE day = '2024-03-01';      -- scans events_2024 only
 UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_rest
 ```
 
-- **Strategies.** `RANGE` (lower bound inclusive, upper exclusive, `MINVALUE`
-  and `MAXVALUE`, several key columns compared as a tuple), `LIST` (a list may
-  contain `NULL`), `HASH` (`MODULUS`, `REMAINDER`), and one `DEFAULT` partition.
-  A partition can itself be partitioned (`… PARTITION OF p FOR VALUES … PARTITION BY …`).
+- **Strategies & keys.** `RANGE` (lower bound inclusive, upper exclusive,
+  `MINVALUE` and `MAXVALUE`, several key columns compared as a tuple), `LIST`
+  (a list may contain `NULL`), `HASH` (`MODULUS`, `REMAINDER`), and one
+  `DEFAULT` partition. A partition can itself be partitioned
+  (`… PARTITION OF p FOR VALUES … PARTITION BY …`). Keys may be plain columns,
+  immutable expressions (e.g. `lower(email)`, `(a + b)`, `extract(year FROM ts)`;
+  volatile functions refused with 42P17), explicit collations
+  (`COLLATE "C"`, ICU collations), or `text_pattern_ops`.
+- **MySQL inline syntax.** `CREATE TABLE … PARTITION BY RANGE|RANGE COLUMNS|LIST|HASH|KEY (…) (PARTITION … VALUES LESS THAN (…) | VALUES IN (…))`,
+  `PARTITIONS N`, and `SUBPARTITION BY HASH|KEY (…) SUBPARTITIONS M` are
+  accepted and materialized atomically (duplicate names refused with 42P07).
+  `ALTER TABLE t PARTITION BY … (PARTITION …)` converts and redistributes an
+  existing table.
 - **Key columns** of type boolean, smallint, integer, bigint, real, double
   precision, numeric, text, varchar, char, bytea, date, time, timestamp,
   timestamptz and uuid.
@@ -52,9 +61,20 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
   names, types and order) and keys, that its rows fit the bound, and that the
   `DEFAULT` partition holds no row the new partition would claim (23514).
   **`DETACH PARTITION`** turns the partition back into an ordinary table that
-  keeps its rows; `CONCURRENTLY` and `FINALIZE` are run as the plain form, with
-  a notice. `DROP TABLE` of a partition removes it and its rows; `DROP TABLE` of
-  the partitioned table drops its partitions.
+  keeps its rows. **`DETACH PARTITION … CONCURRENTLY`** runs PostgreSQL's
+  two-phase protocol (`meta:partdetach:<child>`, `inhdetachpending = true` in
+  `pg_inherits`, blocking new writes while older snapshots continue reading,
+  then waiting for active snapshots before unlinking); if interrupted or timed
+  out, run **`DETACH PARTITION … FINALIZE`**. Both `CONCURRENTLY` and
+  `FINALIZE` are refused inside transaction blocks (25001), and re-attaching
+  or re-detaching a pending partition is refused (55000). `DROP TABLE` of a
+  partition removes it and its rows; `DROP TABLE` of the partitioned table
+  drops its partitions.
+- **Foreign keys.** Outbound foreign keys declared on a partitioned parent
+  cascade to existing, new, and attached partitions (tracked via `meta:partfk:`)
+  and detach cleanly as standalone constraints. Inbound foreign keys referencing
+  a partitioned parent validate via O(1) routed ART lookups. Cross-partition
+  `UPDATE` preserves foreign-key invariants across row movement.
 - **Keys and defaults.** `PRIMARY KEY` and `UNIQUE` constraints, column
   defaults and `CHECK` constraints declared on the partitioned table apply to
   every partition, including those created later. As in PostgreSQL a primary
@@ -77,11 +97,23 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
 - **Catalogs & PG 18 helpers.** `pg_class.relkind` is `p` for a partitioned
   table and `I` for a partitioned index; `relispartition` and `relpartbound`
   describe partitions and child indexes, `pg_inherits` links both table and
-  index hierarchies, `pg_partitioned_table` and `pg_get_partkeydef()` give the
-  key, and `pg_partition_tree()`, `pg_partition_ancestors()`,
-  `pg_partition_root()`, and `pg_get_partition_constraintdef()` report the full
-  hierarchy and effective constraints. `psql`'s `\d` shows the partition key,
-  the partitions and their bounds.
+  index hierarchies (including `inhdetachpending`), `pg_partitioned_table`
+  populates `partattrs` (`0` for expression elements) and `partexprs`,
+  `pg_get_partkeydef()` gives the key, and `pg_partition_tree()`,
+  `pg_partition_ancestors()`, `pg_partition_root()`,
+  `pg_get_partition_constraintdef()`, and `satisfies_hash_partition()` report
+  the hierarchy, constraints, and hash membership. `psql`'s `\d` shows the
+  partition key, the partitions and their bounds.
+- **Branch partition DDL & `MERGE BRANCH`.** `CREATE TABLE … PARTITION BY`,
+  `CREATE TABLE … PARTITION OF`, MySQL inline partition syntax, `ATTACH` /
+  `DETACH PARTITION`, `DROP TABLE`, and `ALTER TABLE … ADD COLUMN` cascade all
+  run isolated on non-main branches via `bmeta:{level}:part*` overlay keys
+  (leaving `main` untouched). `MERGE BRANCH` replays branch partition topology
+  idempotently onto `main` or another branch, refuses divergent topology edits
+  with 55000, and checks target `DEFAULT` partitions and source rows against
+  the post-merge topology (23514). Note: `CREATE INDEX` / `DROP INDEX` remains
+  main-only on branches, while `PRIMARY KEY` and `UNIQUE` constraints inherit
+  onto branch partitions and are enforced by `BranchView`.
 - **Triggers.** `FOR EACH STATEMENT` triggers on a partitioned parent (including
   `REFERENCING OLD TABLE`/`NEW TABLE` transition tables) fire once per
   statement across all affected partitions. `FOR EACH ROW` triggers on a
@@ -114,24 +146,23 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
 
 ## Differences from PostgreSQL
 
-- **Hash partitions hold different rows.** The hash is HeliosDB's own (see
-  below), not PostgreSQL's, so a row is in a different hash partition than it
-  would be in PostgreSQL. Data dumped *per partition* from PostgreSQL has to be
-  loaded through the partitioned table, not into the partitions directly: a
-  direct load fails with 23514 for the rows that hash elsewhere. The reverse
-  holds too.
-- **Not supported, refused with 0A000:** an expression, a collation or a
-  non-default operator class semantics in the partition key (an operator class
-  name after a key column is accepted and ignored); foreign keys declared
-  on a partitioned table or referencing one; creating or changing partitions on
-  a branch.
-- **`MERGE BRANCH`** copies a branch's rows partition by partition. When the
-  partitions changed on the target after the branch was made (a partition
-  added that claims rows the branch put in the `DEFAULT` partition, say), a
-  row that no longer belongs where the branch put it makes the merge fail
-  with 23514 before anything is merged; move or delete the row on the branch
-  and merge again. The check reads every row the branch holds in a
-  partition, so it can also refuse a row the branch did not change.
+- **Hash mode (`partition_hash_mode`).** Newly created `HASH`-partitioned
+  tables default to `helios_v1` (XXH64 seed 0, preserving full backward
+  compatibility with existing V1 databases). For byte-for-byte PostgreSQL 18
+  partition placement, run `SET partition_hash_mode = 'postgres'` before
+  creating the table (uses PG 18 Jenkins lookup3 extended hashes with seed
+  `0x7A5B22367996DCFD` and `hash_combine64`, verified against live PG 18.4).
+  `satisfies_hash_partition()` honors the table's persisted mode.
+- **Not supported, refused with 0A000:** `PRIMARY KEY` or `UNIQUE` constraints
+  on tables partitioned by an expression key; `CREATE INDEX` / `DROP INDEX` on
+  non-main branches (engine-wide branch invariant).
+- **`MERGE BRANCH`** copies a branch's rows and replays its partition topology
+  idempotently. If both the source branch and target mutated the same parent's
+  partition topology since fork, merge fails with 55000. When a partition added
+  on the target claims a row the branch put in `DEFAULT` (or a partition added
+  on the branch claims a row the target put in `DEFAULT`), merge fails with
+  23514 before writing anything; move or delete the offending row and merge
+  again.
 - **`AS OF`** through a partitioned table reads the partitions the table has
   now, each as it was at the given time. A partition detached or dropped
   since then is not read through the table; read a detached partition by its
@@ -141,9 +172,6 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
   partition (a request with `return_ids` is refused).
 - An `UPDATE` that changes the partition key always stores the row again
   (delete and insert), also when it stays in its partition.
-- **MySQL-style partition lists** (`PARTITION BY RANGE (d) (PARTITION p0 VALUES
-  LESS THAN (10), …)`, `PARTITIONS n`) are refused with 0A000: declare the key
-  alone and create each partition with `CREATE TABLE … PARTITION OF`.
 
 ## The hash of HASH partitions
 

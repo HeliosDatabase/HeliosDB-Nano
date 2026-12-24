@@ -64,7 +64,7 @@ pub(crate) fn is_suppress_delete_fk_for_partition_move() -> bool {
     SUPPRESS_DELETE_FK_FOR_PARTITION_MOVE.with(Cell::get)
 }
 
-fn to_logical_referential_action(
+pub(crate) fn to_logical_referential_action(
     action: sql::constraints::ReferentialAction,
 ) -> sql::logical_plan::ReferentialAction {
     match action {
@@ -221,7 +221,7 @@ fn quote_ident(name: &str) -> String {
         .join(".")
 }
 
-fn display_name(name: &str) -> &str {
+pub(crate) fn display_name(name: &str) -> &str {
     name.rsplit('.').next().unwrap_or(name)
 }
 
@@ -244,14 +244,14 @@ fn unique_index_key(options: &[IndexOption], column_name: &str) -> Option<Vec<St
         .or_else(|| Some(vec![column_name.to_string()]))
 }
 
-fn same_columns(a: &[String], b: &[String]) -> bool {
+pub(crate) fn same_columns(a: &[String], b: &[String]) -> bool {
     a.len() == b.len() && a.iter().all(|x| b.iter().any(|y| y.eq_ignore_ascii_case(x)))
 }
 
 /// The keys a table enforces, as `(columns, is the primary key)`. A key is
 /// recorded with the table's constraints, or only on its columns (a key added
 /// by `ALTER TABLE … ADD PRIMARY KEY` is): both are read.
-fn table_keys(schema: &Schema, constraints: &sql::TableConstraints) -> Vec<(Vec<String>, bool)> {
+pub(crate) fn table_keys(schema: &Schema, constraints: &sql::TableConstraints) -> Vec<(Vec<String>, bool)> {
     let mut keys: Vec<(Vec<String>, bool)> = Vec::new();
     let flagged: Vec<String> = schema
         .columns
@@ -477,7 +477,7 @@ impl EmbeddedDatabase {
         current
     }
 
-    fn partition_planner_name(&self, raw: &str) -> String {
+    pub(crate) fn partition_planner_name(&self, raw: &str) -> String {
         let meta = self.storage.catalog();
         sql::Planner::with_catalog(&meta)
             .with_current_schema(self.current_schema())
@@ -496,7 +496,11 @@ impl EmbeddedDatabase {
     }
 
     /// Every row of `table`'s own storage, as the running statement sees it.
-    fn partition_table_rows(&self, table: &str, txn: Option<&storage::Transaction>) -> Result<(Vec<Tuple>, Schema)> {
+    pub(crate) fn partition_table_rows(
+        &self,
+        table: &str,
+        txn: Option<&storage::Transaction>,
+    ) -> Result<(Vec<Tuple>, Schema)> {
         let schema = self.storage.catalog().get_table_schema(table)?;
         let plan = LogicalPlan::Scan {
             table_name: table.to_string(),
@@ -513,7 +517,11 @@ impl EmbeddedDatabase {
     }
 
     /// The key of `row` (a row of a table with `schema`) for partitioned table `table`.
-    fn partition_key_of_row(table: &PartitionedTable, schema: &Schema, row: &Tuple) -> Result<Vec<KeyDatum>> {
+    pub(crate) fn partition_key_of_row(
+        table: &PartitionedTable,
+        schema: &Schema,
+        row: &Tuple,
+    ) -> Result<Vec<KeyDatum>> {
         let mut key = Vec::with_capacity(table.key.len());
         if table.is_all_plain_cols {
             for (column, data_type) in table.key.columns.iter().zip(table.key_types.iter()) {
@@ -545,7 +553,7 @@ impl EmbeddedDatabase {
         Ok(key)
     }
 
-    fn build_partition_key_record(
+    pub(crate) fn build_partition_key_record(
         clause: &partition::PartitionByClause,
         schema: &Schema,
     ) -> Result<PartitionKeyRecord> {
@@ -617,12 +625,12 @@ impl EmbeddedDatabase {
         })
     }
 
-    fn partition_materialize_mysql_inline(
+    pub(crate) fn partition_materialize_mysql_inline(
         &self,
         parent: &str,
         inline: &partition::MySqlInlineSpec,
     ) -> Result<()> {
-        storage::ddl_journal::run_atomic_ddl(&self.storage, || {
+        let run = || {
             let parent_disp = display_name(parent);
             for (idx, p) in inline.partitions.iter().enumerate() {
                 let child_name = p
@@ -661,7 +669,12 @@ impl EmbeddedDatabase {
                 }
             }
             Ok(())
-        })
+        };
+        if self.storage.is_branch_active() {
+            run()
+        } else {
+            storage::ddl_journal::run_atomic_ddl(&self.storage, run)
+        }
     }
 
     /// Every table that holds rows of `name`: `name` itself when it is not
@@ -678,7 +691,11 @@ impl EmbeddedDatabase {
 
     /// Refuse when the DEFAULT partition of `table` holds a row that the new
     /// bound claims.
-    fn partition_default_has_no_row_for(&self, table: &PartitionedTable, bound: &PartitionBound) -> Result<()> {
+    pub(crate) fn partition_default_has_no_row_for(
+        &self,
+        table: &PartitionedTable,
+        bound: &PartitionBound,
+    ) -> Result<()> {
         if bound.is_default() {
             return Ok(());
         }
@@ -701,7 +718,7 @@ impl EmbeddedDatabase {
         Ok(())
     }
 
-    fn partition_refuse_unique_without_key(
+    pub(crate) fn partition_refuse_unique_without_key(
         key_columns: &[String],
         unique_columns: &[String],
         what: &str,
@@ -1043,7 +1060,7 @@ impl EmbeddedDatabase {
         let bound_text = text_after_partition_name(statement);
         let meta = self.storage.catalog();
         if self.storage.is_branch_active() {
-            return Err(partition::unsupported("ATTACH PARTITION on a branch"));
+            return self.partition_attach_on_branch(parent, child, bound_text);
         }
         // Both tables are locked before the partitions and rows are checked, so
         // no other statement adds a partition or a row in between.
@@ -1288,7 +1305,168 @@ impl EmbeddedDatabase {
         Ok(0)
     }
 
-    /// Validate existing rows in `table_or_child` (and its leaves if partitioned)
+    /// `ALTER TABLE parent ATTACH PARTITION child ...` scoped to the active branch overlay.
+    fn partition_attach_on_branch(&self, parent: &str, child: &str, bound_text: &str) -> Result<u64> {
+        let Some(view) = self.storage.branch_view()? else {
+            return Err(partition::unsupported("ATTACH PARTITION on an inactive branch"));
+        };
+        let _section = self.branch_ddl_section(&view)?;
+        let mut lock_order = [parent, child];
+        lock_order.sort_unstable();
+        let _locks: Vec<_> = lock_order
+            .into_iter()
+            .map(|t| self.branch_ddl_preflight(&view, None, t, "ALTER TABLE … ATTACH PARTITION"))
+            .collect::<Result<Vec<_>>>()?;
+
+        let meta = self.storage.catalog();
+        let Some(table) = catalog::partitioned_table(&self.storage, parent)? else {
+            return Err(partition::wrong_object(format!(
+                "\"{}\" is not partitioned. Declare its partition key first: ALTER TABLE {} PARTITION BY …",
+                display_name(parent),
+                display_name(parent)
+            )));
+        };
+        if catalog::parent_of(&self.storage, child)?.is_some() {
+            return Err(partition::wrong_object(format!(
+                "\"{}\" is already a partition",
+                display_name(child)
+            )));
+        }
+        let mut above = parent.to_string();
+        for _ in 0..64 {
+            if above == child {
+                return Err(partition::wrong_object(format!(
+                    "\"{}\" cannot become a partition of \"{}\": that would make it a partition of itself",
+                    display_name(child),
+                    display_name(parent)
+                )));
+            }
+            match catalog::parent_of(&self.storage, &above)? {
+                Some(next) => above = next,
+                None => break,
+            }
+        }
+        let parent_schema = meta.get_table_schema(parent)?;
+        let child_schema = meta.get_table_schema(child)?;
+        let same_shape = parent_schema.columns.len() == child_schema.columns.len()
+            && parent_schema
+                .columns
+                .iter()
+                .zip(child_schema.columns.iter())
+                .all(|(p, c)| p.name == c.name && p.data_type == c.data_type);
+        if !same_shape {
+            return Err(partition::unsupported(format!(
+                "attaching \"{}\": its columns must have the names, types and order of the columns of \"{}\"",
+                display_name(child),
+                display_name(parent)
+            )));
+        }
+        let constraints = meta.load_table_constraints(child)?;
+        let parent_constraints = meta.load_table_constraints(parent)?;
+        let child_keys = table_keys(&child_schema, &constraints);
+        for (columns, primary) in table_keys(&parent_schema, &parent_constraints) {
+            if !child_keys.iter().any(|(known, _)| same_columns(known, &columns)) {
+                return Err(partition::unsupported(format!(
+                    "attaching \"{}\": it needs a {} constraint on ({}) like the one of \"{}\"",
+                    display_name(child),
+                    if primary { "PRIMARY KEY" } else { "UNIQUE" },
+                    columns.join(", "),
+                    display_name(parent)
+                )));
+            }
+        }
+        let bound = parse_bound(bound_text, &table.key, &table.key_types)?;
+        partition::validate_new_bound_with(
+            display_name(child),
+            &bound,
+            table.partitions.iter().map(|p| (display_name(&p.name), &p.bound)),
+            &table.key_collations,
+        )?;
+        let others: Vec<&PartitionBound> = table.partitions.iter().map(|p| &p.bound).collect();
+        for holder in self.partition_row_holders(child)? {
+            let (rows, schema) = self.partition_table_rows(&holder, None)?;
+            for row in &rows {
+                let key = Self::partition_key_of_row(&table, &schema, row)?;
+                let fits = if bound.is_default() {
+                    !others
+                        .iter()
+                        .any(|b| b.contains_with(&key, &table.key_types, table.hash_mode, &table.key_collations))
+                } else {
+                    bound.contains_with(&key, &table.key_types, table.hash_mode, &table.key_collations)
+                };
+                if !fits {
+                    return Err(Error::constraint_violation(format!(
+                        "partition constraint of relation \"{}\" {}",
+                        display_name(child),
+                        partition::PARTITION_CONSTRAINT_VIOLATED_BY_ROW
+                    )));
+                }
+            }
+        }
+        self.partition_default_has_no_row_for(&table, &bound)?;
+
+        let level = view.branch_id();
+        let pchain = crate::branch_schema::parent_chain(&view);
+        let mut children = catalog::child_list_active(&self.storage, parent)?;
+        if !children.iter().any(|c| c == child) {
+            children.push(child.to_string());
+        }
+        let mut batch = rocksdb::WriteBatch::default();
+        catalog::stage_branch_partbase_if_absent(&self.storage, level, parent, pchain, &mut batch)?;
+        catalog::stage_branch_partbound(&self.storage, level, child, Some(&bound.to_sql()), &mut batch)?;
+        catalog::stage_branch_partparent(&self.storage, level, child, Some(parent), &mut batch)?;
+        catalog::stage_branch_partchild(&self.storage, level, parent, &children, &mut batch)?;
+        catalog::commit_branch_partition_batch(&self.storage, level, batch)?;
+        Ok(0)
+    }
+
+    /// `ALTER TABLE parent DETACH PARTITION child` scoped to the active branch overlay.
+    fn partition_detach_on_branch(&self, parent: &str, child: &str, mode: DetachMode) -> Result<u64> {
+        if mode == DetachMode::Finalize {
+            return Err(partition::object_not_in_prerequisite_state(format!(
+                "partition \"{}\" is not pending detach on this branch",
+                display_name(child)
+            )));
+        }
+        if mode == DetachMode::Concurrently {
+            self.partition_notice(
+                "NOTICE",
+                "DETACH PARTITION CONCURRENTLY on a branch runs as plain DETACH PARTITION (branch DDL is exclusive)"
+                    .to_string(),
+            );
+        }
+        let Some(view) = self.storage.branch_view()? else {
+            return Err(partition::unsupported("DETACH PARTITION on an inactive branch"));
+        };
+        let _section = self.branch_ddl_section(&view)?;
+        let mut lock_order = [parent, child];
+        lock_order.sort_unstable();
+        let _locks: Vec<_> = lock_order
+            .into_iter()
+            .map(|t| self.branch_ddl_preflight(&view, None, t, "ALTER TABLE … DETACH PARTITION"))
+            .collect::<Result<Vec<_>>>()?;
+
+        if catalog::parent_of(&self.storage, child)?.as_deref() != Some(parent) {
+            return Err(Error::query_execution(format!(
+                "relation \"{}\" is not a partition of relation \"{}\"",
+                display_name(child),
+                display_name(parent)
+            )));
+        }
+        self.partition_check_detach_inbound_fks(parent, child)?;
+
+        let level = view.branch_id();
+        let pchain = crate::branch_schema::parent_chain(&view);
+        let mut children = catalog::child_list_active(&self.storage, parent)?;
+        children.retain(|c| c != child);
+        let mut batch = rocksdb::WriteBatch::default();
+        catalog::stage_branch_partbase_if_absent(&self.storage, level, parent, pchain, &mut batch)?;
+        catalog::stage_branch_partbound(&self.storage, level, child, None, &mut batch)?;
+        catalog::stage_branch_partparent(&self.storage, level, child, None, &mut batch)?;
+        catalog::stage_branch_partchild(&self.storage, level, parent, &children, &mut batch)?;
+        catalog::commit_branch_partition_batch(&self.storage, level, batch)?;
+        Ok(0)
+    }
     /// against an outbound foreign key (MATCH SIMPLE: rows with any NULL key column pass).
     fn partition_validate_fk_rows(
         &self,
@@ -1449,7 +1627,7 @@ impl EmbeddedDatabase {
             )));
         };
         if self.storage.is_branch_active() {
-            return Err(partition::unsupported("DETACH PARTITION on a branch"));
+            return self.partition_detach_on_branch(parent, child, mode);
         }
         let meta = self.storage.catalog();
         if catalog::parent_of(&self.storage, child)?.as_deref() != Some(parent) {
@@ -3189,33 +3367,129 @@ impl EmbeddedDatabase {
     /// claim a row the branch put in another one). The merge copies rows
     /// table by table and routes none, so a row that no longer belongs is
     /// refused here (23514) and nothing is merged.
-    pub(crate) fn partition_check_merge(&self, source: &str) -> Result<()> {
-        if source.eq_ignore_ascii_case("main") {
-            // Main's rows are checked against the partitions as they are written.
+    pub(crate) fn partition_check_merge(&self, source: &str, target: &str) -> Result<()> {
+        if !self.storage.has_partitions() || source.eq_ignore_ascii_case("main") {
             return Ok(());
         }
-        let tables = catalog::partitioned_tables(&self.storage)?;
+        let Ok(binding) = self.storage.resolve_active_branch(source).map(Arc::new) else {
+            return Ok(());
+        };
+        let target_is_main = target.eq_ignore_ascii_case("main");
+        let target_binding = if target_is_main {
+            None
+        } else {
+            match self.storage.resolve_active_branch(target).map(Arc::new) {
+                Ok(b) => Some(b),
+                Err(_) => return Ok(()),
+            }
+        };
+        let target_chain: Vec<u64> = match &target_binding {
+            None => Vec::new(),
+            Some(tb) => self.storage.get_branch_chain(tb.branch_id)?,
+        };
+        let source_chain = self.storage.get_branch_chain(binding.branch_id)?;
+        let overlay = catalog::load_branch_partition_overlay(&self.storage, binding.branch_id)?;
+
+        // Defer topology divergence to `plan_branch_merge` so callers receive SQLSTATE 55000 (not spurious 23514).
+        for (parent, base_fp) in &overlay.partbases {
+            if catalog::partition_topology_fingerprint(&self.storage, &target_chain, parent)? != *base_fp {
+                return Ok(());
+            }
+        }
+
+        // Check A: any partition added/attached by `source` must not claim an existing row in `target`'s DEFAULT.
+        if !overlay.partparents.is_empty() {
+            let target_tables_to_check: Vec<(String, String, String)> = overlay
+                .partparents
+                .iter()
+                .filter_map(|(child, parent_opt)| {
+                    let parent = parent_opt.as_ref()?;
+                    let bound_sql = overlay.partbounds.get(child)?.as_ref()?;
+                    Some((child.clone(), parent.clone(), bound_sql.clone()))
+                })
+                .collect();
+            for (_child, parent, bound_sql) in target_tables_to_check {
+                let already_on_target = catalog::parent_of_for_chain(&self.storage, &target_chain, &_child)?
+                    .as_deref()
+                    == Some(parent.as_str());
+                if already_on_target {
+                    continue;
+                }
+                let Some(target_pt) = catalog::partitioned_table_for_chain(&self.storage, &target_chain, &parent)?
+                else {
+                    continue;
+                };
+                let Some(default_part) = target_pt.partitions.iter().find(|p| p.bound.is_default()) else {
+                    continue;
+                };
+                let new_bound = partition::parse_bound(&bound_sql, &target_pt.key, &target_pt.key_types)?;
+                let target_rows = if let Some(tb) = &target_binding {
+                    let thold = self.storage.enter_branch(tb)?;
+                    self.storage.validate_branch_binding(tb)?;
+                    let _on_target = crate::BranchStatementScope::install(
+                        crate::StatementBranch {
+                            engine_instance: self.storage.instance_id(),
+                            binding: Some(Arc::clone(tb)),
+                        },
+                        thold,
+                    );
+                    let mut all = Vec::new();
+                    for holder in self.partition_row_holders(&default_part.name)? {
+                        all.push(self.partition_table_rows(&holder, None)?);
+                    }
+                    all
+                } else {
+                    let _main = crate::main_statement_scope(self.storage.instance_id());
+                    let mut all = Vec::new();
+                    for holder in self.partition_row_holders(&default_part.name)? {
+                        all.push(self.partition_table_rows(&holder, None)?);
+                    }
+                    all
+                };
+                for (rows, schema) in target_rows {
+                    for row in &rows {
+                        let key = Self::partition_key_of_row(&target_pt, &schema, row)?;
+                        if new_bound.contains_with(&key, &target_pt.key_types, target_pt.hash_mode, &target_pt.key_collations) {
+                            return Err(Error::constraint_violation(format!(
+                                "MERGE BRANCH {source} INTO {target}: updated partition constraint for default \
+                                 partition \"{}\" {}",
+                                display_name(&default_part.name),
+                                partition::PARTITION_CONSTRAINT_VIOLATED_BY_ROW
+                            )));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Check B: validate source rows of target's existing leaves (unless detached or re-parented by source).
+        let target_table_names: Vec<String> = if target_is_main {
+            self.storage.catalog().list_main_tables()?
+        } else {
+            let mut set: std::collections::BTreeSet<String> =
+                self.storage.catalog().list_main_tables()?.into_iter().collect();
+            set.extend(self.storage.branch_tables_in_chain(&target_chain)?.into_keys());
+            set.into_iter().collect()
+        };
         let mut leaves: Vec<String> = Vec::new();
-        for table in &tables {
-            for partition in &table.partitions {
-                if catalog::partitioned_table(&self.storage, &partition.name)?.is_none() {
-                    leaves.push(partition.name.clone());
+        for name in target_table_names {
+            if let Some(table) = catalog::partitioned_table_for_chain(&self.storage, &target_chain, &name)? {
+                for p in &table.partitions {
+                    if catalog::partitioned_table_for_chain(&self.storage, &target_chain, &p.name)?.is_none() {
+                        if matches!(overlay.partparents.get(&p.name), Some(None)) {
+                            continue;
+                        }
+                        leaves.push(p.name.clone());
+                    }
                 }
             }
         }
         if leaves.is_empty() {
             return Ok(());
         }
-        // Read as a statement on the source branch: this thread's statement
-        // snapshot is the MERGE's own (on the target), which a session-level
-        // binding would not override. Holding the branch's drain, like any
-        // statement on it, until the reads are done.
-        let Ok(binding) = self.storage.resolve_active_branch(source).map(Arc::new) else {
-            // Not an active branch: a merge that stopped part way and is being
-            // finished (its rows were checked when it started), or a name the
-            // merge itself refuses.
-            return Ok(());
-        };
+        // Choose effective chain for checking each leaf: if source modified the leaf's parent topology,
+        // validate against source_chain (which passed source's own attach/write checks); otherwise validate
+        // against target_chain so concurrent target partition additions refuse stale source rows (23514).
         let hold = self.storage.enter_branch(&binding)?;
         self.storage.validate_branch_binding(&binding)?;
         let _on_source = crate::BranchStatementScope::install(
@@ -3230,23 +3504,41 @@ impl EmbeddedDatabase {
             if !meta.table_exists(leaf)? {
                 continue;
             }
+            let effective_chain = match catalog::parent_of_for_chain(&self.storage, &target_chain, leaf)? {
+                Some(p) if overlay.partchildren.contains_key(&p) => source_chain.as_slice(),
+                _ => target_chain.as_slice(),
+            };
             let schema = meta.get_table_schema(leaf)?;
             for row in self.storage.scan_table_branch_aware_with_schema(leaf, &schema)? {
-                let value_of = |column: &str| {
-                    schema
-                        .columns
-                        .iter()
-                        .position(|c| c.name.eq_ignore_ascii_case(column))
-                        .map(|i| row.values.get(i).cloned().unwrap_or(Value::Null))
-                };
-                if !partition::row_belongs_in(&self.storage, leaf, value_of)? {
-                    return Err(Error::constraint_violation(format!(
-                        "MERGE BRANCH {source}: a row of partition \"{}\" on the branch no longer belongs in it \
-                         (the partitions changed since the branch was made); {}. Move or delete the row on the \
-                         branch, then merge again",
-                        display_name(leaf),
-                        partition::PARTITION_CONSTRAINT_VIOLATED_BY_ROW
-                    )));
+                let mut cur = leaf.clone();
+                for _ in 0..64 {
+                    let Some(parent) = catalog::parent_of_for_chain(&self.storage, effective_chain, &cur)? else {
+                        break;
+                    };
+                    let Some(pt) = catalog::partitioned_table_for_chain(&self.storage, effective_chain, &parent)?
+                    else {
+                        break;
+                    };
+                    let key = Self::partition_key_of_row(&pt, &schema, &row)?;
+                    let Some(dest_idx) = pt.route_active_write(&key) else {
+                        return Err(Error::constraint_violation(format!(
+                            "MERGE BRANCH {source}: a row of partition \"{}\" on the branch no longer belongs in it \
+                             (the partitions changed since the branch was made); {}. Move or delete the row on the \
+                             branch, then merge again",
+                            display_name(leaf),
+                            partition::PARTITION_CONSTRAINT_VIOLATED_BY_ROW
+                        )));
+                    };
+                    if pt.partitions.get(dest_idx).map(|p| p.name.as_str()) != Some(cur.as_str()) {
+                        return Err(Error::constraint_violation(format!(
+                            "MERGE BRANCH {source}: a row of partition \"{}\" on the branch no longer belongs in it \
+                             (the partitions changed since the branch was made); {}. Move or delete the row on the \
+                             branch, then merge again",
+                            display_name(leaf),
+                            partition::PARTITION_CONSTRAINT_VIOLATED_BY_ROW
+                        )));
+                    }
+                    cur = parent;
                 }
             }
         }

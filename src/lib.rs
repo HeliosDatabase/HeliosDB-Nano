@@ -40996,7 +40996,7 @@ impl EmbeddedDatabase {
                 _ => None,
             })
             .unwrap_or(false);
-        self.partition_check_merge(source)?;
+        self.partition_check_merge(source, target)?;
         self.shard_check_merge(source)?;
         let result = self.storage.merge_branch_with_fk_policy(
             source,
@@ -41033,7 +41033,7 @@ impl EmbeddedDatabase {
         strategy: storage::MergeStrategy,
     ) -> Result<storage::MergeResult> {
         self.refuse_write_on_physical_standby("merge_branch")?;
-        self.partition_check_merge(source)?;
+        self.partition_check_merge(source, target)?;
         self.shard_check_merge(source)?;
         let result = self
             .storage

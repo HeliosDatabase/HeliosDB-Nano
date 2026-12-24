@@ -460,7 +460,7 @@ fn add_columns<'p>(adds: impl Iterator<Item = (&'p str, &'p ColumnDef, bool)>) -
 /// The chain of a view's PARENT level (the view's chain without its own
 /// level) — where a level's first entry for a table takes its
 /// `parent_fingerprint` from.
-fn parent_chain<'v>(view: &'v BranchView<'_>) -> &'v [u64] {
+pub(crate) fn parent_chain<'v>(view: &'v BranchView<'_>) -> &'v [u64] {
     view.chain().split_last().map_or(&[][..], |(_, parents)| parents)
 }
 
@@ -782,7 +782,7 @@ impl EmbeddedDatabase {
 
     /// sprinter 6bc4a4040eb7 (B3 fix pass): this schema statement runs on the
     /// branch alone until the guard drops. See the module docs.
-    fn branch_ddl_section(&self, view: &BranchView<'_>) -> Result<BranchExclusiveGuard> {
+    pub(crate) fn branch_ddl_section(&self, view: &BranchView<'_>) -> Result<BranchExclusiveGuard> {
         self.storage
             .branch_drains()
             .exclusive(view.branch_id(), view.name(), BRANCH_DRAIN_TIMEOUT)
@@ -796,7 +796,7 @@ impl EmbeddedDatabase {
     /// and what is left to wait for is a transaction that holds the table with nothing
     /// staged. Then, under it, what the branch's live descendants read of `table` is
     /// made theirs (phase B4): nothing below this changes anything they see.
-    fn branch_ddl_preflight(
+    pub(crate) fn branch_ddl_preflight(
         &self,
         view: &BranchView<'_>,
         txn: Option<&Transaction>,
@@ -907,18 +907,10 @@ impl EmbeddedDatabase {
         if sql::temp_tables::is_temp_key(name) {
             return Err(Error::branch_schema_unsupported("CREATE TEMPORARY TABLE", view.name()));
         }
-        if original_sql.and_then(sql::partition::extract_partition_by).is_some() {
-            return Err(Error::branch_schema_unsupported(
-                "CREATE TABLE … PARTITION BY",
-                view.name(),
-            ));
-        }
-        if original_sql.and_then(sql::Parser::extract_partition_of).is_some() {
-            return Err(Error::branch_schema_unsupported(
-                "CREATE TABLE … PARTITION OF",
-                view.name(),
-            ));
-        }
+        let spec = original_sql.and_then(sql::Parser::extract_partition_of);
+        let by_clause = original_sql
+            .and_then(sql::partition::extract_partition_by)
+            .transpose()?;
         let catalog = self.storage.catalog();
         let exists = |catalog: &crate::storage::Catalog<'_>| -> Result<Option<u64>> {
             if !catalog.table_exists(name)? {
@@ -938,18 +930,203 @@ impl EmbeddedDatabase {
         if let Some(rows) = exists(&catalog)? {
             return Ok(rows);
         }
-        let _table_lock = self.branch_ddl_preflight(view, txn, name, "CREATE TABLE")?;
-        let schema = Schema::new(Self::create_table_schema_columns(columns));
+        let parent_for_lock = spec.as_ref().map(|s| self.partition_planner_name(&s.parent));
+        let mut lock_tables: Vec<String> = vec![name.clone()];
+        if let Some(ref p) = parent_for_lock {
+            lock_tables.push(p.clone());
+        }
+        lock_tables.sort_unstable();
+        lock_tables.dedup();
+        let _table_locks: Vec<_> = lock_tables
+            .iter()
+            .map(|t| self.branch_ddl_preflight(view, txn, t, "CREATE TABLE"))
+            .collect::<Result<Vec<_>>>()?;
+
+        let mut new_columns = columns.to_vec();
+        let mut new_constraints = constraints.to_vec();
+        let partition_of: Option<(String, String)> = if let (Some(spec), Some(parent)) = (&spec, parent_for_lock) {
+            let Some(table) = crate::storage::partition_catalog::partitioned_table(&self.storage, &parent)? else {
+                return Err(sql::partition::wrong_object(format!(
+                    "\"{}\" is not partitioned. Declare its partition key first: ALTER TABLE {} PARTITION BY …",
+                    crate::partition_exec::display_name(&parent),
+                    crate::partition_exec::display_name(&parent)
+                )));
+            };
+            let bound = sql::partition::parse_bound(&spec.bound, &table.key, &table.key_types)?;
+            sql::partition::validate_new_bound_with(
+                crate::partition_exec::display_name(name),
+                &bound,
+                table
+                    .partitions
+                    .iter()
+                    .map(|p| (crate::partition_exec::display_name(&p.name), &p.bound)),
+                &table.key_collations,
+            )?;
+            self.partition_default_has_no_row_for(&table, &bound)?;
+
+            let parent_schema = catalog.get_table_schema(&parent)?;
+            let parent_constraints = catalog.load_table_constraints(&parent)?;
+            let parent_keys = crate::partition_exec::table_keys(&parent_schema, &parent_constraints);
+            let in_key = |column: &str, primary: bool, single: bool| {
+                parent_keys.iter().any(|(cols, is_primary)| {
+                    *is_primary == primary
+                        && (!single || cols.len() == 1)
+                        && cols.iter().any(|c| c.eq_ignore_ascii_case(column))
+                })
+            };
+            for column in &mut new_columns {
+                let Some(source) = parent_schema.columns.iter().find(|c| c.name == column.name) else {
+                    continue;
+                };
+                column.primary_key = in_key(&column.name, true, false);
+                column.unique = !column.primary_key && in_key(&column.name, false, true);
+                if column.default.is_none() {
+                    if let Some(json) = &source.default_expr {
+                        column.default = Some(serde_json::from_str::<sql::LogicalExpr>(json).map_err(|e| {
+                            Error::query_execution(format!(
+                                "default of column \"{}\" of \"{}\" cannot be copied to the partition: {e}",
+                                source.name,
+                                crate::partition_exec::display_name(&parent)
+                            ))
+                        })?);
+                    }
+                }
+            }
+            for (cols, primary) in &parent_keys {
+                if cols.len() == 1 {
+                    continue;
+                }
+                let constraint_name = format!(
+                    "{}_{}_{}",
+                    crate::partition_exec::display_name(name),
+                    cols.join("_"),
+                    if *primary { "pkey" } else { "key" }
+                );
+                new_constraints.push(if *primary {
+                    sql::logical_plan::TableConstraint::PrimaryKey {
+                        name: Some(constraint_name),
+                        columns: cols.clone(),
+                    }
+                } else {
+                    sql::logical_plan::TableConstraint::Unique {
+                        name: Some(constraint_name),
+                        columns: cols.clone(),
+                    }
+                });
+            }
+            for check in &parent_constraints.check_constraints {
+                if sql::partition::is_internal_constraint(&check.name) {
+                    continue;
+                }
+                let expression = serde_json::from_str::<sql::LogicalExpr>(&check.expression).map_err(|_| {
+                    sql::partition::unsupported(format!(
+                        "copying CHECK constraint \"{}\" of \"{}\" to a new partition",
+                        check.name,
+                        crate::partition_exec::display_name(&parent)
+                    ))
+                })?;
+                new_constraints.push(sql::logical_plan::TableConstraint::Check {
+                    name: Some(check.name.clone()),
+                    expression,
+                });
+            }
+            for fk in &parent_constraints.foreign_keys {
+                new_constraints.push(sql::logical_plan::TableConstraint::ForeignKey {
+                    name: Some(fk.name.clone()),
+                    columns: fk.columns.clone(),
+                    references_table: fk.references_table.clone(),
+                    references_columns: fk.references_columns.clone(),
+                    on_delete: Some(crate::partition_exec::to_logical_referential_action(fk.on_delete)),
+                    on_update: Some(crate::partition_exec::to_logical_referential_action(fk.on_update)),
+                    deferrable: fk.deferrable,
+                    initially_deferred: fk.initially_deferred,
+                    enforcement: fk.enforcement,
+                });
+            }
+            let key_columns =
+                crate::storage::partition_catalog::ancestor_key_columns(&self.storage, &parent, &table.key)?;
+            new_constraints.push(sql::logical_plan::TableConstraint::Check {
+                name: Some(sql::partition::BOUND_CONSTRAINT_NAME.to_string()),
+                expression: sql::partition::bound_check_expr(name, &key_columns),
+            });
+            Some((parent, bound.to_sql()))
+        } else {
+            None
+        };
+
+        let schema = Schema::new(Self::create_table_schema_columns(&new_columns));
+        let key_record = if let Some(clause) = &by_clause {
+            let record = Self::build_partition_key_record(clause, &schema)?;
+            let is_all_plain = record.key.is_all_plain_cols();
+            let key_columns = record.key.columns.clone();
+            let primary: Vec<String> = new_columns
+                .iter()
+                .filter(|c| c.primary_key)
+                .map(|c| c.name.clone())
+                .collect();
+            if !primary.is_empty() {
+                if !is_all_plain {
+                    return Err(sql::partition::unsupported(
+                        "PRIMARY KEY constraint on a table partitioned by an expression",
+                    ));
+                }
+                Self::partition_refuse_unique_without_key(&key_columns, &primary, "PRIMARY KEY")?;
+            }
+            for column in &new_columns {
+                if column.unique && !column.primary_key {
+                    if !is_all_plain {
+                        return Err(sql::partition::unsupported(
+                            "UNIQUE constraint on a table partitioned by an expression",
+                        ));
+                    }
+                    Self::partition_refuse_unique_without_key(
+                        &key_columns,
+                        std::slice::from_ref(&column.name),
+                        "UNIQUE",
+                    )?;
+                }
+            }
+            for constraint in &new_constraints {
+                match constraint {
+                    sql::logical_plan::TableConstraint::PrimaryKey { columns: pk_cols, .. } => {
+                        if !is_all_plain {
+                            return Err(sql::partition::unsupported(
+                                "PRIMARY KEY constraint on a table partitioned by an expression",
+                            ));
+                        }
+                        Self::partition_refuse_unique_without_key(&key_columns, pk_cols, "PRIMARY KEY")?;
+                    }
+                    sql::logical_plan::TableConstraint::Unique { columns: uq_cols, .. } => {
+                        if !is_all_plain {
+                            return Err(sql::partition::unsupported(
+                                "UNIQUE constraint on a table partitioned by an expression",
+                            ));
+                        }
+                        Self::partition_refuse_unique_without_key(&key_columns, uq_cols, "UNIQUE")?;
+                    }
+                    sql::logical_plan::TableConstraint::ForeignKey { .. }
+                    | sql::logical_plan::TableConstraint::Check { .. } => {}
+                }
+            }
+            new_constraints.push(sql::logical_plan::TableConstraint::Check {
+                name: Some(sql::partition::PARENT_CONSTRAINT_NAME.to_string()),
+                expression: sql::LogicalExpr::Literal(Value::Boolean(true)),
+            });
+            Some(record)
+        } else {
+            None
+        };
+
         // FOREIGN KEY targets first, as main does (42P01 / 42703 / 42704 /
         // 42830) — through the branch's catalog.
-        Self::validate_create_table_fk_targets(&catalog, name, columns, constraints)?;
+        Self::validate_create_table_fk_targets(&catalog, name, &new_columns, &new_constraints)?;
 
         let level = view.branch_id();
         let previous = self.storage.branch_table_record(level, name)?;
         let parent_fingerprint = self.branch_parent_fingerprint(view, previous.as_deref(), name)?;
         let parent_incarnation = self.branch_parent_incarnation(view, previous.as_deref(), name)?;
         let incarnation = fresh_table_incarnation();
-        let identity_columns: Vec<String> = columns
+        let identity_columns: Vec<String> = new_columns
             .iter()
             .filter(|column| column.is_identity)
             .map(|column| column.name.clone())
@@ -981,22 +1158,81 @@ impl EmbeddedDatabase {
             WriteBatch::default(),
             true,
         )?;
-        // Phase 2: the constraint record exactly as main saves it.
-        let built = if constraints.is_empty() {
+        // Phase 2: the constraint record + any branch partition metadata in one batch.
+        let built = if new_constraints.is_empty() {
             Ok(None)
         } else {
-            Self::create_table_statement_constraints(&catalog, name, constraints, None).map(Some)
+            Self::create_table_statement_constraints(&catalog, name, &new_constraints, None).map(Some)
         };
         let final_constraints = built.map(|statement| {
-            match Self::create_table_column_constraints(name, columns, constraints, statement.clone()) {
+            match Self::create_table_column_constraints(name, &new_columns, &new_constraints, statement.clone()) {
                 Some(merged) => merged,
                 None => statement.unwrap_or_default(),
             }
         });
-        match final_constraints {
-            Ok(set) => {
-                self.storage
-                    .put_branch_table_record(level, name, &record(set), WriteBatch::default(), false)?;
+        let commit_res = final_constraints.and_then(|set| {
+            let mut batch = WriteBatch::default();
+            let wrote_partition = key_record.is_some() || partition_of.is_some();
+            if let Some(ref kr) = key_record {
+                crate::storage::partition_catalog::stage_branch_partkey(
+                    &self.storage,
+                    level,
+                    name,
+                    Some(kr),
+                    &mut batch,
+                )?;
+                crate::storage::partition_catalog::stage_branch_partchild(&self.storage, level, name, &[], &mut batch)?;
+            }
+            if let Some((ref parent, ref bound_sql)) = partition_of {
+                let pchain = parent_chain(view);
+                crate::storage::partition_catalog::stage_branch_partbase_if_absent(
+                    &self.storage,
+                    level,
+                    parent,
+                    pchain,
+                    &mut batch,
+                )?;
+                let mut children = crate::storage::partition_catalog::child_list_active(&self.storage, parent)?;
+                if !children.iter().any(|c| c == name) {
+                    children.push(name.clone());
+                }
+                crate::storage::partition_catalog::stage_branch_partbound(
+                    &self.storage,
+                    level,
+                    name,
+                    Some(bound_sql),
+                    &mut batch,
+                )?;
+                crate::storage::partition_catalog::stage_branch_partparent(
+                    &self.storage,
+                    level,
+                    name,
+                    Some(parent),
+                    &mut batch,
+                )?;
+                crate::storage::partition_catalog::stage_branch_partchild(
+                    &self.storage,
+                    level,
+                    parent,
+                    &children,
+                    &mut batch,
+                )?;
+            }
+            self.storage
+                .put_branch_table_record(level, name, &record(set), batch, false)?;
+            if wrote_partition {
+                crate::storage::partition_catalog::publish_branch_partition(&self.storage, level);
+            }
+            Ok(())
+        });
+        match commit_res {
+            Ok(()) => {
+                if let Some(inline) = by_clause.as_ref().and_then(|c| c.mysql_inline.as_ref()) {
+                    // Release branch exclusive section + table locks before executing inline child CREATEs.
+                    drop(_table_locks);
+                    drop(_section);
+                    self.partition_materialize_mysql_inline(name, inline)?;
+                }
                 Ok(1)
             }
             Err(e) => {
@@ -1192,13 +1428,24 @@ impl EmbeddedDatabase {
             }
         }
         // Sorted: the locks of a statement that takes several (spec R5.1).
-        let mut preflight_order: Vec<&String> = dropping.iter().collect();
+        let mut surviving_parents: Vec<String> = Vec::new();
+        for name in &dropping {
+            if let Some(parent) = crate::storage::partition_catalog::parent_of(&self.storage, name)? {
+                if !dropping.contains(&parent) && !surviving_parents.contains(&parent) {
+                    surviving_parents.push(parent);
+                }
+            }
+        }
+        let mut preflight_order: Vec<&String> = dropping.iter().chain(surviving_parents.iter()).collect();
         preflight_order.sort_unstable();
+        preflight_order.dedup();
         let mut held = Vec::with_capacity(preflight_order.len());
         for name in preflight_order {
             held.push(self.branch_ddl_preflight(view, txn, name, "DROP TABLE")?);
         }
         let level = view.branch_id();
+        let pchain = parent_chain(view);
+        let mut touched_partition = false;
         for name in &dropping {
             let name = name.as_str();
             let previous = self.storage.branch_table_record(level, name)?;
@@ -1213,8 +1460,64 @@ impl EmbeddedDatabase {
                 created: false,
                 added_columns: Vec::new(),
             };
+            let mut batch = WriteBatch::default();
+            if crate::storage::partition_catalog::key_record(&self.storage, name)?.is_some() {
+                crate::storage::partition_catalog::stage_branch_partkey(
+                    &self.storage,
+                    level,
+                    name,
+                    None,
+                    &mut batch,
+                )?;
+                crate::storage::partition_catalog::stage_branch_partchild(
+                    &self.storage,
+                    level,
+                    name,
+                    &[],
+                    &mut batch,
+                )?;
+                touched_partition = true;
+            }
+            if let Some(parent) = crate::storage::partition_catalog::parent_of(&self.storage, name)? {
+                crate::storage::partition_catalog::stage_branch_partbound(
+                    &self.storage,
+                    level,
+                    name,
+                    None,
+                    &mut batch,
+                )?;
+                crate::storage::partition_catalog::stage_branch_partparent(
+                    &self.storage,
+                    level,
+                    name,
+                    None,
+                    &mut batch,
+                )?;
+                if !dropping.iter().any(|d| d == &parent) {
+                    crate::storage::partition_catalog::stage_branch_partbase_if_absent(
+                        &self.storage,
+                        level,
+                        &parent,
+                        pchain,
+                        &mut batch,
+                    )?;
+                    let mut children = crate::storage::partition_catalog::child_list_active(&self.storage, &parent)?;
+                    children.retain(|c| c != name);
+                    crate::storage::partition_catalog::stage_branch_partchild(
+                        &self.storage,
+                        level,
+                        &parent,
+                        &children,
+                        &mut batch,
+                    )?;
+                }
+                touched_partition = true;
+            }
             self.storage
-                .put_branch_table_record(level, name, &tombstone, WriteBatch::default(), true)?;
+                .put_branch_table_record(level, name, &tombstone, batch, true)?;
+        }
+        if touched_partition {
+            crate::storage::partition_catalog::publish_branch_partition(&self.storage, level);
         }
         Ok(0)
     }
@@ -1302,6 +1605,36 @@ impl EmbeddedDatabase {
             return Ok(0);
         }
         let _section = self.branch_ddl_section(view)?;
+        let mut targets: Vec<String> = vec![table.to_string()];
+        let mut cursor = 0;
+        let catalog = self.storage.catalog();
+        while let Some(cur) = targets.get(cursor).cloned() {
+            cursor += 1;
+            for child in catalog.partition_children(&cur)? {
+                if catalog.table_exists(&child)? && !targets.contains(&child) {
+                    targets.push(child);
+                }
+            }
+        }
+        let mut sorted_targets: Vec<&str> = targets.iter().map(String::as_str).collect();
+        sorted_targets.sort_unstable();
+        let _table_locks: Vec<_> = sorted_targets
+            .into_iter()
+            .map(|t| self.branch_ddl_preflight(view, txn, t, "ALTER TABLE … ADD COLUMN"))
+            .collect::<Result<Vec<_>>>()?;
+        let mut total_rewritten = 0u64;
+        for target in &targets {
+            total_rewritten += self.branch_add_columns_single(view, target, adds)?;
+        }
+        Ok(total_rewritten)
+    }
+
+    fn branch_add_columns_single(
+        &self,
+        view: &BranchView<'_>,
+        table: &str,
+        adds: &[(&ColumnDef, bool)],
+    ) -> Result<u64> {
         let AddColumnsPlan {
             current,
             base,
@@ -1312,7 +1645,6 @@ impl EmbeddedDatabase {
         if added.is_empty() {
             return Ok(0);
         }
-        let _table_lock = self.branch_ddl_preflight(view, txn, table, "ALTER TABLE … ADD COLUMN")?;
 
         // Spec R5.2: main's rule for what an existing row gets: a stable default
         // evaluated once (and that one value kept in the record, so a MERGE gives

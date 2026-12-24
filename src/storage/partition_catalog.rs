@@ -18,7 +18,7 @@
 //! values are encoded in memory.
 
 use std::cell::Cell;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, OnceLock};
 
 thread_local! {
@@ -52,8 +52,10 @@ pub fn current_read_snapshot_ts() -> Option<u64> {
 }
 
 use parking_lot::RwLock;
+use rocksdb::WriteBatch;
 use serde::{Deserialize, Serialize};
 
+use super::branch_catalog::BranchTableResolution;
 use super::{DdlBatch, StorageEngine};
 use crate::sql::collation::CollationSpec;
 use crate::sql::logical_plan::LogicalExpr;
@@ -184,6 +186,70 @@ fn detach_pending_key(child: &str) -> Vec<u8> {
     format!("meta:partdetach:{child}").into_bytes()
 }
 
+fn branch_partkey_key(level: u64, parent: &str) -> Vec<u8> {
+    format!("bmeta:{level}:partkey:{parent}").into_bytes()
+}
+
+fn branch_partbound_key(level: u64, child: &str) -> Vec<u8> {
+    format!("bmeta:{level}:partbound:{child}").into_bytes()
+}
+
+fn branch_partparent_key(level: u64, child: &str) -> Vec<u8> {
+    format!("bmeta:{level}:partparent:{child}").into_bytes()
+}
+
+fn branch_partchild_key(level: u64, parent: &str) -> Vec<u8> {
+    format!("bmeta:{level}:partchild:{parent}").into_bytes()
+}
+
+fn branch_partbase_key(level: u64, parent: &str) -> Vec<u8> {
+    format!("bmeta:{level}:partbase:{parent}").into_bytes()
+}
+
+fn encode_opt_key_record(record: Option<&PartitionKeyRecord>) -> Result<Vec<u8>> {
+    let mut out = vec![RECORD_VERSION_V2];
+    out.extend(bincode::serialize(&record).map_err(|e| Error::storage(format!("branch partition key record: {e}")))?);
+    Ok(out)
+}
+
+fn decode_opt_key_record(bytes: &[u8], table: &str) -> Result<Option<PartitionKeyRecord>> {
+    match bytes.split_first() {
+        Some((&RECORD_VERSION_V2, body)) => bincode::deserialize(body).map_err(|e| {
+            Error::storage(format!(
+                "branch partition key record of \"{table}\" does not decode: {e}"
+            ))
+        }),
+        Some((version, _)) => Err(Error::storage(format!(
+            "branch partition key record of \"{table}\" has version {version}, which this build does not read"
+        ))),
+        None => Err(Error::storage(format!(
+            "branch partition key record of \"{table}\" is empty"
+        ))),
+    }
+}
+
+fn encode_opt_bound(bound: Option<&str>) -> Result<Vec<u8>> {
+    let mut out = vec![RECORD_VERSION_V1];
+    out.extend(bincode::serialize(&bound).map_err(|e| Error::storage(format!("branch partition bound record: {e}")))?);
+    Ok(out)
+}
+
+fn decode_opt_bound(bytes: &[u8], child: &str) -> Result<Option<String>> {
+    match bytes.split_first() {
+        Some((&RECORD_VERSION_V1, body)) => bincode::deserialize(body).map_err(|e| {
+            Error::storage(format!(
+                "branch partition bound record of \"{child}\" does not decode: {e}"
+            ))
+        }),
+        Some((version, _)) => Err(Error::storage(format!(
+            "branch partition bound record of \"{child}\" has version {version}, which this build does not read"
+        ))),
+        None => Err(Error::storage(format!(
+            "branch partition bound record of \"{child}\" is empty"
+        ))),
+    }
+}
+
 fn encode<T: Serialize>(value: &T, what: &str) -> Result<Vec<u8>> {
     let mut out = vec![RECORD_VERSION_V1];
     out.extend(bincode::serialize(value).map_err(|e| Error::storage(format!("partition {what} record: {e}")))?);
@@ -240,6 +306,8 @@ struct EngineCache {
     generation: u64,
     tables: HashMap<String, Option<Arc<PartitionedTable>>>,
     parents: HashMap<String, Option<String>>,
+    branch_tables: HashMap<(u64, String), Option<Arc<PartitionedTable>>>,
+    branch_parents: HashMap<(u64, String), Option<String>>,
 }
 
 /// The number of engines whose partition catalogs are cached at once.
@@ -261,17 +329,26 @@ pub fn forget(engine: &StorageEngine) {
 fn cached<T: Clone>(
     engine: &StorageEngine,
     name: &str,
-    pick: impl Fn(&EngineCache) -> &HashMap<String, Option<T>>,
+    pick_main: impl Fn(&EngineCache) -> &HashMap<String, Option<T>>,
+    pick_branch: impl Fn(&EngineCache) -> &HashMap<(u64, String), Option<T>>,
 ) -> Option<Option<T>> {
     if crate::storage::ddl_journal::current().is_some() {
         return None;
     }
+    let branch_id = if engine.is_branch_active() {
+        Some(engine.active_branch()?.branch_id)
+    } else {
+        None
+    };
     let guard = caches().read();
     let cache = guard.get(&engine.instance_id())?;
     if cache.generation != engine.schema_generation() {
         return None;
     }
-    pick(cache).get(name).cloned()
+    match branch_id {
+        None => pick_main(cache).get(name).cloned(),
+        Some(bid) => pick_branch(cache).get(&(bid, name.to_string())).cloned(),
+    }
 }
 
 fn store<T>(
@@ -279,7 +356,8 @@ fn store<T>(
     generation: u64,
     name: &str,
     value: Option<T>,
-    pick: impl Fn(&mut EngineCache) -> &mut HashMap<String, Option<T>>,
+    pick_main: impl Fn(&mut EngineCache) -> &mut HashMap<String, Option<T>>,
+    pick_branch: impl Fn(&mut EngineCache) -> &mut HashMap<(u64, String), Option<T>>,
 ) {
     if crate::storage::ddl_journal::current().is_some() {
         return;
@@ -288,6 +366,14 @@ fn store<T>(
     if engine.schema_generation() != generation {
         return;
     }
+    let branch_id = if engine.is_branch_active() {
+        let Some(binding) = engine.active_branch() else {
+            return;
+        };
+        Some(binding.branch_id)
+    } else {
+        None
+    };
     let mut guard = caches().write();
     // An entry is kept per open engine and nothing removes it when an engine
     // closes. A process that opens many databases one after another (tests,
@@ -302,8 +388,29 @@ fn store<T>(
         cache.generation = generation;
         cache.tables.clear();
         cache.parents.clear();
+        cache.branch_tables.clear();
+        cache.branch_parents.clear();
     }
-    pick(cache).insert(name.to_string(), value);
+    match branch_id {
+        None => {
+            pick_main(cache).insert(name.to_string(), value);
+        }
+        Some(bid) => {
+            pick_branch(cache).insert((bid, name.to_string()), value);
+        }
+    }
+}
+
+/// First index in `chain` whose `part*` records may apply to `table`:
+/// - `None`: table is dropped in `chain`.
+/// - `Some(idx)`: table was created at `chain[idx]` (do not inherit older incarnation's partition metadata).
+/// - `Some(0)`: walk all of `chain` and then fall back to `main`.
+fn table_chain_floor(engine: &StorageEngine, chain: &[u64], table: &str) -> Result<Option<usize>> {
+    match engine.resolve_branch_table(chain, table)? {
+        BranchTableResolution::Dropped { .. } => Ok(None),
+        BranchTableResolution::Defined { index, record, .. } if record.created => Ok(Some(index)),
+        _ => Ok(Some(0)),
+    }
 }
 
 /// The partitioned table stored under `name`, or `None` when `name` is not a
@@ -312,13 +419,42 @@ pub fn partitioned_table(engine: &StorageEngine, name: &str) -> Result<Option<Ar
     if !engine.has_partitions() && crate::storage::ddl_journal::current().is_none() {
         return Ok(None);
     }
-    if let Some(hit) = cached(engine, name, |c| &c.tables) {
+    if let Some(hit) = cached(engine, name, |c| &c.tables, |c| &c.branch_tables) {
         return Ok(hit);
     }
     let generation = engine.schema_generation();
     let loaded = load_partitioned_table(engine, name)?.map(Arc::new);
-    store(engine, generation, name, loaded.clone(), |c| &mut c.tables);
+    store(
+        engine,
+        generation,
+        name,
+        loaded.clone(),
+        |c| &mut c.tables,
+        |c| &mut c.branch_tables,
+    );
     Ok(loaded)
+}
+
+/// Explicit chain-aware partitioned table reader (used by branch catalog and `MERGE BRANCH`).
+pub fn partitioned_table_for_chain(
+    engine: &StorageEngine,
+    chain: &[u64],
+    name: &str,
+) -> Result<Option<PartitionedTable>> {
+    if !engine.has_partitions() {
+        return Ok(None);
+    }
+    if chain.is_empty() {
+        return load_partitioned_table_main(engine, name);
+    }
+    let Some(record) = key_record_for_chain(engine, chain, name)? else {
+        return Ok(None);
+    };
+    let Some((def, _)) = engine.chain_table_definition(chain, name)? else {
+        return Ok(None);
+    };
+    let children = child_list_for_chain(engine, chain, name)?;
+    assemble_partitioned_table(engine, Some(chain), name, record, &def.schema, children).map(Some)
 }
 
 /// The partitioned table `child` is a partition of (with a bound), or `None`.
@@ -326,16 +462,30 @@ pub fn parent_of(engine: &StorageEngine, child: &str) -> Result<Option<String>> 
     if !engine.has_partitions() && crate::storage::ddl_journal::current().is_none() {
         return Ok(None);
     }
-    if let Some(hit) = cached(engine, child, |c| &c.parents) {
+    if let Some(hit) = cached(engine, child, |c| &c.parents, |c| &c.branch_parents) {
         return Ok(hit);
     }
     let generation = engine.schema_generation();
     let loaded = load_parent(engine, child)?;
-    store(engine, generation, child, loaded.clone(), |c| &mut c.parents);
+    store(
+        engine,
+        generation,
+        child,
+        loaded.clone(),
+        |c| &mut c.parents,
+        |c| &mut c.branch_parents,
+    );
     Ok(loaded)
 }
 
 fn load_parent(engine: &StorageEngine, child: &str) -> Result<Option<String>> {
+    if let Some(chain) = engine.session_branch_chain() {
+        return parent_of_for_chain(engine, &chain, child);
+    }
+    load_parent_main(engine, child)
+}
+
+fn load_parent_main(engine: &StorageEngine, child: &str) -> Result<Option<String>> {
     if engine.get(&bound_record_key(child))?.is_none() {
         return Ok(None);
     }
@@ -347,26 +497,143 @@ fn load_parent(engine: &StorageEngine, child: &str) -> Result<Option<String>> {
     }
 }
 
-/// The key record of `name`, read from the store.
+/// Explicit chain-aware parent lookup for `child`.
+pub fn parent_of_for_chain(engine: &StorageEngine, chain: &[u64], child: &str) -> Result<Option<String>> {
+    if !engine.has_partitions() {
+        return Ok(None);
+    }
+    if chain.is_empty() {
+        return load_parent_main(engine, child);
+    }
+    let Some(floor) = table_chain_floor(engine, chain, child)? else {
+        return Ok(None);
+    };
+    if bound_text_for_chain(engine, chain, child)?.is_none() {
+        return Ok(None);
+    }
+    for &level in chain.get(floor..).unwrap_or_default().iter().rev() {
+        if let Some(bytes) = engine.get(&branch_partparent_key(level, child))? {
+            let parent: Option<String> = bincode::deserialize(&bytes).map_err(|e| {
+                Error::storage(format!(
+                    "branch partition-parent record of \"{child}\" does not decode: {e}"
+                ))
+            })?;
+            return match parent {
+                Some(p) if table_chain_floor(engine, chain, &p)?.is_some() => Ok(Some(p)),
+                _ => Ok(None),
+            };
+        }
+    }
+    if floor == 0 {
+        let Some(p) = load_parent_main(engine, child)? else {
+            return Ok(None);
+        };
+        if table_chain_floor(engine, chain, &p)?.is_some() {
+            return Ok(Some(p));
+        }
+    }
+    Ok(None)
+}
+
+/// The key record of `name`, read from the store (branch-aware when a branch session is active).
 pub fn key_record(engine: &StorageEngine, name: &str) -> Result<Option<PartitionKeyRecord>> {
     if !engine.has_partitions() && crate::storage::ddl_journal::current().is_none() {
         return Ok(None);
     }
+    if let Some(chain) = engine.session_branch_chain() {
+        return key_record_for_chain(engine, &chain, name);
+    }
+    key_record_main(engine, name)
+}
+
+fn key_record_main(engine: &StorageEngine, name: &str) -> Result<Option<PartitionKeyRecord>> {
     match engine.get(&key_record_key(name))? {
         Some(bytes) => decode_key_record(&bytes, name).map(Some),
         None => Ok(None),
     }
 }
 
-/// The bound text of partition `child`, read from the store.
+/// Explicit chain-aware key record lookup.
+pub fn key_record_for_chain(
+    engine: &StorageEngine,
+    chain: &[u64],
+    name: &str,
+) -> Result<Option<PartitionKeyRecord>> {
+    if !engine.has_partitions() {
+        return Ok(None);
+    }
+    if chain.is_empty() {
+        return key_record_main(engine, name);
+    }
+    let Some(floor) = table_chain_floor(engine, chain, name)? else {
+        return Ok(None);
+    };
+    for &level in chain.get(floor..).unwrap_or_default().iter().rev() {
+        if let Some(bytes) = engine.get(&branch_partkey_key(level, name))? {
+            return decode_opt_key_record(&bytes, name);
+        }
+    }
+    if floor == 0 {
+        key_record_main(engine, name)
+    } else {
+        Ok(None)
+    }
+}
+
+/// The bound text of partition `child`, read from the store (branch-aware when active).
 pub fn bound_text(engine: &StorageEngine, child: &str) -> Result<Option<String>> {
+    if let Some(chain) = engine.session_branch_chain() {
+        return bound_text_for_chain(engine, &chain, child);
+    }
+    bound_text_main(engine, child)
+}
+
+fn bound_text_main(engine: &StorageEngine, child: &str) -> Result<Option<String>> {
     match engine.get(&bound_record_key(child))? {
         Some(bytes) => decode(&bytes, "bound", child).map(Some),
         None => Ok(None),
     }
 }
 
+/// Explicit chain-aware bound text lookup.
+pub fn bound_text_for_chain(engine: &StorageEngine, chain: &[u64], child: &str) -> Result<Option<String>> {
+    if !engine.has_partitions() {
+        return Ok(None);
+    }
+    if chain.is_empty() {
+        return bound_text_main(engine, child);
+    }
+    let Some(floor) = table_chain_floor(engine, chain, child)? else {
+        return Ok(None);
+    };
+    for &level in chain.get(floor..).unwrap_or_default().iter().rev() {
+        if let Some(bytes) = engine.get(&branch_partbound_key(level, child))? {
+            return decode_opt_bound(&bytes, child);
+        }
+    }
+    if floor == 0 {
+        bound_text_main(engine, child)
+    } else {
+        Ok(None)
+    }
+}
+
 fn child_list(engine: &StorageEngine, parent: &str) -> Result<Vec<String>> {
+    if let Some(chain) = engine.session_branch_chain() {
+        return child_list_for_chain(engine, &chain, parent);
+    }
+    child_list_main(engine, parent)
+}
+
+/// Active child list of `parent` for the current session (main or active branch).
+pub fn child_list_active(engine: &StorageEngine, parent: &str) -> Result<Vec<String>> {
+    if !engine.has_partitions() && crate::storage::ddl_journal::current().is_none() {
+        return Ok(Vec::new());
+    }
+    child_list(engine, parent)
+}
+
+fn child_list_main(engine: &StorageEngine, parent: &str) -> Result<Vec<String>> {
     match engine.get(&children_key(parent))? {
         Some(bytes) => bincode::deserialize(&bytes)
             .map_err(|e| Error::storage(format!("partition-child record of \"{parent}\" does not decode: {e}"))),
@@ -374,11 +641,102 @@ fn child_list(engine: &StorageEngine, parent: &str) -> Result<Vec<String>> {
     }
 }
 
+/// Explicit chain-aware child list lookup, filtering out children dropped on `chain`.
+pub fn child_list_for_chain(engine: &StorageEngine, chain: &[u64], parent: &str) -> Result<Vec<String>> {
+    if !engine.has_partitions() {
+        return Ok(Vec::new());
+    }
+    if chain.is_empty() {
+        return child_list_main(engine, parent);
+    }
+    let Some(floor) = table_chain_floor(engine, chain, parent)? else {
+        return Ok(Vec::new());
+    };
+    let raw = 'find: {
+        for &level in chain.get(floor..).unwrap_or_default().iter().rev() {
+            if let Some(bytes) = engine.get(&branch_partchild_key(level, parent))? {
+                let list: Vec<String> = bincode::deserialize(&bytes).map_err(|e| {
+                    Error::storage(format!(
+                        "branch partition-child record of \"{parent}\" does not decode: {e}"
+                    ))
+                })?;
+                break 'find list;
+            }
+        }
+        if floor == 0 {
+            child_list_main(engine, parent)?
+        } else {
+            Vec::new()
+        }
+    };
+    let mut alive = Vec::with_capacity(raw.len());
+    for child in raw {
+        if table_chain_floor(engine, chain, &child)?.is_some() {
+            alive.push(child);
+        }
+    }
+    Ok(alive)
+}
+
+fn fnv1a_feed(hash: &mut u64, bytes: &[u8]) {
+    for &b in bytes {
+        *hash ^= u64::from(b);
+        *hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+}
+
+/// Deterministic FNV-1a fingerprint of `parent`'s effective partition topology on `chain`.
+pub fn partition_topology_fingerprint(engine: &StorageEngine, chain: &[u64], parent: &str) -> Result<u64> {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let key_opt = key_record_for_chain(engine, chain, parent)?;
+    let key_bytes = bincode::serialize(&key_opt)
+        .map_err(|e| Error::storage(format!("partition topology hash key: {e}")))?;
+    fnv1a_feed(&mut hash, &(key_bytes.len() as u64).to_le_bytes());
+    fnv1a_feed(&mut hash, &key_bytes);
+    let mut children = child_list_for_chain(engine, chain, parent)?;
+    children.sort();
+    for child in children {
+        let bound_opt = bound_text_for_chain(engine, chain, &child)?;
+        let cb = child.as_bytes();
+        fnv1a_feed(&mut hash, &(cb.len() as u64).to_le_bytes());
+        fnv1a_feed(&mut hash, cb);
+        match bound_opt {
+            Some(b) => {
+                fnv1a_feed(&mut hash, &[1]);
+                let bb = b.as_bytes();
+                fnv1a_feed(&mut hash, &(bb.len() as u64).to_le_bytes());
+                fnv1a_feed(&mut hash, bb);
+            }
+            None => fnv1a_feed(&mut hash, &[0]),
+        }
+    }
+    Ok(hash)
+}
+
 fn load_partitioned_table(engine: &StorageEngine, name: &str) -> Result<Option<PartitionedTable>> {
-    let Some(record) = key_record(engine, name)? else {
+    if let Some(chain) = engine.session_branch_chain() {
+        return partitioned_table_for_chain(engine, &chain, name);
+    }
+    load_partitioned_table_main(engine, name)
+}
+
+fn load_partitioned_table_main(engine: &StorageEngine, name: &str) -> Result<Option<PartitionedTable>> {
+    let Some(record) = key_record_main(engine, name)? else {
         return Ok(None);
     };
-    let schema = engine.catalog().get_table_schema(name)?;
+    let schema = engine.catalog().main_table_schema(name)?;
+    let children = child_list_main(engine, name)?;
+    assemble_partitioned_table(engine, None, name, record, &schema, children).map(Some)
+}
+
+fn assemble_partitioned_table(
+    engine: &StorageEngine,
+    chain: Option<&[u64]>,
+    name: &str,
+    record: PartitionKeyRecord,
+    schema: &crate::Schema,
+    children: Vec<String>,
+) -> Result<PartitionedTable> {
     let elems = record.key.effective_elems();
     let is_all_plain_cols = record.key.is_all_plain_cols();
     let mut key_types = Vec::with_capacity(elems.len());
@@ -420,15 +778,19 @@ fn load_partitioned_table(engine: &StorageEngine, name: &str) -> Result<Option<P
                 ))
             })?;
             use crate::sql::type_inference::TypeInference;
-            let ty = expr.infer_type(&schema)?;
+            let ty = expr.infer_type(schema)?;
             key_types.push(ty);
             key_indices.push(None);
             key_exprs.push(Some(expr));
         }
     }
     let mut partitions = Vec::new();
-    for child in child_list(engine, name)? {
-        let Some(text) = bound_text(engine, &child)? else {
+    for child in children {
+        let text_opt = match chain {
+            Some(c) => bound_text_for_chain(engine, c, &child)?,
+            None => bound_text_main(engine, &child)?,
+        };
+        let Some(text) = text_opt else {
             continue;
         };
         let bound = parse_bound(&text, &record.key, &key_types)?;
@@ -440,7 +802,7 @@ fn load_partitioned_table(engine: &StorageEngine, name: &str) -> Result<Option<P
             detach_commit_ts,
         });
     }
-    Ok(Some(PartitionedTable {
+    Ok(PartitionedTable {
         name: name.to_string(),
         key: record.key,
         hash_mode: record.hash_mode,
@@ -451,7 +813,7 @@ fn load_partitioned_table(engine: &StorageEngine, name: &str) -> Result<Option<P
         key_indices,
         unrouted_rows: record.unrouted_rows,
         partitions,
-    }))
+    })
 }
 
 /// Stage the key record of a partitioned table.
@@ -712,6 +1074,248 @@ pub fn stage_detach_pending(child: &str, commit_ts: u64, ddl: &mut DdlBatch<'_>)
 pub fn stage_detach_pending_clear(child: &str, ddl: &mut DdlBatch<'_>) {
     ddl.delete(detach_pending_key(child));
     publish_on_commit(ddl);
+}
+
+/// Stage a branch-scoped partition key record (`None` = tombstone).
+pub fn stage_branch_partkey(
+    engine: &StorageEngine,
+    level: u64,
+    parent: &str,
+    record: Option<&PartitionKeyRecord>,
+    batch: &mut WriteBatch,
+) -> Result<()> {
+    let raw = encode_opt_key_record(record)?;
+    let sealed = super::tde::seal(engine.key_manager_ref(), &raw)?;
+    batch.put(branch_partkey_key(level, parent), sealed.as_ref());
+    Ok(())
+}
+
+/// Stage a branch-scoped partition bound record (`None` = detached/dropped tombstone).
+pub fn stage_branch_partbound(
+    engine: &StorageEngine,
+    level: u64,
+    child: &str,
+    bound_sql: Option<&str>,
+    batch: &mut WriteBatch,
+) -> Result<()> {
+    let raw = encode_opt_bound(bound_sql)?;
+    let sealed = super::tde::seal(engine.key_manager_ref(), &raw)?;
+    batch.put(branch_partbound_key(level, child), sealed.as_ref());
+    Ok(())
+}
+
+/// Stage a branch-scoped child->parent link (`None` = detached/dropped tombstone).
+pub fn stage_branch_partparent(
+    engine: &StorageEngine,
+    level: u64,
+    child: &str,
+    parent: Option<&str>,
+    batch: &mut WriteBatch,
+) -> Result<()> {
+    let raw =
+        bincode::serialize(&parent).map_err(|e| Error::storage(format!("branch partition-parent record: {e}")))?;
+    let sealed = super::tde::seal(engine.key_manager_ref(), &raw)?;
+    batch.put(branch_partparent_key(level, child), sealed.as_ref());
+    Ok(())
+}
+
+/// Stage a branch-scoped full child list for `parent` (shadows ancestors).
+pub fn stage_branch_partchild(
+    engine: &StorageEngine,
+    level: u64,
+    parent: &str,
+    children: &[String],
+    batch: &mut WriteBatch,
+) -> Result<()> {
+    let raw =
+        bincode::serialize(children).map_err(|e| Error::storage(format!("branch partition-child record: {e}")))?;
+    let sealed = super::tde::seal(engine.key_manager_ref(), &raw)?;
+    batch.put(branch_partchild_key(level, parent), sealed.as_ref());
+    Ok(())
+}
+
+/// Record the parent-chain topology fingerprint of `parent` once, on `level`'s
+/// first mutation of an inherited partitioned table. Skipped when `parent` was
+/// created on `level` itself or when a base fingerprint is already stored.
+pub fn stage_branch_partbase_if_absent(
+    engine: &StorageEngine,
+    level: u64,
+    parent: &str,
+    parent_chain: &[u64],
+    batch: &mut WriteBatch,
+) -> Result<()> {
+    if engine
+        .branch_table_record(level, parent)?
+        .is_some_and(|r| r.created)
+    {
+        return Ok(());
+    }
+    if engine.get(&branch_partbase_key(level, parent))?.is_some() {
+        return Ok(());
+    }
+    if table_chain_floor(engine, parent_chain, parent)?.is_none() {
+        return Ok(());
+    }
+    let fp = partition_topology_fingerprint(engine, parent_chain, parent)?;
+    let raw = bincode::serialize(&fp).map_err(|e| Error::storage(format!("branch partition-base record: {e}")))?;
+    let sealed = super::tde::seal(engine.key_manager_ref(), &raw)?;
+    batch.put(branch_partbase_key(level, parent), sealed.as_ref());
+    Ok(())
+}
+
+/// Stage an explicit base fingerprint (used when replaying branch-to-branch merges).
+pub fn stage_branch_partbase_value(
+    engine: &StorageEngine,
+    level: u64,
+    parent: &str,
+    fingerprint: u64,
+    batch: &mut WriteBatch,
+) -> Result<()> {
+    let raw =
+        bincode::serialize(&fingerprint).map_err(|e| Error::storage(format!("branch partition-base record: {e}")))?;
+    let sealed = super::tde::seal(engine.key_manager_ref(), &raw)?;
+    batch.put(branch_partbase_key(level, parent), sealed.as_ref());
+    Ok(())
+}
+
+/// Notify engine/caches after committing branch partition metadata.
+pub fn publish_branch_partition(engine: &StorageEngine, level: u64) {
+    if let Some(mgr) = engine.branch_manager() {
+        mgr.record_branch_commit(level);
+    }
+    engine.mark_has_partitions();
+    engine.bump_schema_generation();
+    forget(engine);
+}
+
+/// Atomically commit a `WriteBatch` of branch partition metadata through the write gate.
+pub fn commit_branch_partition_batch(engine: &StorageEngine, level: u64, batch: WriteBatch) -> Result<()> {
+    engine.write_batch_through_gate(batch)?;
+    publish_branch_partition(engine, level);
+    Ok(())
+}
+
+/// All branch-scoped partition metadata written on a single branch level.
+#[derive(Debug, Clone, Default)]
+pub struct BranchPartitionOverlay {
+    /// `parent -> Some(key_record)` or `None` tombstone.
+    pub partkeys: BTreeMap<String, Option<PartitionKeyRecord>>,
+    /// `child -> Some(bound_sql)` or `None` tombstone.
+    pub partbounds: BTreeMap<String, Option<String>>,
+    /// `child -> Some(parent)` or `None` tombstone.
+    pub partparents: BTreeMap<String, Option<String>>,
+    /// `parent -> full effective child list`.
+    pub partchildren: BTreeMap<String, Vec<String>>,
+    /// `parent -> base topology fingerprint on parent chain before first branch mutation`.
+    pub partbases: BTreeMap<String, u64>,
+}
+
+impl BranchPartitionOverlay {
+    /// True when this branch made no partition metadata changes.
+    pub fn is_empty(&self) -> bool {
+        self.partkeys.is_empty()
+            && self.partbounds.is_empty()
+            && self.partparents.is_empty()
+            && self.partchildren.is_empty()
+            && self.partbases.is_empty()
+    }
+
+    /// All table names (parents and children) referenced by this overlay.
+    pub fn touched_tables(&self) -> Vec<String> {
+        let mut out: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        out.extend(self.partkeys.keys().cloned());
+        out.extend(self.partbounds.keys().cloned());
+        out.extend(self.partparents.keys().cloned());
+        for p in self.partparents.values().flatten() {
+            out.insert(p.clone());
+        }
+        for (p, children) in &self.partchildren {
+            out.insert(p.clone());
+            out.extend(children.iter().cloned());
+        }
+        out.extend(self.partbases.keys().cloned());
+        out.into_iter().collect()
+    }
+}
+
+/// Load all `bmeta:{level}:part*` entries for `level`.
+pub fn load_branch_partition_overlay(engine: &StorageEngine, level: u64) -> Result<BranchPartitionOverlay> {
+    let mut overlay = BranchPartitionOverlay::default();
+    if !engine.has_partitions() {
+        return Ok(overlay);
+    }
+    for (name, bytes) in engine.meta_blobs_with_prefix(&format!("bmeta:{level}:partkey:"))? {
+        overlay.partkeys.insert(name.clone(), decode_opt_key_record(&bytes, &name)?);
+    }
+    for (name, bytes) in engine.meta_blobs_with_prefix(&format!("bmeta:{level}:partbound:"))? {
+        overlay.partbounds.insert(name.clone(), decode_opt_bound(&bytes, &name)?);
+    }
+    for (name, bytes) in engine.meta_blobs_with_prefix(&format!("bmeta:{level}:partparent:"))? {
+        let parent: Option<String> = bincode::deserialize(&bytes).map_err(|e| {
+            Error::storage(format!(
+                "branch partition-parent record of \"{name}\" does not decode: {e}"
+            ))
+        })?;
+        overlay.partparents.insert(name, parent);
+    }
+    for (name, bytes) in engine.meta_blobs_with_prefix(&format!("bmeta:{level}:partchild:"))? {
+        let children: Vec<String> = bincode::deserialize(&bytes).map_err(|e| {
+            Error::storage(format!(
+                "branch partition-child record of \"{name}\" does not decode: {e}"
+            ))
+        })?;
+        overlay.partchildren.insert(name, children);
+    }
+    for (name, bytes) in engine.meta_blobs_with_prefix(&format!("bmeta:{level}:partbase:"))? {
+        let fp: u64 = bincode::deserialize(&bytes).map_err(|e| {
+            Error::storage(format!(
+                "branch partition-base record of \"{name}\" does not decode: {e}"
+            ))
+        })?;
+        overlay.partbases.insert(name, fp);
+    }
+    Ok(overlay)
+}
+
+/// Apply `main`-side deletion of a parent table's `meta:partkey:` and `meta:partchild:` records.
+pub fn stage_main_key_record_delete(parent: &str, ddl: &mut DdlBatch<'_>) {
+    ddl.delete(key_record_key(parent));
+    ddl.delete(children_key(parent));
+    publish_on_commit(ddl);
+}
+
+/// Apply `main`-side deletion of a child table's `meta:partparent:` and `meta:partbound:` records.
+pub fn stage_main_child_links_delete(child: &str, ddl: &mut DdlBatch<'_>) {
+    ddl.delete(parent_key(child));
+    ddl.delete(bound_record_key(child));
+    publish_on_commit(ddl);
+}
+
+/// Apply `main`-side replacement of a parent table's `meta:partchild:` list.
+pub fn stage_main_child_list(parent: &str, children: &[String], ddl: &mut DdlBatch<'_>) -> Result<()> {
+    if children.is_empty() {
+        ddl.delete(children_key(parent));
+    } else {
+        let bytes =
+            bincode::serialize(children).map_err(|e| Error::storage(format!("partition-child record: {e}")))?;
+        ddl.put(children_key(parent), &bytes)?;
+    }
+    publish_on_commit(ddl);
+    Ok(())
+}
+
+/// Apply `main`-side child link and bound record (used by `MERGE BRANCH` replay).
+pub fn stage_main_child_link_and_bound(
+    parent: &str,
+    child: &str,
+    bound_sql: &str,
+    ddl: &mut DdlBatch<'_>,
+) -> Result<()> {
+    let link = bincode::serialize(parent).map_err(|e| Error::storage(format!("partition-parent record: {e}")))?;
+    ddl.put(parent_key(child), &link)?;
+    ddl.put(bound_record_key(child), &encode(&bound_sql.to_string(), "bound")?)?;
+    publish_on_commit(ddl);
+    Ok(())
 }
 
 fn publish_on_commit(ddl: &mut DdlBatch<'_>) {

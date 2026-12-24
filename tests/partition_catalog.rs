@@ -301,11 +301,14 @@ fn branches_and_time_travel_read_partitioned_tables() {
         rows(&db, "SELECT id FROM m ORDER BY id"),
         vec![vec!["2"], vec!["11"], vec!["12"]]
     );
-    // partition DDL is refused on a branch
-    assert!(db
-        .execute("CREATE TABLE m_3 PARTITION OF m FOR VALUES FROM (20) TO (30)")
-        .is_err());
-    assert!(db.execute("CREATE TABLE b (id INT) PARTITION BY RANGE (id)").is_err());
+    // Wave P5 (Gap K): partition DDL now works on a branch and stays isolated from main.
+    db.execute("CREATE TABLE m_3 PARTITION OF m FOR VALUES FROM (20) TO (30)")
+        .unwrap();
+    db.execute("CREATE TABLE b (id INT) PARTITION BY RANGE (id)").unwrap();
+    db.execute("INSERT INTO m VALUES (25, 2)").unwrap();
+    assert_eq!(rows(&db, "SELECT id FROM m_3"), vec![vec!["25"]]);
     db.execute("USE BRANCH main").unwrap();
     assert_eq!(rows(&db, "SELECT id FROM m ORDER BY id"), vec![vec!["1"], vec!["11"]]);
+    assert!(db.query("SELECT * FROM m_3", &[]).is_err());
+    assert!(db.query("SELECT * FROM b", &[]).is_err());
 }

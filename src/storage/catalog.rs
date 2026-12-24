@@ -7493,6 +7493,9 @@ impl<'a> Catalog<'a> {
     /// The partition children registered under `parent`. Empty when the table
     /// has no registered partitions (the common, zero-cost case).
     pub fn partition_children(&self, parent: &str) -> Result<Vec<String>> {
+        if self.storage.is_branch_active() {
+            return super::partition_catalog::child_list_active(self.storage, parent);
+        }
         match self.storage.get(&Self::partition_children_key(parent))? {
             Some(bytes) => bincode::deserialize(&bytes)
                 .map_err(|e| Error::query_execution(format!("partition-child deserialize: {e}"))),
@@ -9053,16 +9056,43 @@ impl<'a> Catalog<'a> {
     /// under the name — it is not main's), one the chain dropped with none.
     pub fn load_table_constraints(&self, table_name: &str) -> Result<crate::sql::TableConstraints> {
         if let Some(resolution) = self.storage.session_branch_table(table_name)? {
-            match resolution.exists() {
-                Some(true) => {
-                    return Ok(resolution
-                        .definition()
-                        .map(|definition| definition.constraints.clone())
-                        .unwrap_or_default())
-                }
+            let mut constraints = match resolution.exists() {
+                Some(true) => resolution
+                    .definition()
+                    .map(|definition| definition.constraints.clone())
+                    .unwrap_or_default(),
                 Some(false) => return Ok(crate::sql::TableConstraints::default()),
-                None => {}
+                None => self.main_table_constraints(table_name)?,
+            };
+            if self.storage.has_partitions() {
+                if let Some(parent) = super::partition_catalog::parent_of(self.storage, table_name)? {
+                    if !constraints
+                        .check_constraints
+                        .iter()
+                        .any(|c| c.name == crate::sql::partition::BOUND_CONSTRAINT_NAME)
+                    {
+                        if let Some(pt) = super::partition_catalog::partitioned_table(self.storage, &parent)? {
+                            let key_columns =
+                                super::partition_catalog::ancestor_key_columns(self.storage, &parent, &pt.key)?;
+                            let expr_json = serde_json::to_string(&crate::sql::partition::bound_check_expr(
+                                table_name,
+                                &key_columns,
+                            ))
+                            .unwrap_or_default();
+                            constraints.add_check(crate::sql::CheckConstraint::new(
+                                crate::sql::partition::BOUND_CONSTRAINT_NAME.to_string(),
+                                table_name.to_string(),
+                                expr_json,
+                            ));
+                        }
+                    }
+                } else {
+                    constraints
+                        .check_constraints
+                        .retain(|c| c.name != crate::sql::partition::BOUND_CONSTRAINT_NAME);
+                }
             }
+            return Ok(constraints);
         }
         self.main_table_constraints(table_name)
     }

@@ -8651,6 +8651,21 @@ impl StorageEngine {
                 }
             }
         }
+        let mut opts = rocksdb::ReadOptions::default();
+        opts.fill_cache(false);
+        let bprefix = b"bmeta:".as_slice();
+        let iter = db.iterator_opt(IteratorMode::From(bprefix, rocksdb::Direction::Forward), opts);
+        for item in iter {
+            let Ok((key, _)) = item else {
+                break;
+            };
+            if !key.starts_with(bprefix) {
+                break;
+            }
+            if key.windows(9).any(|w| w == b":partkey:") || key.windows(11).any(|w| w == b":partbound:") {
+                return true;
+            }
+        }
         false
     }
 
@@ -18257,6 +18272,8 @@ impl StorageEngine {
                 _ => self.apply_merge_step_to_main(&catalog, step, ends.source_id)?,
             }
         }
+        // Wave P5 (Gap K): replay branch-scoped partition metadata idempotently before rows land.
+        self.apply_branch_partition_merge(&catalog, ends)?;
         // Into main, rows go only to tables main now has: a table the source
         // never defined itself and main does not have (an unmerged ancestor's,
         // with no source rows — the plan refuses one that has some) is not
@@ -19112,8 +19129,26 @@ impl StorageEngine {
             ));
         }
 
+        // Wave P5 (Gap K): detect divergent partition topology (55000) and lock touched tables.
+        let part_overlay = super::partition_catalog::load_branch_partition_overlay(self, source_id)?;
+        if !part_overlay.is_empty() {
+            for (parent, base_fp) in &part_overlay.partbases {
+                let target_fp = super::partition_catalog::partition_topology_fingerprint(self, target_chain, parent)?;
+                if target_fp != *base_fp {
+                    return Err(Error::sql_state(
+                        "55000",
+                        format!(
+                            "MERGE BRANCH {source_name} INTO {target_name}: partition topology of \"{parent}\" \
+                             diverged on {target_name} since branch {source_name} modified it"
+                        ),
+                    ));
+                }
+            }
+        }
+
         let mut tables: Vec<String> = steps.iter().map(|step| step.table.clone()).collect();
         tables.extend(row_tables);
+        tables.extend(part_overlay.touched_tables());
         // A drop on main takes partition children with it: they are this merge's
         // tables too, to hold off DDL and to report (B3 third fix pass).
         let dropped_on_main: Vec<String> = steps
@@ -19834,6 +19869,130 @@ impl StorageEngine {
                 return Err(Error::internal("a branch step of a merge reached main's apply"));
             }
         }
+        Ok(())
+    }
+
+    /// Wave P5 (Gap K): idempotently replay `ends.source_id`'s `bmeta:{source}:part*`
+    /// overlay onto `main`'s `meta:part*` or `ends.target_id`'s `bmeta:{target}:part*`.
+    fn apply_branch_partition_merge(&self, catalog: &Catalog<'_>, ends: &MergeEnds<'_>) -> Result<()> {
+        use super::partition_catalog as pcat;
+        let overlay = pcat::load_branch_partition_overlay(self, ends.source_id)?;
+        if overlay.is_empty() {
+            return Ok(());
+        }
+        if ends.merge_to_main {
+            let mut ddl = super::DdlBatch::new(self);
+            for (parent, key_opt) in &overlay.partkeys {
+                match key_opt {
+                    Some(rec) => {
+                        if catalog.main_table_exists(parent)? {
+                            pcat::stage_key_record(parent, rec, &mut ddl)?;
+                        }
+                    }
+                    None => pcat::stage_main_key_record_delete(parent, &mut ddl),
+                }
+            }
+            for (child, parent_opt) in &overlay.partparents {
+                match parent_opt {
+                    Some(parent) => {
+                        if catalog.main_table_exists(child)? && catalog.main_table_exists(parent)? {
+                            if let Some(Some(bound_sql)) = overlay.partbounds.get(child) {
+                                pcat::stage_main_child_link_and_bound(parent, child, bound_sql, &mut ddl)?;
+                            }
+                        }
+                    }
+                    None => pcat::stage_main_child_links_delete(child, &mut ddl),
+                }
+            }
+            for (parent, children) in &overlay.partchildren {
+                if catalog.main_table_exists(parent)? {
+                    let mut live = Vec::with_capacity(children.len());
+                    for child in children {
+                        if catalog.main_table_exists(child)? {
+                            live.push(child.clone());
+                        }
+                    }
+                    pcat::stage_main_child_list(parent, &live, &mut ddl)?;
+                }
+            }
+            ddl.commit()?.wait_replicated();
+            // Sync implicit BOUND_CONSTRAINT_NAME check constraints on affected main children.
+            for (child, parent_opt) in &overlay.partparents {
+                if !catalog.main_table_exists(child)? {
+                    continue;
+                }
+                let mut constraints = catalog.main_table_constraints(child)?;
+                match parent_opt {
+                    Some(parent) => {
+                        if !constraints
+                            .check_constraints
+                            .iter()
+                            .any(|c| c.name == crate::sql::partition::BOUND_CONSTRAINT_NAME)
+                        {
+                            if let Some(pt) = pcat::partitioned_table_for_chain(self, &[], parent)? {
+                                let key_columns = pcat::ancestor_key_columns(self, parent, &pt.key)?;
+                                let expr_json = serde_json::to_string(&crate::sql::partition::bound_check_expr(
+                                    child,
+                                    &key_columns,
+                                ))
+                                .unwrap_or_default();
+                                constraints.add_check(crate::sql::CheckConstraint::new(
+                                    crate::sql::partition::BOUND_CONSTRAINT_NAME.to_string(),
+                                    child.clone(),
+                                    expr_json,
+                                ));
+                                catalog.save_table_constraints(child, &constraints)?;
+                            }
+                        }
+                    }
+                    None => {
+                        let before = constraints.check_constraints.len();
+                        constraints
+                            .check_constraints
+                            .retain(|c| c.name != crate::sql::partition::BOUND_CONSTRAINT_NAME);
+                        if constraints.check_constraints.len() != before {
+                            catalog.save_table_constraints(child, &constraints)?;
+                        }
+                    }
+                }
+            }
+            self.mark_has_partitions();
+            self.bump_schema_generation();
+            pcat::forget(self);
+            return Ok(());
+        }
+
+        // Branch-to-branch merge: copy source overlay onto target level preserving target's own partbase.
+        let target_id = ends.target_id;
+        let target_parent_chain = ends.target_chain.split_last().map_or(&[][..], |(_, rest)| rest);
+        let mut batch = rocksdb::WriteBatch::default();
+        for (parent, base_fp) in &overlay.partbases {
+            if !self.branch_table_record(target_id, parent)?.is_some_and(|r| r.created)
+                && self
+                    .get(&format!("bmeta:{target_id}:partbase:{parent}").into_bytes())?
+                    .is_none()
+            {
+                let fp = if target_parent_chain.is_empty() {
+                    *base_fp
+                } else {
+                    pcat::partition_topology_fingerprint(self, target_parent_chain, parent)?
+                };
+                pcat::stage_branch_partbase_value(self, target_id, parent, fp, &mut batch)?;
+            }
+        }
+        for (parent, key_opt) in &overlay.partkeys {
+            pcat::stage_branch_partkey(self, target_id, parent, key_opt.as_ref(), &mut batch)?;
+        }
+        for (child, bound_opt) in &overlay.partbounds {
+            pcat::stage_branch_partbound(self, target_id, child, bound_opt.as_deref(), &mut batch)?;
+        }
+        for (child, parent_opt) in &overlay.partparents {
+            pcat::stage_branch_partparent(self, target_id, child, parent_opt.as_deref(), &mut batch)?;
+        }
+        for (parent, children) in &overlay.partchildren {
+            pcat::stage_branch_partchild(self, target_id, parent, children, &mut batch)?;
+        }
+        pcat::commit_branch_partition_batch(self, target_id, batch)?;
         Ok(())
     }
 
@@ -27767,7 +27926,7 @@ impl StorageEngine {
     /// For example, if current is branch3 with parent branch2 with parent branch1:
     /// Returns [branch1_id, branch2_id, branch3_id]
     /// (main is not included as it uses different key format)
-    pub(super) fn get_branch_chain(&self, current_branch_id: u64) -> Result<Vec<u64>> {
+    pub(crate) fn get_branch_chain(&self, current_branch_id: u64) -> Result<Vec<u64>> {
         let branch_manager = self
             .branch_manager()
             .ok_or_else(|| Error::storage("Branch manager not available"))?;
