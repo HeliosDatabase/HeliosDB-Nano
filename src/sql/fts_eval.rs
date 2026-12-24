@@ -41,7 +41,39 @@ pub(crate) enum TsQueryNode {
     Or(Box<TsQueryNode>, Box<TsQueryNode>),
 }
 
+/// More operands than this of one `&` or `|` are joined in pairs.
+const LONG_CHAIN: usize = 8;
+
+/// JSON is read back to 127 levels. A query that would need more could be stored
+/// but would not match anything afterwards.
+const MOST_JSON_LEVELS: usize = 120;
+
+/// `a & b & c` or `a | b | c` as a tree. A document given to `plainto_tsquery`
+/// has thousands of words, so a long list becomes a tree of a few levels, which
+/// matches the same and is written the same.
+fn join_operands(
+    operands: Vec<TsQueryNode>,
+    operator: fn(Box<TsQueryNode>, Box<TsQueryNode>) -> TsQueryNode,
+) -> Option<TsQueryNode> {
+    let join = |left: TsQueryNode, right: TsQueryNode| operator(Box::new(left), Box::new(right));
+    if operands.len() > LONG_CHAIN {
+        super::stmt_depth::balanced(operands, join)
+    } else {
+        operands.into_iter().reduce(join)
+    }
+}
+
 impl TsQueryNode {
+    /// Levels of the JSON this is stored as.
+    fn json_levels(&self) -> usize {
+        match self {
+            Self::Term(_) | Self::Prefix(_) => 1,
+            Self::Phrase(_) => 3,
+            Self::Not(inner) => 1 + inner.json_levels(),
+            Self::And(a, b) | Self::Or(a, b) => 2 + a.json_levels().max(b.json_levels()),
+        }
+    }
+
     fn collect_positive_terms<'a>(&'a self, out: &mut Vec<&'a str>) {
         match self {
             Self::Term(t) | Self::Prefix(t) => out.push(t.as_str()),
@@ -142,6 +174,9 @@ fn encode_query_node(node: Option<TsQueryNode>) -> Result<Value> {
             Ok(Value::Json(json))
         }
         Some(tsq) => {
+            if tsq.json_levels() > MOST_JSON_LEVELS {
+                return Err(crate::stack_guard::too_deep());
+            }
             let json = serde_json::to_string(&StoredTsQuery { tsq })
                 .map_err(|e| Error::query_execution(format!("tsquery encode: {e}")))?;
             Ok(Value::Json(json))
@@ -484,15 +519,11 @@ pub(crate) fn evaluate_rank(args: &[Value]) -> Result<Value> {
 }
 
 fn build_and_chain(tokens: Vec<String>) -> Option<TsQueryNode> {
-    let mut iter = tokens.into_iter().map(TsQueryNode::Term);
-    let first = iter.next()?;
-    Some(iter.fold(first, |acc, next| TsQueryNode::And(Box::new(acc), Box::new(next))))
+    join_operands(tokens.into_iter().map(TsQueryNode::Term).collect(), TsQueryNode::And)
 }
 
 fn build_or_chain(tokens: Vec<String>) -> Option<TsQueryNode> {
-    let mut iter = tokens.into_iter().map(TsQueryNode::Term);
-    let first = iter.next()?;
-    Some(iter.fold(first, |acc, next| TsQueryNode::Or(Box::new(acc), Box::new(next))))
+    join_operands(tokens.into_iter().map(TsQueryNode::Term).collect(), TsQueryNode::Or)
 }
 
 fn build_phrase_node(tokens: Vec<String>) -> Option<TsQueryNode> {
@@ -666,42 +697,59 @@ fn parse_to_tsquery(input: &str) -> Result<Option<TsQueryNode>> {
     Ok(Some(node))
 }
 
+/// The operands of one `&` or `|` in the text of a query, joined. The operands
+/// have few enough levels, and so must the whole.
+fn join_parsed(
+    operands: Vec<TsQueryNode>,
+    operator: fn(Box<TsQueryNode>, Box<TsQueryNode>) -> TsQueryNode,
+) -> Result<TsQueryNode> {
+    let one = operands.len() == 1;
+    let whole =
+        join_operands(operands, operator).ok_or_else(|| Error::sql_state("42601", "syntax error in tsquery"))?;
+    if !one && whole.json_levels() > MOST_JSON_LEVELS {
+        return Err(crate::stack_guard::too_deep());
+    }
+    Ok(whole)
+}
+
 fn parse_or(tokens: &[TsqTok], pos: &mut usize) -> Result<TsQueryNode> {
-    let mut lhs = parse_and(tokens, pos)?;
+    let mut operands = vec![parse_and(tokens, pos)?];
     while tokens.get(*pos) == Some(&TsqTok::Or) {
         *pos += 1;
-        let rhs = parse_and(tokens, pos)?;
-        lhs = TsQueryNode::Or(Box::new(lhs), Box::new(rhs));
+        operands.push(parse_and(tokens, pos)?);
     }
-    Ok(lhs)
+    join_parsed(operands, TsQueryNode::Or)
 }
 
 fn parse_and(tokens: &[TsqTok], pos: &mut usize) -> Result<TsQueryNode> {
-    let mut lhs = parse_not(tokens, pos)?;
+    let mut operands = vec![parse_not(tokens, pos)?];
     loop {
         if tokens.get(*pos) == Some(&TsqTok::And) {
             *pos += 1;
-            let rhs = parse_not(tokens, pos)?;
-            lhs = TsQueryNode::And(Box::new(lhs), Box::new(rhs));
+            operands.push(parse_not(tokens, pos)?);
         } else if matches!(
             tokens.get(*pos),
             Some(TsqTok::Word { .. } | TsqTok::Not | TsqTok::LParen)
         ) {
             // Adjacent words without an explicit operator (e.g. `'a b'`) act as AND.
-            let rhs = parse_not(tokens, pos)?;
-            lhs = TsQueryNode::And(Box::new(lhs), Box::new(rhs));
+            operands.push(parse_not(tokens, pos)?);
         } else {
             break;
         }
     }
-    Ok(lhs)
+    join_parsed(operands, TsQueryNode::And)
 }
 
 fn parse_not(tokens: &[TsqTok], pos: &mut usize) -> Result<TsQueryNode> {
+    // Every bracket and every `!` comes through here.
+    crate::stack_guard::check()?;
     if tokens.get(*pos) == Some(&TsqTok::Not) {
         *pos += 1;
-        let inner = parse_not(tokens, pos)?;
-        return Ok(TsQueryNode::Not(Box::new(inner)));
+        let negated = TsQueryNode::Not(Box::new(parse_not(tokens, pos)?));
+        if negated.json_levels() > MOST_JSON_LEVELS {
+            return Err(crate::stack_guard::too_deep());
+        }
+        return Ok(negated);
     }
     parse_phrase(tokens, pos)
 }
@@ -822,23 +870,11 @@ fn parse_websearch(input: &str) -> Option<TsQueryNode> {
     for item in items {
         match item {
             WsItem::Or => {
-                if !current_and.is_empty() {
-                    let mut iter = std::mem::take(&mut current_and).into_iter();
-                    if let Some(first) = iter.next() {
-                        or_groups.push(iter.fold(first, |a, b| TsQueryNode::And(Box::new(a), Box::new(b))));
-                    }
-                }
+                or_groups.extend(join_operands(std::mem::take(&mut current_and), TsQueryNode::And));
             }
             WsItem::Node(n) => current_and.push(n),
         }
     }
-    if !current_and.is_empty() {
-        let mut iter = current_and.into_iter();
-        if let Some(first) = iter.next() {
-            or_groups.push(iter.fold(first, |a, b| TsQueryNode::And(Box::new(a), Box::new(b))));
-        }
-    }
-    let mut group_iter = or_groups.into_iter();
-    let first_group = group_iter.next()?;
-    Some(group_iter.fold(first_group, |a, b| TsQueryNode::Or(Box::new(a), Box::new(b))))
+    or_groups.extend(join_operands(current_and, TsQueryNode::And));
+    join_operands(or_groups, TsQueryNode::Or)
 }

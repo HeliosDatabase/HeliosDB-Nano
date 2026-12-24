@@ -36,6 +36,11 @@ impl ExprError {
         }
     }
 
+    /// An expression with more brackets inside each other than can be read.
+    fn check_depth() -> Result<(), Self> {
+        crate::stack_guard::check().map_err(|_| Self::validation("The expression is nested too deeply"))
+    }
+
     pub fn condition_failed(msg: impl Into<String>) -> Self {
         Self {
             err_type: "ConditionalCheckFailedException",
@@ -479,6 +484,8 @@ impl<'a> CondParser<'a> {
     }
 
     fn parse_not(&mut self) -> Result<bool, ExprError> {
+        // Every bracket and every NOT comes through here.
+        ExprError::check_depth()?;
         if self.expect_ident_kw("NOT") {
             self.next();
             return Ok(!self.parse_not()?);
@@ -928,6 +935,7 @@ fn eval_update_value(
     names: &HashMap<String, String>,
     values: &HashMap<String, JsonValue>,
 ) -> Result<JsonValue, ExprError> {
+    ExprError::check_depth()?;
     let s = raw.trim();
     // Check top-level '+' or '-' arithmetic
     if let Some((lhs_s, op, rhs_s)) = split_top_level_arith(s) {

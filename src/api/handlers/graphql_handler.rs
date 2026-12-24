@@ -18,6 +18,7 @@ use axum::{
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::Deserialize;
 use serde_json::{json, Map, Value as JsonValue};
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::api::graphql_parser::{
@@ -234,6 +235,19 @@ fn should_include(dirs: &[Directive], vars: &Map<String, JsonValue>) -> bool {
 
 fn collect_fields<'a>(ctx: &ExecCtx<'a>, sels: &'a [Selection], runtime_type: &str) -> Vec<&'a Field> {
     let mut out = Vec::new();
+    collect_fields_into(ctx, sels, runtime_type, &mut HashSet::new(), &mut out);
+    out
+}
+
+/// Every fragment counts once per selection set, however often it is spread
+/// there (GraphQL, 6.3.2).
+fn collect_fields_into<'a>(
+    ctx: &ExecCtx<'a>,
+    sels: &'a [Selection],
+    runtime_type: &str,
+    visited: &mut HashSet<&'a str>,
+    out: &mut Vec<&'a Field>,
+) {
     for sel in sels {
         match sel {
             Selection::Field(f) => {
@@ -253,22 +267,24 @@ fn collect_fields<'a>(ctx: &ExecCtx<'a>, sels: &'a [Selection], runtime_type: &s
                     .as_deref()
                     .is_none_or(|tc| tc == runtime_type)
                 {
-                    out.extend(collect_fields(ctx, selection_set, runtime_type));
+                    collect_fields_into(ctx, selection_set, runtime_type, visited, out);
                 }
             }
             Selection::FragmentSpread { name, directives } => {
                 if !should_include(directives, ctx.vars) {
                     continue;
                 }
+                if !visited.insert(name) {
+                    continue;
+                }
                 if let Some(frag) = ctx.doc.fragments.get(name) {
                     if frag.type_condition == runtime_type {
-                        out.extend(collect_fields(ctx, &frag.selection_set, runtime_type));
+                        collect_fields_into(ctx, &frag.selection_set, runtime_type, visited, out);
                     }
                 }
             }
         }
     }
-    out
 }
 
 fn input_to_json(val: &InputValue, vars: &Map<String, JsonValue>) -> Result<JsonValue, String> {
