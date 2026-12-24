@@ -1444,7 +1444,11 @@ impl From<rocksdb::Error> for Error {
 
 impl From<sqlparser::parser::ParserError> for Error {
     fn from(err: sqlparser::parser::ParserError) -> Self {
-        Error::SqlParse(err.to_string())
+        match err {
+            // A statement nested deeper than it can be read is not a syntax error.
+            sqlparser::parser::ParserError::RecursionLimitExceeded => crate::stack_guard::too_deep(),
+            err => Error::SqlParse(err.to_string()),
+        }
     }
 }
 

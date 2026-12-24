@@ -438,6 +438,7 @@ mod unix {
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(1)
             .max_blocking_threads(4)
+            .thread_stack_size(crate::stack_guard::STATEMENT_THREAD_STACK)
             .thread_name("helio-admin")
             .enable_all()
             .build()

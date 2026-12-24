@@ -332,6 +332,8 @@ mod partition_exec;
 mod routine_body; // one statement of a routine body, run for its interpreter
 mod sharded_lru;
 mod sql_prepared; // SQL PREPARE / EXECUTE as a client sees them, and pg_prepared_statements
+#[doc(hidden)]
+pub mod stack_guard; // how deep a statement may nest on the running thread
 mod types;
 mod utility_ddl; // REINDEX, CREATE DOMAIN, CREATE TABLESPACE
 mod write_volume;
@@ -42706,13 +42708,12 @@ impl EmbeddedDatabase {
         } else {
             // Treat as SQL expression - parse it
             use sqlparser::dialect::PostgreSqlDialect;
-            use sqlparser::parser::Parser as SqlParser;
 
             // Parse the expression by wrapping it in a SELECT WHERE clause
             let sql = format!("SELECT * FROM dummy WHERE {}", expression);
             let dialect = PostgreSqlDialect {};
 
-            let mut statements = SqlParser::parse_sql(&dialect, &sql).map_err(|e| {
+            let mut statements = sql::stmt_depth::parse_sql(&dialect, &sql).map_err(|e| {
                 Error::query_execution(format!(
                     "Failed to parse CHECK constraint expression '{}': {}",
                     expression, e

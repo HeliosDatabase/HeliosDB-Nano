@@ -2818,7 +2818,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         if starts_with_icase(after, "FROM") && !super::translator::code_view(trimmed).contains("USING") {
             return None;
         }
-        let parsed = sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, stmt).ok()?;
+        let parsed = crate::sql::stmt_depth::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, stmt).ok()?;
         let [Statement::Delete(delete)] = parsed.as_slice() else {
             return None;
         };

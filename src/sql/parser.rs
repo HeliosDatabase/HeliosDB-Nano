@@ -660,8 +660,10 @@ impl Parser {
                 processed_sql
             };
 
-        let mut statements = match SqlParser::parse_sql(&self.dialect, &processed_sql) {
+        let mut statements = match super::stmt_depth::parse_sql(&self.dialect, &processed_sql) {
             Ok(statements) => statements,
+            // Deeper than it can be read: no other spelling of it is less deep.
+            Err(sqlparser::parser::ParserError::RecursionLimitExceeded) => return Err(crate::stack_guard::too_deep()),
             Err(orig_err) => {
                 if let (_, Some(Err(shard_err))) = crate::shard::ddl::extract_create_shard_clause(&processed_sql) {
                     return Err(shard_err);
@@ -696,7 +698,7 @@ impl Parser {
                     .or_else(|| Self::rewrite_fk_default_referenced_columns(&processed_sql).map(|s| (s, true)));
                 match rewritten {
                     Some((rewritten, injected_fk_sentinel)) => {
-                        let mut stmts = SqlParser::parse_sql(&self.dialect, &rewritten)
+                        let mut stmts = super::stmt_depth::parse_sql(&self.dialect, &rewritten)
                             .map_err(|_| Error::sql_parse(orig_msg.clone()))?;
                         if injected_fk_sentinel {
                             stmts.iter_mut().for_each(Self::strip_fk_default_pk_sentinel);

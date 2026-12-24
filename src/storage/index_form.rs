@@ -372,8 +372,7 @@ impl IndexDefinitionText {
 /// Parse one SQL expression.
 fn parse_expr(sql: &str) -> Result<sqlparser::ast::Expr> {
     let dialect = sqlparser::dialect::PostgreSqlDialect {};
-    let mut parser = sqlparser::parser::Parser::new(&dialect)
-        .try_with_sql(sql)
+    let mut parser = crate::sql::stmt_depth::parser(&dialect, sql)
         .map_err(|e| Error::query_execution(format!("index expression '{sql}' does not parse: {e}")))?;
     let expr = parser
         .parse_expr()
@@ -389,8 +388,7 @@ fn parse_expr(sql: &str) -> Result<sqlparser::ast::Expr> {
 /// Parse a comma-separated key list (`lower(email), (a + b), c`).
 fn parse_key_list(sql: &str) -> Result<Vec<sqlparser::ast::Expr>> {
     let dialect = sqlparser::dialect::PostgreSqlDialect {};
-    let mut parser = sqlparser::parser::Parser::new(&dialect)
-        .try_with_sql(sql)
+    let mut parser = crate::sql::stmt_depth::parser(&dialect, sql)
         .map_err(|e| Error::query_execution(format!("index key '{sql}' does not parse: {e}")))?;
     let exprs = parser
         .parse_comma_separated(|parser| parser.parse_expr())

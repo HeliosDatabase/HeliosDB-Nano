@@ -199,6 +199,14 @@ fn unsupported(message: impl Into<String>) -> Error {
     Error::sql_state("0A000", message)
 }
 
+/// What the parser says about `part` of the statement.
+fn parse_error(part: &str, error: &sqlparser::parser::ParserError) -> Error {
+    match error {
+        sqlparser::parser::ParserError::RecursionLimitExceeded => crate::stack_guard::too_deep(),
+        error => syntax_error(format!("{part}: {error}")),
+    }
+}
+
 /// Split the statement into the parts the SQL parser has grammar for and the
 /// parts it has not (`DO NOTHING`, `INSERT DEFAULT VALUES`, `RETURNING`, a
 /// leading `WITH`), and parse both.
@@ -299,8 +307,7 @@ fn parse(sql: &str) -> Result<MergeSyntax> {
     body.push_str(sql.get(cursor..body_end).unwrap_or(""));
 
     let dialect = sqlparser::dialect::PostgreSqlDialect {};
-    let mut statements =
-        sqlparser::parser::Parser::parse_sql(&dialect, &body).map_err(|e| syntax_error(format!("MERGE: {e}")))?;
+    let mut statements = crate::sql::stmt_depth::parse_sql(&dialect, &body).map_err(|e| parse_error("MERGE", &e))?;
     let statement = match (statements.pop(), statements.is_empty()) {
         (Some(statement), true) => statement,
         _ => return Err(syntax_error("MERGE: expected exactly one statement")),
@@ -405,8 +412,8 @@ fn parse(sql: &str) -> Result<MergeSyntax> {
         None => None,
         Some("") => return Err(syntax_error("MERGE: RETURNING needs a list")),
         Some(list) => {
-            let mut parsed = sqlparser::parser::Parser::parse_sql(&dialect, &format!("SELECT {list}"))
-                .map_err(|e| syntax_error(format!("MERGE … RETURNING: {e}")))?;
+            let mut parsed = crate::sql::stmt_depth::parse_sql(&dialect, &format!("SELECT {list}"))
+                .map_err(|e| parse_error("MERGE … RETURNING", &e))?;
             match (parsed.pop(), parsed.is_empty()) {
                 (Some(ast::Statement::Query(query)), true) => {
                     let ast::Query { body, order_by, .. } = *query;

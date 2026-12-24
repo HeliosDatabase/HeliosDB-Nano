@@ -52,6 +52,7 @@ pub mod sequences;
 pub mod settings;
 pub(crate) mod sql_scan; // Words and literals of a statement, for the grammars the SQL parser lacks
 pub mod sqlite_compat;
+pub(crate) mod stmt_depth; // Long operator chains: one parse for all, balanced or refused
 pub mod system_tables;
 pub(crate) mod table_func_args;
 pub mod temp_tables; // sprinter 1703dba8e82d: session-private CREATE TEMPORARY TABLE

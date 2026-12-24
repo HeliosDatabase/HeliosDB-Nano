@@ -326,7 +326,8 @@ fn rewrite_expression_spans(sql: &str, tokens: &[Token<'_>]) -> Option<String> {
 
         // Skip CREATE/ALTER DDL column lists that don't start with an expression
         let mut cursor = expr_start_idx;
-        if let Ok(parsed) = parse_pratt_expr(sql, tokens, &mut cursor, 0) {
+        let mut budget = crate::sql::stmt_depth::levels_left();
+        if let Ok(parsed) = parse_pratt_expr(sql, tokens, &mut cursor, 0, &mut budget) {
             let rendered = parsed.to_compat_sql();
             let end_byte = tokens
                 .get(cursor.saturating_sub(1))
@@ -438,8 +439,24 @@ fn is_expr_terminating_keyword(tok: &Token<'_>) -> bool {
         )
 }
 
-fn parse_pratt_expr<'a>(sql: &'a str, tokens: &[Token<'a>], pos: &mut usize, min_bp: u8) -> Result<PrattExpr> {
-    let mut lhs = parse_prefix(sql, tokens, pos)?;
+/// One more level of the expression that is being read, out of `budget`: the
+/// operators of a chain nest one in the other, and reading them back goes down
+/// one call for each.
+fn spend(budget: &mut usize) -> Result<()> {
+    *budget = budget.checked_sub(1).ok_or_else(crate::stack_guard::too_deep)?;
+    Ok(())
+}
+
+fn parse_pratt_expr<'a>(
+    sql: &'a str,
+    tokens: &[Token<'a>],
+    pos: &mut usize,
+    min_bp: u8,
+    budget: &mut usize,
+) -> Result<PrattExpr> {
+    crate::stack_guard::check()?;
+    spend(budget)?;
+    let mut lhs = parse_prefix(sql, tokens, pos, budget)?;
 
     while let Some(tok) = tokens.get(*pos) {
         if matches!(
@@ -449,6 +466,7 @@ fn parse_pratt_expr<'a>(sql: &'a str, tokens: &[Token<'a>], pos: &mut usize, min
         {
             break;
         }
+        spend(budget)?;
 
         // Postfix: `::type`, `[idx]`, `.field`, `COLLATE col`
         if matches!(tok.kind, TokenKind::ColonColon) && 98 >= min_bp {
@@ -502,7 +520,7 @@ fn parse_pratt_expr<'a>(sql: &'a str, tokens: &[Token<'a>], pos: &mut usize, min
                 break;
             }
             *pos += 3;
-            let zone = parse_pratt_expr(sql, tokens, pos, 96)?;
+            let zone = parse_pratt_expr(sql, tokens, pos, 96, budget)?;
             lhs = PrattExpr::AtTimeZone {
                 expr: Box::new(lhs),
                 zone: Box::new(zone),
@@ -593,7 +611,7 @@ fn parse_pratt_expr<'a>(sql: &'a str, tokens: &[Token<'a>], pos: &mut usize, min
                 break;
             }
             *pos += consume_count;
-            let rhs = parse_pratt_expr(sql, tokens, pos, rbp)?;
+            let rhs = parse_pratt_expr(sql, tokens, pos, rbp, budget)?;
             lhs = PrattExpr::Binary {
                 left: Box::new(lhs),
                 op,
@@ -608,7 +626,7 @@ fn parse_pratt_expr<'a>(sql: &'a str, tokens: &[Token<'a>], pos: &mut usize, min
     Ok(lhs)
 }
 
-fn parse_prefix<'a>(sql: &'a str, tokens: &[Token<'a>], pos: &mut usize) -> Result<PrattExpr> {
+fn parse_prefix<'a>(sql: &'a str, tokens: &[Token<'a>], pos: &mut usize, budget: &mut usize) -> Result<PrattExpr> {
     let tok = tokens
         .get(*pos)
         .ok_or_else(|| Error::sql_parse("unexpected end of SQL expression"))?;
@@ -616,7 +634,7 @@ fn parse_prefix<'a>(sql: &'a str, tokens: &[Token<'a>], pos: &mut usize) -> Resu
     // Prefix unary operators
     if tok.is_keyword("NOT") {
         *pos += 1;
-        let rhs = parse_pratt_expr(sql, tokens, pos, 25)?;
+        let rhs = parse_pratt_expr(sql, tokens, pos, 25, budget)?;
         return Ok(PrattExpr::Unary {
             op: "NOT".to_string(),
             expr: Box::new(rhs),
@@ -631,7 +649,7 @@ fn parse_prefix<'a>(sql: &'a str, tokens: &[Token<'a>], pos: &mut usize) -> Resu
         if let Some(bp) = prefix_bp {
             let op_owned = op.clone();
             *pos += 1;
-            let rhs = parse_pratt_expr(sql, tokens, pos, bp)?;
+            let rhs = parse_pratt_expr(sql, tokens, pos, bp, budget)?;
             return Ok(PrattExpr::Unary {
                 op: op_owned,
                 expr: Box::new(rhs),
@@ -660,7 +678,7 @@ fn parse_prefix<'a>(sql: &'a str, tokens: &[Token<'a>], pos: &mut usize) -> Resu
             }
             return Ok(PrattExpr::Raw(slice.to_string()));
         }
-        let inner = parse_pratt_expr(sql, tokens, pos, 0)?;
+        let inner = parse_pratt_expr(sql, tokens, pos, 0, budget)?;
         if tokens
             .get(*pos)
             .is_some_and(|t| matches!(t.kind, TokenKind::Punct(')')))

@@ -20,7 +20,6 @@ use sqlparser::ast::{
     BinaryOperator as SqlBinaryOp, Expr, SelectItem, SetExpr, Statement, UnaryOperator as SqlUnaryOp, Value as SqlValue,
 };
 use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::Parser as SqlParser;
 
 use super::ast::{PlExpr, ProceduralStatement};
 use super::runtime::{ExecutionContext, VariableScope};
@@ -333,7 +332,7 @@ impl LoopCompiler {
         }
         let sql = format!("SELECT {text}");
         let dialect = PostgreSqlDialect {};
-        let mut stmts = SqlParser::parse_sql(&dialect, &sql).ok()?;
+        let mut stmts = crate::sql::stmt_depth::parse_sql(&dialect, &sql).ok()?;
         let stmt = stmts.pop()?;
         if !stmts.is_empty() {
             return None;

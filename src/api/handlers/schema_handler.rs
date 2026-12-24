@@ -4,7 +4,6 @@ use axum::{extract::State, http::HeaderMap, Json};
 use serde::{Deserialize, Serialize};
 use sqlparser::ast::{ColumnDef, ColumnOption, DataType as AstDataType, Statement, TableConstraint};
 use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::Parser as SqlAstParser;
 use std::collections::{BTreeMap, HashSet};
 
 use crate::api::app_store::extract_http_role;
@@ -490,7 +489,7 @@ fn parse_col_def(col: &ColumnDef) -> ParsedCol {
 }
 
 fn extract_tables_from_ddl(ddl: &str) -> std::result::Result<BTreeMap<String, ParsedTable>, String> {
-    let stmts = SqlAstParser::parse_sql(&PostgreSqlDialect {}, ddl).map_err(|e| e.to_string())?;
+    let stmts = crate::sql::stmt_depth::parse_sql(&PostgreSqlDialect {}, ddl).map_err(|e| e.to_string())?;
     let mut tables = BTreeMap::new();
     for stmt in stmts {
         if let Statement::CreateTable(ct) = stmt {
@@ -551,7 +550,7 @@ pub async fn validate_schema(
         }));
     }
 
-    let stmts = match SqlAstParser::parse_sql(&PostgreSqlDialect {}, trimmed) {
+    let stmts = match crate::sql::stmt_depth::parse_sql(&PostgreSqlDialect {}, trimmed) {
         Ok(s) => s,
         Err(err) => {
             return Ok(Json(SchemaValidationResponse {

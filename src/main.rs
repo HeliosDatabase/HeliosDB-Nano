@@ -2286,7 +2286,9 @@ fn main() -> Result<()> {
     // Only now build the runtime: a successful re-exec above has already
     // replaced this image, so no worker thread or resource is ever discarded.
     let mut rt_builder = tokio::runtime::Builder::new_multi_thread();
-    rt_builder.enable_all();
+    rt_builder
+        .enable_all()
+        .thread_stack_size(heliosdb_nano::stack_guard::STATEMENT_THREAD_STACK);
     if let Some(workers) = configured_runtime_worker_threads(&cli) {
         rt_builder.worker_threads(workers);
     }
@@ -8737,6 +8739,7 @@ impl HttpPlan {
         let listener = listener.into_std()?;
         let runtime = tokio::runtime::Builder::new_multi_thread()
             .worker_threads(2)
+            .thread_stack_size(heliosdb_nano::stack_guard::STATEMENT_THREAD_STACK)
             .thread_name("nano-http")
             .enable_all()
             .build()?;
