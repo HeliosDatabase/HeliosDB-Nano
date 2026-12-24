@@ -497,3 +497,52 @@ fn a_bare_parameter_name_is_a_column_in_sql_bodies_and_the_parameter_in_plpgsql(
         rows[0].values
     );
 }
+
+// ---------------------------------------------------------------------------
+// A negative value after a minus sign
+// ---------------------------------------------------------------------------
+
+/// `q-$1` with -1 is `q - -1`. Written as `q--1` it would start a comment, and
+/// the statement would lose its WHERE clause.
+#[test]
+fn negative_argument_after_a_minus_sign_starts_no_comment() {
+    let db = db();
+    db.execute("CREATE TABLE stock (id INT PRIMARY KEY, q INT)").unwrap();
+    db.execute("INSERT INTO stock VALUES (1, 10), (2, 10)").unwrap();
+    db.execute("CREATE PROCEDURE take(d INT) LANGUAGE sql AS $$ UPDATE stock SET q = q-$1 WHERE id = 1 $$")
+        .unwrap();
+    db.execute("CALL take(-1)").unwrap();
+    let rows = db.query("SELECT q FROM stock ORDER BY id", &[]).unwrap();
+    let q: Vec<&Value> = rows.iter().filter_map(|t| t.values.first()).collect();
+    assert_eq!(q, [&Value::Int4(11), &Value::Int4(10)]);
+}
+
+/// The same in a trigger function (`NEW.q`) and in a rule action.
+#[test]
+fn negative_new_value_after_a_minus_sign_starts_no_comment() {
+    let db = db();
+    db.execute("CREATE TABLE stock (id INT PRIMARY KEY, q INT)").unwrap();
+    db.execute("INSERT INTO stock VALUES (1, 10), (2, 10), (3, 10)")
+        .unwrap();
+    db.execute("CREATE TABLE moves (id INT, q INT)").unwrap();
+    db.execute(
+        "CREATE FUNCTION move_stock() RETURNS TRIGGER LANGUAGE plpgsql AS $$ \
+         BEGIN UPDATE stock SET q = q-NEW.q WHERE id = NEW.id; RETURN NEW; END $$",
+    )
+    .unwrap();
+    db.execute("CREATE TRIGGER move_stock AFTER INSERT ON moves FOR EACH ROW EXECUTE FUNCTION move_stock()")
+        .unwrap();
+    db.execute("INSERT INTO moves VALUES (2, -1)").unwrap();
+
+    db.execute("CREATE TABLE ruled (id INT, q INT)").unwrap();
+    db.execute(
+        "CREATE RULE ruled_ins AS ON INSERT TO ruled \
+         DO ALSO UPDATE stock SET q = q-NEW.q WHERE id = NEW.id",
+    )
+    .unwrap();
+    db.execute("INSERT INTO ruled VALUES (3, -5)").unwrap();
+
+    let rows = db.query("SELECT q FROM stock ORDER BY id", &[]).unwrap();
+    let q: Vec<&Value> = rows.iter().filter_map(|t| t.values.first()).collect();
+    assert_eq!(q, [&Value::Int4(10), &Value::Int4(11), &Value::Int4(15)]);
+}

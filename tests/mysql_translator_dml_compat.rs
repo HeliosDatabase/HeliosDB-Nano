@@ -4,6 +4,7 @@
 //! * v02.6 - SQLite conflict clauses come from the parser; `REPLACE INTO`
 //! * v02.7 - `INSERT ... SELECT` honours `ON CONFLICT` (MySQL spellings)
 //! * multi-table `DELETE` decides the rows of every named table once
+//! * `--` starts a comment only before whitespace
 //!
 //! The client below is the raw-packet text-protocol client of
 //! `tests/mysql_wire_hygiene_batch_d.rs`, extended with `err`.
@@ -460,4 +461,27 @@ async fn multi_table_delete_failure_leaves_both_tables_untouched() {
     let (_code, _msg) = c.err("DELETE t1, t3 FROM t1 JOIN t3 ON t1.id = t3.x").await;
     assert_eq!(c.rows("SELECT id FROM t1").await, ["1", "2", "3", "4"]);
     assert_eq!(c.rows("SELECT x FROM t3").await, ["1"]);
+}
+
+// ===========================================================================
+// `--` starts a comment only when whitespace follows it: `5--1` is 5 - -1
+// ===========================================================================
+
+#[tokio::test]
+async fn double_dash_without_a_space_is_two_minus_signs() {
+    let mut c = MySqlTestClient::login(test_db()).await;
+    c.ok("CREATE TABLE acct (id INT PRIMARY KEY, credit INT)").await;
+    c.ok("INSERT INTO acct VALUES (1, 10), (2, 12), (3, 10)").await;
+    assert_eq!(c.scalar("SELECT 5--1").await, "6");
+    assert_eq!(c.scalar("SELECT 5 -- 1").await, "5");
+    assert_eq!(c.scalar("SELECT '5--1'").await, "5--1");
+
+    let (affected, _) = c.ok_insert("UPDATE acct SET credit=5--1 WHERE id=1").await;
+    assert_eq!(affected, 1);
+    assert_eq!(c.rows("SELECT * FROM acct").await, ["1|6", "2|12", "3|10"]);
+    let (affected, _) = c.ok_insert("DELETE FROM acct WHERE credit=12--2 AND id=3").await;
+    assert_eq!(affected, 0);
+    let (affected, _) = c.ok_insert("DELETE FROM acct WHERE credit=9--1 AND id=3").await;
+    assert_eq!(affected, 1);
+    assert_eq!(c.rows("SELECT id FROM acct").await, ["1", "2"]);
 }

@@ -1006,7 +1006,9 @@ fn split_sql_respecting_quotes(sql: &str) -> Vec<String> {
             '-' if !in_single_quote
                 && !in_double_quote
                 && current.ends_with('-')
-                && chars.peek().is_none_or(|next| next.is_whitespace()) =>
+                && chars
+                    .peek()
+                    .is_none_or(|next| next.is_ascii_whitespace() || next.is_ascii_control()) =>
             {
                 current.push(ch);
                 while let Some(inner) = chars.next_if(|inner| *inner != '\n') {

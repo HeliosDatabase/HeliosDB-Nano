@@ -3,7 +3,7 @@
 //! This module implements storage and execution of prepared statements and portals
 //! for the PostgreSQL extended query protocol.
 
-use crate::sql::interpolate::value_to_sql_literal;
+use crate::sql::interpolate::{push_literal, value_to_sql_literal};
 use crate::sql::logical_plan::LogicalPlan;
 use crate::{Error, Result, Schema, Tuple, Value};
 use std::collections::{HashMap, VecDeque};
@@ -1277,7 +1277,7 @@ pub fn substitute_parameters(sql: &str, params: &[Value]) -> Result<String> {
             let param_num: usize = sql[start..end].parse().unwrap_or(0);
             if param_num >= 1 && param_num <= params.len() {
                 #[allow(clippy::indexing_slicing)]
-                result.push_str(&value_to_sql_literal(&params[param_num - 1]));
+                push_literal(&mut result, &value_to_sql_literal(&params[param_num - 1]));
             } else {
                 // Unknown parameter — keep as-is
                 #[allow(clippy::indexing_slicing)]
