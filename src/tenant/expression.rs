@@ -3,11 +3,11 @@
 //! This module provides functionality to parse and evaluate Row-Level Security (RLS)
 //! policy expressions for multi-tenant data isolation.
 
+use crate::sql::pg_dialect::PgDialect;
 use crate::sql::{BinaryOperator, LogicalExpr};
 use crate::tenant::TenantContext;
 use crate::{Error, Result, Schema, Tuple, Value};
 use sqlparser::ast::{BinaryOperator as SqlBinaryOp, Expr, UnaryOperator as SqlUnaryOp};
-use sqlparser::dialect::PostgreSqlDialect;
 use std::sync::Arc;
 
 /// RLS expression evaluator
@@ -37,7 +37,7 @@ impl RLSExpressionEvaluator {
     /// A LogicalExpr that can be evaluated against tuples
     pub fn parse(&self, expr_str: &str) -> Result<LogicalExpr> {
         // Parse the expression using sqlparser
-        let dialect = PostgreSqlDialect {};
+        let dialect = PgDialect;
 
         // Wrap the expression in a SELECT to make it parseable
         let sql = format!("SELECT * FROM dummy WHERE {}", expr_str);

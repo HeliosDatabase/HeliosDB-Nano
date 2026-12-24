@@ -790,7 +790,7 @@ fn bind_bare_names(ctx: &mut ExecutionContext<'_>, sql: &str, column_first: bool
     if !names_something {
         return unchanged();
     }
-    let dialect = sqlparser::dialect::PostgreSqlDialect {};
+    let dialect = crate::sql::pg_dialect::PgDialect;
     let Ok(mut statements) = crate::sql::stmt_depth::parse_sql(&dialect, sql) else {
         // Not this parser's grammar: the engine reads it as written.
         return unchanged();

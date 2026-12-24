@@ -19,7 +19,6 @@ use dashmap::DashMap;
 use sqlparser::ast::{
     BinaryOperator as SqlBinaryOp, Expr, SelectItem, SetExpr, Statement, UnaryOperator as SqlUnaryOp, Value as SqlValue,
 };
-use sqlparser::dialect::PostgreSqlDialect;
 
 use super::ast::{PlExpr, ProceduralStatement};
 use super::runtime::{ExecutionContext, VariableScope};
@@ -331,7 +330,7 @@ impl LoopCompiler {
             return None;
         }
         let sql = format!("SELECT {text}");
-        let dialect = PostgreSqlDialect {};
+        let dialect = crate::sql::pg_dialect::PgDialect;
         let mut stmts = crate::sql::stmt_depth::parse_sql(&dialect, &sql).ok()?;
         let stmt = stmts.pop()?;
         if !stmts.is_empty() {

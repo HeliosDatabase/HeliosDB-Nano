@@ -306,7 +306,7 @@ fn parse(sql: &str) -> Result<MergeSyntax> {
     }
     body.push_str(sql.get(cursor..body_end).unwrap_or(""));
 
-    let dialect = sqlparser::dialect::PostgreSqlDialect {};
+    let dialect = crate::sql::pg_dialect::PgDialect;
     let mut statements = crate::sql::stmt_depth::parse_sql(&dialect, &body).map_err(|e| parse_error("MERGE", &e))?;
     let statement = match (statements.pop(), statements.is_empty()) {
         (Some(statement), true) => statement,

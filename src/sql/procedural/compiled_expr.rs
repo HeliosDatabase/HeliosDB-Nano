@@ -19,7 +19,6 @@ use sqlparser::ast::{
     FunctionArguments, GroupByExpr, SelectItem, SetExpr, Statement, Subscript, UnaryOperator as SqlUnaryOp,
     Value as SqlValue,
 };
-use sqlparser::dialect::PostgreSqlDialect;
 use std::cmp::Ordering;
 
 /// A compiled scalar PL/pgSQL expression ready for repeated evaluation.
@@ -144,7 +143,7 @@ impl CompiledPlExpr {
 
         let norm = crate::sql::pg_frontend::lexer_norm::normalize_pg_tokens(trimmed);
         let sql = format!("SELECT {norm}");
-        let dialect = PostgreSqlDialect {};
+        let dialect = crate::sql::pg_dialect::PgDialect;
         let mut statements = crate::sql::stmt_depth::parse_sql(&dialect, &sql).ok()?;
         let stmt = statements.pop()?;
         if !statements.is_empty() {

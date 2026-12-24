@@ -42706,12 +42706,10 @@ impl EmbeddedDatabase {
                 ))
             })
         } else {
-            // Treat as SQL expression - parse it
-            use sqlparser::dialect::PostgreSqlDialect;
-
+            // Treat as SQL expression - parse it.
             // Parse the expression by wrapping it in a SELECT WHERE clause
             let sql = format!("SELECT * FROM dummy WHERE {}", expression);
-            let dialect = PostgreSqlDialect {};
+            let dialect = sql::pg_dialect::PgDialect;
 
             let mut statements = sql::stmt_depth::parse_sql(&dialect, &sql).map_err(|e| {
                 Error::query_execution(format!(

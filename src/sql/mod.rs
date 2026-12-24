@@ -39,6 +39,7 @@ pub mod parser;
 pub mod partition; // Declarative partitioning: key, bounds, routing, hash, pruning
 pub mod partition_plan; // Scans of partitioned tables and partition pruning
 pub mod pg_compat_funcs; // PG 18 arrays, regex, formatting, math, GUC & temporal series
+pub(crate) mod pg_dialect; // The dialect statements are parsed with
 pub(crate) mod pg_format;
 pub mod planner;
 pub mod procedural;

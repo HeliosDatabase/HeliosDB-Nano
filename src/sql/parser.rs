@@ -1,13 +1,13 @@
 //! SQL parser using sqlparser-rs
 
+use super::pg_dialect::PgDialect;
 use crate::{ColumnStorageMode, Error, Result};
 use sqlparser::ast::Statement;
-use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser as SqlParser;
 
 /// SQL parser
 pub struct Parser {
-    dialect: PostgreSqlDialect,
+    dialect: PgDialect,
 }
 
 /// Placeholder injected in place of an OMITTED referenced-column list on a
@@ -94,9 +94,7 @@ pub(crate) struct CreateSchemaElementsSpec {
 impl Parser {
     /// Create a new parser
     pub fn new() -> Self {
-        Self {
-            dialect: PostgreSqlDialect {},
-        }
+        Self { dialect: PgDialect }
     }
 
     /// Normalize `FOR NO KEY UPDATE` -> `FOR UPDATE`, `FOR KEY SHARE` -> `FOR SHARE`,
@@ -2107,7 +2105,7 @@ impl Parser {
         {
             return Ok(None);
         }
-        let dialect = PostgreSqlDialect {};
+        let dialect = PgDialect;
         let mut parser = SqlParser::new(&dialect).try_with_sql(sql)?;
         if !parser.parse_keywords(&[Keyword::ALTER, Keyword::TABLE]) {
             return Ok(None);
@@ -6843,7 +6841,7 @@ mod tests {
                 // is rejected at a different offset in the rewritten text.
                 "DELETE FROM t RETURNING id FROM",
             ] {
-                let direct = SqlParser::parse_sql(&PostgreSqlDialect {}, sql)
+                let direct = SqlParser::parse_sql(&PgDialect, sql)
                     .expect_err("fixture must be unparseable")
                     .to_string();
                 let err = parser.parse(sql).unwrap_err().to_string();
@@ -6917,7 +6915,7 @@ mod tests {
             ] {
                 // The rewrite must be the reason it parses: sqlparser alone rejects it.
                 assert!(
-                    SqlParser::parse_sql(&PostgreSqlDialect {}, sql).is_err(),
+                    SqlParser::parse_sql(&PgDialect, sql).is_err(),
                     "fixture must need the rewrite: {sql}"
                 );
                 let stmt = parser
@@ -6965,7 +6963,7 @@ mod tests {
                 "ALTER TABLE c ADD FOREIGN KEY (p) REFERENCES par(id) ON DELETE SET NULL",
                 "CREATE TABLE c (p INT REFERENCES par)",
             ] {
-                assert!(SqlParser::parse_sql(&PostgreSqlDialect {}, sql).is_ok(), "{sql}");
+                assert!(SqlParser::parse_sql(&PgDialect, sql).is_ok(), "{sql}");
                 assert!(
                     Parser::rewrite_fk_default_referenced_columns(sql).is_none(),
                     "rewrite must decline `{sql}`"
@@ -7009,7 +7007,7 @@ mod tests {
                 "ALTER TABLE c ADD FOREIGN KEY (p) REFERENCES par ON DELETE",
                 "CREATE TABLE c (p INT, FOREIGN KEY (p) REFERENCES par, PRIMARY KEY)",
             ] {
-                let direct = SqlParser::parse_sql(&PostgreSqlDialect {}, sql)
+                let direct = SqlParser::parse_sql(&PgDialect, sql)
                     .expect_err("fixture must be unparseable")
                     .to_string();
                 let err = parser.parse(sql).unwrap_err().to_string();
