@@ -12,6 +12,8 @@ These requests now work, or are refused with an error that the client sees, and 
 - DynamoDB expressions with too many nested brackets or functions are refused with a `ValidationException`.
 - Values with long common beginnings in a text column with an index: any number of them can be stored, found and deleted.
 
+`EXPLAIN` of a statement that joins ten or more tables failed, because its estimate of the rows did not fit a number. It shows the plan now, and `EXPLAIN` of a statement that is too deep is refused with `54001` as well.
+
 The time to plan a query no longer doubles with each condition of a `WHERE a AND b AND c …`.
 
-Tests: `tests/advanced_sql_test.rs`, `tests/pagination_tests.rs`, `tests/fts_tests.rs`, `tests/pg18_wave3_types_jsonpath_icu.rs`, `tests/plpgsql5_constructs_and_exceptions.rs`, `tests/graphql_v1_e2e.rs`, `tests/dynamodb_http_e2e.rs`.
+Tests: `tests/advanced_sql_test.rs`, `tests/pagination_tests.rs`, `tests/fts_tests.rs`, `tests/cte_hardening_tests.rs`, `tests/explain_sql_test.rs`, `tests/pg18_wave3_types_jsonpath_icu.rs`, `tests/plpgsql5_constructs_and_exceptions.rs`, `tests/graphql_v1_e2e.rs`, `tests/dynamodb_http_e2e.rs`.

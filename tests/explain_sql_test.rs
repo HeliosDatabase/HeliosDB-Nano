@@ -127,3 +127,49 @@ fn test_explain_with_filter() {
         "Plan should contain filtering information"
     );
 }
+
+/// Run `work` with the stack that the threads of a server have.
+fn on_a_server_stack(work: impl FnOnce() + Send + 'static) {
+    let thread = std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn(work);
+    thread.unwrap().join().unwrap();
+}
+
+/// The estimate of a join is a tenth of the product of both sides. With ten
+/// relations it no longer fits a machine word, and EXPLAIN failed.
+#[test]
+fn test_explain_join_of_many_relations() {
+    on_a_server_stack(|| {
+        let db = EmbeddedDatabase::new_in_memory().unwrap();
+        db.execute("CREATE TABLE users (id INT4, name TEXT)").unwrap();
+        let relations: Vec<String> = (0..12).map(|number| format!("users AS u{number}")).collect();
+        let sql = format!("EXPLAIN SELECT count(*) FROM {}", relations.join(", "));
+        let plan = db.query(&sql, &[]).unwrap();
+        let joins = plan
+            .iter()
+            .filter(|row| matches!(&row.values[0], heliosdb_nano::Value::String(line) if line.contains("→") && line.contains("Join")))
+            .count();
+        assert_eq!(joins, 11, "{plan:?}");
+    });
+}
+
+/// EXPLAIN of a deep statement shows it or refuses it (54001), in every format,
+/// and the next statement is answered.
+#[test]
+fn test_explain_of_a_deep_statement() {
+    on_a_server_stack(|| {
+        let db = EmbeddedDatabase::new_in_memory().unwrap();
+        for count in [100, 1_000, 10_000] {
+            let deep = format!("SELECT 1{}", " EXCEPT SELECT 2".repeat(count));
+            for format in ["TEXT", "JSON", "YAML"] {
+                match db.query(&format!("EXPLAIN (FORMAT {format}) {deep}"), &[]) {
+                    Ok(plan) => assert!(!plan.is_empty(), "{format} {count}"),
+                    Err(error) => {
+                        assert!(count > 100, "{format} {count}: {error}");
+                        assert_eq!(error.raised_sqlstate(), Some("54001"), "{format} {count}: {error}");
+                    }
+                }
+            }
+        }
+        assert_eq!(db.query("SELECT 1", &[]).unwrap().len(), 1);
+    });
+}

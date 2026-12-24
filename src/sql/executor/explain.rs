@@ -128,6 +128,8 @@ pub(super) fn handle_explain(
 /// R4.4: walk the logical plan and the rendered `PlanNode` tree in lockstep,
 /// rewriting nodes whose predicate qualifies for the index range scan fast
 /// path (`scan::indexed_range_lookup`) so EXPLAIN surfaces it.
+///
+/// Only for display: below what the stack has room for, nodes stay as they are.
 fn annotate_index_range_scans(executor: &Executor, plan: &LogicalPlan, node: &mut crate::sql::explain::PlanNode) {
     use crate::sql::explain::PlanNode;
 
@@ -162,6 +164,10 @@ fn annotate_index_range_scans(executor: &Executor, plan: &LogicalPlan, node: &mu
         node.node_type = "IndexInListProbe".to_string();
         node.operation = format!("Index IN Probe ({n} values) using {index_name} on {table_name}");
         node.details.insert("index".to_string(), index_name.to_string());
+    }
+
+    if crate::stack_guard::check().is_err() {
+        return;
     }
 
     let common_gates_pass = |table_name: &str| -> Option<&crate::storage::StorageEngine> {
