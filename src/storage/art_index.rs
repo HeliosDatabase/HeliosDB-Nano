@@ -2920,7 +2920,7 @@ impl Iterator for ArtIterator<'_> {
                 }
                 ArtNode::Node4(n) => {
                     let mut node_key = key_prefix.clone();
-                    node_key.extend_from_slice(n.header.get_prefix());
+                    AdaptiveRadixTree::extend_full_node_prefix(node, &mut node_key);
 
                     if let Some(&value) = n.header.values.first() {
                         if n.header.values.len() == 1 {
@@ -2948,7 +2948,7 @@ impl Iterator for ArtIterator<'_> {
                 }
                 ArtNode::Node16(n) => {
                     let mut node_key = key_prefix.clone();
-                    node_key.extend_from_slice(n.header.get_prefix());
+                    AdaptiveRadixTree::extend_full_node_prefix(node, &mut node_key);
 
                     for &v in &n.header.values {
                         self.pending_values.push_back((node_key.clone(), v));
@@ -2970,7 +2970,7 @@ impl Iterator for ArtIterator<'_> {
                 }
                 ArtNode::Node48(n) => {
                     let mut node_key = key_prefix.clone();
-                    node_key.extend_from_slice(n.header.get_prefix());
+                    AdaptiveRadixTree::extend_full_node_prefix(node, &mut node_key);
 
                     for &v in &n.header.values {
                         self.pending_values.push_back((node_key.clone(), v));
@@ -2989,7 +2989,7 @@ impl Iterator for ArtIterator<'_> {
                 }
                 ArtNode::Node256(n) => {
                     let mut node_key = key_prefix.clone();
-                    node_key.extend_from_slice(n.header.get_prefix());
+                    AdaptiveRadixTree::extend_full_node_prefix(node, &mut node_key);
 
                     for &v in &n.header.values {
                         self.pending_values.push_back((node_key.clone(), v));
@@ -3540,6 +3540,109 @@ mod tests {
         }
         assert!(tree.root.is_none());
         assert_node_statistics(&tree);
+    }
+
+    /// Insert, get, remove and every way to go over the keys, against an ordered map:
+    /// keys from two letters behind a few long beginnings, so that most of them
+    /// continue others and long runs are shared, and nodes of every size.
+    #[test]
+    fn prefix_heavy_keys_match_an_ordered_map_in_every_operation() {
+        const BEGINNINGS: [&[u8]; 4] = [
+            b"",
+            b"https://example.org/catalogue/",
+            b"https://example.org/catalogue/items/2026/",
+            b"\0\0\0\0\0\0\0\0\0\0\0\0",
+        ];
+        for (seed, index_type) in [
+            (0x9E37_79B9_7F4A_7C15_u64, ArtIndexType::PrimaryKey),
+            (0xD1B5_4A32_D192_ED03_u64, ArtIndexType::Unique),
+            (0x94D0_49BB_1331_11EB_u64, ArtIndexType::Manual),
+        ] {
+            let mut state = seed;
+            let mut next = |below: usize| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                (state % below as u64) as usize
+            };
+            let mut tree = AdaptiveRadixTree::new("idx", "t", vec!["k".to_string()], index_type);
+            let mut expected: std::collections::BTreeMap<Vec<u8>, RowId> = std::collections::BTreeMap::new();
+            for step in 0..12_000usize {
+                // Grow for a while, then shrink, so that nodes change in both directions.
+                let grow = (step / 2_000) % 2 == 0;
+                let mut key = BEGINNINGS[next(BEGINNINGS.len())].to_vec();
+                if next(4) == 0 {
+                    // One of many children of the same node.
+                    key.push(next(256) as u8);
+                }
+                for _ in 0..next(12) {
+                    key.push(b"ab"[next(2)]);
+                }
+                // Mostly a key that is there, when one is to be removed.
+                if !grow && next(4) != 0 {
+                    if let Some((there, _)) = expected.range(key.clone()..).next() {
+                        key = there.clone();
+                    }
+                }
+                if key.is_empty() && index_type == ArtIndexType::PrimaryKey {
+                    key.push(b'a');
+                }
+                let row_id = step as RowId + 1;
+                let inserts_of_ten = if grow { 8 } else { 2 };
+                if next(10) < inserts_of_ten {
+                    if expected.contains_key(&key) {
+                        if index_type != ArtIndexType::Manual {
+                            assert!(
+                                matches!(tree.insert(&key, row_id), Err(ArtIndexError::DuplicateKey(_))),
+                                "step {step}"
+                            );
+                        }
+                    } else {
+                        tree.insert(&key, row_id).unwrap();
+                        expected.insert(key.clone(), row_id);
+                    }
+                } else if next(2) == 0 {
+                    assert_eq!(tree.remove(&key).unwrap(), expected.remove(&key), "step {step}");
+                } else {
+                    let there = expected.get(&key).copied();
+                    assert!(!tree.remove_value(&key, RowId::MAX).unwrap(), "step {step}");
+                    assert_eq!(
+                        tree.remove_value(&key, there.unwrap_or(row_id)).unwrap(),
+                        there.is_some(),
+                        "step {step}"
+                    );
+                    expected.remove(&key);
+                }
+                assert_eq!(tree.get(&key), expected.get(&key).copied(), "step {step}");
+                assert_eq!(tree.len(), expected.len() as u64, "step {step}");
+
+                if step % 250 == 249 {
+                    assert_node_statistics(&tree);
+                    let all: Vec<(Vec<u8>, RowId)> = expected.iter().map(|(key, id)| (key.clone(), *id)).collect();
+                    assert_eq!(tree.iter().collect::<Vec<_>>(), all, "step {step}");
+                    assert_eq!(tree.range_scan(None, None, None), all, "step {step}");
+                    let mut ids: Vec<RowId> = all.iter().map(|(_, id)| *id).collect();
+                    assert_eq!(tree.range_scan_row_ids(None, None, true, None), ids, "step {step}");
+                    ids.reverse();
+                    assert_eq!(tree.range_scan_row_ids(None, None, false, None), ids, "step {step}");
+                    let from = BEGINNINGS[2];
+                    let to = key.as_slice().max(from);
+                    let part: Vec<(Vec<u8>, RowId)> = expected
+                        .range(from.to_vec()..to.to_vec())
+                        .map(|(key, id)| (key.clone(), *id))
+                        .collect();
+                    assert_eq!(tree.range(from, to).collect::<Vec<_>>(), part, "step {step}");
+                    for (key, id) in &expected {
+                        assert_eq!(tree.get(key), Some(*id), "step {step}: {key:?}");
+                    }
+                }
+            }
+            for (key, id) in std::mem::take(&mut expected) {
+                assert_eq!(tree.remove(&key).unwrap(), Some(id), "{key:?}");
+            }
+            assert!(tree.root.is_none());
+            assert_node_statistics(&tree);
+        }
     }
 
     #[test]

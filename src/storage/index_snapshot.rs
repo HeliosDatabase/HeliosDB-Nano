@@ -99,7 +99,11 @@ pub const INDEX_SNAPSHOT_FORMAT_VERSION: u32 = 1;
 ///     the table's indexes are rebuilt from rows once.
 /// v4: order-preserving, scale-normalized `NUMERIC` key encoding (`6 == 6.00`,
 ///     `-0.00 == 0`, signed base-10 exponent + digit mantissa).
-pub const ART_KEY_ENCODING_VERSION: u32 = 4;
+/// v5: the v4 encoding, bumped in 5.5.1 to retire v4 snapshots. The key of an entry
+///     that other keys continue after more than ten shared bytes was written cut
+///     short, so the index lost that value at the next open; the indexes are rebuilt
+///     from rows once.
+pub const ART_KEY_ENCODING_VERSION: u32 = 5;
 
 /// RocksDB key prefixes for snapshot blobs and their validity markers.
 pub const ART_SNAPSHOT_PREFIX: &str = "idxsnap:";
