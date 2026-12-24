@@ -11784,7 +11784,7 @@ impl Planner<'_> {
         Ok(LogicalPlan::PgUtilityDdl(pg_plan))
     }
 
-    fn parse_scalar_expr_sql(&self, expr_sql: &str) -> Result<LogicalExpr> {
+    pub(crate) fn parse_scalar_expr_sql(&self, expr_sql: &str) -> Result<LogicalExpr> {
         let probe = format!("SELECT {expr_sql}");
         let stmt = super::Parser::new().parse_one(&probe)?;
         let Statement::Query(query) = stmt else {

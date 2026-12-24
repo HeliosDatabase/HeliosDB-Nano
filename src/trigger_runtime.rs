@@ -1780,6 +1780,7 @@ impl EmbeddedDatabase {
             Ok(records) => {
                 for (table, trigger, info) in records {
                     if matches!(registry.get_trigger(&table, &trigger), Ok(Some(_))) {
+                        self.reread_when_condition(&table, &trigger, &info);
                         registry.register_exec(&table, &trigger, info);
                     }
                 }
@@ -1821,6 +1822,36 @@ impl EmbeddedDatabase {
                 legacy.len(),
                 list.join("; ")
             );
+        }
+    }
+
+    /// A trigger's definition holds its `WHEN` condition as it was understood
+    /// when the trigger was created. Versions before 5.5.1 read
+    /// `a IS DISTINCT FROM b AND c` as `a IS DISTINCT FROM (b AND c)`: such a
+    /// condition is read again from its text. The stored definition stays.
+    fn reread_when_condition(&self, table: &str, name: &str, info: &TriggerExecInfo) {
+        let Some(text) = info
+            .when_source
+            .as_deref()
+            .filter(|text| crate::sql::pg_dialect::reads_anew(text))
+        else {
+            return;
+        };
+        let registry = &self.trigger_registry;
+        if !matches!(registry.get_trigger(table, name), Ok(Some(definition)) if definition.when_condition.is_some()) {
+            return;
+        }
+        let catalog = self.storage.catalog();
+        let condition = crate::sql::Planner::with_catalog(&catalog).parse_scalar_expr_sql(text);
+        match condition {
+            Ok(condition) => registry.set_when_condition(table, name, condition),
+            Err(e) => tracing::warn!(
+                "the WHEN condition of trigger '{}' on '{}' could not be read again ({}): IS DISTINCT FROM in it \
+                 still takes in the AND or OR that follows. Drop the trigger and create it again",
+                name,
+                table,
+                e
+            ),
         }
     }
 
@@ -2121,7 +2152,10 @@ impl EmbeddedDatabase {
             return;
         }
         match self.storage.catalog().load_trigger_exec(table, name) {
-            Ok(Some(info)) => registry.register_exec(table, name, info),
+            Ok(Some(info)) => {
+                self.reread_when_condition(table, name, &info);
+                registry.register_exec(table, name, info);
+            }
             Ok(None) => registry.drop_exec(table, name),
             Err(e) => {
                 tracing::warn!(
@@ -2402,6 +2436,41 @@ mod tests {
         assert_eq!(db.query("SELECT * FROM old_log", &[]).unwrap().len(), 1);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A trigger created before `IS DISTINCT FROM` ended at `AND` holds the
+    /// condition as it was read then; an open reads it again from its text.
+    #[test]
+    fn a_stored_when_condition_with_is_distinct_from_is_read_again() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let logged = |db: &EmbeddedDatabase| db.query("SELECT id FROM seen", &[]).unwrap().len();
+        {
+            let db = EmbeddedDatabase::new(dir.path()).unwrap();
+            for sql in [
+                "CREATE TABLE acct (id INT PRIMARY KEY, tenant INT, active BOOLEAN, note TEXT)",
+                "CREATE TABLE seen (id INT)",
+                "INSERT INTO acct VALUES (1, 1, true, ''), (2, 2, true, '')",
+                "CREATE FUNCTION log_seen() RETURNS TRIGGER LANGUAGE plpgsql AS \
+                 $$ BEGIN INSERT INTO seen VALUES (NEW.id); RETURN NEW; END $$",
+                "CREATE TRIGGER acct_active AFTER UPDATE ON acct FOR EACH ROW \
+                 WHEN (OLD.active IS DISTINCT FROM NEW.active AND NEW.tenant = 1) EXECUTE FUNCTION log_seen()",
+            ] {
+                db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            }
+            // What 5.5.0 stored for it.
+            let catalog = db.storage.catalog();
+            let mut definition = db.trigger_registry.get_trigger("acct", "acct_active").unwrap().unwrap();
+            let misread = crate::sql::Planner::with_catalog(&catalog)
+                .parse_scalar_expr_sql("OLD.active IS DISTINCT FROM (NEW.active AND NEW.tenant = 1)")
+                .unwrap();
+            definition.when_condition = Some(Box::new(misread));
+            catalog.save_trigger(&definition).unwrap();
+        }
+        let db = EmbeddedDatabase::new(dir.path()).unwrap();
+        db.execute("UPDATE acct SET note = 'x' WHERE id = 2").unwrap();
+        assert_eq!(logged(&db), 0, "active is the same and the tenant is another");
+        db.execute("UPDATE acct SET active = false").unwrap();
+        assert_eq!(logged(&db), 1, "tenant 1 only");
     }
 
     #[test]

@@ -79,6 +79,10 @@ pub struct IndexForm {
     /// or predicate raised): the tree has no entry for that row, so it no
     /// longer holds every row it should and no query reads through it.
     incomplete: AtomicBool,
+    /// Its text means something else than it did to versions before 5.5.1
+    /// (`crate::sql::pg_dialect::reads_anew`), so entries one of them wrote may
+    /// not be the entries this form gives.
+    reads_anew: bool,
 }
 
 /// What a durable index definition asks for, read from its options.
@@ -371,8 +375,22 @@ impl IndexDefinitionText {
 
 /// Parse one SQL expression.
 fn parse_expr(sql: &str) -> Result<sqlparser::ast::Expr> {
-    let dialect = crate::sql::pg_dialect::PgDialect;
-    let mut parser = crate::sql::stmt_depth::parser(&dialect, sql)
+    in_either_dialect(|dialect| parse_expr_in(dialect, sql))
+}
+
+/// Read a definition's text. A stored one can hold what only the library's
+/// dialect accepts (`a IS DISTINCT FROM b IS NULL`): it keeps the meaning it was
+/// created with, and its database opens. A new one was parsed as a statement
+/// before it gets here.
+fn in_either_dialect<T>(parse: impl Fn(&dyn sqlparser::dialect::Dialect) -> Result<T>) -> Result<T> {
+    parse(&crate::sql::pg_dialect::PgDialect).or_else(|error| {
+        let library = sqlparser::dialect::PostgreSqlDialect {};
+        parse(&library).map_err(|_| error)
+    })
+}
+
+fn parse_expr_in(dialect: &dyn sqlparser::dialect::Dialect, sql: &str) -> Result<sqlparser::ast::Expr> {
+    let mut parser = crate::sql::stmt_depth::parser(dialect, sql)
         .map_err(|e| Error::query_execution(format!("index expression '{sql}' does not parse: {e}")))?;
     let mut expr = parser
         .parse_expr()
@@ -388,8 +406,11 @@ fn parse_expr(sql: &str) -> Result<sqlparser::ast::Expr> {
 
 /// Parse a comma-separated key list (`lower(email), (a + b), c`).
 fn parse_key_list(sql: &str) -> Result<Vec<sqlparser::ast::Expr>> {
-    let dialect = crate::sql::pg_dialect::PgDialect;
-    let mut parser = crate::sql::stmt_depth::parser(&dialect, sql)
+    in_either_dialect(|dialect| parse_key_list_in(dialect, sql))
+}
+
+fn parse_key_list_in(dialect: &dyn sqlparser::dialect::Dialect, sql: &str) -> Result<Vec<sqlparser::ast::Expr>> {
+    let mut parser = crate::sql::stmt_depth::parser(dialect, sql)
         .map_err(|e| Error::query_execution(format!("index key '{sql}' does not parse: {e}")))?;
     let mut exprs = parser
         .parse_comma_separated(|parser| parser.parse_expr())
@@ -845,6 +866,11 @@ impl IndexForm {
             referenced,
             schema: Arc::new(Schema::new(columns)),
             incomplete: AtomicBool::new(false),
+            reads_anew: shape
+                .predicate
+                .iter()
+                .chain(shape.parts.iter().filter(|_| shape.expression))
+                .any(|sql| crate::sql::pg_dialect::reads_anew(sql)),
         })
     }
 
@@ -958,6 +984,24 @@ impl IndexForm {
     /// should hold? A reader then never takes this index.
     pub fn is_incomplete(&self) -> bool {
         self.incomplete.load(Ordering::Relaxed)
+    }
+
+    /// Must the index be filled from the table's rows? What its expression
+    /// parts hold is learned by computing them, and a snapshot that an earlier
+    /// version wrote may hold the rows of another condition.
+    pub(crate) fn needs_rows(&self) -> bool {
+        self.has_expression_part() || self.reads_anew
+    }
+
+    /// Two stored rows have the same key in a UNIQUE index, so the tree lacks
+    /// one of them. An earlier version, which understood the condition
+    /// differently, could accept both: the index is then not read. Returns
+    /// whether that can be the reason.
+    pub(crate) fn note_duplicate_rows(&self) -> bool {
+        if self.reads_anew {
+            self.incomplete.store(true, Ordering::Relaxed);
+        }
+        self.reads_anew
     }
 
     /// The index was filled with keys this form did not compute (a snapshot):

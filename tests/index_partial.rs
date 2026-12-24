@@ -791,3 +791,43 @@ async fn over_the_postgresql_wire() {
     );
     server.abort();
 }
+
+/// A UNIQUE index of an earlier version whose condition that version read
+/// differently (`a IS DISTINCT FROM b AND c`) can have accepted rows that
+/// repeat a key. The database opens, as a primary and from a sealed image, and
+/// every row is found.
+#[test]
+fn rows_an_earlier_reading_of_the_condition_accepted_stay_visible() {
+    const LIVE: &str = "removed IS DISTINCT FROM true AND live";
+    let dir = tempfile::TempDir::new().unwrap();
+    let mut config = heliosdb_nano::Config::default();
+    config.storage.path = Some(dir.path().to_path_buf());
+    config.storage.memory_only = false;
+    {
+        let db = EmbeddedDatabase::with_config(config.clone()).unwrap();
+        db.execute("CREATE TABLE people (id INT PRIMARY KEY, email TEXT, removed BOOLEAN, live BOOLEAN)")
+            .unwrap();
+        db.execute(&format!(
+            "CREATE UNIQUE INDEX people_live ON people (email) WHERE {LIVE}"
+        ))
+        .unwrap();
+        let catalog = db.storage.catalog();
+        let definition = catalog.get_index_definition("people_live").unwrap().unwrap();
+        db.execute("DROP INDEX people_live").unwrap();
+        db.execute("INSERT INTO people VALUES (1, 'a@x.io', false, true), (2, 'a@x.io', NULL, true)")
+            .unwrap();
+        catalog.save_index_definition("people_live", &definition).unwrap();
+    }
+    let query = format!("SELECT id FROM people WHERE email = 'a@x.io' AND {LIVE}");
+    {
+        let hydrated = EmbeddedDatabase::open_physical_snapshot(config.clone())
+            .unwrap_or_else(|e| panic!("hydrating the snapshot: {e}"));
+        for params in FAMILIES {
+            assert_eq!(id_set(&hydrated.database, &query, params), vec![1, 2]);
+        }
+    }
+    let db = EmbeddedDatabase::with_config(config).unwrap();
+    for params in FAMILIES {
+        assert_eq!(id_set(&db, &query, params), vec![1, 2]);
+    }
+}

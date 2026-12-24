@@ -134,6 +134,22 @@ impl Dialect for PgDialect {
     }
 }
 
+/// Does `sql`, one expression or a list of them, mean something else to
+/// [`PgDialect`] than to the library's dialect? A text that an earlier version
+/// stored was read with the latter, and so was everything made from it.
+pub(crate) fn reads_anew(sql: &str) -> bool {
+    let mentioned = sql
+        .as_bytes()
+        .windows(8)
+        .any(|word| word.eq_ignore_ascii_case(b"DISTINCT"));
+    mentioned && expressions(&PG, sql) != expressions(&PgDialect, sql)
+}
+
+fn expressions(dialect: &dyn Dialect, sql: &str) -> Option<Vec<Expr>> {
+    let mut parser = Parser::new(dialect).try_with_sql(sql).ok()?;
+    parser.parse_comma_separated(|parser| parser.parse_expr()).ok()
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
@@ -174,6 +190,21 @@ mod tests {
         }
         assert!(condition("a IS DISTINCT FROM b IS NULL").is_err());
         assert!(condition("a IS NULL AND b IS NOT NULL").is_ok());
+    }
+
+    #[test]
+    fn a_text_that_changed_its_meaning_is_told_apart() {
+        assert!(reads_anew("OLD.a IS DISTINCT FROM NEW.a AND NEW.b = 1"));
+        assert!(reads_anew("lower(c), (a IS NOT DISTINCT FROM b OR c = '')"));
+        for same in [
+            "a IS DISTINCT FROM b",
+            "b = 1 AND a IS DISTINCT FROM b",
+            "a IS DISTINCT FROM (b AND c)",
+            "(a IS DISTINCT FROM b) AND c",
+            "deleted_at IS NULL",
+        ] {
+            assert!(!reads_anew(same), "{same}");
+        }
     }
 
     /// The operators of the test conditions, without the parentheses.

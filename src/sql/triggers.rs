@@ -427,6 +427,16 @@ impl TriggerRegistry {
         self.changed();
     }
 
+    /// Replace the `WHEN` condition of a registered trigger.
+    pub(crate) fn set_when_condition(&self, table_name: &str, trigger_name: &str, condition: LogicalExpr) {
+        if let Ok(mut triggers) = self.triggers.write() {
+            if let Some(definition) = triggers.get_mut(&(table_name.to_string(), trigger_name.to_string())) {
+                definition.when_condition = Some(Box::new(condition));
+            }
+        }
+        self.changed();
+    }
+
     /// Forget what a trigger runs (DROP TRIGGER).
     pub fn drop_exec(&self, table_name: &str, trigger_name: &str) {
         if let Ok(mut guard) = self.exec_info.write() {

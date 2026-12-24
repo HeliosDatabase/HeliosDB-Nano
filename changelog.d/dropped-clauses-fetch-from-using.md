@@ -6,6 +6,9 @@
   with `OFFSET`, with a parameter as the count and with `FOR UPDATE`.
   `WITH TIES` and `PERCENT` are not supported and are refused (`0A000`), and
   `LIMIT` together with `FETCH FIRST` is a syntax error, as in PostgreSQL.
+  A materialized view that an earlier version created with `FETCH FIRST` still
+  holds every row, and `REFRESH` does not change that: drop it and create it
+  again.
 - **`UPDATE … FROM` and `DELETE … USING` are refused instead of changing the
   wrong rows.** The other table was read and then ignored, so its columns were
   looked up in the row being changed. These statements now fail with `0A000`,
