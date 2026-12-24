@@ -774,10 +774,16 @@ fn a_restarted_numbering_survives_a_reopen_and_a_rename() {
         db.execute("ALTER TABLE ri RENAME TO renamed").unwrap();
         db.execute("INSERT INTO renamed (v) VALUES ('w')").unwrap();
         assert_eq!(column(&db, "SELECT id FROM renamed ORDER BY id"), vec![1, 2, 3, 4]);
+        // The restart went along: a new table of the old name counts its own rows.
+        db.execute("CREATE TABLE ri (id SERIAL PRIMARY KEY, v TEXT)").unwrap();
+        db.execute("INSERT INTO ri (v) VALUES ('n1')").unwrap();
+        assert_eq!(keys(&db), vec![1]);
     }
     let db = EmbeddedDatabase::new(dir.path()).unwrap();
     db.execute("INSERT INTO renamed (v) VALUES ('v')").unwrap();
     assert_eq!(column(&db, "SELECT id FROM renamed ORDER BY id"), vec![1, 2, 3, 4, 5]);
+    db.execute("INSERT INTO ri (v) VALUES ('n2')").unwrap();
+    assert_eq!(keys(&db), vec![1, 2]);
 }
 
 /// A sequence that a default draws from starts over with the transaction as well.
