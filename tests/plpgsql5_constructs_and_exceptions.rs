@@ -596,7 +596,7 @@ async fn plpgsql_wire_exceptions_savepoints_and_strict_sqlstates() {
 /// running thread can go down is refused, and the next statement is answered.
 #[test]
 fn plpgsql_blocks_nested_deeper_than_the_stack_are_refused() {
-    let thread = std::thread::Builder::new().stack_size(2 * 1024 * 1024).spawn(|| {
+    let thread = std::thread::Builder::new().stack_size(4 * 1024 * 1024).spawn(|| {
         let d = db();
         for (kind, open, close) in [
             ("if", "IF true THEN ", "END IF; "),

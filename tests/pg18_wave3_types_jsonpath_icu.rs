@@ -294,7 +294,7 @@ fn wave3_jsonpath_rfc9535_subqueries_and_icu_collations() {
 /// PostgreSQL 18, and one of a usual length works.
 #[test]
 fn a_path_deeper_than_the_stack_is_refused() {
-    let thread = std::thread::Builder::new().stack_size(2 * 1024 * 1024).spawn(|| {
+    let thread = std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn(|| {
         let db = EmbeddedDatabase::new_in_memory().unwrap();
         let exists = |path: String| {
             db.query(&format!("SELECT jsonb_path_exists('{{\"a\":1}}', '{path}')"), &[])

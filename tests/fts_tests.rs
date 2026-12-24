@@ -185,7 +185,7 @@ fn a_query_of_thousands_of_words_matches() -> Result<()> {
 /// A query that nests too deep is refused with an error, and the next one works.
 #[test]
 fn a_query_nested_too_deep_is_refused() {
-    let thread = std::thread::Builder::new().stack_size(2 * 1024 * 1024).spawn(|| {
+    let thread = std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn(|| {
         let db = EmbeddedDatabase::new_in_memory().unwrap();
         for query in [
             format!("{}word{}", "(".repeat(100_000), ")".repeat(100_000)),

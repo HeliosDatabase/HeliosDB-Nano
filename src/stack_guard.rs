@@ -14,8 +14,12 @@ use std::cell::Cell;
 pub const STATEMENT_THREAD_STACK: usize = 16 * 1024 * 1024;
 
 /// What [`check`] leaves for the function that asks and all it calls before the
-/// next check.
+/// next check. A debug build needs far more for the same calls, so it leaves more
+/// where there is more: a quarter of what a stack has above the usual 2 MiB, up
+/// to [`MOST_RESERVED`].
 const RESERVE: usize = 256 * 1024;
+const USUAL_STACK: usize = 2 * 1024 * 1024;
+const MOST_RESERVED: usize = 2 * 1024 * 1024;
 
 /// What [`remaining_or_assumed`] answers where the platform does not say: less
 /// than the smallest default stack leaves (1 MiB on Windows, 2 MiB for a thread).
@@ -26,26 +30,41 @@ const NOT_ASKED: usize = 0;
 const UNKNOWN: usize = 1;
 
 thread_local! {
-    /// Lowest address of this thread's stack, which grows downwards.
-    static LOWEST: Cell<usize> = const { Cell::new(NOT_ASKED) };
+    /// Lowest address of this thread's stack, which grows downwards, and what
+    /// `check` leaves of it.
+    static LOWEST: Cell<(usize, usize)> = const { Cell::new((NOT_ASKED, RESERVE)) };
+}
+
+fn reserve_of(size: usize) -> usize {
+    if !cfg!(debug_assertions) {
+        return RESERVE;
+    }
+    (RESERVE + size.saturating_sub(USUAL_STACK) / 4).min(MOST_RESERVED)
 }
 
 /// Bytes left on the stack of the running thread, where the platform says.
 pub fn remaining() -> Option<usize> {
-    let lowest = LOWEST
+    remaining_and_reserve().map(|(left, _)| left)
+}
+
+fn remaining_and_reserve() -> Option<(usize, usize)> {
+    let (lowest, reserve) = LOWEST
         .try_with(|cell| {
-            if cell.get() == NOT_ASKED {
-                cell.set(lowest_address().unwrap_or(UNKNOWN));
+            if cell.get().0 == NOT_ASKED {
+                cell.set(match stack_of_thread() {
+                    Some((lowest, size)) => (lowest, reserve_of(size)),
+                    None => (UNKNOWN, RESERVE),
+                });
             }
             cell.get()
         })
-        .unwrap_or(UNKNOWN);
+        .unwrap_or((UNKNOWN, RESERVE));
     if lowest == UNKNOWN {
         return None;
     }
     let marker = 0u8;
     let here = std::ptr::from_ref(std::hint::black_box(&marker)) as usize;
-    here.checked_sub(lowest)
+    here.checked_sub(lowest).map(|left| (left, reserve))
 }
 
 /// [`remaining`], or a careful guess.
@@ -56,8 +75,8 @@ pub fn remaining_or_assumed() -> usize {
 /// `54001` when the running thread has too little stack left to go deeper.
 #[inline]
 pub fn check() -> Result<()> {
-    match remaining() {
-        Some(left) if left < RESERVE => Err(too_deep()),
+    match remaining_and_reserve() {
+        Some((left, reserve)) if left < reserve => Err(too_deep()),
         _ => Ok(()),
     }
 }
@@ -69,8 +88,9 @@ pub fn too_deep() -> Error {
     Error::sql_state("54001", "stack depth limit exceeded")
 }
 
+/// The lowest address of the running thread's stack, and its size.
 #[cfg(target_os = "linux")]
-fn lowest_address() -> Option<usize> {
+fn stack_of_thread() -> Option<(usize, usize)> {
     // musl answers for the main thread with what is mapped so far, not with how
     // far that stack can grow.
     if cfg!(target_env = "musl") && std::thread::current().name() == Some("main") {
@@ -89,11 +109,11 @@ fn lowest_address() -> Option<usize> {
         libc::pthread_attr_destroy(attributes.as_mut_ptr());
         answered
     };
-    (answered && size > 0 && !lowest.is_null()).then_some(lowest as usize)
+    (answered && size > 0 && !lowest.is_null()).then_some((lowest as usize, size))
 }
 
 #[cfg(target_os = "macos")]
-fn lowest_address() -> Option<usize> {
+fn stack_of_thread() -> Option<(usize, usize)> {
     // SAFETY: both calls only read the attributes of the calling thread.
     let (highest, size) = unsafe {
         let thread = libc::pthread_self();
@@ -106,11 +126,11 @@ fn lowest_address() -> Option<usize> {
     if size < 1024 * 1024 {
         return None;
     }
-    highest.checked_sub(size)
+    highest.checked_sub(size).map(|lowest| (lowest, size))
 }
 
 #[cfg(windows)]
-fn lowest_address() -> Option<usize> {
+fn stack_of_thread() -> Option<(usize, usize)> {
     #[link(name = "kernel32")]
     extern "system" {
         fn GetCurrentThreadStackLimits(low: *mut usize, high: *mut usize);
@@ -119,11 +139,11 @@ fn lowest_address() -> Option<usize> {
     let mut high = 0usize;
     // SAFETY: the call writes the limits of the calling thread's stack to the two locals.
     unsafe { GetCurrentThreadStackLimits(&raw mut low, &raw mut high) };
-    (low != 0 && low < high).then_some(low)
+    (low != 0 && low < high).then(|| (low, high - low))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-fn lowest_address() -> Option<usize> {
+fn stack_of_thread() -> Option<(usize, usize)> {
     None
 }
 
@@ -166,6 +186,21 @@ mod tests {
             levels()
         } else {
             0
+        }
+    }
+
+    #[test]
+    fn a_debug_build_keeps_more_of_a_larger_stack_in_reserve() {
+        const KIB: usize = 1024;
+        for (size, reserve) in [
+            (1024, 256),
+            (2048, 256),
+            (4096, 768),
+            (16 * 1024, 2048),
+            (64 * 1024, 2048),
+        ] {
+            let reserve = if cfg!(debug_assertions) { reserve } else { 256 };
+            assert_eq!(reserve_of(size * KIB), reserve * KIB, "{size} KiB");
         }
     }
 

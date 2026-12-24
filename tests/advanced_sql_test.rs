@@ -210,8 +210,15 @@ fn test_empty_group_by() -> Result<()> {
 // Generated statements have thousands of conditions, set operations or rows.
 // They must work, and a statement that is too deep for the thread that runs it
 // is refused with 54001, as in PostgreSQL.
+//
+// A debug build needs several times the stack of a release build for the same
+// statement. What must work therefore runs on the stack of a server's threads,
+// far below what it holds, and what must be refused is far above.
 
 const MIB: usize = 1024 * 1024;
+
+/// The stack of the threads that run the statements of a server.
+const SERVER_STACK: usize = 16 * MIB;
 
 /// Run `work` on a thread with a stack of this many bytes: the stack of the test
 /// runner's threads decides nothing here.
@@ -240,40 +247,43 @@ fn one_bigint(db: &EmbeddedDatabase, sql: &str) -> i64 {
 
 #[test]
 fn thousands_of_conditions_work_in_every_statement() {
-    for (stack, count) in [(2 * MIB, 1_500), (16 * MIB, 5_000)] {
-        on_a_stack_of(stack, move || {
-            let db = hundred_rows();
-            let any: Vec<String> = (1..=count).map(|id| format!("id = {id}")).collect();
-            let any = any.join(" OR ");
-            let all: Vec<String> = (1..=count).map(|id| format!("id <> {}", id + 100)).collect();
-            let all = all.join(" AND ");
+    on_a_stack_of(SERVER_STACK, || {
+        let count = 5_000;
+        let db = hundred_rows();
+        let any: Vec<String> = (1..=count).map(|id| format!("id = {id}")).collect();
+        let any = any.join(" OR ");
+        let all: Vec<String> = (1..=count).map(|id| format!("id <> {}", id + 100)).collect();
+        let all = all.join(" AND ");
 
-            assert_eq!(one_bigint(&db, &format!("SELECT count(*) FROM n WHERE {any}")), 100);
-            assert_eq!(one_bigint(&db, &format!("SELECT count(*) FROM n WHERE {all}")), 100);
-            let rows = db
-                .query_params(
-                    &format!("SELECT count(*) FROM n WHERE v < $1 AND ({any})"),
-                    &[Value::Int4(5)],
-                )
-                .unwrap();
-            assert_eq!(rows[0].get(0), Some(&Value::Int8(100)));
-            assert_eq!(db.execute(&format!("UPDATE n SET v = v + 1 WHERE {any}")).unwrap(), 100);
-            assert_eq!(one_bigint(&db, "SELECT sum(v) FROM n"), 100);
-            assert_eq!(db.execute(&format!("DELETE FROM n WHERE {all}")).unwrap(), 100);
-        });
-    }
+        assert_eq!(one_bigint(&db, &format!("SELECT count(*) FROM n WHERE {any}")), 100);
+        assert_eq!(one_bigint(&db, &format!("SELECT count(*) FROM n WHERE {all}")), 100);
+        let rows = db
+            .query_params(
+                &format!("SELECT count(*) FROM n WHERE v < $1 AND ({any})"),
+                &[Value::Int4(5)],
+            )
+            .unwrap();
+        assert_eq!(rows[0].get(0), Some(&Value::Int8(100)));
+        assert_eq!(db.execute(&format!("UPDATE n SET v = v + 1 WHERE {any}")).unwrap(), 100);
+        assert_eq!(one_bigint(&db, "SELECT sum(v) FROM n"), 100);
+        assert_eq!(db.execute(&format!("DELETE FROM n WHERE {all}")).unwrap(), 100);
+    });
 }
 
 /// Each condition of an `AND` used to double the time to plan the statement.
 #[test]
 fn a_list_of_and_is_planned_in_no_time() {
     let (done, answer) = std::sync::mpsc::channel();
-    std::thread::spawn(move || {
-        let db = hundred_rows();
-        let all: Vec<String> = (1..=40).map(|id| format!("id <> {id}")).collect();
-        let sql = format!("SELECT count(*) FROM n WHERE {}", all.join(" AND "));
-        let _ = done.send(one_bigint(&db, &sql));
-    });
+    // Not joined: the test ends when the answer takes too long.
+    let _planning = std::thread::Builder::new()
+        .stack_size(SERVER_STACK)
+        .spawn(move || {
+            let db = hundred_rows();
+            let all: Vec<String> = (1..=40).map(|id| format!("id <> {id}")).collect();
+            let sql = format!("SELECT count(*) FROM n WHERE {}", all.join(" AND "));
+            let _ = done.send(one_bigint(&db, &sql));
+        })
+        .unwrap();
     let count = answer
         .recv_timeout(std::time::Duration::from_secs(60))
         .expect("40 conditions in a minute");
@@ -282,25 +292,24 @@ fn a_list_of_and_is_planned_in_no_time() {
 
 #[test]
 fn thousands_of_set_operations_and_rows_work() {
-    for (stack, count) in [(2 * MIB, 1_500_i64), (16 * MIB, 5_000)] {
-        on_a_stack_of(stack, move || {
-            let db = EmbeddedDatabase::new_in_memory().unwrap();
-            let sum = count * (count + 1) / 2;
-            let selects: Vec<String> = (1..=count).map(|number| format!("SELECT {number} AS x")).collect();
-            let sql = format!("SELECT sum(x) FROM ({}) AS s", selects.join(" UNION ALL "));
-            assert_eq!(one_bigint(&db, &sql), sum);
-            let sql = format!("SELECT count(*) FROM ({}) AS s", selects.join(" UNION "));
-            assert_eq!(one_bigint(&db, &sql), count);
-            let rows: Vec<String> = (1..=count).map(|number| format!("({number})")).collect();
-            let sql = format!("SELECT sum(column1) FROM (VALUES {}) AS s", rows.join(", "));
-            assert_eq!(one_bigint(&db, &sql), sum);
-        });
-    }
+    on_a_stack_of(SERVER_STACK, || {
+        let count = 5_000_i64;
+        let db = EmbeddedDatabase::new_in_memory().unwrap();
+        let sum = count * (count + 1) / 2;
+        let selects: Vec<String> = (1..=count).map(|number| format!("SELECT {number} AS x")).collect();
+        let sql = format!("SELECT sum(x) FROM ({}) AS s", selects.join(" UNION ALL "));
+        assert_eq!(one_bigint(&db, &sql), sum);
+        let sql = format!("SELECT count(*) FROM ({}) AS s", selects.join(" UNION "));
+        assert_eq!(one_bigint(&db, &sql), count);
+        let rows: Vec<String> = (1..=count).map(|number| format!("({number})")).collect();
+        let sql = format!("SELECT sum(column1) FROM (VALUES {}) AS s", rows.join(", "));
+        assert_eq!(one_bigint(&db, &sql), sum);
+    });
 }
 
 #[test]
 fn a_statement_deeper_than_the_stack_is_refused_and_the_next_one_answers() {
-    on_a_stack_of(16 * MIB, || {
+    on_a_stack_of(SERVER_STACK, || {
         let db = hundred_rows();
         let relations: Vec<String> = (0..10_000).map(|number| format!("n AS t{number}")).collect();
         for sql in [
@@ -325,10 +334,12 @@ fn a_statement_deeper_than_the_stack_is_refused_and_the_next_one_answers() {
     });
 }
 
-/// A view of a view is planned inside the plan of the outer one.
+/// A view of a view is planned inside the plan of the outer one. The stack is
+/// twice the usual one, so that the first views work in a debug build, and small
+/// enough that 1500 of them do not fit in a release build.
 #[test]
 fn views_that_nest_deeper_than_the_stack_are_refused() {
-    on_a_stack_of(2 * MIB, || {
+    on_a_stack_of(4 * MIB, || {
         let db = hundred_rows();
         db.execute("CREATE VIEW v0 AS SELECT id FROM n").unwrap();
         let mut refused = None;
