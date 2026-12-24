@@ -1415,13 +1415,18 @@ pub(crate) fn restart_with_transaction(
     let committed = Arc::new(AtomicBool::new(false));
     let noted = Arc::clone(&committed);
     txn.after_commit(move || noted.store(true, Ordering::Release));
+    let rolled_back = Arc::new(AtomicBool::new(false));
+    let undone = Arc::clone(&rolled_back);
     let (kept_ns, kept_name, kept) = (Arc::clone(&ns), name.clone(), Arc::clone(&stand_in));
     txn.on_end(move || {
         if committed.load(Ordering::Acquire) {
             crate::runtime_offload::off_worker(|| keep_restart(&kept_ns, &definition, &kept_name, &kept));
+        } else if !undone.load(Ordering::Acquire) {
+            crate::runtime_offload::off_worker(|| leave_restart(&kept_ns, &definition, &kept_name, &kept));
         }
     });
     txn.on_rollback(move |_| {
+        rolled_back.store(true, Ordering::Release);
         let mut runtimes = ns.store.lock();
         let is_current = runtimes
             .get(&name)
@@ -1498,6 +1503,32 @@ fn keep_restart(ns: &SeqNamespace, definition: &PersistedSequence, name: &str, s
         None => {
             runtimes.remove(name);
         }
+    }
+}
+
+/// The commit of the restart failed in its write, which may have landed. The stand-in
+/// stores nothing, so it must not serve on: the sequence goes on from its stored
+/// high-water or from the stand-in's, whichever is further, above the values of both.
+fn leave_restart(ns: &SeqNamespace, definition: &PersistedSequence, name: &str, stand_in: &Arc<SeqRuntime>) {
+    let end = stand_in.block_end.load(Ordering::Acquire);
+    let stored = ns
+        .engine()
+        .and_then(|engine| engine.catalog().get_sequence_state(name).ok().flatten());
+    let is_further = stand_in.is_called.load(Ordering::Acquire)
+        && stored.is_none_or(|stored| {
+            if stand_in.increment > 0 {
+                end > stored.last_reserved
+            } else {
+                end < stored.last_reserved
+            }
+        });
+    if is_further {
+        keep_restart(ns, definition, name, stand_in);
+        return;
+    }
+    let mut runtimes = ns.store.lock();
+    if runtimes.get(name).is_some_and(|current| Arc::ptr_eq(current, stand_in)) {
+        runtimes.remove(name);
     }
 }
 

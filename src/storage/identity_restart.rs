@@ -231,14 +231,32 @@ impl StorageEngine {
         txn.replace_staged_counter(&base_name, Some(position));
         txn.replace_staged_counter(&since_name, Some(0));
 
+        let settled = Arc::new(AtomicBool::new(false));
         let restarts = Arc::clone(&self.identity_restarts);
         let committed_name = base_name.clone();
+        let done = Arc::clone(&settled);
         txn.after_commit(move || {
             restarts.open.remove(&committed_name);
+            done.store(true, Ordering::Release);
+        });
+        let restarts = Arc::clone(&self.identity_restarts);
+        let counters = Arc::clone(&self.row_counters);
+        let (open_name, open_since) = (base_name.clone(), since_name.clone());
+        let done = Arc::clone(&settled);
+        txn.on_end(move || {
+            if done.load(Ordering::Acquire) {
+                return;
+            }
+            // Neither committed nor rolled back: the write failed and may have landed.
+            // The base before it is right or too low, and too low is safe.
+            put_back(&counters, &open_name, committed.map(|restart| restart.base));
+            put_back(&counters, &open_since, committed.and_then(|restart| restart.since));
+            restarts.open.remove(&open_name);
         });
         let restarts = Arc::clone(&self.identity_restarts);
         let counters = Arc::clone(&self.row_counters);
         txn.on_rollback(move |txn| {
+            settled.store(true, Ordering::Release);
             // A commit that failed may have moved them already.
             put_back(&counters, &base_name, committed.map(|restart| restart.base));
             put_back(&counters, &since_name, committed.and_then(|restart| restart.since));
