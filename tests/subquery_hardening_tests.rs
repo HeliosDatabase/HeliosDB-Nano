@@ -893,4 +893,67 @@ mod subquery_hardening {
             }
         }
     }
+
+    /// However many conditions there are, a subquery that depends on the row is asked
+    /// only about the rows the conditions without one keep. It fails here for every
+    /// other row, because it finds two values there.
+    #[test]
+    fn test_many_conditions_are_asked_before_a_correlated_subquery() {
+        const COLUMNS: usize = 20;
+        let db = EmbeddedDatabase::new_in_memory().unwrap();
+        let columns: Vec<String> = (1..=COLUMNS).map(|c| format!("c{c} INT")).collect();
+        db.execute(&format!("CREATE TABLE lc (id INT PRIMARY KEY, {})", columns.join(", ")))
+            .unwrap();
+        db.execute("CREATE TABLE lu (id INT PRIMARY KEY, lc_id INT, v INT)")
+            .unwrap();
+        db.execute("CREATE TABLE some_ids (k INT)").unwrap();
+        for id in 1..=40 {
+            // 10, 20, 30 and 40 meet every condition, the others none.
+            let values: Vec<String> = (1..=COLUMNS)
+                .map(|c| if id % 10 == 0 { c.to_string() } else { "0".to_string() })
+                .collect();
+            db.execute(&format!("INSERT INTO lc VALUES ({id}, {})", values.join(", ")))
+                .unwrap();
+            let found = match id {
+                40 => String::new(),
+                10 | 20 => format!("({id}, {id}, 7)"),
+                30 => format!("({id}, {id}, 8)"),
+                _ => format!("({id}, {id}, 7), ({}, {id}, 7)", id + 100),
+            };
+            if !found.is_empty() {
+                db.execute(&format!("INSERT INTO lu VALUES {found}")).unwrap();
+            }
+            if id != 20 {
+                db.execute(&format!("INSERT INTO some_ids VALUES ({id})")).unwrap();
+            }
+        }
+        let ids = |sql: &str| -> Vec<Value> {
+            let rows = db.query(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            let bound = db.query_params(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(rows.len(), bound.len(), "{sql}");
+            rows.iter().map(|row| row.values[0].clone()).collect()
+        };
+        let one_value = "(SELECT v FROM lu WHERE lu.lc_id = lc.id) = 7";
+        let any_value = "EXISTS (SELECT 1 FROM lu WHERE lu.lc_id = lc.id AND lu.v = 7)";
+        let listed = "id IN (SELECT k FROM some_ids)";
+        for count in [9, 12, 16, 20] {
+            let plain: Vec<String> = (1..=count).map(|c| format!("c{c} = {c}")).collect();
+            for place in [0, count / 2, count] {
+                let with = |subqueries: &[&str]| {
+                    let mut parts = plain.clone();
+                    for subquery in subqueries {
+                        parts.insert(place, (*subquery).to_string());
+                    }
+                    format!("SELECT id FROM lc WHERE {} ORDER BY id", parts.join(" AND "))
+                };
+                assert_eq!(ids(&with(&[one_value])), vec![Value::Int4(10), Value::Int4(20)]);
+                assert_eq!(
+                    ids(&with(&[any_value, one_value])),
+                    vec![Value::Int4(10), Value::Int4(20)]
+                );
+                assert_eq!(ids(&with(&[listed, one_value])), vec![Value::Int4(10)]);
+                assert_eq!(ids(&with(&[one_value, listed])), vec![Value::Int4(10)]);
+            }
+        }
+    }
 }

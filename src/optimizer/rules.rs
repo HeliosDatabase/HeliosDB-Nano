@@ -39,6 +39,14 @@ pub trait OptimizationRule: Send + Sync {
 pub struct SelectionPushdownRule;
 
 impl SelectionPushdownRule {
+    /// The longest `AND` list that becomes one filter per part. Every part is a
+    /// level of the plan then, and the passes that merge and split the filters again
+    /// double their work with each one. A longer list stays one filter: it goes
+    /// through projections and joins like that, a scan reads its parts itself, and
+    /// the executor evaluates the parts without a subquery first
+    /// (`executor::scan::LongCondition`).
+    pub(crate) const MOST_PARTS: usize = 8;
+
     /// Create a new selection pushdown rule
     pub fn new() -> Self {
         Self
@@ -340,17 +348,12 @@ impl SelectionPushdownRule {
         }
     }
 
-    /// Split AND predicates and push each part down separately
-    ///
-    /// Not for a long list: every part becomes a level of the plan, and the
-    /// passes that merge and split them again double their work with each one.
-    /// Nothing is lost, as a filter goes through projections and joins without
-    /// this step, and a scan reads the parts of one filter itself.
+    /// Split AND predicates and push each part down separately, up to
+    /// [`Self::MOST_PARTS`]
     fn split_and_push_conjuncts(&self, input: Box<LogicalPlan>, predicate: LogicalExpr) -> Result<Option<LogicalPlan>> {
-        const MOST_PARTS: usize = 8;
         let conjuncts = Self::extract_conjuncts(&predicate);
 
-        if conjuncts.len() <= 1 || conjuncts.len() > MOST_PARTS {
+        if conjuncts.len() <= 1 || conjuncts.len() > Self::MOST_PARTS {
             return Ok(None); // Nothing to split
         }
 
