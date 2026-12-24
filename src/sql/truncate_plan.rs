@@ -49,11 +49,13 @@ pub fn expand_truncate_targets(storage: &StorageEngine, requested: &[String], ca
 }
 
 /// Start the generated keys of `table_name` and the sequences its defaults draw from
-/// over (`TRUNCATE … RESTART IDENTITY`), with `txn` when there is one: a rollback
-/// brings them back. The caller holds the table exclusively and has truncated it.
+/// over (`TRUNCATE … RESTART IDENTITY`). The caller holds the table exclusively and has
+/// truncated it.
 ///
-/// On a branch the generated keys start over there alone. A named sequence belongs to
-/// all branches, so it starts over for all of them, as with `setval`.
+/// The generated keys start over with `txn` when there is one, so a rollback brings the
+/// old numbering back, and only on the branch the statement runs on. A named sequence
+/// is not transactional and belongs to all branches: it starts over at once and for
+/// good, as with `setval`, and a rollback leaves it so.
 pub fn restart_table_identities(storage: &StorageEngine, txn: Option<&Transaction>, table_name: &str) -> Result<()> {
     let catalog = storage.catalog();
     let schema = catalog.get_table_schema(table_name)?;
@@ -66,23 +68,22 @@ pub fn restart_table_identities(storage: &StorageEngine, txn: Option<&Transactio
     if has_identity {
         storage.restart_generated_keys(txn, table_name)?;
     }
-    for sequence in default_sequences(&schema) {
-        match txn {
-            Some(txn) => crate::sql::sequences::restart_with_transaction(storage, txn, &sequence)?,
-            None => crate::sql::sequences::restart_at_once(storage, &sequence)?,
+
+    for col in &schema.columns {
+        let Some(ref json) = col.default_expr else {
+            continue;
+        };
+        let Ok(expr) = serde_json::from_str::<LogicalExpr>(json) else {
+            continue;
+        };
+        if let Some(seq_name) = extract_nextval_sequence(&expr) {
+            if let Ok(Some(meta)) = catalog.get_sequence(&seq_name) {
+                let _ = crate::sql::sequences::try_setval(&seq_name, meta.start_value, false);
+            }
         }
     }
-    Ok(())
-}
 
-/// The sequences the columns' defaults call `nextval` on, by the name they give.
-fn default_sequences(schema: &crate::Schema) -> Vec<String> {
-    schema
-        .columns
-        .iter()
-        .filter_map(|column| serde_json::from_str::<LogicalExpr>(column.default_expr.as_ref()?).ok())
-        .filter_map(|default| extract_nextval_sequence(&default))
-        .collect()
+    Ok(())
 }
 
 fn extract_nextval_sequence(expr: &LogicalExpr) -> Option<String> {

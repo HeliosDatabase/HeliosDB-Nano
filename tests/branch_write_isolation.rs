@@ -1690,7 +1690,7 @@ fn a_merge_passes_the_merged_keys_and_no_more() {
 }
 
 /// Branches share a named sequence: a restart on a branch starts it over for main too,
-/// as before, but now with its transaction, and main keeps its rows.
+/// and main keeps its rows.
 #[test]
 fn restart_identity_of_a_named_sequence_on_a_branch() {
     let ins = "INSERT INTO ns (v) VALUES ($1)";
@@ -1705,12 +1705,6 @@ fn restart_identity_of_a_named_sequence_on_a_branch() {
                 ok(&db, family, ins, &[s(v)]);
             }
             branch(&db, "b");
-            ok(&db, family, "BEGIN", &[]);
-            ok(&db, family, "TRUNCATE ns RESTART IDENTITY", &[]);
-            ok(&db, family, "ROLLBACK", &[]);
-            ok(&db, family, ins, &[s("b3")]);
-            assert_eq!(keys(&db, family), vec![10, 11, 12], "[{family:?}] rolled back");
-
             if in_transaction {
                 ok(&db, family, "BEGIN", &[]);
             }

@@ -601,3 +601,29 @@ fn ambiguous_native_error_fences_every_owners_table_until_reopen_recovers_actual
         }
     }
 }
+
+/// The write of a commit with `TRUNCATE ... RESTART IDENTITY` reports an error but landed.
+/// After a reopen the table goes on with keys it has not given out.
+#[test]
+fn an_ambiguous_restart_of_generated_keys_repeats_none() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let db = open(dir.path(), true);
+        db.execute("CREATE TABLE g (id SERIAL PRIMARY KEY, v INT)").unwrap();
+        for v in 0..3 {
+            db.execute(&format!("INSERT INTO g (v) VALUES ({v})")).unwrap();
+        }
+        db.execute("BEGIN").unwrap();
+        db.execute("TRUNCATE g RESTART IDENTITY").unwrap();
+        db.execute("INSERT INTO g (v) VALUES (10)").unwrap();
+        arm(&db, Fault::Unknown);
+        assert!(db.execute("COMMIT").is_err());
+        let _ = db.execute("ROLLBACK");
+    }
+    let db = open(dir.path(), true);
+    let before = query(&db, "SELECT id FROM g ORDER BY id");
+    db.execute("INSERT INTO g (v) VALUES (11)").unwrap();
+    let after = query(&db, "SELECT id FROM g ORDER BY id");
+    assert_eq!(after.len(), before.len() + 1);
+    assert_eq!(after[..before.len()], before[..], "every row keeps its key");
+}

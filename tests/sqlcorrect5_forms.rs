@@ -786,38 +786,121 @@ fn a_restarted_numbering_survives_a_reopen_and_a_rename() {
     assert_eq!(keys(&db), vec![1, 2]);
 }
 
-/// A sequence that a default draws from starts over with the transaction as well.
+/// A copy of the store as a crash at this moment would leave it.
+fn crash_copy(db: &EmbeddedDatabase, path: &std::path::Path) {
+    let raw = db.storage.db();
+    rocksdb::checkpoint::Checkpoint::new(&raw)
+        .unwrap()
+        .create_checkpoint(path)
+        .unwrap();
+}
+
+/// A table is restarted and renamed away, and one that takes its name is restarted at a
+/// lower row id. The store must get the second start, not the higher first one: after a
+/// crash the keys would begin at 1 again, and be refused.
 #[test]
-fn restart_identity_of_a_named_sequence_is_rolled_back() {
+fn a_restart_under_a_name_used_before_is_stored_as_it_is() {
+    const BASE: &str = "ri\0identity_base";
     let dir = tempfile::tempdir().unwrap();
+    let copy = dir.path().join("copy");
     {
+        let db = EmbeddedDatabase::new(dir.path().join("db")).unwrap();
+        three_rows(&db);
+        for _ in 0..40 {
+            db.execute("INSERT INTO ri (v) VALUES ('more')").unwrap();
+        }
+        db.execute("TRUNCATE ri RESTART IDENTITY").unwrap();
+        db.execute("INSERT INTO ri (v) VALUES ('x')").unwrap();
+        db.execute("ALTER TABLE ri RENAME TO ri_old").unwrap();
+        three_rows(&db);
+        db.execute("TRUNCATE ri RESTART IDENTITY").unwrap();
+        db.execute("INSERT INTO ri (v) VALUES ('y'), ('z')").unwrap();
+        assert_eq!(keys(&db), vec![1, 2]);
+
+        let stored = db
+            .storage
+            .get(&format!("counter:{BASE}").into_bytes())
+            .unwrap()
+            .unwrap();
+        let stored = u64::from_le_bytes(stored.try_into().unwrap());
+        assert_eq!(Some(stored), db.storage.row_counter_high_water(BASE));
+        crash_copy(&db, &copy);
+    }
+    let db = EmbeddedDatabase::new(&copy).unwrap();
+    db.execute("INSERT INTO ri (v) VALUES ('after')").unwrap();
+    let kept = keys(&db);
+    assert_eq!((kept.len(), kept[0], kept[1]), (3, 1, 2));
+}
+
+/// A sequence that a default draws from is not transactional: it starts over at once,
+/// and a rollback leaves it so. The rows the rollback keeps are not overwritten.
+#[test]
+fn restart_identity_of_a_named_sequence_takes_effect_at_once() {
+    for params in [false, true] {
+        let dir = tempfile::tempdir().unwrap();
+        {
+            let db = EmbeddedDatabase::new(dir.path()).unwrap();
+            db.execute("CREATE SEQUENCE sq START 10").unwrap();
+            db.execute("CREATE TABLE ns (id INT PRIMARY KEY DEFAULT nextval('sq'), v TEXT)")
+                .unwrap();
+            for v in ["a", "b"] {
+                run(&db, params, &format!("INSERT INTO ns (v) VALUES ('{v}')"));
+            }
+            run(&db, params, "BEGIN");
+            run(&db, params, "TRUNCATE ns RESTART IDENTITY");
+            run(&db, params, "INSERT INTO ns (v) VALUES ('x')");
+            assert_eq!(column(&db, "SELECT id FROM ns"), vec![10]);
+            run(&db, params, "ROLLBACK");
+            assert_eq!(column(&db, "SELECT id FROM ns ORDER BY id"), vec![10, 11]);
+            assert!(
+                db.execute("INSERT INTO ns (v) VALUES ('taken')").is_err(),
+                "the sequence goes on from its restart, and 11 is taken"
+            );
+            run(&db, params, "INSERT INTO ns (v) VALUES ('c')");
+            assert_eq!(
+                column(&db, "SELECT COUNT(*) FROM ns WHERE v IN ('a', 'b', 'c')"),
+                vec![3]
+            );
+
+            run(&db, params, "BEGIN");
+            run(&db, params, "TRUNCATE ns RESTART IDENTITY");
+            run(&db, params, "INSERT INTO ns (v) VALUES ('d')");
+            run(&db, params, "COMMIT");
+            run(&db, params, "INSERT INTO ns (v) VALUES ('e')");
+            assert_eq!(column(&db, "SELECT id FROM ns ORDER BY id"), vec![10, 11]);
+        }
+        // A reopen may skip what was reserved, and gives nothing out twice.
         let db = EmbeddedDatabase::new(dir.path()).unwrap();
-        db.execute("CREATE SEQUENCE sq START 10").unwrap();
+        db.execute("INSERT INTO ns (v) VALUES ('f')").unwrap();
+        let kept = column(&db, "SELECT id FROM ns ORDER BY id");
+        assert_eq!((kept.len(), kept[0], kept[1]), (3, 10, 11));
+    }
+}
+
+/// What a restarted sequence gives out is stored first, also inside the transaction that
+/// restarted it: after a crash it repeats nothing, however many values were drawn.
+#[test]
+fn a_restarted_sequence_repeats_no_value_after_a_crash() {
+    let dir = tempfile::tempdir().unwrap();
+    let copy = dir.path().join("copy");
+    let mut served = 0;
+    {
+        let db = EmbeddedDatabase::new(dir.path().join("db")).unwrap();
+        db.execute("CREATE SEQUENCE sq").unwrap();
         db.execute("CREATE TABLE ns (id INT PRIMARY KEY DEFAULT nextval('sq'), v TEXT)")
             .unwrap();
-        for v in ["a", "b"] {
-            db.execute(&format!("INSERT INTO ns (v) VALUES ('{v}')")).unwrap();
+        db.execute("INSERT INTO ns (v) VALUES ('a')").unwrap();
+        db.execute("BEGIN").unwrap();
+        db.execute("TRUNCATE ns RESTART IDENTITY").unwrap();
+        for _ in 0..600 {
+            served = column(&db, "SELECT nextval('sq')")[0];
         }
-        db.execute("BEGIN").unwrap();
-        db.execute("TRUNCATE ns RESTART IDENTITY").unwrap();
-        db.execute("INSERT INTO ns (v) VALUES ('x')").unwrap();
-        assert_eq!(column(&db, "SELECT id FROM ns"), vec![10]);
-        db.execute("ROLLBACK").unwrap();
-        db.execute("INSERT INTO ns (v) VALUES ('c')").unwrap();
-        assert_eq!(column(&db, "SELECT id FROM ns ORDER BY id"), vec![10, 11, 12]);
-
-        db.execute("BEGIN").unwrap();
-        db.execute("TRUNCATE ns RESTART IDENTITY").unwrap();
-        db.execute("INSERT INTO ns (v) VALUES ('d')").unwrap();
+        assert_eq!(served, 600);
         db.execute("COMMIT").unwrap();
-        db.execute("INSERT INTO ns (v) VALUES ('e')").unwrap();
-        assert_eq!(column(&db, "SELECT id FROM ns ORDER BY id"), vec![10, 11]);
+        crash_copy(&db, &copy);
     }
-    // A reopen may skip what was reserved, and gives nothing out twice.
-    let db = EmbeddedDatabase::new(dir.path()).unwrap();
-    db.execute("INSERT INTO ns (v) VALUES ('f')").unwrap();
-    let kept = column(&db, "SELECT id FROM ns ORDER BY id");
-    assert_eq!((kept.len(), kept[0], kept[1]), (3, 10, 11));
+    let db = EmbeddedDatabase::new(&copy).unwrap();
+    assert!(column(&db, "SELECT nextval('sq')")[0] > served);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
