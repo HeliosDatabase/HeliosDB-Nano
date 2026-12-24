@@ -273,13 +273,24 @@ fn a10_and_after_distinct_from_in_writes_views_checks_and_routines() -> Result<(
     Ok(())
 }
 
-/// PostgreSQL has no chain of `IS` tests: 42601.
+/// PostgreSQL has no chain of `IS` tests (42601). Here the second one belongs
+/// to the operand, as it always did, so that stored texts keep working.
 #[test]
-fn a10_is_after_distinct_from_needs_parentheses() -> Result<()> {
+fn a10_is_after_distinct_from_belongs_to_the_operand() -> Result<()> {
     let db = sessions()?;
-    assert!(db
-        .query("SELECT id FROM sess WHERE active IS DISTINCT FROM true IS NULL", &[])
-        .is_err());
+    for (condition, expected) in [
+        ("active IS DISTINCT FROM true IS NULL", vec![1, 3, 4, 6]),
+        ("active IS DISTINCT FROM (true IS NULL)", vec![1, 3, 4, 6]),
+        ("active IS NOT DISTINCT FROM true IS NOT NULL AND user_id = 5", vec![1]),
+    ] {
+        let sql = format!("SELECT id FROM sess WHERE {condition} ORDER BY id");
+        assert_eq!(ids(&db, &sql)?, expected, "{condition}");
+    }
+    db.execute("CREATE VIEW chained AS SELECT id FROM sess WHERE active IS DISTINCT FROM true IS NULL")?;
+    assert_eq!(ids(&db, "SELECT id FROM chained ORDER BY id")?, vec![1, 3, 4, 6]);
+    db.execute("CREATE TABLE chained_check (a BOOLEAN, CHECK (a IS DISTINCT FROM true IS NULL))")?;
+    db.execute("INSERT INTO chained_check VALUES (true)")?;
+    assert!(db.execute("INSERT INTO chained_check VALUES (false)").is_err());
     assert_eq!(
         ids(&db, "SELECT id FROM sess WHERE (active IS DISTINCT FROM true) IS NULL")?,
         Vec::<i64>::new()

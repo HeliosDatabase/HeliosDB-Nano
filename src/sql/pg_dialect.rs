@@ -12,7 +12,8 @@ use std::any::TypeId;
 ///
 /// * `a IS [NOT] DISTINCT FROM b`: the library reads `b` as a whole expression,
 ///   so an `AND` or `OR` that follows ends up inside the comparison. `b` ends
-///   where an operator binds less than `IS`.
+///   where an operator binds less than `IS`. PostgreSQL has no `IS` after it; the
+///   library takes one as part of `b`, and so does this dialect.
 #[derive(Debug, Clone, Copy, Default)]
 pub struct PgDialect;
 
@@ -32,15 +33,11 @@ impl Dialect for PgDialect {
         } else {
             return None;
         };
-        let right = match parser.parse_subexpr(self.prec_value(Precedence::Is)) {
+        // Just below `IS`, so that `b IS NULL` is read as the operand.
+        let right = match parser.parse_subexpr(self.prec_value(Precedence::Is).saturating_sub(1)) {
             Ok(right) => Box::new(right),
             Err(e) => return Some(Err(e)),
         };
-        // `IS` does not chain: `a IS DISTINCT FROM b IS NULL` needs parentheses.
-        let next = parser.peek_token();
-        if matches!(&next.token, sqlparser::tokenizer::Token::Word(w) if w.keyword == Keyword::IS) {
-            return Some(parser.expected("an operator other than IS", next));
-        }
         let left = Box::new(expr.clone());
         Some(Ok(if negated {
             Expr::IsNotDistinctFrom(left, right)
@@ -181,6 +178,16 @@ mod tests {
             ),
             // A comparison binds more than IS.
             ("a IS DISTINCT FROM b = c", "a IS DISTINCT FROM (b = c)"),
+            // Not PostgreSQL's: an `IS` that follows belongs to the operand.
+            ("a IS DISTINCT FROM b IS NULL", "a IS DISTINCT FROM (b IS NULL)"),
+            (
+                "a IS NOT DISTINCT FROM b IS NOT TRUE AND c",
+                "(a IS NOT DISTINCT FROM (b IS NOT TRUE)) AND c",
+            ),
+            (
+                "a IS DISTINCT FROM b IS DISTINCT FROM c OR d",
+                "(a IS DISTINCT FROM (b IS DISTINCT FROM c)) OR d",
+            ),
         ] {
             assert_eq!(
                 unnested(condition(written).unwrap()),
@@ -188,7 +195,6 @@ mod tests {
                 "{written}"
             );
         }
-        assert!(condition("a IS DISTINCT FROM b IS NULL").is_err());
         assert!(condition("a IS NULL AND b IS NOT NULL").is_ok());
     }
 
@@ -200,6 +206,7 @@ mod tests {
             "a IS DISTINCT FROM b",
             "b = 1 AND a IS DISTINCT FROM b",
             "a IS DISTINCT FROM (b AND c)",
+            "a IS DISTINCT FROM b IS NULL",
             "(a IS DISTINCT FROM b) AND c",
             "deleted_at IS NULL",
         ] {
