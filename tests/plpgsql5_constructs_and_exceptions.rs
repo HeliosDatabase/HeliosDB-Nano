@@ -591,3 +591,36 @@ async fn plpgsql_wire_exceptions_savepoints_and_strict_sqlstates() {
 
     server.abort();
 }
+
+/// Blocks inside blocks are levels of a tree. A body with more of them than the
+/// running thread can go down is refused, and the next statement is answered.
+#[test]
+fn plpgsql_blocks_nested_deeper_than_the_stack_are_refused() {
+    let thread = std::thread::Builder::new().stack_size(2 * 1024 * 1024).spawn(|| {
+        let d = db();
+        for (kind, open, close) in [
+            ("if", "IF true THEN ", "END IF; "),
+            ("block", "BEGIN ", "END; "),
+            ("loop", "FOR i IN 1..1 LOOP ", "END LOOP; "),
+        ] {
+            let nested = |levels: usize| {
+                let (open, close) = (open.repeat(levels), close.repeat(levels));
+                format!(
+                    "CREATE FUNCTION pl5_{kind}_{levels}() RETURNS INT LANGUAGE plpgsql AS \
+                     $$ BEGIN {open} RETURN 7; {close} RETURN 0; END $$"
+                )
+            };
+            d.execute(&nested(5)).unwrap();
+            let error = d
+                .execute(&nested(5_000))
+                .and_then(|_| d.query(&format!("SELECT pl5_{kind}_5000()"), &[]))
+                .unwrap_err();
+            assert!(
+                error.to_string().contains("stack depth limit exceeded"),
+                "{kind}: {error}"
+            );
+            assert_eq!(scalar_i64(&d, &format!("SELECT pl5_{kind}_5()")), 7);
+        }
+    });
+    thread.unwrap().join().unwrap();
+}
