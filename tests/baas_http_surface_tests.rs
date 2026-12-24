@@ -345,8 +345,9 @@ async fn rest_table_route_is_mounted_as_a_path_parameter() {
     );
 }
 
-/// `limit`, `offset` and `order` on a request that changes rows were read and
-/// dropped, so it changed every row its filters name. They are refused.
+/// `limit` and `offset` on a request that changes rows were read and dropped, so
+/// it changed every row its filters name. They are refused; `order` alone, which
+/// chooses no rows, is not.
 #[tokio::test]
 async fn rest_writes_refuse_a_row_window() {
     let db = Arc::new(EmbeddedDatabase::new_in_memory().expect("db"));
@@ -355,7 +356,7 @@ async fn rest_writes_refuse_a_row_window() {
     db.execute("INSERT INTO rest_window VALUES (1, 'a'), (2, 'a'), (3, 'a')")
         .expect("insert");
     let router = router_with_db(Arc::clone(&db));
-    for window in ["limit=1", "order=id.asc&limit=1", "offset=1", "order=id.asc"] {
+    for window in ["limit=1", "order=id.asc&limit=1", "offset=1"] {
         let uri = format!("/rest/v1/rest_window?label=eq.a&{window}");
         let (status, body) = json_request(router.clone(), "DELETE", &uri, None).await;
         assert_eq!(status, StatusCode::BAD_REQUEST, "DELETE {window}: {body}");
@@ -368,9 +369,24 @@ async fn rest_writes_refuse_a_row_window() {
         .expect("select");
     assert_eq!(rows.len(), 3, "a refused request changes nothing");
     // On a read they go on working.
-    let (status, rows) = json_request(router, "GET", "/rest/v1/rest_window?order=id.desc&limit=1", None).await;
+    let (status, rows) = json_request(
+        router.clone(),
+        "GET",
+        "/rest/v1/rest_window?order=id.desc&limit=1",
+        None,
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{rows}");
     assert_eq!(rows[0]["id"], 3, "{rows}");
+    let set = serde_json::json!({"label": "b"});
+    let uri = "/rest/v1/rest_window?id=lt.3&order=id.asc";
+    let (status, body) = json_request(router.clone(), "PATCH", uri, Some(set)).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["count"], 2, "{body}");
+    let uri = "/rest/v1/rest_window?label=eq.b&order=id.asc";
+    let (status, body) = json_request(router, "DELETE", uri, None).await;
+    assert_eq!(status, StatusCode::OK, "{body}");
+    assert_eq!(body["count"], 2, "{body}");
 }
 
 /// The three write verbs must reach their exact handlers, not just 404.

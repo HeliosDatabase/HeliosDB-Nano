@@ -34,13 +34,10 @@ fn collect_filters(params: &HashMap<String, String>) -> Vec<(String, String)> {
         .collect()
 }
 
-/// Refuse `limit`, `offset` and `order` on a request that changes rows: it would
-/// change every row the filters name, whatever the keys say.
+/// Refuse `limit` and `offset` on a request that changes rows: it would change
+/// every row the filters name, whatever the keys say. `order` chooses no rows.
 fn refuse_row_window(params: &HashMap<String, String>) -> Result<(), ApiError> {
-    match ["limit", "offset", "order"]
-        .iter()
-        .find(|key| params.contains_key(**key))
-    {
+    match ["limit", "offset"].iter().find(|key| params.contains_key(**key)) {
         Some(key) => Err(ApiError::bad_request(format!(
             "'{key}' is not supported on PATCH and DELETE; name the rows with filters"
         ))),
@@ -197,8 +194,8 @@ pub async fn rest_insert(
 /// `PATCH /rest/v1/:table` — Update rows matching filter criteria.
 ///
 /// The request body is a JSON object with the columns/values to set.
-/// Filter criteria come from query-string parameters; `limit`, `offset` and
-/// `order` are refused.
+/// Filter criteria come from query-string parameters; `limit` and `offset` are
+/// refused.
 /// RLS: restricts updates to rows owned by the authenticated user (unless
 /// service_role).
 pub async fn rest_update(
@@ -244,8 +241,8 @@ pub async fn rest_update(
 
 /// `DELETE /rest/v1/:table` — Delete rows matching filter criteria.
 ///
-/// Filter criteria come from query-string parameters; `limit`, `offset` and
-/// `order` are refused.
+/// Filter criteria come from query-string parameters; `limit` and `offset` are
+/// refused.
 /// RLS: restricts deletes to rows owned by the authenticated user (unless
 /// service_role).
 pub async fn rest_delete(
