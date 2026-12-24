@@ -194,9 +194,6 @@ pub struct Transaction {
     /// Ring sequence returned by `begin_commit_with_seq` / `begin_insert_commit_with_seq`
     /// (`u64::MAX` when absent) for `O(1)` cross-thread completion.
     announced_seq: AtomicU64,
-    /// The announced timestamp, for a commit that unwound before it could retire it
-    /// (`Drop`). Meaningful only while `announced` says so.
-    announced_ts: AtomicU64,
     /// Latest row-counter values staged by fast transactional inserts.
     ///
     /// Only the final counter value per table needs to be persisted at commit,
@@ -822,12 +819,6 @@ impl Drop for Transaction {
             self.pending_sst_copies.write().clear();
         }
         self.row_counter_stages.write().clear();
-        // A commit that unwound between its announcement and its end: nothing else
-        // would retire the timestamp, and every later snapshot would wait for it. Its
-        // batch is not on its way any more ([`QueuedCommit`] ends before this does).
-        if self.announced.load(Ordering::Acquire) != ANNOUNCED_NONE {
-            self.retire_announcement(self.announced_ts.load(Ordering::Relaxed));
-        }
         self.reconcile_rollback_actions_from(0);
         for action in std::mem::take(&mut *self.end_actions.lock()) {
             action();
@@ -1946,7 +1937,6 @@ impl Transaction {
             insert_log: RwLock::new(Vec::new()),
             announced: AtomicU8::new(ANNOUNCED_NONE),
             announced_seq: AtomicU64::new(u64::MAX),
-            announced_ts: AtomicU64::new(0),
             row_counter_stages: RwLock::new(std::collections::HashMap::new()),
             written_tables: TxnSet::new(),
             has_unattributed_writes: AtomicBool::new(false),
@@ -2611,12 +2601,10 @@ impl Transaction {
         if self.write_set_nonempty.load(Ordering::Acquire) || self.has_staged_deltas.load(Ordering::Acquire) {
             let seq = registry.begin_commit_with_seq(commit_ts);
             self.announced_seq.store(seq, Ordering::Relaxed);
-            self.announced_ts.store(commit_ts, Ordering::Relaxed);
             self.announced.store(ANNOUNCED_WRITES, Ordering::Release);
         } else if !self.insert_log.read().is_empty() || self.has_pending_sst.load(Ordering::Acquire) {
             let seq = registry.begin_insert_commit_with_seq(commit_ts).unwrap_or(u64::MAX);
             self.announced_seq.store(seq, Ordering::Relaxed);
-            self.announced_ts.store(commit_ts, Ordering::Relaxed);
             self.announced.store(ANNOUNCED_INSERTS, Ordering::Release);
         }
     }
@@ -2635,7 +2623,6 @@ impl Transaction {
         if self.has_staged_row_writes() {
             let seq = registry.begin_insert_commit_with_seq(commit_ts).unwrap_or(u64::MAX);
             self.announced_seq.store(seq, Ordering::Relaxed);
-            self.announced_ts.store(commit_ts, Ordering::Relaxed);
             self.announced.store(ANNOUNCED_INSERTS, Ordering::Release);
         }
     }
@@ -3007,7 +2994,6 @@ impl Transaction {
             insert_log: RwLock::new(Vec::new()),
             announced: AtomicU8::new(ANNOUNCED_NONE),
             announced_seq: AtomicU64::new(u64::MAX),
-            announced_ts: AtomicU64::new(0),
             row_counter_stages: RwLock::new(std::collections::HashMap::new()),
             written_tables: TxnSet::new(),
             has_unattributed_writes: AtomicBool::new(false),
@@ -8779,6 +8765,58 @@ mod tests {
             .recv_timeout(std::time::Duration::from_secs(5))
             .expect("refused low-level commit must retire its announced timestamp");
         waiter.join().unwrap();
+    }
+
+    /// A session is closed while the combiner writes its commit: the commit is finished
+    /// all the same, or every later snapshot would wait for its timestamp for ever.
+    #[test]
+    fn a_commit_whose_task_goes_away_does_not_hold_up_later_snapshots() {
+        use crate::session::IsolationLevel;
+        use futures::FutureExt;
+
+        let dir = tempfile::tempdir().unwrap();
+        let db = Arc::new(crate::EmbeddedDatabase::new(dir.path()).unwrap());
+        db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)").unwrap();
+        // With another transaction open a commit is left to the combiner's thread.
+        let other = db.create_session("other", IsolationLevel::ReadCommitted).unwrap();
+        db.begin_transaction_for_session(other).unwrap();
+        let mut committed = 0;
+        let mut dropped = false;
+        while !dropped && committed < 200 {
+            committed += 1;
+            let session = db.create_session("writer", IsolationLevel::ReadCommitted).unwrap();
+            let handles = db.session_handles(session).unwrap();
+            db.begin_transaction_for_session_with_handles(session, &handles)
+                .unwrap();
+            db.execute_for_session(session, &format!("INSERT INTO t VALUES ({committed}, 0)"))
+                .unwrap();
+            // Polled once, then dropped.
+            match db
+                .commit_transaction_for_session_with_handles_async(session, &handles)
+                .now_or_never()
+            {
+                Some(result) => result.unwrap(),
+                None => dropped = true,
+            }
+            db.destroy_session(session).unwrap();
+        }
+        assert!(dropped, "no commit was still being written when its task was dropped");
+
+        let (done, seen) = std::sync::mpsc::channel();
+        let reading = Arc::clone(&db);
+        std::thread::spawn(move || {
+            let reader = reading
+                .create_session("reader", IsolationLevel::RepeatableRead)
+                .unwrap();
+            reading.begin_transaction_for_session(reader).unwrap();
+            let rows = reading.query_in_session(reader, "SELECT id FROM t", &[]).unwrap();
+            done.send(rows.len()).unwrap();
+        });
+        assert_eq!(
+            seen.recv_timeout(std::time::Duration::from_secs(20)),
+            Ok(committed),
+            "a later snapshot sees the commit and does not wait for it"
+        );
     }
 
     #[test]

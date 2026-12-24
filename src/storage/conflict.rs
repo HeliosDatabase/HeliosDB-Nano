@@ -567,26 +567,22 @@ impl WriteConflictRegistry {
     /// one (a committer stalled mid-apply for the time it took
     /// `INFLIGHT_RING_SIZE` later commits to be announced). Wait it out;
     /// cannot deadlock — reclamation is driven by `end_commit`, which never
-    /// takes the engine timestamp lock this thread holds. The straggler may be
-    /// a task of this thread's own async worker, so the long part of the wait
-    /// leaves the worker (see `snapshot_barrier_slow`).
+    /// takes the engine timestamp lock this thread holds.
     #[cold]
     fn wait_for_ring_space(&self, h: u64) {
-        let has_space = || {
+        let mut spins: u32 = 0;
+        loop {
             self.try_reclaim();
-            h.wrapping_sub(self.tail.load(Ordering::Acquire)) < INFLIGHT_RING_SIZE as u64
-        };
-        for _ in 0..64 {
-            if has_space() {
+            if h.wrapping_sub(self.tail.load(Ordering::Acquire)) < INFLIGHT_RING_SIZE as u64 {
                 return;
             }
-            std::thread::yield_now();
-        }
-        crate::runtime_offload::off_worker(|| {
-            while !has_space() {
+            spins += 1;
+            if spins < 64 {
+                std::thread::yield_now();
+            } else {
                 std::thread::sleep(std::time::Duration::from_micros(50));
             }
-        });
+        }
     }
 
     /// The commit's RocksDB write has been applied (or the commit aborted).

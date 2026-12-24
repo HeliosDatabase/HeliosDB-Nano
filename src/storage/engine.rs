@@ -24485,24 +24485,6 @@ impl StorageEngine {
         Ok(())
     }
 
-    /// Make an autocommit increment known to the transactions that validate their
-    /// snapshot at commit. Before the write's timestamp stops being announced.
-    fn record_increment_for_validation(&self, table_name: &str, row_id: u64, data_key: &[u8], ts: u64) {
-        if self.conflict_registry.has_validating_transactions() {
-            self.conflict_registry.record_committed_key(data_key, ts);
-        }
-        if self.serializable_registry.should_publish() {
-            let stamp = self.serializable_registry.make_stamp(ts);
-            self.serializable_registry.write_log().publish_rows(
-                &stamp,
-                super::table_locks::MAIN_LEVEL,
-                table_name,
-                &[row_id],
-                self.serializable_registry.stats(),
-            );
-        }
-    }
-
     /// Async non-blocking autocommit binary-patched `Int4`/`Int8` arithmetic update.
     /// Returns `Ok(None)` when ineligible (TDE, branch, logical WAL, MV/RT subscribers,
     /// vector/columnar storage, PK moved/mismatch), allowing fallback to the sync fast path.
@@ -24718,41 +24700,6 @@ impl StorageEngine {
             Pending(super::write_gate::PendingCombineFollower),
         }
 
-        /// The combiner holds the row's write. The task may go away while it waits
-        /// (its session is closed) and the write lands all the same: dropped before
-        /// it was `seen`, this waits for the write and forgets what the caches know
-        /// of the row, before the timestamp's announcement and the row's lock end.
-        struct QueuedRowWrite<'a> {
-            engine: &'a StorageEngine,
-            table_name: &'a str,
-            row_id: u64,
-            data_key: &'a [u8],
-            timestamp: Option<u64>,
-            attempt: &'a super::write_outcome::WriteAttempt,
-            follower: super::write_gate::PendingCombineFollower,
-            seen: bool,
-        }
-        impl Drop for QueuedRowWrite<'_> {
-            fn drop(&mut self) {
-                if self.seen {
-                    return;
-                }
-                let written = self.follower.wait_blocking(Some(self.attempt));
-                let engine = self.engine;
-                engine.row_cache.invalidate(self.table_name, self.row_id);
-                engine.snapshot_manager.invalidate_cached_versions(self.table_name);
-                engine.fence_uncertain_row_write(self.table_name, self.attempt, &written);
-                if let Some(ts) = self.timestamp {
-                    if written.is_ok() || self.attempt.outcome() != super::write_outcome::WriteOutcome::NotWritten {
-                        engine.record_increment_for_validation(self.table_name, self.row_id, self.data_key, ts);
-                    }
-                }
-                engine.implicit_smfi.invalidate_table(self.table_name);
-                engine.row_locks.note_rows_changed(self.table_name);
-                engine.bump_generic_mutation_generation();
-            }
-        }
-
         let (write_launch, mut metadata, published_by_gate) = {
             let _lock_bind = table_lock.and_then(super::table_locks::TransactionLockHold::bind);
             let _wv = crate::write_volume::stmt_scope(crate::write_volume::StmtClass::Update);
@@ -24821,21 +24768,10 @@ impl StorageEngine {
 
         let write_res = match write_launch {
             WriteLaunch::Done(res) => res,
-            WriteLaunch::Pending(follower) => {
-                let mut queued = QueuedRowWrite {
-                    engine: self,
-                    table_name,
-                    row_id,
-                    data_key,
-                    timestamp,
-                    attempt: &attempt,
-                    follower,
-                    seen: false,
-                };
-                let written = queued.follower.wait_async(Some(&attempt)).await;
-                queued.seen = true;
-                written.map_err(|e| Error::storage(format!("Fast row write failed: {}", e)))
-            }
+            WriteLaunch::Pending(follower) => follower
+                .wait_async(Some(&attempt))
+                .await
+                .map_err(|e| Error::storage(format!("Fast row write failed: {}", e))),
         };
 
         self.row_cache.invalidate(table_name, row_id);
@@ -24849,7 +24785,19 @@ impl StorageEngine {
         self.fence_uncertain_row_write(table_name, &attempt, &written_flag);
         if let Some(ts) = timestamp {
             if write_res.is_ok() || attempt.outcome() != super::write_outcome::WriteOutcome::NotWritten {
-                self.record_increment_for_validation(table_name, row_id, data_key, ts);
+                if self.conflict_registry.has_validating_transactions() {
+                    self.conflict_registry.record_committed_key(data_key, ts);
+                }
+                if self.serializable_registry.should_publish() {
+                    let stamp = self.serializable_registry.make_stamp(ts);
+                    self.serializable_registry.write_log().publish_rows(
+                        &stamp,
+                        super::table_locks::MAIN_LEVEL,
+                        table_name,
+                        &[row_id],
+                        self.serializable_registry.stats(),
+                    );
+                }
             }
             ts_guard.finish();
         }
