@@ -8430,7 +8430,7 @@ impl<'a> Executor<'a> {
                 name
             ))),
             LogicalPlan::MergeInto { .. } => Err(Error::query_execution(
-                "MERGE was NOT executed: this execution path cannot run it. Issue MERGE through \
+                "the statement was NOT executed: this execution path cannot run it. Issue it through \
                  execute() or execute_params() (it changes rows, it is not a query).",
             )),
             LogicalPlan::Call { name, .. } => {

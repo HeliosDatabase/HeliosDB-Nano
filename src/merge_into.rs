@@ -38,21 +38,30 @@ const ACTION_COLUMN: &str = "\u{1}merge_action";
 const STATEMENT_SAVEPOINT: &str = "\u{1}merge_into";
 
 thread_local! {
-    /// The one target row the UPDATE or DELETE a MERGE action is about to run
-    /// may touch: `(table, row id)`. That statement takes it when it starts,
-    /// so a statement nested in it (a cascade, a trigger) is not gated.
-    static ROW_GATE: RefCell<Option<(String, u64)>> = const { RefCell::new(None) };
+    /// The target rows the UPDATE or DELETE about to run may touch:
+    /// `(table, rows)`. That statement takes it when it starts, so a statement
+    /// nested in it (a cascade, a trigger) is not gated.
+    static ROW_GATE: RefCell<Option<(String, GatedRows)>> = const { RefCell::new(None) };
 }
 
-/// Called by UPDATE and DELETE when they start on `table`: the one row id the
-/// statement may touch when it is a MERGE action, `None` for any other
-/// statement. Taking it clears it.
+/// The rows one UPDATE or DELETE may touch, by their row ids.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum GatedRows {
+    /// The one row a MERGE action is for.
+    One(u64),
+    /// The rows a LIMIT left (`crate::limited_dml`).
+    Set(HashSet<u64>),
+}
+
+/// Called by UPDATE and DELETE when they start on `table`: the rows the
+/// statement may touch when it is gated, `None` for any other statement.
+/// Taking it clears it.
 #[inline]
-pub fn take_row_gate(table: &str) -> Option<u64> {
+pub fn take_row_gate(table: &str) -> Option<GatedRows> {
     ROW_GATE.with(|gate| {
         let mut gate = gate.borrow_mut();
         match gate.as_ref() {
-            Some((gated, _)) if gated == table => gate.take().map(|(_, row_id)| row_id),
+            Some((gated, _)) if gated == table => gate.take().map(|(_, rows)| rows),
             _ => None,
         }
     })
@@ -60,20 +69,26 @@ pub fn take_row_gate(table: &str) -> Option<u64> {
 
 /// Does a statement that took `gate` from [`take_row_gate`] act on this row?
 #[inline]
-pub fn row_gate_admits(gate: Option<u64>, row_id: Option<u64>) -> bool {
+pub fn row_gate_admits(gate: Option<&GatedRows>, row_id: Option<u64>) -> bool {
     match gate {
         None => true,
-        Some(only) => row_id == Some(only),
+        Some(GatedRows::One(only)) => row_id == Some(*only),
+        Some(GatedRows::Set(rows)) => row_id.is_some_and(|row_id| rows.contains(&row_id)),
     }
 }
 
 /// Arms [`ROW_GATE`] for one statement; clears it when dropped, taken or not.
-struct RowGate;
+pub struct RowGate;
 
 impl RowGate {
-    fn on(table: &str, row_id: u64) -> Self {
-        ROW_GATE.with(|gate| *gate.borrow_mut() = Some((table.to_string(), row_id)));
+    pub fn on(table: &str, rows: GatedRows) -> Self {
+        ROW_GATE.with(|gate| *gate.borrow_mut() = Some((table.to_string(), rows)));
         Self
+    }
+
+    /// Has the statement it was armed for taken it?
+    pub fn was_taken(&self) -> bool {
+        ROW_GATE.with(|gate| gate.borrow().is_none())
     }
 }
 
@@ -81,6 +96,13 @@ impl Drop for RowGate {
     fn drop(&mut self) {
         ROW_GATE.with(|gate| *gate.borrow_mut() = None);
     }
+}
+
+/// Is `sql` a statement the SQL parser has no grammar for that is carried as
+/// text to where it runs (`LogicalPlan::MergeInto`): a `MERGE INTO`, or an
+/// `UPDATE` or `DELETE` with `ORDER BY` or `LIMIT` (`crate::limited_dml`)?
+pub fn is_carried(sql: &str) -> bool {
+    is_merge_into(sql) || crate::limited_dml::is_limited(sql)
 }
 
 /// Is `sql` a `MERGE INTO` statement (and not `MERGE [DATABASE] BRANCH`)?
@@ -687,16 +709,19 @@ struct Applied {
     label: &'static str,
 }
 
-/// Check privileges for a `MERGE INTO` statement from its SQL text (used by
-/// `Gate::statement` during `EXPLAIN` / `PREPARE` / `privilege_precheck`).
+/// Check privileges for a carried statement ([`is_carried`]) from its SQL text
+/// (used by `Gate::statement` during `EXPLAIN` / `PREPARE` / `privilege_precheck`).
 pub fn check_sql_privileges(gate: &crate::privileges::gate::Gate<'_>, sql: &str) -> Result<()> {
-    let syntax = parse(sql)?;
     let current_schema = crate::SESSION_SCHEMA_OVERRIDE.with(|c| c.borrow().clone());
     let search_path = if crate::SESSION_SCHEMA_OVERRIDE_ACTIVE.with(|c| c.get()) {
         crate::session_search_path_tls()
     } else {
         Vec::new()
     };
+    if !is_merge_into(sql) {
+        return crate::limited_dml::check_sql_privileges(gate, current_schema, search_path, sql);
+    }
+    let syntax = parse(sql)?;
     let compiled = compile_merge_with(gate.storage(), current_schema, search_path, &syntax, None)?;
     check_compiled_privileges(gate, &compiled)
 }
@@ -1170,9 +1195,12 @@ impl EmbeddedDatabase {
         )
     }
 
-    /// The columns a `MERGE … RETURNING` answers with; `None` for a MERGE
-    /// without the clause.
+    /// The columns a carried statement ([`is_carried`]) with RETURNING answers
+    /// with; `None` for one without the clause.
     pub(crate) fn merge_returning_schema(&self, sql: &str) -> Result<Option<Schema>> {
+        if !is_merge_into(sql) {
+            return self.limited_dml_returning_schema(sql);
+        }
         let syntax = parse(sql)?;
         if syntax.returning.is_none() {
             return Ok(None);
@@ -1181,22 +1209,25 @@ impl EmbeddedDatabase {
     }
 
     /// [`Self::merge_returning_schema`] for a statement that may be something
-    /// else: `None` unless it is a `MERGE INTO` with a RETURNING list.
+    /// else: `None` unless it is a carried one with a RETURNING list.
     pub(crate) fn merge_returning_schema_if_merge(&self, sql: &str) -> Result<Option<Schema>> {
-        if !is_merge_into(sql) {
+        if !is_carried(sql) {
             return Ok(None);
         }
         self.merge_returning_schema(sql)
     }
 
-    /// Run one `MERGE INTO` inside `txn`: the number of rows it inserted,
-    /// updated or deleted, and its RETURNING rows.
+    /// Run one carried statement ([`is_carried`]) inside `txn`: the number of
+    /// rows it inserted, updated or deleted, and its RETURNING rows.
     pub(crate) fn execute_merge_into(
         &self,
         sql: &str,
         params: &[Value],
         txn: &storage::Transaction,
     ) -> Result<(u64, Vec<Tuple>)> {
+        if !is_merge_into(sql) {
+            return self.execute_limited_dml(sql, params, txn);
+        }
         let syntax = parse(sql)?;
         let compiled = self.compile_merge(&syntax)?;
         if let Some(gate) = crate::privileges::gate::Gate::current(&self.storage)? {
@@ -1592,7 +1623,7 @@ impl EmbeddedDatabase {
             }
         };
         let (affected, mut rows) = {
-            let _gate = RowGate::on(&m.target, row_id);
+            let _gate = RowGate::on(&m.target, GatedRows::One(row_id));
             self.execute_plan_with_params(&plan, &[], Some(txn))?
         };
         if affected == 0 {
@@ -1754,20 +1785,26 @@ mod tests {
     fn the_row_gate_is_taken_once_by_its_table() {
         assert_eq!(take_row_gate("t"), None);
         {
-            let _gate = RowGate::on("t", 3);
+            let armed = RowGate::on("t", GatedRows::One(3));
             assert_eq!(take_row_gate("other"), None);
+            assert!(!armed.was_taken());
             let gate = take_row_gate("t");
-            assert_eq!(gate, Some(3));
-            assert!(row_gate_admits(gate, Some(3)));
-            assert!(!row_gate_admits(gate, Some(7)));
-            assert!(!row_gate_admits(gate, None));
+            assert!(armed.was_taken());
+            assert_eq!(gate, Some(GatedRows::One(3)));
+            assert!(row_gate_admits(gate.as_ref(), Some(3)));
+            assert!(!row_gate_admits(gate.as_ref(), Some(7)));
+            assert!(!row_gate_admits(gate.as_ref(), None));
             // A statement nested in the gated one is not gated.
             assert_eq!(take_row_gate("t"), None);
         }
         {
-            let _gate = RowGate::on("t", 3);
+            let _gate = RowGate::on("t", GatedRows::One(3));
         }
         assert_eq!(take_row_gate("t"), None);
         assert!(row_gate_admits(None, Some(1)));
+        let several = GatedRows::Set(HashSet::from([3, 5]));
+        assert!(row_gate_admits(Some(&several), Some(5)));
+        assert!(!row_gate_admits(Some(&several), Some(4)));
+        assert!(!row_gate_admits(Some(&several), None));
     }
 }

@@ -1492,6 +1492,8 @@ pub enum LogicalPlan {
     /// `MERGE INTO target USING source ON … WHEN …` (the SQL-standard
     /// statement; see `crate::merge_into`). The statement is resolved against
     /// the catalog each time it runs, so the plan holds its text only.
+    /// An `UPDATE` or `DELETE` with `ORDER BY` or `LIMIT` is carried the same
+    /// way (see `crate::limited_dml`).
     /// APPEND-ONLY — see [`LogicalPlan::Noop`].
     MergeInto {
         /// The statement as written.

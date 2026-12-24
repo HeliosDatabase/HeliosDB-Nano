@@ -241,4 +241,111 @@ mod sqlite_compat {
         assert_eq!(final_rows.len(), 1);
         assert_eq!(to_i64(&final_rows[0].values[0]), 20);
     }
+
+    // ---------- UPDATE and DELETE with ORDER BY and LIMIT ----------
+
+    fn ids(db: &EmbeddedDatabase, sql: &str) -> Vec<i64> {
+        db.query(sql, &[])
+            .unwrap()
+            .iter()
+            .map(|row| to_i64(&row.values[0]))
+            .collect()
+    }
+
+    fn five_rows() -> EmbeddedDatabase {
+        let db = db();
+        db.execute("CREATE TABLE l (id INT, v INT)").unwrap();
+        db.execute("INSERT INTO l VALUES (1, 50), (2, 40), (3, 30), (4, 20), (5, 10)")
+            .unwrap();
+        db
+    }
+
+    const ALL: &str = "SELECT id FROM l ORDER BY id";
+
+    #[test]
+    fn delete_and_update_change_the_rows_of_their_limit() {
+        let db = five_rows();
+        assert_eq!(db.execute("DELETE FROM l WHERE id > 1 ORDER BY v LIMIT 1").unwrap(), 1);
+        assert_eq!(ids(&db, ALL), [1, 2, 3, 4]);
+        assert_eq!(db.execute("UPDATE l SET v = 0 ORDER BY id DESC LIMIT 2").unwrap(), 2);
+        assert_eq!(ids(&db, "SELECT id FROM l WHERE v = 0 ORDER BY id"), [3, 4]);
+        // OFFSET leaves out rows, a negative LIMIT is none, a LIMIT of 0 no row.
+        assert_eq!(db.execute("DELETE FROM l ORDER BY id LIMIT 1 OFFSET 1").unwrap(), 1);
+        assert_eq!(ids(&db, ALL), [1, 3, 4]);
+        assert_eq!(db.execute("DELETE FROM l LIMIT 0").unwrap(), 0);
+        assert_eq!(db.execute("UPDATE l SET v = 7 LIMIT -1").unwrap(), 3);
+        // Words in a literal and in a sub-select are not clauses of the statement.
+        let nested = "DELETE FROM l WHERE id IN (SELECT id FROM l ORDER BY id LIMIT 1)";
+        assert_eq!(db.execute(nested).unwrap(), 1);
+        assert_eq!(ids(&db, ALL), [3, 4]);
+        assert!(db.execute("DELETE FROM l LIMIT id").is_err());
+        assert!(db.execute("DELETE FROM l ORDER BY 1 LIMIT 1").is_err());
+        assert!(db.execute("DELETE FROM l ORDER BY nothing LIMIT 1").is_err());
+        assert_eq!(ids(&db, ALL), [3, 4]);
+    }
+
+    #[test]
+    fn a_limit_takes_parameters_and_returning() {
+        let db = five_rows();
+        let params = [Value::Int4(9), Value::Int4(1), Value::Int8(2)];
+        let updated = db.execute_params("UPDATE l SET v = ? WHERE id > ? ORDER BY id LIMIT ?", &params);
+        assert_eq!(updated.unwrap(), 2);
+        assert_eq!(ids(&db, "SELECT id FROM l WHERE v = 9 ORDER BY id"), [2, 3]);
+
+        let returned = "DELETE FROM l WHERE v < $1 RETURNING id ORDER BY id DESC LIMIT $2";
+        let (affected, rows) = db
+            .execute_params_returning(returned, &[Value::Int4(100), Value::Int8(1)])
+            .unwrap();
+        assert_eq!(affected, 1);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(to_i64(&rows[0].values[0]), 5);
+        // A count that is NULL is not "every row".
+        assert!(db.execute_params("DELETE FROM l LIMIT ?", &[Value::Null]).is_err());
+        assert_eq!(ids(&db, ALL), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn a_limit_holds_in_a_transaction_and_on_a_branch() {
+        let db = five_rows();
+        db.execute("BEGIN").unwrap();
+        db.execute("INSERT INTO l VALUES (0, 0)").unwrap();
+        assert_eq!(db.execute("DELETE FROM l ORDER BY id LIMIT 2").unwrap(), 2);
+        assert_eq!(ids(&db, ALL), [2, 3, 4, 5]);
+        db.execute("ROLLBACK").unwrap();
+        assert_eq!(ids(&db, ALL), [1, 2, 3, 4, 5]);
+
+        db.execute("CREATE BRANCH side FROM main AS OF NOW").unwrap();
+        db.execute("USE BRANCH side").unwrap();
+        assert_eq!(db.execute("DELETE FROM l ORDER BY id LIMIT 2").unwrap(), 2);
+        assert_eq!(db.execute("UPDATE l SET v = 1 ORDER BY id LIMIT 1").unwrap(), 1);
+        assert_eq!(ids(&db, ALL), [3, 4, 5]);
+        assert_eq!(ids(&db, "SELECT id FROM l WHERE v = 1"), [3]);
+        db.execute("USE BRANCH main").unwrap();
+        assert_eq!(ids(&db, ALL), [1, 2, 3, 4, 5]);
+    }
+
+    #[test]
+    fn a_limit_is_refused_where_it_cannot_be_kept() {
+        let db = five_rows();
+        db.execute("CREATE VIEW lv AS SELECT id, v FROM l").unwrap();
+        db.execute("CREATE TABLE p (id INT, v INT) PARTITION BY RANGE (id)")
+            .unwrap();
+        db.execute("CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)")
+            .unwrap();
+        db.execute("INSERT INTO p VALUES (1, 1), (2, 2)").unwrap();
+        for sql in [
+            "DELETE FROM lv LIMIT 1",
+            "DELETE FROM p ORDER BY id LIMIT 1",
+            "UPDATE p SET v = 0 LIMIT 1",
+        ] {
+            assert!(db.execute(sql).is_err(), "{sql}");
+        }
+        assert_eq!(ids(&db, ALL), [1, 2, 3, 4, 5]);
+        assert_eq!(ids(&db, "SELECT v FROM p ORDER BY id"), [1, 2]);
+        // In PostgreSQL's dialect it is the syntax error it is there.
+        db.execute("SET sql_dialect = 'postgres'").unwrap();
+        assert!(db.execute("DELETE FROM l LIMIT 1").is_err());
+        assert!(db.execute("UPDATE l SET v = 0 ORDER BY id LIMIT 1").is_err());
+        assert_eq!(ids(&db, "SELECT id FROM l WHERE v > 0 ORDER BY id"), [1, 2, 3, 4, 5]);
+    }
 }

@@ -345,6 +345,34 @@ async fn rest_table_route_is_mounted_as_a_path_parameter() {
     );
 }
 
+/// `limit`, `offset` and `order` on a request that changes rows were read and
+/// dropped, so it changed every row its filters name. They are refused.
+#[tokio::test]
+async fn rest_writes_refuse_a_row_window() {
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().expect("db"));
+    db.execute("CREATE TABLE rest_window (id INT, label TEXT)")
+        .expect("create table");
+    db.execute("INSERT INTO rest_window VALUES (1, 'a'), (2, 'a'), (3, 'a')")
+        .expect("insert");
+    let router = router_with_db(Arc::clone(&db));
+    for window in ["limit=1", "order=id.asc&limit=1", "offset=1", "order=id.asc"] {
+        let uri = format!("/rest/v1/rest_window?label=eq.a&{window}");
+        let (status, body) = json_request(router.clone(), "DELETE", &uri, None).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "DELETE {window}: {body}");
+        let set = serde_json::json!({"label": "b"});
+        let (status, body) = json_request(router.clone(), "PATCH", &uri, Some(set)).await;
+        assert_eq!(status, StatusCode::BAD_REQUEST, "PATCH {window}: {body}");
+    }
+    let rows = db
+        .query("SELECT id FROM rest_window WHERE label = 'a'", &[])
+        .expect("select");
+    assert_eq!(rows.len(), 3, "a refused request changes nothing");
+    // On a read they go on working.
+    let (status, rows) = json_request(router, "GET", "/rest/v1/rest_window?order=id.desc&limit=1", None).await;
+    assert_eq!(status, StatusCode::OK, "{rows}");
+    assert_eq!(rows[0]["id"], 3, "{rows}");
+}
+
 /// The three write verbs must reach their exact handlers, not just 404.
 ///
 /// The path-parameter bug made EVERY `/rest/v1/:table` request 404, so a mount test

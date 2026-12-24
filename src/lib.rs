@@ -326,6 +326,7 @@ mod copy_phase_stats;
 mod cursor; // SQL cursors: DECLARE, FETCH, MOVE, CLOSE
 mod error;
 pub(crate) mod inherits_rules_exec;
+mod limited_dml; // UPDATE and DELETE with ORDER BY and LIMIT (MySQL, SQLite)
 mod lock_census;
 mod merge_into; // MERGE INTO, the SQL-standard statement
 mod partition_exec;
@@ -12965,7 +12966,7 @@ impl EmbeddedDatabase {
             }
         } else if sql::Parser::is_merge_branch(sql) {
             Self::plan_merge_branch(sql)?
-        } else if merge_into::is_merge_into(sql) {
+        } else if merge_into::is_carried(sql) {
             sql::LogicalPlan::MergeInto { sql: sql.to_string() }
         } else if sql::Parser::is_use_branch(sql) {
             // Parse USE BRANCH statement
@@ -25657,7 +25658,7 @@ impl EmbeddedDatabase {
                 keep_snapshot,
             }));
         }
-        if merge_into::is_merge_into(sql) {
+        if merge_into::is_carried(sql) {
             return Ok(Some(sql::LogicalPlan::MergeInto { sql: sql.to_string() }));
         }
         if let Some((language, body)) = sql::do_block::parse_do(sql)? {
@@ -29498,6 +29499,9 @@ impl EmbeddedDatabase {
                 returning,
                 ..
             } => {
+                // A MERGE action and a LIMIT name the rows this statement is for.
+                // Taken before anything else runs that could write to the table.
+                let row_gate = merge_into::take_row_gate(table_name);
                 // v05.6 / GH#32: read policies apply to subqueries in WHERE too.
                 let rls_where;
                 let selection = match self.rls_dml_where(selection.as_ref())? {
@@ -29679,10 +29683,8 @@ impl EmbeddedDatabase {
                         None => true,
                     })
                 };
-                // A MERGE action names the one row this statement is for.
-                let merge_row_gate = merge_into::take_row_gate(table_name);
                 for tuple in tuples {
-                    if !merge_into::row_gate_admits(merge_row_gate, tuple.row_id) {
+                    if !merge_into::row_gate_admits(row_gate.as_ref(), tuple.row_id) {
                         continue;
                     }
                     let mut matches = row_matches(&tuple)?;
@@ -29908,6 +29910,8 @@ impl EmbeddedDatabase {
                 returning,
                 ..
             } => {
+                // As in the UPDATE arm above.
+                let row_gate = merge_into::take_row_gate(table_name);
                 // v05.6 / GH#32: read policies apply to subqueries in WHERE too.
                 let rls_where;
                 let selection = match self.rls_dml_where(selection.as_ref())? {
@@ -30042,10 +30046,8 @@ impl EmbeddedDatabase {
                         None => true,
                     })
                 };
-                // A MERGE action names the one row this statement is for.
-                let merge_row_gate = merge_into::take_row_gate(table_name);
                 for tuple in tuples {
-                    if !merge_into::row_gate_admits(merge_row_gate, tuple.row_id) {
+                    if !merge_into::row_gate_admits(row_gate.as_ref(), tuple.row_id) {
                         continue;
                     }
                     let mut matches = row_matches(&tuple)?;
@@ -30316,7 +30318,7 @@ impl EmbeddedDatabase {
                 match caller_txn {
                     Some(txn) => self.execute_merge_into(merge_sql, params, txn),
                     None => Err(Error::query_execution(
-                        "MERGE was NOT executed: no transaction is available for it on this path",
+                        "the statement was NOT executed: no transaction is available for it on this path",
                     )),
                 }
             }
@@ -31918,7 +31920,15 @@ impl EmbeddedDatabase {
                     .as_bytes()
                     .windows("RETURNING".len())
                     .any(|window| window.eq_ignore_ascii_case(b"RETURNING"));
-                if mentions_returning && self.statement_has_returning(sql) {
+                if !mentions_returning {
+                    self.execute(sql).map(StatementOutcome::Affected)
+                } else if let Some(schema) = self.merge_returning_schema_if_merge(sql)? {
+                    let (_, rows) = self.execute_returning(sql)?;
+                    Ok(StatementOutcome::Rows {
+                        columns: Self::column_names(&schema),
+                        rows,
+                    })
+                } else if self.statement_has_returning(sql) {
                     self.returning_outcome(sql)
                 } else {
                     self.execute(sql).map(StatementOutcome::Affected)
@@ -35862,6 +35872,10 @@ impl EmbeddedDatabase {
         if let Some(cursor) = self.try_cursor_statement_for_session(session_id, sql, &[])? {
             return Ok(cursor.into_rows_and_schema());
         }
+        // An UPDATE or DELETE with a LIMIT and RETURNING answers rows, but it is a write.
+        if limited_dml::is_limited(sql) {
+            return self.limited_dml_rows_for_session(session_id, sql, &[]);
+        }
         // Spec P1.4: reads only on a physical standby (`admit_on_physical_standby`).
         let _standby = self.admit_on_physical_standby(sql)?;
 
@@ -37748,7 +37762,8 @@ impl EmbeddedDatabase {
         plan_override: Option<&PinnedPlan>,
     ) -> Result<Vec<Tuple>> {
         // A MERGE with RETURNING answers rows, but it is a write: it runs as one.
-        if merge_into::is_merge_into(sql) {
+        // So does an UPDATE or DELETE with a LIMIT.
+        if merge_into::is_carried(sql) {
             return self
                 .execute_params_returning_for_session_expecting(session_id, sql, params, None)
                 .map(|(_, rows)| rows);
@@ -38056,6 +38071,10 @@ impl EmbeddedDatabase {
         sql: &str,
         params: &[Value],
     ) -> Result<(Vec<Tuple>, std::sync::Arc<Schema>)> {
+        // An UPDATE or DELETE with a LIMIT and RETURNING answers rows, but it is a write.
+        if limited_dml::is_limited(sql) {
+            return self.limited_dml_rows_for_session(session_id, sql, params);
+        }
         // Spec P1.4: reads only on a physical standby (`admit_on_physical_standby`).
         let _standby = self.admit_on_physical_standby(sql)?;
 
@@ -38389,7 +38408,8 @@ impl EmbeddedDatabase {
         plan_override: Option<&PinnedPlan>,
     ) -> Result<Vec<Tuple>> {
         // A MERGE with RETURNING answers rows, but it is a write: it runs as one.
-        if merge_into::is_merge_into(sql) {
+        // So does an UPDATE or DELETE with a LIMIT.
+        if merge_into::is_carried(sql) {
             return self
                 .execute_params_returning_expecting(sql, params, None)
                 .map(|(_, rows)| rows);

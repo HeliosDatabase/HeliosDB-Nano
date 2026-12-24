@@ -125,6 +125,46 @@ async fn hrana_v2_info_execute_params_store_sql_describe_and_sequence() {
     assert_eq!(rows[1][3], json!({ "type": "blob", "base64": blob_b64 }));
 }
 
+/// `DELETE … LIMIT` is SQLite's: it changes the rows of its limit and answers
+/// its RETURNING.
+#[tokio::test]
+async fn hrana_v2_delete_with_order_by_and_limit() {
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+    db.execute("CREATE TABLE queue (id INT PRIMARY KEY)").unwrap();
+    db.execute("INSERT INTO queue VALUES (1), (2), (3), (4), (5)").unwrap();
+    let app = test_router(Arc::clone(&db));
+    let (status, out) = post_pipeline(
+        &app,
+        json!({
+            "requests": [
+                { "type": "execute", "stmt": { "sql": "DELETE FROM queue ORDER BY id LIMIT 2" } },
+                {
+                    "type": "execute",
+                    "stmt": {
+                        "sql": "DELETE FROM queue WHERE id > ? RETURNING id ORDER BY id DESC LIMIT ?",
+                        "args": [{ "type": "integer", "value": "0" }, { "type": "integer", "value": "1" }]
+                    }
+                },
+                { "type": "execute", "stmt": { "sql": "DELETE FROM queue RETURNING id ORDER BY id LIMIT 1" } },
+                { "type": "close" }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{out}");
+    assert_eq!(
+        out["results"][0]["response"]["result"]["affected_row_count"], 2,
+        "{out}"
+    );
+    for (at, id) in [(1, "5"), (2, "3")] {
+        let result = &out["results"][at]["response"]["result"];
+        assert_eq!(result["cols"][0]["name"], "id", "{out}");
+        assert_eq!(result["rows"], json!([[{ "type": "integer", "value": id }]]), "{out}");
+    }
+    let rows = db.query("SELECT id FROM queue", &[]).unwrap();
+    assert_eq!(rows.len(), 1);
+}
+
 #[tokio::test]
 async fn hrana_v2_stateful_baton_transactions_batch_conditions_and_anti_replay() {
     let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
