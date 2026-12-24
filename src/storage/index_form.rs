@@ -375,22 +375,8 @@ impl IndexDefinitionText {
 
 /// Parse one SQL expression.
 fn parse_expr(sql: &str) -> Result<sqlparser::ast::Expr> {
-    in_either_dialect(|dialect| parse_expr_in(dialect, sql))
-}
-
-/// Read a definition's text. A stored one can hold what only the library's
-/// dialect accepts (`a IS DISTINCT FROM b IS NULL`): it keeps the meaning it was
-/// created with, and its database opens. A new one was parsed as a statement
-/// before it gets here.
-fn in_either_dialect<T>(parse: impl Fn(&dyn sqlparser::dialect::Dialect) -> Result<T>) -> Result<T> {
-    parse(&crate::sql::pg_dialect::PgDialect).or_else(|error| {
-        let library = sqlparser::dialect::PostgreSqlDialect {};
-        parse(&library).map_err(|_| error)
-    })
-}
-
-fn parse_expr_in(dialect: &dyn sqlparser::dialect::Dialect, sql: &str) -> Result<sqlparser::ast::Expr> {
-    let mut parser = crate::sql::stmt_depth::parser(dialect, sql)
+    let dialect = crate::sql::pg_dialect::PgDialect;
+    let mut parser = crate::sql::stmt_depth::parser(&dialect, sql)
         .map_err(|e| Error::query_execution(format!("index expression '{sql}' does not parse: {e}")))?;
     let mut expr = parser
         .parse_expr()
@@ -406,11 +392,8 @@ fn parse_expr_in(dialect: &dyn sqlparser::dialect::Dialect, sql: &str) -> Result
 
 /// Parse a comma-separated key list (`lower(email), (a + b), c`).
 fn parse_key_list(sql: &str) -> Result<Vec<sqlparser::ast::Expr>> {
-    in_either_dialect(|dialect| parse_key_list_in(dialect, sql))
-}
-
-fn parse_key_list_in(dialect: &dyn sqlparser::dialect::Dialect, sql: &str) -> Result<Vec<sqlparser::ast::Expr>> {
-    let mut parser = crate::sql::stmt_depth::parser(dialect, sql)
+    let dialect = crate::sql::pg_dialect::PgDialect;
+    let mut parser = crate::sql::stmt_depth::parser(&dialect, sql)
         .map_err(|e| Error::query_execution(format!("index key '{sql}' does not parse: {e}")))?;
     let mut exprs = parser
         .parse_comma_separated(|parser| parser.parse_expr())
@@ -993,13 +976,17 @@ impl IndexForm {
         self.has_expression_part() || self.reads_anew
     }
 
-    /// Two stored rows have the same key in a UNIQUE index, so the tree lacks
-    /// one of them. An earlier version, which understood the condition
-    /// differently, could accept both: the index is then not read. Returns
-    /// whether that can be the reason.
-    pub(crate) fn note_duplicate_rows(&self) -> bool {
-        if self.reads_anew {
-            self.incomplete.store(true, Ordering::Relaxed);
+    /// Two stored rows have the same key in this UNIQUE index, `name`, so the
+    /// tree lacks one of them. An earlier version, which understood the
+    /// condition differently, could accept both: the index is then not read.
+    /// Returns whether that can be the reason.
+    pub(crate) fn note_duplicate_rows(&self, name: &str) -> bool {
+        if self.reads_anew && !self.incomplete.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "UNIQUE index '{name}': stored rows repeat a key. An earlier version read its IS DISTINCT FROM \
+                 condition differently and accepted them; no query reads the index. Remove the duplicates, drop the \
+                 index and create it again"
+            );
         }
         self.reads_anew
     }
@@ -1034,9 +1021,9 @@ mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
     use super::*;
 
-    /// An earlier version accepted this without parentheses, and stored it so.
+    /// Not PostgreSQL's SQL, but accepted without parentheses and stored so.
     #[test]
-    fn a_stored_text_only_the_library_dialect_reads_still_compiles() {
+    fn a_stored_text_with_a_chained_is_still_compiles() {
         let chained = parse_expr("a IS DISTINCT FROM b IS NULL").unwrap();
         assert!(matches!(chained, sqlparser::ast::Expr::IsDistinctFrom(..)));
         assert_eq!(parse_key_list("a IS DISTINCT FROM b IS NULL, c").unwrap().len(), 2);

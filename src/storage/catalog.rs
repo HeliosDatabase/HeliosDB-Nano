@@ -897,16 +897,8 @@ impl<'a> Catalog<'a> {
                     .zip(&row.values)
                     .map(|(column, value)| (column.name.clone(), value.clone()))
                     .collect();
-                match art.on_insert(table, row_id, &values) {
-                    Ok(()) => {}
-                    Err(super::art_index::ArtIndexError::DuplicateKey(_))
-                        if self.duplicate_rows_were_accepted(table) => {}
-                    Err(e) => {
-                        return Err(Error::storage(format!(
-                            "physical snapshot index row '{table}:{row_id}': {e}"
-                        )))
-                    }
-                }
+                art.on_insert_stored(table, row_id, &values)
+                    .map_err(|e| Error::storage(format!("physical snapshot index row '{table}:{row_id}': {e}")))?;
                 report.rows_scanned += 1;
             }
             if let Some(maximum) = maximum {
@@ -4735,17 +4727,6 @@ impl<'a> Catalog<'a> {
         Ok(self.index_table_rows(table_name, schema, &tuples))
     }
 
-    /// `table` has stored rows with the same key in a UNIQUE index. Can that be
-    /// an index whose condition an earlier version understood differently? Such
-    /// an index is no longer read, see `IndexForm::note_duplicate_rows`.
-    fn duplicate_rows_were_accepted(&self, table: &str) -> bool {
-        let mut accepted = false;
-        for form in self.storage.art_indexes().table_forms(table) {
-            accepted |= form.note_duplicate_rows();
-        }
-        accepted
-    }
-
     /// The feed half of [`Self::backfill_table_indexes`].
     pub(crate) fn index_table_rows(
         &self,
@@ -4767,7 +4748,7 @@ impl<'a> Catalog<'a> {
                     col_values.insert(col.name.clone(), v.clone());
                 }
             }
-            if let Err(e) = art_manager.on_insert(table_name, row_id, &col_values) {
+            if let Err(e) = art_manager.on_insert_stored(table_name, row_id, &col_values) {
                 if matches!(e, super::art_index::ArtIndexError::DuplicateKey(_)) {
                     backfill.duplicate_rows += 1;
                 }
@@ -4785,7 +4766,6 @@ impl<'a> Catalog<'a> {
         // admit them for TEXT keys that are a prefix of other keys. The
         // rows stay readable through scans; only the first is indexed.
         if backfill.duplicate_rows > 0 {
-            self.duplicate_rows_were_accepted(table_name);
             tracing::warn!(
                 "Index rebuild: {} row(s) of '{}' repeat a PRIMARY KEY or UNIQUE value of an earlier row and \
                  are not indexed. Earlier releases could accept such duplicates (see CHANGELOG 4.41.1); list \

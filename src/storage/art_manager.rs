@@ -4731,7 +4731,19 @@ impl ArtIndexManager {
     /// the ART. `RowState` is what separates the two cases; this entry point has
     /// no `NotStored` caller, so it is fixed at the maintenance rule.
     pub fn on_insert(&self, table: &str, row_id: RowId, column_values: &HashMap<String, Value>) -> ArtResult<()> {
-        self.on_insert_filtered(table, row_id, column_values, None)
+        self.on_insert_filtered(table, row_id, column_values, None, false)
+    }
+
+    /// [`Self::on_insert`] for a row an earlier process stored, when the indexes
+    /// are filled from the table: a key it repeats is not an error in an index
+    /// that earlier version read differently (`IndexForm::note_duplicate_rows`).
+    pub(crate) fn on_insert_stored(
+        &self,
+        table: &str,
+        row_id: RowId,
+        column_values: &HashMap<String, Value>,
+    ) -> ArtResult<()> {
+        self.on_insert_filtered(table, row_id, column_values, None, true)
     }
 
     fn on_insert_filtered(
@@ -4740,6 +4752,7 @@ impl ArtIndexManager {
         row_id: RowId,
         column_values: &HashMap<String, Value>,
         only_indexes: Option<&[String]>,
+        stored: bool,
     ) -> ArtResult<()> {
         if matches!(only_indexes, Some([])) {
             return Ok(());
@@ -4813,7 +4826,10 @@ impl ArtIndexManager {
                                 }
                             }
                             Err(e) => {
-                                if first_error.is_none() {
+                                let accepted_before = stored
+                                    && matches!(e, ArtIndexError::DuplicateKey(_))
+                                    && entry.form.as_ref().is_some_and(|form| form.note_duplicate_rows(name));
+                                if !accepted_before && first_error.is_none() {
                                     first_error = Some(e);
                                 }
                             }
@@ -6090,7 +6106,7 @@ impl ArtIndexManager {
         column_values: &HashMap<String, Value>,
         only_indexes: &[String],
     ) -> ArtResult<()> {
-        self.on_insert_filtered(table, row_id, column_values, Some(only_indexes))
+        self.on_insert_filtered(table, row_id, column_values, Some(only_indexes), false)
     }
 
     /// Remove one single-column primary-key entry when the caller already has
