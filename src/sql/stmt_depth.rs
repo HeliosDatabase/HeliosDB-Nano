@@ -10,7 +10,9 @@
 //!
 //! - `AND`, `OR`, `UNION` and `INTERSECT` are associative. More than
 //!   [`LONG_CHAIN`] of them in a row become a balanced tree, which evaluates the
-//!   same operands in the same order and is a few levels deep.
+//!   same operands in the same order and is a few levels deep. The last operand
+//!   of a set operation stays the right side of the whole: `WITH RECURSIVE` takes
+//!   that side as the term to repeat.
 //! - Any other chain keeps its shape. One that is deeper than the stack of the
 //!   running thread allows is refused before a tree is built, with the parser's
 //!   `RecursionLimitExceeded` (SQLSTATE 54001).
@@ -103,11 +105,21 @@ pub(crate) fn balanced<T>(mut items: Vec<T>, mut join: impl FnMut(T, T) -> T) ->
     items.pop()
 }
 
+/// [`balanced`] for all `items` but the last, which stays the right side of the
+/// whole as in the parser's `((a, b), c)`.
+fn balanced_before_last<T>(mut items: Vec<T>, mut join: impl FnMut(T, T) -> T) -> Option<T> {
+    let last = items.pop()?;
+    Some(match balanced(items, &mut join) {
+        Some(before) => join(before, last),
+        None => last,
+    })
+}
+
 /// Join `items` from the left as the parser would (`((a, b), c)`), or
-/// [`balanced`] when there are more than [`LONG_CHAIN`].
+/// [`balanced_before_last`] when there are more than [`LONG_CHAIN`].
 pub(crate) fn join_chain<T>(items: Vec<T>, join: impl FnMut(T, T) -> T) -> Option<T> {
     if items.len() > LONG_CHAIN {
-        return balanced(items, join);
+        return balanced_before_last(items, join);
     }
     items.into_iter().reduce(join)
 }
@@ -458,7 +470,10 @@ fn balance_conditions(expr: &mut Expr) {
 }
 
 /// Balance the runs of one associative operation in a chain of set operations.
-/// Answers how many of the chain are left one below the other.
+/// Answers how many levels are left one below the other.
+///
+/// The last operand of the chain stays the right side of the body. In `WITH
+/// RECURSIVE` it is the recursive term, and all that is left of it runs once.
 fn balance_set_operations(body: &mut SetExpr) -> usize {
     let mut links = 0usize;
     let mut below = &*body;
@@ -509,14 +524,15 @@ fn balance_set_operations(body: &mut SetExpr) -> usize {
                 run.push(next);
             }
         }
-        let joined = balanced(run, |left, right| SetExpr::SetOperation {
+        // The balanced part and the last operand beside it.
+        left_over += 1 + (run.len() - 1).next_power_of_two().trailing_zeros() as usize;
+        let joined = balanced_before_last(run, |left, right| SetExpr::SetOperation {
             op,
             set_quantifier,
             left: Box::new(left),
             right: Box::new(right),
         });
         whole = joined.unwrap_or_else(empty_body);
-        left_over += 1;
     }
     *body = whole;
     left_over + deepest
@@ -641,8 +657,32 @@ mod tests {
             };
             (levels(&query.body), query.to_string(), sql)
         });
-        assert_eq!(levels, 13);
+        assert_eq!(levels, 14);
         assert_eq!(text, sql);
+    }
+
+    /// `WITH RECURSIVE` repeats the right side of the body and runs the left side
+    /// once, so the last operand is the right side at any length.
+    #[test]
+    fn the_last_set_operation_stays_the_right_side() {
+        for chain in [" UNION ALL SELECT 1", " UNION SELECT 1", " INTERSECT SELECT 1"] {
+            let operation = chain.trim_end_matches("SELECT 1");
+            for count in [2, LONG_CHAIN - 1, LONG_CHAIN, LONG_CHAIN + 1, 70, 1_000] {
+                for last in [operation, " UNION ALL ", " UNION "] {
+                    let anchors = format!("SELECT 1{}", chain.repeat(count));
+                    let sql = format!("{anchors}{last}SELECT n + 1 FROM t");
+                    let statements = parse_sql(&PostgreSqlDialect {}, &sql).unwrap();
+                    let Some(Statement::Query(query)) = statements.first() else {
+                        panic!("not a query");
+                    };
+                    let SetExpr::SetOperation { left, right, .. } = &*query.body else {
+                        panic!("not a set operation");
+                    };
+                    assert_eq!(right.to_string(), "SELECT n + 1 FROM t", "{count}{chain}{last}");
+                    assert_eq!(left.to_string(), anchors);
+                }
+            }
+        }
     }
 
     /// `EXCEPT` is not associative and `UNION` removes the duplicates of what is
@@ -751,5 +791,14 @@ mod tests {
         assert_eq!(balanced(letters(5), join), Some("(((xx)(xx))x)".to_string()));
         assert_eq!(join_chain(Vec::<String>::new(), join), None);
         assert_eq!(balanced(letters(1), join), Some("x".to_string()));
+        assert_eq!(
+            balanced_before_last(letters(5), join),
+            Some("(((xx)(xx))x)".to_string())
+        );
+        assert_eq!(balanced_before_last(letters(4), join), Some("(((xx)x)x)".to_string()));
+        assert_eq!(balanced_before_last(letters(1), join), Some("x".to_string()));
+        let mut long = letters(LONG_CHAIN);
+        long.push("y".to_string());
+        assert!(join_chain(long, join).unwrap().ends_with("y)"));
     }
 }

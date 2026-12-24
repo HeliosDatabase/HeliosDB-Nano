@@ -55,6 +55,20 @@ mod cte_hardening {
         db.query(sql, &[]).unwrap()
     }
 
+    /// Rows and sum of a query with one integer column.
+    fn count_and_sum(db: &EmbeddedDatabase, sql: &str) -> (usize, i64) {
+        let rows = q(db, sql);
+        let sum = rows
+            .iter()
+            .map(|row| match row.values[0] {
+                Value::Int4(number) => i64::from(number),
+                Value::Int8(number) => number,
+                ref other => panic!("{other:?}"),
+            })
+            .sum();
+        (rows.len(), sum)
+    }
+
     fn try_q(db: &EmbeddedDatabase, sql: &str) -> Result<Vec<Tuple>, std::string::String> {
         db.query(sql, &[]).map_err(|e| e.to_string())
     }
@@ -748,5 +762,58 @@ mod wave10_cte_fix_tests {
             rows[2].values,
             vec![Value::Int4(25), Value::String("Customer_25".into()), Value::Int8(250)]
         );
+    }
+
+    /// Run `work` with the stack that the threads of a server have: a chain of 64
+    /// terms is 64 levels deep, and a debug build needs far more for each.
+    fn on_a_server_stack(work: impl FnOnce() + Send + 'static) {
+        let thread = std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn(work);
+        thread.unwrap().join().unwrap();
+    }
+
+    /// Only the last term of a recursive CTE is repeated, however many terms
+    /// stand before it. Each of the first rows adds one more.
+    #[test]
+    fn a_recursive_cte_with_many_first_terms_repeats_only_the_last() {
+        on_a_server_stack(|| {
+            let db = setup_db();
+            for count in [3_i64, 64, 65, 70, 300] {
+                let selects: Vec<String> = (1..=count).map(|n| format!("SELECT {n} AS n")).collect();
+                let values: Vec<String> = (1..=count).map(|n| format!("({n})")).collect();
+                let step = format!("SELECT n + {count} FROM t WHERE n <= {count}");
+                let expected = (2 * count as usize, count * (2 * count + 1));
+                for cte in [
+                    format!("t(n) AS ({} UNION ALL {step})", selects.join(" UNION ALL ")),
+                    format!("t(n) AS ({} UNION {step})", selects.join(" UNION ")),
+                    format!("t(n) AS ({} UNION ALL {step})", selects.join(" UNION ")),
+                    format!("t AS ({} UNION ALL {step})", selects.join(" UNION ALL ")),
+                    format!("t(n) AS (VALUES {} UNION ALL {step})", values.join(", ")),
+                ] {
+                    let sql = format!("WITH RECURSIVE {cte} SELECT n FROM t");
+                    let start: String = sql.chars().take(70).collect();
+                    assert_eq!(count_and_sum(&db, &sql), expected, "{count} first terms: {start}");
+                }
+            }
+        });
+    }
+
+    /// The same for a step that joins a table to the rows found last.
+    #[test]
+    fn a_recursive_join_with_many_first_terms_finds_each_row_once() {
+        on_a_server_stack(|| {
+            let db = setup_db();
+            let first: Vec<String> = (101..=170)
+                .map(|id| format!("SELECT {id}"))
+                .chain(std::iter::once("SELECT 1".to_string()))
+                .collect();
+            let sql = format!(
+                "WITH RECURSIVE t(id) AS ({} UNION ALL \
+             SELECT e.id FROM cte_employees e JOIN t ON e.manager_id = t.id) \
+             SELECT id FROM t WHERE id < 100",
+                first.join(" UNION ALL ")
+            );
+            // Alice and the five below her.
+            assert_eq!(count_and_sum(&db, &sql), (6, 21));
+        });
     }
 }
