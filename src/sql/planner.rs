@@ -2333,9 +2333,11 @@ impl<'a> Planner<'a> {
                 from,
                 selection,
                 returning,
-                or,
+                // `UPDATE OR IGNORE` and its variants run as an `UPDATE`: a
+                // conflict is an error, and then no row is changed.
+                or: _,
             } => {
-                super::clause_checks::update(&table, from.as_ref(), or)?;
+                super::clause_checks::update(&table, from.as_ref())?;
                 // Extract RETURNING clause if present (GH#29: qualifiers must
                 // name the target — alias, key or bare component).
                 let update_target = self.dml_target_names(&table.relation);

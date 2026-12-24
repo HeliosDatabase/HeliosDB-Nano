@@ -16,8 +16,12 @@
 //! no other, in the order they were picked in (`merge_into::RowGate`): row
 //! triggers fire and `RETURNING` answers in that order. The clauses mean what
 //! they mean in a `SELECT` of the same session, so a `SELECT` shows the rows
-//! beforehand. In the PostgreSQL dialect both statements stay the syntax error
-//! they are there.
+//! beforehand. In the PostgreSQL dialect a `LIMIT` is the syntax error it is
+//! there.
+//!
+//! A `DELETE` with an `ORDER BY` alone is for every row of its `WHERE`. Where
+//! its rows cannot be picked in order (a view, a partitioned table) it runs
+//! without the order.
 
 use crate::merge_into::{GatedRows, RowGate};
 use crate::sql::logical_plan::ReturningItem;
@@ -138,7 +142,10 @@ struct Limited {
     /// Its `RETURNING` list.
     returning: Option<Vec<ReturningItem>>,
     /// The query that locks the rows of the `WHERE`, in the order asked for.
-    rows: LogicalPlan,
+    /// `None` when there is no such query and the statement is `whole`.
+    rows: Option<LogicalPlan>,
+    /// A `DELETE` without `LIMIT`: its `ORDER BY` chooses no rows.
+    whole: bool,
     /// A query of what the `ORDER BY` reads, to check privileges with.
     order_reads: Option<LogicalPlan>,
     limit: Option<Expr>,
@@ -158,13 +165,6 @@ fn compile(
     search_path: Vec<String>,
     sql: &str,
 ) -> Result<Limited> {
-    // A caller may have asked `is_limited` before the session's dialect was known.
-    if crate::sql::params::sql_dialect_is_postgres() {
-        return Err(Error::sql_state(
-            "42601",
-            "syntax error: UPDATE and DELETE have no ORDER BY or LIMIT in PostgreSQL",
-        ));
-    }
     let text = crate::sql::Parser::strip_sql_comments(sql);
     // Numbered over the whole statement, so that both halves name their parameters.
     let text = crate::sql::sqlite_compat::rewrite_question_placeholders(text.trim())?;
@@ -196,6 +196,14 @@ fn compile(
     }
     let limit = query.limit.take();
     let offset = query.offset.take().map(|offset| offset.value);
+    let whole = matches!(statement, Statement::Delete(_)) && limit.is_none() && offset.is_none();
+    // A caller may have asked `is_limited` before the session's dialect was known.
+    if crate::sql::params::sql_dialect_is_postgres() && !whole {
+        return Err(Error::sql_state(
+            "42601",
+            "syntax error: UPDATE and DELETE have no ORDER BY or LIMIT in PostgreSQL",
+        ));
+    }
     if offset.is_some() && crate::sql::params::sql_dialect_name() == "mysql" {
         return Err(Error::sql_state(
             "42601",
@@ -207,7 +215,8 @@ fn compile(
         .iter()
         .flat_map(|order| order.exprs.iter().map(|item| item.expr.clone()))
         .collect();
-    if order.iter().any(|expr| matches!(expr, Expr::Value(_))) {
+    let by_constant = order.iter().any(|expr| matches!(expr, Expr::Value(_)));
+    if by_constant && !whole {
         return Err(Error::sql_state(
             "42P10",
             "ORDER BY of an UPDATE or DELETE must name columns, not a constant",
@@ -234,7 +243,8 @@ fn compile(
         } => (table_name.clone(), returning.clone()),
         _ => return Err(unsupported("this relation")),
     };
-    if storage.view_catalog().view_exists(&table)? || storage.mv_catalog().view_exists(&table)? {
+    let is_view = storage.view_catalog().view_exists(&table)? || storage.mv_catalog().view_exists(&table)?;
+    if is_view && !whole {
         return Err(unsupported("a view"));
     }
 
@@ -251,12 +261,17 @@ fn compile(
     };
     // Every column is read to pick the rows, but none is shown: what the
     // statement needs to read is checked with `dml` and `order_reads`.
-    let rows = planner.statement_to_plan_unchecked(Statement::Query(query))?;
+    let rows = if is_view || by_constant {
+        None
+    } else {
+        Some(planner.statement_to_plan_unchecked(Statement::Query(query))?)
+    };
     Ok(Limited {
         dml,
         table,
         returning,
         rows,
+        whole,
         order_reads,
         limit,
         offset,
@@ -334,7 +349,7 @@ impl EmbeddedDatabase {
         let limited = self.compile_limited_dml(sql)?;
         match &limited.returning {
             Some(items) => {
-                let table = self.storage.catalog().get_table_schema(&limited.table)?;
+                let (_, table, _) = self.resolve_table_or_view_schema(&limited.table)?;
                 Self::returning_schema(&table, items).map(Some)
             }
             None => Ok(None),
@@ -373,21 +388,28 @@ impl EmbeddedDatabase {
             check_privileges(&gate, &limited)?;
         }
         let table = &limited.table;
-        if self.partition_is_parent(table) {
-            return Err(unsupported("a partitioned table"));
-        }
-        if self.storage.has_any_inherits() && !self.storage.catalog().get_inherits_descendants(table)?.is_empty() {
-            return Err(unsupported("a table with inheriting tables"));
-        }
-        if self.storage.has_any_rules() && !self.storage.catalog().list_rules_for_table(table)?.is_empty() {
-            return Err(unsupported("a table with rules"));
-        }
+        // Here the statement runs on other tables than the one it names.
+        let elsewhere = if self.partition_is_parent(table) {
+            Some("a partitioned table")
+        } else if self.storage.has_any_inherits() && !self.storage.catalog().get_inherits_descendants(table)?.is_empty()
+        {
+            Some("a table with inheriting tables")
+        } else if self.storage.has_any_rules() && !self.storage.catalog().list_rules_for_table(table)?.is_empty() {
+            Some("a table with rules")
+        } else {
+            None
+        };
+        let rows = match elsewhere {
+            Some(what) if !limited.whole => return Err(unsupported(what)),
+            Some(_) => None,
+            None => limited.rows.as_ref(),
+        };
         let limit = count("LIMIT", limited.limit.as_ref(), params)?;
         let offset = count("OFFSET", limited.offset.as_ref(), params)?.unwrap_or(0);
 
         // One statement, one unit: see `execute_merge_into`.
         self.savepoint_establish(txn, STATEMENT_SAVEPOINT);
-        let outcome = self.run_limited_dml(&limited, limit, offset, params, txn);
+        let outcome = self.run_limited_dml(&limited, rows, limit, offset, params, txn);
         if outcome.is_err() {
             // The statement's own error is the one to report.
             let _ = self.savepoint_rollback_to(txn, STATEMENT_SAVEPOINT);
@@ -399,17 +421,22 @@ impl EmbeddedDatabase {
     fn run_limited_dml(
         &self,
         limited: &Limited,
+        rows: Option<&LogicalPlan>,
         limit: Option<usize>,
         offset: usize,
         params: &[Value],
         txn: &storage::Transaction,
     ) -> Result<(u64, Vec<Tuple>)> {
+        // Every row of the WHERE, in no order.
+        let in_no_order = || self.execute_plan_with_params(&limited.dml, params, Some(txn));
+        let Some(rows) = rows else {
+            return in_no_order();
+        };
         if limit.is_none() && offset == 0 && limited.order_reads.is_none() {
-            // Every row of the WHERE, in no order.
-            return self.execute_plan_with_params(&limited.dml, params, Some(txn));
+            return in_no_order();
         }
         let pick = LogicalPlan::Limit {
-            input: Box::new(limited.rows.clone()),
+            input: Box::new(rows.clone()),
             limit: limit.unwrap_or(usize::MAX),
             offset,
             limit_param: None,
@@ -423,6 +450,10 @@ impl EmbeddedDatabase {
             .collect::<Option<HashMap<u64, usize>>>()
             .ok_or_else(|| Error::internal("a row to change was picked without its identity"))?;
         if picked.is_empty() {
+            if limited.whole {
+                // For the triggers that fire once per statement.
+                return in_no_order();
+            }
             return Ok((0, Vec::new()));
         }
         let most = picked.len() as u64;

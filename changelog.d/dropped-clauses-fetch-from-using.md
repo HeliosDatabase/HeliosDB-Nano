@@ -16,6 +16,8 @@
   a sub-select (`UPDATE t SET v = (SELECT …) WHERE id IN (SELECT …)`) or as
   `MERGE INTO`. MySQL's multi-table `DELETE` keeps working for MySQL clients.
 - **Other clauses that were read and then ignored are refused (`0A000`).**
-  `SELECT TOP n`, `GROUP BY ALL`, `QUALIFY`, `SORT BY`, `CLUSTER BY`,
-  `DISTRIBUTE BY`, `FOR JSON` / `FOR XML`, `UPDATE OR IGNORE` and its variants,
-  and `SELECT … INTO` in a `UNION`.
+  `SELECT TOP n`, `GROUP BY ALL`, `QUALIFY`, `FOR JSON` / `FOR XML`, and
+  `SELECT … INTO` in a `UNION`.
+- Known limitation, unchanged: `UPDATE OR IGNORE`, `OR REPLACE`, `OR FAIL` and
+  `OR ROLLBACK` run as a plain `UPDATE`. A row that conflicts is an error, and
+  the statement then changes no row.

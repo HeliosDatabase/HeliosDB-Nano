@@ -4,10 +4,11 @@
 //! left out changes the answer without a word, so each of them is refused here
 //! by its name. The patterns below name every field of the syntax tree: a
 //! field that a later parser version adds does not compile until it is either
-//! planned or refused.
+//! planned or refused. Clauses that change no answer are the exception: they are
+//! listed as such.
 
 use crate::{Error, Result};
-use sqlparser::ast::{GroupByExpr, Query, Select, SqliteOnConflict, TableWithJoins};
+use sqlparser::ast::{GroupByExpr, Query, Select, TableWithJoins};
 
 /// `what` is not supported (SQLSTATE `0A000`).
 fn unsupported(what: &str) -> Error {
@@ -76,13 +77,14 @@ pub fn select(select: &Select) -> Result<()> {
         window_before_qualify: _,
         // `SELECT ... INTO` at the top of a statement was taken out before.
         into,
+        // How rows are spread and sorted on the way, which no result depends on.
+        cluster_by: _,
+        distribute_by: _,
+        sort_by: _,
         // Not carried out.
         top,
         lateral_views,
         prewhere,
-        cluster_by,
-        distribute_by,
-        sort_by,
         qualify,
         value_table_mode,
         connect_by,
@@ -106,15 +108,6 @@ pub fn select(select: &Select) -> Result<()> {
     if prewhere.is_some() {
         return Err(unsupported("PREWHERE"));
     }
-    if !cluster_by.is_empty() {
-        return Err(unsupported("CLUSTER BY"));
-    }
-    if !distribute_by.is_empty() {
-        return Err(unsupported("DISTRIBUTE BY"));
-    }
-    if !sort_by.is_empty() {
-        return Err(unsupported("SORT BY"));
-    }
     if qualify.is_some() {
         return Err(unsupported("QUALIFY"));
     }
@@ -128,28 +121,21 @@ pub fn select(select: &Select) -> Result<()> {
 }
 
 /// Refuse the parts of an `UPDATE` that the engine has no join for:
-/// `UPDATE a JOIN b ... SET` and `UPDATE ... SET ... FROM b`; and what to do
-/// about a conflict (`UPDATE OR IGNORE`), except `OR ABORT`, which is what an
-/// `UPDATE` does anyway.
-pub fn update(table: &TableWithJoins, from: Option<&TableWithJoins>, or: Option<SqliteOnConflict>) -> Result<()> {
+/// `UPDATE a JOIN b ... SET` and `UPDATE ... SET ... FROM b`.
+pub fn update(table: &TableWithJoins, from: Option<&TableWithJoins>) -> Result<()> {
     if from.is_some() {
         return Err(unsupported("UPDATE ... FROM"));
     }
     if !table.joins.is_empty() {
         return Err(unsupported("UPDATE with JOIN"));
     }
-    match or {
-        None | Some(SqliteOnConflict::Abort) => Ok(()),
-        Some(
-            SqliteOnConflict::Rollback | SqliteOnConflict::Fail | SqliteOnConflict::Ignore | SqliteOnConflict::Replace,
-        ) => Err(unsupported("UPDATE OR ROLLBACK, FAIL, IGNORE or REPLACE")),
-    }
+    Ok(())
 }
 
 /// Refuse the parts of a `DELETE` that the engine has no join for
-/// (`DELETE FROM a USING b`, `DELETE FROM a JOIN b`), and `ORDER BY` and
-/// `LIMIT` where nothing carried them out before the statement was planned
-/// (`crate::limited_dml`): PostgreSQL has no such clauses.
+/// (`DELETE FROM a USING b`, `DELETE FROM a JOIN b`), and a `LIMIT` where
+/// nothing carried it out before the statement was planned
+/// (`crate::limited_dml`): PostgreSQL has no such clause.
 pub fn delete(delete: &sqlparser::ast::Delete, table: &TableWithJoins) -> Result<()> {
     let sqlparser::ast::Delete {
         // Planned by the `DELETE` arm of `Planner::statement_to_plan`.
@@ -157,9 +143,10 @@ pub fn delete(delete: &sqlparser::ast::Delete, table: &TableWithJoins) -> Result
         from: _,
         selection: _,
         returning: _,
+        // Without a `LIMIT` it chooses no rows.
+        order_by,
         // Not carried out.
         using,
-        order_by,
         limit,
     } = delete;
     if using.is_some() {
@@ -168,15 +155,12 @@ pub fn delete(delete: &sqlparser::ast::Delete, table: &TableWithJoins) -> Result
     if !table.joins.is_empty() {
         return Err(unsupported("DELETE with JOIN"));
     }
-    let word = if !order_by.is_empty() {
-        "ORDER"
-    } else if limit.is_some() {
-        "LIMIT"
-    } else {
+    if limit.is_none() {
         return Ok(());
-    };
+    }
     if crate::sql::params::sql_dialect_is_postgres() {
+        let word = if order_by.is_empty() { "LIMIT" } else { "ORDER" };
         return Err(Error::sql_state("42601", format!("syntax error at or near \"{word}\"")));
     }
-    Err(unsupported("DELETE with ORDER BY or LIMIT here"))
+    Err(unsupported("DELETE with LIMIT here"))
 }

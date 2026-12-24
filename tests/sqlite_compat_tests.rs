@@ -375,6 +375,19 @@ mod sqlite_compat {
         }
         assert_eq!(ids(&db, ALL), [1, 2, 3, 4, 5]);
         assert_eq!(ids(&db, "SELECT v FROM p ORDER BY id"), [1, 2]);
+        // An ORDER BY alone is for every row of the WHERE.
+        assert_eq!(db.execute("DELETE FROM p WHERE id = 2 ORDER BY id").unwrap(), 1);
+        assert_eq!(ids(&db, "SELECT id FROM p"), [1]);
+        for sql in [
+            "CREATE FUNCTION lv_del() RETURNS TRIGGER LANGUAGE plpgsql AS \
+             $$ BEGIN DELETE FROM l WHERE id = OLD.id; RETURN OLD; END $$",
+            "CREATE TRIGGER lv_deleted INSTEAD OF DELETE ON lv FOR EACH ROW EXECUTE FUNCTION lv_del()",
+            "INSERT INTO l VALUES (6, 60)",
+        ] {
+            db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        assert_eq!(db.execute("DELETE FROM lv WHERE id = 6 ORDER BY id").unwrap(), 1);
+        assert_eq!(ids(&db, ALL), [1, 2, 3, 4, 5]);
         // In PostgreSQL's dialect it is the syntax error it is there.
         db.execute("SET sql_dialect = 'postgres'").unwrap();
         assert!(db.execute("DELETE FROM l LIMIT 1").is_err());

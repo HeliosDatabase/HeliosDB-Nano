@@ -980,15 +980,12 @@ const FETCH_QUERIES: [(&str, &[i64]); 10] = [
 
 /// Statements over [`FOUR_ROWS`] with a clause that is not carried out, and
 /// the SQLSTATE each is refused with.
-const REFUSED: [(&str, &str); 19] = [
+const REFUSED: [(&str, &str); 15] = [
     ("SELECT id FROM f ORDER BY id FETCH FIRST 1 ROW WITH TIES", "0A000"),
     ("SELECT id FROM f ORDER BY id FETCH FIRST 50 PERCENT ROWS ONLY", "0A000"),
     ("SELECT id FROM f LIMIT 1 FETCH FIRST 2 ROWS ONLY", "42601"),
     ("SELECT TOP 2 id FROM f", "0A000"),
     ("SELECT id FROM f GROUP BY ALL", "0A000"),
-    ("SELECT id FROM f SORT BY id", "0A000"),
-    ("SELECT id FROM f CLUSTER BY id", "0A000"),
-    ("SELECT id FROM f DISTRIBUTE BY id", "0A000"),
     ("SELECT id FROM f QUALIFY row_number() OVER (ORDER BY id) = 1", "0A000"),
     ("SELECT id FROM f FOR JSON AUTO", "0A000"),
     ("SELECT id INTO f_copy FROM f UNION SELECT id FROM f", "0A000"),
@@ -998,7 +995,6 @@ const REFUSED: [(&str, &str); 19] = [
     ),
     ("UPDATE f SET v = 0 FROM other WHERE other.id = f.id", "0A000"),
     ("UPDATE f JOIN f AS s ON s.id = f.id SET v = 0", "0A000"),
-    ("UPDATE OR IGNORE f SET v = 0 WHERE id = 1", "0A000"),
     ("DELETE FROM f USING f AS s WHERE s.id = f.id AND s.id = 2", "0A000"),
     ("DELETE FROM f USING other WHERE other.id = f.id", "0A000"),
     ("DELETE FROM f JOIN f AS s ON s.id = f.id WHERE s.id = 2", "0A000"),
@@ -1064,6 +1060,85 @@ fn a_clause_that_is_not_carried_out_is_refused_embedded() {
     assert_eq!(ints(&rows), vec![10, 20, 30, 40]);
 }
 
+/// Queries over [`FOUR_ROWS`] with a clause that chooses no rows. It is read and
+/// has no effect.
+const WITHOUT_EFFECT: [&str; 3] = [
+    "SELECT id FROM f SORT BY id",
+    "SELECT id FROM f CLUSTER BY id",
+    "SELECT id FROM f DISTRIBUTE BY id",
+];
+
+/// What an `UPDATE` can say about a conflict. Each of them is the plain
+/// `UPDATE`: a conflict is an error and changes nothing.
+const UPDATE_OR: [&str; 5] = ["ABORT", "IGNORE", "REPLACE", "FAIL", "ROLLBACK"];
+
+#[test]
+fn clauses_that_choose_no_rows_are_accepted_embedded() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    for sql in FOUR_ROWS {
+        db.execute(sql).unwrap();
+    }
+    for sql in WITHOUT_EFFECT {
+        let rows = db.query(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        let mut got = ints(&rows);
+        got.sort_unstable();
+        assert_eq!(got, vec![1, 2, 3, 4], "{sql}");
+    }
+    for (turn, or) in UPDATE_OR.into_iter().enumerate() {
+        let sql = format!("UPDATE OR {or} f SET v = {turn} WHERE id = 1");
+        assert_eq!(db.execute(&sql).unwrap_or_else(|e| panic!("{sql}: {e}")), 1);
+        let sql = format!("UPDATE OR {or} f SET v = v + $1 WHERE id = $2");
+        let params = [Value::Int4(1), Value::Int4(1)];
+        assert_eq!(
+            db.execute_params(&sql, &params)
+                .unwrap_or_else(|e| panic!("{sql}: {e}")),
+            1
+        );
+        let rows = db.query("SELECT v FROM f ORDER BY id", &[]).unwrap();
+        assert_eq!(ints(&rows), vec![turn as i64 + 1, 20, 30, 40], "{sql}");
+
+        let sql = format!("UPDATE OR {or} f SET id = 2 WHERE id = 1");
+        assert!(db.execute(&sql).is_err(), "{sql}");
+        assert!(db.execute_params(&sql, &[]).is_err(), "{sql}");
+        let rows = db.query("SELECT id FROM f ORDER BY id", &[]).unwrap();
+        assert_eq!(ints(&rows), vec![1, 2, 3, 4], "{sql}");
+    }
+}
+
+#[tokio::test]
+async fn pg_wire_clauses_that_choose_no_rows_are_accepted() {
+    let client = pg_connect().await;
+    for sql in FOUR_ROWS {
+        client.batch_execute(sql).await.unwrap();
+    }
+    for sql in WITHOUT_EFFECT {
+        let rows = client.query(sql, &[]).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+        assert_eq!(rows.len(), 4, "{sql}");
+        client.simple_query(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    for or in UPDATE_OR {
+        let sql = format!("UPDATE OR {or} f SET v = 11 WHERE id = 1");
+        let changed = client.execute(sql.as_str(), &[]).await;
+        assert_eq!(changed.unwrap_or_else(|e| panic!("{sql}: {e}")), 1);
+        client
+            .batch_execute(&sql)
+            .await
+            .unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    // An ORDER BY alone leaves the rows of the WHERE.
+    client
+        .batch_execute("DELETE FROM f WHERE id < 3 ORDER BY id")
+        .await
+        .unwrap();
+    let deleted = client
+        .execute("DELETE FROM f WHERE id > $1 ORDER BY id", &[&3i32])
+        .await;
+    assert_eq!(deleted.unwrap(), 1);
+    let rows = client.query("SELECT id FROM f", &[]).await.unwrap();
+    let got: Vec<i32> = rows.iter().map(|r| r.get(0)).collect();
+    assert_eq!(got, vec![3]);
+}
+
 #[tokio::test]
 async fn pg_wire_fetch_first_and_refused_clauses() {
     let client = pg_connect().await;
@@ -1099,7 +1174,6 @@ async fn pg_wire_fetch_first_and_refused_clauses() {
     let refused = REFUSED.into_iter().chain([
         ("DELETE FROM f WHERE id > 0 LIMIT 1", "42601"),
         ("DELETE FROM f ORDER BY id LIMIT 1", "42601"),
-        ("DELETE FROM f ORDER BY id", "42601"),
         ("UPDATE f SET v = 0 LIMIT 1", "42601"),
         ("UPDATE f SET v = 0 ORDER BY id LIMIT 1", "42601"),
     ]);
