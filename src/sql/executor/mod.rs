@@ -528,11 +528,9 @@ pub(crate) fn coerce_literal_to_column_type(v: crate::Value, col_type: &crate::D
     match col_type {
         DataType::Boolean => match v {
             Value::Boolean(_) => Some(v),
-            // Same truthiness set as `Evaluator::compare_values`' Boolean↔String arm.
-            Value::String(ref s) => Some(Value::Boolean(matches!(
-                s.as_str(),
-                "1" | "true" | "TRUE" | "t" | "yes"
-            ))),
+            // A text that is no boolean has no key, and must not become FALSE:
+            // the literal fast paths store what this answers.
+            Value::String(ref s) => crate::bool_text::read(s).map(Value::Boolean),
             _ => None,
         },
         DataType::Int2 => probe_value_to_i64(&v)
@@ -706,10 +704,16 @@ mod probe_coercion_tests {
                 Some(Value::Boolean(true)),
             ),
             (
-                Value::String("nope".to_string()),
+                Value::String("Y".to_string()),
+                DataType::Boolean,
+                Some(Value::Boolean(true)),
+            ),
+            (
+                Value::String("off".to_string()),
                 DataType::Boolean,
                 Some(Value::Boolean(false)),
             ),
+            (Value::String("nope".to_string()), DataType::Boolean, None),
             (Value::Int4(1), DataType::Boolean, None),
             // Integers, including width narrowing and its overflow refusal.
             (Value::Int4(7), DataType::Int8, Some(Value::Int8(7))),

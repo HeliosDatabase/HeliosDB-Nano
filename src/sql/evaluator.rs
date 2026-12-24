@@ -4726,11 +4726,11 @@ impl Evaluator {
             }
             // Boolean-to-String coercion
             (Value::Boolean(a), Value::String(b)) => {
-                let b_bool = matches!(b.as_str(), "1" | "true" | "TRUE" | "t" | "yes");
+                let b_bool = crate::bool_text::read(b).unwrap_or(false);
                 a.cmp(&b_bool)
             }
             (Value::String(a), Value::Boolean(b)) => {
-                let a_bool = matches!(a.as_str(), "1" | "true" | "TRUE" | "t" | "yes");
+                let a_bool = crate::bool_text::read(a).unwrap_or(false);
                 a_bool.cmp(b)
             }
             // Boolean-to-Integer coercion
@@ -6280,14 +6280,7 @@ impl Evaluator {
                 Value::Boolean(b) => Ok(Value::Boolean(b)),
                 Value::Int4(i) => Ok(Value::Boolean(i != 0)),
                 Value::Int8(i) => Ok(Value::Boolean(i != 0)),
-                Value::String(s) => {
-                    let s_lower = s.to_lowercase();
-                    match s_lower.as_str() {
-                        "true" | "t" | "yes" | "y" | "1" => Ok(Value::Boolean(true)),
-                        "false" | "f" | "no" | "n" | "0" => Ok(Value::Boolean(false)),
-                        _ => Err(Error::query_execution(format!("Cannot cast '{}' to BOOLEAN", s))),
-                    }
-                }
+                Value::String(s) => crate::bool_text::parse(&s).map(Value::Boolean),
                 _ => Err(Error::query_execution(format!("Cannot cast {:?} to BOOLEAN", value))),
             },
 
@@ -7043,10 +7036,7 @@ impl Evaluator {
             }
             // String↔Bool coercion
             (Value::String(s), Value::Boolean(b)) | (Value::Boolean(b), Value::String(s)) => {
-                matches!(
-                    (s.as_str(), b),
-                    ("1" | "true" | "TRUE" | "t", true) | ("0" | "false" | "FALSE" | "f", false)
-                )
+                crate::bool_text::read(s) == Some(*b)
             }
 
             // Null comparisons (SQL: NULL = anything is false, not NULL)

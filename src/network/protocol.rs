@@ -1137,10 +1137,9 @@ pub fn parse_pg_text_param(data: &[u8], type_oid: i32) -> Result<Value, std::io:
         .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, format!("Invalid UTF-8: {}", e)))?;
 
     let value = match type_oid {
-        type_oid::BOOL => match text {
-            "t" | "true" | "TRUE" | "1" => Value::Boolean(true),
-            "f" | "false" | "FALSE" | "0" => Value::Boolean(false),
-            _ => {
+        type_oid::BOOL => match crate::bool_text::read(text) {
+            Some(value) => Value::Boolean(value),
+            None => {
                 return Err(std::io::Error::new(
                     std::io::ErrorKind::InvalidData,
                     "Invalid boolean value",

@@ -303,10 +303,7 @@ fn score_value_for_param(arg: &Value, param_dt: &DataType, is_poly: Option<&str>
         (Value::Json(_), DataType::Text | DataType::Varchar(_)) => Some(35),
         (Value::Array(_), DataType::Array(_)) => Some(100),
         (Value::Vector(_), DataType::Vector(_)) => Some(100),
-        (Value::String(s), DataType::Boolean) => {
-            let low = s.trim().to_ascii_lowercase();
-            matches!(low.as_str(), "t" | "f" | "true" | "false" | "1" | "0" | "yes" | "no").then_some(20)
-        }
+        (Value::String(s), DataType::Boolean) => crate::bool_text::read(s).map(|_| 20),
         (Value::String(s), DataType::Int2 | DataType::Int4 | DataType::Int8) => {
             s.trim().parse::<i64>().is_ok().then_some(20)
         }

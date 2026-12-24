@@ -815,3 +815,213 @@ async fn g5_typeinfo_row_is_not_pg_typed_so_vector_cannot_leave_text() {
     assert_eq!(rows[0].get::<_, i32>(1), 16385, "`vector` keeps its user-band OID");
     assert_eq!(rows[0].get::<_, i32>(2), 16386, "`_vector` follows it");
 }
+
+// ===========================================================================
+// Text-format booleans
+// ===========================================================================
+
+/// The messages of one statement, unnamed: Parse, Bind (text), Execute, Sync.
+fn text_statement(sql: &str, param_types: &[i32], params: &[&[u8]]) -> [BytesMut; 4] {
+    [
+        parse_message("", sql, param_types),
+        bind_message("", "", &[], params),
+        execute_message(""),
+        sync_message(),
+    ]
+}
+
+/// A boolean parameter in text format is read as PostgreSQL 18.4 reads it, and
+/// a text that is no boolean is an error (22P02), never a stored FALSE.
+#[tokio::test]
+async fn text_format_booleans_are_read_like_postgresql() {
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().expect("db"));
+    db.execute("CREATE TABLE flags (id INT PRIMARY KEY, b BOOLEAN)")
+        .expect("create");
+    let (addr, _, _server) = serve(Arc::clone(&db)).await;
+    let mut stream = raw_session(addr).await;
+
+    let yes = [
+        "t", "true", "TRUE", "True", "tr", "yes", "y", "on", "1", " true ", "\tON\n",
+    ];
+    let no = ["f", "false", "FALSE", "fal", "no", "N", "off", "of", "0", " 0 "];
+    let accepted: Vec<(&str, &str)> = yes
+        .iter()
+        .map(|text| (*text, "t"))
+        .chain(no.iter().map(|text| (*text, "f")))
+        .collect();
+
+    let mut id = 0;
+    // Declared as boolean (16), and left to the server (0 parameters declared).
+    for declared in [&[23, 16][..], &[][..]] {
+        for (text, expected) in &accepted {
+            id += 1;
+            let key = id.to_string();
+            let messages = text_statement(
+                "INSERT INTO flags VALUES ($1, $2)",
+                declared,
+                &[key.as_bytes(), text.as_bytes()],
+            );
+            write_frames(&mut stream, &messages).await;
+            let frames = read_until_ready(&mut stream).await;
+            assert_eq!(error_sqlstates(&frames), Vec::<String>::new(), "{text:?}, {declared:?}");
+
+            let messages = text_statement("SELECT b FROM flags WHERE id = $1", &[23], &[key.as_bytes()]);
+            write_frames(&mut stream, &messages).await;
+            let frames = read_until_ready(&mut stream).await;
+            assert_eq!(
+                data_row_cells(&frames),
+                vec![vec![Some((*expected).to_string())]],
+                "{text:?} stored, {declared:?}"
+            );
+        }
+        for text in ["", " ", "o", "2", "01", "truee", "maybe"] {
+            let messages = text_statement(
+                "INSERT INTO flags VALUES ($1, $2)",
+                declared,
+                &[b"9999", text.as_bytes()],
+            );
+            write_frames(&mut stream, &messages).await;
+            let frames = read_until_ready(&mut stream).await;
+            assert_eq!(
+                error_sqlstates(&frames),
+                vec!["22P02".to_string()],
+                "{text:?}, {declared:?}"
+            );
+        }
+    }
+    let rows = db
+        .query("SELECT COUNT(*) FROM flags WHERE id = 9999", &[])
+        .expect("count");
+    assert_eq!(
+        rows[0].values[0],
+        heliosdb_nano::Value::Int8(0),
+        "a refused text stores nothing"
+    );
+
+    // A named statement run with different texts: the parameters are read on
+    // every run, not only on the first.
+    write_frames(
+        &mut stream,
+        &[parse_message("named", "SELECT $1::bool", &[16]), sync_message()],
+    )
+    .await;
+    read_until_ready(&mut stream).await;
+    for (text, expected) in [("TRUE", "t"), ("no", "f"), ("Yes", "t")] {
+        write_frames(
+            &mut stream,
+            &[
+                bind_message("", "named", &[0], &[text.as_bytes()]),
+                execute_message(""),
+                sync_message(),
+            ],
+        )
+        .await;
+        let frames = read_until_ready(&mut stream).await;
+        assert_eq!(
+            data_row_cells(&frames),
+            vec![vec![Some(expected.to_string())]],
+            "{text:?}"
+        );
+    }
+
+    // The elements of an array follow the same rules.
+    for (text, expected) in [
+        ("{TRUE,yes,t,f}", Some("{t,t,t,f}")),
+        ("{on, of ,\"No\"}", Some("{t,f,f}")),
+        ("{t,x}", None),
+    ] {
+        let messages = text_statement("SELECT $1::bool[]", &[1000], &[text.as_bytes()]);
+        write_frames(&mut stream, &messages).await;
+        let frames = read_until_ready(&mut stream).await;
+        match expected {
+            Some(array) => assert_eq!(data_row_cells(&frames), vec![vec![Some(array.to_string())]], "{text:?}"),
+            None => assert_eq!(error_sqlstates(&frames), vec!["22P02".to_string()], "{text:?}"),
+        }
+    }
+}
+
+/// The same texts as literals: in a cast, in an array, in VALUES (with and
+/// without a primary key, whose statements take a shorter path), in SET, in a
+/// comparison, and in COPY.
+#[tokio::test]
+async fn boolean_literals_are_read_like_postgresql() {
+    use heliosdb_nano::Value;
+    let db = EmbeddedDatabase::new_in_memory().expect("db");
+    let one = |sql: &str| -> Value {
+        let rows = db.query(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        rows[0].values[0].clone()
+    };
+    for (text, expected) in [
+        ("on", true),
+        (" TRUE ", true),
+        ("tr", true),
+        ("of", false),
+        ("OFF", false),
+        ("n", false),
+    ] {
+        assert_eq!(
+            one(&format!("SELECT '{text}'::boolean")),
+            Value::Boolean(expected),
+            "{text:?}"
+        );
+    }
+    assert_eq!(
+        one("SELECT '{TRUE,on,of}'::boolean[]"),
+        Value::Array(vec![Value::Boolean(true), Value::Boolean(true), Value::Boolean(false)])
+    );
+    db.execute("CREATE TABLE heap_flags (id INT, b BOOLEAN)")
+        .expect("create");
+    db.execute("CREATE TABLE key_flags (id INT PRIMARY KEY, b BOOLEAN)")
+        .expect("create");
+    for table in ["heap_flags", "key_flags"] {
+        db.execute(&format!("INSERT INTO {table} VALUES (1, 'on')"))
+            .expect("insert");
+        db.execute(&format!("INSERT INTO {table} VALUES (2, 'Y')"))
+            .expect("insert");
+        db.execute(&format!("INSERT INTO {table} VALUES (3, 'off')"))
+            .expect("insert");
+        for (id, expected) in [(1, true), (2, true), (3, false)] {
+            assert_eq!(
+                one(&format!("SELECT b FROM {table} WHERE id = {id}")),
+                Value::Boolean(expected),
+                "{table} {id}"
+            );
+        }
+        db.execute(&format!("UPDATE {table} SET b = 'True' WHERE id = 3"))
+            .expect("update");
+        assert_eq!(
+            one(&format!("SELECT b FROM {table} WHERE id = 3")),
+            Value::Boolean(true),
+            "{table}"
+        );
+        assert_eq!(
+            one(&format!("SELECT COUNT(*) FROM {table} WHERE b = 'on'")),
+            Value::Int8(3),
+            "{table}"
+        );
+        for refused in [
+            format!("INSERT INTO {table} VALUES (4, 'maybe')"),
+            format!("INSERT INTO {table} VALUES (4, 'o')"),
+            format!("UPDATE {table} SET b = 'maybe' WHERE id = 1"),
+        ] {
+            let error = db.execute(&refused).expect_err(&refused);
+            assert_eq!(error.raised_sqlstate(), Some("22P02"), "{refused}: {error}");
+        }
+        assert_eq!(
+            one(&format!("SELECT COUNT(*) FROM {table} WHERE b = 'on'")),
+            Value::Int8(3),
+            "{table}"
+        );
+        // Bound as text, through the embedded API.
+        db.execute_params(
+            &format!("INSERT INTO {table} VALUES ($1, $2)"),
+            &[Value::Int4(5), Value::String(" Yes ".to_string())],
+        )
+        .expect("insert");
+        assert_eq!(
+            one(&format!("SELECT b FROM {table} WHERE id = 5")),
+            Value::Boolean(true),
+            "{table}"
+        );
+    }
+}

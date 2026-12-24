@@ -13214,11 +13214,7 @@ pub(crate) fn parse_pg_promote(sql: &str) -> Option<std::result::Result<PgPromot
     fn literal_bool(expr: &Expr) -> Option<bool> {
         match expr {
             Expr::Value(SqlValue::Boolean(value)) => Some(*value),
-            Expr::Value(SqlValue::SingleQuotedString(text)) => match text.trim().to_ascii_lowercase().as_str() {
-                "t" | "true" | "on" | "yes" | "1" => Some(true),
-                "f" | "false" | "off" | "no" | "0" => Some(false),
-                _ => None,
-            },
+            Expr::Value(SqlValue::SingleQuotedString(text)) => crate::bool_text::read(text),
             Expr::Nested(inner) => literal_bool(inner),
             _ => None,
         }

@@ -853,8 +853,7 @@ fn decode_text_parameter(data: &[u8], type_oid: i32) -> Result<Value> {
     match type_oid {
         16 => {
             // Boolean
-            let val = text == "t" || text == "true" || text == "1";
-            Ok(Value::Boolean(val))
+            crate::bool_text::parse(text).map(Value::Boolean)
         }
         21 => {
             // Int2

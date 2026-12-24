@@ -318,6 +318,7 @@ pub mod standby_posture;
 // Internal modules
 // Spec R5.5: one ALTER TABLE statement, every clause, one write group.
 mod alter_table;
+mod bool_text; // the text form of a boolean, for every path that reads one
 mod branch_schema; // sprinter 6bc4a4040eb7 (B3): schema DDL on a branch (the one gate)
 mod branch_writes; // sprinter 6bc4a4040eb7 (B2): executor half of writes on a branch
 mod comments; // COMMENT ON: stored, read back, carried by dumps
@@ -19464,25 +19465,7 @@ impl EmbeddedDatabase {
                 .parse::<f64>()
                 .map(Value::Float8)
                 .map_err(|e| Error::query_execution(format!("Cannot cast '{}' to FLOAT8: {}", s, e))),
-            (Value::String(s), DataType::Boolean) => {
-                if s.eq_ignore_ascii_case("true")
-                    || s.eq_ignore_ascii_case("t")
-                    || s.eq_ignore_ascii_case("yes")
-                    || s.eq_ignore_ascii_case("y")
-                    || s == "1"
-                {
-                    Ok(Value::Boolean(true))
-                } else if s.eq_ignore_ascii_case("false")
-                    || s.eq_ignore_ascii_case("f")
-                    || s.eq_ignore_ascii_case("no")
-                    || s.eq_ignore_ascii_case("n")
-                    || s == "0"
-                {
-                    Ok(Value::Boolean(false))
-                } else {
-                    Err(Error::query_execution(format!("Cannot cast '{}' to BOOLEAN", s)))
-                }
-            }
+            (Value::String(s), DataType::Boolean) => crate::bool_text::parse(&s).map(Value::Boolean),
             (Value::String(mut s), DataType::Char(n)) => {
                 let want = *n;
                 let have = s.chars().count();

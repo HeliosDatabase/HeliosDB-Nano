@@ -1738,11 +1738,7 @@ fn cast_value(value: Value, target: CastTarget) -> Result<Value> {
             Value::Int2(i) => Ok(Value::Boolean(i != 0)),
             Value::Int4(i) => Ok(Value::Boolean(i != 0)),
             Value::Int8(i) => Ok(Value::Boolean(i != 0)),
-            Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
-                "true" | "t" | "yes" | "y" | "1" | "on" => Ok(Value::Boolean(true)),
-                "false" | "f" | "no" | "n" | "0" | "off" => Ok(Value::Boolean(false)),
-                _ => Err(Error::query_execution(format!("Cannot cast '{}' to BOOLEAN", s))),
-            },
+            Value::String(s) => crate::bool_text::parse(&s).map(Value::Boolean),
             other => Err(Error::query_execution(format!(
                 "Cannot cast {} to BOOLEAN",
                 other.data_type()

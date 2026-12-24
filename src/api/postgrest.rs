@@ -57,7 +57,7 @@ fn coerce_json_to_value(raw: &serde_json::Value, target_type: Option<&DataType>)
             DataType::Boolean => match raw {
                 serde_json::Value::Bool(b) => return Ok(Value::Boolean(*b)),
                 serde_json::Value::String(s) => {
-                    if let Ok(b) = s.parse::<bool>() {
+                    if let Some(b) = crate::bool_text::read(s) {
                         return Ok(Value::Boolean(b));
                     }
                 }
