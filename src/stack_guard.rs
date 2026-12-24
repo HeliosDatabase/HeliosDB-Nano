@@ -47,16 +47,25 @@ pub fn remaining() -> Option<usize> {
     remaining_and_reserve().map(|(left, _)| left)
 }
 
+/// The first question of a thread. Its answer holds for as long as the thread runs.
+#[cold]
+#[inline(never)]
+fn ask_once(cell: &Cell<(usize, usize)>) -> (usize, usize) {
+    let answer = match stack_of_thread() {
+        Some((lowest, size)) => (lowest, reserve_of(size)),
+        None => (UNKNOWN, RESERVE),
+    };
+    cell.set(answer);
+    answer
+}
+
+// Asked for every expression of every row.
+#[inline]
 fn remaining_and_reserve() -> Option<(usize, usize)> {
     let (lowest, reserve) = LOWEST
-        .try_with(|cell| {
-            if cell.get().0 == NOT_ASKED {
-                cell.set(match stack_of_thread() {
-                    Some((lowest, size)) => (lowest, reserve_of(size)),
-                    None => (UNKNOWN, RESERVE),
-                });
-            }
-            cell.get()
+        .try_with(|cell| match cell.get() {
+            (NOT_ASKED, _) => ask_once(cell),
+            known => known,
         })
         .unwrap_or((UNKNOWN, RESERVE));
     if lowest == UNKNOWN {
