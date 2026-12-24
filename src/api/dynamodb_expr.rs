@@ -36,9 +36,13 @@ impl ExprError {
         }
     }
 
+    fn too_deep() -> Self {
+        Self::validation("The expression is nested too deeply")
+    }
+
     /// An expression with more brackets inside each other than can be read.
     fn check_depth() -> Result<(), Self> {
-        crate::stack_guard::check().map_err(|_| Self::validation("The expression is nested too deeply"))
+        crate::stack_guard::check().map_err(|_| Self::too_deep())
     }
 
     pub fn condition_failed(msg: impl Into<String>) -> Self {
@@ -759,6 +763,27 @@ pub fn eval_condition(
 
 // ── UpdateExpression parser & applier ────────────────────────────────────────
 
+/// How deep the functions of an update may nest: each level reads the text of
+/// all the levels in it again.
+const MAX_NESTED_FUNCTIONS: usize = 64;
+
+/// How many brackets are open at once in `text`.
+fn deepest_bracket(text: &str) -> usize {
+    let mut open = 0usize;
+    let mut deepest = 0usize;
+    for byte in text.bytes() {
+        match byte {
+            b'(' => {
+                open += 1;
+                deepest = deepest.max(open);
+            }
+            b')' => open = open.saturating_sub(1),
+            _ => {}
+        }
+    }
+    deepest
+}
+
 /// Apply `UpdateExpression` (`SET`, `REMOVE`, `ADD`, `DELETE`) in place on `item`.
 /// Returns the set of top-level modified attribute names (for `UPDATED_OLD`/`UPDATED_NEW`).
 pub fn apply_update_expression(
@@ -767,6 +792,9 @@ pub fn apply_update_expression(
     names: &HashMap<String, String>,
     values: &HashMap<String, JsonValue>,
 ) -> Result<HashSet<String>, ExprError> {
+    if deepest_bracket(expr) > MAX_NESTED_FUNCTIONS {
+        return Err(ExprError::too_deep());
+    }
     let mut touched = HashSet::new();
     let sections = split_update_sections(expr)?;
     for (clause, body) in sections {

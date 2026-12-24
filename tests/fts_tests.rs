@@ -154,3 +154,61 @@ fn probe_insert_returning_omitted_column_returns_full_tuple() -> Result<()> {
     assert_eq!(rows[0].values.len(), 2, "returning tuple: {:?}", rows[0].values);
     Ok(())
 }
+
+/// A whole document as the query: each of its words is one condition. Expected
+/// values from PostgreSQL 18.
+#[test]
+fn a_query_of_thousands_of_words_matches() -> Result<()> {
+    let db = EmbeddedDatabase::new_in_memory()?;
+    for count in [70, 5_000] {
+        let words = vec!["word"; count];
+        for query in [
+            format!("to_tsquery('simple', '{}')", words.join(" & ")),
+            format!("to_tsquery('simple', '{}')", words.join(" | ")),
+            format!("plainto_tsquery('simple', '{}')", words.join(" ")),
+            format!("websearch_to_tsquery('simple', '{}')", words.join(" ")),
+        ] {
+            let start: String = query.chars().take(40).collect();
+            for (document, matches) in [("a word", true), ("another", false)] {
+                let rows = db.query(&format!("SELECT to_tsvector('simple', '{document}') @@ {query}"), &[])?;
+                assert_eq!(
+                    rows[0].values[0],
+                    Value::Boolean(matches),
+                    "{count} words, {start}, {document}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+/// A query that nests too deep is refused with an error, and the next one works.
+#[test]
+fn a_query_nested_too_deep_is_refused() {
+    let thread = std::thread::Builder::new().stack_size(2 * 1024 * 1024).spawn(|| {
+        let db = EmbeddedDatabase::new_in_memory().unwrap();
+        for query in [
+            format!("{}word{}", "(".repeat(100_000), ")".repeat(100_000)),
+            format!("{}word", "!".repeat(100_000)),
+            format!("{}word{}", "(b & ".repeat(5_000), ")".repeat(5_000)),
+            format!("{}word", "!".repeat(200)),
+        ] {
+            let start: String = query.chars().take(20).collect();
+            for sql in [
+                format!("SELECT to_tsquery('simple', '{query}')"),
+                format!("SELECT '{query}'::tsquery"),
+            ] {
+                let error = db.query(&sql, &[]).unwrap_err();
+                assert_eq!(error.raised_sqlstate(), Some("54001"), "{start}: {error}");
+            }
+        }
+        let rows = db
+            .query(
+                "SELECT to_tsvector('simple', 'a word') @@ to_tsquery('simple', '((word)) & !!word')",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(rows[0].values[0], Value::Boolean(true));
+    });
+    thread.unwrap().join().unwrap();
+}

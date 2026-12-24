@@ -413,3 +413,106 @@ async fn graphql_baas_jwt_owner_rls_and_service_role_bypass() {
     assert!(rs.get("errors").is_none(), "{rs}");
     assert_eq!(rs["data"]["notes"].as_array().unwrap().len(), 3);
 }
+
+fn authors_router() -> axum::Router {
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+    db.execute("CREATE TABLE authors (id INT PRIMARY KEY, name TEXT NOT NULL)")
+        .unwrap();
+    db.execute("INSERT INTO authors VALUES (1, 'Ada')").unwrap();
+    test_router(db)
+}
+
+/// A document that contains itself or nests without end is refused, and the
+/// requests after it are answered.
+#[tokio::test]
+async fn graphql_documents_nested_too_deep_are_refused() {
+    let app = authors_router();
+    let deep = 100_000;
+    for (query, reason) in [
+        (
+            "{ authors { ...f } } fragment f on authors { id ...f }".to_string(),
+            "within itself",
+        ),
+        (
+            "{ authors { ...f } } fragment f on authors { ...g } fragment g on authors { id ... on authors { ...f } }"
+                .to_string(),
+            "within itself",
+        ),
+        (format!("{}{}", "{ a ".repeat(deep), "}".repeat(deep)), "nested deeper"),
+        (
+            format!(
+                "{{ authors {}id{} }}",
+                "{ ... on authors ".repeat(deep),
+                "}".repeat(deep)
+            ),
+            "nested deeper",
+        ),
+        (
+            format!(
+                "{{ authors(where: {}1{}) {{ id }} }}",
+                "[".repeat(deep),
+                "]".repeat(deep)
+            ),
+            "nested deeper",
+        ),
+        (
+            format!(
+                "{{ authors(where: {}1{}) {{ id }} }}",
+                "{ a: ".repeat(deep),
+                "}".repeat(deep)
+            ),
+            "nested deeper",
+        ),
+        (
+            format!(
+                "query q($a: {}Int{}) {{ authors {{ id }} }}",
+                "[".repeat(deep),
+                "]".repeat(deep)
+            ),
+            "nested deeper",
+        ),
+        (
+            "query q($a: Int = $a) { authors(limit: $a) { id } }".to_string(),
+            "cannot contain a variable",
+        ),
+    ] {
+        let start: String = query.chars().take(60).collect();
+        let (st, refused) = gql_post(&app, &[], json!({ "query": query })).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{start}: {refused}");
+        assert!(refused["errors"].to_string().contains(reason), "{start}: {refused}");
+    }
+
+    let query =
+        "{ authors { ...f } } fragment f on authors { id ... on authors { ...g } } fragment g on authors { name }";
+    let (st, answer) = gql_post(&app, &[], json!({ "query": query })).await;
+    assert_eq!(st, StatusCode::OK, "{answer}");
+    assert_eq!(answer["data"]["authors"], json!([{ "id": 1, "name": "Ada" }]));
+}
+
+/// A fragment counts once in a selection set (GraphQL, 6.3.2). Fragments that
+/// spread the next one twice used to double the work with each of them.
+#[test]
+fn graphql_fragments_that_spread_each_other_twice_are_read_once() {
+    let (done, answer) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap();
+        let response = runtime.block_on(async {
+            let app = authors_router();
+            let mut query = "{ authors { ...f0 } } fragment f40 on authors { id name }".to_string();
+            for step in 0..40 {
+                let next = step + 1;
+                query.push_str(&format!(" fragment f{step} on authors {{ ...f{next} ...f{next} }}"));
+            }
+            gql_post(&app, &[], json!({ "query": query })).await
+        });
+        let _ = done.send(response);
+    });
+    let (st, answer) = answer
+        .recv_timeout(std::time::Duration::from_secs(60))
+        .expect("an answer in a minute");
+    assert_eq!(st, StatusCode::OK, "{answer}");
+    assert_eq!(answer["data"]["authors"], json!([{ "id": 1, "name": "Ada" }]));
+}

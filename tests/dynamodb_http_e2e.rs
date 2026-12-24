@@ -534,3 +534,70 @@ async fn dynamodb_branch_isolation_and_disk_persistence() {
         assert_eq!(g["Item"]["v"]["S"], "main");
     }
 }
+
+/// An expression that nests deeper than it can be read is a ValidationException,
+/// and the requests after it are answered.
+#[tokio::test]
+async fn dynamodb_expressions_nested_too_deep_are_refused() {
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+    let app = test_router_with_main_health(db);
+    let (st, created) = ddb_call(
+        &app,
+        "/",
+        "CreateTable",
+        &[],
+        json!({
+            "TableName": "Items",
+            "AttributeDefinitions": [{ "AttributeName": "id", "AttributeType": "S" }],
+            "KeySchema": [{ "AttributeName": "id", "KeyType": "HASH" }]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{created}");
+
+    let put = |condition: String| json!({ "TableName": "Items", "Item": { "id": { "S": "a" }, "n": { "N": "1" } }, "ConditionExpression": condition });
+    let update = |expression: String| {
+        json!({
+            "TableName": "Items",
+            "Key": { "id": { "S": "a" } },
+            "UpdateExpression": expression,
+            "ExpressionAttributeValues": { ":one": { "N": "1" } },
+            "ReturnValues": "ALL_NEW"
+        })
+    };
+    let missing = "attribute_not_exists(id)";
+    for (action, body) in [
+        (
+            "PutItem",
+            put(format!("{}{missing}{}", "(".repeat(50_000), ")".repeat(50_000))),
+        ),
+        ("PutItem", put(format!("{}{missing}", "NOT ".repeat(50_000)))),
+        (
+            "UpdateItem",
+            update(format!(
+                "SET m = {}:one{}",
+                "if_not_exists(m, ".repeat(5_000),
+                ")".repeat(5_000)
+            )),
+        ),
+        (
+            "UpdateItem",
+            update(format!("SET m = {}:one", ":one + ".repeat(50_000))),
+        ),
+    ] {
+        let (st, refused) = ddb_call(&app, "/", action, &[], body).await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{refused}");
+        assert!(
+            refused["__type"].as_str().unwrap().ends_with("ValidationException"),
+            "{refused}"
+        );
+    }
+
+    let (st, stored) = ddb_call(&app, "/", "PutItem", &[], put(format!("((({missing})))"))).await;
+    assert_eq!(st, StatusCode::OK, "{stored}");
+    let nested = "SET m = if_not_exists(m, if_not_exists(k, :one)), n = n + :one".to_string();
+    let (st, updated) = ddb_call(&app, "/", "UpdateItem", &[], update(nested)).await;
+    assert_eq!(st, StatusCode::OK, "{updated}");
+    assert_eq!(updated["Attributes"]["m"]["N"], "1");
+    assert_eq!(updated["Attributes"]["n"]["N"], "2");
+}
