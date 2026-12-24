@@ -1012,6 +1012,7 @@ impl<'a> Translator<'a> {
     }
 
     fn translate_statement(&mut self) -> Result<String> {
+        crate::stack_guard::check()?;
         self.eat_semis();
         if self.peek().is_none() {
             return Ok(String::new());

@@ -232,6 +232,7 @@ impl Optimizer {
     }
 
     fn optimize_recursive_inner(&self, plan: LogicalPlan, depth: usize) -> Result<LogicalPlan> {
+        crate::stack_guard::check()?;
         let optimized = match plan {
             LogicalPlan::Filter { input, predicate } => {
                 let optimized_input = self.optimize_recursive_inner(*input, depth)?;
@@ -479,6 +480,7 @@ impl Optimizer {
 
     /// Recursively optimize subquery plans inside uncorrelated expressions.
     fn optimize_expr_subqueries(&self, expr: LogicalExpr, depth: usize) -> Result<LogicalExpr> {
+        crate::stack_guard::check()?;
         match expr {
             LogicalExpr::ScalarSubquery { subquery } => Ok(LogicalExpr::ScalarSubquery {
                 subquery: Box::new(self.optimize_recursive_inner(*subquery, depth)?),

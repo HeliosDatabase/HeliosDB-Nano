@@ -522,6 +522,15 @@ fn parse_timestamp_literal(
 impl Evaluator {
     /// Evaluate an expression against a tuple
     pub fn evaluate(&self, expr: &LogicalExpr, tuple: &Tuple) -> Result<Value> {
+        if !matches!(
+            expr,
+            LogicalExpr::BoundColumn { .. }
+                | LogicalExpr::Column { .. }
+                | LogicalExpr::Literal(_)
+                | LogicalExpr::Parameter { .. }
+        ) {
+            crate::stack_guard::check()?;
+        }
         match expr {
             LogicalExpr::Literal(value) => Ok(value.clone()),
 

@@ -3734,6 +3734,7 @@ impl<'a> Planner<'a> {
 
     /// Convert a Query to a logical plan
     pub(crate) fn query_to_plan(&self, query: Query) -> Result<LogicalPlan> {
+        crate::stack_guard::check()?;
         // GH#29: one range-table level per query level. Pushed HERE rather
         // than in `select_to_plan` because ORDER BY is planned below, after
         // the set expression, and must see the same FROM scope.
@@ -4173,6 +4174,7 @@ impl<'a> Planner<'a> {
     fn set_expr_to_plan(&self, set_expr: SetExpr) -> Result<LogicalPlan> {
         use sqlparser::ast::{SetOperator, SetQuantifier};
 
+        crate::stack_guard::check()?;
         match set_expr {
             SetExpr::Select(select) => self.select_to_plan(*select),
             SetExpr::SetOperation {
@@ -4225,7 +4227,7 @@ impl<'a> Planner<'a> {
         let ncols = first.len();
         let aliases: Vec<String> = (1..=ncols).map(|i| format!("column{i}")).collect();
 
-        let mut combined: Option<LogicalPlan> = None;
+        let mut projects = Vec::with_capacity(values.rows.len());
         for row in &values.rows {
             if row.len() != ncols {
                 return Err(Error::query_execution("VALUES lists must all be the same length"));
@@ -4234,28 +4236,33 @@ impl<'a> Planner<'a> {
                 .iter()
                 .map(|e| self.expr_to_logical(e))
                 .collect::<Result<Vec<_>>>()?;
-            let project = LogicalPlan::Project {
+            projects.push(LogicalPlan::Project {
                 input: Box::new(LogicalPlan::DualScan),
                 exprs,
                 aliases: aliases.clone(),
                 distinct: false,
                 distinct_on: None,
                 source_alias: None,
-            };
-            combined = Some(match combined {
-                None => project,
-                Some(prev) => LogicalPlan::Union {
-                    left: Box::new(prev),
-                    right: Box::new(project),
-                    all: true,
-                },
             });
         }
-        combined.ok_or_else(|| Error::query_execution("VALUES requires at least one row"))
+        super::stmt_depth::join_chain(projects, |left, right| LogicalPlan::Union {
+            left: Box::new(left),
+            right: Box::new(right),
+            all: true,
+        })
+        .ok_or_else(|| Error::query_execution("VALUES requires at least one row"))
     }
 
     /// Convert a SELECT to a logical plan
     fn select_to_plan(&self, select: Select) -> Result<LogicalPlan> {
+        // Each relation of FROM is a level of the plan, below the one after it.
+        let relations = select
+            .from
+            .iter()
+            .fold(select.from.len(), |count, item| count.saturating_add(item.joins.len()));
+        if relations > super::stmt_depth::levels_left() {
+            return Err(crate::stack_guard::too_deep());
+        }
         // GH#29: each side of a set operation resolves against its own FROM.
         self.reset_top_scope();
         // Start with FROM clause
@@ -5346,6 +5353,7 @@ impl<'a> Planner<'a> {
     /// The wrapper runs after whichever return path of the inner function
     /// produced the plan, so every FROM shape is recorded in one place.
     fn table_factor_to_plan(&self, table_factor: &TableFactor) -> Result<LogicalPlan> {
+        crate::stack_guard::check()?;
         let plan = self.table_factor_to_plan_inner(table_factor)?;
         // TAKE, never peek: the flag is cleared here so the next FROM item of
         // the same clause cannot inherit it (GH#29 c12, M1/M2/M3).
@@ -7456,6 +7464,7 @@ impl<'a> Planner<'a> {
     }
 
     pub(crate) fn expr_to_logical(&self, expr: &Expr) -> Result<LogicalExpr> {
+        crate::stack_guard::check()?;
         match expr {
             // HDB-009: `SELECT current_role` is PostgreSQL's own spelling and
             // the only one the auth guide shows, but it is the ONE identity

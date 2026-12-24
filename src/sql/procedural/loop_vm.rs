@@ -768,6 +768,7 @@ struct BoundSlot {
 
 #[inline]
 fn exec_reg_stmts(stmts: &[RegStmt], slots: &mut [RegVal], meta: &[BoundSlot], params: &[RegVal]) -> Result<StepFlow> {
+    crate::stack_guard::check()?;
     for stmt in stmts {
         match stmt {
             RegStmt::AddAssignConst { slot, delta } => {

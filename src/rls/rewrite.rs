@@ -807,6 +807,7 @@ impl<'a> Rewriter<'a> {
 
     /// Recursively apply RLS to all Scan operators in a plan
     pub(crate) fn apply_rls_to_plan_recursive(&self, plan: sql::LogicalPlan) -> Result<sql::LogicalPlan> {
+        crate::stack_guard::check()?;
         match plan {
             sql::LogicalPlan::Scan {
                 table_name,
@@ -1180,6 +1181,7 @@ impl<'a> Rewriter<'a> {
     /// expressions are evaluated outside the plan rewrite.
     pub(crate) fn apply_rls_to_expr(&self, expr: sql::LogicalExpr) -> Result<sql::LogicalExpr> {
         use sql::LogicalExpr as E;
+        crate::stack_guard::check()?;
         Ok(match expr {
             E::ScalarSubquery { subquery } => E::ScalarSubquery {
                 subquery: Box::new(self.apply_rls_to_plan_recursive(*subquery)?),

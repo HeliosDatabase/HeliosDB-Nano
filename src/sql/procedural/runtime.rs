@@ -783,6 +783,7 @@ impl ProceduralExecutor {
     #[allow(clippy::indexing_slicing)]
     // SAFETY: All indexing is guarded by `.is_empty()` and `.len()` checks within each match arm
     pub fn execute_statement(stmt: &ProceduralStatement, ctx: &mut ExecutionContext<'_>) -> Result<()> {
+        crate::stack_guard::check()?;
         match stmt {
             ProceduralStatement::Assignment { target, value } => {
                 if let Some((rec_name, field_name)) = target.split_once('.') {

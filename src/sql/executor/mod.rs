@@ -3539,6 +3539,7 @@ impl<'a> Executor<'a> {
     ) -> Result<crate::sql::LogicalExpr> {
         use crate::sql::LogicalExpr;
 
+        crate::stack_guard::check()?;
         match expr {
             LogicalExpr::InSubquery {
                 expr: inner_expr,
@@ -6544,6 +6545,7 @@ impl<'a> Executor<'a> {
     /// the planner's `LogicalPlan::schema()` stamp and the executor's runtime
     /// schema cannot disagree.
     pub(crate) fn plan_to_operator(&mut self, plan: &LogicalPlan) -> Result<Box<dyn PhysicalOperator>> {
+        crate::stack_guard::check()?;
         // sprinter 6bc4a4040eb7 (phase B3): the executor's layer of the branch
         // DDL backstop. Both DML executor families answer every schema plan on
         // a branch in `EmbeddedDatabase::branch_schema_ddl` before it can get

@@ -341,10 +341,16 @@ impl SelectionPushdownRule {
     }
 
     /// Split AND predicates and push each part down separately
+    ///
+    /// Not for a long list: every part becomes a level of the plan, and the
+    /// passes that merge and split them again double their work with each one.
+    /// Nothing is lost, as a filter goes through projections and joins without
+    /// this step, and a scan reads the parts of one filter itself.
     fn split_and_push_conjuncts(&self, input: Box<LogicalPlan>, predicate: LogicalExpr) -> Result<Option<LogicalPlan>> {
+        const MOST_PARTS: usize = 8;
         let conjuncts = Self::extract_conjuncts(&predicate);
 
-        if conjuncts.len() <= 1 {
+        if conjuncts.len() <= 1 || conjuncts.len() > MOST_PARTS {
             return Ok(None); // Nothing to split
         }
 
@@ -704,20 +710,10 @@ impl SelectionPushdownRule {
     }
 
     /// Combine conjuncts with AND
-    pub(crate) fn combine_conjuncts(mut conjuncts: Vec<LogicalExpr>) -> LogicalExpr {
+    pub(crate) fn combine_conjuncts(conjuncts: Vec<LogicalExpr>) -> LogicalExpr {
         debug_assert!(!conjuncts.is_empty());
-        if conjuncts.len() == 1 {
-            return conjuncts.remove(0);
-        }
-        let mut result = conjuncts.remove(0);
-        for conjunct in conjuncts {
-            result = LogicalExpr::BinaryExpr {
-                left: Box::new(result),
-                op: BinaryOperator::And,
-                right: Box::new(conjunct),
-            };
-        }
-        result
+        StorageFilterPushdownRule::combine_predicates(conjuncts)
+            .unwrap_or(LogicalExpr::Literal(crate::Value::Boolean(true)))
     }
 
     /// Extract AND conjuncts from a predicate
@@ -1302,6 +1298,7 @@ impl ConstantFoldingRule {
 
     /// Try to fold an expression to a constant
     fn fold_expr(expr: LogicalExpr) -> Result<LogicalExpr> {
+        crate::stack_guard::check()?;
         match expr {
             LogicalExpr::BinaryExpr { left, op, right } => {
                 // Recursively fold children
@@ -1665,18 +1662,11 @@ impl StorageFilterPushdownRule {
 
     /// Combine predicates with AND
     fn combine_predicates(predicates: Vec<LogicalExpr>) -> Option<LogicalExpr> {
-        if predicates.is_empty() {
-            return None;
-        }
-
-        let mut iter = predicates.into_iter();
-        let first = iter.next()?;
-
-        Some(iter.fold(first, |acc, p| LogicalExpr::BinaryExpr {
-            left: Box::new(acc),
+        crate::sql::stmt_depth::join_chain(predicates, |left, right| LogicalExpr::BinaryExpr {
+            left: Box::new(left),
             op: BinaryOperator::And,
-            right: Box::new(p),
-        }))
+            right: Box::new(right),
+        })
     }
 }
 
