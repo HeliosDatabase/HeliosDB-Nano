@@ -764,6 +764,58 @@ fn insert_target_out_of_scope(sql: &str) -> Option<String> {
     matches!(name.kind, TokKind::Word | TokKind::Quoted).then(|| sql_scan::ident_value(name, sql))
 }
 
+/// Stands for the table in [`BodyStatement::parse`]'s query of the clauses.
+const CLAUSES_TABLE: &str = "helios_limited_rows";
+
+/// A statement of a routine as the SQL parser reads it.
+struct BodyStatement {
+    /// The statement. An `UPDATE` with `ORDER BY` or `LIMIT`, which the parser
+    /// has no grammar for, is two: the `UPDATE` without the clauses, and a
+    /// query of [`CLAUSES_TABLE`] with them.
+    parts: Vec<ast::Statement>,
+}
+
+impl BodyStatement {
+    fn parse(sql: &str) -> Option<Self> {
+        let one = |sql: &str| -> Option<ast::Statement> {
+            // `SELECT FROM t` is not in the parser's grammar.
+            let text = sql_scan::fill_empty_projection(sql);
+            let mut statements = crate::sql::stmt_depth::parse_sql(&crate::sql::pg_dialect::PgDialect, &text).ok()?;
+            let statement = statements.pop()?;
+            statements.is_empty().then_some(statement)
+        };
+        if let Some(statement) = one(sql) {
+            return Some(Self { parts: vec![statement] });
+        }
+        let (body, clauses) = crate::limited_dml::update_and_clauses(sql)?;
+        let clauses = format!("SELECT * FROM {CLAUSES_TABLE} {clauses}");
+        Some(Self {
+            parts: vec![one(body)?, one(&clauses)?],
+        })
+    }
+
+    fn names(&self) -> StatementNames {
+        use ast::Visit;
+        let mut names = StatementNames::default();
+        let _ = self.parts.visit(&mut names);
+        if self.parts.len() > 1 {
+            names.relations.retain(|name| name != CLAUSES_TABLE);
+            names.qualifiers.remove(CLAUSES_TABLE);
+        }
+        names
+    }
+
+    fn text(&self) -> String {
+        let mut texts = self.parts.iter().map(ToString::to_string);
+        let mut out = texts.next().unwrap_or_default();
+        for clauses in texts {
+            let head = format!("SELECT * FROM {CLAUSES_TABLE}");
+            out.push_str(clauses.strip_prefix(&head).unwrap_or(&clauses));
+        }
+        out
+    }
+}
+
 /// Replace the variables a statement names by parameters. Returns the text to
 /// run and the values of its `$1…`; the text is returned unchanged when it
 /// names no variable.
@@ -790,21 +842,12 @@ fn bind_bare_names(ctx: &mut ExecutionContext<'_>, sql: &str, column_first: bool
     if !names_something {
         return unchanged();
     }
-    let dialect = crate::sql::pg_dialect::PgDialect;
-    let Ok(mut statements) = crate::sql::stmt_depth::parse_sql(&dialect, sql) else {
+    let Some(mut statement) = BodyStatement::parse(sql) else {
         // Not this parser's grammar: the engine reads it as written.
         return unchanged();
     };
-    let mut statement = match (statements.pop(), statements.is_empty()) {
-        (Some(statement), true) => statement,
-        _ => return unchanged(),
-    };
 
-    let mut names = StatementNames::default();
-    {
-        use ast::Visit;
-        let _ = statement.visit(&mut names);
-    }
+    let names = statement.names();
     if names.has_placeholder {
         // The statement has parameters of its own; theirs and ours cannot be told apart.
         return unchanged();
@@ -830,7 +873,7 @@ fn bind_bare_names(ctx: &mut ExecutionContext<'_>, sql: &str, column_first: bool
         });
         Expr::Value(ast::Value::Placeholder(format!("${slot}")))
     };
-    let _ = ast::visit_expressions_mut(&mut statement, |expr: &mut Expr| {
+    let _ = ast::visit_expressions_mut(&mut statement.parts, |expr: &mut Expr| {
         if problem.is_some() {
             return ControlFlow::<()>::Continue(());
         }
@@ -991,7 +1034,7 @@ fn bind_bare_names(ctx: &mut ExecutionContext<'_>, sql: &str, column_first: bool
     if params.is_empty() {
         return unchanged();
     }
-    let rendered = statement.to_string();
+    let rendered = statement.text();
     // `routine_body` binds `$1…` on queries (`SELECT`, `WITH`) and DML (`INSERT`,
     // `UPDATE`, `DELETE`) only; for `CALL` or `SET` statements we splice the
     // escaped SQL literals directly so `CALL inner_proc(local_var)` and

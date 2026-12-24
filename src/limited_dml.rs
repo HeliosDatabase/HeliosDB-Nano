@@ -43,8 +43,28 @@ pub fn is_limited(sql: &str) -> bool {
     mentioned && !crate::sql::params::sql_dialect_is_postgres() && tail_start(text).is_some()
 }
 
+/// An `UPDATE` of a routine's body with an `ORDER BY` or a `LIMIT`, in two: the
+/// statement without the clauses, and the clauses. The count may be a variable
+/// of the routine (`LIMIT n`). Only for a text the SQL parser cannot read:
+/// `limit` may be a column's name in one it can.
+pub fn update_and_clauses(sql: &str) -> Option<(&str, &str)> {
+    let text = crate::protocol::postgres::handler::pg_skip_leading_comments(sql).trim_start();
+    if !crate::starts_with_icase(text, "UPDATE") || crate::sql::params::sql_dialect_is_postgres() {
+        return None;
+    }
+    let at = clauses_start(text, |tok| {
+        starts_count(tok, text) || matches!(tok.kind, TokKind::Word | TokKind::Quoted)
+    })?;
+    Some((text.get(..at)?, text.get(at..)?.trim_end().trim_end_matches(';')))
+}
+
 /// Where the `ORDER BY` or `LIMIT` of an `UPDATE` or `DELETE` starts.
 fn tail_start(sql: &str) -> Option<usize> {
+    clauses_start(sql, |tok| starts_count(tok, sql))
+}
+
+/// [`tail_start`], with `is_count` to say what can follow `LIMIT`.
+fn clauses_start(sql: &str, is_count: impl Fn(&Tok) -> bool) -> Option<usize> {
     let toks = sql_scan::tokens(sql);
     for (at, tok) in toks.iter().enumerate() {
         if tok.depth != 0 {
@@ -57,7 +77,7 @@ fn tail_start(sql: &str) -> Option<usize> {
         let is_clause = if tok.is_word(sql, "ORDER") {
             next.is_some_and(|next| next.is_word(sql, "BY"))
         } else {
-            tok.is_word(sql, "LIMIT") && next.is_some_and(|next| starts_count(next, sql))
+            tok.is_word(sql, "LIMIT") && next.is_some_and(&is_count)
         };
         let previous = at.checked_sub(1).and_then(|before| toks.get(before));
         if is_clause && previous.is_some_and(|previous| ends_operand(previous, sql)) {

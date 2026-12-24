@@ -1247,3 +1247,76 @@ async fn pg_wire_text_in_a_literal_is_not_changed() {
         assert_eq!(client.query(sql, &[]).await.unwrap().len(), 1, "{sql}");
     }
 }
+
+/// Routines that test for a row with the query without columns and name a
+/// parameter, a variable or a record field in it.
+const EMPTY_PROJECTION_ROUTINES: [&str; 6] = [
+    "CREATE TABLE ep (id INT PRIMARY KEY, note TEXT)",
+    "CREATE TABLE ep_log (id INT)",
+    "CREATE FUNCTION ep_add(p_id INT) RETURNS INT LANGUAGE plpgsql AS $$ \
+     DECLARE wanted INT := p_id; \
+     BEGIN \
+       IF NOT EXISTS (SELECT FROM ep WHERE id = p_id) THEN \
+         INSERT INTO ep VALUES (p_id, 'added'); \
+         RETURN 1; \
+       END IF; \
+       IF EXISTS (select from ep where id = wanted and note = 'added') THEN RETURN 2; END IF; \
+       RETURN 3; \
+     END $$",
+    "CREATE FUNCTION ep_seen() RETURNS TRIGGER LANGUAGE plpgsql AS $$ \
+     DECLARE k INT; \
+     BEGIN \
+       k := NEW.id; \
+       IF NOT EXISTS (SELECT FROM ep_log WHERE id = k) THEN INSERT INTO ep_log VALUES (NEW.id); END IF; \
+       RETURN NEW; \
+     END $$",
+    "CREATE TRIGGER ep_seen AFTER INSERT ON ep FOR EACH ROW EXECUTE FUNCTION ep_seen()",
+    "DO $$ DECLARE k INT := 7; BEGIN \
+       IF NOT EXISTS (SELECT FROM ep WHERE id = k) THEN INSERT INTO ep VALUES (k, 'done'); END IF; \
+     END $$",
+];
+
+#[test]
+fn a_query_without_columns_sees_the_variables_of_a_routine_embedded() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    for sql in EMPTY_PROJECTION_ROUTINES {
+        db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    for (id, want) in [(1, 1), (1, 2), (2, 1), (7, 3)] {
+        let rows = db
+            .query(&format!("SELECT ep_add({id})"), &[])
+            .unwrap_or_else(|e| panic!("ep_add({id}): {e}"));
+        assert_eq!(ints(&rows), [want], "ep_add({id})");
+    }
+    assert_eq!(
+        ints(&db.query("SELECT id FROM ep ORDER BY id", &[]).unwrap()),
+        [1, 2, 7]
+    );
+    assert_eq!(
+        ints(&db.query("SELECT id FROM ep_log ORDER BY id", &[]).unwrap()),
+        [1, 2, 7]
+    );
+}
+
+#[tokio::test]
+async fn pg_wire_a_query_without_columns_sees_the_variables_of_a_routine() {
+    let client = pg_connect().await;
+    for sql in EMPTY_PROJECTION_ROUTINES {
+        client.batch_execute(sql).await.unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    for (id, want) in [(1, 1), (1, 2), (2, 1), (7, 3)] {
+        let row = client
+            .query_one(&format!("SELECT ep_add({id})"), &[])
+            .await
+            .unwrap_or_else(|e| panic!("ep_add({id}): {e}"));
+        assert_eq!(row.get::<_, i32>(0), want, "ep_add({id})");
+    }
+    for table in ["ep", "ep_log"] {
+        let rows = client
+            .query(&format!("SELECT id FROM {table} ORDER BY id"), &[])
+            .await
+            .unwrap();
+        let ids: Vec<i32> = rows.iter().map(|row| row.get(0)).collect();
+        assert_eq!(ids, [1, 2, 7], "{table}");
+    }
+}
