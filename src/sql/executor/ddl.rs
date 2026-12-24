@@ -1136,11 +1136,14 @@ pub(super) fn handle_truncate_tables(
 
     if let Some(view) = storage.branch_view()? {
         let catalog = storage.catalog();
+        if restart_identity {
+            crate::sql::truncate_plan::check_restart_identity(storage, &targets)?;
+        }
         for table_name in &targets {
             let schema = catalog.get_table_schema(table_name)?;
             view.truncate(executor.transaction(), table_name, &schema)?;
             if restart_identity {
-                crate::sql::truncate_plan::restart_table_identities(storage, table_name)?;
+                crate::sql::truncate_plan::restart_table_identities(storage, executor.transaction(), table_name)?;
             }
         }
         return Ok(empty_scan());
@@ -1159,7 +1162,7 @@ pub(super) fn handle_truncate_tables(
     for table_name in &targets {
         truncate_single_table_in_txn(storage, txn, table_name)?;
         if restart_identity {
-            crate::sql::truncate_plan::restart_table_identities(storage, table_name)?;
+            crate::sql::truncate_plan::restart_table_identities(storage, Some(txn), table_name)?;
         }
     }
     if let Some(txn) = owned {

@@ -154,6 +154,9 @@ struct SeqRuntime {
     /// persistence handle): refill extends the window in-memory and never
     /// fsyncs.
     volatile: bool,
+    /// The open transaction whose `TRUNCATE … RESTART IDENTITY` this runtime is the
+    /// restarted sequence of ([`restart_with_transaction`]).
+    restarted_by: Option<u64>,
     /// RAM-only refusal marker for an unresolved DDL outcome. Kept in the
     /// existing namespace map, so healthy calls need no new lock/atomic/key.
     unavailable: Option<String>,
@@ -690,6 +693,7 @@ impl SeqRuntime {
             last_served: AtomicI64::new(i64::MIN),
             refill: Mutex::new(()),
             volatile,
+            restarted_by: None,
             unavailable: None,
         }
     }
@@ -1223,9 +1227,9 @@ fn resolve_target_uncached(engine: &StorageEngine, raw: &str) -> Result<Sequence
 
 /// `setval` on a serial column's generator: the next generated key is
 /// `value + 1` (`value` itself when `is_called` is false). Persisted before it
-/// returns. The generator only moves up, because a generated key is the row's
-/// id and a lower one may belong to a stored row: a `value` below its position
-/// leaves it where it is.
+/// returns. The generator only moves up, because a generated key comes from the
+/// row's id and a lower one may belong to a stored row: a `value` below its
+/// position leaves it where it is.
 pub(crate) fn set_serial_generator(table: &str, value: i64, is_called: bool) -> Result<i64> {
     crate::storage::layout_epochs::note_side_effect("a sequence was set");
     let engine = persist_handle().ok_or_else(|| Error::query_execution("setval() needs a database"))?;
@@ -1240,7 +1244,7 @@ pub(crate) fn set_serial_generator(table: &str, value: i64, is_called: bool) -> 
             "setval: value {value} is out of bounds for the sequence of a serial column (1..{SERIAL_GENERATOR_MAX})"
         )));
     }
-    engine.set_row_counter_at_least(table, u64::try_from(position).unwrap_or(0))?;
+    engine.set_identity_position(table, u64::try_from(position).unwrap_or(0))?;
     Ok(value)
 }
 
@@ -1253,7 +1257,8 @@ pub(crate) fn next_serial_value(table: &str) -> Result<i64> {
             "nextval() on a serial column's sequence is not supported on a branch",
         ));
     }
-    i64::try_from(engine.next_row_id(table)?)
+    let row_id = engine.next_row_id(table)?;
+    i64::try_from(engine.generated_identity(table, row_id)?)
         .map_err(|_| Error::query_execution("nextval: the serial generator is out of range"))
 }
 
@@ -1364,6 +1369,135 @@ pub fn try_setval(name: &str, value: i64, is_called: bool) -> Result<i64> {
         rt.is_called.store(is_called, Ordering::Release);
         drop(_g);
         return Ok(value);
+    }
+}
+
+/// `TRUNCATE … RESTART IDENTITY` of a table with a default that draws from sequence
+/// `name`: it starts over, for good when `txn` commits.
+///
+/// Until then a runtime of its own stands in for the sequence. It writes nothing: the
+/// stored high-water keeps covering every value given out before, which is what holds
+/// again after a rollback or a crash. The commit stores what the stand-in reserved.
+/// Other sessions draw from the stand-in too while the transaction is open.
+pub(crate) fn restart_with_transaction(
+    engine: &StorageEngine,
+    txn: &crate::storage::Transaction,
+    name: &str,
+) -> Result<()> {
+    let ns = namespace_of(engine);
+    if ns
+        .engine()
+        .is_none_or(|owner| owner.instance_id() != engine.instance_id())
+    {
+        return Err(Error::query_execution(
+            "TRUNCATE ... RESTART IDENTITY of a sequence needs a database",
+        ));
+    }
+    let name = resolve_sequence_key(&ns, name).into_owned();
+    let Some(definition) = engine.catalog().get_sequence(&name)? else {
+        return Ok(()); // The next insert says that the default's sequence is gone.
+    };
+    let restarted_by = Some(txn.transaction_id());
+    let mut stand_in = SeqRuntime::from_persisted(&definition, None, true);
+    stand_in.restarted_by = restarted_by;
+    let stand_in = Arc::new(stand_in);
+    let before = {
+        let _owner = ns.mutation_owner(&name).lock();
+        let mut runtimes = ns.store.lock();
+        if let Some(current) = runtimes.get(&name) {
+            current.check_available()?;
+        }
+        runtimes.insert(name.clone(), Arc::clone(&stand_in))
+    };
+
+    // The commit only notes that it happened. Storing the new state waits for the disk,
+    // and no snapshot must wait for that with it: it is done when the transaction ends.
+    let committed = Arc::new(AtomicBool::new(false));
+    let noted = Arc::clone(&committed);
+    txn.after_commit(move || noted.store(true, Ordering::Release));
+    let (kept_ns, kept_name, kept) = (Arc::clone(&ns), name.clone(), Arc::clone(&stand_in));
+    txn.on_end(move || {
+        if committed.load(Ordering::Acquire) {
+            crate::runtime_offload::off_worker(|| keep_restart(&kept_ns, &definition, &kept_name, &kept));
+        }
+    });
+    txn.on_rollback(move |_| {
+        let mut runtimes = ns.store.lock();
+        let is_current = runtimes
+            .get(&name)
+            .is_some_and(|current| Arc::ptr_eq(current, &stand_in));
+        if !is_current {
+            return;
+        }
+        match before {
+            // The stored sequence's, or that of this transaction's restart before the
+            // savepoint. Another transaction's may have ended meanwhile.
+            Some(before) if !before.volatile || before.restarted_by == restarted_by => {
+                runtimes.insert(name, before);
+            }
+            _ => {
+                runtimes.remove(&name);
+            }
+        }
+    });
+    Ok(())
+}
+
+/// The transaction that started sequence `name` over has committed: store what its
+/// stand-in reserved and hand the rest of its window to an ordinary runtime. If that
+/// fails the sequence goes on from its stored high-water, above every value it gave out.
+fn keep_restart(ns: &SeqNamespace, definition: &PersistedSequence, name: &str, stand_in: &Arc<SeqRuntime>) {
+    const WAIT: std::time::Duration = std::time::Duration::from_secs(1);
+    let Some(engine) = ns.engine() else {
+        return;
+    };
+    let owner = ns.mutation_owner(name).try_lock_for(WAIT);
+    let refill = stand_in.refill.try_lock_for(WAIT);
+    let is_current = ns
+        .store
+        .lock()
+        .get(name)
+        .is_some_and(|current| Arc::ptr_eq(current, stand_in));
+    if !is_current {
+        return; // Altered, dropped or restarted again since.
+    }
+    let mut successor = None;
+    if owner.is_some() && refill.is_some() {
+        let end = stand_in.block_end.load(Ordering::Acquire);
+        let past_end = if stand_in.increment > 0 {
+            end.saturating_add(1)
+        } else {
+            end.saturating_sub(1)
+        };
+        // From here on a call that still holds the stand-in finds its window empty.
+        let next = stand_in.next.swap(past_end, Ordering::AcqRel);
+        let is_called = stand_in.is_called.load(Ordering::Acquire);
+        let state = PersistedSeqState {
+            last_reserved: if is_called { end } else { next },
+            is_called,
+        };
+        match engine.flush_sequence_state(name, state) {
+            Ok(()) => {
+                let runtime = SeqRuntime::from_persisted(definition, Some(state), false);
+                if is_called {
+                    runtime.next.store(next, Ordering::Release);
+                    runtime
+                        .last_served
+                        .store(stand_in.last_served.load(Ordering::Relaxed), Ordering::Relaxed);
+                }
+                successor = Some(Arc::new(runtime));
+            }
+            Err(error) => tracing::warn!("the restart of sequence '{}' could not be stored: {}", name, error),
+        }
+    }
+    let mut runtimes = ns.store.lock();
+    match successor {
+        Some(runtime) => {
+            runtimes.insert(name.to_string(), runtime);
+        }
+        None => {
+            runtimes.remove(name);
+        }
     }
 }
 

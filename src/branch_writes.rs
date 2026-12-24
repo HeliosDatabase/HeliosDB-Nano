@@ -41,7 +41,7 @@ impl EmbeddedDatabase {
         for (i, col) in schema.columns.iter().enumerate() {
             crate::note_explicit_identity_pk(&self.storage, table_name, col, tuple.values.get(i));
             if col.primary_key && matches!(tuple.values.get(i), Some(Value::Null)) {
-                let filled = crate::pk_autofill_value(table_name, col, row_id)?;
+                let filled = crate::pk_autofill_value(&self.storage, table_name, col, row_id)?;
                 if let Some(slot) = tuple.values.get_mut(i) {
                     *slot = filled;
                     generated_identity = true;
@@ -49,7 +49,7 @@ impl EmbeddedDatabase {
             }
         }
         if generated_identity {
-            crate::note_session_lastval(row_id as i64);
+            crate::note_generated_lastval(&self.storage, table_name, row_id);
         }
         view.insert_checked(txn, table_name, schema, row_id, &tuple)?;
         if txn.is_none() {

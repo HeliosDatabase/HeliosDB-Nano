@@ -3346,7 +3346,9 @@ pub struct StorageEngine {
     /// Temporary directory for in-memory mode (kept alive for RocksDB)
     _temp_dir: Option<tempfile::TempDir>,
     /// In-memory atomic counters for row IDs (table_name -> counter)
-    row_counters: Arc<dashmap::DashMap<String, std::sync::atomic::AtomicU64>>,
+    pub(super) row_counters: Arc<dashmap::DashMap<String, std::sync::atomic::AtomicU64>>,
+    /// Where the generated keys of a table count from (`storage::identity_restart`).
+    pub(super) identity_restarts: Arc<super::identity_restart::IdentityRestarts>,
     /// Bulk load mode flag - when enabled, skips per-row metrics and tracking
     /// for improved INSERT performance. Enable with SET bulk_load_mode = true;
     bulk_load_mode: Arc<AtomicBool>,
@@ -5929,6 +5931,7 @@ impl StorageEngine {
             cpu_monitor,
             _temp_dir: None,
             row_counters,
+            identity_restarts: Arc::default(),
             bulk_load_mode: Arc::new(AtomicBool::new(false)),
             temp_tables_present: Arc::new(AtomicBool::new(false)),
             lockfree_engine: Arc::new(RwLock::new(None)),
@@ -6370,6 +6373,7 @@ impl StorageEngine {
             cpu_monitor,
             _temp_dir: Some(temp_dir),
             row_counters,
+            identity_restarts: Arc::default(),
             bulk_load_mode: Arc::new(AtomicBool::new(false)),
             temp_tables_present: Arc::new(AtomicBool::new(false)),
             lockfree_engine: Arc::new(RwLock::new(None)),
@@ -8372,6 +8376,7 @@ impl StorageEngine {
 
     /// Ensure the in-memory row counter for `table_name` is at least `floor`.
     pub(crate) fn ensure_row_counter_at_least(&self, table_name: &str, floor: u64) {
+        let floor = floor.max(self.identity_floor(table_name));
         self.row_counters
             .entry(table_name.to_string())
             .or_insert_with(|| AtomicU64::new(floor))
@@ -17445,7 +17450,13 @@ impl StorageEngine {
         // sprinter 6bc4a4040eb7 (B1): the manager bumps the registry
         // generation, so a session bound to the dropped branch re-validates on
         // its next statement and fails closed (3D000).
-        mgr.drop_branch(name, if_exists)
+        let branch_id = mgr.get_branch_by_name(name).ok().map(|meta| meta.branch_id);
+        mgr.drop_branch(name, if_exists)?;
+        if let Some(Err(error)) = branch_id.map(|id| self.forget_branch_identity_restarts(id)) {
+            // Small records of an id no branch will have again.
+            tracing::warn!("DROP BRANCH '{}': its identity restarts were left: {}", name, error);
+        }
+        Ok(())
     }
 
     /// Reset an active non-main branch's overlay deltas in `O(delta)` time while
@@ -17484,6 +17495,7 @@ impl StorageEngine {
         };
 
         let meta = mgr.reset_branch_inner(name, keep_snapshot, refresh)?;
+        self.forget_branch_identity_restarts(meta.branch_id)?;
         self.bump_schema_generation();
         Ok(meta)
     }
@@ -18189,6 +18201,7 @@ impl StorageEngine {
             }
             let copies = self.branch_frozen_row_ids(ends.source_id, table_name)?;
             let tombstones = self.branch_tombstone_row_ids(ends.source_id, table_name)?;
+            self.pass_merged_identity_keys(table_name, ends.source_id, ends.target_id)?;
 
             // The source's deletions.
             for row_id in &tombstones {
@@ -18354,6 +18367,7 @@ impl StorageEngine {
         // Row ids come with the rows, so the counter has to pass them: main hands
         // out ids above what landed from now on, also after a crash.
         self.raise_row_counter_to(table, highest_row_id);
+        self.pass_merged_identity_keys(table, ends.source_id, MAIN_LEVEL)?;
         txn.stage_row_counter(
             table,
             self.row_counter_high_water(table)
@@ -19661,6 +19675,7 @@ impl StorageEngine {
                 // before the table existed, or before a rerun.
                 if let Some(highest) = self.branch_changed_row_ids(source_id, table)?.into_iter().max() {
                     self.raise_row_counter_to(table, highest);
+                    self.pass_merged_identity_keys(table, source_id, MAIN_LEVEL)?;
                     self.flush_row_counter(table)?;
                 }
             }
@@ -21055,6 +21070,7 @@ impl StorageEngine {
             .or_insert_with(|| AtomicU64::new(value))
             .fetch_max(value, Ordering::Release);
         self.gate.bump_counter_change_epoch(table);
+        self.note_restart_counter(table, value);
     }
 
     fn apply_live_replicated_counter(&self, table: &str, value: u64) -> Result<()> {
@@ -21900,6 +21916,7 @@ impl StorageEngine {
                 let target = counter.fetch_max(new_value, Ordering::AcqRel).max(new_value);
                 drop(counter);
                 self.gate.bump_counter_change_epoch(&table_name);
+                self.note_restart_counter(&table_name, target);
 
                 // Persist the effective maximum, including earlier replayed
                 // entries and the counter recovered from this store.
@@ -22148,6 +22165,7 @@ impl StorageEngine {
                 let target = counter.fetch_max(*new_value, Ordering::AcqRel).max(*new_value);
                 drop(counter);
                 self.gate.bump_counter_change_epoch(&table_name);
+                self.note_restart_counter(table_name, target);
 
                 // Persist the counter, sealed like every other `counter:` write
                 // (`put_internal`, the fast batch, the transaction commit batch)
@@ -22275,7 +22293,7 @@ impl StorageEngine {
             for (i, col) in schema.columns.iter().enumerate() {
                 crate::note_explicit_identity_pk(self, table_name, col, tuple.values.get(i));
                 if col.primary_key && matches!(tuple.values.get(i), Some(crate::Value::Null)) {
-                    let filled = crate::pk_autofill_value(table_name, col, row_id)?;
+                    let filled = crate::pk_autofill_value(self, table_name, col, row_id)?;
                     if let Some(slot) = tuple.values.get_mut(i) {
                         *slot = filled;
                         generated_identity = true;
@@ -22291,7 +22309,7 @@ impl StorageEngine {
             // supplies the id explicitly does not define `lastval` in PostgreSQL
             // either. No-op when no session backend is installed.
             if generated_identity {
-                crate::note_session_lastval(row_id as i64);
+                crate::note_generated_lastval(self, table_name, row_id);
             }
         }
 
@@ -22519,7 +22537,7 @@ impl StorageEngine {
         for (i, col) in schema.columns.iter().enumerate() {
             crate::note_explicit_identity_pk(self, table_name, col, tuple.values.get(i));
             if col.primary_key && matches!(tuple.values.get(i), Some(crate::Value::Null)) {
-                let filled = crate::pk_autofill_value(table_name, col, row_id)?;
+                let filled = crate::pk_autofill_value(self, table_name, col, row_id)?;
                 if let Some(slot) = tuple.values.get_mut(i) {
                     *slot = filled;
                     generated_identity = true;
@@ -22535,7 +22553,7 @@ impl StorageEngine {
         // supplies the id explicitly does not define `lastval` in PostgreSQL
         // either. No-op when no session backend is installed.
         if generated_identity {
-            crate::note_session_lastval(row_id as i64);
+            crate::note_generated_lastval(self, table_name, row_id);
         }
 
         // sprinter 5a78b8288153: CLAIM the PK/UNIQUE keys instead of merely
@@ -25462,6 +25480,7 @@ impl StorageEngine {
                 break;
             }
         }
+        self.note_loaded_restart_counters();
         Ok(())
     }
 
@@ -25474,10 +25493,11 @@ impl StorageEngine {
         let next = if let Some(counter) = self.row_counters.get(table_name) {
             counter.fetch_add(1, Ordering::Relaxed) + 1
         } else {
+            let start = self.identity_floor(table_name);
             let counter = self
                 .row_counters
                 .entry(table_name.to_string())
-                .or_insert_with(|| std::sync::atomic::AtomicU64::new(0));
+                .or_insert_with(|| std::sync::atomic::AtomicU64::new(start));
             counter.fetch_add(1, Ordering::Relaxed) + 1
         };
         self.gate.bump_counter_change_epoch(table_name);
@@ -25525,10 +25545,11 @@ impl StorageEngine {
         let _table_scope = self.lock_table_for_write(table_name)?;
         let allocation_lock = self.gate.counter_lock(table_name);
         let _allocation = allocation_lock.lock();
+        let start = self.identity_floor(table_name);
         let current = self
             .row_counters
             .entry(table_name.to_string())
-            .or_insert_with(|| std::sync::atomic::AtomicU64::new(0))
+            .or_insert_with(|| std::sync::atomic::AtomicU64::new(start))
             .fetch_max(value, Ordering::Relaxed)
             .max(value);
         self.gate.bump_counter_change_epoch(table_name);
@@ -25557,11 +25578,13 @@ impl StorageEngine {
             self.gate.bump_counter_change_epoch(table_name);
             return;
         }
+        let start = self.identity_floor(table_name);
         self.row_counters
             .entry(table_name.to_string())
-            .or_insert_with(|| std::sync::atomic::AtomicU64::new(0))
+            .or_insert_with(|| std::sync::atomic::AtomicU64::new(start))
             .fetch_max(value, Ordering::Relaxed);
         self.gate.bump_counter_change_epoch(table_name);
+        self.note_restart_counter(table_name, value);
     }
 
     /// The in-memory row-id high-water mark of `table_name` — the last id
@@ -25582,10 +25605,11 @@ impl StorageEngine {
             return val;
         }
 
+        let start = self.identity_floor(table_name);
         let counter = self
             .row_counters
             .entry(table_name.to_string())
-            .or_insert_with(|| std::sync::atomic::AtomicU64::new(0));
+            .or_insert_with(|| std::sync::atomic::AtomicU64::new(start));
         let val = counter.fetch_add(1, Ordering::Relaxed) + 1;
         drop(counter);
         self.gate.bump_counter_change_epoch(table_name);
@@ -25600,10 +25624,11 @@ impl StorageEngine {
         let first = if let Some(counter) = self.row_counters.get(table_name) {
             counter.fetch_add(count, Ordering::Relaxed) + 1
         } else {
+            let start = self.identity_floor(table_name);
             let counter = self
                 .row_counters
                 .entry(table_name.to_string())
-                .or_insert_with(|| std::sync::atomic::AtomicU64::new(0));
+                .or_insert_with(|| std::sync::atomic::AtomicU64::new(start));
             let f = counter.fetch_add(count, Ordering::Relaxed) + 1;
             drop(counter);
             f
@@ -25633,6 +25658,7 @@ impl StorageEngine {
             self.gate.bump_counter_change_epoch(old_name);
             self.gate.bump_counter_change_epoch(new_name);
         }
+        self.move_identity_restart(old_name, new_name);
     }
 
     /// Stage a row counter update in an active transaction.
@@ -25666,10 +25692,11 @@ impl StorageEngine {
         let current = if let Some(counter) = self.row_counters.get(table_name) {
             counter.load(Ordering::Relaxed)
         } else {
+            let start = self.identity_floor(table_name);
             let counter = self
                 .row_counters
                 .entry(table_name.to_string())
-                .or_insert_with(|| std::sync::atomic::AtomicU64::new(0));
+                .or_insert_with(|| std::sync::atomic::AtomicU64::new(start));
             counter.load(Ordering::Relaxed)
         };
 
@@ -27866,7 +27893,7 @@ impl StorageEngine {
         for (i, col) in schema.columns.iter().enumerate() {
             crate::note_explicit_identity_pk(self, table_name, col, tuple.values.get(i));
             if col.primary_key && matches!(tuple.values.get(i), Some(crate::Value::Null)) {
-                let filled = crate::pk_autofill_value(table_name, col, row_id)?;
+                let filled = crate::pk_autofill_value(self, table_name, col, row_id)?;
                 if let Some(slot) = tuple.values.get_mut(i) {
                     *slot = filled;
                     generated_identity = true;
@@ -27882,7 +27909,7 @@ impl StorageEngine {
         // supplies the id explicitly does not define `lastval` in PostgreSQL
         // either. No-op when no session backend is installed.
         if generated_identity {
-            crate::note_session_lastval(row_id as i64);
+            crate::note_generated_lastval(self, table_name, row_id);
         }
 
         // sprinter 6bc4a4040eb7 (phase B2): through the branch view —

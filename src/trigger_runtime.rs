@@ -648,7 +648,7 @@ impl EmbeddedDatabase {
         let mut stored = tuple.clone();
         for (value, column) in stored.values.iter_mut().zip(&schema.columns) {
             if column.primary_key && matches!(value, Value::Null) {
-                *value = crate::pk_autofill_value(table, column, row_id)?;
+                *value = crate::pk_autofill_value(&self.storage, table, column, row_id)?;
             }
         }
         stored.row_id = Some(row_id);

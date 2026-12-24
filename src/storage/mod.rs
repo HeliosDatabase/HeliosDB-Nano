@@ -42,6 +42,8 @@ pub(crate) mod disk;
 pub mod dump;
 mod engine;
 mod gin_index;
+// Where the generated keys of a table count from after `TRUNCATE … RESTART IDENTITY`.
+mod identity_restart;
 // The authoritative map of every key prefix in the default column family.
 pub mod internal_relations; // Which catalogued tables belong to the engine
 pub mod keyspace;

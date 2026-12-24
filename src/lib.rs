@@ -1259,6 +1259,13 @@ pub(crate) fn note_session_lastval(value: i64) {
     });
 }
 
+/// [`note_session_lastval`] of the key an insert generated from row id `row_id`.
+pub(crate) fn note_generated_lastval(storage: &crate::storage::StorageEngine, table_name: &str, row_id: u64) {
+    if let Ok(key) = storage.generated_identity(table_name, row_id) {
+        note_session_lastval(key as i64);
+    }
+}
+
 /// Record one `nextval('<name>')` return as BOTH this connection's `lastval()`
 /// and its `currval('<name>')` — sprinter 7903b7111cb4.
 ///
@@ -1585,16 +1592,23 @@ pub(crate) fn note_explicit_identity_pk(
     // with it. Keys past 2^40 are application-assigned, not generated.
     if let Ok(v) = u64::try_from(v) {
         if v <= (1u64 << 40) {
-            storage.raise_row_counter_to(table_name, v);
+            storage.note_identity_key(table_name, v);
         }
     }
 }
 
-pub(crate) fn pk_autofill_value(table_name: &str, col: &Column, row_id: u64) -> Result<Value> {
+/// The generated key of an integer primary key: the row id, counted from the last
+/// `TRUNCATE … RESTART IDENTITY` (`StorageEngine::generated_identity`).
+pub(crate) fn pk_autofill_value(
+    storage: &crate::storage::StorageEngine,
+    table_name: &str,
+    col: &Column,
+    row_id: u64,
+) -> Result<Value> {
     match col.data_type {
-        DataType::Int2 => Ok(Value::Int2(row_id as i16)),
-        DataType::Int4 => Ok(Value::Int4(row_id as i32)),
-        DataType::Int8 => Ok(Value::Int8(row_id as i64)),
+        DataType::Int2 => Ok(Value::Int2(storage.generated_identity(table_name, row_id)? as i16)),
+        DataType::Int4 => Ok(Value::Int4(storage.generated_identity(table_name, row_id)? as i32)),
+        DataType::Int8 => Ok(Value::Int8(storage.generated_identity(table_name, row_id)? as i64)),
         _ => {
             // The two halves of the same rule, pinned together: anything the
             // match above does not fill must be something
@@ -8797,6 +8811,9 @@ impl EmbeddedDatabase {
         for table_name in &targets {
             crate::shard::guard::check_truncate(&self.storage, table_name, txn)?;
         }
+        if restart_identity {
+            sql::truncate_plan::check_restart_identity(&self.storage, &targets)?;
+        }
         for table_name in &targets {
             let schema = catalog.get_table_schema(table_name)?;
             let _trg = self.trigger_statement(table_name, sql::trigger_exec::TriggerOp::Truncate, &[], &schema, txn)?;
@@ -8815,7 +8832,7 @@ impl EmbeddedDatabase {
                 continue;
             }
             if restart_identity {
-                sql::truncate_plan::restart_table_identities(&self.storage, table_name)?;
+                sql::truncate_plan::restart_table_identities(&self.storage, txn, table_name)?;
             }
         }
         Ok(())
@@ -8855,15 +8872,16 @@ impl EmbeddedDatabase {
                 } else {
                     self.storage.next_row_id(table_name)?
                 };
-                crate::note_session_lastval(row_id as i64);
+                let key = self.storage.generated_identity(table_name, row_id)?;
+                crate::note_session_lastval(key as i64);
                 let filled = match target_col.data_type {
-                    DataType::Int2 => Value::Int2(row_id as i16),
-                    DataType::Int4 => Value::Int4(row_id as i32),
-                    DataType::Int8 => Value::Int8(row_id as i64),
-                    DataType::Float4 => Value::Float4(row_id as f32),
-                    DataType::Float8 => Value::Float8(row_id as f64),
-                    DataType::Numeric => Value::Numeric(row_id.to_string()),
-                    _ => crate::pk_autofill_value(table_name, target_col, row_id)?,
+                    DataType::Int2 => Value::Int2(key as i16),
+                    DataType::Int4 => Value::Int4(key as i32),
+                    DataType::Int8 => Value::Int8(key as i64),
+                    DataType::Float4 => Value::Float4(key as f32),
+                    DataType::Float8 => Value::Float8(key as f64),
+                    DataType::Numeric => Value::Numeric(key.to_string()),
+                    _ => crate::pk_autofill_value(&self.storage, table_name, target_col, row_id)?,
                 };
                 return Ok((col_index, filled));
             }
@@ -14033,7 +14051,7 @@ impl EmbeddedDatabase {
                         for (i, col) in schema.columns.iter().enumerate() {
                             crate::note_explicit_identity_pk(&self.storage, table_name, col, tuple.values.get(i));
                             if col.primary_key && matches!(tuple.values.get(i), Some(Value::Null)) {
-                                let filled = crate::pk_autofill_value(table_name, col, row_id)?;
+                                let filled = crate::pk_autofill_value(&self.storage, table_name, col, row_id)?;
                                 if let Some(slot) = tuple.values.get_mut(i) {
                                     *slot = filled;
                                     generated_identity = true;
@@ -14046,7 +14064,7 @@ impl EmbeddedDatabase {
                         // Gated on an actual fill — an INSERT that supplies the id
                         // does not define `lastval` in PostgreSQL either.
                         if generated_identity {
-                            crate::note_session_lastval(row_id as i64);
+                            crate::note_generated_lastval(&self.storage, table_name, row_id);
                         }
 
                         // Build column-name → Value map up front; reused for
@@ -17989,7 +18007,7 @@ impl EmbeddedDatabase {
                 for (i, col) in spec.schema.columns.iter().enumerate() {
                     crate::note_explicit_identity_pk(&self.storage, &spec.table_name, col, tuple.values.get(i));
                     if col.primary_key && matches!(tuple.values.get(i), Some(Value::Null)) {
-                        match crate::pk_autofill_value(&spec.table_name, col, row_id) {
+                        match crate::pk_autofill_value(&self.storage, &spec.table_name, col, row_id) {
                             Ok(filled) => {
                                 if let Some(slot) = tuple.values.get_mut(i) {
                                     *slot = filled;
@@ -18004,7 +18022,7 @@ impl EmbeddedDatabase {
                     }
                 }
                 if generated_identity {
-                    crate::note_session_lastval(row_id as i64);
+                    crate::note_generated_lastval(&self.storage, &spec.table_name, row_id);
                 }
                 prepared.push((row_id, tuple));
             }
@@ -22328,7 +22346,7 @@ impl EmbeddedDatabase {
         for (i, col) in schema.columns.iter().enumerate() {
             crate::note_explicit_identity_pk(&self.storage, table_name, col, tuple.values.get(i));
             if col.primary_key && matches!(tuple.values.get(i), Some(Value::Null)) {
-                let filled = crate::pk_autofill_value(table_name, col, row_id)?;
+                let filled = crate::pk_autofill_value(&self.storage, table_name, col, row_id)?;
                 if let Some(slot) = tuple.values.get_mut(i) {
                     *slot = filled;
                     generated_identity = true;
@@ -22338,7 +22356,7 @@ impl EmbeddedDatabase {
         // sprinter 6dc0cc115db9: the session-transaction fast INSERT path fills
         // SERIAL / IDENTITY the same way, so it defines `LASTVAL()` the same way.
         if generated_identity {
-            crate::note_session_lastval(row_id as i64);
+            crate::note_generated_lastval(&self.storage, table_name, row_id);
         }
         // A partial or expression index whose key raises for the row refuses it.
         storage::index_form::check_row_keys(&self.storage, table_name, schema, &tuple)?;
@@ -28724,7 +28742,7 @@ impl EmbeddedDatabase {
                                         staged.values.get(i),
                                     );
                                     if col.primary_key && matches!(staged.values.get(i), Some(Value::Null)) {
-                                        let value = crate::pk_autofill_value(table_name, col, row_id)?;
+                                        let value = crate::pk_autofill_value(&self.storage, table_name, col, row_id)?;
                                         if let Some(slot) = staged.values.get_mut(i) {
                                             *slot = value;
                                             generated_identity = true;
@@ -28737,7 +28755,7 @@ impl EmbeddedDatabase {
                                 // the feature would work on the text family only,
                                 // which is exactly how GH#28 nearly shipped half-done.
                                 if generated_identity {
-                                    crate::note_session_lastval(row_id as i64);
+                                    crate::note_generated_lastval(&self.storage, table_name, row_id);
                                 }
                                 if shard_defer_to_autofill {
                                     if let Some(ref sg) = shard_guard {
@@ -28843,7 +28861,7 @@ impl EmbeddedDatabase {
                                         filled.values.get(i),
                                     );
                                     if col.primary_key && matches!(filled.values.get(i), Some(Value::Null)) {
-                                        let value = crate::pk_autofill_value(table_name, col, row_id)?;
+                                        let value = crate::pk_autofill_value(&self.storage, table_name, col, row_id)?;
                                         if let Some(slot) = filled.values.get_mut(i) {
                                             *slot = value;
                                         }
@@ -39172,6 +39190,7 @@ impl EmbeddedDatabase {
             // DML, and their auto-filled keys are declared integer columns. The
             // seven user-DML fill sites raise 23502 for a non-integer PK; this
             // one has no user to answer to and keeps its unconditional fill.
+            let key = self.storage.generated_identity(table_name, row_id)?;
             for (i, col) in schema.columns.iter().enumerate() {
                 if col.primary_key {
                     if let Some(v) = tuple.values.get(i) {
@@ -39179,13 +39198,13 @@ impl EmbeddedDatabase {
                             #[allow(clippy::indexing_slicing)]
                             match col.data_type {
                                 DataType::Int2 => {
-                                    tuple.values[i] = Value::Int2(row_id as i16);
+                                    tuple.values[i] = Value::Int2(key as i16);
                                 }
                                 DataType::Int4 => {
-                                    tuple.values[i] = Value::Int4(row_id as i32);
+                                    tuple.values[i] = Value::Int4(key as i32);
                                 }
                                 _ => {
-                                    tuple.values[i] = Value::Int8(row_id as i64);
+                                    tuple.values[i] = Value::Int8(key as i64);
                                 }
                             }
                         }

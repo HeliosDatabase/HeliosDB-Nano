@@ -600,3 +600,246 @@ async fn pg_wire_extended_protocol_forms_and_window_filter() {
     let cnt: i64 = client.query_one("SELECT COUNT(*) FROM w2", &[]).await.unwrap().get(0);
     assert_eq!(cnt, 0);
 }
+
+// ---------------------------------------------------------------------------
+// TRUNCATE … RESTART IDENTITY belongs to its transaction
+// ---------------------------------------------------------------------------
+
+fn run(db: &EmbeddedDatabase, params: bool, sql: &str) {
+    let done = if params {
+        db.execute_params(sql, &[])
+    } else {
+        db.execute(sql)
+    };
+    done.unwrap_or_else(|error| panic!("{sql}: {error}"));
+}
+
+fn column(db: &EmbeddedDatabase, sql: &str) -> Vec<i64> {
+    ints(&db.query(sql, &[]).unwrap_or_else(|error| panic!("{sql}: {error}")))
+}
+
+fn three_rows(db: &EmbeddedDatabase) {
+    db.execute("CREATE TABLE ri (id SERIAL PRIMARY KEY, v TEXT)").unwrap();
+    db.execute("INSERT INTO ri (v) VALUES ('a'), ('b'), ('c')").unwrap();
+}
+
+/// The keys of `ri` in order, by a scan, with the index and `COUNT(*)` agreeing.
+fn keys(db: &EmbeddedDatabase) -> Vec<i64> {
+    let keys = column(db, "SELECT id FROM ri ORDER BY id");
+    assert_eq!(column(db, "SELECT COUNT(*) FROM ri"), vec![keys.len() as i64]);
+    for key in &keys {
+        assert_eq!(column(db, &format!("SELECT id FROM ri WHERE id = {key}")), vec![*key]);
+    }
+    keys
+}
+
+/// The restart was applied at once: after a ROLLBACK the next rows were stored over the
+/// ones the rollback had kept, or refused with 23505.
+#[test]
+fn restart_identity_is_rolled_back_with_its_transaction() {
+    for params in [false, true] {
+        let db = EmbeddedDatabase::new_in_memory().unwrap();
+        three_rows(&db);
+        run(&db, params, "BEGIN");
+        run(&db, params, "TRUNCATE ri RESTART IDENTITY");
+        run(&db, params, "ROLLBACK");
+        run(&db, params, "INSERT INTO ri (v) VALUES ('d')");
+        assert_eq!(keys(&db), vec![1, 2, 3, 4]);
+
+        // Only up to the savepoint.
+        run(&db, params, "BEGIN");
+        run(&db, params, "SAVEPOINT s");
+        run(&db, params, "TRUNCATE ri RESTART IDENTITY");
+        run(&db, params, "ROLLBACK TO SAVEPOINT s");
+        run(&db, params, "INSERT INTO ri (v) VALUES ('e')");
+        run(&db, params, "COMMIT");
+        assert_eq!(keys(&db), vec![1, 2, 3, 4, 5]);
+
+        // With rows of its own: they are gone, and the ones before are not.
+        run(&db, params, "BEGIN");
+        run(&db, params, "TRUNCATE ri RESTART IDENTITY");
+        run(&db, params, "INSERT INTO ri (v) VALUES ('x'), ('y')");
+        assert_eq!(column(&db, "SELECT id FROM ri ORDER BY id"), vec![1, 2]);
+        run(&db, params, "ROLLBACK");
+        run(&db, params, "INSERT INTO ri (v) VALUES ('f')");
+        let kept = keys(&db);
+        assert_eq!(kept.len(), 6);
+        assert_eq!(&kept[..5], &[1, 2, 3, 4, 5]);
+        assert_eq!(
+            db.query("SELECT v FROM ri ORDER BY id", &[])
+                .unwrap()
+                .iter()
+                .map(|row| row.values[0].clone())
+                .collect::<Vec<_>>(),
+            ["a", "b", "c", "d", "e", "f"].map(|v| Value::String(v.to_string()))
+        );
+    }
+}
+
+/// A key that is given, in a table with no generated ones: each row took the storage
+/// place of a row the rollback had kept, without an error.
+#[test]
+fn restart_identity_rolled_back_keeps_rows_with_given_keys() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    db.execute("CREATE TABLE li (o INT, l INT, v TEXT, PRIMARY KEY (o, l))")
+        .unwrap();
+    for l in 1..=5 {
+        db.execute(&format!("INSERT INTO li VALUES (1, {l}, 'old')")).unwrap();
+    }
+    db.execute("BEGIN").unwrap();
+    db.execute("TRUNCATE li RESTART IDENTITY").unwrap();
+    db.execute("ROLLBACK").unwrap();
+    for l in 1..=3 {
+        db.execute(&format!("INSERT INTO li VALUES (2, {l}, 'new')")).unwrap();
+    }
+    assert_eq!(column(&db, "SELECT COUNT(*) FROM li"), vec![8]);
+    assert_eq!(
+        column(&db, "SELECT l FROM li WHERE v = 'old' ORDER BY l"),
+        vec![1, 2, 3, 4, 5]
+    );
+}
+
+/// The numbering restarts for the transaction's own rows and goes on from them after
+/// the commit; the storage's row ids never go back.
+#[test]
+fn restart_identity_numbers_the_rows_of_its_own_transaction() {
+    for params in [false, true] {
+        let db = EmbeddedDatabase::new_in_memory().unwrap();
+        three_rows(&db);
+        let before = db.storage.row_counter_high_water("ri").unwrap();
+        run(&db, params, "BEGIN");
+        run(&db, params, "TRUNCATE ri RESTART IDENTITY");
+        run(&db, params, "INSERT INTO ri (v) VALUES ('x'), ('y')");
+        run(&db, params, "COMMIT");
+        assert_eq!(keys(&db), vec![1, 2]);
+        run(&db, params, "INSERT INTO ri (v) VALUES ('z')");
+        assert_eq!(keys(&db), vec![1, 2, 3]);
+        assert!(db.storage.row_counter_high_water("ri").unwrap() >= before + 3);
+
+        // A restart after a savepoint, taken back: the one before it still holds.
+        run(&db, params, "BEGIN");
+        run(&db, params, "TRUNCATE ri RESTART IDENTITY");
+        run(&db, params, "INSERT INTO ri (v) VALUES ('one')");
+        run(&db, params, "SAVEPOINT s");
+        run(&db, params, "TRUNCATE ri RESTART IDENTITY");
+        run(&db, params, "INSERT INTO ri (v) VALUES ('gone')");
+        assert_eq!(column(&db, "SELECT id FROM ri"), vec![1]);
+        run(&db, params, "ROLLBACK TO SAVEPOINT s");
+        run(&db, params, "INSERT INTO ri (v) VALUES ('two')");
+        run(&db, params, "COMMIT");
+        let kept = keys(&db);
+        assert_eq!((kept.len(), kept[0]), (2, 1));
+    }
+}
+
+/// What reads or moves the generator counts from the restart too.
+#[test]
+fn the_generator_of_a_restarted_table_answers_from_its_new_start() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    three_rows(&db);
+    let returned = |v: &str| {
+        let (_, rows) = db
+            .execute_returning(&format!("INSERT INTO ri (v) VALUES ('{v}') RETURNING id"))
+            .unwrap();
+        ints(&rows)
+    };
+    db.execute("TRUNCATE ri RESTART IDENTITY").unwrap();
+    assert_eq!(returned("a"), vec![1]);
+    assert_eq!(column(&db, "SELECT nextval('ri_id_seq')"), vec![2]);
+    assert_eq!(column(&db, "SELECT setval('ri_id_seq', 10)"), vec![10]);
+    assert_eq!(returned("b"), vec![11]);
+    // CONTINUE IDENTITY, the default, goes on.
+    db.execute("TRUNCATE ri").unwrap();
+    assert_eq!(returned("c"), vec![12]);
+    // A key that is given moves the generated ones past it.
+    db.execute("TRUNCATE ri RESTART IDENTITY").unwrap();
+    db.execute("INSERT INTO ri (id, v) VALUES (20, 'd')").unwrap();
+    assert_eq!(returned("e"), vec![21]);
+    assert_eq!(keys(&db), vec![20, 21]);
+}
+
+#[test]
+fn a_restarted_numbering_survives_a_reopen_and_a_rename() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let db = EmbeddedDatabase::new(dir.path()).unwrap();
+        three_rows(&db);
+        db.execute("TRUNCATE ri RESTART IDENTITY").unwrap();
+        db.execute("INSERT INTO ri (v) VALUES ('x'), ('y')").unwrap();
+    }
+    {
+        let db = EmbeddedDatabase::new(dir.path()).unwrap();
+        db.execute("INSERT INTO ri (v) VALUES ('z')").unwrap();
+        assert_eq!(keys(&db), vec![1, 2, 3]);
+        db.execute("ALTER TABLE ri RENAME TO renamed").unwrap();
+        db.execute("INSERT INTO renamed (v) VALUES ('w')").unwrap();
+        assert_eq!(column(&db, "SELECT id FROM renamed ORDER BY id"), vec![1, 2, 3, 4]);
+    }
+    let db = EmbeddedDatabase::new(dir.path()).unwrap();
+    db.execute("INSERT INTO renamed (v) VALUES ('v')").unwrap();
+    assert_eq!(column(&db, "SELECT id FROM renamed ORDER BY id"), vec![1, 2, 3, 4, 5]);
+}
+
+/// A sequence that a default draws from starts over with the transaction as well.
+#[test]
+fn restart_identity_of_a_named_sequence_is_rolled_back() {
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let db = EmbeddedDatabase::new(dir.path()).unwrap();
+        db.execute("CREATE SEQUENCE sq START 10").unwrap();
+        db.execute("CREATE TABLE ns (id INT PRIMARY KEY DEFAULT nextval('sq'), v TEXT)")
+            .unwrap();
+        for v in ["a", "b"] {
+            db.execute(&format!("INSERT INTO ns (v) VALUES ('{v}')")).unwrap();
+        }
+        db.execute("BEGIN").unwrap();
+        db.execute("TRUNCATE ns RESTART IDENTITY").unwrap();
+        db.execute("INSERT INTO ns (v) VALUES ('x')").unwrap();
+        assert_eq!(column(&db, "SELECT id FROM ns"), vec![10]);
+        db.execute("ROLLBACK").unwrap();
+        db.execute("INSERT INTO ns (v) VALUES ('c')").unwrap();
+        assert_eq!(column(&db, "SELECT id FROM ns ORDER BY id"), vec![10, 11, 12]);
+
+        db.execute("BEGIN").unwrap();
+        db.execute("TRUNCATE ns RESTART IDENTITY").unwrap();
+        db.execute("INSERT INTO ns (v) VALUES ('d')").unwrap();
+        db.execute("COMMIT").unwrap();
+        db.execute("INSERT INTO ns (v) VALUES ('e')").unwrap();
+        assert_eq!(column(&db, "SELECT id FROM ns ORDER BY id"), vec![10, 11]);
+    }
+    // A reopen may skip what was reserved, and gives nothing out twice.
+    let db = EmbeddedDatabase::new(dir.path()).unwrap();
+    db.execute("INSERT INTO ns (v) VALUES ('f')").unwrap();
+    let kept = column(&db, "SELECT id FROM ns ORDER BY id");
+    assert_eq!((kept.len(), kept[0], kept[1]), (3, 10, 11));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 4)]
+async fn restart_identity_is_rolled_back_over_the_wire() {
+    let client = pg_connect().await;
+    client
+        .batch_execute("CREATE TABLE rw (id SERIAL PRIMARY KEY, v TEXT); INSERT INTO rw (v) VALUES ('a'), ('b')")
+        .await
+        .unwrap();
+    for extended in [false, true] {
+        for sql in ["BEGIN", "TRUNCATE rw RESTART IDENTITY", "ROLLBACK"] {
+            if extended {
+                client.execute(sql, &[]).await.unwrap();
+            } else {
+                client.batch_execute(sql).await.unwrap();
+            }
+        }
+        client
+            .execute("INSERT INTO rw (v) VALUES ($1)", &[&"next"])
+            .await
+            .unwrap();
+    }
+    let ids: Vec<i32> = client
+        .query("SELECT id FROM rw ORDER BY id", &[])
+        .await
+        .unwrap()
+        .iter()
+        .map(|row| row.get(0))
+        .collect();
+    assert_eq!(ids, vec![1, 2, 3, 4]);
+}

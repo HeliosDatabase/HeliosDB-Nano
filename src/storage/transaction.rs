@@ -3647,6 +3647,22 @@ impl Transaction {
         Ok(())
     }
 
+    /// Stage counter `name` of a restarted numbering (`storage::identity_restart`) at
+    /// `value`, or take it off this transaction's commit. Unlike a table's row counter
+    /// it goes back with a rollback, so it is replaced, not raised. The caller holds the
+    /// table exclusively and has staged its row counter.
+    pub(super) fn replace_staged_counter(&self, name: &str, value: Option<u64>) {
+        let mut stages = self.row_counter_stages.write();
+        match value {
+            Some(value) => {
+                stages.insert(name.to_string(), value);
+            }
+            None => {
+                stages.remove(name);
+            }
+        }
+    }
+
     /// Delete a key
     ///
     /// Buffered as tombstone until commit.
@@ -4755,6 +4771,13 @@ impl Transaction {
         // engine's atomic high-water map, this is lock-free and `counter_lock`
         // is deferred into `WriteGate` right around the final write/cohort.
         let has_counter_stages = !self.row_counter_stages.read().is_empty();
+        if has_counter_stages {
+            for (name, staged) in self.row_counter_stages.write().iter_mut() {
+                if super::identity_restart::is_restart_time(name) {
+                    *staged = commit_ts;
+                }
+            }
+        }
         if has_counter_stages
             && !(can_defer_batch_to_combiner && (!derive_dml_wal || !wal_sync_flag))
             && self.gate.has_counter_values()

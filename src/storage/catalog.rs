@@ -3414,6 +3414,7 @@ impl<'a> Catalog<'a> {
         // Spec R5.5: a later CREATE of the name starts a history of its own.
         batch.delete(super::table_layout::TableLayout::key(table_name));
         batch.delete(Self::table_counter_key(table_name));
+        self.storage.stage_identity_restart_drop(table_name, batch);
         batch.delete(Self::compression_config_key(table_name));
         batch.delete(Self::compression_stats_key(table_name));
         batch.delete(Self::table_constraints_key(table_name));
@@ -5554,6 +5555,7 @@ impl<'a> Catalog<'a> {
         // on the old path).
         batch.delete(Self::table_metadata_key(old_name));
         batch.delete(&old_counter_key);
+        self.storage.stage_identity_restart_move(old_name, new_name, batch)?;
         batch.delete(Self::compression_config_key(old_name));
         batch.delete(Self::compression_stats_key(old_name));
         // Sprinter 6bc4a4040eb7 (B4 fix pass): the old name's history goes after this
