@@ -5086,6 +5086,14 @@ impl<'a> Catalog<'a> {
             if index_family(definition.index_type.as_deref()) != Some(IndexFamily::Vector) {
                 continue;
             }
+            if self.storage.has_partitions()
+                && super::partition_catalog::partition_tier(self.storage, &definition.table_name)?
+                    .is_some_and(|st| st.tier == crate::sql::partition::PartitionTier::Cold)
+            {
+                // Cold (SMFI_ONLY) partitions keep their rows and index definition,
+                // skipping HNSW reload until promoted back to HOT or WARM.
+                continue;
+            }
 
             // A previous failed persistent reopen can fence this table. Never
             // register another usable graph over the same unavailable rows.

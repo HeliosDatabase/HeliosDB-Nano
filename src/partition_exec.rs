@@ -214,6 +214,16 @@ struct ParentLock<'a> {
     _scope: storage::table_locks::StatementLockScope<'a>,
 }
 
+fn remap_partition_targets(targets: &mut [usize], prev: &PartitionedTable, next: &PartitionedTable) {
+    for t in targets {
+        if let Some(old_name) = prev.partitions.get(*t).map(|p| p.name.as_str()) {
+            if let Some(new_idx) = next.partitions.iter().position(|p| p.name == old_name) {
+                *t = new_idx;
+            }
+        }
+    }
+}
+
 fn quote_ident(name: &str) -> String {
     name.split('.')
         .map(|part| format!("\"{}\"", part.replace('"', "\"\"")))
@@ -614,6 +624,32 @@ impl EmbeddedDatabase {
                 });
             }
         }
+        if let Some(ref auto_spec) = clause.auto_spec {
+            let key_types: Vec<crate::DataType> = elems
+                .iter()
+                .map(|elem| {
+                    if let Some(col) = &elem.column {
+                        schema
+                            .columns
+                            .iter()
+                            .find(|c| c.name.eq_ignore_ascii_case(col))
+                            .map(|c| c.data_type.clone())
+                            .unwrap_or(crate::DataType::Text)
+                    } else {
+                        let expr_sql = elem.expr_sql.as_deref().unwrap_or_default();
+                        partition::compile_key_expr(expr_sql, schema)
+                            .map(|(_, ty)| ty)
+                            .unwrap_or(crate::DataType::Text)
+                    }
+                })
+                .collect();
+            let temp_key = PartitionKey {
+                strategy: clause.strategy,
+                columns: columns.clone(),
+                elems: elems.clone(),
+            };
+            partition::validate_auto_spec_for_key(auto_spec, &temp_key, &key_types)?;
+        }
         Ok(PartitionKeyRecord {
             key: PartitionKey {
                 strategy: clause.strategy,
@@ -622,6 +658,7 @@ impl EmbeddedDatabase {
             },
             unrouted_rows: false,
             hash_mode: sql::params::partition_hash_mode(),
+            auto_spec: clause.auto_spec.clone(),
         })
     }
 
@@ -1768,7 +1805,25 @@ impl EmbeddedDatabase {
         let redistribute = verb.eq_ignore_ascii_case("REDISTRIBUTE") && words.peek().is_none();
         let partition_by =
             verb.eq_ignore_ascii_case("PARTITION") && words.peek().is_some_and(|w| w.eq_ignore_ascii_case("BY"));
-        if !redistribute && !partition_by {
+        // Wave P6 (Gap O): SET PARTITION TIER / SET PARTITION LIFECYCLE / DROP PARTITION LIFECYCLE / RUN PARTITION LIFECYCLE.
+        let rest_tokens: Vec<&str> = words.collect();
+        let set_tier = verb.eq_ignore_ascii_case("SET")
+            && rest_tokens.len() >= 3
+            && rest_tokens.first().is_some_and(|w| w.eq_ignore_ascii_case("PARTITION"))
+            && rest_tokens.get(1).is_some_and(|w| w.eq_ignore_ascii_case("TIER"));
+        let set_lifecycle = verb.eq_ignore_ascii_case("SET")
+            && rest_tokens.len() >= 2
+            && rest_tokens.first().is_some_and(|w| w.eq_ignore_ascii_case("PARTITION"))
+            && rest_tokens.get(1).is_some_and(|w| w.eq_ignore_ascii_case("LIFECYCLE"));
+        let drop_lifecycle = verb.eq_ignore_ascii_case("DROP")
+            && rest_tokens.len() == 2
+            && rest_tokens.first().is_some_and(|w| w.eq_ignore_ascii_case("PARTITION"))
+            && rest_tokens.get(1).is_some_and(|w| w.eq_ignore_ascii_case("LIFECYCLE"));
+        let run_lifecycle = verb.eq_ignore_ascii_case("RUN")
+            && rest_tokens.len() >= 2
+            && rest_tokens.first().is_some_and(|w| w.eq_ignore_ascii_case("PARTITION"))
+            && rest_tokens.get(1).is_some_and(|w| w.eq_ignore_ascii_case("LIFECYCLE"));
+        if !redistribute && !partition_by && !set_tier && !set_lifecycle && !drop_lifecycle && !run_lifecycle {
             return Ok(None);
         }
         let name = self.partition_planner_name(raw_name);
@@ -1786,6 +1841,60 @@ impl EmbeddedDatabase {
             return Err(partition::unsupported(
                 "changing the partitioning of a table on a branch",
             ));
+        }
+        if set_tier {
+            let tier_tok = rest_tokens.get(2).copied().unwrap_or_default();
+            let tier = partition::PartitionTier::parse(tier_tok)
+                .ok_or_else(|| Error::sql_state("22023", format!("unknown partition tier \"{tier_tok}\"")))?;
+            let prec = if rest_tokens.get(3).is_some_and(|w| w.eq_ignore_ascii_case("PRECISION")) {
+                let ptok = rest_tokens.get(4).copied().unwrap_or_default();
+                Some(
+                    partition::TierPrecision::parse(ptok)
+                        .ok_or_else(|| Error::sql_state("22023", format!("unknown precision \"{ptok}\"")))?,
+                )
+            } else {
+                None
+            };
+            self.set_partition_tier(&name, tier, prec)?;
+            return Ok(Some(0));
+        }
+        if set_lifecycle {
+            let pos = trimmed
+                .to_ascii_uppercase()
+                .find("LIFECYCLE")
+                .ok_or_else(|| Error::sql_parse("missing LIFECYCLE clause"))?;
+            let after = trimmed.get(pos + "LIFECYCLE".len()..).unwrap_or_default().trim();
+            let inner = after
+                .strip_prefix('(')
+                .and_then(|s| s.strip_suffix(')'))
+                .ok_or_else(|| Error::sql_parse("LIFECYCLE requires parentheses (...)"))?;
+            let policy = partition::parse_lifecycle_clause(inner)?;
+            if catalog::partitioned_table(&self.storage, &name)?.is_none() {
+                return Err(partition::wrong_object(format!("\"{}\" is not partitioned", display_name(&name))));
+            }
+            let mut ddl = storage::DdlBatch::new(&self.storage);
+            catalog::stage_lifecycle_policy(&name, Some(&policy), &mut ddl)?;
+            ddl.commit()?.wait_replicated();
+            return Ok(Some(0));
+        }
+        if drop_lifecycle {
+            let mut ddl = storage::DdlBatch::new(&self.storage);
+            catalog::stage_lifecycle_policy(&name, None, &mut ddl)?;
+            ddl.commit()?.wait_replicated();
+            return Ok(Some(0));
+        }
+        if run_lifecycle {
+            let ref_ts = if rest_tokens.len() >= 5
+                && rest_tokens.get(2).is_some_and(|w| w.eq_ignore_ascii_case("AS"))
+                && rest_tokens.get(3).is_some_and(|w| w.eq_ignore_ascii_case("OF"))
+            {
+                let lit = rest_tokens.get(4..).unwrap_or_default().join(" ");
+                partition::parse_timestamp_unix_secs(&lit)?
+            } else {
+                chrono::Utc::now().timestamp()
+            };
+            let report = self.run_partition_lifecycle(Some(&name), ref_ts)?;
+            return Ok(Some(report.total() as u64));
         }
         if redistribute {
             return self.partition_redistribute(&name).map(Some);
@@ -1901,6 +2010,7 @@ impl EmbeddedDatabase {
             key: table.key.clone(),
             unrouted_rows: false,
             hash_mode: table.hash_mode,
+            auto_spec: table.auto_spec.clone(),
         };
         let mut ddl = storage::DdlBatch::new(&self.storage);
         catalog::stage_key_record(name, &record, &mut ddl)?;
@@ -2750,11 +2860,13 @@ impl EmbeddedDatabase {
             }
         }
 
+        // Wave P6 (Gap N): materialize an AUTO LIST or INTERVAL child partition on routing miss.
+        let mut current_table = std::borrow::Cow::Borrowed(table);
         // Evaluate each row's key once; plain-column keys bypass `Evaluator` over full rows.
         let mut targets: Vec<usize> = Vec::with_capacity(rows.len());
-        if table.is_all_plain_cols {
-            let mut key_slots: Vec<(usize, Option<LogicalExpr>)> = Vec::with_capacity(table.key.columns.len());
-            for key_column in &table.key.columns {
+        if current_table.is_all_plain_cols {
+            let mut key_slots: Vec<(usize, Option<LogicalExpr>)> = Vec::with_capacity(current_table.key.columns.len());
+            for key_column in &current_table.key.columns {
                 let default = schema
                     .columns
                     .iter()
@@ -2782,7 +2894,7 @@ impl EmbeddedDatabase {
             }
             for row in rows.iter_mut() {
                 let mut key = Vec::with_capacity(key_slots.len());
-                for ((slot, default), data_type) in key_slots.iter().zip(table.key_types.iter()) {
+                for ((slot, default), data_type) in key_slots.iter().zip(current_table.key_types.iter()) {
                     let Some(cell) = row.get_mut(*slot) else {
                         return Err(Error::internal("partition key slot outside the row"));
                     };
@@ -2795,12 +2907,25 @@ impl EmbeddedDatabase {
                     key.push(KeyDatum::from_value(&value, data_type)?);
                     *cell = LogicalExpr::Literal(value);
                 }
-                match table.route_active_write(&key) {
+                match current_table.route_active_write(&key) {
                     Some(index) => targets.push(index),
+                    None if current_table.auto_spec.is_some() => {
+                        let reloaded = self.partition_ensure_auto_child(&current_table, &key, txn)?;
+                        remap_partition_targets(&mut targets, &current_table, &reloaded);
+                        let index = reloaded.route_active_write(&key).ok_or_else(|| {
+                            partition::no_partition_error(
+                                display_name(&reloaded.name),
+                                &reloaded.key.columns,
+                                &key,
+                            )
+                        })?;
+                        current_table = std::borrow::Cow::Owned((*reloaded).clone());
+                        targets.push(index);
+                    }
                     None => {
                         return Err(partition::no_partition_error(
-                            display_name(&table.name),
-                            &table.key.columns,
+                            display_name(&current_table.name),
+                            &current_table.key.columns,
                             &key,
                         ))
                     }
@@ -2808,7 +2933,7 @@ impl EmbeddedDatabase {
             }
         } else {
             let row_eval = sql::Evaluator::with_parameters(Arc::new(schema.clone()), params.to_vec());
-            let key_labels: Vec<String> = table
+            let key_labels: Vec<String> = current_table
                 .key
                 .effective_elems()
                 .into_iter()
@@ -2842,12 +2967,12 @@ impl EmbeddedDatabase {
                     values.push(val);
                 }
                 let tuple = Tuple::new(values);
-                let mut key = Vec::with_capacity(table.key_types.len());
-                for (idx, data_type) in table.key_types.iter().enumerate() {
-                    let value = if let Some(Some(expr)) = table.key_exprs.get(idx) {
+                let mut key = Vec::with_capacity(current_table.key_types.len());
+                for (idx, data_type) in current_table.key_types.iter().enumerate() {
+                    let value = if let Some(Some(expr)) = current_table.key_exprs.get(idx) {
                         row_eval.evaluate(expr, &tuple)?
                     } else {
-                        let col = table.key.columns.get(idx).map(String::as_str).unwrap_or_default();
+                        let col = current_table.key.columns.get(idx).map(String::as_str).unwrap_or_default();
                         let pos = schema
                             .columns
                             .iter()
@@ -2857,11 +2982,20 @@ impl EmbeddedDatabase {
                     };
                     key.push(KeyDatum::from_value(&value, data_type)?);
                 }
-                match table.route_active_write(&key) {
+                match current_table.route_active_write(&key) {
                     Some(index) => targets.push(index),
+                    None if current_table.auto_spec.is_some() => {
+                        let reloaded = self.partition_ensure_auto_child(&current_table, &key, txn)?;
+                        remap_partition_targets(&mut targets, &current_table, &reloaded);
+                        let index = reloaded.route_active_write(&key).ok_or_else(|| {
+                            partition::no_partition_error(display_name(&reloaded.name), &key_labels, &key)
+                        })?;
+                        current_table = std::borrow::Cow::Owned((*reloaded).clone());
+                        targets.push(index);
+                    }
                     None => {
                         return Err(partition::no_partition_error(
-                            display_name(&table.name),
+                            display_name(&current_table.name),
                             &key_labels,
                             &key,
                         ))
@@ -2907,7 +3041,7 @@ impl EmbeddedDatabase {
                 None
             };
             for (target, group) in groups {
-                let Some(target) = table.partitions.get(target) else {
+                let Some(target) = current_table.partitions.get(target) else {
                     return Err(Error::internal("routed to a partition that is not there"));
                 };
                 let insert = LogicalPlan::Insert {
@@ -2917,7 +3051,7 @@ impl EmbeddedDatabase {
                     returning: returning.clone(),
                     on_conflict: on_conflict.clone(),
                 };
-                let insert = requalify(insert, &table.name, &target.name);
+                let insert = requalify(insert, &current_table.name, &target.name);
                 let (n, mut tuples) = self.partition_run(&insert, params, txn)?;
                 count += n;
                 returned.append(&mut tuples);
@@ -2929,6 +3063,83 @@ impl EmbeddedDatabase {
         } else {
             run()
         }
+    }
+
+    /// Wave P6 (Gap N): auto-materialize a missing child partition for `AUTO LIST` / `INTERVAL`.
+    /// Runs via `execute_plan_with_params_inner` so explicit `BEGIN ... INSERT ... COMMIT` never
+    /// deadlocks on `global_txn`, and handles concurrent creators by reloading the parent.
+    fn partition_ensure_auto_child(
+        &self,
+        table: &PartitionedTable,
+        key: &[KeyDatum],
+        txn: Option<&storage::Transaction>,
+    ) -> Result<Arc<PartitionedTable>> {
+        let Some(auto_spec) = &table.auto_spec else {
+            return Err(partition::no_partition_error(
+                display_name(&table.name),
+                &table.key.columns,
+                key,
+            ));
+        };
+        let (child_bare, bound) = match partition::auto_child_spec(
+            display_name(&table.name),
+            auto_spec,
+            key,
+            &table.key_types,
+        ) {
+            Ok(pair) => pair,
+            Err(_) => {
+                return Err(partition::no_partition_error(
+                    display_name(&table.name),
+                    &table.key.columns,
+                    key,
+                ));
+            }
+        };
+        let child_full = match table.name.rsplit_once('.') {
+            Some((schema, _)) => format!("{schema}.{child_bare}"),
+            None => child_bare,
+        };
+        let sql = format!(
+            "CREATE TABLE IF NOT EXISTS {} PARTITION OF {} {}",
+            quote_ident(&child_full),
+            quote_ident(&table.name),
+            bound.to_sql()
+        );
+        let stmt = sql::Parser::new().parse_one(&sql)?;
+        let plan = {
+            let meta = self.storage.catalog();
+            sql::Planner::with_catalog(&meta)
+                .with_sql(sql.clone())
+                .with_current_schema(self.current_schema())
+                .with_search_path(self.current_search_path())
+                .statement_to_plan(stmt)?
+        };
+        let create_res = self.execute_plan_with_params_inner(&plan, &[], txn, Some(&sql), None);
+        if let Err(err) = create_res {
+            // Concurrent writer may have just created the same bucket/value child.
+            let reloaded = catalog::partitioned_table(&self.storage, &table.name)?;
+            if let Some(pt) = reloaded {
+                if pt.route_active_write(key).is_some() {
+                    return Ok(pt);
+                }
+            }
+            return Err(err);
+        }
+        if !self.storage.is_branch_active() {
+            if let Some(policy) = catalog::lifecycle_policy(&self.storage, &table.name)? {
+                let state = partition::PartitionTierState {
+                    tier: partition::PartitionTier::Hot,
+                    precision: policy.hot_precision,
+                    updated_at_unix_secs: chrono::Utc::now().timestamp(),
+                };
+                let mut ddl = storage::DdlBatch::new(&self.storage);
+                catalog::stage_partition_tier(&child_full, Some(&state), &mut ddl)?;
+                ddl.commit()?.wait_replicated();
+            }
+        }
+        catalog::partitioned_table(&self.storage, &table.name)?
+            .ok_or_else(|| Error::internal("auto-partitioned parent disappeared after child creation"))
     }
 
     /// `CREATE INDEX` on a partitioned table: the same index on every
@@ -3613,6 +3824,17 @@ impl EmbeddedDatabase {
         }
         if let Some(sql_text) = original_sql {
             if let Some(Ok(clause)) = extract_partition_by(sql_text) {
+                if let Some(policy) = &clause.lifecycle {
+                    if !self.storage.is_branch_active() {
+                        let already_set = *if_not_exists
+                            && catalog::lifecycle_policy(&self.storage, name)?.is_some();
+                        if !already_set {
+                            let mut ddl = storage::DdlBatch::new(&self.storage);
+                            catalog::stage_lifecycle_policy(name, Some(policy), &mut ddl)?;
+                            ddl.commit()?.wait_replicated();
+                        }
+                    }
+                }
                 if let Some(inline) = &clause.mysql_inline {
                     let already_materialized = *if_not_exists
                         && catalog::partitioned_table(&self.storage, name)?

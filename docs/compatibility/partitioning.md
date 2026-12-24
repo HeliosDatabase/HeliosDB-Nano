@@ -31,6 +31,21 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
   accepted and materialized atomically (duplicate names refused with 42P07).
   `ALTER TABLE t PARTITION BY … (PARTITION …)` converts and redistributes an
   existing table.
+- **`AUTO LIST` & `INTERVAL` partitioning.** `PARTITION BY LIST (col) AUTOMATIC`
+  (alias `PARTITION BY AUTO LIST (col)`) and `PARTITION BY RANGE (col) INTERVAL ('1 day' | '1 month' | <n>)`
+  auto-create missing child partitions atomically on first `INSERT` (including
+  multi-row inserts, `INSERT … SELECT`, explicit `BEGIN … COMMIT` blocks,
+  cross-partition `UPDATE`, and non-main branches) with full index, constraint,
+  and trigger inheritance.
+- **Lifecycle & tiered quantization.** `LIFECYCLE (HOT '7 days' PRECISION F32, WARM '30 days' PRECISION PQ_I8, COLD '90 days' SMFI_ONLY, EXPIRE '180 days')`
+  attaches a durable policy (`meta:partlife:`) to a partitioned parent, evaluated
+  on demand via `ALTER TABLE t RUN PARTITION LIFECYCLE [AS OF '<ts>']` or
+  adjusted per partition via `ALTER TABLE p SET PARTITION TIER HOT|WARM|COLD [PRECISION …]`.
+  `WARM` rebuilds HNSW indexes with quantized precision (`PQ_I8`, `I8`, `F16`),
+  `COLD` (`SMFI_ONLY`) unloads the live HNSW graph while preserving rows and
+  SQL/exact vector scans, and `EXPIRE` drops the partition in O(1). Manage
+  policies with `SET`/`DROP PARTITION LIFECYCLE` and inspect live state and RAM
+  usage in `hdb_partition_tiers`.
 - **Key columns** of type boolean, smallint, integer, bigint, real, double
   precision, numeric, text, varchar, char, bytea, date, time, timestamp,
   timestamptz and uuid.

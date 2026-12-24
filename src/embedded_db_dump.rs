@@ -1205,6 +1205,7 @@ impl DatabaseRestoreInterface for EmbeddedDatabase {
                     },
                     unrouted_rows: partition.unrouted_rows,
                     hash_mode: crate::sql::partition::PartitionHashMode::HeliosV1,
+                    auto_spec: None,
                 };
                 records::stage_key_record(&partition.table, &record, &mut ddl)?;
             }

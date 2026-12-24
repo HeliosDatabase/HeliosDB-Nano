@@ -2759,6 +2759,23 @@ impl SystemViewRegistry {
         });
 
         self.register_view(SystemViewSchema {
+            name: "hdb_partition_tiers".to_string(),
+            schema: Schema {
+                columns: vec![
+                    sv_col("parent_table", DataType::Text),
+                    sv_col("partition_name", DataType::Text),
+                    sv_col("tier", DataType::Text),
+                    sv_col("precision", DataType::Text),
+                    sv_col("vector_index_count", DataType::Int4),
+                    sv_col("vector_ram_bytes", DataType::Int8),
+                    sv_col("policy", DataType::Text),
+                    sv_col("updated_at_unix_secs", DataType::Int8),
+                ],
+            },
+            description: "Lifecycle tier, vector precision, and live HNSW RAM usage per partition".to_string(),
+        });
+
+        self.register_view(SystemViewSchema {
             name: "pg_publication".to_string(),
             schema: Schema {
                 columns: vec![
@@ -4586,6 +4603,7 @@ impl SystemViewRegistry {
             "pg_matviews" => Self::execute_pg_matviews(ctx),
             "pg_inherits" => Self::execute_pg_inherits(ctx.storage()),
             "pg_partitioned_table" => Self::execute_pg_partitioned_table(ctx.storage()),
+            "hdb_partition_tiers" => Self::execute_hdb_partition_tiers(ctx.storage()),
             "pg_description" => comment_views::execute_pg_description(ctx.storage()),
             "pg_publication" | "pg_statistic_ext" => Ok(vec![]),
             // 5.0: policies are stored with the database (`crate::rls`).
@@ -5009,6 +5027,70 @@ impl SystemViewRegistry {
                 Value::String(attrs.join(" ")),
                 partexprs,
             ]));
+        }
+        Ok(rows)
+    }
+
+    /// `hdb_partition_tiers`: lifecycle tier, vector precision, and live HNSW RAM usage per partition.
+    fn execute_hdb_partition_tiers(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+        if !storage.has_partitions() {
+            return Ok(Vec::new());
+        }
+        let catalog = storage.catalog();
+        let tables = catalog.list_tables()?;
+        let all_indexes = catalog.list_index_definitions()?;
+        let vindexes = storage.vector_indexes();
+        let mut rows = Vec::new();
+        for table in &tables {
+            let Some(pt) = crate::storage::partition_catalog::partitioned_table(storage, table)? else {
+                continue;
+            };
+            let policy = crate::storage::partition_catalog::lifecycle_policy(storage, table)?;
+            let policy_val = policy
+                .as_ref()
+                .map_or(Value::Null, |p| Value::String(p.to_sql()));
+            let default_prec = policy
+                .as_ref()
+                .map_or(crate::sql::partition::TierPrecision::F32, |p| p.hot_precision);
+            for part in &pt.partitions {
+                let tier_state = crate::storage::partition_catalog::partition_tier(storage, &part.name)?;
+                let (tier_str, prec_str, updated_val) = match tier_state {
+                    Some(st) => (
+                        st.tier.as_str(),
+                        st.precision.as_str(),
+                        Value::Int8(st.updated_at_unix_secs),
+                    ),
+                    None => (
+                        crate::sql::partition::PartitionTier::Hot.as_str(),
+                        default_prec.as_str(),
+                        Value::Null,
+                    ),
+                };
+                let mut vec_idx_count: i32 = 0;
+                let mut vec_ram_bytes: i64 = 0;
+                for (idx_name, def) in &all_indexes {
+                    if def.table_name == part.name
+                        && crate::storage::index_family(def.index_type.as_deref())
+                            == Some(crate::storage::IndexFamily::Vector)
+                        && vindexes.index_exists(idx_name)
+                    {
+                        vec_idx_count = vec_idx_count.saturating_add(1);
+                        if let Ok(stats) = vindexes.get_index_stats(idx_name) {
+                            vec_ram_bytes = vec_ram_bytes.saturating_add(stats.memory_bytes);
+                        }
+                    }
+                }
+                rows.push(Tuple::new(vec![
+                    Value::String(table.clone()),
+                    Value::String(part.name.clone()),
+                    Value::String(tier_str.to_string()),
+                    Value::String(prec_str.to_string()),
+                    Value::Int4(vec_idx_count),
+                    Value::Int8(vec_ram_bytes),
+                    policy_val.clone(),
+                    updated_val,
+                ]));
+            }
         }
         Ok(rows)
     }

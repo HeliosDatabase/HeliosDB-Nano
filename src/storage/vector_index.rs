@@ -2688,15 +2688,26 @@ impl VectorIndexManager {
                 #[cfg(feature = "vector-persist")]
                 IndexStorage::Persistent(idx) => {
                     let num_vectors = idx.len();
+                    let cfg = idx.config();
                     let dimensions = match &meta.index_type {
                         VectorIndexType::Persistent(config) => config.dimension,
-                        _ => 0,
+                        _ => cfg.dimension,
                     } as i32;
                     let quantization = match &meta.index_type {
                         VectorIndexType::Persistent(config) if config.pq_enabled => "ProductPersistent",
                         _ => "Persistent",
                     };
-                    (num_vectors as i64, dimensions, quantization.to_string(), 0)
+                    let bytes_per_dim: i64 = if cfg.pq_enabled {
+                        1
+                    } else {
+                        match cfg.rerank_precision {
+                            crate::vector::persistent::VectorPrecision::F32 => 4,
+                            crate::vector::persistent::VectorPrecision::F16 => 2,
+                            crate::vector::persistent::VectorPrecision::I8 => 1,
+                        }
+                    };
+                    let mem_bytes = (num_vectors as i64) * (dimensions as i64) * bytes_per_dim + 1024;
+                    (num_vectors as i64, dimensions, quantization.to_string(), mem_bytes)
                 }
             };
 

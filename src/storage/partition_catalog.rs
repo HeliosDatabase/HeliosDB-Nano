@@ -59,11 +59,15 @@ use super::branch_catalog::BranchTableResolution;
 use super::{DdlBatch, StorageEngine};
 use crate::sql::collation::CollationSpec;
 use crate::sql::logical_plan::LogicalExpr;
-use crate::sql::partition::{parse_bound, route_with, PartitionBound, PartitionHashMode, PartitionKey, PartitionStrategy};
+use crate::sql::partition::{
+    parse_bound, route_with, PartitionAutoSpec, PartitionBound, PartitionHashMode, PartitionKey,
+    PartitionLifecyclePolicy, PartitionStrategy, PartitionTierState,
+};
 use crate::{DataType, Error, Result};
 
 const RECORD_VERSION_V1: u8 = 1;
 const RECORD_VERSION_V2: u8 = 2;
+const RECORD_VERSION_V3: u8 = 3;
 
 /// Legacy V1 on-disk partition key (preserved for backward decoding).
 #[derive(Debug, Clone, Deserialize)]
@@ -79,6 +83,14 @@ struct PartitionKeyRecordV1 {
     unrouted_rows: bool,
 }
 
+/// Legacy V2 on-disk key record (decodes with `auto_spec: None`).
+#[derive(Debug, Clone, Deserialize)]
+struct PartitionKeyRecordV2 {
+    key: PartitionKey,
+    unrouted_rows: bool,
+    hash_mode: PartitionHashMode,
+}
+
 /// The durable description of a partitioned table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartitionKeyRecord {
@@ -90,6 +102,9 @@ pub struct PartitionKeyRecord {
     /// Hash algorithm for `HASH` partitions (V1 records always decode as `HeliosV1`).
     #[serde(default)]
     pub hash_mode: PartitionHashMode,
+    /// Automatic partition materialization rule (`AUTO LIST` / `INTERVAL`).
+    #[serde(default)]
+    pub auto_spec: Option<PartitionAutoSpec>,
 }
 
 /// One partition of a partitioned table.
@@ -128,6 +143,8 @@ pub struct PartitionedTable {
     pub unrouted_rows: bool,
     /// Its partitions, in the order they were added.
     pub partitions: Vec<Partition>,
+    /// Automatic partition creation rule (`AUTO LIST` / `INTERVAL`), if configured.
+    pub auto_spec: Option<PartitionAutoSpec>,
 }
 
 impl PartitionedTable {
@@ -186,6 +203,14 @@ fn detach_pending_key(child: &str) -> Vec<u8> {
     format!("meta:partdetach:{child}").into_bytes()
 }
 
+fn lifecycle_key(parent: &str) -> Vec<u8> {
+    format!("meta:partlife:{parent}").into_bytes()
+}
+
+fn tier_key(child: &str) -> Vec<u8> {
+    format!("meta:parttier:{child}").into_bytes()
+}
+
 fn branch_partkey_key(level: u64, parent: &str) -> Vec<u8> {
     format!("bmeta:{level}:partkey:{parent}").into_bytes()
 }
@@ -207,16 +232,29 @@ fn branch_partbase_key(level: u64, parent: &str) -> Vec<u8> {
 }
 
 fn encode_opt_key_record(record: Option<&PartitionKeyRecord>) -> Result<Vec<u8>> {
-    let mut out = vec![RECORD_VERSION_V2];
+    let mut out = vec![RECORD_VERSION_V3];
     out.extend(bincode::serialize(&record).map_err(|e| Error::storage(format!("branch partition key record: {e}")))?);
     Ok(out)
 }
 
 fn decode_opt_key_record(bytes: &[u8], table: &str) -> Result<Option<PartitionKeyRecord>> {
     match bytes.split_first() {
-        Some((&RECORD_VERSION_V2, body)) => bincode::deserialize(body).map_err(|e| {
+        Some((&RECORD_VERSION_V2, body)) => {
+            let v2: Option<PartitionKeyRecordV2> = bincode::deserialize(body).map_err(|e| {
+                Error::storage(format!(
+                    "branch partition key v2 record of \"{table}\" does not decode: {e}"
+                ))
+            })?;
+            Ok(v2.map(|r| PartitionKeyRecord {
+                key: r.key,
+                unrouted_rows: r.unrouted_rows,
+                hash_mode: r.hash_mode,
+                auto_spec: None,
+            }))
+        }
+        Some((&RECORD_VERSION_V3, body)) => bincode::deserialize(body).map_err(|e| {
             Error::storage(format!(
-                "branch partition key record of \"{table}\" does not decode: {e}"
+                "branch partition key v3 record of \"{table}\" does not decode: {e}"
             ))
         }),
         Some((version, _)) => Err(Error::storage(format!(
@@ -257,7 +295,7 @@ fn encode<T: Serialize>(value: &T, what: &str) -> Result<Vec<u8>> {
 }
 
 fn encode_key_record(record: &PartitionKeyRecord) -> Result<Vec<u8>> {
-    let mut out = vec![RECORD_VERSION_V2];
+    let mut out = vec![RECORD_VERSION_V3];
     out.extend(bincode::serialize(record).map_err(|e| Error::storage(format!("partition key record: {e}")))?);
     Ok(out)
 }
@@ -288,10 +326,21 @@ fn decode_key_record(bytes: &[u8], table: &str) -> Result<PartitionKeyRecord> {
                 },
                 unrouted_rows: v1.unrouted_rows,
                 hash_mode: PartitionHashMode::HeliosV1,
+                auto_spec: None,
             })
         }
-        Some((&RECORD_VERSION_V2, body)) => bincode::deserialize(body)
-            .map_err(|e| Error::storage(format!("partition key v2 record of \"{table}\" does not decode: {e}"))),
+        Some((&RECORD_VERSION_V2, body)) => {
+            let v2: PartitionKeyRecordV2 = bincode::deserialize(body)
+                .map_err(|e| Error::storage(format!("partition key v2 record of \"{table}\" does not decode: {e}")))?;
+            Ok(PartitionKeyRecord {
+                key: v2.key,
+                unrouted_rows: v2.unrouted_rows,
+                hash_mode: v2.hash_mode,
+                auto_spec: None,
+            })
+        }
+        Some((&RECORD_VERSION_V3, body)) => bincode::deserialize(body)
+            .map_err(|e| Error::storage(format!("partition key v3 record of \"{table}\" does not decode: {e}"))),
         Some((version, _)) => Err(Error::storage(format!(
             "partition key record of \"{table}\" has version {version}, which this build does not read"
         ))),
@@ -813,6 +862,7 @@ fn assemble_partitioned_table(
         key_indices,
         unrouted_rows: record.unrouted_rows,
         partitions,
+        auto_spec: record.auto_spec,
     })
 }
 
@@ -862,9 +912,78 @@ pub fn stage_detach(parent: &str, child: &str, ddl: &mut DdlBatch<'_>) -> Result
     Ok(true)
 }
 
-/// The key and bound records of `table`, for a drop: both go with the table.
-pub fn record_keys_of(table: &str) -> [Vec<u8>; 2] {
-    [key_record_key(table), bound_record_key(table)]
+/// The key, bound, lifecycle, and tier records of `table`, for drop and rename.
+pub fn record_keys_of(table: &str) -> [Vec<u8>; 4] {
+    [
+        key_record_key(table),
+        bound_record_key(table),
+        lifecycle_key(table),
+        tier_key(table),
+    ]
+}
+
+/// Read the durable lifecycle policy of a partitioned parent table, if any.
+pub fn lifecycle_policy(engine: &StorageEngine, parent: &str) -> Result<Option<PartitionLifecyclePolicy>> {
+    if !engine.has_partitions() && crate::storage::ddl_journal::current().is_none() {
+        return Ok(None);
+    }
+    match engine.get(&lifecycle_key(parent))? {
+        Some(bytes) => decode(&bytes, "lifecycle", parent).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Stage setting or deleting a parent table's lifecycle policy.
+pub fn stage_lifecycle_policy(
+    parent: &str,
+    policy: Option<&PartitionLifecyclePolicy>,
+    ddl: &mut DdlBatch<'_>,
+) -> Result<()> {
+    match policy {
+        Some(p) => ddl.put(lifecycle_key(parent), &encode(p, "lifecycle")?)?,
+        None => ddl.delete(lifecycle_key(parent)),
+    }
+    publish_on_commit(ddl);
+    Ok(())
+}
+
+/// All `(parent_table, policy)` pairs registered with `meta:partlife:`.
+pub fn all_lifecycle_parents(engine: &StorageEngine) -> Result<Vec<(String, PartitionLifecyclePolicy)>> {
+    let mut out = Vec::new();
+    if !engine.has_partitions() {
+        return Ok(out);
+    }
+    for parent in engine.keys_with_prefix_suffixes("meta:partlife:") {
+        if let Some(policy) = lifecycle_policy(engine, &parent)? {
+            out.push((parent, policy));
+        }
+    }
+    Ok(out)
+}
+
+/// Read the persisted lifecycle tier state for partition `child`, if any.
+pub fn partition_tier(engine: &StorageEngine, child: &str) -> Result<Option<PartitionTierState>> {
+    if !engine.has_partitions() && crate::storage::ddl_journal::current().is_none() {
+        return Ok(None);
+    }
+    match engine.get(&tier_key(child))? {
+        Some(bytes) => decode(&bytes, "tier", child).map(Some),
+        None => Ok(None),
+    }
+}
+
+/// Stage setting or deleting a partition's tier state.
+pub fn stage_partition_tier(
+    child: &str,
+    state: Option<&PartitionTierState>,
+    ddl: &mut DdlBatch<'_>,
+) -> Result<()> {
+    match state {
+        Some(s) => ddl.put(tier_key(child), &encode(s, "tier")?)?,
+        None => ddl.delete(tier_key(child)),
+    }
+    publish_on_commit(ddl);
+    Ok(())
 }
 
 /// Stage the link from a partition's index to the parent table's index.

@@ -378,6 +378,10 @@ pub const PREFIXES: &[(&[u8], KeyClass)] = &[
     (b"meta:partfk:", KeyClass::MetaPartition),
     // storage/partition_catalog.rs `detach_pending_key`: 2-phase DETACH CONCURRENTLY marker
     (b"meta:partdetach:", KeyClass::MetaPartition),
+    // storage/partition_catalog.rs `lifecycle_key`: parent LIFECYCLE / TTL tier policy
+    (b"meta:partlife:", KeyClass::MetaPartition),
+    // storage/partition_catalog.rs `tier_key`: per-partition lifecycle tier & vector precision
+    (b"meta:parttier:", KeyClass::MetaPartition),
     // storage/shard_catalog.rs `shard_key_record_key` & `shard_class_record_key`
     (b"meta:shardkey:", KeyClass::MetaShardKey),
     (b"meta:shardclass:", KeyClass::MetaShardKey),
@@ -705,6 +709,8 @@ mod tests {
         (b"meta:partparent:events_2026", KeyClass::MetaPartition, None),
         (b"meta:partkey:events", KeyClass::MetaPartition, None),
         (b"meta:partbound:events_2026", KeyClass::MetaPartition, None),
+        (b"meta:partlife:events", KeyClass::MetaPartition, None),
+        (b"meta:parttier:events_2026", KeyClass::MetaPartition, None),
         (b"meta:shardkey:orders", KeyClass::MetaShardKey, None),
         (b"meta:shardclass:countries", KeyClass::MetaShardKey, None),
         (b"meta:shardrefver:countries", KeyClass::ShardState, None),

@@ -3775,7 +3775,7 @@ impl Parser {
             sql
         };
         if let Some(Ok(clause)) = super::partition::extract_partition_by(base_sql) {
-            if clause.mysql_style {
+            if clause.mysql_style || clause.auto_spec.is_some() || clause.lifecycle.is_some() {
                 if let Some(head) = super::partition::partition_by_offset(base_sql).and_then(|at| base_sql.get(..at)) {
                     return Some(head.trim_end().to_string());
                 }
@@ -4476,11 +4476,26 @@ impl Parser {
                     while k < n && (bytes[k].is_ascii_alphanumeric() || bytes[k] == b'_') {
                         k += 1;
                     }
+                    if sql[strat_start..k].eq_ignore_ascii_case("AUTO") {
+                        let mut k2 = k;
+                        while k2 < n && bytes[k2].is_ascii_whitespace() {
+                            k2 += 1;
+                        }
+                        let s2 = k2;
+                        while k2 < n && (bytes[k2].is_ascii_alphanumeric() || bytes[k2] == b'_') {
+                            k2 += 1;
+                        }
+                        if sql[s2..k2].eq_ignore_ascii_case("LIST") {
+                            k = k2;
+                        }
+                    }
                     let is_strategy = {
                         let s = &sql[strat_start..k];
                         s.eq_ignore_ascii_case("RANGE")
                             || s.eq_ignore_ascii_case("LIST")
                             || s.eq_ignore_ascii_case("HASH")
+                            || s.eq_ignore_ascii_case("AUTO LIST")
+                            || s.to_ascii_uppercase().starts_with("AUTO ")
                     };
                     if is_strategy {
                         let mut m = k;

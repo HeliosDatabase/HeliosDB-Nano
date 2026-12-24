@@ -1233,6 +1233,190 @@ pub struct ParsedKeyItem {
     pub opclass: Option<String>,
 }
 
+/// Step width for `PARTITION BY RANGE (col) INTERVAL (...)` (Wave P6 Gap N).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum IntervalStep {
+    /// Fixed number of seconds (must be a positive multiple of `86_400` for `DATE` columns).
+    Seconds(i64),
+    /// Fixed number of calendar months (year = 12 months).
+    Months(i32),
+    /// Positive integer bucket width (`INT2`/`INT4`/`INT8`).
+    Numeric(i64),
+}
+
+impl IntervalStep {
+    /// Render as canonical SQL snippet inside `INTERVAL (...)`.
+    pub fn to_sql(&self) -> String {
+        match self {
+            IntervalStep::Seconds(s) if s % 86_400 == 0 => {
+                let d = s / 86_400;
+                if d == 1 {
+                    "'1 day'".to_string()
+                } else {
+                    format!("'{d} days'")
+                }
+            }
+            IntervalStep::Seconds(s) if s % 3_600 == 0 => {
+                let h = s / 3_600;
+                format!("'{h} hours'")
+            }
+            IntervalStep::Seconds(s) => format!("'{s} seconds'"),
+            IntervalStep::Months(m) if m % 12 == 0 => {
+                let y = m / 12;
+                if y == 1 {
+                    "'1 year'".to_string()
+                } else {
+                    format!("'{y} years'")
+                }
+            }
+            IntervalStep::Months(m) => {
+                if *m == 1 {
+                    "'1 month'".to_string()
+                } else {
+                    format!("'{m} months'")
+                }
+            }
+            IntervalStep::Numeric(n) => n.to_string(),
+        }
+    }
+}
+
+/// Automatic partition creation rule (Wave P6 Gap N).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PartitionAutoSpec {
+    /// `LIST (col) AUTOMATIC` / `AUTO LIST (col)`: materialize one child per distinct key value.
+    AutoList,
+    /// `RANGE (col) INTERVAL (<step>)`: materialize aligned `[lo, hi)` bucket children on demand.
+    Interval {
+        /// Bucket width.
+        step: IntervalStep,
+    },
+}
+
+/// Lifecycle temperature tier for a partition (Wave P6 Gap O).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PartitionTier {
+    /// Full-recall active index tier (default `F32`).
+    Hot,
+    /// Quantized NVMe/compact tier (`PQ_I8`, `I8`, or `F16`).
+    Warm,
+    /// Cold tier: HNSW index unloaded; table rows & SMFI remain queryable.
+    Cold,
+    /// Past expiry threshold: eligible for O(1) `DROP TABLE`.
+    Expired,
+}
+
+impl PartitionTier {
+    /// Canonical uppercase label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            PartitionTier::Hot => "HOT",
+            PartitionTier::Warm => "WARM",
+            PartitionTier::Cold => "COLD",
+            PartitionTier::Expired => "EXPIRED",
+        }
+    }
+
+    /// Parse tier keyword (case-insensitive).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "HOT" => Some(PartitionTier::Hot),
+            "WARM" => Some(PartitionTier::Warm),
+            "COLD" => Some(PartitionTier::Cold),
+            "EXPIRED" => Some(PartitionTier::Expired),
+            _ => None,
+        }
+    }
+}
+
+/// Vector index precision policy for a lifecycle tier (Wave P6 Gap O).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum TierPrecision {
+    /// Exact 32-bit float vectors in HNSW.
+    F32,
+    /// IEEE-754 half-precision rerank vectors.
+    F16,
+    /// Symmetric per-vector int8 scalar quantization.
+    I8,
+    /// Product quantization + int8 rerank vectors.
+    PqI8,
+    /// HNSW index unloaded; SMFI & exact SQL scan only.
+    SmfiOnly,
+}
+
+impl TierPrecision {
+    /// Canonical uppercase label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            TierPrecision::F32 => "F32",
+            TierPrecision::F16 => "F16",
+            TierPrecision::I8 => "I8",
+            TierPrecision::PqI8 => "PQ_I8",
+            TierPrecision::SmfiOnly => "SMFI_ONLY",
+        }
+    }
+
+    /// Parse precision keyword (case-insensitive).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "F32" => Some(TierPrecision::F32),
+            "F16" => Some(TierPrecision::F16),
+            "I8" => Some(TierPrecision::I8),
+            "PQ_I8" | "PQI8" | "PQ" => Some(TierPrecision::PqI8),
+            "SMFI_ONLY" | "SMFI" => Some(TierPrecision::SmfiOnly),
+            _ => None,
+        }
+    }
+}
+
+/// Declarative per-parent lifecycle policy (Wave P6 Gap O).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartitionLifecyclePolicy {
+    /// Threshold age (seconds) annotated for `HOT`.
+    pub hot_after_secs: Option<i64>,
+    /// Vector precision used in `HOT`.
+    pub hot_precision: TierPrecision,
+    /// Demote to `WARM` once partition upper bound is at least this old (seconds).
+    pub warm_after_secs: Option<i64>,
+    /// Vector precision used in `WARM`.
+    pub warm_precision: TierPrecision,
+    /// Demote to `COLD` (`SMFI_ONLY`) once partition upper bound is at least this old (seconds).
+    pub cold_after_secs: Option<i64>,
+    /// Drop partition (`O(1)`) once partition upper bound is at least this old (seconds).
+    pub expire_after_secs: Option<i64>,
+}
+
+impl PartitionLifecyclePolicy {
+    /// Format as concise SQL policy summary.
+    pub fn to_sql(&self) -> String {
+        let mut parts = Vec::new();
+        if let Some(s) = self.hot_after_secs {
+            parts.push(format!("HOT '{s}s' PRECISION {}", self.hot_precision.as_str()));
+        }
+        if let Some(s) = self.warm_after_secs {
+            parts.push(format!("WARM '{s}s' PRECISION {}", self.warm_precision.as_str()));
+        }
+        if let Some(s) = self.cold_after_secs {
+            parts.push(format!("COLD '{s}s' SMFI_ONLY"));
+        }
+        if let Some(s) = self.expire_after_secs {
+            parts.push(format!("EXPIRE '{s}s'"));
+        }
+        parts.join(", ")
+    }
+}
+
+/// Persisted tier state for one partition child (Wave P6 Gap O).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartitionTierState {
+    /// Current lifecycle tier.
+    pub tier: PartitionTier,
+    /// Current vector precision policy.
+    pub precision: TierPrecision,
+    /// Last transition timestamp (Unix seconds UTC).
+    pub updated_at_unix_secs: i64,
+}
+
 /// What `CREATE TABLE … PARTITION BY …` declares, as written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartitionByClause {
@@ -1246,6 +1430,10 @@ pub struct PartitionByClause {
     pub mysql_style: bool,
     /// Parsed MySQL inline partition definitions, when present.
     pub mysql_inline: Option<MySqlInlineSpec>,
+    /// Automatic partition creation spec (`AUTO LIST` / `LIST ... AUTOMATIC` / `RANGE ... INTERVAL`).
+    pub auto_spec: Option<PartitionAutoSpec>,
+    /// Optional lifecycle/TTL tier policy (`LIFECYCLE (...)`).
+    pub lifecycle: Option<PartitionLifecyclePolicy>,
 }
 
 /// Byte offset of the keyword `word` at parenthesis depth 0 of `sql`, at or
@@ -1665,8 +1853,486 @@ fn parse_mysql_inline(strategy: PartitionStrategy, tail: &str) -> Result<Option<
     }))
 }
 
+/// Parse an `INTERVAL (...)` step expression (positive numeric width or duration literal).
+pub fn parse_interval_step(raw: &str) -> Result<IntervalStep> {
+    let trimmed = raw.trim();
+    let trimmed = strip_keyword(trimmed, "INTERVAL").map(str::trim).unwrap_or(trimmed);
+    if trimmed.is_empty() {
+        return Err(Error::sql_state("22023", "INTERVAL step cannot be empty"));
+    }
+    if !(trimmed.starts_with('\'') && trimmed.ends_with('\'')) {
+        let num = trimmed.parse::<i64>().map_err(|_| {
+            Error::sql_state(
+                "22023",
+                format!("invalid INTERVAL step \"{raw}\" (expected positive integer or quoted duration)"),
+            )
+        })?;
+        if num <= 0 {
+            return Err(Error::sql_state("22023", "INTERVAL step must be greater than zero"));
+        }
+        return Ok(IntervalStep::Numeric(num));
+    }
+    let inner = trimmed.get(1..trimmed.len().saturating_sub(1)).unwrap_or_default().trim();
+    let parts: Vec<&str> = inner.split_whitespace().collect();
+    let (qty_str, unit_str) = match parts.as_slice() {
+        [q, u] => (*q, *u),
+        [single] => {
+            let cut = single
+                .bytes()
+                .take_while(|b| b.is_ascii_digit() || *b == b'-')
+                .count();
+            (
+                single.get(..cut).unwrap_or_default(),
+                single.get(cut..).unwrap_or_default(),
+            )
+        }
+        _ => {
+            return Err(Error::sql_state(
+                "22023",
+                format!("invalid INTERVAL duration \"{inner}\""),
+            ))
+        }
+    };
+    let qty = qty_str
+        .parse::<i64>()
+        .map_err(|_| Error::sql_state("22023", format!("invalid INTERVAL quantity \"{qty_str}\"")))?;
+    if qty <= 0 {
+        return Err(Error::sql_state("22023", "INTERVAL duration must be greater than zero"));
+    }
+    match unit_str.to_ascii_lowercase().as_str() {
+        "s" | "sec" | "secs" | "second" | "seconds" => Ok(IntervalStep::Seconds(qty)),
+        "m" | "min" | "mins" | "minute" | "minutes" => Ok(IntervalStep::Seconds(
+            qty.checked_mul(60)
+                .ok_or_else(|| Error::sql_state("22023", "INTERVAL duration overflow"))?,
+        )),
+        "h" | "hr" | "hrs" | "hour" | "hours" => Ok(IntervalStep::Seconds(
+            qty.checked_mul(3_600)
+                .ok_or_else(|| Error::sql_state("22023", "INTERVAL duration overflow"))?,
+        )),
+        "d" | "day" | "days" => Ok(IntervalStep::Seconds(
+            qty.checked_mul(86_400)
+                .ok_or_else(|| Error::sql_state("22023", "INTERVAL duration overflow"))?,
+        )),
+        "w" | "week" | "weeks" => Ok(IntervalStep::Seconds(
+            qty.checked_mul(7 * 86_400)
+                .ok_or_else(|| Error::sql_state("22023", "INTERVAL duration overflow"))?,
+        )),
+        "mo" | "mon" | "mons" | "month" | "months" => {
+            let m = i32::try_from(qty).map_err(|_| Error::sql_state("22023", "INTERVAL months overflow"))?;
+            Ok(IntervalStep::Months(m))
+        }
+        "y" | "yr" | "yrs" | "year" | "years" => {
+            let m = i32::try_from(qty)
+                .ok()
+                .and_then(|v| v.checked_mul(12))
+                .ok_or_else(|| Error::sql_state("22023", "INTERVAL years overflow"))?;
+            Ok(IntervalStep::Months(m))
+        }
+        other => Err(Error::sql_state("22023", format!("unsupported INTERVAL unit \"{other}\""))),
+    }
+}
+
+fn interval_step_to_secs(step: &IntervalStep) -> Result<i64> {
+    match step {
+        IntervalStep::Seconds(s) => Ok(*s),
+        IntervalStep::Months(m) => i64::from(*m)
+            .checked_mul(30 * 86_400)
+            .ok_or_else(|| Error::sql_state("22023", "LIFECYCLE duration overflow")),
+        IntervalStep::Numeric(_) => Err(Error::sql_state(
+            "22023",
+            "LIFECYCLE durations must be time intervals (e.g. '7 days')",
+        )),
+    }
+}
+
+/// Parse a `LIFECYCLE (...)` clause body.
+pub fn parse_lifecycle_clause(raw: &str) -> Result<PartitionLifecyclePolicy> {
+    let mut policy = PartitionLifecyclePolicy {
+        hot_after_secs: None,
+        hot_precision: TierPrecision::F32,
+        warm_after_secs: None,
+        warm_precision: TierPrecision::PqI8,
+        cold_after_secs: None,
+        expire_after_secs: None,
+    };
+    let entries = split_top_level(raw);
+    if entries.is_empty() || entries.iter().all(|e| e.trim().is_empty()) {
+        return Err(Error::sql_state("42P17", "LIFECYCLE clause cannot be empty"));
+    }
+    for entry in entries {
+        let entry = entry.trim();
+        if entry.is_empty() {
+            continue;
+        }
+        let Some((tier_word, rest)) = read_sql_ident_or_quoted(entry) else {
+            return Err(Error::sql_parse(format!("invalid LIFECYCLE entry \"{entry}\"")));
+        };
+        let rest = rest.trim();
+        // Read quoted duration (optionally prefixed with INTERVAL).
+        let rest = strip_keyword(rest, "INTERVAL").map(str::trim).unwrap_or(rest);
+        let Some(after_q1) = rest.strip_prefix('\'') else {
+            return Err(Error::sql_parse(format!(
+                "LIFECYCLE entry \"{entry}\" requires a quoted duration (e.g. '7 days')"
+            )));
+        };
+        let Some(end_q) = after_q1.find('\'') else {
+            return Err(Error::sql_parse(format!("unclosed duration quote in \"{entry}\"")));
+        };
+        let dur_lit = format!("'{}'", after_q1.get(..end_q).unwrap_or_default());
+        let secs = interval_step_to_secs(&parse_interval_step(&dur_lit)?)?;
+        let tail = after_q1.get(end_q + 1..).unwrap_or_default().trim();
+        let prec = if tail.is_empty() {
+            None
+        } else if let Some(after_p) = strip_keyword(tail, "PRECISION") {
+            let p_tok = after_p.trim();
+            Some(
+                TierPrecision::parse(p_tok)
+                    .ok_or_else(|| Error::sql_state("22023", format!("unknown LIFECYCLE precision \"{p_tok}\"")))?,
+            )
+        } else {
+            Some(
+                TierPrecision::parse(tail)
+                    .ok_or_else(|| Error::sql_state("22023", format!("unknown LIFECYCLE option \"{tail}\"")))?,
+            )
+        };
+        match tier_word.to_ascii_uppercase().as_str() {
+            "HOT" => {
+                policy.hot_after_secs = Some(secs);
+                if let Some(p) = prec {
+                    policy.hot_precision = p;
+                }
+            }
+            "WARM" => {
+                policy.warm_after_secs = Some(secs);
+                if let Some(p) = prec {
+                    policy.warm_precision = p;
+                }
+            }
+            "COLD" => {
+                policy.cold_after_secs = Some(secs);
+            }
+            "EXPIRE" => {
+                policy.expire_after_secs = Some(secs);
+            }
+            other => {
+                return Err(Error::sql_state(
+                    "22023",
+                    format!("unknown LIFECYCLE tier \"{other}\" (expected HOT, WARM, COLD, or EXPIRE)"),
+                ));
+            }
+        }
+    }
+    if let (Some(w), Some(c)) = (policy.warm_after_secs, policy.cold_after_secs) {
+        if w >= c {
+            return Err(Error::sql_state("42P17", "LIFECYCLE WARM duration must be less than COLD"));
+        }
+    }
+    if let (Some(c), Some(e)) = (policy.cold_after_secs, policy.expire_after_secs) {
+        if c >= e {
+            return Err(Error::sql_state(
+                "42P17",
+                "LIFECYCLE COLD duration must be less than EXPIRE",
+            ));
+        }
+    }
+    if let (Some(w), Some(e)) = (policy.warm_after_secs, policy.expire_after_secs) {
+        if w >= e {
+            return Err(Error::sql_state(
+                "42P17",
+                "LIFECYCLE WARM duration must be less than EXPIRE",
+            ));
+        }
+    }
+    Ok(policy)
+}
+
+/// Parse an UTC timestamp literal (`RFC3339`, `YYYY-MM-DD HH:MM:SS`, or `YYYY-MM-DD`) into Unix seconds.
+pub fn parse_timestamp_unix_secs(raw: &str) -> Result<i64> {
+    let s = raw.trim().trim_matches('\'').trim();
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(s) {
+        return Ok(dt.timestamp());
+    }
+    if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S") {
+        return Ok(ndt.and_utc().timestamp());
+    }
+    if let Ok(ndt) = chrono::NaiveDateTime::parse_from_str(s, "%Y-%m-%d %H:%M:%S%.f") {
+        return Ok(ndt.and_utc().timestamp());
+    }
+    if let Ok(nd) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
+        return Ok(nd.and_hms_opt(0, 0, 0).map_or(0, |dt| dt.and_utc().timestamp()));
+    }
+    Err(Error::sql_state(
+        "22007",
+        format!("invalid timestamp literal \"{raw}\""),
+    ))
+}
+
+/// Validate `auto_spec` compatibility with the table's partition key strategy and data type.
+pub fn validate_auto_spec_for_key(
+    auto_spec: &PartitionAutoSpec,
+    key: &PartitionKey,
+    key_types: &[DataType],
+) -> Result<()> {
+    match auto_spec {
+        PartitionAutoSpec::AutoList => {
+            if key.strategy != PartitionStrategy::List || key.len() != 1 {
+                return Err(unsupported(
+                    "AUTOMATIC list partitioning requires a single-column LIST partition key",
+                ));
+            }
+            Ok(())
+        }
+        PartitionAutoSpec::Interval { step } => {
+            if key.strategy != PartitionStrategy::Range || key.len() != 1 {
+                return Err(unsupported(
+                    "INTERVAL partitioning requires a single-column RANGE partition key",
+                ));
+            }
+            let Some(ty) = key_types.first() else {
+                return Err(invalid_bound("INTERVAL partition key has no type"));
+            };
+            match (step, ty) {
+                (IntervalStep::Numeric(_), DataType::Int2 | DataType::Int4 | DataType::Int8) => Ok(()),
+                (IntervalStep::Seconds(s), DataType::Date) => {
+                    if s % 86_400 != 0 {
+                        Err(invalid_bound(
+                            "INTERVAL step on a DATE column must be a multiple of '1 day'",
+                        ))
+                    } else {
+                        Ok(())
+                    }
+                }
+                (
+                    IntervalStep::Seconds(_) | IntervalStep::Months(_),
+                    DataType::Date | DataType::Timestamp | DataType::Timestamptz,
+                ) => Ok(()),
+                _ => Err(invalid_bound(format!(
+                    "INTERVAL step {} is incompatible with partition key type {ty}",
+                    step.to_sql()
+                ))),
+            }
+        }
+    }
+}
+
+fn sanitize_slug(raw: &str) -> String {
+    let mut out = String::new();
+    for ch in raw.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+        } else if !out.ends_with('_') && !out.is_empty() {
+            out.push('_');
+        }
+        if out.len() >= 24 {
+            break;
+        }
+    }
+    let trimmed = out.trim_matches('_');
+    if trimmed.is_empty() {
+        "v".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+fn add_months_ym(total_months: i32) -> Option<(i32, u32)> {
+    let year = total_months.div_euclid(12);
+    let month = u32::try_from(total_months.rem_euclid(12) + 1).ok()?;
+    Some((year, month))
+}
+
+/// Derive deterministic child partition name (unqualified) and bound for `AUTO LIST` / `INTERVAL`.
+pub fn auto_child_spec(
+    parent_disp: &str,
+    auto_spec: &PartitionAutoSpec,
+    key: &[KeyDatum],
+    _key_types: &[DataType],
+) -> Result<(String, PartitionBound)> {
+    use chrono::{Datelike, Timelike};
+    let Some(datum) = key.first() else {
+        return Err(invalid_bound("automatic partition key is empty"));
+    };
+    match auto_spec {
+        PartitionAutoSpec::AutoList => {
+            if matches!(datum, KeyDatum::Null) {
+                return Ok((
+                    format!("{parent_disp}_auto_null"),
+                    PartitionBound::List(vec![KeyDatum::Null]),
+                ));
+            }
+            let mut enc = Vec::new();
+            encode_datum(datum, &mut enc);
+            let h8 = format!("{:08x}", xxh64(&enc, 0) & 0xFFFF_FFFF);
+            let slug = match datum {
+                KeyDatum::Text(s) => sanitize_slug(s),
+                KeyDatum::Int(v) if *v < 0 => format!("n{}", v.unsigned_abs()),
+                KeyDatum::Int(v) => v.to_string(),
+                KeyDatum::Bool(b) => if *b { "true" } else { "false" }.to_string(),
+                other => sanitize_slug(&other.to_sql()),
+            };
+            Ok((
+                format!("{parent_disp}_auto_{slug}_{h8}"),
+                PartitionBound::List(vec![datum.clone()]),
+            ))
+        }
+        PartitionAutoSpec::Interval { step } => match (step, datum) {
+            (_, KeyDatum::Null) => Err(invalid_bound("NULL value cannot create an INTERVAL partition")),
+            (IntervalStep::Numeric(s), KeyDatum::Int(v)) => {
+                let lo = v.div_euclid(*s).saturating_mul(*s);
+                let hi = lo
+                    .checked_add(*s)
+                    .ok_or_else(|| invalid_bound("INTERVAL numeric upper bound overflow"))?;
+                let tag = if lo < 0 {
+                    format!("n{}", lo.unsigned_abs())
+                } else {
+                    lo.to_string()
+                };
+                Ok((
+                    format!("{parent_disp}_iv_{tag}"),
+                    PartitionBound::Range {
+                        from: vec![RangeDatum::Value(KeyDatum::Int(lo))],
+                        to: vec![RangeDatum::Value(KeyDatum::Int(hi))],
+                    },
+                ))
+            }
+            (IntervalStep::Seconds(s), KeyDatum::Date(days)) => {
+                // Align relative to Unix epoch (1970-01-01 = CE day 719_163).
+                const UNIX_EPOCH_CE_DAYS: i32 = 719_163;
+                let dstep = i32::try_from((*s / 86_400).max(1))
+                    .map_err(|_| invalid_bound("INTERVAL day step overflow"))?;
+                let rel = days - UNIX_EPOCH_CE_DAYS;
+                let lo_days = UNIX_EPOCH_CE_DAYS + rel.div_euclid(dstep) * dstep;
+                let hi_days = lo_days + dstep;
+                let lo_date = chrono::NaiveDate::from_num_days_from_ce_opt(lo_days)
+                    .ok_or_else(|| invalid_bound("INTERVAL date lower bound out of range"))?;
+                let name = format!(
+                    "{parent_disp}_iv_{:04}_{:02}_{:02}",
+                    lo_date.year(),
+                    lo_date.month(),
+                    lo_date.day()
+                );
+                Ok((
+                    name,
+                    PartitionBound::Range {
+                        from: vec![RangeDatum::Value(KeyDatum::Date(lo_days))],
+                        to: vec![RangeDatum::Value(KeyDatum::Date(hi_days))],
+                    },
+                ))
+            }
+            (IntervalStep::Seconds(s), KeyDatum::Timestamp(us)) => {
+                let step_us = s
+                    .checked_mul(1_000_000)
+                    .ok_or_else(|| invalid_bound("INTERVAL microsecond step overflow"))?;
+                let lo_us = us.div_euclid(step_us).saturating_mul(step_us);
+                let hi_us = lo_us
+                    .checked_add(step_us)
+                    .ok_or_else(|| invalid_bound("INTERVAL timestamp upper bound overflow"))?;
+                let lo_dt = chrono::DateTime::<chrono::Utc>::from_timestamp_micros(lo_us)
+                    .ok_or_else(|| invalid_bound("INTERVAL timestamp lower bound out of range"))?;
+                let name = if s % 86_400 == 0 {
+                    format!(
+                        "{parent_disp}_iv_{:04}_{:02}_{:02}",
+                        lo_dt.year(),
+                        lo_dt.month(),
+                        lo_dt.day()
+                    )
+                } else {
+                    format!(
+                        "{parent_disp}_iv_{:04}_{:02}_{:02}_{:02}{:02}{:02}",
+                        lo_dt.year(),
+                        lo_dt.month(),
+                        lo_dt.day(),
+                        lo_dt.hour(),
+                        lo_dt.minute(),
+                        lo_dt.second()
+                    )
+                };
+                Ok((
+                    name,
+                    PartitionBound::Range {
+                        from: vec![RangeDatum::Value(KeyDatum::Timestamp(lo_us))],
+                        to: vec![RangeDatum::Value(KeyDatum::Timestamp(hi_us))],
+                    },
+                ))
+            }
+            (IntervalStep::Months(m), KeyDatum::Date(days)) => {
+                let d = chrono::NaiveDate::from_num_days_from_ce_opt(*days)
+                    .ok_or_else(|| invalid_bound("INTERVAL date out of range"))?;
+                let total_m = d.year() * 12 + i32::try_from(d.month() - 1).unwrap_or(0);
+                let lo_m = total_m.div_euclid(*m) * (*m);
+                let hi_m = lo_m + *m;
+                let (ly, lm) = add_months_ym(lo_m).ok_or_else(|| invalid_bound("INTERVAL month lower overflow"))?;
+                let (hy, hm) = add_months_ym(hi_m).ok_or_else(|| invalid_bound("INTERVAL month upper overflow"))?;
+                let lo_d = chrono::NaiveDate::from_ymd_opt(ly, lm, 1)
+                    .ok_or_else(|| invalid_bound("INTERVAL month lower date invalid"))?;
+                let hi_d = chrono::NaiveDate::from_ymd_opt(hy, hm, 1)
+                    .ok_or_else(|| invalid_bound("INTERVAL month upper date invalid"))?;
+                Ok((
+                    format!("{parent_disp}_iv_{ly:04}_{lm:02}"),
+                    PartitionBound::Range {
+                        from: vec![RangeDatum::Value(KeyDatum::Date(lo_d.num_days_from_ce()))],
+                        to: vec![RangeDatum::Value(KeyDatum::Date(hi_d.num_days_from_ce()))],
+                    },
+                ))
+            }
+            (IntervalStep::Months(m), KeyDatum::Timestamp(us)) => {
+                let dt = chrono::DateTime::<chrono::Utc>::from_timestamp_micros(*us)
+                    .ok_or_else(|| invalid_bound("INTERVAL timestamp out of range"))?;
+                let total_m = dt.year() * 12 + i32::try_from(dt.month() - 1).unwrap_or(0);
+                let lo_m = total_m.div_euclid(*m) * (*m);
+                let hi_m = lo_m + *m;
+                let (ly, lm) = add_months_ym(lo_m).ok_or_else(|| invalid_bound("INTERVAL month lower overflow"))?;
+                let (hy, hm) = add_months_ym(hi_m).ok_or_else(|| invalid_bound("INTERVAL month upper overflow"))?;
+                let lo_us = chrono::NaiveDate::from_ymd_opt(ly, lm, 1)
+                    .and_then(|d| d.and_hms_opt(0, 0, 0))
+                    .ok_or_else(|| invalid_bound("INTERVAL month lower timestamp invalid"))?
+                    .and_utc()
+                    .timestamp_micros();
+                let hi_us = chrono::NaiveDate::from_ymd_opt(hy, hm, 1)
+                    .and_then(|d| d.and_hms_opt(0, 0, 0))
+                    .ok_or_else(|| invalid_bound("INTERVAL month upper timestamp invalid"))?
+                    .and_utc()
+                    .timestamp_micros();
+                Ok((
+                    format!("{parent_disp}_iv_{ly:04}_{lm:02}"),
+                    PartitionBound::Range {
+                        from: vec![RangeDatum::Value(KeyDatum::Timestamp(lo_us))],
+                        to: vec![RangeDatum::Value(KeyDatum::Timestamp(hi_us))],
+                    },
+                ))
+            }
+            _ => Err(invalid_bound(format!(
+                "INTERVAL step {} does not match key value {}",
+                step.to_sql(),
+                datum.to_sql()
+            ))),
+        },
+    }
+}
+
+/// Extract a temporal RANGE partition's exclusive upper bound as Unix epoch seconds (UTC).
+/// Returns `None` for non-range, multi-column, `MAXVALUE`, or non-temporal bounds.
+pub fn partition_upper_bound_unix_secs(bound: &PartitionBound) -> Option<i64> {
+    let PartitionBound::Range { to, .. } = bound else {
+        return None;
+    };
+    match to.first()? {
+        RangeDatum::Value(KeyDatum::Date(days)) => chrono::NaiveDate::from_num_days_from_ce_opt(*days)
+            .and_then(|d| d.and_hms_opt(0, 0, 0))
+            .map(|dt| dt.and_utc().timestamp()),
+        RangeDatum::Value(KeyDatum::Timestamp(us)) => Some(us.div_euclid(1_000_000)),
+        _ => None,
+    }
+}
+
 fn parse_partition_by(rest: &str) -> Result<PartitionByClause> {
-    let (strategy, rest) = if let Some(r) = strip_keyword(rest, "RANGE") {
+    let mut auto_spec: Option<PartitionAutoSpec> = None;
+    let (strategy, rest) = if let Some(after_auto) = strip_keyword(rest, "AUTO") {
+        let r = strip_keyword(after_auto, "LIST")
+            .ok_or_else(|| Error::sql_parse("AUTO must be followed by LIST in PARTITION BY AUTO LIST (...)"))?;
+        auto_spec = Some(PartitionAutoSpec::AutoList);
+        (PartitionStrategy::List, r)
+    } else if let Some(r) = strip_keyword(rest, "RANGE") {
         (PartitionStrategy::Range, r)
     } else if let Some(r) = strip_keyword(rest, "LIST") {
         (PartitionStrategy::List, r)
@@ -1696,7 +2362,34 @@ fn parse_partition_by(rest: &str) -> Result<PartitionByClause> {
             "cannot use \"list\" partition strategy with more than one column",
         ));
     }
-    let tail = tail.trim_start();
+    let mut tail = tail.trim_start();
+    if let Some(after_auto_kw) = strip_keyword(tail, "AUTOMATIC") {
+        if strategy != PartitionStrategy::List || items.len() != 1 {
+            return Err(unsupported(
+                "AUTOMATIC partitioning is supported only on single-column LIST keys",
+            ));
+        }
+        auto_spec = Some(PartitionAutoSpec::AutoList);
+        tail = after_auto_kw.trim_start();
+    } else if let Some(after_iv) = strip_keyword(tail, "INTERVAL") {
+        if strategy != PartitionStrategy::Range || items.len() != 1 {
+            return Err(unsupported(
+                "INTERVAL partitioning requires a single-column RANGE partition key",
+            ));
+        }
+        let (iv_inner, after_paren) = take_parenthesized(after_iv)
+            .ok_or_else(|| Error::sql_parse("INTERVAL requires a parenthesized step expression"))?;
+        let step = parse_interval_step(iv_inner)?;
+        auto_spec = Some(PartitionAutoSpec::Interval { step });
+        tail = after_paren.trim_start();
+    }
+    let mut lifecycle: Option<PartitionLifecyclePolicy> = None;
+    if let Some(after_lc) = strip_keyword(tail, "LIFECYCLE") {
+        let (lc_inner, after_paren) = take_parenthesized(after_lc)
+            .ok_or_else(|| Error::sql_parse("LIFECYCLE requires a parenthesized tier policy"))?;
+        lifecycle = Some(parse_lifecycle_clause(lc_inner)?);
+        tail = after_paren.trim_start();
+    }
     let mysql_style = tail.starts_with('(')
         || strip_keyword(tail, "PARTITIONS").is_some()
         || strip_keyword(tail, "SUBPARTITION").is_some();
@@ -1711,6 +2404,8 @@ fn parse_partition_by(rest: &str) -> Result<PartitionByClause> {
         items,
         mysql_style,
         mysql_inline,
+        auto_spec,
+        lifecycle,
     })
 }
 
