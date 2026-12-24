@@ -1037,6 +1037,17 @@ fn a_restarted_numbering_leaves_with_its_table() {
     assert!(next > 5, "a promoted standby would generate key {next} again");
     assert_eq!(next_generated_key(&pair.standby, "a_old"), 3, "it went along");
 
+    // Restarted in its turn, below where the first table of the name was restarted.
+    pair.run(&["TRUNCATE a RESTART IDENTITY", "INSERT INTO a (v) VALUES ('again')"]);
+    let reference = pair.settle();
+    assert_same(&pair, &reference, &["a", "a_old", "b"], true);
+    let base = "a\0identity_base";
+    assert_eq!(
+        pair.standby.row_counter_high_water(base),
+        pair.primary.storage.row_counter_high_water(base)
+    );
+    assert!(next_generated_key(&pair.standby, "a") > 1);
+
     pair.run(&["DROP TABLE a_old", "ALTER TABLE b RENAME TO a_old"]);
     let reference = pair.settle();
     assert_same(&pair, &reference, &["a", "a_old"], true);

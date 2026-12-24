@@ -2052,6 +2052,11 @@ impl WriteGate {
             return Ok(());
         }
         for &(table, written_val, epoch_before) in written {
+            // Where a table's keys count from may fall: the name can pass to another table.
+            // Whoever writes it holds the table exclusively, so the last write is right.
+            if super::identity_restart::is_restart_counter(table) {
+                continue;
+            }
             let (prev_completed, epoch_after, required) = if let Some(track) = self.counter_apply_tracks.get(table) {
                 let prev = track.completed_max.fetch_max(written_val, Ordering::SeqCst);
                 let after = track.completion_epoch.fetch_add(1, Ordering::SeqCst);
@@ -7083,6 +7088,25 @@ mod tests {
         );
         gate.put(&db, b"data:healthy:1", b"row", None).unwrap();
         assert_eq!(db.get(b"data:healthy:1").unwrap().as_deref(), Some(b"row".as_slice()));
+    }
+
+    /// A commit that stored a lower row counter than one before it is put right; where a
+    /// table's keys count from is stored as written, for the name may have changed hands.
+    #[test]
+    fn a_restarted_numbering_may_be_stored_lower_and_a_row_counter_may_not() {
+        let (_dir, db) = scratch_db();
+        let gate = WriteGate::open();
+        let values = Arc::new(RowCounterValues::new());
+        gate.install_counter_values(Arc::clone(&values));
+        for (name, kept) in [("t", 1000), ("t\0identity_base", 50), ("t\0identity_since", 50)] {
+            for value in [1000, 50] {
+                values.remove(name); // As a rename does.
+                gate.write_with_counter_stages(&db, WriteBatch::default(), vec![(name.to_string(), value)], None, None)
+                    .unwrap();
+            }
+            let stored = db.get(format!("counter:{name}")).unwrap().unwrap();
+            assert_eq!(bincode::deserialize::<u64>(&stored).unwrap(), kept, "{name:?}");
+        }
     }
 
     fn scratch_db() -> (tempfile::TempDir, DB) {

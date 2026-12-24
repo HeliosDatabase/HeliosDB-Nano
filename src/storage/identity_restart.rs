@@ -17,7 +17,8 @@
 //!
 //! A base belongs to the table that has the name now: a rename takes it along, a drop
 //! deletes it. So a physical standby takes these two as they are stored, down or gone too,
-//! where a table's own counter only goes up. A base that stayed too high would number the
+//! where a table's own counter only goes up, and the write gate never puts an earlier,
+//! higher one back. A base that stayed too high would number the
 //! next rows from 1 again, over the keys of the table that took the name.
 //!
 //! # Branches
@@ -76,7 +77,7 @@ fn counter_name(table: &str, level: u64, part: &str) -> String {
 }
 
 /// Is `name` a counter of a restart, not a table's own?
-fn is_restart_counter(name: &str) -> bool {
+pub(super) fn is_restart_counter(name: &str) -> bool {
     name.contains('\0')
 }
 

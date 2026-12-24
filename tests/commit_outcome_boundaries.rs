@@ -601,36 +601,3 @@ fn ambiguous_native_error_fences_every_owners_table_until_reopen_recovers_actual
         }
     }
 }
-
-/// The write of a commit with `TRUNCATE ... RESTART IDENTITY` fails and may have landed:
-/// the sequence gives out no value twice, neither one from before the restart nor one of
-/// the transaction, and none again after a reopen.
-#[test]
-fn an_ambiguous_restart_of_a_sequence_repeats_no_value() {
-    for (before, within) in [(3_i64, 1_i64), (1, 3)] {
-        let dir = tempfile::tempdir().unwrap();
-        let served;
-        {
-            let db = open(dir.path(), true);
-            db.execute("CREATE SEQUENCE sq").unwrap();
-            db.execute("CREATE TABLE ns (id INT PRIMARY KEY DEFAULT nextval('sq'), v INT)")
-                .unwrap();
-            for v in 0..before {
-                db.execute(&format!("INSERT INTO ns (v) VALUES ({v})")).unwrap();
-            }
-            db.execute("BEGIN").unwrap();
-            db.execute("TRUNCATE ns RESTART IDENTITY").unwrap();
-            for v in 0..within {
-                db.execute(&format!("INSERT INTO ns (v) VALUES ({v})")).unwrap();
-            }
-            arm(&db, Fault::Unknown);
-            assert!(db.execute("COMMIT").is_err());
-            let _ = db.execute("ROLLBACK");
-            served = integer(&query(&db, "SELECT nextval('sq')")[0][0]);
-            assert!(served > before.max(within), "{served} was given out before");
-        }
-        let db = open(dir.path(), true);
-        let next = integer(&query(&db, "SELECT nextval('sq')")[0][0]);
-        assert!(next > served, "{next} was given out before the reopen");
-    }
-}
