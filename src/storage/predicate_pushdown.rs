@@ -50,6 +50,17 @@ impl Default for PushdownCapabilities {
     }
 }
 
+/// The comparison that says the same with its sides exchanged: `5 < k` is `k > 5`.
+fn mirrored(op: &BinaryOperator) -> BinaryOperator {
+    match op {
+        BinaryOperator::Lt => BinaryOperator::Gt,
+        BinaryOperator::LtEq => BinaryOperator::GtEq,
+        BinaryOperator::Gt => BinaryOperator::Lt,
+        BinaryOperator::GtEq => BinaryOperator::LtEq,
+        other => *other,
+    }
+}
+
 /// Configuration for predicate pushdown
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PushdownConfig {
@@ -329,7 +340,9 @@ impl PredicatePushdownManager {
                         // Try to extract column = value predicates
                         if let Some(pred) = self.extract_comparison(left, right, op, schema, parameters) {
                             predicates.push(pred);
-                        } else if let Some(pred) = self.extract_comparison(right, left, op, schema, parameters) {
+                        } else if let Some(pred) =
+                            self.extract_comparison(right, left, &mirrored(op), schema, parameters)
+                        {
                             predicates.push(pred);
                         }
                     }
@@ -908,6 +921,38 @@ mod tests {
             negated: false,
         };
         assert!(m.analyze_predicate(&mixed, &schema, &params).is_empty());
+    }
+
+    /// `5 < age` is `age > 5`: with the constant first, the predicate handed to
+    /// the scan has the mirrored operator.
+    #[test]
+    fn a_constant_on_the_left_mirrors_the_operator() {
+        let schema = create_test_schema();
+        let m = PredicatePushdownManager::with_defaults();
+        let params = vec![Value::Int4(20)];
+        for (written, pushed) in [
+            (BinaryOperator::Lt, PredicateOp::Gt),
+            (BinaryOperator::LtEq, PredicateOp::GtEq),
+            (BinaryOperator::Gt, PredicateOp::Lt),
+            (BinaryOperator::GtEq, PredicateOp::LtEq),
+            (BinaryOperator::Eq, PredicateOp::Eq),
+            (BinaryOperator::NotEq, PredicateOp::NotEq),
+        ] {
+            for constant in [
+                LogicalExpr::Literal(Value::Int4(20)),
+                LogicalExpr::Parameter { index: 1 },
+            ] {
+                let expr = LogicalExpr::BinaryExpr {
+                    left: Box::new(constant),
+                    op: written,
+                    right: Box::new(col("age")),
+                };
+                let p = m.analyze_predicate(&expr, &schema, &params);
+                assert_eq!(p.len(), 1);
+                assert_eq!(p[0].op, pushed, "20 {written:?} age");
+                assert_eq!(p[0].value, Value::Int4(20));
+            }
+        }
     }
 
     #[test]
