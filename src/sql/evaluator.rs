@@ -1905,6 +1905,9 @@ impl Evaluator {
             "pg_get_partition_constraintdef" | "pg_catalog.pg_get_partition_constraintdef" => {
                 crate::sql::partition::eval_partition_constraintdef(arg_values.first())
             }
+            "satisfies_hash_partition" | "pg_catalog.satisfies_hash_partition" => {
+                crate::sql::partition::eval_satisfies_hash_partition(&arg_values)
+            }
             "__hdb_regclass_oid" => eval_regclass_oid(arg_values.first(), true),
             "to_regclass" => eval_regclass_oid(arg_values.first(), false),
             // The comment `COMMENT ON` stored for an object id, or NULL.

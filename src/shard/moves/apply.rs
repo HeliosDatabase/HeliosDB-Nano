@@ -9,7 +9,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::shard::guard::{slot_for_tuple, ImportOrDropPermit};
 use crate::shard::hash::{canonical_bytes, datum_for_column};
-use crate::sql::partition::{route, xxh64};
+use crate::sql::partition::{route_with, xxh64};
 use crate::sql::TableConstraints;
 use crate::storage::art_manager::ArtIndexManager;
 use crate::storage::internal_relations::is_internal_relation;
@@ -63,6 +63,7 @@ pub fn export_sharded_schemas(engine: &StorageEngine) -> Result<Vec<ShardedTable
         let partition_record = partition_catalog::partitioned_table(engine, &name)?.map(|pt| PartitionKeyRecord {
             key: pt.key.clone(),
             unrouted_rows: pt.unrouted_rows,
+            hash_mode: pt.hash_mode,
         });
         let partition_parent = if let Some(parent) = partition_catalog::parent_of(engine, &name)? {
             partition_catalog::bound_text(engine, &name)?.map(|b| (parent, b))
@@ -344,11 +345,35 @@ pub fn resolve_leaf_for_tuple(engine: &StorageEngine, table: &str, tuple: &Tuple
             return Ok(current);
         };
         let mut datums = Vec::with_capacity(pt.key_indices.len());
-        for (&idx, dt) in pt.key_indices.iter().zip(&pt.key_types) {
-            let val = tuple.values.get(idx).unwrap_or(&Value::Null);
-            datums.push(datum_for_column(val, dt)?);
+        if pt.is_all_plain_cols {
+            for (idx_opt, dt) in pt.key_indices.iter().zip(&pt.key_types) {
+                let idx = idx_opt.ok_or_else(|| Error::storage("missing plain partition key column index"))?;
+                let val = tuple.values.get(idx).unwrap_or(&Value::Null);
+                datums.push(datum_for_column(val, dt)?);
+            }
+        } else {
+            let schema = engine.catalog().get_table_schema(&current)?;
+            let evaluator = crate::sql::Evaluator::new(std::sync::Arc::new(schema));
+            for (i, (idx_opt, dt)) in pt.key_indices.iter().zip(&pt.key_types).enumerate() {
+                let owned_val;
+                let val = if let Some(idx) = *idx_opt {
+                    tuple.values.get(idx).unwrap_or(&Value::Null)
+                } else if let Some(Some(expr)) = pt.key_exprs.get(i) {
+                    owned_val = evaluator.evaluate(expr, tuple)?;
+                    &owned_val
+                } else {
+                    return Err(Error::storage("missing partition key expression"));
+                };
+                datums.push(datum_for_column(val, dt)?);
+            }
         }
-        let Some(part_idx) = route(pt.partitions.iter().map(|p| &p.bound), &datums) else {
+        let Some(part_idx) = route_with(
+            pt.partitions.iter().map(|p| &p.bound),
+            &datums,
+            &pt.key_types,
+            pt.hash_mode,
+            &pt.key_collations,
+        ) else {
             return Err(Error::sql_state(
                 "23514",
                 format!("no partition of table \"{current}\" found for imported row"),

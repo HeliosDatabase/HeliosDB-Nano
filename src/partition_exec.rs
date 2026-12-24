@@ -23,8 +23,8 @@ use std::sync::Arc;
 
 use crate::sql::logical_plan::{IndexOption, LogicalExpr, LogicalPlan, ReturningItem, TableConstraint};
 use crate::sql::partition::{
-    self, extract_partition_by, parse_bound, prune, validate_new_bound, KeyDatum, PartitionBound, PartitionKey,
-    RelationNames, BOUND_CONSTRAINT_NAME, PARENT_CONSTRAINT_NAME,
+    self, extract_partition_by, parse_bound, KeyDatum, PartitionBound, PartitionKey, RelationNames,
+    BOUND_CONSTRAINT_NAME, PARENT_CONSTRAINT_NAME,
 };
 use crate::storage::partition_catalog::{self as catalog, PartitionKeyRecord, PartitionedTable};
 use crate::{sql, storage, EmbeddedDatabase, Error, Result, Schema, SessionNotice, Tuple, Value};
@@ -514,17 +514,154 @@ impl EmbeddedDatabase {
 
     /// The key of `row` (a row of a table with `schema`) for partitioned table `table`.
     fn partition_key_of_row(table: &PartitionedTable, schema: &Schema, row: &Tuple) -> Result<Vec<KeyDatum>> {
-        let mut key = Vec::with_capacity(table.key.columns.len());
-        for (column, data_type) in table.key.columns.iter().zip(table.key_types.iter()) {
-            let index = schema
-                .columns
-                .iter()
-                .position(|c| c.name.eq_ignore_ascii_case(column))
-                .ok_or_else(|| Error::query_execution(format!("column \"{column}\" does not exist")))?;
-            let value = row.values.get(index).unwrap_or(&Value::Null);
-            key.push(KeyDatum::from_value(value, data_type)?);
+        let mut key = Vec::with_capacity(table.key.len());
+        if table.is_all_plain_cols {
+            for (column, data_type) in table.key.columns.iter().zip(table.key_types.iter()) {
+                let index = schema
+                    .columns
+                    .iter()
+                    .position(|c| c.name.eq_ignore_ascii_case(column))
+                    .ok_or_else(|| Error::query_execution(format!("column \"{column}\" does not exist")))?;
+                let value = row.values.get(index).unwrap_or(&Value::Null);
+                key.push(KeyDatum::from_value(value, data_type)?);
+            }
+        } else {
+            let evaluator = sql::Evaluator::new(Arc::new(schema.clone()));
+            for (idx, data_type) in table.key_types.iter().enumerate() {
+                let value = if let Some(Some(expr)) = table.key_exprs.get(idx) {
+                    evaluator.evaluate(expr, row)?
+                } else {
+                    let col = table.key.columns.get(idx).map(String::as_str).unwrap_or_default();
+                    let col_idx = schema
+                        .columns
+                        .iter()
+                        .position(|c| c.name.eq_ignore_ascii_case(col))
+                        .ok_or_else(|| Error::query_execution(format!("column \"{col}\" does not exist")))?;
+                    row.values.get(col_idx).cloned().unwrap_or(Value::Null)
+                };
+                key.push(KeyDatum::from_value(&value, data_type)?);
+            }
         }
         Ok(key)
+    }
+
+    fn build_partition_key_record(
+        clause: &partition::PartitionByClause,
+        schema: &Schema,
+    ) -> Result<PartitionKeyRecord> {
+        let mut columns = Vec::with_capacity(clause.items.len());
+        let mut elems = Vec::with_capacity(clause.items.len());
+        let mut seen_plain = Vec::new();
+        for item in &clause.items {
+            if let Some(coll) = &item.collation {
+                sql::collation::resolve_collation_spec(coll)?;
+            }
+            if let Some(wanted) = &item.column {
+                let column = schema
+                    .columns
+                    .iter()
+                    .find(|c| c.name == *wanted)
+                    .or_else(|| schema.columns.iter().find(|c| c.name.eq_ignore_ascii_case(wanted)))
+                    .ok_or_else(|| {
+                        Error::query_execution(format!("column \"{wanted}\" named in partition key does not exist"))
+                    })?;
+                if !partition::key_type_supported(&column.data_type) {
+                    return Err(partition::unsupported(format!(
+                        "a partition key column of type {} (column \"{}\")",
+                        column.data_type, column.name
+                    )));
+                }
+                if seen_plain.contains(&column.name) {
+                    return Err(Error::query_execution(format!(
+                        "column \"{}\" appears more than once in partition key",
+                        column.name
+                    )));
+                }
+                seen_plain.push(column.name.clone());
+                columns.push(column.name.clone());
+                elems.push(partition::PartitionKeyElem {
+                    column: Some(column.name.clone()),
+                    expr_sql: None,
+                    expr_json: None,
+                    collation: item.collation.clone(),
+                    opclass: item.opclass.clone(),
+                });
+            } else {
+                let expr_sql = item.expr_sql.as_deref().unwrap_or_default();
+                let (expr, ty) = partition::compile_key_expr(expr_sql, schema)?;
+                if !partition::key_type_supported(&ty) {
+                    return Err(partition::unsupported(format!(
+                        "a partition key expression of type {ty} (\"{expr_sql}\")"
+                    )));
+                }
+                let expr_json = serde_json::to_string(&expr)
+                    .map_err(|e| Error::internal(format!("serialize partition key expression: {e}")))?;
+                columns.push(String::new());
+                elems.push(partition::PartitionKeyElem {
+                    column: None,
+                    expr_sql: Some(expr_sql.to_string()),
+                    expr_json: Some(expr_json),
+                    collation: item.collation.clone(),
+                    opclass: item.opclass.clone(),
+                });
+            }
+        }
+        Ok(PartitionKeyRecord {
+            key: PartitionKey {
+                strategy: clause.strategy,
+                columns,
+                elems,
+            },
+            unrouted_rows: false,
+            hash_mode: sql::params::partition_hash_mode(),
+        })
+    }
+
+    fn partition_materialize_mysql_inline(
+        &self,
+        parent: &str,
+        inline: &partition::MySqlInlineSpec,
+    ) -> Result<()> {
+        storage::ddl_journal::run_atomic_ddl(&self.storage, || {
+            let parent_disp = display_name(parent);
+            for (idx, p) in inline.partitions.iter().enumerate() {
+                let child_name = p
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| format!("{parent_disp}_p{idx}"));
+                let sql = if let Some(sp) = &inline.subpartition {
+                    format!(
+                        "CREATE TABLE {} PARTITION OF {} {} PARTITION BY {} ({})",
+                        quote_ident(&child_name),
+                        quote_ident(parent),
+                        p.bound_sql,
+                        sp.strategy.keyword(),
+                        sp.columns.join(", ")
+                    )
+                } else {
+                    format!(
+                        "CREATE TABLE {} PARTITION OF {} {}",
+                        quote_ident(&child_name),
+                        quote_ident(parent),
+                        p.bound_sql
+                    )
+                };
+                self.execute(&sql)?;
+                if let Some(sp) = &inline.subpartition {
+                    for s in 0..sp.count {
+                        let sp_name = format!("{child_name}_sp{s}");
+                        let sp_sql = format!(
+                            "CREATE TABLE {} PARTITION OF {} FOR VALUES WITH (modulus {}, remainder {s})",
+                            quote_ident(&sp_name),
+                            quote_ident(&child_name),
+                            sp.count
+                        );
+                        self.execute(&sp_sql)?;
+                    }
+                }
+            }
+            Ok(())
+        })
     }
 
     /// Every table that holds rows of `name`: `name` itself when it is not
@@ -552,7 +689,7 @@ impl EmbeddedDatabase {
             let (rows, schema) = self.partition_table_rows(&holder, None)?;
             for row in &rows {
                 let key = Self::partition_key_of_row(table, &schema, row)?;
-                if bound.contains(&key) {
+                if bound.contains_with(&key, &table.key_types, table.hash_mode, &table.key_collations) {
                     return Err(Error::constraint_violation(format!(
                         "updated partition constraint for default partition \"{}\" {}",
                         display_name(&default.name),
@@ -651,10 +788,11 @@ impl EmbeddedDatabase {
                 )));
             };
             let bound = parse_bound(&spec.bound, &table.key, &table.key_types)?;
-            validate_new_bound(
+            partition::validate_new_bound_with(
                 display_name(name),
                 &bound,
                 table.partitions.iter().map(|p| (display_name(&p.name), &p.bound)),
+                &table.key_collations,
             )?;
             self.partition_default_has_no_row_for(&table, &bound)?;
             // The names the partition's copies of the parent's indexes need.
@@ -765,35 +903,25 @@ impl EmbeddedDatabase {
         };
 
         let key_record = if let Some(clause) = by_clause {
-            if clause.mysql_style {
-                return Err(partition::unsupported(
-                    "a partition list inside CREATE TABLE (PARTITION p VALUES LESS THAN …, PARTITIONS n). Create the \
-                     table with PARTITION BY alone, then each partition with CREATE TABLE … PARTITION OF … FOR VALUES …",
-                ));
-            }
-            let mut key_columns = Vec::with_capacity(clause.columns.len());
-            for wanted in &clause.columns {
-                let column = new_columns
+            let temp_schema = Schema {
+                columns: new_columns
                     .iter()
-                    .find(|c| c.name == *wanted)
-                    .or_else(|| new_columns.iter().find(|c| c.name.eq_ignore_ascii_case(wanted)))
-                    .ok_or_else(|| {
-                        Error::query_execution(format!("column \"{wanted}\" named in partition key does not exist"))
-                    })?;
-                if !partition::key_type_supported(&column.data_type) {
-                    return Err(partition::unsupported(format!(
-                        "a partition key column of type {} (column \"{}\")",
-                        column.data_type, column.name
-                    )));
-                }
-                if key_columns.contains(&column.name) {
-                    return Err(Error::query_execution(format!(
-                        "column \"{}\" appears more than once in partition key",
-                        column.name
-                    )));
-                }
-                key_columns.push(column.name.clone());
-            }
+                    .map(|c| crate::Column {
+                        name: c.name.clone(),
+                        data_type: c.data_type.clone(),
+                        nullable: !c.not_null,
+                        primary_key: c.primary_key,
+                        unique: c.unique,
+                        default_expr: None,
+                        storage_mode: crate::ColumnStorageMode::Default,
+                        source_table_name: None,
+                        source_table: None,
+                    })
+                    .collect(),
+            };
+            let record = Self::build_partition_key_record(&clause, &temp_schema)?;
+            let is_all_plain = record.key.is_all_plain_cols();
+            let key_columns = record.key.columns.clone();
             // The columns marked as the primary key are one key together.
             let primary: Vec<String> = new_columns
                 .iter()
@@ -801,10 +929,20 @@ impl EmbeddedDatabase {
                 .map(|c| c.name.clone())
                 .collect();
             if !primary.is_empty() {
+                if !is_all_plain {
+                    return Err(partition::unsupported(
+                        "PRIMARY KEY constraint on a table partitioned by an expression",
+                    ));
+                }
                 Self::partition_refuse_unique_without_key(&key_columns, &primary, "PRIMARY KEY")?;
             }
             for column in &new_columns {
                 if column.unique && !column.primary_key {
+                    if !is_all_plain {
+                        return Err(partition::unsupported(
+                            "UNIQUE constraint on a table partitioned by an expression",
+                        ));
+                    }
                     Self::partition_refuse_unique_without_key(
                         &key_columns,
                         std::slice::from_ref(&column.name),
@@ -815,9 +953,19 @@ impl EmbeddedDatabase {
             for constraint in &new_constraints {
                 match constraint {
                     TableConstraint::PrimaryKey { columns, .. } => {
+                        if !is_all_plain {
+                            return Err(partition::unsupported(
+                                "PRIMARY KEY constraint on a table partitioned by an expression",
+                            ));
+                        }
                         Self::partition_refuse_unique_without_key(&key_columns, columns, "PRIMARY KEY")?;
                     }
                     TableConstraint::Unique { columns, .. } => {
+                        if !is_all_plain {
+                            return Err(partition::unsupported(
+                                "UNIQUE constraint on a table partitioned by an expression",
+                            ));
+                        }
                         Self::partition_refuse_unique_without_key(&key_columns, columns, "UNIQUE")?;
                     }
                     TableConstraint::ForeignKey { .. } | TableConstraint::Check { .. } => {}
@@ -827,13 +975,7 @@ impl EmbeddedDatabase {
                 name: Some(PARENT_CONSTRAINT_NAME.to_string()),
                 expression: LogicalExpr::Literal(Value::Boolean(true)),
             });
-            Some(PartitionKeyRecord {
-                key: PartitionKey {
-                    strategy: clause.strategy,
-                    columns: key_columns,
-                },
-                unrouted_rows: false,
-            })
+            Some(record)
         } else {
             None
         };
@@ -983,10 +1125,11 @@ impl EmbeddedDatabase {
             }
         }
         let bound = parse_bound(bound_text, &table.key, &table.key_types)?;
-        validate_new_bound(
+        partition::validate_new_bound_with(
             display_name(child),
             &bound,
             table.partitions.iter().map(|p| (display_name(&p.name), &p.bound)),
+            &table.key_collations,
         )?;
         // The rows the table already holds (in its partitions, when it is
         // itself partitioned) must fit the bound.
@@ -1486,33 +1629,19 @@ impl EmbeddedDatabase {
         let Some(clause) = extract_partition_by(trimmed).transpose()? else {
             return Ok(None);
         };
-        if clause.mysql_style {
-            return Err(partition::unsupported(
-                "a partition list inside ALTER TABLE … PARTITION BY. Declare the key alone, then attach or create \
-                 each partition",
-            ));
-        }
         let schema = meta.get_table_schema(&name)?;
-        let mut key_columns = Vec::with_capacity(clause.columns.len());
-        for wanted in &clause.columns {
-            let column = schema
-                .columns
-                .iter()
-                .find(|c| c.name == *wanted)
-                .or_else(|| schema.columns.iter().find(|c| c.name.eq_ignore_ascii_case(wanted)))
-                .ok_or_else(|| {
-                    Error::query_execution(format!("column \"{wanted}\" named in partition key does not exist"))
-                })?;
-            if !partition::key_type_supported(&column.data_type) {
-                return Err(partition::unsupported(format!(
-                    "a partition key column of type {} (column \"{}\")",
-                    column.data_type, column.name
-                )));
-            }
-            key_columns.push(column.name.clone());
-        }
+        let mut record = Self::build_partition_key_record(&clause, &schema)?;
+        record.unrouted_rows = true;
+        let is_all_plain = record.key.is_all_plain_cols();
+        let key_columns = record.key.columns.clone();
         let mut constraints = meta.load_table_constraints(&name)?;
         for (columns, primary) in table_keys(&schema, &constraints) {
+            if !is_all_plain {
+                return Err(partition::unsupported(format!(
+                    "{} constraint on a table partitioned by an expression",
+                    if primary { "PRIMARY KEY" } else { "UNIQUE" }
+                )));
+            }
             Self::partition_refuse_unique_without_key(
                 &key_columns,
                 &columns,
@@ -1524,6 +1653,11 @@ impl EmbeddedDatabase {
                 continue;
             }
             if let Some(columns) = unique_index_key(&definition.options, &definition.column_name) {
+                if !is_all_plain {
+                    return Err(partition::unsupported(
+                        "UNIQUE index on a table partitioned by an expression",
+                    ));
+                }
                 Self::partition_refuse_unique_without_key(&key_columns, &columns, "UNIQUE")?;
             }
         }
@@ -1541,19 +1675,16 @@ impl EmbeddedDatabase {
             name.clone(),
             serde_json::to_string(&LogicalExpr::Literal(Value::Boolean(true))).unwrap_or_default(),
         ));
-        let record = PartitionKeyRecord {
-            key: PartitionKey {
-                strategy: clause.strategy,
-                columns: key_columns,
-            },
-            // The rows the table holds stay in it until REDISTRIBUTE moves them.
-            unrouted_rows: true,
-        };
         let mut ddl = storage::DdlBatch::new(&self.storage);
         catalog::stage_key_record(&name, &record, &mut ddl)?;
         meta.stage_table_constraints(&name, &constraints, &mut ddl)?;
         ddl.commit()?.wait_replicated();
         self.partition_after_ddl();
+        if let Some(inline) = &clause.mysql_inline {
+            self.partition_materialize_mysql_inline(&name, inline)?;
+            self.partition_redistribute(&name)?;
+            return Ok(Some(0));
+        }
         self.partition_notice(
             "NOTICE",
             format!(
@@ -1591,6 +1722,7 @@ impl EmbeddedDatabase {
         let record = PartitionKeyRecord {
             key: table.key.clone(),
             unrouted_rows: false,
+            hash_mode: table.hash_mode,
         };
         let mut ddl = storage::DdlBatch::new(&self.storage);
         catalog::stage_key_record(name, &record, &mut ddl)?;
@@ -2085,9 +2217,12 @@ impl EmbeddedDatabase {
     ) -> Vec<(String, bool)> {
         let bounds: Vec<&PartitionBound> = table.partitions.iter().map(|p| &p.bound).collect();
         let keep = match selection {
-            Some(predicate) => prune(
+            Some(predicate) => partition::prune_with(
                 &table.key,
+                &table.key_exprs,
                 &table.key_types,
+                table.hash_mode,
+                &table.key_collations,
                 &bounds,
                 &[predicate],
                 &RelationNames::new([table.name.clone(), display_name(&table.name).to_string()]),
@@ -2199,9 +2334,10 @@ impl EmbeddedDatabase {
         params: &[Value],
         txn: Option<&storage::Transaction>,
     ) -> Result<(u64, Vec<Tuple>)> {
+        let ref_cols = table.key.referenced_columns();
         let changes_key = assignments
             .iter()
-            .any(|(column, _)| table.key.columns.iter().any(|k| k.eq_ignore_ascii_case(column)));
+            .any(|(column, _)| ref_cols.iter().any(|k| k.eq_ignore_ascii_case(column)));
         if !changes_key {
             return self.partition_each_source(table, plan, selection.as_ref(), params, txn);
         }
@@ -2436,58 +2572,122 @@ impl EmbeddedDatabase {
             }
         }
 
-        // Evaluate each row's key once; the row carries the values from here on.
+        // Evaluate each row's key once; plain-column keys bypass `Evaluator` over full rows.
         let mut targets: Vec<usize> = Vec::with_capacity(rows.len());
-        let mut key_slots: Vec<(usize, Option<LogicalExpr>)> = Vec::with_capacity(table.key.columns.len());
-        for key_column in &table.key.columns {
-            let default = schema
-                .columns
-                .iter()
-                .find(|c| c.name.eq_ignore_ascii_case(key_column))
-                .and_then(|c| c.default_expr.as_ref())
-                .map(|json| {
-                    serde_json::from_str::<LogicalExpr>(json).map_err(|e| {
-                        Error::query_execution(format!(
-                            "default of partition key column \"{key_column}\" cannot be read: {e}"
-                        ))
+        if table.is_all_plain_cols {
+            let mut key_slots: Vec<(usize, Option<LogicalExpr>)> = Vec::with_capacity(table.key.columns.len());
+            for key_column in &table.key.columns {
+                let default = schema
+                    .columns
+                    .iter()
+                    .find(|c| c.name.eq_ignore_ascii_case(key_column))
+                    .and_then(|c| c.default_expr.as_ref())
+                    .map(|json| {
+                        serde_json::from_str::<LogicalExpr>(json).map_err(|e| {
+                            Error::query_execution(format!(
+                                "default of partition key column \"{key_column}\" cannot be read: {e}"
+                            ))
+                        })
                     })
-                })
-                .transpose()?;
-            let slot = match column_list.iter().position(|c| c.eq_ignore_ascii_case(key_column)) {
-                Some(slot) => slot,
-                None => {
-                    column_list.push(key_column.clone());
-                    for row in rows.iter_mut() {
-                        row.push(LogicalExpr::DefaultValue);
+                    .transpose()?;
+                let slot = match column_list.iter().position(|c| c.eq_ignore_ascii_case(key_column)) {
+                    Some(slot) => slot,
+                    None => {
+                        column_list.push(key_column.clone());
+                        for row in rows.iter_mut() {
+                            row.push(LogicalExpr::DefaultValue);
+                        }
+                        column_list.len() - 1
                     }
-                    column_list.len() - 1
-                }
-            };
-            key_slots.push((slot, default));
-        }
-        for row in rows.iter_mut() {
-            let mut key = Vec::with_capacity(key_slots.len());
-            for ((slot, default), data_type) in key_slots.iter().zip(table.key_types.iter()) {
-                let Some(cell) = row.get_mut(*slot) else {
-                    return Err(Error::internal("partition key slot outside the row"));
                 };
-                let value = match (&*cell, default) {
-                    (LogicalExpr::DefaultValue, Some(expr)) => evaluator.evaluate(expr, &empty)?,
-                    (LogicalExpr::DefaultValue, None) => Value::Null,
-                    (LogicalExpr::Literal(v), _) => v.clone(),
-                    (expr, _) => evaluator.evaluate(expr, &empty)?,
-                };
-                key.push(KeyDatum::from_value(&value, data_type)?);
-                *cell = LogicalExpr::Literal(value);
+                key_slots.push((slot, default));
             }
-            match table.route_active_write(&key) {
-                Some(index) => targets.push(index),
-                None => {
-                    return Err(partition::no_partition_error(
-                        display_name(&table.name),
-                        &table.key.columns,
-                        &key,
-                    ))
+            for row in rows.iter_mut() {
+                let mut key = Vec::with_capacity(key_slots.len());
+                for ((slot, default), data_type) in key_slots.iter().zip(table.key_types.iter()) {
+                    let Some(cell) = row.get_mut(*slot) else {
+                        return Err(Error::internal("partition key slot outside the row"));
+                    };
+                    let value = match (&*cell, default) {
+                        (LogicalExpr::DefaultValue, Some(expr)) => evaluator.evaluate(expr, &empty)?,
+                        (LogicalExpr::DefaultValue, None) => Value::Null,
+                        (LogicalExpr::Literal(v), _) => v.clone(),
+                        (expr, _) => evaluator.evaluate(expr, &empty)?,
+                    };
+                    key.push(KeyDatum::from_value(&value, data_type)?);
+                    *cell = LogicalExpr::Literal(value);
+                }
+                match table.route_active_write(&key) {
+                    Some(index) => targets.push(index),
+                    None => {
+                        return Err(partition::no_partition_error(
+                            display_name(&table.name),
+                            &table.key.columns,
+                            &key,
+                        ))
+                    }
+                }
+            }
+        } else {
+            let row_eval = sql::Evaluator::with_parameters(Arc::new(schema.clone()), params.to_vec());
+            let key_labels: Vec<String> = table
+                .key
+                .effective_elems()
+                .into_iter()
+                .map(|e| e.column.or(e.expr_sql).unwrap_or_default())
+                .collect();
+            for row in rows.iter() {
+                let mut values = Vec::with_capacity(schema.columns.len());
+                for col in &schema.columns {
+                    let val = match column_list.iter().position(|c| c.eq_ignore_ascii_case(&col.name)) {
+                        Some(pos) => match row.get(pos) {
+                            Some(LogicalExpr::Literal(v)) => v.clone(),
+                            Some(LogicalExpr::DefaultValue) | None => match &col.default_expr {
+                                Some(json) => {
+                                    let expr: LogicalExpr = serde_json::from_str(json)
+                                        .map_err(|e| Error::query_execution(format!("default of \"{}\": {e}", col.name)))?;
+                                    evaluator.evaluate(&expr, &empty)?
+                                }
+                                None => Value::Null,
+                            },
+                            Some(expr) => evaluator.evaluate(expr, &empty)?,
+                        },
+                        None => match &col.default_expr {
+                            Some(json) => {
+                                let expr: LogicalExpr = serde_json::from_str(json)
+                                    .map_err(|e| Error::query_execution(format!("default of \"{}\": {e}", col.name)))?;
+                                evaluator.evaluate(&expr, &empty)?
+                            }
+                            None => Value::Null,
+                        },
+                    };
+                    values.push(val);
+                }
+                let tuple = Tuple::new(values);
+                let mut key = Vec::with_capacity(table.key_types.len());
+                for (idx, data_type) in table.key_types.iter().enumerate() {
+                    let value = if let Some(Some(expr)) = table.key_exprs.get(idx) {
+                        row_eval.evaluate(expr, &tuple)?
+                    } else {
+                        let col = table.key.columns.get(idx).map(String::as_str).unwrap_or_default();
+                        let pos = schema
+                            .columns
+                            .iter()
+                            .position(|c| c.name.eq_ignore_ascii_case(col))
+                            .ok_or_else(|| Error::query_execution(format!("column \"{col}\" does not exist")))?;
+                        tuple.values.get(pos).cloned().unwrap_or(Value::Null)
+                    };
+                    key.push(KeyDatum::from_value(&value, data_type)?);
+                }
+                match table.route_active_write(&key) {
+                    Some(index) => targets.push(index),
+                    None => {
+                        return Err(partition::no_partition_error(
+                            display_name(&table.name),
+                            &key_labels,
+                            &key,
+                        ))
+                    }
                 }
             }
         }
@@ -3098,19 +3298,40 @@ impl EmbeddedDatabase {
         Ok(())
     }
 
-    /// After a `CREATE TABLE`: a new partition gets the indexes of its
-    /// partitioned table.
-    pub(crate) fn partition_after_create(&self, plan: &LogicalPlan, txn: Option<&storage::Transaction>) -> Result<()> {
-        let LogicalPlan::CreateTable { name, .. } = plan else {
+    /// After a `CREATE TABLE`: a new partition gets the indexes and row triggers
+    /// of its partitioned table; a MySQL-style inline partitioned table materializes
+    /// its declared child partitions (and subpartitions) atomically.
+    pub(crate) fn partition_after_create(
+        &self,
+        plan: &LogicalPlan,
+        txn: Option<&storage::Transaction>,
+        original_sql: Option<&str>,
+    ) -> Result<()> {
+        let LogicalPlan::CreateTable {
+            name, if_not_exists, ..
+        } = plan
+        else {
             return Ok(());
         };
-        match catalog::parent_of(&self.storage, name)? {
-            Some(parent) => storage::ddl_journal::run_atomic_ddl(&self.storage, || {
+        if let Some(parent) = catalog::parent_of(&self.storage, name)? {
+            storage::ddl_journal::run_atomic_ddl(&self.storage, || {
                 self.partition_inherit_indexes(&parent, name, txn)?;
                 self.inherit_row_triggers_to_partition(&parent, name)
-            }),
-            None => Ok(()),
+            })?;
         }
+        if let Some(sql_text) = original_sql {
+            if let Some(Ok(clause)) = extract_partition_by(sql_text) {
+                if let Some(inline) = &clause.mysql_inline {
+                    let already_materialized = *if_not_exists
+                        && catalog::partitioned_table(&self.storage, name)?
+                            .is_some_and(|pt| !pt.partitions.is_empty());
+                    if !already_materialized {
+                        self.partition_materialize_mysql_inline(name, inline)?;
+                    }
+                }
+            }
+        }
+        Ok(())
     }
 
     /// A schema change aimed at a partitioned table or at a partition:
@@ -3198,7 +3419,12 @@ impl EmbeddedDatabase {
                     old_column_name: column_name,
                     ..
                 } => {
-                    if table.key.columns.iter().any(|k| k.eq_ignore_ascii_case(column_name)) {
+                    if table
+                        .key
+                        .referenced_columns()
+                        .iter()
+                        .any(|k| k.eq_ignore_ascii_case(column_name))
+                    {
                         return Err(partition::unsupported(format!(
                             "dropping or renaming partition key column \"{column_name}\" of \"{}\"",
                             display_name(target)
@@ -3206,9 +3432,19 @@ impl EmbeddedDatabase {
                     }
                 }
                 LogicalPlan::AlterTableAddUnique { columns, .. } => {
+                    if !table.is_all_plain_cols {
+                        return Err(partition::unsupported(
+                            "UNIQUE constraint on a table partitioned by an expression",
+                        ));
+                    }
                     Self::partition_refuse_unique_without_key(&table.key.columns, columns, "UNIQUE")?;
                 }
                 LogicalPlan::AlterTableAddPrimaryKey { columns, .. } => {
+                    if !table.is_all_plain_cols {
+                        return Err(partition::unsupported(
+                            "PRIMARY KEY constraint on a table partitioned by an expression",
+                        ));
+                    }
                     Self::partition_refuse_unique_without_key(&table.key.columns, columns, "PRIMARY KEY")?;
                 }
                 LogicalPlan::AlterTableAddForeignKey {

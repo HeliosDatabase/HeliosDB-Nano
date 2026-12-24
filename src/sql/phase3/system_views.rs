@@ -4974,13 +4974,24 @@ impl SystemViewRegistry {
                 continue;
             };
             let schema = storage.catalog().get_table_schema(table)?;
-            let attrs: Vec<String> = record
-                .key
-                .columns
+            let elems = record.key.effective_elems();
+            let attrs: Vec<String> = elems
                 .iter()
-                .filter_map(|c| schema.columns.iter().position(|s| s.name == *c))
-                .map(|i| (i + 1).to_string())
+                .map(|elem| match &elem.column {
+                    Some(c) => schema
+                        .columns
+                        .iter()
+                        .position(|s| s.name.eq_ignore_ascii_case(c))
+                        .map_or_else(|| "0".to_string(), |i| (i + 1).to_string()),
+                    None => "0".to_string(),
+                })
                 .collect();
+            let exprs: Vec<String> = elems.iter().filter_map(|e| e.expr_sql.clone()).collect();
+            let partexprs = if exprs.is_empty() {
+                Value::Null
+            } else {
+                Value::String(exprs.join(", "))
+            };
             let default_oid = crate::storage::partition_catalog::partitioned_table(storage, table)?
                 .and_then(|t| {
                     t.partitions
@@ -4993,10 +5004,10 @@ impl SystemViewRegistry {
             rows.push(Tuple::new(vec![
                 Value::Int4(table_oid),
                 Value::String(record.key.strategy.pg_char().to_string()),
-                Value::Int2(i16::try_from(record.key.columns.len()).unwrap_or(i16::MAX)),
+                Value::Int2(i16::try_from(elems.len()).unwrap_or(i16::MAX)),
                 Value::Int4(default_oid),
                 Value::String(attrs.join(" ")),
-                Value::Null,
+                partexprs,
             ]));
         }
         Ok(rows)

@@ -487,6 +487,14 @@ pub static PARAMS: &[ParamDef] = &[
         None,
     ),
     p(
+        "partition_hash_mode",
+        "Query Tuning / Other",
+        "Sets hash function for new HASH-partitioned tables ('helios_v1' or 'postgres').",
+        User,
+        "enum",
+        None,
+    ),
+    p(
         "plpgsql.trace",
         "Developer Options",
         "Traces PL/pgSQL and trigger execution ('off', 'calls', or 'all').",
@@ -1070,6 +1078,13 @@ pub fn row_security_enabled() -> bool {
     crate::session_guc_tls("row_security")
         .and_then(|value| value.as_bool())
         .unwrap_or(true)
+}
+
+/// Active hash mode for newly created HASH-partitioned tables (default `HeliosV1`).
+pub fn partition_hash_mode() -> crate::sql::partition::PartitionHashMode {
+    crate::session_guc_tls("partition_hash_mode")
+        .and_then(|value| crate::sql::partition::PartitionHashMode::parse(&value.as_string()))
+        .unwrap_or(crate::sql::partition::PartitionHashMode::HeliosV1)
 }
 
 /// Are routine bodies checked at `CREATE FUNCTION` / `CREATE PROCEDURE` for

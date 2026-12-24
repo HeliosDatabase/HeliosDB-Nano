@@ -222,6 +222,7 @@ pub const REGISTERED_PARAMETERS: &[&str] = &[
     "mv_max_cpu_percent",
     "null_ordering",
     "optimizer",
+    "partition_hash_mode",
     "plpgsql.trace",
     "query_timeout",
     "row_security",
@@ -407,6 +408,10 @@ impl SessionSettings {
         settings.insert(
             "null_ordering".to_string(),
             SettingValue::String("postgres".to_string()),
+        );
+        settings.insert(
+            "partition_hash_mode".to_string(),
+            SettingValue::String("helios_v1".to_string()),
         );
         settings.insert("sql_dialect".to_string(), SettingValue::String("polyglot".to_string()));
         settings.insert("hdb.allow_foreign_slots".to_string(), SettingValue::Boolean(false));
@@ -608,6 +613,28 @@ impl SessionSettings {
                     return Err(Error::query_execution(format!(
                         "invalid value for parameter \"null_ordering\": \"{raw}\" (expected 'postgres' or 'legacy')"
                     )));
+                }
+            }
+            "partition_hash_mode" => {
+                let raw = match value {
+                    SettingValue::String(s) => s.as_str(),
+                    other => {
+                        return Err(Error::sql_state(
+                            "22023",
+                            format!(
+                                "invalid value for parameter \"partition_hash_mode\": \"{}\" (expected 'helios_v1' or 'postgres')",
+                                other.as_string()
+                            ),
+                        ));
+                    }
+                };
+                if crate::sql::partition::PartitionHashMode::parse(raw).is_none() {
+                    return Err(Error::sql_state(
+                        "22023",
+                        format!(
+                            "invalid value for parameter \"partition_hash_mode\": \"{raw}\" (expected 'helios_v1' or 'postgres')"
+                        ),
+                    ));
                 }
             }
             "sql_dialect" => {

@@ -55,19 +55,39 @@ use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
 
 use super::{DdlBatch, StorageEngine};
-use crate::sql::partition::{parse_bound, PartitionBound, PartitionKey};
+use crate::sql::collation::CollationSpec;
+use crate::sql::logical_plan::LogicalExpr;
+use crate::sql::partition::{parse_bound, route_with, PartitionBound, PartitionHashMode, PartitionKey, PartitionStrategy};
 use crate::{DataType, Error, Result};
 
-const RECORD_VERSION: u8 = 1;
+const RECORD_VERSION_V1: u8 = 1;
+const RECORD_VERSION_V2: u8 = 2;
+
+/// Legacy V1 on-disk partition key (preserved for backward decoding).
+#[derive(Debug, Clone, Deserialize)]
+struct PartitionKeyV1 {
+    strategy: PartitionStrategy,
+    columns: Vec<String>,
+}
+
+/// Legacy V1 on-disk key record (decodes as `HeliosV1`, plain columns).
+#[derive(Debug, Clone, Deserialize)]
+struct PartitionKeyRecordV1 {
+    key: PartitionKeyV1,
+    unrouted_rows: bool,
+}
 
 /// The durable description of a partitioned table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartitionKeyRecord {
-    /// Strategy and key columns.
+    /// Strategy, plain/expression elements, collations, and opclasses.
     pub key: PartitionKey,
     /// The table holds rows of its own that were stored before it was
     /// partitioned and have not been moved into partitions yet.
     pub unrouted_rows: bool,
+    /// Hash algorithm for `HASH` partitions (V1 records always decode as `HeliosV1`).
+    #[serde(default)]
+    pub hash_mode: PartitionHashMode,
 }
 
 /// One partition of a partitioned table.
@@ -88,12 +108,20 @@ pub struct Partition {
 pub struct PartitionedTable {
     /// Catalog key of the table.
     pub name: String,
-    /// Strategy and key columns.
+    /// Strategy and key elements.
     pub key: PartitionKey,
-    /// Data type of each key column.
+    /// Hash algorithm persisted with this table (`HeliosV1` or `Postgres`).
+    pub hash_mode: PartitionHashMode,
+    /// True when every key element is a plain column (bypasses `Evaluator`).
+    pub is_all_plain_cols: bool,
+    /// Decoded `LogicalExpr` per element (`None` for plain columns).
+    pub key_exprs: Vec<Option<LogicalExpr>>,
+    /// Resolved collation spec per element (`None` = default byte-order).
+    pub key_collations: Vec<Option<CollationSpec>>,
+    /// Data type of each key element.
     pub key_types: Vec<DataType>,
-    /// Position of each key column in the table's schema.
-    pub key_indices: Vec<usize>,
+    /// Position of each plain key column in the table's schema (`None` for expression slots).
+    pub key_indices: Vec<Option<usize>>,
     /// The table still holds rows of its own (see [`PartitionKeyRecord`]).
     pub unrouted_rows: bool,
     /// Its partitions, in the order they were added.
@@ -110,7 +138,13 @@ impl PartitionedTable {
     /// If the matching partition is `detach_pending`, returns `None` so writes
     /// fail with 23514 instead of entering the pending partition or `DEFAULT`.
     pub fn route_active_write(&self, key: &[crate::sql::partition::KeyDatum]) -> Option<usize> {
-        let idx = crate::sql::partition::route(self.partitions.iter().map(|p| &p.bound), key)?;
+        let idx = route_with(
+            self.partitions.iter().map(|p| &p.bound),
+            key,
+            &self.key_types,
+            self.hash_mode,
+            &self.key_collations,
+        )?;
         if self.partitions.get(idx).is_some_and(|p| p.detach_pending) {
             return None;
         }
@@ -151,20 +185,52 @@ fn detach_pending_key(child: &str) -> Vec<u8> {
 }
 
 fn encode<T: Serialize>(value: &T, what: &str) -> Result<Vec<u8>> {
-    let mut out = vec![RECORD_VERSION];
+    let mut out = vec![RECORD_VERSION_V1];
     out.extend(bincode::serialize(value).map_err(|e| Error::storage(format!("partition {what} record: {e}")))?);
+    Ok(out)
+}
+
+fn encode_key_record(record: &PartitionKeyRecord) -> Result<Vec<u8>> {
+    let mut out = vec![RECORD_VERSION_V2];
+    out.extend(bincode::serialize(record).map_err(|e| Error::storage(format!("partition key record: {e}")))?);
     Ok(out)
 }
 
 fn decode<T: for<'de> Deserialize<'de>>(bytes: &[u8], what: &str, table: &str) -> Result<T> {
     match bytes.split_first() {
-        Some((&RECORD_VERSION, body)) => bincode::deserialize(body)
+        Some((&RECORD_VERSION_V1, body)) => bincode::deserialize(body)
             .map_err(|e| Error::storage(format!("partition {what} record of \"{table}\" does not decode: {e}"))),
         Some((version, _)) => Err(Error::storage(format!(
             "partition {what} record of \"{table}\" has version {version}, which this build does not read"
         ))),
         None => Err(Error::storage(format!(
             "partition {what} record of \"{table}\" is empty"
+        ))),
+    }
+}
+
+fn decode_key_record(bytes: &[u8], table: &str) -> Result<PartitionKeyRecord> {
+    match bytes.split_first() {
+        Some((&RECORD_VERSION_V1, body)) => {
+            let v1: PartitionKeyRecordV1 = bincode::deserialize(body)
+                .map_err(|e| Error::storage(format!("partition key v1 record of \"{table}\" does not decode: {e}")))?;
+            Ok(PartitionKeyRecord {
+                key: PartitionKey {
+                    strategy: v1.key.strategy,
+                    columns: v1.key.columns,
+                    elems: Vec::new(),
+                },
+                unrouted_rows: v1.unrouted_rows,
+                hash_mode: PartitionHashMode::HeliosV1,
+            })
+        }
+        Some((&RECORD_VERSION_V2, body)) => bincode::deserialize(body)
+            .map_err(|e| Error::storage(format!("partition key v2 record of \"{table}\" does not decode: {e}"))),
+        Some((version, _)) => Err(Error::storage(format!(
+            "partition key record of \"{table}\" has version {version}, which this build does not read"
+        ))),
+        None => Err(Error::storage(format!(
+            "partition key record of \"{table}\" is empty"
         ))),
     }
 }
@@ -243,6 +309,9 @@ fn store<T>(
 /// The partitioned table stored under `name`, or `None` when `name` is not a
 /// partitioned table.
 pub fn partitioned_table(engine: &StorageEngine, name: &str) -> Result<Option<Arc<PartitionedTable>>> {
+    if !engine.has_partitions() && crate::storage::ddl_journal::current().is_none() {
+        return Ok(None);
+    }
     if let Some(hit) = cached(engine, name, |c| &c.tables) {
         return Ok(hit);
     }
@@ -254,6 +323,9 @@ pub fn partitioned_table(engine: &StorageEngine, name: &str) -> Result<Option<Ar
 
 /// The partitioned table `child` is a partition of (with a bound), or `None`.
 pub fn parent_of(engine: &StorageEngine, child: &str) -> Result<Option<String>> {
+    if !engine.has_partitions() && crate::storage::ddl_journal::current().is_none() {
+        return Ok(None);
+    }
     if let Some(hit) = cached(engine, child, |c| &c.parents) {
         return Ok(hit);
     }
@@ -277,8 +349,11 @@ fn load_parent(engine: &StorageEngine, child: &str) -> Result<Option<String>> {
 
 /// The key record of `name`, read from the store.
 pub fn key_record(engine: &StorageEngine, name: &str) -> Result<Option<PartitionKeyRecord>> {
+    if !engine.has_partitions() && crate::storage::ddl_journal::current().is_none() {
+        return Ok(None);
+    }
     match engine.get(&key_record_key(name))? {
-        Some(bytes) => decode(&bytes, "key", name).map(Some),
+        Some(bytes) => decode_key_record(&bytes, name).map(Some),
         None => Ok(None),
     }
 }
@@ -304,26 +379,55 @@ fn load_partitioned_table(engine: &StorageEngine, name: &str) -> Result<Option<P
         return Ok(None);
     };
     let schema = engine.catalog().get_table_schema(name)?;
-    let mut key_types = Vec::with_capacity(record.key.columns.len());
-    let mut key_indices = Vec::with_capacity(record.key.columns.len());
-    for column in &record.key.columns {
-        let (index, col) = schema
-            .columns
-            .iter()
-            .enumerate()
-            .find(|(_, c)| c.name.eq_ignore_ascii_case(column))
-            .ok_or_else(|| {
+    let elems = record.key.effective_elems();
+    let is_all_plain_cols = record.key.is_all_plain_cols();
+    let mut key_types = Vec::with_capacity(elems.len());
+    let mut key_indices = Vec::with_capacity(elems.len());
+    let mut key_exprs = Vec::with_capacity(elems.len());
+    let mut key_collations = Vec::with_capacity(elems.len());
+    for elem in &elems {
+        let coll = if elem.is_pattern_binary_opclass() {
+            Some(CollationSpec::default())
+        } else if let Some(coll_name) = &elem.collation {
+            Some(crate::sql::collation::resolve_collation_spec(coll_name)?)
+        } else {
+            None
+        };
+        key_collations.push(coll);
+        if let Some(column) = &elem.column {
+            let (index, col) = schema
+                .columns
+                .iter()
+                .enumerate()
+                .find(|(_, c)| c.name.eq_ignore_ascii_case(column))
+                .ok_or_else(|| {
+                    Error::storage(format!(
+                        "partition key column \"{column}\" of \"{name}\" is not a column of the table"
+                    ))
+                })?;
+            key_types.push(col.data_type.clone());
+            key_indices.push(Some(index));
+            key_exprs.push(None);
+        } else {
+            let json = elem.expr_json.as_deref().ok_or_else(|| {
                 Error::storage(format!(
-                    "partition key column \"{column}\" of \"{name}\" is not a column of the table"
+                    "partition key expression of \"{name}\" is missing serialized AST"
                 ))
             })?;
-        key_types.push(col.data_type.clone());
-        key_indices.push(index);
+            let expr: LogicalExpr = serde_json::from_str(json).map_err(|e| {
+                Error::storage(format!(
+                    "partition key expression of \"{name}\" does not decode: {e}"
+                ))
+            })?;
+            use crate::sql::type_inference::TypeInference;
+            let ty = expr.infer_type(&schema)?;
+            key_types.push(ty);
+            key_indices.push(None);
+            key_exprs.push(Some(expr));
+        }
     }
     let mut partitions = Vec::new();
     for child in child_list(engine, name)? {
-        // A child linked by an older release has no bound: it is not a partition
-        // of this table for routing or reads.
         let Some(text) = bound_text(engine, &child)? else {
             continue;
         };
@@ -339,6 +443,10 @@ fn load_partitioned_table(engine: &StorageEngine, name: &str) -> Result<Option<P
     Ok(Some(PartitionedTable {
         name: name.to_string(),
         key: record.key,
+        hash_mode: record.hash_mode,
+        is_all_plain_cols,
+        key_exprs,
+        key_collations,
         key_types,
         key_indices,
         unrouted_rows: record.unrouted_rows,
@@ -348,7 +456,7 @@ fn load_partitioned_table(engine: &StorageEngine, name: &str) -> Result<Option<P
 
 /// Stage the key record of a partitioned table.
 pub fn stage_key_record(parent: &str, record: &PartitionKeyRecord, ddl: &mut DdlBatch<'_>) -> Result<()> {
-    ddl.put(key_record_key(parent), &encode(record, "key")?)?;
+    ddl.put(key_record_key(parent), &encode_key_record(record)?)?;
     publish_on_commit(ddl);
     Ok(())
 }
@@ -608,6 +716,7 @@ pub fn stage_detach_pending_clear(child: &str, ddl: &mut DdlBatch<'_>) {
 
 fn publish_on_commit(ddl: &mut DdlBatch<'_>) {
     ddl.on_commit_engine(|engine| {
+        engine.mark_has_partitions();
         engine.bump_schema_generation();
         forget(engine);
     });
@@ -662,6 +771,7 @@ pub fn leaves_visible(engine: &StorageEngine, name: &str, reader_snapshot_ts: Op
     Ok(out)
 }
 
+#[allow(clippy::option_option)]
 fn collect_leaves(
     engine: &StorageEngine,
     name: &str,
@@ -699,16 +809,16 @@ fn collect_leaves(
 /// parent's parent, …) plus those of `parent_key`, deduplicated: what the bound
 /// constraint of a partition of `parent` has to see.
 pub fn ancestor_key_columns(engine: &StorageEngine, parent: &str, parent_key: &PartitionKey) -> Result<Vec<String>> {
-    let mut columns: Vec<String> = parent_key.columns.clone();
+    let mut columns: Vec<String> = parent_key.referenced_columns();
     let mut current = parent.to_string();
     for _ in 0..64 {
         let Some(above) = parent_of(engine, &current)? else {
             break;
         };
         if let Some(table) = partitioned_table(engine, &above)? {
-            for column in &table.key.columns {
-                if !columns.iter().any(|c| c.eq_ignore_ascii_case(column)) {
-                    columns.push(column.clone());
+            for column in table.key.referenced_columns() {
+                if !columns.iter().any(|c| c.eq_ignore_ascii_case(&column)) {
+                    columns.push(column);
                 }
             }
         }

@@ -1201,8 +1201,10 @@ impl DatabaseRestoreInterface for EmbeddedDatabase {
                     key: PartitionKey {
                         strategy,
                         columns: partition.key_columns.clone(),
+                        elems: Vec::new(),
                     },
                     unrouted_rows: partition.unrouted_rows,
+                    hash_mode: crate::sql::partition::PartitionHashMode::HeliosV1,
                 };
                 records::stage_key_record(&partition.table, &record, &mut ddl)?;
             }

@@ -19,17 +19,31 @@ fn code(db: &EmbeddedDatabase, sql: &str) -> (u16, &'static str) {
 }
 
 #[test]
-fn a_mysql_style_partition_list_is_refused_as_not_supported() {
+fn a_mysql_style_partition_list_creates_partitions_and_routes() {
     let db = EmbeddedDatabase::new_in_memory().unwrap();
-    for sql in [
-        "CREATE TABLE my (d INT) PARTITION BY RANGE (d) (PARTITION p0 VALUES LESS THAN (10), PARTITION p1 VALUES \
-         LESS THAN MAXVALUE)",
-        "CREATE TABLE my (d INT) PARTITION BY HASH (d) PARTITIONS 4",
-        "CREATE TABLE my (d INT) PARTITION BY LIST (d) (PARTITION p0 VALUES IN (1, 2))",
+    for (sql, tbl, ins, check) in [
+        (
+            "CREATE TABLE my_r (d INT) PARTITION BY RANGE (d) (PARTITION my_r_p0 VALUES LESS THAN (10), PARTITION my_r_p1 VALUES LESS THAN MAXVALUE)",
+            "my_r",
+            "INSERT INTO my_r VALUES (5), (20)",
+            "SELECT d FROM my_r_p0",
+        ),
+        (
+            "CREATE TABLE my_h (d INT) PARTITION BY HASH (d) PARTITIONS 4",
+            "my_h",
+            "INSERT INTO my_h VALUES (1), (2), (3), (4)",
+            "SELECT d FROM my_h",
+        ),
+        (
+            "CREATE TABLE my_l (d INT) PARTITION BY LIST (d) (PARTITION my_l_p0 VALUES IN (1, 2))",
+            "my_l",
+            "INSERT INTO my_l VALUES (1), (2)",
+            "SELECT d FROM my_l_p0",
+        ),
     ] {
-        assert_eq!(code(&db, sql), (1235, "0A000"), "{sql}");
-        // nothing was created
-        assert!(db.query("SELECT * FROM my", &[]).is_err(), "{sql}");
+        db.execute(&translate(sql)).expect(sql);
+        db.execute(&translate(ins)).expect(ins);
+        assert!(!db.query(&translate(check), &[]).unwrap().is_empty(), "{tbl}: {check}");
     }
 }
 

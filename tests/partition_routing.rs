@@ -442,11 +442,10 @@ fn what_is_refused_on_a_partitioned_table_is_refused_out_loud() {
     for sql in [
         // (CREATE INDEX on a partitioned table was refused here; it now indexes
         // every partition: tests/partition_indexes.rs; foreign keys on and
-        // referencing partitioned tables are now supported:
-        // tests/partition_foreign_keys.rs)
+        // referencing partitioned tables: tests/partition_foreign_keys.rs;
+        // expression keys: tests/partition_expr_collation_keys.rs; MySQL inline
+        // partitions: tests/partition_mysql_inline.rs)
         "CREATE UNIQUE INDEX m_v ON m (v)",
-        "CREATE TABLE e (a INT) PARTITION BY RANGE ((a + 1))",
-        "CREATE TABLE my (d INT) PARTITION BY RANGE (d) (PARTITION p0 VALUES LESS THAN (10))",
         "ALTER TABLE m DROP COLUMN id",
         "ALTER TABLE m_1 ADD COLUMN extra INT",
     ] {
@@ -454,13 +453,6 @@ fn what_is_refused_on_a_partitioned_table_is_refused_out_loud() {
         assert!(
             err.contains("partitioning feature not supported") || err.contains("partitioning wrong object"),
             "{sql}: {err}"
-        );
-    }
-    // the statements above left nothing behind
-    for table in ["e", "my"] {
-        assert!(
-            db.query(&format!("SELECT * FROM {table}"), &[]).is_err(),
-            "{table} exists"
         );
     }
 }

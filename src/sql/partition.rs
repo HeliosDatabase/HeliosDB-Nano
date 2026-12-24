@@ -147,19 +147,232 @@ impl PartitionStrategy {
     }
 }
 
+/// Hash algorithm stored on a HASH-partitioned table.
+///
+/// Existing `RECORD_VERSION = 1` tables always decode as [`HeliosV1`]
+/// (XXH64 seed 0), preserving backward compatibility without re-hashing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum PartitionHashMode {
+    /// Legacy `partition_hash_v1` (XXH64 seed 0 over canonical key encoding).
+    #[default]
+    HeliosV1,
+    /// PostgreSQL 18 Jenkins lookup3 extended hashes + `hash_combine64`.
+    Postgres,
+}
+
+impl PartitionHashMode {
+    /// Parse `"helios_v1"` or `"postgres"` (case-insensitive).
+    pub fn parse(raw: &str) -> Option<Self> {
+        if raw.eq_ignore_ascii_case("helios_v1") || raw.eq_ignore_ascii_case("helios") {
+            Some(Self::HeliosV1)
+        } else if raw.eq_ignore_ascii_case("postgres") || raw.eq_ignore_ascii_case("pg") {
+            Some(Self::Postgres)
+        } else {
+            None
+        }
+    }
+
+    /// Canonical GUC string representation.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::HeliosV1 => "helios_v1",
+            Self::Postgres => "postgres",
+        }
+    }
+}
+
+/// One element of a partition key (plain column or immutable expression),
+/// with optional explicit collation and operator class.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartitionKeyElem {
+    /// Plain column name (catalog spelling), or `None` for an expression key.
+    pub column: Option<String>,
+    /// Canonical SQL text for an expression key, or `None` for a plain column.
+    pub expr_sql: Option<String>,
+    /// Serialized `LogicalExpr` JSON for an expression key.
+    pub expr_json: Option<String>,
+    /// Optional explicit collation name (e.g. `"C"`, `"en-u-ks-level2"`).
+    pub collation: Option<String>,
+    /// Optional operator class name (e.g. `"text_pattern_ops"`).
+    pub opclass: Option<String>,
+}
+
+impl PartitionKeyElem {
+    /// Plain column element without explicit collation or opclass.
+    pub fn plain(column: impl Into<String>) -> Self {
+        Self {
+            column: Some(column.into()),
+            expr_sql: None,
+            expr_json: None,
+            collation: None,
+            opclass: None,
+        }
+    }
+
+    /// True if this element is a plain column (no expression).
+    pub fn is_plain(&self) -> bool {
+        self.column.is_some() && self.expr_json.is_none()
+    }
+
+    /// True if this element requests binary byte-order comparison via collation or opclass.
+    pub fn is_pattern_binary_opclass(&self) -> bool {
+        self.opclass.as_deref().is_some_and(|op| {
+            op.eq_ignore_ascii_case("text_pattern_ops")
+                || op.eq_ignore_ascii_case("varchar_pattern_ops")
+                || op.eq_ignore_ascii_case("bpchar_pattern_ops")
+        })
+    }
+
+    fn definition_item(&self) -> String {
+        let mut s = if let Some(col) = &self.column {
+            col.clone()
+        } else {
+            self.expr_sql.clone().unwrap_or_default()
+        };
+        if let Some(coll) = &self.collation {
+            s.push_str(&format!(" COLLATE \"{}\"", coll.replace('"', "\"\"")));
+        }
+        if let Some(op) = &self.opclass {
+            s.push(' ');
+            s.push_str(op);
+        }
+        s
+    }
+}
+
 /// The partition key of a partitioned table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartitionKey {
     /// RANGE, LIST or HASH.
     pub strategy: PartitionStrategy,
-    /// Key column names, in key order, as the catalog stores them.
+    /// Key column names in key order (for plain-column keys / legacy callers;
+    /// expression slots store empty strings here while `elems` holds the full spec).
     pub columns: Vec<String>,
+    /// Detailed per-element metadata (expressions, collations, opclasses).
+    /// Empty for V1 keys; use [`Self::effective_elems`] when reading.
+    #[serde(default)]
+    pub elems: Vec<PartitionKeyElem>,
 }
 
 impl PartitionKey {
+    /// Number of key elements.
+    pub fn len(&self) -> usize {
+        if self.elems.is_empty() {
+            self.columns.len()
+        } else {
+            self.elems.len()
+        }
+    }
+
+    /// True when the key has zero elements.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// True when every key element is a plain column (no expressions).
+    pub fn is_all_plain_cols(&self) -> bool {
+        self.elems.is_empty() || self.elems.iter().all(PartitionKeyElem::is_plain)
+    }
+
+    /// All column names referenced by plain columns or expression elements (deduplicated, order-preserved).
+    pub fn referenced_columns(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        let mut push_unique = |name: &str| {
+            if !name.is_empty() && !out.iter().any(|c: &String| c.eq_ignore_ascii_case(name)) {
+                out.push(name.to_string());
+            }
+        };
+        if self.elems.is_empty() {
+            for col in &self.columns {
+                push_unique(col);
+            }
+        } else {
+            for elem in &self.elems {
+                if let Some(col) = &elem.column {
+                    push_unique(col);
+                } else if let Some(json) = &elem.expr_json {
+                    if let Ok(expr) = serde_json::from_str::<LogicalExpr>(json) {
+                        let mut cols = Vec::new();
+                        collect_expr_columns(&expr, &mut cols);
+                        for col in cols {
+                            push_unique(&col);
+                        }
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    /// Key elements, synthesizing plain-column entries when `elems` is empty (V1 keys).
+    pub fn effective_elems(&self) -> Vec<PartitionKeyElem> {
+        if self.elems.is_empty() {
+            self.columns.iter().cloned().map(PartitionKeyElem::plain).collect()
+        } else {
+            self.elems.clone()
+        }
+    }
+
     /// `RANGE (a, b)`: what `pg_get_partkeydef` answers.
     pub fn definition(&self) -> String {
-        format!("{} ({})", self.strategy.keyword(), self.columns.join(", "))
+        if self.elems.is_empty() {
+            format!("{} ({})", self.strategy.keyword(), self.columns.join(", "))
+        } else {
+            let items: Vec<String> = self.elems.iter().map(PartitionKeyElem::definition_item).collect();
+            format!("{} ({})", self.strategy.keyword(), items.join(", "))
+        }
+    }
+}
+
+fn collect_expr_columns(expr: &LogicalExpr, out: &mut Vec<String>) {
+    match expr {
+        LogicalExpr::Column { name, .. } => {
+            if !out.iter().any(|c| c.eq_ignore_ascii_case(name)) {
+                out.push(name.clone());
+            }
+        }
+        LogicalExpr::BinaryExpr { left, right, .. } => {
+            collect_expr_columns(left, out);
+            collect_expr_columns(right, out);
+        }
+        LogicalExpr::UnaryExpr { expr: inner, .. }
+        | LogicalExpr::Cast { expr: inner, .. }
+        | LogicalExpr::IsNull { expr: inner, .. } => collect_expr_columns(inner, out),
+        LogicalExpr::ScalarFunction { args, .. } => {
+            for a in args {
+                collect_expr_columns(a, out);
+            }
+        }
+        LogicalExpr::Case {
+            expr: operand,
+            when_then,
+            else_result,
+        } => {
+            if let Some(op) = operand {
+                collect_expr_columns(op, out);
+            }
+            for (w, t) in when_then {
+                collect_expr_columns(w, out);
+                collect_expr_columns(t, out);
+            }
+            if let Some(e) = else_result {
+                collect_expr_columns(e, out);
+            }
+        }
+        LogicalExpr::InList { expr: inner, list, .. } => {
+            collect_expr_columns(inner, out);
+            for i in list {
+                collect_expr_columns(i, out);
+            }
+        }
+        LogicalExpr::Between {
+            expr: inner, low, high, ..
+        } => {
+            collect_expr_columns(inner, out);
+            collect_expr_columns(low, out);
+            collect_expr_columns(high, out);
+        }
+        _ => {}
     }
 }
 
@@ -213,12 +426,20 @@ impl KeyDatum {
     /// are typed against the column); the variant rank only makes the order
     /// total. NULL sorts first.
     pub fn total_cmp(&self, other: &KeyDatum) -> Ordering {
+        self.total_cmp_with(other, None)
+    }
+
+    /// Total order honoring an optional collation spec for text values.
+    pub fn total_cmp_with(&self, other: &KeyDatum, coll: Option<&super::collation::CollationSpec>) -> Ordering {
         match (self, other) {
             (KeyDatum::Bool(a), KeyDatum::Bool(b)) => a.cmp(b),
             (KeyDatum::Int(a), KeyDatum::Int(b)) => a.cmp(b),
             (KeyDatum::Float(a), KeyDatum::Float(b)) => a.total_cmp(b),
             (KeyDatum::Numeric(a), KeyDatum::Numeric(b)) => a.cmp(b),
-            (KeyDatum::Text(a), KeyDatum::Text(b)) => a.cmp(b),
+            (KeyDatum::Text(a), KeyDatum::Text(b)) => match coll {
+                Some(spec) if !spec.binary => super::collation::cmp_with_spec(a, b, spec),
+                _ => a.cmp(b),
+            },
             (KeyDatum::Bytes(a), KeyDatum::Bytes(b)) => a.cmp(b),
             (KeyDatum::Date(a), KeyDatum::Date(b)) => a.cmp(b),
             (KeyDatum::Timestamp(a), KeyDatum::Timestamp(b)) => a.cmp(b),
@@ -495,33 +716,57 @@ impl PartitionBound {
     /// Does this bound contain `key`? A DEFAULT bound answers `false`: it holds
     /// what no other bound does, which [`route`] decides.
     pub fn contains(&self, key: &[KeyDatum]) -> bool {
+        self.contains_with(key, &[], PartitionHashMode::HeliosV1, &[])
+    }
+
+    /// Does this bound contain `key`, honoring key types, hash mode, and per-column collations?
+    pub fn contains_with(
+        &self,
+        key: &[KeyDatum],
+        key_types: &[DataType],
+        hash_mode: PartitionHashMode,
+        collations: &[Option<super::collation::CollationSpec>],
+    ) -> bool {
         match self {
             PartitionBound::Range { from, to } => {
                 if key.iter().any(|k| matches!(k, KeyDatum::Null)) {
                     return false;
                 }
-                cmp_key_to_range_end(key, from) != Ordering::Less && cmp_key_to_range_end(key, to) == Ordering::Less
+                cmp_key_to_range_end_with(key, from, collations) != Ordering::Less
+                    && cmp_key_to_range_end_with(key, to, collations) == Ordering::Less
             }
             PartitionBound::List(values) => match key.first() {
-                Some(k) => values.iter().any(|v| v.total_cmp(k) == Ordering::Equal),
+                Some(k) => {
+                    let coll = collations.first().and_then(Option::as_ref);
+                    values.iter().any(|v| v.total_cmp_with(k, coll) == Ordering::Equal)
+                }
                 None => false,
             },
-            PartitionBound::Hash { modulus, remainder } => *modulus > 0 && partition_hash(key) % *modulus == *remainder,
+            PartitionBound::Hash { modulus, remainder } => {
+                *modulus > 0 && partition_hash_with_mode(key, key_types, hash_mode) % *modulus == *remainder
+            }
             PartitionBound::Default => false,
         }
     }
 }
 
 /// Compare a row key with one end of a range, column by column.
-fn cmp_key_to_range_end(key: &[KeyDatum], end: &[RangeDatum]) -> Ordering {
-    for (k, e) in key.iter().zip(end.iter()) {
+fn cmp_key_to_range_end_with(
+    key: &[KeyDatum],
+    end: &[RangeDatum],
+    collations: &[Option<super::collation::CollationSpec>],
+) -> Ordering {
+    for (idx, (k, e)) in key.iter().zip(end.iter()).enumerate() {
         match e {
             RangeDatum::MinValue => return Ordering::Greater,
             RangeDatum::MaxValue => return Ordering::Less,
-            RangeDatum::Value(v) => match k.total_cmp(v) {
-                Ordering::Equal => {}
-                other => return other,
-            },
+            RangeDatum::Value(v) => {
+                let coll = collations.get(idx).and_then(Option::as_ref);
+                match k.total_cmp_with(v, coll) {
+                    Ordering::Equal => {}
+                    other => return other,
+                }
+            }
         }
     }
     Ordering::Equal
@@ -529,7 +774,15 @@ fn cmp_key_to_range_end(key: &[KeyDatum], end: &[RangeDatum]) -> Ordering {
 
 /// Compare two range ends, column by column (`MINVALUE` < value < `MAXVALUE`).
 fn cmp_range_ends(a: &[RangeDatum], b: &[RangeDatum]) -> Ordering {
-    for (x, y) in a.iter().zip(b.iter()) {
+    cmp_range_ends_with(a, b, &[])
+}
+
+fn cmp_range_ends_with(
+    a: &[RangeDatum],
+    b: &[RangeDatum],
+    collations: &[Option<super::collation::CollationSpec>],
+) -> Ordering {
+    for (idx, (x, y)) in a.iter().zip(b.iter()).enumerate() {
         let ord = match (x, y) {
             (RangeDatum::MinValue, RangeDatum::MinValue) | (RangeDatum::MaxValue, RangeDatum::MaxValue) => {
                 // Columns after MINVALUE/MAXVALUE do not matter.
@@ -537,7 +790,10 @@ fn cmp_range_ends(a: &[RangeDatum], b: &[RangeDatum]) -> Ordering {
             }
             (RangeDatum::MinValue, _) | (_, RangeDatum::MaxValue) => Ordering::Less,
             (_, RangeDatum::MinValue) | (RangeDatum::MaxValue, _) => Ordering::Greater,
-            (RangeDatum::Value(p), RangeDatum::Value(q)) => p.total_cmp(q),
+            (RangeDatum::Value(p), RangeDatum::Value(q)) => {
+                let coll = collations.get(idx).and_then(Option::as_ref);
+                p.total_cmp_with(q, coll)
+            }
         };
         if ord != Ordering::Equal {
             return ord;
@@ -724,20 +980,272 @@ pub fn partition_hash(values: &[KeyDatum]) -> u64 {
 }
 
 // ---------------------------------------------------------------------------
+// PostgreSQL 18 Jenkins lookup3 extended hash & hash_combine64 (Gap L)
+// ---------------------------------------------------------------------------
+
+/// PostgreSQL `HASH_PARTITION_SEED` (`partbounds.c`).
+pub const PG_HASH_PARTITION_SEED: u64 = 0x7A5B_2236_7996_DCFD;
+/// PostgreSQL `hash_combine64` magic constant (`src/include/common/hashfn.h`).
+const PG_HASH_COMBINE64_MAGIC: u64 = 0x49a0_f4dd_15e5_a8e3;
+/// `DATE '2000-01-01'` in `chrono::Datelike::num_days_from_ce()`.
+const PG_EPOCH_CE_DAYS: i32 = 730_120;
+/// `TIMESTAMP '2000-01-01 00:00:00'` in Unix microseconds.
+const PG_EPOCH_UNIX_MICROS: i64 = 946_684_800_000_000;
+
+#[inline]
+fn pg_mix(a: &mut u32, b: &mut u32, c: &mut u32) {
+    *a = a.wrapping_sub(*c);
+    *a ^= c.rotate_left(4);
+    *c = c.wrapping_add(*b);
+    *b = b.wrapping_sub(*a);
+    *b ^= a.rotate_left(6);
+    *a = a.wrapping_add(*c);
+    *c = c.wrapping_sub(*b);
+    *c ^= b.rotate_left(8);
+    *b = b.wrapping_add(*a);
+    *a = a.wrapping_sub(*c);
+    *a ^= c.rotate_left(16);
+    *c = c.wrapping_add(*b);
+    *b = b.wrapping_sub(*a);
+    *b ^= a.rotate_left(19);
+    *a = a.wrapping_add(*c);
+    *c = c.wrapping_sub(*b);
+    *c ^= b.rotate_left(4);
+    *b = b.wrapping_add(*a);
+}
+
+#[inline]
+fn pg_final(a: &mut u32, b: &mut u32, c: &mut u32) {
+    *c ^= *b;
+    *c = c.wrapping_sub(b.rotate_left(14));
+    *a ^= *c;
+    *a = a.wrapping_sub(c.rotate_left(11));
+    *b ^= *a;
+    *b = b.wrapping_sub(a.rotate_left(25));
+    *c ^= *b;
+    *c = c.wrapping_sub(b.rotate_left(16));
+    *a ^= *c;
+    *a = a.wrapping_sub(c.rotate_left(4));
+    *b ^= *a;
+    *b = b.wrapping_sub(a.rotate_left(14));
+    *c ^= *b;
+    *c = c.wrapping_sub(b.rotate_left(24));
+}
+
+/// PostgreSQL `hash_uint32_extended`.
+pub fn pg_hash_uint32_extended(k: u32, seed: u64) -> u64 {
+    let init = 0x9e37_79b9u32.wrapping_add(4).wrapping_add(3_923_095);
+    let (mut a, mut b, mut c) = (init, init, init);
+    if seed != 0 {
+        a = a.wrapping_add((seed >> 32) as u32);
+        b = b.wrapping_add(seed as u32);
+        pg_mix(&mut a, &mut b, &mut c);
+    }
+    a = a.wrapping_add(k);
+    pg_final(&mut a, &mut b, &mut c);
+    (u64::from(b) << 32) | u64::from(c)
+}
+
+/// PostgreSQL `hash_bytes_extended` (little-endian Jenkins lookup3).
+pub fn pg_hash_bytes_extended(data: &[u8], seed: u64) -> u64 {
+    let total_len = data.len();
+    let init = 0x9e37_79b9u32
+        .wrapping_add(u32::try_from(total_len).unwrap_or(u32::MAX))
+        .wrapping_add(3_923_095);
+    let (mut a, mut b, mut c) = (init, init, init);
+    if seed != 0 {
+        a = a.wrapping_add((seed >> 32) as u32);
+        b = b.wrapping_add(seed as u32);
+        pg_mix(&mut a, &mut b, &mut c);
+    }
+    let (chunks, rem) = data.as_chunks::<12>();
+    for chunk in chunks {
+        let [b0, b1, b2, b3, b4, b5, b6, b7, b8, b9, b10, b11] = *chunk;
+        a = a.wrapping_add(u32::from_le_bytes([b0, b1, b2, b3]));
+        b = b.wrapping_add(u32::from_le_bytes([b4, b5, b6, b7]));
+        c = c.wrapping_add(u32::from_le_bytes([b8, b9, b10, b11]));
+        pg_mix(&mut a, &mut b, &mut c);
+    }
+    let byte = |idx: usize| u32::from(rem.get(idx).copied().unwrap_or(0));
+    c = c
+        .wrapping_add(byte(10) << 24)
+        .wrapping_add(byte(9) << 16)
+        .wrapping_add(byte(8) << 8);
+    b = b
+        .wrapping_add(byte(7) << 24)
+        .wrapping_add(byte(6) << 16)
+        .wrapping_add(byte(5) << 8)
+        .wrapping_add(byte(4));
+    a = a
+        .wrapping_add(byte(3) << 24)
+        .wrapping_add(byte(2) << 16)
+        .wrapping_add(byte(1) << 8)
+        .wrapping_add(byte(0));
+    pg_final(&mut a, &mut b, &mut c);
+    (u64::from(b) << 32) | u64::from(c)
+}
+
+/// PostgreSQL `hashint8extended`.
+pub fn pg_hash_int64_extended(val: i64, seed: u64) -> u64 {
+    let uv = val as u64;
+    let hi = (uv >> 32) as u32;
+    let lohalf = (uv as u32) ^ if val < 0 { !hi } else { hi };
+    pg_hash_uint32_extended(lohalf, seed)
+}
+
+/// PostgreSQL `hash_numeric_extended` (base-10000 digits LE, weight XOR, sign ignored).
+pub fn pg_hash_numeric_extended(d: &rust_decimal::Decimal, seed: u64) -> u64 {
+    let norm = d.abs().normalize();
+    if norm.is_zero() {
+        return seed.wrapping_sub(1);
+    }
+    let scale = i32::try_from(norm.scale()).unwrap_or(0);
+    let mut digits_str = norm.mantissa().to_string();
+    let mut exp = -scale;
+    let rem = exp.rem_euclid(4);
+    if rem != 0 {
+        for _ in 0..rem {
+            digits_str.push('0');
+        }
+        exp -= rem;
+    }
+    let pad = (4 - (digits_str.len() % 4)) % 4;
+    let mut padded = Vec::with_capacity(pad + digits_str.len());
+    padded.resize(pad, b'0');
+    padded.extend_from_slice(digits_str.as_bytes());
+    let mut nbase: Vec<i16> = Vec::with_capacity(padded.len() / 4);
+    for chunk in padded.as_chunks::<4>().0 {
+        let v = i16::from(chunk[0] - b'0') * 1000
+            + i16::from(chunk[1] - b'0') * 100
+            + i16::from(chunk[2] - b'0') * 10
+            + i16::from(chunk[3] - b'0');
+        nbase.push(v);
+    }
+    let Some(start) = nbase.iter().position(|&x| x != 0) else {
+        return seed.wrapping_sub(1);
+    };
+    let Some(last) = nbase.iter().rposition(|&x| x != 0) else {
+        return seed.wrapping_sub(1);
+    };
+    let weight = (i32::try_from(nbase.len()).unwrap_or(1) - 1) + exp.div_euclid(4) - i32::try_from(start).unwrap_or(0);
+    let trimmed = nbase.get(start..=last).unwrap_or_default();
+    if trimmed.is_empty() {
+        return seed.wrapping_sub(1);
+    }
+    let mut raw = Vec::with_capacity(trimmed.len() * 2);
+    for &digit in trimmed {
+        raw.extend_from_slice(&digit.to_le_bytes());
+    }
+    pg_hash_bytes_extended(&raw, seed) ^ (i64::from(weight) as u64)
+}
+
+/// PostgreSQL `hash_combine64` (`src/include/common/hashfn.h`).
+#[inline]
+pub fn pg_hash_combine64(a: u64, b: u64) -> u64 {
+    a ^ b
+        .wrapping_add(PG_HASH_COMBINE64_MAGIC)
+        .wrapping_add(a << 54)
+        .wrapping_add(a >> 7)
+}
+
+fn pg_hash_datum(datum: &KeyDatum) -> Option<u64> {
+    match datum {
+        KeyDatum::Null => None,
+        KeyDatum::Bool(b) => Some(pg_hash_uint32_extended(u32::from(*b), PG_HASH_PARTITION_SEED)),
+        KeyDatum::Int(i) => Some(pg_hash_int64_extended(*i, PG_HASH_PARTITION_SEED)),
+        KeyDatum::Float(f) => {
+            if *f == 0.0 {
+                Some(PG_HASH_PARTITION_SEED)
+            } else {
+                Some(pg_hash_bytes_extended(&f.to_le_bytes(), PG_HASH_PARTITION_SEED))
+            }
+        }
+        KeyDatum::Numeric(d) => Some(pg_hash_numeric_extended(d, PG_HASH_PARTITION_SEED)),
+        KeyDatum::Text(s) => Some(pg_hash_bytes_extended(s.as_bytes(), PG_HASH_PARTITION_SEED)),
+        KeyDatum::Bytes(b) => Some(pg_hash_bytes_extended(b, PG_HASH_PARTITION_SEED)),
+        KeyDatum::Date(ce_days) => Some(pg_hash_uint32_extended(
+            (ce_days - PG_EPOCH_CE_DAYS) as u32,
+            PG_HASH_PARTITION_SEED,
+        )),
+        KeyDatum::Time(us) => Some(pg_hash_int64_extended(*us, PG_HASH_PARTITION_SEED)),
+        KeyDatum::Timestamp(unix_us) => Some(pg_hash_int64_extended(
+            unix_us - PG_EPOCH_UNIX_MICROS,
+            PG_HASH_PARTITION_SEED,
+        )),
+        KeyDatum::Uuid(u) => Some(pg_hash_bytes_extended(u, PG_HASH_PARTITION_SEED)),
+    }
+}
+
+/// Hash a partition key using the table's persisted [`PartitionHashMode`].
+pub fn partition_hash_with_mode(values: &[KeyDatum], _key_types: &[DataType], mode: PartitionHashMode) -> u64 {
+    match mode {
+        PartitionHashMode::HeliosV1 => partition_hash(values),
+        PartitionHashMode::Postgres => {
+            let mut row_hash = 0u64;
+            for datum in values {
+                if let Some(h) = pg_hash_datum(datum) {
+                    row_hash = pg_hash_combine64(row_hash, h);
+                }
+            }
+            row_hash
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
 // Parsing: PARTITION BY and bounds
 // ---------------------------------------------------------------------------
+
+/// Parsed MySQL subpartition clause (`SUBPARTITION BY HASH|KEY (cols) SUBPARTITIONS N`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MySqlSubpartitionSpec {
+    pub strategy: PartitionStrategy,
+    pub columns: Vec<String>,
+    pub count: usize,
+}
+
+/// One inline partition generated from MySQL-style `PARTITION BY ... (...)` / `PARTITIONS N`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MySqlInlinePartition {
+    /// Explicit partition name, or `None` for auto-named `HASH PARTITIONS N` (`<table>_p{i}`).
+    pub name: Option<String>,
+    /// Canonical PostgreSQL bound clause (`FOR VALUES FROM ... TO ...`, `IN ...`, or `WITH ...`).
+    pub bound_sql: String,
+}
+
+/// Parsed MySQL inline partition specification attached to `PARTITION BY`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MySqlInlineSpec {
+    pub partitions: Vec<MySqlInlinePartition>,
+    pub subpartition: Option<MySqlSubpartitionSpec>,
+}
+
+/// One parsed item inside `PARTITION BY (...)`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedKeyItem {
+    /// Plain column name (quotes removed, unquoted folded), or `None` for an expression key.
+    pub column: Option<String>,
+    /// Raw SQL expression text when `column` is `None`.
+    pub expr_sql: Option<String>,
+    /// Optional explicit `COLLATE <name>`.
+    pub collation: Option<String>,
+    /// Optional trailing operator class name (e.g. `text_pattern_ops`).
+    pub opclass: Option<String>,
+}
 
 /// What `CREATE TABLE … PARTITION BY …` declares, as written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartitionByClause {
     /// RANGE, LIST or HASH.
     pub strategy: PartitionStrategy,
-    /// Key column names as written (quotes removed, unquoted names folded).
+    /// Key column names as written (empty string for expression key slots).
     pub columns: Vec<String>,
-    /// The text after the key's closing parenthesis holds a MySQL-style
-    /// partition list (`(PARTITION p0 VALUES LESS THAN (10), …)`) or
-    /// `PARTITIONS n`.
+    /// Full per-item descriptors (expressions, collations, opclasses).
+    pub items: Vec<ParsedKeyItem>,
+    /// True when a MySQL-style inline partition list or `PARTITIONS n` follows.
     pub mysql_style: bool,
+    /// Parsed MySQL inline partition definitions, when present.
+    pub mysql_inline: Option<MySqlInlineSpec>,
 }
 
 /// Byte offset of the keyword `word` at parenthesis depth 0 of `sql`, at or
@@ -908,6 +1416,255 @@ pub fn partition_by_offset(sql: &str) -> Option<usize> {
     }
 }
 
+fn parse_key_item(raw: &str) -> Result<ParsedKeyItem> {
+    let item = raw.trim();
+    if item.is_empty() {
+        return Err(Error::sql_parse("empty partition key element"));
+    }
+    // Split off trailing `<opclass>` and `COLLATE <name>` at paren depth 0.
+    let mut collation: Option<String> = None;
+    let mut opclass: Option<String> = None;
+    let mut base = item;
+
+    if let Some(coll_pos) = find_top_level_keyword(base, "COLLATE", 0) {
+        let after_coll = base.get(coll_pos + "COLLATE".len()..).unwrap_or_default().trim();
+        let (coll_name, rest) = read_sql_ident_or_quoted(after_coll)
+            .ok_or_else(|| Error::sql_parse(format!("invalid COLLATE name in partition key \"{item}\"")))?;
+        collation = Some(coll_name);
+        let rest = rest.trim();
+        if !rest.is_empty() {
+            if rest.bytes().all(is_ident_byte) {
+                opclass = Some(rest.to_lowercase());
+            } else {
+                return Err(Error::sql_parse(format!(
+                    "unexpected trailing tokens in partition key \"{item}\""
+                )));
+            }
+        }
+        base = base.get(..coll_pos).unwrap_or_default().trim();
+    } else if !base.starts_with('"')
+        && !base.ends_with(')')
+        && base.contains(char::is_whitespace)
+    {
+        // Plain `col opclass` (must have two bare identifier tokens; otherwise treat as expression).
+        let tokens: Vec<&str> = base.split_whitespace().collect();
+        if let [first, second] = tokens.as_slice() {
+            if first.bytes().all(is_ident_byte)
+                && second.bytes().all(is_ident_byte)
+                && !second.eq_ignore_ascii_case("COLLATE")
+            {
+                base = first;
+                opclass = Some(second.to_lowercase());
+            }
+        }
+    } else if let Some(last_close) = base.rfind(')') {
+        let tail = base.get(last_close + 1..).unwrap_or_default().trim();
+        if !tail.is_empty() && tail.bytes().all(is_ident_byte) {
+            opclass = Some(tail.to_lowercase());
+            base = base.get(..=last_close).unwrap_or_default().trim();
+        }
+    }
+
+    // Determine whether `base` is a plain column name or an expression.
+    if let Some(quoted) = base.strip_prefix('"') {
+        if let Some(end) = quoted.find('"') {
+            if quoted.get(end + 1..).is_some_and(|r| r.trim().is_empty()) {
+                return Ok(ParsedKeyItem {
+                    column: Some(quoted.get(..end).unwrap_or_default().to_string()),
+                    expr_sql: None,
+                    collation,
+                    opclass,
+                });
+            }
+        }
+    } else if base.bytes().all(is_ident_byte) && !base.is_empty() {
+        return Ok(ParsedKeyItem {
+            column: Some(base.to_lowercase()),
+            expr_sql: None,
+            collation,
+            opclass,
+        });
+    }
+
+    // Strip redundant outer wrapping parentheses around an expression `(a + 1)` -> `a + 1`
+    // while keeping function calls `lower(email)` intact.
+    let mut expr_sql = base.to_string();
+    while expr_sql.starts_with('(') {
+        if let Some((inner, rest)) = take_parenthesized(&expr_sql) {
+            if rest.trim().is_empty() {
+                expr_sql = inner.trim().to_string();
+                continue;
+            }
+        }
+        break;
+    }
+    Ok(ParsedKeyItem {
+        column: None,
+        expr_sql: Some(expr_sql),
+        collation,
+        opclass,
+    })
+}
+
+fn read_sql_ident_or_quoted(s: &str) -> Option<(String, &str)> {
+    let s = s.trim_start();
+    if let Some(q) = s.strip_prefix('"') {
+        let end = q.find('"')?;
+        Some((q.get(..end)?.to_string(), q.get(end + 1..)?))
+    } else {
+        let len = s.bytes().take_while(|b| is_ident_byte(*b) || *b == b'-').count();
+        if len == 0 {
+            return None;
+        }
+        Some((s.get(..len)?.to_string(), s.get(len..)?))
+    }
+}
+
+fn parse_mysql_inline(strategy: PartitionStrategy, tail: &str) -> Result<Option<MySqlInlineSpec>> {
+    let mut rest = tail.trim_start();
+    if rest.is_empty() || rest.starts_with(';') {
+        return Ok(None);
+    }
+    let mut subpartition: Option<MySqlSubpartitionSpec> = None;
+    if let Some(after_sp) = strip_keyword(rest, "SUBPARTITION") {
+        let after_by = strip_keyword(after_sp, "BY")
+            .ok_or_else(|| Error::sql_parse("expected BY after SUBPARTITION"))?;
+        let (sp_strat, after_strat) = if let Some(r) = strip_keyword(after_by, "HASH") {
+            (PartitionStrategy::Hash, r)
+        } else if let Some(r) = strip_keyword(after_by, "KEY") {
+            (PartitionStrategy::Hash, r)
+        } else {
+            return Err(Error::sql_parse(
+                "MySQL inline SUBPARTITION BY supports HASH or KEY",
+            ));
+        };
+        let (sp_inner, after_cols) = take_parenthesized(after_strat)
+            .ok_or_else(|| Error::sql_parse("SUBPARTITION BY needs a parenthesized column list"))?;
+        let sp_cols: Vec<String> = split_top_level(sp_inner)
+            .into_iter()
+            .map(|c| c.trim().trim_matches('"').to_lowercase())
+            .filter(|c| !c.is_empty())
+            .collect();
+        let after_cnt_kw = strip_keyword(after_cols, "SUBPARTITIONS")
+            .ok_or_else(|| Error::sql_parse("expected SUBPARTITIONS <count> after SUBPARTITION BY"))?;
+        let after_cnt_kw = after_cnt_kw.trim_start();
+        let n_len = after_cnt_kw.bytes().take_while(|b| b.is_ascii_digit()).count();
+        let count: usize = after_cnt_kw
+            .get(..n_len)
+            .and_then(|d| d.parse().ok())
+            .filter(|&c| c >= 1)
+            .ok_or_else(|| Error::sql_parse("SUBPARTITIONS count must be a positive integer"))?;
+        subpartition = Some(MySqlSubpartitionSpec {
+            strategy: sp_strat,
+            columns: sp_cols,
+            count,
+        });
+        rest = after_cnt_kw.get(n_len..).unwrap_or_default().trim_start();
+    }
+
+    if let Some(after_p) = strip_keyword(rest, "PARTITIONS") {
+        if strategy != PartitionStrategy::Hash {
+            return Err(Error::sql_parse(
+                "PARTITIONS <n> is only valid with HASH or KEY partitioning",
+            ));
+        }
+        let after_p = after_p.trim_start();
+        let n_len = after_p.bytes().take_while(|b| b.is_ascii_digit()).count();
+        let n: u64 = after_p
+            .get(..n_len)
+            .and_then(|d| d.parse().ok())
+            .filter(|&c| c >= 1)
+            .ok_or_else(|| Error::sql_parse("PARTITIONS count must be a positive integer"))?;
+        let partitions = (0..n)
+            .map(|i| MySqlInlinePartition {
+                name: None,
+                bound_sql: format!("FOR VALUES WITH (modulus {n}, remainder {i})"),
+            })
+            .collect();
+        return Ok(Some(MySqlInlineSpec {
+            partitions,
+            subpartition,
+        }));
+    }
+
+    if !rest.starts_with('(') {
+        return Ok(None);
+    }
+    let (list_inner, _) = take_parenthesized(rest)
+        .ok_or_else(|| Error::sql_parse("unclosed inline partition list"))?;
+    let defs = split_top_level(list_inner);
+    if defs.is_empty() || defs.iter().all(|d| d.trim().is_empty()) {
+        return Err(Error::sql_parse("inline partition list cannot be empty"));
+    }
+
+    let mut seen_names = std::collections::HashSet::new();
+    let mut partitions = Vec::with_capacity(defs.len());
+    let mut prev_upper: Option<String> = None;
+
+    for (idx, def) in defs.iter().enumerate() {
+        let after_kw = strip_keyword(def, "PARTITION")
+            .ok_or_else(|| Error::sql_parse(format!("expected PARTITION in inline definition \"{def}\"")))?;
+        let (pname, after_name) = read_sql_ident_or_quoted(after_kw)
+            .ok_or_else(|| Error::sql_parse(format!("missing partition name in \"{def}\"")))?;
+        let norm_name = pname.to_lowercase();
+        if !seen_names.insert(norm_name.clone()) {
+            return Err(Error::sql_state(
+                "42P07",
+                format!("relation \"{norm_name}\" already exists"),
+            ));
+        }
+        let after_name = after_name.trim();
+        let bound_sql = match strategy {
+            PartitionStrategy::Range => {
+                let after_less = strip_keyword(after_name, "VALUES")
+                    .and_then(|r| strip_keyword(r, "LESS"))
+                    .and_then(|r| strip_keyword(r, "THAN"))
+                    .ok_or_else(|| {
+                        Error::sql_parse(format!("expected VALUES LESS THAN (...) in \"{def}\""))
+                    })?
+                    .trim();
+                let upper_raw = if let Some((inner, _)) = take_parenthesized(after_less) {
+                    inner.trim().to_string()
+                } else if strip_keyword(after_less, "MAXVALUE").is_some() {
+                    "MAXVALUE".to_string()
+                } else {
+                    return Err(Error::sql_parse(format!(
+                        "expected (<bound>) or MAXVALUE after VALUES LESS THAN in \"{def}\""
+                    )));
+                };
+                let upper_arity = split_top_level(&upper_raw).len().max(1);
+                let from_sql = match &prev_upper {
+                    None => vec!["MINVALUE"; upper_arity].join(", "),
+                    Some(prev) => prev.clone(),
+                };
+                prev_upper = Some(upper_raw.clone());
+                format!("FOR VALUES FROM ({from_sql}) TO ({upper_raw})")
+            }
+            PartitionStrategy::List => {
+                let after_in = strip_keyword(after_name, "VALUES")
+                    .and_then(|r| strip_keyword(r, "IN"))
+                    .ok_or_else(|| Error::sql_parse(format!("expected VALUES IN (...) in \"{def}\"")))?;
+                let (inner, _) = take_parenthesized(after_in)
+                    .ok_or_else(|| Error::sql_parse(format!("VALUES IN needs parenthesized list in \"{def}\"")))?;
+                format!("FOR VALUES IN ({})", inner.trim())
+            }
+            PartitionStrategy::Hash => {
+                let total = defs.len() as u64;
+                format!("FOR VALUES WITH (modulus {total}, remainder {idx})")
+            }
+        };
+        partitions.push(MySqlInlinePartition {
+            name: Some(norm_name),
+            bound_sql,
+        });
+    }
+
+    Ok(Some(MySqlInlineSpec {
+        partitions,
+        subpartition,
+    }))
+}
+
 fn parse_partition_by(rest: &str) -> Result<PartitionByClause> {
     let (strategy, rest) = if let Some(r) = strip_keyword(rest, "RANGE") {
         (PartitionStrategy::Range, r)
@@ -924,46 +1681,17 @@ fn parse_partition_by(rest: &str) -> Result<PartitionByClause> {
     let rest = strip_keyword(rest, "COLUMNS").unwrap_or(rest);
     let (inner, tail) = take_parenthesized(rest)
         .ok_or_else(|| Error::sql_parse("PARTITION BY needs a parenthesized key column list"))?;
+    let mut items = Vec::new();
     let mut columns = Vec::new();
-    for item in split_top_level(inner) {
-        let item = item.trim();
-        if item.is_empty() {
-            return Err(Error::sql_parse("empty partition key column"));
-        }
-        let name = if let Some(quoted) = item.strip_prefix('"') {
-            match quoted.find('"') {
-                Some(end) if quoted.get(end + 1..).is_some_and(|r| r.trim().is_empty()) => {
-                    quoted.get(..end).unwrap_or_default().to_string()
-                }
-                _ => {
-                    return Err(unsupported(format!(
-                        "partition key item \"{item}\" (only plain column names can be partition keys)"
-                    )))
-                }
-            }
-        } else if item.bytes().all(is_ident_byte) {
-            item.to_lowercase()
-        } else if let Some((column, opclass)) = item
-            .split_once(char::is_whitespace)
-            .filter(|(c, o)| c.bytes().all(is_ident_byte) && o.trim().bytes().all(is_ident_byte))
-            .filter(|(_, o)| !o.trim().eq_ignore_ascii_case("COLLATE"))
-        {
-            // `column opclass`: the operator class is accepted and has no
-            // effect (keys compare by their type's order, hash keys by
-            // `partition_hash`).
-            let _ = opclass;
-            column.to_lowercase()
-        } else {
-            return Err(unsupported(format!(
-                "partition key item \"{item}\" (expressions, collations and operator classes in a partition key)"
-            )));
-        };
-        columns.push(name);
+    for raw in split_top_level(inner) {
+        let parsed = parse_key_item(&raw)?;
+        columns.push(parsed.column.clone().unwrap_or_default());
+        items.push(parsed);
     }
-    if columns.is_empty() {
+    if items.is_empty() {
         return Err(Error::sql_parse("PARTITION BY needs at least one key column"));
     }
-    if strategy == PartitionStrategy::List && columns.len() != 1 {
+    if strategy == PartitionStrategy::List && items.len() != 1 {
         return Err(Error::query_execution(
             "cannot use \"list\" partition strategy with more than one column",
         ));
@@ -972,11 +1700,171 @@ fn parse_partition_by(rest: &str) -> Result<PartitionByClause> {
     let mysql_style = tail.starts_with('(')
         || strip_keyword(tail, "PARTITIONS").is_some()
         || strip_keyword(tail, "SUBPARTITION").is_some();
+    let mysql_inline = if mysql_style {
+        parse_mysql_inline(strategy, tail)?
+    } else {
+        None
+    };
     Ok(PartitionByClause {
         strategy,
         columns,
+        items,
         mysql_style,
+        mysql_inline,
     })
+}
+
+/// Lower a partition key expression SQL snippet against `schema`, enforcing
+/// PostgreSQL immutability rules (`42P17`) and column existence (`42703`).
+pub fn compile_key_expr(expr_sql: &str, schema: &crate::Schema) -> Result<(LogicalExpr, DataType)> {
+    let wrapped = format!("SELECT {expr_sql}");
+    let stmt = super::Parser::new()
+        .parse_one(&wrapped)
+        .map_err(|e| Error::sql_parse(format!("invalid partition key expression \"{expr_sql}\": {e}")))?;
+    let sqlparser::ast::Statement::Query(query) = stmt else {
+        return Err(Error::sql_parse(format!(
+            "invalid partition key expression \"{expr_sql}\""
+        )));
+    };
+    let sqlparser::ast::SetExpr::Select(select) = *query.body else {
+        return Err(Error::sql_parse(format!(
+            "invalid partition key expression \"{expr_sql}\""
+        )));
+    };
+    let Some(sqlparser::ast::SelectItem::UnnamedExpr(ast_expr)) = select.projection.first() else {
+        return Err(Error::sql_parse(format!(
+            "invalid partition key expression \"{expr_sql}\""
+        )));
+    };
+    let expr = super::Planner::new().convert_expr_to_logical(ast_expr, Some(schema))?;
+    validate_key_expr_immutable(&expr, schema)?;
+    use super::type_inference::TypeInference;
+    let ty = expr.infer_type(schema).map_err(|e| {
+        Error::sql_state(
+            "42P17",
+            format!("cannot determine type of partition key expression \"{expr_sql}\": {e}"),
+        )
+    })?;
+    Ok((expr, ty))
+}
+
+fn validate_key_expr_immutable(expr: &LogicalExpr, schema: &crate::Schema) -> Result<()> {
+    let mut cols = Vec::new();
+    validate_expr_node(expr, schema, &mut cols)?;
+    if cols.is_empty() {
+        return Err(Error::sql_state(
+            "42P17",
+            "partition key expression must reference at least one table column",
+        ));
+    }
+    Ok(())
+}
+
+fn validate_expr_node(expr: &LogicalExpr, schema: &crate::Schema, cols: &mut Vec<String>) -> Result<()> {
+    const VOLATILE_FNS: &[&str] = &[
+        "random",
+        "now",
+        "clock_timestamp",
+        "statement_timestamp",
+        "transaction_timestamp",
+        "timeofday",
+        "current_timestamp",
+        "current_date",
+        "current_time",
+        "localtime",
+        "localtimestamp",
+        "gen_random_uuid",
+        "uuid_generate_v4",
+        "nextval",
+        "currval",
+        "setval",
+        "lastval",
+        "txid_current",
+        "pg_current_xact_id",
+    ];
+    match expr {
+        LogicalExpr::Column { name, .. } => {
+            let found = schema
+                .columns
+                .iter()
+                .find(|c| c.name.eq_ignore_ascii_case(name))
+                .ok_or_else(|| Error::sql_state("42703", format!("column \"{name}\" does not exist")))?;
+            cols.push(found.name.clone());
+            Ok(())
+        }
+        LogicalExpr::Literal(_) => Ok(()),
+        LogicalExpr::Parameter { .. } => Err(Error::sql_state(
+            "42P17",
+            "partition key expression cannot contain query parameters",
+        )),
+        LogicalExpr::ScalarSubquery { .. } | LogicalExpr::Exists { .. } | LogicalExpr::InSubquery { .. } => {
+            Err(Error::sql_state(
+                "42P17",
+                "cannot use subquery in partition key expression",
+            ))
+        }
+        LogicalExpr::AggregateFunction { .. } => Err(Error::sql_state(
+            "42P17",
+            "cannot use aggregate function in partition key expression",
+        )),
+        LogicalExpr::WindowFunction { .. } => Err(Error::sql_state(
+            "42P17",
+            "cannot use window function in partition key expression",
+        )),
+        LogicalExpr::ScalarFunction { fun, args } => {
+            let lower = fun.to_ascii_lowercase();
+            let bare = lower.strip_prefix("pg_catalog.").unwrap_or(&lower);
+            if VOLATILE_FNS.contains(&bare) {
+                return Err(Error::sql_state(
+                    "42P17",
+                    format!("functions in partition key expression must be marked IMMUTABLE (\"{fun}\" is volatile)"),
+                ));
+            }
+            for a in args {
+                validate_expr_node(a, schema, cols)?;
+            }
+            Ok(())
+        }
+        LogicalExpr::BinaryExpr { left, right, .. } => {
+            validate_expr_node(left, schema, cols)?;
+            validate_expr_node(right, schema, cols)
+        }
+        LogicalExpr::UnaryExpr { expr: inner, .. }
+        | LogicalExpr::Cast { expr: inner, .. }
+        | LogicalExpr::IsNull { expr: inner, .. } => validate_expr_node(inner, schema, cols),
+        LogicalExpr::Case {
+            expr: operand,
+            when_then,
+            else_result,
+        } => {
+            if let Some(op) = operand {
+                validate_expr_node(op, schema, cols)?;
+            }
+            for (w, t) in when_then {
+                validate_expr_node(w, schema, cols)?;
+                validate_expr_node(t, schema, cols)?;
+            }
+            if let Some(e) = else_result {
+                validate_expr_node(e, schema, cols)?;
+            }
+            Ok(())
+        }
+        LogicalExpr::InList { expr: inner, list, .. } => {
+            validate_expr_node(inner, schema, cols)?;
+            for item in list {
+                validate_expr_node(item, schema, cols)?;
+            }
+            Ok(())
+        }
+        LogicalExpr::Between {
+            expr: inner, low, high, ..
+        } => {
+            validate_expr_node(inner, schema, cols)?;
+            validate_expr_node(low, schema, cols)?;
+            validate_expr_node(high, schema, cols)
+        }
+        _ => Ok(()),
+    }
 }
 
 /// One literal of a bound, before it is typed.
@@ -1275,13 +2163,19 @@ fn gcd(a: u64, b: u64) -> u64 {
 
 /// Do two bounds of one partitioned table accept a common key? (Neither is
 /// DEFAULT.)
-fn bounds_overlap(a: &PartitionBound, b: &PartitionBound) -> bool {
+fn bounds_overlap_with(
+    a: &PartitionBound,
+    b: &PartitionBound,
+    collations: &[Option<super::collation::CollationSpec>],
+) -> bool {
     match (a, b) {
         (PartitionBound::Range { from: f1, to: t1 }, PartitionBound::Range { from: f2, to: t2 }) => {
-            cmp_range_ends(f1, t2) == Ordering::Less && cmp_range_ends(f2, t1) == Ordering::Less
+            cmp_range_ends_with(f1, t2, collations) == Ordering::Less
+                && cmp_range_ends_with(f2, t1, collations) == Ordering::Less
         }
         (PartitionBound::List(x), PartitionBound::List(y)) => {
-            x.iter().any(|v| y.iter().any(|w| v.total_cmp(w) == Ordering::Equal))
+            let coll = collations.first().and_then(Option::as_ref);
+            x.iter().any(|v| y.iter().any(|w| v.total_cmp_with(w, coll) == Ordering::Equal))
         }
         (
             PartitionBound::Hash {
@@ -1307,6 +2201,16 @@ pub fn validate_new_bound<'a>(
     bound: &PartitionBound,
     existing: impl Iterator<Item = (&'a str, &'a PartitionBound)>,
 ) -> Result<()> {
+    validate_new_bound_with(name, bound, existing, &[])
+}
+
+/// Like [`validate_new_bound`], honoring per-column collations.
+pub fn validate_new_bound_with<'a>(
+    name: &str,
+    bound: &PartitionBound,
+    existing: impl Iterator<Item = (&'a str, &'a PartitionBound)>,
+    collations: &[Option<super::collation::CollationSpec>],
+) -> Result<()> {
     for (other_name, other) in existing {
         if other_name == name {
             continue;
@@ -1319,7 +2223,7 @@ pub fn validate_new_bound<'a>(
             }
             continue;
         }
-        if bounds_overlap(bound, other) {
+        if bounds_overlap_with(bound, other, collations) {
             return Err(Error::query_execution(format!(
                 "partition \"{name}\" {WOULD_OVERLAP} \"{other_name}\""
             )));
@@ -1335,11 +2239,22 @@ pub fn validate_new_bound<'a>(
 /// Index of the partition a row with `key` belongs to: the one whose bound
 /// contains it, else the DEFAULT partition, else `None`.
 pub fn route<'a>(bounds: impl Iterator<Item = &'a PartitionBound>, key: &[KeyDatum]) -> Option<usize> {
+    route_with(bounds, key, &[], PartitionHashMode::HeliosV1, &[])
+}
+
+/// Like [`route`], honoring key types, hash mode, and per-column collations.
+pub fn route_with<'a>(
+    bounds: impl Iterator<Item = &'a PartitionBound>,
+    key: &[KeyDatum],
+    key_types: &[DataType],
+    hash_mode: PartitionHashMode,
+    collations: &[Option<super::collation::CollationSpec>],
+) -> Option<usize> {
     let mut default = None;
     for (index, bound) in bounds.enumerate() {
         if bound.is_default() {
             default = Some(index);
-        } else if bound.contains(key) {
+        } else if bound.contains_with(key, key_types, hash_mode, collations) {
             return Some(index);
         }
     }
@@ -1436,6 +2351,10 @@ impl ColumnRestriction {
     }
 
     fn admits(&self, datum: &KeyDatum) -> bool {
+        self.admits_with(datum, None)
+    }
+
+    fn admits_with(&self, datum: &KeyDatum, coll: Option<&super::collation::CollationSpec>) -> bool {
         if self.never {
             return false;
         }
@@ -1446,21 +2365,21 @@ impl ColumnRestriction {
             return false;
         }
         if let Some((lower, inclusive)) = &self.lower {
-            match datum.total_cmp(lower) {
+            match datum.total_cmp_with(lower, coll) {
                 Ordering::Less => return false,
                 Ordering::Equal if !inclusive => return false,
                 _ => {}
             }
         }
         if let Some((upper, inclusive)) = &self.upper {
-            match datum.total_cmp(upper) {
+            match datum.total_cmp_with(upper, coll) {
                 Ordering::Greater => return false,
                 Ordering::Equal if !inclusive => return false,
                 _ => {}
             }
         }
         match &self.points {
-            Some(points) => points.iter().any(|p| p.total_cmp(datum) == Ordering::Equal),
+            Some(points) => points.iter().any(|p| p.total_cmp_with(datum, coll) == Ordering::Equal),
             None => true,
         }
     }
@@ -1542,18 +2461,81 @@ impl RelationNames {
     }
 }
 
-fn key_column_index(expr: &LogicalExpr, key: &PartitionKey, names: &RelationNames) -> Option<usize> {
-    match expr {
-        LogicalExpr::Column { table, name } if names.accepts(table.as_ref()) => {
-            key.columns.iter().position(|c| c.eq_ignore_ascii_case(name))
+fn exprs_match_ignoring_qualifier(a: &LogicalExpr, b: &LogicalExpr, names: &RelationNames) -> bool {
+    match (a, b) {
+        (
+            LogicalExpr::Column { table: ta, name: na },
+            LogicalExpr::Column { table: tb, name: nb },
+        ) => na.eq_ignore_ascii_case(nb) && names.accepts(ta.as_ref()) && names.accepts(tb.as_ref()),
+        (LogicalExpr::Literal(va), LogicalExpr::Literal(vb)) => va == vb,
+        (
+            LogicalExpr::BinaryExpr {
+                left: la,
+                op: oa,
+                right: ra,
+            },
+            LogicalExpr::BinaryExpr {
+                left: lb,
+                op: ob,
+                right: rb,
+            },
+        ) => oa == ob && exprs_match_ignoring_qualifier(la, lb, names) && exprs_match_ignoring_qualifier(ra, rb, names),
+        (
+            LogicalExpr::UnaryExpr { op: oa, expr: ea },
+            LogicalExpr::UnaryExpr { op: ob, expr: eb },
+        ) => oa == ob && exprs_match_ignoring_qualifier(ea, eb, names),
+        (
+            LogicalExpr::ScalarFunction { fun: fa, args: aa },
+            LogicalExpr::ScalarFunction { fun: fb, args: ab },
+        ) => {
+            fa.eq_ignore_ascii_case(fb)
+                && aa.len() == ab.len()
+                && aa
+                    .iter()
+                    .zip(ab.iter())
+                    .all(|(x, y)| exprs_match_ignoring_qualifier(x, y, names))
         }
-        _ => None,
+        (
+            LogicalExpr::Cast {
+                expr: ea,
+                data_type: ta,
+            },
+            LogicalExpr::Cast {
+                expr: eb,
+                data_type: tb,
+            },
+        ) => ta == tb && exprs_match_ignoring_qualifier(ea, eb, names),
+        _ => false,
     }
+}
+
+fn key_column_index(
+    expr: &LogicalExpr,
+    key: &PartitionKey,
+    key_exprs: &[Option<LogicalExpr>],
+    names: &RelationNames,
+) -> Option<usize> {
+    if let LogicalExpr::Column { table, name } = expr {
+        if names.accepts(table.as_ref()) {
+            if let Some(pos) = key.columns.iter().position(|c| !c.is_empty() && c.eq_ignore_ascii_case(name)) {
+                return Some(pos);
+            }
+        }
+    }
+    for (idx, ke) in key_exprs.iter().enumerate() {
+        if let Some(target) = ke {
+            if exprs_match_ignoring_qualifier(expr, target, names) {
+                return Some(idx);
+            }
+        }
+    }
+    None
 }
 
 fn collect_conjunct(
     expr: &LogicalExpr,
     key: &PartitionKey,
+    key_exprs: &[Option<LogicalExpr>],
     key_types: &[DataType],
     names: &RelationNames,
     params: &[Value],
@@ -1565,16 +2547,18 @@ fn collect_conjunct(
             op: BinaryOperator::And,
             right,
         } => {
-            collect_conjunct(left, key, key_types, names, params, out);
-            collect_conjunct(right, key, key_types, names, params, out);
+            collect_conjunct(left, key, key_exprs, key_types, names, params, out);
+            collect_conjunct(right, key, key_exprs, key_types, names, params, out);
         }
         LogicalExpr::BinaryExpr { left, op, right } => {
-            let (index, constant, flipped) =
-                match (key_column_index(left, key, names), key_column_index(right, key, names)) {
-                    (Some(i), None) => (i, constant_value(right, params), false),
-                    (None, Some(i)) => (i, constant_value(left, params), true),
-                    _ => return,
-                };
+            let (index, constant, flipped) = match (
+                key_column_index(left, key, key_exprs, names),
+                key_column_index(right, key, key_exprs, names),
+            ) {
+                (Some(i), None) => (i, constant_value(right, params), false),
+                (None, Some(i)) => (i, constant_value(left, params), true),
+                _ => return,
+            };
             let (Some(value), Some(data_type), Some(slot)) = (constant, key_types.get(index), out.get_mut(index))
             else {
                 return;
@@ -1612,7 +2596,7 @@ fn collect_conjunct(
             list,
             negated: false,
         } => {
-            let Some(index) = key_column_index(expr, key, names) else {
+            let Some(index) = key_column_index(expr, key, key_exprs, names) else {
                 return;
             };
             let (Some(data_type), Some(slot)) = (key_types.get(index), out.get_mut(index)) else {
@@ -1637,7 +2621,7 @@ fn collect_conjunct(
             values,
             negated: false,
         } => {
-            let Some(index) = key_column_index(expr, key, names) else {
+            let Some(index) = key_column_index(expr, key, key_exprs, names) else {
                 return;
             };
             let (Some(data_type), Some(slot)) = (key_types.get(index), out.get_mut(index)) else {
@@ -1661,7 +2645,7 @@ fn collect_conjunct(
             high,
             negated: false,
         } => {
-            let Some(index) = key_column_index(expr, key, names) else {
+            let Some(index) = key_column_index(expr, key, key_exprs, names) else {
                 return;
             };
             let (Some(data_type), Some(slot)) = (key_types.get(index), out.get_mut(index)) else {
@@ -1675,7 +2659,7 @@ fn collect_conjunct(
             }
         }
         LogicalExpr::IsNull { expr, is_null: true } => {
-            if let Some(slot) = key_column_index(expr, key, names).and_then(|i| out.get_mut(i)) {
+            if let Some(slot) = key_column_index(expr, key, key_exprs, names).and_then(|i| out.get_mut(i)) {
                 slot.is_null = true;
             }
         }
@@ -1694,9 +2678,36 @@ pub fn prune(
     names: &RelationNames,
     params: &[Value],
 ) -> Vec<bool> {
-    let mut restrictions = vec![ColumnRestriction::default(); key.columns.len()];
+    prune_with(
+        key,
+        &[],
+        key_types,
+        PartitionHashMode::HeliosV1,
+        &[],
+        bounds,
+        predicates,
+        names,
+        params,
+    )
+}
+
+/// Like [`prune`], supporting expression keys, collations, and table [`PartitionHashMode`].
+#[allow(clippy::too_many_arguments)]
+pub fn prune_with(
+    key: &PartitionKey,
+    key_exprs: &[Option<LogicalExpr>],
+    key_types: &[DataType],
+    hash_mode: PartitionHashMode,
+    collations: &[Option<super::collation::CollationSpec>],
+    bounds: &[&PartitionBound],
+    predicates: &[&LogicalExpr],
+    names: &RelationNames,
+    params: &[Value],
+) -> Vec<bool> {
+    let key_len = key.len();
+    let mut restrictions = vec![ColumnRestriction::default(); key_len];
     for predicate in predicates {
-        collect_conjunct(predicate, key, key_types, names, params, &mut restrictions);
+        collect_conjunct(predicate, key, key_exprs, key_types, names, params, &mut restrictions);
     }
     if restrictions.iter().all(ColumnRestriction::is_unrestricted) {
         return vec![true; bounds.len()];
@@ -1705,8 +2716,6 @@ pub fn prune(
         return vec![false; bounds.len()];
     }
 
-    // Every key column pinned to a small set of values: route each candidate
-    // key. Exact for every strategy and for the DEFAULT partition.
     let candidate_sets: Option<Vec<Vec<KeyDatum>>> = restrictions.iter().map(ColumnRestriction::candidates).collect();
     if let Some(sets) = candidate_sets {
         let combinations = sets.iter().map(Vec::len).try_fold(1usize, |acc, n| acc.checked_mul(n));
@@ -1725,7 +2734,9 @@ pub fn prune(
                 keys = next;
             }
             for k in &keys {
-                if let Some(slot) = route(bounds.iter().copied(), k).and_then(|i| keep.get_mut(i)) {
+                if let Some(slot) =
+                    route_with(bounds.iter().copied(), k, key_types, hash_mode, collations).and_then(|i| keep.get_mut(i))
+                {
                     *slot = true;
                 }
             }
@@ -1736,32 +2747,33 @@ pub fn prune(
     let Some(first) = restrictions.first() else {
         return vec![true; bounds.len()];
     };
+    let first_coll = collations.first().and_then(Option::as_ref);
     bounds
         .iter()
         .map(|bound| match bound {
             PartitionBound::Default | PartitionBound::Hash { .. } => true,
-            PartitionBound::List(values) => values.iter().any(|v| first.admits(v)),
+            PartitionBound::List(values) => values.iter().any(|v| first.admits_with(v, first_coll)),
             PartitionBound::Range { from, to } => {
-                range_may_match(first, from.first(), to.first(), key.columns.len() == 1)
+                range_may_match_with(first, from.first(), to.first(), key_len == 1, first_coll)
             }
         })
         .collect()
 }
 
 /// Can a range partition whose first key column runs from `from` to `to` hold
-/// a value the restriction admits? With a multi-column key the first column of
-/// the upper end is itself reachable, so the upper end counts as inclusive.
-fn range_may_match(
+/// a value the restriction admits?
+fn range_may_match_with(
     restriction: &ColumnRestriction,
     from: Option<&RangeDatum>,
     to: Option<&RangeDatum>,
     single_column: bool,
+    coll: Option<&super::collation::CollationSpec>,
 ) -> bool {
     if restriction.is_null {
         return false;
     }
     let below_upper = |datum: &KeyDatum| match to {
-        Some(RangeDatum::Value(t)) => match datum.total_cmp(t) {
+        Some(RangeDatum::Value(t)) => match datum.total_cmp_with(t, coll) {
             Ordering::Less => true,
             Ordering::Equal => !single_column,
             Ordering::Greater => false,
@@ -1770,16 +2782,15 @@ fn range_may_match(
         _ => true,
     };
     let at_or_above_lower = |datum: &KeyDatum| match from {
-        Some(RangeDatum::Value(f)) => datum.total_cmp(f) != Ordering::Less,
+        Some(RangeDatum::Value(f)) => datum.total_cmp_with(f, coll) != Ordering::Less,
         Some(RangeDatum::MaxValue) => false,
         _ => true,
     };
     if let Some(points) = &restriction.points {
         return points
             .iter()
-            .any(|p| restriction.admits(p) && below_upper(p) && at_or_above_lower(p));
+            .any(|p| restriction.admits_with(p, coll) && below_upper(p) && at_or_above_lower(p));
     }
-    // The restriction is an interval: it must reach into [from, to).
     if let Some((lower, _)) = &restriction.lower {
         if !below_upper(lower) {
             return false;
@@ -1787,7 +2798,7 @@ fn range_may_match(
     }
     if let Some((upper, inclusive)) = &restriction.upper {
         match from {
-            Some(RangeDatum::Value(f)) => match upper.total_cmp(f) {
+            Some(RangeDatum::Value(f)) => match upper.total_cmp_with(f, coll) {
                 Ordering::Less => return false,
                 Ordering::Equal if !inclusive => return false,
                 _ => {}
@@ -1889,17 +2900,43 @@ pub fn row_belongs_in(
         let Some(table) = crate::storage::partition_catalog::partitioned_table(engine, &parent)? else {
             return Ok(true);
         };
-        let mut key = Vec::with_capacity(table.key.columns.len());
-        for (column, data_type) in table.key.columns.iter().zip(table.key_types.iter()) {
-            let value = value_of(column).ok_or_else(|| {
-                Error::query_execution(format!(
-                    "cannot verify the partition constraint of \"{partition}\": key column \"{column}\" is not \
-                     part of its constraint"
-                ))
-            })?;
-            key.push(KeyDatum::from_value(&value, data_type)?);
+        let mut key = Vec::with_capacity(table.key.len());
+        if table.is_all_plain_cols {
+            for (column, data_type) in table.key.columns.iter().zip(table.key_types.iter()) {
+                let value = value_of(column).ok_or_else(|| {
+                    Error::query_execution(format!(
+                        "cannot verify the partition constraint of \"{partition}\": key column \"{column}\" is not \
+                         part of its constraint"
+                    ))
+                })?;
+                key.push(KeyDatum::from_value(&value, data_type)?);
+            }
+        } else {
+            let schema = engine.catalog().get_table_schema(&parent)?;
+            let mut row_vals = Vec::with_capacity(schema.columns.len());
+            for col in &schema.columns {
+                row_vals.push(value_of(&col.name).unwrap_or(Value::Null));
+            }
+            let tuple = Tuple::new(row_vals);
+            let evaluator = super::Evaluator::new(std::sync::Arc::new(schema));
+            for (idx, data_type) in table.key_types.iter().enumerate() {
+                let value = if let Some(Some(expr)) = table.key_exprs.get(idx) {
+                    evaluator.evaluate(expr, &tuple)?
+                } else {
+                    let col = table.key.columns.get(idx).map(String::as_str).unwrap_or_default();
+                    value_of(col).unwrap_or(Value::Null)
+                };
+                key.push(KeyDatum::from_value(&value, data_type)?);
+            }
         }
-        let target = route(table.partitions.iter().map(|p| &p.bound), &key).and_then(|i| table.partitions.get(i));
+        let target = route_with(
+            table.partitions.iter().map(|p| &p.bound),
+            &key,
+            &table.key_types,
+            table.hash_mode,
+            &table.key_collations,
+        )
+        .and_then(|i| table.partitions.get(i));
         if target.map(|p| p.name.as_str()) != Some(child.as_str()) {
             return Ok(false);
         }
@@ -2013,6 +3050,71 @@ pub fn eval_partition_constraintdef(arg: Option<&Value>) -> Result<Value> {
         return Ok(Value::Null);
     };
     Ok(format_partition_constraintdef(&engine, &table)?.map_or(Value::Null, Value::String))
+}
+
+/// The body of `satisfies_hash_partition(parent regclass, modulus int, remainder int, VARIADIC key_args)`:
+/// returns `true` if `key_args` hash to `remainder` modulo `modulus` under `parent`'s
+/// persisted [`PartitionHashMode`].
+pub fn eval_satisfies_hash_partition(args: &[Value]) -> Result<Value> {
+    let Some(engine) = super::sequences::current_engine() else {
+        return Err(Error::query_execution(
+            "satisfies_hash_partition cannot run outside a statement",
+        ));
+    };
+    if args.len() < 4 {
+        return Err(Error::query_execution(
+            "satisfies_hash_partition expects (regclass, modulus, remainder, key...)",
+        ));
+    }
+    let Some(parent) = resolve_regclass_table_name(&engine, args.first()) else {
+        return Err(Error::query_execution(
+            "satisfies_hash_partition: relation does not exist",
+        ));
+    };
+    let Some(table) = crate::storage::partition_catalog::partitioned_table(&engine, &parent)? else {
+        return Err(wrong_object(format!("\"{parent}\" is not a hash-partitioned table")));
+    };
+    if table.key.strategy != PartitionStrategy::Hash {
+        return Err(wrong_object(format!("\"{parent}\" is not a hash-partitioned table")));
+    }
+    let to_i64 = |v: &Value| match v {
+        Value::Int2(i) => Some(i64::from(*i)),
+        Value::Int4(i) => Some(i64::from(*i)),
+        Value::Int8(i) => Some(*i),
+        _ => None,
+    };
+    let modulus = args
+        .get(1)
+        .and_then(to_i64)
+        .filter(|&m| m > 0)
+        .ok_or_else(|| Error::sql_state("22023", "modulus for hash partition must be greater than zero"))? as u64;
+    let remainder = args
+        .get(2)
+        .and_then(to_i64)
+        .filter(|&r| r >= 0 && (r as u64) < modulus)
+        .ok_or_else(|| {
+            Error::sql_state(
+                "22023",
+                "remainder for hash partition must be non-negative and less than modulus",
+            )
+        })? as u64;
+    let key_args = args.get(3..).unwrap_or_default();
+    if key_args.len() != table.key_types.len() {
+        return Err(Error::sql_state(
+            "22023",
+            format!(
+                "satisfies_hash_partition expected {} partition key arguments, got {}",
+                table.key_types.len(),
+                key_args.len()
+            ),
+        ));
+    }
+    let mut key = Vec::with_capacity(key_args.len());
+    for (arg, ty) in key_args.iter().zip(table.key_types.iter()) {
+        key.push(KeyDatum::from_value(arg, ty)?);
+    }
+    let h = partition_hash_with_mode(&key, &table.key_types, table.hash_mode);
+    Ok(Value::Boolean(h % modulus == remainder))
 }
 
 /// Rows for `pg_partition_tree(regclass)`: `(relid, parentrelid, isleaf, level)`.
@@ -2324,6 +3426,7 @@ mod tests {
         PartitionKey {
             strategy,
             columns: columns.iter().map(|c| (*c).to_string()).collect(),
+            elems: Vec::new(),
         }
     }
 
@@ -2347,24 +3450,28 @@ mod tests {
     }
 
     #[test]
-    fn partition_by_refuses_expressions_and_flags_the_mysql_form() {
-        let err = extract_partition_by("CREATE TABLE t (a int) PARTITION BY RANGE ((a + 1))")
+    fn partition_by_parses_expressions_and_flags_the_mysql_form() {
+        let clause = extract_partition_by("CREATE TABLE t (a int) PARTITION BY RANGE ((a + 1))")
             .unwrap()
-            .unwrap_err();
-        assert_eq!(sqlstate_for_message(&err.to_string()), Some("0A000"));
-        let err = extract_partition_by("CREATE TABLE t (a text) PARTITION BY LIST (lower(a))")
+            .unwrap();
+        assert_eq!(clause.items.len(), 1);
+        assert_eq!(clause.items[0].expr_sql.as_deref(), Some("a + 1"));
+        let clause = extract_partition_by("CREATE TABLE t (a text) PARTITION BY LIST (lower(a))")
             .unwrap()
-            .unwrap_err();
-        assert_eq!(sqlstate_for_message(&err.to_string()), Some("0A000"));
+            .unwrap();
+        assert_eq!(clause.items.len(), 1);
+        assert_eq!(clause.items[0].expr_sql.as_deref(), Some("lower(a)"));
         let clause =
             extract_partition_by("CREATE TABLE t (d int) PARTITION BY RANGE (d) (PARTITION p0 VALUES LESS THAN (10))")
                 .unwrap()
                 .unwrap();
         assert!(clause.mysql_style);
+        assert!(clause.mysql_inline.is_some());
         let clause = extract_partition_by("CREATE TABLE t (d int) PARTITION BY HASH (d) PARTITIONS 4")
             .unwrap()
             .unwrap();
         assert!(clause.mysql_style);
+        assert!(clause.mysql_inline.is_some());
         assert!(
             extract_partition_by("CREATE TABLE t (a int, b int) PARTITION BY LIST (a, b)")
                 .unwrap()

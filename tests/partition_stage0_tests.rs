@@ -82,16 +82,13 @@ fn hash_parent_with_opclass_key() -> Result<()> {
 #[test]
 fn expression_key_parent() -> Result<()> {
     let db = EmbeddedDatabase::new_in_memory()?;
-    // An expression in the partition key was accepted while partitioning was
-    // schema only. Rows cannot be routed by it yet, so it is refused (0A000)
-    // and nothing is created.
-    let err = db
-        .execute("CREATE TABLE e_parent (a INT, b INT) PARTITION BY RANGE (a, (b + 0))")
-        .expect_err("expression key")
-        .to_string();
-    assert!(err.contains("partitioning feature not supported"), "{err}");
-    assert!(db.query("SELECT a FROM e_parent", &[]).is_err());
-    // the same key without the expression works
+    // Wave P4 (Gap A): immutable expression keys are now accepted and routed.
+    db.execute("CREATE TABLE e_expr (a INT, b INT) PARTITION BY RANGE (a, (b + 0))")?;
+    db.execute("CREATE TABLE e_expr_child PARTITION OF e_expr FOR VALUES FROM (0, 0) TO (10, 10)")?;
+    db.execute("INSERT INTO e_expr (a, b) VALUES (1, 2)")?;
+    assert_eq!(db.query("SELECT a, b FROM e_expr_child", &[])?.len(), 1);
+    assert_eq!(db.query("SELECT a, b FROM e_expr", &[])?.len(), 1);
+    // Plain multi-column key still works alongside it.
     db.execute("CREATE TABLE e_parent (a INT, b INT) PARTITION BY RANGE (a, b)")?;
     db.execute("CREATE TABLE e_child PARTITION OF e_parent FOR VALUES FROM (0, 0) TO (10, 10)")?;
     db.execute("INSERT INTO e_child (a, b) VALUES (1, 2)")?;

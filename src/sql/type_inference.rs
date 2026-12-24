@@ -327,6 +327,16 @@ impl TypeInference for LogicalExpr {
                         Some(DataType::Timestamp) => Ok(DataType::Timestamp),
                         _ => Ok(DataType::Timestamptz),
                     },
+                    name if name.starts_with("__extract_") => {
+                        let field = &name["__extract_".len()..];
+                        match field {
+                            "epoch" | "millisecond" | "milliseconds" | "microsecond" | "microseconds" => {
+                                Ok(DataType::Float8)
+                            }
+                            _ => Ok(DataType::Int4),
+                        }
+                    }
+                    "year" | "month" | "day" | "dayofmonth" | "to_days" => Ok(DataType::Int4),
                     "array_sort"
                     | "pg_catalog.array_sort"
                     | "array_reverse"
@@ -956,9 +966,8 @@ fn infer_pg_scalar_fn_type(name: &str, args: &[LogicalExpr], schema: &Schema) ->
             Some(DataType::DateRange) => Some(DataType::DateMultirange),
             _ => None,
         },
-        "isempty" | "lower_inc" | "upper_inc" | "lower_inf" | "upper_inf" | "isclosed" | "isopen" => {
-            Some(DataType::Boolean)
-        }
+        "isempty" | "lower_inc" | "upper_inc" | "lower_inf" | "upper_inf" | "isclosed" | "isopen"
+        | "satisfies_hash_partition" => Some(DataType::Boolean),
         "lower" | "upper" => match arg0_ty {
             Some(DataType::Int4Range) => Some(DataType::Int4),
             Some(DataType::Int8Range) => Some(DataType::Int8),

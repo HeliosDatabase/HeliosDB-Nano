@@ -666,6 +666,9 @@ impl Parser {
                 if let (_, Some(Err(shard_err))) = crate::shard::ddl::extract_create_shard_clause(&processed_sql) {
                     return Err(shard_err);
                 }
+                if let Some(Err(part_err)) = super::partition::extract_partition_by(&processed_sql) {
+                    return Err(part_err);
+                }
                 #[cfg(feature = "pg18-parser")]
                 if let Some(statements) = super::pg_frontend::ddl::try_parse_pg_ddl(&processed_sql)? {
                     return Ok(statements);

@@ -13185,7 +13185,7 @@ impl EmbeddedDatabase {
         match &plan {
             sql::LogicalPlan::CreateTable { .. } => self
                 .execute_create_table_plan(&plan, Some(sql))
-                .and_then(|rows| self.partition_after_create(&plan, Some(txn)).map(|()| rows)),
+                .and_then(|rows| self.partition_after_create(&plan, Some(txn), Some(sql)).map(|()| rows)),
             // Sibling of the CreateTable arm above: the text family's CTAS
             // entry point (embedded `execute()` / `execute_batch`, the psql
             // simple-query path, all MySQL wire).
@@ -28466,7 +28466,7 @@ impl EmbeddedDatabase {
             // alter a table at all.
             sql::LogicalPlan::CreateTable { .. } => {
                 let rows = self.execute_create_table_plan(plan, original_sql)?;
-                self.partition_after_create(plan, session_txn)?;
+                self.partition_after_create(plan, session_txn, original_sql)?;
                 Ok((rows, Vec::new()))
             }
             sql::LogicalPlan::AlterColumnStorage {
@@ -43199,27 +43199,35 @@ impl EmbeddedDatabase {
         };
 
         if let Some(pt) = storage::partition_catalog::partitioned_table(&self.storage, table_name)? {
-            let mut key = Vec::with_capacity(pt.key.columns.len());
-            let mut covers_key = true;
-            for (kcol, ktype) in pt.key.columns.iter().zip(pt.key_types.iter()) {
-                let Some(pos) = column_names.iter().position(|c| c.eq_ignore_ascii_case(kcol)) else {
-                    covers_key = false;
-                    break;
-                };
-                let Some(val) = values.get(pos) else {
-                    covers_key = false;
-                    break;
-                };
-                match sql::partition::KeyDatum::from_value(val, ktype) {
-                    Ok(datum) => key.push(datum),
-                    Err(_) => {
+            let mut key = Vec::with_capacity(pt.key.len());
+            let mut covers_key = pt.is_all_plain_cols;
+            if covers_key {
+                for (kcol, ktype) in pt.key.columns.iter().zip(pt.key_types.iter()) {
+                    let Some(pos) = column_names.iter().position(|c| c.eq_ignore_ascii_case(kcol)) else {
                         covers_key = false;
                         break;
+                    };
+                    let Some(val) = values.get(pos) else {
+                        covers_key = false;
+                        break;
+                    };
+                    match sql::partition::KeyDatum::from_value(val, ktype) {
+                        Ok(datum) => key.push(datum),
+                        Err(_) => {
+                            covers_key = false;
+                            break;
+                        }
                     }
                 }
             }
             if covers_key {
-                if let Some(idx) = sql::partition::route(pt.partitions.iter().map(|p| &p.bound), &key) {
+                if let Some(idx) = sql::partition::route_with(
+                    pt.partitions.iter().map(|p| &p.bound),
+                    &key,
+                    &pt.key_types,
+                    pt.hash_mode,
+                    &pt.key_collations,
+                ) {
                     if let Some(p) = pt.partitions.get(idx) {
                         if self.check_referencing_rows_exist(&p.name, column_names, values, active_txn)? {
                             return Ok(true);

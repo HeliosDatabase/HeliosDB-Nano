@@ -313,9 +313,8 @@ fn the_refusals_of_partitioning_ddl_have_their_sqlstates() {
     );
     assert_eq!(code("ALTER TABLE m_1 ADD COLUMN extra INT"), "42809");
     // 0A000: what is not supported, said so
-    assert_eq!(code("CREATE TABLE e (a INT) PARTITION BY RANGE ((a + 1))"), "0A000");
     assert_eq!(
-        code("CREATE TABLE my (d INT) PARTITION BY RANGE (d) (PARTITION p0 VALUES LESS THAN (10))"),
+        code("CREATE TABLE u_e (id INT PRIMARY KEY, d INT) PARTITION BY RANGE ((d + 1))"),
         "0A000"
     );
     assert_eq!(

@@ -3422,6 +3422,9 @@ pub struct StorageEngine {
     /// Monotonic schema generation backing `existence_cache`; bumped by
     /// `bump_schema_generation` on every catalog-existence change.
     schema_generation: Arc<AtomicU64>,
+    /// True once any partition key or bound record has been observed or staged
+    /// on this engine (zero-lock fast-path bypass for non-partitioned databases).
+    has_partitions: AtomicBool,
     /// Monotonic DDL invalidation epoch for SMFI structures; bumped alongside
     /// `schema_generation` on global layout-mutating DDL, while per-table DDL
     /// (`create_table`, `EngineLayoutHook::publish`) bumps only that table's stripe.
@@ -5973,6 +5976,7 @@ impl StorageEngine {
             missing_values_cache: Arc::new(dashmap::DashMap::new()),
             existence_cache: Arc::new(dashmap::DashMap::new()),
             schema_generation,
+            has_partitions: AtomicBool::new(Self::db_has_partition_records(&db)),
             smfi_ddl_generation,
             smfi_table_ddl_stripes,
             generic_mutation_generation: Arc::new(AtomicU64::new(0)),
@@ -6401,6 +6405,7 @@ impl StorageEngine {
             missing_values_cache: Arc::new(dashmap::DashMap::new()),
             existence_cache: Arc::new(dashmap::DashMap::new()),
             schema_generation,
+            has_partitions: AtomicBool::new(false),
             smfi_ddl_generation,
             smfi_table_ddl_stripes,
             generic_mutation_generation: Arc::new(AtomicU64::new(0)),
@@ -8630,6 +8635,35 @@ impl StorageEngine {
     /// Current engine timestamp without advancing the clock.
     pub fn current_timestamp(&self) -> u64 {
         self.timestamp.now()
+    }
+
+    fn db_has_partition_records(db: &DB) -> bool {
+        for prefix in [b"meta:partkey:".as_slice(), b"meta:partbound:".as_slice()] {
+            let mut opts = rocksdb::ReadOptions::default();
+            opts.fill_cache(false);
+            let mut iter = db.iterator_opt(
+                IteratorMode::From(prefix, rocksdb::Direction::Forward),
+                opts,
+            );
+            if let Some(Ok((key, _))) = iter.next() {
+                if key.starts_with(prefix) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    /// Zero-lock check for whether this engine has ever held a partition record.
+    #[inline]
+    pub fn has_partitions(&self) -> bool {
+        self.has_partitions.load(Ordering::Acquire)
+    }
+
+    /// Mark that a partition record now exists on this engine.
+    #[inline]
+    pub fn mark_has_partitions(&self) {
+        self.has_partitions.store(true, Ordering::Release);
     }
 
     /// R4.3: build the version GC (recovers the persisted low watermark)

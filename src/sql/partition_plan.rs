@@ -17,7 +17,7 @@ use std::collections::HashMap;
 use std::sync::Arc;
 
 use super::logical_plan::{AsOfClause, LogicalExpr, LogicalPlan};
-use super::partition::{prune, PartitionBound, RelationNames};
+use super::partition::{PartitionBound, RelationNames};
 use crate::storage::partition_catalog::{self as catalog, PartitionedTable};
 use crate::storage::StorageEngine;
 use crate::{Result, Schema, Value};
@@ -391,7 +391,17 @@ fn current_scan<'p>(
                     Some(v) => v.clone(),
                     None => {
                         let bounds: Vec<&PartitionBound> = level.partitions.iter().map(|p| &p.bound).collect();
-                        let v = prune(&level.key, &level.key_types, &bounds, &predicates, &names, params);
+                        let v = super::partition::prune_with(
+                            &level.key,
+                            &level.key_exprs,
+                            &level.key_types,
+                            level.hash_mode,
+                            &level.key_collations,
+                            &bounds,
+                            &predicates,
+                            &names,
+                            params,
+                        );
                         verdicts.insert(cache_key, v.clone());
                         v
                     }
