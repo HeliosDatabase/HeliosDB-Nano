@@ -1668,30 +1668,69 @@ fn a_reset_branch_numbers_past_its_parents_rows() {
     assert!(keys[3] > 3, "{keys:?}");
 }
 
-/// Branches share a named sequence, so a branch cannot start it over: refused before
-/// anything is truncated.
+/// A key the branch brings is passed, however low; main's numbering does not jump by all
+/// the keys given out before its restart.
 #[test]
-fn restart_identity_of_a_named_sequence_is_refused_on_a_branch() {
-    for family in FAMILIES {
-        let db = EmbeddedDatabase::new_in_memory().unwrap();
-        db.execute("CREATE SEQUENCE sq START 10").unwrap();
-        db.execute("CREATE TABLE ns (id INT PRIMARY KEY DEFAULT nextval('sq'), v TEXT)")
-            .unwrap();
-        db.execute("INSERT INTO ns (v) VALUES ('m1')").unwrap();
-        branch(&db, "b");
-        let refused = exec(&db, family, "TRUNCATE ns RESTART IDENTITY", &[]).unwrap_err();
-        assert!(
-            refused.to_string().contains("on a branch is not supported yet"),
-            "[{family:?}] {refused}"
-        );
-        assert_eq!(rows(&db, family, "SELECT id FROM ns", &[]).len(), 1);
-        ok(&db, family, "TRUNCATE ns", &[]);
+fn a_merge_passes_the_merged_keys_and_no_more() {
+    let family = Family::Text;
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    serial_table(&db);
+    ok(&db, family, "INSERT INTO sr VALUES (1000, 'far')", &[]);
+    for (name, key) in [("b", 5), ("c", 6)] {
+        branch(&db, name);
+        ok(&db, family, &format!("INSERT INTO sr VALUES ({key}, '{name}')"), &[]);
         db.execute("USE BRANCH main").unwrap();
-        ok(&db, family, "INSERT INTO ns (v) VALUES ($1)", &[s("m2")]);
-        assert_eq!(
-            ids(&rows(&db, family, "SELECT id FROM ns ORDER BY id", &[])),
-            vec![10, 11]
-        );
+    }
+    ok(&db, family, "TRUNCATE sr RESTART IDENTITY", &[]);
+    for name in ["b", "c"] {
+        db.execute(&format!("MERGE BRANCH {name} INTO main")).unwrap();
+    }
+    ok(&db, family, "INSERT INTO sr (v) VALUES ($1)", &[s("next")]);
+    assert_eq!(serial_rows(&db, family).1, vec![5, 6, 7]);
+}
+
+/// Branches share a named sequence: a restart on a branch starts it over for main too,
+/// as before, but now with its transaction, and main keeps its rows.
+#[test]
+fn restart_identity_of_a_named_sequence_on_a_branch() {
+    let ins = "INSERT INTO ns (v) VALUES ($1)";
+    let keys = |db: &EmbeddedDatabase, family| ids(&rows(db, family, "SELECT id FROM ns ORDER BY id", &[]));
+    for family in FAMILIES {
+        for in_transaction in [false, true] {
+            let db = EmbeddedDatabase::new_in_memory().unwrap();
+            db.execute("CREATE SEQUENCE sq START 10").unwrap();
+            db.execute("CREATE TABLE ns (id INT PRIMARY KEY DEFAULT nextval('sq'), v TEXT)")
+                .unwrap();
+            for v in ["m1", "m2"] {
+                ok(&db, family, ins, &[s(v)]);
+            }
+            branch(&db, "b");
+            ok(&db, family, "BEGIN", &[]);
+            ok(&db, family, "TRUNCATE ns RESTART IDENTITY", &[]);
+            ok(&db, family, "ROLLBACK", &[]);
+            ok(&db, family, ins, &[s("b3")]);
+            assert_eq!(keys(&db, family), vec![10, 11, 12], "[{family:?}] rolled back");
+
+            if in_transaction {
+                ok(&db, family, "BEGIN", &[]);
+            }
+            ok(&db, family, "TRUNCATE ns RESTART IDENTITY", &[]);
+            for v in ["b1", "b2"] {
+                ok(&db, family, ins, &[s(v)]);
+            }
+            if in_transaction {
+                ok(&db, family, "COMMIT", &[]);
+            }
+            assert_eq!(keys(&db, family), vec![10, 11], "[{family:?}] the branch restarts");
+
+            db.execute("USE BRANCH main").unwrap();
+            ok(&db, family, ins, &[s("m3")]);
+            assert_eq!(
+                keys(&db, family),
+                vec![10, 11, 12],
+                "[{family:?}] main keeps its rows and goes on from the shared sequence"
+            );
+        }
     }
 }
 

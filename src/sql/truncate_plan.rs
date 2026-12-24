@@ -48,30 +48,12 @@ pub fn expand_truncate_targets(storage: &StorageEngine, requested: &[String], ca
     Ok(ordered)
 }
 
-/// `TRUNCATE … RESTART IDENTITY` on a branch: refuse a table with a default that draws
-/// from a sequence of its own, before anything is truncated. Every branch shares it, so
-/// restarting it here would restart it on main.
-pub fn check_restart_identity(storage: &StorageEngine, tables: &[String]) -> Result<()> {
-    let Some(branch) = storage.check_active_branch()? else {
-        return Ok(());
-    };
-    for table_name in tables {
-        let schema = storage.catalog().get_table_schema(table_name)?;
-        if let Some(sequence) = default_sequences(&schema).first() {
-            return Err(Error::branch_statement_unsupported(
-                &format!(
-                    "TRUNCATE ... RESTART IDENTITY of \"{table_name}\", which draws from sequence \"{sequence}\","
-                ),
-                &branch.name,
-            ));
-        }
-    }
-    Ok(())
-}
-
 /// Start the generated keys of `table_name` and the sequences its defaults draw from
 /// over (`TRUNCATE … RESTART IDENTITY`), with `txn` when there is one: a rollback
 /// brings them back. The caller holds the table exclusively and has truncated it.
+///
+/// On a branch the generated keys start over there alone. A named sequence belongs to
+/// all branches, so it starts over for all of them, as with `setval`.
 pub fn restart_table_identities(storage: &StorageEngine, txn: Option<&Transaction>, table_name: &str) -> Result<()> {
     let catalog = storage.catalog();
     let schema = catalog.get_table_schema(table_name)?;
@@ -84,9 +66,10 @@ pub fn restart_table_identities(storage: &StorageEngine, txn: Option<&Transactio
     if has_identity {
         storage.restart_generated_keys(txn, table_name)?;
     }
-    if let Some(txn) = txn {
-        for sequence in default_sequences(&schema) {
-            crate::sql::sequences::restart_with_transaction(storage, txn, &sequence)?;
+    for sequence in default_sequences(&schema) {
+        match txn {
+            Some(txn) => crate::sql::sequences::restart_with_transaction(storage, txn, &sequence)?,
+            None => crate::sql::sequences::restart_at_once(storage, &sequence)?,
         }
     }
     Ok(())

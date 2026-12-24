@@ -11,5 +11,7 @@
   inserted after the `TRUNCATE` in the same transaction are numbered from 1.
 - **The restart holds for the branch it ran on.** Its generated keys begin at 1 there, and `main`
   and the other branches go on with theirs. A branch that was made before a restart on `main` may
-  leave a gap in its generated keys. On a branch, `TRUNCATE … RESTART IDENTITY` of a table with a
-  default that calls `nextval` is refused (`0A000`), because all branches share that sequence.
+  leave a gap in its generated keys. A sequence that a column default calls `nextval` on is still
+  shared by all branches: a restart on a branch starts it over for `main` too, as before. `main`
+  keeps its rows, but its next inserts can fail with a duplicate key until the sequence has passed
+  them. Use a plain `TRUNCATE` on the branch to leave the sequence alone.

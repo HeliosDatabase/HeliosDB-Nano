@@ -8811,9 +8811,6 @@ impl EmbeddedDatabase {
         for table_name in &targets {
             crate::shard::guard::check_truncate(&self.storage, table_name, txn)?;
         }
-        if restart_identity {
-            sql::truncate_plan::check_restart_identity(&self.storage, &targets)?;
-        }
         for table_name in &targets {
             let schema = catalog.get_table_schema(table_name)?;
             let _trg = self.trigger_statement(table_name, sql::trigger_exec::TriggerOp::Truncate, &[], &schema, txn)?;

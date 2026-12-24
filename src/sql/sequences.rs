@@ -1448,6 +1448,15 @@ pub(crate) fn restart_with_transaction(
     Ok(())
 }
 
+/// [`restart_with_transaction`] without one: at once and for good, as `setval` does it.
+pub(crate) fn restart_at_once(engine: &StorageEngine, name: &str) -> Result<()> {
+    let name = resolve_sequence_key(&namespace_of(engine), name).into_owned();
+    if let Some(definition) = engine.catalog().get_sequence(&name)? {
+        try_setval(&name, definition.start_value, false)?;
+    }
+    Ok(())
+}
+
 /// The transaction that started sequence `name` over has committed: store what its
 /// stand-in reserved and hand the rest of its window to an ordinary runtime. If that
 /// fails the sequence goes on from its stored high-water, above every value it gave out.

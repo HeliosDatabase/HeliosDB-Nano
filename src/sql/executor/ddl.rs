@@ -1136,9 +1136,6 @@ pub(super) fn handle_truncate_tables(
 
     if let Some(view) = storage.branch_view()? {
         let catalog = storage.catalog();
-        if restart_identity {
-            crate::sql::truncate_plan::check_restart_identity(storage, &targets)?;
-        }
         for table_name in &targets {
             let schema = catalog.get_table_schema(table_name)?;
             view.truncate(executor.transaction(), table_name, &schema)?;
