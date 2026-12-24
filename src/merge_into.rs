@@ -49,8 +49,9 @@ thread_local! {
 pub enum GatedRows {
     /// The one row a MERGE action is for.
     One(u64),
-    /// The rows a LIMIT left (`crate::limited_dml`).
-    Set(HashSet<u64>),
+    /// The rows an ORDER BY and a LIMIT left, each with its place in that
+    /// order (`crate::limited_dml`).
+    Ordered(HashMap<u64, usize>),
 }
 
 /// Called by UPDATE and DELETE when they start on `table`: the rows the
@@ -73,8 +74,25 @@ pub fn row_gate_admits(gate: Option<&GatedRows>, row_id: Option<u64>) -> bool {
     match gate {
         None => true,
         Some(GatedRows::One(only)) => row_id == Some(*only),
-        Some(GatedRows::Set(rows)) => row_id.is_some_and(|row_id| rows.contains(&row_id)),
+        Some(GatedRows::Ordered(rows)) => row_id.is_some_and(|row_id| rows.contains_key(&row_id)),
     }
+}
+
+/// The rows a statement that took `gate` from [`take_row_gate`] goes through,
+/// in the order it changes them. Rows the gate does not admit may be left in.
+pub fn in_gate_order(gate: Option<&GatedRows>, tuples: Vec<Tuple>) -> Vec<Tuple> {
+    let Some(GatedRows::Ordered(places)) = gate else {
+        return tuples;
+    };
+    let mut placed: Vec<(usize, Tuple)> = tuples
+        .into_iter()
+        .filter_map(|tuple| {
+            let place = tuple.row_id.and_then(|row_id| places.get(&row_id).copied())?;
+            Some((place, tuple))
+        })
+        .collect();
+    placed.sort_by_key(|(place, _)| *place);
+    placed.into_iter().map(|(_, tuple)| tuple).collect()
 }
 
 /// Arms [`ROW_GATE`] for one statement; clears it when dropped, taken or not.
@@ -1802,9 +1820,22 @@ mod tests {
         }
         assert_eq!(take_row_gate("t"), None);
         assert!(row_gate_admits(None, Some(1)));
-        let several = GatedRows::Set(HashSet::from([3, 5]));
+        let several = GatedRows::Ordered(HashMap::from([(3, 1), (5, 0)]));
         assert!(row_gate_admits(Some(&several), Some(5)));
         assert!(!row_gate_admits(Some(&several), Some(4)));
         assert!(!row_gate_admits(Some(&several), None));
+        let row = |row_id: u64| {
+            let mut tuple = Tuple::new(Vec::new());
+            tuple.row_id = Some(row_id);
+            tuple
+        };
+        let order = |gate: Option<&GatedRows>| -> Vec<Option<u64>> {
+            in_gate_order(gate, vec![row(3), row(4), row(5)])
+                .iter()
+                .map(|tuple| tuple.row_id)
+                .collect()
+        };
+        assert_eq!(order(Some(&several)), [Some(5), Some(3)]);
+        assert_eq!(order(None), [Some(3), Some(4), Some(5)]);
     }
 }

@@ -13,9 +13,11 @@
 //! ```
 //!
 //! The query locks the rows it picks; the statement then changes those rows and
-//! no other (`merge_into::RowGate`). The clauses mean what they mean in a
-//! `SELECT` of the same session, so a `SELECT` shows the rows beforehand. In
-//! the PostgreSQL dialect both statements stay the syntax error they are there.
+//! no other, in the order they were picked in (`merge_into::RowGate`): row
+//! triggers fire and `RETURNING` answers in that order. The clauses mean what
+//! they mean in a `SELECT` of the same session, so a `SELECT` shows the rows
+//! beforehand. In the PostgreSQL dialect both statements stay the syntax error
+//! they are there.
 
 use crate::merge_into::{GatedRows, RowGate};
 use crate::sql::logical_plan::ReturningItem;
@@ -23,7 +25,7 @@ use crate::sql::sql_scan::{self, Tok, TokKind};
 use crate::sql::LogicalPlan;
 use crate::{storage, EmbeddedDatabase, Error, Result, Schema, Tuple, Value};
 use sqlparser::ast::{self, Expr, FromTable, SetExpr, Statement, Value as SqlValue};
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::Arc;
 
 /// The savepoint the statement works under.
@@ -402,8 +404,8 @@ impl EmbeddedDatabase {
         params: &[Value],
         txn: &storage::Transaction,
     ) -> Result<(u64, Vec<Tuple>)> {
-        if limit.is_none() && offset == 0 {
-            // Every row of the WHERE.
+        if limit.is_none() && offset == 0 && limited.order_reads.is_none() {
+            // Every row of the WHERE, in no order.
             return self.execute_plan_with_params(&limited.dml, params, Some(txn));
         }
         let pick = LogicalPlan::Limit {
@@ -416,14 +418,15 @@ impl EmbeddedDatabase {
         let picked = self
             .query_plan_with_params(&pick, params, Some(txn))?
             .iter()
-            .map(|row| row.row_id)
-            .collect::<Option<HashSet<u64>>>()
+            .enumerate()
+            .map(|(place, row)| row.row_id.map(|row_id| (row_id, place)))
+            .collect::<Option<HashMap<u64, usize>>>()
             .ok_or_else(|| Error::internal("a row to change was picked without its identity"))?;
         if picked.is_empty() {
             return Ok((0, Vec::new()));
         }
         let most = picked.len() as u64;
-        let gate = RowGate::on(&limited.table, GatedRows::Set(picked));
+        let gate = RowGate::on(&limited.table, GatedRows::Ordered(picked));
         let (changed, rows) = self.execute_plan_with_params(&limited.dml, params, Some(txn))?;
         // Nothing may have gone past the gate: that would be the statement
         // without its LIMIT. The savepoint takes it back.

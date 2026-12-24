@@ -29683,7 +29683,7 @@ impl EmbeddedDatabase {
                         None => true,
                     })
                 };
-                for tuple in tuples {
+                for tuple in merge_into::in_gate_order(row_gate.as_ref(), tuples) {
                     if !merge_into::row_gate_admits(row_gate.as_ref(), tuple.row_id) {
                         continue;
                     }
@@ -30046,7 +30046,7 @@ impl EmbeddedDatabase {
                         None => true,
                     })
                 };
-                for tuple in tuples {
+                for tuple in merge_into::in_gate_order(row_gate.as_ref(), tuples) {
                     if !merge_into::row_gate_admits(row_gate.as_ref(), tuple.row_id) {
                         continue;
                     }

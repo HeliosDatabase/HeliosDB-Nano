@@ -284,6 +284,39 @@ mod sqlite_compat {
         assert_eq!(ids(&db, ALL), [3, 4]);
     }
 
+    /// The rows are changed in the order of the ORDER BY: RETURNING and the row
+    /// triggers show it, with a LIMIT and without one.
+    #[test]
+    fn rows_are_changed_in_the_order_asked_for() {
+        let db = five_rows();
+        for sql in [
+            "CREATE TABLE seen (id INT)",
+            "CREATE FUNCTION see() RETURNS TRIGGER LANGUAGE plpgsql AS \
+             $$ BEGIN INSERT INTO seen VALUES (NEW.id); RETURN NEW; END $$",
+            "CREATE TRIGGER l_seen BEFORE UPDATE ON l FOR EACH ROW EXECUTE FUNCTION see()",
+        ] {
+            db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        for (sql, want) in [
+            (
+                "UPDATE l SET v = v + 1 WHERE id > 1 RETURNING id ORDER BY v",
+                vec![5, 4, 3, 2],
+            ),
+            ("UPDATE l SET v = v + 1 RETURNING id ORDER BY v LIMIT 2", vec![5, 4]),
+            ("DELETE FROM l WHERE id < 3 RETURNING id ORDER BY id DESC", vec![2, 1]),
+            ("DELETE FROM l RETURNING id ORDER BY v LIMIT 2", vec![5, 4]),
+        ] {
+            let (affected, rows) = db
+                .execute_params_returning(sql, &[])
+                .unwrap_or_else(|e| panic!("{sql}: {e}"));
+            assert_eq!(affected, want.len() as u64, "{sql}");
+            let got: Vec<i64> = rows.iter().map(|row| to_i64(&row.values[0])).collect();
+            assert_eq!(got, want, "{sql}");
+        }
+        assert_eq!(ids(&db, ALL), [3]);
+        assert_eq!(ids(&db, "SELECT id FROM seen"), [5, 4, 3, 2, 5, 4]);
+    }
+
     #[test]
     fn a_limit_takes_parameters_and_returning() {
         let db = five_rows();
