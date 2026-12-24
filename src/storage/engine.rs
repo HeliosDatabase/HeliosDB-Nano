@@ -20717,7 +20717,8 @@ impl StorageEngine {
             | WalOperation::AlterTableSchema { table, .. }
             | WalOperation::SetColumnMissing { table, .. } => vec![table.as_str()],
             WalOperation::DropTrigger { table, .. } => table.as_deref().into_iter().collect(),
-            WalOperation::UpdateCounter { table_name, .. } => vec![table_name.as_str()],
+            // The counters of a `RESTART IDENTITY` are the table's too (`{table}\0…`).
+            WalOperation::UpdateCounter { table_name, .. } => table_name.split('\0').take(1).collect(),
             WalOperation::RenameTable { old_table, new_table } => vec![old_table.as_str(), new_table.as_str()],
             _ => Vec::new(),
         }
@@ -25848,6 +25849,20 @@ mod tests {
         let engine = StorageEngine::open_in_memory(&config).expect("open encrypted in-memory engine");
         assert!(engine.is_encrypted(), "test engine must have a key manager");
         engine
+    }
+
+    /// A replay skips what was logged for a table before it was dropped, truncated or
+    /// renamed away. Where the numbering of its keys began goes with it: the table that
+    /// has the name now would generate keys it already has.
+    #[test]
+    fn a_replay_fences_a_restarted_numbering_with_its_table() {
+        for name in ["t", "t\0identity_base", "t\0identity_since@7"] {
+            let logged = WalOperation::UpdateCounter {
+                table_name: name.to_string(),
+                new_value: 40,
+            };
+            assert_eq!(StorageEngine::wal_operation_tables(&logged), vec!["t"]);
+        }
     }
 
     /// Spec R1 §3: key rotation through the store's one entry point, from
