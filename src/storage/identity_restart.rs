@@ -34,7 +34,7 @@
 use super::engine::StorageEngine;
 use super::table_locks::MAIN_LEVEL;
 use super::transaction::Transaction;
-use crate::{Error, Result};
+use crate::{Error, Result, Tuple, Value};
 use dashmap::DashMap;
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -83,6 +83,22 @@ fn is_restart_counter(name: &str) -> bool {
 /// Is `name` the counter that takes the commit timestamp of the commit that writes it?
 pub(super) fn is_restart_time(name: &str) -> bool {
     name.split_once('\0').is_some_and(|(_, part)| part.starts_with(SINCE))
+}
+
+/// The highest key `row` holds in `columns` that may be a generated one, or 0. One past
+/// 2^40 was given (`note_explicit_identity_pk`), and does not move the generator.
+pub(super) fn highest_generated_key(columns: &[usize], row: &Tuple) -> u64 {
+    columns
+        .iter()
+        .filter_map(|column| match row.values.get(*column) {
+            Some(Value::Int2(key)) => u64::try_from(*key).ok(),
+            Some(Value::Int4(key)) => u64::try_from(*key).ok(),
+            Some(Value::Int8(key)) => u64::try_from(*key).ok(),
+            _ => None,
+        })
+        .filter(|key| *key <= 1 << 40)
+        .max()
+        .unwrap_or(0)
 }
 
 fn put_back(counters: &DashMap<String, AtomicU64>, name: &str, value: Option<u64>) {
@@ -468,15 +484,42 @@ impl StorageEngine {
         Ok(())
     }
 
-    /// Rows of `table` move from branch `source` to `target`. The keys numbered on the
-    /// source end below its next one: the target's next one must be above them too, which
-    /// it is not when the target restarted after the fork.
-    pub(super) fn pass_merged_identity_keys(&self, table: &str, source: u64, target: u64) -> Result<()> {
-        let from = self.identity_base_at(table, source)?;
-        let to = self.identity_base_at(table, target)?;
-        if to > from {
-            let position = self.row_counter_high_water(table).unwrap_or(0);
-            self.raise_row_counter_to(table, position.saturating_add(to - from));
+    /// Rows of `table` move from branch `source` to `target` (`target_chain`: its levels,
+    /// empty for main). The positions of the columns whose keys the target's next one has
+    /// to pass ([`Self::pass_merged_key`]). None unless the target restarted after the
+    /// fork: every key of the source is below the target's next one anyway.
+    pub(super) fn merged_key_columns(
+        &self,
+        table: &str,
+        source: u64,
+        target: u64,
+        target_chain: &[u64],
+    ) -> Result<Vec<usize>> {
+        if self.identity_base_at(table, target)? <= self.identity_base_at(table, source)? {
+            return Ok(Vec::new());
+        }
+        let Some((definition, _)) = self.chain_table_definition(target_chain, table)? else {
+            return Ok(Vec::new());
+        };
+        Ok(definition
+            .schema
+            .columns
+            .iter()
+            .enumerate()
+            .filter(|(_, column)| {
+                (column.primary_key && crate::is_identity_pk_type(&column.data_type))
+                    || definition.identity_columns.contains(&column.name)
+            })
+            .map(|(position, _)| position)
+            .collect())
+    }
+
+    /// The next key generated for `table` on level `target` is above `key`, which came
+    /// with a merged row.
+    pub(super) fn pass_merged_key(&self, table: &str, target: u64, key: u64) -> Result<()> {
+        if key > 0 {
+            let base = self.identity_base_at(table, target)?;
+            self.raise_row_counter_to(table, base.saturating_add(key));
         }
         Ok(())
     }

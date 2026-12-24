@@ -12,6 +12,7 @@ use super::columnar::{BatchPresence, BatchStats, ColumnBatch, ColumnarStore, BAT
 use super::content_addr::ContentAddressedStore;
 use super::dictionary::DictionaryManager;
 use super::filter_index_delta::{FilterIndexConfig, FilterIndexDeltaTracker};
+use super::identity_restart::highest_generated_key;
 use super::mv_scheduler::CpuMonitor;
 use super::parallel_filter::{ParallelFilterConfig, ParallelFilterEngine};
 use super::predicate_pushdown::{AnalyzedPredicate, PredicatePushdownManager, PushdownConfig};
@@ -18201,7 +18202,8 @@ impl StorageEngine {
             }
             let copies = self.branch_frozen_row_ids(ends.source_id, table_name)?;
             let tombstones = self.branch_tombstone_row_ids(ends.source_id, table_name)?;
-            self.pass_merged_identity_keys(table_name, ends.source_id, ends.target_id)?;
+            let key_columns = self.merged_key_columns(table_name, ends.source_id, ends.target_id, ends.target_chain)?;
+            let mut highest_key = 0;
 
             // The source's deletions.
             for row_id in &tombstones {
@@ -18239,12 +18241,18 @@ impl StorageEngine {
                 // across as bytes. Both directions go through the one rule in `tde`,
                 // and both are a no-op with encryption disabled.
                 let plain = super::tde::open_ref(self.key_manager.as_deref(), &key, &value)?;
+                if !key_columns.is_empty() {
+                    let row: Tuple = bincode::deserialize(plain.as_ref())
+                        .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {}", e)))?;
+                    highest_key = highest_generated_key(&key_columns, &row).max(highest_key);
+                }
                 view.apply_merged_row(table_name, row_id, Some(plain.as_ref()))?;
                 // The row cache is keyed (table, row_id) with NO branch dimension:
                 // evict any cached entry.
                 self.row_cache.invalidate(table_name, row_id);
                 merged_keys += 1;
             }
+            self.pass_merged_key(table_name, ends.target_id, highest_key)?;
         }
         Ok(merged_keys)
     }
@@ -18300,6 +18308,18 @@ impl StorageEngine {
             });
         }
         Ok(rows)
+    }
+
+    /// The next key generated for main's `table` is above those of `rows`, which branch
+    /// `source_id` brings.
+    fn pass_merged_rows_keys(&self, table: &str, source_id: u64, rows: &[LandingRow]) -> Result<()> {
+        let key_columns = self.merged_key_columns(table, source_id, MAIN_LEVEL, &[])?;
+        let highest = rows
+            .iter()
+            .filter_map(|row| row.new.as_ref())
+            .map(|row| highest_generated_key(&key_columns, row))
+            .max();
+        self.pass_merged_key(table, MAIN_LEVEL, highest.unwrap_or(0))
     }
 
     /// sprinter 6bc4a4040eb7 (B3 fourth fix pass): one table's rows land on main as
@@ -18367,7 +18387,7 @@ impl StorageEngine {
         // Row ids come with the rows, so the counter has to pass them: main hands
         // out ids above what landed from now on, also after a crash.
         self.raise_row_counter_to(table, highest_row_id);
-        self.pass_merged_identity_keys(table, ends.source_id, MAIN_LEVEL)?;
+        self.pass_merged_rows_keys(table, ends.source_id, &rows)?;
         txn.stage_row_counter(
             table,
             self.row_counter_high_water(table)
@@ -19675,7 +19695,10 @@ impl StorageEngine {
                 // before the table existed, or before a rerun.
                 if let Some(highest) = self.branch_changed_row_ids(source_id, table)?.into_iter().max() {
                     self.raise_row_counter_to(table, highest);
-                    self.pass_merged_identity_keys(table, source_id, MAIN_LEVEL)?;
+                    if !self.merged_key_columns(table, source_id, MAIN_LEVEL, &[])?.is_empty() {
+                        let rows = self.merged_table_rows(source_id, table, &definition.schema)?;
+                        self.pass_merged_rows_keys(table, source_id, &rows)?;
+                    }
                     self.flush_row_counter(table)?;
                 }
             }
