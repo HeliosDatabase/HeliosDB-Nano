@@ -288,7 +288,7 @@ pub(super) fn first_rows_of_view(
         return Ok(rows);
     }
     let Some(as_of) = as_of else {
-        return storage.scan_table_with_offset_limit(table_name, offset, limit);
+        return storage.scan_table_with_offset_limit(&actual_table_name, offset, limit);
     };
     let as_of = evaluate_as_of_anchor(executor, as_of)?;
     if !storage.time_travel_enabled() {
@@ -4956,7 +4956,10 @@ mod tests {
         let (rows, _) = rows_and_reads(&db, session, "SELECT id FROM big LIMIT 100000");
         assert_eq!(rows, all);
         assert!(rows.contains(&1) && !rows.contains(&900_000));
-        assert!(rows_and_reads(&db, session, "SELECT id FROM big LIMIT 0").0.is_empty());
+        assert_eq!(
+            rows_and_reads(&db, session, "SELECT id FROM big LIMIT 0").0,
+            Vec::<i32>::new()
+        );
 
         // Its own writes: what it deleted is out and what it added is in.
         db.execute_for_session(session, "DELETE FROM big WHERE id BETWEEN 2 AND 21")

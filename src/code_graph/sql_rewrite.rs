@@ -544,7 +544,7 @@ mod tests {
             split_args(" 'añ, o''s', f(1, 2) , \"x,y\", $$a, b$$ "),
             ["'añ, o''s'", "f(1, 2)", "\"x,y\"", "$$a, b$$"]
         );
-        assert!(split_args(" ").is_empty());
+        assert_eq!(split_args(" "), Vec::<String>::new());
     }
 
     #[test]

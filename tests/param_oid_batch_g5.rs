@@ -1024,4 +1024,31 @@ async fn boolean_literals_are_read_like_postgresql() {
             "{table}"
         );
     }
+
+    // Direct comparisons: valid boolean texts and integers succeed, while
+    // non-boolean text raises 22P02 across all comparison operators.
+    for valid_cmp in [
+        "SELECT false = 'off'",
+        "SELECT 'off' = false",
+        "SELECT true = 'on'",
+        "SELECT 'on' = true",
+        "SELECT true = 1",
+        "SELECT 1 = true",
+        "SELECT false = 0",
+        "SELECT 0 = false",
+    ] {
+        assert_eq!(one(valid_cmp), Value::Boolean(true), "{valid_cmp}");
+    }
+    for invalid_cmp in [
+        "SELECT false = 'maybe'",
+        "SELECT 'maybe' = false",
+        "SELECT false <= 'maybe'",
+        "SELECT true > 'maybe'",
+        "SELECT false < '10'",
+        "SELECT false BETWEEN 'maybe' AND 'true'",
+        "SELECT id FROM heap_flags WHERE b = 'maybe'",
+    ] {
+        let error = db.query(invalid_cmp, &[]).expect_err(invalid_cmp);
+        assert_eq!(error.raised_sqlstate(), Some("22P02"), "{invalid_cmp}: {error}");
+    }
 }

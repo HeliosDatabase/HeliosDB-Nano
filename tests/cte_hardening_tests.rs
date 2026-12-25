@@ -624,7 +624,8 @@ mod cte_hardening {
                 let selects: Vec<String> = (1..=count).map(|n| format!("SELECT {n} AS n")).collect();
                 let values: Vec<String> = (1..=count).map(|n| format!("({n})")).collect();
                 let step = format!("SELECT n + {count} FROM t WHERE n <= {count}");
-                let expected = (2 * count as usize, count * (2 * count + 1));
+                let n = usize::try_from(count).unwrap_or(0);
+                let expected = (2 * n, count * (2 * count + 1));
                 for cte in [
                     format!("t(n) AS ({} UNION ALL {step})", selects.join(" UNION ALL ")),
                     format!("t(n) AS ({} UNION {step})", selects.join(" UNION ")),

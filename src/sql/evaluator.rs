@@ -4735,11 +4735,11 @@ impl Evaluator {
             }
             // Boolean-to-String coercion
             (Value::Boolean(a), Value::String(b)) => {
-                let b_bool = crate::bool_text::read(b).unwrap_or(false);
+                let b_bool = crate::bool_text::parse(b)?;
                 a.cmp(&b_bool)
             }
             (Value::String(a), Value::Boolean(b)) => {
-                let a_bool = crate::bool_text::read(a).unwrap_or(false);
+                let a_bool = crate::bool_text::parse(a)?;
                 a_bool.cmp(b)
             }
             // Boolean-to-Integer coercion
@@ -9255,14 +9255,14 @@ fn sqlite_json_extract(args: &[Value]) -> Result<Value> {
     let mut results = Vec::with_capacity(args.len() - 1);
     for path_val in args.iter().skip(1) {
         let found = match path_val {
-            Value::String(s) => sqlite_walk_json_path(&doc, s).cloned().unwrap_or(serde_json::Value::Null),
+            Value::String(s) => sqlite_walk_json_path(&doc, s)
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
             _ => serde_json::Value::Null,
         };
         results.push(found);
     }
-    Ok(Value::Json(
-        serde_json::Value::Array(results).to_string(),
-    ))
+    Ok(Value::Json(serde_json::Value::Array(results).to_string()))
 }
 
 fn sqlite_walk_json_path<'a>(mut cur: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {

@@ -5647,7 +5647,11 @@ impl StorageEngine {
                     crate::crypto::DEFAULT_INVOCATION_WARN_FRACTION,
                 );
             }
-            let mut sm = SnapshotManager::new(Arc::clone(&db), Arc::clone(&gate));
+            let gc_config = super::time_travel::GcConfig {
+                max_snapshots: config.storage.snapshot_max_in_memory,
+                ..Default::default()
+            };
+            let mut sm = SnapshotManager::with_gc_config(Arc::clone(&db), Arc::clone(&gate), gc_config);
             sm.set_key_manager(key_manager.clone());
             sm.set_current_row_history_codec(Arc::new(EngineCurrentRowHistoryCodec {
                 db: Arc::downgrade(&db),
@@ -6183,7 +6187,11 @@ impl StorageEngine {
                     crate::crypto::DEFAULT_INVOCATION_WARN_FRACTION,
                 );
             }
-            let mut sm = SnapshotManager::new_non_durable(Arc::clone(&db), Arc::clone(&gate));
+            let gc_config = super::time_travel::GcConfig {
+                max_snapshots: config.storage.snapshot_max_in_memory,
+                ..Default::default()
+            };
+            let mut sm = SnapshotManager::with_gc_config_non_durable(Arc::clone(&db), Arc::clone(&gate), gc_config);
             sm.set_key_manager(key_manager.clone());
             sm.set_current_row_history_codec(Arc::new(EngineCurrentRowHistoryCodec {
                 db: Arc::downgrade(&db),

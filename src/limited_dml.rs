@@ -69,6 +69,55 @@ fn tail_start(sql: &str) -> Option<usize> {
     clauses_start(sql, |tok| starts_count(tok, sql))
 }
 
+/// Where a trailing top-level `RETURNING` clause starts inside `tail`, if any.
+///
+/// Excludes `RETURNING` preceded by `BY`, `ORDER`, `LIMIT`, `OFFSET`, `FROM`,
+/// `USING`, or `ON` (as well as `.` / `,` / operators via `ends_operand`) so a
+/// column named `returning` (e.g. `ORDER BY returning LIMIT 1`) stays intact.
+fn returning_start(tail: &str) -> Option<usize> {
+    const BEFORE_COLUMN: &[&str] = &["BY", "ORDER", "LIMIT", "OFFSET", "FROM", "USING", "ON"];
+    let toks = sql_scan::tokens(tail);
+    for (at, tok) in toks.iter().enumerate() {
+        if tok.depth != 0 {
+            continue;
+        }
+        if tok.is_punct(tail, ';') {
+            return None;
+        }
+        if tok.is_word(tail, "RETURNING") {
+            let previous = at.checked_sub(1).and_then(|before| toks.get(before));
+            if previous.is_some_and(|prev| {
+                ends_operand(prev, tail) && !BEFORE_COLUMN.iter().any(|word| prev.is_word(tail, word))
+            }) {
+                return Some(tok.start);
+            }
+        }
+    }
+    None
+}
+
+/// Split a limited `UPDATE`/`DELETE` into `(dml_sql_with_returning, tail_clauses)`
+/// for `PgDialect` parsing, returning `Ok(None)` when `sql` has no top-level
+/// `ORDER BY`/`LIMIT` tail.
+pub(crate) fn split_dml_and_tail_for_parse(sql: &str) -> Result<Option<(String, String)>> {
+    let text = crate::sql::Parser::strip_sql_comments(sql);
+    // Numbered over the whole statement, so that both halves name their parameters.
+    let text = crate::sql::sqlite_compat::rewrite_question_placeholders(text.trim())?;
+    let Some((body, tail)) = tail_start(&text).and_then(|at| Some((text.get(..at)?, text.get(at..)?))) else {
+        return Ok(None);
+    };
+    let body = body.trim_end();
+    let tail = tail.trim_end().trim_end_matches(';').trim_end();
+    if let Some(ret_at) = returning_start(tail) {
+        let tail_clauses = tail[..ret_at].trim_end().to_string();
+        let returning_suffix = tail[ret_at..].trim();
+        let dml_sql = format!("{body} {returning_suffix}");
+        Ok(Some((dml_sql, tail_clauses)))
+    } else {
+        Ok(Some((body.to_string(), tail.to_string())))
+    }
+}
+
 /// [`tail_start`], with `is_count` to say what can follow `LIMIT`.
 fn clauses_start(sql: &str, is_count: impl Fn(&Tok) -> bool) -> Option<usize> {
     let toks = sql_scan::tokens(sql);
@@ -165,17 +214,12 @@ fn compile(
     search_path: Vec<String>,
     sql: &str,
 ) -> Result<Limited> {
-    let text = crate::sql::Parser::strip_sql_comments(sql);
-    // Numbered over the whole statement, so that both halves name their parameters.
-    let text = crate::sql::sqlite_compat::rewrite_question_placeholders(text.trim())?;
-    let split = tail_start(&text).and_then(|at| Some((text.get(..at)?, text.get(at..)?)));
-    let Some((body, tail)) = split else {
+    let Some((dml_sql, tail_clauses)) = split_dml_and_tail_for_parse(sql)? else {
         return Err(Error::internal("an UPDATE or DELETE without ORDER BY and LIMIT"));
     };
-    let tail = tail.trim_end().trim_end_matches(';');
 
     let parser = crate::sql::Parser::new();
-    let statement = parser.parse_one(body)?;
+    let statement = parser.parse_one(&dml_sql)?;
     let (from, selection) = match &statement {
         Statement::Update { table, selection, .. } => (vec![table.clone()], selection.clone()),
         Statement::Delete(delete) => match &delete.from {
@@ -185,7 +229,7 @@ fn compile(
         },
         _ => return Err(Error::internal("an UPDATE or DELETE expected")),
     };
-    let Statement::Query(mut query) = parser.parse_one(&format!("SELECT * FROM t {tail} FOR UPDATE"))? else {
+    let Statement::Query(mut query) = parser.parse_one(&format!("SELECT * FROM t {tail_clauses} FOR UPDATE"))? else {
         return Err(Error::internal("a query expected"));
     };
     if query.locks.len() != 1 || query.fetch.is_some() {
@@ -232,7 +276,7 @@ fn compile(
     let planner = crate::sql::Planner::with_catalog(&catalog)
         .with_current_schema(current_schema)
         .with_search_path(search_path)
-        .with_sql(body.to_string());
+        .with_sql(dml_sql);
     let dml = planner.statement_to_plan(statement)?;
     let (table, returning) = match &dml {
         LogicalPlan::Update {
@@ -535,5 +579,45 @@ mod tests {
         );
         assert!(count("LIMIT", Some(&parameter), &params(Value::Null)).is_err());
         assert!(count("LIMIT", Some(&parameter), &[]).is_err());
+    }
+
+    #[test]
+    fn split_dml_and_tail_for_parse_handles_returning_and_columns() {
+        assert_eq!(
+            split_dml_and_tail_for_parse("UPDATE t SET v = 1 WHERE k = 2 ORDER BY id LIMIT 1 RETURNING id, v").unwrap(),
+            Some((
+                "UPDATE t SET v = 1 WHERE k = 2 RETURNING id, v".to_string(),
+                "ORDER BY id LIMIT 1".to_string()
+            ))
+        );
+        assert_eq!(
+            split_dml_and_tail_for_parse("DELETE FROM t ORDER BY id DESC LIMIT $1 RETURNING *").unwrap(),
+            Some((
+                "DELETE FROM t RETURNING *".to_string(),
+                "ORDER BY id DESC LIMIT $1".to_string()
+            ))
+        );
+        // Column named `returning` in ORDER BY must stay in `tail_clauses`, while
+        // the real trailing RETURNING clause moves onto `dml_sql`.
+        let guard = crate::sql::sqlite_compat::enter_embedded_positional_params(true);
+        assert_eq!(
+            split_dml_and_tail_for_parse("UPDATE t SET v = ? ORDER BY returning LIMIT ? RETURNING returning").unwrap(),
+            Some((
+                "UPDATE t SET v = $1 RETURNING returning".to_string(),
+                "ORDER BY returning LIMIT $2".to_string()
+            ))
+        );
+        drop(guard);
+        assert_eq!(
+            split_dml_and_tail_for_parse("UPDATE t SET v = 1 ORDER BY t.returning LIMIT 1").unwrap(),
+            Some((
+                "UPDATE t SET v = 1".to_string(),
+                "ORDER BY t.returning LIMIT 1".to_string()
+            ))
+        );
+        assert_eq!(
+            split_dml_and_tail_for_parse("DELETE FROM t WHERE id = 1").unwrap(),
+            None
+        );
     }
 }

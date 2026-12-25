@@ -949,8 +949,11 @@ mod tests {
                 };
                 let p = m.analyze_predicate(&expr, &schema, &params);
                 assert_eq!(p.len(), 1);
-                assert_eq!(p[0].op, pushed, "20 {written:?} age");
-                assert_eq!(p[0].value, Value::Int4(20));
+                assert_eq!(
+                    p.first().map(|first| (first.op.clone(), first.value.clone())),
+                    Some((pushed, Value::Int4(20))),
+                    "20 {written:?} age"
+                );
             }
         }
     }

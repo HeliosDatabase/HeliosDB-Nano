@@ -395,3 +395,200 @@ mod sqlite_compat {
         assert_eq!(ids(&db, "SELECT id FROM l WHERE v > 0 ORDER BY id"), [1, 2, 3, 4, 5]);
     }
 }
+
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+mod limited_dml_returning_wire {
+    use heliosdb_nano::{
+        protocol::postgres::server::{PgServer, PgServerConfig},
+        EmbeddedDatabase, Value,
+    };
+    use std::sync::Arc;
+    use std::time::Duration;
+    use tokio_postgres::{NoTls, SimpleQueryMessage};
+
+    async fn pg_connect() -> tokio_postgres::Client {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        drop(listener);
+        let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+        let server = PgServer::new(PgServerConfig::with_address(addr), db).unwrap();
+        tokio::spawn(async move {
+            let _ = server.serve().await;
+        });
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let (client, conn) = tokio_postgres::connect(
+            &format!("host=127.0.0.1 port={} user=postgres dbname=postgres", addr.port()),
+            NoTls,
+        )
+        .await
+        .unwrap();
+        tokio::spawn(async move {
+            let _ = conn.await;
+        });
+        client
+    }
+
+    #[test]
+    fn embedded_order_by_limit_returning_forms_and_returning_column() {
+        let db = EmbeddedDatabase::new_in_memory().unwrap();
+        db.execute("CREATE TABLE items (id INT PRIMARY KEY, k TEXT, v INT, returning INT)")
+            .unwrap();
+        db.execute(
+            "INSERT INTO items VALUES \
+             (1, 'a', 10, 40), (2, 'a', 20, 10), (3, 'a', 30, 30), (4, 'b', 40, 20)",
+        )
+        .unwrap();
+
+        // 0 params, RETURNING * after ORDER BY ... LIMIT ...
+        let (affected, rows) = db
+            .execute_params_returning("UPDATE items SET v = v + 1 ORDER BY id DESC LIMIT 1 RETURNING *", &[])
+            .unwrap();
+        assert_eq!(affected, 1);
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].values[0], Value::Int4(4));
+        assert_eq!(rows[0].values[2], Value::Int4(41));
+
+        // N params ($N) with expressions & aliases after ORDER BY ... LIMIT ...
+        let (affected, rows) = db
+            .execute_params_returning(
+                "UPDATE items SET v = $1 WHERE k = $2 ORDER BY id ASC LIMIT $3 RETURNING id, v * 2 AS doubled",
+                &[Value::Int4(77), Value::String("a".to_string()), Value::Int8(2)],
+            )
+            .unwrap();
+        assert_eq!(affected, 2);
+        let got: Vec<(i32, i32)> = rows
+            .iter()
+            .map(|r| match (&r.values[0], &r.values[1]) {
+                (Value::Int4(id), Value::Int4(d)) => (*id, *d),
+                other => panic!("unexpected row {other:?}"),
+            })
+            .collect();
+        assert_eq!(got, vec![(1, 154), (2, 154)]);
+
+        // Column named `returning` in ORDER BY + `?` placeholders + RETURNING alias
+        let (affected, rows) = db
+            .execute_params_returning(
+                "UPDATE items SET v = ? ORDER BY returning ASC LIMIT ? RETURNING id, returning AS ret_col",
+                &[Value::Int4(99), Value::Int8(1)],
+            )
+            .unwrap();
+        assert_eq!(affected, 1);
+        assert_eq!(rows[0].values[0], Value::Int4(2));
+        assert_eq!(rows[0].values[1], Value::Int4(10));
+
+        // DELETE with ORDER BY ... LIMIT ... RETURNING ...
+        let (affected, rows) = db
+            .execute_params_returning(
+                "DELETE FROM items WHERE k = ? ORDER BY id DESC LIMIT ? RETURNING id, v",
+                &[Value::String("a".to_string()), Value::Int8(2)],
+            )
+            .unwrap();
+        assert_eq!(affected, 2);
+        let del_ids: Vec<i32> = rows
+            .iter()
+            .map(|r| match r.values[0] {
+                Value::Int4(id) => id,
+                ref other => panic!("unexpected id {other:?}"),
+            })
+            .collect();
+        assert_eq!(del_ids, vec![3, 2]);
+    }
+
+    #[tokio::test]
+    async fn wire_extended_and_simple_limited_dml_returning() {
+        let client = pg_connect().await;
+        client
+            .batch_execute(
+                "CREATE SCHEMA alt; \
+                 CREATE TABLE alt.alt_items (id INT PRIMARY KEY, k TEXT, v TEXT, ord INT); \
+                 INSERT INTO alt.alt_items VALUES \
+                   (1, 'g1', 'v1', 30), \
+                   (2, 'g1', 'v2', 10), \
+                   (3, 'g1', 'v3', 20), \
+                   (4, 'g2', 'v4', 40); \
+                 SET sql_dialect = 'sqlite'; \
+                 SET search_path = alt;",
+            )
+            .await
+            .unwrap();
+
+        // Extended Parse/Describe/Bind/Execute with $N placeholders and ORDER BY / LIMIT / OFFSET / RETURNING.
+        let stmt_dollar = client
+            .prepare(
+                "UPDATE alt_items SET v = $1 WHERE k = $2 ORDER BY ord ASC LIMIT $3 OFFSET $4 RETURNING id, v || '!' AS tagged",
+            )
+            .await
+            .unwrap();
+        assert_eq!(stmt_dollar.params().len(), 4);
+        assert_eq!(stmt_dollar.params()[0].oid(), 25); // text (v)
+        assert_eq!(stmt_dollar.params()[1].oid(), 25); // text (k)
+        assert_eq!(stmt_dollar.params()[2].oid(), 20); // int8 (LIMIT)
+        assert_eq!(stmt_dollar.params()[3].oid(), 20); // int8 (OFFSET)
+        assert_eq!(
+            stmt_dollar.columns().iter().map(|c| c.name()).collect::<Vec<_>>(),
+            vec!["id", "tagged"]
+        );
+        let rows = client
+            .query(&stmt_dollar, &[&"upd", &"g1", &1_i64, &1_i64])
+            .await
+            .unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].get::<_, i32>(0), 3);
+        assert_eq!(rows[0].get::<_, String>(1), "upd!");
+
+        // Extended Parse/Describe/Bind/Execute with `?` placeholders in sqlite dialect + search_path = alt.
+        let stmt_q = client
+            .prepare("UPDATE alt_items SET v = ? WHERE k = ? ORDER BY id DESC LIMIT ? RETURNING id, v")
+            .await
+            .unwrap();
+        assert_eq!(stmt_q.params().len(), 3);
+        assert_eq!(stmt_q.params()[0].oid(), 25);
+        assert_eq!(stmt_q.params()[1].oid(), 25);
+        assert_eq!(stmt_q.params()[2].oid(), 20);
+        let rows = client.query(&stmt_q, &[&"q_upd", &"g1", &2_i64]).await.unwrap();
+        let ids: Vec<i32> = rows.iter().map(|r| r.get(0)).collect();
+        assert_eq!(ids, vec![3, 2]);
+
+        // SimpleQuery 0-row RowDescription on limited DML with RETURNING.
+        let msgs = client
+            .simple_query("DELETE FROM alt_items WHERE id < 0 ORDER BY id LIMIT 1 RETURNING id, v")
+            .await
+            .unwrap();
+        let desc_cols: Vec<String> = msgs
+            .iter()
+            .find_map(|m| match m {
+                SimpleQueryMessage::RowDescription(cols) => Some(cols.iter().map(|c| c.name().to_string()).collect()),
+                _ => None,
+            })
+            .expect("RowDescription must be emitted even for 0 rows");
+        assert_eq!(desc_cols, vec!["id", "v"]);
+
+        // Prepare RETURNING * then ALTER TABLE ADD COLUMN -> Execute must refuse with 0A000,
+        // and fresh Describe reflects the new column.
+        let star_stmt = client
+            .prepare("DELETE FROM alt_items ORDER BY id ASC LIMIT $1 RETURNING *")
+            .await
+            .unwrap();
+        assert_eq!(star_stmt.params().len(), 1);
+        assert_eq!(star_stmt.params()[0].oid(), 20);
+        assert_eq!(star_stmt.columns().len(), 4);
+        client
+            .batch_execute("ALTER TABLE alt.alt_items ADD COLUMN extra INT")
+            .await
+            .unwrap();
+        let stale_err = client.query(&star_stmt, &[&1_i64]).await.unwrap_err();
+        assert_eq!(stale_err.code().map(|c| c.code()), Some("0A000"), "{stale_err}");
+
+        let refreshed_stmt = client
+            .prepare("DELETE FROM alt_items ORDER BY id ASC LIMIT $1 RETURNING *")
+            .await
+            .unwrap();
+        assert_eq!(
+            refreshed_stmt.columns().iter().map(|c| c.name()).collect::<Vec<_>>(),
+            vec!["id", "k", "v", "ord", "extra"]
+        );
+        let deleted = client.query(&refreshed_stmt, &[&1_i64]).await.unwrap();
+        assert_eq!(deleted.len(), 1);
+        assert_eq!(deleted[0].get::<_, i32>(0), 1);
+    }
+}

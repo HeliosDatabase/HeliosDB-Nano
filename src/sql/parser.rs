@@ -2377,8 +2377,7 @@ impl Parser {
         let bytes = s.as_bytes();
         let mut i = 0;
         let mut in_quote = false;
-        while i < bytes.len() {
-            let c = bytes[i];
+        while let Some(&c) = bytes.get(i) {
             if c == b'"' {
                 in_quote = !in_quote;
             } else if c.is_ascii_whitespace() && !in_quote {

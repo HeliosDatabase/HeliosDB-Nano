@@ -4863,7 +4863,7 @@ impl<'a> Executor<'a> {
         }
         let count = match predicate {
             None => storage.count_table_rows(&count_table_name)?,
-            Some(predicate) => match self.count_single_pk_predicate(table_name, schema, pk_col, predicate)? {
+            Some(predicate) => match self.count_single_pk_predicate(&count_table_name, schema, pk_col, predicate)? {
                 Some(count) => count,
                 None => return Ok(None),
             },
@@ -6015,7 +6015,11 @@ impl<'a> Executor<'a> {
             (Some(col), None) => col,
             _ => return Ok(None),
         };
-        let Some(count) = self.count_single_pk_predicate(table_name, schema, pk_col, predicate)? else {
+        let count_table_name = self.fast_path_storage_table_name(table_name)?;
+        if self.txn_forces_slow_reads_for_table(&count_table_name) {
+            return Ok(None);
+        }
+        let Some(count) = self.count_single_pk_predicate(&count_table_name, schema, pk_col, predicate)? else {
             return Ok(None);
         };
         Ok(Some(Self::count_star_schema_operator(count as i64)))
@@ -7021,7 +7025,7 @@ impl<'a> Executor<'a> {
                                 && !self.txn_forces_slow_reads_for_table(&storage_table_name);
                             let (tuples, scan_schema) = if rows_of_now {
                                 let tuples = storage.scan_table_with_offset_limit(&storage_table_name, skip, most)?;
-                                (tuples, schema.clone())
+                                (tuples, Arc::new(actual_schema))
                             } else {
                                 let tuples = scan::first_rows_of_view(
                                     self,

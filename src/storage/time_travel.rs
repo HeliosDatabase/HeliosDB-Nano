@@ -1070,7 +1070,12 @@ impl SnapshotManager {
 
     /// Create a snapshot manager for memory-only databases.
     pub fn new_non_durable(db: Arc<DB>, gate: Arc<WriteGate>) -> Self {
-        let mut manager = Self::new(db, gate);
+        Self::with_gc_config_non_durable(db, gate, GcConfig::default())
+    }
+
+    /// Create a non-durable snapshot manager with custom GC config.
+    pub(crate) fn with_gc_config_non_durable(db: Arc<DB>, gate: Arc<WriteGate>, gc_config: GcConfig) -> Self {
+        let mut manager = Self::with_gc_config(db, gate, gc_config);
         manager.non_durable_writes = true;
         manager.persist_metadata = false;
         manager
@@ -4415,32 +4420,6 @@ impl SnapshotManager {
     /// some go by count (`has_snapshots_beyond_memory`), the newest after.
     pub fn snapshot_count(&self) -> usize {
         self.registry.len()
-    }
-
-    /// Configured snapshot GC parameters.
-    pub fn gc_config(&self) -> &GcConfig {
-        &self.gc_config
-    }
-
-    /// Evict oldest gc-eligible snapshots from memory down to `keep` while
-    /// retaining their durable snapshot records/indexes.
-    #[doc(hidden)]
-    pub fn evict_in_memory_to_for_test(&self, keep: usize) -> Result<usize> {
-        let _pass = self.gc_pass.lock();
-        let all_records = self.registry.collect_oldest_excess_gc_eligible(keep);
-        if all_records.is_empty() {
-            return Ok(0);
-        }
-        if self.non_durable_writes && !self.persist_metadata {
-            self.keep_records_of_evicted(&all_records)?;
-        } else if self.persist_metadata {
-            self.keep_indexes_of_evicted(&all_records)?;
-        }
-        let all_steps: Vec<u64> = all_records.iter().map(|m| m.timestamp).collect();
-        for chunk in all_steps.chunks(GC_STEP) {
-            self.evict_from_memory(chunk);
-        }
-        Ok(all_steps.len())
     }
 
     /// List the snapshots the in-memory map holds, oldest first: every one

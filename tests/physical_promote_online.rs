@@ -90,6 +90,13 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 use tokio_postgres::SimpleQueryMessage;
 
+/// `the_exact_forms_proxy_sends_are_answered` tests `pg_promote(true, 5)`
+/// (a 5.75s deadline under continuous writes). Running all 7-12 multi-daemon
+/// tests concurrently spawns 16-24 RocksDB servers fsyncing at once; hold a
+/// shared guard in the other tests and an exclusive guard in the 5s test so
+/// it runs uncontended within this binary without weakening `pg_promote(true, 5)`.
+static DAEMON_GATE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());
+
 /// Every node archives, with segments sealed every second.
 const ARCHIVE: &str = "[replication.archive]\nenabled = true\nsegment_max_secs = 1\n";
 /// Scenario 5: a standby that refuses to promote without the fence (and
@@ -585,6 +592,7 @@ async fn promotable(rows: i32, config: &str, env: Vec<(&'static str, String)>) -
 /// writes on the primary during it, and the nodes it leaves behind.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_running_standby_is_promoted_online_and_every_session_redials() {
+    let _shared = DAEMON_GATE.read().await;
     let pair = pair();
     let dir = pair.dir.path().to_path_buf();
     let token = pair.token.clone();
@@ -768,6 +776,7 @@ async fn a_running_standby_is_promoted_online_and_every_session_redials() {
 /// writes on the primary during the promotion.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_exact_forms_proxy_sends_are_answered() {
+    let _exclusive = DAEMON_GATE.write().await;
     let c = promotable(10, ARCHIVE, Vec::new()).await;
     // On a primary: refused, naming its epoch.
     let p = connect_admin(&c.p_data).await;
@@ -812,6 +821,7 @@ async fn the_exact_forms_proxy_sends_are_answered() {
 /// Scenario 3 (`wait = false`).
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn wait_false_answers_at_once_and_the_promotion_completes() {
+    let _shared = DAEMON_GATE.read().await;
     let c = promotable(10, ARCHIVE, Vec::new()).await;
     // A table with a restarted numbering that the standby has applied, renamed away for a
     // new one: the promoted server must number the new one's rows past those it has.
@@ -869,6 +879,7 @@ async fn wait_false_answers_at_once_and_the_promotion_completes() {
 #[cfg(feature = "internal-tests")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_budget_too_short_answers_f_and_a_second_call_is_refused() {
+    let _shared = DAEMON_GATE.read().await;
     use heliosdb_nano::replication::promote::online::PAUSE_ONLINE_PROMOTE_FILE_ENV;
     let pause_dir = tempfile::tempdir().unwrap();
     let pause = pause_dir.path().join("pause");
@@ -935,6 +946,7 @@ async fn a_budget_too_short_answers_f_and_a_second_call_is_refused() {
 /// `allow` promotes it unfenced.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_dead_primary_is_promoted_past_only_when_allowed() {
+    let _shared = DAEMON_GATE.read().await;
     let mut c = promotable(10, REFUSE_UNFENCED, Vec::new()).await;
     let dir = c.pair.dir.path().to_path_buf();
     c.primary.kill();
@@ -1014,6 +1026,7 @@ async fn a_dead_primary_is_promoted_past_only_when_allowed() {
 #[cfg(feature = "internal-tests")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_failure_after_the_record_ends_the_process_and_promote_finishes_it() {
+    let _shared = DAEMON_GATE.read().await;
     use heliosdb_nano::replication::promote::online::FAIL_ONLINE_PROMOTE_AT_ENV;
     use heliosdb_nano::replication::promote::KILL_PROMOTE_AT_ENV;
     for (name, env, step) in [
@@ -1122,6 +1135,7 @@ async fn a_failure_after_the_record_ends_the_process_and_promote_finishes_it() {
 /// second of the fence, without a statement.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_fence_pushes_its_termination_to_idle_sessions() {
+    let _shared = DAEMON_GATE.read().await;
     let mut c = promotable(10, ARCHIVE, Vec::new()).await;
     c.standby.stop();
     let idle = raw_session(c.pair.pg_p).await;
@@ -1170,6 +1184,7 @@ async fn a_fence_pushes_its_termination_to_idle_sessions() {
 #[cfg(feature = "internal-tests")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_long_statement_holds_the_promotion_and_the_primary_stays_unfenced() {
+    let _shared = DAEMON_GATE.read().await;
     let hold_dir = tempfile::tempdir().unwrap();
     let hold = hold_dir.path().join("hold");
     let c = promotable(10, ARCHIVE, vec![(HOLD_STATEMENT_ENV, text(&hold))]).await;
@@ -1274,6 +1289,7 @@ async fn a_long_statement_holds_the_promotion_and_the_primary_stays_unfenced() {
 #[cfg(feature = "internal-tests")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_primary_that_dies_after_fenced_aborts_the_promotion_and_a_rerun_finishes_it() {
+    let _shared = DAEMON_GATE.read().await;
     use heliosdb_nano::replication::physical_receiver::RECEIVER_HOLD_DIR_ENV;
     let hold_dir = tempfile::tempdir().unwrap();
     let before = hold_dir.path().join("before-fence");
@@ -1356,6 +1372,7 @@ async fn a_primary_that_dies_after_fenced_aborts_the_promotion_and_a_rerun_finis
 #[cfg(feature = "internal-tests")]
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn an_aborted_promotion_restores_the_receiver_and_the_cascading_port() {
+    let _shared = DAEMON_GATE.read().await;
     use heliosdb_nano::replication::promote::online::FAIL_ONLINE_PROMOTE_AT_ENV;
     let pair = pair();
     let dir = pair.dir.path().to_path_buf();
@@ -1451,6 +1468,7 @@ async fn an_aborted_promotion_restores_the_receiver_and_the_cascading_port() {
 /// the session is ended with FATAL 57P01 once its Sync was answered.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn the_extended_protocol_pg_promote_is_answered_then_the_session_ends() {
+    let _shared = DAEMON_GATE.read().await;
     let c = promotable(10, ARCHIVE, Vec::new()).await;
     let (client, connection) = connect_admin_watched(&c.s_data).await;
     let statement = client.prepare("SELECT pg_promote(true, 60)").await.unwrap();
@@ -1490,6 +1508,7 @@ async fn the_extended_protocol_pg_promote_is_answered_then_the_session_ends() {
 /// which follows epoch 1, needs recovery and recovers from it.
 #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
 async fn a_cascading_standby_is_promoted_online_and_serves_its_port_as_the_primary() {
+    let _shared = DAEMON_GATE.read().await;
     let pair = pair();
     let dir = pair.dir.path().to_path_buf();
     let token = pair.token.clone();

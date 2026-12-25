@@ -1747,6 +1747,11 @@ pub struct StorageConfig {
     /// Default: 50_000.
     #[serde(default = "default_version_gc_max_per_cycle")]
     pub version_gc_max_per_cycle: usize,
+    /// Maximum number of snapshots kept in `SnapshotManager`'s in-memory map
+    /// (GC evicts oldest eligible entries past this cap while keeping their
+    /// on-disk `snapshot:` records for `AS OF` within retention).
+    #[serde(default = "default_snapshot_max_in_memory")]
+    pub snapshot_max_in_memory: usize,
     /// R1.3 phase 2: group-commit accumulation window in microseconds.
     ///
     /// Durable commits write their batch unsynced and enqueue on the
@@ -2005,9 +2010,18 @@ fn default_version_gc_max_per_cycle() -> usize {
     50_000
 }
 
+fn default_snapshot_max_in_memory() -> usize {
+    524_288
+}
+
 impl StorageConfig {
     /// Spec R5.2: the settings of this section that a typo could make harmful.
     pub fn validate(&self) -> crate::Result<()> {
+        if self.snapshot_max_in_memory == 0 {
+            return Err(crate::Error::config(
+                "storage.snapshot_max_in_memory must be at least 1, got 0",
+            ));
+        }
         const MIN: u64 = 1024 * 1024;
         if !(MIN..=MAX_ATOMIC_REWRITE_BYTES).contains(&self.max_atomic_rewrite_bytes) {
             return Err(crate::Error::config(format!(
@@ -2217,6 +2231,7 @@ impl Default for StorageConfig {
             version_retention: None,        // infinite retention: version GC disabled (R4.3)
             version_gc_interval_secs: None, // auto: off without retention, 300s with it
             version_gc_max_per_cycle: default_version_gc_max_per_cycle(),
+            snapshot_max_in_memory: default_snapshot_max_in_memory(),
             group_commit_window_us: 1000,
             // Item 8: None = built-in RocksDB literals (no behavior change).
             rocksdb_write_buffer_size: None,

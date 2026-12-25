@@ -904,6 +904,7 @@ impl Drop for GcPinGuard {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
 

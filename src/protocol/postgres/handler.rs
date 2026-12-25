@@ -7908,6 +7908,14 @@ where
 
     /// Derive schema for a DML statement with RETURNING clause
     fn derive_returning_schema(&self, sql: &str) -> Result<Schema> {
+        let _session_ctx = self.database.session_statement_context_guard(self.session_id)?;
+        let _schema_override = self.database.session_schema_override_guard(self.session_id);
+        if crate::limited_dml::is_limited(sql) {
+            return Ok(self
+                .database
+                .limited_dml_returning_schema(sql)?
+                .unwrap_or_else(|| Schema::new(vec![])));
+        }
         let catalog = self.database.storage.catalog();
         // Resolve the RETURNING table against THIS session's `search_path` so the
         // column metadata matches the schema the rows were actually written to.

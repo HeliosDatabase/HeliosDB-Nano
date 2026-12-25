@@ -12,8 +12,15 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
-use heliosdb_nano::{EmbeddedDatabase, Value};
+use heliosdb_nano::{Config, EmbeddedDatabase, Value};
 use std::time::Duration;
+
+fn reach_config(path: &std::path::Path) -> Config {
+    let mut config = Config::default();
+    config.storage.path = Some(path.to_path_buf());
+    config.storage.snapshot_max_in_memory = 1000;
+    config
+}
 
 /// Explicit transactions after the first anchor: each registers a snapshot,
 /// and the in-memory map keeps between 1000 and 2000 of them.
@@ -91,7 +98,7 @@ fn as_of_and_an_anchored_branch_reach_past_thousands_of_commits() {
     let dir = tempfile::tempdir().unwrap();
     let anchors;
     {
-        let db = EmbeddedDatabase::new(dir.path()).unwrap();
+        let db = EmbeddedDatabase::with_config(reach_config(dir.path())).unwrap();
         db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)").unwrap();
         db.execute("BEGIN").unwrap();
         let seed: Vec<String> = (1..=10).map(|id| format!("({id}, 0)")).collect();
@@ -110,7 +117,6 @@ fn as_of_and_an_anchored_branch_reach_past_thousands_of_commits() {
                 .unwrap();
             db.execute("COMMIT").unwrap();
         }
-        db.storage.snapshot_manager().evict_in_memory_to_for_test(1000).unwrap();
         assert!(
             db.storage.snapshot_manager().snapshot_count() < 2100,
             "the in-memory map stays bounded"
@@ -119,11 +125,14 @@ fn as_of_and_an_anchored_branch_reach_past_thousands_of_commits() {
         check(&db, &anchors, "before_restart_", &[]);
     }
 
-    let db = EmbeddedDatabase::new(dir.path()).unwrap();
-    let max_kept = db.storage.snapshot_manager().gc_config().max_snapshots;
+    let db = EmbeddedDatabase::with_config(reach_config(dir.path())).unwrap();
     assert!(
-        db.storage.snapshot_manager().snapshot_count() <= max_kept,
-        "recovery keeps the in-memory map bounded within max_snapshots ({max_kept})"
+        db.storage.snapshot_manager().snapshot_count() < 2100,
+        "recovery keeps the in-memory map bounded"
+    );
+    assert!(
+        db.storage.snapshot_manager().has_snapshots_beyond_memory(),
+        "recovery left older snapshots on disk beyond the in-memory window"
     );
     let forked_before: Vec<(String, i64)> = anchors
         .iter()

@@ -275,6 +275,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
         // generic syntax gate. Planning is optional at Parse (as for ordinary
         // DDL): absent branches/targets may be created before Execute. Policy,
         // constraints and durable effects belong exclusively to Execute.
+        let _session_ctx = self.database.session_statement_context_guard(self.session_id)?;
         if crate::privileges::statement::is_access_statement(&query)
             || crate::EmbeddedDatabase::try_preparse_executor_ddl(&query)?.is_some()
             || crate::sql::Parser::try_parse_alter_column_storage(&query)?.is_some()
@@ -293,18 +294,12 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
                 None => (None, 0, crate::storage::LayoutStamp::empty()),
             };
             let (param_types, result_schema) = if crate::limited_dml::is_limited(&query) {
-                let count = Self::prepared_parameter_count(&query)?.max(param_types.len());
+                let rewritten = crate::sql::sqlite_compat::rewrite_question_placeholders(&query)?;
+                let count = Self::prepared_parameter_count(&rewritten)?.max(param_types.len());
                 let inferred = if count == 0 {
                     Vec::new()
                 } else {
-                    let dialect = crate::sql::pg_dialect::PgDialect;
-                    match crate::sql::stmt_depth::parse_sql(&dialect, &query) {
-                        Ok(statements) => match statements.as_slice() {
-                            [statement] => self.infer_param_types(statement, count),
-                            _ => Vec::new(),
-                        },
-                        Err(_) => Vec::new(),
-                    }
+                    self.infer_limited_dml_param_types(&rewritten, count)
                 };
                 let resolved_params = (0..count)
                     .map(|i| match param_types.get(i).copied() {
@@ -312,10 +307,14 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
                         _ => inferred.get(i).copied().unwrap_or(super::param_infer::UNKNOWN_OID),
                     })
                     .collect();
-                let schema = {
+                let schema = super::handler::run_guarded(|| {
                     let _temp_ns = self.temp_namespace_guard();
-                    self.database.limited_dml_returning_schema(&query).ok().flatten()
-                };
+                    let _engine_scope = crate::sql::sequences::EngineScope::enter(&self.database.storage);
+                    let _schema_override = self.database.session_schema_override_guard(self.session_id);
+                    self.database.limited_dml_returning_schema(&query)
+                })
+                .ok()
+                .flatten();
                 (resolved_params, schema)
             } else {
                 // The grammar has no parameter positions. Preserve the client's
@@ -453,7 +452,8 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
         // decline. Length is never changed: `handle_bind_extended` validates
         // the client's parameter count against it.
         let inferred_param_types = if param_types.is_empty() {
-            let param_count = Self::prepared_parameter_count(&query)?;
+            let rewritten = crate::sql::sqlite_compat::rewrite_question_placeholders(&query)?;
+            let param_count = Self::prepared_parameter_count(&rewritten)?;
             self.infer_param_types(&statement, param_count)
         } else if param_types.contains(&0) {
             let resolved = self.infer_param_types(&statement, param_types.len());
@@ -2752,6 +2752,17 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
         if statement.result_shape.stamp == stamp && statement.result_shape.scope == scope {
             return None;
         }
+        let _session_ctx = self.database.session_statement_context_guard(self.session_id).ok()?;
+        if crate::limited_dml::is_limited(&statement.query) {
+            let fresh = super::handler::run_guarded(|| {
+                let _temp_ns = self.temp_namespace_guard();
+                let _engine_scope = crate::sql::sequences::EngineScope::enter(&self.database.storage);
+                let _schema_override = self.database.session_schema_override_guard(self.session_id);
+                self.database.limited_dml_returning_schema(&statement.query)
+            })
+            .ok()??;
+            return Some((fresh, stamp, scope));
+        }
         let parsed = crate::sql::Parser::new().parse_one(&statement.query).ok()?;
         let fresh = super::handler::run_guarded(|| match self.shared_query_schema(&parsed, &statement.query) {
             Some((schema, _, _)) => Ok(Some(schema)),
@@ -2953,6 +2964,47 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
         };
         let oids = super::param_infer::infer_parameter_oids(statement, param_count, &lookup);
         tracing::debug!("Inferred {} parameter type OIDs: {:?}", oids.len(), oids);
+        oids
+    }
+
+    fn infer_limited_dml_param_types(&self, rewritten_sql: &str, count: usize) -> Vec<i32> {
+        if count == 0 {
+            return Vec::new();
+        }
+        let Ok(Some((dml_sql, tail_clauses))) = crate::limited_dml::split_dml_and_tail_for_parse(rewritten_sql) else {
+            return Vec::new();
+        };
+        let parser = crate::sql::Parser::new();
+        let Ok(dml_stmt) = parser.parse_one(&dml_sql) else {
+            return Vec::new();
+        };
+        let mut oids = self.infer_param_types(&dml_stmt, count);
+        if tail_clauses.is_empty() || !oids.contains(&super::param_infer::UNKNOWN_OID) {
+            return oids;
+        }
+        let from = match &dml_stmt {
+            sqlparser::ast::Statement::Update { table, .. } => vec![table.clone()],
+            sqlparser::ast::Statement::Delete(del) => match &del.from {
+                sqlparser::ast::FromTable::WithFromKeyword(from) | sqlparser::ast::FromTable::WithoutKeyword(from) => {
+                    from.clone()
+                }
+            },
+            _ => return oids,
+        };
+        let tail_query_sql = format!("SELECT * FROM t {tail_clauses}");
+        if let Ok(mut tail_stmt) = parser.parse_one(&tail_query_sql) {
+            if let sqlparser::ast::Statement::Query(ref mut q) = tail_stmt {
+                if let sqlparser::ast::SetExpr::Select(select) = q.body.as_mut() {
+                    select.from = from;
+                }
+            }
+            let tail_oids = self.infer_param_types(&tail_stmt, count);
+            for (slot, tail_oid) in oids.iter_mut().zip(tail_oids) {
+                if *slot == super::param_infer::UNKNOWN_OID && tail_oid != super::param_infer::UNKNOWN_OID {
+                    *slot = tail_oid;
+                }
+            }
+        }
         oids
     }
 
