@@ -196,3 +196,154 @@ fn persistent_vector_store_reports_feature_gate_without_vector_persist() -> Resu
 
     Ok(())
 }
+
+#[test]
+fn vector_upsert_and_delete_preserve_other_namespaces() -> Result<()> {
+    let db = EmbeddedDatabase::new_in_memory()?;
+    db.create_vector_store_with_options("docs", 2, "euclidean", "hnsw")?;
+
+    let mut prod_meta = HashMap::new();
+    prod_meta.insert("env".to_string(), serde_json::json!("prod"));
+    let mut dev_meta = HashMap::new();
+    dev_meta.insert("env".to_string(), serde_json::json!("dev"));
+
+    db.upsert_vectors_with_options(
+        "docs",
+        vec!["shared".to_string()],
+        vec![vec![1.0, 0.0]],
+        Some(vec![prod_meta.clone()]),
+        Some("prod".to_string()),
+    )?;
+    db.upsert_vectors_with_options(
+        "docs",
+        vec!["shared".to_string()],
+        vec![vec![0.0, 1.0]],
+        Some(vec![dev_meta.clone()]),
+        Some("dev".to_string()),
+    )?;
+    db.upsert_vectors_with_options(
+        "docs",
+        vec!["shared".to_string()],
+        vec![vec![2.0, 2.0]],
+        None,
+        None,
+    )?;
+
+    assert_eq!(
+        db.fetch_vector_records("docs", vec!["shared".to_string()], Some("prod"))?
+            .first()
+            .map(|r| r.vector.as_slice()),
+        Some([1.0_f32, 0.0].as_slice())
+    );
+    assert_eq!(
+        db.fetch_vector_records("docs", vec!["shared".to_string()], Some("dev"))?
+            .first()
+            .map(|r| r.vector.as_slice()),
+        Some([0.0_f32, 1.0].as_slice())
+    );
+    assert_eq!(
+        db.fetch_vector_records("docs", vec!["shared".to_string()], None)?
+            .first()
+            .map(|r| r.vector.as_slice()),
+        Some([2.0_f32, 2.0].as_slice())
+    );
+
+    // Deleting from default (None) namespace must leave named namespaces intact!
+    let deleted = db.delete_vectors_in_namespace("docs", vec!["shared".to_string()], None)?;
+    assert_eq!(deleted, 1);
+    assert!(db
+        .fetch_vector_records("docs", vec!["shared".to_string()], None)?
+        .is_empty());
+    assert_eq!(
+        db.fetch_vector_records("docs", vec!["shared".to_string()], Some("prod"))?
+            .first()
+            .map(|r| r.vector.as_slice()),
+        Some([1.0_f32, 0.0].as_slice())
+    );
+    assert_eq!(
+        db.fetch_vector_records("docs", vec!["shared".to_string()], Some("dev"))?
+            .first()
+            .map(|r| r.vector.as_slice()),
+        Some([0.0_f32, 1.0].as_slice())
+    );
+
+    // Dimension mismatch or NaN on second vector must fail upfront with zero partial writes or deletes
+    let dim_err = db.upsert_vectors_with_options(
+        "docs",
+        vec!["shared".to_string(), "bad".to_string()],
+        vec![vec![9.0, 9.0], vec![1.0, 2.0, 3.0]],
+        None,
+        Some("prod".to_string()),
+    );
+    assert!(dim_err.is_err());
+    assert_eq!(
+        db.fetch_vector_records("docs", vec!["shared".to_string()], Some("prod"))?
+            .first()
+            .map(|r| r.vector.as_slice()),
+        Some([1.0_f32, 0.0].as_slice())
+    );
+
+    let nan_err = db.upsert_vectors_with_options(
+        "docs",
+        vec!["nan_vec".to_string()],
+        vec![vec![f32::NAN, 0.0]],
+        None,
+        Some("prod".to_string()),
+    );
+    assert!(nan_err.is_err());
+    Ok(())
+}
+
+#[tokio::test]
+async fn vector_http_upsert_namespace_isolation_and_bad_request_mapping(
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use axum::body::Body;
+    use axum::http::{Method, Request, StatusCode};
+    use heliosdb_nano::api::ApiServer;
+    use heliosdb_nano::config::ApiConfig;
+    use std::sync::Arc;
+    use tower::ServiceExt;
+
+    let db = Arc::new(EmbeddedDatabase::new_in_memory()?);
+    db.create_vector_store_with_options("items", 2, "cosine", "hnsw")?;
+    let (server, _) = ApiServer::from_config("127.0.0.1:0".parse()?, Arc::clone(&db), &ApiConfig::default());
+    let app = server.into_router();
+
+    let upsert_prod = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/vectors/stores/items/upsert")
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_vec(&serde_json::json!({
+            "namespace": "ns_a",
+            "vectors": [{ "id": "v1", "values": [1.0, 0.0] }]
+        }))?))?;
+    assert_eq!(app.clone().oneshot(upsert_prod).await?.status(), StatusCode::OK);
+
+    let upsert_dev = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/vectors/stores/items/upsert")
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_vec(&serde_json::json!({
+            "namespace": "ns_b",
+            "vectors": [{ "id": "v1", "values": [0.0, 1.0] }]
+        }))?))?;
+    assert_eq!(app.clone().oneshot(upsert_dev).await?.status(), StatusCode::OK);
+
+    assert_eq!(
+        db.fetch_vector_records("items", vec!["v1".to_string()], Some("ns_a"))?
+            .len(),
+        1
+    );
+
+    // Dimension mismatch maps to 400 Bad Request, not 500
+    let bad_dim = Request::builder()
+        .method(Method::POST)
+        .uri("/v1/vectors/stores/items/upsert")
+        .header("content-type", "application/json")
+        .body(Body::from(serde_json::to_vec(&serde_json::json!({
+            "namespace": "ns_a",
+            "vectors": [{ "id": "v2", "values": [1.0, 0.0, 0.0] }]
+        }))?))?;
+    assert_eq!(app.clone().oneshot(bad_dim).await?.status(), StatusCode::BAD_REQUEST);
+    Ok(())
+}

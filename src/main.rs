@@ -10739,6 +10739,7 @@ async fn run_http_listener_with_replication(
     // only the side-effect-free health route and CORS preflight. Because the MCP
     // mount is inside the same router, `/mcp*` cannot be reached without satisfying
     // the wire policy, and a real request still passes MCP's own bearer check.
+    http_auth.attach_storage(std::sync::Arc::clone(&role_gate_db.storage));
     let app = heliosdb_nano::privileges::request::attach_role_gate(app, role_gate_db);
     let app = heliosdb_nano::api::attach_http_auth_with_node_status(app, http_auth, replication, identity_status);
 

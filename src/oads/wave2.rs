@@ -481,7 +481,17 @@ impl GhostBranchStore {
                 req.name
             )));
         }
+        if req.masks.is_empty() {
+            return Err(OadsError::MaskPolicyError(
+                "ghost branch requires at least one MASK rule".into(),
+            ));
+        }
         for m in &req.masks {
+            if m.table.trim().is_empty() || m.column.trim().is_empty() {
+                return Err(OadsError::MaskPolicyError(
+                    "mask rule table and column must not be empty".into(),
+                ));
+            }
             let k = m.kind.to_ascii_uppercase();
             if !matches!(k.as_str(), "REDACT" | "HASH" | "SYNTHETIC" | "TOKENIZE") {
                 return Err(OadsError::MaskPolicyError(format!(
@@ -496,11 +506,29 @@ impl GhostBranchStore {
                 req.parent
             )));
         }
-        if db.storage.resolve_active_branch(&req.name).is_err() {
-            db.storage
-                .create_branch(&req.name, Some(&req.parent), BranchOptions::default())
-                .map_err(|e| OadsError::MaskPolicyError(format!("create ghost branch '{}': {e}", req.name)))?;
+        if db.storage.is_ghost_branch(&req.parent) {
+            return Err(OadsError::MaskPolicyError(format!(
+                "ghost branch '{}' cannot be cloned (one-way sink invariant)",
+                req.parent
+            )));
         }
+        if db.storage.resolve_active_branch(&req.name).is_ok() {
+            return Err(OadsError::MaskPolicyError(format!(
+                "branch '{}' already exists",
+                req.name
+            )));
+        }
+        let mut metadata = std::collections::HashMap::new();
+        metadata.insert("oads:ghost".to_string(), "true".to_string());
+        let opts = BranchOptions {
+            replication_factor: None,
+            region: None,
+            metadata,
+            git_link: None,
+        };
+        db.storage
+            .create_branch(&req.name, Some(&req.parent), opts)
+            .map_err(|e| OadsError::MaskPolicyError(format!("create ghost branch '{}': {e}", req.name)))?;
         let rec = GhostBranchRecord {
             name: req.name,
             parent: req.parent,
@@ -525,11 +553,36 @@ impl GhostBranchStore {
             .get(name)
             .map(|r| r.value().clone())
             .ok_or_else(|| OadsError::MaskPolicyError(format!("ghost branch '{name}' not found")))?;
-        let (cols, rows) =
-            query_on_branch(db, &rec.name, sql, true).map_err(|e| OadsError::MaskPolicyError(e.to_string()))?;
+        if rec.masks.is_empty() {
+            return Err(OadsError::MaskPolicyError(format!(
+                "ghost branch '{name}' has no mask rules (fail-closed)"
+            )));
+        }
+
+        let plan = plan_ghost_query_masks(sql, &rec.masks)?;
+        let (cols, rows) = db
+            .storage
+            .with_ghost_branch_access(&rec.name, || query_on_branch(db, &rec.name, sql, true))
+            .map_err(|e| OadsError::MaskPolicyError(e.to_string()))?;
+
         let mut json_rows = json_rows_from_tuples(&rows);
         for (ci, col) in cols.iter().enumerate() {
-            if let Some(rule) = rec.masks.iter().find(|m| m.column.eq_ignore_ascii_case(col)) {
+            let rule = match plan.projections.get(ci) {
+                Some(GhostProjection::Wildcard) => find_mask_rule(&plan.table_masks, col),
+                Some(GhostProjection::Column(src_col)) => find_mask_rule(&plan.table_masks, src_col),
+                Some(GhostProjection::SafeExpr) => None,
+                None => {
+                    // Wildcard expansion yields more columns than AST items: match by returned column name.
+                    if plan.has_wildcard {
+                        find_mask_rule(&plan.table_masks, col)
+                    } else {
+                        return Err(OadsError::MaskPolicyError(
+                            "query projection count mismatch against ghost mask plan".into(),
+                        ));
+                    }
+                }
+            };
+            if let Some(rule) = rule {
                 for row in &mut json_rows {
                     if let Some(cell) = row.get_mut(ci) {
                         *cell = rule.apply(cell);
@@ -550,6 +603,20 @@ impl GhostBranchStore {
         if !is_safe_ident(table) {
             return Err(OadsError::MaskPolicyError(format!("invalid table '{table}'")));
         }
+        let rec = self
+            .branches
+            .get(name)
+            .map(|r| r.value().clone())
+            .ok_or_else(|| OadsError::MaskPolicyError(format!("ghost branch '{name}' not found")))?;
+        if !rec
+            .masks
+            .iter()
+            .any(|m| m.table == "*" || m.table.eq_ignore_ascii_case(table))
+        {
+            return Err(OadsError::MaskPolicyError(format!(
+                "no mask rule matches table '{table}' on ghost branch '{name}' (fail-closed)"
+            )));
+        }
         let sql = format!("SELECT * FROM \"{table}\" LIMIT 1000");
         let masked = self.query(db, name, &sql)?;
         let digest = oci_digest(masked.to_string().as_bytes());
@@ -562,6 +629,237 @@ impl GhostBranchStore {
             "slice": masked,
         }))
     }
+}
+
+enum GhostProjection {
+    Wildcard,
+    Column(String),
+    SafeExpr,
+}
+
+struct GhostQueryPlan {
+    table_masks: Vec<MaskRuleRecord>,
+    projections: Vec<GhostProjection>,
+    has_wildcard: bool,
+}
+
+fn find_mask_rule<'a>(rules: &'a [MaskRuleRecord], col: &str) -> Option<&'a MaskRuleRecord> {
+    rules
+        .iter()
+        .find(|m| m.column == "*" || m.column.eq_ignore_ascii_case(col))
+}
+
+fn unwrap_nested_expr(mut expr: &sqlparser::ast::Expr) -> &sqlparser::ast::Expr {
+    while let sqlparser::ast::Expr::Nested(inner) = expr {
+        expr = inner.as_ref();
+    }
+    expr
+}
+
+fn resolve_plain_column_ref(
+    expr: &sqlparser::ast::Expr,
+    source_table: &str,
+    table_alias: Option<&str>,
+) -> Result<Option<String>, OadsError> {
+    match unwrap_nested_expr(expr) {
+        sqlparser::ast::Expr::Identifier(ident) => Ok(Some(ident.value.clone())),
+        sqlparser::ast::Expr::CompoundIdentifier(parts) => {
+            if let [qual_ident, col_ident] = parts.as_slice() {
+                let qual = qual_ident.value.as_str();
+                if qual.eq_ignore_ascii_case(source_table)
+                    || table_alias.is_some_and(|a| qual.eq_ignore_ascii_case(a))
+                {
+                    return Ok(Some(col_ident.value.clone()));
+                }
+            }
+            Err(OadsError::MaskPolicyError(
+                "ambiguous or cross-table column reference in ghost query".into(),
+            ))
+        }
+        _ => Ok(None),
+    }
+}
+
+fn check_safe_ghost_expr(
+    expr: &sqlparser::ast::Expr,
+    source_table: &str,
+    table_alias: Option<&str>,
+    table_masks: &[MaskRuleRecord],
+) -> Result<(), OadsError> {
+    use sqlparser::ast::{Expr, FunctionArg, FunctionArgExpr, FunctionArguments};
+    use std::ops::ControlFlow;
+
+    let mut violation: Option<String> = None;
+    let _ = sqlparser::ast::visit_expressions(expr, |node| {
+        if violation.is_some() {
+            return ControlFlow::Break(());
+        }
+        match node {
+            Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. } => {
+                violation = Some("subqueries are not allowed in masked ghost projections".to_string());
+                return ControlFlow::Break(());
+            }
+            Expr::Identifier(ident) => {
+                let name = ident.value.as_str();
+                if find_mask_rule(table_masks, name).is_some()
+                    || name.eq_ignore_ascii_case(source_table)
+                    || table_alias.is_some_and(|a| name.eq_ignore_ascii_case(a))
+                {
+                    violation = Some(format!(
+                        "expression cannot reference masked column or table '{name}'"
+                    ));
+                    return ControlFlow::Break(());
+                }
+            }
+            Expr::CompoundIdentifier(parts) => {
+                if let Some(last) = parts.last() {
+                    let col = last.value.as_str();
+                    if find_mask_rule(table_masks, col).is_some() {
+                        violation = Some(format!(
+                            "expression cannot reference masked column '{col}'"
+                        ));
+                        return ControlFlow::Break(());
+                    }
+                }
+            }
+            Expr::Function(func) => {
+                let fname = func
+                    .name
+                    .0
+                    .last()
+                    .map(|i| i.value.to_ascii_lowercase())
+                    .unwrap_or_default();
+                let has_wildcard = match &func.args {
+                    FunctionArguments::List(list) => list.args.iter().any(|a| {
+                        matches!(
+                            a,
+                            FunctionArg::Unnamed(FunctionArgExpr::Wildcard | FunctionArgExpr::QualifiedWildcard(_))
+                        )
+                    }),
+                    _ => false,
+                };
+                if has_wildcard && fname != "count" {
+                    violation = Some(format!(
+                        "function '{fname}(*)' is not allowed on masked ghost table"
+                    ));
+                    return ControlFlow::Break(());
+                }
+            }
+            Expr::Wildcard(_) | Expr::QualifiedWildcard(_, _) => {
+                violation = Some("wildcard expression is not allowed inside ghost expression".to_string());
+                return ControlFlow::Break(());
+            }
+            _ => {}
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    if let Some(reason) = violation {
+        Err(OadsError::MaskPolicyError(reason))
+    } else {
+        Ok(())
+    }
+}
+
+fn plan_ghost_query_masks(sql: &str, all_masks: &[MaskRuleRecord]) -> Result<GhostQueryPlan, OadsError> {
+    use sqlparser::ast::{SelectItem, SetExpr, Statement, TableFactor};
+    use sqlparser::dialect::PostgreSqlDialect;
+
+    let stmts = sqlparser::parser::Parser::parse_sql(&PostgreSqlDialect {}, sql)
+        .map_err(|e| OadsError::MaskPolicyError(format!("invalid SQL for ghost query: {e}")))?;
+    let [Statement::Query(query)] = stmts.as_slice() else {
+        return Err(OadsError::MaskPolicyError(
+            "ghost branch query must be a single SELECT statement".into(),
+        ));
+    };
+    if query.with.is_some() {
+        return Err(OadsError::MaskPolicyError(
+            "CTEs (WITH) are not allowed on ghost branches".into(),
+        ));
+    }
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return Err(OadsError::MaskPolicyError(
+            "set operations and subqueries are not allowed on ghost branches".into(),
+        ));
+    };
+    let [from_item] = select.from.as_slice() else {
+        return Err(OadsError::MaskPolicyError(
+            "JOINs and multi-table queries are not allowed on ghost branches".into(),
+        ));
+    };
+    if !from_item.joins.is_empty() {
+        return Err(OadsError::MaskPolicyError(
+            "JOINs and multi-table queries are not allowed on ghost branches".into(),
+        ));
+    }
+    let TableFactor::Table { name, alias, .. } = &from_item.relation else {
+        return Err(OadsError::MaskPolicyError(
+            "ghost branch query must select directly from a base table".into(),
+        ));
+    };
+    let source_table = name
+        .0
+        .last()
+        .map(|i| i.value.clone())
+        .ok_or_else(|| OadsError::MaskPolicyError("missing source table in ghost query".into()))?;
+    let table_alias = alias.as_ref().map(|a| a.name.value.as_str());
+
+    let table_masks: Vec<MaskRuleRecord> = all_masks
+        .iter()
+        .filter(|m| m.table == "*" || m.table.eq_ignore_ascii_case(&source_table))
+        .cloned()
+        .collect();
+    if table_masks.is_empty() {
+        return Err(OadsError::MaskPolicyError(format!(
+            "no mask rule matches table '{source_table}' on ghost branch (fail-closed)"
+        )));
+    }
+
+    let mut projections = Vec::with_capacity(select.projection.len());
+    let mut has_wildcard = false;
+    for item in &select.projection {
+        match item {
+            SelectItem::Wildcard(_) => {
+                if select.projection.len() > 1 {
+                    return Err(OadsError::MaskPolicyError(
+                        "mixing '*' with other projections is not allowed on ghost branches".into(),
+                    ));
+                }
+                has_wildcard = true;
+                projections.push(GhostProjection::Wildcard);
+            }
+            SelectItem::QualifiedWildcard(q, _) => {
+                if select.projection.len() > 1 {
+                    return Err(OadsError::MaskPolicyError(
+                        "mixing qualified '*' with other projections is not allowed on ghost branches".into(),
+                    ));
+                }
+                let qname = q.0.last().map(|i| i.value.as_str()).unwrap_or("");
+                if !qname.eq_ignore_ascii_case(&source_table)
+                    && !table_alias.is_some_and(|a| qname.eq_ignore_ascii_case(a))
+                {
+                    return Err(OadsError::MaskPolicyError(
+                        "qualified wildcard must match source table".into(),
+                    ));
+                }
+                has_wildcard = true;
+                projections.push(GhostProjection::Wildcard);
+            }
+            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+                if let Some(col) = resolve_plain_column_ref(expr, &source_table, table_alias)? {
+                    projections.push(GhostProjection::Column(col));
+                } else {
+                    check_safe_ghost_expr(expr, &source_table, table_alias, &table_masks)?;
+                    projections.push(GhostProjection::SafeExpr);
+                }
+            }
+        }
+    }
+
+    Ok(GhostQueryPlan {
+        table_masks,
+        projections,
+        has_wildcard,
+    })
 }
 
 // ===========================================================================

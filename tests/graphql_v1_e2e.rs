@@ -413,3 +413,177 @@ async fn graphql_baas_jwt_owner_rls_and_service_role_bypass() {
     assert!(rs.get("errors").is_none(), "{rs}");
     assert_eq!(rs["data"]["notes"].as_array().unwrap().len(), 3);
 }
+
+#[tokio::test]
+async fn graphql_d1_recursion_and_fragment_cycle_bounds_and_valid_recursive_fk() {
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+    db.execute("CREATE TABLE staff (id INT PRIMARY KEY, name TEXT NOT NULL, manager_id INT REFERENCES staff(id))")
+        .unwrap();
+    db.execute("INSERT INTO staff VALUES (1, 'CEO', NULL), (2, 'VP', 1), (3, 'Eng', 2)")
+        .unwrap();
+    let app = test_router(Arc::clone(&db));
+
+    // 1. Valid self-referential FK fragment terminates cleanly when data hits NULL
+    let (st, ok_rec) = gql_post(
+        &app,
+        &[],
+        json!({
+            "query": "
+                fragment StaffChain on staff { id name manager { ...StaffChain } }
+                { staff_by_pk(id: 3) { ...StaffChain } }
+            "
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ok_rec}");
+    assert!(ok_rec.get("errors").is_none(), "{ok_rec}");
+    assert_eq!(ok_rec["data"]["staff_by_pk"]["manager"]["manager"]["name"], "CEO");
+
+    // 2. Direct & mutual fragment cycles in the same selection set terminate without stack overflow
+    let (st, cyc1) = gql_post(
+        &app,
+        &[],
+        json!({
+            "query": "
+                fragment F on staff { id ...F }
+                { staff_by_pk(id: 1) { ...F } }
+            "
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{cyc1}");
+    assert_eq!(cyc1["data"]["staff_by_pk"]["id"], 1);
+
+    let (st, cyc2) = gql_post(
+        &app,
+        &[],
+        json!({
+            "query": "
+                fragment A on staff { id ...B }
+                fragment B on staff { name ...A }
+                { staff_by_pk(id: 1) { ...A } }
+            "
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{cyc2}");
+    assert_eq!(cyc2["data"]["staff_by_pk"]["name"], "CEO");
+
+    // 3. Deeply nested selection set, list input, type ref, and where _and -> rejected cleanly (400 / error)
+    let deep_sel = format!("{}staff {{ id }}{}", "{ ".repeat(300), " }".repeat(300));
+    let (st, r_deep) = gql_post(&app, &[], json!({ "query": deep_sel })).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{r_deep}");
+
+    let deep_type = format!("query($x: {}Int{}) {{ staff {{ id }} }}", "[".repeat(300), "]".repeat(300));
+    let (st, r_type) = gql_post(&app, &[], json!({ "query": deep_type })).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{r_type}");
+
+    let mut deep_where = json!({ "id": { "_eq": 1 } });
+    for _ in 0..300 {
+        deep_where = json!({ "_and": [deep_where] });
+    }
+    let (st, r_where) = gql_post(
+        &app,
+        &[],
+        json!({
+            "query": "query($w: staff_bool_exp) { staff(where: $w) { id } }",
+            "variables": { "w": deep_where }
+        }),
+    )
+    .await;
+    assert!(
+        st == StatusCode::BAD_REQUEST
+            || (st == StatusCode::OK && r_where["errors"].as_array().is_some_and(|e| !e.is_empty())),
+        "deep where variable must be rejected cleanly: {st} {r_where}"
+    );
+
+    // 4. Exponential variable default amplification -> 400
+    let (st, r_amp) = gql_post(
+        &app,
+        &[],
+        json!({
+            "query": "
+                query(
+                    $a: JSON = 1,
+                    $b: JSON = [$a,$a,$a,$a,$a,$a,$a,$a,$a,$a],
+                    $c: JSON = [$b,$b,$b,$b,$b,$b,$b,$b,$b,$b],
+                    $d: JSON = [$c,$c,$c,$c,$c,$c,$c,$c,$c,$c],
+                    $e: JSON = [$d,$d,$d,$d,$d,$d,$d,$d,$d,$d],
+                    $f: JSON = [$e,$e,$e,$e,$e,$e,$e,$e,$e,$e],
+                    $g: JSON = [$f,$f,$f,$f,$f,$f,$f,$f,$f,$f]
+                ) { staff { id } }
+            "
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{r_amp}");
+}
+
+#[tokio::test]
+async fn graphql_d4_int_bounds_and_multi_row_insert_atomicity() {
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+    db.execute("CREATE TABLE items (id INT PRIMARY KEY, small SMALLINT NOT NULL, big BIGINT NOT NULL, qty INT NOT NULL CHECK (qty > 0))")
+        .unwrap();
+    db.execute("INSERT INTO items VALUES (1, 10, 100, 5)").unwrap();
+    let app = test_router(Arc::clone(&db));
+
+    // 1. Out-of-range Int4 (4294967297 == 1 mod 2^32) must NOT wrap around to affect row id = 1!
+    for q in [
+        json!({ "query": "mutation { delete_items_by_pk(id: 4294967297) { id } }" }),
+        json!({ "query": "mutation { update_items_by_pk(pk_columns: { id: 4294967297 }, _set: { qty: 99 }) { id } }" }),
+        json!({ "query": "{ items_by_pk(id: 4294967297) { id } }" }),
+        json!({ "query": "{ items(where: { id: { _eq: 4294967297 } }) { id } }" }),
+        json!({ "query": "mutation { insert_items_one(object: { id: 2, small: 65537, big: 1, qty: 1 }) { id } }" }),
+        json!({
+            "query": "mutation($b: Int) { insert_items_one(object: { id: 2, small: 1, big: $b, qty: 1 }) { id } }",
+            "variables": { "b": 9223372036854775808u64 }
+        }),
+        json!({
+            "query": "mutation($q: Int) { insert_items_one(object: { id: 2, small: 1, big: 1, qty: $q }) { id } }",
+            "variables": { "q": 1.5 }
+        }),
+    ] {
+        let (st, resp) = gql_post(&app, &[], q).await;
+        assert_eq!(st, StatusCode::OK, "{resp}");
+        assert!(
+            resp["errors"].as_array().is_some_and(|e| !e.is_empty()),
+            "expected GraphQL error for out-of-range Int, got {resp}"
+        );
+    }
+
+    // Negative limit must be rejected rather than ignored
+    let (st, lim_err) = gql_post(&app, &[], json!({ "query": "{ items(limit: -1) { id } }" })).await;
+    assert_eq!(st, StatusCode::OK, "{lim_err}");
+    assert!(lim_err["errors"].as_array().is_some_and(|e| !e.is_empty()), "{lim_err}");
+
+    // Row 1 must remain untouched
+    let rows = db.query("SELECT id, qty FROM items", &[]).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].values[1], heliosdb_nano::Value::Int4(5));
+
+    // 2. Multi-row insert atomicity: row 0 valid, row 1 fails PK/CHECK -> row 0 rolled back!
+    let (st, bad_batch) = gql_post(
+        &app,
+        &[],
+        json!({
+            "query": "mutation { insert_items(objects: [{ id: 100, small: 1, big: 2, qty: 3 }, { id: 1, small: 1, big: 2, qty: 3 }]) { affected_rows } }"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{bad_batch}");
+    assert!(bad_batch["errors"].as_array().is_some_and(|e| !e.is_empty()), "{bad_batch}");
+
+    let (st, bad_check) = gql_post(
+        &app,
+        &[],
+        json!({
+            "query": "mutation { insert_items(objects: [{ id: 101, small: 1, big: 2, qty: 3 }, { id: 102, small: 1, big: 2, qty: -5 }]) { affected_rows } }"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{bad_check}");
+    assert!(bad_check["errors"].as_array().is_some_and(|e| !e.is_empty()), "{bad_check}");
+
+    let rows_after = db.query("SELECT id FROM items ORDER BY id", &[]).unwrap();
+    assert_eq!(rows_after.len(), 1, "partial multi-row insert leaked: {rows_after:?}");
+}

@@ -13,7 +13,7 @@ use std::time::Instant;
 use tracing::{error, info, warn};
 
 use crate::api::{
-    models::{ApiError, ExecuteRequest, ExecuteResponse, QueryRequest, QueryResponse},
+    models::{ApiError, AsOfSpec, ExecuteRequest, ExecuteResponse, QueryRequest, QueryResponse},
     server::AppState,
 };
 use crate::compute::QueryState;
@@ -180,6 +180,140 @@ pub async fn execute_query(
     execute_query_inner(state, branch_name, role, request).await
 }
 
+fn inject_as_of_into_select(sql: &str, as_of: Option<&AsOfSpec>) -> Result<String, ApiError> {
+    let Some(spec) = as_of else {
+        return Ok(sql.to_string());
+    };
+    let as_of_clause = match spec {
+        AsOfSpec::Now => return Ok(sql.to_string()),
+        AsOfSpec::Timestamp { value } => {
+            let dt = if *value >= 10_000_000_000 {
+                i64::try_from(*value)
+                    .ok()
+                    .and_then(chrono::DateTime::from_timestamp_millis)
+            } else {
+                i64::try_from(*value)
+                    .ok()
+                    .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+            }
+            .ok_or_else(|| ApiError::bad_request(format!("Invalid as_of timestamp: {value}")))?;
+            format!("AS OF TIMESTAMP '{}'", dt.to_rfc3339())
+        }
+        AsOfSpec::Transaction { value } => format!("AS OF TRANSACTION {value}"),
+        AsOfSpec::Scn { value } => format!("AS OF SCN {value}"),
+    };
+
+    use sqlparser::ast::{SetExpr, Statement, TableFactor};
+    use sqlparser::dialect::PostgreSqlDialect;
+    use sqlparser::keywords::Keyword;
+    use sqlparser::tokenizer::{Location, Token, Tokenizer};
+
+    let dialect = PostgreSqlDialect {};
+    let tokens = Tokenizer::new(&dialect, sql)
+        .with_unescape(false)
+        .tokenize_with_location()
+        .map_err(|e| ApiError::bad_request(format!("Invalid SQL for as_of: {e}")))?;
+    let significant: Vec<&sqlparser::tokenizer::TokenWithSpan> = tokens
+        .iter()
+        .filter(|t| !matches!(t.token, Token::Whitespace(_)))
+        .collect();
+
+    for w in significant.windows(2) {
+        if let [first, second] = w {
+            if matches!(
+                (&first.token, &second.token),
+                (Token::Word(a), Token::Word(b))
+                    if a.quote_style.is_none()
+                        && b.quote_style.is_none()
+                        && a.keyword == Keyword::AS
+                        && b.keyword == Keyword::OF
+            ) {
+                return Err(ApiError::bad_request(
+                    "Query already contains an AS OF clause; omit request-level as_of",
+                ));
+            }
+        }
+    }
+
+    let stmts = sqlparser::parser::Parser::parse_sql(&dialect, sql)
+        .map_err(|e| ApiError::bad_request(format!("Invalid SQL for as_of: {e}")))?;
+    let [Statement::Query(query)] = stmts.as_slice() else {
+        return Err(ApiError::bad_request(
+            "Request-level as_of requires a single SELECT query",
+        ));
+    };
+    if query.with.is_some() {
+        return Err(ApiError::bad_request(
+            "Request-level as_of is not supported with WITH CTEs; specify AS OF inline",
+        ));
+    }
+    let SetExpr::Select(select) = query.body.as_ref() else {
+        return Err(ApiError::bad_request(
+            "Request-level as_of requires a single-table SELECT query",
+        ));
+    };
+    let [from_item] = select.from.as_slice() else {
+        return Err(ApiError::bad_request(
+            "Request-level as_of requires a single-table SELECT without joins or subqueries",
+        ));
+    };
+    if !from_item.joins.is_empty() || !matches!(from_item.relation, TableFactor::Table { .. }) {
+        return Err(ApiError::bad_request(
+            "Request-level as_of requires a single-table SELECT without joins or subqueries",
+        ));
+    }
+
+    let mut line_starts = vec![0usize];
+    line_starts.extend(sql.match_indices('\n').map(|(at, _)| at + 1));
+    let offset = |loc: Location| -> Option<usize> {
+        let line = usize::try_from(loc.line).ok()?.checked_sub(1)?;
+        let col = usize::try_from(loc.column).ok()?.checked_sub(1)?;
+        let start = *line_starts.get(line)?;
+        let within: usize = sql.get(start..)?.chars().take(col).map(char::len_utf8).sum();
+        Some(start + within)
+    };
+
+    let mut depth = 0usize;
+    let mut from_idx = None;
+    for (idx, tok) in significant.iter().enumerate() {
+        match &tok.token {
+            Token::LParen => depth += 1,
+            Token::RParen => depth = depth.saturating_sub(1),
+            Token::Word(w) if depth == 0 && w.quote_style.is_none() && w.keyword == Keyword::FROM => {
+                from_idx = Some(idx);
+                break;
+            }
+            _ => {}
+        }
+    }
+    let Some(fi) = from_idx else {
+        return Err(ApiError::bad_request("Request-level as_of requires a FROM table clause"));
+    };
+    let mut last = fi + 1;
+    if !matches!(significant.get(last).map(|t| &t.token), Some(Token::Word(_))) {
+        return Err(ApiError::bad_request("Request-level as_of requires a table name after FROM"));
+    }
+    while matches!(significant.get(last + 1).map(|t| &t.token), Some(Token::Period)) {
+        if !matches!(significant.get(last + 2).map(|t| &t.token), Some(Token::Word(_))) {
+            return Err(ApiError::bad_request("Invalid qualified table name in FROM"));
+        }
+        last += 2;
+    }
+    let end_loc = significant
+        .get(last)
+        .ok_or_else(|| ApiError::bad_request("Failed to locate FROM table boundary for as_of"))?
+        .span
+        .end;
+    let insert_at = offset(end_loc)
+        .ok_or_else(|| ApiError::bad_request("Failed to locate FROM table boundary for as_of"))?;
+    let mut rewritten = String::with_capacity(sql.len() + as_of_clause.len() + 2);
+    rewritten.push_str(&sql[..insert_at]);
+    rewritten.push(' ');
+    rewritten.push_str(&as_of_clause);
+    rewritten.push_str(&sql[insert_at..]);
+    Ok(rewritten)
+}
+
 async fn execute_query_inner(
     state: AppState,
     branch_name: String,
@@ -188,8 +322,18 @@ async fn execute_query_inner(
 ) -> Result<Json<QueryResponse>, ApiError> {
     info!("Executing query on branch '{}': {}", branch_name, request.sql);
 
-    if let Err(e) = crate::audit::sink::preflight(crate::audit::sink::recorded_class(&request.sql)) {
+    let effective_sql = inject_as_of_into_select(&request.sql, request.as_of.as_ref())?;
+
+    if let Err(e) = crate::audit::sink::preflight(crate::audit::sink::recorded_class(&effective_sql)) {
         return Err(ApiError::from(Error::query_execution(e.to_string())));
+    }
+
+    if state.db.storage.is_ghost_branch(&branch_name) {
+        let mut err = ApiError::forbidden(format!(
+            "[GB001] ghost branch '{branch_name}' cannot be read via unmasked query endpoint"
+        ));
+        err.code = Some("GB001".to_string());
+        return Err(err);
     }
 
     if !state.db.storage.active_branch_exists(&branch_name) {
@@ -204,7 +348,7 @@ async fn execute_query_inner(
     let (query_id, cancel_token) =
         state
             .query_registry
-            .register_query(&request.sql, actor, &branch_name, Some(session_u64));
+            .register_query(&effective_sql, actor, &branch_name, Some(session_u64));
 
     state.query_registry.update_state(query_id, QueryState::Executing);
 
@@ -221,7 +365,7 @@ async fn execute_query_inner(
 
     let sid = http_session.sid;
     let catalog_role = http_session.catalog_role.clone();
-    let sql_ref = &request.sql;
+    let sql_ref = &effective_sql;
     let db_ref = &state.db;
     let (tuples, schema) = crate::runtime_offload::offload_statement(|| {
         let _pin = catalog_role.as_deref().map(crate::privileges::request::pin_account);
@@ -321,6 +465,14 @@ async fn execute_statement_inner(
 
     if let Err(e) = crate::audit::sink::preflight(crate::audit::sink::recorded_class(&request.sql)) {
         return Err(ApiError::from(Error::query_execution(e.to_string())));
+    }
+
+    if state.db.storage.is_ghost_branch(&branch_name) {
+        let mut err = ApiError::forbidden(format!(
+            "[GB001] ghost branch '{branch_name}' cannot be read via unmasked query endpoint"
+        ));
+        err.code = Some("GB001".to_string());
+        return Err(err);
     }
 
     if !state.db.storage.active_branch_exists(&branch_name) {

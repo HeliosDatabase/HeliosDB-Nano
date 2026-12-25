@@ -606,3 +606,105 @@ async fn http_and_mcp_spectx_end_to_end() {
         "SELECT * FROM x"
     ));
 }
+
+#[tokio::test]
+async fn spectx_d5_inline_guards_enforced_across_prove_promote_race_and_ddl() {
+    let db = Arc::new(open_db());
+    db.execute("CREATE TABLE d5_acct (id INT PRIMARY KEY, balance INT)")
+        .unwrap();
+    db.execute("INSERT INTO d5_acct VALUES (1, 100)").unwrap();
+    let app = make_app(Arc::clone(&db));
+
+    // Malformed inline guard is rejected upfront at begin_proposal.
+    let (st, bad_begin) = http_json(
+        &app,
+        "POST",
+        "/proposals",
+        Some(json!({"name": "bad_guard_p", "inline_guards": ["NOT VALID GUARD SYNTAX ???"]})),
+        None,
+    )
+    .await;
+    assert!(st.is_client_error(), "invalid inline guard must fail upfront: {st} {bad_begin}");
+
+    // SQL BEGIN PROPOSAL with inline CHECK guard blocks PROVE, PROMOTE, and fast-fail DDL.
+    db.execute("BEGIN PROPOSAL sql_g GUARD 'ON d5_acct CHECK (balance >= 0) SEVERITY BLOCK'")
+        .unwrap();
+    db.execute("UPDATE d5_acct SET balance = -10 WHERE id = 1").unwrap();
+    let prove_err = db.query_with_columns("PROVE PROPOSAL sql_g").unwrap_err().to_string();
+    assert!(prove_err.contains("[SX001]"), "expected [SX001] on PROVE, got {prove_err}");
+    let promote_err = db
+        .execute("PROMOTE PROPOSAL sql_g")
+        .unwrap_err()
+        .to_string();
+    assert!(
+        promote_err.contains("[SX001]") || promote_err.contains("[SX004]"),
+        "expected guard/proof failure on PROMOTE, got {promote_err}"
+    );
+    db.execute("ABORT PROPOSAL sql_g").unwrap();
+
+    // Fast-fail DDL inline guard checked inside record_and_check_proposal_ddl.
+    db.execute("BEGIN PROPOSAL ddl_g WITH (guard = 'NO_DDL_DROP')").unwrap();
+    let ddl_err = db.execute("DROP TABLE d5_acct").unwrap_err().to_string();
+    assert!(ddl_err.contains("[SX001]"), "expected [SX001] fast-fail DDL, got {ddl_err}");
+    db.execute("ABORT PROPOSAL ddl_g").unwrap();
+
+    // HTTP race_proposals must also enforce inline guards on candidates.
+    let (st, _) = http_json(
+        &app,
+        "POST",
+        "/proposals",
+        Some(json!({
+            "name": "race_bad",
+            "inline_guards": ["ON d5_acct CHECK (balance >= 0) SEVERITY BLOCK"]
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = http_json(
+        &app,
+        "POST",
+        "/proposals/race_bad/execute",
+        Some(json!({"sql": "UPDATE d5_acct SET balance = -1 WHERE id = 1"})),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = http_json(
+        &app,
+        "POST",
+        "/proposals",
+        Some(json!({
+            "name": "race_good",
+            "inline_guards": ["ON d5_acct CHECK (balance >= 0) SEVERITY BLOCK"]
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (st, _) = http_json(
+        &app,
+        "POST",
+        "/proposals/race_good/execute",
+        Some(json!({"sql": "UPDATE d5_acct SET balance = 200 WHERE id = 1"})),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, race_resp) = http_json(
+        &app,
+        "POST",
+        "/proposals/race",
+        Some(json!({
+            "proposals": ["race_bad", "race_good"],
+            "score_expr": "SELECT balance FROM d5_acct WHERE id = 1",
+            "promote_winner": true
+        })),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{race_resp}");
+    assert_eq!(race_resp["winner"], json!("race_good"), "{race_resp}");
+    assert_eq!(scalar_i64(&db, "SELECT balance FROM d5_acct WHERE id = 1"), 200);
+}

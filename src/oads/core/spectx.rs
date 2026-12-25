@@ -478,6 +478,87 @@ fn parse_create_guard(rest: &str, or_replace: bool) -> Result<SpecTxStmt, OadsEr
     }))
 }
 
+/// Parse an inline guard string attached to `BEGIN PROPOSAL ... GUARD '...'` or `POST /v1/proposals`.
+///
+/// Accepts:
+/// - Full `CREATE [OR REPLACE] GUARD <name> ...`
+/// - `ON <table> <clause> [SEVERITY|ACTION BLOCK|WARN] [TIMEOUT <dur>]`
+/// - `<clause> [SEVERITY|ACTION BLOCK|WARN] [TIMEOUT <dur>]`
+pub fn parse_inline_guard(raw: &str, default_name: &str) -> Result<GuardSpec, OadsError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(OadsError::InvalidSyntax("inline guard cannot be empty".into()));
+    }
+    if let Some(after_create) = strip_leading_kw(trimmed, "CREATE") {
+        let rest = strip_leading_kw(after_create.trim_start(), "OR")
+            .and_then(|s| strip_leading_kw(s.trim_start(), "REPLACE"))
+            .unwrap_or(after_create)
+            .trim_start();
+        if let Some(after_guard) = strip_leading_kw(rest, "GUARD") {
+            if let SpecTxStmt::CreateGuard(spec) = parse_create_guard(after_guard, false)? {
+                return Ok(spec);
+            }
+        }
+        return Err(OadsError::InvalidSyntax(format!(
+            "invalid inline CREATE GUARD syntax: {trimmed}"
+        )));
+    }
+    let mut cursor = trimmed;
+    let mut target_table: Option<String> = None;
+    if let Some(after_on) = strip_leading_kw(cursor, "ON") {
+        let (tbl, next) = next_token(after_on);
+        if tbl.is_empty() {
+            return Err(OadsError::InvalidSyntax("expected target after ON in inline guard".into()));
+        }
+        let clean = unquote_ident(tbl);
+        if !clean.eq_ignore_ascii_case("ALL") && clean != "*" {
+            target_table = Some(clean);
+        }
+        cursor = next.trim_start();
+    }
+    let (clause_str, mut tail) = if cursor.starts_with('(') {
+        take_paren_group(cursor)?
+    } else {
+        split_guard_clause_and_tail(cursor)
+    };
+    let kind = parse_guard_kind(clause_str.trim(), target_table.as_deref())?;
+    let mut severity = GuardSeverity::Block;
+    let mut timeout_ms = default_guard_timeout_ms();
+    tail = tail.trim_start();
+    while !tail.is_empty() {
+        let (kw, after) = next_token(tail);
+        if kw.eq_ignore_ascii_case("SEVERITY") || kw.eq_ignore_ascii_case("ACTION") {
+            let (sev, next) = next_token(after);
+            if sev.eq_ignore_ascii_case("BLOCK") || sev.eq_ignore_ascii_case("ERROR") {
+                severity = GuardSeverity::Block;
+            } else if sev.eq_ignore_ascii_case("WARN") || sev.eq_ignore_ascii_case("WARNING") {
+                severity = GuardSeverity::Warn;
+            } else {
+                return Err(OadsError::InvalidSyntax(format!(
+                    "expected BLOCK or WARN after {kw}, got {sev}"
+                )));
+            }
+            tail = next.trim_start();
+        } else if kw.eq_ignore_ascii_case("TIMEOUT") {
+            let (dur, next) = next_token_or_quoted(after)?;
+            timeout_ms = parse_timeout_ms(&dur)?;
+            tail = next.trim_start();
+        } else {
+            return Err(OadsError::InvalidSyntax(format!(
+                "unexpected token in inline guard: {kw}"
+            )));
+        }
+    }
+    Ok(GuardSpec {
+        name: default_name.to_string(),
+        target_table,
+        kind,
+        severity,
+        timeout_ms,
+        or_replace: false,
+    })
+}
+
 fn split_guard_clause_and_tail(s: &str) -> (&str, &str) {
     let mut depth = 0usize;
     let mut in_single = false;

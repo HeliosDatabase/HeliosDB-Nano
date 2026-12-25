@@ -6658,8 +6658,8 @@ impl<'a> Executor<'a> {
                         alias,
                         schema,
                         projection,
-                        ..
-                    } => Some((table_name, alias.as_ref(), schema, projection, None)),
+                        as_of,
+                    } if as_of.is_none() => Some((table_name, alias.as_ref(), schema, projection, None)),
                     LogicalPlan::Project {
                         input: inner, exprs, ..
                     } => {
@@ -6668,10 +6668,14 @@ impl<'a> Executor<'a> {
                             alias,
                             schema,
                             projection,
-                            ..
+                            as_of,
                         } = inner.as_ref()
                         {
-                            Some((table_name, alias.as_ref(), schema, projection, Some(exprs.as_slice())))
+                            if as_of.is_none() {
+                                Some((table_name, alias.as_ref(), schema, projection, Some(exprs.as_slice())))
+                            } else {
+                                None
+                            }
                         } else {
                             None
                         }

@@ -358,3 +358,84 @@ async fn bgym_at_06_sql_and_http_routes() {
     assert_eq!(st, StatusCode::OK, "{del}");
     assert_eq!(del["dropped_branches"], json!(2));
 }
+
+#[tokio::test]
+async fn branchgym_d5_blocks_main_non_gym_branches_sql_escapes_and_merges() {
+    let db = Arc::new(open_db());
+    db.execute("CREATE TABLE gym_docs (id INT PRIMARY KEY, body TEXT)")
+        .unwrap();
+    db.execute("INSERT INTO gym_docs VALUES (1, 'before_fork')").unwrap();
+    let app = make_app(Arc::clone(&db));
+
+    // Fork a batch at snapshot before inserting a post-fork row on main.
+    let (st, forked) = http_json(
+        &app,
+        "POST",
+        "/gym/fork_batch",
+        Some(json!({"batch_id": "d5_sec", "count": 1})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{forked}");
+    let gym_branch = forked["branches"][0].as_str().unwrap().to_string();
+
+    db.execute("INSERT INTO gym_docs VALUES (2, 'after_fork')").unwrap();
+
+    // Snapshot isolation: gym branch must NOT see post-fork write on main.
+    let (st, step_snap) = http_json(
+        &app,
+        "POST",
+        "/gym/step_batch",
+        Some(json!({"steps": [{"branch": gym_branch, "sql": "SELECT COUNT(*) AS c FROM gym_docs"}]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{step_snap}");
+    assert_eq!(step_snap["outcomes"][0]["rows"][0][0], json!(1), "{step_snap}");
+
+    // Stepping on main or a non-gym branch must fail.
+    db.execute("CREATE BRANCH user_non_gym").unwrap();
+    for target in ["main", "user_non_gym"] {
+        let (st, resp) = http_json(
+            &app,
+            "POST",
+            "/gym/step_batch",
+            Some(json!({"steps": [{"branch": target, "sql": "SELECT 1"}]})),
+        )
+        .await;
+        assert!(
+            st.is_client_error() || st.is_server_error(),
+            "stepping on {target} must be rejected: {st} {resp}"
+        );
+    }
+
+    // SQL branch-escape / admin / multi-statement payloads inside step_batch must be blocked.
+    for evil_sql in [
+        "USE BRANCH main",
+        "SET heliosdb.branch = 'main'",
+        "MERGE BRANCH d5_sec_b INTO main",
+        "SELECT 1; DELETE FROM gym_docs",
+    ] {
+        let (st, resp) = http_json(
+            &app,
+            "POST",
+            "/gym/step_batch",
+            Some(json!({"steps": [{"branch": gym_branch, "sql": evil_sql}]})),
+        )
+        .await;
+        assert!(
+            st.is_client_error() || resp["outcomes"][0]["error"].is_string(),
+            "evil SQL `{evil_sql}` must fail in gym step: {st} {resp}"
+        );
+    }
+
+    // Merging an EPHEMERAL/gym branch into main must be blocked by the engine.
+    let merge_err = db
+        .execute(&format!("MERGE BRANCH {gym_branch} INTO main"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        merge_err.to_ascii_lowercase().contains("ephemeral")
+            || merge_err.to_ascii_lowercase().contains("gym")
+            || merge_err.to_ascii_lowercase().contains("cannot merge"),
+        "expected ephemeral merge rejection, got {merge_err}"
+    );
+}

@@ -326,6 +326,24 @@ pub async fn delete_store(
     Ok(StatusCode::NO_CONTENT)
 }
 
+fn map_vector_err(op: &str, e: crate::Error) -> ApiError {
+    let msg = e.to_string();
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("not found") {
+        ApiError::not_found(msg)
+    } else if lower.contains("dimension")
+        || lower.contains("non-finite")
+        || lower.contains("nan")
+        || lower.contains("must match")
+        || lower.contains("must not be empty")
+        || lower.contains("invalid")
+    {
+        ApiError::bad_request(msg)
+    } else {
+        ApiError::internal(format!("{op}: {msg}"))
+    }
+}
+
 /// Insert vectors into a store
 pub async fn insert_vectors(
     State(state): State<AppState>,
@@ -344,7 +362,7 @@ pub async fn insert_vectors(
     let inserted_ids = state
         .db
         .insert_vectors_with_options(&store_name, Some(ids.clone()), req.vectors, req.metadata, req.namespace)
-        .map_err(|e| ApiError::internal(format!("Failed to insert vectors: {}", e)))?;
+        .map_err(|e| map_vector_err("Failed to insert vectors", e))?;
     let count = inserted_ids.len();
 
     Ok((
@@ -362,6 +380,9 @@ pub async fn upsert_vectors(
     Path(store_name): Path<String>,
     Json(req): Json<UpsertVectorsRequest>,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, ApiError> {
+    if req.vectors.iter().any(|v| v.id.is_empty()) {
+        return Err(ApiError::bad_request("Vector ID must not be empty"));
+    }
     let ids: Vec<String> = req.vectors.iter().map(|v| v.id.clone()).collect();
     let values: Vec<Vec<f32>> = req.vectors.iter().map(|v| v.values.clone()).collect();
     let metadata: Option<Vec<HashMap<String, serde_json::Value>>> = if req.vectors.iter().any(|v| v.metadata.is_some())
@@ -379,7 +400,7 @@ pub async fn upsert_vectors(
     state
         .db
         .upsert_vectors_with_options(&store_name, ids, values, metadata, req.namespace)
-        .map_err(|e| ApiError::internal(format!("Failed to upsert vectors: {}", e)))?;
+        .map_err(|e| map_vector_err("Failed to upsert vectors", e))?;
     let count = req.vectors.len();
 
     Ok(Json(ApiResponse::success(serde_json::json!({
@@ -404,7 +425,7 @@ pub async fn search_vectors(
             req.filter.as_ref(),
             req.namespace.as_deref(),
         )
-        .map_err(|e| ApiError::internal(format!("Search failed: {}", e)))?;
+        .map_err(|e| map_vector_err("Search failed", e))?;
 
     let results: Vec<_> = raw_results
         .into_iter()
@@ -577,7 +598,7 @@ pub async fn delete_vectors(
             req.ids.clone().unwrap_or_default(),
             req.namespace.as_deref(),
         )
-        .map_err(|e| ApiError::internal(format!("Failed to delete vectors: {}", e)))?;
+        .map_err(|e| map_vector_err("Failed to delete vectors", e))?;
 
     Ok(Json(ApiResponse::success(serde_json::json!({
         "deleted_count": count,
@@ -597,7 +618,7 @@ pub async fn fetch_vectors(
     let vectors = state
         .db
         .fetch_vector_records(&store_name, id_strings, namespace)
-        .map_err(|e| ApiError::internal(format!("Failed to fetch vectors: {}", e)))?;
+        .map_err(|e| map_vector_err("Failed to fetch vectors", e))?;
 
     let entries: Vec<VectorEntry> = vectors
         .into_iter()

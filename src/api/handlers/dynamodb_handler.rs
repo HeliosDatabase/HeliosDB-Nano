@@ -119,7 +119,9 @@ fn chosen_sql_table_name(table_name: &str) -> String {
             .all(|c| c.is_ascii_alphanumeric() || c == '_')
         && !lower.starts_with("_hdb_")
         && !lower.starts_with("_auth_")
-        && !lower.starts_with("pg_");
+        && !lower.starts_with("pg_")
+        && !lower.starts_with("helios_")
+        && !lower.starts_with("information_schema");
     if is_safe_ident {
         table_name.to_string()
     } else {
@@ -402,20 +404,51 @@ fn parse_attr_values_map(v: Option<&JsonValue>) -> HashMap<String, JsonValue> {
     out
 }
 
-fn load_item_by_key(
+const MAX_DDB_RETRIES: usize = 32;
+
+fn begin_rr_txn(db: &EmbeddedDatabase, guard: &ProtocolSessionGuard) -> crate::Result<()> {
+    run_as_role(guard.catalog_role(), || {
+        db.begin_transaction_for_session_with_modes(
+            guard.session_id(),
+            crate::session::isolation::TransactionModes {
+                isolation: Some(crate::session::IsolationLevel::RepeatableRead),
+                ..Default::default()
+            },
+        )
+    })
+}
+
+fn is_unique_or_pk_conflict(e: &crate::Error) -> bool {
+    match e {
+        crate::Error::ConstraintViolation(msg)
+        | crate::Error::Storage(msg)
+        | crate::Error::QueryExecution(msg) => {
+            let lower = msg.to_ascii_lowercase();
+            lower.contains("unique") || lower.contains("duplicate") || lower.contains("primary key")
+        }
+        _ => false,
+    }
+}
+
+fn is_txn_conflict(e: &crate::Error) -> bool {
+    e.is_retryable() || e.is_serialization_failure() || is_unique_or_pk_conflict(e)
+}
+
+fn load_item_by_key_locked(
     db: &EmbeddedDatabase,
     guard: &ProtocolSessionGuard,
     meta: &TableMeta,
     ddb_key: &str,
-) -> Result<Option<(ItemMap, Option<i64>)>, String> {
-    let q_table = quote_sql_ident(&meta.sql_table_name).map_err(|e| e.message)?;
-    let sql = format!("SELECT _item, _ttl_epoch FROM {q_table} WHERE _ddb_key = $1");
+    for_update: bool,
+) -> crate::Result<(Option<(ItemMap, Option<i64>)>, bool)> {
+    let q_table = quote_sql_ident(&meta.sql_table_name).map_err(|e| crate::Error::SqlParse(e.message))?;
+    let suffix = if for_update { " FOR UPDATE" } else { "" };
+    let sql = format!("SELECT _item, _ttl_epoch FROM {q_table} WHERE _ddb_key = $1{suffix}");
     let rows = run_as_role(guard.catalog_role(), || {
         db.query_params_for_session(guard.session_id(), &sql, &[Value::String(ddb_key.to_string())])
-    })
-    .map_err(|e| e.to_string())?;
+    })?;
     let Some(t) = rows.first() else {
-        return Ok(None);
+        return Ok((None, false));
     };
     let item = t
         .values
@@ -424,7 +457,88 @@ fn load_item_by_key(
         .and_then(|v| v.as_object().cloned())
         .unwrap_or_default();
     let ttl_epoch = t.values.get(1).and_then(val_to_i64);
-    Ok(Some((item, ttl_epoch)))
+    Ok((Some((item, ttl_epoch)), true))
+}
+
+fn load_item_by_key(
+    db: &EmbeddedDatabase,
+    guard: &ProtocolSessionGuard,
+    meta: &TableMeta,
+    ddb_key: &str,
+) -> Result<Option<(ItemMap, Option<i64>)>, String> {
+    load_item_by_key_locked(db, guard, meta, ddb_key, false)
+        .map(|(item, _)| item)
+        .map_err(|e| e.to_string())
+}
+
+fn write_item_checked(
+    db: &EmbeddedDatabase,
+    guard: &ProtocolSessionGuard,
+    meta: &TableMeta,
+    ddb_key: &str,
+    pk_val: &str,
+    sk_val: Option<&str>,
+    item: &ItemMap,
+    sql_row_exists: bool,
+) -> crate::Result<()> {
+    let q_table = quote_sql_ident(&meta.sql_table_name).map_err(|e| crate::Error::SqlParse(e.message))?;
+    let q_pk = quote_sql_ident(&meta.pk.name).map_err(|e| crate::Error::SqlParse(e.message))?;
+    let ttl_param = extract_ttl_epoch(meta, item).map_or(Value::Null, Value::Int8);
+    let item_json = Value::Json(JsonValue::Object(item.clone()).to_string());
+
+    if let (Some(ref sk_def), Some(sk)) = (&meta.sk, sk_val) {
+        let q_sk = quote_sql_ident(&sk_def.name).map_err(|e| crate::Error::SqlParse(e.message))?;
+        let sql = if sql_row_exists {
+            format!(
+                "UPDATE {q_table} SET {q_pk} = $2, {q_sk} = $3, _item = $4, _ttl_epoch = $5 \
+                 WHERE _ddb_key = $1"
+            )
+        } else {
+            format!(
+                "INSERT INTO {q_table} (_ddb_key, {q_pk}, {q_sk}, _item, _ttl_epoch) \
+                 VALUES ($1, $2, $3, $4, $5)"
+            )
+        };
+        run_as_role(guard.catalog_role(), || {
+            db.execute_params_for_session(
+                guard.session_id(),
+                &sql,
+                &[
+                    Value::String(ddb_key.to_string()),
+                    Value::String(pk_val.to_string()),
+                    Value::String(sk.to_string()),
+                    item_json,
+                    ttl_param,
+                ],
+            )
+        })
+        .map(|_| ())
+    } else {
+        let sql = if sql_row_exists {
+            format!(
+                "UPDATE {q_table} SET {q_pk} = $2, _item = $3, _ttl_epoch = $4 \
+                 WHERE _ddb_key = $1"
+            )
+        } else {
+            format!(
+                "INSERT INTO {q_table} (_ddb_key, {q_pk}, _item, _ttl_epoch) \
+                 VALUES ($1, $2, $3, $4)"
+            )
+        };
+        run_as_role(guard.catalog_role(), || {
+            db.execute_params_for_session(
+                guard.session_id(),
+                &sql,
+                &[
+                    Value::String(ddb_key.to_string()),
+                    Value::String(pk_val.to_string()),
+                    item_json,
+                    ttl_param,
+                ],
+            )
+        })
+        .map(|_| ())
+    }
 }
 
 fn write_item(
@@ -493,19 +607,27 @@ fn write_item(
     }
 }
 
+fn delete_item_row_res(
+    db: &EmbeddedDatabase,
+    guard: &ProtocolSessionGuard,
+    meta: &TableMeta,
+    ddb_key: &str,
+) -> crate::Result<()> {
+    let q_table = quote_sql_ident(&meta.sql_table_name).map_err(|e| crate::Error::SqlParse(e.message))?;
+    let sql = format!("DELETE FROM {q_table} WHERE _ddb_key = $1");
+    run_as_role(guard.catalog_role(), || {
+        db.execute_params_for_session(guard.session_id(), &sql, &[Value::String(ddb_key.to_string())])
+    })
+    .map(|_| ())
+}
+
 fn delete_item_row(
     db: &EmbeddedDatabase,
     guard: &ProtocolSessionGuard,
     meta: &TableMeta,
     ddb_key: &str,
 ) -> Result<(), String> {
-    let q_table = quote_sql_ident(&meta.sql_table_name).map_err(|e| e.message)?;
-    let sql = format!("DELETE FROM {q_table} WHERE _ddb_key = $1");
-    run_as_role(guard.catalog_role(), || {
-        db.execute_params_for_session(guard.session_id(), &sql, &[Value::String(ddb_key.to_string())])
-    })
-    .map(|_| ())
-    .map_err(|e| e.to_string())
+    delete_item_row_res(db, guard, meta, ddb_key).map_err(|e| e.to_string())
 }
 
 fn load_all_items(
@@ -562,50 +684,87 @@ fn compare_item_key(a: &ItemMap, b: &ItemMap, key_def: &KeyDef) -> std::cmp::Ord
     }
 }
 
-fn key_matches_exclusive_start(item: &ItemMap, start: &Map<String, JsonValue>, pk: &KeyDef, sk: Option<&KeyDef>, forward: bool) -> bool {
-    let Some(start_pk) = start.get(&pk.name) else {
-        return true;
-    };
-    let Some(item_pk) = item.get(&pk.name) else {
-        return false;
-    };
-    let pk_ord = crate::api::dynamodb_expr::compare_attr(item_pk, start_pk).unwrap_or(std::cmp::Ordering::Equal);
-    match sk {
-        None => {
-            if forward {
-                pk_ord.is_gt()
-            } else {
-                pk_ord.is_lt()
-            }
-        }
-        Some(sk_def) => {
-            if pk_ord != std::cmp::Ordering::Equal {
-                return if forward { pk_ord.is_gt() } else { pk_ord.is_lt() };
-            }
-            let Some(start_sk) = start.get(&sk_def.name) else {
-                return true;
-            };
-            let Some(item_sk) = item.get(&sk_def.name) else {
-                return false;
-            };
-            let sk_ord = crate::api::dynamodb_expr::compare_attr(item_sk, start_sk).unwrap_or(std::cmp::Ordering::Equal);
-            if forward {
-                sk_ord.is_gt()
-            } else {
-                sk_ord.is_lt()
-            }
+fn compare_cursor_keys(
+    a: &ItemMap,
+    b: &ItemMap,
+    idx_pk: &KeyDef,
+    idx_sk: Option<&KeyDef>,
+    base_pk: &KeyDef,
+    base_sk: Option<&KeyDef>,
+) -> std::cmp::Ordering {
+    let ord = compare_item_key(a, b, idx_pk);
+    if ord != std::cmp::Ordering::Equal {
+        return ord;
+    }
+    if let Some(sk) = idx_sk {
+        let ord = compare_item_key(a, b, sk);
+        if ord != std::cmp::Ordering::Equal {
+            return ord;
         }
     }
+    let ord = compare_item_key(a, b, base_pk);
+    if ord != std::cmp::Ordering::Equal {
+        return ord;
+    }
+    if let Some(sk) = base_sk {
+        return compare_item_key(a, b, sk);
+    }
+    std::cmp::Ordering::Equal
 }
 
-fn extract_last_key(item: &ItemMap, pk: &KeyDef, sk: Option<&KeyDef>) -> JsonValue {
-    let mut k = Map::new();
-    if let Some(v) = item.get(&pk.name) {
-        k.insert(pk.name.clone(), v.clone());
+fn key_matches_exclusive_start(
+    item: &ItemMap,
+    start: &Map<String, JsonValue>,
+    idx_pk: &KeyDef,
+    idx_sk: Option<&KeyDef>,
+    base_pk: &KeyDef,
+    base_sk: Option<&KeyDef>,
+    forward: bool,
+) -> bool {
+    if start.is_empty() {
+        return true;
     }
-    if let Some(sk_def) = sk {
-        if let Some(v) = item.get(&sk_def.name) {
-            k.insert(sk_def.name.clone(), v.clone());
+    let mut keys: Vec<&KeyDef> = Vec::with_capacity(4);
+    keys.push(idx_pk);
+    if let Some(sk) = idx_sk {
+        keys.push(sk);
+    }
+    if base_pk.name != idx_pk.name && idx_sk.is_none_or(|s| s.name != base_pk.name) {
+        keys.push(base_pk);
+    }
+    if let Some(sk) = base_sk {
+        if sk.name != idx_pk.name && idx_sk.is_none_or(|s| s.name != sk.name) {
+            keys.push(sk);
+        }
+    }
+    let mut matched_any = false;
+    for kdef in keys {
+        let Some(start_v) = start.get(&kdef.name) else {
+            continue;
+        };
+        matched_any = true;
+        let Some(item_v) = item.get(&kdef.name) else {
+            return false;
+        };
+        let ord = crate::api::dynamodb_expr::compare_attr(item_v, start_v).unwrap_or(std::cmp::Ordering::Equal);
+        if ord != std::cmp::Ordering::Equal {
+            return if forward { ord.is_gt() } else { ord.is_lt() };
+        }
+    }
+    !matched_any
+}
+
+fn extract_last_key(
+    item: &ItemMap,
+    idx_pk: &KeyDef,
+    idx_sk: Option<&KeyDef>,
+    base_pk: &KeyDef,
+    base_sk: Option<&KeyDef>,
+) -> JsonValue {
+    let mut k = Map::new();
+    for kdef in [Some(idx_pk), idx_sk, Some(base_pk), base_sk].into_iter().flatten() {
+        if let Some(v) = item.get(&kdef.name) {
+            k.insert(kdef.name.clone(), v.clone());
         }
     }
     JsonValue::Object(k)
@@ -730,11 +889,16 @@ fn handle_create_table(db: &EmbeddedDatabase, guard: &ProtocolSessionGuard, body
         .unwrap_or_default();
     let created_at = chrono::Utc::now().timestamp() as f64;
 
-    let ddl_res = run_as_role(guard.catalog_role(), || -> Result<(), String> {
+    enum CreateErr {
+        InUse(String),
+        Internal(String),
+    }
+
+    let ddl_res = run_as_role(guard.catalog_role(), || -> Result<(), CreateErr> {
         let create_sql = if let Some(ref sk_def) = sk {
-            let q_sk = quote_sql_ident(&sk_def.name).map_err(|e| e.message)?;
+            let q_sk = quote_sql_ident(&sk_def.name).map_err(|e| CreateErr::Internal(e.message))?;
             format!(
-                "CREATE TABLE IF NOT EXISTS {q_table} (\
+                "CREATE TABLE {q_table} (\
                     _ddb_key TEXT PRIMARY KEY, \
                     {q_pk} TEXT NOT NULL, \
                     {q_sk} TEXT NOT NULL, \
@@ -744,7 +908,7 @@ fn handle_create_table(db: &EmbeddedDatabase, guard: &ProtocolSessionGuard, body
             )
         } else {
             format!(
-                "CREATE TABLE IF NOT EXISTS {q_table} (\
+                "CREATE TABLE {q_table} (\
                     _ddb_key TEXT PRIMARY KEY, \
                     {q_pk} TEXT NOT NULL, \
                     _item JSONB NOT NULL, \
@@ -752,13 +916,28 @@ fn handle_create_table(db: &EmbeddedDatabase, guard: &ProtocolSessionGuard, body
                 )"
             )
         };
-        db.execute_for_session(guard.session_id(), &create_sql)
-            .map_err(|e| e.to_string())?;
+        db.execute_for_session(guard.session_id(), &create_sql).map_err(|e| {
+            let msg = e.to_string();
+            if msg.to_ascii_lowercase().contains("already exists") {
+                CreateErr::InUse(format!("Table already exists in SQL catalog: {table_name}"))
+            } else {
+                CreateErr::Internal(msg)
+            }
+        })?;
+        let rollback_table = || {
+            let _ = db.execute_for_session(guard.session_id(), &format!("DROP TABLE IF EXISTS {q_table}"));
+        };
         if sk.is_some() {
             let idx_name = sanitize_table_ident("ddb_pk", &sql_table_name);
-            let q_idx = quote_sql_ident(&idx_name).map_err(|e| e.message)?;
-            let idx_sql = format!("CREATE INDEX IF NOT EXISTS {q_idx} ON {q_table} ({q_pk})");
-            let _ = db.execute_for_session(guard.session_id(), &idx_sql);
+            let q_idx = quote_sql_ident(&idx_name).map_err(|e| {
+                rollback_table();
+                CreateErr::Internal(e.message)
+            })?;
+            let idx_sql = format!("CREATE INDEX {q_idx} ON {q_table} ({q_pk})");
+            db.execute_for_session(guard.session_id(), &idx_sql).map_err(|e| {
+                rollback_table();
+                CreateErr::Internal(e.to_string())
+            })?;
         }
         let ins_sql = format!(
             "INSERT INTO {META_TABLE} \
@@ -787,12 +966,22 @@ fn handle_create_table(db: &EmbeddedDatabase, guard: &ProtocolSessionGuard, body
                 Value::Float8(created_at),
             ],
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| {
+            rollback_table();
+            if is_unique_or_pk_conflict(&e) {
+                CreateErr::InUse(format!("Table already exists: {table_name}"))
+            } else {
+                CreateErr::Internal(e.to_string())
+            }
+        })?;
         Ok(())
     });
 
     if let Err(e) = ddl_res {
-        return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e);
+        return match e {
+            CreateErr::InUse(msg) => ddb_err(StatusCode::BAD_REQUEST, "ResourceInUseException", msg),
+            CreateErr::Internal(msg) => ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", msg),
+        };
     }
 
     let meta = TableMeta {
@@ -830,21 +1019,42 @@ fn handle_delete_table(db: &EmbeddedDatabase, guard: &ProtocolSessionGuard, body
         Ok(q) => q,
         Err(e) => return ddb_err(StatusCode::BAD_REQUEST, "ValidationException", e.message),
     };
-    let res = run_as_role(guard.catalog_role(), || -> Result<(), String> {
-        let drop_sql = format!("DROP TABLE IF EXISTS {q_table}");
-        db.execute_for_session(guard.session_id(), &drop_sql)
-            .map_err(|e| e.to_string())?;
+    enum DelErr {
+        NotOwned(String),
+        Internal(String),
+    }
+    let res = run_as_role(guard.catalog_role(), || -> Result<(), DelErr> {
+        let verify_sql = format!("SELECT _ddb_key, _item, _ttl_epoch FROM {q_table} LIMIT 0");
+        if let Err(e) = db.query_params_for_session(guard.session_id(), &verify_sql, &[]) {
+            let msg = e.to_string();
+            let lower = msg.to_ascii_lowercase();
+            if lower.contains("does not exist") && !lower.contains("column") {
+                // Backing table already absent; clean up metadata below.
+            } else {
+                return Err(DelErr::NotOwned(format!(
+                    "Refusing to drop non-DynamoDB SQL table '{}': {msg}",
+                    meta.sql_table_name
+                )));
+            }
+        } else {
+            let drop_sql = format!("DROP TABLE {q_table}");
+            db.execute_for_session(guard.session_id(), &drop_sql)
+                .map_err(|e| DelErr::Internal(e.to_string()))?;
+        }
         let del_sql = format!("DELETE FROM {META_TABLE} WHERE table_name = $1");
         db.execute_params_for_session(
             guard.session_id(),
             &del_sql,
             &[Value::String(table_name.to_string())],
         )
-        .map_err(|e| e.to_string())?;
+        .map_err(|e| DelErr::Internal(e.to_string()))?;
         Ok(())
     });
     if let Err(e) = res {
-        return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e);
+        return match e {
+            DelErr::NotOwned(msg) => ddb_err(StatusCode::BAD_REQUEST, "ResourceInUseException", msg),
+            DelErr::Internal(msg) => ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", msg),
+        };
     }
     let mut desc = table_description(&meta, 0);
     if let Some(obj) = desc.as_object_mut() {
@@ -963,25 +1173,76 @@ fn handle_put_item(db: &EmbeddedDatabase, guard: &ProtocolSessionGuard, body: &J
     };
     let names = parse_string_map(body.get("ExpressionAttributeNames"));
     let values = parse_attr_values_map(body.get("ExpressionAttributeValues"));
-    let now = now_epoch_secs();
-    let existing = match load_item_by_key(db, guard, &meta, &ddb_key) {
-        Ok(Some((it, ttl))) if !is_expired(&meta, &it, ttl, now) => Some(it),
-        Ok(_) => None,
-        Err(e) => return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e),
-    };
-    if let Err(e) = check_item_condition(body, existing.as_ref(), &names, &values) {
-        return from_expr_err(e);
-    }
-    if let Err(e) = write_item(db, guard, &meta, &ddb_key, &pk_val, sk_val.as_deref(), item) {
-        return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e);
-    }
     let return_vals = body.get("ReturnValues").and_then(JsonValue::as_str).unwrap_or("NONE");
-    if return_vals == "ALL_OLD" {
-        if let Some(old) = existing {
-            return ddb_ok(json!({ "Attributes": old }));
+
+    for attempt in 0..MAX_DDB_RETRIES {
+        if let Err(e) = begin_rr_txn(db, guard) {
+            return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e.to_string());
+        }
+        let rollback = || {
+            let _ = run_as_role(guard.catalog_role(), || db.rollback_transaction_for_session(guard.session_id()));
+        };
+        let now = now_epoch_secs();
+        let (raw_existing, sql_row_exists) = match load_item_by_key_locked(db, guard, &meta, &ddb_key, true) {
+            Ok(v) => v,
+            Err(e) => {
+                rollback();
+                if is_txn_conflict(&e) && attempt + 1 < MAX_DDB_RETRIES {
+                    std::thread::sleep(std::time::Duration::from_millis((attempt as u64).min(8) + 1));
+                    continue;
+                }
+                return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e.to_string());
+            }
+        };
+        let existing = match raw_existing {
+            Some((it, ttl)) if !is_expired(&meta, &it, ttl, now) => Some(it),
+            _ => None,
+        };
+        if let Err(e) = check_item_condition(body, existing.as_ref(), &names, &values) {
+            rollback();
+            return from_expr_err(e);
+        }
+        if let Err(e) = write_item_checked(
+            db,
+            guard,
+            &meta,
+            &ddb_key,
+            &pk_val,
+            sk_val.as_deref(),
+            item,
+            sql_row_exists,
+        ) {
+            rollback();
+            if is_txn_conflict(&e) && attempt + 1 < MAX_DDB_RETRIES {
+                std::thread::sleep(std::time::Duration::from_millis((attempt as u64).min(8) + 1));
+                continue;
+            }
+            return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e.to_string());
+        }
+        match run_as_role(guard.catalog_role(), || db.commit_transaction_for_session(guard.session_id())) {
+            Ok(()) => {
+                if return_vals == "ALL_OLD" {
+                    if let Some(old) = existing {
+                        return ddb_ok(json!({ "Attributes": old }));
+                    }
+                }
+                return ddb_ok(json!({}));
+            }
+            Err(e) => {
+                rollback();
+                if is_txn_conflict(&e) && attempt + 1 < MAX_DDB_RETRIES {
+                    std::thread::sleep(std::time::Duration::from_millis((attempt as u64).min(8) + 1));
+                    continue;
+                }
+                return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e.to_string());
+            }
         }
     }
-    ddb_ok(json!({}))
+    ddb_err(
+        StatusCode::BAD_REQUEST,
+        "ProvisionedThroughputExceededException",
+        "Concurrent write conflict persisted after retries",
+    )
 }
 
 fn handle_get_item(db: &EmbeddedDatabase, guard: &ProtocolSessionGuard, body: &JsonValue) -> Response {
@@ -1035,49 +1296,103 @@ fn handle_update_item(db: &EmbeddedDatabase, guard: &ProtocolSessionGuard, body:
     };
     let names = parse_string_map(body.get("ExpressionAttributeNames"));
     let values = parse_attr_values_map(body.get("ExpressionAttributeValues"));
-    let now = now_epoch_secs();
-    let existing = match load_item_by_key(db, guard, &meta, &ddb_key) {
-        Ok(Some((it, ttl))) if !is_expired(&meta, &it, ttl, now) => Some(it),
-        Ok(_) => None,
-        Err(e) => return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e),
-    };
-    if let Err(e) = check_item_condition(body, existing.as_ref(), &names, &values) {
-        return from_expr_err(e);
-    }
-
-    let old_item = existing.unwrap_or_default();
-    let mut new_item = old_item.clone();
-    // Ensure key attributes are present on upsert
-    for (k, v) in key_obj {
-        new_item.insert(k.clone(), v.clone());
-    }
-    let mut touched: HashSet<String> = HashSet::new();
-    if let Some(update_expr) = body.get("UpdateExpression").and_then(JsonValue::as_str) {
-        match apply_update_expression(update_expr, &mut new_item, &names, &values) {
-            Ok(t) => touched = t,
-            Err(e) => return from_expr_err(e),
-        }
-    }
-    if let Err(e) = write_item(db, guard, &meta, &ddb_key, &pk_val, sk_val.as_deref(), &new_item) {
-        return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e);
-    }
-
+    let update_expr_opt = body.get("UpdateExpression").and_then(JsonValue::as_str);
     let return_vals = body.get("ReturnValues").and_then(JsonValue::as_str).unwrap_or("NONE");
-    match return_vals {
-        "ALL_OLD" => {
-            if old_item.is_empty() { ddb_ok(json!({})) } else { ddb_ok(json!({ "Attributes": old_item })) }
+
+    for attempt in 0..MAX_DDB_RETRIES {
+        if let Err(e) = begin_rr_txn(db, guard) {
+            return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e.to_string());
         }
-        "ALL_NEW" => ddb_ok(json!({ "Attributes": new_item })),
-        "UPDATED_OLD" => {
-            let sub: ItemMap = old_item.into_iter().filter(|(k, _)| touched.contains(k)).collect();
-            if sub.is_empty() { ddb_ok(json!({})) } else { ddb_ok(json!({ "Attributes": sub })) }
+        let rollback = || {
+            let _ = run_as_role(guard.catalog_role(), || db.rollback_transaction_for_session(guard.session_id()));
+        };
+        let now = now_epoch_secs();
+        let (raw_existing, sql_row_exists) = match load_item_by_key_locked(db, guard, &meta, &ddb_key, true) {
+            Ok(v) => v,
+            Err(e) => {
+                rollback();
+                if is_txn_conflict(&e) && attempt + 1 < MAX_DDB_RETRIES {
+                    std::thread::sleep(std::time::Duration::from_millis((attempt as u64).min(8) + 1));
+                    continue;
+                }
+                return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e.to_string());
+            }
+        };
+        let existing = match raw_existing {
+            Some((it, ttl)) if !is_expired(&meta, &it, ttl, now) => Some(it),
+            _ => None,
+        };
+        if let Err(e) = check_item_condition(body, existing.as_ref(), &names, &values) {
+            rollback();
+            return from_expr_err(e);
         }
-        "UPDATED_NEW" => {
-            let sub: ItemMap = new_item.into_iter().filter(|(k, _)| touched.contains(k)).collect();
-            if sub.is_empty() { ddb_ok(json!({})) } else { ddb_ok(json!({ "Attributes": sub })) }
+
+        let old_item = existing.unwrap_or_default();
+        let mut new_item = old_item.clone();
+        // Ensure key attributes are present on upsert
+        for (k, v) in key_obj {
+            new_item.insert(k.clone(), v.clone());
         }
-        _ => ddb_ok(json!({})),
+        let mut touched: HashSet<String> = HashSet::new();
+        if let Some(update_expr) = update_expr_opt {
+            match apply_update_expression(update_expr, &mut new_item, &names, &values) {
+                Ok(t) => touched = t,
+                Err(e) => {
+                    rollback();
+                    return from_expr_err(e);
+                }
+            }
+        }
+        if let Err(e) = write_item_checked(
+            db,
+            guard,
+            &meta,
+            &ddb_key,
+            &pk_val,
+            sk_val.as_deref(),
+            &new_item,
+            sql_row_exists,
+        ) {
+            rollback();
+            if is_txn_conflict(&e) && attempt + 1 < MAX_DDB_RETRIES {
+                std::thread::sleep(std::time::Duration::from_millis((attempt as u64).min(8) + 1));
+                continue;
+            }
+            return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e.to_string());
+        }
+        match run_as_role(guard.catalog_role(), || db.commit_transaction_for_session(guard.session_id())) {
+            Ok(()) => {
+                return match return_vals {
+                    "ALL_OLD" => {
+                        if old_item.is_empty() { ddb_ok(json!({})) } else { ddb_ok(json!({ "Attributes": old_item })) }
+                    }
+                    "ALL_NEW" => ddb_ok(json!({ "Attributes": new_item })),
+                    "UPDATED_OLD" => {
+                        let sub: ItemMap = old_item.into_iter().filter(|(k, _)| touched.contains(k)).collect();
+                        if sub.is_empty() { ddb_ok(json!({})) } else { ddb_ok(json!({ "Attributes": sub })) }
+                    }
+                    "UPDATED_NEW" => {
+                        let sub: ItemMap = new_item.into_iter().filter(|(k, _)| touched.contains(k)).collect();
+                        if sub.is_empty() { ddb_ok(json!({})) } else { ddb_ok(json!({ "Attributes": sub })) }
+                    }
+                    _ => ddb_ok(json!({})),
+                };
+            }
+            Err(e) => {
+                rollback();
+                if is_txn_conflict(&e) && attempt + 1 < MAX_DDB_RETRIES {
+                    std::thread::sleep(std::time::Duration::from_millis((attempt as u64).min(8) + 1));
+                    continue;
+                }
+                return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e.to_string());
+            }
+        }
     }
+    ddb_err(
+        StatusCode::BAD_REQUEST,
+        "ProvisionedThroughputExceededException",
+        "Concurrent update conflict persisted after retries",
+    )
 }
 
 fn handle_delete_item(db: &EmbeddedDatabase, guard: &ProtocolSessionGuard, body: &JsonValue) -> Response {
@@ -1097,25 +1412,69 @@ fn handle_delete_item(db: &EmbeddedDatabase, guard: &ProtocolSessionGuard, body:
     };
     let names = parse_string_map(body.get("ExpressionAttributeNames"));
     let values = parse_attr_values_map(body.get("ExpressionAttributeValues"));
-    let now = now_epoch_secs();
-    let existing = match load_item_by_key(db, guard, &meta, &ddb_key) {
-        Ok(Some((it, ttl))) if !is_expired(&meta, &it, ttl, now) => Some(it),
-        Ok(_) => None,
-        Err(e) => return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e),
-    };
-    if let Err(e) = check_item_condition(body, existing.as_ref(), &names, &values) {
-        return from_expr_err(e);
-    }
-    if let Err(e) = delete_item_row(db, guard, &meta, &ddb_key) {
-        return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e);
-    }
     let return_vals = body.get("ReturnValues").and_then(JsonValue::as_str).unwrap_or("NONE");
-    if return_vals == "ALL_OLD" {
-        if let Some(old) = existing {
-            return ddb_ok(json!({ "Attributes": old }));
+
+    for attempt in 0..MAX_DDB_RETRIES {
+        if let Err(e) = begin_rr_txn(db, guard) {
+            return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e.to_string());
+        }
+        let rollback = || {
+            let _ = run_as_role(guard.catalog_role(), || db.rollback_transaction_for_session(guard.session_id()));
+        };
+        let now = now_epoch_secs();
+        let (raw_existing, sql_row_exists) = match load_item_by_key_locked(db, guard, &meta, &ddb_key, true) {
+            Ok(v) => v,
+            Err(e) => {
+                rollback();
+                if is_txn_conflict(&e) && attempt + 1 < MAX_DDB_RETRIES {
+                    std::thread::sleep(std::time::Duration::from_millis((attempt as u64).min(8) + 1));
+                    continue;
+                }
+                return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e.to_string());
+            }
+        };
+        let existing = match raw_existing {
+            Some((it, ttl)) if !is_expired(&meta, &it, ttl, now) => Some(it),
+            _ => None,
+        };
+        if let Err(e) = check_item_condition(body, existing.as_ref(), &names, &values) {
+            rollback();
+            return from_expr_err(e);
+        }
+        if sql_row_exists {
+            if let Err(e) = delete_item_row_res(db, guard, &meta, &ddb_key) {
+                rollback();
+                if is_txn_conflict(&e) && attempt + 1 < MAX_DDB_RETRIES {
+                    std::thread::sleep(std::time::Duration::from_millis((attempt as u64).min(8) + 1));
+                    continue;
+                }
+                return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e.to_string());
+            }
+        }
+        match run_as_role(guard.catalog_role(), || db.commit_transaction_for_session(guard.session_id())) {
+            Ok(()) => {
+                if return_vals == "ALL_OLD" {
+                    if let Some(old) = existing {
+                        return ddb_ok(json!({ "Attributes": old }));
+                    }
+                }
+                return ddb_ok(json!({}));
+            }
+            Err(e) => {
+                rollback();
+                if is_txn_conflict(&e) && attempt + 1 < MAX_DDB_RETRIES {
+                    std::thread::sleep(std::time::Duration::from_millis((attempt as u64).min(8) + 1));
+                    continue;
+                }
+                return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e.to_string());
+            }
         }
     }
-    ddb_ok(json!({}))
+    ddb_err(
+        StatusCode::BAD_REQUEST,
+        "ProvisionedThroughputExceededException",
+        "Concurrent delete conflict persisted after retries",
+    )
 }
 
 // ── Batch handlers ───────────────────────────────────────────────────────────
@@ -1238,6 +1597,11 @@ fn handle_query(db: &EmbeddedDatabase, guard: &ProtocolSessionGuard, body: &Json
         if !item.contains_key(&pk_def.name) {
             continue;
         }
+        if let Some(ref sk) = sk_def {
+            if !item.contains_key(&sk.name) {
+                continue;
+            }
+        }
         if !key_cond.is_empty() {
             match eval_condition(key_cond, &item, &names, &values) {
                 Ok(true) => {}
@@ -1248,19 +1612,24 @@ fn handle_query(db: &EmbeddedDatabase, guard: &ProtocolSessionGuard, body: &Json
         matched_key.push(item);
     }
 
-    // Sort by (pk, sk) respecting ScanIndexForward
+    // Sort by total order (idx_pk, idx_sk, base_pk, base_sk) respecting ScanIndexForward
     matched_key.sort_by(|a, b| {
-        let ord = compare_item_key(a, b, &pk_def);
-        let ord = if ord == std::cmp::Ordering::Equal {
-            sk_def.as_ref().map_or(std::cmp::Ordering::Equal, |s| compare_item_key(a, b, s))
-        } else {
-            ord
-        };
+        let ord = compare_cursor_keys(a, b, &pk_def, sk_def.as_ref(), &meta.pk, meta.sk.as_ref());
         if forward { ord } else { ord.reverse() }
     });
 
     if let Some(sk_obj) = start_key {
-        matched_key.retain(|it| key_matches_exclusive_start(it, sk_obj, &pk_def, sk_def.as_ref(), forward));
+        matched_key.retain(|it| {
+            key_matches_exclusive_start(
+                it,
+                sk_obj,
+                &pk_def,
+                sk_def.as_ref(),
+                &meta.pk,
+                meta.sk.as_ref(),
+                forward,
+            )
+        });
     }
 
     let mut scanned_count = 0usize;
@@ -1284,7 +1653,13 @@ fn handle_query(db: &EmbeddedDatabase, guard: &ProtocolSessionGuard, body: &Json
         if let Some(lim) = limit {
             if scanned_count >= lim {
                 if idx + 1 < total {
-                    last_evaluated = Some(extract_last_key(&item, &pk_def, sk_def.as_ref()));
+                    last_evaluated = Some(extract_last_key(
+                        &item,
+                        &pk_def,
+                        sk_def.as_ref(),
+                        &meta.pk,
+                        meta.sk.as_ref(),
+                    ));
                 }
                 break;
             }
@@ -1337,19 +1712,26 @@ fn handle_scan(db: &EmbeddedDatabase, guard: &ProtocolSessionGuard, body: &JsonV
     };
     let mut items: Vec<ItemMap> = all_rows
         .into_iter()
-        .filter(|(_, it, ttl)| !is_expired(&meta, it, *ttl, now) && it.contains_key(&pk_def.name))
+        .filter(|(_, it, ttl)| {
+            !is_expired(&meta, it, *ttl, now)
+                && it.contains_key(&pk_def.name)
+                && sk_def.as_ref().is_none_or(|sk| it.contains_key(&sk.name))
+        })
         .map(|(_, it, _)| it)
         .collect();
-    items.sort_by(|a, b| {
-        let ord = compare_item_key(a, b, &pk_def);
-        if ord == std::cmp::Ordering::Equal {
-            sk_def.as_ref().map_or(std::cmp::Ordering::Equal, |s| compare_item_key(a, b, s))
-        } else {
-            ord
-        }
-    });
+    items.sort_by(|a, b| compare_cursor_keys(a, b, &pk_def, sk_def.as_ref(), &meta.pk, meta.sk.as_ref()));
     if let Some(sk_obj) = start_key {
-        items.retain(|it| key_matches_exclusive_start(it, sk_obj, &pk_def, sk_def.as_ref(), true));
+        items.retain(|it| {
+            key_matches_exclusive_start(
+                it,
+                sk_obj,
+                &pk_def,
+                sk_def.as_ref(),
+                &meta.pk,
+                meta.sk.as_ref(),
+                true,
+            )
+        });
     }
 
     let mut scanned_count = 0usize;
@@ -1373,7 +1755,13 @@ fn handle_scan(db: &EmbeddedDatabase, guard: &ProtocolSessionGuard, body: &JsonV
         if let Some(lim) = limit {
             if scanned_count >= lim {
                 if idx + 1 < total {
-                    last_evaluated = Some(extract_last_key(&item, &pk_def, sk_def.as_ref()));
+                    last_evaluated = Some(extract_last_key(
+                        &item,
+                        &pk_def,
+                        sk_def.as_ref(),
+                        &meta.pk,
+                        meta.sk.as_ref(),
+                    ));
                 }
                 break;
             }
@@ -1405,18 +1793,23 @@ fn handle_transact_write_items(db: &EmbeddedDatabase, guard: &ProtocolSessionGua
     let Some(items) = body.get("TransactItems").and_then(JsonValue::as_array) else {
         return ddb_err(StatusCode::BAD_REQUEST, "ValidationException", "TransactItems is required");
     };
-    // Pre-fetch table metadata before starting write txn to avoid DDL/meta checks mid-txn.
+    // Pre-fetch table metadata and reject duplicate target keys before starting write txn.
     let mut metas: HashMap<String, TableMeta> = HashMap::new();
+    let mut seen_targets: HashSet<(String, String)> = HashSet::new();
     for entry in items {
-        let tname = entry
-            .get("Put")
-            .or_else(|| entry.get("Update"))
-            .or_else(|| entry.get("Delete"))
-            .or_else(|| entry.get("ConditionCheck"))
-            .and_then(|o| o.get("TableName"))
-            .and_then(JsonValue::as_str);
-        let Some(name) = tname else {
-            return ddb_err(StatusCode::BAD_REQUEST, "ValidationException", "TransactItem missing action or TableName");
+        let (kind, spec) = if let Some(p) = entry.get("Put") {
+            ("Put", p)
+        } else if let Some(u) = entry.get("Update") {
+            ("Update", u)
+        } else if let Some(d) = entry.get("Delete") {
+            ("Delete", d)
+        } else if let Some(c) = entry.get("ConditionCheck") {
+            ("ConditionCheck", c)
+        } else {
+            return ddb_err(StatusCode::BAD_REQUEST, "ValidationException", "Invalid TransactItem action");
+        };
+        let Some(name) = spec.get("TableName").and_then(JsonValue::as_str) else {
+            return ddb_err(StatusCode::BAD_REQUEST, "ValidationException", "TransactItem missing TableName");
         };
         if !metas.contains_key(name) {
             match require_table(db, guard, name) {
@@ -1426,16 +1819,34 @@ fn handle_transact_write_items(db: &EmbeddedDatabase, guard: &ProtocolSessionGua
                 Err(r) => return *r,
             }
         }
+        if let Some(meta) = metas.get(name) {
+            let key_obj = if kind == "Put" {
+                spec.get("Item").and_then(JsonValue::as_object)
+            } else {
+                spec.get("Key").and_then(JsonValue::as_object)
+            };
+            if let Some(km) = key_obj {
+                if let Ok((ddb_key, _, _)) = extract_key_pair(meta, km) {
+                    if !seen_targets.insert((name.to_string(), ddb_key)) {
+                        return ddb_err(
+                            StatusCode::BAD_REQUEST,
+                            "ValidationException",
+                            "Transaction request cannot include multiple operations on one item",
+                        );
+                    }
+                }
+            }
+        }
     }
 
-    if let Err(e) = run_as_role(guard.catalog_role(), || db.begin_transaction_for_session(guard.session_id())) {
+    if let Err(e) = begin_rr_txn(db, guard) {
         return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e.to_string());
     }
 
     let now = now_epoch_secs();
     let mut reasons: Vec<JsonValue> = Vec::with_capacity(items.len());
     let mut any_failed = false;
-    let mut fatal_err: Option<String> = None;
+    let mut fatal_err: Option<crate::Error> = None;
 
     for entry in items {
         let (kind, spec) = if let Some(p) = entry.get("Put") {
@@ -1447,12 +1858,12 @@ fn handle_transact_write_items(db: &EmbeddedDatabase, guard: &ProtocolSessionGua
         } else if let Some(c) = entry.get("ConditionCheck") {
             ("ConditionCheck", c)
         } else {
-            fatal_err = Some("Invalid TransactItem action".to_string());
+            fatal_err = Some(crate::Error::QueryExecution("Invalid TransactItem action".to_string()));
             break;
         };
         let tname = spec.get("TableName").and_then(JsonValue::as_str).unwrap_or("");
         let Some(meta) = metas.get(tname) else {
-            fatal_err = Some(format!("Table '{tname}' metadata missing"));
+            fatal_err = Some(crate::Error::QueryExecution(format!("Table '{tname}' metadata missing")));
             break;
         };
         let names = parse_string_map(spec.get("ExpressionAttributeNames"));
@@ -1476,32 +1887,51 @@ fn handle_transact_write_items(db: &EmbeddedDatabase, guard: &ProtocolSessionGua
                 continue;
             }
         };
-        let existing = match load_item_by_key(db, guard, meta, &ddb_key) {
-            Ok(Some((it, ttl))) if !is_expired(meta, &it, ttl, now) => Some(it),
-            Ok(_) => None,
+        let (raw_existing, sql_row_exists) = match load_item_by_key_locked(db, guard, meta, &ddb_key, true) {
+            Ok(v) => v,
             Err(e) => {
                 fatal_err = Some(e);
                 break;
             }
         };
+        let existing = match raw_existing {
+            Some((it, ttl)) if !is_expired(meta, &it, ttl, now) => Some(it),
+            _ => None,
+        };
         if let Err(e) = check_item_condition(spec, existing.as_ref(), &names, &values) {
-            reasons.push(json!({ "Code": "ConditionalCheckFailed", "Message": e.message }));
+            let code = if e.err_type == "ValidationException" {
+                "ValidationError"
+            } else {
+                "ConditionalCheckFailed"
+            };
+            reasons.push(json!({ "Code": code, "Message": e.message }));
             any_failed = true;
             continue;
         }
         match kind {
             "ConditionCheck" => reasons.push(json!({ "Code": "None" })),
             "Put" => {
-                if let Err(e) = write_item(db, guard, meta, &ddb_key, &pk_val, sk_val.as_deref(), key_map) {
+                if let Err(e) = write_item_checked(
+                    db,
+                    guard,
+                    meta,
+                    &ddb_key,
+                    &pk_val,
+                    sk_val.as_deref(),
+                    key_map,
+                    sql_row_exists,
+                ) {
                     fatal_err = Some(e);
                     break;
                 }
                 reasons.push(json!({ "Code": "None" }));
             }
             "Delete" => {
-                if let Err(e) = delete_item_row(db, guard, meta, &ddb_key) {
-                    fatal_err = Some(e);
-                    break;
+                if sql_row_exists {
+                    if let Err(e) = delete_item_row_res(db, guard, meta, &ddb_key) {
+                        fatal_err = Some(e);
+                        break;
+                    }
                 }
                 reasons.push(json!({ "Code": "None" }));
             }
@@ -1517,7 +1947,16 @@ fn handle_transact_write_items(db: &EmbeddedDatabase, guard: &ProtocolSessionGua
                         continue;
                     }
                 }
-                if let Err(e) = write_item(db, guard, meta, &ddb_key, &pk_val, sk_val.as_deref(), &new_item) {
+                if let Err(e) = write_item_checked(
+                    db,
+                    guard,
+                    meta,
+                    &ddb_key,
+                    &pk_val,
+                    sk_val.as_deref(),
+                    &new_item,
+                    sql_row_exists,
+                ) {
                     fatal_err = Some(e);
                     break;
                 }
@@ -1530,14 +1969,20 @@ fn handle_transact_write_items(db: &EmbeddedDatabase, guard: &ProtocolSessionGua
     if fatal_err.is_some() || any_failed {
         let _ = run_as_role(guard.catalog_role(), || db.rollback_transaction_for_session(guard.session_id()));
         if let Some(e) = fatal_err {
-            return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e);
+            if is_txn_conflict(&e) {
+                return ddb_err(StatusCode::BAD_REQUEST, "TransactionConflictException", e.to_string());
+            }
+            return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e.to_string());
         }
         return ddb_err_with_reasons("Transaction cancelled, please refer cancellation reasons for specific reasons", reasons);
     }
 
     if let Err(e) = run_as_role(guard.catalog_role(), || db.commit_transaction_for_session(guard.session_id())) {
         let _ = run_as_role(guard.catalog_role(), || db.rollback_transaction_for_session(guard.session_id()));
-        return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "TransactionConflictException", e.to_string());
+        if is_txn_conflict(&e) {
+            return ddb_err(StatusCode::BAD_REQUEST, "TransactionConflictException", e.to_string());
+        }
+        return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e.to_string());
     }
     ddb_ok(json!({}))
 }
@@ -1565,7 +2010,7 @@ fn handle_transact_get_items(db: &EmbeddedDatabase, guard: &ProtocolSessionGuard
         }
     }
 
-    if let Err(e) = run_as_role(guard.catalog_role(), || db.begin_transaction_for_session(guard.session_id())) {
+    if let Err(e) = begin_rr_txn(db, guard) {
         return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e.to_string());
     }
     let now = now_epoch_secs();

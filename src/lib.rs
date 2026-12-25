@@ -40299,8 +40299,13 @@ impl EmbeddedDatabase {
         self.refuse_write_on_physical_standby("insert_vectors")?;
         let vector_mgr = self.storage.vector_indexes();
 
-        // Verify store exists
-        let _ = vector_mgr.get_metadata(store)?;
+        // Verify store exists and validate all inputs upfront before mutating index state
+        let store_meta = vector_mgr.get_metadata(store)?;
+        let expected_dim = match &store_meta.index_type {
+            storage::VectorIndexType::Standard(c) => c.dimension,
+            storage::VectorIndexType::Quantized(c) => c.dimension,
+            storage::VectorIndexType::Persistent(c) => c.dimension,
+        };
 
         if let Some(ref requested_ids) = ids {
             if requested_ids.len() != vectors.len() {
@@ -40308,12 +40313,28 @@ impl EmbeddedDatabase {
                     "Number of vector IDs must match number of vectors".to_string(),
                 ));
             }
+            if requested_ids.iter().any(|id| id.is_empty()) {
+                return Err(Error::VectorIndex("Vector ID must not be empty".to_string()));
+            }
         }
         if let Some(ref metadata_items) = metadata {
             if metadata_items.len() != vectors.len() {
                 return Err(Error::query_execution(
                     "Number of metadata entries must match number of vectors".to_string(),
                 ));
+            }
+        }
+        for (idx, vector) in vectors.iter().enumerate() {
+            if vector.len() != expected_dim {
+                return Err(Error::VectorIndex(format!(
+                    "Vector at index {idx} has dimension {}; store '{store}' requires {expected_dim}",
+                    vector.len()
+                )));
+            }
+            if !vector.iter().all(|f| f.is_finite()) {
+                return Err(Error::VectorIndex(format!(
+                    "Vector at index {idx} contains non-finite float values (NaN or Infinity)"
+                )));
             }
         }
 
@@ -40338,11 +40359,9 @@ impl EmbeddedDatabase {
     pub fn upsert_vectors(&self, store: &str, vectors: Vec<(String, Vec<f32>)>) -> Result<()> {
         // sprinter ccebc95977f1: off the async worker serving the client (`runtime_offload`).
         offload_statement(|| -> Result<()> {
-            // Spec P1.4: refused up front — the delete below ignores its error.
             self.refuse_write_on_physical_standby("upsert_vectors")?;
             let ids: Vec<String> = vectors.iter().map(|(id, _)| id.clone()).collect();
             let values: Vec<Vec<f32>> = vectors.into_iter().map(|(_, vector)| vector).collect();
-            let _ = self.delete_vectors(store, ids.clone());
             self.insert_vectors_with_options(store, Some(ids), values, None, None)?;
             Ok(())
         })
@@ -40358,9 +40377,7 @@ impl EmbeddedDatabase {
     ) -> Result<()> {
         // sprinter ccebc95977f1: off the async worker serving the client (`runtime_offload`).
         offload_statement(|| -> Result<()> {
-            // Spec P1.4: refused up front — the delete below ignores its error.
             self.refuse_write_on_physical_standby("upsert_vectors")?;
-            let _ = self.delete_vectors(store, ids.clone());
             self.insert_vectors_with_options(store, Some(ids), vectors, metadata, namespace)?;
             Ok(())
         })

@@ -498,7 +498,8 @@ pub async fn create_index(
         db.execute_for_session(guard.session_id(), &create_sql)
             .map_err(ApiError::from)?;
         let ns_idx_sql = format!("CREATE INDEX IF NOT EXISTS {q_ns_idx} ON {q_table} (namespace, id)");
-        let _ = db.execute_for_session(guard.session_id(), &ns_idx_sql);
+        db.execute_for_session(guard.session_id(), &ns_idx_sql)
+            .map_err(ApiError::from)?;
 
         let want_persistent = !db.storage.is_in_memory();
         let hnsw_sql = format!(
@@ -511,10 +512,12 @@ pub async fn create_index(
                     "CREATE INDEX IF NOT EXISTS {q_hnsw_idx} ON {q_table} USING HNSW (embedding) \
                      WITH (metric = '{sql_metric}', persistent = false)"
                 );
-                let _ = db.execute_for_session(guard.session_id(), &fallback_sql);
+                db.execute_for_session(guard.session_id(), &fallback_sql)
+                    .map_err(ApiError::from)?;
             }
         } else {
-            let _ = db.execute_for_session(guard.session_id(), &hnsw_sql);
+            db.execute_for_session(guard.session_id(), &hnsw_sql)
+                .map_err(ApiError::from)?;
         }
 
         let spec_json = req
@@ -813,10 +816,22 @@ fn upsert_impl(
                 expected_dim
             )));
         }
+        if !v.values.iter().all(|f| f.is_finite()) {
+            return Err(ApiError::bad_request(format!(
+                "Vector '{}' contains non-finite float values",
+                v.id
+            )));
+        }
         if let Some(ref sp) = v.sparse_values {
             if sp.indices.len() != sp.values.len() {
                 return Err(ApiError::bad_request(format!(
                     "Vector '{}' sparseValues indices and values lengths must match",
+                    v.id
+                )));
+            }
+            if !sp.values.iter().all(|f| f.is_finite()) {
+                return Err(ApiError::bad_request(format!(
+                    "Vector '{}' sparseValues contains non-finite float values",
                     v.id
                 )));
             }
@@ -836,6 +851,8 @@ fn upsert_impl(
 
     let count = req.vectors.len();
     run_as_role(guard.catalog_role(), || -> Result<(), ApiError> {
+        let sid = guard.session_id();
+        db.begin_transaction_for_session(sid).map_err(ApiError::from)?;
         for v in req.vectors {
             let rk = row_key(&ns, &v.id);
             let meta_json = v.metadata.unwrap_or_else(|| json!({}));
@@ -851,8 +868,8 @@ fn upsert_impl(
                 None => (Value::Null, Value::Null),
             };
             let text_param = text_content.map_or(Value::Null, Value::String);
-            db.execute_params_for_session(
-                guard.session_id(),
+            if let Err(e) = db.execute_params_for_session(
+                sid,
                 &upsert_sql,
                 &[
                     Value::String(rk),
@@ -864,8 +881,14 @@ fn upsert_impl(
                     sp_val,
                     text_param,
                 ],
-            )
-            .map_err(ApiError::from)?;
+            ) {
+                let _ = db.rollback_transaction_for_session(sid);
+                return Err(ApiError::from(e));
+            }
+        }
+        if let Err(e) = db.commit_transaction_for_session(sid) {
+            let _ = db.rollback_transaction_for_session(sid);
+            return Err(ApiError::from(e));
         }
         Ok(())
     })?;
@@ -968,6 +991,11 @@ fn query_impl(
                 expected_dim
             )));
         }
+        if !vec.iter().all(|f| f.is_finite()) {
+            return Err(ApiError::bad_request(
+                "Query vector contains non-finite float values",
+            ));
+        }
         Some(vec.clone())
     } else if let Some(ref target_id) = req.id {
         let q_table = quote_sql_ident(&meta.table_name)?;
@@ -998,6 +1026,18 @@ fn query_impl(
         return Err(ApiError::bad_request(
             "Query requires one of 'vector', 'id', 'sparseVector', or 'hybridText'",
         ));
+    }
+    if let Some(ref sp) = req.sparse_vector {
+        if sp.indices.len() != sp.values.len() {
+            return Err(ApiError::bad_request(
+                "Query sparseVector indices and values lengths must match",
+            ));
+        }
+        if !sp.values.iter().all(|f| f.is_finite()) {
+            return Err(ApiError::bad_request(
+                "Query sparseVector contains non-finite float values",
+            ));
+        }
     }
 
     if let Some(ref filter) = req.filter {
@@ -1290,6 +1330,26 @@ fn update_impl(
                 vals.len(),
                 index_name,
                 expected_dim
+            )));
+        }
+        if !vals.iter().all(|f| f.is_finite()) {
+            return Err(ApiError::bad_request(format!(
+                "Vector '{}' contains non-finite float values",
+                req.id
+            )));
+        }
+    }
+    if let Some(ref sp) = req.sparse_values {
+        if sp.indices.len() != sp.values.len() {
+            return Err(ApiError::bad_request(format!(
+                "Vector '{}' sparseValues indices and values lengths must match",
+                req.id
+            )));
+        }
+        if !sp.values.iter().all(|f| f.is_finite()) {
+            return Err(ApiError::bad_request(format!(
+                "Vector '{}' sparseValues contains non-finite float values",
+                req.id
             )));
         }
     }

@@ -550,3 +550,132 @@ async fn pinecone_metrics_branch_isolation_and_disk_persistence() {
         assert_eq!(q["matches"][0]["id"], "a");
     }
 }
+
+#[tokio::test]
+async fn pinecone_d3_same_id_namespace_isolation_finite_check_and_atomic_upsert() {
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+    let app = test_router(Arc::clone(&db));
+
+    let (st, _) = call_json(
+        &app,
+        Method::POST,
+        "/indexes",
+        &[],
+        Some(json!({ "name": "ns-iso", "dimension": 2, "metric": "cosine" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED);
+
+    // Upsert identical ID "shared-1" into default "", "ns-a", and "ns-b"
+    for (ns, vals, tag) in [
+        ("", [1.0, 0.0], "def"),
+        ("ns-a", [0.0, 1.0], "a"),
+        ("ns-b", [-1.0, 0.0], "b"),
+    ] {
+        let (st, res) = call_json(
+            &app,
+            Method::POST,
+            "/indexes/ns-iso/vectors/upsert",
+            &[],
+            Some(json!({
+                "namespace": ns,
+                "vectors": [{ "id": "shared-1", "values": vals, "metadata": { "ns": tag } }]
+            })),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "{res}");
+    }
+
+    // Fetch each namespace -> distinct vector & metadata preserved
+    for (ns, tag, query_ns) in [
+        ("ns-a", "a", "&namespace=ns-a"),
+        ("ns-b", "b", "&namespace=ns-b"),
+        ("", "def", ""),
+    ] {
+        let (st, f) = call_json(
+            &app,
+            Method::GET,
+            &format!("/indexes/ns-iso/vectors/fetch?ids=shared-1{query_ns}"),
+            &[],
+            None,
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK, "ns={ns}: {f}");
+        assert_eq!(f["vectors"]["shared-1"]["metadata"]["ns"], tag, "ns={ns}: {f}");
+    }
+
+    // Delete "shared-1" from "ns-a" -> default and "ns-b" unaffected
+    let (st, _) = call_json(
+        &app,
+        Method::POST,
+        "/indexes/ns-iso/vectors/delete",
+        &[],
+        Some(json!({ "ids": ["shared-1"], "namespace": "ns-a" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, fa) = call_json(
+        &app,
+        Method::GET,
+        "/indexes/ns-iso/vectors/fetch?ids=shared-1&namespace=ns-a",
+        &[],
+        None,
+    )
+    .await;
+    assert!(fa["vectors"].as_object().unwrap().is_empty(), "{fa}");
+    let (_, fb) = call_json(
+        &app,
+        Method::GET,
+        "/indexes/ns-iso/vectors/fetch?ids=shared-1&namespace=ns-b",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(fb["vectors"]["shared-1"]["metadata"]["ns"], "b", "{fb}");
+
+    // DeleteAll on "ns-b" leaves default "" intact
+    let (st, _) = call_json(
+        &app,
+        Method::POST,
+        "/indexes/ns-iso/vectors/delete",
+        &[],
+        Some(json!({ "deleteAll": true, "namespace": "ns-b" })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let (_, fdef) = call_json(
+        &app,
+        Method::GET,
+        "/indexes/ns-iso/vectors/fetch?ids=shared-1",
+        &[],
+        None,
+    )
+    .await;
+    assert_eq!(fdef["vectors"]["shared-1"]["metadata"]["ns"], "def", "{fdef}");
+
+    // Atomic batch upsert rollback when second item fails dimension check
+    let (st, bad_up) = call_json(
+        &app,
+        Method::POST,
+        "/indexes/ns-iso/vectors/upsert",
+        &[],
+        Some(json!({
+            "namespace": "ns-batch",
+            "vectors": [
+                { "id": "b1", "values": [1.0, 0.0] },
+                { "id": "b2", "values": [1.0, 0.0, 9.0] }
+            ]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{bad_up}");
+    let (_, fbatch) = call_json(
+        &app,
+        Method::GET,
+        "/indexes/ns-iso/vectors/fetch?ids=b1&namespace=ns-batch",
+        &[],
+        None,
+    )
+    .await;
+    assert!(fbatch["vectors"].as_object().unwrap().is_empty(), "{fbatch}");
+}

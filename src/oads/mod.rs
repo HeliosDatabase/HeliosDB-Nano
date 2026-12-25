@@ -178,7 +178,7 @@ impl OadsRuntime {
         let Some(mut rec) = self.proposal_store.get_by_branch(&active_branch.name) else {
             return Ok(());
         };
-        let guards = self.proposal_store.list_guards();
+        let guards = spectx_provider::resolve_proposal_guards(self, &rec)?;
         let (is_drop, is_truncate) = guard_eval::fast_fail_ddl_in_proposal(&guards, sql)?;
         if is_drop || is_truncate {
             if is_drop {
@@ -714,15 +714,34 @@ pub fn try_execute_extended_sql(db: &EmbeddedDatabase, sql: &str) -> Result<Opti
             .trim_matches('"')
             .to_string();
         let mut masks = Vec::new();
-        if let Some(m_idx) = toks.iter().position(|w| w.eq_ignore_ascii_case("MASK")) {
-            let target = toks.get(m_idx + 1).copied().unwrap_or("");
-            let kind = toks.get(m_idx + 3).copied().unwrap_or("REDACT").to_string();
-            let (table, column) = target.split_once('.').unwrap_or(("*", target));
-            masks.push(wave2::MaskRuleRecord {
-                table: table.to_string(),
-                column: column.to_string(),
-                kind,
-            });
+        let mut idx = 0usize;
+        while let Some(tok) = toks.get(idx) {
+            if tok.eq_ignore_ascii_case("MASK") {
+                let target = toks.get(idx + 1).copied().unwrap_or("");
+                if target.is_empty() {
+                    return Err(crate::Error::from(OadsError::MaskPolicyError(
+                        "[GB001] CREATE GHOST BRANCH MASK requires <table>.<column>".into(),
+                    )));
+                }
+                let kind = if toks.get(idx + 2).is_some_and(|w| w.eq_ignore_ascii_case("WITH")) {
+                    idx += 4;
+                    toks.get(idx - 1).copied().unwrap_or("REDACT").to_string()
+                } else if let Some(k) = toks.get(idx + 2).filter(|w| !w.eq_ignore_ascii_case("MASK")) {
+                    idx += 3;
+                    (*k).to_string()
+                } else {
+                    idx += 2;
+                    "REDACT".to_string()
+                };
+                let (table, column) = target.split_once('.').unwrap_or(("*", target));
+                masks.push(wave2::MaskRuleRecord {
+                    table: table.trim_matches('"').to_string(),
+                    column: column.trim_matches('"').to_string(),
+                    kind,
+                });
+            } else {
+                idx += 1;
+            }
         }
         let rec = db
             .oads_runtime

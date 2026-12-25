@@ -1868,12 +1868,10 @@ impl VectorIndexManager {
             .flat_map(|id| {
                 id_map
                     .iter()
-                    .filter(move |(key, _)| {
-                        key.id == *id && namespace.map_or(true, |ns| key.namespace.as_deref() == Some(ns))
-                    })
+                    .filter(move |(key, _)| key.id == *id && key.namespace.as_deref() == namespace)
                     .filter_map(|(_, row_id)| record_map.get(row_id).cloned())
             })
-            .filter(|record| namespace.map_or(true, |ns| record.namespace.as_deref() == Some(ns)))
+            .filter(|record| record.namespace.as_deref() == namespace)
             .collect())
     }
 
@@ -1900,9 +1898,7 @@ impl VectorIndexManager {
             id_map
                 .iter()
                 .filter_map(|(key, row_id)| {
-                    if ids.iter().any(|id| id == &key.id)
-                        && namespace.map_or(true, |ns| key.namespace.as_deref() == Some(ns))
-                    {
+                    if ids.iter().any(|id| id == &key.id) && key.namespace.as_deref() == namespace {
                         Some(*row_id)
                     } else {
                         None
