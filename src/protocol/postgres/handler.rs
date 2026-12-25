@@ -5725,12 +5725,9 @@ where
             // DML with RETURNING clause: PostgreSQL ALWAYS emits RowDescription
             // (even when 0 rows match) followed by DataRows and the DML command tag
             // (`INSERT 0 n`, `UPDATE n`, `DELETE n`).
-            let policy = self.database.statement_retry_policy();
-            let retriable = policy.is_enabled() && !self.database.session_in_transaction(self.session_id);
-            let db = &self.database;
-            let sid = self.session_id;
+            // It is run again after a write conflict in there.
             let (affected, tuples) =
-                run_with_retry(policy, retriable, || db.execute_returning_for_session(sid, query)).await?;
+                run_guarded(|| self.database.execute_returning_for_session(self.session_id, query))?;
             let schema = self.derive_returning_schema(query).unwrap_or_else(|_| {
                 if let Some(first) = tuples.first() {
                     first.schema()

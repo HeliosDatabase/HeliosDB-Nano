@@ -10,6 +10,7 @@
 //!   * transactional DML is undone on ROLLBACK (no phantom vectors)
 //!   * R5.V5: LIMIT k still returns k rows after deleting nearest neighbours
 //!     (tombstone over-fetch)
+#![allow(clippy::cast_possible_truncation, clippy::panic)]
 
 use heliosdb_nano::{EmbeddedDatabase, Result, Value};
 
@@ -354,5 +355,82 @@ fn large_index_overfetch_skips_tombstones() -> Result<()> {
     let got = ids(&rows);
     assert_eq!(got.len(), 10, "LIMIT must be satisfied despite 30 tombstones in front");
     assert!(got.iter().all(|id| *id > 30), "no deleted row may be served: {got:?}");
+    Ok(())
+}
+
+/// Whatever form an INSERT has and however it is sent, its rows are in the index once they
+/// are in the table, and gone from both when they are rolled back.
+#[test]
+fn every_form_of_insert_maintains_the_index() -> Result<()> {
+    let db = EmbeddedDatabase::new_in_memory()?;
+    db.execute("CREATE TABLE forms (id INT PRIMARY KEY, emb VECTOR(2), note TEXT)")?;
+    // A small index is searched row by row, which would hide a row it lacks.
+    db.execute("INSERT INTO forms SELECT i, ('[' || i || ',0]')::vector, 'old' FROM generate_series(1, 300) AS i")?;
+    db.execute("CREATE INDEX forms_idx ON forms USING hnsw (emb vector_l2_ops)")?;
+    let forms = [
+        "INSERT INTO forms VALUES (:a, '[:a,0]', 'x')",
+        "INSERT INTO forms VALUES (:a, '[:a,0]', 'x') RETURNING id",
+        "INSERT INTO forms VALUES (:a, '[:a,0]', 'x'), (:b, '[:b,0]', 'x')",
+        "INSERT INTO forms VALUES (:a, '[:a,0]', 'x'), (:b, '[:b,0]', 'x') RETURNING id",
+        "INSERT INTO forms VALUES (:a, '[:a,0]', 'x'), (:b, '[:b,0]', 'x') ON CONFLICT DO NOTHING",
+        "INSERT INTO forms VALUES (:a, '[:a,0]', 'x'), (:b, '[:b,0]', 'x') \
+         ON CONFLICT (id) DO UPDATE SET note = 'again' RETURNING id",
+        "INSERT INTO forms SELECT i, ('[' || i || ',0]')::vector, 'x' FROM generate_series(:a, :b) AS i",
+        "MERGE INTO forms USING (SELECT :a AS i UNION ALL SELECT :b) AS s ON forms.id = s.i \
+         WHEN NOT MATCHED THEN INSERT VALUES (s.i, ('[' || s.i || ',0]')::vector, 'x')",
+    ];
+    let around: [(&[&str], &[&str], bool); 4] = [
+        (&[], &[], true),
+        (&["BEGIN"], &["COMMIT"], true),
+        (&["BEGIN"], &["ROLLBACK"], false),
+        (&["BEGIN", "SAVEPOINT s"], &["ROLLBACK TO SAVEPOINT s", "COMMIT"], false),
+    ];
+    let mut next = 1000;
+    let mut wrong = Vec::new();
+    for form in forms {
+        for params in [false, true] {
+            for (before, after, stays) in around {
+                let (a, b) = (next, next + 1);
+                next += 10;
+                let sql = form.replace(":a", &a.to_string()).replace(":b", &b.to_string());
+                for statement in before {
+                    db.execute(statement)?;
+                }
+                match (sql.contains("RETURNING"), params) {
+                    (true, true) => db.query_params(&sql, &[])?.len(),
+                    (true, false) => db.query(&sql, &[])?.len(),
+                    (false, true) => db.execute_params(&sql, &[])? as usize,
+                    (false, false) => db.execute(&sql)? as usize,
+                };
+                for statement in after {
+                    db.execute(statement)?;
+                }
+                let nearest = |id: i32| {
+                    let sql = format!("SELECT id FROM forms ORDER BY emb <-> '[{id},0]' LIMIT 1");
+                    db.query(&sql, &[]).map(|rows| ids(&rows) == [id])
+                };
+                let written = if form.contains(":b") { vec![a, b] } else { vec![a] };
+                let mut right = true;
+                for id in written {
+                    right &= nearest(id)? == stays;
+                }
+                let held = match db
+                    .query("SELECT count(*) FROM forms", &[])?
+                    .first()
+                    .and_then(|r| r.values.first())
+                {
+                    Some(Value::Int8(n)) => *n,
+                    other => panic!("expected a count, got {other:?}"),
+                };
+                if !right || live_count(&db, "forms_idx") != held {
+                    let indexed = live_count(&db, "forms_idx");
+                    wrong.push(format!(
+                        "params={params} {before:?} {sql} {after:?}: {indexed} indexed, {held} rows"
+                    ));
+                }
+            }
+        }
+    }
+    assert!(wrong.is_empty(), "{} wrong:\n{}", wrong.len(), wrong.join("\n"));
     Ok(())
 }

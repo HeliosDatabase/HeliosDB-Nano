@@ -1,4 +1,6 @@
 //! Generic storage mutations own their ART memberships and one final MV delta.
+#[cfg(feature = "internal-tests")]
+use heliosdb_nano::storage::{ArtIndexManager, Catalog};
 use heliosdb_nano::storage::{MvDelta, MvDeltaOperation};
 use heliosdb_nano::{Config, EmbeddedDatabase, Tuple, Value};
 use std::collections::BTreeMap;

@@ -381,6 +381,7 @@ pub(crate) fn run_under_routine_scope<R>(
     needs_stmt_txn: bool,
     body: impl FnOnce() -> Result<R>,
 ) -> Result<R> {
+    let _user_code = crate::user_code::UserCode::starts();
     let engine = super::sequences::current_engine();
 
     // 1. SECURITY DEFINER role switch (restored on Drop even on error/unwind).

@@ -338,7 +338,9 @@ fn named_public_fk_timing_does_not_change_same_named_fk_in_other_schema() {
         // A cold public session must consult its own schema, even while the
         // embedded connection has a different search path.
         db.execute("SET search_path TO s").unwrap();
-        let public = db.create_session("public", IsolationLevel::ReadCommitted).unwrap();
+        // The session name is its login: `public` is the pseudo-role every
+        // role belongs to, never a login, and holds no privilege on `p`.
+        let public = db.create_session("cold", IsolationLevel::ReadCommitted).unwrap();
         db.begin_transaction_for_session(public).unwrap();
         match family {
             Family::Text => db.execute_for_session(public, "SET CONSTRAINTS c_fk DEFERRED"),

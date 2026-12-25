@@ -1733,11 +1733,14 @@ pub struct StorageConfig {
     pub version_retention: Option<String>,
     /// R4.3: background version-GC cycle interval in seconds.
     ///
-    /// - `None` (default): automatic — no background GC when
-    ///   `version_retention` is unset; every 300s when it is set.
-    /// - `Some(0)`: background GC off even with retention set (history is
-    ///   then only reclaimed by explicit `VACUUM VERSIONS`).
+    /// - `None` (default): automatic — every 300s with `version_retention`,
+    ///   else every 60s while history has a disk budget (`history_reserved_bytes`
+    ///   or `history_reserved_volume_percent`, which it has by default), else never.
+    /// - `Some(0)`: background GC off even with retention or a budget set (history
+    ///   is then only reclaimed by explicit `VACUUM VERSIONS`).
     /// - `Some(n)`: run a bounded GC cycle every `n` seconds.
+    ///
+    /// The worker writes one small key when the database opens and one per cycle.
     #[serde(default)]
     pub version_gc_interval_secs: Option<u64>,
     /// R4.3: maximum number of dead versions reclaimed per background GC
@@ -2215,7 +2218,7 @@ impl Default for StorageConfig {
             snapshot_schema_evolution: SnapshotSchemaEvolution::Versioned,
             max_atomic_rewrite_bytes: default_max_atomic_rewrite_bytes(),
             version_retention: None,        // infinite retention: version GC disabled (R4.3)
-            version_gc_interval_secs: None, // auto: off without retention, 300s with it
+            version_gc_interval_secs: None, // auto: 300s with a retention, 60s with a budget
             version_gc_max_per_cycle: default_version_gc_max_per_cycle(),
             group_commit_window_us: 1000,
             // Item 8: None = built-in RocksDB literals (no behavior change).

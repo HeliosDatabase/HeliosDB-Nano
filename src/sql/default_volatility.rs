@@ -57,26 +57,21 @@ pub fn default_is_stable(expr: &LogicalExpr) -> bool {
     }
 }
 
-/// `fun` as the evaluator dispatches it: lowercase, no `pg_catalog.` or
-/// `public.` qualifier.
-fn function_is_stable(fun: &str) -> bool {
+/// Is `fun` known to give the same answer for the same arguments all through one
+/// statement? Names are taken as the evaluator dispatches them: lowercase, no
+/// `pg_catalog.` or `public.` qualifier. The registry finds a function of another schema
+/// by its qualified name, as it does for the call.
+pub fn function_is_stable(fun: &str) -> bool {
     let lowered = fun.to_ascii_lowercase();
     let name = lowered.strip_prefix("pg_catalog.").unwrap_or(&lowered);
     if is_stable_builtin(name) {
         return true;
     }
     let base = name.strip_prefix("public.").unwrap_or(name);
-    if base.contains('.') {
-        return false;
-    }
     super::udf_bridge::resolve_owned(base)
         .ok()
         .flatten()
-        .and_then(|bridge| bridge.registry.get_function(base))
-        .and_then(|function| function.volatility)
-        .is_some_and(|volatility| {
-            volatility.eq_ignore_ascii_case("IMMUTABLE") || volatility.eq_ignore_ascii_case("STABLE")
-        })
+        .is_some_and(|bridge| bridge.registry.is_declared_stable(base))
 }
 
 fn is_stable_builtin(name: &str) -> bool {

@@ -284,6 +284,18 @@ pub fn check_no_active_move_for_ddl(engine: &StorageEngine, action: &str) -> Res
     Ok(())
 }
 
+/// A shard move finds the partition of a row by its bound: a table partitioned by VECTOR
+/// or REFERENCE has none that tells.
+pub fn refuse_shard_key_with(table_name: &str, record: &partition_catalog::PartitionKeyRecord) -> Result<()> {
+    if record.vector_spec.is_none() && record.vector_subpartition.is_none() && record.reference_spec.is_none() {
+        return Ok(());
+    }
+    Err(Error::sql_state(
+        "0A000",
+        format!("\"{table_name}\" is partitioned by VECTOR or REFERENCE and cannot declare a SHARD KEY"),
+    ))
+}
+
 /// Validate rules 5.2(1)-(5) for `key_columns` on `table_name` with `schema` and `constraints`.
 pub fn validate_shard_key_rules(
     engine: &StorageEngine,
@@ -319,6 +331,9 @@ fn validate_shard_key_rules_inner(
             "42809",
             format!("cannot declare SHARD KEY on partition \"{table_name}\"; declare it on the partitioned root table"),
         ));
+    }
+    if let Some(record) = partition_catalog::key_record(engine, table_name)? {
+        refuse_shard_key_with(table_name, &record)?;
     }
     if crate::sql::temp_tables::is_temp_key(table_name) {
         return Err(Error::sql_state(

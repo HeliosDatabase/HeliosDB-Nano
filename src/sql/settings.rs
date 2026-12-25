@@ -220,6 +220,7 @@ pub const REGISTERED_PARAMETERS: &[&str] = &[
     "max_connections",
     "mv_auto_refresh",
     "mv_max_cpu_percent",
+    "helios.vector_nprobe",
     "null_ordering",
     "optimizer",
     "partition_hash_mode",
@@ -413,6 +414,7 @@ impl SessionSettings {
             "partition_hash_mode".to_string(),
             SettingValue::String("helios_v1".to_string()),
         );
+        settings.insert("helios.vector_nprobe".to_string(), SettingValue::Integer(0));
         settings.insert("sql_dialect".to_string(), SettingValue::String("polyglot".to_string()));
         settings.insert("hdb.allow_foreign_slots".to_string(), SettingValue::Boolean(false));
         settings.insert("hdb.expected_authority_epoch".to_string(), SettingValue::Integer(0));
@@ -633,6 +635,19 @@ impl SessionSettings {
                         "22023",
                         format!(
                             "invalid value for parameter \"partition_hash_mode\": \"{raw}\" (expected 'helios_v1' or 'postgres')"
+                        ),
+                    ));
+                }
+            }
+            "helios.vector_nprobe" => {
+                let raw = value.as_string();
+                let trimmed = raw.trim();
+                let ok = trimmed.eq_ignore_ascii_case("default") || trimmed.parse::<i64>().is_ok_and(|v| v >= 0);
+                if !ok {
+                    return Err(Error::sql_state(
+                        "22023",
+                        format!(
+                            "invalid value for parameter \"helios.vector_nprobe\": \"{raw}\" (expected non-negative integer or 'default')"
                         ),
                     ));
                 }

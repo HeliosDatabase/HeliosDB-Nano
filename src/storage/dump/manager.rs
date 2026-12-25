@@ -14,11 +14,13 @@
 use super::format::{CompressionType, DUMP_MAGIC_NUMBER, DUMP_VERSION};
 // HDB-005: the SQL-text dump's one serializer. The binary paths below do not
 // use it — only `create_sql_dump` does.
+use super::partition_links::{LeftOutCopies, PartitionLinksDump};
 use super::sql_text;
+use crate::storage::ArtIndexManager;
 use crate::{Error, Result, Schema, Tuple};
 use parking_lot::{Mutex, RwLock};
 use serde::{Deserialize, Serialize};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{File, OpenOptions};
 use std::io::{BufReader, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
@@ -189,6 +191,114 @@ pub struct PartitionDump {
     pub bound: Option<String>,
 }
 
+/// The stored partitioning records of one table in a dump, for what its [`PartitionDump`]
+/// has no field for: expressions and collations in the key, the hash functions, automatic
+/// partitions, a lifecycle, vector clusters, the tables that follow it by reference. They
+/// come after the partitions in the `PART` section, where an older build does not read.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PartitionRecordsDump {
+    /// The table.
+    pub table: String,
+    /// Each record's kind and value.
+    pub records: Vec<(String, Vec<u8>)>,
+}
+
+/// The partitions that `PARTITION BY VECTOR` or `REFERENCE` makes, by name, with the table
+/// that makes them. A dump in SQL has only that table, with the rows of all of them.
+fn partitions_made_by_their_table(partitions: &[PartitionDump]) -> HashMap<String, String> {
+    let makes_its_own = |table: &str| {
+        partitions
+            .iter()
+            .find(|p| p.table == table)
+            .is_some_and(|p| matches!(p.strategy.as_deref(), Some("VECTOR" | "REFERENCE")))
+    };
+    partitions
+        .iter()
+        .filter_map(|p| Some((p.table.clone(), p.parent.clone()?)))
+        .filter(|(_, parent)| makes_its_own(parent))
+        .collect()
+}
+
+/// Can PostgreSQL have foreign key `fk` of `table`? Only the key that a table is partitioned
+/// by REFERENCE with may point to columns that nothing but an index of ours makes a key.
+fn is_key_without_us<D: DatabaseInterface>(
+    db: &D,
+    table: &str,
+    fk: &crate::sql::ForeignKeyConstraint,
+    objects: &SchemaObjects,
+) -> Result<bool> {
+    let follows = db.get_partition_declaration(table, false)?.and_then(|d| d.foreign_key);
+    if follows.as_deref() != Some(fk.name.as_str()) || fk.references_columns.is_empty() {
+        return Ok(true);
+    }
+    let is_referenced = |columns: &[&str]| {
+        columns.len() == fk.references_columns.len()
+            && fk
+                .references_columns
+                .iter()
+                .all(|r| columns.iter().any(|c| c.eq_ignore_ascii_case(r)))
+    };
+    let schema = db.get_table_schema(&fk.references_table)?;
+    let primary: Vec<&str> = schema
+        .columns
+        .iter()
+        .filter(|c| c.primary_key)
+        .map(|c| c.name.as_str())
+        .collect();
+    let constraints = db.get_table_constraints(&fk.references_table)?;
+    Ok(is_referenced(&primary)
+        || schema.columns.iter().any(|c| c.unique && is_referenced(&[&c.name]))
+        || constraints
+            .unique_constraints
+            .iter()
+            // Each column of a composite primary key has a record of its own as well.
+            .any(|u| !u.is_primary_key && is_referenced(&u.columns.iter().map(String::as_str).collect::<Vec<_>>()))
+        || objects.indexes.iter().any(|i| {
+            // The key of a partial index has its condition in it and matches no column.
+            i.unique
+                && i.table == fk.references_table
+                && is_referenced(&i.key.split(',').map(|c| c.trim().trim_matches('"')).collect::<Vec<_>>())
+        }))
+}
+
+/// The partitions PostgreSQL would refuse rows for, because its hash functions choose others,
+/// with the table their rows are loaded through instead: the topmost one above them that is
+/// partitioned by HASH with this database's own functions.
+fn partitions_of_our_own_hash<D: DatabaseInterface>(
+    db: &D,
+    partitions: &[PartitionDump],
+) -> Result<HashMap<String, String>> {
+    let mut hashed: HashSet<&str> = HashSet::new();
+    for table in partitions.iter().filter(|p| p.strategy.as_deref() == Some("HASH")) {
+        let declared = db.get_partition_declaration(&table.table, false)?;
+        if declared.and_then(|d| d.hash_mode) != Some(crate::sql::partition::PartitionHashMode::Postgres) {
+            hashed.insert(&table.table);
+        }
+    }
+    let mut through = HashMap::new();
+    if hashed.is_empty() {
+        return Ok(through);
+    }
+    let above: HashMap<&str, &str> = partitions
+        .iter()
+        .filter_map(|p| Some((p.table.as_str(), p.parent.as_deref()?)))
+        .collect();
+    for table in above.keys() {
+        let mut at = *table;
+        let mut topmost = None;
+        while let Some(parent) = above.get(at) {
+            at = parent;
+            if hashed.contains(at) {
+                topmost = Some(at);
+            }
+        }
+        if let Some(topmost) = topmost {
+            through.insert((*table).to_string(), topmost.to_string());
+        }
+    }
+    Ok(through)
+}
+
 /// Shard-key or shard-local table declaration carried in a logical dump (`SHRD` section).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShardTableDump {
@@ -254,6 +364,9 @@ pub struct TriggerDump {
     /// The statement is not PostgreSQL's spelling (an inline MySQL or SQLite
     /// trigger body): a dump for PostgreSQL lists it instead of writing it.
     pub inline_body: bool,
+    /// The table and the name of the trigger, `None` for a function. Not in the file.
+    #[serde(skip)]
+    pub trigger: Option<(String, String)>,
 }
 
 /// One `CREATE SEQUENCE` and its current position.
@@ -374,7 +487,7 @@ pub struct ExtendedDumpObjects {
     /// `meta:role:*`, `meta:role_oid_next`, `meta:tenant:*`, `meta:tenantplan:*`,
     /// `meta:function:*`, `meta:procedure:*`) as `(key, logical_plaintext_bytes)`.
     pub pre_schema_records: Vec<(Vec<u8>, Vec<u8>)>,
-    /// Post-schema catalog records (`meta:acl:*`, `meta:relowner:*`, `meta:viewsec:*`).
+    /// Post-schema catalog records (`meta:acl:*`, `meta:relowner:*`, `meta:viewsec:*`, `meta:rule:*`).
     pub post_schema_records: Vec<(Vec<u8>, Vec<u8>)>,
     /// Materialized views (definitions + carried rows or refresh flag).
     pub materialized_views: Vec<MaterializedViewDump>,
@@ -395,6 +508,27 @@ impl ExtendedDumpObjects {
             && self.alter_system_toml.is_none()
             && self.branch_records.is_empty()
             && self.history_records.is_empty()
+    }
+
+    /// Which of rules, owners and grants it holds. A restore of some of the tables leaves
+    /// them out.
+    fn rules_owners_grants(&self) -> Vec<&'static str> {
+        let mut held = Vec::new();
+        for (key, _) in &self.post_schema_records {
+            let what = if key.starts_with(b"meta:rule:") {
+                "rules"
+            } else if key.starts_with(b"meta:acl:owner:") {
+                "owners"
+            } else if key.starts_with(b"meta:acl:") {
+                "grants"
+            } else {
+                continue;
+            };
+            if !held.contains(&what) {
+                held.push(what);
+            }
+        }
+        held
     }
 }
 
@@ -509,6 +643,40 @@ pub trait DatabaseInterface: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// The stored records of the partitioned tables. Defaulted to none.
+    fn get_partition_records(&self) -> Result<Vec<PartitionRecordsDump>> {
+        Ok(Vec::new())
+    }
+
+    /// Which indexes, triggers and foreign keys of a partition are copies of one of a table
+    /// above it. Defaulted to none: a dump in SQL then has a statement for each.
+    fn get_partition_links(&self) -> Result<Vec<PartitionLinksDump>> {
+        Ok(Vec::new())
+    }
+
+    /// The rewrite rules, as `(table, the statements that make them again)`. A binary dump
+    /// has them among the extended objects.
+    fn get_rule_statements(&self) -> Result<Vec<(String, Vec<String>)>> {
+        Ok(Vec::new())
+    }
+
+    /// What a dump in SQL names as left out: roles, owners and grants, each with its table
+    /// if it is about one. The roles do not exist where it is loaded.
+    fn get_access_lines(&self) -> Result<Vec<(Option<String>, String)>> {
+        Ok(Vec::new())
+    }
+
+    /// How `table` is declared to be partitioned; `None` when it is not, or when
+    /// `postgres`, which is to run the statement, has no such partitioning.
+    fn get_partition_declaration(
+        &self,
+        table: &str,
+        postgres: bool,
+    ) -> Result<Option<crate::storage::partition_catalog::PartitionDeclaration>> {
+        let _ = (table, postgres);
+        Ok(None)
+    }
+
     fn get_shard_tables(&self) -> Result<Vec<ShardTableDump>> {
         Ok(Vec::new())
     }
@@ -546,13 +714,17 @@ pub struct DumpSnapshot {
     /// The snapshot timestamp the rows are read at.
     pub timestamp: u64,
     /// Whatever keeps the snapshot readable (it is released on drop).
-    _hold: Box<dyn std::any::Any>,
+    hold: Box<dyn std::any::Any>,
 }
 
 impl DumpSnapshot {
     /// A snapshot at `timestamp`, kept readable for as long as `hold` lives.
     pub fn new(timestamp: u64, hold: Box<dyn std::any::Any>) -> Self {
-        Self { timestamp, _hold: hold }
+        Self { timestamp, hold }
+    }
+
+    pub(crate) fn hold(&self) -> &dyn std::any::Any {
+        &*self.hold
     }
 }
 
@@ -685,6 +857,29 @@ pub trait DatabaseRestoreInterface {
         Err(Error::storage(
             "this restore target cannot recreate the dump's partitioned tables",
         ))
+    }
+
+    /// Put the stored records of the partitioned tables back, after
+    /// [`Self::restore_partitions`].
+    fn restore_partition_records(&mut self, records: &[PartitionRecordsDump]) -> Result<()> {
+        if records.is_empty() {
+            return Ok(());
+        }
+        Err(Error::storage(
+            "this restore target cannot recreate the dump's partitioned tables",
+        ))
+    }
+
+    /// Put back which indexes, triggers and foreign keys of `partitions` are copies, once
+    /// all of them are there: as `records` say, or by their definitions for a dump that
+    /// does not. Defaulted to nothing.
+    fn restore_partition_links(
+        &mut self,
+        partitions: &[PartitionDump],
+        records: &[PartitionRecordsDump],
+    ) -> Result<()> {
+        let _ = (partitions, records);
+        Ok(())
     }
 
     fn restore_shard_tables(&mut self, shard_tables: &[ShardTableDump]) -> Result<()> {
@@ -835,10 +1030,8 @@ impl DumpManager {
     ///
     /// 1. every `CREATE TABLE` **without** its foreign keys,
     /// 2. every table's `INSERT`s,
-    /// 3. every `ALTER TABLE … ADD CONSTRAINT … FOREIGN KEY`,
-    /// 4. every VECTOR index — `DatabaseInterface::get_table_indexes` reports
-    ///    only those, so ordinary and unique indexes are absent here exactly as
-    ///    they are from the binary dump.
+    /// 3. every index,
+    /// 4. every `ALTER TABLE … ADD CONSTRAINT … FOREIGN KEY`.
     ///
     /// FKs last is what makes the file order-independent: a child table can be
     /// created and filled before its parent exists, cycles need no topological
@@ -973,11 +1166,82 @@ impl DumpManager {
                 picked
             }
         };
+        // A table that makes its partitions itself is written as one table with their rows.
+        let partitions = db.get_partitions()?;
+        let made = partitions_made_by_their_table(&partitions);
+        let kept_whole: HashSet<&String> = tables.iter().filter(|t| !made.contains_key(*t)).collect();
+        let within_its_table = |t: &str| made.get(t).is_some_and(|maker| kept_whole.contains(maker));
+        let tables: Vec<String> = tables.iter().filter(|t| !within_its_table(t)).cloned().collect();
         metadata.table_count = tables.len() as u32;
         let in_dump = |t: &str| tables.iter().any(|x| x == t);
+        let loaded_through = if postgres {
+            partitions_of_our_own_hash(db, &partitions)?
+        } else {
+            HashMap::new()
+        };
 
         // v10.12: sequences, identity columns, user indexes and views.
         let mut objects = db.get_schema_objects()?;
+        // Triggers and their functions: written last (phase 9). They are DDL:
+        // a data-only dump leaves them out, as pg_dump --data-only does.
+        let mut trigger_statements = if write_ddl {
+            db.get_trigger_statements()?
+        } else {
+            Vec::new()
+        };
+        let mut rules = if write_ddl {
+            db.get_rule_statements()?
+        } else {
+            Vec::new()
+        };
+        // What a partition has from a table above it is not written: the statement for that
+        // table makes it, and a second one fails.
+        let copies = if partitions.is_empty() || !write_ddl {
+            LeftOutCopies::default()
+        } else {
+            let links = db.get_partition_links()?;
+            for partition in links.iter().filter(|l| within_its_table(&l.table)) {
+                let table = &partition.table;
+                let mut own: Vec<String> = Vec::new();
+                for index in objects.indexes.iter().filter(|i| i.table == *table) {
+                    if !partition.indexes.iter().any(|(copy, _)| *copy == index.name) {
+                        own.push(format!("index {}", index.name));
+                    }
+                }
+                for fk in db.get_table_constraints(table)?.foreign_keys {
+                    if !partition.foreign_keys.iter().any(|(copy, _, _)| *copy == fk.name) {
+                        own.push(format!("foreign key {}", fk.name));
+                    }
+                }
+                for what in own {
+                    objects
+                        .not_carried
+                        .push(format!("{what} on {table}: a partition that its table makes itself"));
+                }
+            }
+            let mut keys: HashSet<String> = HashSet::new();
+            for table in &tables {
+                let schema = db.get_table_schema(table)?;
+                if schema.columns.iter().any(|c| c.primary_key) {
+                    keys.insert(ArtIndexManager::generated_pk_index_name(table));
+                }
+                let of_columns = schema.columns.iter().filter(|c| c.unique && !c.primary_key);
+                keys.extend(
+                    of_columns
+                        .map(|c| ArtIndexManager::generated_unique_index_name(table, std::slice::from_ref(&c.name))),
+                );
+                for unique in db.get_table_constraints(table)?.unique_constraints {
+                    keys.insert(ArtIndexManager::generated_unique_index_name(table, &unique.columns));
+                }
+            }
+            LeftOutCopies::new(links, &in_dump, &objects.indexes, &trigger_statements, keys)
+        };
+        objects.indexes.retain(|i| !within_its_table(&i.table));
+        objects.identity_columns.retain(|(t, _)| !within_its_table(t));
+        objects.row_security.retain(|r| !within_its_table(&r.table));
+        objects
+            .comments
+            .retain(|c| !c.table.as_deref().is_some_and(within_its_table));
         if filtered {
             if !objects.sequences.is_empty() || !objects.views.is_empty() {
                 objects
@@ -991,6 +1255,27 @@ impl DumpManager {
             objects.row_security.retain(|r| in_dump(&r.table));
             objects.comments.retain(|c| c.table.as_deref().is_some_and(in_dump));
         }
+        objects.indexes.retain(|i| !copies.has_index(&i.name));
+        trigger_statements.retain(|t| !(copies.has_trigger(t) && t.statement.starts_with("CREATE ")));
+        Self::name_what_copies_lose(&copies, postgres, &mut objects);
+        // A partition's own index before those of the tables above it, whose copies take a
+        // name that is free; before them any index with a name that a copy would take.
+        let above: HashMap<&str, &str> = partitions
+            .iter()
+            .filter_map(|p| Some((p.table.as_str(), p.parent.as_deref()?)))
+            .collect();
+        let depth = |table: &str| std::iter::successors(above.get(table), |t| above.get(**t)).count();
+        let in_the_way = copies.indexes_in_the_way();
+        // PostgreSQL names the copies in its own way: there, whatever is not on a partitioned
+        // table comes first.
+        objects.indexes.sort_by_key(|i| {
+            let makes_copies = postgres && partitions.iter().any(|p| p.table == i.table);
+            (
+                makes_copies,
+                !in_the_way.contains(&i.name),
+                std::cmp::Reverse(depth(&i.table)),
+            )
+        });
         // Postgres: anything without a portable spelling is a comment.
         let mut unportable_indexes: Vec<String> = Vec::new();
         if postgres {
@@ -1011,18 +1296,58 @@ impl DumpManager {
                     .push(line.trim_start_matches("-- NOT PORTABLE: ").to_string());
             }
         }
-        // Triggers and their functions: written last (phase 9). They are DDL:
-        // a data-only dump leaves them out, as pg_dump --data-only does.
-        let mut trigger_statements = if write_ddl {
-            db.get_trigger_statements()?
-        } else {
-            Vec::new()
-        };
         if filtered && !trigger_statements.is_empty() {
             objects
                 .not_carried
                 .push("triggers: not written by a dump restricted with --tables".to_string());
             trigger_statements.clear();
+        }
+        trigger_statements.retain(|t| {
+            let gone = t.trigger.as_ref().is_some_and(|(table, _)| within_its_table(table));
+            if gone {
+                objects.not_carried.push(format!(
+                    "{} (a partition that its table makes itself)",
+                    t.statement.lines().next().unwrap_or_default()
+                ));
+            }
+            !gone
+        });
+        // Each partition's copy has a state of its own.
+        for t in &mut trigger_statements {
+            let is_partitioned = |table: &str| partitions.iter().any(|p| p.table == table && p.strategy.is_some());
+            if t.trigger.as_ref().is_some_and(|(table, _)| is_partitioned(table)) {
+                if let Some(rest) = t.statement.strip_prefix("ALTER TABLE ") {
+                    t.statement = format!("ALTER TABLE ONLY {rest}");
+                }
+            }
+        }
+        if filtered {
+            rules.retain(|(table, _)| in_dump(table));
+            if !rules.is_empty() {
+                objects
+                    .not_carried
+                    .push("rules: not written by a dump restricted with --tables".to_string());
+                rules.clear();
+            }
+        }
+        // PostgreSQL looks up at once what a rule names, and a function of ours is not there.
+        rules.retain(|(table, statements)| {
+            let written = !postgres && !within_its_table(table);
+            if !written {
+                objects.not_carried.extend(statements.iter().cloned());
+            }
+            written
+        });
+        if write_ddl {
+            for (table, line) in db.get_access_lines()? {
+                let of_a_written_view = line.contains(" OWNER TO ")
+                    && objects.row_security.iter().any(|r| {
+                        Some(&r.table) == table.as_ref() && r.statements.iter().any(|s| s.contains(" OWNER TO "))
+                    });
+                if !of_a_written_view && (!filtered || table.as_deref().is_some_and(in_dump)) {
+                    objects.not_carried.push(line);
+                }
+            }
         }
         if postgres {
             trigger_statements.retain(|t| {
@@ -1065,22 +1390,48 @@ impl DumpManager {
 
         // Partitioned tables: PARTITION BY on the table, ATTACH PARTITION for
         // each partition once every table exists.
-        let partitions = db.get_partitions()?;
         let shard_tables = db.get_shard_tables()?;
         let mut attach_statements: Vec<String> = Vec::new();
-        // Phase 1 — schemas. Collected FKs are held back for phase 3.
-        let mut deferred_foreign_keys: Vec<String> = Vec::new();
+        // Tables partitioned by REFERENCE, with their statement and the table they follow:
+        // they come after it, their foreign key with them, and so do their rows.
+        let mut followers: Vec<(String, String, String)> = Vec::new();
+        // Phase 1 — schemas. Collected FKs are held back for phase 5, with the depth of
+        // their table: a partition's own before those of the tables above it, like its indexes.
+        let mut deferred_foreign_keys: Vec<(usize, String)> = Vec::new();
         for (table, schema) in &schemas {
             let constraints = db.get_table_constraints(table)?;
+            let declaration = db.get_partition_declaration(table, postgres)?;
+            let follows = declaration
+                .as_ref()
+                .and_then(|d| d.foreign_key.as_ref())
+                .and_then(|name| constraints.foreign_keys.iter().find(|fk| fk.name == *name))
+                .filter(|fk| in_dump(&fk.references_table));
             for fk in &constraints.foreign_keys {
-                if in_dump(&fk.references_table) {
-                    deferred_foreign_keys.push(sql_text::foreign_key_ddl(table, fk));
-                } else {
-                    deferred_foreign_keys.push(format!(
-                        "-- NOT CARRIED (references a table outside --tables): {}",
-                        sql_text::sanitize_comment(&sql_text::foreign_key_ddl(table, fk))
-                    ));
+                if follows.is_some_and(|key| key.name == fk.name) || copies.has_foreign_key(table, &fk.name) {
+                    continue;
                 }
+                let statement = match copies.swapped_foreign_key(table, &fk.name).filter(|_| !postgres) {
+                    Some(name) => {
+                        let mut fk = fk.clone();
+                        fk.name = name.to_string();
+                        sql_text::foreign_key_ddl(table, &fk)
+                    }
+                    None => sql_text::foreign_key_ddl(table, fk),
+                };
+                let line = if postgres && !is_key_without_us(db, table, fk, &objects)? {
+                    format!(
+                        "-- NOT CARRIED (in PostgreSQL its columns are not a key of the table): {}",
+                        sql_text::sanitize_comment(&statement)
+                    )
+                } else if in_dump(&fk.references_table) {
+                    statement
+                } else {
+                    format!(
+                        "-- NOT CARRIED (references a table outside --tables): {}",
+                        sql_text::sanitize_comment(&statement)
+                    )
+                };
+                deferred_foreign_keys.push((depth(table), line));
             }
             if !write_ddl {
                 continue;
@@ -1092,13 +1443,38 @@ impl DumpManager {
             // the constraint, instead of producing that file (HDB-005).
             let mut ddl = sql_text::table_ddl_with_identity(table, schema, &constraints, objects.identity_for(table))?;
             if let Some(partition) = partitions.iter().find(|p| p.table == *table) {
-                if let Some(strategy) = &partition.strategy {
-                    let key: Vec<String> = partition.key_columns.iter().map(|c| sql_text::quote_ident(c)).collect();
-                    let clause = format!(" PARTITION BY {} ({})", strategy, key.join(", "));
+                let clause = match (&declaration, &partition.strategy) {
+                    (Some(d), _) if d.foreign_key.is_none() || follows.is_some() => Some(d.clause.clone()),
+                    (None, Some(strategy)) if !matches!(strategy.as_str(), "VECTOR" | "REFERENCE") => {
+                        let key: Vec<String> = partition.key_columns.iter().map(|c| sql_text::quote_ident(c)).collect();
+                        Some(format!("PARTITION BY {} ({})", strategy, key.join(", ")))
+                    }
+                    (_, Some(strategy)) => {
+                        writeln!(
+                            writer,
+                            "-- NOT CARRIED: PARTITION BY {strategy}; this is one table with all rows"
+                        )
+                        .map_err(w)?;
+                        None
+                    }
+                    (_, None) => None,
+                };
+                if let Some(clause) = clause {
                     ddl = match ddl.trim_end().strip_suffix(';') {
-                        Some(body) => format!("{body}{clause};"),
-                        None => format!("{ddl}{clause}"),
+                        Some(body) => format!("{body} {clause};"),
+                        None => format!("{ddl} {clause}"),
                     };
+                }
+                if let Some(fk) = follows {
+                    // `CREATE TABLE … (…) PARTITION BY …`: into the parentheses.
+                    let at = ddl
+                        .rfind(") PARTITION BY ")
+                        .ok_or_else(|| Error::internal("a CREATE TABLE of the dump has no end of its columns"))?;
+                    ddl.insert_str(at, &format!(",\n  {}\n", sql_text::foreign_key_clause(fk)));
+                }
+                // Rows are in the partition the table's own hash functions say.
+                if let Some(mode) = declaration.as_ref().and_then(|d| d.hash_mode) {
+                    ddl = format!("SET partition_hash_mode = '{}';\n{ddl}", mode.as_str());
                 }
                 if let (Some(parent), Some(bound)) = (&partition.parent, &partition.bound) {
                     if in_dump(parent) {
@@ -1129,7 +1505,18 @@ impl DumpManager {
                     }
                 }
             }
-            writeln!(writer, "{}", ddl).map_err(w)?;
+            match follows {
+                Some(fk) => {
+                    writeln!(
+                        writer,
+                        "-- (follows {}, see below)",
+                        sql_text::sanitize_comment(&fk.references_table)
+                    )
+                    .map_err(w)?;
+                    followers.push((table.clone(), ddl, fk.references_table.clone()));
+                }
+                None => writeln!(writer, "{}", ddl).map_err(w)?,
+            }
         }
         if write_ddl && !attach_statements.is_empty() {
             writeln!(writer).map_err(w)?;
@@ -1137,6 +1524,29 @@ impl DumpManager {
             for statement in &attach_statements {
                 writeln!(writer, "{}", statement).map_err(w)?;
             }
+        }
+        // Each after the table it follows, which may follow another one itself.
+        let mut in_order: Vec<(String, String)> = Vec::with_capacity(followers.len());
+        while !followers.is_empty() {
+            let waiting: HashSet<String> = followers.iter().map(|(table, _, _)| table.clone()).collect();
+            let (later, ready): (Vec<_>, Vec<_>) = followers
+                .into_iter()
+                .partition(|(_, _, follows)| waiting.contains(follows));
+            if ready.is_empty() {
+                return Err(Error::internal(
+                    "tables partitioned by REFERENCE follow each other in a circle",
+                ));
+            }
+            in_order.extend(ready.into_iter().map(|(table, ddl, _)| (table, ddl)));
+            followers = later;
+        }
+        if !in_order.is_empty() {
+            writeln!(writer, "\n-- Tables partitioned by REFERENCE").map_err(w)?;
+            for (_, ddl) in &in_order {
+                writeln!(writer, "{ddl}").map_err(w)?;
+            }
+            let place = |table: &String| in_order.iter().position(|(name, _)| name == table);
+            schemas.sort_by_key(|(table, _)| place(table));
         }
         if write_ddl {
             writeln!(writer).map_err(w)?;
@@ -1153,14 +1563,20 @@ impl DumpManager {
                 // (DICTIONARY / CAS / columnar) back to the stored value.
                 // `sql_text::value_literal` still refuses a `DictRef`/`CasRef`/
                 // `ColumnarRef` outright rather than emitting a placeholder.
-                let rows = db.scan_table_at_dump_snapshot(table, snapshot.as_ref())?;
+                let mut rows = db.scan_table_at_dump_snapshot(table, snapshot.as_ref())?;
+                for (partition, maker) in &made {
+                    if maker == table {
+                        rows.extend(db.scan_table_at_dump_snapshot(partition, snapshot.as_ref())?);
+                    }
+                }
                 if rows.is_empty() {
                     continue;
                 }
                 total_rows += rows.len() as u64;
                 writeln!(writer, "-- Data: {}", sql_text::sanitize_comment(table)).map_err(w)?;
+                let target = loaded_through.get(table).filter(|t| in_dump(t)).unwrap_or(table);
                 for chunk in rows.chunks(sql_text::INSERT_BATCH_ROWS) {
-                    let statement = sql_text::insert_statement_batch(table, schema, chunk)?;
+                    let statement = sql_text::insert_statement_batch(target, schema, chunk)?;
                     writeln!(writer, "{}", statement).map_err(w)?;
                 }
                 writeln!(writer).map_err(w)?;
@@ -1168,16 +1584,7 @@ impl DumpManager {
         }
         metadata.total_rows = total_rows;
 
-        // Phase 3 — foreign keys, once every table and row exists.
-        if write_ddl && !deferred_foreign_keys.is_empty() {
-            writeln!(writer, "-- Foreign keys").map_err(w)?;
-            for statement in &deferred_foreign_keys {
-                writeln!(writer, "{}", statement).map_err(w)?;
-            }
-            writeln!(writer).map_err(w)?;
-        }
-
-        // Phase 4 — sequence positions, now that the data is in.
+        // Phase 3 — sequence positions, now that the data is in.
         if write_data {
             for seq in &objects.sequences {
                 if let Some(statement) = sql_text::sequence_setval(seq) {
@@ -1199,13 +1606,14 @@ impl DumpManager {
             return Ok(());
         }
 
-        // Phase 5 — indexes, after the data so a UNIQUE index validates the
+        // Phase 4 — indexes, after the data so a UNIQUE index validates the
         // loaded rows. The schema objects carry every user index; a per-table
         // entry of the same name is not written twice.
         let mut wrote_index_header = false;
         for (table, _) in &schemas {
             for index in db.get_table_indexes(table)? {
                 if objects.indexes.iter().any(|i| i.name == index.name)
+                    || copies.has_index(&index.name)
                     || unportable_indexes
                         .iter()
                         .any(|l| l.contains(&sql_text::quote_ident(&index.name)))
@@ -1228,6 +1636,16 @@ impl DumpManager {
         }
         for line in &unportable_indexes {
             writeln!(writer, "{}", line).map_err(w)?;
+        }
+
+        // Phase 5 — foreign keys, once every table and row exists, and every UNIQUE index
+        // one of them may refer to.
+        if !deferred_foreign_keys.is_empty() {
+            deferred_foreign_keys.sort_by_key(|(depth, _)| std::cmp::Reverse(*depth));
+            writeln!(writer, "\n-- Foreign keys").map_err(w)?;
+            for (_, statement) in &deferred_foreign_keys {
+                writeln!(writer, "{}", statement).map_err(w)?;
+            }
         }
 
         // Phase 6 — views, last: they read the tables (and earlier views).
@@ -1267,7 +1685,69 @@ impl DumpManager {
             }
         }
 
+        // Phase 10 — rules, after every statement they could rewrite.
+        if !rules.is_empty() {
+            writeln!(writer, "\n-- Rules").map_err(w)?;
+            for statement in rules.iter().flat_map(|(_, statements)| statements) {
+                writeln!(writer, "{statement};").map_err(w)?;
+            }
+        }
+
         Ok(())
+    }
+
+    /// Lists the names that the copies in partitions lose in a dump in SQL as not carried,
+    /// with the comments on them, which would name nothing.
+    fn name_what_copies_lose(copies: &LeftOutCopies, postgres: bool, objects: &mut SchemaObjects) {
+        let indexes = copies.renamed_indexes(postgres);
+        let foreign_keys = copies.renamed_foreign_keys();
+        let mut lost: Vec<String> = Vec::new();
+        if postgres && !indexes.is_empty() {
+            objects.not_carried.push(
+                "the names of the partitions' indexes that come with an index of their table: PostgreSQL chooses them"
+                    .to_string(),
+            );
+        }
+        for (table, index, new) in &indexes {
+            if let Some(new) = new {
+                lost.push(format!("index {index} on {table}, now {new}"));
+            }
+        }
+        for (table, name, new) in &foreign_keys {
+            lost.push(if postgres {
+                format!("foreign key {name} on {table}")
+            } else {
+                format!("foreign key {name} on {table}, now {new}")
+            });
+        }
+        if !lost.is_empty() {
+            objects.not_carried.push(format!(
+                "the names of these copies of an index or a foreign key of a partitioned table: {}",
+                lost.join("; ")
+            ));
+        }
+        if objects.comments.is_empty() || (indexes.is_empty() && foreign_keys.is_empty()) {
+            return;
+        }
+        let gone: Vec<String> = indexes
+            .iter()
+            .map(|(_, index, _)| format!("COMMENT ON INDEX {} IS ", sql_text::quote_ident(index)))
+            .chain(foreign_keys.iter().map(|(table, name, _)| {
+                format!(
+                    "COMMENT ON CONSTRAINT {} ON {} IS ",
+                    sql_text::quote_ident(name),
+                    sql_text::quote_table_name(table)
+                )
+            }))
+            .collect();
+        let not_carried = &mut objects.not_carried;
+        objects.comments.retain(|comment| {
+            let is_gone = gone.iter().any(|start| comment.statement.starts_with(start));
+            if is_gone {
+                not_carried.push(comment.statement.clone());
+            }
+            !is_gone
+        });
     }
 
     /// Restore database (CLI-compatible wrapper)
@@ -1471,6 +1951,20 @@ impl DumpManager {
                     .push("triggers: this dump holds selected tables only".to_string());
                 trigger_statements.clear();
             }
+            let owned_or_granted = db
+                .get_access_lines()?
+                .iter()
+                .any(|(table, _)| table.as_deref().is_some_and(selected));
+            if owned_or_granted {
+                objects
+                    .not_carried
+                    .push("owners and grants: this dump holds selected tables only".to_string());
+            }
+            if db.get_rule_statements()?.iter().any(|(table, _)| selected(table)) {
+                objects
+                    .not_carried
+                    .push("rules: this dump holds selected tables only".to_string());
+            }
             objects.sequences.clear();
             objects.views.clear();
             objects.identity_columns.retain(|(t, _)| selected(t));
@@ -1612,8 +2106,14 @@ impl DumpManager {
             partitions.retain(|p| selected(&p.table));
         }
         if !partitions.is_empty() {
-            let bytes = bincode::serialize(&partitions)
+            let mut bytes = bincode::serialize(&partitions)
                 .map_err(|e| Error::storage(format!("Failed to serialize partitions: {}", e)))?;
+            let mut records = db.get_partition_records()?;
+            records.retain(|r| partitions.iter().any(|p| p.table == r.table));
+            bytes.extend(
+                bincode::serialize(&records)
+                    .map_err(|e| Error::storage(format!("Failed to serialize partition records: {}", e)))?,
+            );
             writer
                 .write_all(b"PART")
                 .map_err(|e| Error::storage(format!("Failed to write partition marker: {}", e)))?;
@@ -2255,6 +2755,7 @@ impl DumpManager {
         // The TRGS section; replayed last.
         let mut trigger_statements: Vec<TriggerDump> = Vec::new();
         let mut partitions: Vec<PartitionDump> = Vec::new();
+        let mut partition_records: Vec<PartitionRecordsDump> = Vec::new();
         let mut shard_tables: Vec<ShardTableDump> = Vec::new();
         let mut extended_objects: Option<ExtendedDumpObjects> = None;
 
@@ -2325,6 +2826,15 @@ impl DumpManager {
                         .map_err(|e| Error::storage(format!("Failed to read partitions: {}", e)))?;
                     partitions = bincode::deserialize(&bytes)
                         .map_err(|e| Error::storage(format!("Failed to deserialize partitions: {}", e)))?;
+                    // What follows them: the stored records, from a build that has them.
+                    let used = bincode::serialized_size(&partitions)
+                        .ok()
+                        .and_then(|used| usize::try_from(used).ok())
+                        .unwrap_or(bytes.len());
+                    if let Some(rest) = bytes.get(used..).filter(|rest| !rest.is_empty()) {
+                        partition_records = bincode::deserialize(rest)
+                            .map_err(|e| Error::storage(format!("Failed to deserialize partition records: {}", e)))?;
+                    }
                     continue;
                 }
                 b"SHRD" => {
@@ -2579,10 +3089,25 @@ impl DumpManager {
         if !selection.data_only && !partitions.is_empty() {
             partitions.retain(|p| wanted(&p.table));
             db.restore_partitions(&partitions)?;
+            partition_records.retain(|r| wanted(&r.table));
+            db.restore_partition_records(&partition_records)?;
+            db.restore_partition_links(&partitions, &partition_records)?;
         }
         if !selection.data_only && !shard_tables.is_empty() {
             shard_tables.retain(|s| wanted(&s.table));
             db.restore_shard_tables(&shard_tables)?;
+        }
+        if !selection.data_only && (selection.narrows_tables() || !kept.is_empty()) {
+            let left_out = extended_objects
+                .as_ref()
+                .map(ExtendedDumpObjects::rules_owners_grants)
+                .unwrap_or_default();
+            if !left_out.is_empty() {
+                restore_notes.push(format!(
+                    "only part of the dump's tables was restored, so its {} were not",
+                    left_out.join(", ")
+                ));
+            }
         }
         // Format v4 Phase 2: materialized views, grants/ownership, optional settings,
         // optional branches, and optional MVCC history.

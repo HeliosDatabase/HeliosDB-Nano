@@ -468,3 +468,57 @@ fn psql_describe_sees_partitioned_tables_and_partitions() {
         assert_eq!(rows(&out), vec![vec!["3"]], "{:?}", errors(&out));
     });
 }
+
+#[test]
+fn partitions_are_attached_and_detached_over_both_protocols() {
+    on_a_large_stack(|| async {
+        let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+        for sql in [
+            "CREATE TABLE t (id INT PRIMARY KEY, v INT) PARTITION BY RANGE (id)",
+            "CREATE INDEX t_v ON t(v)",
+        ] {
+            db.execute(sql).unwrap();
+        }
+        let (mut handler, mut client) = test_handler(db);
+        let tags = |out: &[u8]| -> Vec<String> {
+            messages(out)
+                .into_iter()
+                .filter(|(t, _)| *t == b'C')
+                .map(|(_, p)| String::from_utf8_lossy(&p).trim_end_matches('\0').to_string())
+                .collect()
+        };
+        // Several statements in one string are one transaction.
+        let out = simple(
+            &mut handler,
+            &mut client,
+            "CREATE TABLE t_b (id INT PRIMARY KEY, v INT); INSERT INTO t_b VALUES (15, 1015); \
+             ALTER TABLE t ATTACH PARTITION t_b FOR VALUES FROM (10) TO (20)",
+        )
+        .await;
+        assert!(errors(&out).is_empty(), "{:?}", errors(&out));
+        let out = simple(&mut handler, &mut client, "SELECT id FROM t WHERE v = 1015").await;
+        assert_eq!(rows(&out), vec![vec!["15"]], "{:?}", errors(&out));
+
+        let detach = "ALTER TABLE t DETACH PARTITION t_b";
+        let attach = "ALTER TABLE t ATTACH PARTITION t_b FOR VALUES FROM (10) TO (20)";
+        let out = extended(&mut handler, &mut client, "d1", detach, vec![]).await;
+        assert_eq!(tags(&out), vec!["ALTER TABLE"], "{:?}", errors(&out));
+        for sql in ["BEGIN", "INSERT INTO t_b VALUES (16, 1016)"] {
+            let out = simple(&mut handler, &mut client, sql).await;
+            assert!(errors(&out).is_empty(), "{sql}: {:?}", errors(&out));
+        }
+        let out = extended(&mut handler, &mut client, "a1", attach, vec![]).await;
+        assert_eq!(tags(&out), vec!["ALTER TABLE"], "{:?}", errors(&out));
+        simple(&mut handler, &mut client, "COMMIT").await;
+        let out = simple(&mut handler, &mut client, "SELECT id FROM t WHERE v = 1016").await;
+        assert_eq!(rows(&out), vec![vec!["16"]], "{:?}", errors(&out));
+
+        // A refusal has PostgreSQL's code, here too.
+        simple(&mut handler, &mut client, detach).await;
+        simple(&mut handler, &mut client, "BEGIN").await;
+        simple(&mut handler, &mut client, "INSERT INTO t_b VALUES (99, 0)").await;
+        let out = extended(&mut handler, &mut client, "a2", attach, vec![]).await;
+        assert_eq!(errors(&out).first().map(|(code, _)| code.as_str()), Some("23514"));
+        simple(&mut handler, &mut client, "ROLLBACK").await;
+    });
+}

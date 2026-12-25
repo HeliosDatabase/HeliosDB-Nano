@@ -20,7 +20,7 @@ thread_local! {
     static SELECT_RULE_DEPTH: Cell<usize> = const { Cell::new(0) };
 }
 
-struct DepthGuard(&'static std::thread::LocalKey<Cell<usize>>);
+pub struct DepthGuard(&'static std::thread::LocalKey<Cell<usize>>);
 
 impl Drop for DepthGuard {
     fn drop(&mut self) {
@@ -57,7 +57,17 @@ fn enter_rule_exec_guard() -> Result<DepthGuard> {
     Ok(guard)
 }
 
-fn enter_bypass_rules_guard() -> DepthGuard {
+pub type SetAsideForUserCode = crate::user_code::CellSetAside<usize>;
+
+/// The rules of the tables a routine names hold for its statements ([`crate::user_code`]).
+pub fn set_aside_for_user_code() -> SetAsideForUserCode {
+    crate::user_code::CellSetAside::of(&BYPASS_RULES_DEPTH)
+}
+
+/// Until this drops, the statements of this thread run as they are, whatever rules their
+/// tables have: these were applied already, or the statement is on a partition on behalf of
+/// the table above it, whose rules are the ones that count.
+pub fn enter_bypass_rules_guard() -> DepthGuard {
     BYPASS_RULES_DEPTH.with(|c| c.set(c.get().saturating_add(1)));
     DepthGuard(&BYPASS_RULES_DEPTH)
 }
@@ -557,6 +567,7 @@ fn eval_rule_condition_on_row(
     new_row: Option<&Tuple>,
     txn: Option<&storage::Transaction>,
 ) -> Result<bool> {
+    let _user_code = crate::user_code::UserCode::starts();
     let rewritten = substitute_rule_row_refs(where_sql, schema, old_row, new_row);
     let check_sql = format!("SELECT COALESCE(({rewritten})::boolean, false)");
     let rows = db.query_sql_in_active_txn(&check_sql, txn)?;
@@ -574,6 +585,9 @@ fn execute_rule_actions(
     new_row: Option<&Tuple>,
     txn: Option<&storage::Transaction>,
 ) -> Result<()> {
+    // The user wrote the action: it runs with the session's own rights and policies, also
+    // when the statement it hangs on is one the engine makes.
+    let _user_code = crate::user_code::UserCode::starts();
     for raw_action in actions {
         let rewritten = substitute_rule_row_refs(raw_action, schema, old_row, new_row);
         if rewritten.trim().is_empty() {

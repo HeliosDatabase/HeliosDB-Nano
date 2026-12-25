@@ -623,6 +623,7 @@ impl EmbeddedDatabase {
     #[inline]
     pub(crate) fn statement_table_locks(&self, plan: &LogicalPlan) -> Result<StatementLockScope<'_>> {
         let scope = self.storage.table_locks().statement_scope();
+        self.partition_lock_noted(&scope)?;
         match plan {
             LogicalPlan::Update {
                 table_name,
@@ -820,7 +821,7 @@ impl EmbeddedDatabase {
     /// a definition they were not written for (DDL applies at once). With no
     /// session transaction, the embedded handle's global one is asked — never
     /// by taking its lock when this thread already holds it.
-    fn refuse_branch_ddl_after_writes(
+    pub(crate) fn refuse_branch_ddl_after_writes(
         &self,
         view: &BranchView<'_>,
         txn: Option<&Transaction>,
@@ -911,6 +912,13 @@ impl EmbeddedDatabase {
         let by_clause = original_sql
             .and_then(sql::partition::extract_partition_by)
             .transpose()?;
+        if by_clause.as_ref().is_some_and(|clause| {
+            clause.vector_spec.is_some() || clause.vector_subpartition.is_some() || clause.reference_fk.is_some()
+        }) {
+            return Err(sql::partition::unsupported(
+                "creating a table partitioned by VECTOR or REFERENCE on a branch",
+            ));
+        }
         let catalog = self.storage.catalog();
         let exists = |catalog: &crate::storage::Catalog<'_>| -> Result<Option<u64>> {
             if !catalog.table_exists(name)? {
@@ -952,6 +960,7 @@ impl EmbeddedDatabase {
                     crate::partition_exec::display_name(&parent)
                 )));
             };
+            Self::partition_refuse_change_on_branch(&table)?;
             let bound = sql::partition::parse_bound(&spec.bound, &table.key, &table.key_types)?;
             sql::partition::validate_new_bound_with(
                 crate::partition_exec::display_name(name),
@@ -962,7 +971,7 @@ impl EmbeddedDatabase {
                     .map(|p| (crate::partition_exec::display_name(&p.name), &p.bound)),
                 &table.key_collations,
             )?;
-            self.partition_default_has_no_row_for(&table, &bound)?;
+            self.partition_default_has_no_row_for(&table, &bound, txn)?;
 
             let parent_schema = catalog.get_table_schema(&parent)?;
             let parent_constraints = catalog.load_table_constraints(&parent)?;
@@ -1119,7 +1128,7 @@ impl EmbeddedDatabase {
 
         // FOREIGN KEY targets first, as main does (42P01 / 42703 / 42704 /
         // 42830) — through the branch's catalog.
-        Self::validate_create_table_fk_targets(&catalog, name, &new_columns, &new_constraints)?;
+        Self::validate_create_table_fk_targets(&catalog, name, &new_columns, &new_constraints, None)?;
 
         let level = view.branch_id();
         let previous = self.storage.branch_table_record(level, name)?;
@@ -1432,6 +1441,9 @@ impl EmbeddedDatabase {
         for name in &dropping {
             if let Some(parent) = crate::storage::partition_catalog::parent_of(&self.storage, name)? {
                 if !dropping.contains(&parent) && !surviving_parents.contains(&parent) {
+                    if let Some(table) = crate::storage::partition_catalog::partitioned_table(&self.storage, &parent)? {
+                        Self::partition_refuse_change_on_branch(&table)?;
+                    }
                     surviving_parents.push(parent);
                 }
             }

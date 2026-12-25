@@ -802,6 +802,13 @@ impl MainDdlGuard {
         }
     }
 
+    /// The tables stay locked after this guard, until the statement's scope ends.
+    pub(crate) fn leave_to_the_statement(&mut self) {
+        if let Some(locks) = self._locks.as_mut() {
+            locks.leave_to_the_statement();
+        }
+    }
+
     /// The statement stays bound to its transaction for this guard's life.
     pub(crate) fn bound_to(mut self, bound: super::table_locks::BoundLockOwner) -> Self {
         self._bound = Some(bound);
@@ -1497,8 +1504,13 @@ impl StorageEngine {
     /// Phase B4: a statement that creates tables it does not name up front (`CREATE
     /// SCHEMA` with elements): the fork fence for all of what it runs. Nothing else of
     /// a schema statement: each element is a statement, with its own guard.
+    /// [`super::ddl_journal::run_atomic_ddl`] enters it for its group, which may run in a
+    /// merge or on a branch: there it is inert.
     pub(crate) fn enter_main_statement_of_unnamed_tables(&self) -> Result<MainDdlGuard> {
         let mut guard = MainDdlGuard::inert();
+        if self.in_merge_scope() || self.is_branch_active() {
+            return Ok(guard);
+        }
         self.take_fork_fence("?", &mut guard)?;
         Ok(guard)
     }
@@ -1557,7 +1569,11 @@ impl StorageEngine {
         for table in &to_check {
             self.refuse_ddl_on_merging_table(MERGE_TARGET_MAIN, table)?;
         }
-        guard._locks = Some(self.lock_tables_exclusive(super::table_locks::MAIN_LEVEL, tables, statement)?);
+        let mut locks = self.lock_tables_exclusive(super::table_locks::MAIN_LEVEL, tables, statement)?;
+        if super::ddl_journal::in_group() {
+            locks.leave_to_the_statement();
+        }
+        guard._locks = Some(locks);
         for table in &to_check {
             self.refuse_ddl_on_merging_table(MERGE_TARGET_MAIN, table)?;
         }
@@ -1593,6 +1609,9 @@ impl StorageEngine {
                 self.refuse_ddl_on_merging_table(MERGE_TARGET_MAIN, table)?;
             }
         }
+        if super::ddl_journal::in_group() {
+            locks.leave_to_the_statement();
+        }
         guard._locks = Some(locks);
         // Phase B4: for a route with no statement guard this is the first anyone
         // hears of it; under one it finds its copies written.
@@ -1613,6 +1632,35 @@ impl StorageEngine {
     pub(crate) fn main_catalog_write(&self, tables: &[&str], statement: &str) -> Result<MainDdlGuard> {
         self.refuse_main_catalog_write_on_branch(statement)?;
         self.enter_main_ddl(tables)
+    }
+
+    /// [`Self::main_catalog_write`] for a statement that needs several tables and has changed
+    /// nothing yet: it never holds one of them while it waits for another
+    /// (`TableLocks::exclusive_together`).
+    pub(crate) fn main_catalog_write_together(&self, tables: &[&str], statement: &str) -> Result<MainDdlGuard> {
+        self.refuse_main_catalog_write_on_branch(statement)?;
+        if self.in_merge_scope() {
+            return self.enter_main_ddl(tables);
+        }
+        let mut guard = MainDdlGuard::inert();
+        self.enter_fork_fence(tables, &mut guard)?;
+        let locks = self.table_locks();
+        // What the statement held before was looked at when it was taken.
+        let to_check: Vec<&str> = tables
+            .iter()
+            .copied()
+            .filter(|table| !locks.current_statement_holds_exclusively(super::table_locks::MAIN_LEVEL, table))
+            .collect();
+        let mut taken = locks.exclusive_together(super::table_locks::MAIN_LEVEL, tables, statement, locks.timeout())?;
+        if super::ddl_journal::in_group() {
+            taken.leave_to_the_statement();
+        }
+        guard._locks = Some(taken);
+        for table in to_check {
+            self.refuse_ddl_on_merging_table(MERGE_TARGET_MAIN, table)?;
+        }
+        self.freeze_definitions_for_children(tables)?;
+        Ok(guard)
     }
 
     /// The EmbeddedDatabase's live trigger registry, which a MERGE's drop must

@@ -225,6 +225,17 @@ impl Held {
 
 const NO_KEY: TableKey = TableKey { level: 0, table: 0 };
 
+/// Why a statement holds a table exclusively that it needs so only for a new partition. Any
+/// other exclusive hold lasts as long as its guard or its owner.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ForPartition {
+    /// The statement could not get this table for a new partition before, and has yet to
+    /// come to its rows.
+    Expected(TableKey),
+    /// The partition is made, or was found: until the statement on its table ends.
+    Made,
+}
+
 /// What one owner holds: inline for the first few tables, so a statement touching
 /// one table allocates nothing.
 #[derive(Debug)]
@@ -235,6 +246,10 @@ struct HeldSet {
     spill: Vec<Held>,
     /// How many of them are exclusive.
     exclusive: usize,
+    /// The exclusive holds that go back to shared before the owner ends.
+    for_partitions: Vec<(TableKey, ForPartition)>,
+    /// A [`SharedAfterwards`] is alive.
+    gives_back: bool,
 }
 
 impl HeldSet {
@@ -244,6 +259,8 @@ impl HeldSet {
             inline: [Held::shared(NO_KEY); INLINE_HELD],
             spill: Vec::new(),
             exclusive: 0,
+            for_partitions: Vec::new(),
+            gives_back: false,
         }
     }
 
@@ -343,11 +360,38 @@ impl HeldSet {
         }
     }
 
+    /// When `key` stops being exclusive it goes on being held shared.
+    fn keep_shared(&mut self, key: TableKey) {
+        let held = self
+            .inline
+            .iter_mut()
+            .take(self.inline_len)
+            .chain(self.spill.iter_mut())
+            .find(|held| held.key == key);
+        if let Some(held) = held {
+            held.was_shared = true;
+        }
+    }
+
     #[inline]
     fn clear(&mut self) {
         self.inline_len = 0;
         self.spill.clear();
         self.exclusive = 0;
+        self.for_partitions.clear();
+        self.gives_back = false;
+    }
+
+    fn exclusive_keys(&self) -> Vec<TableKey> {
+        self.iter()
+            .filter(|held| held.mode == LockMode::Exclusive)
+            .map(|held| held.key)
+            .collect()
+    }
+
+    /// Somebody needs `key` exclusively for more than a new partition.
+    fn keep_exclusive(&mut self, key: TableKey) {
+        self.for_partitions.retain(|(held, _)| *held != key);
     }
 }
 
@@ -656,16 +700,22 @@ impl TableLocks {
     /// PostgreSQL would wait for ever: `pg_dump` scripts start with `SET lock_timeout =
     /// 0`, and a wait here stays bounded. Read when a wait begins, not on the hot path.
     pub(crate) fn timeout(&self) -> Duration {
-        match crate::session_lock_timeout_tls() {
+        let own = match crate::session_lock_timeout_tls() {
             Some(ms) if ms > 0 => Duration::from_millis(ms),
             _ => Duration::from_millis(self.timeout_ms.load(Ordering::Relaxed)),
-        }
+        };
+        SHORT_WAIT.with(Cell::get).map_or(own, |limit| own.min(limit))
     }
 
     /// This statement's `statement_timeout`, the way `effective_statement_timeout_ms`
     /// reads it: the session's, where 0 is no limit, else the server's.
     fn statement_timeout(&self) -> Option<Duration> {
-        let ms = match crate::session_statement_timeout_tls() {
+        self.statement_timeout_or_default(crate::session_statement_timeout_tls())
+    }
+
+    /// The `statement_timeout` of a session that has set `its_own`, in milliseconds.
+    pub(crate) fn statement_timeout_or_default(&self, its_own: Option<u64>) -> Option<Duration> {
+        let ms = match its_own {
             Some(ms) => (ms > 0).then_some(ms),
             None => self.default_statement_timeout_ms,
         };
@@ -1302,6 +1352,12 @@ impl TableLocks {
         }
         // Before it lets go: whoever gets the lock next sees the new generation.
         self.schema_generation.fetch_add(1, Ordering::AcqRel);
+        self.give_back(owner, key);
+    }
+
+    /// `owner` lets go of an exclusive hold, back to shared if it upgraded. By itself for a
+    /// hold under which nothing was changed, a transaction's too.
+    fn give_back(&self, owner: &LockOwner, key: TableKey) {
         let mut state = self.state.lock();
         if let Some(entry) = state.tables.get_mut(&key) {
             if entry.holder.as_ref().is_some_and(|holder| holder.owner == owner.id) {
@@ -1312,6 +1368,56 @@ impl TableLocks {
         state.wake(key);
         state.forget_if_idle(key);
         owner.held.lock().end_exclusive(key);
+    }
+
+    /// Take `table` exclusively if nobody is in the way. It never waits, and `None` leaves
+    /// everything as it was.
+    fn try_lock_exclusive(&self, owner: &LockOwner, level: u64, table: &str, what: &str) -> Option<ExclusiveGrant> {
+        let key = TableKey::new(level, table.as_bytes());
+        let held = owner.held.lock().find(key);
+        if held == Some(LockMode::Exclusive) {
+            return Some(ExclusiveGrant::AlreadyHeld);
+        }
+        let mut state = self.state.lock();
+        let ticket = state.next_ticket;
+        state.next_ticket = state.next_ticket.wrapping_add(1);
+        let entry = state.tables.entry(key).or_insert_with(TableEntry::new);
+        if entry.table_name.is_none() {
+            entry.table_name = Some(table.to_string());
+        }
+        if entry.upgrader.is_some() {
+            return None;
+        }
+        let pid = owner.backend_pid.load(Ordering::Relaxed);
+        let taken = if held.is_some() {
+            entry.upgrader = Some(ExclusiveHolder {
+                owner: owner.id,
+                pid,
+                wait_start_us: now_unix_micros(),
+                what: what.to_string(),
+            });
+            self.raise_pressure(key);
+            let taken = self.try_take_upgrade(&mut state, owner, key, what);
+            if !taken {
+                self.abandon_upgrade(&mut state, key);
+            }
+            taken
+        } else {
+            entry.waiters.push_back(ExclusiveWaiter {
+                ticket,
+                owner: owner.id,
+                pid,
+                wait_start_us: now_unix_micros(),
+                what: what.to_string(),
+            });
+            self.raise_pressure(key);
+            let taken = self.try_take_exclusive(&mut state, owner, key, ticket, what);
+            if !taken {
+                self.abandon_exclusive_request(&mut state, key, ticket);
+            }
+            taken
+        };
+        taken.then_some(ExclusiveGrant::Granted(key))
     }
 
     /// The owner is done: its statement or its transaction ended. `true` if it held
@@ -1436,6 +1542,122 @@ impl TableLocks {
             guard.take(level, table, what, timeout)?;
         }
         Ok(guard)
+    }
+
+    /// Take `tables` exclusively for the guard's life, all of them together: while it waits
+    /// for one it holds none of the others, but for what the owner held before. Whoever
+    /// writes some of them in another order is never in its way for good. `timeout` bounds
+    /// all of the waiting.
+    pub(crate) fn exclusive_together(
+        self: &Arc<Self>,
+        level: u64,
+        tables: &[&str],
+        what: &str,
+        timeout: Duration,
+    ) -> Result<ExclusiveTableLocks> {
+        let mut sorted: Vec<&str> = tables.to_vec();
+        sorted.sort_unstable();
+        sorted.dedup();
+        let started = Instant::now();
+        let mut guard = self.exclusive_guard();
+        let mut busy = sorted.iter().copied().find(|table| !guard.try_take(level, table, what));
+        while let Some(table) = busy {
+            guard.give_back();
+            guard.take(level, table, what, timeout.saturating_sub(started.elapsed()))?;
+            busy = sorted.iter().copied().find(|table| !guard.try_take(level, table, what));
+        }
+        Ok(guard)
+    }
+
+    /// A statement that can make partitions begins. When it ends, what was locked for them goes
+    /// back to shared; what else came to be held exclusively meanwhile, by a trigger's `TRUNCATE`
+    /// or a cascade, stays. `None` when it locks for a transaction, which keeps everything, and
+    /// inside another such statement, which gives back all at its end: until then it must not
+    /// be refused the next partition.
+    pub(crate) fn shared_afterwards(&self) -> Option<SharedAfterwards<'_>> {
+        let owner = self.current_statement_owner()?;
+        if std::mem::replace(&mut owner.held.lock().gives_back, true) {
+            return None;
+        }
+        Some(SharedAfterwards { locks: self, owner })
+    }
+
+    /// The running statement is about to lock what a new partition needs and to make it. See
+    /// [`Self::partition_is_made`]. `None` when it locks for a transaction.
+    pub(crate) fn before_new_partition(&self) -> Option<BeforeNewPartition> {
+        let owner = self.current_statement_owner()?;
+        let held = owner.held.lock();
+        Some(BeforeNewPartition {
+            exclusive: held.exclusive_keys(),
+            for_partitions: held.for_partitions.clone(),
+        })
+    }
+
+    /// The partition of `table` is made, or was not: what came to be held exclusively since
+    /// `before`, and what was held in expectation of it, is held for it alone.
+    pub(crate) fn partition_is_made(&self, before: BeforeNewPartition, level: u64, table: &str) {
+        let Some(owner) = self.current_statement_owner() else {
+            return;
+        };
+        let BeforeNewPartition {
+            exclusive,
+            mut for_partitions,
+        } = before;
+        let mut held = owner.held.lock();
+        for key in held.exclusive_keys() {
+            if !exclusive.contains(&key) {
+                for_partitions.push((key, ForPartition::Made));
+            }
+        }
+        held.for_partitions = for_partitions;
+        drop(held);
+        self.partition_was_expected(level, table);
+    }
+
+    /// The running statement has come to the rows of `table`: what it locked in expectation of
+    /// a new partition of it is held no longer than for one it made.
+    pub(crate) fn partition_was_expected(&self, level: u64, table: &str) {
+        let Some(owner) = self.current_statement_owner() else {
+            return;
+        };
+        let expected = ForPartition::Expected(TableKey::new(level, table.as_bytes()));
+        for (_, why) in &mut owner.held.lock().for_partitions {
+            if *why == expected {
+                *why = ForPartition::Made;
+            }
+        }
+    }
+
+    /// The running statement holds `tables` exclusively because it expects to make a partition
+    /// of `table`. What it expects to need for two of them it keeps to its end.
+    pub(crate) fn expect_partition<'t>(&self, level: u64, table: &str, tables: impl Iterator<Item = &'t str>) {
+        let Some(owner) = self.current_statement_owner() else {
+            return;
+        };
+        let expected = ForPartition::Expected(TableKey::new(level, table.as_bytes()));
+        let mut held = owner.held.lock();
+        for name in tables {
+            let key = TableKey::new(level, name.as_bytes());
+            if held.find(key) != Some(LockMode::Exclusive) {
+                continue;
+            }
+            let known = held
+                .for_partitions
+                .iter()
+                .find(|(known, _)| *known == key)
+                .map(|(_, why)| *why);
+            match known {
+                Some(why) if why == expected => {}
+                Some(_) => held.keep_exclusive(key),
+                None => held.for_partitions.push((key, expected)),
+            }
+        }
+    }
+
+    fn current_statement_owner(&self) -> Option<Arc<LockOwner>> {
+        CURRENT
+            .with(|current| current.borrow().clone())
+            .filter(|owner| owner.engine == self.engine && owner.kind == OwnerKind::Statement)
     }
 
     /// A guard holding nothing yet, for a caller that looks at each table as it gets
@@ -1631,6 +1853,33 @@ impl TableLocks {
     }
 }
 
+thread_local! {
+    /// The longest this thread waits for a lock ([`ShortWait`]).
+    static SHORT_WAIT: Cell<Option<Duration>> = const { Cell::new(None) };
+}
+
+/// Until this drops, this thread waits for a table's, row's or value's lock no longer
+/// than it says: for work that can be put off, on behalf of a statement that cannot.
+#[must_use]
+pub struct ShortWait(Option<Duration>);
+
+impl ShortWait {
+    pub(crate) fn at_most(limit: Duration) -> Self {
+        Self(SHORT_WAIT.with(|wait| wait.replace(Some(limit))))
+    }
+
+    /// Does this thread wait only a short time?
+    pub(crate) fn in_force() -> bool {
+        SHORT_WAIT.with(Cell::get).is_some()
+    }
+}
+
+impl Drop for ShortWait {
+    fn drop(&mut self) {
+        SHORT_WAIT.with(|wait| wait.set(self.0));
+    }
+}
+
 /// See [`TableLocks::separate_owner`].
 #[must_use]
 pub struct SeparateLockOwner {
@@ -1685,10 +1934,13 @@ impl StatementLockScope<'_> {
     pub(crate) fn lock_exclusive(&self, level: u64, table: &str, what: &str) -> Result<()> {
         let timeout = self.locks.timeout();
         CURRENT.with(|current| match current.borrow().as_ref() {
-            Some(owner) => self
-                .locks
-                .lock_exclusive(owner, level, table, what, timeout)
-                .map(|_| ()),
+            Some(owner) => {
+                let grant = self.locks.lock_exclusive(owner, level, table, what, timeout)?;
+                if matches!(grant, ExclusiveGrant::AlreadyHeld) {
+                    owner.held.lock().keep_exclusive(TableKey::new(level, table.as_bytes()));
+                }
+                Ok(())
+            }
             None => Ok(()),
         })
     }
@@ -1776,6 +2028,37 @@ impl ExclusiveTableLocks {
         }
     }
 
+    /// [`Self::take`] without waiting: `false`, and nothing taken, when somebody is in the way.
+    fn try_take(&mut self, level: u64, table: &str, what: &str) -> bool {
+        let locks = Arc::clone(&self.locks);
+        let grant = CURRENT.with(|current| match current.borrow().as_ref() {
+            Some(owner) => locks.try_lock_exclusive(owner, level, table, what),
+            None => Some(ExclusiveGrant::AlreadyHeld),
+        });
+        if let Some(ExclusiveGrant::Granted(key)) = grant {
+            self.taken.push(key);
+        }
+        grant.is_some()
+    }
+
+    /// Let go of all this guard took, before anything was changed under it.
+    fn give_back(&mut self) {
+        let owner = CURRENT.with(|current| current.borrow().clone());
+        if let Some(owner) = owner {
+            for key in self.taken.drain(..).rev() {
+                self.locks.give_back(&owner, key);
+            }
+        }
+    }
+
+    /// What this guard took stays locked after it drops, until the statement's scope or
+    /// transaction ends. Nothing changes for a guard that is itself the scope.
+    pub(crate) fn leave_to_the_statement(&mut self) {
+        if self.entered.is_none() {
+            self.taken.clear();
+        }
+    }
+
     /// Whether this guard took anything: `false`, the statement already held it all.
     #[cfg(test)]
     pub(crate) fn took_any(&self) -> bool {
@@ -1815,6 +2098,42 @@ impl Drop for ExclusiveTableLocks {
             if let Some(barrier) = DEFERRED_BARRIER.with(Cell::take) {
                 super::wal::WriteAheadLog::wait_replicated_sequence(Some(barrier));
             }
+        }
+    }
+}
+
+/// What a statement held before it made a partition ([`TableLocks::before_new_partition`]).
+pub struct BeforeNewPartition {
+    exclusive: Vec<TableKey>,
+    for_partitions: Vec<(TableKey, ForPartition)>,
+}
+
+/// See [`TableLocks::shared_afterwards`].
+#[must_use]
+pub struct SharedAfterwards<'a> {
+    locks: &'a TableLocks,
+    owner: Arc<LockOwner>,
+}
+
+impl Drop for SharedAfterwards<'_> {
+    fn drop(&mut self) {
+        let made: Vec<TableKey> = {
+            let mut held = self.owner.held.lock();
+            held.gives_back = false;
+            let made: Vec<TableKey> = held
+                .for_partitions
+                .iter()
+                .filter(|(_, why)| *why == ForPartition::Made)
+                .map(|(key, _)| *key)
+                .collect();
+            held.for_partitions.retain(|(_, why)| *why != ForPartition::Made);
+            for key in &made {
+                held.keep_shared(*key);
+            }
+            made
+        };
+        for key in made {
+            self.locks.unlock_exclusive(&self.owner, key);
         }
     }
 }
@@ -2726,6 +3045,60 @@ mod tests {
         drop(outer);
         assert_eq!(generation.load(Ordering::Acquire), 2, "one per table");
         assert!(!locks.has_exclusive_holder(MAIN_LEVEL, "a"));
+    }
+
+    #[test]
+    fn only_what_a_new_partition_needed_goes_back_to_shared() {
+        let locks = locks(20);
+        let scope = locks.statement_scope();
+        scope.lock_shared(MAIN_LEVEL, "p").unwrap();
+        let make = |table: &str, tables: &[&str]| {
+            let before = locks.before_new_partition().expect("a statement");
+            locks
+                .exclusive_together(MAIN_LEVEL, tables, "a new partition", locks.timeout())
+                .unwrap()
+                .leave_to_the_statement();
+            locks.partition_is_made(before, MAIN_LEVEL, table);
+        };
+        let exclusive = |table: &str| locks.has_exclusive_holder(MAIN_LEVEL, table);
+
+        // Another table is expected to need one, and its rows do not come yet.
+        locks
+            .exclusive_together(MAIN_LEVEL, &["q", "both"], "a new partition", locks.timeout())
+            .unwrap()
+            .leave_to_the_statement();
+        locks.expect_partition(MAIN_LEVEL, "q", ["q", "both"].into_iter());
+        locks.expect_partition(MAIN_LEVEL, "other", std::iter::once("both"));
+
+        let outer = locks.shared_afterwards().expect("the first");
+        make("p", &["p", "p_1", "accounts"]);
+        // A trigger: a statement with a partition of its own, a TRUNCATE and a cascade over a
+        // table that the partition needed too.
+        assert!(locks.shared_afterwards().is_none(), "inside another one");
+        scope.lock_exclusive(MAIN_LEVEL, "log", "TRUNCATE").unwrap();
+        scope.lock_exclusive(MAIN_LEVEL, "accounts", "FK ON DELETE").unwrap();
+        make("p", &["p", "p_2", "accounts"]);
+        assert!(exclusive("p") && exclusive("p_1"));
+        drop(outer);
+        for (table, still) in [
+            ("p", false),
+            ("p_1", false),
+            ("p_2", false),
+            ("log", true),
+            ("accounts", true),
+            ("q", true),
+            ("both", true),
+        ] {
+            assert_eq!(exclusive(table), still, "{table}");
+        }
+
+        // Now its rows come, and the partition was there after all.
+        let outer = locks.shared_afterwards().expect("the first has ended");
+        locks.partition_was_expected(MAIN_LEVEL, "q");
+        drop(outer);
+        assert!(!exclusive("q") && exclusive("both"));
+        drop(scope);
+        assert!(!exclusive("both") && !exclusive("log"));
     }
 
     #[test]

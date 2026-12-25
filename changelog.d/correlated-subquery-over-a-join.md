@@ -1,0 +1,2 @@
+### Fixed
+- A condition over a join whose scalar subquery names the other side of the join no longer loses rows without an error. `SELECT … FROM a JOIN b ON a.id = b.id WHERE b.x = (SELECT max(c.x) FROM c WHERE c.k = a.k)` was tested on `b` before the join, where the subquery found no `a.k`: it was read as NULL, or as a value of the whole table, and the rows went missing. In `WHERE` it now runs for each joined row. In `JOIN … ON` it is refused with `0A000`, as for the other join types. Test: `tests/self_correlated_subquery.rs`.

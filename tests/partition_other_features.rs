@@ -207,3 +207,231 @@ fn only_reads_the_rows_a_converted_table_still_holds_itself() {
     assert!(ints(&db, "SELECT id FROM ONLY old").is_empty());
     assert_eq!(ints(&db, "SELECT id FROM old ORDER BY id"), vec![1, 2, 11]);
 }
+
+/// Both ways a database is carried over: the binary dump and the SQL script.
+fn copies(db: &EmbeddedDatabase) -> Vec<(&'static str, EmbeddedDatabase)> {
+    let dir = tempfile::tempdir().unwrap();
+    let (file, script) = (dir.path().join("all.dump"), dir.path().join("all.sql"));
+    db.dump_full(&file).unwrap();
+    let mut from_file = EmbeddedDatabase::new_in_memory().unwrap();
+    from_file.restore_from_dump(&file).unwrap();
+    db.dump_sql(&script).unwrap();
+    let from_script = EmbeddedDatabase::new_in_memory().unwrap();
+    let text = std::fs::read_to_string(&script).unwrap();
+    from_script
+        .execute_sql_script(&text)
+        .unwrap_or_else(|e| panic!("{e}\n{text}"));
+    vec![("binary dump", from_file), ("SQL dump", from_script)]
+}
+
+#[test]
+fn a_dump_keeps_how_rows_find_their_partition() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    for sql in [
+        // By an expression.
+        "CREATE TABLE names (id INT, name TEXT) PARTITION BY LIST (lower(name))",
+        "CREATE TABLE names_a PARTITION OF names FOR VALUES IN ('ann', 'abe')",
+        "CREATE TABLE names_rest PARTITION OF names DEFAULT",
+        "INSERT INTO names VALUES (1, 'Ann'), (2, 'BOB'), (3, 'ABE')",
+        // Partitions that make themselves.
+        "CREATE TABLE tenants (id INT, tenant TEXT) PARTITION BY LIST (tenant) AUTOMATIC",
+        "INSERT INTO tenants VALUES (1, 'x'), (2, 'y'), (3, 'x')",
+        "CREATE TABLE days (id INT, day DATE NOT NULL) PARTITION BY RANGE (day) INTERVAL ('1 month')",
+        "INSERT INTO days VALUES (1, '2026-01-15'), (2, '2026-03-01')",
+        // With the hash functions of PostgreSQL, and with those of this database.
+        "SET partition_hash_mode = 'postgres'",
+        "CREATE TABLE pg_hash (id INT, v TEXT) PARTITION BY HASH (id)",
+        "CREATE TABLE pg_hash_0 PARTITION OF pg_hash FOR VALUES WITH (MODULUS 2, REMAINDER 0)",
+        "CREATE TABLE pg_hash_1 PARTITION OF pg_hash FOR VALUES WITH (MODULUS 2, REMAINDER 1)",
+        "RESET partition_hash_mode",
+        "CREATE TABLE own_hash (id INT, v TEXT) PARTITION BY HASH (id)",
+        "CREATE TABLE own_hash_0 PARTITION OF own_hash FOR VALUES WITH (MODULUS 2, REMAINDER 0)",
+        "CREATE TABLE own_hash_1 PARTITION OF own_hash FOR VALUES WITH (MODULUS 2, REMAINDER 1)",
+        "INSERT INTO pg_hash SELECT i, 'x' FROM generate_series(1, 40) AS i",
+        "INSERT INTO own_hash SELECT i, 'x' FROM generate_series(1, 40) AS i",
+    ] {
+        db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let halves = |db: &EmbeddedDatabase, table: &str| {
+        let half = |n: u32| ints(db, &format!("SELECT id FROM {table}_{n} ORDER BY id"));
+        (half(0), half(1))
+    };
+    assert_ne!(
+        halves(&db, "pg_hash"),
+        halves(&db, "own_hash"),
+        "the two hash modes agree on 40 keys"
+    );
+    for (how, copy) in copies(&db) {
+        copy.execute("INSERT INTO names VALUES (4, 'ANN'), (5, 'Zoe')").unwrap();
+        assert_eq!(
+            ints(&copy, "SELECT id FROM names_a ORDER BY id"),
+            vec![1, 3, 4],
+            "{how}"
+        );
+        assert_eq!(
+            ints(&copy, "SELECT id FROM names WHERE lower(name) = 'ann' ORDER BY id"),
+            vec![1, 4],
+            "{how}"
+        );
+        copy.execute("INSERT INTO tenants VALUES (4, 'brand new'), (5, 'y')")
+            .unwrap();
+        assert_eq!(
+            ints(&copy, "SELECT id FROM tenants WHERE tenant = 'y' ORDER BY id"),
+            vec![2, 5],
+            "{how}"
+        );
+        copy.execute("INSERT INTO days VALUES (3, '2026-01-31'), (4, '2027-12-31')")
+            .unwrap();
+        assert_eq!(
+            ints(&copy, "SELECT id FROM days WHERE day < '2026-02-01' ORDER BY id"),
+            vec![1, 3],
+            "{how}"
+        );
+        for table in ["pg_hash", "own_hash"] {
+            assert_eq!(halves(&copy, table), halves(&db, table), "{how}");
+            copy.execute(&format!(
+                "INSERT INTO {table} SELECT i, 'y' FROM generate_series(1, 40) AS i"
+            ))
+            .unwrap();
+            for id in 1..=40 {
+                let found = ints(&copy, &format!("SELECT count(*) FROM {table} WHERE id = {id}"));
+                assert_eq!(found, vec![2], "{how}: {table} id {id}");
+            }
+        }
+        // The partitions a dump brings are the ones the next dump takes.
+        for (again, third) in copies(&copy) {
+            let count = |db: &EmbeddedDatabase, sql: &str| ints(db, sql);
+            for sql in [
+                "SELECT count(*) FROM days",
+                "SELECT count(*) FROM own_hash_1",
+                "SELECT count(*) FROM names_a",
+            ] {
+                assert_eq!(count(&third, sql), count(&copy, sql), "{how}, then {again}: {sql}");
+            }
+        }
+    }
+}
+
+/// The rows of a query as text, one string per row.
+fn rows(db: &EmbeddedDatabase, sql: &str) -> Vec<String> {
+    let found = db.query(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let text = |value: &Value| match value {
+        Value::String(text) => text.clone(),
+        other => other.to_string(),
+    };
+    found
+        .iter()
+        .map(|row| row.values.iter().map(text).collect::<Vec<_>>().join("|"))
+        .collect()
+}
+
+/// `m` is partitioned, `p` is not; all else is the same. Each step is a statement on both,
+/// or one that only a partitioned table has (`None` for `p`).
+fn a_long_life(db: &EmbeddedDatabase) -> Vec<u64> {
+    let both = |sql: &str| {
+        for table in ["m", "p"] {
+            let sql = sql.replace('@', table);
+            db.execute(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+    };
+    let only_m = |sql: &str| {
+        db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    };
+    let mut times = Vec::new();
+    let mut now = || times.push(db.storage.snapshot_manager().current_scn() - 1);
+    only_m("CREATE TABLE m (id INT NOT NULL, a TEXT, b INT) PARTITION BY RANGE (id)");
+    only_m("CREATE TABLE p (id INT NOT NULL, a TEXT, b INT)");
+    only_m("CREATE TABLE m_1 PARTITION OF m FOR VALUES FROM (0) TO (10)");
+    both("INSERT INTO @ VALUES (1, 'one', 10), (2, 'two', 20)");
+    now();
+    only_m("CREATE TABLE m_2 PARTITION OF m FOR VALUES FROM (10) TO (20)");
+    both("INSERT INTO @ VALUES (11, 'eleven', 110)");
+    now();
+    both("ALTER TABLE @ ADD COLUMN c INT DEFAULT 7");
+    now();
+    both("UPDATE @ SET c = 8, b = b + 1 WHERE id = 2");
+    now();
+    both("ALTER TABLE @ DROP COLUMN a");
+    now();
+    both("INSERT INTO @ VALUES (3, 30, 9), (12, 120, 9)");
+    both("UPDATE @ SET b = 0 WHERE id = 1");
+    now();
+    db.execute("BEGIN").unwrap();
+    both("ALTER TABLE @ DROP COLUMN b");
+    both("ALTER TABLE @ ADD COLUMN d TEXT DEFAULT 'new'");
+    db.execute("COMMIT").unwrap();
+    now();
+    both("ALTER TABLE @ RENAME COLUMN c TO cc");
+    both("DELETE FROM @ WHERE id IN (2, 12)");
+    now();
+    times
+}
+
+#[test]
+fn the_past_of_a_partitioned_table_is_that_of_a_plain_one() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    let times = a_long_life(&db);
+    let mut seen = Vec::new();
+    for at in &times {
+        let then = |table: &str| rows(&db, &format!("SELECT * FROM {table} AS OF SCN {at} ORDER BY id"));
+        assert_eq!(then("m"), then("p"), "at {at} of {times:?}");
+        seen.push(then("p"));
+        let one = |table: &str| rows(&db, &format!("SELECT id FROM {table} AS OF SCN {at} WHERE id = 11"));
+        assert_eq!(one("m"), one("p"), "id 11 at {at}");
+    }
+    assert_eq!(seen[0], vec!["1|one|10", "2|two|20"]);
+    assert_eq!(seen[3], vec!["1|one|10|7", "2|two|21|8", "11|eleven|110|7"]);
+    assert_eq!(seen[5], vec!["1|0|7", "2|21|8", "3|30|9", "11|110|7", "12|120|9"]);
+    assert_eq!(seen[7], vec!["1|7|new", "3|9|new", "11|7|new"]);
+    // Before its first partition the table held nothing.
+    let first = (1..times[0])
+        .find(|at| {
+            db.query(&format!("SELECT * FROM m AS OF SCN {at}"), &[])
+                .is_ok_and(|rows| rows.is_empty())
+        })
+        .expect("a time at which the table had no partition");
+    assert_eq!(
+        rows(&db, &format!("SELECT id, a, b FROM m AS OF SCN {first} WHERE id = 1")).len(),
+        0
+    );
+}
+
+#[test]
+fn a_branch_keeps_the_columns_it_was_made_with() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    for (table, clause) in [("m", " PARTITION BY RANGE (id)"), ("p", "")] {
+        db.execute(&format!(
+            "CREATE TABLE {table} (id INT NOT NULL, a TEXT, b INT, c INT){clause}"
+        ))
+        .unwrap();
+    }
+    db.execute("CREATE TABLE m_1 PARTITION OF m FOR VALUES FROM (0) TO (10)")
+        .unwrap();
+    db.execute("CREATE TABLE m_2 PARTITION OF m DEFAULT").unwrap();
+    let both = |sql: &str| {
+        for table in ["m", "p"] {
+            let sql = sql.replace('@', table);
+            db.execute(&sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+    };
+    let same = |what: &str| {
+        let [m, p] = ["m", "p"].map(|table| rows(&db, &format!("SELECT * FROM {table} ORDER BY id")));
+        assert_eq!(m, p, "{what}");
+        p
+    };
+    both("INSERT INTO @ VALUES (1, 'one', 10, 100), (11, 'eleven', 110, 1100)");
+    db.execute("CREATE BRANCH before_drop").unwrap();
+    both("ALTER TABLE @ DROP COLUMN a");
+    db.execute("CREATE BRANCH after_drop").unwrap();
+    both("INSERT INTO @ VALUES (2, 20, 200)");
+    both("ALTER TABLE @ DROP COLUMN b");
+    assert_eq!(same("main"), vec!["1|100", "2|200", "11|1100"]);
+    db.execute("USE BRANCH after_drop").unwrap();
+    assert_eq!(same("after_drop"), vec!["1|10|100", "11|110|1100"]);
+    both("UPDATE @ SET b = b + 1");
+    assert_eq!(same("after_drop, changed"), vec!["1|11|100", "11|111|1100"]);
+    db.execute("USE BRANCH before_drop").unwrap();
+    assert_eq!(same("before_drop"), vec!["1|one|10|100", "11|eleven|110|1100"]);
+    db.execute("USE BRANCH main").unwrap();
+    assert_eq!(same("main again"), vec!["1|100", "2|200", "11|1100"]);
+}

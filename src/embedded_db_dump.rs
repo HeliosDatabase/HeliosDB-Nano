@@ -1,5 +1,6 @@
 //! Implementation of dump/restore traits for EmbeddedDatabase
 
+use crate::storage::dump::partition_links::{LinkEnds, LINKS_RECORD};
 use crate::storage::dump::{
     DatabaseInterface, DatabaseRestoreInterface, DumpSnapshot, IndexDump, IndexMetadata, RestoreValidation,
     SchemaObjects, SequenceDump, ViewDump,
@@ -190,9 +191,11 @@ impl EmbeddedDatabase {
             return Ok(None);
         };
 
-        let parent_rows = self
-            .storage
-            .scan_table_with_schema(&fk.references_table, &parent_schema)?;
+        let mut parent_rows = Vec::new();
+        for holder in crate::sql::partition_plan::tables_with_rows_of(&self.storage, &fk.references_table)? {
+            let columns = self.storage.catalog().get_table_schema(&holder)?;
+            parent_rows.extend(self.storage.scan_table_with_schema(&holder, &columns)?);
+        }
         let mut keys: std::collections::HashSet<Vec<u8>> = std::collections::HashSet::with_capacity(parent_rows.len());
         for row in &parent_rows {
             let mut values: Vec<Value> = Vec::with_capacity(positions.len());
@@ -251,6 +254,15 @@ impl DatabaseInterface for EmbeddedDatabase {
     fn scan_table_at_dump_snapshot(&self, table: &str, snapshot: Option<&DumpSnapshot>) -> Result<Vec<Tuple>> {
         let rows = match snapshot {
             None => self.storage.scan_table(table)?,
+            // On a standby the transaction has the snapshot, not the timestamp.
+            Some(snapshot) if self.storage.is_physical_standby() => {
+                let view = snapshot
+                    .hold()
+                    .downcast_ref::<crate::storage::Transaction>()
+                    .and_then(crate::storage::Transaction::store_view)
+                    .ok_or_else(|| Error::storage("the dump has no snapshot of this standby"))?;
+                self.storage.scan_table_in_view(table, &view)?
+            }
             Some(snapshot) => {
                 // A table no commit touched after the snapshot reads its current rows
                 // (the same gate in-transaction readers use); re-checked after the scan.
@@ -373,6 +385,133 @@ impl DatabaseInterface for EmbeddedDatabase {
             });
         }
         Ok(out)
+    }
+
+    fn get_partition_records(&self) -> Result<Vec<crate::storage::dump::PartitionRecordsDump>> {
+        use crate::storage::partition_catalog as partitions;
+        let ends = LinkEnds::read(&self.storage, &self.trigger_registry)?;
+        let mut out = Vec::new();
+        for table in self.storage.catalog().list_tables()? {
+            let mut records = match partitions::key_record(&self.storage, &table)? {
+                Some(_) => partitions::dumped_records(&self.storage, &table)?,
+                None => Vec::new(),
+            };
+            // Also when it has none: a restore looks for them only if the dump does not say.
+            if partitions::parent_of(&self.storage, &table)?.is_some() {
+                records.push(ends.of(&table)?.to_record()?);
+            }
+            if !records.is_empty() {
+                out.push(crate::storage::dump::PartitionRecordsDump { table, records });
+            }
+        }
+        Ok(out)
+    }
+
+    fn get_partition_links(&self) -> Result<Vec<crate::storage::dump::PartitionLinksDump>> {
+        let ends = LinkEnds::read(&self.storage, &self.trigger_registry)?;
+        let mut out = Vec::new();
+        for table in self.storage.catalog().list_tables()? {
+            if crate::storage::partition_catalog::parent_of(&self.storage, &table)?.is_some() {
+                out.push(ends.of(&table)?);
+            }
+        }
+        Ok(out)
+    }
+
+    fn get_rule_statements(&self) -> Result<Vec<(String, Vec<String>)>> {
+        use crate::storage::dump::sql_text::{quote_ident, quote_table_name};
+        let mut out: Vec<(String, Vec<String>)> = Vec::new();
+        for rule in self.storage.catalog().list_all_rules()? {
+            // A dropped view leaves its rules behind.
+            if !self.storage.catalog().table_exists(&rule.table_name)?
+                && !self.storage.view_catalog().view_exists(&rule.table_name)?
+            {
+                continue;
+            }
+            let (name, table) = (quote_ident(&rule.name), quote_table_name(&rule.table_name));
+            let condition = rule.where_sql.map(|w| format!(" WHERE {w}")).unwrap_or_default();
+            let action = match rule.actions_sql.as_slice() {
+                [] => "NOTHING".to_string(),
+                [action] => action.clone(),
+                several => format!("({})", several.join("; ")),
+            };
+            let mut statements = vec![format!(
+                "CREATE RULE {name} AS ON {} TO {table}{condition} DO {} {action}",
+                rule.event,
+                if rule.instead { "INSTEAD" } else { "ALSO" }
+            )];
+            let state = match rule.enabled {
+                'D' => Some("DISABLE"),
+                'R' => Some("ENABLE REPLICA"),
+                'A' => Some("ENABLE ALWAYS"),
+                _ => None,
+            };
+            statements.extend(state.map(|state| format!("ALTER TABLE {table} {state} RULE {name}")));
+            out.push((rule.table_name, statements));
+        }
+        Ok(out)
+    }
+
+    fn get_access_lines(&self) -> Result<Vec<(Option<String>, String)>> {
+        use crate::privileges::{access::BOOTSTRAP_SUPERUSER, catalog as grants};
+        let catalog = self.storage.catalog();
+        let mut out = Vec::new();
+        for role in catalog.list_roles()? {
+            out.push((
+                None,
+                format!("role {}, which must exist if a policy or a view names it", role.name),
+            ));
+        }
+        for acl in catalog.list_acls()? {
+            let privileges = |suffix: &str| {
+                let each: Vec<String> = acl.privileges.iter().map(|(p, _)| format!("{p}{suffix}")).collect();
+                each.join(", ")
+            };
+            let to = if acl.privileges.iter().any(|(_, grantable)| *grantable) {
+                format!("{} WITH GRANT OPTION", acl.grantee)
+            } else {
+                acl.grantee.clone()
+            };
+            let (kind, object) = acl
+                .object_name
+                .split_once(grants::SEP)
+                .unwrap_or((acl.object_type.as_str(), acl.object_name.as_str()));
+            let (table, line) = match acl.object_type.as_str() {
+                grants::OWNER if acl.grantee == BOOTSTRAP_SUPERUSER => continue,
+                grants::OWNER => (
+                    (kind == grants::TABLE).then_some(object),
+                    format!("ALTER {} {object} OWNER TO {}", kind.to_uppercase(), acl.grantee),
+                ),
+                // Of a column the name is `(table, column)`.
+                grants::COLUMN => (
+                    Some(kind),
+                    format!("GRANT {} ON {kind} TO {to}", privileges(&format!(" ({object})"))),
+                ),
+                grants::MEMBER => (None, format!("GRANT {object} TO {}", acl.grantee)),
+                grants::NODEFAULT => (
+                    None,
+                    format!(
+                        "REVOKE {} ON {} {object} FROM PUBLIC",
+                        privileges(""),
+                        kind.to_uppercase()
+                    ),
+                ),
+                kind => (
+                    (kind == grants::TABLE).then_some(object),
+                    format!("GRANT {} ON {} {object} TO {to}", privileges(""), kind.to_uppercase()),
+                ),
+            };
+            out.push((table.map(str::to_string), line));
+        }
+        Ok(out)
+    }
+
+    fn get_partition_declaration(
+        &self,
+        table: &str,
+        postgres: bool,
+    ) -> Result<Option<crate::storage::partition_catalog::PartitionDeclaration>> {
+        crate::storage::partition_catalog::declaration(&self.storage, table, postgres)
     }
 
     fn get_shard_tables(&self) -> Result<Vec<crate::storage::dump::ShardTableDump>> {
@@ -533,6 +672,7 @@ impl DatabaseInterface for EmbeddedDatabase {
             b"meta:acl:".as_slice(),
             b"meta:relowner:".as_slice(),
             b"meta:viewsec:".as_slice(),
+            b"meta:rule:".as_slice(),
         ] {
             scan_logical_prefix(prefix, &mut out.post_schema_records)?;
         }
@@ -680,6 +820,25 @@ pub fn user_index_and_view_dumps(
             Some(predicate) => format!("{}) WHERE ({}", text.key, predicate),
             None => text.key.clone(),
         };
+        // The key by which a PARTITION BY REFERENCE table refers to this one: no statement
+        // makes it, the CREATE TABLE of that table does.
+        if text.unique {
+            if let Some(table) = crate::storage::partition_catalog::partitioned_table(storage, &definition.table_name)?
+            {
+                let shape =
+                    crate::storage::index_form::IndexShape::of(&definition.column_name, tag, &definition.options);
+                if table.key_came_with_a_reference(&shape.parts) {
+                    if !table.referenced {
+                        not_carried.push(format!(
+                            "index {name} on {}: a unique key without the partition key, left by a table PARTITION BY \
+                             REFERENCE that is gone",
+                            definition.table_name
+                        ));
+                    }
+                    continue;
+                }
+            }
+        }
         if tag == Some("expression") {
             indexes.push(IndexDump {
                 table: definition.table_name.clone(),
@@ -915,6 +1074,8 @@ impl DatabaseRestoreInterface for EmbeddedDatabase {
         if constraints.foreign_keys.is_empty() && constraints.check_constraints.is_empty() {
             return Ok(());
         }
+        // The bound of a partition is a check that looks its table up.
+        let _engine = crate::sql::sequences::EngineScope::enter(&self.storage);
 
         let rows = self.storage.scan_table_with_schema(table, &schema)?;
         let mut problems: Vec<String> = Vec::new();
@@ -1049,6 +1210,11 @@ impl DatabaseRestoreInterface for EmbeddedDatabase {
         }
 
         for check in &constraints.check_constraints {
+            // Which partition a row is in is no matter of a statement here, and that check
+            // is one of statements. The dump has each row under the partition it was in.
+            if check.name == crate::sql::partition::BOUND_CONSTRAINT_NAME {
+                continue;
+            }
             // FIX: compile ONCE per constraint — `compile_check_constraints` is
             // the same helper the bulk COPY path uses (one parse, one
             // `Evaluator::bind`, one `Arc<Schema>`), where the per-row
@@ -1190,6 +1356,8 @@ impl DatabaseRestoreInterface for EmbeddedDatabase {
                     "RANGE" => PartitionStrategy::Range,
                     "LIST" => PartitionStrategy::List,
                     "HASH" => PartitionStrategy::Hash,
+                    // Their records follow (`restore_partition_records`).
+                    "VECTOR" | "REFERENCE" => continue,
                     other => {
                         return Err(Error::storage(format!(
                             "the dump names partition strategy \"{other}\" for \"{}\", which this build does not know",
@@ -1206,6 +1374,9 @@ impl DatabaseRestoreInterface for EmbeddedDatabase {
                     unrouted_rows: partition.unrouted_rows,
                     hash_mode: crate::sql::partition::PartitionHashMode::HeliosV1,
                     auto_spec: None,
+                    vector_spec: None,
+                    vector_subpartition: None,
+                    reference_spec: None,
                 };
                 records::stage_key_record(&partition.table, &record, &mut ddl)?;
             }
@@ -1225,6 +1396,63 @@ impl DatabaseRestoreInterface for EmbeddedDatabase {
             ddl.commit()?.wait_replicated();
         }
         records::forget(&self.storage);
+        self.invalidate_plan_cache();
+        Ok(())
+    }
+
+    fn restore_partition_records(&mut self, tables: &[crate::storage::dump::PartitionRecordsDump]) -> Result<()> {
+        use crate::storage::partition_catalog as records;
+        let exists = |table: &str| self.storage.catalog().table_exists(table).unwrap_or(false);
+        let tables: Vec<_> = tables.iter().filter(|t| exists(&t.table)).collect();
+        let mut ddl = crate::storage::DdlBatch::new(&self.storage);
+        for table in &tables {
+            for (kind, value) in table.records.iter().filter(|(kind, _)| kind != LINKS_RECORD) {
+                records::stage_dumped_record(&table.table, kind, value, &mut ddl)?;
+            }
+        }
+        ddl.commit()?.wait_replicated();
+        records::forget(&self.storage);
+        self.invalidate_plan_cache();
+        for table in &tables {
+            let Some(restored) = records::partitioned_table(&self.storage, &table.table)? else {
+                continue;
+            };
+            // What its CREATE TABLE did to the table it refers to.
+            if let Some(spec) = &restored.reference_spec {
+                let mut ddl = crate::storage::DdlBatch::new(&self.storage);
+                records::stage_reference_child(&spec.parent_table, &table.table, &mut ddl)?;
+                ddl.commit()?.wait_replicated();
+                self.reference_key_of_parent(spec, None)?;
+            }
+            // The rows are as old as the dump's snapshot, the centroids may be a little newer.
+            self.vector_settle_restored(&table.table)?;
+        }
+        Ok(())
+    }
+
+    fn restore_partition_links(
+        &mut self,
+        partitions: &[crate::storage::dump::PartitionDump],
+        records: &[crate::storage::dump::PartitionRecordsDump],
+    ) -> Result<()> {
+        use crate::storage::dump::PartitionLinksDump;
+        let ends = LinkEnds::read(&self.storage, &self.trigger_registry)?;
+        let mut ddl = crate::storage::DdlBatch::new(&self.storage);
+        // Also of a partition whose table is not here: it may have links of an earlier one.
+        for partition in partitions.iter().filter(|p| p.parent.is_some()) {
+            let table = &partition.table;
+            let dumped = records
+                .iter()
+                .find(|r| r.table == *table)
+                .and_then(|r| r.records.iter().find(|(kind, _)| kind == LINKS_RECORD));
+            let links = match dumped {
+                Some((_, value)) => ends.that_hold(PartitionLinksDump::from_record(value, table)?)?,
+                None => ends.by_definition(table)?,
+            };
+            ends.stage(&links, &mut ddl)?;
+        }
+        ddl.commit()?.wait_replicated();
+        crate::storage::partition_catalog::forget(&self.storage);
         self.invalidate_plan_cache();
         Ok(())
     }
@@ -1358,6 +1586,13 @@ impl DatabaseRestoreInterface for EmbeddedDatabase {
 
         for (k, v) in &objects.post_schema_records {
             self.storage.put(k, v)?;
+        }
+        if objects
+            .post_schema_records
+            .iter()
+            .any(|(k, _)| k.starts_with(b"meta:rule:"))
+        {
+            self.storage.refresh_inherits_and_rules_flags();
         }
 
         if let Some(toml_str) = &objects.alter_system_toml {

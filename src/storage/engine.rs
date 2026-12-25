@@ -17,6 +17,7 @@ use super::parallel_filter::{ParallelFilterConfig, ParallelFilterEngine};
 use super::predicate_pushdown::{AnalyzedPredicate, PredicatePushdownManager, PushdownConfig};
 use super::simd_filter::{FilterOp, FilterPredicate};
 use super::speculative_filter::{SpeculativeConfig, SpeculativeFilterManager};
+use super::store_view::StoreView;
 use super::typed_batch::TypedValues;
 use super::typed_kernels::{self as tk, CompiledPredicate};
 use super::wal::{WalOperation, WalSyncMode, WriteAheadLog};
@@ -3141,6 +3142,18 @@ struct LandingRow {
     new: Option<Tuple>,
 }
 
+/// The rows a merge lands on one table of main.
+struct Landing {
+    table: String,
+    schema: crate::Schema,
+    rows: Vec<LandingRow>,
+    /// The highest row id the merge brings to the table.
+    highest_row_id: u64,
+}
+
+/// How many rows a merge moves back to their vector cluster in one commit.
+const STRAYED_ROWS_PER_COMMIT: usize = 256;
+
 /// `(a, b)=(1, 2)`: a key in a merge's refusals.
 fn merge_key_text(schema: &crate::Schema, columns: &[String], row: &Tuple) -> String {
     let values: Vec<String> = columns
@@ -4716,16 +4729,34 @@ impl StorageEngine {
         self.db_write(batch, self.memory_write_options.as_ref())
     }
 
+    /// Does this engine write the catalog's history itself (not a replay, nor a standby)?
+    fn writes_catalog_history(&self) -> bool {
+        self.is_time_travel_enabled()
+            && !self.is_replaying.load(Ordering::Acquire)
+            && !self.is_physical_standby()
+            && !self.physical_snapshot_mode()
+    }
+
+    /// Stage the `snapshot:` record of a group of DDL statements whose history is in
+    /// `batch` with the timestamp `ts`: `AS OF` finds the group's changes from then on.
+    /// Publish it once `batch` is written.
+    pub(crate) fn stage_ddl_group_snapshot(
+        &self,
+        batch: &mut WriteBatch,
+        ts: u64,
+    ) -> Result<Option<super::SnapshotMetadata>> {
+        if !self.writes_catalog_history() {
+            return Ok(None);
+        }
+        self.snapshot_manager.stage_snapshot_record(batch, ts, None).map(Some)
+    }
+
     fn stage_ddl_batch_catalog_history(
         &self,
         batch: &mut WriteBatch,
         explicit_ts: Option<u64>,
     ) -> Result<Option<super::SnapshotMetadata>> {
-        if !self.is_time_travel_enabled()
-            || self.is_replaying.load(Ordering::Acquire)
-            || self.is_physical_standby()
-            || self.physical_snapshot_mode()
-        {
+        if !self.writes_catalog_history() {
             return Ok(None);
         }
         struct TrackedCollector {
@@ -4863,9 +4894,18 @@ impl StorageEngine {
                 None => self.gate.write(&self.db, batch, options),
             },
         };
+        // A statement refused for what changed under it was not at fault: its client may
+        // run it again, and has to be told so.
+        let failed = |error: Error| {
+            if super::layout_epochs::is_layout_changed(&error) {
+                error
+            } else {
+                Error::storage(format!("Direct data batch write failed: {error}"))
+            }
+        };
         let wal = self.wal.as_ref().filter(|_| !self.is_replaying.load(Ordering::Acquire));
         let (Some(wal), Some(operation)) = (wal, operation) else {
-            write(batch, options).map_err(|e| Error::storage(format!("Direct data batch write failed: {e}")))?;
+            write(batch, options).map_err(failed)?;
             return Ok(None);
         };
         let wal = wal.read();
@@ -4874,7 +4914,7 @@ impl StorageEngine {
             if let Some(staged) = staged {
                 wal.abandon_staged(staged);
             }
-            return Err(Error::storage(format!("Direct data batch write failed: {error}")));
+            return Err(failed(error));
         }
         let barrier = wal.replication_barrier();
         if let Some(staged) = staged {
@@ -5681,6 +5721,9 @@ impl StorageEngine {
             if !writes {
                 sm.set_persistence(false);
             }
+            if matches!(mode, OpenMode::PhysicalStandby { .. }) {
+                sm.set_follows_a_primary();
+            }
             Arc::new(sm)
         };
 
@@ -5881,6 +5924,7 @@ impl StorageEngine {
         }
 
         let instance_id = NEXT_STORAGE_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
+        let layout_clock = Arc::clone(&timestamp);
         let table_locks = super::table_locks::TableLocks::new(
             instance_id,
             config.session.lock_timeout_ms,
@@ -5924,7 +5968,7 @@ impl StorageEngine {
             write_census: Arc::new(super::UncommittedWriteCensus::new()),
             table_locks,
             row_locks: Arc::new(super::row_locks::RowLocks::new()),
-            layout_epochs: Arc::new(super::layout_epochs::LayoutEpochs::new()),
+            layout_epochs: Arc::new(super::layout_epochs::LayoutEpochs::with_clock(layout_clock)),
             version_gc,
             version_gc_worker,
             branch_bg: super::branch_worker::BranchBgCoordinator::new(config.storage.branch_hwm_interval_secs),
@@ -6311,6 +6355,7 @@ impl StorageEngine {
         )?;
 
         let instance_id = NEXT_STORAGE_INSTANCE_ID.fetch_add(1, Ordering::Relaxed);
+        let layout_clock = Arc::clone(&timestamp);
         let table_locks = super::table_locks::TableLocks::new(
             instance_id,
             config.session.lock_timeout_ms,
@@ -6352,7 +6397,7 @@ impl StorageEngine {
             write_census: Arc::new(super::UncommittedWriteCensus::new()),
             table_locks,
             row_locks: Arc::new(super::row_locks::RowLocks::new()),
-            layout_epochs: Arc::new(super::layout_epochs::LayoutEpochs::new()),
+            layout_epochs: Arc::new(super::layout_epochs::LayoutEpochs::with_clock(layout_clock)),
             version_gc,
             version_gc_worker,
             branch_bg: super::branch_worker::BranchBgCoordinator::new(config.storage.branch_hwm_interval_secs),
@@ -8679,6 +8724,14 @@ impl StorageEngine {
     #[inline]
     pub fn mark_has_partitions(&self) {
         self.has_partitions.store(true, Ordering::Release);
+    }
+
+    /// Records may have arrived as bytes, from a primary: look whether a partition record
+    /// is among them.
+    pub(crate) fn look_for_partitions(&self) {
+        if !self.has_partitions() && Self::db_has_partition_records(&self.db) {
+            self.mark_has_partitions();
+        }
     }
 
     /// R4.3: build the version GC (recovers the persisted low watermark)
@@ -14224,6 +14277,120 @@ impl StorageEngine {
         Ok(tuples)
     }
 
+    /// Show `visit` main's committed rows of `table_name`, one at a time in the order
+    /// of their keys, until it answers `false`. `from`: start at this key instead of the
+    /// first row's (`visit` gets each row's), or, `after` it, at the next one. For work
+    /// on a table that must not hold all its rows.
+    pub(crate) fn visit_rows(
+        &self,
+        table_name: &str,
+        schema: &crate::Schema,
+        from: Option<&[u8]>,
+        after: bool,
+        visit: &mut dyn FnMut(&[u8], Tuple) -> Result<bool>,
+    ) -> Result<()> {
+        self.check_table_readable(table_name)?;
+        let prefix = format!("data:{table_name}:").into_bytes();
+        let mut options = ReadOptions::default();
+        options.set_total_order_seek(true);
+        let mut rows = self.db.raw_iterator_opt(options);
+        rows.seek(from.unwrap_or(&prefix));
+        while let (Some(key), Some(value)) = (rows.key(), rows.value()) {
+            if !key.starts_with(&prefix) {
+                break;
+            }
+            let wanted = !(after && from == Some(key));
+            if let Some(row_id) = Self::parse_row_id_after_prefix(key, prefix.len()).filter(|_| wanted) {
+                let stored = self.decode_stored_ref(key, value)?;
+                let row = self.decode_stored_row(table_name, schema, row_id, &stored)?;
+                if !visit(key, row)? {
+                    return Ok(());
+                }
+            }
+            rows.next();
+        }
+        rows.status()
+            .map_err(|e| Error::storage(format!("Iterator error: {e}")))
+    }
+
+    /// Show `visit` some of main's committed rows of `table_name`, which has about `rows`:
+    /// at most about `wanted`, and not many fewer, from all over the table.
+    pub(crate) fn visit_spread_rows(
+        &self,
+        table_name: &str,
+        schema: &crate::Schema,
+        rows: u64,
+        wanted: u64,
+        visit: &mut dyn FnMut(Tuple),
+    ) -> Result<()> {
+        // With fewer rows to each one wanted, reading past them costs no more than seeking.
+        const FEW_TO_PASS: u64 = 16;
+        self.check_table_readable(table_name)?;
+        let wanted = wanted.max(1);
+        let prefix = format!("data:{table_name}:").into_bytes();
+        let mut options = ReadOptions::default();
+        options.set_total_order_seek(true);
+        let mut at = self.db.raw_iterator_opt(options);
+        let decode = |key: &[u8], value: &[u8], row_id: u64| {
+            let stored = self.decode_stored_ref(key, value)?;
+            self.decode_stored_row(table_name, schema, row_id, &stored)
+        };
+        let id_of = |key: &[u8]| {
+            key.starts_with(&prefix)
+                .then(|| Self::parse_row_id_after_prefix(key, prefix.len()))
+                .flatten()
+        };
+        // Not in step with a pattern in the rows.
+        let scattered = |n: u64, below: u64| n.wrapping_mul(0x9e37_79b9_7f4a_7c15) % below.max(1);
+
+        if rows / wanted > FEW_TO_PASS {
+            at.seek(&prefix);
+            let first = at.key().and_then(id_of);
+            // A digit is below every byte of this.
+            at.seek_for_prev([prefix.as_slice(), b"~"].concat());
+            let last = at.key().and_then(id_of);
+            if let (Some(first), Some(last)) = (first, last) {
+                let step = (last.saturating_sub(first) / wanted).max(1);
+                let mut seen: HashSet<u64> = HashSet::new();
+                let mut found = Vec::new();
+                for draw in 0..wanted {
+                    let id = first
+                        .saturating_add(draw.saturating_mul(step))
+                        .saturating_add(scattered(draw, step));
+                    at.seek(StackDataKey::build(table_name, id).as_slice());
+                    if let (Some(key), Some(value)) = (at.key(), at.value()) {
+                        if let Some(row_id) = id_of(key).filter(|row_id| seen.insert(*row_id)) {
+                            found.push(decode(key, value, row_id)?);
+                        }
+                    }
+                }
+                // Few of them when most numbers lie in one part of the range: then not
+                // even roughly from everywhere.
+                if (found.len() as u64).saturating_mul(2) >= wanted {
+                    found.into_iter().for_each(visit);
+                    return Ok(());
+                }
+            }
+        }
+
+        let every = rows.div_ceil(wanted).max(1);
+        let mut n = 0_u64;
+        at.seek(&prefix);
+        while let (Some(key), Some(value)) = (at.key(), at.value()) {
+            if !key.starts_with(&prefix) {
+                break;
+            }
+            if let Some(row_id) = id_of(key) {
+                if n % every == scattered(n / every, every) {
+                    visit(decode(key, value, row_id)?);
+                }
+                n = n.saturating_add(1);
+            }
+            at.next();
+        }
+        at.status().map_err(|e| Error::storage(format!("Iterator error: {e}")))
+    }
+
     /// Count rows in a table without deserializing tuples (fast COUNT(*) path).
     /// Only counts key prefixes matching `data:{table_name}:` — no deserialization.
     pub fn count_table_rows(&self, table_name: &str) -> Result<usize> {
@@ -17941,13 +18108,14 @@ impl StorageEngine {
                 }
                 self.register_merge_intent_exclusion(&intent)?;
                 // Spec R5.1: taken again, and everything validated again under it.
-                let dependencies = self.merge_fk_dependency_tables(
+                let mut dependencies = self.merge_fk_dependency_tables(
                     source_id,
                     &target_chain,
                     &intent.steps,
                     &intent.tables,
                     fk_policy,
                 )?;
+                self.add_partitions_of_strayed_rows(&ends, &intent.tables_left(), &mut dependencies)?;
                 let inherited = self.merge_fk_inherited_tables(&target_chain, &dependencies)?;
                 self.lock_merge_tables(&ends, &merge_owner, &mut merge_locks, &dependencies, &inherited)?;
                 // B3 second fix pass: the window from the first run to this one
@@ -17956,6 +18124,7 @@ impl StorageEngine {
                 // A table whose rows landed is done with: its rows are main's now,
                 // and main may have changed them since.
                 let left = intent.tables_left();
+                self.bring_strayed_rows_home(&ends, &left)?;
                 self.refuse_merged_tables_too_large(&ends, &left)?;
                 self.validate_merge_keys(&ends, &intent.steps, &left)?;
                 self.validate_merge_fks(&ends, &intent.steps, &intent.tables, &left, fk_policy)?;
@@ -18156,8 +18325,9 @@ impl StorageEngine {
         let mut held_on_main: HashSet<String> = HashSet::new();
         for attempt in 0..4 {
             let plan = self.plan_branch_merge(ends)?;
-            let dependencies =
+            let mut dependencies =
                 self.merge_fk_dependency_tables(ends.source_id, ends.target_chain, &plan.steps, &plan.tables, policy)?;
+            self.add_partitions_of_strayed_rows(ends, &plan.tables, &mut dependencies)?;
             let inherited = self.merge_fk_inherited_tables(ends.target_chain, &dependencies)?;
             let on_level: Vec<String> = dependencies
                 .iter()
@@ -18206,6 +18376,7 @@ impl StorageEngine {
         policy: MergeFkPolicy,
     ) -> Result<MergeIntent> {
         let plan = self.plan_under_exclusion(ends, owner, locks, policy)?;
+        self.bring_strayed_rows_home(ends, &plan.tables)?;
         self.settle_merge_conflicts(ends.source_name, ends.target_name, ends.source_chain, ends.strategy)?;
         self.refuse_merged_tables_too_large(ends, &plan.tables)?;
         self.validate_merge_keys(ends, &plan.steps, &plan.tables)?;
@@ -18274,6 +18445,9 @@ impl StorageEngine {
         }
         // Wave P5 (Gap K): replay branch-scoped partition metadata idempotently before rows land.
         self.apply_branch_partition_merge(&catalog, ends)?;
+        if merge_to_main {
+            super::partition_merge::rows_arrive_in_clusters(self, &intent.tables_left())?;
+        }
         // Into main, rows go only to tables main now has: a table the source
         // never defined itself and main does not have (an unmerged ancestor's,
         // with no source rows — the plan refuses one that has some) is not
@@ -18460,97 +18634,157 @@ impl StorageEngine {
         if rows.is_empty() {
             return Ok(0);
         }
-
-        if schema_has_columnar_columns(&schema) {
-            let images = |existing: bool| -> Vec<(u64, &Tuple)> {
-                rows.iter()
-                    .filter(|row| row.old.is_some() == existing)
-                    .filter_map(|row| row.new.as_ref().map(|new| (row.row_id, new)))
-                    .collect()
-            };
-            self.stage_columnar_rows_grouped_in_transaction(table, &images(true), &schema, &txn, false)?;
-            self.stage_columnar_rows_grouped_in_transaction(table, &images(false), &schema, &txn, true)?;
-            let deleted: Vec<u64> = rows
-                .iter()
-                .filter(|row| row.new.is_none())
-                .map(|row| row.row_id)
-                .collect();
-            self.stage_columnar_deletes_grouped_in_transaction(table, &deleted, &schema, &txn)?;
-        }
-        for row in &rows {
-            let key = Self::build_data_key(table, row.row_id);
-            match &row.new {
-                Some(new) => {
-                    let value = bincode::serialize(new)
-                        .map_err(|e| Error::storage(format!("Failed to serialize tuple: {}", e)))?;
-                    txn.put(key, value)?;
-                }
-                None => txn.delete(key)?,
-            }
-        }
-        // Row ids come with the rows, so the counter has to pass them: main hands
-        // out ids above what landed from now on, also after a crash.
-        self.raise_row_counter_to(table, highest_row_id);
-        txn.stage_row_counter(
-            table,
-            self.row_counter_high_water(table)
-                .unwrap_or(highest_row_id)
-                .max(highest_row_id),
-        )?;
+        let landing = Landing {
+            table: table.to_string(),
+            schema,
+            rows,
+            highest_row_id,
+        };
         let mut progressed = intent.clone();
         progressed.landed.push(table.to_string());
-        self.stage_branch_merge_intent(&progressed, &txn)?;
+        let (applied, result) = self.land_rows_on_main(ends, txn, std::slice::from_ref(&landing), Some(&progressed));
+        if applied {
+            // The progress record belongs to the same native group as the rows.
+            *intent = progressed;
+        }
+        result?;
+        Ok(landing.rows.len())
+    }
 
-        // A key moved between rows leaves a committed row without its entry until
-        // this commits, as a transactional UPDATE that moves a key does. The commit
-        // consumes the transaction, and with it its census slots: this copy of them
-        // stays up until the keys are settled, either way, or a COUNT from the index
-        // would answer in between with old and new keys both in it.
-        txn.note_index_key_removal(table);
-        txn.note_pk_index_key_removal(table);
+    /// Steps 2 to 4 of [`Self::land_merged_table_on_main`] for the rows of one or more
+    /// tables, in one commit, with the merge's `progress`. Also whether they landed: an
+    /// error can come after that.
+    fn land_rows_on_main(
+        &self,
+        ends: &MergeEnds<'_>,
+        txn: Transaction,
+        landings: &[Landing],
+        progress: Option<&MergeIntent>,
+    ) -> (bool, Result<()>) {
+        let mut applied = false;
+        let result = self.land_rows_on_main_noting(ends, txn, landings, progress, &mut applied);
+        (applied, result)
+    }
+
+    fn land_rows_on_main_noting(
+        &self,
+        ends: &MergeEnds<'_>,
+        txn: Transaction,
+        landings: &[Landing],
+        progress: Option<&MergeIntent>,
+        applied: &mut bool,
+    ) -> Result<()> {
+        for Landing {
+            table,
+            schema,
+            rows,
+            highest_row_id,
+        } in landings
+        {
+            if schema_has_columnar_columns(schema) {
+                let images = |existing: bool| -> Vec<(u64, &Tuple)> {
+                    rows.iter()
+                        .filter(|row| row.old.is_some() == existing)
+                        .filter_map(|row| row.new.as_ref().map(|new| (row.row_id, new)))
+                        .collect()
+                };
+                self.stage_columnar_rows_grouped_in_transaction(table, &images(true), schema, &txn, false)?;
+                self.stage_columnar_rows_grouped_in_transaction(table, &images(false), schema, &txn, true)?;
+                let deleted: Vec<u64> = rows
+                    .iter()
+                    .filter(|row| row.new.is_none())
+                    .map(|row| row.row_id)
+                    .collect();
+                self.stage_columnar_deletes_grouped_in_transaction(table, &deleted, schema, &txn)?;
+            }
+            for row in rows {
+                let key = Self::build_data_key(table, row.row_id);
+                match &row.new {
+                    Some(new) => {
+                        let value = bincode::serialize(new)
+                            .map_err(|e| Error::storage(format!("Failed to serialize tuple: {}", e)))?;
+                        txn.put(key, value)?;
+                    }
+                    None => txn.delete(key)?,
+                }
+            }
+            // Row ids come with the rows, so the counter has to pass them: main hands
+            // out ids above what landed from now on, also after a crash.
+            self.raise_row_counter_to(table, *highest_row_id);
+            txn.stage_row_counter(
+                table,
+                self.row_counter_high_water(table)
+                    .unwrap_or(*highest_row_id)
+                    .max(*highest_row_id),
+            )?;
+            // A key moved between rows leaves a committed row without its entry until
+            // this commits, as a transactional UPDATE that moves a key does.
+            txn.note_index_key_removal(table);
+            txn.note_pk_index_key_removal(table);
+        }
+        if let Some(progress) = progress {
+            self.stage_branch_merge_intent(progress, &txn)?;
+        }
+
+        // The commit consumes the transaction, and with it its census slots: this copy
+        // of them stays up until the keys are settled, either way, or a COUNT from the
+        // index would answer in between with old and new keys both in it.
         let census = txn.write_census_hold();
-        let changes: Vec<MergedRowChange<'_>> = rows
+        let changes: Vec<Vec<MergedRowChange<'_>>> = landings
             .iter()
-            .map(|row| MergedRowChange {
-                row_id: row.row_id,
-                old: row.old.as_ref(),
-                new: row.new.as_ref(),
+            .map(|landing| {
+                landing
+                    .rows
+                    .iter()
+                    .map(|row| MergedRowChange {
+                        row_id: row.row_id,
+                        old: row.old.as_ref(),
+                        new: row.new.as_ref(),
+                    })
+                    .collect()
             })
             .collect();
-        let claim = match self
-            .art_index_manager
-            .claim_merged_table_keys(table, &schema, &changes)
-            .map_err(|e| Error::storage(format!("MERGE BRANCH: claiming the keys of {table}: {e}")))?
+        let mut claims = Vec::with_capacity(landings.len());
+        for (
+            Landing {
+                table, schema, rows, ..
+            },
+            changes,
+        ) in landings.iter().zip(&changes)
         {
-            MergedKeysOutcome::Claimed(claim) => claim,
-            MergedKeysOutcome::HeldBy {
-                wanted_by,
-                constraint,
-                columns,
-            } => {
-                let wanted = rows
-                    .iter()
-                    .find(|row| row.row_id == wanted_by)
-                    .and_then(|row| row.new.as_ref());
-                let key_text = wanted.map_or_else(
-                    || format!("({})", columns.join(", ")),
-                    |row| merge_key_text(&schema, &columns, row),
-                );
-                return Err(Error::branch_merge_key_claimed(
-                    ends.source_name,
-                    ends.target_name,
-                    table,
-                    &constraint,
-                    &key_text,
-                ));
+            match self
+                .art_index_manager
+                .claim_merged_table_keys(table, schema, changes)
+                .map_err(|e| Error::storage(format!("MERGE BRANCH: claiming the keys of {table}: {e}")))?
+            {
+                MergedKeysOutcome::Claimed(claim) => claims.push((table, claim)),
+                MergedKeysOutcome::HeldBy {
+                    wanted_by,
+                    constraint,
+                    columns,
+                } => {
+                    let wanted = rows
+                        .iter()
+                        .find(|row| row.row_id == wanted_by)
+                        .and_then(|row| row.new.as_ref());
+                    let key_text = wanted.map_or_else(
+                        || format!("({})", columns.join(", ")),
+                        |row| merge_key_text(schema, &columns, row),
+                    );
+                    return Err(Error::branch_merge_key_claimed(
+                        ends.source_name,
+                        ends.target_name,
+                        table,
+                        &constraint,
+                        &key_text,
+                    ));
+                }
             }
-        };
+        }
         self.merge_failpoint_tick(MergeFailSite::TableClaimed)?;
 
         let commit_ts = self.next_txn_commit_timestamp(&txn);
         let attempt = super::write_outcome::WriteAttempt::default();
-        let mut claim = Some(claim);
-        let mut applied = false;
         let mut publication_error = None;
         let result = txn.commit_with_timestamp_settled(commit_ts, &attempt, |_, outcome, _| {
             use super::write_outcome::WriteOutcome;
@@ -18558,42 +18792,43 @@ impl StorageEngine {
                 WriteOutcome::NotWritten => {
                     // The native group was refused. Restore every eager key while
                     // this transaction still owns its key/row/census holds.
-                    drop(claim.take());
+                    claims.clear();
                 }
                 WriteOutcome::Unknown => {
-                    if let Some(claim) = claim.take() {
+                    for (table, claim) in std::mem::take(&mut claims) {
                         claim.disarm_for_reconciliation();
+                        self.quarantine_generic_indexes(table, "MERGE BRANCH native outcome is unknown");
                     }
-                    self.quarantine_generic_indexes(table, "MERGE BRANCH native outcome is unknown");
                 }
                 WriteOutcome::Applied => {
-                    applied = true;
+                    *applied = true;
                     // A later fsync/ACK error does not turn these rows into an
                     // abort. Complete all RAM publication before giving up holds.
                     self.bump_schema_generation();
-                    if let Some(claim) = claim.take() {
+                    for (table, claim) in std::mem::take(&mut claims) {
                         if let Err(error) = claim.finish() {
-                            publication_error = Some(Error::storage(format!(
+                            let error = Error::storage(format!(
                                 "MERGE BRANCH: removing the keys {table} no longer holds: {error}"
-                            )));
-                        }
-                    }
-                    if self.vector_indexes.table_has_indexes(table) {
-                        let actual: Vec<_> = rows.iter().map(|row| (row.row_id, row.new.clone())).collect();
-                        if let Err(error) = self.vector_indexes.reconcile_rows_ram_only(table, &schema, &actual) {
+                            ));
+                            self.quarantine_generic_indexes(table, &error.to_string());
                             publication_error.get_or_insert(error);
                         }
                     }
-                    if let Some(error) = &publication_error {
-                        self.quarantine_generic_indexes(table, &error.to_string());
+                    for Landing {
+                        table, schema, rows, ..
+                    } in landings
+                    {
+                        if self.vector_indexes.table_has_indexes(table) {
+                            let actual: Vec<_> = rows.iter().map(|row| (row.row_id, row.new.clone())).collect();
+                            if let Err(error) = self.vector_indexes.reconcile_rows_ram_only(table, schema, &actual) {
+                                self.quarantine_generic_indexes(table, &error.to_string());
+                                publication_error.get_or_insert(error);
+                            }
+                        }
                     }
                 }
             }
         });
-        if applied {
-            // The progress record belongs to the same native group as the rows.
-            *intent = progressed;
-        }
         // Preserve an original native/durability error ahead of a derived one.
         result?;
         if let Some(error) = publication_error {
@@ -18601,7 +18836,88 @@ impl StorageEngine {
         }
         drop(census);
         let _ = self.increment_lsn();
-        Ok(rows.len())
+        Ok(())
+    }
+
+    /// The rows the source changed that main has in another vector cluster now (clusters
+    /// split while the branch was out): move them back to where the source knows them, so
+    /// that what it did to them meets them, and a row main changed as well is a conflict
+    /// like any other. Their old cluster is read whatever its distance until the next
+    /// INSERTs have sorted them out again. The merge holds all these tables.
+    ///
+    /// Where the partition says something about its rows no row can go back: refused.
+    fn bring_strayed_rows_home(&self, ends: &MergeEnds<'_>, tables: &[String]) -> Result<()> {
+        let strayed = self.strayed_rows(ends, tables)?;
+        if let Some(row) = strayed.iter().find(|row| !(row.moves_freely && ends.merge_to_main)) {
+            return Err(row.refusal(ends.source_name, ends.target_name));
+        }
+        let Some(first) = strayed.first() else {
+            return Ok(());
+        };
+        let homes: std::collections::BTreeSet<String> = strayed.iter().map(|row| row.home.clone()).collect();
+        super::partition_merge::rows_arrive_in_clusters(self, &homes.into_iter().collect::<Vec<_>>())?;
+        // Clusters of more than one table: a reader of any of them is told.
+        let mut tops: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+        tops.insert(super::partition_catalog::top_of(self, &first.home)?);
+        for row in &strayed {
+            tops.insert(super::partition_catalog::top_of(self, &row.home)?);
+        }
+        let _readers_told: Vec<_> = tops.iter().map(|top| self.layout_epochs().rows_moving(top)).collect();
+        let catalog = Catalog::new(self);
+        for some in strayed.chunks(STRAYED_ROWS_PER_COMMIT) {
+            let mut moves: std::collections::BTreeMap<&str, Vec<LandingRow>> = std::collections::BTreeMap::new();
+            for row in some {
+                let mut home = row.row.clone();
+                home.row_id = Some(row.row_id);
+                moves.entry(&row.home).or_default().push(LandingRow {
+                    row_id: row.row_id,
+                    old: None,
+                    new: Some(home),
+                });
+                moves.entry(&row.now).or_default().push(LandingRow {
+                    row_id: row.now_row_id,
+                    old: Some(row.row.clone()),
+                    new: None,
+                });
+            }
+            let mut landings = Vec::with_capacity(moves.len());
+            for (table, rows) in moves {
+                landings.push(Landing {
+                    table: table.to_string(),
+                    schema: catalog.main_table_schema(table)?,
+                    highest_row_id: rows.iter().map(|row| row.row_id).max().unwrap_or_default(),
+                    rows,
+                });
+            }
+            self.land_rows_on_main(ends, self.begin_transaction()?, &landings, None)
+                .1?;
+        }
+        Ok(())
+    }
+
+    /// The partitions main has rows in now that [`Self::bring_strayed_rows_home`] will
+    /// take out of them.
+    fn add_partitions_of_strayed_rows(
+        &self,
+        ends: &MergeEnds<'_>,
+        tables: &[String],
+        dependencies: &mut Vec<String>,
+    ) -> Result<()> {
+        for row in self.strayed_rows(ends, tables)? {
+            if !dependencies.contains(&row.now) {
+                dependencies.push(row.now);
+            }
+        }
+        Ok(())
+    }
+
+    fn strayed_rows(&self, ends: &MergeEnds<'_>, tables: &[String]) -> Result<Vec<super::partition_merge::StrayedRow>> {
+        super::partition_merge::strayed_rows(
+            self,
+            (ends.source_name, ends.source_chain),
+            (ends.target_name, ends.target_id, ends.target_chain),
+            tables,
+        )
     }
 
     /// The most a merge can stage for one table and still be one write group, which
@@ -19294,18 +19610,32 @@ impl StorageEngine {
         _policy: MergeFkPolicy,
     ) -> Result<Vec<String>> {
         let mut found: std::collections::BTreeSet<String> = changed.iter().cloned().collect();
+        found.extend(super::partition_merge::tables_above_sharing_keys(
+            self,
+            target_chain,
+            changed,
+        )?);
         // Even Off/Proxy and NOT ENFORCED preserve declarative schema
         // dependencies: row checking is optional, dangling FK definitions are not.
         let source_chain = self.get_branch_chain(source)?;
         let definitions = self.merge_fk_definitions(&source_chain, target_chain, steps)?;
+        // The two tables of each foreign key, with the partitions that hold their rows.
+        let partitions = super::partition_merge::MergedPartitions::new(self, &source_chain, target_chain)?;
+        let mut related: Vec<Vec<String>> = Vec::new();
+        for (child, definition) in &definitions {
+            for fk in &definition.constraints.foreign_keys {
+                let mut tables = partitions.holders_after(&fk.references_table)?;
+                tables.extend(partitions.holders_before(&fk.references_table)?);
+                tables.push(fk.references_table.clone());
+                tables.push(child.clone());
+                related.push(tables);
+            }
+        }
         loop {
             let before = found.len();
-            for (child, definition) in &definitions {
-                for fk in &definition.constraints.foreign_keys {
-                    if found.contains(child) || found.contains(&fk.references_table) {
-                        found.insert(child.clone());
-                        found.insert(fk.references_table.clone());
-                    }
+            for tables in &related {
+                if tables.iter().any(|table| found.contains(table)) {
+                    found.extend(tables.iter().cloned());
                 }
             }
             if found.len() == before {
@@ -19397,6 +19727,16 @@ impl StorageEngine {
         use crate::Value;
         let _memo = super::OverlayCacheScope::enter();
         let definitions = self.merge_fk_definitions(ends.source_chain, ends.target_chain, steps)?;
+        let partitions = super::partition_merge::MergedPartitions::new(self, ends.source_chain, ends.target_chain)?;
+        // The merge changes `table`, or a partition that holds rows of it.
+        let affects = |table: &String| -> Result<bool> {
+            Ok(affected.contains(table)
+                || partitions
+                    .holders_after(table)?
+                    .iter()
+                    .chain(&partitions.holders_before(table)?)
+                    .any(|holder| affected.contains(holder)))
+        };
         // Check schema dependencies before looking at any child/parent rows:
         // an empty or all-NULL child still owns a real FK definition. These
         // invariants hold in Off/Audit/Proxy/NOT ENFORCED modes as at CREATE.
@@ -19413,7 +19753,7 @@ impl StorageEngine {
                             && old.references_columns == fk.references_columns
                     })
                 });
-                if !fresh && !affected.contains(child) && !affected.contains(&fk.references_table) {
+                if !fresh && !affected.contains(child) && !affects(&fk.references_table)? {
                     continue;
                 }
                 let invalid = |why: &str| {
@@ -19538,7 +19878,7 @@ impl StorageEngine {
                             && old.references_columns == fk.references_columns
                     })
                 });
-                if !fresh && changed_ids.is_empty() && !affected.contains(&fk.references_table) {
+                if !fresh && changed_ids.is_empty() && !affects(&fk.references_table)? {
                     continue;
                 }
                 if !final_rows.contains_key(child) {
@@ -19550,23 +19890,18 @@ impl StorageEngine {
                 let set_key = (fk.references_table.clone(), fk.references_columns.clone());
                 if !final_keys.contains_key(&set_key) {
                     let mut keys = HashSet::new();
-                    if let Some(parent) = definitions.get(&fk.references_table) {
-                        if !final_rows.contains_key(&fk.references_table) {
+                    for holder in partitions.holders_after(&fk.references_table)? {
+                        let Some(parent) = definitions.get(&holder) else {
+                            continue;
+                        };
+                        if !final_rows.contains_key(&holder) {
                             final_rows.insert(
-                                fk.references_table.clone(),
-                                self.merge_fk_final_rows(
-                                    ends,
-                                    steps,
-                                    remaining,
-                                    &fk.references_table,
-                                    parent,
-                                    &source,
-                                    &target,
-                                )?,
+                                holder.clone(),
+                                self.merge_fk_final_rows(ends, steps, remaining, &holder, parent, &source, &target)?,
                             );
                         }
                         let rows = final_rows
-                            .get(&fk.references_table)
+                            .get(&holder)
                             .ok_or_else(|| Error::internal("FK MERGE parent row set is absent after preparation"))?;
                         for row in rows {
                             keys.insert(values(&parent.schema, row, &fk.references_columns)?);
@@ -19579,8 +19914,11 @@ impl StorageEngine {
                     .map(|(definition, _)| definition);
                 if !before_keys.contains_key(&set_key) {
                     let mut keys = HashSet::new();
-                    if let Some(parent) = &before_parent {
-                        for row in target.scan(None, &fk.references_table, &parent.schema)? {
+                    for holder in partitions.holders_before(&fk.references_table)? {
+                        let Some((parent, _)) = self.chain_table_definition(ends.target_chain, &holder)? else {
+                            continue;
+                        };
+                        for row in target.scan(None, &holder, &parent.schema)? {
                             keys.insert(values(&parent.schema, &row, &fk.references_columns)?);
                         }
                     }
@@ -19652,6 +19990,7 @@ impl StorageEngine {
         } else {
             BranchView::for_chain(self, ends.target_name, ends.target_chain.to_vec())?
         };
+        let families = super::partition_merge::Families::default();
         for table in tables {
             let step = steps.iter().find(|step| &step.table == table);
             let created = match step.map(|step| &step.action) {
@@ -19683,18 +20022,42 @@ impl StorageEngine {
                 };
                 (target_view.unique_rules(table)?, Some(target_definition.schema))
             };
-            if rules.is_empty() {
+            let arriving = if created {
+                None
+            } else {
+                super::partition_merge::ArrivingRows::into_partition(
+                    self,
+                    table,
+                    ends.source_id,
+                    ends.target_chain,
+                    &source_view,
+                    &target_view,
+                    &families,
+                )?
+            };
+            if rules.is_empty() && arriving.is_none() {
                 continue;
             }
             let merged = self.branch_changed_row_ids(ends.source_id, table)?;
-            let mut skip = self.branch_frozen_row_ids(ends.source_id, table)?;
-            skip.extend(self.branch_tombstone_row_ids(ends.source_id, table)?);
+            let copies = self.branch_frozen_row_ids(ends.source_id, table)?;
+            let deleted = self.branch_tombstone_row_ids(ends.source_id, table)?;
+            if let (Some(arriving), Some(schema)) = (&arriving, &target_schema) {
+                arriving.check_followers(
+                    ends.source_name,
+                    schema,
+                    &deleted.difference(&copies).copied().collect(),
+                )?;
+            }
+            let skip: HashSet<u64> = copies.union(&deleted).copied().collect();
             let mut seen: std::collections::HashMap<(usize, Vec<u8>), u64> = std::collections::HashMap::new();
             source_view.for_each_own_changed_image(
                 table,
                 source_definition.schema.columns.len(),
                 &skip,
                 |row_id, tuple| {
+                    if let Some(arriving) = &arriving {
+                        arriving.check_place(ends.source_name, &source_definition.schema, &tuple)?;
+                    }
                     for (position, rule) in rules.iter().enumerate() {
                         let Some(key) = branch_view::rule_key(&source_definition.schema, rule, &tuple.values) else {
                             continue;
@@ -19710,6 +20073,11 @@ impl StorageEngine {
                                 .any(|holder| holder.row_id.is_some_and(|holder| !merged.contains(&holder))),
                             None => false,
                         };
+                        let held = held
+                            || match &arriving {
+                                Some(arriving) => arriving.key_is_elsewhere(&rule.columns, &key)?,
+                                None => false,
+                            };
                         let key_text = merge_key_text(&source_definition.schema, &rule.columns, &tuple);
                         if twice || held {
                             return Err(Error::branch_merge_duplicate_key(
@@ -25491,6 +25859,58 @@ impl StorageEngine {
     /// write to a row changed since does.
     pub(crate) fn scan_table_at_transaction_snapshot(&self, table_name: &str, snapshot_ts: u64) -> Result<Vec<Tuple>> {
         self.scan_snapshot(table_name, snapshot_ts)
+    }
+
+    /// [`Self::scan_table_at_transaction_snapshot`] on a physical standby: the rows of
+    /// `table_name` in `view`.
+    pub(crate) fn scan_table_in_view(&self, table_name: &str, view: &StoreView) -> Result<Vec<Tuple>> {
+        self.check_table_readable(table_name)?;
+        let Some(viewed) = self.snapshot_manager.table_in_view(view, table_name)? else {
+            return Ok(Vec::new());
+        };
+        let width = self.viewed_row_width(table_name);
+        let prefix = format!("data:{table_name}:");
+        let read = Self::prefix_scan_read_opts(prefix.as_bytes(), false, 2 * 1024 * 1024);
+        let mut rows = view.raw_iterator(read);
+        rows.seek(prefix.as_bytes());
+        let mut tuples = Vec::new();
+        while let Some((key, stored)) = rows.item().filter(|(key, _)| key.starts_with(prefix.as_bytes())) {
+            if let Some(row_id) = Self::parse_row_id_after_prefix(key, prefix.len()) {
+                let mut tuple =
+                    self.snapshot_manager
+                        .row_in_view(view, &viewed, table_name, row_id, stored.to_vec())?;
+                tuple.row_id = Some(row_id);
+                if let Some(width) = width {
+                    self.shape_row(table_name, width, &mut tuple)?;
+                }
+                tuples.push(tuple);
+            }
+            rows.next();
+        }
+        rows.status()
+            .map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
+        Ok(tuples)
+    }
+
+    /// The row [`Self::scan_table_in_view`] has under `row_id`.
+    pub(crate) fn read_row_in_view(&self, table_name: &str, row_id: u64, view: &StoreView) -> Result<Option<Tuple>> {
+        self.check_table_readable(table_name)?;
+        let mut row = self.snapshot_manager.read_row_in_view(view, table_name, row_id)?;
+        if let Some(tuple) = &mut row {
+            tuple.row_id = Some(row_id);
+            if let Some(width) = self.viewed_row_width(table_name) {
+                self.shape_row(table_name, width, tuple)?;
+            }
+        }
+        Ok(row)
+    }
+
+    /// The width an older row of `table_name` is shaped to, as in [`Self::scan_snapshot`].
+    fn viewed_row_width(&self, table_name: &str) -> Option<usize> {
+        let schema = self
+            .null_pad_snapshot_schema()
+            .then(|| self.catalog().get_table_schema(table_name))?;
+        Some(schema.ok()?.columns.len())
     }
 
     /// Reconstruct and shape a single row's `Tuple` at `snapshot_ts` for `SERIALIZABLE`

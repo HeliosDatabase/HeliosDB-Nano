@@ -45,6 +45,14 @@ the archive is spec P3.1
   (every applied group is complete); while a run is applied, the in-memory
   structures lag the store by at most that run, and the queries that would
   read them read the rows instead.
+- **Snapshots that hold still.** A transaction on the standby reads the store as
+  it was between two write groups: at its `BEGIN` under `REPEATABLE READ`, at the
+  start of each statement under `READ COMMITTED`. Groups applied later do not
+  change what it reads, whatever their commit timestamps, and neither does the
+  primary's version garbage collection. The standby's store keeps the old rows
+  until the transaction ends, so do not leave one open for long. A table that the
+  primary renamed, gave a column of another type or, for a materialized view,
+  refreshed since then is refused with SQLSTATE `0A000`: begin a new transaction.
 - **Its own node state stays separate.** The standby keeps its cursor and
   posture in a node-local column family that is never part of the replicated
   keyspace.

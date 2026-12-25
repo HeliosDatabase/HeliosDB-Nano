@@ -62,7 +62,7 @@
 //! shard the shard's mutex is taken before the wait graph's, never the other way.
 
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -759,6 +759,107 @@ pub struct RowLocks {
     /// for itself.
     thread_bound: Mutex<HashMap<u64, u64>>,
     has_thread_bound: AtomicUsize,
+    /// The partitions rows left for another one ([`Self::rows_leave`]), by table hash.
+    left: Mutex<HashMap<u64, LeftPartition>>,
+    /// The partitioned tables whose rows went to another partition, by table hash
+    /// ([`RowsLanding`]).
+    landings: Mutex<HashMap<u64, Landings>>,
+}
+
+/// Rows of one partition were stored again in another one.
+#[derive(Debug, Default)]
+struct LeftPartition {
+    /// Transactions that move rows out of it and have not ended.
+    under_way: usize,
+    /// Its change epoch when the last of the others ended.
+    until: u64,
+}
+
+/// A transaction moves rows out of a partition, until this drops
+/// ([`RowLocks::rows_leave`]).
+#[must_use = "the move ends when this drops"]
+pub(crate) struct RowsLeaving {
+    locks: Arc<RowLocks>,
+    table: u64,
+}
+
+impl Drop for RowsLeaving {
+    fn drop(&mut self) {
+        let mut left = self.locks.left.lock();
+        let partition = left.entry(self.table).or_default();
+        partition.under_way = partition.under_way.saturating_sub(1);
+        partition.until = self.locks.epoch_slot_of(self.table).load(Ordering::SeqCst);
+    }
+}
+
+/// The commits that brought rows of one partitioned table to another partition.
+#[derive(Debug, Default)]
+struct Landings {
+    /// Those that are writing now: what they moved may be visible or not.
+    under_way: usize,
+    /// How many are done.
+    done: u64,
+}
+
+/// The tables whose rows one transaction moves between partitions. They are in their old
+/// place for everybody else until its commit writes them ([`Self::begin`]), and in the new
+/// one after it ([`Self::end`]); a statement that read one partition before and another one
+/// after that may have missed them ([`RowLocks::landed`]).
+pub(crate) struct RowsLanding {
+    locks: Arc<RowLocks>,
+    tables: Mutex<Vec<u64>>,
+    begun: AtomicBool,
+}
+
+impl RowsLanding {
+    pub(crate) fn new(locks: Arc<RowLocks>) -> Self {
+        Self {
+            locks,
+            tables: Mutex::new(Vec::new()),
+            begun: AtomicBool::new(false),
+        }
+    }
+
+    /// Rows of `table` (of branch level `level`) move.
+    pub(crate) fn add(&self, level: Option<u64>, table: &str) {
+        let table = level.map_or_else(|| table_hash(table), |level| level_table_hash(level, table));
+        let mut tables = self.tables.lock();
+        if !tables.contains(&table) {
+            tables.push(table);
+        }
+    }
+
+    /// The commit is about to write.
+    pub(crate) fn begin(&self) {
+        if self.begun.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let tables = self.tables.lock();
+        let mut landings = self.locks.landings.lock();
+        for table in tables.iter() {
+            landings.entry(*table).or_default().under_way += 1;
+        }
+    }
+
+    /// What it wrote is visible, or it failed.
+    pub(crate) fn end(&self) {
+        if !self.begun.swap(false, Ordering::SeqCst) {
+            return;
+        }
+        let tables = self.tables.lock();
+        let mut landings = self.locks.landings.lock();
+        for table in tables.iter() {
+            let landing = landings.entry(*table).or_default();
+            landing.under_way = landing.under_way.saturating_sub(1);
+            landing.done = landing.done.wrapping_add(1);
+        }
+    }
+}
+
+impl Drop for RowsLanding {
+    fn drop(&mut self) {
+        self.end();
+    }
 }
 
 impl Default for RowLocks {
@@ -781,7 +882,43 @@ impl RowLocks {
             deadlocks: AtomicU64::new(0),
             thread_bound: Mutex::new(HashMap::new()),
             has_thread_bound: AtomicUsize::new(0),
+            left: Mutex::new(HashMap::new()),
+            landings: Mutex::new(HashMap::new()),
         }
+    }
+
+    /// A transaction stores rows of partition `table` (of branch level `level`) again in
+    /// another partition, and ends after what this returns is dropped. Call it before the
+    /// transaction can commit.
+    pub(crate) fn rows_leave(self: &Arc<Self>, level: Option<u64>, table: &str) -> RowsLeaving {
+        let table = level.map_or_else(|| table_hash(table), |level| level_table_hash(level, table));
+        self.left.lock().entry(table).or_default().under_way += 1;
+        RowsLeaving {
+            locks: Arc::clone(self),
+            table,
+        }
+    }
+
+    /// How many commits have moved rows of partitioned table `table` (of branch level
+    /// `level`) to another partition. `None`: one is doing it now.
+    pub(crate) fn landed(&self, level: Option<u64>, table: &str) -> Option<u64> {
+        let table = level.map_or_else(|| table_hash(table), |level| level_table_hash(level, table));
+        let landings = self.landings.lock();
+        landings
+            .get(&table)
+            .map_or(Some(0), |landings| (landings.under_way == 0).then_some(landings.done))
+    }
+
+    /// A statement that loaded change epoch `epoch` of `table` (of branch level `level`)
+    /// before it read a row finds the row gone once it holds its lock: may it have been
+    /// stored again in another partition, rather than deleted? A partition is remembered as
+    /// a whole, so another row that left it meanwhile makes this true as well.
+    pub(crate) fn rows_left_since(&self, level: Option<u64>, table: &str, epoch: u64) -> bool {
+        let table = level.map_or_else(|| table_hash(table), |level| level_table_hash(level, table));
+        self.left
+            .lock()
+            .get(&table)
+            .is_some_and(|partition| partition.under_way > 0 || partition.until > epoch)
     }
 
     /// `owner` can only be ended by the calling thread (see `thread_bound`).

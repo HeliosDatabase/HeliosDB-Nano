@@ -59,6 +59,8 @@ mod mv_system_views;
 mod mvcc;
 pub mod partition_catalog;
 pub mod partition_lifecycle;
+mod partition_merge;
+pub mod partition_vector;
 pub mod pg_objects;
 mod prefix_decode;
 pub(crate) mod range_topk;
@@ -86,6 +88,7 @@ pub mod row_locks;
 pub mod serializable;
 pub mod statistics;
 mod stats;
+pub(crate) mod store_view;
 // Spec P3.1: archived WAL segments of an encrypted dataset are sealed with
 // the dataset key through the same codec.
 pub mod tde;

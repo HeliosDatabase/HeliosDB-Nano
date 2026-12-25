@@ -191,11 +191,36 @@ pub struct LayoutEpochs {
     // Only branch readers and unattributable branch metadata ranges use this.
     // It is allocated lazily; main's slot/lookup path remains unchanged.
     branch_wide: std::sync::OnceLock<Arc<EpochSlot>>,
+    /// The time at which rows last stopped moving between the partitions of a table, by
+    /// the table at the top of the hierarchy. Only moves write here.
+    moves_ended: DashMap<String, Arc<AtomicU64>>,
+    /// See [`Self::centroid_writes`].
+    centroid_writes: DashMap<String, Arc<parking_lot::Mutex<()>>>,
+    /// The clock snapshots are taken by.
+    clock: Option<Arc<super::LogicalClock>>,
 }
 
 impl LayoutEpochs {
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Held while the stored centroids of `table` are read, changed and written. Each table
+    /// has its own: a first training waits only moments for it, and what other tables write
+    /// must not put that off.
+    pub(crate) fn centroid_writes(&self, table: &str) -> Arc<parking_lot::Mutex<()>> {
+        if let Some(lock) = self.centroid_writes.get(table) {
+            return Arc::clone(&lock);
+        }
+        Arc::clone(&self.centroid_writes.entry(table.to_string()).or_default())
+    }
+
+    /// The layout epochs of an engine whose snapshots are taken by `clock`.
+    pub(crate) fn with_clock(clock: Arc<super::LogicalClock>) -> Self {
+        Self {
+            clock: Some(clock),
+            ..Self::default()
+        }
     }
 
     /// `table`'s slot, made on first use. `None` for a session-private table, which
@@ -423,6 +448,85 @@ impl Drop for LayoutChange {
                 }
             });
         }
+    }
+}
+
+/// The name whose epoch counts the rows of partitioned table `table` that moved from
+/// one partition to another. No table can have it.
+fn row_moves(table: &str) -> String {
+    format!("{table}\u{0}moves")
+}
+
+/// Rows are moving from partition to partition ([`LayoutEpochs::rows_moving`]): until
+/// this drops, when they are in their new place for every reader or the move was given
+/// up. It belongs to a transaction, so unlike a [`LayoutChange`] it may end on another
+/// thread than it began on.
+#[must_use = "the move ends when this drops"]
+pub(crate) struct RowsMoving {
+    slot: Option<Arc<EpochSlot>>,
+    /// Where to note the end of the move, and the clock to take its time from.
+    ended: Option<(Arc<AtomicU64>, Arc<super::LogicalClock>)>,
+}
+
+impl Drop for RowsMoving {
+    fn drop(&mut self) {
+        // The time first: who finds that nothing moves finds it too. A time of its own, so
+        // that every snapshot from before this moment is older.
+        if let Some((ended, clock)) = &self.ended {
+            ended.fetch_max(clock.next(), Ordering::SeqCst);
+        }
+        if let Some(slot) = &self.slot {
+            slot.advance(ONE_CHANGE - 1);
+        }
+    }
+}
+
+impl LayoutEpochs {
+    /// Rows of partitioned table `table` start to move between its partitions.
+    pub(crate) fn rows_moving(&self, table: &str) -> RowsMoving {
+        let slot = self.slot(&row_moves(table));
+        if let Some(slot) = &slot {
+            slot.advance(1);
+        }
+        let ended = self.clock.as_ref().map(|clock| {
+            let ended = Arc::clone(self.moves_ended.entry(table.to_string()).or_default().value());
+            (ended, Arc::clone(clock))
+        });
+        RowsMoving { slot, ended }
+    }
+
+    /// Is each row of partitioned table `table` in the partition where a snapshot taken at
+    /// `snapshot` has it? Rows read from the live store before this answers `true` are then
+    /// at home where the snapshot has them, so that one statement may read some partitions
+    /// from the store and others from the snapshot.
+    pub(crate) fn rows_stay_since(&self, table: &str, snapshot: u64) -> bool {
+        // In this order: a move that ends between the two is seen by its time.
+        self.partition_moves(table).is_some()
+            && self
+                .moves_ended
+                .get(table)
+                .is_none_or(|ended| ended.load(Ordering::SeqCst) <= snapshot)
+    }
+
+    /// The running statement is about to read partitions of `table`, one after the
+    /// other, from the live store. A row that moves meanwhile could be read twice or
+    /// not at all: the statement is then refused at its end, and run again. `true`:
+    /// it must not even try (a move is under way, or this is that second run) and
+    /// reads a snapshot.
+    pub(crate) fn note_partition_reads(&self, table: &str) -> bool {
+        let name = row_moves(table);
+        if self.in_flight(&name) || STATE.with(|state| state.borrow().attempt > 1) {
+            return true;
+        }
+        note_table(self, &name);
+        false
+    }
+
+    /// The epoch of the moves between partitions of `table`, for a statement of an open
+    /// transaction, which can be run again by itself: rows that moved while it ran have
+    /// changed the epoch. `None`: a move is under way.
+    pub(crate) fn partition_moves(&self, table: &str) -> Option<u64> {
+        Some(self.current(&row_moves(table))).filter(|epoch| settled(*epoch))
     }
 }
 
@@ -775,6 +879,8 @@ struct State {
     /// Slots the statement looked up while its own change of them was in flight:
     /// not recorded then ([`Self::record`]), so the end of the change records them.
     looked_up_in_flight: Vec<Arc<EpochSlot>>,
+    /// Which run of the statement this is, from 1.
+    attempt: u32,
 }
 
 impl State {
@@ -1204,6 +1310,7 @@ impl StatementScope {
             state.depth += 1;
             if state.depth == 1 {
                 state.reset_statement();
+                state.attempt = 0;
                 true
             } else {
                 false
@@ -1224,7 +1331,11 @@ impl StatementScope {
     /// Forget what the previous attempt recorded, for a new one.
     pub fn reset(&self) {
         if self.outermost {
-            STATE.with(|state| state.borrow_mut().reset_statement());
+            STATE.with(|state| {
+                let mut state = state.borrow_mut();
+                state.reset_statement();
+                state.attempt = state.attempt.saturating_add(1);
+            });
         }
     }
 

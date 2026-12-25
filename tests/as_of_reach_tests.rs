@@ -16,8 +16,12 @@ use heliosdb_nano::{EmbeddedDatabase, Value};
 use std::time::Duration;
 
 /// Explicit transactions after the first anchor: each registers a snapshot,
-/// and the in-memory map keeps between 1000 and 2000 of them.
+/// and the in-memory map keeps between `IN_MEMORY` and twice that of them.
 const COMMITS: i64 = 4000;
+/// The map's limit in this test. The default was 1000 when it was written and
+/// is 524,288 since 5.0.0 (`GcConfig::max_snapshots`): with it, 4000 commits
+/// all stay in memory and nothing here would reach past the map.
+const IN_MEMORY: usize = 1000;
 /// The second anchor's place: still well before the in-memory window.
 const MIDWAY: i64 = 500;
 
@@ -92,6 +96,7 @@ fn as_of_and_an_anchored_branch_reach_past_thousands_of_commits() {
     let anchors;
     {
         let db = EmbeddedDatabase::new(dir.path()).unwrap();
+        db.storage.snapshot_manager().debug_set_max_snapshots(IN_MEMORY);
         db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)").unwrap();
         db.execute("BEGIN").unwrap();
         let seed: Vec<String> = (1..=10).map(|id| format!("({id}, 0)")).collect();
@@ -114,19 +119,32 @@ fn as_of_and_an_anchored_branch_reach_past_thousands_of_commits() {
             db.storage.snapshot_manager().snapshot_count() < 2100,
             "the in-memory map stays bounded"
         );
+        assert!(
+            db.storage.snapshot_manager().has_snapshots_beyond_memory(),
+            "both anchors are older than the in-memory map"
+        );
         anchors = vec![(first, 0), (midway, MIDWAY)];
         check(&db, &anchors, "before_restart_", &[]);
     }
 
+    // The open reads the records back under the default limit (that it holds no
+    // more than its limit is `recovery_loads_only_the_newest_records` in
+    // `storage::time_travel`); then the map lets go of all but the newest again.
     let db = EmbeddedDatabase::new(dir.path()).unwrap();
-    assert!(
-        db.storage.snapshot_manager().snapshot_count() < 2100,
-        "recovery keeps the in-memory map bounded"
-    );
+    let snapshots = db.storage.snapshot_manager();
     let forked_before: Vec<(String, i64)> = anchors
         .iter()
         .enumerate()
         .map(|(i, (_, expected))| (format!("before_restart_{i}"), *expected))
         .collect();
     check(&db, &anchors, "after_restart_", &forked_before);
+
+    snapshots.debug_set_max_snapshots(IN_MEMORY);
+    assert!(snapshots.gc_old_snapshots().unwrap() > 0, "the map was over its limit");
+    assert!(
+        snapshots.snapshot_count() <= IN_MEMORY,
+        "a GC pass brings the in-memory map back to its limit"
+    );
+    assert!(snapshots.has_snapshots_beyond_memory());
+    check(&db, &anchors, "after_restart_beyond_memory_", &forked_before);
 }

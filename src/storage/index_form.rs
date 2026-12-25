@@ -405,7 +405,7 @@ fn parse_key_list(sql: &str) -> Result<Vec<sqlparser::ast::Expr>> {
 
 /// Functions whose result is not fixed by their arguments: an index over one
 /// would hold values no later evaluation agrees with.
-const NOT_IMMUTABLE_FUNCTIONS: &[&str] = &[
+pub(crate) const NOT_IMMUTABLE_FUNCTIONS: &[&str] = &[
     "now",
     "current_timestamp",
     "current_date",
@@ -419,7 +419,11 @@ const NOT_IMMUTABLE_FUNCTIONS: &[&str] = &[
     "random",
     "setseed",
     "rand",
+    "random_normal",
     "gen_random_uuid",
+    "gen_random_bytes",
+    "uuidv4",
+    "uuidv7",
     "uuid_generate_v4",
     "uuid_generate_v1",
     "nextval",
@@ -430,6 +434,12 @@ const NOT_IMMUTABLE_FUNCTIONS: &[&str] = &[
     "last_insert_rowid",
     "txid_current",
     "pg_backend_pid",
+    "inet_client_addr",
+    "inet_client_port",
+    "inet_server_addr",
+    "inet_server_port",
+    "pg_postmaster_start_time",
+    "pg_conf_load_time",
     "connection_id",
     "current_user",
     "session_user",
@@ -549,7 +559,7 @@ pub fn visit_expr(expr: &LogicalExpr, each: &mut dyn FnMut(&LogicalExpr)) {
 
 /// A function's name as two spellings of one call share it: lower case,
 /// without the `pg_catalog.` qualifier.
-fn function_name(fun: &str) -> String {
+pub(crate) fn function_name(fun: &str) -> String {
     let lower = fun.to_ascii_lowercase();
     match lower.strip_prefix("pg_catalog.") {
         Some(bare) => bare.to_string(),
@@ -660,9 +670,9 @@ pub(crate) fn value_class(value: &Value) -> u8 {
 }
 
 /// Is `name` (lower case) a user-defined function of this database?
-fn is_user_defined(name: &str) -> bool {
+pub(crate) fn is_user_defined(name: &str) -> bool {
     let base = name.strip_prefix("public.").unwrap_or(name);
-    !base.contains('.') && matches!(crate::sql::udf_bridge::resolve_owned(base), Ok(Some(_)))
+    matches!(crate::sql::udf_bridge::resolve_owned(base), Ok(Some(_)))
 }
 
 /// Refuse what an index expression or predicate may not hold: a subquery, an

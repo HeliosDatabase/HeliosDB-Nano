@@ -1,3 +1,4 @@
+use heliosdb_nano::sql::TableConstraints;
 use heliosdb_nano::{Config, EmbeddedDatabase, Error, Result, Tuple, Value};
 use rocksdb::{IteratorMode, ReadOptions};
 
@@ -82,14 +83,75 @@ fn complete(cases: Vec<Result<()>>) -> Result<()> {
     require(errors.is_empty(), errors.join("\n"))
 }
 
+fn stored_constraints_match(db: &EmbeddedDatabase, constraints: &TableConstraints) -> Result<()> {
+    let raw = db
+        .storage
+        .get(&b"table_constraints:trig_table".to_vec())?
+        .ok_or_else(|| Error::internal("child constraints missing"))?;
+    let expected = bincode::serialize(constraints).map_err(|error| Error::storage(error.to_string()))?;
+    require(raw == expected, "cache and durable child constraints disagree")
+}
+
+fn refused_by_fk(result: Result<u64>, what: &str) -> Result<()> {
+    match result {
+        Err(Error::ConstraintViolation(_)) => Ok(()),
+        Err(error) => Err(Error::internal(format!("{what}: wrong error: {error:?}"))),
+        Ok(_) => Err(Error::internal(format!("{what}: accepted"))),
+    }
+}
+
+/// DDL is transactional since 5.0 (`changelog.d/ddl-txn-atomic-and-transactional.md`),
+/// as in PostgreSQL: ROLLBACK brings back the parent, the foreign key that
+/// CASCADE removed and its index, and both keys are enforced again.
+fn rolled_back_cascade(db: &EmbeddedDatabase, family: Family) -> Result<()> {
+    require(
+        db.storage.catalog().table_exists("refd_table")?,
+        "ROLLBACK did not bring the dropped parent back",
+    )?;
+    let constraints = db.storage.catalog().load_table_constraints("trig_table")?;
+    let mut names: Vec<&str> = constraints.foreign_keys.iter().map(|fk| fk.name.as_str()).collect();
+    names.sort_unstable();
+    require(
+        names == ["gone_fk", "kept_fk"],
+        format!("foreign keys after ROLLBACK: {names:?}"),
+    )?;
+    stored_constraints_match(db, &constraints)?;
+    require(
+        db.storage.art_indexes().get_fk_info("gone_fk").is_some()
+            && db.storage.art_indexes().get_fk_info("kept_fk").is_some(),
+        "ROLLBACK lost a FK ART index",
+    )?;
+    require(
+        ids(&family.query(db, "SELECT id FROM trig_table ORDER BY id")?) == vec![Value::Int4(0)],
+        "ROLLBACK kept the child row",
+    )?;
+    refused_by_fk(
+        family.execute(db, "INSERT INTO trig_table VALUES (2, 888, 7)"),
+        "restored FK",
+    )?;
+    family.execute(db, "INSERT INTO refd_table VALUES (888)")?;
+    family.execute(db, "INSERT INTO trig_table VALUES (2, 888, 7)")?;
+    refused_by_fk(
+        family.execute(db, "INSERT INTO trig_table VALUES (3, 888, 999)"),
+        "unrelated FK",
+    )?;
+    require(
+        ids(&family.query(db, "SELECT id FROM trig_table ORDER BY id")?) == vec![Value::Int4(0), Value::Int4(2)],
+        "a refused row stayed",
+    )
+}
+
 fn cascade_case(history: bool, family: Family, commit: bool) -> Result<()> {
     let db = fixture(history)?;
     family.execute(&db, "BEGIN")?;
     family.execute(&db, "INSERT INTO trig_table VALUES (1, 999, 7)")?;
     family.execute(&db, "DROP TABLE refd_table CASCADE")?;
-    family.execute(&db, if commit { "COMMIT" } else { "ROLLBACK" })?;
-    // Nano's documented DDL contract is immediate: ROLLBACK undoes its
-    // staged DML, while the completed DROP and FK removal remain durable.
+    if !commit {
+        family.execute(&db, "ROLLBACK")?;
+        return rolled_back_cascade(&db, family);
+    }
+    // The pending check of row 1 goes with the foreign key it is of.
+    family.execute(&db, "COMMIT")?;
     require(
         !db.storage.catalog().table_exists("refd_table")?,
         "dropped parent returned",
@@ -103,13 +165,8 @@ fn cascade_case(history: bool, family: Family, commit: bool) -> Result<()> {
                 .all(|fk| fk.name == "kept_fk" && fk.references_table == "healthy_parent"),
         "CASCADE did not remove only its incoming FK",
     )?;
-    let expected = if commit {
-        vec![Value::Int4(0), Value::Int4(1)]
-    } else {
-        vec![Value::Int4(0)]
-    };
     require(
-        ids(&family.query(&db, "SELECT id FROM trig_table ORDER BY id")?) == expected,
+        ids(&family.query(&db, "SELECT id FROM trig_table ORDER BY id")?) == vec![Value::Int4(0), Value::Int4(1)],
         "CASCADE child/DML settlement mismatch",
     )?;
     require(
@@ -123,20 +180,11 @@ fn cascade_case(history: bool, family: Family, commit: bool) -> Result<()> {
     family.execute(&db, "INSERT INTO trig_table VALUES (2, 888, 7)")?;
     family.execute(&db, "CREATE TABLE refd_table (id INT PRIMARY KEY)")?;
     family.execute(&db, "INSERT INTO trig_table VALUES (3, 777, 7)")?;
-    let error = family
-        .execute(&db, "INSERT INTO trig_table VALUES (4, 777, 999)")
-        .err()
-        .ok_or_else(|| Error::internal("unrelated FK stopped enforcing"))?;
-    require(
-        matches!(&error, Error::ConstraintViolation(_)),
-        format!("wrong unrelated FK error: {error:?}"),
+    refused_by_fk(
+        family.execute(&db, "INSERT INTO trig_table VALUES (4, 777, 999)"),
+        "unrelated FK",
     )?;
-    let raw = db
-        .storage
-        .get(&b"table_constraints:trig_table".to_vec())?
-        .ok_or_else(|| Error::internal("child constraints missing"))?;
-    let expected = bincode::serialize(&constraints).map_err(|error| Error::storage(error.to_string()))?;
-    require(raw == expected, "cache and durable child constraints disagree")
+    stored_constraints_match(&db, &constraints)
 }
 
 #[test]

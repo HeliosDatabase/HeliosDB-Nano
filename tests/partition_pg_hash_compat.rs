@@ -197,3 +197,33 @@ fn satisfies_hash_partition_matches_live_pg18_4_and_preserves_helios_v1() {
     assert_eq!(rows.len(), 1);
     assert_eq!(int(&rows[0].values[0]), 42);
 }
+
+#[test]
+fn attach_checks_rows_with_the_hash_functions_of_the_table() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    for sql in [
+        "SET partition_hash_mode = 'postgres'",
+        "CREATE TABLE h (k INT, v TEXT) PARTITION BY HASH (k)",
+        "CREATE TABLE h_0 PARTITION OF h FOR VALUES WITH (MODULUS 2, REMAINDER 0)",
+        "CREATE TABLE h_1 PARTITION OF h FOR VALUES WITH (MODULUS 2, REMAINDER 1)",
+        "INSERT INTO h SELECT i, 'x' FROM generate_series(1, 50) AS i",
+        // The mode of the session no longer matters: the table keeps its own.
+        "RESET partition_hash_mode",
+        "ALTER TABLE h DETACH PARTITION h_1",
+    ] {
+        db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let attach = |table: &str| {
+        db.execute(&format!(
+            "ALTER TABLE h ATTACH PARTITION {table} FOR VALUES WITH (MODULUS 2, REMAINDER 1)"
+        ))
+    };
+    db.execute("CREATE TABLE stranger (k INT, v TEXT)").unwrap();
+    db.execute("INSERT INTO stranger SELECT * FROM h_1").unwrap();
+    db.execute("INSERT INTO stranger SELECT * FROM h_0 LIMIT 1").unwrap();
+    let e = attach("stranger").unwrap_err().to_string();
+    assert!(e.contains("partition constraint"), "{e}");
+    attach("h_1").unwrap();
+    let count = db.query("SELECT count(*) FROM h", &[]).unwrap();
+    assert_eq!(count[0].values[0], Value::Int8(50));
+}

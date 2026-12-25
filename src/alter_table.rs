@@ -230,6 +230,12 @@ fn clause_table(plan: &sql::LogicalPlan) -> Option<&str> {
 }
 
 impl EmbeddedDatabase {
+    /// The time of an `ALTER TABLE` that rewrites rows: its new row images, its history
+    /// records and its snapshot carry it.
+    fn alter_timestamp(&self) -> u64 {
+        storage::ddl_journal::group_timestamp(&self.storage).unwrap_or_else(|| self.storage.next_timestamp())
+    }
+
     /// Spec R5.5: run `clauses`, one `ALTER TABLE` statement on main's table, as ONE
     /// write group (see the module docs). Returns the rows rewritten.
     pub(crate) fn execute_alter_statement(
@@ -1740,7 +1746,7 @@ impl EmbeddedDatabase {
             column_renames,
             drops,
             shape_changed,
-            at: self.storage.next_timestamp(),
+            at: self.alter_timestamp(),
             // A version from before a type change holds a value of the old type: a
             // read older than the change is refused, as across a rename.
             cut: type_changed.then_some(storage::table_layout::HistoryCut::TypeChanged),
@@ -2058,7 +2064,7 @@ impl EmbeddedDatabase {
         }
         let mut ddl = DdlBatch::new(&self.storage);
         ddl.hold_until_published(guard);
-        let at = self.storage.next_timestamp();
+        let at = self.alter_timestamp();
         let max_bytes = self.storage.config().storage.max_atomic_rewrite_bytes;
         let refuse =
             |bytes: u64| Error::atomic_alter_too_large(table_name, "ALTER COLUMN … SET STORAGE", bytes, max_bytes);

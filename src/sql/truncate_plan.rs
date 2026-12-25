@@ -1,7 +1,8 @@
 //! Multi-table TRUNCATE planning and dependency resolution (`CASCADE` / `RESTRICT` / `RESTART IDENTITY`).
 
+use crate::sql::constraints::ForeignKeyConstraint;
 use crate::sql::LogicalExpr;
-use crate::storage::StorageEngine;
+use crate::storage::{partition_catalog, StorageEngine};
 use crate::{Error, Result};
 use std::collections::HashSet;
 
@@ -27,36 +28,29 @@ pub fn expand_truncate_targets(storage: &StorageEngine, requested: &[String], ca
     let mut part_cursor = 0usize;
     while let Some(table) = ordered.get(part_cursor).cloned() {
         part_cursor += 1;
-        if let Some(pt) = crate::storage::partition_catalog::partitioned_table(storage, &table)? {
-            for p in &pt.partitions {
-                if seen.insert(p.name.clone()) {
-                    ordered.push(p.name.clone());
-                }
-            }
-        }
+        add_partitions(storage, &table, &mut ordered, &mut seen)?;
     }
 
     if cascade {
         let mut cursor = 0usize;
         while let Some(table) = ordered.get(cursor).cloned() {
             cursor += 1;
-            if let Some(pt) = crate::storage::partition_catalog::partitioned_table(storage, &table)? {
-                for p in &pt.partitions {
-                    if seen.insert(p.name.clone()) {
-                        ordered.push(p.name.clone());
-                    }
-                }
-            }
+            add_partitions(storage, &table, &mut ordered, &mut seen)?;
             for fk in catalog.get_referencing_fks_with_ancestors(&table)? {
-                if fk.table_name != table && seen.insert(fk.table_name.clone()) {
-                    ordered.push(fk.table_name);
+                if fk.table_name == table
+                    || seen.contains(&fk.table_name)
+                    || emptied_along(storage, &table, &fk, &seen)?
+                {
+                    continue;
                 }
+                seen.insert(fk.table_name.clone());
+                ordered.push(fk.table_name);
             }
         }
     } else {
         for table in &ordered {
             for fk in catalog.get_referencing_fks_with_ancestors(table)? {
-                if !seen.contains(&fk.table_name) {
+                if !seen.contains(&fk.table_name) && !emptied_along(storage, table, &fk, &seen)? {
                     return Err(Error::query_execution(format!(
                         "cannot truncate a table referenced in a foreign key constraint: table \"{}\" references \"{}\"",
                         fk.table_name, table
@@ -66,7 +60,75 @@ pub fn expand_truncate_targets(storage: &StorageEngine, requested: &[String], ca
         }
     }
 
+    may_empty(storage, requested, &ordered)?;
     Ok(ordered)
+}
+
+/// The rights on the tables a TRUNCATE names were checked with the statement, and hold for
+/// their partitions. A table that is emptied because it refers to one of them (`CASCADE`,
+/// `PARTITION BY REFERENCE`) needs the right as well.
+fn may_empty(storage: &StorageEngine, requested: &[String], targets: &[String]) -> Result<()> {
+    let Some(gate) = crate::privileges::gate::Gate::current(storage)? else {
+        return Ok(());
+    };
+    if gate.is_superuser() {
+        return Ok(());
+    }
+    let table_wide = crate::privileges::gate::RequiredColumns::TableWide;
+    for target in targets {
+        let mut names = vec![target.clone()];
+        names.extend(partition_catalog::tables_above(storage, target)?);
+        let granted = names
+            .iter()
+            .any(|name| requested.contains(name) || gate.relation_privilege(name, "TRUNCATE", &table_wide));
+        if !granted {
+            gate.require_relation(names.last().unwrap_or(target), "TRUNCATE", &table_wide)?;
+        }
+    }
+    Ok(())
+}
+
+/// Add the partitions of `table`, and the partitions of REFERENCE tables that mirror it:
+/// they are emptied with it.
+fn add_partitions(
+    storage: &StorageEngine,
+    table: &str,
+    ordered: &mut Vec<String>,
+    seen: &mut HashSet<String>,
+) -> Result<()> {
+    let mut along = partition_catalog::mirrors_of(storage, table)?;
+    if let Some(partitioned) = partition_catalog::partitioned_table(storage, table)? {
+        along.extend(partitioned.partitions.iter().map(|p| p.name.clone()));
+    }
+    along.retain(|name| seen.insert(name.clone()));
+    ordered.append(&mut along);
+    Ok(())
+}
+
+/// Are the rows that `fk` lets reference the partition `table` emptied with it? They are
+/// when their table is `PARTITION BY REFERENCE (fk)`, or a partition of such a table: only
+/// the mirrors of the partition hold such rows.
+fn emptied_along(
+    storage: &StorageEngine,
+    table: &str,
+    fk: &ForeignKeyConstraint,
+    emptied: &HashSet<String>,
+) -> Result<bool> {
+    if partition_catalog::parent_of(storage, table)?.is_none() {
+        return Ok(false);
+    }
+    let holder = partition_catalog::parent_of(storage, &fk.table_name)?.unwrap_or_else(|| fk.table_name.clone());
+    let Some(child) = partition_catalog::partitioned_table(storage, &holder)? else {
+        return Ok(false);
+    };
+    if child.reference_spec.as_ref().is_none_or(|spec| spec.fk_name != fk.name) {
+        return Ok(false);
+    }
+    let leaves = partition_catalog::leaves(storage, table)?;
+    let mut mirrors = leaves
+        .iter()
+        .filter_map(|leaf| child.partitions.get(child.mirror_of(leaf)?));
+    Ok(mirrors.all(|mirror| emptied.contains(&mirror.name)))
 }
 
 /// Reset identity/serial row-id counters and any named sequences referenced in

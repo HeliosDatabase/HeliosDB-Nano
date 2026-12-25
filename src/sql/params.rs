@@ -335,6 +335,14 @@ pub static PARAMS: &[ParamDef] = &[
         None,
     ),
     p(
+        "helios.vector_nprobe",
+        "Query Tuning / Other",
+        "Overrides default top-nprobe centroid count when pruning PARTITION BY VECTOR tables (0 = table default).",
+        User,
+        "integer",
+        None,
+    ),
+    p(
         "hnsw_ef_construction",
         "HeliosDB",
         "HNSW build-time candidate list size.",
@@ -1085,6 +1093,17 @@ pub fn partition_hash_mode() -> crate::sql::partition::PartitionHashMode {
     crate::session_guc_tls("partition_hash_mode")
         .and_then(|value| crate::sql::partition::PartitionHashMode::parse(&value.as_string()))
         .unwrap_or(crate::sql::partition::PartitionHashMode::HeliosV1)
+}
+
+/// Optional session override for `PARTITION BY VECTOR` centroid `nprobe`.
+pub fn vector_nprobe() -> Option<usize> {
+    let raw = crate::session_guc_tls("helios.vector_nprobe")?;
+    let s = raw.as_string();
+    let trimmed = s.trim();
+    if trimmed.is_empty() || trimmed == "0" || trimmed.eq_ignore_ascii_case("default") {
+        return None;
+    }
+    trimmed.parse::<usize>().ok().filter(|&n| n >= 1)
 }
 
 /// Are routine bodies checked at `CREATE FUNCTION` / `CREATE PROCEDURE` for

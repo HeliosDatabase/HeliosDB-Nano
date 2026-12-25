@@ -2776,6 +2776,26 @@ impl SystemViewRegistry {
         });
 
         self.register_view(SystemViewSchema {
+            name: "hdb_vector_partitions".to_string(),
+            schema: Schema {
+                columns: vec![
+                    sv_col("parent_table", DataType::Text),
+                    sv_col("partition_name", DataType::Text),
+                    sv_col("cluster_id", DataType::Int4),
+                    sv_col("metric", DataType::Text),
+                    sv_col("dimension", DataType::Int4),
+                    sv_col("row_count", DataType::Int8),
+                    sv_col("nprobe_default", DataType::Int4),
+                    sv_col("auto_split_rows", DataType::Int8),
+                    sv_col("centroid_initialized", DataType::Boolean),
+                    sv_col("settled", DataType::Boolean),
+                ],
+            },
+            description: "Learned Voronoi cluster centroids and routing metadata for VECTOR-partitioned tables"
+                .to_string(),
+        });
+
+        self.register_view(SystemViewSchema {
             name: "pg_publication".to_string(),
             schema: Schema {
                 columns: vec![
@@ -4604,6 +4624,7 @@ impl SystemViewRegistry {
             "pg_inherits" => Self::execute_pg_inherits(ctx.storage()),
             "pg_partitioned_table" => Self::execute_pg_partitioned_table(ctx.storage()),
             "hdb_partition_tiers" => Self::execute_hdb_partition_tiers(ctx.storage()),
+            "hdb_vector_partitions" => Self::execute_hdb_vector_partitions(ctx.storage()),
             "pg_description" => comment_views::execute_pg_description(ctx.storage()),
             "pg_publication" | "pg_statistic_ext" => Ok(vec![]),
             // 5.0: policies are stored with the database (`crate::rls`).
@@ -5089,6 +5110,54 @@ impl SystemViewRegistry {
                     Value::Int8(vec_ram_bytes),
                     policy_val.clone(),
                     updated_val,
+                ]));
+            }
+        }
+        Ok(rows)
+    }
+
+    /// `hdb_vector_partitions`: the clusters of each `PARTITION BY VECTOR` table.
+    fn execute_hdb_vector_partitions(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+        use crate::sql::partition::PartitionBound;
+        use crate::storage::partition_catalog::partitioned_tables;
+
+        fn int4<T>(n: T) -> Value
+        where
+            i32: TryFrom<T>,
+        {
+            Value::Int4(i32::try_from(n).unwrap_or(i32::MAX))
+        }
+        fn int8<T>(n: T) -> Value
+        where
+            i64: TryFrom<T>,
+        {
+            Value::Int8(i64::try_from(n).unwrap_or(i64::MAX))
+        }
+
+        if !storage.has_partitions() {
+            return Ok(Vec::new());
+        }
+        let mut rows = Vec::new();
+        for table in partitioned_tables(storage)? {
+            let (Some(spec), Some(centroids)) = (&table.vector_spec, &table.centroids) else {
+                continue;
+            };
+            let points: std::collections::HashMap<u32, &[f32]> = centroids.clusters().into_iter().collect();
+            for partition in &table.partitions {
+                let PartitionBound::VectorCluster { cluster_id } = &partition.bound else {
+                    continue;
+                };
+                rows.push(Tuple::new(vec![
+                    Value::String(table.name.clone()),
+                    Value::String(partition.name.clone()),
+                    int4(*cluster_id),
+                    Value::String(spec.metric.as_str().to_string()),
+                    int4(centroids.dim()),
+                    int8(storage.count_table_rows(&partition.name)?),
+                    int4(spec.nprobe_default),
+                    spec.auto_split_rows.map_or(Value::Null, int8),
+                    Value::Boolean(points.contains_key(cluster_id)),
+                    Value::Boolean(!centroids.unsettled.contains(cluster_id)),
                 ]));
             }
         }

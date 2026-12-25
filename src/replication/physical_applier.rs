@@ -99,6 +99,12 @@
 //! re-derivation succeeds. The index never advertises a row the store lacks:
 //! rows are applied first.
 //!
+//! A transaction on the standby reads the store as it was when its snapshot was taken
+//! (`storage::store_view`), not the versions at its timestamp: the clock here moves with
+//! local transactions too, and says nothing about which groups have arrived. By index it
+//! also looks at the rows the write log names, so a run names its rows there before the
+//! indexes change, and once more after.
+//!
 //! # Consistency
 //!
 //! One [`PhysicalBatch`] is one primary write group, applied whole, so the
@@ -154,7 +160,8 @@ use super::physical::{walk_raw_batch, Durability, LocalWriter, PhysicalBatch, Ph
 use super::physical_vector::StandbyVectorHook;
 use crate::sql::TableConstraints;
 use crate::storage::keyspace::{classify, KeyClass};
-use crate::storage::layout_epochs::LayoutChange;
+use crate::storage::layout_epochs::{LayoutChange, RowsMoving};
+use crate::storage::table_locks::MAIN_LEVEL;
 use crate::storage::{ArtIndexType, IndexFamily, StorageEngine, UncommittedWriteHold};
 use crate::{Schema, Tuple, Value};
 
@@ -763,6 +770,9 @@ impl PhysicalApplier {
         }
         impl Drop for RowPublication<'_> {
             fn drop(&mut self) {
+                // Again, for a snapshot from between the write and the indexes: they had
+                // not got the new rows when it looked.
+                log_rows_for_snapshots(self.engine, self.touched);
                 for table in self.touched.data.keys() {
                     self.engine.row_locks().note_rows_changed(table);
                 }
@@ -772,6 +782,7 @@ impl PhysicalApplier {
             engine: &self.engine,
             touched: &touched,
         };
+        let _readers_told = self.rows_moving(&touched)?;
         for (table, rows) in &touched.data {
             self.engine.invalidate_write_watermark(table);
             for row_id in rows.keys() {
@@ -800,6 +811,7 @@ impl PhysicalApplier {
                 Ok(false) => {}
                 Err(error) => {
                     if written > 0 {
+                        log_rows_for_snapshots(&self.engine, &touched);
                         self.rederive_failed_run(&touched, written, &mut state);
                     }
                     self.end_layout_change(&mut layout);
@@ -814,6 +826,9 @@ impl PhysicalApplier {
                 ..Applied::default()
             });
         }
+        // Before the indexes change: a snapshot from before the run no longer finds by
+        // them the rows it deleted or gave another key.
+        log_rows_for_snapshots(&self.engine, &touched);
         // 4a. What a reader of the run's new catalog reads the rows with, BEFORE the
         //     bump puts that catalog in reach of every cached reader (merged-tree
         //     review, M3): the clock and snapshot records, so a new snapshot is past
@@ -824,6 +839,7 @@ impl PhysicalApplier {
         //     still holds the old schema reads the new rows cut to it.
         self.publish_row_reading_state(&touched, &mut state);
         if touched.touches_catalog() {
+            self.engine.look_for_partitions();
             // Existence and plan caches key off the schema generation; bump
             // it as soon as the new catalog bytes are visible.
             self.engine.bump_schema_generation();
@@ -853,6 +869,25 @@ impl PhysicalApplier {
             rows,
             tables_rebuilt,
         })
+    }
+
+    /// A run that changes rows in several partitions of a table may move rows between them.
+    /// The queries that read these one after the other are told, as they are on the primary.
+    fn rows_moving(&self, touched: &Touched) -> Result<Vec<RowsMoving>> {
+        if !self.engine.has_partitions() || touched.data.len() < 2 {
+            return Ok(Vec::new());
+        }
+        let mut changed: BTreeMap<String, usize> = BTreeMap::new();
+        for table in touched.data.keys() {
+            let above = crate::storage::partition_catalog::tables_above(&self.engine, table)?;
+            if let Some(top) = above.into_iter().last() {
+                let partitions = changed.entry(top).or_default();
+                *partitions = partitions.saturating_add(1);
+            }
+        }
+        changed.retain(|_, partitions| *partitions > 1);
+        let epochs = self.engine.layout_epochs();
+        Ok(changed.keys().map(|top| epochs.rows_moving(top)).collect())
     }
 
     /// Step 3's write of one source batch: [`LocalWriter::apply_source_with`].
@@ -2155,6 +2190,7 @@ impl PhysicalApplier {
         engine.row_cache().clear();
         engine.clear_schema_cache();
         engine.clear_referencing_fk_cache();
+        engine.look_for_partitions();
         engine.bump_schema_generation();
         self.reload_branches(state);
         self.vector.on_full_rebuild(engine);
@@ -2689,6 +2725,30 @@ fn version_index_timestamp(key: &[u8]) -> Option<u64> {
     Some(u64::MAX - reverse)
 }
 
+/// Name the rows of a run in the write log, from which an open REPEATABLE READ transaction
+/// takes the rows changed since its snapshot when it looks one up by index. At a timestamp
+/// of its own: those of the run may lie before snapshots taken here that do not have it.
+fn log_rows_for_snapshots(engine: &StorageEngine, touched: &Touched) {
+    let registry = engine.serializable_registry();
+    if !registry.should_publish() {
+        return;
+    }
+    let stamp = registry.make_stamp(engine.next_timestamp());
+    let log = registry.write_log();
+    for (table, rows) in &touched.data {
+        let rows: Vec<u64> = rows.keys().copied().collect();
+        log.publish_rows(&stamp, MAIN_LEVEL, table, &rows, registry.stats());
+    }
+    let every_table = if touched.overflow_unattributed {
+        engine.catalog().list_tables().unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    for table in touched.overflow_tables.iter().chain(&every_table) {
+        log.publish_coarse(&stamp, MAIN_LEVEL, table, None, registry.stats());
+    }
+}
+
 /// The timestamp a `snapshot:{ts}` key names.
 fn snapshot_timestamp(key: &[u8]) -> Option<u64> {
     std::str::from_utf8(key.strip_prefix(b"snapshot:")?).ok()?.parse().ok()
@@ -2944,6 +3004,8 @@ mod tests {
             let mut config = Config::default();
             config.storage.path = Some(path.to_path_buf());
             config.storage.memory_only = false;
+            // Only the tests' own writes count: no key of the version collector between them.
+            config.storage.version_gc_interval_secs = Some(0);
             config.replication.physical.enabled = true;
             config
         }

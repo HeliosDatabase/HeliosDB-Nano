@@ -46,18 +46,16 @@ fn exact_id_five(rows: &[Tuple]) {
 }
 
 fn exact_type_error(error: &Error) {
-    assert!(
-        matches!(error, Error::QueryExecution(_)),
+    // Compared with a vector, text is read as one.
+    assert_eq!(
+        crate::protocol::postgres::handler::sqlstate_for_error(error),
+        "22P02",
         "actual evaluator error: {error}"
     );
     let text = error.to_string();
     assert!(
-        text.contains("Cannot compare Vector("),
-        "actual vector value must reach the stale v predicate: {text}"
-    );
-    assert!(
-        text.contains("String(\"v5\")"),
-        "original string predicate must be retained: {text}"
+        text.contains("invalid input syntax for type vector: \"v5\""),
+        "original string predicate must reach the actual vector value: {text}"
     );
 }
 

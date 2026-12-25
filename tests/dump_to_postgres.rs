@@ -41,6 +41,58 @@ const FIXTURE: &[&str] = &[
      (2, 3, '{}', '[]', NULL, NULL), (1, 0.25, '{\"x y\"}', '{\"n\": null}', '\\xff', '2025-12-31 23:59:59')",
     "INSERT INTO lines VALUES (1, 1, 2), (1, 2, 5), (2, 1, 1)",
     "CREATE VIEW order_names AS SELECT o.id, c.name FROM orders o JOIN customers c ON c.id = o.customer_id",
+    "CREATE TABLE orders_done (id INT PRIMARY KEY)",
+    "INSERT INTO orders_done VALUES (2), (3)",
+    // PostgreSQL's hash functions put these rows into other partitions than ours.
+    "CREATE TABLE hashed (id INT NOT NULL, note TEXT, PRIMARY KEY (id)) PARTITION BY HASH (id)",
+    "CREATE TABLE hashed_0 PARTITION OF hashed FOR VALUES WITH (MODULUS 3, REMAINDER 0)",
+    "CREATE TABLE hashed_1 PARTITION OF hashed FOR VALUES WITH (MODULUS 3, REMAINDER 1)",
+    "CREATE TABLE hashed_2 PARTITION OF hashed FOR VALUES WITH (MODULUS 3, REMAINDER 2)",
+    "INSERT INTO hashed SELECT i, 'row ' || i FROM generate_series(1, 60) AS i",
+    "CREATE TABLE ranged (day DATE NOT NULL, who TEXT, n INT) PARTITION BY RANGE (day)",
+    "CREATE TABLE ranged_old PARTITION OF ranged FOR VALUES FROM (MINVALUE) TO ('2026-01-01')",
+    "CREATE TABLE ranged_new PARTITION OF ranged FOR VALUES FROM ('2026-01-01') TO (MAXVALUE) PARTITION BY HASH (who)",
+    "CREATE TABLE ranged_new_0 PARTITION OF ranged_new FOR VALUES WITH (MODULUS 2, REMAINDER 0)",
+    "CREATE TABLE ranged_new_1 PARTITION OF ranged_new FOR VALUES WITH (MODULUS 2, REMAINDER 1)",
+    "INSERT INTO ranged SELECT DATE '2025-12-20' + i * INTERVAL '1 day', 'w' || i, i FROM generate_series(1, 40) AS i",
+    // PostgreSQL gives the copy of `ranged_n` on `ranged_old` the name of the other index.
+    "CREATE INDEX ranged_n ON ranged (n)",
+    "CREATE TABLE unrelated (n INT)",
+    "CREATE INDEX ranged_old_n_idx ON unrelated (n)",
+    "SET partition_hash_mode = 'postgres'",
+    "CREATE TABLE placed (k TEXT NOT NULL) PARTITION BY HASH (k)",
+    "CREATE TABLE placed_0 PARTITION OF placed FOR VALUES WITH (MODULUS 2, REMAINDER 0)",
+    "CREATE TABLE placed_1 PARTITION OF placed FOR VALUES WITH (MODULUS 2, REMAINDER 1)",
+    "INSERT INTO placed SELECT 'k' || i FROM generate_series(1, 20) AS i",
+    "RESET partition_hash_mode",
+    "CREATE TABLE docs (id INT NOT NULL, tenant TEXT NOT NULL, PRIMARY KEY (id, tenant)) \
+     PARTITION BY LIST (tenant) AUTOMATIC",
+    "CREATE TABLE chunks (cid INT PRIMARY KEY, doc INT NOT NULL, body TEXT, \
+     CONSTRAINT of_doc FOREIGN KEY (doc) REFERENCES docs(id)) PARTITION BY REFERENCE (of_doc)",
+    "INSERT INTO docs VALUES (1, 'a'), (2, 'b'), (3, 'b')",
+    "INSERT INTO chunks SELECT i, 1 + i % 3, 'text ' || i FROM generate_series(1, 12) AS i",
+    // What the partitions have from their table, and what they have themselves under a name
+    // that PostgreSQL would give to a copy.
+    "CREATE UNIQUE INDEX hashed_note ON hashed (id, note)",
+    "CREATE INDEX hashed_0_id_note_idx ON hashed_0 (note)",
+    "CREATE UNIQUE INDEX customers_name ON customers (name)",
+    "CREATE TABLE follows (id INT PRIMARY KEY, hid INT, who TEXT REFERENCES customers(name), \
+     CONSTRAINT to_hashed FOREIGN KEY (hid) REFERENCES hashed(id)) PARTITION BY RANGE (id)",
+    "CREATE TABLE follows_0 PARTITION OF follows FOR VALUES FROM (0) TO (10) PARTITION BY RANGE (id)",
+    "CREATE TABLE follows_00 PARTITION OF follows_0 FOR VALUES FROM (0) TO (10)",
+    "CREATE TABLE follows_1 (id INT PRIMARY KEY, hid INT, who TEXT, \
+     CONSTRAINT to_hashed FOREIGN KEY (hid) REFERENCES orders_done(id))",
+    "ALTER TABLE follows ATTACH PARTITION follows_1 FOR VALUES FROM (10) TO (20)",
+    "INSERT INTO follows VALUES (1, 1, 'ann'), (11, 2, 'bob')",
+    "CREATE FUNCTION mark() RETURNS TRIGGER LANGUAGE plpgsql AS $$ BEGIN NEW.who := 'bob'; RETURN NEW; END $$",
+    "CREATE TRIGGER marks BEFORE INSERT ON follows FOR EACH ROW EXECUTE FUNCTION mark()",
+    "ALTER TABLE ONLY follows DISABLE TRIGGER marks",
+    "ALTER TABLE follows_1 DISABLE TRIGGER marks",
+    "COMMENT ON INDEX hashed_1_hashed_note IS 'of a copy'",
+    "CREATE RULE keep AS ON DELETE TO follows DO INSTEAD NOTHING",
+    "CREATE ROLE dump_app",
+    "ALTER TABLE follows OWNER TO dump_app",
+    "GRANT SELECT ON follows TO dump_app",
 ];
 
 /// Comparable text per table: columns whose text form is the same in both.
@@ -52,6 +104,12 @@ const CHECKS: &[(&str, &str)] = &[
         "SELECT order_id, line_no, qty FROM lines ORDER BY order_id, line_no",
     ),
     ("order_names", "SELECT id, name FROM order_names ORDER BY id"),
+    ("hashed", "SELECT id, note FROM hashed ORDER BY id"),
+    ("ranged_old", "SELECT n, who FROM ranged_old ORDER BY n"),
+    ("ranged", "SELECT n, who FROM ranged ORDER BY n"),
+    ("placed_0", "SELECT k, 1 FROM placed_0 ORDER BY k"),
+    ("docs", "SELECT id, tenant FROM docs ORDER BY id"),
+    ("chunks", "SELECT cid, doc, body FROM chunks ORDER BY cid"),
 ];
 
 fn psql(prefix: &str, db: &str, args: &str) -> (bool, String) {
@@ -134,6 +192,20 @@ fn postgres_dialect_dump_loads_into_postgresql_with_zero_errors() {
             let nano = nano_rows(&db, sql);
             if !ok || pg.trim_end() != nano.trim_end() {
                 mismatches.push(format!("{name}:\n  postgres: {pg}\n  nano:     {nano}"));
+            }
+        }
+        // The copies came with their table's statements, each trigger in its own state.
+        let copies = "SELECT count(*) FROM pg_constraint WHERE confrelid = 'hashed'::regclass \
+                      AND conrelid::regclass::text LIKE 'follows%'";
+        let states = "SELECT string_agg(tgrelid::regclass || ' ' || tgenabled::text, ', ' \
+                      ORDER BY tgrelid::regclass::text) FROM pg_trigger WHERE tgname = 'marks'";
+        for (sql, expected) in [
+            (copies, "4"),
+            (states, "follows D, follows_0 O, follows_00 O, follows_1 D"),
+        ] {
+            let (ok, found) = psql(&prefix, &scratch, &format!("-c \"{sql}\""));
+            if !ok || found.trim() != expected {
+                mismatches.push(format!("{sql}: {found}"));
             }
         }
         // A SERIAL key generated after the load continues past the loaded ones.

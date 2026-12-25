@@ -1974,16 +1974,22 @@ impl<'a> Catalog<'a> {
     /// Resolve `table_name`'s schema as of `as_of_ts` when `snapshot_schema_evolution = "versioned"`
     /// and `as_of_ts >= catalog_history_since`, falling back to [`Self::get_table_schema`] otherwise.
     pub fn table_schema_as_of(&self, table_name: &str, as_of_ts: u64) -> Result<Schema> {
+        self.table_schema_then(table_name, as_of_ts)?
+            .ok_or_else(|| Error::query_execution(format!("Table '{}' does not exist", table_name)))
+    }
+
+    /// [`Self::table_schema_as_of`]; `None` when there was no such table at `as_of_ts`.
+    pub(crate) fn table_schema_then(&self, table_name: &str, as_of_ts: u64) -> Result<Option<Schema>> {
         self.storage.check_table_readable(table_name)?;
         self.refuse_invisible_temp_table(table_name)?;
         if !self.storage.is_time_travel_enabled() || !self.storage.versioned_snapshot_schema() {
-            return self.get_table_schema(table_name);
+            return self.get_table_schema(table_name).map(Some);
         }
         let Some(since) = super::catalog_history::read_catalog_history_since(self.storage)? else {
-            return self.get_table_schema(table_name);
+            return self.get_table_schema(table_name).map(Some);
         };
         if as_of_ts < since {
-            return self.get_table_schema(table_name);
+            return self.get_table_schema(table_name).map(Some);
         }
 
         // Branch-aware historical lookup if the session is on a branch that defined/dropped the table.
@@ -1992,7 +1998,7 @@ impl<'a> Catalog<'a> {
                 super::branch_catalog::BranchTableResolution::Inherited => {}
                 super::branch_catalog::BranchTableResolution::Dropped { .. }
                 | super::branch_catalog::BranchTableResolution::Defined { .. } => {
-                    return self.get_table_schema(table_name);
+                    return self.get_table_schema(table_name).map(Some);
                 }
             }
         }
@@ -2018,7 +2024,7 @@ impl<'a> Catalog<'a> {
                     })?;
                     mv_meta.schema
                 } else {
-                    return Err(Error::query_execution(format!("Table '{}' does not exist", table_name)));
+                    return Ok(None);
                 }
             }
         };
@@ -2027,7 +2033,7 @@ impl<'a> Catalog<'a> {
                 col.source_table_name = Some(table_name.to_string());
             }
         }
-        Ok(schema)
+        Ok(Some(schema))
     }
 
     /// Resolve `meta:attmissing:{table_name}:*` as of `as_of_ts` aligned to `schema`.
@@ -2949,6 +2955,24 @@ impl<'a> Catalog<'a> {
                     targets.push((child, cascade));
                 }
             }
+            // The partitions that mirror one go with it, in the same `DdlBatch`.
+            for mirror in super::partition_catalog::mirrors_of(self.storage, &name)? {
+                if self.main_table_exists(&mirror)? && !targets.iter().any(|(seen, _)| *seen == mirror) {
+                    targets.push((mirror, cascade));
+                }
+            }
+        }
+        // A table goes before the one it is partitioned by reference to, or with it: not
+        // even CASCADE leaves it behind with partitions of nothing.
+        for (name, _) in &targets {
+            for child in super::partition_catalog::reference_children(self.storage, name)? {
+                if !targets.iter().any(|(seen, _)| *seen == child) && self.main_table_exists(&child)? {
+                    return Err(Error::query_execution(format!(
+                        "table \"{name}\" cannot be dropped because some objects depend on it: table \"{child}\" is \
+                         partitioned by reference to it; drop that table first"
+                    )));
+                }
+            }
         }
         Ok(targets)
     }
@@ -3543,7 +3567,16 @@ impl<'a> Catalog<'a> {
             }
             batch.delete(Self::partition_parent_key(table_name));
         }
-        // The partition key and bound records go with the table.
+        // The partition key and bound records go with the table, and its name from the
+        // table it is partitioned by reference to.
+        if let Some((parent, key, children)) =
+            super::partition_catalog::reference_children_without(self.storage, table_name, dropping)?
+        {
+            if !dropping.contains(&parent) {
+                let key_manager = self.storage.key_manager_arc();
+                batch.put(key, super::tde::seal(key_manager.as_deref(), &children)?.as_ref());
+            }
+        }
         for key in super::partition_catalog::record_keys_of(table_name) {
             batch.delete(key);
         }
@@ -6184,6 +6217,10 @@ impl<'a> Catalog<'a> {
                 batch.delete(from);
             }
         }
+        // The records of other tables that name it: `PARTITION BY REFERENCE`.
+        for (key, value) in super::partition_catalog::records_naming(self.storage, old, new)? {
+            put(batch, key, value)?;
+        }
         super::partition_catalog::forget(self.storage);
         for (from, to) in super::shard_catalog::record_keys_of(old)
             .into_iter()
@@ -6809,7 +6846,7 @@ impl<'a> Catalog<'a> {
     /// Build metadata key for table schema
     /// `meta:table_incarnation:{t}`: the incarnation id of main's table `t`
     /// (`storage::branch_catalog`, sprinter 6bc4a4040eb7, B3 fix pass).
-    fn table_incarnation_key(table_name: &str) -> Vec<u8> {
+    pub(super) fn table_incarnation_key(table_name: &str) -> Vec<u8> {
         format!("meta:table_incarnation:{}", table_name).into_bytes()
     }
 
@@ -7135,6 +7172,26 @@ impl<'a> Catalog<'a> {
         }
         let art_manager = self.storage.art_indexes();
         Ok(art_manager.unique_column_sets(table).iter().any(|set| same(set)))
+    }
+
+    /// True when `columns` is a non-empty subset of any PK or UNIQUE key on `table`
+    /// (used exclusively for `PARTITION BY REFERENCE` FK validation against partitioned parents).
+    pub fn unique_key_contains_subset(&self, table: &str, columns: &[String]) -> Result<bool> {
+        if columns.is_empty() {
+            return Ok(false);
+        }
+        let wanted: Vec<String> = columns.iter().map(|c| c.to_ascii_lowercase()).collect();
+        let is_subset =
+            |set: &[String]| -> bool { wanted.iter().all(|w| set.iter().any(|k| k.eq_ignore_ascii_case(w))) };
+        if is_subset(&self.primary_key_columns(table)?) {
+            return Ok(true);
+        }
+        if let Ok(constraints) = self.load_table_constraints(table) {
+            if constraints.unique_constraints.iter().any(|u| is_subset(&u.columns)) {
+                return Ok(true);
+            }
+        }
+        Ok(false)
     }
 
     /// The member tables of a schema: every catalogued table whose key is
@@ -9282,6 +9339,27 @@ impl<'a> Catalog<'a> {
             return Ok(result);
         }
         self.main_referencing_fks(referenced_table)
+    }
+
+    /// Refuse a foreign key to a partition whose table moves its rows to other partitions
+    /// by itself (`PARTITION BY VECTOR`, `PARTITION BY REFERENCE`): the key would lose them.
+    pub(crate) fn refuse_fk_to_moving_rows(&self, referenced: &str) -> Result<()> {
+        let mut at = referenced.to_string();
+        while let Some(parent) = super::partition_catalog::parent_of(self.storage, &at)? {
+            if super::partition_catalog::partitioned_table(self.storage, &parent)?
+                .is_some_and(|table| table.vector_spec.is_some() || table.reference_spec.is_some())
+            {
+                let bare = |name: &str| name.rsplit('.').next().unwrap_or(name).to_string();
+                return Err(crate::sql::partition::unsupported(format!(
+                    "a foreign key to partition \"{}\", whose rows move to other partitions of \"{}\" (reference that \
+                     table)",
+                    bare(referenced),
+                    bare(&parent)
+                )));
+            }
+            at = parent;
+        }
+        Ok(())
     }
 
     /// Foreign keys referencing `table` OR any partitioned ancestor above it

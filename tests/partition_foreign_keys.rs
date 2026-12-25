@@ -383,3 +383,412 @@ fn self_referencing_partitioned_table_and_truncate_and_detach_fk_guard() {
     db.execute("TRUNCATE nodes").unwrap();
     assert_eq!(count(&db, "nodes"), 0);
 }
+
+#[test]
+fn a_branch_merges_children_of_a_partitioned_parent() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    for sql in [
+        "CREATE TABLE orders (id INT PRIMARY KEY, note TEXT) PARTITION BY RANGE (id)",
+        "CREATE TABLE orders_1 PARTITION OF orders FOR VALUES FROM (0) TO (100)",
+        "CREATE TABLE orders_2 PARTITION OF orders FOR VALUES FROM (100) TO (200)",
+        "CREATE TABLE lines (id INT PRIMARY KEY, order_id INT REFERENCES orders(id))",
+        "INSERT INTO orders VALUES (1, 'a'), (101, 'b'), (102, 'c')",
+        "INSERT INTO lines VALUES (1, 1), (2, 101)",
+        "CREATE BRANCH work",
+        "USE BRANCH work",
+        "INSERT INTO orders VALUES (103, 'new')",
+        "INSERT INTO lines VALUES (3, 102), (4, 103), (5, NULL)",
+        "UPDATE lines SET order_id = 101 WHERE id = 1",
+        "DELETE FROM orders WHERE id = 1",
+        "USE BRANCH main",
+        "MERGE BRANCH work INTO main",
+    ] {
+        db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    assert_eq!(ints(&db, "SELECT id FROM orders ORDER BY id"), vec![101, 102, 103]);
+    assert_eq!(
+        ints(&db, "SELECT id FROM lines WHERE order_id > 0 ORDER BY id"),
+        vec![1, 2, 3, 4]
+    );
+
+    // A parent that main deleted meanwhile, and one that the branch deletes while main adds a child.
+    for (branch, on_branch, on_main) in [
+        (
+            "gone",
+            "INSERT INTO lines VALUES (9, 103)",
+            "DELETE FROM lines WHERE id = 4; DELETE FROM orders WHERE id = 103",
+        ),
+        (
+            "needed",
+            "DELETE FROM lines WHERE id = 3; DELETE FROM orders WHERE id = 102",
+            "INSERT INTO lines VALUES (8, 102)",
+        ),
+    ] {
+        db.execute(&format!("CREATE BRANCH {branch}")).unwrap();
+        db.execute(&format!("USE BRANCH {branch}")).unwrap();
+        for sql in on_branch.split("; ") {
+            db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        db.execute("USE BRANCH main").unwrap();
+        for sql in on_main.split("; ") {
+            db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        }
+        let before = (
+            ints(&db, "SELECT id FROM orders ORDER BY id"),
+            ints(&db, "SELECT id FROM lines ORDER BY id"),
+        );
+        let e = db
+            .execute(&format!("MERGE BRANCH {branch} INTO main"))
+            .unwrap_err()
+            .to_string();
+        assert!(e.to_lowercase().contains("foreign key"), "{branch}: {e}");
+        let after = (
+            ints(&db, "SELECT id FROM orders ORDER BY id"),
+            ints(&db, "SELECT id FROM lines ORDER BY id"),
+        );
+        assert_eq!(before, after, "{branch}: a refused merge changes nothing");
+    }
+}
+
+#[test]
+fn a_key_of_the_parent_is_altered_there() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    for sql in [
+        "CREATE TABLE d (id INT PRIMARY KEY) PARTITION BY RANGE (id)",
+        "CREATE TABLE da PARTITION OF d FOR VALUES FROM (0) TO (10)",
+        "INSERT INTO d VALUES (2)",
+        "CREATE TABLE ch (k INT PRIMARY KEY, id INT NOT NULL, CONSTRAINT fkc FOREIGN KEY (id) REFERENCES d(id)) \
+         PARTITION BY REFERENCE (fkc)",
+        "INSERT INTO ch VALUES (1, 2)",
+        "CREATE TABLE o (k INT, id INT, CONSTRAINT fko FOREIGN KEY (id) REFERENCES d(id)) PARTITION BY RANGE (k)",
+        "CREATE TABLE o_1 PARTITION OF o FOR VALUES FROM (0) TO (10)",
+    ] {
+        db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    for sql in [
+        "ALTER TABLE ch_ref_da ALTER CONSTRAINT fkc NOT ENFORCED",
+        "ALTER TABLE o_1 ALTER CONSTRAINT fko NOT ENFORCED",
+    ] {
+        let e = db.execute(sql).expect_err(sql).to_string();
+        assert!(e.contains("Alter the constraint there"), "{sql}: {e}");
+    }
+    assert!(db.execute("DELETE FROM d WHERE id = 2").is_err());
+    db.execute("ALTER TABLE o ALTER CONSTRAINT fko NOT ENFORCED").unwrap();
+    db.execute("INSERT INTO o VALUES (1, 99)").unwrap();
+}
+
+/// What an SQL dump does: the rows are there before the foreign key is.
+#[test]
+fn a_foreign_key_of_two_columns_to_a_partitioned_table_is_added_to_rows() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    let run = |sql: &str| db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    let refused = |sql: &str| {
+        let e = db.execute(sql).expect_err(sql).to_string();
+        assert!(e.contains("violat"), "{sql}: {e}");
+    };
+    for sql in [
+        "CREATE TABLE ev (id INT, d INT, PRIMARY KEY (id, d)) PARTITION BY RANGE (d)",
+        "CREATE TABLE ev_a PARTITION OF ev FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE ev_b PARTITION OF ev FOR VALUES FROM (10) TO (20) PARTITION BY LIST (d)",
+        "CREATE TABLE ev_b1 PARTITION OF ev_b FOR VALUES IN (11)",
+        "INSERT INTO ev VALUES (1, 1), (2, 11)",
+        // BIGINT refers to INT.
+        "CREATE TABLE line (n INT PRIMARY KEY, eid BIGINT, ed BIGINT)",
+        "INSERT INTO line VALUES (1, 1, 1), (2, 2, 11), (3, NULL, 7)",
+        "ALTER TABLE line ADD CONSTRAINT lf FOREIGN KEY (eid, ed) REFERENCES ev (id, d)",
+    ] {
+        run(sql);
+    }
+    refused("INSERT INTO line VALUES (4, 9, 9)");
+    // A row without its key is still found.
+    run("CREATE TABLE lost (eid INT, ed INT)");
+    run("INSERT INTO lost VALUES (1, 1), (1, 11)");
+    refused("ALTER TABLE lost ADD CONSTRAINT xf FOREIGN KEY (eid, ed) REFERENCES ev (id, d)");
+    // A partitioned table that refers to itself.
+    for sql in [
+        "CREATE TABLE tree (id INT, d INT, up INT, upd INT, PRIMARY KEY (id, d)) PARTITION BY RANGE (d)",
+        "CREATE TABLE tree_a PARTITION OF tree FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE tree_b PARTITION OF tree FOR VALUES FROM (10) TO (20)",
+        "INSERT INTO tree VALUES (1, 1, NULL, NULL), (2, 11, 1, 1), (3, 1, 2, 11), (4, 1, 3, 1)",
+        "ALTER TABLE tree ADD CONSTRAINT tf FOREIGN KEY (up, upd) REFERENCES tree (id, d)",
+    ] {
+        run(sql);
+    }
+    refused("INSERT INTO tree VALUES (5, 1, 9, 9)");
+
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("d.sql");
+    db.dump_sql(&path).unwrap();
+    let script = std::fs::read_to_string(&path).unwrap();
+    let loaded = EmbeddedDatabase::new_in_memory().unwrap();
+    loaded
+        .execute_sql_script(&script)
+        .unwrap_or_else(|e| panic!("{e}\n----\n{script}"));
+    assert_eq!((count(&loaded, "line"), count(&loaded, "tree")), (3, 4));
+    for sql in [
+        "INSERT INTO line VALUES (4, 9, 9)",
+        "INSERT INTO tree VALUES (5, 1, 9, 9)",
+    ] {
+        assert!(loaded.execute(sql).is_err(), "{sql}");
+    }
+}
+
+// ---- what holds once the whole statement is done ----
+
+fn run_all(db: &EmbeddedDatabase, statements: &[&str]) {
+    for sql in statements {
+        db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+}
+
+/// Every value of the answer as text, one string for each row.
+fn rows(db: &EmbeddedDatabase, sql: &str) -> Vec<String> {
+    db.query(sql, &[])
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        .iter()
+        .map(|row| {
+            let cells: Vec<String> = row
+                .values
+                .iter()
+                .map(|value| match value {
+                    Value::Null => "-".to_string(),
+                    Value::Int2(i) => i.to_string(),
+                    Value::Int4(i) => i.to_string(),
+                    Value::Int8(i) => i.to_string(),
+                    Value::String(s) => s.clone(),
+                    other => format!("{other:?}"),
+                })
+                .collect();
+            cells.join(" ")
+        })
+        .collect()
+}
+
+/// `e` by RANGE (k) in [0, 10), [10, 20), [20, 30), whose rows point to rows of `e`.
+fn self_referencing(on_update: &str) -> EmbeddedDatabase {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    let create = format!(
+        "CREATE TABLE e (id INT, k INT, m INT, mk INT, PRIMARY KEY (id, k), \
+         FOREIGN KEY (m, mk) REFERENCES e (id, k) {on_update}) PARTITION BY RANGE (k)"
+    );
+    run_all(
+        &db,
+        &[
+            &create,
+            "CREATE TABLE e1 PARTITION OF e FOR VALUES FROM (0) TO (10)",
+            "CREATE TABLE e2 PARTITION OF e FOR VALUES FROM (10) TO (20)",
+            "CREATE TABLE e3 PARTITION OF e FOR VALUES FROM (20) TO (30)",
+        ],
+    );
+    db
+}
+
+/// The parent stays in its partition and the child leaves it.
+#[test]
+fn a_self_reference_that_holds_after_the_statement_is_accepted() {
+    let db = self_referencing("");
+    run_all(
+        &db,
+        &["INSERT INTO e VALUES (1, 1, NULL, NULL), (2, 7, 1, 1), (3, 8, 2, 7)"],
+    );
+    assert_eq!(db.execute("UPDATE e SET k = k + 5, mk = mk + 5").unwrap(), 3);
+    assert_eq!(
+        rows(&db, "SELECT * FROM e ORDER BY id"),
+        ["1 6 - -", "2 12 1 6", "3 13 2 12"]
+    );
+}
+
+/// The parent leaves its partition and the child stays.
+#[test]
+fn a_child_that_stays_may_follow_a_parent_that_leaves() {
+    let db = self_referencing("");
+    run_all(&db, &["INSERT INTO e VALUES (1, 8, NULL, NULL), (2, 1, 1, 8)"]);
+    assert_eq!(db.execute("UPDATE e SET k = k + 5, mk = mk + 5").unwrap(), 2);
+    assert_eq!(rows(&db, "SELECT * FROM e ORDER BY id"), ["1 13 - -", "2 6 1 13"]);
+}
+
+/// The key a child points to goes from one row to another in the same statement.
+#[test]
+fn a_referenced_key_may_pass_to_another_row() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    run_all(
+        &db,
+        &[
+            "CREATE TABLE p (id INT, k INT, v TEXT, PRIMARY KEY (id, k)) PARTITION BY RANGE (k)",
+            "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)",
+            "CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (10) TO (20)",
+            "INSERT INTO p VALUES (5, 1, 'a'), (5, 12, 'b')",
+            "CREATE TABLE c (id INT, k INT, FOREIGN KEY (id, k) REFERENCES p (id, k))",
+            "INSERT INTO c VALUES (5, 1)",
+        ],
+    );
+    assert_eq!(
+        db.execute("UPDATE p SET k = CASE k WHEN 1 THEN 2 ELSE 1 END").unwrap(),
+        2
+    );
+    assert_eq!(rows(&db, "SELECT v, k FROM p ORDER BY v"), ["a 2", "b 1"]);
+}
+
+/// ON UPDATE CASCADE changes a row that the same statement moves to another partition: on
+/// `main`, in a transaction, on a branch.
+#[test]
+fn a_cascade_reaches_a_row_that_leaves() {
+    for (before, after) in [
+        (&[][..], &[][..]),
+        (&["BEGIN"][..], &["COMMIT"][..]),
+        (&["CREATE BRANCH dev AS OF NOW", "USE BRANCH dev"][..], &[][..]),
+    ] {
+        let db = self_referencing("ON UPDATE CASCADE");
+        run_all(&db, &["INSERT INTO e VALUES (1, 1, NULL, NULL), (2, 7, 1, 1)"]);
+        run_all(&db, before);
+        assert_eq!(db.execute("UPDATE e SET k = k + 5").unwrap(), 2, "{before:?}");
+        run_all(&db, after);
+        assert_eq!(
+            rows(&db, "SELECT * FROM e ORDER BY id"),
+            ["1 6 - -", "2 12 1 6"],
+            "{before:?}"
+        );
+    }
+    let db = self_referencing("ON UPDATE CASCADE");
+    run_all(&db, &["INSERT INTO e VALUES (1, 1, NULL, NULL), (2, 7, 1, 1)"]);
+    let (count, returned) = db
+        .execute_params_returning("UPDATE e SET k = k + $1 RETURNING id, k + $1", &[Value::Int4(5)])
+        .unwrap();
+    assert_eq!((count, sums(&returned)), (2, vec![1 + 11, 2 + 17]));
+    assert_eq!(rows(&db, "SELECT * FROM e ORDER BY id"), ["1 6 - -", "2 12 1 6"]);
+}
+
+/// The sum of the integers of each row, in order.
+fn sums(returned: &[heliosdb_nano::Tuple]) -> Vec<i64> {
+    let int = |value: &Value| match value {
+        Value::Int4(i) => i64::from(*i),
+        Value::Int8(i) => *i,
+        other => panic!("not an integer: {other:?}"),
+    };
+    let mut sums: Vec<i64> = returned.iter().map(|row| row.values.iter().map(int).sum()).collect();
+    sums.sort_unstable();
+    sums
+}
+
+/// A parameter in RETURNING has its value for a row that changes its partition too.
+#[test]
+fn returning_has_the_parameters_for_a_row_that_leaves() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    run_all(
+        &db,
+        &[
+            "CREATE TABLE w (id INT, k INT) PARTITION BY RANGE (k)",
+            "CREATE TABLE w1 PARTITION OF w FOR VALUES FROM (0) TO (10)",
+            "CREATE TABLE w2 PARTITION OF w FOR VALUES FROM (10) TO (20)",
+            "INSERT INTO w VALUES (100, 1), (200, 7)",
+        ],
+    );
+    let (count, returned) = db
+        .execute_params_returning("UPDATE w SET k = k + $1 RETURNING id, k + $1", &[Value::Int4(5)])
+        .unwrap();
+    assert_eq!((count, sums(&returned)), (2, vec![111, 217]));
+}
+
+/// The user asks for no row back, so storing the row elsewhere reads no column for them.
+#[test]
+fn a_row_moves_without_the_right_to_read_all_columns() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    run_all(
+        &db,
+        &[
+            "CREATE TABLE p (id INT, k INT, secret TEXT, PRIMARY KEY (id, k)) PARTITION BY RANGE (k)",
+            "CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10)",
+            "CREATE TABLE p2 PARTITION OF p FOR VALUES FROM (10) TO (20)",
+            "INSERT INTO p VALUES (1, 1, 'x')",
+            "CREATE TABLE c (id INT, k INT, FOREIGN KEY (id, k) REFERENCES p (id, k) ON UPDATE CASCADE)",
+            "INSERT INTO c VALUES (1, 1)",
+            "CREATE ROLE clerk",
+        ],
+    );
+    for table in ["p", "p1", "p2"] {
+        run_all(
+            &db,
+            &[
+                &format!("GRANT INSERT, UPDATE, DELETE ON {table} TO clerk"),
+                &format!("GRANT SELECT (id, k) ON {table} TO clerk"),
+            ],
+        );
+    }
+    let clerk = db
+        .create_session("clerk", heliosdb_nano::session::IsolationLevel::ReadCommitted)
+        .unwrap();
+    db.execute_for_session(clerk, "SET ROLE clerk").unwrap();
+    let moved = db.execute_for_session(clerk, "UPDATE p SET k = 15 WHERE id = 1");
+    assert_eq!(moved.unwrap(), 1);
+    assert_eq!(rows(&db, "SELECT id, k, secret FROM p2"), ["1 15 x"]);
+    assert_eq!(rows(&db, "SELECT * FROM c"), ["1 15"]);
+}
+
+/// The parent is in a partition of a partition, and goes to another one of the same.
+#[test]
+fn a_cascade_waits_for_the_partitions_of_all_levels() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    run_all(
+        &db,
+        &[
+            "CREATE TABLE e (id INT, k INT, m INT, mk INT, PRIMARY KEY (id, k), \
+             FOREIGN KEY (m, mk) REFERENCES e (id, k) ON UPDATE CASCADE) PARTITION BY RANGE (k)",
+            "CREATE TABLE ea PARTITION OF e FOR VALUES FROM (0) TO (20) PARTITION BY RANGE (k)",
+            "CREATE TABLE ea1 PARTITION OF ea FOR VALUES FROM (0) TO (10)",
+            "CREATE TABLE ea2 PARTITION OF ea FOR VALUES FROM (10) TO (20)",
+            "CREATE TABLE eb PARTITION OF e FOR VALUES FROM (20) TO (40)",
+            "INSERT INTO e VALUES (1, 8, NULL, NULL), (2, 1, 1, 8), (3, 17, 1, 8), (4, 21, 3, 17)",
+        ],
+    );
+    assert_eq!(db.execute("UPDATE e SET k = k + 5").unwrap(), 4);
+    assert_eq!(
+        rows(&db, "SELECT * FROM e ORDER BY id"),
+        ["1 13 - -", "2 6 1 13", "3 22 1 13", "4 26 3 22"]
+    );
+}
+
+/// The same, where another row takes the old key: without the cascade the row points to it.
+#[test]
+fn a_row_that_leaves_keeps_pointing_to_the_same_row() {
+    let db = self_referencing("ON UPDATE CASCADE");
+    run_all(
+        &db,
+        &[
+            "INSERT INTO e VALUES (1, 1, NULL, NULL), (1, 3, NULL, NULL)",
+            "INSERT INTO e VALUES (2, 8, 1, 1), (3, 9, 1, 1)",
+            "UPDATE e SET k = CASE WHEN id = 2 THEN 15 WHEN id = 3 THEN 9 WHEN k = 1 THEN 2 ELSE 1 END",
+        ],
+    );
+    assert_eq!(
+        rows(&db, "SELECT * FROM e ORDER BY id, k"),
+        ["1 1 - -", "1 2 - -", "2 15 1 2", "3 9 1 2"]
+    );
+}
+
+/// The foreign key names the partition, and the referenced rows stay in it.
+#[test]
+fn a_foreign_key_to_one_partition_follows_a_key_taken_over_there() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    run_all(
+        &db,
+        &[
+            "CREATE TABLE q (id INT, k INT, v TEXT, PRIMARY KEY (id, k)) PARTITION BY RANGE (k)",
+            "CREATE TABLE q1 PARTITION OF q FOR VALUES FROM (0) TO (10)",
+            "CREATE TABLE q2 PARTITION OF q FOR VALUES FROM (10) TO (20)",
+            "INSERT INTO q VALUES (1, 1, 'a'), (1, 2, 'b'), (1, 3, 'c')",
+            "CREATE TABLE c (c INT PRIMARY KEY, id INT, k INT, \
+             FOREIGN KEY (id, k) REFERENCES q1 (id, k) ON UPDATE CASCADE)",
+            "INSERT INTO c VALUES (1, 1, 1), (2, 1, 2), (3, 1, 3)",
+        ],
+    );
+    let pairs = "SELECT q.v, c.c FROM q JOIN c ON q.id = c.id AND q.k = c.k ORDER BY c.c";
+    for (change, now) in [("4 - k", ["a 3", "b 2", "c 1"]), ("k - 1", ["a 2", "b 1", "c 0"])] {
+        assert_eq!(
+            db.execute(&format!("UPDATE q SET k = {change}")).unwrap(),
+            3,
+            "{change}"
+        );
+        assert_eq!(rows(&db, "SELECT v, k FROM q ORDER BY v"), now, "{change}");
+        assert_eq!(rows(&db, pairs), ["a 1", "b 2", "c 3"], "{change}");
+    }
+}

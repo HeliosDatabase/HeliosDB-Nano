@@ -382,6 +382,10 @@ pub const PREFIXES: &[(&[u8], KeyClass)] = &[
     (b"meta:partlife:", KeyClass::MetaPartition),
     // storage/partition_catalog.rs `tier_key`: per-partition lifecycle tier & vector precision
     (b"meta:parttier:", KeyClass::MetaPartition),
+    // storage/partition_catalog.rs `centroids_key`: learned Voronoi centroids for PARTITION BY VECTOR
+    (b"meta:partcentroids:", KeyClass::MetaPartition),
+    // storage/partition_catalog.rs `ref_children_key`: REFERENCE-partitioned child tables referencing parent
+    (b"meta:partref:", KeyClass::MetaPartition),
     // storage/shard_catalog.rs `shard_key_record_key` & `shard_class_record_key`
     (b"meta:shardkey:", KeyClass::MetaShardKey),
     (b"meta:shardclass:", KeyClass::MetaShardKey),
@@ -711,6 +715,8 @@ mod tests {
         (b"meta:partbound:events_2026", KeyClass::MetaPartition, None),
         (b"meta:partlife:events", KeyClass::MetaPartition, None),
         (b"meta:parttier:events_2026", KeyClass::MetaPartition, None),
+        (b"meta:partcentroids:vec_docs", KeyClass::MetaPartition, None),
+        (b"meta:partref:docs", KeyClass::MetaPartition, None),
         (b"meta:shardkey:orders", KeyClass::MetaShardKey, None),
         (b"meta:shardclass:countries", KeyClass::MetaShardKey, None),
         (b"meta:shardrefver:countries", KeyClass::ShardState, None),

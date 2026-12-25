@@ -8,6 +8,7 @@
 use super::conflict::WriteConflictRegistry;
 use super::dirty_tracker::DirtyTracker;
 use super::lock_manager::{LockGuard, LockManager, LockType};
+use super::store_view::StoreView;
 use super::tde;
 use super::time_travel::SnapshotManager;
 use super::wal::WalOperationRef;
@@ -174,6 +175,9 @@ pub struct Transaction {
     transaction_id: u64,
     /// Snapshot manager for versioned reads
     snapshot_manager: Arc<SnapshotManager>,
+    /// On a physical standby, the store this transaction reads in place of versions at
+    /// `snapshot_ts` ([`Self::store_view`]); always `None` elsewhere.
+    store_view: parking_lot::Mutex<Option<Arc<StoreView>>>,
     /// Write set (buffered writes) - lazily initializes DashMap only when non-escrow writes occur
     write_set: LazyWriteSet,
     /// Lock-free flag recording whether `write_set` has any entries so read-only /
@@ -283,6 +287,10 @@ pub struct Transaction {
     /// Ownership cleanup (index key holds) survives savepoint rollback and
     /// runs at every transaction end, after abort reconciliation, before locks.
     end_actions: parking_lot::Mutex<Vec<Box<dyn FnOnce() + Send>>>,
+    /// The partitioned tables whose rows this transaction moves between partitions.
+    rows_landing: OnceLock<super::row_locks::RowsLanding>,
+    /// What this transaction does only once ([`Self::first_time`]).
+    done_once: parking_lot::Mutex<Vec<String>>,
     /// Parent-key NO ACTION checks belong to this transaction, including its
     /// savepoints. Captures storage components, never an EmbeddedDatabase clone.
     deferred_parent_fk_checks: parking_lot::Mutex<
@@ -437,6 +445,10 @@ pub struct Transaction {
     /// One autocommit statement's own transaction
     /// (`StorageEngine::begin_autocommit_transaction`), ended by that statement.
     statement_scoped: bool,
+    /// See [`Self::read_only_its_snapshot`].
+    reads_its_snapshot: AtomicBool,
+    /// How many [`ReadsItsSnapshot`] there are, one within the other.
+    snapshot_reads: std::sync::atomic::AtomicU32,
     /// Spec R5.4 (review F13): the bytes of the keys and values this transaction has
     /// staged so far (an overwritten write-set key counted once), so that a group
     /// past the write-group ceiling is refused while it is being staged
@@ -630,6 +642,22 @@ fn parse_txn_row_key(key: &[u8]) -> Option<(u64, &str, u64)> {
         return Some((level, table, row_id));
     }
     None
+}
+
+/// See [`Transaction::read_only_its_snapshot`].
+#[must_use = "the statement reads the newest rows again when this drops"]
+pub struct ReadsItsSnapshot<'t> {
+    transaction: &'t Transaction,
+    before: bool,
+}
+
+impl Drop for ReadsItsSnapshot<'_> {
+    fn drop(&mut self) {
+        self.transaction
+            .reads_its_snapshot
+            .store(self.before, Ordering::Relaxed);
+        self.transaction.snapshot_reads.fetch_sub(1, Ordering::Relaxed);
+    }
 }
 
 /// Spec R5.4: what a transaction needs to lock rows and to commit after the rows'
@@ -1861,6 +1889,7 @@ impl Transaction {
             snapshot_ts: AtomicU64::new(snapshot_id),
             snapshot_generation: AtomicU64::new(0),
             transaction_id,
+            store_view: parking_lot::Mutex::new(snapshot_manager.store_view()),
             snapshot_manager,
             write_set: LazyWriteSet::new(),
             write_set_nonempty: AtomicBool::new(false),
@@ -1888,6 +1917,8 @@ impl Transaction {
             vector_rows: OnceLock::new(),
             rollback_actions: parking_lot::Mutex::new(Vec::new()),
             end_actions: parking_lot::Mutex::new(Vec::new()),
+            rows_landing: OnceLock::new(),
+            done_once: parking_lot::Mutex::new(Vec::new()),
             deferred_parent_fk_checks: parking_lot::Mutex::new(Vec::new()),
             fk_check_timing: AtomicU8::new(0),
             named_fk_check_timing: parking_lot::Mutex::new(std::collections::HashMap::new()),
@@ -1916,6 +1947,8 @@ impl Transaction {
             derive_wal_sync: AtomicBool::new(false),
             bound_to_thread: AtomicBool::new(false),
             statement_scoped: false,
+            reads_its_snapshot: AtomicBool::new(false),
+            snapshot_reads: std::sync::atomic::AtomicU32::new(0),
             staged_bytes: AtomicUsize::new(0),
             holds_index_keys: AtomicBool::new(false),
             serializable_registry: None,
@@ -2424,6 +2457,62 @@ impl Transaction {
         self.statement_scoped = true;
     }
 
+    /// Until the result drops, a statement reads what this transaction's snapshot holds,
+    /// also where the snapshot is as new as the statement and the newest rows would do: they
+    /// are moving between the partitions it reads one after the other.
+    ///
+    /// A read within a statement that does so already reads the same snapshot, on a standby
+    /// the same view of the store: the rows of both make one result.
+    pub(crate) fn read_only_its_snapshot(&self) -> ReadsItsSnapshot<'_> {
+        if self.snapshot_reads.fetch_add(1, Ordering::Relaxed) == 0 {
+            self.renew_store_view();
+        }
+        ReadsItsSnapshot {
+            transaction: self,
+            before: self.reads_its_snapshot.swap(true, Ordering::Relaxed),
+        }
+    }
+
+    /// Until [`Self::read_its_snapshot_again`]: read the newest rows after all, for a part
+    /// of the statement that finds out by itself whether rows moved meanwhile. The snapshot
+    /// stays the one it is.
+    pub(crate) fn read_the_newest_rows(&self) {
+        self.reads_its_snapshot.store(false, Ordering::Relaxed);
+    }
+
+    /// The end of [`Self::read_the_newest_rows`].
+    pub(crate) fn read_its_snapshot_again(&self) {
+        self.reads_its_snapshot.store(true, Ordering::Relaxed);
+    }
+
+    /// What this transaction reads on a physical standby. `None` on any other database:
+    /// there it reads the versions at its snapshot timestamp.
+    #[inline]
+    pub(crate) fn store_view(&self) -> Option<Arc<StoreView>> {
+        if !self.snapshot_manager.follows_a_primary() {
+            return None;
+        }
+        let mut view = self.store_view.lock();
+        if view.is_none() {
+            *view = self.snapshot_manager.store_view();
+        }
+        view.clone()
+    }
+
+    /// Read the store as it is now from here on. After the snapshot timestamp has moved:
+    /// what the write log has at a later timestamp may be missing from the view, never what
+    /// it has at an earlier one.
+    fn renew_store_view(&self) {
+        if self.snapshot_manager.follows_a_primary() {
+            *self.store_view.lock() = self.snapshot_manager.store_view();
+        }
+    }
+
+    #[inline]
+    pub(crate) fn reads_its_snapshot(&self) -> bool {
+        self.reads_its_snapshot.load(Ordering::Relaxed)
+    }
+
     /// Is this one autocommit statement's own transaction? Such a statement's
     /// TRUNCATE clears the table's indexes once its commit is written
     /// (`Transaction::after_commit`) instead of removing each row with an undo entry.
@@ -2779,6 +2868,24 @@ impl Transaction {
         self.end_actions.lock().push(Box::new(action));
     }
 
+    /// This transaction moves rows of `table` (of branch level `level`) from one partition
+    /// to another: its commit tells the statements that read several of them.
+    pub(crate) fn rows_land_in(&self, locks: &Arc<super::row_locks::RowLocks>, level: Option<u64>, table: &str) {
+        self.rows_landing
+            .get_or_init(|| super::row_locks::RowsLanding::new(Arc::clone(locks)))
+            .add(level, table);
+    }
+
+    /// Is this the first call with `what` in this transaction?
+    pub(crate) fn first_time(&self, what: &str) -> bool {
+        let mut done = self.done_once.lock();
+        let first = !done.iter().any(|known| known == what);
+        if first {
+            done.push(what.to_string());
+        }
+        first
+    }
+
     fn reconcile_rollback_actions_from(&self, first: usize) {
         let actions = {
             let mut actions = self.rollback_actions.lock();
@@ -2918,6 +3025,7 @@ impl Transaction {
             snapshot_ts: AtomicU64::new(snapshot_id),
             snapshot_generation: AtomicU64::new(0),
             transaction_id,
+            store_view: parking_lot::Mutex::new(snapshot_manager.store_view()),
             snapshot_manager,
             write_set: LazyWriteSet::new(),
             write_set_nonempty: AtomicBool::new(false),
@@ -2945,6 +3053,8 @@ impl Transaction {
             vector_rows: OnceLock::new(),
             rollback_actions: parking_lot::Mutex::new(Vec::new()),
             end_actions: parking_lot::Mutex::new(Vec::new()),
+            rows_landing: OnceLock::new(),
+            done_once: parking_lot::Mutex::new(Vec::new()),
             deferred_parent_fk_checks: parking_lot::Mutex::new(Vec::new()),
             fk_check_timing: AtomicU8::new(0),
             named_fk_check_timing: parking_lot::Mutex::new(std::collections::HashMap::new()),
@@ -2973,6 +3083,8 @@ impl Transaction {
             derive_wal_sync: AtomicBool::new(false),
             bound_to_thread: AtomicBool::new(false),
             statement_scoped: false,
+            reads_its_snapshot: AtomicBool::new(false),
+            snapshot_reads: std::sync::atomic::AtomicU32::new(0),
             staged_bytes: AtomicUsize::new(0),
             holds_index_keys: AtomicBool::new(false),
             serializable_registry: None,
@@ -3195,6 +3307,15 @@ impl Transaction {
                 return self.read_raw_decoded(key);
             }
         };
+
+        if let Some(view) = self.store_view() {
+            return match self.snapshot_manager.read_row_in_view(&view, table_name, row_id)? {
+                Some(tuple) => bincode::serialize(&tuple)
+                    .map(Some)
+                    .map_err(|e| Error::storage(format!("Failed to serialize a row: {e}"))),
+                None => Ok(None),
+            };
+        }
 
         // P0#1 read-side gate: when versioning is disabled, version history is
         // not maintained, so stale pre-existing v_idx: must not be consulted —
@@ -3996,7 +4117,17 @@ impl Transaction {
             .map(super::table_locks::TransactionLocks::bind_existing);
         // Before any durable effect or the committed-state transition. A
         // failed deferred parent check aborts the same whole transaction.
-        if let Err(error) = self.validate_parent_fk_checks() {
+        // The checks read the catalog as this transaction leaves it: a foreign
+        // key it dropped (`DROP TABLE parent CASCADE`) has nothing left to check.
+        let checked = {
+            let _own_schema_changes = self
+                .ddl_journal
+                .get()
+                .filter(|journal| !journal.is_empty())
+                .map(|journal| super::ddl_journal::bind(Arc::clone(journal)));
+            self.validate_parent_fk_checks()
+        };
+        if let Err(error) = checked {
             // Low-level callers may already have announced this timestamp. The
             // refusal precedes every write, but must retire that announcement.
             return Err(self.abort_partial_commit(commit_ts, error));
@@ -4015,6 +4146,9 @@ impl Transaction {
                     return Err(self.abort_partial_commit(commit_ts, error));
                 }
             }
+        }
+        if let Some(landing) = self.rows_landing.get() {
+            landing.begin();
         }
         let commit_start =
             if tracing::enabled!(tracing::Level::DEBUG) || self.has_serializable_txn.load(Ordering::Relaxed) {
@@ -5831,11 +5965,15 @@ impl Transaction {
 
         // Register the snapshot so it's visible to future queries before lifting the commit barrier.
         // Not when it wrote nothing and a newer snapshot exists: it would take the newest SCN for an
-        // older state (sprinter 6bc4a4040eb7).
+        // older state (sprinter 6bc4a4040eb7). Nor on a standby, whose timestamps before this one can
+        // still arrive: `AS OF` knows the snapshots of the primary there.
         if result.is_ok() {
             match staged_snapshot {
                 Some(metadata) => self.snapshot_manager.publish_staged_snapshot(metadata),
-                None if !handed_snapshot_to_gate && !self.snapshot_manager.has_snapshot_after(commit_ts) => {
+                None if !handed_snapshot_to_gate
+                    && !self.snapshot_manager.follows_a_primary()
+                    && !self.snapshot_manager.has_snapshot_after(commit_ts) =>
+                {
                     let _ = self.snapshot_manager.register_snapshot(commit_ts);
                 }
                 None => {}
@@ -5845,6 +5983,9 @@ impl Transaction {
         // The write is applied (or definitively failed): new snapshots may
         // proceed past this commit timestamp.
         self.retire_announcement(commit_ts);
+        if let Some(landing) = self.rows_landing.get() {
+            landing.end();
+        }
 
         // Release all acquired locks
         #[cfg(feature = "internal-tests")]
@@ -5951,6 +6092,8 @@ impl Transaction {
             slot.store(u64::MAX, Ordering::Release);
         }
         self.statement_scoped = false;
+        *self.store_view.get_mut() = None;
+        self.reads_its_snapshot.store(false, Ordering::Relaxed);
         if self.write_set_nonempty.swap(false, Ordering::AcqRel) {
             self.write_set.clear();
         }
@@ -5960,6 +6103,8 @@ impl Transaction {
             }
         }
         self.insert_log.get_mut().clear();
+        self.done_once.get_mut().clear();
+        let _ = self.rows_landing.take();
         if self.has_pending_sst.swap(false, Ordering::AcqRel) {
             self.pending_sst_copies.get_mut().clear();
         }
@@ -6928,6 +7073,7 @@ impl Transaction {
             }
         }
         self.snapshot_ts.store(new_ts, Ordering::Release);
+        self.renew_store_view();
     }
 
     /// Defer `READ COMMITTED` per-statement `snapshot_barrier` until a statement
@@ -6975,6 +7121,7 @@ impl Transaction {
             registry.snapshot_barrier(new_ts);
         }
         self.snapshot_ts.store(new_ts, Ordering::Release);
+        self.renew_store_view();
         self.snapshot_generation.store(generation, Ordering::Release);
     }
 
@@ -8651,6 +8798,27 @@ mod tests {
     use super::*;
     use crate::storage::StorageEngine;
     use crate::Config;
+
+    #[test]
+    fn a_read_within_a_read_of_the_snapshot_leaves_it_as_it_was() {
+        let engine = StorageEngine::open_in_memory(&Config::in_memory()).unwrap();
+        let txn = engine.begin_transaction().unwrap();
+        let outer = txn.read_only_its_snapshot();
+        for newest in [false, true] {
+            if newest {
+                txn.read_the_newest_rows();
+            }
+            let inner = txn.read_only_its_snapshot();
+            assert!(txn.reads_its_snapshot());
+            assert_eq!(txn.snapshot_reads.load(Ordering::Relaxed), 2, "no view of its own");
+            drop(inner);
+            assert_eq!(txn.reads_its_snapshot(), !newest);
+        }
+        txn.read_its_snapshot_again();
+        drop(outer);
+        assert!(!txn.reads_its_snapshot());
+        assert_eq!(txn.snapshot_reads.load(Ordering::Relaxed), 0);
+    }
 
     #[test]
     fn deferred_prewrite_refusal_retires_an_already_announced_commit() {

@@ -24,6 +24,7 @@
 //! - Transaction mapping: `txn_map:{txn_id}`
 //! - SCN mapping: `scn_map:{scn}`
 
+use super::store_view::StoreView;
 use super::tde;
 use super::write_gate::WriteGate;
 use crate::crypto::KeyManager;
@@ -36,7 +37,7 @@ use serde::{Deserialize, Serialize};
 use std::borrow::Cow;
 use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::Arc;
 
 /// System Change Number (Oracle-compatible)
@@ -153,6 +154,14 @@ pub(crate) fn encode_delete_event(commit_ts: u64) -> [u8; 9] {
 /// snapshot. Its CONTENT is the row as the rewrite found it, so its shape is that of
 /// the rewrite's time, not of this timestamp (phase B4's anchor rule asks).
 pub(crate) const REWRITE_PRE_IMAGE_TS: u64 = 0;
+
+/// How a [`StoreView`]'s rows of a table are read today ([`SnapshotManager::table_in_view`]).
+pub(crate) struct ViewedTable {
+    /// The table's layout record now.
+    layout: Option<Arc<super::table_layout::TableLayout>>,
+    /// The time of the newest change of layout that the view has.
+    layout_time: u64,
+}
 
 /// Is this `v_idx:` value a delete event?
 #[inline]
@@ -892,6 +901,8 @@ pub struct SnapshotManager {
     cache_config: CacheConfig,
     /// GC configuration
     gc_config: GcConfig,
+    /// What [`Self::debug_set_max_snapshots`] set; 0 = `gc_config.max_snapshots`.
+    max_snapshots_override: AtomicUsize,
     /// Use non-durable RocksDB writes for memory-only databases.
     non_durable_writes: bool,
     /// Persist snapshot metadata keys. Memory-only databases keep this metadata
@@ -961,6 +972,9 @@ pub struct SnapshotManager {
     next_hot_table_id: AtomicU32,
     hot_materialized_versions: Vec<RwLock<LruCache<(u32, u64), ()>>>,
     manager_id: u64,
+    /// The store follows a primary: its transactions read a [`StoreView`], not versions
+    /// by their timestamps ([`Self::store_view`]).
+    follows_a_primary: bool,
 }
 
 static NEXT_SNAPSHOT_MANAGER_ID: AtomicU64 = AtomicU64::new(1);
@@ -1048,6 +1062,7 @@ impl SnapshotManager {
             snapshot_cache_gen: Arc::new(dashmap::DashMap::new()),
             cache_config,
             gc_config: GcConfig::default(),
+            max_snapshots_override: AtomicUsize::new(0),
             non_durable_writes: false,
             gc_low_watermark: AtomicU64::new(0),
             persist_metadata: true,
@@ -1065,6 +1080,7 @@ impl SnapshotManager {
             next_hot_table_id: AtomicU32::new(1),
             hot_materialized_versions: Self::new_hot_version_shards(),
             manager_id: NEXT_SNAPSHOT_MANAGER_ID.fetch_add(1, Ordering::Relaxed),
+            follows_a_primary: false,
         }
     }
 
@@ -1096,6 +1112,7 @@ impl SnapshotManager {
             snapshot_cache_gen: Arc::new(dashmap::DashMap::new()),
             cache_config,
             gc_config,
+            max_snapshots_override: AtomicUsize::new(0),
             non_durable_writes: false,
             gc_low_watermark: AtomicU64::new(0),
             persist_metadata: true,
@@ -1113,6 +1130,7 @@ impl SnapshotManager {
             next_hot_table_id: AtomicU32::new(1),
             hot_materialized_versions: Self::new_hot_version_shards(),
             manager_id: NEXT_SNAPSHOT_MANAGER_ID.fetch_add(1, Ordering::Relaxed),
+            follows_a_primary: false,
         }
     }
 
@@ -1135,6 +1153,7 @@ impl SnapshotManager {
             snapshot_cache_gen: Arc::new(dashmap::DashMap::new()),
             cache_config,
             gc_config,
+            max_snapshots_override: AtomicUsize::new(0),
             non_durable_writes: false,
             gc_low_watermark: AtomicU64::new(0),
             persist_metadata: true,
@@ -1152,6 +1171,7 @@ impl SnapshotManager {
             next_hot_table_id: AtomicU32::new(1),
             hot_materialized_versions: Self::new_hot_version_shards(),
             manager_id: NEXT_SNAPSHOT_MANAGER_ID.fetch_add(1, Ordering::Relaxed),
+            follows_a_primary: false,
         }
     }
 
@@ -1418,6 +1438,22 @@ impl SnapshotManager {
     /// an `Arc` and published.
     pub fn set_persistence(&mut self, enabled: bool) {
         self.persist_metadata = enabled;
+    }
+
+    /// The store is a physical standby's. Called like [`Self::set_persistence`].
+    pub(crate) fn set_follows_a_primary(&mut self) {
+        self.follows_a_primary = true;
+    }
+
+    #[inline]
+    pub(crate) fn follows_a_primary(&self) -> bool {
+        self.follows_a_primary
+    }
+
+    /// What a transaction that begins now reads, where a timestamp does not say it.
+    #[inline]
+    pub(crate) fn store_view(&self) -> Option<Arc<StoreView>> {
+        self.follows_a_primary.then(|| Arc::new(StoreView::of(&self.db)))
     }
 
     /// Seal a `data:`/`v:` value for storage. `Cow::Borrowed` — no allocation,
@@ -2699,6 +2735,100 @@ impl SnapshotManager {
         bincode::serialize(&tuple)
             .map(Some)
             .map_err(|e| Error::storage(format!("Failed to serialize a row version: {}", e)))
+    }
+
+    /// How the rows `view` has under the name `table` are read as rows of today's table,
+    /// or a refusal where a change of the table since then cut its history. `None`: they
+    /// are rows of a table that is gone; this one is newer.
+    pub(crate) fn table_in_view(&self, view: &StoreView, table: &str) -> Result<Option<ViewedTable>> {
+        let layout = self.table_layout(table)?;
+        let mut layout_time = 0;
+        if let Some(layout) = layout.as_deref() {
+            let key = super::table_layout::TableLayout::key(table);
+            if let Some(plain) = self.decode_stored_opt(&key, view.get(&key)?)? {
+                layout_time = super::table_layout::TableLayout::decode(table, &plain)?.newest();
+            }
+            layout.refuse_reads_before(table, layout_time)?;
+        }
+        let key = super::Catalog::table_incarnation_key(table);
+        let now = self
+            .db
+            .get(&key)
+            .map_err(|e| Error::storage(format!("Failed to read the incarnation of '{table}': {e}")))?;
+        let then = view.get(&key)?;
+        if then != now {
+            let id = |stored| -> Result<Option<u64>> {
+                Ok(self
+                    .decode_stored_opt(&key, stored)?
+                    .and_then(|plain| bincode::deserialize(&plain).ok()))
+            };
+            if super::branch_catalog::incarnations_differ(id(then)?, id(now)?) {
+                return Ok(None);
+            }
+        }
+        Ok(Some(ViewedTable { layout, layout_time }))
+    }
+
+    /// Row `row_id` of `table` from `stored`, its `data:` value in `view`, in today's
+    /// layout.
+    pub(crate) fn row_in_view(
+        &self,
+        view: &StoreView,
+        viewed: &ViewedTable,
+        table: &str,
+        row_id: u64,
+        stored: Vec<u8>,
+    ) -> Result<crate::Tuple> {
+        let decode = |stored: Vec<u8>, written: u64| -> Result<crate::Tuple> {
+            let plain = self
+                .decode_stored_opt(b"data:<row in a view>", Some(stored))?
+                .unwrap_or_default();
+            let mut tuple: crate::Tuple = bincode::deserialize(&plain)
+                .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+            if let Some(layout) = viewed.layout.as_deref() {
+                layout.bring_forward(table, written, &mut tuple)?;
+            }
+            Ok(tuple)
+        };
+        let mut tuple = decode(stored, viewed.layout_time)?;
+        if !super::table_layout::has_physical_storage_refs(&tuple) {
+            return Ok(tuple);
+        }
+        // Some values are stored apart from the row, where a later write replaces them. The
+        // row's version has them; a row that never changed has them where they are now.
+        let prefix = format!("v_idx:{table}:{row_id}:");
+        let newest_event = |mut events: rocksdb::DBRawIterator<'_>| -> Result<Option<Vec<u8>>> {
+            events.seek(prefix.as_bytes());
+            events
+                .status()
+                .map_err(|e| Error::storage(format!("Version index read failed: {e}")))?;
+            Ok(events.value().map(<[u8]>::to_vec))
+        };
+        let event = newest_event(view.raw_iterator(bounded_read_options(prefix.as_bytes())))?;
+        if let Some((written, false)) = event.as_deref().and_then(decode_version_index_value) {
+            if let Some(image) = view.get(format!("v:{table}:{row_id}:{written}").as_bytes())? {
+                let mut tuple = decode(image, written)?;
+                self.normalize_snapshot_tuple(table, row_id, ImageSource::Version(written), &mut tuple)?;
+                return Ok(tuple);
+            }
+        }
+        self.normalize_snapshot_tuple(table, row_id, ImageSource::Current, &mut tuple)?;
+        let events = self.db.raw_iterator_opt(bounded_read_options(prefix.as_bytes()));
+        if newest_event(events)? != event {
+            return Err(Error::concurrent_update(table));
+        }
+        Ok(tuple)
+    }
+
+    /// [`Self::row_in_view`] of the row `view` has, if it has it.
+    pub(crate) fn read_row_in_view(&self, view: &StoreView, table: &str, row_id: u64) -> Result<Option<crate::Tuple>> {
+        let Some(stored) = view.get(format!("data:{table}:{row_id}").as_bytes())? else {
+            return Ok(None);
+        };
+        match self.table_in_view(view, table)? {
+            Some(viewed) => self.row_in_view(view, &viewed, table, row_id, stored).map(Some),
+            None => Ok(None),
+        }
     }
 
     /// Get a specific version by exact timestamp
@@ -4123,7 +4253,7 @@ impl SnapshotManager {
             && (flush_in_memory_tail
                 || now_secs.saturating_sub(self.evicted.min_wall_secs.load(Ordering::Acquire)) > min_retention)
         {
-            let budget = self.gc_config.max_snapshots.clamp(1, 1000).saturating_mul(2);
+            let budget = self.max_snapshots().clamp(1, 1000).saturating_mul(2);
             self.sweep_expired_records(&mut delete_batch, expired, budget)?
         } else {
             false
@@ -4161,9 +4291,7 @@ impl SnapshotManager {
     /// when this starts, a step at a time. Returns how many went. The caller
     /// holds `gc_pass`: two of these at once would each take the excess.
     fn evict_beyond_limit(&self) -> Result<usize> {
-        let all_records = self
-            .registry
-            .collect_oldest_excess_gc_eligible(self.gc_config.max_snapshots);
+        let all_records = self.registry.collect_oldest_excess_gc_eligible(self.max_snapshots());
         if all_records.is_empty() {
             return Ok(0);
         }
@@ -4348,11 +4476,27 @@ impl SnapshotManager {
         }
     }
 
+    /// How many snapshots the in-memory map keeps ([`GcConfig::max_snapshots`]).
+    fn max_snapshots(&self) -> usize {
+        match self.max_snapshots_override.load(Ordering::Relaxed) {
+            0 => self.gc_config.max_snapshots,
+            limit => limit,
+        }
+    }
+
+    /// Let the in-memory map of an open database keep `limit` snapshots instead
+    /// of the default 524,288 (0 = the default again), so that a test reaches
+    /// past the map without half a million commits.
+    #[doc(hidden)]
+    pub fn debug_set_max_snapshots(&self, limit: usize) {
+        self.max_snapshots_override.store(limit, Ordering::Relaxed);
+    }
+
     /// The in-memory map size past which GC runs: `max_snapshots` plus a slack
-    /// of as many again, at most 1000, so GC runs once per slack registrations.
+    /// of as many again, at most 65,536, so GC runs once per slack registrations.
     fn gc_trigger(&self) -> usize {
-        let slack = self.gc_config.max_snapshots.clamp(1, 65_536);
-        self.gc_config.max_snapshots.saturating_add(slack)
+        let max_snapshots = self.max_snapshots();
+        max_snapshots.saturating_add(max_snapshots.clamp(1, 65_536))
     }
 
     /// Run GC if the registry, which holds `held` snapshots after the
@@ -4444,7 +4588,7 @@ impl SnapshotManager {
         // infinite `storage.version_retention` the store keeps one record per
         // snapshot ever taken, millions on a busy store.
         let keep = if self.gc_config.auto_gc_enabled {
-            self.gc_config.max_snapshots
+            self.max_snapshots()
         } else {
             usize::MAX
         };

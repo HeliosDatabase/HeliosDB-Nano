@@ -76,6 +76,12 @@ pub fn check_sql_allowed_in_transaction_block(sql: &str) -> Result<()> {
     if crate::sql::Parser::is_alter_branch(sql) {
         return Err(refuse("ALTER BRANCH", "a branch operation is committed on its own"));
     }
+    if let Some(command) = crate::partition_vector_exec::vector_command(sql) {
+        return Err(refuse(
+            command,
+            "moves rows between clusters in several steps that are committed one by one",
+        ));
+    }
     let tokens = leading_upper_tokens(sql, 6);
     let t0 = tokens.first().map(String::as_str).unwrap_or("");
     let t1 = tokens.get(1).map(String::as_str).unwrap_or("");
@@ -157,7 +163,7 @@ pub fn check_sql_allowed_in_transaction_block(sql: &str) -> Result<()> {
                     if tail == "CONCURRENTLY" || tail == "FINALIZE" {
                         return Err(refuse(
                             &format!("ALTER TABLE ... DETACH PARTITION {tail}"),
-                            "cannot run inside a transaction block",
+                            "it commits in steps and waits for other transactions",
                         ));
                     }
                 }

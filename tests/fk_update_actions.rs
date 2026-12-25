@@ -705,7 +705,7 @@ fn named_constraint_selection_refuses_unknown_qualified_and_nondeferrable_names_
         for (statement, marker) in [
             (
                 "SET CONSTRAINTS missing_fk DEFERRED",
-                "does not identify a supported foreign key",
+                "'missing_fk' does not identify a supported constraint",
             ),
             (
                 "SET CONSTRAINTS public.c_fk DEFERRED",

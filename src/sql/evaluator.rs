@@ -4783,6 +4783,11 @@ impl Evaluator {
 
             (Value::Interval(a), Value::Interval(b)) => a.cmp(b),
 
+            // Vectors compare element by element, as pgvector's do; text is read as one.
+            (Value::Vector(a), Value::Vector(b)) => Self::compare_vectors(a, b)?,
+            (Value::Vector(a), Value::String(b)) => Self::compare_vectors(a, &Self::vector_from_text(b)?)?,
+            (Value::String(a), Value::Vector(b)) => Self::compare_vectors(&Self::vector_from_text(a)?, b)?,
+
             _ => {
                 return Err(Error::query_execution(format!(
                     "Cannot compare {:?} and {:?}",
@@ -4792,6 +4797,28 @@ impl Evaluator {
         };
 
         Ok(Value::Boolean(cmp(ordering)))
+    }
+
+    fn vector_from_text(text: &str) -> Result<Vec<f32>> {
+        crate::types::parse_vector_text(text)
+            .filter(|vector| !vector.is_empty())
+            .ok_or_else(|| Error::sql_state("22P02", format!("invalid input syntax for type vector: \"{text}\"")))
+    }
+
+    fn compare_vectors(a: &[f32], b: &[f32]) -> Result<std::cmp::Ordering> {
+        if a.len() != b.len() {
+            return Err(Error::sql_state(
+                "22000",
+                format!("different vector dimensions {} and {}", a.len(), b.len()),
+            ));
+        }
+        let mut components = a
+            .iter()
+            .zip(b)
+            .map(|(a, b)| a.partial_cmp(b).unwrap_or_else(|| a.total_cmp(b)));
+        Ok(components
+            .find(|order| order.is_ne())
+            .unwrap_or(std::cmp::Ordering::Equal))
     }
 
     /// Perform arithmetic operation on two values
@@ -7506,47 +7533,26 @@ impl Evaluator {
             return Ok(Value::Null);
         }
         match (left, right) {
-            (Value::Int2(a), Value::Int2(b)) => {
-                if *b == 0 {
+            (Value::Int2(_) | Value::Int4(_) | Value::Int8(_), Value::Int2(_) | Value::Int4(_) | Value::Int8(_)) => {
+                let wide = |value: &Value| match value {
+                    Value::Int2(i) => i64::from(*i),
+                    Value::Int4(i) => i64::from(*i),
+                    Value::Int8(i) => *i,
+                    _ => 0,
+                };
+                let (dividend, divisor) = (wide(left), wide(right));
+                if divisor == 0 {
                     return Err(Error::query_execution("Division by zero"));
                 }
-                a.checked_rem(*b)
-                    .map(Value::Int2)
-                    .ok_or_else(|| Error::query_execution("integer overflow: SMALLINT modulo"))
-            }
-            (Value::Int4(a), Value::Int4(b)) => {
-                if *b == 0 {
-                    return Err(Error::query_execution("Division by zero"));
+                // The smallest BIGINT has no opposite; the rest of dividing it by -1 is 0.
+                let rest = dividend.checked_rem(divisor).unwrap_or(0);
+                // In the wider of the two types; what is left over fits either.
+                let narrow = |_| Error::internal("the rest of a division is larger than its divisor");
+                match (left, right) {
+                    (Value::Int8(_), _) | (_, Value::Int8(_)) => Ok(Value::Int8(rest)),
+                    (Value::Int4(_), _) | (_, Value::Int4(_)) => i32::try_from(rest).map(Value::Int4).map_err(narrow),
+                    _ => i16::try_from(rest).map(Value::Int2).map_err(narrow),
                 }
-                a.checked_rem(*b)
-                    .map(Value::Int4)
-                    .ok_or_else(|| Error::query_execution("integer overflow: INT modulo"))
-            }
-            (Value::Int8(a), Value::Int8(b)) => {
-                if *b == 0 {
-                    return Err(Error::query_execution("Division by zero"));
-                }
-                a.checked_rem(*b)
-                    .map(Value::Int8)
-                    .ok_or_else(|| Error::query_execution("integer overflow: BIGINT modulo"))
-            }
-            // Cross-type integer modulo
-            (Value::Int4(a), Value::Int8(b)) => {
-                if *b == 0 {
-                    return Err(Error::query_execution("Division by zero"));
-                }
-                (*a as i64)
-                    .checked_rem(*b)
-                    .map(Value::Int8)
-                    .ok_or_else(|| Error::query_execution("integer overflow: BIGINT modulo"))
-            }
-            (Value::Int8(a), Value::Int4(b)) => {
-                if *b == 0 {
-                    return Err(Error::query_execution("Division by zero"));
-                }
-                a.checked_rem(*b as i64)
-                    .map(Value::Int8)
-                    .ok_or_else(|| Error::query_execution("integer overflow: BIGINT modulo"))
             }
             (Value::String(a), Value::String(b)) => Ok(Value::Boolean(crate::sql::extensions::trigram_match(a, b))),
             _ => Err(Error::query_execution(format!(

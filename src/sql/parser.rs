@@ -3775,7 +3775,15 @@ impl Parser {
             sql
         };
         if let Some(Ok(clause)) = super::partition::extract_partition_by(base_sql) {
-            if clause.mysql_style || clause.auto_spec.is_some() || clause.lifecycle.is_some() {
+            if clause.mysql_style
+                || clause.auto_spec.is_some()
+                || clause.lifecycle.is_some()
+                || clause.vector_subpartition.is_some()
+                || matches!(
+                    clause.strategy,
+                    super::partition::PartitionStrategy::Vector | super::partition::PartitionStrategy::Reference
+                )
+            {
                 if let Some(head) = super::partition::partition_by_offset(base_sql).and_then(|at| base_sql.get(..at)) {
                     return Some(head.trim_end().to_string());
                 }
@@ -4494,6 +4502,8 @@ impl Parser {
                         s.eq_ignore_ascii_case("RANGE")
                             || s.eq_ignore_ascii_case("LIST")
                             || s.eq_ignore_ascii_case("HASH")
+                            || s.eq_ignore_ascii_case("VECTOR")
+                            || s.eq_ignore_ascii_case("REFERENCE")
                             || s.eq_ignore_ascii_case("AUTO LIST")
                             || s.to_ascii_uppercase().starts_with("AUTO ")
                     };

@@ -815,6 +815,12 @@ fn compile_merge_with(
             hint: None,
         });
     }
+    // Its rows are in its partitions, where the target is not looked for yet.
+    if storage::partition_catalog::partitioned_table(storage, &target)?.is_some() {
+        return Err(crate::sql::partition::unsupported(format!(
+            "MERGE INTO partitioned table \"{display_name}\" (use INSERT … ON CONFLICT, UPDATE and DELETE)"
+        )));
+    }
     let target_schema = catalog.get_table_schema(&target)?;
     let bare_target = target.rsplit('.').next().unwrap_or(&target).to_string();
     let target_label = syntax.target_alias.clone().unwrap_or(bare_target);

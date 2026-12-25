@@ -129,6 +129,19 @@ impl<T> Drop for RoutineDdlEdit<'_, T> {
     }
 }
 
+/// Whether any registry of this process has ever held a function.
+static ANY_FUNCTION: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `false`: there is no user-defined function a query could call. One atomic load.
+pub(crate) fn any_function_known() -> bool {
+    ANY_FUNCTION.load(std::sync::atomic::Ordering::Acquire)
+}
+
+/// To be called before a function gets into a registry.
+fn note_function() {
+    ANY_FUNCTION.store(true, std::sync::atomic::Ordering::Release);
+}
+
 /// Registry for user-defined functions and procedures
 pub struct FunctionRegistry {
     /// Stored functions
@@ -605,6 +618,7 @@ impl FunctionRegistry {
             key
         };
 
+        note_function();
         let previous = entries.insert(name.clone(), func);
         if let Some(old) = &previous {
             super::routine_cache::forget(&old.body);
@@ -638,6 +652,7 @@ impl FunctionRegistry {
             self.has_function_overloads
                 .store(true, std::sync::atomic::Ordering::Release);
         }
+        note_function();
         functions.insert(key, func);
         Ok(())
     }
@@ -662,6 +677,7 @@ impl FunctionRegistry {
             base
         };
         self.check_routine_available("function", &key)?;
+        note_function();
         functions.insert(key, func);
         Ok(())
     }
@@ -793,6 +809,22 @@ impl FunctionRegistry {
             func.body = clean_body.to_string();
         }
         Some(func)
+    }
+
+    /// Is there a function `name`, and does every one of that name say it is `STABLE` or
+    /// `IMMUTABLE`? Which of them a call means is known only with its arguments.
+    pub(crate) fn is_declared_stable(&self, name: &str) -> bool {
+        let Ok(functions) = self.functions.read() else {
+            return false;
+        };
+        let found = self.lookup_function_entries_locked(&functions, name);
+        !found.is_empty()
+            && found.iter().all(|(_, function)| {
+                function
+                    .volatility
+                    .as_ref()
+                    .is_some_and(|v| v.eq_ignore_ascii_case("IMMUTABLE") || v.eq_ignore_ascii_case("STABLE"))
+            })
     }
 
     fn lookup_function_entries_locked<'a>(

@@ -1,0 +1,9 @@
+**Partition statements see the rows of their own transaction, and wait within the limits of the session.**
+
+Wrong: `ATTACH PARTITION` in a transaction did not look at the rows that the transaction had written. They were missing from the table's indexes for good, and the bound, the `DEFAULT` partition and foreign keys were not checked against them; `DETACH PARTITION` and `CREATE TABLE … PARTITION OF` had the same gap. An `INSERT` that was run again because another session made a partition waited past `lock_timeout` and `statement_timeout`, and kept out every other writer even when it needed no new partition. `DETACH PARTITION`, `ATTACH PARTITION`, `ALTER CONSTRAINT` and a new automatic partition held one table while they waited for the next, so that transactions writing the same tables in another order ran into `lock_timeout`. A `DO` block or procedure that made a partition kept others out until it ended. `ATTACH` and `DETACH PARTITION` were a syntax error in the extended protocol.
+
+`ALTER TABLE … REDISTRIBUTE` in a session's transaction moved the rows at once, so that a `ROLLBACK` of the partitions made in it lost them.
+
+Now: these statements read such rows through the transaction, and what cannot is refused with 0A000. They take all their tables together or none while they wait. A statement that runs again counts as one for `statement_timeout`, and locks the table only when it needs a partition. After an `INSERT` in a routine others can write again, except the tables that a trigger truncated or cascaded into. The same holds for partitions `BY REFERENCE` that an `INSERT` makes. `REDISTRIBUTE` commits and rolls back with its transaction. Both protocols accept the statements. Behaviour changes: an `ATTACH` or `DETACH` that fails aborts its transaction, and `DETACH … CONCURRENTLY` is refused in routines (25001).
+
+Tests: `tests/partition_atomic_ddl.rs`, `tests/partition_after_review.rs`, `src/protocol/postgres/partition_wire_tests.rs`.

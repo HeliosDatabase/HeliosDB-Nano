@@ -213,6 +213,9 @@ impl Drop for JournalInner {
 /// Per-transaction DDL journal.
 pub struct DdlJournal {
     txn_id: u64,
+    /// Set for the journal of [`run_atomic_ddl`]: the timestamp its group commits at,
+    /// taken by the first statement that needs it ([`group_timestamp`]).
+    group: Option<std::sync::OnceLock<u64>>,
     inner: Mutex<JournalInner>,
 }
 
@@ -220,8 +223,22 @@ impl DdlJournal {
     pub fn new(txn_id: u64) -> Self {
         Self {
             txn_id,
+            group: None,
             inner: Mutex::new(JournalInner::default()),
         }
+    }
+
+    /// The journal of a group of statements that commits on its own.
+    fn of_group() -> Self {
+        Self {
+            group: Some(std::sync::OnceLock::new()),
+            ..Self::new(0)
+        }
+    }
+
+    fn group_timestamp(&self, engine: &StorageEngine) -> Option<u64> {
+        let group = self.group.as_ref()?;
+        Some(*group.get_or_init(|| engine.next_commit_timestamp(false)))
     }
 
     #[inline]
@@ -533,10 +550,26 @@ pub fn bind(journal: Arc<DdlJournal>) -> JournalBindGuard {
     }
 }
 
+/// No journal is bound on this thread until the returned guard drops: what runs meanwhile
+/// commits its schema changes itself, whatever becomes of the transaction it runs in.
+#[must_use]
+pub(crate) fn unbound() -> JournalBindGuard {
+    JournalBindGuard {
+        previous: BOUND_JOURNAL.with(|slot| slot.borrow_mut().take()),
+        _not_send: PhantomData,
+    }
+}
+
 /// Return the [`DdlJournal`] currently bound to this thread, if any (used by `DdlBatch::commit`).
 #[inline]
 pub fn current() -> Option<Arc<DdlJournal>> {
     BOUND_JOURNAL.with(|slot| slot.borrow().clone())
+}
+
+/// Does this thread run a group of schema changes that commits on its own
+/// ([`run_atomic_ddl`])? Its statements are over before it commits.
+pub(crate) fn in_group() -> bool {
+    BOUND_JOURNAL.with(|slot| slot.borrow().as_ref().is_some_and(|journal| journal.group.is_some()))
 }
 
 /// Fast-path lookup for `ArtIndexManager`: returns `Cow::Owned(private_table)` only when a
@@ -566,6 +599,11 @@ pub fn current_non_empty() -> Option<Arc<DdlJournal>> {
 /// `CREATE ROLE`, multi-target `GRANT` / `REVOKE`) as one atomic catalog write group when
 /// running in autocommit, or as an all-or-nothing sub-unit inside an already-bound
 /// transaction [`DdlJournal`].
+///
+/// The group has one timestamp: a statement that rewrites rows gives their new
+/// images the time ([`group_timestamp`]) that the records of the change get, so a
+/// read of a past time (`AS OF`, a branch) finds each image under the columns it
+/// was written with.
 pub fn run_atomic_ddl<T>(engine: &StorageEngine, f: impl FnOnce() -> Result<T>) -> Result<T> {
     if let Some(existing) = current() {
         let mark = existing.statement_count();
@@ -577,7 +615,12 @@ pub fn run_atomic_ddl<T>(engine: &StorageEngine, f: impl FnOnce() -> Result<T>) 
             }
         }
     } else {
-        let journal = Arc::new(DdlJournal::new(0));
+        // What `f` checked must still hold when the group commits, though `f` ends before:
+        // the tables it locks stay locked until then ([`in_group`]), and no branch of main
+        // starts in between.
+        let fork_fence = engine.enter_main_statement_of_unnamed_tables()?;
+        let locks = engine.table_locks().statement_scope();
+        let journal = Arc::new(DdlJournal::of_group());
         let bind_guard = bind(Arc::clone(&journal));
         let res = f();
         drop(bind_guard);
@@ -596,9 +639,14 @@ pub fn run_atomic_ddl<T>(engine: &StorageEngine, f: impl FnOnce() -> Result<T>) 
                     return Err(err);
                 }
                 let mut batch = WriteBatch::default();
-                let commit_ts = engine.next_commit_timestamp(false);
-                let wal_ops = match journal.prepare_commit(engine, commit_ts, &mut batch) {
-                    Ok(ops) => ops,
+                let commit_ts = journal
+                    .group_timestamp(engine)
+                    .unwrap_or_else(|| engine.next_commit_timestamp(false));
+                let staged = journal
+                    .prepare_commit(engine, commit_ts, &mut batch)
+                    .and_then(|ops| Ok((ops, engine.stage_ddl_group_snapshot(&mut batch, commit_ts)?)));
+                let (wal_ops, snapshot) = match staged {
+                    Ok(staged) => staged,
                     Err(err) => {
                         journal.abort(engine);
                         return Err(err);
@@ -606,9 +654,14 @@ pub fn run_atomic_ddl<T>(engine: &StorageEngine, f: impl FnOnce() -> Result<T>) 
                 };
                 match engine.write_ddl_batch_ops(wal_ops, batch) {
                     Ok(written) => {
+                        if let Some(snapshot) = snapshot {
+                            engine.snapshot_manager().publish_staged_snapshot(snapshot);
+                        }
                         journal.settle_commit(engine, true);
                         // Finish any deferred history-purge intents committed in this group.
                         let _ = engine.catalog().finish_pending_history_purges();
+                        drop(locks);
+                        drop(fork_fence);
                         written.wait_replicated();
                         Ok(val)
                     }
@@ -620,6 +673,13 @@ pub fn run_atomic_ddl<T>(engine: &StorageEngine, f: impl FnOnce() -> Result<T>) 
             }
         }
     }
+}
+
+/// The timestamp for the row images a statement stages itself: that of the group it
+/// runs in ([`run_atomic_ddl`]). `None` outside one: a statement on its own takes its
+/// own, and a transaction stamps its rows when it commits.
+pub fn group_timestamp(engine: &StorageEngine) -> Option<u64> {
+    current()?.group_timestamp(engine)
 }
 
 /// Whether `class` is a catalog-metadata key class allowed in a journalled `DdlBatch`.

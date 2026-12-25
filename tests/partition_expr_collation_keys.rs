@@ -113,12 +113,17 @@ fn expression_list_and_range_keys_route_prune_move_and_protect_columns() {
 #[test]
 fn expression_key_refuses_volatile_functions_and_pk_unique() {
     let db = EmbeddedDatabase::new_in_memory().unwrap();
+    db.execute("CREATE FUNCTION twice(x INT) RETURNS INT AS $$ SELECT x * 2 $$ LANGUAGE sql IMMUTABLE")
+        .unwrap();
     for bad_sql in [
         "CREATE TABLE v1 (id INT NOT NULL) PARTITION BY RANGE (random())",
         "CREATE TABLE v2 (id INT NOT NULL) PARTITION BY RANGE (now())",
         "CREATE TABLE v3 (id INT NOT NULL, v INT) PARTITION BY RANGE ((1 + 2))",
         "CREATE TABLE v4 (id INT PRIMARY KEY, v INT) PARTITION BY RANGE ((id + 1))",
         "CREATE TABLE v5 (id INT UNIQUE, v INT) PARTITION BY LIST (lower(id))",
+        "CREATE TABLE v6 (id INT, ts TIMESTAMP) PARTITION BY RANGE (age(ts))",
+        "CREATE TABLE v7 (id INT, s TEXT) PARTITION BY LIST ((s || current_user))",
+        "CREATE TABLE v8 (id INT) PARTITION BY LIST (twice(id))",
     ] {
         assert!(db.execute(bad_sql).is_err(), "expected refusal for: {bad_sql}");
     }
@@ -168,4 +173,94 @@ fn collation_and_pattern_ops_keys_route_and_prune() {
     reset_last_pruning();
     assert_eq!(ints(&db, "SELECT id FROM names_ci WHERE s = 'ALPHA'"), vec![1]);
     assert_eq!(last_pruning(), Some((2, 1)));
+
+    // Conditions compare text byte by byte, so the order of such a key does not decide
+    // which partitions a range of values is in: 'B' < 'a' although it follows 'a' in the key.
+    db.execute(r#"CREATE TABLE names_en (id INT, s TEXT) PARTITION BY RANGE (s COLLATE "en-US-x-icu")"#)
+        .unwrap();
+    db.execute("CREATE TABLE names_en_1 PARTITION OF names_en FOR VALUES FROM ('a') TO ('m')")
+        .unwrap();
+    db.execute("CREATE TABLE names_en_2 PARTITION OF names_en FOR VALUES FROM ('m') TO ('zz')")
+        .unwrap();
+    db.execute("INSERT INTO names_en VALUES (1, 'B'), (2, 'b'), (3, 'N'), (4, 'n')")
+        .unwrap();
+    assert_eq!(
+        ints(&db, "SELECT id FROM names_en WHERE s < 'a' ORDER BY id"),
+        vec![1, 3]
+    );
+    assert_eq!(
+        ints(&db, "SELECT id FROM names_en WHERE s BETWEEN 'A' AND 'C'"),
+        vec![1]
+    );
+    assert_eq!(
+        db.execute("UPDATE names_en SET id = 5 WHERE s < 'a' AND s > 'M'")
+            .unwrap(),
+        1
+    );
+}
+
+#[test]
+fn a_function_that_is_not_immutable_is_no_key() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    db.execute("CREATE SCHEMA sc").unwrap();
+    db.execute("CREATE FUNCTION sc.g(x INT) RETURNS INT LANGUAGE sql IMMUTABLE AS 'SELECT $1 + 1'")
+        .unwrap();
+    let refused = |key: &str, why: &str| {
+        let sql = format!("CREATE TABLE e (id INT, u UUID) PARTITION BY RANGE ({key})");
+        let e = db.execute(&sql).expect_err(&sql).to_string();
+        assert!(e.contains(why), "{sql}: {e}");
+    };
+    // Immutable or not, a function of the user's own is not taken.
+    refused("(sc.g(id))", "user-defined function");
+    for key in [
+        "(coalesce(u, uuidv7()))",
+        "(coalesce(u, uuidv4()))",
+        "(coalesce(u, gen_random_uuid()))",
+        "(id + pg_backend_pid())",
+    ] {
+        refused(key, "IMMUTABLE");
+    }
+}
+
+/// A key goes by the value the column holds.
+#[test]
+fn keys_are_the_values_of_their_columns() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    for sql in [
+        "CREATE TABLE r (id INT, k REAL) PARTITION BY HASH (k)",
+        "CREATE TABLE r0 PARTITION OF r FOR VALUES WITH (MODULUS 3, REMAINDER 0)",
+        "CREATE TABLE r1 PARTITION OF r FOR VALUES WITH (MODULUS 3, REMAINDER 1)",
+        "CREATE TABLE r2 PARTITION OF r FOR VALUES WITH (MODULUS 3, REMAINDER 2)",
+        "INSERT INTO r SELECT g, g * 1.11 FROM generate_series(1, 50) g",
+        "INSERT INTO r VALUES (100, 9.99)",
+        "CREATE TABLE rr (id INT, k REAL) PARTITION BY RANGE (k)",
+        "CREATE TABLE rr0 PARTITION OF rr FOR VALUES FROM (0) TO (0.1)",
+        "CREATE TABLE rr1 PARTITION OF rr FOR VALUES FROM (0.1) TO (0.7)",
+        "INSERT INTO rr VALUES (1, 0.1), (2, 0.05)",
+        "UPDATE rr SET k = 0.1 WHERE id = 2",
+        "CREATE TABLE v (id INT, k VARCHAR(5)) PARTITION BY LIST (k)",
+        "CREATE TABLE v0 PARTITION OF v FOR VALUES IN ('a')",
+        "CREATE TABLE v1 PARTITION OF v DEFAULT",
+        "INSERT INTO v VALUES (1, 'a'), (2, 'b')",
+        "CREATE TABLE plain (id INT, k VARCHAR(5))",
+        "INSERT INTO plain VALUES (1, 'a'), (2, 'b')",
+    ] {
+        db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    assert_eq!(ints(&db, "SELECT count(*) FROM r"), vec![51]);
+    // 9 * 1.11 is the same number.
+    assert_eq!(
+        ints(&db, "SELECT id FROM r WHERE k = 9.99::real ORDER BY id"),
+        vec![9, 100]
+    );
+    assert_eq!(ints(&db, "SELECT id FROM rr1 ORDER BY id"), vec![1, 2]);
+    assert_eq!(
+        ints(&db, "SELECT id FROM rr WHERE k = 0.1::real ORDER BY id"),
+        vec![1, 2]
+    );
+    // Blanks at the end of a CHAR(n) do not count.
+    for condition in ["k IN ('a'::char(3), 'b')", "k = 'a'::char(3)", "k <> 'a'::char(3)"] {
+        let of = |table: &str| ints(&db, &format!("SELECT id FROM {table} WHERE {condition} ORDER BY id"));
+        assert_eq!(of("v"), of("plain"), "{condition}");
+    }
 }

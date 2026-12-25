@@ -235,8 +235,41 @@ pub fn login_principal(storage: &StorageEngine, access: Option<&SessionAccess>) 
     }
 }
 
+thread_local! {
+    /// Whom this thread's statements are checked as, instead of the session's role.
+    static ACTING_AS: std::cell::RefCell<Option<Principal>> = const { std::cell::RefCell::new(None) };
+}
+
+pub(crate) type SetAsideForUserCode = crate::user_code::SetAside<Option<Principal>>;
+
+/// A routine is checked as whoever the session is, also where the engine runs the
+/// statement that calls it as somebody else ([`crate::user_code`]).
+pub(crate) fn set_aside_for_user_code() -> SetAsideForUserCode {
+    crate::user_code::SetAside::of(&ACTING_AS)
+}
+
+/// Until this drops, statements on this thread are checked as somebody else.
+#[must_use]
+pub(crate) struct ActingAs(Option<Principal>);
+
+/// Run what a statement brings about, but its user did not write, as `principal`: a
+/// partition is created for the owner of its parent, whoever inserts the row that needs it.
+pub(crate) fn act_as(principal: Principal) -> ActingAs {
+    ActingAs(ACTING_AS.with(|acting| acting.replace(Some(principal))))
+}
+
+impl Drop for ActingAs {
+    fn drop(&mut self) {
+        let before = self.0.take();
+        ACTING_AS.with(|acting| *acting.borrow_mut() = before);
+    }
+}
+
 /// Who the statement running on this thread is checked as.
 pub fn current_principal(storage: &StorageEngine) -> Principal {
+    if let Some(principal) = ACTING_AS.with(|acting| acting.borrow().clone()) {
+        return principal;
+    }
     let scoped = crate::session_scoped_state_tls();
     let access = scoped.as_ref().map(|state| state.access());
     if let Some(access) = access {

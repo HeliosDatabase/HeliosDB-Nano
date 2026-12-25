@@ -235,3 +235,150 @@ fn a_dump_restores_the_indexes_of_a_partitioned_table_in_both_formats() {
     from_binary.restore_from_dump(&bin_path).unwrap();
     check(&from_binary, "binary dump");
 }
+
+fn through_an_sql_dump(src: &EmbeddedDatabase) -> EmbeddedDatabase {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("dump.sql");
+    src.dump_sql(&path).unwrap();
+    let script = std::fs::read_to_string(&path).unwrap();
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    db.execute_sql_script(&script)
+        .unwrap_or_else(|e| panic!("{e}\n----\n{script}"));
+    db
+}
+
+/// An index of the partition's own that has the name the copy would get is not the copy.
+#[test]
+fn a_copy_whose_name_is_taken_gets_another() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    range_table(&db);
+    let run = |sql: &str| db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    run("CREATE INDEX m_1_ux ON m_1 (v)");
+    // Another partition has the name, and one that is still to come gets it.
+    run("CREATE INDEX m_2_ux ON m_1 (v)");
+    run("CREATE INDEX m_3_ux ON m_1 (v)");
+    run("CREATE UNIQUE INDEX ux ON m (id)");
+    assert_eq!(indexes(&db, "m_1"), ["m_1_ux", "m_1_ux1", "m_2_ux", "m_3_ux"]);
+    assert_eq!(indexes(&db, "m_2"), ["m_2_ux1"]);
+    run("CREATE TABLE m_3 PARTITION OF m FOR VALUES FROM (20) TO (30)");
+    assert_eq!(indexes(&db, "m_3"), ["m_3_ux1"]);
+    run("CREATE TABLE m_4 (id INT NOT NULL, v TEXT)");
+    run("CREATE INDEX m_4_ux ON m_4 (v)");
+    run("ALTER TABLE m ATTACH PARTITION m_4 FOR VALUES FROM (30) TO (40)");
+    assert_eq!(indexes(&db, "m_4"), ["m_4_ux", "m_4_ux1"]);
+    run("INSERT INTO m VALUES (21, 'c'), (31, 'd')");
+    for id in [1, 11, 21, 31] {
+        let sql = format!("INSERT INTO m VALUES ({id}, 'again')");
+        assert!(db.execute(&sql).is_err(), "{sql}");
+    }
+    // The partitions' own indexes stay when the table's goes.
+    run("DROP INDEX ux");
+    assert_eq!(indexes(&db, "m_1"), ["m_1_ux", "m_2_ux", "m_3_ux"]);
+    assert_eq!(indexes(&db, "m_4"), ["m_4_ux"]);
+    assert!(indexes(&db, "m_2").is_empty() && indexes(&db, "m_3").is_empty());
+}
+
+/// A foreign key has an index under its own name, a key one that is made up.
+#[test]
+fn a_copy_does_not_take_the_name_of_a_constraint() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    range_table(&db);
+    for sql in [
+        "CREATE TABLE p (id INT PRIMARY KEY)",
+        "INSERT INTO p VALUES (1), (2)",
+        "ALTER TABLE m_1 ADD CONSTRAINT m_1_ux FOREIGN KEY (id) REFERENCES p (id)",
+        "ALTER TABLE m_2 ADD CONSTRAINT m_2_v_key UNIQUE (v)",
+        "CREATE INDEX ux ON m (v)",
+        "CREATE INDEX v_key ON m (v, id)",
+    ] {
+        db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    assert_eq!(indexes(&db, "m_1"), ["m_1_ux1", "m_1_v_key"]);
+    assert_eq!(indexes(&db, "m_2"), ["m_2_ux", "m_2_v_key1"]);
+    let loaded = through_an_sql_dump(&db);
+    assert_eq!(indexes(&loaded, "m_1").len(), 2);
+    assert_eq!(indexes(&loaded, "m_2"), ["m_2_ux", "m_2_v_key1"]);
+    for db in [&db, &loaded] {
+        assert!(
+            db.execute("INSERT INTO m VALUES (3, 'x')").is_err(),
+            "the foreign key holds"
+        );
+        assert!(db.execute("INSERT INTO m VALUES (13, 'b')").is_err(), "the key holds");
+        assert_eq!(ints(db, "SELECT id FROM m WHERE v = 'b' ORDER BY id"), vec![2, 11]);
+        db.execute("DROP INDEX ux").unwrap();
+        db.execute("DROP INDEX v_key").unwrap();
+        assert!(indexes(db, "m_1").is_empty() && indexes(db, "m_2").is_empty());
+    }
+}
+
+#[test]
+fn an_sql_dump_keeps_an_index_whose_copy_was_renamed() {
+    let src = EmbeddedDatabase::new_in_memory().unwrap();
+    range_table(&src);
+    for sql in [
+        "CREATE UNIQUE INDEX ux ON m (id)",
+        "ALTER INDEX m_1_ux RENAME TO keep_me",
+        "CREATE INDEX m_1_ux ON m_1 (v)",
+        // The name of a copy in the other partition, and on a table that is none.
+        "CREATE INDEX nx ON m (v)",
+        "ALTER INDEX m_2_nx RENAME TO other",
+        "CREATE INDEX m_2_nx ON m_1 (v, id)",
+        "CREATE TABLE zz (v TEXT)",
+        "ALTER INDEX m_1_nx RENAME TO another",
+        "CREATE INDEX m_1_nx ON zz (v)",
+    ] {
+        src.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let db = through_an_sql_dump(&src);
+    assert_eq!(indexes(&db, "m"), ["nx", "ux"]);
+    assert_eq!(indexes(&db, "m_1"), ["m_1_nx1", "m_1_ux", "m_1_ux1", "m_2_nx"]);
+    assert_eq!(indexes(&db, "m_2"), ["m_2_nx1", "m_2_ux"]);
+    assert_eq!(indexes(&db, "zz"), ["m_1_nx"]);
+    assert!(db.execute("INSERT INTO m VALUES (1, 'again')").is_err());
+    assert_eq!(ints(&db, "SELECT id FROM m WHERE v = 'b' ORDER BY id"), vec![2, 11]);
+}
+
+/// An index is the copy of one of the table only when it is made the same way.
+#[test]
+fn another_index_does_not_pass_for_the_copy() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    for sql in [
+        "CREATE TABLE m (a INT, k INT) PARTITION BY RANGE (k)",
+        "CREATE TABLE m_1 PARTITION OF m FOR VALUES FROM (0) TO (10)",
+        "CREATE UNIQUE INDEX ux ON m (a, k)",
+        "CREATE UNIQUE INDEX p_u ON m_1 (a)",
+        "CREATE INDEX ix ON m (a)",
+    ] {
+        db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let e = db
+        .execute("ALTER INDEX ux ATTACH PARTITION p_u")
+        .unwrap_err()
+        .to_string();
+    assert!(e.contains("not compatible"), "{e}");
+    for sql in [
+        "CREATE UNIQUE INDEX m_1_ix ON m_1 (a)",
+        "CREATE INDEX m_1_ix ON m_1 (a) WHERE k > 5",
+    ] {
+        assert!(
+            db.execute(sql).unwrap_err().to_string().contains("already exists"),
+            "{sql}"
+        );
+    }
+    // One way to build an index, said in two ways.
+    for sql in [
+        "CREATE TABLE v (k INT, e VECTOR(3)) PARTITION BY RANGE (k)",
+        "CREATE TABLE v_1 PARTITION OF v FOR VALUES FROM (0) TO (10)",
+        "CREATE INDEX v_e ON v USING hnsw (e)",
+        "CREATE INDEX mine ON v_1 USING hnsw (e vector_l2_ops)",
+        "ALTER INDEX v_e ATTACH PARTITION mine",
+    ] {
+        db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    // Statements of older dumps name the copy as it is.
+    db.execute("CREATE INDEX m_1_ix ON m_1 USING btree (a)").unwrap();
+    let copy = through_an_sql_dump(&db);
+    assert_eq!(indexes(&copy, "m_1"), indexes(&db, "m_1"));
+    copy.execute("INSERT INTO m VALUES (1, 1)").unwrap();
+    assert!(copy.execute("INSERT INTO m VALUES (1, 2)").is_err());
+}

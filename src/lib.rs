@@ -327,7 +327,12 @@ mod error;
 pub(crate) mod inherits_rules_exec;
 mod lock_census;
 mod merge_into; // MERGE INTO, the SQL-standard statement
+mod partition_end_exec; // what an UPDATE or DELETE does once all its partitions are done
 mod partition_exec;
+mod partition_keys_exec; // keys that the partitions of one table share
+mod partition_move_exec; // rows that leave a partition which a foreign key names
+mod partition_reference_exec; // PARTITION BY REFERENCE: rows go where their parent row is
+mod partition_vector_exec; // PARTITION BY VECTOR: training, splits, rows moving to their cluster
 mod routine_body; // one statement of a routine body, run for its interpreter
 mod sharded_lru;
 mod sql_prepared; // SQL PREPARE / EXECUTE as a client sees them, and pg_prepared_statements
@@ -341,7 +346,8 @@ mod write_volume;
 pub mod config;
 mod embedded_db_dump;
 pub mod runtime_config; // heliosdb.auto.conf, ALTER SYSTEM, reload
-pub(crate) mod trigger_runtime; // which triggers fire, on which transaction (the engine side of `sql::trigger_exec`)
+pub(crate) mod trigger_runtime;
+mod user_code; // where a trigger function or another routine of the user starts to run // which triggers fire, on which transaction (the engine side of `sql::trigger_exec`)
 
 // Re-exports
 pub use config::{
@@ -373,6 +379,7 @@ pub use types::{
 // sprinter ccebc95977f1: every per-statement entry point below runs its body
 // through this, so a statement leaves the async worker that serves it.
 use crate::runtime_offload::offload_statement;
+use crate::sql::executor::outer_refs::{bound_to_row, has_correlated_subquery, Outer};
 
 /// Wait for an operating-system shutdown signal, returning its conventional
 /// name (`"SIGINT"` / `"SIGTERM"`) so the caller can log which one arrived.
@@ -705,6 +712,10 @@ thread_local! {
     /// statement's `statement_timeout` from here, as PostgreSQL bounds the whole
     /// statement, not each wait ([`statement_started_tls`]).
     static STATEMENT_STARTED: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    /// When the last statement on this thread began, and, for one that runs again, when its
+    /// first attempt did ([`RunsAgain`]).
+    static LAST_STATEMENT_STARTED: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+    static FIRST_ATTEMPT_STARTED: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
     /// True while THIS thread holds the global `current_transaction`
     /// `parking_lot::Mutex` **across** statement execution — i.e. inside
     /// `execute()`'s in-transaction branch.
@@ -1081,7 +1092,10 @@ impl SessionScopedStateGuard {
         let previous = SESSION_SCOPED_STATE.with(|c| c.borrow_mut().replace(state));
         let outermost = previous.is_none();
         if outermost {
-            STATEMENT_STARTED.with(|c| c.set(Some(std::time::Instant::now())));
+            let started = FIRST_ATTEMPT_STARTED
+                .with(std::cell::Cell::get)
+                .unwrap_or_else(std::time::Instant::now);
+            STATEMENT_STARTED.with(|c| c.set(Some(started)));
         }
         Self(previous, outermost, std::marker::PhantomData)
     }
@@ -1107,8 +1121,30 @@ impl Drop for SessionScopedStateGuard {
         let previous = self.0.take();
         SESSION_SCOPED_STATE.with(|c| *c.borrow_mut() = previous);
         if self.1 {
-            STATEMENT_STARTED.with(|c| c.set(None));
+            LAST_STATEMENT_STARTED.with(|last| last.set(STATEMENT_STARTED.with(std::cell::Cell::take)));
         }
+    }
+}
+
+thread_local! {
+    /// How many transactions procedures and `DO` blocks have ended with `COMMIT` on this thread.
+    static CALL_BATCHES_COMMITTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
+}
+
+/// The statement on this thread runs again: until this drops its attempts count as one
+/// statement, which began with the first.
+struct RunsAgain;
+
+impl RunsAgain {
+    fn after_an_attempt() -> Self {
+        FIRST_ATTEMPT_STARTED.with(|first| first.set(LAST_STATEMENT_STARTED.with(std::cell::Cell::get)));
+        Self
+    }
+}
+
+impl Drop for RunsAgain {
+    fn drop(&mut self) {
+        FIRST_ATTEMPT_STARTED.with(|first| first.set(None));
     }
 }
 
@@ -2076,6 +2112,11 @@ pub struct EmbeddedDatabase {
     /// slot before its storage transaction releases the visibility census.
     /// Statement-owned slots use `RaiiArtUndoSlot` for bounded cleanup.
     raii_art_undo: std::sync::Arc<dashmap::DashMap<u64, Vec<ArtUndoOp>>>,
+    /// What the `PARTITION BY VECTOR` tables of this database still need done.
+    vector_upkeep: std::sync::Arc<partition_vector_exec::VectorUpkeep>,
+    /// Partitioned tables whose id counter is above the ids in their partitions, and how
+    /// many partitions each had then.
+    partition_counters: std::sync::Arc<dashmap::DashMap<String, usize>>,
     /// sprinter 6bc4a4040eb7 (B1 second fix pass): RAII [`Transaction`]s open
     /// on this handle right now (`begin_transaction` up, the handle's `Drop`
     /// down). They run on the handle's SHARED embedded session, so while any is
@@ -2576,7 +2617,8 @@ enum LockedRow {
     /// committed now, which the statement evaluates its WHERE clause and its
     /// assignments over again (READ COMMITTED; PostgreSQL's EvalPlanQual).
     Moved(Tuple),
-    /// Deleted after it was read: the statement does not change it.
+    /// Deleted after it was read: the statement does not change it. (A row stored again in
+    /// another partition is a serialization failure instead, as in PostgreSQL.)
     Gone,
 }
 
@@ -5852,7 +5894,9 @@ impl EmbeddedDatabase {
     /// fails 40001 "could not serialize access due to a concurrent schema change". The
     /// 100 ms start at the first refusal: an attempt that waited for its table lock
     /// behind the schema statement that then changed the layout has waited, not retried,
-    /// and is still planned again. The pauses are taken off the async workers
+    /// and is still planned again. An INSERT that has to wait to make its partition locks the
+    /// table at the start of its next attempt and keeps it, so that others who make theirs do
+    /// not use up its time. The pauses are taken off the async workers
     /// (`runtime_offload::off_worker`), so a waiting statement never stalls the server.
     /// A nested execution joins the read set of the statement it runs in, and only the
     /// outermost runs again. Same on a primary and on a physical standby.
@@ -5863,6 +5907,10 @@ impl EmbeddedDatabase {
         }
         let mut retrying_since: Option<std::time::Instant> = None;
         let mut pause = storage::layout_epochs::FIRST_PAUSE;
+        let waiting = crate::partition_exec::WaitingForPartitions::none();
+        // The locks of an attempt that waited to make a partition stay for the next one.
+        let mut kept_locks: Option<storage::table_locks::StatementLockScope<'_>> = None;
+        let mut runs_again: Option<RunsAgain> = None;
         loop {
             scope.reset();
             let failure = match body() {
@@ -5891,6 +5939,8 @@ impl EmbeddedDatabase {
                                     || message.starts_with("Vector distance operators require vector operands")
                             }
                             Error::TypeConversion(_) => true,
+                            // A data exception: a value that does not read as its type.
+                            Error::Raised { sqlstate, .. } => sqlstate.starts_with("22"),
                             _ => false,
                         } =>
                 {
@@ -5905,13 +5955,25 @@ impl EmbeddedDatabase {
                 storage::layout_epochs::count_refusal();
                 return Err(failure);
             }
+            if runs_again.is_none() {
+                runs_again = Some(RunsAgain::after_an_attempt());
+            }
+            if waiting.run_again() {
+                storage::layout_epochs::count_retry();
+                // Let go of all before the next attempt takes them from the root down.
+                drop(kept_locks.take());
+                kept_locks = Some(self.storage.table_locks().statement_scope());
+                // It goes to wait for others, it has not tried in vain.
+                retrying_since = None;
+                continue;
+            }
             let retrying = retrying_since.get_or_insert_with(std::time::Instant::now).elapsed();
             let Some(wait) = storage::layout_epochs::next_pause(retrying, pause) else {
                 storage::layout_epochs::count_refusal();
                 return Err(failure);
             };
-            crate::runtime_offload::off_worker(|| std::thread::sleep(wait));
             storage::layout_epochs::count_retry();
+            crate::runtime_offload::off_worker(|| std::thread::sleep(wait));
             pause = pause.saturating_mul(2);
         }
     }
@@ -7180,7 +7242,31 @@ impl EmbeddedDatabase {
     /// autocommit paths take it. The wire command tag ("ALTER TABLE" /
     /// "ALTER INDEX") is derived from the statement prefix by `get_command_tag`.
     fn try_handle_partition_attach_detach(&self, sql: &str) -> Result<Option<u64>> {
-        if let Some(rows) = self.partition_alter_statement(sql)? {
+        // What these lock stays locked until the transaction they are in ends. A session's
+        // own transaction was bound by the caller.
+        let alters = crate::starts_with_icase(sql.trim_start(), "ALTER");
+        if alters && storage::ddl_journal::current().is_some() && Self::partition_moves_rows(sql) {
+            // In the transaction of a session, whose caller goes on to run it there.
+            return Ok(None);
+        }
+        let _bound = alters.then(|| self.bind_statement_transaction(None));
+        // The records written here are the embedded handle's open transaction's, as its rows.
+        let journal = if alters
+            && self.global_txn_visible()
+            && storage::ddl_journal::current().is_none()
+            && !GLOBAL_TXN_LOCK_HELD.with(std::cell::Cell::get)
+        {
+            let slot = self.lock_owned_global_txn();
+            let txn = slot.as_ref().and_then(|slot| slot.as_ref());
+            if let Some(txn) = txn {
+                self.partition_refuse_move_over_staged_rows(sql, txn)?;
+            }
+            txn.map(|txn| std::sync::Arc::clone(txn.ddl_journal()))
+        } else {
+            None
+        };
+        let _journal = journal.map(storage::ddl_journal::bind);
+        if let Some(rows) = self.partition_alter_statement(sql, None)? {
             return Ok(Some(rows));
         }
         // `ALTER INDEX [IF EXISTS] old_name RENAME TO new_name`
@@ -7215,6 +7301,39 @@ impl EmbeddedDatabase {
         if !sql::Parser::is_partition_attach_detach_statement(sql) {
             return Ok(None);
         }
+        // In an open transaction it is one of its statements: it reads what they wrote, and
+        // its failure is the transaction's.
+        if self.global_txn_visible() && !GLOBAL_TXN_LOCK_HELD.with(std::cell::Cell::get) {
+            let slot = self.lock_owned_global_txn();
+            if let Some(txn) = slot.as_ref().and_then(|slot| slot.as_ref()) {
+                let _held = GlobalTxnLockMarker::set();
+                return self.run_statement_in_transaction(txn, sql, || self.partition_attach_detach(sql, Some(txn)));
+            }
+        }
+        if storage::ddl_journal::current().is_some() {
+            // A session's. Its caller goes on to run the statement in it.
+            return Ok(None);
+        }
+        self.partition_attach_detach(sql, None)
+    }
+
+    /// `ALTER TABLE … ATTACH | DETACH PARTITION` and `ALTER INDEX … ATTACH PARTITION`, in `txn`
+    /// when the statement runs in one, and in a transaction block the statements that move the
+    /// rows of a table into its partitions. `None`: another statement.
+    fn partition_attach_detach(&self, sql: &str, txn: Option<&storage::Transaction>) -> Result<Option<u64>> {
+        if let Some(txn) = txn.filter(|txn| {
+            crate::starts_with_icase(sql.trim_start(), "ALTER")
+                && !txn.is_statement_scoped()
+                && Self::partition_moves_rows(sql)
+        }) {
+            let _bound = self.bind_statement_transaction(Some(txn));
+            self.partition_refuse_move_over_staged_rows(sql, txn)?;
+            return self.partition_alter_statement(sql, Some(txn));
+        }
+        if !sql::Parser::is_partition_attach_detach_statement(sql) {
+            return Ok(None);
+        }
+        let _bound = txn.map(|txn| self.bind_statement_transaction(Some(txn)));
         let Some(statement) = sql::Parser::parse_partition_attach_detach(sql) else {
             return Err(Error::sql_parse(
                 "ATTACH PARTITION / DETACH PARTITION: the table names cannot be read",
@@ -7253,9 +7372,9 @@ impl EmbeddedDatabase {
             )));
         }
         let rows = if statement.detach {
-            self.partition_detach(&parent, &child, sql)?
+            self.partition_detach(&parent, &child, sql, txn)?
         } else {
-            self.partition_attach(&parent, &child, sql)?
+            self.partition_attach(&parent, &child, sql, txn)?
         };
         Ok(Some(rows))
     }
@@ -7304,7 +7423,17 @@ impl EmbeddedDatabase {
     /// `Ok(None)` — not a utility statement, carry on to the parser.
     fn try_handle_utility_statement(&self, sql: &str) -> Result<Option<u64>> {
         if self.global_txn_visible() || storage::ddl_journal::current().is_some() {
-            crate::ddl_txn::check_sql_allowed_in_transaction_block(sql)?;
+            if let Err(refused) = crate::ddl_txn::check_sql_allowed_in_transaction_block(sql) {
+                // Like any other error, it ends the transaction. A session's caller sees to
+                // its own (`utility_statement_of_session`).
+                if self.global_txn_visible() && !GLOBAL_TXN_LOCK_HELD.with(std::cell::Cell::get) {
+                    let slot = self.lock_owned_global_txn();
+                    if let Some(txn) = slot.as_ref().and_then(|slot| slot.as_ref()) {
+                        txn.mark_sql_aborted();
+                    }
+                }
+                return Err(refused);
+            }
         }
         #[cfg(feature = "oads")]
         if let Some((rows, _)) = self.try_handle_oads_statement_with_schema(sql)? {
@@ -7755,6 +7884,49 @@ impl EmbeddedDatabase {
         let public_only = self.current_schema().is_none_or(|schema| schema == "public")
             && self.current_search_path().iter().all(|schema| schema == "public");
         self.try_handle_set_constraints_in_transaction(sql, txn.as_ref().and_then(|slot| slot.as_ref()), public_only)
+    }
+
+    /// The tables a utility statement (`ALTER TABLE … ATTACH PARTITION`) locks inside the open
+    /// transaction of `session_id` stay locked until that ends.
+    fn bind_utility_to_session_transaction(
+        &self,
+        session_id: crate::session::SessionId,
+        sql: &str,
+    ) -> Result<Option<storage::table_locks::BoundLockOwner>> {
+        if !crate::starts_with_icase(sql.trim_start(), "ALTER") {
+            return Ok(None);
+        }
+        let Some(slot) = self.session_txn_slot(session_id) else {
+            return Ok(None);
+        };
+        let open = slot.read();
+        let Some(txn) = open.as_ref() else {
+            return Ok(None);
+        };
+        if let Err(refused) = self.partition_refuse_move_over_staged_rows(sql, txn) {
+            txn.mark_sql_aborted();
+            return Err(refused);
+        }
+        Ok(Some(txn.bind_table_locks()))
+    }
+
+    /// [`Self::try_handle_utility_statement`] in the open transaction of a session, which
+    /// ends when it holds a statement that may not run in one.
+    fn utility_statement_of_session(&self, session_id: crate::session::SessionId, sql: &str) -> Result<Option<u64>> {
+        let done = self.try_handle_utility_statement(sql);
+        if done.is_err() && crate::ddl_txn::check_sql_allowed_in_transaction_block(sql).is_err() {
+            self.fail_session_transaction(session_id);
+        }
+        done
+    }
+
+    /// A statement of the session failed: its open transaction can only be rolled back.
+    fn fail_session_transaction(&self, session_id: crate::session::SessionId) {
+        if let Some(slot) = self.session_txn_slot(session_id) {
+            if let Some(txn) = slot.read().as_ref() {
+                txn.mark_sql_aborted();
+            }
+        }
     }
 
     pub(crate) fn try_handle_set_constraints_for_session(
@@ -8852,6 +9024,9 @@ impl EmbeddedDatabase {
                 sql::truncate_plan::restart_table_identities(&self.storage, table_name)?;
             }
         }
+        if self.storage.has_partitions() && !self.storage.is_branch_active() {
+            self.vector_rows_gone(&targets);
+        }
         Ok(())
     }
 
@@ -9493,6 +9668,7 @@ impl EmbeddedDatabase {
             }
             if ok {
                 self.storage.increment_lsn();
+                CALL_BATCHES_COMMITTED.with(|n| n.set(n.get().wrapping_add(1)));
             }
             committed
         } else {
@@ -12310,7 +12486,32 @@ impl EmbeddedDatabase {
         Ok(0)
     }
 
-    fn execute_create_table_plan(&self, plan: &sql::LogicalPlan, original_sql: Option<&str>) -> Result<u64> {
+    /// `CREATE TABLE`, with the partitions, indexes and keys that come with a table that is
+    /// partitioned or a partition: all of it, or nothing.
+    fn create_table_whole(
+        &self,
+        plan: &sql::LogicalPlan,
+        original_sql: Option<&str>,
+        txn: Option<&storage::Transaction>,
+    ) -> Result<u64> {
+        let create = || {
+            let rows = self.execute_create_table_plan(plan, original_sql, txn)?;
+            self.partition_after_create(plan, txn, original_sql)?;
+            Ok(rows)
+        };
+        if original_sql.is_some_and(|sql| sql::partition::mentions_partition(sql)) {
+            storage::ddl_journal::run_atomic_ddl(&self.storage, create)
+        } else {
+            create()
+        }
+    }
+
+    fn execute_create_table_plan(
+        &self,
+        plan: &sql::LogicalPlan,
+        original_sql: Option<&str>,
+        txn: Option<&storage::Transaction>,
+    ) -> Result<u64> {
         let (cleaned_sql_owned, create_shard_clause) = match original_sql {
             Some(raw) => {
                 let (cleaned, clause) = crate::shard::ddl::extract_create_shard_clause(raw);
@@ -12325,7 +12526,7 @@ impl EmbeddedDatabase {
         let partition_sql = cleaned_sql_owned.as_deref().or(original_sql);
         // A partitioned table or a partition: the plan with what the partition
         // inherits, and the partition records to stage with the table.
-        let partition_create = self.partition_prepare_create(plan, partition_sql)?;
+        let partition_create = self.partition_prepare_create(plan, partition_sql, txn)?;
         let plan = partition_create.as_ref().map_or(plan, |create| &create.plan);
         let (name, columns, constraints, if_not_exists) = match plan {
             sql::LogicalPlan::CreateTable {
@@ -12358,13 +12559,22 @@ impl EmbeddedDatabase {
         // half-created relation PostgreSQL never produces. A
         // SELF-reference is resolved against the columns being declared
         // here, since the table does not exist yet at this point.
-        Self::validate_create_table_fk_targets(&catalog, name, columns, constraints)?;
+        Self::validate_create_table_fk_targets(
+            &catalog,
+            name,
+            columns,
+            constraints,
+            partition_create.as_ref().and_then(|p| p.reference_spec()),
+        )?;
 
         let is_partition_child = partition_create.as_ref().is_some_and(|p| p.is_partition_child());
         let plan_constraints = crate::shard::ddl::constraints_from_plan_list(name, constraints);
         match &create_shard_clause {
             Some(crate::shard::ddl::CreateShardClause::ShardKey(key_cols)) => {
                 crate::shard::ddl::check_no_active_move_for_ddl(&self.storage, "CREATE TABLE ... SHARD KEY")?;
+                if let Some(record) = partition_create.as_ref().and_then(|create| create.key_record()) {
+                    crate::shard::ddl::refuse_shard_key_with(name, record)?;
+                }
                 crate::shard::ddl::validate_shard_key_rules(
                     &self.storage,
                     name,
@@ -12968,6 +13178,12 @@ impl EmbeddedDatabase {
             return self.execute_create_schema_with_elements(&spec, txn);
         }
 
+        // ATTACH / DETACH PARTITION has no sqlparser grammar and no plan. Here for every
+        // statement of a transaction, a routine's too; it checks privileges itself.
+        if let Some(rows) = self.partition_attach_detach(sql, Some(txn))? {
+            return Ok(rows);
+        }
+
         // Check if this is a Phase 3 branching statement (before trying to parse with sqlparser)
         // Privileges: GRANT / REVOKE / SET ROLE / ALTER … OWNER TO, ahead of the
         // pre-parses below (two of them would claim an `ALTER SEQUENCE` or
@@ -13136,12 +13352,14 @@ impl EmbeddedDatabase {
             crate::ddl_txn::check_plan_allowed_in_transaction_block(&plan)?;
         }
         let plan_may_write = Self::plan_may_write(&plan);
+        self.vector_upkeep_before(&plan, Some(txn));
         let _bound_locks = plan_may_write.then(|| txn.bind_table_locks());
         let _statement_locks = if plan_may_write {
             Some(self.statement_table_locks(&plan)?)
         } else {
             None
         };
+        let _constraint_locks = self.partition_lock_constraint_change(&plan)?;
         let _main_ddl = self.main_ddl_statement_guard(&plan)?;
         let _plan_caches = PlanCachesClearedOnDrop(Self::plan_invalidates_sql_caches(&plan).then_some(self));
         if plan_may_write {
@@ -13183,9 +13401,7 @@ impl EmbeddedDatabase {
 
         // Execute plan based on type
         match &plan {
-            sql::LogicalPlan::CreateTable { .. } => self
-                .execute_create_table_plan(&plan, Some(sql))
-                .and_then(|rows| self.partition_after_create(&plan, Some(txn), Some(sql)).map(|()| rows)),
+            sql::LogicalPlan::CreateTable { .. } => self.create_table_whole(&plan, Some(sql), Some(txn)),
             // Sibling of the CreateTable arm above: the text family's CTAS
             // entry point (embedded `execute()` / `execute_batch`, the psql
             // simple-query path, all MySQL wire).
@@ -13876,16 +14092,12 @@ impl EmbeddedDatabase {
                                         // Gap D: if DO UPDATE changed the partition key outside this child's bound
                                         // while routed through its partitioned parent, move the row across partitions.
                                         if let Some(root_table) = crate::partition_exec::active_partition_upsert_root() {
-                                            let belongs = sql::partition::row_belongs_in(
-                                                &self.storage,
+                                            let belongs = self.partition_row_stays(
                                                 table_name,
-                                                |col_name| {
-                                                    schema
-                                                        .columns
-                                                        .iter()
-                                                        .position(|c| c.name.eq_ignore_ascii_case(col_name))
-                                                        .and_then(|idx| existing_tuple.values.get(idx).cloned())
-                                                },
+                                                &schema,
+                                                &pre_update_tuple,
+                                                &existing_tuple,
+                                                Some(txn),
                                             )?;
                                             if !belongs {
                                                 self.move_upsert_row_across_partitions(
@@ -15508,23 +15720,44 @@ impl EmbeddedDatabase {
                 constraint_name,
                 enforcement,
             } => {
-                let catalog = self.storage.catalog();
-                let mut constraints = catalog.load_table_constraints(table_name)?;
-                let mut found = false;
-                for fk in &mut constraints.foreign_keys {
-                    if fk.name.eq_ignore_ascii_case(constraint_name) {
-                        fk.enforcement = *enforcement;
-                        found = true;
+                let find = || {
+                    let keys = self.partition_fk_and_copies(table_name, constraint_name, *enforcement)?;
+                    Ok((keys.iter().map(|(table, _)| table.clone()).collect(), keys))
+                };
+                // A partition that is added meanwhile has the key as well.
+                let (locks, keys) =
+                    if storage::partition_catalog::partitioned_table(&self.storage, table_name)?.is_some() {
+                        let (locks, keys) = self.partition_lock_found("ALTER TABLE … ALTER CONSTRAINT", find)?;
+                        (Some(locks), keys)
+                    } else {
+                        (None, find()?.1)
+                    };
+                let change = || {
+                    let catalog = self.storage.catalog();
+                    for (table_name, constraint_name) in &keys {
+                        let mut constraints = catalog.load_table_constraints(table_name)?;
+                        let mut found = false;
+                        for fk in &mut constraints.foreign_keys {
+                            if fk.name.eq_ignore_ascii_case(constraint_name) {
+                                fk.enforcement = *enforcement;
+                                found = true;
+                            }
+                        }
+                        if !found {
+                            return Err(Error::query_execution(format!(
+                                "Foreign key constraint '{}' not found on table '{}'",
+                                constraint_name, table_name
+                            )));
+                        }
+                        catalog.save_table_constraints(table_name, &constraints)?;
                     }
+                    Ok(0)
+                };
+                if locks.is_some() {
+                    storage::ddl_journal::run_atomic_ddl(&self.storage, change)
+                } else {
+                    change()
                 }
-                if !found {
-                    return Err(Error::query_execution(format!(
-                        "Foreign key constraint '{}' not found on table '{}'",
-                        constraint_name, table_name
-                    )));
-                }
-                catalog.save_table_constraints(table_name, &constraints)?;
-                Ok(0)
             }
             // Every constraint arm delegates to ONE shared body, so the params
             // family (which routes the same plans through
@@ -15846,6 +16079,8 @@ impl EmbeddedDatabase {
             session_art_undo: std::sync::Arc::new(dashmap::DashMap::new()),
             session_art_undo_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             raii_art_undo: std::sync::Arc::new(dashmap::DashMap::new()),
+            vector_upkeep: std::sync::Arc::default(),
+            partition_counters: std::sync::Arc::default(),
             open_raii_txns: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             session_txn_count,
             session_notices: std::sync::Arc::new(dashmap::DashMap::new()),
@@ -16041,6 +16276,8 @@ impl EmbeddedDatabase {
             session_art_undo: std::sync::Arc::new(dashmap::DashMap::new()),
             session_art_undo_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             raii_art_undo: std::sync::Arc::new(dashmap::DashMap::new()),
+            vector_upkeep: std::sync::Arc::default(),
+            partition_counters: std::sync::Arc::default(),
             open_raii_txns: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             session_txn_count,
             session_notices: std::sync::Arc::new(dashmap::DashMap::new()),
@@ -16390,6 +16627,8 @@ impl EmbeddedDatabase {
             session_art_undo: std::sync::Arc::new(dashmap::DashMap::new()),
             session_art_undo_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             raii_art_undo: std::sync::Arc::new(dashmap::DashMap::new()),
+            vector_upkeep: std::sync::Arc::default(),
+            partition_counters: std::sync::Arc::default(),
             open_raii_txns: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             session_txn_count,
             session_notices: std::sync::Arc::new(dashmap::DashMap::new()),
@@ -17252,34 +17491,86 @@ impl EmbeddedDatabase {
         offload_statement(statement)
     }
 
-    fn run_embedded_autocommit_retry<T>(&self, retriable: bool, mut op: impl FnMut() -> Result<T>) -> Result<T> {
+    fn run_embedded_autocommit_retry<T>(&self, retriable: bool, op: impl FnMut() -> Result<T>) -> Result<T> {
+        self.run_autocommit_retry_of(None, retriable, op)
+    }
+
+    /// The `statement_timeout` of `session`, else of whoever runs a statement on this thread.
+    fn statement_timeout_of(&self, session: Option<crate::session::SessionId>) -> Option<std::time::Duration> {
+        let its_own = match session.and_then(|id| self.session_manager.get_session(id).ok()) {
+            Some(session) => session.read().scoped.statement_timeout_ms(),
+            None => session_scoped_state_tls()
+                .unwrap_or_else(|| std::sync::Arc::clone(&self.embedded_scoped))
+                .statement_timeout_ms(),
+        };
+        self.storage.table_locks().statement_timeout_or_default(its_own)
+    }
+
+    /// Run `op`, one statement of `session` (`None`: of the embedded handle) outside a
+    /// transaction block when it is `retriable`, again when it lost to another one.
+    fn run_autocommit_retry_of<T>(
+        &self,
+        session: Option<crate::session::SessionId>,
+        retriable: bool,
+        mut op: impl FnMut() -> Result<T>,
+    ) -> Result<T> {
         let policy = storage::StatementRetryPolicy::from_lock_config(&self.config.locks);
         if !retriable || !policy.is_enabled() {
             return op();
         }
+        // How often a statement runs again because rows moved between partitions while it read
+        // them. That says nothing about its own rows, so it does not count as a conflict.
+        const RUNS_OVER_MOVING_ROWS: u32 = 24;
+        let committed_before = CALL_BATCHES_COMMITTED.with(std::cell::Cell::get);
         let mut retries_done = 0u32;
+        let mut moved_meanwhile = 0u32;
+        let mut first_began: Option<std::time::Instant> = None;
         loop {
-            let outcome = op();
-            let backoff = match &outcome {
-                Err(e) => policy.retry_after(retries_done, e),
-                Ok(_) => None,
+            let began = std::time::Instant::now();
+            let error = match op() {
+                Ok(done) => return Ok(done),
+                Err(error) => error,
             };
-            match backoff {
-                Some(delay) => {
-                    retries_done += 1;
-                    drop(outcome);
-                    if !delay.is_zero() {
-                        if crate::runtime_offload::in_worker_write() {
-                            let _ = crate::runtime_offload::off_worker(|| {
-                                std::thread::sleep(delay);
-                                Ok::<_, Error>(())
-                            });
-                        } else {
-                            std::thread::sleep(delay);
-                        }
+            let first_began = *first_began.get_or_insert(began);
+            let rows_moved = error.is_rows_moved_meanwhile();
+            let delay = if rows_moved {
+                moved_meanwhile += 1;
+                let limit = self.statement_timeout_of(session);
+                let in_time = limit.is_none_or(|limit| first_began.elapsed() < limit);
+                (in_time && moved_meanwhile <= RUNS_OVER_MOVING_ROWS).then(|| policy.backoff_delay(1))
+            } else {
+                policy.retry_after(retries_done, &error)
+            };
+            // What a procedure has committed would be done twice.
+            let committed = CALL_BATCHES_COMMITTED.with(std::cell::Cell::get) != committed_before;
+            let Some(delay) = delay.filter(|_| !committed) else {
+                // The client sees the same 40001; nobody above runs the statement again.
+                let is_final = rows_moved || (committed && policy.retry_after(0, &error).is_some());
+                return Err(if is_final {
+                    Error::Raised {
+                        sqlstate: "40001".to_string(),
+                        message: error.to_string(),
+                        detail: error.serialization_detail(),
+                        // It would do again what it has committed.
+                        hint: error.serialization_hint().filter(|_| !committed),
                     }
+                } else {
+                    error
+                });
+            };
+            if !rows_moved {
+                retries_done += 1;
+            }
+            drop(error);
+            if !delay.is_zero() {
+                if crate::runtime_offload::in_worker_write() {
+                    let _ = crate::runtime_offload::off_worker(|| {
+                        std::thread::sleep(delay);
+                        Ok::<_, Error>(())
+                    });
+                } else {
+                    std::thread::sleep(delay);
                 }
-                None => return outcome,
             }
         }
     }
@@ -23853,6 +24144,120 @@ impl EmbeddedDatabase {
         }
     }
 
+    /// `row`'s values by column name, as the index hooks take them.
+    fn column_values(schema: &Schema, row: &Tuple) -> std::collections::HashMap<String, Value> {
+        schema
+            .columns
+            .iter()
+            .zip(&row.values)
+            .map(|(column, value)| (column.name.clone(), value.clone()))
+            .collect()
+    }
+
+    /// Stage `row` as row `row_id` of main's `table_name`: the row, its columnar values
+    /// and its entry in every index. `txn`'s rollback takes it all back.
+    ///
+    /// Its unique keys are CLAIMED first (sprinter 5a78b8288153): the read-locked probe
+    /// a statement makes before this cannot stop two concurrent statements from both
+    /// staging, and both committing, the same UNIQUE value.
+    fn stage_new_row(
+        &self,
+        txn: &storage::Transaction,
+        table_name: &str,
+        schema: &Schema,
+        row_id: u64,
+        row: &Tuple,
+    ) -> Result<()> {
+        // R3.3: grouped staging marks presence too.
+        self.storage
+            .stage_columnar_rows_grouped_in_transaction(table_name, &[(row_id, row)], schema, txn, true)?;
+        let key = self.storage.branch_aware_data_key(table_name, row_id);
+        let val = bincode::serialize(row).map_err(|e| Error::storage(e.to_string()))?;
+        self.claim_row_keys_in_transaction(txn, table_name, row_id, schema, row)?;
+        if let Err(e) = txn.put(key, val) {
+            // The row never landed, so the claim is a phantom.
+            let _ = self
+                .storage
+                .art_indexes()
+                .on_delete_tuple(table_name, row_id, schema, row);
+            return Err(e);
+        }
+        self.push_art_undo(
+            txn,
+            ArtUndoOp::RemoveInserted {
+                table_name: table_name.to_string(),
+                row_id,
+                col_values: Self::column_values(schema, row),
+            },
+        );
+        // R5.V1: the vector indexes are maintained here too, eagerly, as the keys are.
+        if self.vector_dml_gate(table_name) {
+            let vops = self
+                .storage
+                .vector_indexes()
+                .on_row_insert_staged(table_name, row_id, schema, row);
+            self.push_vector_undo(txn, vops);
+        }
+        Ok(())
+    }
+
+    /// Take row `row_id` of main's `table_name`, which reads `row`, out of every index.
+    /// `txn`'s rollback puts it back.
+    fn stage_index_removal(
+        &self,
+        txn: &storage::Transaction,
+        table_name: &str,
+        schema: &Schema,
+        row_id: u64,
+        row: &Tuple,
+    ) {
+        let col_values = Self::column_values(schema, row);
+        // sprinter 6bc4a4040eb7 (B3 fourth fix pass): counted BEFORE the key goes, so a
+        // MERGE BRANCH that looks under the tree's lock either sees this writer or sees
+        // the key.
+        txn.note_index_key_removal(table_name);
+        txn.note_pk_index_key_removal(table_name);
+        if let Err(e) = self.remove_index_entries_held(txn, table_name, row_id, &col_values) {
+            tracing::debug!("ART index delete for table '{}': {}", table_name, e);
+        }
+        self.push_art_undo(
+            txn,
+            ArtUndoOp::RestoreDeleted {
+                table_name: table_name.to_string(),
+                row_id,
+                col_values,
+            },
+        );
+        // R5.V1: and out of the vector indexes. Autocommit deletes go through
+        // `delete_tuples_branch_aware`, whose engine-side hook covers them.
+        if self.vector_dml_gate(table_name) {
+            let vops = self
+                .storage
+                .vector_indexes()
+                .on_row_delete_staged(table_name, row_id, Some(schema), Some(row));
+            self.push_vector_undo(txn, vops);
+        }
+    }
+
+    /// Stage the removal of row `row_id` of main's `table_name`, which reads `row`:
+    /// nothing but the row and what is stored of it goes (no foreign key acts, no
+    /// trigger fires). For a row that is stored again elsewhere.
+    fn stage_row_removal(
+        &self,
+        txn: &storage::Transaction,
+        table_name: &str,
+        schema: &Schema,
+        row_id: u64,
+        row: &Tuple,
+    ) -> Result<()> {
+        self.stage_index_removal(txn, table_name, schema, row_id, row);
+        self.storage
+            .stage_columnar_deletes_grouped_in_transaction(table_name, &[row_id], schema, txn)?;
+        txn.delete(self.storage.branch_aware_data_key(table_name, row_id))?;
+        self.storage.row_cache().invalidate(table_name, row_id);
+        Ok(())
+    }
+
     /// Spec R5.4 (review F3): take row `row_id`'s index entries out for `txn`, which
     /// may still roll back, holding its PRIMARY KEY / UNIQUE keys until it ends
     /// (`ArtIndexManager::on_delete_holding`): a writer of one of those keys waits for
@@ -23901,6 +24306,9 @@ impl EmbeddedDatabase {
         }
         let key = self.storage.branch_aware_data_key(table_name, row_id);
         let Some(raw) = txn.get_latest(&key)? else {
+            if txn.staged(&key).is_none() && self.storage.row_locks().rows_left_since(None, table_name, epoch) {
+                return Err(Error::row_moved_to_another_partition(table_name));
+            }
             return Ok(LockedRow::Gone);
         };
         let mut latest: Tuple =
@@ -23977,6 +24385,11 @@ impl EmbeddedDatabase {
             return Ok(LockedRow::Same(row));
         }
         let Some(mut latest) = view.get(Some(txn), table_name, row_id, schema)? else {
+            let tombstone = storage::branch_view::branch_tombstone_key(level, table_name, row_id);
+            let its_own = matches!(txn.staged(&tombstone), Some(Some(_)));
+            if !its_own && self.storage.row_locks().rows_left_since(Some(level), table_name, epoch) {
+                return Err(Error::row_moved_to_another_partition(table_name));
+            }
             return Ok(LockedRow::Gone);
         };
         latest.row_id = Some(row_id);
@@ -27361,6 +27774,11 @@ impl EmbeddedDatabase {
             if let Some(count) = self.try_handle_config_statement(sql)? {
                 return Ok(count);
             }
+            if starts_with_icase(sql.trim_start(), "ALTER") {
+                if let Some(count) = self.try_handle_partition_attach_detach(sql)? {
+                    return Ok(count);
+                }
+            }
         }
         // These param fast paths resolve the target table from the SQL text
         // (bare) or from SQL-keyed spec caches that are shared across sessions,
@@ -27543,11 +27961,15 @@ impl EmbeddedDatabase {
         if let Some(cursor) = self.try_cursor_statement(sql, params)? {
             return Ok((cursor.count, cursor.into_rows()));
         }
-        self.execute_params_returning_expecting(sql, params, None)
+        let retriable = !self.in_transaction() && !sql::classifier::classify_sql(sql).is_transaction_control();
+        offload_statement(|| {
+            self.run_embedded_autocommit_retry(retriable, || self.execute_params_returning_expecting(sql, params, None))
+        })
     }
 
-    /// [`Self::execute_params_returning`], refused before its first write when its
-    /// RETURNING shape is no longer `expected` (decision 2(h), spec R5.2).
+    /// One attempt of [`Self::execute_params_returning`], refused before its first write
+    /// when its RETURNING shape is no longer `expected` (decision 2(h), spec R5.2). The
+    /// entry points of a session run it again themselves.
     pub(crate) fn execute_params_returning_expecting(
         &self,
         sql: &str,
@@ -27645,6 +28067,11 @@ impl EmbeddedDatabase {
             }
             if let Some(count) = self.try_handle_analyze_statement(sql)? {
                 return Ok((count, Vec::new()));
+            }
+            if starts_with_icase(sql.trim_start(), "ALTER") {
+                if let Some(count) = self.try_handle_partition_attach_detach(sql)? {
+                    return Ok((count, Vec::new()));
+                }
             }
         }
         let rewritten_wco = crate::cursor::try_rewrite_where_current_of(self, sql)?;
@@ -28227,29 +28654,44 @@ impl EmbeddedDatabase {
         original_sql: Option<&str>,
         expected: Option<ExpectedResultShape<'_>>,
     ) -> Result<(u64, Vec<Tuple>)> {
-        // Spec R5.1: as `execute_with_implicit_transaction`.
-        let _statement_locks = self.storage.table_locks().statement_scope();
-        let mut txn = self.storage.begin_autocommit_transaction()?;
-        txn.set_engine_weak(self.storage.weak_self());
-        let _wal_capture = txn.begin_statement_wal_capture();
         // Spec R5.4: the params family's DML arms stage their rows and log nothing
         // per row, so the commit derives the statement's logical-WAL entries from
         // what it staged, into its own write group (an explicit transaction's
         // rule). Not CALL, whose body logs as the text family does, nor TRUNCATE,
         // which logs its one entry with the commit.
-        if matches!(
+        let log_staged_writes = matches!(
             plan,
             sql::LogicalPlan::Insert { .. }
                 | sql::LogicalPlan::InsertSelect { .. }
                 | sql::LogicalPlan::Update { .. }
                 | sql::LogicalPlan::Delete { .. }
-        ) {
+        );
+        self.in_own_transaction(log_staged_writes, |txn| {
+            self.execute_plan_with_params_inner(plan, params, Some(txn), original_sql, expected)
+        })
+    }
+
+    /// Run `body` in a transaction that is only for it: committed when it returns, with
+    /// the foreign keys it deferred checked first, and rolled back with every index entry
+    /// it changed when it fails. `log_staged_writes`: the commit writes the logical-WAL
+    /// entries of the rows staged, because `body` logs none itself.
+    fn in_own_transaction<T>(
+        &self,
+        log_staged_writes: bool,
+        body: impl FnOnce(&storage::Transaction) -> Result<T>,
+    ) -> Result<T> {
+        // Spec R5.1: as `execute_with_implicit_transaction`.
+        let _statement_locks = self.storage.table_locks().statement_scope();
+        let mut txn = self.storage.begin_autocommit_transaction()?;
+        txn.set_engine_weak(self.storage.weak_self());
+        let _wal_capture = txn.begin_statement_wal_capture();
+        if log_staged_writes {
             txn.log_staged_writes_at_commit(self.storage.logical_wal_per_statement());
         }
         // sprinter beefd0d3d069: own slot, not the shared log.
         let _undo_slot = self.claim_statement_art_undo(&txn);
         let undo_txn_id = _undo_slot.txn_id;
-        let result = self.execute_plan_with_params_inner(plan, params, Some(&txn), original_sql, expected);
+        let result = body(&txn);
         // sprinter 6bc4a4040eb7 (B2 follow-up): keep this statement's removal
         // census slots until its index undo has run, however it ends — see
         // `execute_with_implicit_transaction`. Commit settlement classifies pre-write versus applied
@@ -28362,6 +28804,7 @@ impl EmbeddedDatabase {
             crate::ddl_txn::check_plan_allowed_in_transaction_block(plan)?;
         }
         let plan_may_write = Self::plan_may_write(plan);
+        self.vector_upkeep_before(plan, session_txn);
         let _bound_locks = plan_may_write.then(|| self.bind_statement_transaction(session_txn));
         let _statement_locks = if plan_may_write {
             Some(self.statement_table_locks(plan)?)
@@ -28465,8 +28908,12 @@ impl EmbeddedDatabase {
             // so a migration tool that binds server-side could not create or
             // alter a table at all.
             sql::LogicalPlan::CreateTable { .. } => {
-                let rows = self.execute_create_table_plan(plan, original_sql)?;
-                self.partition_after_create(plan, session_txn, original_sql)?;
+                let rows = if original_sql.is_some_and(sql::partition::mentions_partition) {
+                    // Its checks read the rows of the open transaction.
+                    self.with_params_ddl_txn(session_txn, |txn| self.create_table_whole(plan, original_sql, txn))?
+                } else {
+                    self.create_table_whole(plan, original_sql, session_txn)?
+                };
                 Ok((rows, Vec::new()))
             }
             sql::LogicalPlan::AlterColumnStorage {
@@ -28715,7 +29162,12 @@ impl EmbeddedDatabase {
                     }
                     generated_columns::recompute_row(&schema, &mut tuple)?;
 
-                    self.validate_check_constraints(&table_constraints, &schema, &tuple.values)?;
+                    // The row of an upsert that belongs to another partition is here only
+                    // to find the row with its key, and was checked where it belongs.
+                    let sent_here = on_conflict.is_some() && partition_keys_exec::take_sent_here();
+                    if !sent_here {
+                        self.validate_check_constraints(&table_constraints, &schema, &tuple.values)?;
+                    }
                     let shard_defer_to_autofill = match &shard_guard {
                         Some(crate::shard::guard::ShardGuard::Sharded { info, .. }) => info
                             .key_indices
@@ -28741,6 +29193,12 @@ impl EmbeddedDatabase {
                     for (i, col) in schema.columns.iter().enumerate() {
                         if let Some(v) = tuple.values.get(i) {
                             col_values_map.insert(col.name.clone(), v.clone());
+                        }
+                    }
+
+                    if let Some(action) = on_conflict.as_ref().filter(|_| !sent_here) {
+                        if self.shared_key_arbiter(table_name, &schema, &col_values_map, action, active_txn)? {
+                            continue;
                         }
                     }
 
@@ -28780,7 +29238,9 @@ impl EmbeddedDatabase {
                     };
 
                     match (conflict, on_conflict) {
+                        (Ok(()), _) if sent_here => return Err(partition_keys_exec::not_here()),
                         (Ok(()), _) => {
+                            self.shared_keys_on_insert(table_name, &schema, &col_values_map, active_txn)?;
                             // No conflict: the row's transaction holds the
                             // arbitrated keys from here (B2 fix pass) — released
                             // at once when there is no transaction, so the
@@ -28851,74 +29311,17 @@ impl EmbeddedDatabase {
                                         sg.check_insert(&staged, Some(txn))?;
                                     }
                                 }
-                                let mut staged_col_values =
-                                    std::collections::HashMap::with_capacity(schema.columns.len());
-                                for (i, col) in schema.columns.iter().enumerate() {
-                                    if let Some(v) = staged.values.get(i) {
-                                        staged_col_values.insert(col.name.clone(), v.clone());
-                                    }
-                                }
                                 self.defer_inserted_fk_rows(txn, table_name, &[row_id])?;
-                                if !self.storage.is_branch_active() {
-                                    // R3.3: grouped staging marks presence too
-                                    // (single-row INSERT).
-                                    self.storage.stage_columnar_rows_grouped_in_transaction(
-                                        table_name,
-                                        &[(row_id, &staged)],
-                                        &schema,
-                                        txn,
-                                        true,
-                                    )?;
-                                }
-                                let key = self.storage.branch_aware_data_key(table_name, row_id);
-                                let val = bincode::serialize(&staged).map_err(|e| Error::storage(e.to_string()))?;
-                                // W2.0: a branch INSERT writes to `bdata:` below;
-                                // keep the process-wide ART branch-free so main
-                                // probes/unique checks never observe the branch row
-                                // (the columnar-staging gate above already skips a
-                                // branch — this ART block sat outside it).
-                                let on_main = !self.storage.is_branch_active();
-                                // sprinter 5a78b8288153: CLAIM before staging —
-                                // the params twin of the text arm's fix, and the
-                                // arm this item's own regression test actually
-                                // reaches. A multi-row autocommit
-                                // `INSERT ... VALUES (…),(…)` on this family runs
-                                // inside the v4.38.0 implicit statement
-                                // transaction (sprinter 6780488554df), so it
-                                // lands HERE — not in the COPY batch funnel —
-                                // and the read-locked probe above could not stop
-                                // two concurrent statements from both staging and
-                                // both committing the same UNIQUE value.
-                                //
-                                // `ON CONFLICT` legs never reach this line (they
-                                // are intercepted by that probe), so their
-                                // semantics are untouched.
-                                if on_main {
-                                    self.claim_row_keys_in_transaction(txn, table_name, row_id, &schema, &staged)?;
-                                }
                                 if let Some(view) = &branch_view {
                                     // B2: claim, check over the branch's view
-                                    // (PK filled), stage the branch's own image.
+                                    // (PK filled), stage the branch's own image. Main's
+                                    // indexes stay branch-free (W2.0).
                                     view.insert_checked(Some(txn), table_name, &schema, row_id, &staged)?;
-                                } else if let Err(e) = txn.put(key, val) {
-                                    // The row never landed, so the claim is a phantom.
-                                    if on_main {
-                                        let _ = self
-                                            .storage
-                                            .art_indexes()
-                                            .on_delete_tuple(table_name, row_id, &schema, &staged);
-                                    }
-                                    return Err(e);
+                                } else {
+                                    self.stage_new_row(txn, table_name, &schema, row_id, &staged)?;
                                 }
-                                if on_main {
-                                    self.push_art_undo(
-                                        txn,
-                                        ArtUndoOp::RemoveInserted {
-                                            table_name: table_name.clone(),
-                                            row_id,
-                                            col_values: staged_col_values,
-                                        },
-                                    );
+                                if partition_move_exec::is_landing() {
+                                    partition_move_exec::note_landed(table_name, row_id);
                                 }
                                 row_id
                             } else {
@@ -29235,13 +29638,13 @@ impl EmbeddedDatabase {
                             if let (Some(root_table), Some(txn)) =
                                 (crate::partition_exec::active_partition_upsert_root(), active_txn)
                             {
-                                let belongs = sql::partition::row_belongs_in(&self.storage, table_name, |col_name| {
-                                    schema
-                                        .columns
-                                        .iter()
-                                        .position(|c| c.name.eq_ignore_ascii_case(col_name))
-                                        .and_then(|idx| updated_tuple.values.get(idx).cloned())
-                                })?;
+                                let belongs = self.partition_row_stays(
+                                    table_name,
+                                    &schema,
+                                    &old_tuple_for_art,
+                                    &updated_tuple,
+                                    Some(txn),
+                                )?;
                                 if !belongs {
                                     self.move_upsert_row_across_partitions(
                                         &root_table,
@@ -29797,6 +30200,9 @@ impl EmbeddedDatabase {
                 };
                 // A MERGE action names the one row this statement is for.
                 let merge_row_gate = merge_into::take_row_gate(table_name);
+                let leaving = crate::partition_exec::LeavingRows::to_find();
+                // Rows that stay, but whose new unique key another row still has.
+                let mut waiting: Vec<(u64, Tuple, Tuple)> = Vec::new();
                 for tuple in tuples {
                     if !merge_into::row_gate_admits(merge_row_gate, tuple.row_id) {
                         continue;
@@ -29861,6 +30267,14 @@ impl EmbeddedDatabase {
                         if let Some(ref sg) = shard_guard {
                             sg.check_update(&old_tuple, &tuple, active_txn)?;
                         }
+                        // The statement is on the table above this partition: a row that is
+                        // for another partition now is stored again there.
+                        if let Some(leaving) = &leaving {
+                            if !self.partition_row_stays(table_name, &schema, &old_tuple, &tuple, active_txn)? {
+                                leaving.found(table_name, old_tuple, tuple);
+                                continue;
+                            }
+                        }
 
                         // FK validation on UPDATE — KanttBan #15 fix.
                         // The extended-query path (Drizzle's
@@ -29884,7 +30298,7 @@ impl EmbeddedDatabase {
                         // ran none at all before this, so a bound-parameter
                         // UPDATE could create a duplicate on a UNIQUE column.
                         // Shared with the text family.
-                        self.enforce_unique_on_update(
+                        let unique = self.enforce_unique_on_update(
                             table_name,
                             &schema,
                             &table_constraints,
@@ -29894,13 +30308,24 @@ impl EmbeddedDatabase {
                             &mut seen_table_unique_update_keys,
                             &index_unique_sets,
                             active_txn,
-                        )?;
+                        );
+                        let waits = match unique {
+                            Ok(()) => false,
+                            // The row that has the key may be giving it up in this statement.
+                            // If it does not, storing this one is refused then.
+                            Err(e) if leaving.is_some() && crate::partition_exec::is_duplicate_key(&e) => true,
+                            Err(e) => return Err(e),
+                        };
 
                         let row_id = tuple.row_id.unwrap_or(0);
                         if let Some(trg) = &trg {
                             trg.after_row(Some(&old_tuple), Some(&tuple));
                         }
-                        updates.push((row_id, old_tuple, tuple));
+                        if waits {
+                            waiting.push((row_id, old_tuple, tuple));
+                        } else {
+                            updates.push((row_id, old_tuple, tuple));
+                        }
                     }
                 }
 
@@ -29908,6 +30333,7 @@ impl EmbeddedDatabase {
                 let returned_tuples: Vec<Tuple> = match &returning_projection {
                     Some(p) => updates
                         .iter()
+                        .chain(&waiting)
                         .map(|(_, _, tuple)| p.project(tuple))
                         .collect::<Result<Vec<_>>>()?,
                     None => Vec::new(),
@@ -29995,7 +30421,11 @@ impl EmbeddedDatabase {
                         self.storage.row_cache().invalidate(table_name, *row_id);
                     }
                     self.apply_fk_parent_updates(txn, table_name, &schema, &updates)?;
-                    updates.len() as u64
+                    let changed = updates.len().saturating_add(waiting.len());
+                    if let Some(leaving) = leaving.filter(|_| !waiting.is_empty()) {
+                        leaving.wait(table_name, waiting);
+                    }
+                    changed as u64
                 } else {
                     // The storage statement owns current preimages, ART claims,
                     // commit settlement and derived publication for direct callers too.
@@ -30087,7 +30517,11 @@ impl EmbeddedDatabase {
                 // Spec R5.4 (P12): the table's change epoch, before its rows are read
                 // (review F5: the branch level's, on a branch).
                 let row_epoch = self.row_epoch_for(branch_view.as_ref(), table_name);
+                // The rows an UPDATE of the table above moves to another partition: the
+                // transaction has read and locked them.
+                let leaving = crate::partition_exec::LeavingRows::to_take_out();
                 let base_tuples = match &branch_view {
+                    _ if leaving.is_some() => Vec::new(),
                     Some(view) => {
                         match self.branch_write_candidates(
                             view,
@@ -30106,7 +30540,9 @@ impl EmbeddedDatabase {
                         None => self.storage.scan_table_branch_aware(table_name)?,
                     },
                 };
-                let tuples = if let (Some(txn), None) = (active_txn, &branch_view) {
+                let tuples = if let Some(leaving) = &leaving {
+                    leaving.of(table_name)
+                } else if let (Some(txn), None) = (active_txn, &branch_view) {
                     let width = self.storage.catalog().get_table_schema(table_name)?.columns.len();
                     txn.merge_with_write_set_shaped(
                         table_name,
@@ -30123,7 +30559,10 @@ impl EmbeddedDatabase {
                         None
                     }
                 });
-                if let Some(ser) = active_txn.and_then(storage::Transaction::serializable_txn) {
+                if let Some(ser) = active_txn
+                    .filter(|_| leaving.is_none())
+                    .and_then(storage::Transaction::serializable_txn)
+                {
                     let level = self.active_branch_level();
                     ser.record_filter(level, table_name, &schema, dml_selection, params, None, true);
                 }
@@ -30206,7 +30645,8 @@ impl EmbeddedDatabase {
                         // any row being staged — mirrors the text family's
                         // ordering in `execute_in_transaction_inner`.
                         if let (Some(trg), Some(txn)) = (&trg, active_txn) {
-                            if !self.trigger_before_row(trg, Some(&tuple), None, txn)? {
+                            // For a row that leaves its partition they have fired.
+                            if leaving.is_none() && !self.trigger_before_row(trg, Some(&tuple), None, txn)? {
                                 continue;
                             }
                             trg.after_row(Some(&tuple), None);
@@ -30228,7 +30668,13 @@ impl EmbeddedDatabase {
                         }
 
                         if let Some(row_id) = tuple.row_id {
+                            if let Some(txn) = active_txn {
+                                self.hold_keys_of_moving_row(txn, table_name, &schema, &tuple)?;
+                            }
                             row_ids_to_delete.push(row_id);
+                            if let Some(leaving) = &leaving {
+                                leaving.took_out(table_name, row_id);
+                            }
                             deleted_tuples.push((row_id, tuple.clone()));
                         }
                     }
@@ -30243,51 +30689,14 @@ impl EmbeddedDatabase {
                 let on_branch = self.storage.is_branch_active();
                 if !on_branch {
                     for (row_id, tuple) in &deleted_tuples {
-                        let mut col_values = std::collections::HashMap::new();
-                        for (i, col) in schema.columns.iter().enumerate() {
-                            if let Some(v) = tuple.values.get(i) {
-                                col_values.insert(col.name.clone(), v.clone());
-                            }
-                        }
-                        // sprinter 6bc4a4040eb7 (B3 fourth fix pass): counted BEFORE
-                        // the key goes, so a MERGE BRANCH that looks under the tree's
-                        // lock either sees this writer or sees the key.
                         if let Some(txn) = active_txn {
-                            txn.note_index_key_removal(table_name);
-                            txn.note_pk_index_key_removal(table_name);
-                        }
-                        // Spec R5.4 (review F3): held for the transaction, which may
-                        // still roll back.
-                        let removed = match active_txn {
-                            Some(txn) => self.remove_index_entries_held(txn, table_name, *row_id, &col_values),
-                            None => self.storage.art_indexes().on_delete(table_name, *row_id, &col_values),
-                        };
-                        if let Err(e) = removed {
+                            self.stage_index_removal(txn, table_name, &schema, *row_id, tuple);
+                        } else if let Err(e) = self.storage.art_indexes().on_delete(
+                            table_name,
+                            *row_id,
+                            &Self::column_values(&schema, tuple),
+                        ) {
                             tracing::debug!("ART index delete for table '{}': {}", table_name, e);
-                        }
-                        if let Some(txn) = active_txn {
-                            self.push_art_undo(
-                                txn,
-                                ArtUndoOp::RestoreDeleted {
-                                    table_name: table_name.clone(),
-                                    row_id: *row_id,
-                                    col_values,
-                                },
-                            );
-
-                            // R5.V1: eagerly drop the row from HNSW vector indexes
-                            // (undo on rollback). Autocommit deletes go through
-                            // `delete_tuples_branch_aware`, whose engine-side hook
-                            // covers them — only the txn write-set path needs this.
-                            if self.vector_dml_gate(table_name) {
-                                let vops = self.storage.vector_indexes().on_row_delete_staged(
-                                    table_name,
-                                    *row_id,
-                                    Some(&schema),
-                                    Some(tuple),
-                                );
-                                self.push_vector_undo(txn, vops);
-                            }
                         }
                     }
                 }
@@ -33949,6 +34358,9 @@ impl EmbeddedDatabase {
             // HDB-008: parse + plan + execute inside the failed-transaction
             // boundary, so a planning error aborts the session transaction.
             self.run_statement_in_transaction(&txn, sql, || {
+                if self.partition_attach_detach(sql, Some(&txn))?.is_some() {
+                    return Ok(Vec::new());
+                }
                 // Parse SQL with cache
                 let (statement, _) = self.parse_cached(sql)?;
 
@@ -35915,11 +36327,16 @@ impl EmbeddedDatabase {
         // writes table data, so none of them disturbs the open transaction.
         // Every handler this funnel can reach is either idempotent or already
         // returned early above (`SET CONSTRAINTS`, `search_path`).
-        Self::refuse_alter_system_in_session_transaction(sql)?;
-        Self::refuse_shard_statement_in_session_transaction(sql)?;
+        if let Err(refused) = Self::refuse_alter_system_in_session_transaction(sql)
+            .and_then(|()| Self::refuse_shard_statement_in_session_transaction(sql))
+        {
+            self.fail_session_transaction(session_id);
+            return Err(refused);
+        }
+        let _bound = self.bind_utility_to_session_transaction(session_id, sql)?;
         let is_alter_shard = crate::shard::ddl::parse_alter_shard_statement(sql).is_some();
         if !is_alter_shard {
-            if let Some(count) = self.try_handle_utility_statement(sql)? {
+            if let Some(count) = self.utility_statement_of_session(session_id, sql)? {
                 return Ok(count);
             }
         }
@@ -36045,8 +36462,13 @@ impl EmbeddedDatabase {
         // Same funnel as the autocommit delegate above: a utility statement
         // routed through the result-set surface inside a session transaction
         // would otherwise reach the sqlparser-first planner and fail.
-        Self::refuse_alter_system_in_session_transaction(sql)?;
-        Self::refuse_shard_statement_in_session_transaction(sql)?;
+        if let Err(refused) = Self::refuse_alter_system_in_session_transaction(sql)
+            .and_then(|()| Self::refuse_shard_statement_in_session_transaction(sql))
+        {
+            self.fail_session_transaction(session_id);
+            return Err(refused);
+        }
+        let _bound = self.bind_utility_to_session_transaction(session_id, sql)?;
         let is_alter_shard = crate::shard::ddl::parse_alter_shard_statement(sql).is_some();
         if !is_alter_shard {
             if let Some(result) = self.try_handle_utility_query(sql)? {
@@ -36080,6 +36502,9 @@ impl EmbeddedDatabase {
                 return fast;
             }
             txn.ensure_rc_snapshot_fresh(&self.storage);
+            if self.partition_attach_detach(sql, Some(&txn))?.is_some() {
+                return Ok((Vec::new(), Self::empty_result_schema()));
+            }
             let (statement, _) = self.parse_cached(sql)?;
             let catalog = self.storage.catalog();
             let planner = sql::Planner::with_catalog(&catalog)
@@ -36123,8 +36548,12 @@ impl EmbeddedDatabase {
         }
         // sprinter ccebc95977f1: off the async worker serving the client (`runtime_offload`).
         let out = offload_statement(|| {
-            self.run_layout_statement(self.session_has_open_transaction(session_id), || {
-                self.execute_returning_for_session_body(session_id, sql)
+            let in_block = self.session_has_open_transaction(session_id);
+            let retriable = !in_block && !Self::is_transaction_control(sql);
+            self.run_autocommit_retry_of(Some(session_id), retriable, || {
+                self.run_layout_statement(self.session_has_open_transaction(session_id), || {
+                    self.execute_returning_for_session_body(session_id, sql)
+                })
             })
         })?;
         self.enforce_session_result_limits(session_id, &out.1)?;
@@ -36199,16 +36628,21 @@ impl EmbeddedDatabase {
         let _schema_override = self.session_schema_override_guard(session_id);
         if !self.session_has_open_transaction(session_id) {
             let _sync_override = self.session_durability_override_guard(session_id);
-            return self.execute_returning(sql);
+            return self.execute_params_returning_expecting(sql, &[], None);
         }
 
         // Pre-parse utility statements inside an open session transaction (see
         // `execute_for_session`). A utility statement never returns rows.
-        Self::refuse_alter_system_in_session_transaction(sql)?;
-        Self::refuse_shard_statement_in_session_transaction(sql)?;
+        if let Err(refused) = Self::refuse_alter_system_in_session_transaction(sql)
+            .and_then(|()| Self::refuse_shard_statement_in_session_transaction(sql))
+        {
+            self.fail_session_transaction(session_id);
+            return Err(refused);
+        }
+        let _bound = self.bind_utility_to_session_transaction(session_id, sql)?;
         let is_alter_shard = crate::shard::ddl::parse_alter_shard_statement(sql).is_some();
         if !is_alter_shard {
-            if let Some(count) = self.try_handle_utility_statement(sql)? {
+            if let Some(count) = self.utility_statement_of_session(session_id, sql)? {
                 return Ok((count, Vec::new()));
             }
         }
@@ -36231,6 +36665,9 @@ impl EmbeddedDatabase {
                 if let Some(count) = self.try_handle_shard_alter_table(sql)? {
                     return Ok((count, Vec::new()));
                 }
+            }
+            if let Some(count) = self.partition_attach_detach(sql, Some(&txn))? {
+                return Ok((count, Vec::new()));
             }
             let out = self.maybe_with_event_triggers(sql, Some(&txn), || {
                 let rewritten_wco = crate::cursor::try_rewrite_where_current_of(self, sql)?;
@@ -36312,8 +36749,12 @@ impl EmbeddedDatabase {
     ) -> Result<(u64, Vec<Tuple>)> {
         // sprinter ccebc95977f1: off the async worker serving the client (`runtime_offload`).
         let out = offload_statement(|| {
-            self.run_layout_statement(self.session_has_open_transaction(session_id), || {
-                self.execute_params_returning_for_session_body(session_id, sql, params, expected)
+            let in_block = self.session_has_open_transaction(session_id);
+            let retriable = !in_block && !Self::is_transaction_control(sql);
+            self.run_autocommit_retry_of(Some(session_id), retriable, || {
+                self.run_layout_statement(self.session_has_open_transaction(session_id), || {
+                    self.execute_params_returning_for_session_body(session_id, sql, params, expected)
+                })
             })
         })?;
         self.enforce_session_result_limits(session_id, &out.1)?;
@@ -36421,6 +36862,9 @@ impl EmbeddedDatabase {
         // and discarded by ROLLBACK / ROLLBACK TO SAVEPOINT.
         // HDB-008: plan + execute inside the failed-transaction boundary.
         let out = self.run_statement_in_transaction(&txn, sql, || {
+            if let Some(count) = self.partition_attach_detach(sql, Some(&txn))? {
+                return Ok((count, Vec::new()));
+            }
             self.maybe_with_event_triggers(sql, Some(&txn), || {
                 let rewritten_wco = crate::cursor::try_rewrite_where_current_of(self, sql)?;
                 let eff_sql = rewritten_wco.as_deref().unwrap_or(sql);
@@ -36475,8 +36919,10 @@ impl EmbeddedDatabase {
             return self.execute_params_for_session_inner_body(session_id, sql, params, plan_override, true);
         }
         let statement = || {
-            self.run_layout_statement(false, || {
-                self.execute_params_for_session_inner_body(session_id, sql, params, plan_override, false)
+            self.run_autocommit_retry_of(Some(session_id), true, || {
+                self.run_layout_statement(false, || {
+                    self.execute_params_for_session_inner_body(session_id, sql, params, plan_override, false)
+                })
             })
         };
         // 4.42.0 R1: a cached primary-key UPDATE/DELETE is a bounded write and
@@ -36626,6 +37072,9 @@ impl EmbeddedDatabase {
                 // HDB-008: plan + fast path + execute inside the failed-transaction
                 // boundary.
                 self.run_statement_in_transaction(&txn, sql, || {
+                    if let Some(count) = self.partition_attach_detach(sql, Some(&txn))? {
+                        return Ok(count);
+                    }
                     self.maybe_with_event_triggers(sql, Some(&txn), || {
                         let rewritten_wco = crate::cursor::try_rewrite_where_current_of(self, sql)?;
                         let eff_sql = rewritten_wco.as_deref().unwrap_or(sql);
@@ -37773,7 +38222,10 @@ impl EmbeddedDatabase {
         params: &[Value],
         plan_override: Option<&PinnedPlan>,
     ) -> Option<Result<u64>> {
-        if self.storage.is_branch_active() || self.has_effective_tenant_context() {
+        if self.storage.is_branch_active()
+            || self.has_effective_tenant_context()
+            || sql::Parser::is_partition_attach_detach_statement(sql)
+        {
             return None;
         }
         let slot = self.session_txn_slot(session_id)?;
@@ -38506,9 +38958,7 @@ impl EmbeddedDatabase {
     ) -> Result<Vec<Tuple>> {
         // A MERGE with RETURNING answers rows, but it is a write: it runs as one.
         if merge_into::is_merge_into(sql) {
-            return self
-                .execute_params_returning_expecting(sql, params, None)
-                .map(|(_, rows)| rows);
+            return self.execute_params_returning(sql, params).map(|(_, rows)| rows);
         }
         // Spec P1.4: reads only on a physical standby (`admit_on_physical_standby`).
         let _standby = self.admit_on_physical_standby(sql)?;
@@ -41158,6 +41608,8 @@ impl EmbeddedDatabase {
             // trigger body re-enters on the SAME transaction, so its eager ART
             // ops must land in that transaction's slot.
             raii_art_undo: self.raii_art_undo.clone(),
+            vector_upkeep: std::sync::Arc::clone(&self.vector_upkeep),
+            partition_counters: std::sync::Arc::clone(&self.partition_counters),
             open_raii_txns: std::sync::Arc::clone(&self.open_raii_txns),
             session_txn_count: self.session_txn_count.clone(),
             session_notices: self.session_notices.clone(),
@@ -41238,6 +41690,7 @@ impl EmbeddedDatabase {
         let parent = catalog
             .get_table_schema(references_table)
             .map_err(|_| Error::query_execution(format!("relation \"{}\" does not exist", references_table)))?;
+        catalog.refuse_fk_to_moving_rows(references_table)?;
         for col in referenced_columns {
             if !parent.columns.iter().any(|c| c.name.eq_ignore_ascii_case(col)) {
                 return Err(Self::fk_column_does_not_exist(col));
@@ -41394,9 +41847,11 @@ impl EmbeddedDatabase {
         table_name: &str,
         columns: &[sql::logical_plan::ColumnDef],
         constraints: &[sql::logical_plan::TableConstraint],
+        reference_fk: Option<&sql::partition::ReferencePartitionSpec>,
     ) -> Result<()> {
         for constraint in constraints {
             let sql::logical_plan::TableConstraint::ForeignKey {
+                name: fk_name,
                 columns: fk_columns,
                 references_table,
                 references_columns,
@@ -41441,7 +41896,32 @@ impl EmbeddedDatabase {
                     return Err(Self::fk_not_unique_error(references_table));
                 }
             } else {
-                Self::validate_fk_reference(catalog, references_table, fk_columns, references_columns)?;
+                let is_ref_fk = reference_fk.is_some_and(|r| {
+                    r.parent_table == *references_table
+                        && (fk_name.as_deref().is_some_and(|n| n.eq_ignore_ascii_case(&r.fk_name))
+                            || (fk_columns.len() == 1
+                                && fk_columns.first().is_some_and(|c| c.eq_ignore_ascii_case(&r.fk_name))))
+                });
+                if is_ref_fk && !references_columns.is_empty() {
+                    let parent = catalog.get_table_schema(references_table).map_err(|_| {
+                        Error::query_execution(format!("relation \"{}\" does not exist", references_table))
+                    })?;
+                    for col in references_columns {
+                        if !parent.columns.iter().any(|c| c.name.eq_ignore_ascii_case(col)) {
+                            return Err(Self::fk_column_does_not_exist(col));
+                        }
+                    }
+                    if fk_columns.len() != references_columns.len() {
+                        return Err(Self::fk_arity_error());
+                    }
+                    if !catalog.unique_key_covers(references_table, references_columns)?
+                        && !catalog.unique_key_contains_subset(references_table, references_columns)?
+                    {
+                        return Err(Self::fk_not_unique_error(references_table));
+                    }
+                } else {
+                    Self::validate_fk_reference(catalog, references_table, fk_columns, references_columns)?;
+                }
             }
             // sprinter ad6a982e16d5: the REFERENCING (child) columns, checked
             // against the columns this CREATE TABLE declares. NOTHING checked
@@ -42073,7 +42553,7 @@ impl EmbeddedDatabase {
     ) -> Result<()> {
         // Validate FK constraints - check if any other table references this row
         if crate::partition_exec::is_suppress_delete_fk_for_partition_move() {
-            return Ok(());
+            return self.partition_note_left_rows(table_name, None, schema, std::iter::once(tuple));
         }
         let referencing_fks = if self.session_fk_mode() == FkValidationMode::Off
             || *self.fk_validation_source.read() == FkValidationSource::Proxy
@@ -42440,6 +42920,7 @@ impl EmbeddedDatabase {
         // freed.
         // A partial or expression index whose key raises for the new image refuses it.
         storage::index_form::check_row_keys(&self.storage, table_name, schema, new_tuple)?;
+        self.shared_keys_on_update(table_name, schema, old_tuple, new_tuple, active_txn)?;
         let branch_view = self.storage.branch_view()?;
         if branch_view.is_none() {
             self.wait_out_holds_on_moved_keys(table_name, schema, old_tuple, new_tuple, index_unique_sets, active_txn)?;
@@ -42957,7 +43438,8 @@ impl EmbeddedDatabase {
             Ok(c) => c,
             Err(_) => return Ok(()), // No constraints metadata → nothing to validate.
         };
-        if constraints.foreign_keys.is_empty() {
+        // For a row that a foreign key's action moves, they are checked with the others.
+        if constraints.foreign_keys.is_empty() || partition_move_exec::is_landing() {
             return Ok(());
         }
         let mode = self.session_fk_mode();
@@ -43132,6 +43614,9 @@ impl EmbeddedDatabase {
         parent_values: &[Value],
     ) -> Result<()> {
         let table_name = "pg_log_violations";
+        // The record is written past the transaction, so its table is created past it too:
+        // the commit would otherwise find the table's counter changed under it.
+        let _past_the_transaction = storage::ddl_journal::unbound();
         let catalog = storage.catalog();
         if catalog.get_table_schema(table_name).is_err() {
             let schema = Schema::new(vec![
@@ -43171,6 +43656,23 @@ impl EmbeddedDatabase {
         values: &[Value],
         active_txn: Option<&storage::Transaction>,
     ) -> Result<bool> {
+        self.partition_leaf_with_key(table_name, column_names, values, active_txn)
+            .map(|leaf| leaf.is_some())
+    }
+
+    /// The table that stores a row of `table_name` with `values` in `column_names`:
+    /// `table_name` itself, or the partition of it that has the row.
+    pub(crate) fn partition_leaf_with_key(
+        &self,
+        table_name: &str,
+        column_names: &[String],
+        values: &[Value],
+        active_txn: Option<&storage::Transaction>,
+    ) -> Result<Option<String>> {
+        let in_own_storage = |values: &[Value]| {
+            self.check_ordinary_referencing_rows_exist(table_name, column_names, values, active_txn)
+                .map(|found| found.then(|| table_name.to_string()))
+        };
         // Coerce the probe values to the probed columns' declared types so a
         // cross-type FK (int8 child → int4 parent, int child → NUMERIC parent,
         // …) probes the same type-encoded key the parent's PK/UNIQUE index was
@@ -43200,7 +43702,8 @@ impl EmbeddedDatabase {
 
         if let Some(pt) = storage::partition_catalog::partitioned_table(&self.storage, table_name)? {
             let mut key = Vec::with_capacity(pt.key.len());
-            let mut covers_key = pt.is_all_plain_cols;
+            // The columns of a VECTOR or REFERENCE key do not tell the partition by themselves.
+            let mut covers_key = pt.is_all_plain_cols && pt.vector_spec.is_none() && pt.reference_spec.is_none();
             if covers_key {
                 for (kcol, ktype) in pt.key.columns.iter().zip(pt.key_types.iter()) {
                     let Some(pos) = column_names.iter().position(|c| c.eq_ignore_ascii_case(kcol)) else {
@@ -43221,36 +43724,33 @@ impl EmbeddedDatabase {
                 }
             }
             if covers_key {
-                if let Some(idx) = sql::partition::route_with(
-                    pt.partitions.iter().map(|p| &p.bound),
-                    &key,
-                    &pt.key_types,
-                    pt.hash_mode,
-                    &pt.key_collations,
-                ) {
-                    if let Some(p) = pt.partitions.get(idx) {
-                        if self.check_referencing_rows_exist(&p.name, column_names, values, active_txn)? {
-                            return Ok(true);
-                        }
+                if let Some(p) = pt.route_active_write(&key).and_then(|at| pt.partitions.get(at)) {
+                    let leaf = self.partition_leaf_with_key(&p.name, column_names, values, active_txn)?;
+                    if leaf.is_some() {
+                        return Ok(leaf);
                     }
                 }
-                if pt.unrouted_rows {
-                    return self.check_ordinary_referencing_rows_exist(table_name, column_names, values, active_txn);
+                return if pt.unrouted_rows {
+                    in_own_storage(values)
+                } else {
+                    Ok(None)
+                };
+            }
+            // The rows of a partition that is being detached are no longer the table's.
+            for p in pt.partitions.iter().filter(|p| !p.detach_pending) {
+                let leaf = self.partition_leaf_with_key(&p.name, column_names, values, active_txn)?;
+                if leaf.is_some() {
+                    return Ok(leaf);
                 }
-                return Ok(false);
             }
-            for p in &pt.partitions {
-                if self.check_referencing_rows_exist(&p.name, column_names, values, active_txn)? {
-                    return Ok(true);
-                }
-            }
-            if pt.unrouted_rows {
-                return self.check_ordinary_referencing_rows_exist(table_name, column_names, values, active_txn);
-            }
-            return Ok(false);
+            return if pt.unrouted_rows {
+                in_own_storage(values)
+            } else {
+                Ok(None)
+            };
         }
 
-        self.check_ordinary_referencing_rows_exist(table_name, column_names, values, active_txn)
+        in_own_storage(values)
     }
 
     fn check_ordinary_referencing_rows_exist(
@@ -43294,6 +43794,47 @@ impl EmbeddedDatabase {
                         values,
                     );
                 }
+            }
+        }
+
+        // A key of several columns: its own unique index, when the values are of the types
+        // the index is over (another type is encoded differently).
+        if column_names.len() == values.len() && column_names.len() > 1 {
+            let schema = self.storage.catalog().get_table_schema(table_name)?;
+            let positions: Vec<Option<usize>> = column_names.iter().map(|c| schema.get_column_index(c)).collect();
+            let of_its_type = |(at, value): (&Option<usize>, &Value)| {
+                at.and_then(|at| schema.columns.get(at))
+                    .is_some_and(|column| column.data_type == value.data_type())
+            };
+            let rows = positions
+                .iter()
+                .zip(values)
+                .all(of_its_type)
+                .then(|| {
+                    self.storage
+                        .art_indexes()
+                        .rows_with_unique_key(table_name, column_names, values)
+                })
+                .flatten();
+            if let Some(row_ids) = rows {
+                for row_id in row_ids {
+                    let staged = match active_txn {
+                        Some(txn) => txn.staged_row_state(table_name, row_id)?,
+                        None => None,
+                    };
+                    let row = match staged {
+                        Some(staged) => staged,
+                        None => self.storage.get_row_by_id(table_name, row_id, &schema)?,
+                    };
+                    let same = |row: &Tuple| {
+                        let mut pairs = positions.iter().zip(values);
+                        pairs.all(|(at, value)| at.and_then(|at| row.values.get(at)) == Some(value))
+                    };
+                    if row.as_ref().is_some_and(same) {
+                        return Ok(true);
+                    }
+                }
+                return Ok(false);
             }
         }
 
@@ -43692,11 +44233,11 @@ impl EmbeddedDatabase {
     /// the current outer row so that the regular evaluator (which
     /// only sees the row) can run as normal.
     ///
-    /// For correlated subqueries (refs to `outer_table`), we clone
-    /// the subquery plan and substitute every
-    /// `Column { table: Some(outer_table), name }` with the literal
-    /// value from `outer_row`. For uncorrelated cases the
-    /// substitution is a no-op. The substituted plan is executed
+    /// For correlated subqueries, we clone the subquery plan and
+    /// substitute the names that are columns of the outer row
+    /// ([`sql::executor::outer_refs`]) with its values. For
+    /// uncorrelated cases the substitution is a no-op. The
+    /// substituted plan is executed
     /// once per row; we take the first column of the first returned
     /// row (or `Value::Null` for zero rows) — standard scalar
     /// subquery semantics.
@@ -43715,9 +44256,8 @@ impl EmbeddedDatabase {
         use sql::LogicalExpr;
         match expr {
             LogicalExpr::ScalarSubquery { subquery } => {
-                // Substitute any outer-table column refs with literals.
-                let bound_plan =
-                    Self::bind_outer_refs_in_subquery(subquery.as_ref(), outer_row, outer_schema, outer_table);
+                let outer = Outer::target(outer_table, outer_schema);
+                let bound_plan = bound_to_row(subquery, outer, outer_row);
                 // Execute the (now-uncorrelated) plan. Thread the outer
                 // statement's bound parameters so `$n` placeholders INSIDE the
                 // subquery (e.g. `SET n = (SELECT count(*) FROM t WHERE a=$1)`)
@@ -43926,8 +44466,7 @@ impl EmbeddedDatabase {
         }
     }
 
-    /// GH#32: bind the outer row into a subquery (see
-    /// [`Self::bind_outer_refs_in_subquery`]) and run it in the statement's
+    /// GH#32: bind the outer row into a subquery and run it in the statement's
     /// transaction, with its parameters and deadline.
     fn run_bound_subquery(
         &self,
@@ -43938,7 +44477,7 @@ impl EmbeddedDatabase {
         params: &[Value],
         txn: Option<&storage::Transaction>,
     ) -> Result<Vec<Tuple>> {
-        let bound_plan = Self::bind_outer_refs_in_subquery(subquery, outer_row, outer_schema, outer_table);
+        let bound_plan = bound_to_row(subquery, Outer::target(outer_table, outer_schema), outer_row);
         let mut executor = sql::Executor::with_storage(&self.storage)
             .with_timeout(self.effective_statement_timeout_ms())
             .with_parameters(params.to_vec());
@@ -43949,37 +44488,9 @@ impl EmbeddedDatabase {
     }
 
     /// GH#32: whether any subquery in `expr` reads a column of the outer
-    /// (target) row. Probed by binding an all-NULL row: a subquery the binder
-    /// changes is correlated.
+    /// (target) row.
     fn dml_predicate_is_correlated(expr: &sql::LogicalExpr, outer_schema: &Schema, outer_table: &str) -> bool {
-        use sql::LogicalExpr as E;
-        let probe = Tuple::new(vec![Value::Null; outer_schema.columns.len()]);
-        fn walk(e: &E, f: &mut dyn FnMut(&sql::LogicalPlan) -> bool) -> bool {
-            match e {
-                E::InSubquery { expr, subquery, .. } => f(subquery) || walk(expr, f),
-                E::Exists { subquery, .. } | E::ScalarSubquery { subquery } => f(subquery),
-                E::BinaryExpr { left, right, .. } => walk(left, f) || walk(right, f),
-                E::UnaryExpr { expr, .. } | E::IsNull { expr, .. } | E::Cast { expr, .. } | E::InSet { expr, .. } => {
-                    walk(expr, f)
-                }
-                E::Between { expr, low, high, .. } => walk(expr, f) || walk(low, f) || walk(high, f),
-                E::InList { expr, list, .. } => walk(expr, f) || list.iter().any(|x| walk(x, f)),
-                E::ScalarFunction { args, .. } => args.iter().any(|x| walk(x, f)),
-                E::Case {
-                    expr,
-                    when_then,
-                    else_result,
-                } => {
-                    expr.as_deref().is_some_and(|x| walk(x, f))
-                        || when_then.iter().any(|(w, t)| walk(w, f) || walk(t, f))
-                        || else_result.as_deref().is_some_and(|x| walk(x, f))
-                }
-                _ => false,
-            }
-        }
-        walk(expr, &mut |plan| {
-            Self::bind_outer_refs_in_subquery(plan, &probe, outer_schema, outer_table) != *plan
-        })
+        has_correlated_subquery(expr, Outer::target(outer_table, outer_schema))
     }
 
     /// GH#32: prepare an UPDATE / DELETE predicate that holds a subquery.
@@ -44017,31 +44528,6 @@ impl EmbeddedDatabase {
         Ok((Some(materialised), false))
     }
 
-    /// Bind the outer row into one scalar subquery, unless the subquery has a
-    /// relation of its own under the outer table's name.
-    ///
-    /// A name is resolved in the nearest scope that has it. In
-    /// `UPDATE acct SET n = (SELECT COUNT(*) FROM acct WHERE acct.grp = 2)` the
-    /// subquery reads `acct` itself, so `acct.grp` is the subquery's column and
-    /// the statement writes one count to every row. Binding it to the row being
-    /// updated compared that row's group with 2 and counted the whole table or
-    /// nothing. An alias hides the table's name (`FROM acct AS a`): there
-    /// `acct.grp` can only be the row being updated, and it is bound.
-    ///
-    /// Everything nested inside such a subquery sees the same relation first, so
-    /// the whole subquery is left as it is.
-    fn bind_outer_refs_in_subquery(
-        plan: &sql::LogicalPlan,
-        outer_row: &Tuple,
-        outer_schema: &Schema,
-        outer_table: &str,
-    ) -> sql::LogicalPlan {
-        if Self::subquery_has_relation_named(plan, outer_table) {
-            return plan.clone();
-        }
-        Self::bind_outer_refs_in_plan(plan, outer_row, outer_schema, outer_table)
-    }
-
     /// Whether the FROM of this query level exposes a relation under `name`: a
     /// table read without an alias, or any relation whose alias is `name`. A
     /// derived table exposes its alias and hides what is inside it.
@@ -44072,341 +44558,6 @@ impl EmbeddedDatabase {
                 Self::subquery_has_relation_named(left, name) || Self::subquery_has_relation_named(right, name)
             }
             _ => false,
-        }
-    }
-
-    /// Walk a logical plan and replace any `Column { table: Some(t), name }`
-    /// where `t` matches `outer_table` with the literal value from
-    /// `outer_row[name]`. Used to turn a correlated scalar subquery
-    /// into an uncorrelated one per outer row.
-    fn bind_outer_refs_in_plan(
-        plan: &sql::LogicalPlan,
-        outer_row: &Tuple,
-        outer_schema: &Schema,
-        outer_table: &str,
-    ) -> sql::LogicalPlan {
-        use sql::LogicalPlan;
-        match plan {
-            LogicalPlan::Filter { input, predicate } => LogicalPlan::Filter {
-                input: Box::new(Self::bind_outer_refs_in_plan(
-                    input,
-                    outer_row,
-                    outer_schema,
-                    outer_table,
-                )),
-                predicate: Self::bind_outer_refs_in_expr(predicate, outer_row, outer_schema, outer_table),
-            },
-            LogicalPlan::Project {
-                input,
-                exprs,
-                aliases,
-                distinct,
-                distinct_on,
-                source_alias,
-            } => LogicalPlan::Project {
-                input: Box::new(Self::bind_outer_refs_in_plan(
-                    input,
-                    outer_row,
-                    outer_schema,
-                    outer_table,
-                )),
-                exprs: exprs
-                    .iter()
-                    .map(|e| Self::bind_outer_refs_in_expr(e, outer_row, outer_schema, outer_table))
-                    .collect(),
-                aliases: aliases.clone(),
-                distinct: *distinct,
-                distinct_on: distinct_on.clone(),
-                source_alias: source_alias.clone(),
-            },
-            LogicalPlan::Limit {
-                input,
-                limit,
-                offset,
-                limit_param,
-                offset_param,
-            } => LogicalPlan::Limit {
-                input: Box::new(Self::bind_outer_refs_in_plan(
-                    input,
-                    outer_row,
-                    outer_schema,
-                    outer_table,
-                )),
-                limit: *limit,
-                offset: *offset,
-                limit_param: *limit_param,
-                offset_param: *offset_param,
-            },
-            LogicalPlan::LockRows {
-                input,
-                tables,
-                mode,
-                wait_policy,
-            } => LogicalPlan::LockRows {
-                input: Box::new(Self::bind_outer_refs_in_plan(
-                    input,
-                    outer_row,
-                    outer_schema,
-                    outer_table,
-                )),
-                tables: tables.clone(),
-                mode: *mode,
-                wait_policy: *wait_policy,
-            },
-            LogicalPlan::Sort { input, exprs, asc } => LogicalPlan::Sort {
-                input: Box::new(Self::bind_outer_refs_in_plan(
-                    input,
-                    outer_row,
-                    outer_schema,
-                    outer_table,
-                )),
-                exprs: exprs
-                    .iter()
-                    .map(|e| Self::bind_outer_refs_in_expr(e, outer_row, outer_schema, outer_table))
-                    .collect(),
-                asc: asc.clone(),
-            },
-            // An aggregate over a correlated filter (`SELECT COUNT(*) FROM items
-            // WHERE items.order_id = orders.order_id`): what lies below it is bound
-            // like the rest. Left unbound, a subquery on another table failed with
-            // "column not found", and one on the updated table under an alias
-            // compared the inner column with itself and aggregated every row.
-            LogicalPlan::Aggregate {
-                input,
-                group_by,
-                aggr_exprs,
-                having,
-            } => {
-                let bind =
-                    |e: &sql::LogicalExpr| Self::bind_outer_refs_in_expr(e, outer_row, outer_schema, outer_table);
-                LogicalPlan::Aggregate {
-                    input: Box::new(Self::bind_outer_refs_in_plan(
-                        input,
-                        outer_row,
-                        outer_schema,
-                        outer_table,
-                    )),
-                    group_by: group_by.iter().map(bind).collect(),
-                    aggr_exprs: aggr_exprs.iter().map(bind).collect(),
-                    having: having.as_ref().map(bind),
-                }
-            }
-            LogicalPlan::FilteredScan { predicate: Some(_), .. } => {
-                let mut bound = plan.clone();
-                if let LogicalPlan::FilteredScan {
-                    predicate: Some(predicate),
-                    ..
-                } = &mut bound
-                {
-                    *predicate = Self::bind_outer_refs_in_expr(predicate, outer_row, outer_schema, outer_table);
-                }
-                bound
-            }
-            LogicalPlan::TableFunction {
-                function_name,
-                args,
-                alias,
-                column_alias,
-            } => LogicalPlan::TableFunction {
-                function_name: function_name.clone(),
-                args: args
-                    .iter()
-                    .map(|e| Self::bind_outer_refs_in_expr(e, outer_row, outer_schema, outer_table))
-                    .collect(),
-                alias: alias.clone(),
-                column_alias: column_alias.clone(),
-            },
-            other => other.clone(),
-        }
-    }
-
-    fn bind_outer_refs_in_expr(
-        expr: &sql::LogicalExpr,
-        outer_row: &Tuple,
-        outer_schema: &Schema,
-        outer_table: &str,
-    ) -> sql::LogicalExpr {
-        use sql::LogicalExpr;
-        match expr {
-            LogicalExpr::Column { table: Some(tbl), name } if tbl.eq_ignore_ascii_case(outer_table) => {
-                if let Some(idx) = outer_schema
-                    .columns
-                    .iter()
-                    .position(|c| c.name.eq_ignore_ascii_case(name))
-                {
-                    if let Some(v) = outer_row.values.get(idx) {
-                        return LogicalExpr::Literal(v.clone());
-                    }
-                }
-                expr.clone()
-            }
-            LogicalExpr::BinaryExpr { left, op, right } => LogicalExpr::BinaryExpr {
-                left: Box::new(Self::bind_outer_refs_in_expr(
-                    left,
-                    outer_row,
-                    outer_schema,
-                    outer_table,
-                )),
-                op: *op,
-                right: Box::new(Self::bind_outer_refs_in_expr(
-                    right,
-                    outer_row,
-                    outer_schema,
-                    outer_table,
-                )),
-            },
-            LogicalExpr::UnaryExpr { op, expr: inner } => LogicalExpr::UnaryExpr {
-                op: *op,
-                expr: Box::new(Self::bind_outer_refs_in_expr(
-                    inner,
-                    outer_row,
-                    outer_schema,
-                    outer_table,
-                )),
-            },
-            LogicalExpr::IsNull { expr: inner, is_null } => LogicalExpr::IsNull {
-                expr: Box::new(Self::bind_outer_refs_in_expr(
-                    inner,
-                    outer_row,
-                    outer_schema,
-                    outer_table,
-                )),
-                is_null: *is_null,
-            },
-            LogicalExpr::Between {
-                expr: inner,
-                low,
-                high,
-                negated,
-            } => LogicalExpr::Between {
-                expr: Box::new(Self::bind_outer_refs_in_expr(
-                    inner,
-                    outer_row,
-                    outer_schema,
-                    outer_table,
-                )),
-                low: Box::new(Self::bind_outer_refs_in_expr(low, outer_row, outer_schema, outer_table)),
-                high: Box::new(Self::bind_outer_refs_in_expr(
-                    high,
-                    outer_row,
-                    outer_schema,
-                    outer_table,
-                )),
-                negated: *negated,
-            },
-            LogicalExpr::ScalarSubquery { subquery } => LogicalExpr::ScalarSubquery {
-                subquery: Box::new(Self::bind_outer_refs_in_subquery(
-                    subquery,
-                    outer_row,
-                    outer_schema,
-                    outer_table,
-                )),
-            },
-            LogicalExpr::Exists { subquery, negated } => LogicalExpr::Exists {
-                subquery: Box::new(Self::bind_outer_refs_in_subquery(
-                    subquery,
-                    outer_row,
-                    outer_schema,
-                    outer_table,
-                )),
-                negated: *negated,
-            },
-            LogicalExpr::InSubquery {
-                expr: inner,
-                subquery,
-                negated,
-            } => LogicalExpr::InSubquery {
-                expr: Box::new(Self::bind_outer_refs_in_expr(
-                    inner,
-                    outer_row,
-                    outer_schema,
-                    outer_table,
-                )),
-                subquery: Box::new(Self::bind_outer_refs_in_subquery(
-                    subquery,
-                    outer_row,
-                    outer_schema,
-                    outer_table,
-                )),
-                negated: *negated,
-            },
-            LogicalExpr::Cast { expr: inner, data_type } => LogicalExpr::Cast {
-                expr: Box::new(Self::bind_outer_refs_in_expr(
-                    inner,
-                    outer_row,
-                    outer_schema,
-                    outer_table,
-                )),
-                data_type: data_type.clone(),
-            },
-            LogicalExpr::InList {
-                expr: inner,
-                list,
-                negated,
-            } => LogicalExpr::InList {
-                expr: Box::new(Self::bind_outer_refs_in_expr(
-                    inner,
-                    outer_row,
-                    outer_schema,
-                    outer_table,
-                )),
-                list: list
-                    .iter()
-                    .map(|e| Self::bind_outer_refs_in_expr(e, outer_row, outer_schema, outer_table))
-                    .collect(),
-                negated: *negated,
-            },
-            LogicalExpr::InSet {
-                expr: inner,
-                values,
-                negated,
-            } => LogicalExpr::InSet {
-                expr: Box::new(Self::bind_outer_refs_in_expr(
-                    inner,
-                    outer_row,
-                    outer_schema,
-                    outer_table,
-                )),
-                values: values.clone(),
-                negated: *negated,
-            },
-            LogicalExpr::ScalarFunction { fun, args } => LogicalExpr::ScalarFunction {
-                fun: fun.clone(),
-                args: args
-                    .iter()
-                    .map(|e| Self::bind_outer_refs_in_expr(e, outer_row, outer_schema, outer_table))
-                    .collect(),
-            },
-            LogicalExpr::Case {
-                expr: operand,
-                when_then,
-                else_result,
-            } => LogicalExpr::Case {
-                expr: operand
-                    .as_deref()
-                    .map(|e| Box::new(Self::bind_outer_refs_in_expr(e, outer_row, outer_schema, outer_table))),
-                when_then: when_then
-                    .iter()
-                    .map(|(w, t)| {
-                        (
-                            Self::bind_outer_refs_in_expr(w, outer_row, outer_schema, outer_table),
-                            Self::bind_outer_refs_in_expr(t, outer_row, outer_schema, outer_table),
-                        )
-                    })
-                    .collect(),
-                else_result: else_result
-                    .as_deref()
-                    .map(|e| Box::new(Self::bind_outer_refs_in_expr(e, outer_row, outer_schema, outer_table))),
-            },
-            LogicalExpr::AggregateFunction { fun, args, distinct } => LogicalExpr::AggregateFunction {
-                fun: fun.clone(),
-                args: args
-                    .iter()
-                    .map(|e| Self::bind_outer_refs_in_expr(e, outer_row, outer_schema, outer_table))
-                    .collect(),
-                distinct: *distinct,
-            },
-            other => other.clone(),
         }
     }
 

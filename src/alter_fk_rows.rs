@@ -79,46 +79,52 @@ impl EmbeddedDatabase {
             return Ok(());
         }
         let parent = fk.references_table.as_str();
-        let parent_keys = if parent == st.table {
-            // A self-reference: the referenced rows are the table's own, as the
-            // statement has them.
-            let committed = key_set(&st.schema, &fk.references_columns, &committed_rows);
-            let mut in_transaction = committed.clone();
-            in_transaction.extend(key_set(&st.schema, &fk.references_columns, &inserted_rows));
+        // The rows of a partitioned table are in its partitions.
+        let holders = sql::partition_plan::tables_with_rows_of(&self.storage, parent)?;
+        let staged = |holder: &str| st.txn.filter(|txn| txn.has_staged_changes(holder));
+        let has_key_index = match fk.references_columns.as_slice() {
+            [column] => self.storage.art_indexes().find_column_index(parent, column).is_some(),
+            _ => false,
+        };
+        let parent_keys = if parent != st.table && has_key_index && !holders.iter().any(|h| staged(h).is_some()) {
+            ParentKeys::Probe
+        } else {
+            // A self-reference, or the transaction has changed the referenced rows (the
+            // key index then holds the transaction's rows with the committed ones), or
+            // no index answers for the key: both views are read from the rows, once.
+            let mut committed = HashSet::new();
+            let mut in_transaction = HashSet::new();
+            for holder in &holders {
+                if *holder == st.table {
+                    // The table's own rows, as the statement has them.
+                    let own = key_set(&st.schema, &fk.references_columns, &committed_rows);
+                    in_transaction.extend(own.iter().cloned());
+                    committed.extend(own);
+                    in_transaction.extend(key_set(&st.schema, &fk.references_columns, &inserted_rows));
+                    continue;
+                }
+                // A partition may have the columns in another order.
+                let schema = self.storage.catalog().get_table_schema(holder)?;
+                let rows = self.storage.scan_table_with_schema(holder, &schema)?;
+                let keys = key_set(&schema, &fk.references_columns, &rows);
+                match staged(holder) {
+                    Some(txn) => {
+                        let shape = self.storage.row_shape(holder, schema.columns.len())?;
+                        let seen = txn.merge_with_write_set_shaped(holder, rows, &shape)?;
+                        in_transaction.extend(key_set(&schema, &fk.references_columns, &seen));
+                    }
+                    None => in_transaction.extend(keys.iter().cloned()),
+                }
+                committed.extend(keys);
+            }
             ParentKeys::Sets {
-                schema: st.schema.clone(),
+                schema: if parent == st.table {
+                    st.schema.clone()
+                } else {
+                    self.storage.catalog().get_table_schema(parent)?
+                },
                 committed,
                 in_transaction,
-            }
-        } else {
-            let staged_parent = st.txn.filter(|txn| txn.has_staged_changes(parent));
-            let has_key_index = match fk.references_columns.as_slice() {
-                [column] => self.storage.art_indexes().find_column_index(parent, column).is_some(),
-                _ => false,
-            };
-            if has_key_index && staged_parent.is_none() {
-                ParentKeys::Probe
-            } else {
-                // The transaction has changed the referenced table (its key index
-                // then holds the transaction's rows with the committed ones), or
-                // no index answers for the key: both views are read from the rows,
-                // once.
-                let schema = self.storage.catalog().get_table_schema(parent)?;
-                let committed_parents = self.storage.scan_table(parent)?;
-                let committed = key_set(&schema, &fk.references_columns, &committed_parents);
-                let in_transaction = match staged_parent {
-                    Some(txn) => {
-                        let shape = self.storage.row_shape(parent, schema.columns.len())?;
-                        let seen = txn.merge_with_write_set_shaped(parent, committed_parents, &shape)?;
-                        key_set(&schema, &fk.references_columns, &seen)
-                    }
-                    None => committed.clone(),
-                };
-                ParentKeys::Sets {
-                    schema,
-                    committed,
-                    in_transaction,
-                }
             }
         };
 

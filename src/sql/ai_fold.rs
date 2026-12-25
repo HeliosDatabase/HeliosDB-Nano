@@ -19,13 +19,15 @@ fn is_const_arg(expr: &LogicalExpr) -> bool {
     }
 }
 
+/// Is `expr` an `embed(…)` call this module folds to a literal?
+pub fn is_const_embed(expr: &LogicalExpr) -> bool {
+    matches!(expr, LogicalExpr::ScalarFunction { fun, args }
+        if fun.eq_ignore_ascii_case("embed") && !args.is_empty() && args.iter().all(is_const_arg))
+}
+
 fn expr_has_const_embed(expr: &LogicalExpr) -> bool {
     match expr {
-        LogicalExpr::ScalarFunction { fun, args }
-            if fun.eq_ignore_ascii_case("embed") && !args.is_empty() && args.iter().all(is_const_arg) =>
-        {
-            true
-        }
+        _ if is_const_embed(expr) => true,
         LogicalExpr::ScalarFunction { args, .. } => args.iter().any(expr_has_const_embed),
         LogicalExpr::BinaryExpr { left, right, .. } => expr_has_const_embed(left) || expr_has_const_embed(right),
         LogicalExpr::UnaryExpr { expr: inner, .. }

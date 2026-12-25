@@ -218,3 +218,33 @@ fn detach_concurrently_uncontended_and_inbound_fk_refusal() {
     );
     assert_eq!(ints(&db, "SELECT id FROM fp"), vec![1]);
 }
+
+/// A new row cannot refer to one that is leaving, so that the end of the command finds none.
+#[test]
+fn what_is_pending_detach_is_not_referenced_any_more() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    for sql in [
+        "CREATE TABLE p (id INT PRIMARY KEY, u INT NOT NULL) PARTITION BY RANGE (id)",
+        "CREATE TABLE p_1 PARTITION OF p FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE p_2 PARTITION OF p FOR VALUES FROM (10) TO (20)",
+        "CREATE TABLE q (id INT PRIMARY KEY, p INT REFERENCES p(id))",
+        "INSERT INTO p VALUES (1, 1), (11, 11)",
+    ] {
+        db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let reader = db.create_session("reader", IsolationLevel::RepeatableRead).unwrap();
+    db.begin_transaction_for_session(reader).unwrap();
+    db.query_in_session(reader, "SELECT id FROM p", &[]).unwrap();
+    let owner = db.create_session("owner", IsolationLevel::ReadCommitted).unwrap();
+    db.execute_for_session(owner, "SET lock_timeout = '80ms'").unwrap();
+    db.execute_for_session(owner, "ALTER TABLE p DETACH PARTITION p_1 CONCURRENTLY")
+        .unwrap_err();
+    assert!(inhdetachpending_for(&db, "p_1"));
+
+    let e = db.execute("INSERT INTO q VALUES (1, 1)").unwrap_err().to_string();
+    assert!(e.to_lowercase().contains("foreign key"), "{e}");
+    db.execute("INSERT INTO q VALUES (2, 11)").unwrap();
+    db.commit_transaction_for_session(reader).unwrap();
+    db.execute("ALTER TABLE p DETACH PARTITION p_1 FINALIZE").unwrap();
+    assert_eq!(ints(&db, "SELECT id FROM p_1"), vec![1]);
+}

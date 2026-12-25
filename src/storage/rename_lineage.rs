@@ -223,13 +223,13 @@ pub fn find_epoch_for_as_of(
     Ok(None)
 }
 
-/// Resolve historical `Schema` for `epoch` at `as_of_ts`.
+/// Resolve historical `Schema` for `epoch` at `as_of_ts`; `None` before the table was made.
 pub fn epoch_schema_as_of(
     engine: &StorageEngine,
     table_name_for_cols: &str,
     epoch: &RenameLineageEpoch,
     as_of_ts: u64,
-) -> Result<Schema> {
+) -> Result<Option<Schema>> {
     let archive_meta_key = format!("meta:table:{}", epoch.archive_table).into_bytes();
     let mut schema = match catalog_history::lookup_as_of(engine, &archive_meta_key, as_of_ts)? {
         Some(bytes) => bincode::deserialize::<Schema>(&bytes)
@@ -251,10 +251,7 @@ pub fn epoch_schema_as_of(
             if has_any_archive_cath {
                 // `lookup_as_of` returned `None` even though `cath:` entries exist:
                 // `as_of_ts` predates `CREATE TABLE`!
-                return Err(Error::query_execution(format!(
-                    "Table '{}' did not exist at snapshot {}",
-                    table_name_for_cols, as_of_ts
-                )));
+                return Ok(None);
             }
             let _ = prefix;
             epoch.schema_at_rename.clone()
@@ -263,7 +260,7 @@ pub fn epoch_schema_as_of(
     for col in &mut schema.columns {
         col.source_table_name = Some(table_name_for_cols.to_string());
     }
-    Ok(schema)
+    Ok(Some(schema))
 }
 
 /// Reconstruct all rows of `current_table` at `snapshot_ts` across one or more `RENAME TO` epochs.
@@ -277,7 +274,11 @@ pub fn scan_renamed_table_as_of(
     let Some(epoch) = epochs.get(epoch_idx) else {
         return Ok(Vec::new());
     };
-    let hist_schema = epoch_schema_as_of(engine, current_table, epoch, snapshot_ts)?;
+    let hist_schema = epoch_schema_as_of(engine, current_table, epoch, snapshot_ts)?.ok_or_else(|| {
+        Error::query_execution(format!(
+            "Table '{current_table}' did not exist at snapshot {snapshot_ts}"
+        ))
+    })?;
     let target_width = hist_schema.columns.len();
     let missing = engine
         .catalog()

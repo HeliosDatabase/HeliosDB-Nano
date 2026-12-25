@@ -167,6 +167,9 @@ pub const CANNOT_RUN_IN_TRANSACTION_BLOCK_MARKER: &str = "cannot run inside a tr
 /// Marker for writes refused inside a `READ ONLY` transaction (`SQLSTATE 25006`).
 pub const READ_ONLY_SQL_TRANSACTION_MARKER: &str = "cannot execute write statement in a read-only transaction";
 
+/// The reason in [`Error::rows_moved_meanwhile`].
+const ROWS_MOVED_MEANWHILE: &str = "rows_moved_meanwhile";
+
 /// Classification of a `40001` serialization failure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SerializationKind {
@@ -174,6 +177,8 @@ pub enum SerializationKind {
     ConcurrentUpdate,
     /// Commit-time backward validation detected a read/write dependency cycle risk.
     ReadWriteDependency,
+    /// The row a statement waited for was stored again in another partition.
+    MovedToAnotherPartition,
 }
 
 impl std::fmt::Display for SerializationKind {
@@ -182,6 +187,9 @@ impl std::fmt::Display for SerializationKind {
             Self::ConcurrentUpdate => f.write_str("could not serialize access due to concurrent update"),
             Self::ReadWriteDependency => {
                 f.write_str("could not serialize access due to read/write dependencies among transactions")
+            }
+            Self::MovedToAnotherPartition => {
+                f.write_str("tuple to be locked was already moved to another partition due to concurrent update")
             }
         }
     }
@@ -1018,6 +1026,33 @@ impl Error {
         }
     }
 
+    /// The row a statement is about to change is no longer in partition `table`: another
+    /// transaction stored it again in another one. PostgreSQL's words. SQLSTATE 40001.
+    pub fn row_moved_to_another_partition(table: &str) -> Self {
+        Error::SerializationFailure {
+            kind: SerializationKind::MovedToAnotherPartition,
+            reason: "row_left_partition",
+            table: Some(table.to_string()),
+            key: None,
+        }
+    }
+
+    /// Rows of partitioned table `table` went to another partition while a statement read its
+    /// partitions one after the other: it may have missed one. SQLSTATE 40001.
+    pub fn rows_moved_meanwhile(table: &str) -> Self {
+        Error::SerializationFailure {
+            kind: SerializationKind::MovedToAnotherPartition,
+            reason: ROWS_MOVED_MEANWHILE,
+            table: Some(table.to_string()),
+            key: None,
+        }
+    }
+
+    /// Is this [`Self::rows_moved_meanwhile`]?
+    pub(crate) fn is_rows_moved_meanwhile(&self) -> bool {
+        matches!(self, Error::SerializationFailure { reason, .. } if *reason == ROWS_MOVED_MEANWHILE)
+    }
+
     /// Statement refused inside an explicit or implicit transaction block (`SQLSTATE 25001`).
     pub fn cannot_run_in_transaction_block(statement: &str, reason: &str) -> Self {
         if reason.is_empty() {
@@ -1113,6 +1148,12 @@ impl Error {
             "{TABLE_LOCK_TIMEOUT_MARKER} {table}: {holder}, and this transaction already holds the table shared: \
              COMMIT or ROLLBACK, then retry"
         ))
+    }
+
+    /// Was this made by [`Self::table_lock_upgrade_refused`]?
+    pub(crate) fn is_table_lock_upgrade_refused(&self) -> bool {
+        matches!(self, Error::QueryExecution(message)
+            if message.starts_with(TABLE_LOCK_TIMEOUT_MARKER) && message.contains("already holds the table shared"))
     }
 
     /// Spec R5.1: this statement would have to wait for `table`, and `waiters` are

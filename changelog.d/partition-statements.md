@@ -4,4 +4,6 @@ Wrong: a view, materialized view or prepared statement planned before a partitio
 
 Now: a stored plan reads the partitions the table has when it runs, and a correlated subquery over a partitioned table or a derived table gives the rows PostgreSQL gives.
 
-Tests: `tests/partition_statements.rs`.
+A query that calls a function which may write runs once also when rows move between the partitions it reads, wherever it calls the function (a subquery, `LATERAL`), and still uses the indexes. A function may itself read those partitions: that rows move between two of its calls does not stop the query. A function in a named schema counts as `STABLE` or `IMMUTABLE` when it is declared so.
+
+Tests: `tests/partition_statements.rs`, `tests/partition_after_review.rs`.

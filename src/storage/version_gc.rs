@@ -1348,14 +1348,15 @@ impl VersionGcWorker {
     pub fn start(gc: Arc<VersionGc>, interval_secs: u64) -> Self {
         let shutdown = Arc::new(AtomicBool::new(false));
         let shutdown_clone = Arc::clone(&shutdown);
+        // The retention clock starts now, not after the first interval. Written here and
+        // not by the thread: once a database is open, nothing writes to it unasked
+        // before that interval is over.
+        gc.record_time_anchor();
 
         let handle = std::thread::Builder::new()
             .name("version-gc".into())
             .spawn(move || {
                 info!(interval_secs, "version-gc worker started");
-                // Record an anchor immediately so the retention clock
-                // starts at process start, not after the first interval.
-                gc.record_time_anchor();
                 let slices_per_interval = interval_secs.saturating_mul(10).max(1);
                 'outer: loop {
                     for _ in 0..slices_per_interval {

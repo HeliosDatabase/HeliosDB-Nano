@@ -171,24 +171,15 @@ fn inserts_in_their_other_spellings() {
         placed(&db, sql);
     }
 
-    // MERGE: right, or refused
-    match db.execute(
-        "MERGE INTO m USING src ON m.id = src.id WHEN MATCHED THEN UPDATE SET v = src.v WHEN NOT MATCHED THEN INSERT \
-         (id, v) VALUES (src.id, src.v)",
-    ) {
-        Ok(_) => {
-            assert_eq!(
-                ints(&db, "SELECT id FROM m ORDER BY id"),
-                vec![1, 2, 5, 6, 7, 11, 12, 15]
-            );
-            assert_eq!(
-                texts(&db, "SELECT v FROM m WHERE id IN (5, 15) ORDER BY id"),
-                vec!["s5", "s15"]
-            );
-            assert_eq!(texts(&db, "SELECT v FROM m WHERE id = 12"), vec!["s12"]);
-        }
-        Err(_) => assert_eq!(ints(&db, "SELECT count(*) FROM m"), vec![6]),
-    }
+    // MERGE would not see the rows of the partitions.
+    let e = db
+        .execute(
+            "MERGE INTO m USING src ON m.id = src.id WHEN MATCHED THEN UPDATE SET v = src.v \
+             WHEN NOT MATCHED THEN INSERT (id, v) VALUES (src.id, src.v)",
+        )
+        .unwrap_err();
+    assert!(e.to_string().contains("MERGE INTO partitioned table"), "{e}");
+    assert_eq!(ints(&db, "SELECT count(*) FROM m"), vec![6]);
     placed(&db, "MERGE");
 }
 
@@ -351,4 +342,168 @@ fn a_key_from_a_default_and_a_null_key() {
     assert_eq!(ints(&db, "SELECT count(*) FROM d_rest"), vec![1]);
     assert_eq!(ints(&db, "SELECT count(*) FROM d WHERE k IS NULL"), vec![1]);
     assert_eq!(ints(&db, "SELECT count(*) FROM d"), vec![3]);
+}
+
+/// An upsert may give a row a key of another partition at any level.
+#[test]
+fn an_upsert_moves_a_row_from_any_level() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    for sql in [
+        "CREATE TABLE two (id INT NOT NULL, region TEXT NOT NULL, code INT, v TEXT, PRIMARY KEY (id, region)) \
+         PARTITION BY LIST (region)",
+        "CREATE TABLE two_eu PARTITION OF two FOR VALUES IN ('eu') PARTITION BY RANGE (id)",
+        "CREATE TABLE two_eu_1 PARTITION OF two_eu FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE two_eu_2 PARTITION OF two_eu FOR VALUES FROM (10) TO (20)",
+        "CREATE TABLE two_us PARTITION OF two FOR VALUES IN ('us')",
+        "INSERT INTO two VALUES (1, 'eu', NULL, 'a'), (2, 'us', NULL, 'b'), (3, 'eu', NULL, 'c')",
+        // Out of the partition of a partition, into one, and within its parent.
+        "INSERT INTO two VALUES (1, 'eu', NULL, 'x') ON CONFLICT (id, region) DO UPDATE SET region = 'us', v = 'a2'",
+        "INSERT INTO two VALUES (2, 'us', NULL, 'x') ON CONFLICT (id, region) DO UPDATE SET region = 'eu', v = 'b2'",
+        "INSERT INTO two VALUES (3, 'eu', NULL, 'x') ON CONFLICT (id, region) DO UPDATE SET id = 13, v = 'c2'",
+    ] {
+        db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    for (table, ids) in [
+        ("two_eu_1", vec![2]),
+        ("two_eu_2", vec![13]),
+        ("two_us", vec![1]),
+        ("two", vec![1, 2, 13]),
+    ] {
+        assert_eq!(
+            ints(&db, &format!("SELECT id FROM {table} ORDER BY id")),
+            ids,
+            "{table}"
+        );
+    }
+    assert_eq!(texts(&db, "SELECT v FROM two ORDER BY id"), vec!["a2", "b2", "c2"]);
+    // By the name of the lower table, the row may not leave that.
+    let e = db
+        .execute("INSERT INTO two_eu VALUES (2, 'eu', NULL, 'x') ON CONFLICT (id, region) DO UPDATE SET region = 'us'")
+        .unwrap_err();
+    assert!(e.to_string().contains("partition"), "{e}");
+}
+
+/// `ALTER CONSTRAINT` of a foreign key of the table reaches the partitions at every level.
+#[test]
+fn a_foreign_key_is_switched_off_in_all_partitions() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    for sql in [
+        "CREATE TABLE p (id INT PRIMARY KEY)",
+        "INSERT INTO p VALUES (1)",
+        "CREATE TABLE c (k INT NOT NULL, p INT, CONSTRAINT c_p FOREIGN KEY (p) REFERENCES p(id)) PARTITION BY RANGE (k)",
+        "CREATE TABLE c_1 PARTITION OF c FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE c_2 PARTITION OF c FOR VALUES FROM (10) TO (30) PARTITION BY RANGE (k)",
+        "CREATE TABLE c_2a PARTITION OF c_2 FOR VALUES FROM (10) TO (20)",
+        "INSERT INTO c VALUES (1, 1), (11, 1)",
+    ] {
+        db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let orphans = ["INSERT INTO c VALUES (2, 7)", "INSERT INTO c VALUES (12, 7)"];
+    let refused = |sql: &str| {
+        let e = db.execute(sql).expect_err(sql).to_string().to_lowercase();
+        assert!(e.contains("foreign key"), "{sql}: {e}");
+    };
+    for sql in &orphans {
+        refused(sql);
+    }
+    db.execute("ALTER TABLE c ALTER CONSTRAINT c_p NOT ENFORCED").unwrap();
+    for sql in orphans {
+        db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    db.execute("DELETE FROM c WHERE p = 7").unwrap();
+    db.execute("ALTER TABLE c ALTER CONSTRAINT c_p ENFORCED").unwrap();
+    for sql in &orphans {
+        refused(sql);
+    }
+    assert_eq!(ints(&db, "SELECT k FROM c ORDER BY k"), vec![1, 11]);
+}
+
+/// The key of a row is made of what its columns hold, not of what the statement says.
+#[test]
+fn a_key_expression_places_the_values_the_columns_hold() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    for sql in [
+        "CREATE TABLE s (id INT, n SMALLINT, note TEXT DEFAULT 'none') PARTITION BY LIST ((n % 3))",
+        "CREATE TABLE s_0 PARTITION OF s FOR VALUES IN (0)",
+        "CREATE TABLE s_1 PARTITION OF s FOR VALUES IN (1)",
+        "CREATE TABLE s_2 PARTITION OF s FOR VALUES IN (2)",
+        "INSERT INTO s VALUES (1, '5', 'text'), (2, 2.0, 'fraction'), (3, 1 + 3, 'sum')",
+        "INSERT INTO s (n, id) SELECT '7', 4",
+        "CREATE TABLE c (id INT, code VARCHAR(10)) PARTITION BY LIST (lower(code))",
+        "CREATE TABLE c_7 PARTITION OF c FOR VALUES IN ('7')",
+        "INSERT INTO c VALUES (1, 7)",
+        "CREATE TABLE r (id INT, n INT DEFAULT floor(random() * 100)) PARTITION BY LIST ((n % 2))",
+        "CREATE TABLE r_0 PARTITION OF r FOR VALUES IN (0)",
+        "CREATE TABLE r_1 PARTITION OF r FOR VALUES IN (1)",
+    ] {
+        db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    assert_eq!(ints(&db, "SELECT id FROM s WHERE n % 3 = 2 ORDER BY id"), [1, 2]);
+    assert_eq!(ints(&db, "SELECT id FROM s WHERE n % 3 = 1 ORDER BY id"), [3, 4]);
+    assert_eq!(texts(&db, "SELECT note FROM s WHERE id = 4"), ["none"]);
+    assert_eq!(ints(&db, "SELECT id FROM c WHERE lower(code) = '7'"), [1]);
+    // a default that gives another value each time is asked once per row
+    for id in 0..40 {
+        db.execute(&format!("INSERT INTO r (id) VALUES ({id})")).unwrap();
+    }
+    for rest in 0..2 {
+        let strays = format!("SELECT count(*) FROM r_{rest} WHERE n % 2 <> {rest}");
+        assert_eq!(ints(&db, &strays), [0]);
+    }
+}
+
+/// A column that places rows keeps its name and type, whichever level it places them at.
+#[test]
+fn a_column_that_places_rows_does_not_change() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    for sql in [
+        "CREATE TABLE t (id INT, v INT, w INT, x INT) PARTITION BY RANGE (id)",
+        "CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (0) TO (10) PARTITION BY RANGE ((v + 0))",
+        "CREATE TABLE t_1_1 PARTITION OF t_1 FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE t_2 PARTITION OF t FOR VALUES FROM (10) TO (20)",
+        "INSERT INTO t VALUES (1, 5, 5, 5), (11, 5, 5, 5)",
+    ] {
+        db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    for (sql, why) in [
+        (
+            "ALTER TABLE t ALTER COLUMN id TYPE TEXT",
+            "part of the partition key of relation \"t\"",
+        ),
+        (
+            "ALTER TABLE t ALTER COLUMN v TYPE TEXT",
+            "part of the partition key of relation \"t_1\"",
+        ),
+        ("ALTER TABLE t DROP COLUMN v", "which \"t_1\" is partitioned by"),
+        ("ALTER TABLE t RENAME COLUMN v TO vv", "which \"t_1\" is partitioned by"),
+        ("ALTER TABLE t_2 ALTER COLUMN w TYPE TEXT", "inherited column \"w\""),
+    ] {
+        let error = db.execute(sql).unwrap_err().to_string();
+        assert!(error.contains(why), "{sql}: {error}");
+    }
+    db.execute("ALTER TABLE t ALTER COLUMN w TYPE TEXT").unwrap();
+    db.execute("ALTER TABLE t DROP COLUMN x").unwrap();
+    assert_eq!(
+        ints(&db, "SELECT id FROM t WHERE v = 5 AND w = '5' ORDER BY id"),
+        [1, 11]
+    );
+}
+
+#[test]
+fn a_key_is_set_to_its_default() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    for sql in [
+        "CREATE TABLE t (id INT, k INT DEFAULT 15, v INT) PARTITION BY RANGE (k)",
+        "CREATE TABLE t_1 PARTITION OF t FOR VALUES FROM (0) TO (10)",
+        "CREATE TABLE t_2 PARTITION OF t FOR VALUES FROM (10) TO (20)",
+        "INSERT INTO t VALUES (1, 5, 0), (2, 12, 0)",
+    ] {
+        db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    assert_eq!(db.execute("UPDATE t SET k = DEFAULT, v = 1").unwrap(), 2);
+    assert_eq!(
+        ints(&db, "SELECT id FROM t_2 WHERE k = 15 AND v = 1 ORDER BY id"),
+        [1, 2]
+    );
+    assert_eq!(ints(&db, "SELECT count(*) FROM t_1"), [0]);
 }

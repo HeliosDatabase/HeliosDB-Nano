@@ -16,7 +16,9 @@
 //!   [`TriggerGate::after_row`], which queues the row.
 //! * When the arm has finished, the frame fires the queued AFTER ROW
 //!   triggers and then the AFTER STATEMENT triggers, as PostgreSQL does, on
-//!   the statement's transaction and before it commits.
+//!   the statement's transaction and before it commits. A statement on a
+//!   partitioned table fires them when all its partitions are done
+//!   ([`AfterRowsWait`]).
 //!
 //! A trigger function's SQL runs on the firing transaction through the same
 //! entry point a procedure body uses, so its writes commit or roll back with
@@ -37,6 +39,7 @@ use crate::sql::trigger_exec::{
 };
 use crate::sql::trigger_syntax::{decode_drop_function, plain_or_quoted, TriggerTarget, ANY_TABLE};
 use crate::sql::triggers::{FiringTrigger, TableTriggers, TriggerDefinition, TriggerRowContext};
+use crate::user_code::{CellSetAside, SetAside};
 use crate::{storage, EmbeddedDatabase, Error, Result, Schema, SessionNotice, Tuple, Value};
 use parking_lot::RwLock;
 use std::cell::{Cell, RefCell};
@@ -89,6 +92,69 @@ thread_local! {
     static PARTITION_STATEMENT_GATE: RefCell<Option<Arc<GateInner>>> = const { RefCell::new(None) };
     /// True while a child partition INSERT runs after parent BEFORE INSERT triggers already fired pre-routing.
     static SUPPRESS_CHILD_BEFORE_INSERT: Cell<bool> = const { Cell::new(false) };
+    /// See [`AfterRowsWait`].
+    static AFTER_ROWS_WAIT: Cell<bool> = const { Cell::new(false) };
+}
+
+/// While it lives, a statement runs as several ones, on the partitions of its table: they
+/// leave their AFTER triggers to it, and none fires before all rows are where they belong.
+#[must_use]
+pub struct AfterRowsWait(bool);
+
+impl AfterRowsWait {
+    pub(crate) fn begin() -> Self {
+        Self(AFTER_ROWS_WAIT.replace(true))
+    }
+}
+
+impl Drop for AfterRowsWait {
+    fn drop(&mut self) {
+        AFTER_ROWS_WAIT.set(self.0);
+    }
+}
+
+/// Hand what `frame` still has to fire to the statement around it, if that waits for it
+/// ([`AfterRowsWait`]). `None`: done.
+fn left_to_the_statement_above(mut frame: Frame) -> Option<Frame> {
+    if !AFTER_ROWS_WAIT.get() {
+        return Some(frame);
+    }
+    FRAMES.with(|frames| {
+        let mut frames = frames.borrow_mut();
+        let Some(above) = frames.last_mut() else {
+            return Some(frame);
+        };
+        above.after_rows.append(&mut frame.after_rows);
+        above.after_statements.append(&mut frame.after_statements);
+        None
+    })
+}
+
+/// What a statement on a partitioned table tells the statements on its partitions
+/// ([`crate::user_code`]).
+pub struct SetAsideForUserCode {
+    _gate: SetAside<Option<Arc<GateInner>>>,
+    _before_insert: CellSetAside<bool>,
+    _after_rows: CellSetAside<bool>,
+}
+
+/// While it lives, what the engine changes is not part of the running statement on a
+/// partitioned table: a foreign key acts, and its rows are in no transition table.
+#[must_use]
+pub struct NotOfTheStatement(SetAside<Option<Arc<GateInner>>>);
+
+impl NotOfTheStatement {
+    pub(crate) fn begins() -> Self {
+        Self(SetAside::of(&PARTITION_STATEMENT_GATE))
+    }
+}
+
+pub fn set_aside_for_user_code() -> SetAsideForUserCode {
+    SetAsideForUserCode {
+        _gate: SetAside::of(&PARTITION_STATEMENT_GATE),
+        _before_insert: CellSetAside::of(&SUPPRESS_CHILD_BEFORE_INSERT),
+        _after_rows: CellSetAside::of(&AFTER_ROWS_WAIT),
+    }
 }
 
 pub(crate) struct PartitionStatementGateGuard(Option<Arc<GateInner>>);
@@ -103,8 +169,9 @@ impl Drop for PartitionStatementGateGuard {
 pub(crate) struct SuppressChildBeforeInsertGuard(bool);
 
 impl SuppressChildBeforeInsertGuard {
+    /// Without `suppress` it stays as it is.
     pub(crate) fn enter(suppress: bool) -> Self {
-        Self(SUPPRESS_CHILD_BEFORE_INSERT.with(|f| f.replace(suppress)))
+        Self(SUPPRESS_CHILD_BEFORE_INSERT.with(|f| f.replace(suppress || f.get())))
     }
 }
 
@@ -458,6 +525,14 @@ fn fires(definition: &TriggerDefinition, op: TriggerOp, updated: &[String]) -> b
     })
 }
 
+fn fires_before_row(set: &TableTriggers, op: TriggerOp) -> bool {
+    set.triggers.iter().any(|trigger| {
+        trigger.definition.timing == TriggerTiming::Before
+            && trigger.definition.for_each == TriggerFor::Row
+            && fires(&trigger.definition, op, &[])
+    })
+}
+
 fn route_error(table: &str, why: &str) -> Error {
     Error::query_execution(format!(
         "this write route {TRIGGER_ROUTE_MARKER} \"{table}\" ({why}); the statement was refused and nothing was \
@@ -525,6 +600,9 @@ impl EmbeddedDatabase {
         if frame.after_rows.is_empty() && frame.after_statements.is_empty() {
             return Ok(out);
         }
+        let Some(frame) = left_to_the_statement_above(frame) else {
+            return Ok(out);
+        };
         // A session-less statement inside an embedded BEGIN ran its arm on the
         // global transaction; the triggers run on it too.
         let global_guard = match txn {
@@ -689,34 +767,43 @@ impl EmbeddedDatabase {
         row: &mut Tuple,
         txn: Option<&storage::Transaction>,
     ) -> Result<Option<bool>> {
-        let Some(set) = self.trigger_registry.firing_triggers(parent_table) else {
+        let Some(gate) = self.before_row_gate(parent_table, schema, TriggerOp::Insert) else {
             return Ok(None);
         };
-        let has_bi = set.triggers.iter().any(|t| {
-            t.definition.timing == TriggerTiming::Before
-                && t.definition.for_each == TriggerFor::Row
-                && fires(&t.definition, TriggerOp::Insert, &[])
-        });
-        if !has_bi {
-            return Ok(None);
-        }
         let Some(txn) = txn else {
             return Err(route_error(parent_table, "the statement has no transaction to run them in"));
         };
-        let gate = TriggerGate {
+        let keep = self.trigger_before_row(&gate, None, Some(row), txn)?;
+        Ok(Some(keep))
+    }
+
+    /// Does a BEFORE ROW trigger of `table` fire for `op` (not an UPDATE, which may be `OF`
+    /// some columns)?
+    pub(crate) fn table_fires_before_row(&self, table: &str, op: TriggerOp) -> bool {
+        self.trigger_registry
+            .firing_triggers(table)
+            .is_some_and(|set| fires_before_row(&set, op))
+    }
+
+    /// Those triggers, for [`Self::trigger_before_row`] and nothing else: the rows are not
+    /// changed by a statement on `table` itself. `None`: there are none.
+    pub(crate) fn before_row_gate(&self, table: &str, schema: &Schema, op: TriggerOp) -> Option<TriggerGate> {
+        let set = self.trigger_registry.firing_triggers(table)?;
+        if !fires_before_row(&set, op) {
+            return None;
+        }
+        Some(TriggerGate {
             inner: Arc::new(GateInner {
-                table: parent_table.to_string(),
+                table: table.to_string(),
                 schema: Arc::new(schema.clone()),
-                op: TriggerOp::Insert,
+                op,
                 updated: Vec::new(),
                 set,
                 statement_only: false,
             }),
             before_row: true,
             after_row: false,
-        };
-        let keep = self.trigger_before_row(&gate, None, Some(row), txn)?;
-        Ok(Some(keep))
+        })
     }
 
     /// Clone a single row trigger `(parent_table, trigger_name)` onto `child_table`
@@ -1210,6 +1297,7 @@ impl EmbeddedDatabase {
                 }
             }
         };
+        let _user_code = crate::user_code::UserCode::starts();
         let res = trigger_exec::run_trigger_function(
             &block,
             call,
@@ -2234,6 +2322,7 @@ impl EmbeddedDatabase {
         let mut functions: std::collections::BTreeMap<String, std::result::Result<String, String>> =
             std::collections::BTreeMap::new();
         let mut triggers = Vec::new();
+        let mut disabled = Vec::new();
         for definition in &definitions {
             let (table, name) = (&definition.table_name, &definition.name);
             let Some(exec) = registry.exec_info(table, name) else {
@@ -2256,6 +2345,7 @@ impl EmbeddedDatabase {
                 Ok(statement) => triggers.push(TriggerDump {
                     statement,
                     inline_body: exec.inline.is_some(),
+                    trigger: Some((table.clone(), name.clone())),
                 }),
                 Err(reason) => {
                     not_carried.push(format!("trigger {name} on {table}: {reason}"));
@@ -2263,13 +2353,14 @@ impl EmbeddedDatabase {
                 }
             }
             if !definition.enabled {
-                triggers.push(TriggerDump {
+                disabled.push(TriggerDump {
                     statement: format!(
                         "ALTER TABLE {} DISABLE TRIGGER {}",
                         quote_table_name(table),
                         plain_or_quoted(name)
                     ),
                     inline_body: exec.inline.is_some(),
+                    trigger: Some((table.clone(), name.clone())),
                 });
             }
         }
@@ -2279,9 +2370,13 @@ impl EmbeddedDatabase {
             .map(|statement| TriggerDump {
                 statement,
                 inline_body: false,
+                trigger: None,
             })
             .collect();
         statements.extend(triggers);
+        // Once every trigger is there: that of a partition may come with one of the table
+        // above it, whose statement is further down.
+        statements.extend(disabled);
         Ok((statements, not_carried))
     }
 

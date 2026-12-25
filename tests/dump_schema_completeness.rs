@@ -14,7 +14,8 @@
     clippy::expect_used,
     clippy::panic,
     clippy::indexing_slicing,
-    clippy::many_single_char_names
+    clippy::many_single_char_names,
+    clippy::cast_possible_truncation
 )]
 
 use heliosdb_nano::{EmbeddedDatabase, Value};
@@ -281,4 +282,414 @@ fn a_dump_of_a_unique_violation_is_refused_on_restore() {
         err.to_string().contains("orders_order_no_uq") || err.to_string().to_lowercase().contains("unique"),
         "{err}"
     );
+}
+
+// ---------------------------------------------------------------------------
+// Partitions: what a partition has from the table above it stays tied to it.
+// ---------------------------------------------------------------------------
+
+fn run(db: &EmbeddedDatabase, statements: &[&str]) {
+    for sql in statements {
+        db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+}
+
+fn column(db: &EmbeddedDatabase, sql: &str) -> Vec<String> {
+    db.query(sql, &[])
+        .unwrap_or_else(|e| panic!("{sql}: {e}"))
+        .iter()
+        .map(|r| text(&r.values[0]))
+        .collect()
+}
+
+/// `h` with partitions at two levels, an index, a trigger and a foreign key from it; one
+/// copy of the index has another name, and `h0` has an index of its own.
+const FAMILY: &[&str] = &[
+    "CREATE TABLE h (id INT PRIMARY KEY, k TEXT) PARTITION BY RANGE (id)",
+    "CREATE TABLE h0 PARTITION OF h FOR VALUES FROM (0) TO (10)",
+    "CREATE TABLE h1 PARTITION OF h FOR VALUES FROM (10) TO (20) PARTITION BY RANGE (id)",
+    "CREATE TABLE h1a PARTITION OF h1 FOR VALUES FROM (10) TO (20)",
+    "INSERT INTO h VALUES (1, 'a'), (11, 'b')",
+    "CREATE INDEX hk ON h (k)",
+    "CREATE UNIQUE INDEX hu ON h (id)",
+    "CREATE INDEX a_h0_own ON h0 (k, id)",
+    "ALTER INDEX h0_hk RENAME TO other_name",
+    "CREATE TABLE lk (id INT PRIMARY KEY, hid INT, CONSTRAINT lkf FOREIGN KEY (hid) REFERENCES h(id)) \
+     PARTITION BY RANGE (id)",
+    "CREATE TABLE lk1 PARTITION OF lk FOR VALUES FROM (0) TO (100)",
+    "CREATE FUNCTION tf() RETURNS TRIGGER LANGUAGE plpgsql AS $$ BEGIN NEW.k := 'trg'; RETURN NEW; END $$",
+    "CREATE TRIGGER ht BEFORE INSERT ON h FOR EACH ROW EXECUTE FUNCTION tf()",
+];
+
+fn family() -> EmbeddedDatabase {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    run(&db, FAMILY);
+    db
+}
+
+const INHERITS: &str = "SELECT count(*) FROM pg_inherits";
+
+/// The copies in `db`, which holds `FAMILY`, cannot go alone and go with what they copy.
+/// `renamed` is the name of the index of `h0`.
+fn copies_are_tied(db: &EmbeddedDatabase, renamed: &str, how: &str) {
+    assert_eq!(column(db, INHERITS), column(&family(), INHERITS), "{how}");
+    for alone in [
+        format!("DROP INDEX {renamed}"),
+        "DROP INDEX h1a_h1_hk".to_string(),
+        "DROP INDEX h0_hu".to_string(),
+        "DROP TRIGGER ht ON h0".to_string(),
+        "DROP TRIGGER ht ON h1a".to_string(),
+        "ALTER TABLE lk1 DROP CONSTRAINT lkf".to_string(),
+    ] {
+        assert!(db.execute(&alone).is_err(), "{how}: `{alone}` was accepted");
+    }
+    run(db, &["INSERT INTO h VALUES (3, 'q')"]);
+    assert!(db.execute("INSERT INTO lk VALUES (1, 99)").is_err(), "{how}");
+    run(
+        db,
+        &[
+            "ALTER TABLE lk ALTER CONSTRAINT lkf NOT ENFORCED",
+            "INSERT INTO lk VALUES (1, 99)",
+            "DELETE FROM lk",
+            "ALTER TABLE lk ALTER CONSTRAINT lkf ENFORCED",
+            "ALTER TABLE lk DROP CONSTRAINT lkf",
+            "INSERT INTO lk VALUES (2, 99)",
+            "DROP TRIGGER ht ON h",
+            "INSERT INTO h VALUES (4, 'q'), (14, 'q')",
+            "DROP INDEX hk",
+            "DROP INDEX a_h0_own",
+        ],
+    );
+    assert_eq!(
+        column(db, "SELECT k FROM h ORDER BY id"),
+        ["a", "trg", "q", "b", "q"],
+        "{how}"
+    );
+    let indexes =
+        "SELECT relname FROM pg_class WHERE relkind = 'i' AND relname LIKE '%\\_hk' OR relname = 'other_name'";
+    assert_eq!(column(db, indexes), Vec::<String>::new(), "{how}");
+}
+
+/// `path` without what a build before the links wrote no part of: the records after the
+/// partitions, and the digests over them.
+fn as_an_older_build_wrote_it(path: &std::path::Path) {
+    use heliosdb_nano::storage::dump::{DumpMetadata, PartitionDump};
+    let mut bytes = std::fs::read(path).unwrap();
+    let len_at = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap()) as usize;
+    let part = (0..bytes.len() - 8)
+        .rev()
+        .find(|at| {
+            &bytes[*at..at + 4] == b"PART"
+                && bytes
+                    .get(at + 8 + len_at(at + 4)..at + 12 + len_at(at + 4))
+                    .is_some_and(|next| [&b"OBJS"[..], &b"MANI"[..]].contains(&next))
+        })
+        .expect("a PART section");
+    let end = part + 8 + len_at(part + 4);
+    let partitions: Vec<PartitionDump> = bincode::deserialize(&bytes[part + 8..end]).unwrap();
+    let only_partitions = bincode::serialize(&partitions).unwrap();
+    assert!(only_partitions.len() < end - part - 8, "nothing was there to leave out");
+    let mut out = bytes[..part + 4].to_vec();
+    out.extend_from_slice(&(only_partitions.len() as u32).to_le_bytes());
+    out.extend_from_slice(&only_partitions);
+    let mut at = end;
+    while &bytes[at..at + 4] != b"MANI" {
+        let next = at + 8 + len_at(at + 4);
+        out.extend_from_slice(&bytes[at..next]);
+        at = next;
+    }
+    out.extend_from_slice(b"ENDD");
+    let header = len_at(12);
+    let mut meta: DumpMetadata = serde_json::from_slice(&bytes[16..16 + header]).unwrap();
+    // The last format without the digests.
+    out[8..12].copy_from_slice(&3u32.to_le_bytes());
+    out[12..12 + 8192].fill(0);
+    meta.compressed_size = out.len() as u64;
+    meta.checksum = format!("{:08x}", crc32fast::hash(&out));
+    let header = serde_json::to_vec(&meta).unwrap();
+    out[12..16].copy_from_slice(&(header.len() as u32).to_le_bytes());
+    out[16..16 + header.len()].copy_from_slice(&header);
+    bytes = out;
+    std::fs::write(path, &bytes).unwrap();
+}
+
+#[test]
+fn a_binary_dump_keeps_the_copies_in_partitions_tied() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("family.heliodump");
+    let src = family();
+    src.dump_full(&path).unwrap();
+    let mut db = EmbeddedDatabase::new_in_memory().unwrap();
+    db.restore_from_dump(&path).unwrap();
+    copies_are_tied(&db, "other_name", "a new dump");
+    copies_are_tied(&src, "other_name", "the source");
+
+    as_an_older_build_wrote_it(&path);
+    let mut db = EmbeddedDatabase::new_in_memory().unwrap();
+    db.restore_from_dump(&path).unwrap();
+    copies_are_tied(&db, "other_name", "a dump of an older build");
+}
+
+#[test]
+fn a_restore_ties_only_what_is_there() {
+    use heliosdb_nano::storage::{RestoreExisting, RestoreOptions};
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("family.heliodump");
+    family().dump_full(&path).unwrap();
+
+    // The partition alone: all it has is its own.
+    let mut db = EmbeddedDatabase::new_in_memory().unwrap();
+    db.restore_tables(&path, vec!["h0"]).unwrap();
+    assert_eq!(column(&db, INHERITS), ["0"]);
+    run(&db, &["DROP INDEX other_name", "DROP INDEX h0_hu"]);
+
+    // With its table, but the triggers are not part of a restore of some tables.
+    let mut db = EmbeddedDatabase::new_in_memory().unwrap();
+    db.restore_tables(&path, vec!["h", "h0"]).unwrap();
+    assert!(db.execute("DROP INDEX other_name").is_err());
+    run(
+        &db,
+        &[
+            "CREATE FUNCTION tf() RETURNS TRIGGER LANGUAGE plpgsql AS $$ BEGIN RETURN NEW; END $$",
+            "CREATE TRIGGER ht BEFORE INSERT ON h0 FOR EACH ROW EXECUTE FUNCTION tf()",
+            "DROP TRIGGER ht ON h0",
+            "DROP INDEX hk",
+        ],
+    );
+    assert!(db.execute("DROP INDEX other_name").is_err(), "it went with hk");
+
+    // The target's own table stays, and has another index of that name.
+    let mut db = EmbeddedDatabase::new_in_memory().unwrap();
+    run(
+        &db,
+        &[
+            "CREATE TABLE h (id INT PRIMARY KEY, k TEXT) PARTITION BY RANGE (id)",
+            "CREATE INDEX hk ON h (id)",
+        ],
+    );
+    let manager = db.dump_manager.clone();
+    let options = RestoreOptions {
+        input_path: path.clone(),
+        tables: Some(vec!["h".to_string(), "h0".to_string()]),
+        existing: RestoreExisting::IfNotExists,
+        ..RestoreOptions::default()
+    };
+    manager.restore(&options, &mut db).unwrap();
+    assert_eq!(column(&db, "SELECT k FROM h"), ["a"]);
+    run(&db, &["DROP INDEX other_name", "DROP INDEX h0_hu"]);
+
+    // Over the tables of the dump themselves.
+    let mut db = family();
+    let manager = db.dump_manager.clone();
+    let options = RestoreOptions {
+        input_path: path,
+        existing: RestoreExisting::Clean,
+        ..RestoreOptions::default()
+    };
+    manager.restore(&options, &mut db).unwrap();
+    copies_are_tied(&db, "other_name", "--clean");
+}
+
+fn sql_dump(db: &EmbeddedDatabase, dialect: heliosdb_nano::storage::DumpSqlDialect) -> String {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("d.sql");
+    let mut options = heliosdb_nano::storage::DumpOptions {
+        output_path: path.clone(),
+        format: heliosdb_nano::storage::DumpOutputFormat::Sql,
+        ..heliosdb_nano::storage::DumpOptions::default()
+    };
+    options.sql.dialect = dialect;
+    db.dump_manager.dump(&options, db).unwrap();
+    std::fs::read_to_string(&path).unwrap()
+}
+
+fn loaded(script: &str) -> EmbeddedDatabase {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    db.execute_sql_script(script)
+        .unwrap_or_else(|e| panic!("{e}\n----\n{script}"));
+    db
+}
+
+#[test]
+fn a_sql_dump_leaves_out_the_copies_in_partitions() {
+    use heliosdb_nano::storage::DumpSqlDialect::{Nano, Postgres};
+    let src = family();
+    for dialect in [Nano, Postgres] {
+        let script = sql_dump(&src, dialect);
+        for (once, times) in [
+            ("CREATE TRIGGER ht ", 1),
+            ("ADD CONSTRAINT lkf ", 1),
+            ("INDEX \"hk\" ", 1),
+            ("_hk\" ON", 0),
+            ("_hu\" ON", 0),
+            ("INDEX \"other_name\"", 0),
+            ("INDEX \"a_h0_own\"", 1),
+            ("-- NOT CARRIED: the names of ", 1),
+        ] {
+            assert_eq!(script.matches(once).count(), times, "{dialect:?} {once}\n{script}");
+        }
+    }
+    copies_are_tied(&loaded(&sql_dump(&src, Nano)), "h0_hk", "a dump in SQL");
+}
+
+/// Copies that are not like what they copy: a trigger that is off in one partition only, a
+/// foreign key of another name, and one whose name a partition's own foreign key has.
+#[test]
+fn a_sql_dump_loads_whatever_the_copies_are_called() {
+    let src = family();
+    run(
+        &src,
+        &[
+            "ALTER TABLE h0 DISABLE TRIGGER ht",
+            "CREATE TABLE plain (id INT PRIMARY KEY)",
+            "CREATE TABLE lk2 (id INT PRIMARY KEY, hid INT, CONSTRAINT lkf FOREIGN KEY (hid) REFERENCES plain(id))",
+            "CREATE TABLE lk3 (id INT PRIMARY KEY, hid INT, CONSTRAINT mine FOREIGN KEY (hid) REFERENCES h(id))",
+            "ALTER TABLE lk ATTACH PARTITION lk2 FOR VALUES FROM (100) TO (200)",
+            "ALTER TABLE lk ATTACH PARTITION lk3 FOR VALUES FROM (200) TO (300)",
+            "INSERT INTO plain VALUES (1), (2)",
+            "COMMENT ON INDEX other_name IS 'of a copy'",
+            "COMMENT ON CONSTRAINT mine ON lk3 IS 'of a copy'",
+        ],
+    );
+    let script = sql_dump(&src, heliosdb_nano::storage::DumpSqlDialect::Nano);
+    let db = loaded(&script);
+    run(&db, &["INSERT INTO h0 VALUES (3, 'q')", "INSERT INTO h VALUES (12, 'q')"]);
+    assert_eq!(
+        column(&db, "SELECT k FROM h WHERE k <> 'a' ORDER BY id"),
+        ["q", "b", "trg"]
+    );
+    // Both keys of lk2 hold: 1 is in both tables, 2 only in the partition's own.
+    run(&db, &["INSERT INTO lk VALUES (101, 1), (201, 3)"]);
+    for orphan in ["(102, 2)", "(103, 3)", "(202, 2)"] {
+        let sql = format!("INSERT INTO lk VALUES {orphan}");
+        assert!(db.execute(&sql).is_err(), "{sql}\n{script}");
+    }
+    let header: Vec<&str> = script.lines().filter(|l| l.starts_with("-- NOT CARRIED: ")).collect();
+    for lost in [
+        "other_name on h0, now h0_hk",
+        "mine on lk3, now lkf",
+        "COMMENT ON INDEX",
+        "COMMENT ON CONSTRAINT",
+    ] {
+        assert!(header.iter().any(|l| l.contains(lost)), "{lost}: {header:#?}");
+    }
+}
+
+/// The foreign keys come after the unique indexes they may refer to.
+#[test]
+fn a_foreign_key_to_a_unique_index_loads() {
+    let src = EmbeddedDatabase::new_in_memory().unwrap();
+    run(
+        &src,
+        &[
+            "CREATE TABLE u (a INT)",
+            "CREATE UNIQUE INDEX ua ON u (a)",
+            "CREATE TABLE r (x INT, CONSTRAINT r_u FOREIGN KEY (x) REFERENCES u(a))",
+            "INSERT INTO u VALUES (1)",
+            "INSERT INTO r VALUES (1)",
+        ],
+    );
+    let db = loaded(&sql_dump(&src, heliosdb_nano::storage::DumpSqlDialect::Nano));
+    assert!(db.execute("INSERT INTO r VALUES (2)").is_err());
+}
+
+// ---------------------------------------------------------------------------
+// Rules, owners and grants.
+// ---------------------------------------------------------------------------
+
+fn ruled() -> EmbeddedDatabase {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    run(
+        &db,
+        &[
+            "CREATE TABLE kept (a INT, b TEXT)",
+            "CREATE TABLE copy_of (a INT, b TEXT)",
+            "CREATE RULE no_delete AS ON DELETE TO kept DO INSTEAD NOTHING",
+            "CREATE RULE also AS ON INSERT TO kept WHERE NEW.a > 5 DO ALSO INSERT INTO copy_of VALUES (NEW.a, 'x;y')",
+            "CREATE RULE is_off AS ON UPDATE TO kept DO INSTEAD NOTHING",
+            "ALTER TABLE kept DISABLE RULE is_off",
+            "INSERT INTO kept VALUES (1, 'a')",
+            "CREATE ROLE app",
+            "ALTER TABLE kept OWNER TO app",
+            "GRANT SELECT, INSERT ON copy_of TO app",
+            "GRANT UPDATE (b) ON copy_of TO app",
+        ],
+    );
+    db
+}
+
+#[test]
+fn rules_survive() {
+    let check = |db: &EmbeddedDatabase, how: &str| {
+        run(
+            db,
+            &[
+                "DELETE FROM kept",
+                "UPDATE kept SET b = 'new'",
+                "INSERT INTO kept VALUES (4, 'n'), (6, 'y')",
+            ],
+        );
+        assert_eq!(column(db, "SELECT b FROM kept ORDER BY a"), ["new", "n", "y"], "{how}");
+        assert_eq!(column(db, "SELECT b FROM copy_of WHERE a = 6"), ["x;y"], "{how}");
+    };
+    let src = ruled();
+    check(
+        &loaded(&sql_dump(&src, heliosdb_nano::storage::DumpSqlDialect::Nano)),
+        "sql",
+    );
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("ruled.heliodump");
+    src.dump_full(&path).unwrap();
+    let mut db = EmbeddedDatabase::new_in_memory().unwrap();
+    db.restore_from_dump(&path).unwrap();
+    check(&db, "binary");
+}
+
+#[test]
+fn what_a_dump_leaves_out_of_rules_owners_and_grants_is_named() {
+    use heliosdb_nano::storage::{DumpSqlDialect, RestoreOptions};
+    let src = ruled();
+    let named = |script: &str| -> String {
+        script
+            .lines()
+            .filter(|l| l.starts_with("-- NOT CARRIED: "))
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+    let access = [
+        "role app",
+        "ALTER TABLE kept OWNER TO app",
+        "GRANT INSERT, SELECT ON TABLE copy_of TO app",
+        "GRANT UPDATE (b) ON copy_of TO app",
+    ];
+    let nano = named(&sql_dump(&src, DumpSqlDialect::Nano));
+    let postgres = sql_dump(&src, DumpSqlDialect::Postgres);
+    assert!(!postgres.contains("\nCREATE RULE"), "{postgres}");
+    for line in access {
+        assert!(nano.contains(line), "{line}\n{nano}");
+        assert!(named(&postgres).contains(line), "{line}\n{postgres}");
+    }
+    assert!(!nano.contains("CREATE RULE"), "{nano}");
+    assert_eq!(named(&postgres).matches("CREATE RULE").count(), 3, "{postgres}");
+
+    // Some of the tables only: dumped, or restored from a dump of all.
+    let dir = TempDir::new().unwrap();
+    let (part, all) = (dir.path().join("part.heliodump"), dir.path().join("all.heliodump"));
+    src.dump_tables(&part, vec!["kept"]).unwrap();
+    src.dump_full(&all).unwrap();
+    for (path, tables) in [(part, None), (all, Some(vec!["kept".to_string()]))] {
+        let mut db = EmbeddedDatabase::new_in_memory().unwrap();
+        let manager = db.dump_manager.clone();
+        let options = RestoreOptions {
+            input_path: path,
+            tables,
+            ..RestoreOptions::default()
+        };
+        let notes = manager
+            .restore(&options, &mut db)
+            .unwrap()
+            .validation_warnings
+            .join("\n");
+        assert!(notes.contains("rules") && notes.contains("owners"), "{notes}");
+    }
 }

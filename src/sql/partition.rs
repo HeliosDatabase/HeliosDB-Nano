@@ -29,6 +29,8 @@ use serde::{Deserialize, Serialize};
 use std::cmp::Ordering;
 
 use super::logical_plan::{BinaryOperator, LogicalExpr, UnaryOperator};
+use crate::storage::index_form::{function_name, is_user_defined, visit_expr, NOT_IMMUTABLE_FUNCTIONS};
+use crate::storage::partition_catalog::PartitionedTable;
 
 /// Name of the implicit constraint that carries a partition's bound.
 pub const BOUND_CONSTRAINT_NAME: &str = "__heliosdb_partition_bound";
@@ -125,6 +127,10 @@ pub enum PartitionStrategy {
     List,
     /// `PARTITION BY HASH`
     Hash,
+    /// `PARTITION BY VECTOR` (Wave P7 Gap P: learned Voronoi centroids).
+    Vector,
+    /// `PARTITION BY REFERENCE` (Wave P7 Gap Q: FK co-located hierarchy).
+    Reference,
 }
 
 impl PartitionStrategy {
@@ -134,6 +140,8 @@ impl PartitionStrategy {
             PartitionStrategy::Range => "RANGE",
             PartitionStrategy::List => "LIST",
             PartitionStrategy::Hash => "HASH",
+            PartitionStrategy::Vector => "VECTOR",
+            PartitionStrategy::Reference => "REFERENCE",
         }
     }
 
@@ -143,8 +151,113 @@ impl PartitionStrategy {
             PartitionStrategy::Range => "r",
             PartitionStrategy::List => "l",
             PartitionStrategy::Hash => "h",
+            PartitionStrategy::Vector => "v",
+            PartitionStrategy::Reference => "f",
         }
     }
+}
+
+/// Distance metric for `PARTITION BY VECTOR` / `SUBPARTITION BY VECTOR` (Wave P7 Gap P).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub enum VectorMetric {
+    /// Cosine distance (`<=>`).
+    #[default]
+    Cosine,
+    /// Euclidean / L2 distance (`<->`).
+    L2,
+    /// Negative inner product (`<#>`).
+    Ip,
+}
+
+impl VectorMetric {
+    /// Canonical lowercase label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            VectorMetric::Cosine => "cosine",
+            VectorMetric::L2 => "l2",
+            VectorMetric::Ip => "ip",
+        }
+    }
+
+    /// Parse metric keyword (case-insensitive).
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "cosine" | "cos" | "<=>" => Some(VectorMetric::Cosine),
+            "l2" | "euclidean" | "<->" => Some(VectorMetric::L2),
+            "ip" | "dot" | "inner_product" | "<#>" => Some(VectorMetric::Ip),
+            _ => None,
+        }
+    }
+
+    /// Compute SIMD distance between two equal-length vectors (lower = closer).
+    pub fn distance(self, a: &[f32], b: &[f32]) -> f32 {
+        match self {
+            VectorMetric::Cosine => crate::vector::simd::distance::cosine_distance(a, b),
+            VectorMetric::L2 => crate::vector::simd::distance::l2_distance(a, b),
+            VectorMetric::Ip => -crate::vector::simd::distance::dot_product(a, b),
+        }
+    }
+}
+
+/// Declarative spec for `PARTITION BY VECTOR` or `SUBPARTITION BY VECTOR` (Wave P7 Gap P).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct VectorPartitionSpec {
+    /// Vector column name.
+    pub column: String,
+    /// Distance metric.
+    pub metric: VectorMetric,
+    /// Initial number of Voronoi clusters.
+    pub clusters: u32,
+    /// Default number of closest clusters probed on k-NN queries.
+    pub nprobe_default: u32,
+    /// Optional row count threshold triggering local online 2-means split.
+    pub auto_split_rows: Option<u64>,
+    /// `0` (default) or `1` (probing adds +1 boundary margin cluster).
+    pub boundary_replication: u8,
+}
+
+impl VectorPartitionSpec {
+    /// What follows `PARTITION BY VECTOR` in the statement that declares this.
+    pub fn to_sql(&self) -> String {
+        let split = self
+            .auto_split_rows
+            .map(|rows| format!(", auto_split_rows = {rows}"))
+            .unwrap_or_default();
+        format!(
+            "({} USING {}, CLUSTERS {}) WITH (nprobe_default = {}{split}, boundary_replication = {})",
+            key_column_sql(&self.column),
+            self.metric.as_str(),
+            self.clusters,
+            self.nprobe_default,
+            self.boundary_replication
+        )
+    }
+}
+
+/// A key column as a `PARTITION BY` clause reads it back.
+fn key_column_sql(column: &str) -> String {
+    let bare = !column.starts_with(|c: char| c.is_ascii_digit())
+        && column
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_');
+    if bare {
+        column.to_string()
+    } else {
+        format!("\"{}\"", column.replace('"', "\"\""))
+    }
+}
+
+/// Resolved durable spec for `PARTITION BY REFERENCE (fk)` (Wave P7 Gap Q).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReferencePartitionSpec {
+    /// Child FK constraint name.
+    pub fk_name: String,
+    /// Referenced partitioned parent table catalog key.
+    pub parent_table: String,
+    /// FK columns on the child table.
+    pub fk_columns: Vec<String>,
+    /// Referenced columns on the parent table.
+    pub ref_columns: Vec<String>,
 }
 
 /// Hash algorithm stored on a HASH-partitioned table.
@@ -313,6 +426,26 @@ impl PartitionKey {
         }
     }
 
+    /// `RANGE (a, (lower(b)))`: this key in the statement that declares it.
+    pub fn to_sql(&self) -> String {
+        let items: Vec<String> = self
+            .effective_elems()
+            .into_iter()
+            .map(|elem| {
+                let what = match (&elem.column, &elem.expr_sql) {
+                    (Some(column), _) => key_column_sql(column),
+                    (None, expr) => format!("({})", expr.as_deref().unwrap_or_default()),
+                };
+                PartitionKeyElem {
+                    column: Some(what),
+                    ..elem
+                }
+                .definition_item()
+            })
+            .collect();
+        format!("{} ({})", self.strategy.keyword(), items.join(", "))
+    }
+
     /// `RANGE (a, b)`: what `pg_get_partkeydef` answers.
     pub fn definition(&self) -> String {
         if self.elems.is_empty() {
@@ -325,55 +458,13 @@ impl PartitionKey {
 }
 
 fn collect_expr_columns(expr: &LogicalExpr, out: &mut Vec<String>) {
-    match expr {
-        LogicalExpr::Column { name, .. } => {
+    visit_expr(expr, &mut |node| {
+        if let LogicalExpr::Column { name, .. } | LogicalExpr::BoundColumn { name, .. } = node {
             if !out.iter().any(|c| c.eq_ignore_ascii_case(name)) {
                 out.push(name.clone());
             }
         }
-        LogicalExpr::BinaryExpr { left, right, .. } => {
-            collect_expr_columns(left, out);
-            collect_expr_columns(right, out);
-        }
-        LogicalExpr::UnaryExpr { expr: inner, .. }
-        | LogicalExpr::Cast { expr: inner, .. }
-        | LogicalExpr::IsNull { expr: inner, .. } => collect_expr_columns(inner, out),
-        LogicalExpr::ScalarFunction { args, .. } => {
-            for a in args {
-                collect_expr_columns(a, out);
-            }
-        }
-        LogicalExpr::Case {
-            expr: operand,
-            when_then,
-            else_result,
-        } => {
-            if let Some(op) = operand {
-                collect_expr_columns(op, out);
-            }
-            for (w, t) in when_then {
-                collect_expr_columns(w, out);
-                collect_expr_columns(t, out);
-            }
-            if let Some(e) = else_result {
-                collect_expr_columns(e, out);
-            }
-        }
-        LogicalExpr::InList { expr: inner, list, .. } => {
-            collect_expr_columns(inner, out);
-            for i in list {
-                collect_expr_columns(i, out);
-            }
-        }
-        LogicalExpr::Between {
-            expr: inner, low, high, ..
-        } => {
-            collect_expr_columns(inner, out);
-            collect_expr_columns(low, out);
-            collect_expr_columns(high, out);
-        }
-        _ => {}
-    }
+    });
 }
 
 /// One value of a partition key, in the canonical form bounds are stored and
@@ -480,7 +571,10 @@ impl KeyDatum {
             (Value::Float4(f), DataType::Float4 | DataType::Float8) => {
                 Some(KeyDatum::Float(normal_float(f64::from(*f))))
             }
-            (Value::Float8(f), DataType::Float4 | DataType::Float8) => Some(KeyDatum::Float(normal_float(*f))),
+            (Value::Float8(f), DataType::Float8) => Some(KeyDatum::Float(normal_float(*f))),
+            // The column stores it with the precision of a REAL.
+            #[allow(clippy::cast_possible_truncation)]
+            (Value::Float8(f), DataType::Float4) => Some(KeyDatum::Float(normal_float(f64::from(*f as f32)))),
             (Value::Numeric(s), DataType::Numeric) => parse_decimal(s).map(KeyDatum::Numeric),
             (Value::String(s), DataType::Text | DataType::Varchar(_)) => Some(KeyDatum::Text(s.clone())),
             (Value::String(s), DataType::Char(_)) => Some(KeyDatum::Text(s.trim_end_matches(' ').to_string())),
@@ -686,6 +780,16 @@ pub enum PartitionBound {
     },
     /// `DEFAULT`: every row no other partition accepts.
     Default,
+    /// `FOR VALUES CLUSTER <id>` (Wave P7 Gap P: `PARTITION BY VECTOR`).
+    VectorCluster {
+        /// Monotonic cluster id.
+        cluster_id: u32,
+    },
+    /// `FOR VALUES REFERENCE "<parent_partition>"` (Wave P7 Gap Q: `PARTITION BY REFERENCE`).
+    Reference {
+        /// Mirrored parent leaf partition catalog key.
+        parent_partition: String,
+    },
 }
 
 impl PartitionBound {
@@ -705,6 +809,10 @@ impl PartitionBound {
                 format!("FOR VALUES WITH (modulus {modulus}, remainder {remainder})")
             }
             PartitionBound::Default => "DEFAULT".to_string(),
+            PartitionBound::VectorCluster { cluster_id } => format!("FOR VALUES CLUSTER {cluster_id}"),
+            PartitionBound::Reference { parent_partition } => {
+                format!("FOR VALUES REFERENCE \"{}\"", parent_partition.replace('"', "\"\""))
+            }
         }
     }
 
@@ -745,7 +853,7 @@ impl PartitionBound {
             PartitionBound::Hash { modulus, remainder } => {
                 *modulus > 0 && partition_hash_with_mode(key, key_types, hash_mode) % *modulus == *remainder
             }
-            PartitionBound::Default => false,
+            PartitionBound::Default | PartitionBound::VectorCluster { .. } | PartitionBound::Reference { .. } => false,
         }
     }
 }
@@ -1434,6 +1542,12 @@ pub struct PartitionByClause {
     pub auto_spec: Option<PartitionAutoSpec>,
     /// Optional lifecycle/TTL tier policy (`LIFECYCLE (...)`).
     pub lifecycle: Option<PartitionLifecyclePolicy>,
+    /// Optional `PARTITION BY VECTOR (...)` configuration (Wave P7 Gap P).
+    pub vector_spec: Option<VectorPartitionSpec>,
+    /// Optional `SUBPARTITION BY VECTOR (...)` configuration (Wave P7 Gap P).
+    pub vector_subpartition: Option<VectorPartitionSpec>,
+    /// Optional FK name or column name for `PARTITION BY REFERENCE (<fk>)` (Wave P7 Gap Q).
+    pub reference_fk: Option<String>,
 }
 
 /// Byte offset of the keyword `word` at parenthesis depth 0 of `sql`, at or
@@ -1584,6 +1698,13 @@ pub fn extract_partition_by(sql: &str) -> Option<Result<PartitionByClause>> {
     let at = partition_by_offset(sql)?;
     let after = sql.get(at + "PARTITION".len()..)?;
     strip_keyword(after, "BY").map(parse_partition_by)
+}
+
+/// Can `sql` say anything about partitions? A quick look; `true` for more than that.
+pub fn mentions_partition(sql: &str) -> bool {
+    sql.as_bytes()
+        .windows("PARTITION".len())
+        .any(|word| word.eq_ignore_ascii_case(b"PARTITION"))
 }
 
 /// Byte offset of the `PARTITION BY` clause of a `CREATE TABLE` / `ALTER
@@ -1839,6 +1960,11 @@ fn parse_mysql_inline(strategy: PartitionStrategy, tail: &str) -> Result<Option<
             PartitionStrategy::Hash => {
                 let total = defs.len() as u64;
                 format!("FOR VALUES WITH (modulus {total}, remainder {idx})")
+            }
+            PartitionStrategy::Vector | PartitionStrategy::Reference => {
+                return Err(unsupported(
+                    "MySQL inline partition definitions with VECTOR or REFERENCE strategy",
+                ));
             }
         };
         partitions.push(MySqlInlinePartition {
@@ -2325,6 +2451,127 @@ pub fn partition_upper_bound_unix_secs(bound: &PartitionBound) -> Option<i64> {
     }
 }
 
+/// The most clusters `CLUSTERS n` creates: each is a table of its own.
+const MOST_CLUSTERS_AT_CREATION: u32 = 1024;
+
+/// A clause ends the statement: `tail` is what follows it.
+fn nothing_follows(clause: &str, tail: &str) -> Result<()> {
+    match tail.trim_matches(|c: char| c.is_whitespace() || c == ';') {
+        "" => Ok(()),
+        rest => Err(Error::sql_parse(format!(
+            "syntax error at or near \"{}\" after {clause}",
+            rest.split_whitespace().next().unwrap_or(rest)
+        ))),
+    }
+}
+
+fn parse_vector_spec(inner: &str, tail: &mut &str) -> Result<VectorPartitionSpec> {
+    let parts = split_top_level(inner);
+    let Some(first) = parts.first().map(|s| s.trim()) else {
+        return Err(Error::sql_parse("PARTITION BY VECTOR requires a vector column name"));
+    };
+    let (column, after_col) = read_sql_ident_or_quoted(first)
+        .ok_or_else(|| Error::sql_parse(format!("invalid VECTOR partition column \"{first}\"")))?;
+    let mut metric = VectorMetric::Cosine;
+    let mut clusters: u32 = 8;
+    let after_col = after_col.trim();
+    if let Some(after_using) = strip_keyword(after_col, "USING") {
+        let m_tok = after_using.trim();
+        metric = VectorMetric::parse(m_tok).ok_or_else(|| {
+            Error::sql_state(
+                "22023",
+                format!("unknown VECTOR partition metric \"{m_tok}\" (expected cosine, l2, or ip)"),
+            )
+        })?;
+    } else if !after_col.is_empty() {
+        return Err(Error::sql_parse(format!(
+            "unexpected token \"{after_col}\" after VECTOR partition column"
+        )));
+    }
+    for part in parts.iter().skip(1) {
+        let p = part.trim();
+        if let Some(after_cl) = strip_keyword(p, "CLUSTERS") {
+            let n: u32 = after_cl
+                .trim()
+                .parse()
+                .map_err(|_| Error::sql_state("22023", format!("invalid CLUSTERS count \"{}\"", after_cl.trim())))?;
+            if n == 0 {
+                return Err(Error::sql_state("42P17", "CLUSTERS must be at least 1"));
+            }
+            if n > MOST_CLUSTERS_AT_CREATION {
+                return Err(Error::sql_state(
+                    "22023",
+                    format!("CLUSTERS must be at most {MOST_CLUSTERS_AT_CREATION}"),
+                ));
+            }
+            clusters = n;
+        } else if !p.is_empty() {
+            return Err(Error::sql_parse(format!("unknown VECTOR partition option \"{p}\"")));
+        }
+    }
+    let mut nprobe_default = 2.min(clusters).max(1);
+    let mut auto_split_rows: Option<u64> = None;
+    let mut boundary_replication: u8 = 0;
+    if let Some(after_with) = strip_keyword(tail, "WITH") {
+        let (opts_inner, after_opts) =
+            take_parenthesized(after_with).ok_or_else(|| Error::sql_parse("WITH requires parenthesized options"))?;
+        for opt in split_top_level(opts_inner) {
+            let opt = opt.trim();
+            if opt.is_empty() {
+                continue;
+            }
+            let Some((k, v)) = opt.split_once('=') else {
+                return Err(Error::sql_parse(format!(
+                    "invalid WITH option \"{opt}\" (expected key = value)"
+                )));
+            };
+            let key_lc = k.trim().to_ascii_lowercase();
+            let val_s = v.trim();
+            match key_lc.as_str() {
+                "nprobe_default" | "nprobe" => {
+                    let n: u32 = val_s
+                        .parse()
+                        .map_err(|_| Error::sql_state("22023", format!("invalid nprobe_default \"{val_s}\"")))?;
+                    if n == 0 {
+                        return Err(Error::sql_state("42P17", "nprobe_default must be at least 1"));
+                    }
+                    nprobe_default = n;
+                }
+                "auto_split_rows" => {
+                    let r: u64 = val_s
+                        .parse()
+                        .map_err(|_| Error::sql_state("22023", format!("invalid auto_split_rows \"{val_s}\"")))?;
+                    auto_split_rows = if r == 0 { None } else { Some(r) };
+                }
+                "boundary_replication" => {
+                    let b: u8 = val_s
+                        .parse()
+                        .map_err(|_| Error::sql_state("22023", format!("invalid boundary_replication \"{val_s}\"")))?;
+                    if b > 1 {
+                        return Err(Error::sql_state("42P17", "boundary_replication must be 0 or 1"));
+                    }
+                    boundary_replication = b;
+                }
+                other => {
+                    return Err(Error::sql_state(
+                        "22023",
+                        format!("unknown VECTOR partition WITH option \"{other}\""),
+                    ));
+                }
+            }
+        }
+        *tail = after_opts.trim_start();
+    }
+    Ok(VectorPartitionSpec {
+        column,
+        metric,
+        clusters,
+        nprobe_default,
+        auto_split_rows,
+        boundary_replication,
+    })
+}
+
 fn parse_partition_by(rest: &str) -> Result<PartitionByClause> {
     let mut auto_spec: Option<PartitionAutoSpec> = None;
     let (strategy, rest) = if let Some(after_auto) = strip_keyword(rest, "AUTO") {
@@ -2340,9 +2587,80 @@ fn parse_partition_by(rest: &str) -> Result<PartitionByClause> {
         (PartitionStrategy::Hash, r)
     } else if let Some(r) = strip_keyword(rest, "KEY") {
         (PartitionStrategy::Hash, r)
+    } else if let Some(r) = strip_keyword(rest, "VECTOR") {
+        (PartitionStrategy::Vector, r)
+    } else if let Some(r) = strip_keyword(rest, "REFERENCE") {
+        (PartitionStrategy::Reference, r)
     } else {
-        return Err(Error::sql_parse("PARTITION BY must be followed by RANGE, LIST or HASH"));
+        return Err(Error::sql_parse(
+            "PARTITION BY must be followed by RANGE, LIST, HASH, VECTOR or REFERENCE",
+        ));
     };
+    if strategy == PartitionStrategy::Vector {
+        let (inner, tail_raw) = take_parenthesized(rest)
+            .ok_or_else(|| Error::sql_parse("PARTITION BY VECTOR needs a parenthesized specification"))?;
+        let mut tail = tail_raw.trim_start();
+        let mut lifecycle: Option<PartitionLifecyclePolicy> = None;
+        if let Some(after_lc) = strip_keyword(tail, "LIFECYCLE") {
+            let (lc_inner, after_paren) = take_parenthesized(after_lc)
+                .ok_or_else(|| Error::sql_parse("LIFECYCLE requires a parenthesized tier policy"))?;
+            lifecycle = Some(parse_lifecycle_clause(lc_inner)?);
+            tail = after_paren.trim_start();
+        }
+        let vector_spec = parse_vector_spec(inner, &mut tail)?;
+        if lifecycle.is_none() {
+            if let Some(after_lc) = strip_keyword(tail, "LIFECYCLE") {
+                let (lc_inner, after_paren) = take_parenthesized(after_lc)
+                    .ok_or_else(|| Error::sql_parse("LIFECYCLE requires a parenthesized tier policy"))?;
+                lifecycle = Some(parse_lifecycle_clause(lc_inner)?);
+                tail = after_paren;
+            }
+        }
+        nothing_follows("PARTITION BY VECTOR (...)", tail)?;
+        let col = vector_spec.column.clone();
+        return Ok(PartitionByClause {
+            strategy,
+            columns: vec![col.clone()],
+            items: vec![ParsedKeyItem {
+                column: Some(col),
+                expr_sql: None,
+                collation: None,
+                opclass: None,
+            }],
+            mysql_style: false,
+            mysql_inline: None,
+            auto_spec: None,
+            lifecycle,
+            vector_spec: Some(vector_spec),
+            vector_subpartition: None,
+            reference_fk: None,
+        });
+    }
+    if strategy == PartitionStrategy::Reference {
+        let (inner, tail) = take_parenthesized(rest)
+            .ok_or_else(|| Error::sql_parse("PARTITION BY REFERENCE needs a parenthesized foreign key name"))?;
+        nothing_follows("PARTITION BY REFERENCE (...)", tail)?;
+        let (fk_name, rem) = read_sql_ident_or_quoted(inner.trim())
+            .ok_or_else(|| Error::sql_parse("PARTITION BY REFERENCE requires a foreign key name"))?;
+        if !rem.trim().is_empty() {
+            return Err(Error::sql_parse(format!(
+                "unexpected token \"{}\" inside PARTITION BY REFERENCE (...)",
+                rem.trim()
+            )));
+        }
+        return Ok(PartitionByClause {
+            strategy,
+            columns: vec![fk_name.clone()],
+            items: Vec::new(),
+            mysql_style: false,
+            mysql_inline: None,
+            auto_spec: None,
+            lifecycle: None,
+            vector_spec: None,
+            vector_subpartition: None,
+            reference_fk: Some(fk_name),
+        });
+    }
     // MySQL writes `RANGE COLUMNS (a)` / `LIST COLUMNS (a)`.
     let rest = strip_keyword(rest, "COLUMNS").unwrap_or(rest);
     let (inner, tail) = take_parenthesized(rest)
@@ -2383,6 +2701,40 @@ fn parse_partition_by(rest: &str) -> Result<PartitionByClause> {
         auto_spec = Some(PartitionAutoSpec::Interval { step });
         tail = after_paren.trim_start();
     }
+    let mut vector_subpartition: Option<VectorPartitionSpec> = None;
+    if let Some(after_sub) = strip_keyword(tail, "SUBPARTITION") {
+        if let Some(after_by) = strip_keyword(after_sub, "BY") {
+            if let Some(after_vec) = strip_keyword(after_by, "VECTOR") {
+                let (v_inner, after_vp) = take_parenthesized(after_vec)
+                    .ok_or_else(|| Error::sql_parse("SUBPARTITION BY VECTOR needs a parenthesized specification"))?;
+                let mut v_tail = after_vp.trim_start();
+                let mut pre_lifecycle: Option<PartitionLifecyclePolicy> = None;
+                if let Some(after_lc) = strip_keyword(v_tail, "LIFECYCLE") {
+                    let (lc_inner, after_lcp) = take_parenthesized(after_lc)
+                        .ok_or_else(|| Error::sql_parse("LIFECYCLE requires a parenthesized tier policy"))?;
+                    pre_lifecycle = Some(parse_lifecycle_clause(lc_inner)?);
+                    v_tail = after_lcp.trim_start();
+                }
+                vector_subpartition = Some(parse_vector_spec(v_inner, &mut v_tail)?);
+                tail = v_tail;
+                if let Some(lc) = pre_lifecycle {
+                    nothing_follows("SUBPARTITION BY VECTOR (...)", tail)?;
+                    return Ok(PartitionByClause {
+                        strategy,
+                        columns,
+                        items,
+                        mysql_style: false,
+                        mysql_inline: None,
+                        auto_spec,
+                        lifecycle: Some(lc),
+                        vector_spec: None,
+                        vector_subpartition,
+                        reference_fk: None,
+                    });
+                }
+            }
+        }
+    }
     let mut lifecycle: Option<PartitionLifecyclePolicy> = None;
     if let Some(after_lc) = strip_keyword(tail, "LIFECYCLE") {
         let (lc_inner, after_paren) = take_parenthesized(after_lc)
@@ -2390,9 +2742,63 @@ fn parse_partition_by(rest: &str) -> Result<PartitionByClause> {
         lifecycle = Some(parse_lifecycle_clause(lc_inner)?);
         tail = after_paren.trim_start();
     }
-    let mysql_style = tail.starts_with('(')
-        || strip_keyword(tail, "PARTITIONS").is_some()
-        || strip_keyword(tail, "SUBPARTITION").is_some();
+    // Allow `WITH (...)` after `LIFECYCLE (...)` to apply vector subpartition tuning.
+    if let Some(ref mut vsub) = vector_subpartition {
+        if let Some(after_with) = strip_keyword(tail, "WITH") {
+            let (opts_inner, after_opts) = take_parenthesized(after_with)
+                .ok_or_else(|| Error::sql_parse("WITH requires parenthesized options"))?;
+            for opt in split_top_level(opts_inner) {
+                let opt = opt.trim();
+                if opt.is_empty() {
+                    continue;
+                }
+                let Some((k, v)) = opt.split_once('=') else {
+                    return Err(Error::sql_parse(format!("invalid WITH option \"{opt}\"")));
+                };
+                match k.trim().to_ascii_lowercase().as_str() {
+                    "nprobe_default" | "nprobe" => {
+                        let n: u32 = v
+                            .trim()
+                            .parse()
+                            .map_err(|_| Error::sql_state("22023", "invalid nprobe_default"))?;
+                        if n == 0 {
+                            return Err(Error::sql_state("42P17", "nprobe_default must be at least 1"));
+                        }
+                        vsub.nprobe_default = n;
+                    }
+                    "auto_split_rows" => {
+                        let r: u64 = v
+                            .trim()
+                            .parse()
+                            .map_err(|_| Error::sql_state("22023", "invalid auto_split_rows"))?;
+                        vsub.auto_split_rows = if r == 0 { None } else { Some(r) };
+                    }
+                    "boundary_replication" => {
+                        let b: u8 = v
+                            .trim()
+                            .parse()
+                            .map_err(|_| Error::sql_state("22023", "invalid boundary_replication"))?;
+                        if b > 1 {
+                            return Err(Error::sql_state("42P17", "boundary_replication must be 0 or 1"));
+                        }
+                        vsub.boundary_replication = b;
+                    }
+                    other => {
+                        return Err(Error::sql_state(
+                            "22023",
+                            format!("unknown VECTOR partition WITH option \"{other}\""),
+                        ));
+                    }
+                }
+            }
+            tail = after_opts.trim_start();
+        }
+        nothing_follows("SUBPARTITION BY VECTOR (...)", tail)?;
+    }
+    let mysql_style = vector_subpartition.is_none()
+        && (tail.starts_with('(')
+            || strip_keyword(tail, "PARTITIONS").is_some()
+            || strip_keyword(tail, "SUBPARTITION").is_some());
     let mysql_inline = if mysql_style {
         parse_mysql_inline(strategy, tail)?
     } else {
@@ -2406,6 +2812,9 @@ fn parse_partition_by(rest: &str) -> Result<PartitionByClause> {
         mysql_inline,
         auto_spec,
         lifecycle,
+        vector_spec: None,
+        vector_subpartition,
+        reference_fk: None,
     })
 }
 
@@ -2455,111 +2864,48 @@ fn validate_key_expr_immutable(expr: &LogicalExpr, schema: &crate::Schema) -> Re
     Ok(())
 }
 
+/// Refuse a key expression whose value the row does not fix, and collect its columns.
 fn validate_expr_node(expr: &LogicalExpr, schema: &crate::Schema, cols: &mut Vec<String>) -> Result<()> {
-    const VOLATILE_FNS: &[&str] = &[
-        "random",
-        "now",
-        "clock_timestamp",
-        "statement_timestamp",
-        "transaction_timestamp",
-        "timeofday",
-        "current_timestamp",
-        "current_date",
-        "current_time",
-        "localtime",
-        "localtimestamp",
-        "gen_random_uuid",
-        "uuid_generate_v4",
-        "nextval",
-        "currval",
-        "setval",
-        "lastval",
-        "txid_current",
-        "pg_current_xact_id",
-    ];
-    match expr {
-        LogicalExpr::Column { name, .. } => {
-            let found = schema
-                .columns
-                .iter()
-                .find(|c| c.name.eq_ignore_ascii_case(name))
-                .ok_or_else(|| Error::sql_state("42703", format!("column \"{name}\" does not exist")))?;
-            cols.push(found.name.clone());
-            Ok(())
+    let mut refusal: Option<Error> = None;
+    visit_expr(expr, &mut |node| {
+        if refusal.is_some() {
+            return;
         }
-        LogicalExpr::Literal(_) => Ok(()),
-        LogicalExpr::Parameter { .. } => Err(Error::sql_state(
-            "42P17",
-            "partition key expression cannot contain query parameters",
-        )),
-        LogicalExpr::ScalarSubquery { .. } | LogicalExpr::Exists { .. } | LogicalExpr::InSubquery { .. } => {
-            Err(Error::sql_state(
-                "42P17",
-                "cannot use subquery in partition key expression",
-            ))
-        }
-        LogicalExpr::AggregateFunction { .. } => Err(Error::sql_state(
-            "42P17",
-            "cannot use aggregate function in partition key expression",
-        )),
-        LogicalExpr::WindowFunction { .. } => Err(Error::sql_state(
-            "42P17",
-            "cannot use window function in partition key expression",
-        )),
-        LogicalExpr::ScalarFunction { fun, args } => {
-            let lower = fun.to_ascii_lowercase();
-            let bare = lower.strip_prefix("pg_catalog.").unwrap_or(&lower);
-            if VOLATILE_FNS.contains(&bare) {
-                return Err(Error::sql_state(
-                    "42P17",
-                    format!("functions in partition key expression must be marked IMMUTABLE (\"{fun}\" is volatile)"),
-                ));
+        let why = match node {
+            LogicalExpr::Column { name, .. } => {
+                match schema.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name)) {
+                    Some(found) => cols.push(found.name.clone()),
+                    None => {
+                        refusal = Some(Error::sql_state("42703", format!("column \"{name}\" does not exist")));
+                    }
+                }
+                return;
             }
-            for a in args {
-                validate_expr_node(a, schema, cols)?;
+            LogicalExpr::Parameter { .. } => "partition key expression cannot contain query parameters".to_string(),
+            LogicalExpr::ScalarSubquery { .. } | LogicalExpr::Exists { .. } | LogicalExpr::InSubquery { .. } => {
+                "cannot use subquery in partition key expression".to_string()
             }
-            Ok(())
-        }
-        LogicalExpr::BinaryExpr { left, right, .. } => {
-            validate_expr_node(left, schema, cols)?;
-            validate_expr_node(right, schema, cols)
-        }
-        LogicalExpr::UnaryExpr { expr: inner, .. }
-        | LogicalExpr::Cast { expr: inner, .. }
-        | LogicalExpr::IsNull { expr: inner, .. } => validate_expr_node(inner, schema, cols),
-        LogicalExpr::Case {
-            expr: operand,
-            when_then,
-            else_result,
-        } => {
-            if let Some(op) = operand {
-                validate_expr_node(op, schema, cols)?;
+            LogicalExpr::AggregateFunction { .. } => {
+                "cannot use aggregate function in partition key expression".to_string()
             }
-            for (w, t) in when_then {
-                validate_expr_node(w, schema, cols)?;
-                validate_expr_node(t, schema, cols)?;
+            LogicalExpr::WindowFunction { .. } => "cannot use window function in partition key expression".to_string(),
+            LogicalExpr::ScalarFunction { fun, args } => {
+                let name = function_name(fun);
+                // The age of a time is counted from today.
+                let varies = NOT_IMMUTABLE_FUNCTIONS.contains(&name.as_str()) || (name == "age" && args.len() == 1);
+                if varies {
+                    format!("functions in partition key expression must be marked IMMUTABLE (\"{fun}\" is volatile)")
+                } else if is_user_defined(&name) {
+                    format!("cannot use user-defined function \"{fun}\" in partition key expression")
+                } else {
+                    return;
+                }
             }
-            if let Some(e) = else_result {
-                validate_expr_node(e, schema, cols)?;
-            }
-            Ok(())
-        }
-        LogicalExpr::InList { expr: inner, list, .. } => {
-            validate_expr_node(inner, schema, cols)?;
-            for item in list {
-                validate_expr_node(item, schema, cols)?;
-            }
-            Ok(())
-        }
-        LogicalExpr::Between {
-            expr: inner, low, high, ..
-        } => {
-            validate_expr_node(inner, schema, cols)?;
-            validate_expr_node(low, schema, cols)?;
-            validate_expr_node(high, schema, cols)
-        }
-        _ => Ok(()),
-    }
+            _ => return,
+        };
+        refusal = Some(Error::sql_state("42P17", why));
+    });
+    refusal.map_or(Ok(()), Err)
 }
 
 /// One literal of a bound, before it is typed.
@@ -2843,8 +3189,41 @@ pub fn parse_bound(text: &str, key: &PartitionKey, key_types: &[DataType]) -> Re
         }
         return Ok(PartitionBound::Hash { modulus, remainder });
     }
+    if let Some(after_cluster) = strip_keyword(rest, "CLUSTER") {
+        if key.strategy != PartitionStrategy::Vector {
+            return Err(strategy_mismatch("vector cluster"));
+        }
+        let trimmed = after_cluster.trim();
+        let (tok, tail) = trimmed
+            .split_once(char::is_whitespace)
+            .map_or((trimmed, ""), |(a, b)| (a, b));
+        if !only_table_options(tail) {
+            return Err(Error::sql_parse(format!(
+                "unexpected text after VECTOR cluster bound: {}",
+                tail.trim()
+            )));
+        }
+        let cluster_id: u32 = tok
+            .parse()
+            .map_err(|_| Error::sql_parse(format!("cluster id \"{tok}\" is not a non-negative integer")))?;
+        return Ok(PartitionBound::VectorCluster { cluster_id });
+    }
+    if let Some(after_ref) = strip_keyword(rest, "REFERENCE") {
+        if key.strategy != PartitionStrategy::Reference {
+            return Err(strategy_mismatch("reference"));
+        }
+        let (parent_partition, tail) = read_sql_ident_or_quoted(after_ref.trim())
+            .ok_or_else(|| Error::sql_parse("REFERENCE bound requires a parent partition name"))?;
+        if !only_table_options(tail) {
+            return Err(Error::sql_parse(format!(
+                "unexpected text after REFERENCE bound: {}",
+                tail.trim()
+            )));
+        }
+        return Ok(PartitionBound::Reference { parent_partition });
+    }
     Err(Error::sql_parse(
-        "a partition bound is FOR VALUES FROM (…) TO (…), FOR VALUES IN (…), FOR VALUES WITH (…) or DEFAULT",
+        "a partition bound is FOR VALUES FROM (…) TO (…), FOR VALUES IN (…), FOR VALUES WITH (…), FOR VALUES CLUSTER …, FOR VALUES REFERENCE … or DEFAULT",
     ))
 }
 
@@ -2884,6 +3263,12 @@ fn bounds_overlap_with(
         ) => {
             let g = gcd(*m1, *m2);
             g != 0 && r1 % g == r2 % g
+        }
+        (PartitionBound::VectorCluster { cluster_id: c1 }, PartitionBound::VectorCluster { cluster_id: c2 }) => {
+            c1 == c2
+        }
+        (PartitionBound::Reference { parent_partition: p1 }, PartitionBound::Reference { parent_partition: p2 }) => {
+            p1 == p2
         }
         _ => false,
     }
@@ -3109,6 +3494,11 @@ fn constant_value(expr: &LogicalExpr, params: &[Value]) -> Option<Value> {
     match expr {
         LogicalExpr::Literal(v) => Some(v.clone()),
         LogicalExpr::Parameter { index } => params.get(index.checked_sub(1)?).cloned(),
+        // Compared as CHAR(n), where trailing blanks do not count: not a value to look up.
+        LogicalExpr::Cast {
+            data_type: DataType::Char(_),
+            ..
+        } => None,
         LogicalExpr::Cast { expr, data_type } => {
             let inner = constant_value(expr, params)?;
             let evaluator = super::Evaluator::new(std::sync::Arc::new(crate::Schema { columns: vec![] }));
@@ -3404,11 +3794,24 @@ pub fn prune_with(
     for predicate in predicates {
         collect_conjunct(predicate, key, key_exprs, key_types, names, params, &mut restrictions);
     }
+    // A condition compares text byte by byte, whatever the collation of the key: the order
+    // of the bounds says nothing about it.
+    for (restriction, collation) in restrictions.iter_mut().zip(collations) {
+        if collation.as_ref().is_some_and(|spec| !spec.binary) {
+            restriction.lower = None;
+            restriction.upper = None;
+        }
+    }
     if restrictions.iter().all(ColumnRestriction::is_unrestricted) {
         return vec![true; bounds.len()];
     }
     if restrictions.iter().any(|r| r.never) {
         return vec![false; bounds.len()];
+    }
+    // What such a bound names is not a set of values: where a value lies is in the
+    // centroids, or in another table.
+    if matches!(key.strategy, PartitionStrategy::Vector | PartitionStrategy::Reference) {
+        return vec![true; bounds.len()];
     }
 
     let candidate_sets: Option<Vec<Vec<KeyDatum>>> = restrictions.iter().map(ColumnRestriction::candidates).collect();
@@ -3446,7 +3849,10 @@ pub fn prune_with(
     bounds
         .iter()
         .map(|bound| match bound {
-            PartitionBound::Default | PartitionBound::Hash { .. } => true,
+            PartitionBound::Default
+            | PartitionBound::Hash { .. }
+            | PartitionBound::VectorCluster { .. }
+            | PartitionBound::Reference { .. } => true,
             PartitionBound::List(values) => values.iter().any(|v| first.admits_with(v, first_coll)),
             PartitionBound::Range { from, to } => {
                 range_may_match_with(first, from.first(), to.first(), key_len == 1, first_coll)
@@ -3570,21 +3976,77 @@ pub fn eval_partition_check(args: &[Value]) -> Result<Value> {
             .find(|(name, _)| name.eq_ignore_ascii_case(column))
             .map(|(_, v)| (*v).clone())
     };
-    if row_belongs_in(&engine, partition, value_of)? {
+    // The statement on the parent has placed the row, and a row that waits to be moved
+    // to its new cluster may be changed where it is.
+    let placed = |table: &PartitionedTable, child: &str| {
+        if crate::partition_keys_exec::routing_for(&table.name) {
+            Ok(true)
+        } else {
+            Err(written_directly(table, child))
+        }
+    };
+    if row_passes(&engine, partition, value_of, placed)? {
         Ok(Value::Boolean(true))
     } else {
         Err(partition_constraint_error(partition))
     }
 }
 
+/// The words of a statement; a name in double quotes is one word, or part of one.
+pub(crate) fn words(sql: &str) -> impl Iterator<Item = &str> {
+    let mut quoted = false;
+    sql.split(move |c: char| {
+        quoted ^= c == '"';
+        !quoted && c.is_whitespace()
+    })
+    .filter(|word| !word.is_empty())
+}
+
+/// A row given to a partition whose table alone can tell where rows go.
+fn written_directly(table: &PartitionedTable, child: &str) -> Error {
+    let short = |name: &str| name.rsplit('.').next().unwrap_or(name).to_string();
+    let (child, parent) = (short(child), short(&table.name));
+    let reason = if table.vector_spec.is_some() {
+        "the centroids of that table decide which cluster a row belongs to"
+    } else {
+        "rows of that table go where the row they reference is"
+    };
+    wrong_object(format!(
+        "cannot write to \"{child}\" directly, it is a partition of \"{parent}\" and {reason}: write to \"{parent}\""
+    ))
+}
+
 /// Does a row belong in `partition` under the partitioning `engine` has now:
 /// does every level above it route the row's key to the level below? True
-/// for a table that is not a partition. `value_of` gives the row's value of a
-/// column; a key column it does not give is an error.
+/// for a table that is not a partition, and for a level `PARTITION BY REFERENCE`,
+/// which looks at another table. `value_of` gives the row's value of a column; a key
+/// column it does not give is an error.
 pub fn row_belongs_in(
     engine: &crate::storage::StorageEngine,
     partition: &str,
     value_of: impl Fn(&str) -> Option<Value>,
+) -> Result<bool> {
+    let nearest = |table: &PartitionedTable, child: &str| {
+        let Some(spec) = &table.vector_spec else {
+            return Ok(true);
+        };
+        let vector = match value_of(&spec.column) {
+            Some(Value::Vector(vector)) => Some(vector),
+            _ => None,
+        };
+        let home = table.partition_of_vector(vector.as_deref());
+        Ok(home.is_some_and(|home| home.name == child))
+    };
+    row_passes(engine, partition, &value_of, nearest)
+}
+
+/// [`row_belongs_in`] with the answer for a level by VECTOR or by REFERENCE from
+/// `placed(table, child)`.
+fn row_passes(
+    engine: &crate::storage::StorageEngine,
+    partition: &str,
+    value_of: impl Fn(&str) -> Option<Value>,
+    placed: impl Fn(&PartitionedTable, &str) -> Result<bool>,
 ) -> Result<bool> {
     let mut child = partition.to_string();
     // Each level above the partition must route the row to the level below.
@@ -3595,6 +4057,16 @@ pub fn row_belongs_in(
         let Some(table) = crate::storage::partition_catalog::partitioned_table(engine, &parent)? else {
             return Ok(true);
         };
+        if matches!(
+            table.key.strategy,
+            PartitionStrategy::Vector | PartitionStrategy::Reference
+        ) {
+            if table.partition(&child).is_none() || !placed(&table, &child)? {
+                return Ok(false);
+            }
+            child = parent;
+            continue;
+        }
         let mut key = Vec::with_capacity(table.key.len());
         if table.is_all_plain_cols {
             for (column, data_type) in table.key.columns.iter().zip(table.key_types.iter()) {
@@ -4534,5 +5006,67 @@ mod tests {
         let back: LogicalExpr = serde_json::from_str(&renamed).unwrap();
         assert_eq!(back, bound_check_expr("new", &["a".to_string()]));
         assert!(rename_in_bound_check("true", "new").is_none());
+    }
+
+    #[test]
+    fn parses_vector_subpartition_and_reference_syntax() {
+        let v = extract_partition_by(
+            "CREATE TABLE docs (id INT, emb VECTOR(16)) \
+             PARTITION BY VECTOR (emb USING l2, CLUSTERS 16) \
+             WITH (nprobe_default = 3, auto_split_rows = 500, boundary_replication = 1)",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(v.strategy, PartitionStrategy::Vector);
+        let vs = v.vector_spec.unwrap();
+        assert_eq!(vs.column, "emb");
+        assert_eq!(vs.metric, VectorMetric::L2);
+        assert_eq!(vs.clusters, 16);
+        assert_eq!(vs.nprobe_default, 3);
+        assert_eq!(vs.auto_split_rows, Some(500));
+        assert_eq!(vs.boundary_replication, 1);
+
+        let sub = extract_partition_by(
+            "CREATE TABLE mem (id INT, tenant TEXT, emb VECTOR(16)) \
+             PARTITION BY LIST (tenant) AUTOMATIC \
+             SUBPARTITION BY VECTOR (emb USING cosine, CLUSTERS 8) \
+             WITH (nprobe_default = 2)",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(sub.strategy, PartitionStrategy::List);
+        assert!(sub.auto_spec.is_some());
+        let sspec = sub.vector_subpartition.unwrap();
+        assert_eq!(sspec.column, "emb");
+        assert_eq!(sspec.metric, VectorMetric::Cosine);
+        assert_eq!(sspec.clusters, 8);
+        assert_eq!(sspec.nprobe_default, 2);
+
+        let r = extract_partition_by("CREATE TABLE chunks (id INT, doc_id INT) PARTITION BY REFERENCE (fk_chunks_doc)")
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.strategy, PartitionStrategy::Reference);
+        assert_eq!(r.reference_fk.as_deref(), Some("fk_chunks_doc"));
+
+        let vkey = PartitionKey {
+            strategy: PartitionStrategy::Vector,
+            columns: vec!["emb".to_string()],
+            elems: Vec::new(),
+        };
+        assert_eq!(
+            parse_bound("FOR VALUES CLUSTER 7", &vkey, &[DataType::Vector(16)]).unwrap(),
+            PartitionBound::VectorCluster { cluster_id: 7 }
+        );
+        let rkey = PartitionKey {
+            strategy: PartitionStrategy::Reference,
+            columns: vec!["fk_chunks_doc".to_string()],
+            elems: Vec::new(),
+        };
+        assert_eq!(
+            parse_bound("FOR VALUES REFERENCE \"docs_auto_acme\"", &rkey, &[]).unwrap(),
+            PartitionBound::Reference {
+                parent_partition: "docs_auto_acme".to_string(),
+            }
+        );
     }
 }

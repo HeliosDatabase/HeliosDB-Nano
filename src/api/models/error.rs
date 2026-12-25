@@ -225,6 +225,21 @@ impl From<Error> for ApiError {
                 ref message,
                 ..
             } if sqlstate == "42501" => ApiError::forbidden(message.clone()),
+            // A serialization conflict that nobody below runs again. Without a hint to retry,
+            // part of the statement is committed.
+            Error::Raised {
+                sqlstate,
+                message,
+                detail,
+                hint,
+            } if sqlstate == "40001" => ApiError {
+                status: StatusCode::CONFLICT,
+                error: "SerializationFailure".to_string(),
+                code: Some(sqlstate),
+                message,
+                details: detail,
+                retryable: Some(hint.is_some()),
+            },
             // Shard-node structured refusals (§9.2): 421 for HD001, 409 for HD002 / HD003.
             Error::Raised {
                 sqlstate,

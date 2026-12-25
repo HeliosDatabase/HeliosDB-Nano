@@ -58,6 +58,14 @@ impl Drop for RlsPartitionScopeGuard {
     }
 }
 
+pub(crate) type SetAsideForUserCode = crate::user_code::SetAside<Option<RlsPartitionScope>>;
+
+/// The policies of the tables a routine names hold for its statements
+/// ([`crate::user_code`]).
+pub(crate) fn set_aside_for_user_code() -> SetAsideForUserCode {
+    crate::user_code::SetAside::of(&RLS_PARTITION_SCOPE)
+}
+
 pub(crate) fn active_rls_partition_scope() -> Option<RlsPartitionScope> {
     RLS_PARTITION_SCOPE.with(|s| s.borrow().clone())
 }

@@ -50,6 +50,17 @@ impl Default for PushdownCapabilities {
     }
 }
 
+/// The comparison that says the same with its sides exchanged: `5 < k` is `k > 5`.
+fn mirrored(op: &BinaryOperator) -> BinaryOperator {
+    match op {
+        BinaryOperator::Lt => BinaryOperator::Gt,
+        BinaryOperator::LtEq => BinaryOperator::GtEq,
+        BinaryOperator::Gt => BinaryOperator::Lt,
+        BinaryOperator::GtEq => BinaryOperator::LtEq,
+        same => same.clone(),
+    }
+}
+
 /// Configuration for predicate pushdown
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct PushdownConfig {
@@ -329,7 +340,9 @@ impl PredicatePushdownManager {
                         // Try to extract column = value predicates
                         if let Some(pred) = self.extract_comparison(left, right, op, schema, parameters) {
                             predicates.push(pred);
-                        } else if let Some(pred) = self.extract_comparison(right, left, op, schema, parameters) {
+                        } else if let Some(pred) =
+                            self.extract_comparison(right, left, &mirrored(op), schema, parameters)
+                        {
                             predicates.push(pred);
                         }
                     }

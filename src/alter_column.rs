@@ -574,6 +574,8 @@ impl EmbeddedDatabase {
         // CHECK constraints, against the new rows.
         let constraints = st.constraints_mut(&catalog)?.clone();
         if !constraints.check_constraints.is_empty() {
+            // They stay in the partition they are in.
+            let _in_place = crate::partition_keys_exec::InPlace::enter();
             for row in &new_rows {
                 self.validate_check_constraints(&constraints, &st.schema, &row.values)
                     .map_err(|e| {

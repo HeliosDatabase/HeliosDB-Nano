@@ -674,8 +674,23 @@ pub fn table_ddl_with_identity(
 /// comment, which the script splitter drops, rather than silently vanishing.
 pub fn foreign_key_ddl(table: &str, fk: &ForeignKeyConstraint) -> String {
     let mut out = format!(
-        "ALTER TABLE {} ADD CONSTRAINT {} FOREIGN KEY {} REFERENCES {} {}",
+        "ALTER TABLE {} ADD {};",
         quote_table_name(table),
+        foreign_key_clause(fk)
+    );
+    match fk.enforcement {
+        ConstraintEnforcement::Immediate | ConstraintEnforcement::NotEnforced => {}
+        mode => out.push_str(&format!(
+            " -- NOTE: enforcement mode {mode} has no DDL spelling and is not carried"
+        )),
+    }
+    out
+}
+
+/// `CONSTRAINT "name" FOREIGN KEY …`: `fk` as part of `CREATE TABLE`.
+pub fn foreign_key_clause(fk: &ForeignKeyConstraint) -> String {
+    let mut out = format!(
+        "CONSTRAINT {} FOREIGN KEY {} REFERENCES {} {}",
         quote_constraint_name(&fk.name),
         quoted_column_list(&fk.columns),
         quote_table_name(&fk.references_table),
@@ -695,19 +710,8 @@ pub fn foreign_key_ddl(table: &str, fk: &ForeignKeyConstraint) -> String {
             out.push_str(" INITIALLY DEFERRED");
         }
     }
-    let unspellable = match fk.enforcement {
-        ConstraintEnforcement::Immediate => None,
-        ConstraintEnforcement::NotEnforced => {
-            out.push_str(" NOT ENFORCED");
-            None
-        }
-        other => Some(other),
-    };
-    out.push(';');
-    if let Some(mode) = unspellable {
-        out.push_str(&format!(
-            " -- NOTE: enforcement mode {mode} has no DDL spelling and is not carried"
-        ));
+    if fk.enforcement == ConstraintEnforcement::NotEnforced {
+        out.push_str(" NOT ENFORCED");
     }
     out
 }

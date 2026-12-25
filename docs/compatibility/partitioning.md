@@ -24,8 +24,10 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
   `DEFAULT` partition. A partition can itself be partitioned
   (`… PARTITION OF p FOR VALUES … PARTITION BY …`). Keys may be plain columns,
   immutable expressions (e.g. `lower(email)`, `(a + b)`, `extract(year FROM ts)`;
-  volatile functions refused with 42P17), explicit collations
-  (`COLLATE "C"`, ICU collations), or `text_pattern_ops`.
+  volatile and user-defined functions refused with 42P17), explicit collations
+  (`COLLATE "C"`, ICU collations), or `text_pattern_ops`. With an ICU collation
+  only equality, `IN` and `IS NULL` prune partitions: conditions compare text byte
+  by byte, in another order than the bounds.
 - **MySQL inline syntax.** `CREATE TABLE … PARTITION BY RANGE|RANGE COLUMNS|LIST|HASH|KEY (…) (PARTITION … VALUES LESS THAN (…) | VALUES IN (…))`,
   `PARTITIONS N`, and `SUBPARTITION BY HASH|KEY (…) SUBPARTITIONS M` are
   accepted and materialized atomically (duplicate names refused with 42P07).
@@ -37,6 +39,13 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
   multi-row inserts, `INSERT … SELECT`, explicit `BEGIN … COMMIT` blocks,
   cross-partition `UPDATE`, and non-main branches) with full index, constraint,
   and trigger inheritance.
+  Making one waits, within `lock_timeout` and `statement_timeout`, for the open
+  transactions that wrote the table; rows for partitions that are there do not
+  wait for each other. When two statements that already hold the table both need a
+  new partition, one lets go and runs again. A statement that cannot run again (in
+  a transaction block or a string of several statements, `COPY`, one that called
+  `nextval()` or a trigger function) fails with 55P03 or 40001 instead: retry it,
+  or make the partitions beforehand with `CREATE TABLE … PARTITION OF`.
 - **Lifecycle & tiered quantization.** `LIFECYCLE (HOT '7 days' PRECISION F32, WARM '30 days' PRECISION PQ_I8, COLD '90 days' SMFI_ONLY, EXPIRE '180 days')`
   attaches a durable policy (`meta:partlife:`) to a partitioned parent, evaluated
   on demand via `ALTER TABLE t RUN PARTITION LIFECYCLE [AS OF '<ts>']` or
@@ -46,6 +55,58 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
   SQL/exact vector scans, and `EXPIRE` drops the partition in O(1). Manage
   policies with `SET`/`DROP PARTITION LIFECYCLE` and inspect live state and RAM
   usage in `hdb_partition_tiers`.
+- **`PARTITION BY VECTOR (emb USING cosine|l2|ip [, CLUSTERS n]) [WITH (…)]`**
+  keeps rows with near vectors together, so that a nearest-neighbour search reads
+  a few clusters instead of the table. It is also available below another key:
+  `PARTITION BY LIST (tenant_id) AUTOMATIC SUBPARTITION BY VECTOR (…)`.
+  - The table creates its partitions, one per cluster, and learns the centroids
+    from the first rows it gets. `ALTER TABLE t TRAIN VECTOR CENTROIDS` learns them
+    again from all rows and moves the rows that belong elsewhere: run it after a
+    bulk load. Learning them for the first time is spread over as many `INSERT`s as
+    it needs, whatever their `statement_timeout`.
+  - `ORDER BY emb <=> q LIMIT k` reads the `nprobe_default` nearest clusters (2 if
+    not set), and more while they give fewer than `k` rows. `SET
+    helios.vector_nprobe = n` overrides the number for the session, 0 restores it.
+    The answer is approximate, like that of any vector index: a higher number finds
+    more of the true neighbours. Without `LIMIT` every row is returned. With it, a row
+    whose vector is NULL is left out, as on any table, unless the query sorts by a
+    name it gave the distance (`SELECT emb <=> q AS d … ORDER BY d LIMIT k`).
+    `boundary_replication = 1` reads one cluster more; rows are never stored twice.
+  - A cluster with more than `auto_split_rows` rows is divided in two while
+    `INSERT`s into the table go on: other clusters are not touched. `ALTER TABLE t
+    SPLIT VECTOR PARTITION p` does so at once. Neither it nor `TRAIN` runs in a
+    transaction block.
+  - Each cluster has its own indexes. A `PRIMARY KEY` or `UNIQUE` key need not
+    contain the vector and holds for the whole table.
+  - Rows are inserted and updated through the table, not by the name of a cluster.
+    `hdb_vector_partitions` lists the clusters with their row counts; `settled` is
+    false while rows of a divided cluster are still being moved (they are found all
+    the same).
+  - A row the table moves to another cluster counts as changed: a `REPEATABLE READ`
+    or `SERIALIZABLE` transaction that writes it afterwards fails with 40001, and is
+    to be repeated, as after a change by another user.
+- **`PARTITION BY REFERENCE (fk)`** stores the rows of a table next to the rows
+  they reference, without a copy of the partition key: `CREATE TABLE chunks (…,
+  CONSTRAINT fk FOREIGN KEY (doc_id) REFERENCES docs(id)) PARTITION BY REFERENCE
+  (fk)`.
+  - `docs` must be partitioned by RANGE, LIST, HASH or REFERENCE. Each of its
+    partitions gets a mirror in `chunks` that is created, truncated, detached and
+    dropped with it. Dropping a partition of `docs` drops its chunks.
+  - A row of `docs` that changes its partition takes its rows in `chunks` along, in
+    the same transaction. These rows were not changed: no trigger on `chunks` fires
+    for them, and they follow whether or not the user may write to `chunks` or its
+    policies show the user these rows.
+  - A join on the foreign key reads only the partitions of `chunks` that match the
+    remaining partitions of `docs`.
+  - The foreign key must hold at all times: its columns are `NOT NULL`, and it is
+    neither `DEFERRABLE` nor `NOT ENFORCED`. The referenced columns must identify
+    one row. Where they are not a key of `docs`, such as `id` when the key is `(id,
+    tenant_id)`, they become one: the unique index `docs_id_ref_key` is created
+    and keeps `id` unique over all partitions. It stays when `chunks` is dropped,
+    until it is dropped itself. Only the owner of `docs` can create a table that
+    needs such an index.
+  - `docs` cannot be dropped before `chunks`, not even with `CASCADE`; `DROP TABLE
+    docs, chunks` drops both.
 - **Key columns** of type boolean, smallint, integer, bigint, real, double
   precision, numeric, text, varchar, char, bytea, date, time, timestamp,
   timestamptz and uuid.
@@ -81,7 +142,20 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
   `pg_inherits`, blocking new writes while older snapshots continue reading,
   then waiting for active snapshots before unlinking); if interrupted or timed
   out, run **`DETACH PARTITION … FINALIZE`**. Both `CONCURRENTLY` and
-  `FINALIZE` are refused inside transaction blocks (25001), and re-attaching
+  `FINALIZE` are refused inside transaction blocks and routines (25001); `ATTACH`
+  and plain `DETACH` run in one and keep other sessions from the tables until it
+  ends. They, and `CREATE TABLE … PARTITION OF`, check and index the rows that the
+  transaction itself wrote before, and an `ATTACH` or `DETACH` that fails aborts
+  the transaction. These are refused after such writes (0A000), commit first: an
+  `ATTACH` that has to build an index over them under a savepoint, with column
+  storage, or of the kind HNSW over changed rows; `ALTER TABLE … REDISTRIBUTE` of
+  the table written; and all three statements on a branch.
+  `REDISTRIBUTE`, and `PARTITION BY` with a list of partitions, otherwise move the
+  rows in the transaction they run in: `ROLLBACK` brings them back. Under
+  `REPEATABLE READ` they fail with 40001 when the table got rows after the
+  transaction's snapshot.
+  `DETACH` waits for open transactions that refer to its rows, and is refused
+  when such a reference is there (23503): nothing changes then. Re-attaching
   or re-detaching a pending partition is refused (55000). `DROP TABLE` of a
   partition removes it and its rows; `DROP TABLE` of the partitioned table
   drops its partitions.
@@ -95,17 +169,21 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
   every partition, including those created later. As in PostgreSQL a primary
   key or unique constraint must include every partition key column (0A000
   otherwise). `ALTER TABLE` on the partitioned table (`ADD` / `DROP` / `RENAME
-  COLUMN`, `SET` / `DROP NOT NULL`, `ADD` / `DROP CONSTRAINT`) is applied to
-  every partition.
+  COLUMN`, `ALTER COLUMN … TYPE`, `SET` / `DROP NOT NULL`, `ADD` / `DROP
+  CONSTRAINT`) is applied to every partition. A column that places rows, in the
+  key of the table or of a partition with partitions at any level, keeps its name
+  and type: `DROP` and `RENAME COLUMN` give 0A000, `TYPE` gives 42P16.
 - **Indexes.** `CREATE INDEX` (and `CREATE UNIQUE INDEX`) on the partitioned
   table creates the index on every partition, at every level, atomically with
   the parent definition, and partitions created or attached later get it too.
-  The index of partition `p` for index `i` is initially named `p_i` and linked
+  The index of partition `p` for index `i` is initially named `p_i` (`p_i1`, `p_i2`
+  and so on when another index or a foreign key has that name) and linked
   to its parent index via catalog metadata (`meta:partidx:`), so
   `ALTER INDEX … RENAME TO` and `ALTER INDEX … ATTACH PARTITION` keep the
   hierarchy consistent across partition renames and `DETACH`/`DROP INDEX`.
   A unique index must include every partition key column (0A000 otherwise); each
-  partition enforces it. Direct `DROP INDEX` of an inherited child partition
+  partition enforces it. Tables partitioned by VECTOR or REFERENCE are exempt:
+  their partitions share the keys. Direct `DROP INDEX` of an inherited child partition
   index is refused with SQLSTATE 2BP01; `DROP INDEX i` on the parent drops its
   inherited children atomically. Ordinary and vector indexes can also be
   created on a single partition.
@@ -134,15 +212,25 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
   statement across all affected partitions. `FOR EACH ROW` triggers on a
   partitioned parent cascade to existing, new, and attached partitions (tracked
   via `meta:parttrig:`). `BEFORE INSERT FOR EACH ROW` triggers execute before
-  routing so mutations to the partition key choose the destination partition.
+  routing so mutations to the partition key choose the destination partition, and
+  `BEFORE UPDATE FOR EACH ROW` triggers before the row is moved: what they return
+  decides where it goes.
   `DETACH PARTITION` removes inherited triggers from the detached child, direct
   `DROP TRIGGER` on an inherited child trigger is refused (2BP01), and dropping
   the trigger on the parent cascades atomically.
+- **Rules.** The rules of a partition are for statements that name it. They do not
+  apply to rows that come through the partitioned table, as in PostgreSQL.
 - **Row-level security.** Policies on the partitioned table apply to both reads
   and writes (`INSERT`, `UPDATE`, `DELETE`) through the parent, ignoring child
   policies on that statement (including two-phase `UPDATE USING` / `WITH CHECK`
   across cross-partition row moves). Statements targeting a partition directly
   apply that partition's own policies only.
+- **Owners and privileges.** Partitions the engine creates (`AUTOMATIC`, vector
+  clusters, mirrors of a `REFERENCE` table) belong to the owner of the partitioned
+  table, whoever ran the statement that needed them. `TRUNCATE` needs the privilege
+  on every table that it empties along, by `CASCADE` or `REFERENCE`. Trigger
+  functions and other routines run with the privileges of the user who ran the
+  statement, also when a foreign key's action fired them.
 - **`ONLY` DML and syntax.** `SELECT … FROM ONLY t`, `JOIN ONLY t`,
   `UPDATE ONLY t`, `DELETE FROM ONLY t`, `ONLY (t)`, and `ONLY t *` act on the
   named table alone without descending into partitions (yielding zero rows on a
@@ -157,7 +245,14 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
   they are written in the same write as the table, survive a restart, are on a
   physical standby, and are in dumps of both formats. An SQL dump writes
   `PARTITION BY` on the table and `ALTER TABLE … ATTACH PARTITION … FOR VALUES …`
-  for each partition, which PostgreSQL reads too.
+  for each partition, which PostgreSQL reads too. A table partitioned by VECTOR
+  or REFERENCE is one table with all its rows in an SQL dump: loading it stores
+  them in partitions again. A dump for PostgreSQL, which has neither, creates a
+  plain table and says so in a comment, as it does for the foreign key of a
+  REFERENCE table whose columns are no key there. Rows of HASH partitions are
+  loaded through the partitioned table in it, because PostgreSQL's hash
+  functions choose other partitions unless the table was created with
+  `partition_hash_mode = 'postgres'`.
 
 ## Differences from PostgreSQL
 
@@ -168,25 +263,57 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
   creating the table (uses PG 18 Jenkins lookup3 extended hashes with seed
   `0x7A5B22367996DCFD` and `hash_combine64`, verified against live PG 18.4).
   `satisfies_hash_partition()` honors the table's persisted mode.
-- **Not supported, refused with 0A000:** `PRIMARY KEY` or `UNIQUE` constraints
+- **Not supported, refused with 0A000:** `MERGE INTO` a partitioned table;
+  `PRIMARY KEY` or `UNIQUE` constraints
   on tables partitioned by an expression key; `CREATE INDEX` / `DROP INDEX` on
-  non-main branches (engine-wide branch invariant).
+  non-main branches (engine-wide branch invariant); on such a branch, creating a
+  table `PARTITION BY VECTOR` or `REFERENCE` or changing the partitions of one or
+  of a table it references (its rows can be changed there, and merged); a foreign
+  key to a single partition of such a table; `ALTER TABLE … PARTITION BY
+  REFERENCE` for an existing table.
+- **Foreign keys to one partition.** While a row references it, a row cannot
+  leave a partition that the foreign key names instead of the partitioned table
+  (23503), whatever its `ON DELETE` action.
 - **`MERGE BRANCH`** copies a branch's rows and replays its partition topology
   idempotently. If both the source branch and target mutated the same parent's
   partition topology since fork, merge fails with 55000. When a partition added
   on the target claims a row the branch put in `DEFAULT` (or a partition added
   on the branch claims a row the target put in `DEFAULT`), merge fails with
   23514 before writing anything; move or delete the offending row and merge
-  again.
+  again. A row the branch changed whose cluster was divided on `main` since the
+  fork is found by its primary or unique key; without such a key, or when the
+  history back to the fork is no longer kept, the merge is refused. A row that
+  went to another partition on the target because of the row it references
+  (`PARTITION BY REFERENCE`) counts as changed on both sides.
 - **`AS OF`** through a partitioned table reads the partitions the table has
-  now, each as it was at the given time. A partition detached or dropped
-  since then is not read through the table; read a detached partition by its
-  own name to see its past rows.
+  now, each as it was at the given time; one that did not exist then, or did
+  not have the table's columns, held none of its rows. A partition detached or
+  dropped since then is not read through the table; read a detached partition
+  by its own name to see its past rows.
 - **REST.** The REST insert route goes through the same routing and bound
   checks as `INSERT`; it does not return row ids for a partitioned table or a
   partition (a request with `return_ids` is refused).
-- An `UPDATE` that changes the partition key always stores the row again
-  (delete and insert), also when it stays in its partition.
+- An `UPDATE` of the partition key changes a row in place when it stays in its
+  partition. A row that goes to another partition is deleted there and inserted
+  here: its `BEFORE UPDATE` triggers run first, then the `DELETE` and `INSERT`
+  triggers. A statement that waited for such a row is run again as a whole; in a
+  transaction block it fails with 40001, as in PostgreSQL. The same can happen
+  for a row that was deleted, when another row left the partition at the same time.
+  It also happens to an `UPDATE` or `DELETE` over several partitions when another
+  transaction moves any row of the table to another partition while it runs, even a
+  row the statement would not change: it could have missed the row. Alone, such a
+  statement runs again up to 24 times.
+- Foreign keys act once for all rows, and `AFTER` triggers fire, when a statement is
+  done with all partitions, as in PostgreSQL. `INSERT … ON CONFLICT DO UPDATE` is the
+  exception: its foreign keys act partition by partition.
+- An `UPDATE` first finds the rows of all partitions, with their `BEFORE UPDATE`
+  triggers. Then it fires the `BEFORE DELETE` and `BEFORE INSERT` triggers for the ones
+  that leave theirs, which still read every row where it was, and only then moves them.
+  If a trigger has changed or deleted a row meanwhile that leaves its partition, or that
+  waits for the unique key of another row, the statement is refused (27000). PostgreSQL
+  moves row by row and lets a trigger change a row that it has already moved. A
+  `BEFORE INSERT` trigger that only the new partition has cannot send the row to another
+  one (0A000), as in PostgreSQL.
 
 ## The hash of HASH partitions
 

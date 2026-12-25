@@ -222,12 +222,23 @@ impl StorageEngine {
 
         let catalog = self.catalog();
         let mut names = catalog.list_main_tables()?;
+        names.retain(|table| only_table.is_none_or(|only| only == table));
         names.sort();
+        // Rows the target has in another partition now: the merge brings them back, or
+        // is refused.
+        let mut strayed: HashMap<(String, u64), super::partition_merge::StrayedRow> = HashMap::new();
+        if source_as_of.is_none() && target_as_of.is_none() {
+            let chain = self.get_branch_chain(source_id)?;
+            let target = (target_name, target_meta.branch_id, [].as_slice());
+            // What cannot be told is not a change to list; the merge says it.
+            for row in
+                super::partition_merge::strayed_rows(self, (source_name, &chain), target, &names).unwrap_or_default()
+            {
+                strayed.insert((row.home.clone(), row.row_id), row);
+            }
+        }
         let mut tables = Vec::new();
         for table in names {
-            if only_table.is_some_and(|only| only != table) {
-                continue;
-            }
             let schema = catalog.main_table_schema(&table)?;
             let source_snap_map: Option<HashMap<u64, Tuple>> = match source_as_of {
                 Some(ts) => {
@@ -296,6 +307,7 @@ impl StorageEngine {
             ids.sort_unstable();
             let mut rows = Vec::new();
             for row_id in ids {
+                let elsewhere = strayed.get(&(table.clone(), row_id));
                 let source_row = if let Some(smap) = &source_snap_map {
                     smap.get(&row_id).cloned()
                 } else if tombstones.contains(&row_id) {
@@ -315,9 +327,10 @@ impl StorageEngine {
                 } else {
                     match self.get(&Self::build_data_key(&table, row_id))? {
                         Some(stored) => Some(self.decode_stored_row(&table, &schema, row_id, &stored)?),
-                        None => None,
+                        None => elsewhere.map(|row| row.row.clone()),
                     }
                 };
+                let cannot_return = elsewhere.is_some_and(|row| !row.moves_freely);
                 let change = match &base {
                     Some(base) => {
                         let base_row = base.get(&row_id).cloned();
@@ -325,7 +338,8 @@ impl StorageEngine {
                             continue;
                         }
                         let target_changed = !same(base_row.as_ref(), target_row.as_ref());
-                        let conflict = target_changed && !same(target_row.as_ref(), source_row.as_ref());
+                        let conflict =
+                            cannot_return || (target_changed && !same(target_row.as_ref(), source_row.as_ref()));
                         let kind = match (&base_row, &source_row) {
                             (None, _) => BranchChangeKind::Insert,
                             (_, None) => BranchChangeKind::Delete,

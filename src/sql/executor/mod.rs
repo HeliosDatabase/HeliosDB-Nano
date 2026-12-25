@@ -23,6 +23,8 @@ mod index_form_ddl;
 mod index_form_scan;
 pub mod join;
 pub mod lock_rows;
+pub(crate) mod outer_refs;
+mod partition_limit;
 pub mod phase3;
 pub mod project;
 pub mod scan;
@@ -1144,6 +1146,10 @@ impl OrderedTopkSpec<'_> {
     }
 }
 
+/// The most rows of a join that a statement which reads a snapshot keeps to have used the
+/// indexes for it ([`Executor::part_operator`]). With more the indexes gain little.
+const MOST_JOINED_ROWS_KEPT: usize = 10_000;
+
 /// Query executor
 ///
 /// Converts logical plans into physical operators and executes them.
@@ -1166,6 +1172,19 @@ pub struct Executor<'a> {
     /// fixpoint loop on autocommit main-branch queries so unchanged lookup
     /// tables aren't re-scanned from RocksDB on every recursive depth.
     recursive_base_scan_cache: std::cell::RefCell<Option<RecursiveBaseScanCacheMap>>,
+    /// The partitioned tables of a statement that reads a snapshot, whose parts may read
+    /// the newest rows while none of these tables' rows move ([`Self::part_operator`]).
+    /// `None` for any other statement, and inside such a part.
+    snapshot_of: Option<Arc<Vec<String>>>,
+    /// `transaction` is a snapshot this executor took to read, not one the statement runs
+    /// in: it is never committed, so nothing may write in it.
+    own_snapshot: bool,
+    /// A join below the node at hand gave too many rows to keep them all: only its inputs
+    /// are parts.
+    joins_in_pieces: bool,
+    /// The statement was found to do nothing that may not be done again, its subqueries
+    /// included.
+    may_run_again: bool,
 }
 
 impl<'a> Executor<'a> {
@@ -1192,6 +1211,10 @@ impl<'a> Executor<'a> {
             cte_context,
             scan_decode_hints: Vec::new(),
             recursive_base_scan_cache: std::cell::RefCell::new(None),
+            snapshot_of: None,
+            own_snapshot: false,
+            joins_in_pieces: false,
+            may_run_again: false,
         }
     }
 
@@ -1218,6 +1241,10 @@ impl<'a> Executor<'a> {
             cte_context,
             scan_decode_hints: Vec::new(),
             recursive_base_scan_cache: std::cell::RefCell::new(None),
+            snapshot_of: None,
+            own_snapshot: false,
+            joins_in_pieces: false,
+            may_run_again: false,
         }
     }
 
@@ -1292,7 +1319,8 @@ impl<'a> Executor<'a> {
         // explicit absence of a transaction. Copy these borrows before the
         // mutable operator build/drain; no borrowed scope survives this call.
         let owner = self.storage.map(|storage| storage.instance_id());
-        let transaction = self.transaction;
+        // What a function called from here writes belongs to the statement.
+        let transaction = self.transaction.filter(|_| !self.own_snapshot);
         match owner {
             Some(engine) => {
                 crate::sql::udf_bridge::with_caller_transaction(engine, transaction, || self.execute_body(plan))
@@ -1301,7 +1329,257 @@ impl<'a> Executor<'a> {
         }
     }
 
+    /// Run `plan` by `run`. It reads partitions one after the other, and rows that move
+    /// between them meanwhile would be read twice or not at all: then it reads a snapshot.
+    fn run_over_moving_rows<T>(
+        &mut self,
+        plan: &LogicalPlan,
+        run: impl for<'e> Fn(&mut Executor<'e>, &LogicalPlan) -> Result<T>,
+    ) -> Result<T> {
+        let Some(storage) = self.storage.filter(|storage| storage.has_partitions()) else {
+            return run(self, plan);
+        };
+        let once = !self.may_run_again && crate::sql::partition_plan::runs_once(plan, storage);
+        let outer = std::mem::replace(&mut self.may_run_again, !once);
+        let done = self.run_with_partitions(plan, storage, once, run);
+        self.may_run_again = outer;
+        done
+    }
+
+    /// [`Self::run_over_moving_rows`] in a database with partitions. `once`: `plan` calls a
+    /// routine that would do its work twice if it was run again.
+    fn run_with_partitions<T>(
+        &mut self,
+        plan: &LogicalPlan,
+        storage: &StorageEngine,
+        once: bool,
+        run: impl for<'e> Fn(&mut Executor<'e>, &LogicalPlan) -> Result<T>,
+    ) -> Result<T> {
+        let Some(transaction) = self.transaction else {
+            let tables = crate::sql::partition_plan::partitioned_tables_read(plan, storage)?;
+            if crate::sql::udf_bridge::current_call_depth() > 0 {
+                // A statement of a routine is valid or not by itself: its caller, which
+                // may have written already, is not run again for what this one read.
+                if let Some(done) = self.run_while_rows_stay(plan, storage, &tables, once, &run)? {
+                    return Ok(done);
+                }
+            } else if !once && !crate::sql::partition_plan::note_partition_reads(&tables, storage) {
+                // The statement has noted what it reads, and is run again as a whole.
+                return run(self, plan);
+            }
+            let snapshot = storage.begin_autocommit_transaction()?;
+            let _until_done = snapshot.read_only_its_snapshot();
+            return self.reading_in(&snapshot).run_in_parts(plan, storage, run);
+        };
+        if transaction.reads_its_snapshot() {
+            return self.run_in_parts(plan, storage, run);
+        }
+        if !Self::txn_snapshot_is_statement_fresh(transaction) {
+            return run(self, plan);
+        }
+        // In a transaction only this read is run again.
+        let tables = crate::sql::partition_plan::partitioned_tables_read(plan, storage)?;
+        if let Some(done) = self.run_while_rows_stay(plan, storage, &tables, once, &run)? {
+            return Ok(done);
+        }
+        let _until_done = transaction.read_only_its_snapshot();
+        self.run_in_parts(plan, storage, run)
+    }
+
+    /// Run `plan`, which reads partitions of `tables`, over the newest rows. `None`: it has
+    /// to read a snapshot, because rows moved between the partitions meanwhile or because it
+    /// may run only `once`.
+    fn run_while_rows_stay<T>(
+        &mut self,
+        plan: &LogicalPlan,
+        storage: &StorageEngine,
+        tables: &[String],
+        once: bool,
+        run: &impl for<'e> Fn(&mut Executor<'e>, &LogicalPlan) -> Result<T>,
+    ) -> Result<Option<T>> {
+        use crate::storage::layout_epochs::{layout_changed, statement_may_retry};
+        if once {
+            return Ok(None);
+        }
+        let Some(table) = tables.first() else {
+            return run(self, plan).map(Some);
+        };
+        // What the caller of a routine did before is no reason to refuse this read, but
+        // hides whether this read does something of the kind: it is not tried twice.
+        if crate::sql::udf_bridge::current_call_depth() > 0 && !statement_may_retry() {
+            return Ok(None);
+        }
+        let epochs = || -> Option<Vec<u64>> {
+            let epochs = storage.layout_epochs();
+            tables.iter().map(|table| epochs.partition_moves(table)).collect()
+        };
+        let Some(before) = epochs() else {
+            return Ok(None);
+        };
+        let done = run(self, plan)?;
+        if epochs().is_some_and(|after| after == before) {
+            return Ok(Some(done));
+        }
+        if !statement_may_retry() {
+            return Err(layout_changed(table));
+        }
+        Ok(None)
+    }
+
+    /// Run `plan` by `run` in a transaction that reads its snapshot. The rows of a
+    /// snapshot are found by reading whole tables; the parts of the plan that can be run
+    /// again read the newest rows, by the indexes, as long as these are where the snapshot
+    /// has them.
+    fn run_in_parts<T>(
+        &mut self,
+        plan: &LogicalPlan,
+        storage: &StorageEngine,
+        run: impl for<'e> Fn(&mut Executor<'e>, &LogicalPlan) -> Result<T>,
+    ) -> Result<T> {
+        // A plan cut out of a statement no longer names all the tables that statement reads.
+        let mut tables = crate::sql::partition_plan::partitioned_tables_anywhere(plan, storage)?;
+        let outer = self.snapshot_of.take();
+        for table in outer.iter().flat_map(|outer| outer.iter()) {
+            if !tables.contains(table) {
+                tables.push(table.clone());
+            }
+        }
+        self.snapshot_of = Some(Arc::new(tables));
+        let done = run(self, plan);
+        self.snapshot_of = outer;
+        done
+    }
+
+    /// The rows of `plan`, a part of a statement that reads a snapshot, from the newest
+    /// rows. `None`: the part has to read the snapshot, or is run in parts itself, because
+    /// it calls a function whose work may be done only once or because rows moved.
+    ///
+    /// Rows that did not move since the snapshot are read once by the statement, whichever
+    /// way its parts read them.
+    #[inline(never)]
+    fn part_operator(&mut self, plan: &LogicalPlan) -> Result<Option<Box<dyn PhysicalOperator>>> {
+        use crate::sql::partition_plan;
+        let (Some(tables), Some(storage), Some(transaction)) =
+            (self.snapshot_of.clone(), self.storage, self.transaction)
+        else {
+            return Ok(None);
+        };
+        match plan {
+            LogicalPlan::Scan { table_name, .. } if self.get_cte(table_name).is_some() => return Ok(None),
+            LogicalPlan::Scan { .. }
+            | LogicalPlan::FilteredScan { .. }
+            | LogicalPlan::Filter { .. }
+            | LogicalPlan::Project { .. }
+            | LogicalPlan::Aggregate { .. }
+            | LogicalPlan::Join { .. }
+            | LogicalPlan::Sort { .. }
+            | LogicalPlan::Limit { .. }
+            | LogicalPlan::Union { .. }
+            | LogicalPlan::Intersect { .. }
+            | LogicalPlan::Except { .. }
+            | LogicalPlan::With { .. } => {}
+            _ => return Ok(None),
+        }
+        if partition_plan::calls_volatile_routine(plan) {
+            // The conditions that call none choose the rows the others are asked about.
+            return match partition_plan::volatile_conditions_last(plan) {
+                Some(apart) => self.plan_to_operator_inner(&apart).map(Some),
+                None => Ok(None),
+            };
+        }
+        // The rows of a join can be far more than those it reads, and the statement may want
+        // only the first of them.
+        let most = match partition_plan::rows_given(plan) {
+            partition_plan::RowsGiven::Product => return Ok(None),
+            partition_plan::RowsGiven::Joined if self.joins_in_pieces => return Ok(None),
+            partition_plan::RowsGiven::Joined => Some(MOST_JOINED_ROWS_KEPT),
+            partition_plan::RowsGiven::Read => None,
+        };
+        let snapshot = transaction.snapshot_id();
+        let rows_stay = || {
+            tables
+                .iter()
+                .all(|table| storage.layout_epochs().rows_stay_since(table, snapshot))
+        };
+        if !rows_stay() {
+            return Ok(None);
+        }
+
+        struct Newest<'t>(&'t crate::storage::Transaction);
+        impl Drop for Newest<'_> {
+            fn drop(&mut self) {
+                self.0.read_its_snapshot_again();
+            }
+        }
+        let outer = self.snapshot_of.take();
+        if self.own_snapshot && partition_plan::runs_alone(plan) {
+            self.transaction = None;
+        }
+        transaction.read_the_newest_rows();
+        let newest = Newest(transaction);
+        let read = self.all_rows(plan, most);
+        drop(newest);
+        self.transaction = Some(transaction);
+        self.snapshot_of = outer;
+
+        // Asked after the rows are read: this is what makes them right.
+        let stayed = rows_stay();
+        match read {
+            Ok(Some((rows, schema))) if stayed => {
+                return Ok(Some(Box::new(MaterializedOperator::new(rows, schema))));
+            }
+            Err(error) if stayed || !crate::storage::layout_epochs::is_layout_changed(&error) => return Err(error),
+            Ok(None) => self.joins_in_pieces = true,
+            _ => {}
+        }
+        // The scans kept for the steps of a recursive query are of the rows that moved.
+        if !stayed {
+            if let Some(cache) = self.recursive_base_scan_cache.borrow_mut().as_mut() {
+                cache.clear();
+            }
+        }
+        Ok(None)
+    }
+
+    /// `plan` run to its end. `None`: it gives more than `most` rows.
+    fn all_rows(&mut self, plan: &LogicalPlan, most: Option<usize>) -> Result<Option<(Vec<Tuple>, Arc<Schema>)>> {
+        let mut operator = self.plan_to_operator(plan)?;
+        let schema = operator.schema();
+        let mut rows = Vec::new();
+        while let Some(row) = operator.next()? {
+            if most.is_some_and(|most| rows.len() >= most) {
+                return Ok(None);
+            }
+            rows.push(row);
+        }
+        Ok(Some((rows, schema)))
+    }
+
+    /// This executor, reading in `snapshot`.
+    fn reading_in<'s>(&self, snapshot: &'s crate::storage::Transaction) -> Executor<'s>
+    where
+        'a: 's,
+    {
+        Executor {
+            storage: self.storage,
+            timeout_ctx: self.timeout_ctx.clone(),
+            parameters: self.parameters.clone(),
+            transaction: Some(snapshot),
+            cte_context: self.cte_context.clone(),
+            scan_decode_hints: Vec::new(),
+            recursive_base_scan_cache: std::cell::RefCell::new(None),
+            snapshot_of: None,
+            own_snapshot: true,
+            joins_in_pieces: false,
+            may_run_again: self.may_run_again,
+        }
+    }
+
     fn execute_body(&mut self, plan: &LogicalPlan) -> Result<Vec<Tuple>> {
+        self.run_over_moving_rows(plan, |executor, plan| executor.execute_rows(plan))
+    }
+
+    fn execute_rows(&mut self, plan: &LogicalPlan) -> Result<Vec<Tuple>> {
         // sprinter d15933f528b0: publish WHICH database this statement runs
         // against for its whole duration. `nextval`/`currval`/`setval` are
         // evaluated inside `sql::evaluator`, which holds no engine, so this
@@ -1358,7 +1636,8 @@ impl<'a> Executor<'a> {
     /// `LogicalPlan::schema()`.
     pub fn execute_with_schema(&mut self, plan: &LogicalPlan) -> Result<(Vec<Tuple>, Arc<Schema>)> {
         let owner = self.storage.map(|storage| storage.instance_id());
-        let transaction = self.transaction;
+        // What a function called from here writes belongs to the statement.
+        let transaction = self.transaction.filter(|_| !self.own_snapshot);
         match owner {
             Some(engine) => crate::sql::udf_bridge::with_caller_transaction(engine, transaction, || {
                 self.execute_with_schema_body(plan)
@@ -1368,6 +1647,10 @@ impl<'a> Executor<'a> {
     }
 
     fn execute_with_schema_body(&mut self, plan: &LogicalPlan) -> Result<(Vec<Tuple>, Arc<Schema>)> {
+        self.run_over_moving_rows(plan, |executor, plan| executor.execute_rows_with_schema(plan))
+    }
+
+    fn execute_rows_with_schema(&mut self, plan: &LogicalPlan) -> Result<(Vec<Tuple>, Arc<Schema>)> {
         // sprinter d15933f528b0: publish WHICH database this statement runs
         // against for its whole duration. `nextval`/`currval`/`setval` are
         // evaluated inside `sql::evaluator`, which holds no engine, so this
@@ -3517,6 +3800,9 @@ impl<'a> Executor<'a> {
         .with_parameters(self.parameters.clone());
         executor.cte_context = self.cte_context.clone();
         executor.transaction = self.transaction;
+        executor.snapshot_of.clone_from(&self.snapshot_of);
+        executor.own_snapshot = self.own_snapshot;
+        executor.may_run_again = self.may_run_again;
         executor.timeout_ctx = self.timeout_ctx.clone();
         executor
     }
@@ -3785,9 +4071,9 @@ impl<'a> Executor<'a> {
     // ============================ Correlated subqueries ============================
     // `materialize_subqueries` runs once at plan-build time with no outer row, so a
     // CORRELATED subquery (one referencing an outer column) errors and is swallowed
-    // to false/NULL. The helpers below evaluate correlated subqueries per outer row:
-    // each subquery's inner plan has its FREE (outer-referencing) column refs bound
-    // to the current outer row's values, then it is executed. See the Filter arm.
+    // to false/NULL. Such a subquery is evaluated per outer row: the columns it takes
+    // from that row are replaced by the row's values (`outer_refs`), then it is
+    // executed. See the Filter arm.
 
     /// Aggregate pushdown cannot evaluate dependent predicates. Decline before
     /// materializing any subquery; ordinary scan/filter owns its evaluation.
@@ -3850,372 +4136,6 @@ impl<'a> Executor<'a> {
             | LogicalPlan::Limit { input, .. }
             | LogicalPlan::LockRows { input, .. } => Self::base_scan_rel(input),
             _ => None,
-        }
-    }
-
-    /// Does the subquery's own relation provide `table.name`? Decided by the
-    /// VISIBLE name first: a qualifier equal to the inner relation's visible
-    /// name (or its bare table key) is inner; a qualifier the OUTER schema
-    /// exposes as a visible name is outer, even when it is the inner table's
-    /// real name (`(SELECT .. FROM acct AS a WHERE a.grp = acct.grp) .. FROM
-    /// acct`). Only then today's lookup, which also accepts the real name of an
-    /// aliased inner column (single-level leniency, unscoped plans).
-    fn inner_provides(table: &Option<String>, name: &str, inner: Option<(&Schema, &str)>, outer: &Schema) -> bool {
-        let Some((schema, visible)) = inner else {
-            return false;
-        };
-        if let Some(q) = table.as_deref() {
-            let bare = visible.rsplit('.').next().unwrap_or(visible);
-            if q == visible || q == bare {
-                return schema.get_column_index(name).is_some()
-                    || schema.get_qualified_column_index(Some(q), name).is_some();
-            }
-            if outer
-                .columns
-                .iter()
-                .any(|c| c.name == name && c.source_table.as_deref() == Some(q))
-            {
-                return false;
-            }
-        }
-        schema.get_qualified_column_index(table.as_deref(), name).is_some()
-    }
-
-    /// A column ref is a FREE outer reference if the subquery's own base table does
-    /// not provide it but `outer` does.
-    fn col_is_free_outer(table: &Option<String>, name: &str, inner: Option<(&Schema, &str)>, outer: &Schema) -> bool {
-        !Self::inner_provides(table, name, inner, outer)
-            && outer.get_qualified_column_index(table.as_deref(), name).is_some()
-    }
-
-    fn expr_has_free_outer_ref(expr: &crate::sql::LogicalExpr, inner: Option<(&Schema, &str)>, outer: &Schema) -> bool {
-        use crate::sql::LogicalExpr as E;
-        match expr {
-            E::Column { table, name } => Self::col_is_free_outer(table, name, inner, outer),
-            E::BinaryExpr { left, right, .. } => {
-                Self::expr_has_free_outer_ref(left, inner, outer) || Self::expr_has_free_outer_ref(right, inner, outer)
-            }
-            E::UnaryExpr { expr, .. } | E::IsNull { expr, .. } | E::Cast { expr, .. } | E::InSet { expr, .. } => {
-                Self::expr_has_free_outer_ref(expr, inner, outer)
-            }
-            E::Between { expr, low, high, .. } => {
-                Self::expr_has_free_outer_ref(expr, inner, outer)
-                    || Self::expr_has_free_outer_ref(low, inner, outer)
-                    || Self::expr_has_free_outer_ref(high, inner, outer)
-            }
-            E::InList { expr, list, .. } => {
-                Self::expr_has_free_outer_ref(expr, inner, outer)
-                    || list.iter().any(|e| Self::expr_has_free_outer_ref(e, inner, outer))
-            }
-            E::ScalarFunction { args, .. } => args
-                .iter()
-                .any(|expr| Self::expr_has_free_outer_ref(expr, inner, outer)),
-            E::Case {
-                expr,
-                when_then,
-                else_result,
-            } => {
-                expr.as_ref()
-                    .is_some_and(|e| Self::expr_has_free_outer_ref(e, inner, outer))
-                    || when_then.iter().any(|(w, t)| {
-                        Self::expr_has_free_outer_ref(w, inner, outer) || Self::expr_has_free_outer_ref(t, inner, outer)
-                    })
-                    || else_result
-                        .as_ref()
-                        .is_some_and(|e| Self::expr_has_free_outer_ref(e, inner, outer))
-            }
-            // The left side of `x IN (SELECT …)` belongs to this level. The
-            // sub-plans themselves (a nested level naming the outer row) are
-            // judged by `plan_has_free_outer_ref`, which knows every name
-            // this level is visible by.
-            E::InSubquery { expr, .. } => Self::expr_has_free_outer_ref(expr, inner, outer),
-            _ => false,
-        }
-    }
-
-    /// v05.4 (nested levels): the index in `outer` of `table.name` when, seen
-    /// from a subquery nested inside a correlated one, it names the OUTER row:
-    /// it is qualified, no level in between (`shadow`, their visible names)
-    /// is visible by that name, and the outer schema exposes the qualifier as
-    /// a visible name. Strict on purpose: no real-name fallback, no bare
-    /// names; anything else is left for the nested level's own execution.
-    fn nested_outer_index(table: &Option<String>, name: &str, shadow: &[String], outer: &Schema) -> Option<usize> {
-        let q = table.as_deref()?;
-        if shadow
-            .iter()
-            .any(|visible| visible == q || visible.rsplit('.').next() == Some(q))
-        {
-            return None;
-        }
-        outer
-            .columns
-            .iter()
-            .position(|c| c.name == name && c.source_table.as_deref() == Some(q))
-    }
-
-    /// Every name a single-relation level is visible by, outermost first: the
-    /// alias of each derived table or expanded view on the way down (a
-    /// `Project` carrying `source_alias`) and the base scan's alias or table
-    /// name. `None` when the level is not a single relation. All of them
-    /// shadow the outer row: `v.id` inside `… FROM v` is that level's own
-    /// column even though the scan under the view is `acct`, and the view's
-    /// body names `acct` for itself.
-    fn level_visible_names(plan: &LogicalPlan) -> Option<Vec<String>> {
-        let mut names = Vec::new();
-        let mut at = plan;
-        loop {
-            match at {
-                LogicalPlan::Scan { alias, table_name, .. } | LogicalPlan::FilteredScan { alias, table_name, .. } => {
-                    names.push(alias.clone().unwrap_or_else(|| table_name.clone()));
-                    return Some(names);
-                }
-                LogicalPlan::Project {
-                    input, source_alias, ..
-                } => {
-                    if let Some(derived) = source_alias {
-                        names.push(derived.clone());
-                    }
-                    at = input.as_ref();
-                }
-                LogicalPlan::Filter { input, .. }
-                | LogicalPlan::Aggregate { input, .. }
-                | LogicalPlan::Sort { input, .. }
-                | LogicalPlan::Limit { input, .. }
-                | LogicalPlan::LockRows { input, .. } => at = input.as_ref(),
-                LogicalPlan::TableFunction {
-                    alias, function_name, ..
-                } => {
-                    names.push(alias.clone().unwrap_or_else(|| function_name.clone()));
-                    return Some(names);
-                }
-                _ => return None,
-            }
-        }
-    }
-
-    /// Does the nested subquery `plan` (any depth) name the outer row? Only a
-    /// single-relation level is entered: its visible names join `shadow`.
-    fn nested_plan_names_outer(plan: &LogicalPlan, shadow: &mut Vec<String>, outer: &Schema) -> bool {
-        let Some(names) = Self::level_visible_names(plan) else {
-            return false;
-        };
-        let depth = shadow.len();
-        shadow.extend(names);
-        let found = Self::nested_level_names_outer(plan, shadow, outer);
-        shadow.truncate(depth);
-        found
-    }
-
-    fn nested_level_names_outer(plan: &LogicalPlan, shadow: &mut Vec<String>, outer: &Schema) -> bool {
-        match plan {
-            LogicalPlan::FilteredScan { predicate: Some(p), .. } => Self::nested_expr_names_outer(p, shadow, outer),
-            LogicalPlan::Filter { input, predicate } => {
-                Self::nested_expr_names_outer(predicate, shadow, outer)
-                    || Self::nested_level_names_outer(input, shadow, outer)
-            }
-            LogicalPlan::Project { input, .. }
-            | LogicalPlan::Aggregate { input, .. }
-            | LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Limit { input, .. }
-            | LogicalPlan::LockRows { input, .. } => Self::nested_level_names_outer(input, shadow, outer),
-            LogicalPlan::TableFunction { args, .. } => {
-                args.iter().any(|a| Self::nested_expr_names_outer(a, shadow, outer))
-            }
-            _ => false,
-        }
-    }
-
-    fn nested_expr_names_outer(expr: &crate::sql::LogicalExpr, shadow: &mut Vec<String>, outer: &Schema) -> bool {
-        let mut hit = false;
-        {
-            let shadow: &[String] = shadow;
-            let _ = crate::sql::evaluator::map_column_refs(expr.clone(), &mut |table, name| {
-                if Self::nested_outer_index(&table, &name, shadow, outer).is_some() {
-                    hit = true;
-                }
-                crate::sql::LogicalExpr::Column { table, name }
-            });
-        }
-        if hit {
-            return true;
-        }
-        let mut nested = false;
-        walk_expr_subplans(expr, &mut |sub| {
-            if !nested {
-                nested = Self::nested_plan_names_outer(sub, shadow, outer);
-            }
-        });
-        nested
-    }
-
-    /// Bind, inside the nested subquery `plan`, the references that name the
-    /// outer row (see [`Self::nested_outer_index`]) to `row`'s values.
-    fn bind_nested_plan_mut(plan: &mut LogicalPlan, shadow: &mut Vec<String>, outer: &Schema, row: &Tuple) {
-        let Some(names) = Self::level_visible_names(plan) else {
-            return;
-        };
-        let depth = shadow.len();
-        shadow.extend(names);
-        Self::bind_nested_level_mut(plan, shadow, outer, row);
-        shadow.truncate(depth);
-    }
-
-    fn bind_nested_level_mut(plan: &mut LogicalPlan, shadow: &mut Vec<String>, outer: &Schema, row: &Tuple) {
-        match plan {
-            LogicalPlan::FilteredScan { predicate: Some(p), .. } => Self::bind_nested_expr_mut(p, shadow, outer, row),
-            LogicalPlan::Filter { input, predicate } => {
-                Self::bind_nested_expr_mut(predicate, shadow, outer, row);
-                Self::bind_nested_level_mut(input, shadow, outer, row);
-            }
-            LogicalPlan::Project { input, .. }
-            | LogicalPlan::Aggregate { input, .. }
-            | LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Limit { input, .. }
-            | LogicalPlan::LockRows { input, .. } => Self::bind_nested_level_mut(input, shadow, outer, row),
-            LogicalPlan::TableFunction { args, .. } => {
-                for a in args.iter_mut() {
-                    Self::bind_nested_expr_mut(a, shadow, outer, row);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn bind_nested_expr_mut(expr: &mut crate::sql::LogicalExpr, shadow: &mut Vec<String>, outer: &Schema, row: &Tuple) {
-        use crate::sql::LogicalExpr as E;
-        {
-            let shadow_names: &[String] = shadow;
-            let taken = std::mem::replace(expr, E::Literal(crate::Value::Null));
-            *expr = crate::sql::evaluator::map_column_refs(taken, &mut |table, name| match Self::nested_outer_index(
-                &table,
-                &name,
-                shadow_names,
-                outer,
-            )
-            .and_then(|idx| row.values.get(idx))
-            {
-                Some(value) => E::Literal(value.clone()),
-                None => E::Column { table, name },
-            });
-        }
-        Self::for_each_subplan_mut(expr, &mut |sub| Self::bind_nested_plan_mut(sub, shadow, outer, row));
-    }
-
-    /// Every sub-plan reachable through `expr`'s scalar children (the mutable
-    /// counterpart of `walk_expr_subplans` for the node set the binders walk).
-    fn for_each_subplan_mut(expr: &mut crate::sql::LogicalExpr, visit: &mut dyn FnMut(&mut LogicalPlan)) {
-        use crate::sql::LogicalExpr as E;
-        match expr {
-            E::ScalarSubquery { subquery } | E::Exists { subquery, .. } => visit(subquery),
-            E::InSubquery { expr, subquery, .. } => {
-                Self::for_each_subplan_mut(expr, visit);
-                visit(subquery);
-            }
-            E::BinaryExpr { left, right, .. } => {
-                Self::for_each_subplan_mut(left, visit);
-                Self::for_each_subplan_mut(right, visit);
-            }
-            E::UnaryExpr { expr, .. } | E::IsNull { expr, .. } | E::Cast { expr, .. } | E::InSet { expr, .. } => {
-                Self::for_each_subplan_mut(expr, visit)
-            }
-            E::Between { expr, low, high, .. } => {
-                Self::for_each_subplan_mut(expr, visit);
-                Self::for_each_subplan_mut(low, visit);
-                Self::for_each_subplan_mut(high, visit);
-            }
-            E::InList { expr, list, .. } => {
-                Self::for_each_subplan_mut(expr, visit);
-                for e in list {
-                    Self::for_each_subplan_mut(e, visit);
-                }
-            }
-            E::ScalarFunction { args, .. } => {
-                for e in args {
-                    Self::for_each_subplan_mut(e, visit);
-                }
-            }
-            E::Case {
-                expr,
-                when_then,
-                else_result,
-            } => {
-                if let Some(e) = expr {
-                    Self::for_each_subplan_mut(e, visit);
-                }
-                for (w, t) in when_then {
-                    Self::for_each_subplan_mut(w, visit);
-                    Self::for_each_subplan_mut(t, visit);
-                }
-                if let Some(e) = else_result {
-                    Self::for_each_subplan_mut(e, visit);
-                }
-            }
-            _ => {}
-        }
-    }
-
-    fn plan_has_free_outer_ref(plan: &LogicalPlan, outer: &Schema) -> bool {
-        match plan {
-            LogicalPlan::FilteredScan {
-                schema,
-                predicate: Some(p),
-                alias,
-                table_name,
-                ..
-            } => {
-                let visible = alias.as_deref().unwrap_or(table_name);
-                // A subquery nested in this one may name the outer row itself
-                // (`… WHERE EXISTS (SELECT 1 FROM acct AS b WHERE b.id >
-                // acct.id)` inside `(SELECT … FROM acct AS a …)` under `FROM
-                // acct`).
-                Self::expr_has_free_outer_ref(p, Some((schema, visible)), outer)
-                    || Self::nested_expr_names_outer(p, &mut vec![visible.to_string()], outer)
-            }
-            LogicalPlan::Filter { input, predicate } => {
-                let inner = Self::base_scan_rel(input);
-                Self::expr_has_free_outer_ref(predicate, inner.as_ref().map(|(s, v)| (&**s, v.as_str())), outer)
-                    || Self::level_visible_names(input)
-                        .is_some_and(|mut names| Self::nested_expr_names_outer(predicate, &mut names, outer))
-                    || Self::plan_has_free_outer_ref(input, outer)
-            }
-            // The subquery's select list may name the outer row too
-            // (`SELECT MAX(a.id) - acct.id FROM acct AS a …`). Only QUALIFIED
-            // references count there: a bare name may be an aggregate's output.
-            LogicalPlan::Project { input, exprs, .. } => {
-                Self::level_visible_names(input).is_some_and(|mut names| {
-                    exprs
-                        .iter()
-                        .any(|e| Self::nested_expr_names_outer(e, &mut names, outer))
-                }) || Self::plan_has_free_outer_ref(input, outer)
-            }
-            LogicalPlan::Aggregate {
-                input,
-                group_by,
-                aggr_exprs,
-                having,
-            } => {
-                let extra_hit = Self::level_visible_names(input).is_some_and(|mut names| {
-                    group_by
-                        .iter()
-                        .chain(aggr_exprs.iter())
-                        .chain(having.iter())
-                        .any(|e| match e {
-                            crate::sql::LogicalExpr::AggregateFunction { args, .. } => args
-                                .iter()
-                                .any(|arg| Self::nested_expr_names_outer(arg, &mut names, outer)),
-                            other => Self::nested_expr_names_outer(other, &mut names, outer),
-                        })
-                });
-                extra_hit || Self::plan_has_free_outer_ref(input, outer)
-            }
-            LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Limit { input, .. }
-            | LogicalPlan::LockRows { input, .. } => Self::plan_has_free_outer_ref(input, outer),
-            LogicalPlan::TableFunction { args, .. } => args.iter().any(|a| {
-                Self::expr_has_free_outer_ref(a, None, outer)
-                    || Self::nested_expr_names_outer(a, &mut Vec::new(), outer)
-            }),
-            _ => false,
         }
     }
 
@@ -4332,225 +4252,12 @@ impl<'a> Executor<'a> {
 
     /// True if `expr` contains a correlated subquery (vs the predicate's `outer` schema).
     fn expr_has_correlated_subquery(&self, expr: &crate::sql::LogicalExpr, outer: &Schema) -> bool {
-        use crate::sql::LogicalExpr as E;
-        match expr {
-            E::Exists { subquery, .. } | E::ScalarSubquery { subquery } | E::InSubquery { subquery, .. } => {
-                Self::plan_has_free_outer_ref(subquery, outer)
-            }
-            E::BinaryExpr { left, right, .. } => {
-                self.expr_has_correlated_subquery(left, outer) || self.expr_has_correlated_subquery(right, outer)
-            }
-            E::UnaryExpr { expr, .. } | E::IsNull { expr, .. } | E::Cast { expr, .. } | E::InSet { expr, .. } => {
-                self.expr_has_correlated_subquery(expr, outer)
-            }
-            E::Between { expr, low, high, .. } => {
-                self.expr_has_correlated_subquery(expr, outer)
-                    || self.expr_has_correlated_subquery(low, outer)
-                    || self.expr_has_correlated_subquery(high, outer)
-            }
-            E::InList { expr, list, .. } => {
-                self.expr_has_correlated_subquery(expr, outer)
-                    || list.iter().any(|e| self.expr_has_correlated_subquery(e, outer))
-            }
-            E::ScalarFunction { args, .. } => args.iter().any(|expr| self.expr_has_correlated_subquery(expr, outer)),
-            E::Case {
-                expr,
-                when_then,
-                else_result,
-            } => {
-                expr.as_ref()
-                    .is_some_and(|e| self.expr_has_correlated_subquery(e, outer))
-                    || when_then.iter().any(|(w, t)| {
-                        self.expr_has_correlated_subquery(w, outer) || self.expr_has_correlated_subquery(t, outer)
-                    })
-                    || else_result
-                        .as_ref()
-                        .is_some_and(|e| self.expr_has_correlated_subquery(e, outer))
-            }
-            _ => false,
-        }
-    }
-
-    /// Bind a subquery's FREE outer column refs to the outer row's values (in place).
-    fn bind_expr_to_outer(
-        expr: &mut crate::sql::LogicalExpr,
-        inner: Option<(&Schema, &str)>,
-        outer: &Schema,
-        row: &Tuple,
-    ) {
-        use crate::sql::LogicalExpr as E;
-        match expr {
-            E::Column { table, name } => {
-                if Self::inner_provides(table, name, inner, outer) {
-                    return; // inner column — leave for the subquery to resolve
-                }
-                if let Some(idx) = outer.get_qualified_column_index(table.as_deref(), name) {
-                    if let Some(v) = row.values.get(idx) {
-                        *expr = E::Literal(v.clone());
-                    }
-                }
-            }
-            E::BinaryExpr { left, right, .. } => {
-                Self::bind_expr_to_outer(left, inner, outer, row);
-                Self::bind_expr_to_outer(right, inner, outer, row);
-            }
-            E::UnaryExpr { expr, .. } | E::IsNull { expr, .. } | E::Cast { expr, .. } | E::InSet { expr, .. } => {
-                Self::bind_expr_to_outer(expr, inner, outer, row)
-            }
-            E::Between { expr, low, high, .. } => {
-                Self::bind_expr_to_outer(expr, inner, outer, row);
-                Self::bind_expr_to_outer(low, inner, outer, row);
-                Self::bind_expr_to_outer(high, inner, outer, row);
-            }
-            E::InList { expr, list, .. } => {
-                Self::bind_expr_to_outer(expr, inner, outer, row);
-                for e in list {
-                    Self::bind_expr_to_outer(e, inner, outer, row);
-                }
-            }
-            E::ScalarFunction { args, .. } => {
-                for expr in args {
-                    Self::bind_expr_to_outer(expr, inner, outer, row);
-                }
-            }
-            E::Case {
-                expr,
-                when_then,
-                else_result,
-            } => {
-                if let Some(e) = expr {
-                    Self::bind_expr_to_outer(e, inner, outer, row);
-                }
-                for (w, t) in when_then {
-                    Self::bind_expr_to_outer(w, inner, outer, row);
-                    Self::bind_expr_to_outer(t, inner, outer, row);
-                }
-                if let Some(e) = else_result {
-                    Self::bind_expr_to_outer(e, inner, outer, row);
-                }
-            }
-            // The left side of `x IN (SELECT …)` belongs to this level; the
-            // sub-plans are bound by `bind_plan_mut` (nested levels).
-            E::InSubquery { expr, .. } => Self::bind_expr_to_outer(expr, inner, outer, row),
-            _ => {}
-        }
-    }
-
-    /// Return a clone of `plan` with its predicates' free outer column refs bound to
-    /// the outer row (so a correlated subquery executes for that specific row).
-    fn bind_plan_to_outer(plan: &LogicalPlan, outer: &Schema, row: &Tuple) -> LogicalPlan {
-        let mut p = plan.clone();
-        Self::bind_plan_mut(&mut p, outer, row);
-        p
-    }
-
-    fn bind_plan_mut(plan: &mut LogicalPlan, outer: &Schema, row: &Tuple) {
-        match plan {
-            LogicalPlan::FilteredScan {
-                schema,
-                predicate,
-                alias,
-                table_name,
-                ..
-            } => {
-                let inner = schema.clone();
-                let visible = alias.clone().unwrap_or_else(|| table_name.clone());
-                if let Some(p) = predicate {
-                    Self::bind_expr_to_outer(p, Some((&inner, &visible)), outer, row);
-                    // Nested levels that name the outer row (see
-                    // `plan_has_free_outer_ref`).
-                    Self::bind_nested_expr_mut(p, &mut vec![visible], outer, row);
-                }
-            }
-            LogicalPlan::Filter { input, predicate } => {
-                let inner = Self::base_scan_rel(input);
-                Self::bind_expr_to_outer(predicate, inner.as_ref().map(|(s, v)| (&**s, v.as_str())), outer, row);
-                if let Some(mut names) = Self::level_visible_names(input) {
-                    Self::bind_nested_expr_mut(predicate, &mut names, outer, row);
-                }
-                Self::bind_plan_mut(input, outer, row);
-            }
-            // Qualified and outer-only references in the select list (see
-            // `plan_has_free_outer_ref`), plus LATERAL derived projections.
-            LogicalPlan::Project { input, exprs, .. } => {
-                let inner_schema = input.schema();
-                for e in exprs.iter_mut() {
-                    Self::bind_expr_to_outer(e, Some((&inner_schema, "")), outer, row);
-                }
-                if let Some(mut names) = Self::level_visible_names(input) {
-                    for e in exprs.iter_mut() {
-                        Self::bind_nested_expr_mut(e, &mut names, outer, row);
-                    }
-                }
-                Self::bind_plan_mut(input, outer, row);
-            }
-            LogicalPlan::TableFunction { args, .. } => {
-                let mut empty_names = Vec::new();
-                for arg in args.iter_mut() {
-                    Self::bind_expr_to_outer(arg, None, outer, row);
-                    Self::bind_nested_expr_mut(arg, &mut empty_names, outer, row);
-                }
-            }
-            LogicalPlan::Join { left, right, on, .. } => {
-                if let Some(on_expr) = on {
-                    let combined_cols: Vec<crate::Column> = left
-                        .schema()
-                        .columns
-                        .iter()
-                        .chain(right.schema().columns.iter())
-                        .cloned()
-                        .collect();
-                    let inner_schema = Schema { columns: combined_cols };
-                    Self::bind_expr_to_outer(on_expr, Some((&inner_schema, "")), outer, row);
-                }
-                Self::bind_plan_mut(left, outer, row);
-                Self::bind_plan_mut(right, outer, row);
-            }
-            LogicalPlan::Union { left, right, .. }
-            | LogicalPlan::Intersect { left, right, .. }
-            | LogicalPlan::Except { left, right, .. } => {
-                Self::bind_plan_mut(left, outer, row);
-                Self::bind_plan_mut(right, outer, row);
-            }
-            LogicalPlan::With { ctes, query, .. } => {
-                for (_, cte, _) in ctes.iter_mut() {
-                    Self::bind_plan_mut(cte, outer, row);
-                }
-                Self::bind_plan_mut(query, outer, row);
-            }
-            LogicalPlan::Aggregate {
-                input,
-                group_by,
-                aggr_exprs,
-                having,
-            } => {
-                if let Some(mut names) = Self::level_visible_names(input) {
-                    for e in group_by
-                        .iter_mut()
-                        .chain(aggr_exprs.iter_mut())
-                        .chain(having.iter_mut())
-                    {
-                        if let crate::sql::LogicalExpr::AggregateFunction { args, .. } = e {
-                            for arg in args.iter_mut() {
-                                Self::bind_nested_expr_mut(arg, &mut names, outer, row);
-                            }
-                        } else {
-                            Self::bind_nested_expr_mut(e, &mut names, outer, row);
-                        }
-                    }
-                }
-                Self::bind_plan_mut(input, outer, row);
-            }
-            LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Limit { input, .. }
-            | LogicalPlan::LockRows { input, .. } => Self::bind_plan_mut(input, outer, row),
-            _ => {}
-        }
+        outer_refs::has_correlated_subquery(expr, outer_refs::Outer::row_of(outer))
     }
 
     /// Execute the right-hand plan of a `LATERAL` join for one outer `row`.
     pub(super) fn execute_lateral_right(&self, right: &LogicalPlan, outer: &Schema, row: &Tuple) -> Result<Vec<Tuple>> {
-        let bound = Self::bind_plan_to_outer(right, outer, row);
+        let bound = outer_refs::bound_to_row(right, outer_refs::Outer::row_of(outer), row);
         let mut ex = if let Some(s) = self.storage {
             Executor::with_storage(s)
         } else {
@@ -4559,6 +4266,9 @@ impl<'a> Executor<'a> {
         .with_parameters(self.parameters.clone());
         ex.cte_context = self.cte_context.clone();
         ex.transaction = self.transaction;
+        ex.snapshot_of.clone_from(&self.snapshot_of);
+        ex.own_snapshot = self.own_snapshot;
+        ex.may_run_again = self.may_run_again;
         ex.timeout_ctx = self.timeout_ctx.clone();
         ex.execute(&bound)
     }
@@ -4575,7 +4285,7 @@ impl<'a> Executor<'a> {
     ) -> Result<crate::sql::LogicalExpr> {
         use crate::sql::LogicalExpr as E;
         let run = |plan: &LogicalPlan| -> Result<Vec<Tuple>> {
-            let bound = Self::bind_plan_to_outer(plan, outer, row);
+            let bound = outer_refs::bound_to_row(plan, outer_refs::Outer::row_of(outer), row);
             let mut ex = if let Some(s) = self.storage {
                 Executor::with_storage(s)
             } else {
@@ -4588,6 +4298,9 @@ impl<'a> Executor<'a> {
             // Dependent reads belong to the same transaction/snapshot and use
             // the statement's remaining deadline, not a fresh timeout budget.
             ex.transaction = self.transaction;
+            ex.snapshot_of.clone_from(&self.snapshot_of);
+            ex.own_snapshot = self.own_snapshot;
+            ex.may_run_again = self.may_run_again;
             ex.timeout_ctx = self.timeout_ctx.clone();
             ex.execute(&bound)
         };
@@ -6176,7 +5889,8 @@ impl<'a> Executor<'a> {
         distinct: bool,
         distinct_on: &Option<Vec<crate::sql::LogicalExpr>>,
     ) -> Result<Option<Box<dyn PhysicalOperator>>> {
-        if distinct || distinct_on.is_some() || exprs.is_empty() {
+        // The scan of a statement that reads a snapshot is a part of its own.
+        if distinct || distinct_on.is_some() || exprs.is_empty() || self.snapshot_of.is_some() {
             return Ok(None);
         }
         let LogicalPlan::Filter {
@@ -6562,7 +6276,15 @@ impl<'a> Executor<'a> {
         if let Some(operator) = self.current_partition_operator(plan)? {
             return Ok(operator);
         }
-        let operator = self.plan_to_operator_inner(plan)?;
+        let joins_in_pieces = self.joins_in_pieces;
+        if self.snapshot_of.is_some() {
+            if let Some(operator) = self.part_operator(plan)? {
+                return Ok(operator);
+            }
+        }
+        let operator = self.plan_to_operator_inner(plan);
+        self.joins_in_pieces = joins_in_pieces;
+        let operator = operator?;
         match plan {
             LogicalPlan::Project {
                 source_alias: Some(alias),
@@ -6923,6 +6645,10 @@ impl<'a> Executor<'a> {
                         Some((offset, limit)),
                     );
                 }
+                // A partitioned table is read partition by partition.
+                if let Some(rows) = self.try_partitioned_limit(input, limit, offset)? {
+                    return Ok(rows);
+                }
                 let limit = &limit;
                 let offset = &offset;
                 // LIMIT pushdown: detect Scan or Project(Scan) with no filter/sort
@@ -6967,6 +6693,7 @@ impl<'a> Executor<'a> {
                         // `SELECT … LIMIT n` there takes the generic path below. It
                         // used to answer with main's rows.
                         if !correlated_project
+                            && self.snapshot_of.is_none()
                             && self.get_cte(table_name).is_none()
                             && !storage.is_branch_active()
                             && !Self::is_registry_backed_system_view(table_name)
@@ -8583,6 +8310,9 @@ impl<'a> Executor<'a> {
     ///   nominally ReadCommitted but never refresh per statement, so their
     ///   de-facto snapshot reads must not be widened to current storage.
     ///
+    /// A statement that rows move under reads its snapshot all the same
+    /// (`Self::run_over_moving_rows`).
+    ///
     /// The other fresh case is **one autocommit statement's own transaction**
     /// (`StorageEngine::begin_autocommit_transaction`, `is_statement_scoped`):
     /// it took its snapshot when the statement began and ends with it, so it is
@@ -8596,6 +8326,7 @@ impl<'a> Executor<'a> {
     fn txn_snapshot_is_statement_fresh(txn: &crate::storage::Transaction) -> bool {
         txn.isolation_level() == crate::session::IsolationLevel::ReadCommitted
             && (txn.session_id().is_some() || txn.is_statement_scoped())
+            && !txn.reads_its_snapshot()
     }
 
     /// R2.3 coarse fast-path gate, for sites that haven't resolved the target
@@ -9075,7 +8806,7 @@ fn collect_expr_qualifiers(expr: &crate::sql::LogicalExpr, qualifiers: &mut Vec<
 
 /// Apply `visit` to every directly nested expression of `expr`. The one place
 /// the `LogicalExpr` shape is walked for [`scalar_subquery_is_correlated`].
-fn walk_expr_children(expr: &crate::sql::LogicalExpr, visit: &mut dyn FnMut(&crate::sql::LogicalExpr)) {
+pub(crate) fn walk_expr_children(expr: &crate::sql::LogicalExpr, visit: &mut dyn FnMut(&crate::sql::LogicalExpr)) {
     use crate::sql::LogicalExpr;
     match expr {
         LogicalExpr::BinaryExpr { left, right, .. } => {

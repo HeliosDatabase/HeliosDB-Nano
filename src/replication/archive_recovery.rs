@@ -673,6 +673,8 @@ mod tests {
         let mut config = Config::default();
         config.storage.path = Some(path.to_path_buf());
         config.storage.memory_only = false;
+        // Only the tests' own writes count: no key of the version collector between them.
+        config.storage.version_gc_interval_secs = Some(0);
         config
     }
 

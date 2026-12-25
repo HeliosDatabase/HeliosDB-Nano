@@ -63,12 +63,17 @@ pub fn probe_rows_at_snapshot(
         return Ok(None);
     }
 
+    let view = txn.store_view();
     let mut base_tuples = Vec::with_capacity(candidate_ids.len());
     for row_id in candidate_ids {
         if txn.is_row_masked_by_ddl(table_name, row_id) {
             continue;
         }
-        if let Some(tuple) = engine.read_row_version(table_name, row_id, snapshot_ts)? {
+        let row = match view.as_deref() {
+            Some(view) => engine.read_row_in_view(table_name, row_id, view)?,
+            None => engine.read_row_version(table_name, row_id, snapshot_ts)?,
+        };
+        if let Some(tuple) = row {
             base_tuples.push(tuple);
         }
     }

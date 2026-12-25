@@ -135,20 +135,60 @@ fn update_set() {
     }
 }
 
+/// PostgreSQL answers accounts 1 to 5 (`other` has a row for groups 1 and 2).
+/// Nano does not run a subquery in ON for each pair of rows, and must say so:
+/// run once, it compares with the largest group of the whole table and the join
+/// answers no rows.
 #[test]
 fn join_on_is_refused_0a000() {
     let db = db();
-    let err = db
-        .query(
-            "SELECT acct.id FROM acct JOIN other ON other.id = acct.grp \
-             AND other.grp = (SELECT MAX(a.grp) FROM acct AS a WHERE a.grp = acct.grp)",
-            &[],
-        )
-        .unwrap_err();
-    assert!(
-        err.to_string().contains("0A000") || err.to_string().contains("not supported"),
-        "{err}"
+    let refused = |subquery: &str| {
+        let sql = format!("SELECT acct.id FROM acct JOIN other ON other.id = acct.grp AND other.grp = ({subquery})");
+        for result in [db.query(&sql, &[]), db.query_params(&sql, &[])] {
+            let err = result.expect_err(&sql).to_string();
+            assert!(
+                err.contains("correlated subquery in JOIN ... ON is not supported"),
+                "{sql}: {err}"
+            );
+        }
+    };
+    refused("SELECT MAX(a.grp) FROM acct AS a WHERE a.grp = acct.grp");
+    // Another table inside: this one failed, and read as NULL.
+    db.execute("CREATE TABLE third (k INT, x INT)").unwrap();
+    db.execute("INSERT INTO third VALUES (1,1),(2,2),(3,9)").unwrap();
+    refused("SELECT MAX(t.x) FROM third AS t WHERE t.k = acct.grp");
+}
+
+/// The same condition in WHERE runs for each joined row. Outside the subquery it
+/// names `other` alone, and is not to be tested on `other` before the join.
+#[test]
+fn where_over_a_join_reads_the_other_side() {
+    let db = db();
+    let got = query_both(
+        &db,
+        "SELECT acct.id FROM acct JOIN other ON other.id = acct.grp \
+         WHERE other.grp = (SELECT MAX(a.grp) FROM acct AS a WHERE a.grp = acct.grp AND a.n = $1)",
     );
+    assert_eq!(got, vec![vec![1], vec![2], vec![3], vec![4], vec![5]]);
+    // Not every pair: 2, 5 and 6 are the last of their group, 6 has no `other`.
+    let got = query_both(
+        &db,
+        "SELECT other.id, acct.id FROM other JOIN acct ON other.id = acct.grp \
+         WHERE acct.id = (SELECT MAX(a.id) FROM acct AS a WHERE a.grp = other.grp AND a.n = $1)",
+    );
+    assert_eq!(got, vec![vec![1, 2], vec![2, 5]]);
+}
+
+/// A subquery that reads only the side its condition is on still goes there.
+#[test]
+fn join_on_with_a_subquery_over_its_own_side() {
+    let db = db();
+    let got = query_both(
+        &db,
+        "SELECT acct.id FROM other JOIN acct ON other.id = acct.grp \
+         AND acct.id = (SELECT MAX(a.id) FROM acct AS a WHERE a.grp = acct.grp AND a.n = $1)",
+    );
+    assert_eq!(got, vec![vec![2], vec![5]]);
 }
 
 #[test]

@@ -61,13 +61,15 @@ use crate::sql::collation::CollationSpec;
 use crate::sql::logical_plan::LogicalExpr;
 use crate::sql::partition::{
     parse_bound, route_with, PartitionAutoSpec, PartitionBound, PartitionHashMode, PartitionKey,
-    PartitionLifecyclePolicy, PartitionStrategy, PartitionTierState,
+    PartitionLifecyclePolicy, PartitionStrategy, PartitionTierState, ReferencePartitionSpec, VectorPartitionSpec,
 };
+use crate::storage::partition_vector::VectorCentroidTable;
 use crate::{DataType, Error, Result};
 
 const RECORD_VERSION_V1: u8 = 1;
 const RECORD_VERSION_V2: u8 = 2;
 const RECORD_VERSION_V3: u8 = 3;
+const RECORD_VERSION_V4: u8 = 4;
 
 /// Legacy V1 on-disk partition key (preserved for backward decoding).
 #[derive(Debug, Clone, Deserialize)]
@@ -91,6 +93,15 @@ struct PartitionKeyRecordV2 {
     hash_mode: PartitionHashMode,
 }
 
+/// Legacy V3 on-disk key record (decodes with vector/reference specs = `None`).
+#[derive(Debug, Clone, Deserialize)]
+struct PartitionKeyRecordV3 {
+    key: PartitionKey,
+    unrouted_rows: bool,
+    hash_mode: PartitionHashMode,
+    auto_spec: Option<PartitionAutoSpec>,
+}
+
 /// The durable description of a partitioned table.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct PartitionKeyRecord {
@@ -105,6 +116,15 @@ pub struct PartitionKeyRecord {
     /// Automatic partition materialization rule (`AUTO LIST` / `INTERVAL`).
     #[serde(default)]
     pub auto_spec: Option<PartitionAutoSpec>,
+    /// `PARTITION BY VECTOR` spec (Wave P7 Gap P).
+    #[serde(default)]
+    pub vector_spec: Option<VectorPartitionSpec>,
+    /// `SUBPARTITION BY VECTOR` spec propagated to each created child (Wave P7 Gap P).
+    #[serde(default)]
+    pub vector_subpartition: Option<VectorPartitionSpec>,
+    /// Resolved `PARTITION BY REFERENCE` spec (Wave P7 Gap Q).
+    #[serde(default)]
+    pub reference_spec: Option<ReferencePartitionSpec>,
 }
 
 /// One partition of a partitioned table.
@@ -145,9 +165,95 @@ pub struct PartitionedTable {
     pub partitions: Vec<Partition>,
     /// Automatic partition creation rule (`AUTO LIST` / `INTERVAL`), if configured.
     pub auto_spec: Option<PartitionAutoSpec>,
+    /// `PARTITION BY VECTOR` spec, if configured.
+    pub vector_spec: Option<VectorPartitionSpec>,
+    /// `SUBPARTITION BY VECTOR` spec propagated to children, if configured.
+    pub vector_subpartition: Option<VectorPartitionSpec>,
+    /// Resolved `PARTITION BY REFERENCE` spec, if configured.
+    pub reference_spec: Option<ReferencePartitionSpec>,
+    /// With `vector_spec`: which cluster a vector belongs to, over the clusters
+    /// that have a partition.
+    pub centroids: Option<Arc<VectorCentroidTable>>,
+    /// A `PARTITION BY REFERENCE` table takes its placement from this one.
+    pub referenced: bool,
+    /// One does or did, and so this table may have a unique key without its partition
+    /// key: the columns that table references. It stays a key until it is dropped.
+    pub has_reference_key: bool,
 }
 
 impl PartitionedTable {
+    /// The columns that decide a row's partition when a unique key of the table need not
+    /// contain them: its partitions then share the key. `None` for a table whose
+    /// partition key every unique key contains, as in PostgreSQL.
+    pub fn placed_by(&self) -> Option<&[String]> {
+        match (&self.vector_spec, &self.reference_spec) {
+            (Some(spec), _) => Some(std::slice::from_ref(&spec.column)),
+            (None, Some(spec)) => Some(&spec.fk_columns),
+            (None, None) if self.has_reference_key => Some(&self.key.columns),
+            (None, None) => None,
+        }
+    }
+
+    /// Can two partitions hold rows with the same unique key over `columns`, so that
+    /// each of them has to be asked for it?
+    pub fn shares_key(&self, columns: &[String]) -> bool {
+        self.placed_by().is_some_and(|placed_by| {
+            !self.is_all_plain_cols
+                || !placed_by
+                    .iter()
+                    .all(|c| columns.iter().any(|key| key.eq_ignore_ascii_case(c)))
+        })
+    }
+
+    /// Is a unique key over `columns` one that only a table `PARTITION BY REFERENCE` can
+    /// have given this RANGE, LIST or HASH table?
+    pub fn key_came_with_a_reference(&self, columns: &[String]) -> bool {
+        self.vector_spec.is_none() && self.reference_spec.is_none() && self.shares_key(columns)
+    }
+
+    /// Where among the partitions of this table, one `PARTITION BY REFERENCE`, the mirror
+    /// of the partition `leaf` is.
+    pub fn mirror_of(&self, leaf: &str) -> Option<usize> {
+        self.partitions.iter().position(
+            |p| matches!(&p.bound, PartitionBound::Reference { parent_partition } if parent_partition == leaf),
+        )
+    }
+
+    /// The partition that holds the cluster `cluster`.
+    pub fn cluster_partition(&self, cluster: u32) -> Option<&Partition> {
+        self.partitions
+            .iter()
+            .find(|p| matches!(p.bound, PartitionBound::VectorCluster { cluster_id } if cluster_id == cluster))
+    }
+
+    /// The ids of the clusters that have a partition, ascending.
+    pub fn cluster_ids(&self) -> Vec<u32> {
+        let mut ids: Vec<u32> = self
+            .partitions
+            .iter()
+            .filter_map(|p| match p.bound {
+                PartitionBound::VectorCluster { cluster_id } => Some(cluster_id),
+                _ => None,
+            })
+            .collect();
+        ids.sort_unstable();
+        ids
+    }
+
+    /// The partition that a row with `vector` in the clustered column belongs to.
+    /// The lowest cluster takes the rows whose vector says nothing: NULL, or any
+    /// while the table is not trained.
+    pub fn partition_of_vector(&self, vector: Option<&[f32]>) -> Option<&Partition> {
+        let trained = match (&self.vector_spec, &self.centroids, vector) {
+            (Some(spec), Some(centroids), Some(vector)) => centroids.route(spec.metric, vector),
+            _ => None,
+        };
+        match trained {
+            Some(cluster) => self.cluster_partition(cluster),
+            None => self.cluster_partition(*self.cluster_ids().first()?),
+        }
+    }
+
     /// The partition named `name`.
     pub fn partition(&self, name: &str) -> Option<&Partition> {
         self.partitions.iter().find(|p| p.name == name)
@@ -211,6 +317,14 @@ fn tier_key(child: &str) -> Vec<u8> {
     format!("meta:parttier:{child}").into_bytes()
 }
 
+fn centroids_key(parent: &str) -> Vec<u8> {
+    format!("meta:partcentroids:{parent}").into_bytes()
+}
+
+fn ref_children_key(parent: &str) -> Vec<u8> {
+    format!("meta:partref:{parent}").into_bytes()
+}
+
 fn branch_partkey_key(level: u64, parent: &str) -> Vec<u8> {
     format!("bmeta:{level}:partkey:{parent}").into_bytes()
 }
@@ -232,7 +346,7 @@ fn branch_partbase_key(level: u64, parent: &str) -> Vec<u8> {
 }
 
 fn encode_opt_key_record(record: Option<&PartitionKeyRecord>) -> Result<Vec<u8>> {
-    let mut out = vec![RECORD_VERSION_V3];
+    let mut out = vec![RECORD_VERSION_V4];
     out.extend(bincode::serialize(&record).map_err(|e| Error::storage(format!("branch partition key record: {e}")))?);
     Ok(out)
 }
@@ -250,11 +364,30 @@ fn decode_opt_key_record(bytes: &[u8], table: &str) -> Result<Option<PartitionKe
                 unrouted_rows: r.unrouted_rows,
                 hash_mode: r.hash_mode,
                 auto_spec: None,
+                vector_spec: None,
+                vector_subpartition: None,
+                reference_spec: None,
             }))
         }
-        Some((&RECORD_VERSION_V3, body)) => bincode::deserialize(body).map_err(|e| {
+        Some((&RECORD_VERSION_V3, body)) => {
+            let v3: Option<PartitionKeyRecordV3> = bincode::deserialize(body).map_err(|e| {
+                Error::storage(format!(
+                    "branch partition key v3 record of \"{table}\" does not decode: {e}"
+                ))
+            })?;
+            Ok(v3.map(|r| PartitionKeyRecord {
+                key: r.key,
+                unrouted_rows: r.unrouted_rows,
+                hash_mode: r.hash_mode,
+                auto_spec: r.auto_spec,
+                vector_spec: None,
+                vector_subpartition: None,
+                reference_spec: None,
+            }))
+        }
+        Some((&RECORD_VERSION_V4, body)) => bincode::deserialize(body).map_err(|e| {
             Error::storage(format!(
-                "branch partition key v3 record of \"{table}\" does not decode: {e}"
+                "branch partition key v4 record of \"{table}\" does not decode: {e}"
             ))
         }),
         Some((version, _)) => Err(Error::storage(format!(
@@ -295,7 +428,7 @@ fn encode<T: Serialize>(value: &T, what: &str) -> Result<Vec<u8>> {
 }
 
 fn encode_key_record(record: &PartitionKeyRecord) -> Result<Vec<u8>> {
-    let mut out = vec![RECORD_VERSION_V3];
+    let mut out = vec![RECORD_VERSION_V4];
     out.extend(bincode::serialize(record).map_err(|e| Error::storage(format!("partition key record: {e}")))?);
     Ok(out)
 }
@@ -327,6 +460,9 @@ fn decode_key_record(bytes: &[u8], table: &str) -> Result<PartitionKeyRecord> {
                 unrouted_rows: v1.unrouted_rows,
                 hash_mode: PartitionHashMode::HeliosV1,
                 auto_spec: None,
+                vector_spec: None,
+                vector_subpartition: None,
+                reference_spec: None,
             })
         }
         Some((&RECORD_VERSION_V2, body)) => {
@@ -337,10 +473,26 @@ fn decode_key_record(bytes: &[u8], table: &str) -> Result<PartitionKeyRecord> {
                 unrouted_rows: v2.unrouted_rows,
                 hash_mode: v2.hash_mode,
                 auto_spec: None,
+                vector_spec: None,
+                vector_subpartition: None,
+                reference_spec: None,
             })
         }
-        Some((&RECORD_VERSION_V3, body)) => bincode::deserialize(body)
-            .map_err(|e| Error::storage(format!("partition key v3 record of \"{table}\" does not decode: {e}"))),
+        Some((&RECORD_VERSION_V3, body)) => {
+            let v3: PartitionKeyRecordV3 = bincode::deserialize(body)
+                .map_err(|e| Error::storage(format!("partition key v3 record of \"{table}\" does not decode: {e}")))?;
+            Ok(PartitionKeyRecord {
+                key: v3.key,
+                unrouted_rows: v3.unrouted_rows,
+                hash_mode: v3.hash_mode,
+                auto_spec: v3.auto_spec,
+                vector_spec: None,
+                vector_subpartition: None,
+                reference_spec: None,
+            })
+        }
+        Some((&RECORD_VERSION_V4, body)) => bincode::deserialize(body)
+            .map_err(|e| Error::storage(format!("partition key v4 record of \"{table}\" does not decode: {e}"))),
         Some((version, _)) => Err(Error::storage(format!(
             "partition key record of \"{table}\" has version {version}, which this build does not read"
         ))),
@@ -462,10 +614,17 @@ fn table_chain_floor(engine: &StorageEngine, chain: &[u64], table: &str) -> Resu
     }
 }
 
+/// Can this session see a partitioned table? One atomic load once there is one. The
+/// transaction that creates the first sees it before
+/// [`StorageEngine::has_partitions`] says so.
+pub(crate) fn can_see_any(engine: &StorageEngine) -> bool {
+    engine.has_partitions() || super::ddl_journal::current().is_some()
+}
+
 /// The partitioned table stored under `name`, or `None` when `name` is not a
 /// partitioned table.
 pub fn partitioned_table(engine: &StorageEngine, name: &str) -> Result<Option<Arc<PartitionedTable>>> {
-    if !engine.has_partitions() && crate::storage::ddl_journal::current().is_none() {
+    if !can_see_any(engine) {
         return Ok(None);
     }
     if let Some(hit) = cached(engine, name, |c| &c.tables, |c| &c.branch_tables) {
@@ -508,7 +667,7 @@ pub fn partitioned_table_for_chain(
 
 /// The partitioned table `child` is a partition of (with a bound), or `None`.
 pub fn parent_of(engine: &StorageEngine, child: &str) -> Result<Option<String>> {
-    if !engine.has_partitions() && crate::storage::ddl_journal::current().is_none() {
+    if !can_see_any(engine) {
         return Ok(None);
     }
     if let Some(hit) = cached(engine, child, |c| &c.parents, |c| &c.branch_parents) {
@@ -525,6 +684,18 @@ pub fn parent_of(engine: &StorageEngine, child: &str) -> Result<Option<String>> 
         |c| &mut c.branch_parents,
     );
     Ok(loaded)
+}
+
+/// The tables `name` is a partition of, the nearest first.
+pub fn tables_above(engine: &StorageEngine, name: &str) -> Result<Vec<String>> {
+    let mut above: Vec<String> = Vec::new();
+    while let Some(parent) = parent_of(engine, above.last().map_or(name, String::as_str))? {
+        if above.len() >= 64 {
+            break;
+        }
+        above.push(parent);
+    }
+    Ok(above)
 }
 
 fn load_parent(engine: &StorageEngine, child: &str) -> Result<Option<String>> {
@@ -586,7 +757,7 @@ pub fn parent_of_for_chain(engine: &StorageEngine, chain: &[u64], child: &str) -
 
 /// The key record of `name`, read from the store (branch-aware when a branch session is active).
 pub fn key_record(engine: &StorageEngine, name: &str) -> Result<Option<PartitionKeyRecord>> {
-    if !engine.has_partitions() && crate::storage::ddl_journal::current().is_none() {
+    if !can_see_any(engine) {
         return Ok(None);
     }
     if let Some(chain) = engine.session_branch_chain() {
@@ -676,7 +847,7 @@ fn child_list(engine: &StorageEngine, parent: &str) -> Result<Vec<String>> {
 
 /// Active child list of `parent` for the current session (main or active branch).
 pub fn child_list_active(engine: &StorageEngine, parent: &str) -> Result<Vec<String>> {
-    if !engine.has_partitions() && crate::storage::ddl_journal::current().is_none() {
+    if !can_see_any(engine) {
         return Ok(Vec::new());
     }
     child_list(engine, parent)
@@ -792,45 +963,51 @@ fn assemble_partitioned_table(
     let mut key_indices = Vec::with_capacity(elems.len());
     let mut key_exprs = Vec::with_capacity(elems.len());
     let mut key_collations = Vec::with_capacity(elems.len());
-    for elem in &elems {
-        let coll = if elem.is_pattern_binary_opclass() {
-            Some(CollationSpec::default())
-        } else if let Some(coll_name) = &elem.collation {
-            Some(crate::sql::collation::resolve_collation_spec(coll_name)?)
-        } else {
-            None
-        };
-        key_collations.push(coll);
-        if let Some(column) = &elem.column {
-            let (index, col) = schema
-                .columns
-                .iter()
-                .enumerate()
-                .find(|(_, c)| c.name.eq_ignore_ascii_case(column))
-                .ok_or_else(|| {
+    if record.key.strategy != PartitionStrategy::Reference {
+        for elem in &elems {
+            let coll = if elem.is_pattern_binary_opclass() {
+                Some(CollationSpec::default())
+            } else if let Some(coll_name) = &elem.collation {
+                Some(crate::sql::collation::resolve_collation_spec(coll_name)?)
+            } else {
+                None
+            };
+            key_collations.push(coll);
+            if let Some(column) = &elem.column {
+                let (index, col) = schema
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .find(|(_, c)| c.name.eq_ignore_ascii_case(column))
+                    .ok_or_else(|| {
+                        Error::storage(format!(
+                            "partition key column \"{column}\" of \"{name}\" is not a column of the table"
+                        ))
+                    })?;
+                if record.key.strategy == PartitionStrategy::Vector && !matches!(col.data_type, DataType::Vector(_)) {
+                    return Err(Error::sql_state(
+                        "42P17",
+                        format!("PARTITION BY VECTOR column \"{column}\" of \"{name}\" must have type VECTOR"),
+                    ));
+                }
+                key_types.push(col.data_type.clone());
+                key_indices.push(Some(index));
+                key_exprs.push(None);
+            } else {
+                let json = elem.expr_json.as_deref().ok_or_else(|| {
                     Error::storage(format!(
-                        "partition key column \"{column}\" of \"{name}\" is not a column of the table"
+                        "partition key expression of \"{name}\" is missing serialized AST"
                     ))
                 })?;
-            key_types.push(col.data_type.clone());
-            key_indices.push(Some(index));
-            key_exprs.push(None);
-        } else {
-            let json = elem.expr_json.as_deref().ok_or_else(|| {
-                Error::storage(format!(
-                    "partition key expression of \"{name}\" is missing serialized AST"
-                ))
-            })?;
-            let expr: LogicalExpr = serde_json::from_str(json).map_err(|e| {
-                Error::storage(format!(
-                    "partition key expression of \"{name}\" does not decode: {e}"
-                ))
-            })?;
-            use crate::sql::type_inference::TypeInference;
-            let ty = expr.infer_type(schema)?;
-            key_types.push(ty);
-            key_indices.push(None);
-            key_exprs.push(Some(expr));
+                let expr: LogicalExpr = serde_json::from_str(json).map_err(|e| {
+                    Error::storage(format!("partition key expression of \"{name}\" does not decode: {e}"))
+                })?;
+                use crate::sql::type_inference::TypeInference;
+                let ty = expr.infer_type(schema)?;
+                key_types.push(ty);
+                key_indices.push(None);
+                key_exprs.push(Some(expr));
+            }
         }
     }
     let mut partitions = Vec::new();
@@ -851,7 +1028,26 @@ fn assemble_partitioned_table(
             detach_commit_ts,
         });
     }
+    let centroids = match record.key.strategy {
+        PartitionStrategy::Vector => {
+            let ids: Vec<u32> = partitions
+                .iter()
+                .filter_map(|p| match p.bound {
+                    PartitionBound::VectorCluster { cluster_id } => Some(cluster_id),
+                    _ => None,
+                })
+                .collect();
+            let mut centroids = vector_centroids(engine, name)?.retain(&|cluster| ids.contains(&cluster));
+            let after_the_last = ids.iter().max().map_or(0, |id| id.saturating_add(1));
+            centroids.next_cluster_id = centroids.next_cluster_id.max(after_the_last);
+            Some(Arc::new(centroids))
+        }
+        _ => None,
+    };
     Ok(PartitionedTable {
+        centroids,
+        referenced: !reference_children(engine, name)?.is_empty(),
+        has_reference_key: engine.get(&ref_children_key(name))?.is_some(),
         name: name.to_string(),
         key: record.key,
         hash_mode: record.hash_mode,
@@ -863,6 +1059,9 @@ fn assemble_partitioned_table(
         unrouted_rows: record.unrouted_rows,
         partitions,
         auto_spec: record.auto_spec,
+        vector_spec: record.vector_spec,
+        vector_subpartition: record.vector_subpartition,
+        reference_spec: record.reference_spec,
     })
 }
 
@@ -912,19 +1111,265 @@ pub fn stage_detach(parent: &str, child: &str, ddl: &mut DdlBatch<'_>) -> Result
     Ok(true)
 }
 
-/// The key, bound, lifecycle, and tier records of `table`, for drop and rename.
-pub fn record_keys_of(table: &str) -> [Vec<u8>; 4] {
+/// The key, bound, lifecycle, tier, vector centroid, and reference records of `table`, for drop and rename.
+pub fn record_keys_of(table: &str) -> [Vec<u8>; 6] {
     [
         key_record_key(table),
         bound_record_key(table),
         lifecycle_key(table),
         tier_key(table),
+        centroids_key(table),
+        ref_children_key(table),
     ]
+}
+
+/// The stored centroids of a `PARTITION BY VECTOR` table: none until it is
+/// trained. Statements read them from [`PartitionedTable::centroids`].
+pub fn vector_centroids(engine: &StorageEngine, parent: &str) -> Result<VectorCentroidTable> {
+    match engine.get(&centroids_key(parent))? {
+        Some(bytes) => decode(&bytes, "centroids", parent),
+        None => Ok(VectorCentroidTable::default()),
+    }
+}
+
+/// Is the partitioned table `name` there for everybody, not only for the transaction
+/// that creates it?
+pub(crate) fn is_committed(engine: &StorageEngine, name: &str) -> Result<bool> {
+    Ok(engine.get_committed_bypass_journal(&key_record_key(name))?.is_some())
+}
+
+/// The table at the top of the hierarchy `name` is in: itself when it is no partition.
+pub(crate) fn top_of(engine: &StorageEngine, name: &str) -> Result<String> {
+    let mut top = name.to_string();
+    for _ in 0..64 {
+        match parent_of(engine, &top)? {
+            Some(parent) => top = parent,
+            None => break,
+        }
+    }
+    Ok(top)
+}
+
+/// Stage setting or clearing `meta:partcentroids:<parent>`.
+pub fn stage_vector_centroids(parent: &str, table: Option<&VectorCentroidTable>, ddl: &mut DdlBatch<'_>) -> Result<()> {
+    match table {
+        Some(t) => ddl.put(centroids_key(parent), &encode(t, "centroids")?)?,
+        None => ddl.delete(centroids_key(parent)),
+    }
+    publish_on_commit(ddl);
+    Ok(())
+}
+
+/// The records of other tables that name `old`, with `new` in its place: those of the
+/// tables partitioned by reference to it, or to a table it is a partition of, and the list
+/// that has it as such a table.
+pub(super) fn records_naming(engine: &StorageEngine, old: &str, new: &str) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let mut records = Vec::new();
+    if !can_see_any(engine) {
+        return Ok(records);
+    }
+    let mut above = Some(old.to_string());
+    for _ in 0..64 {
+        let Some(name) = above else {
+            break;
+        };
+        for child in reference_children(engine, &name)? {
+            let Some(table) = partitioned_table(engine, &child)? else {
+                continue;
+            };
+            if let Some(mirror) = table.mirror_of(old).and_then(|at| table.partitions.get(at)) {
+                let bound = PartitionBound::Reference {
+                    parent_partition: new.to_string(),
+                };
+                records.push((bound_record_key(&mirror.name), encode(&bound.to_sql(), "bound")?));
+            }
+            if name == old {
+                if let Some(mut record) = key_record(engine, &child)? {
+                    if let Some(spec) = &mut record.reference_spec {
+                        spec.parent_table = new.to_string();
+                    }
+                    records.push((key_record_key(&child), encode_key_record(&record)?));
+                }
+            }
+        }
+        above = parent_of(engine, &name)?;
+    }
+    let follows = key_record(engine, old)?.and_then(|record| record.reference_spec);
+    if let Some(spec) = follows {
+        let mut children = reference_children(engine, &spec.parent_table)?;
+        children
+            .iter_mut()
+            .filter(|child| *child == old)
+            .for_each(|child| *child = new.to_string());
+        records.push((
+            ref_children_key(&spec.parent_table),
+            encode(&children, "reference_children")?,
+        ));
+    }
+    Ok(records)
+}
+
+/// The kinds of record about `table`'s own partitioning that a dump carries as they are
+/// stored, with the key of each.
+fn dumped_record_keys(table: &str) -> [(&'static str, Vec<u8>); 3] {
+    [
+        ("key", key_record_key(table)),
+        ("lifecycle", lifecycle_key(table)),
+        ("centroids", centroids_key(table)),
+    ]
+}
+
+/// What a dump carries of partitioned table `table` for [`stage_dumped_record`].
+pub fn dumped_records(engine: &StorageEngine, table: &str) -> Result<Vec<(String, Vec<u8>)>> {
+    let mut records = Vec::new();
+    for (kind, key) in dumped_record_keys(table) {
+        if let Some(value) = engine.get(&key)? {
+            records.push((kind.to_string(), value));
+        }
+    }
+    Ok(records)
+}
+
+/// Stage a record that [`dumped_records`] gave for `table`. A record this build cannot
+/// read is refused: the table would be unusable.
+pub fn stage_dumped_record(table: &str, kind: &str, value: &[u8], ddl: &mut DdlBatch<'_>) -> Result<()> {
+    let Some((_, key)) = dumped_record_keys(table).into_iter().find(|(known, _)| *known == kind) else {
+        return Err(Error::storage(format!(
+            "the dump has a partitioning record \"{kind}\" of \"{table}\", which this build does not know"
+        )));
+    };
+    match kind {
+        "key" => decode_key_record(value, table).map(drop)?,
+        "centroids" => decode::<VectorCentroidTable>(value, "centroids", table).map(drop)?,
+        _ => {}
+    }
+    ddl.put(key, value)?;
+    publish_on_commit(ddl);
+    Ok(())
+}
+
+/// How `table` is declared to be partitioned, for a dump in SQL. `None`: it is not, or
+/// `postgres` is to run the statement and has no such partitioning.
+pub fn declaration(engine: &StorageEngine, table: &str, postgres: bool) -> Result<Option<PartitionDeclaration>> {
+    let Some(record) = key_record(engine, table)? else {
+        return Ok(None);
+    };
+    let mut declaration = PartitionDeclaration::default();
+    match (&record.vector_spec, &record.reference_spec) {
+        (Some(_), _) | (_, Some(_)) if postgres => return Ok(None),
+        (Some(spec), _) => declaration.clause = format!("PARTITION BY VECTOR {}", spec.to_sql()),
+        (None, Some(spec)) => {
+            let name = spec.fk_name.replace('"', "\"\"");
+            declaration.clause = format!("PARTITION BY REFERENCE (\"{name}\")");
+            declaration.foreign_key = Some(spec.fk_name.clone());
+        }
+        (None, None) => declaration.clause = format!("PARTITION BY {}", record.key.to_sql()),
+    }
+    if postgres {
+        return Ok(Some(declaration));
+    }
+    match &record.auto_spec {
+        Some(PartitionAutoSpec::AutoList) => declaration.clause.push_str(" AUTOMATIC"),
+        Some(PartitionAutoSpec::Interval { step }) => {
+            declaration.clause.push_str(&format!(" INTERVAL ({})", step.to_sql()));
+        }
+        None => {}
+    }
+    if let Some(spec) = &record.vector_subpartition {
+        declaration
+            .clause
+            .push_str(&format!(" SUBPARTITION BY VECTOR {}", spec.to_sql()));
+    }
+    if let Some(policy) = lifecycle_policy(engine, table)? {
+        declaration
+            .clause
+            .push_str(&format!(" LIFECYCLE ({})", policy.to_sql()));
+    }
+    if record.key.strategy == PartitionStrategy::Hash {
+        declaration.hash_mode = Some(record.hash_mode);
+    }
+    Ok(Some(declaration))
+}
+
+/// See [`declaration`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PartitionDeclaration {
+    /// `PARTITION BY …`, with all that follows it.
+    pub clause: String,
+    /// The hash functions a HASH table was created with.
+    pub hash_mode: Option<PartitionHashMode>,
+    /// The foreign key of `PARTITION BY REFERENCE`, which `CREATE TABLE` must contain.
+    pub foreign_key: Option<String>,
+}
+
+/// Read all `REFERENCE`-partitioned child tables registered on `parent`.
+pub fn reference_children(engine: &StorageEngine, parent: &str) -> Result<Vec<String>> {
+    if !can_see_any(engine) {
+        return Ok(Vec::new());
+    }
+    match engine.get(&ref_children_key(parent))? {
+        Some(bytes) => decode(&bytes, "reference_children", parent),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// The partitions of REFERENCE tables that mirror the partition `name`: only they hold
+/// rows that reference rows of it.
+pub fn mirrors_of(engine: &StorageEngine, name: &str) -> Result<Vec<String>> {
+    let mut mirrors = Vec::new();
+    let mut above = Some(name.to_string());
+    for _ in 0..64 {
+        let Some(table) = above else {
+            break;
+        };
+        for child in reference_children(engine, &table)? {
+            if let Some(child) = partitioned_table(engine, &child)? {
+                mirrors.extend(
+                    child
+                        .mirror_of(name)
+                        .and_then(|at| Some(child.partitions.get(at)?.name.clone())),
+                );
+            }
+        }
+        above = parent_of(engine, &table)?;
+    }
+    Ok(mirrors)
+}
+
+/// Stage `child` as a table that is `PARTITION BY REFERENCE` to `parent`.
+pub fn stage_reference_child(parent: &str, child: &str, ddl: &mut DdlBatch<'_>) -> Result<()> {
+    let mut children = reference_children(ddl.engine(), parent)?;
+    if !children.iter().any(|c| c == child) {
+        children.push(child.to_string());
+        ddl.put(ref_children_key(parent), &encode(&children, "reference_children")?)?;
+        publish_on_commit(ddl);
+    }
+    Ok(())
+}
+
+/// What is left of the list `child` is in when it is dropped with the other tables of
+/// `dropping`, as `(parent, key, value)`: `None` when it is not `PARTITION BY REFERENCE`.
+/// The list stays when it is empty ([`PartitionedTable::has_reference_key`]).
+pub(super) fn reference_children_without(
+    engine: &StorageEngine,
+    child: &str,
+    dropping: &[String],
+) -> Result<Option<(String, Vec<u8>, Vec<u8>)>> {
+    if !can_see_any(engine) {
+        return Ok(None);
+    }
+    let Some(spec) = key_record(engine, child)?.and_then(|record| record.reference_spec) else {
+        return Ok(None);
+    };
+    let mut children = reference_children(engine, &spec.parent_table)?;
+    children.retain(|c| c != child && !dropping.contains(c));
+    let key = ref_children_key(&spec.parent_table);
+    Ok(Some((spec.parent_table, key, encode(&children, "reference_children")?)))
 }
 
 /// Read the durable lifecycle policy of a partitioned parent table, if any.
 pub fn lifecycle_policy(engine: &StorageEngine, parent: &str) -> Result<Option<PartitionLifecyclePolicy>> {
-    if !engine.has_partitions() && crate::storage::ddl_journal::current().is_none() {
+    if !can_see_any(engine) {
         return Ok(None);
     }
     match engine.get(&lifecycle_key(parent))? {
@@ -963,7 +1408,7 @@ pub fn all_lifecycle_parents(engine: &StorageEngine) -> Result<Vec<(String, Part
 
 /// Read the persisted lifecycle tier state for partition `child`, if any.
 pub fn partition_tier(engine: &StorageEngine, child: &str) -> Result<Option<PartitionTierState>> {
-    if !engine.has_partitions() && crate::storage::ddl_journal::current().is_none() {
+    if !can_see_any(engine) {
         return Ok(None);
     }
     match engine.get(&tier_key(child))? {
@@ -1478,6 +1923,21 @@ pub fn tables_with_unrouted_rows(engine: &StorageEngine) -> Result<Vec<String>> 
         .collect())
 }
 
+/// The partitions of `name` at every level, those with partitions of their own included.
+pub fn tables_below(engine: &StorageEngine, name: &str) -> Result<Vec<String>> {
+    let mut below = Vec::new();
+    let mut next = vec![name.to_string()];
+    while let Some(table) = next.pop() {
+        if let Some(partitioned) = partitioned_table(engine, &table)? {
+            for partition in &partitioned.partitions {
+                below.push(partition.name.clone());
+                next.push(partition.name.clone());
+            }
+        }
+    }
+    Ok(below)
+}
+
 /// The partitions of `name` at every level that hold rows (a partition that
 /// is itself partitioned is replaced by its own leaves), in order.
 pub fn leaves(engine: &StorageEngine, name: &str) -> Result<Vec<String>> {
@@ -1532,16 +1992,22 @@ fn collect_leaves(
 /// parent's parent, …) plus those of `parent_key`, deduplicated: what the bound
 /// constraint of a partition of `parent` has to see.
 pub fn ancestor_key_columns(engine: &StorageEngine, parent: &str, parent_key: &PartitionKey) -> Result<Vec<String>> {
-    let mut columns: Vec<String> = parent_key.referenced_columns();
+    let mut columns: Vec<String> = if parent_key.strategy == PartitionStrategy::Reference {
+        Vec::new()
+    } else {
+        parent_key.referenced_columns()
+    };
     let mut current = parent.to_string();
     for _ in 0..64 {
         let Some(above) = parent_of(engine, &current)? else {
             break;
         };
         if let Some(table) = partitioned_table(engine, &above)? {
-            for column in table.key.referenced_columns() {
-                if !columns.iter().any(|c| c.eq_ignore_ascii_case(&column)) {
-                    columns.push(column);
+            if table.key.strategy != PartitionStrategy::Reference {
+                for column in table.key.referenced_columns() {
+                    if !columns.iter().any(|c| c.eq_ignore_ascii_case(&column)) {
+                        columns.push(column);
+                    }
                 }
             }
         }

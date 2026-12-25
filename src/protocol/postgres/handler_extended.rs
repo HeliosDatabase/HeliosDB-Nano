@@ -280,6 +280,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
             || crate::sql::Parser::try_parse_alter_column_storage(&query)?.is_some()
             || crate::sql::Parser::is_vacuum_statement(&query)
             || crate::sql::Parser::is_analyze_statement(&query)
+            || crate::sql::Parser::is_partition_attach_detach_statement(&query)
             || crate::EmbeddedDatabase::readonly_durable_commit_error(&query).is_some()
             || !matches!(crate::EmbeddedDatabase::parse_result_cache_statement(&query), Ok(None))
             || super::copy::parse_copy(&query).is_some()

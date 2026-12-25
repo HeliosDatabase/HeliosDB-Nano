@@ -196,3 +196,23 @@ fn lifecycle_hot_warm_cold_expire_transitions_and_vector_queries() {
     let cleared = tier_rows(&db, "agent_mem");
     assert!(cleared.iter().all(|r| r.policy.is_none()));
 }
+
+/// A table that is partitioned later has the policy of its clause as well.
+#[test]
+fn a_table_partitioned_later_keeps_its_policy() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    for sql in [
+        "CREATE TABLE late (id INT, day DATE NOT NULL)",
+        "INSERT INTO late VALUES (1, '2026-01-05'), (2, '2026-11-20')",
+        "ALTER TABLE late PARTITION BY RANGE (day) LIFECYCLE (HOT '7 days' PRECISION F32, EXPIRE '180 days')",
+        "CREATE TABLE late_jan PARTITION OF late FOR VALUES FROM ('2026-01-01') TO ('2026-02-01')",
+        "CREATE TABLE late_nov PARTITION OF late FOR VALUES FROM ('2026-11-01') TO ('2026-12-01')",
+        "ALTER TABLE late REDISTRIBUTE",
+        "ALTER TABLE late RUN PARTITION LIFECYCLE AS OF '2026-12-01 00:00:00'",
+    ] {
+        db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let left = db.query("SELECT id FROM late", &[]).unwrap();
+    assert_eq!(left.len(), 1);
+    assert_eq!(int(&left[0].values[0]), 2);
+}

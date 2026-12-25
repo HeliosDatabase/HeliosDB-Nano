@@ -68,15 +68,19 @@ pub(super) fn handle_explain(
     // Note: Storage statistics require Arc<StorageEngine> which we don't have here.
     // The basic explain functionality works without storage statistics.
 
+    // Show partitioned tables as they are read. ANALYZE runs the plan itself.
+    let shown = crate::sql::partition_plan::shown_plan(plan, executor.storage(), executor.parameters());
+    let shown = shown.as_deref().unwrap_or(plan);
+
     // Generate explain output from the plan
-    let mut output = explain_planner.explain(plan)?;
+    let mut output = explain_planner.explain(shown)?;
 
     // R4.4: annotate scan nodes the executor will serve as index range scans
     // so EXPLAIN shows the access path that actually runs.
-    annotate_index_range_scans(executor, plan, &mut output.plan);
+    annotate_index_range_scans(executor, shown, &mut output.plan);
 
     let storage_features = if options.storage {
-        crate::sql::explain_storage::StorageFeatureCollector::collect_from_engine(executor.storage(), plan)
+        crate::sql::explain_storage::StorageFeatureCollector::collect_from_engine(executor.storage(), shown)
             .unwrap_or_default()
     } else {
         Vec::new()

@@ -239,6 +239,11 @@ fn txn_base_tuples(
     if let Some(view) = storage.branch_view()? {
         return view.scan(Some(txn), actual_table_name, schema);
     }
+    if let Some(view) = txn.store_view() {
+        let base_tuples = storage.scan_table_in_view(actual_table_name, &view)?;
+        let shape = storage.row_shape(actual_table_name, schema.columns.len())?;
+        return txn.merge_with_write_set_shaped(actual_table_name, base_tuples, &shape);
+    }
     let snapshot = txn.snapshot_id();
     if as_of_absent
         && actual_table_name == table_name
@@ -292,18 +297,16 @@ fn transaction_for_scan<'a>(
 /// parameters, to the literal form the snapshot lookup resolves (and refuses
 /// below the GC horizon, or before the first snapshot, exactly as a literal).
 /// Every other clause is returned as it is.
-fn evaluate_as_of_anchor(
-    executor: &Executor<'_>,
+pub(crate) fn evaluate_as_of_anchor(
     clause: &crate::sql::logical_plan::AsOfClause,
+    parameters: &[crate::Value],
 ) -> Result<crate::sql::logical_plan::AsOfClause> {
     use crate::sql::logical_plan::AsOfClause;
     let AsOfClause::TimestampExpr(expr) = clause else {
         return Ok(clause.clone());
     };
-    let evaluator = crate::sql::Evaluator::with_parameters(
-        std::sync::Arc::new(Schema::new(Vec::new())),
-        executor.parameters().to_vec(),
-    );
+    let evaluator =
+        crate::sql::Evaluator::with_parameters(std::sync::Arc::new(Schema::new(Vec::new())), parameters.to_vec());
     let value = evaluator.evaluate(expr, &crate::Tuple::new(Vec::new()))?;
     let text = match value {
         crate::Value::Timestamp(ts) => ts.to_rfc3339(),
@@ -3242,7 +3245,7 @@ pub(super) fn handle_scan(executor: &Executor, plan: &LogicalPlan) -> Result<Box
                 }
                 ScanTuples::Owned(rows)
             } else if let Some(as_of_clause) = as_of {
-                let as_of_clause = &evaluate_as_of_anchor(executor, as_of_clause)?;
+                let as_of_clause = &evaluate_as_of_anchor(as_of_clause, executor.parameters())?;
                 // P0#1: AS OF / historical queries require version history.
                 // With time_travel_enabled=false the commit path writes no
                 // versions, so honoring AS OF would silently return current
@@ -3801,7 +3804,7 @@ pub(super) fn handle_filtered_scan(executor: &Executor, plan: &LogicalPlan) -> R
                     )
                 }
             } else if let Some(as_of_clause) = as_of {
-                let as_of_clause = &evaluate_as_of_anchor(executor, as_of_clause)?;
+                let as_of_clause = &evaluate_as_of_anchor(as_of_clause, executor.parameters())?;
                 // P0#1: AS OF requires version history (see above).
                 if !storage.time_travel_enabled() {
                     return Err(crate::Error::query_execution(

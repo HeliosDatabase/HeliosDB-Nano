@@ -276,6 +276,63 @@ pub struct KeyHold {
     pub row_id: RowId,
 }
 
+/// One key of several tables ([`ArtIndexManager::key_across_tables`]).
+#[derive(Debug)]
+pub(crate) struct KeyAcrossTables {
+    /// Table, index name, index.
+    held_in: Vec<(String, String, IndexEntry)>,
+}
+
+/// Which table has a key ([`KeyAcrossTables::find`]).
+#[derive(Debug)]
+pub(crate) enum KeyFound<'a> {
+    /// A row of this table.
+    In(&'a str),
+    /// A row that another transaction has taken it from, and may give it back to.
+    TakenOutOf(&'a str, KeyHold),
+}
+
+impl KeyAcrossTables {
+    /// Where the row with the key `row[column]…` is, apart from the table `except` and
+    /// from what the transaction `own` itself took out.
+    pub(crate) fn find(&self, row: &HashMap<String, Value>, except: &str, own: u64) -> Option<KeyFound<'_>> {
+        // The indexes agree on their column order as a rule: encode once.
+        let mut encoded: Option<(&[String], Vec<u8>)> = None;
+        for (table, name, entry) in self.held_in.iter().filter(|(table, _, _)| table != except) {
+            if encoded.as_ref().is_none_or(|(columns, _)| *columns != entry.columns) {
+                let values: Option<Vec<&Value>> = entry
+                    .columns
+                    .iter()
+                    .map(|column| row.get(column).filter(|v| !matches!(v, Value::Null)))
+                    .collect();
+                encoded = Some((
+                    &entry.columns,
+                    ArtIndexManager::encode_key_from_values(values?.into_iter()),
+                ));
+            }
+            let Some((_, key)) = &encoded else {
+                continue;
+            };
+            let tree = entry.tree.read().unwrap_or_else(|e| e.into_inner());
+            if tree.contains(key) {
+                return Some(KeyFound::In(table));
+            }
+            if entry.hold_count.load(Ordering::Acquire) > 0 {
+                if let Some(&(owner, row_id)) = entry.holds.lock().get(key).filter(|(owner, _)| *owner != own) {
+                    let hold = KeyHold {
+                        index: name.clone(),
+                        key: key.clone(),
+                        owner,
+                        row_id,
+                    };
+                    return Some(KeyFound::TakenOutOf(table, hold));
+                }
+            }
+        }
+        None
+    }
+}
+
 /// Spec R5.4 (review F3): what an insert into an enforcing index does about a held
 /// key ([`IndexEntry::settle_hold`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1170,7 +1227,7 @@ impl ArtIndexManager {
     }
 
     /// Generate index name for a foreign key
-    fn fk_index_name(table: &str, columns: &[String]) -> String {
+    pub(crate) fn fk_index_name(table: &str, columns: &[String]) -> String {
         format!("{}_{}_fkey", table, columns.join("_"))
     }
 
@@ -1184,6 +1241,11 @@ impl ArtIndexManager {
     /// it just registered in order to drop it again.
     pub fn generated_pk_index_name(table: &str) -> String {
         Self::pk_index_name(table)
+    }
+
+    /// The name the index of a UNIQUE constraint on `columns` gets, if it is free.
+    pub(crate) fn generated_unique_index_name(table: &str, columns: &[String]) -> String {
+        Self::unique_index_name(table, columns)
     }
 
     /// W3.4 §3.2: record a newly-registered index in the per-table entry list.
@@ -4535,6 +4597,54 @@ impl ArtIndexManager {
             .filter(|entry| entry.form.is_none())
             .map(|entry| entry.columns.clone())
             .collect()
+    }
+
+    /// The PRIMARY KEY / UNIQUE index over `columns` of each of `tables` that has
+    /// one: to ask, row by row, which of them holds a key.
+    /// The rows of `table` that hold `values` in `columns`, by a unique index on exactly
+    /// these columns in any order. `None`: there is no such index.
+    pub(crate) fn rows_with_unique_key(&self, table: &str, columns: &[String], values: &[Value]) -> Option<Vec<RowId>> {
+        let names = self.unique_index_names(table);
+        let (name, key) = {
+            let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
+            names.into_iter().find_map(|name| {
+                let entry = indexes.get(&name)?;
+                if entry.form.is_some() || !Self::column_sets_match(&entry.columns, columns) {
+                    return None;
+                }
+                let in_order: Option<Vec<Value>> = entry
+                    .columns
+                    .iter()
+                    .map(|column| {
+                        values
+                            .get(columns.iter().position(|c| c.eq_ignore_ascii_case(column))?)
+                            .cloned()
+                    })
+                    .collect();
+                Some((name, Self::encode_key(&in_order?)))
+            })?
+        };
+        Some(self.index_get_all(&name, &key))
+    }
+
+    pub(crate) fn key_across_tables(&self, tables: &[String], columns: &[String]) -> KeyAcrossTables {
+        let names: Vec<(String, Vec<String>)> = tables
+            .iter()
+            .map(|table| (table.clone(), self.unique_index_names(table)))
+            .collect();
+        let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
+        let mut held_in = Vec::with_capacity(tables.len());
+        for (table, names) in names {
+            let found = names.into_iter().find_map(|name| {
+                let entry = indexes.get(&name)?;
+                let same = entry.form.is_none() && Self::column_sets_match(&entry.columns, columns);
+                same.then(|| (name, entry.clone()))
+            });
+            if let Some((name, entry)) = found {
+                held_in.push((table, name, entry));
+            }
+        }
+        KeyAcrossTables { held_in }
     }
 
     /// Populate a UNIQUE index from the rows already in the table, REJECTING

@@ -15,6 +15,18 @@ use std::sync::Arc;
 type Change = (u64, Tuple, Tuple);
 type Event = (u64, Tuple, Option<Tuple>);
 
+/// Rows of one table that a statement changed or deleted, for the foreign keys to them.
+pub struct ChangedRows {
+    /// The table that stores the rows, or stored them.
+    pub(crate) table: String,
+    pub(crate) schema: Arc<Schema>,
+    /// For a row that came to `table` from another partition: a table above both. The foreign
+    /// keys that name it or a table above it see the row changed.
+    pub(crate) seen_by: Option<String>,
+    /// The number of each row, the row before, and after unless it is gone.
+    pub(crate) rows: Vec<Event>,
+}
+
 pub type FkTimingKey = (String, String);
 
 pub fn fk_timing_key(fk: &ForeignKeyConstraint) -> FkTimingKey {
@@ -113,7 +125,7 @@ fn ordinary_rows_at(
     txn.merge_with_write_set_shaped(table, committed, &shape)
 }
 
-fn row_at(
+pub fn row_at(
     storage: &storage::StorageEngine,
     txn: &storage::Transaction,
     branch: Option<&crate::session::BranchBinding>,
@@ -166,7 +178,7 @@ fn key(schema: &Schema, row: &Tuple, columns: &[String]) -> Result<Vec<Value>> {
         .collect()
 }
 
-fn matches_key(schema: &Schema, row: &Tuple, columns: &[String], wanted: &[Value]) -> bool {
+pub fn matches_key(schema: &Schema, row: &Tuple, columns: &[String], wanted: &[Value]) -> bool {
     !wanted.is_empty()
         && columns.len() == wanted.len()
         && wanted.iter().all(|v| !matches!(v, Value::Null))
@@ -206,7 +218,7 @@ fn exactly_hashable(value: &Value) -> bool {
 /// A parent change asks, for every changed row and every foreign key that points
 /// at it, which child rows carry the old key. Reading the child table for each
 /// question made a `DELETE` of a hundred parent rows read it a few hundred times.
-struct ChildRows {
+pub struct ChildRows {
     rows: Vec<Tuple>,
     /// Row id to its place in `rows`.
     position: HashMap<u64, usize>,
@@ -257,6 +269,27 @@ impl ChildRows {
         });
         index.get(wanted).cloned().unwrap_or_default()
     }
+}
+
+impl ChildRows {
+    /// The rows [`Self::matching`] finds.
+    pub(crate) fn with_key(&mut self, schema: &Schema, columns: &[String], wanted: &[Value]) -> Vec<Tuple> {
+        self.matching(schema, columns, wanted)
+            .into_iter()
+            .filter_map(|place| self.rows.get(place).cloned())
+            .collect()
+    }
+}
+
+/// The rows of `table` as `txn` sees them now, to look up by key.
+pub fn rows_by_key(
+    storage: &storage::StorageEngine,
+    txn: &storage::Transaction,
+    branch: Option<&crate::session::BranchBinding>,
+    table: &str,
+    schema: &Schema,
+) -> Result<ChildRows> {
+    rows_at(storage, txn, branch, table, schema).map(ChildRows::new)
 }
 
 /// What a command reads through: the engine, its transaction and the branch its
@@ -607,11 +640,11 @@ impl EmbeddedDatabase {
         if changes.is_empty() || !self.fk_actions_needed(table, true)? {
             return Ok(());
         }
-        let events: Vec<Event> = changes
+        let rows = changes
             .iter()
             .map(|(id, old, new)| (*id, old.clone(), Some(new.clone())))
             .collect();
-        self.apply_fk_parent_changes(txn, table, schema, &events)
+        self.apply_fk_parent_changes(txn, table, schema, rows)
     }
 
     /// The caller has selected and staged every root tombstone. A recursive
@@ -624,13 +657,37 @@ impl EmbeddedDatabase {
         deleted: &[(u64, Tuple)],
     ) -> Result<()> {
         if crate::partition_exec::is_suppress_delete_fk_for_partition_move() {
-            return Ok(());
+            return self.partition_note_left_rows(table, None, schema, deleted.iter().map(|(_, old)| old));
         }
         if deleted.is_empty() || !self.fk_actions_needed(table, false)? {
             return Ok(());
         }
-        let events: Vec<Event> = deleted.iter().map(|(id, old)| (*id, old.clone(), None)).collect();
-        self.apply_fk_parent_changes(txn, table, schema, &events)
+        let rows = deleted.iter().map(|(id, old)| (*id, old.clone(), None)).collect();
+        self.apply_fk_parent_changes(txn, table, schema, rows)
+    }
+
+    /// The foreign keys act now, or when the statement on the table above is done with all
+    /// its partitions.
+    fn apply_fk_parent_changes(
+        &self,
+        txn: &storage::Transaction,
+        table: &str,
+        schema: &Schema,
+        rows: Vec<Event>,
+    ) -> Result<()> {
+        let changed = ChangedRows {
+            table: table.to_string(),
+            schema: Arc::new(schema.clone()),
+            seen_by: None,
+            rows,
+        };
+        match crate::partition_end_exec::AtTheEnd::of_this_statement() {
+            Some(end) => {
+                end.rows_changed(changed);
+                Ok(())
+            }
+            None => self.apply_fk_changes(txn, vec![changed]),
+        }
     }
 
     fn stage_fk_child_delete(
@@ -680,42 +737,53 @@ impl EmbeddedDatabase {
         Ok(())
     }
 
-    fn apply_fk_parent_changes(
-        &self,
-        txn: &storage::Transaction,
-        table: &str,
-        schema: &Schema,
-        changes: &[Event],
-    ) -> Result<()> {
+    /// What the foreign keys do about all rows a statement changed: their actions, and then
+    /// the checks of the result.
+    pub(crate) fn apply_fk_changes(&self, txn: &storage::Transaction, changes: Vec<ChangedRows>) -> Result<()> {
+        if self.session_fk_mode() == FkValidationMode::Off
+            || *self.fk_validation_source.read() == FkValidationSource::Proxy
+        {
+            return Ok(());
+        }
+        // The rows of other tables are not among those the statement's triggers are shown.
+        let _of_other_tables = crate::trigger_runtime::NotOfTheStatement::begins();
         let branch = self.storage.active_branch();
         let view = branch
             .as_ref()
             .map(|b| storage::BranchView::from_binding(&self.storage, b));
-        let mut before: HashMap<(String, u64), Tuple> = changes
-            .iter()
-            .filter_map(|(id, _, new)| new.as_ref().map(|new| ((table.to_string(), *id), new.clone())))
-            .collect();
+        let mut before: HashMap<(String, u64), Tuple> = HashMap::new();
         // The row ids `before` holds, per table, in the order they were added.
         let mut before_ids: HashMap<String, Vec<u64>> = HashMap::new();
-        for (owner, id) in before.keys() {
-            before_ids.entry(owner.clone()).or_default().push(*id);
+        // A changed row's table, the table whose foreign keys see the change when that is
+        // another one, and the change.
+        let mut work: VecDeque<(String, Option<String>, Arc<Schema>, Event)> = VecDeque::new();
+        for ChangedRows {
+            table,
+            schema,
+            seen_by,
+            rows,
+        } in changes
+        {
+            for (id, old, new) in rows {
+                if let Some(new) = &new {
+                    if before.insert((table.clone(), id), new.clone()).is_none() {
+                        before_ids.entry(table.clone()).or_default().push(id);
+                    }
+                }
+                work.push_back((table.clone(), seen_by.clone(), Arc::clone(&schema), (id, old, new)));
+            }
         }
         // Child tables as this command sees them. An entry is dropped when the
         // command stages a write to its table, so an action that follows another
         // reads the staged state.
         let mut children: HashMap<String, ChildRows> = HashMap::new();
-        let mut work: VecDeque<(String, Schema, Event)> = changes
-            .iter()
-            .cloned()
-            .map(|change| (table.to_string(), schema.clone(), change))
-            .collect();
-        let mut touched: BTreeMap<(String, u64), Schema> = BTreeMap::new();
+        let mut touched: BTreeMap<(String, u64), Arc<Schema>> = BTreeMap::new();
         let mut seen = HashSet::new();
         let mut assigned: HashMap<(String, u64, usize), Value> = HashMap::new();
         let mut checks = Vec::new();
-        while let Some((parent, parent_schema, (id, old, new))) = work.pop_front() {
+        while let Some((parent, seen_by, parent_schema, (id, old, new))) = work.pop_front() {
             if let Some(new) = &new {
-                touched.insert((parent.clone(), id), parent_schema.clone());
+                touched.insert((parent.clone(), id), Arc::clone(&parent_schema));
                 if old.values == new.values {
                     continue;
                 }
@@ -728,7 +796,8 @@ impl EmbeddedDatabase {
             )) {
                 continue;
             }
-            for fk in self.storage.catalog().get_referencing_fks_with_ancestors(&parent)? {
+            let named = seen_by.as_ref().unwrap_or(&parent);
+            for fk in self.storage.catalog().get_referencing_fks_with_ancestors(named)? {
                 if fk.enforcement == ConstraintEnforcement::NotEnforced {
                     continue;
                 }
@@ -747,7 +816,7 @@ impl EmbeddedDatabase {
                 {
                     continue;
                 }
-                let child_schema = self.storage.catalog().get_table_schema(&fk.table_name)?;
+                let child_schema = Arc::new(self.storage.catalog().get_table_schema(&fk.table_name)?);
                 let wanted = Self::coerce_fk_probe_values(&child_schema, &fk.columns, &old_key);
                 let epoch = self.row_epoch_for(view.as_ref(), &fk.table_name);
                 let current = match children.entry(fk.table_name.clone()) {
@@ -807,7 +876,7 @@ impl EmbeddedDatabase {
                         if defer {
                             self.defer_parent_key_change(txn, &fk, old_key)?;
                         } else {
-                            checks.push((fk, child_schema, parent_schema.clone(), old_key));
+                            checks.push((fk, child_schema, Arc::clone(&parent_schema), old_key));
                         }
                     }
                     action => {
@@ -867,7 +936,8 @@ impl EmbeddedDatabase {
                                 )?;
                                 work.push_back((
                                     fk.table_name.clone(),
-                                    child_schema.clone(),
+                                    None,
+                                    Arc::clone(&child_schema),
                                     (row_id, current_child, None),
                                 ));
                                 continue;
@@ -961,21 +1031,25 @@ impl EmbeddedDatabase {
                                 continue;
                             }
                             Self::check_not_null_for_materialized_insert(&updated.values, &child_schema)?;
-                            let escaped_partition = if view.is_none()
-                                && storage::partition_catalog::parent_of(&self.storage, &fk.table_name)?.is_some()
-                            {
-                                !sql::partition::row_belongs_in(&self.storage, &fk.table_name, |col| {
-                                    child_schema.get_column_index(col).and_then(|i| updated.values.get(i).cloned())
-                                })?
-                            } else {
-                                false
-                            };
+                            let escaped_partition =
+                                if storage::partition_catalog::parent_of(&self.storage, &fk.table_name)?.is_some() {
+                                    !self.partition_row_stays(
+                                        &fk.table_name,
+                                        &child_schema,
+                                        &current_child,
+                                        &updated,
+                                        Some(txn),
+                                    )?
+                                } else {
+                                    false
+                                };
                             if !escaped_partition {
                                 // Reuse ordinary UPDATE's CHECK and uniqueness validation;
                                 // outgoing FKs wait until the entire graph is staged.
                                 // When escaping a partition, skip source-partition bound validation;
                                 // `move_upsert_row_across_partitions` validates on the destination.
                                 let constraints = self.storage.catalog().load_table_constraints(&fk.table_name)?;
+                                let _in_place = crate::partition_keys_exec::InPlace::enter();
                                 self.validate_on_conflict_updated_row(
                                     &fk.table_name,
                                     &child_schema,
@@ -985,10 +1059,10 @@ impl EmbeddedDatabase {
                                     Some(txn),
                                 )?;
                             }
-                            if let Some(view) = &view {
-                                view.put(Some(txn), &fk.table_name, row_id, &updated)?;
-                            } else if escaped_partition {
+                            if escaped_partition {
                                 let root = self.partition_root(&fk.table_name);
+                                let landing = crate::partition_move_exec::Landing::watch();
+                                let _acts = crate::partition_move_exec::ForForeignKey::acts_on(&root);
                                 self.move_upsert_row_across_partitions(
                                     &root,
                                     &fk.table_name,
@@ -999,6 +1073,25 @@ impl EmbeddedDatabase {
                                     txn,
                                     false,
                                 )?;
+                                if let Some((place, id)) = landing.place() {
+                                    // It is the same row for the rest of the command: a
+                                    // member by its first image, changed once per column.
+                                    let first = before.get(&(fk.table_name.clone(), row_id)).cloned();
+                                    before.insert((place.clone(), id), first.unwrap_or_else(|| current_child.clone()));
+                                    before_ids.entry(place.clone()).or_default().push(id);
+                                    for index in 0..child_schema.columns.len() {
+                                        let known = assigned.get(&(fk.table_name.clone(), row_id, index)).cloned();
+                                        if let Some(value) = known {
+                                            assigned.insert((place.clone(), id, index), value);
+                                        }
+                                    }
+                                    children.remove(&place);
+                                    let schema = Arc::new(self.storage.catalog().get_table_schema(&place)?);
+                                    work.push_back((place, None, schema, (id, current_child, Some(updated))));
+                                    continue;
+                                }
+                            } else if let Some(view) = &view {
+                                view.put(Some(txn), &fk.table_name, row_id, &updated)?;
                             } else {
                                 self.stage_upsert_update(
                                     txn,
@@ -1020,7 +1113,8 @@ impl EmbeddedDatabase {
                             }
                             work.push_back((
                                 fk.table_name.clone(),
-                                child_schema.clone(),
+                                None,
+                                Arc::clone(&child_schema),
                                 (row_id, current_child, Some(updated)),
                             ));
                         }
@@ -1055,7 +1149,7 @@ impl EmbeddedDatabase {
         }
         // A self-referencing row may name the key another row of this same
         // command just acquired. Validate against the finished staged graph.
-        let mut tables: BTreeMap<String, (Schema, HashSet<u64>)> = BTreeMap::new();
+        let mut tables: BTreeMap<String, (Arc<Schema>, HashSet<u64>)> = BTreeMap::new();
         for ((table, id), schema) in touched {
             tables
                 .entry(table)

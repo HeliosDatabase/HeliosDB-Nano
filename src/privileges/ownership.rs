@@ -203,6 +203,25 @@ fn settle(storage: &StorageEngine, pending: &Pending) -> Result<()> {
     Ok(())
 }
 
+/// Is a statement that runs on this thread creating `table`? Then who will own it, which
+/// the catalog says only when the statement is done: `Some(None)` for the superuser.
+#[allow(clippy::option_option)]
+pub(crate) fn owner_to_be(table: &str) -> Option<Option<String>> {
+    FRAMES.with(|frames| {
+        frames
+            .borrow()
+            .iter()
+            .flatten()
+            .find(|pending| {
+                pending
+                    .creates
+                    .iter()
+                    .any(|(kind, name)| *kind == TABLE && name == table)
+            })
+            .map(|pending| pending.owner.clone())
+    })
+}
+
 /// Check `plan` against the current role and note what it will change. Call
 /// inside [`run_admitted`], once the statement's plan is known.
 pub fn admit(storage: &StorageEngine, plan: &LogicalPlan) -> Result<()> {
