@@ -287,22 +287,36 @@ fn compare_direct_values(left: &Value, right: &Value) -> Option<Ordering> {
         (Value::Int8(a), Value::Int2(b)) => Some(a.cmp(&(*b as i64))),
         (Value::Int4(a), Value::Int8(b)) => Some((*a as i64).cmp(b)),
         (Value::Int8(a), Value::Int4(b)) => Some(a.cmp(&(*b as i64))),
-        (Value::Float4(a), Value::Float4(b)) => a.partial_cmp(b),
-        (Value::Float8(a), Value::Float8(b)) => a.partial_cmp(b),
-        (Value::Float4(a), Value::Float8(b)) => (*a as f64).partial_cmp(b),
-        (Value::Float8(a), Value::Float4(b)) => a.partial_cmp(&(*b as f64)),
-        (Value::Int2(a), Value::Float4(b)) => (*a as f32).partial_cmp(b),
-        (Value::Float4(a), Value::Int2(b)) => a.partial_cmp(&(*b as f32)),
-        (Value::Int4(a), Value::Float4(b)) => (*a as f32).partial_cmp(b),
-        (Value::Float4(a), Value::Int4(b)) => a.partial_cmp(&(*b as f32)),
-        (Value::Int8(a), Value::Float4(b)) => (*a as f32).partial_cmp(b),
-        (Value::Float4(a), Value::Int8(b)) => a.partial_cmp(&(*b as f32)),
-        (Value::Int2(a), Value::Float8(b)) => (*a as f64).partial_cmp(b),
-        (Value::Float8(a), Value::Int2(b)) => a.partial_cmp(&(*b as f64)),
-        (Value::Int4(a), Value::Float8(b)) => (*a as f64).partial_cmp(b),
-        (Value::Float8(a), Value::Int4(b)) => a.partial_cmp(&(*b as f64)),
-        (Value::Int8(a), Value::Float8(b)) => (*a as f64).partial_cmp(b),
-        (Value::Float8(a), Value::Int8(b)) => a.partial_cmp(&(*b as f64)),
+        (Value::Float4(a), Value::Float4(b)) => {
+            Some(crate::sql::evaluator::cmp_pg_f64(f64::from(*a), f64::from(*b)))
+        }
+        (Value::Float8(a), Value::Float8(b)) => Some(crate::sql::evaluator::cmp_pg_f64(*a, *b)),
+        (Value::Float4(a), Value::Float8(b)) => Some(crate::sql::evaluator::cmp_pg_f64(f64::from(*a), *b)),
+        (Value::Float8(a), Value::Float4(b)) => Some(crate::sql::evaluator::cmp_pg_f64(*a, f64::from(*b))),
+        (Value::Int2(a), Value::Float4(b)) => {
+            Some(crate::sql::evaluator::cmp_pg_f64(f64::from(*a), f64::from(*b)))
+        }
+        (Value::Float4(a), Value::Int2(b)) => {
+            Some(crate::sql::evaluator::cmp_pg_f64(f64::from(*a), f64::from(*b)))
+        }
+        (Value::Int4(a), Value::Float4(b)) => {
+            Some(crate::sql::evaluator::cmp_pg_f64(f64::from(*a), f64::from(*b)))
+        }
+        (Value::Float4(a), Value::Int4(b)) => {
+            Some(crate::sql::evaluator::cmp_pg_f64(f64::from(*a), f64::from(*b)))
+        }
+        (Value::Int8(a), Value::Float4(b)) => {
+            Some(crate::sql::evaluator::cmp_pg_f64(*a as f64, f64::from(*b)))
+        }
+        (Value::Float4(a), Value::Int8(b)) => {
+            Some(crate::sql::evaluator::cmp_pg_f64(f64::from(*a), *b as f64))
+        }
+        (Value::Int2(a), Value::Float8(b)) => Some(crate::sql::evaluator::cmp_pg_f64(f64::from(*a), *b)),
+        (Value::Float8(a), Value::Int2(b)) => Some(crate::sql::evaluator::cmp_pg_f64(*a, f64::from(*b))),
+        (Value::Int4(a), Value::Float8(b)) => Some(crate::sql::evaluator::cmp_pg_f64(f64::from(*a), *b)),
+        (Value::Float8(a), Value::Int4(b)) => Some(crate::sql::evaluator::cmp_pg_f64(*a, f64::from(*b))),
+        (Value::Int8(a), Value::Float8(b)) => Some(crate::sql::evaluator::cmp_pg_f64(*a as f64, *b)),
+        (Value::Float8(a), Value::Int8(b)) => Some(crate::sql::evaluator::cmp_pg_f64(*a, *b as f64)),
         (Value::String(a), Value::String(b)) => Some(a.cmp(b)),
         (Value::Boolean(a), Value::Boolean(b)) => Some(a.cmp(b)),
         (Value::Uuid(a), Value::Uuid(b)) => Some(a.cmp(b)),

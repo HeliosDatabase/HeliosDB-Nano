@@ -40,6 +40,17 @@ fn cached_regex(pattern: &str) -> std::result::Result<regex::Regex, regex::Error
 /// likewise rejects fields above ~1GB with "requested length too large".
 const MAX_STRING_LEN: usize = 1_073_741_824;
 
+/// PostgreSQL float ordering: `NaN == NaN`, `NaN > +Inf > finite > -Inf`, and `-0.0 == +0.0`.
+#[inline]
+pub(crate) fn cmp_pg_f64(a: f64, b: f64) -> std::cmp::Ordering {
+    match (a.is_nan(), b.is_nan()) {
+        (true, true) => std::cmp::Ordering::Equal,
+        (true, false) => std::cmp::Ordering::Greater,
+        (false, true) => std::cmp::Ordering::Less,
+        (false, false) => a.partial_cmp(&b).unwrap_or(std::cmp::Ordering::Equal),
+    }
+}
+
 /// Expression evaluator
 ///
 /// Evaluates expressions in the context of a tuple and schema.
@@ -4451,8 +4462,8 @@ impl Evaluator {
             (Value::Int2(a), Value::Int2(b)) => a.cmp(b),
             (Value::Int4(a), Value::Int4(b)) => a.cmp(b),
             (Value::Int8(a), Value::Int8(b)) => a.cmp(b),
-            (Value::Float4(a), Value::Float4(b)) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
-            (Value::Float8(a), Value::Float8(b)) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
+            (Value::Float4(a), Value::Float4(b)) => cmp_pg_f64(f64::from(*a), f64::from(*b)),
+            (Value::Float8(a), Value::Float8(b)) => cmp_pg_f64(*a, *b),
             (Value::String(a), Value::String(b)) => a.cmp(b),
 
             // Cross-type integer comparisons (promote to i64)
@@ -4464,22 +4475,22 @@ impl Evaluator {
             (Value::Int8(a), Value::Int4(b)) => a.cmp(&(*b as i64)),
 
             // Integer to float comparisons (promote to f64)
-            (Value::Int2(a), Value::Float4(b)) => (*a as f64).partial_cmp(&(*b as f64)).unwrap_or(Ordering::Equal),
-            (Value::Float4(a), Value::Int2(b)) => (*a as f64).partial_cmp(&(*b as f64)).unwrap_or(Ordering::Equal),
-            (Value::Int2(a), Value::Float8(b)) => (*a as f64).partial_cmp(b).unwrap_or(Ordering::Equal),
-            (Value::Float8(a), Value::Int2(b)) => a.partial_cmp(&(*b as f64)).unwrap_or(Ordering::Equal),
-            (Value::Int4(a), Value::Float4(b)) => (*a as f64).partial_cmp(&(*b as f64)).unwrap_or(Ordering::Equal),
-            (Value::Float4(a), Value::Int4(b)) => (*a as f64).partial_cmp(&(*b as f64)).unwrap_or(Ordering::Equal),
-            (Value::Int4(a), Value::Float8(b)) => (*a as f64).partial_cmp(b).unwrap_or(Ordering::Equal),
-            (Value::Float8(a), Value::Int4(b)) => a.partial_cmp(&(*b as f64)).unwrap_or(Ordering::Equal),
-            (Value::Int8(a), Value::Float4(b)) => (*a as f64).partial_cmp(&(*b as f64)).unwrap_or(Ordering::Equal),
-            (Value::Float4(a), Value::Int8(b)) => (*a as f64).partial_cmp(&(*b as f64)).unwrap_or(Ordering::Equal),
-            (Value::Int8(a), Value::Float8(b)) => (*a as f64).partial_cmp(b).unwrap_or(Ordering::Equal),
-            (Value::Float8(a), Value::Int8(b)) => a.partial_cmp(&(*b as f64)).unwrap_or(Ordering::Equal),
+            (Value::Int2(a), Value::Float4(b)) => cmp_pg_f64(f64::from(*a), f64::from(*b)),
+            (Value::Float4(a), Value::Int2(b)) => cmp_pg_f64(f64::from(*a), f64::from(*b)),
+            (Value::Int2(a), Value::Float8(b)) => cmp_pg_f64(f64::from(*a), *b),
+            (Value::Float8(a), Value::Int2(b)) => cmp_pg_f64(*a, f64::from(*b)),
+            (Value::Int4(a), Value::Float4(b)) => cmp_pg_f64(f64::from(*a), f64::from(*b)),
+            (Value::Float4(a), Value::Int4(b)) => cmp_pg_f64(f64::from(*a), f64::from(*b)),
+            (Value::Int4(a), Value::Float8(b)) => cmp_pg_f64(f64::from(*a), *b),
+            (Value::Float8(a), Value::Int4(b)) => cmp_pg_f64(*a, f64::from(*b)),
+            (Value::Int8(a), Value::Float4(b)) => cmp_pg_f64(*a as f64, f64::from(*b)),
+            (Value::Float4(a), Value::Int8(b)) => cmp_pg_f64(f64::from(*a), *b as f64),
+            (Value::Int8(a), Value::Float8(b)) => cmp_pg_f64(*a as f64, *b),
+            (Value::Float8(a), Value::Int8(b)) => cmp_pg_f64(*a, *b as f64),
 
             // Float4 to Float8 comparisons
-            (Value::Float4(a), Value::Float8(b)) => (*a as f64).partial_cmp(b).unwrap_or(Ordering::Equal),
-            (Value::Float8(a), Value::Float4(b)) => a.partial_cmp(&(*b as f64)).unwrap_or(Ordering::Equal),
+            (Value::Float4(a), Value::Float8(b)) => cmp_pg_f64(f64::from(*a), *b),
+            (Value::Float8(a), Value::Float4(b)) => cmp_pg_f64(*a, f64::from(*b)),
 
             // Numeric to Numeric comparisons (same type)
             (Value::Numeric(a), Value::Numeric(b)) => match (a.parse::<Decimal>(), b.parse::<Decimal>()) {
@@ -4550,7 +4561,7 @@ impl Evaluator {
 
             // Numeric to Float comparisons (convert to f64 for comparison)
             (Value::Numeric(a), Value::Float4(b)) => match a.parse::<f64>() {
-                Ok(a_f) => a_f.partial_cmp(&(*b as f64)).unwrap_or(Ordering::Equal),
+                Ok(a_f) => cmp_pg_f64(a_f, f64::from(*b)),
                 Err(_) => {
                     return Err(Error::query_execution(format!(
                         "Invalid NUMERIC value '{}' in comparison",
@@ -4559,7 +4570,7 @@ impl Evaluator {
                 }
             },
             (Value::Float4(a), Value::Numeric(b)) => match b.parse::<f64>() {
-                Ok(b_f) => (*a as f64).partial_cmp(&b_f).unwrap_or(Ordering::Equal),
+                Ok(b_f) => cmp_pg_f64(f64::from(*a), b_f),
                 Err(_) => {
                     return Err(Error::query_execution(format!(
                         "Invalid NUMERIC value '{}' in comparison",
@@ -4568,7 +4579,7 @@ impl Evaluator {
                 }
             },
             (Value::Numeric(a), Value::Float8(b)) => match a.parse::<f64>() {
-                Ok(a_f) => a_f.partial_cmp(b).unwrap_or(Ordering::Equal),
+                Ok(a_f) => cmp_pg_f64(a_f, *b),
                 Err(_) => {
                     return Err(Error::query_execution(format!(
                         "Invalid NUMERIC value '{}' in comparison",
@@ -4577,7 +4588,7 @@ impl Evaluator {
                 }
             },
             (Value::Float8(a), Value::Numeric(b)) => match b.parse::<f64>() {
-                Ok(b_f) => a.partial_cmp(&b_f).unwrap_or(Ordering::Equal),
+                Ok(b_f) => cmp_pg_f64(*a, b_f),
                 Err(_) => {
                     return Err(Error::query_execution(format!(
                         "Invalid NUMERIC value '{}' in comparison",
@@ -4712,28 +4723,28 @@ impl Evaluator {
             // String-to-Float coercion
             (Value::String(a), Value::Float4(b)) => {
                 if let Ok(a_f) = a.parse::<f32>() {
-                    a_f.partial_cmp(b).unwrap_or(Ordering::Equal)
+                    cmp_pg_f64(f64::from(a_f), f64::from(*b))
                 } else {
                     a.as_str().cmp(&b.to_string().as_str())
                 }
             }
             (Value::Float4(a), Value::String(b)) => {
                 if let Ok(b_f) = b.parse::<f32>() {
-                    a.partial_cmp(&b_f).unwrap_or(Ordering::Equal)
+                    cmp_pg_f64(f64::from(*a), f64::from(b_f))
                 } else {
                     a.to_string().as_str().cmp(b.as_str())
                 }
             }
             (Value::String(a), Value::Float8(b)) => {
                 if let Ok(a_f) = a.parse::<f64>() {
-                    a_f.partial_cmp(b).unwrap_or(Ordering::Equal)
+                    cmp_pg_f64(a_f, *b)
                 } else {
                     a.as_str().cmp(&b.to_string().as_str())
                 }
             }
             (Value::Float8(a), Value::String(b)) => {
                 if let Ok(b_f) = b.parse::<f64>() {
-                    a.partial_cmp(&b_f).unwrap_or(Ordering::Equal)
+                    cmp_pg_f64(*a, b_f)
                 } else {
                     a.to_string().as_str().cmp(b.as_str())
                 }
@@ -4820,7 +4831,7 @@ impl Evaluator {
         let mut components = a
             .iter()
             .zip(b)
-            .map(|(a, b)| a.partial_cmp(b).unwrap_or_else(|| a.total_cmp(b)));
+            .map(|(a, b)| cmp_pg_f64(f64::from(*a), f64::from(*b)));
         Ok(components
             .find(|order| order.is_ne())
             .unwrap_or(std::cmp::Ordering::Equal))
@@ -7014,8 +7025,10 @@ impl Evaluator {
             (Value::Int2(a), Value::Int2(b)) => a == b,
             (Value::Int4(a), Value::Int4(b)) => a == b,
             (Value::Int8(a), Value::Int8(b)) => a == b,
-            (Value::Float4(a), Value::Float4(b)) => a == b,
-            (Value::Float8(a), Value::Float8(b)) => a == b,
+            (Value::Float4(a), Value::Float4(b)) => {
+                cmp_pg_f64(f64::from(*a), f64::from(*b)) == std::cmp::Ordering::Equal
+            }
+            (Value::Float8(a), Value::Float8(b)) => cmp_pg_f64(*a, *b) == std::cmp::Ordering::Equal,
             (Value::String(a), Value::String(b)) => a == b,
             (Value::Bytes(a), Value::Bytes(b)) => a == b,
             (Value::Boolean(a), Value::Boolean(b)) => a == b,
@@ -7051,14 +7064,22 @@ impl Evaluator {
             (Value::Float8(a), Value::Int8(b)) => *a == (*b as f64),
 
             // Float to Float
-            (Value::Float4(a), Value::Float8(b)) => (*a as f64) == *b,
-            (Value::Float8(a), Value::Float4(b)) => *a == (*b as f64),
+            (Value::Float4(a), Value::Float8(b)) => cmp_pg_f64(f64::from(*a), *b) == std::cmp::Ordering::Equal,
+            (Value::Float8(a), Value::Float4(b)) => cmp_pg_f64(*a, f64::from(*b)) == std::cmp::Ordering::Equal,
 
             // Numeric (DECIMAL) cross-type comparisons — Numeric stores decimal as String
-            (Value::Numeric(a), Value::Float8(b)) => a.parse::<f64>().is_ok_and(|a| a == *b),
-            (Value::Float8(a), Value::Numeric(b)) => b.parse::<f64>().is_ok_and(|b| *a == b),
-            (Value::Numeric(a), Value::Float4(b)) => a.parse::<f64>().is_ok_and(|a| a == f64::from(*b)),
-            (Value::Float4(a), Value::Numeric(b)) => b.parse::<f64>().is_ok_and(|b| f64::from(*a) == b),
+            (Value::Numeric(a), Value::Float8(b)) => {
+                a.parse::<f64>().is_ok_and(|a| cmp_pg_f64(a, *b) == std::cmp::Ordering::Equal)
+            }
+            (Value::Float8(a), Value::Numeric(b)) => {
+                b.parse::<f64>().is_ok_and(|b| cmp_pg_f64(*a, b) == std::cmp::Ordering::Equal)
+            }
+            (Value::Numeric(a), Value::Float4(b)) => a
+                .parse::<f64>()
+                .is_ok_and(|a| cmp_pg_f64(a, f64::from(*b)) == std::cmp::Ordering::Equal),
+            (Value::Float4(a), Value::Numeric(b)) => b
+                .parse::<f64>()
+                .is_ok_and(|b| cmp_pg_f64(f64::from(*a), b) == std::cmp::Ordering::Equal),
             (Value::Numeric(a), Value::Int2(b)) => a.parse::<Decimal>().is_ok_and(|a| a == Decimal::from(*b)),
             (Value::Int2(a), Value::Numeric(b)) => b.parse::<Decimal>().is_ok_and(|b| Decimal::from(*a) == b),
             (Value::Numeric(a), Value::Int4(b)) => a.parse::<Decimal>().is_ok_and(|a| a == Decimal::from(*b)),
@@ -7077,12 +7098,12 @@ impl Evaluator {
                 s.parse::<i16>().is_ok_and(|parsed| parsed == *n)
             }
             // String↔Float coercion
-            (Value::String(s), Value::Float8(n)) | (Value::Float8(n), Value::String(s)) => {
-                s.parse::<f64>().is_ok_and(|parsed| (parsed - *n).abs() < f64::EPSILON)
-            }
-            (Value::String(s), Value::Float4(n)) | (Value::Float4(n), Value::String(s)) => {
-                s.parse::<f32>().is_ok_and(|parsed| (parsed - *n).abs() < f32::EPSILON)
-            }
+            (Value::String(s), Value::Float8(n)) | (Value::Float8(n), Value::String(s)) => s
+                .parse::<f64>()
+                .is_ok_and(|parsed| (parsed.is_nan() && n.is_nan()) || (parsed - *n).abs() < f64::EPSILON),
+            (Value::String(s), Value::Float4(n)) | (Value::Float4(n), Value::String(s)) => s
+                .parse::<f32>()
+                .is_ok_and(|parsed| (parsed.is_nan() && n.is_nan()) || (parsed - *n).abs() < f32::EPSILON),
             // String↔Bool coercion
             (Value::String(s), Value::Boolean(b)) | (Value::Boolean(b), Value::String(s)) => {
                 matches!(
@@ -8361,8 +8382,8 @@ impl Evaluator {
             (Value::Int2(a), Value::Int2(b)) => Ok(a.cmp(b)),
             (Value::Int4(a), Value::Int4(b)) => Ok(a.cmp(b)),
             (Value::Int8(a), Value::Int8(b)) => Ok(a.cmp(b)),
-            (Value::Float4(a), Value::Float4(b)) => Ok(a.partial_cmp(b).unwrap_or(Ordering::Equal)),
-            (Value::Float8(a), Value::Float8(b)) => Ok(a.partial_cmp(b).unwrap_or(Ordering::Equal)),
+            (Value::Float4(a), Value::Float4(b)) => Ok(cmp_pg_f64(f64::from(*a), f64::from(*b))),
+            (Value::Float8(a), Value::Float8(b)) => Ok(cmp_pg_f64(*a, *b)),
             (Value::String(a), Value::String(b)) => Ok(a.cmp(b)),
             // Any special operand was already ranked by the guard above, so both
             // payloads here are finite: keep exact numeric Decimal ordering.
@@ -8383,37 +8404,37 @@ impl Evaluator {
             (Value::Int8(a), Value::Int4(b)) => Ok(a.cmp(&(*b as i64))),
 
             // Int to Float comparisons
-            (Value::Int4(a), Value::Float8(b)) => Ok((*a as f64).partial_cmp(b).unwrap_or(Ordering::Equal)),
-            (Value::Float8(a), Value::Int4(b)) => Ok(a.partial_cmp(&(*b as f64)).unwrap_or(Ordering::Equal)),
-            (Value::Int8(a), Value::Float8(b)) => Ok((*a as f64).partial_cmp(b).unwrap_or(Ordering::Equal)),
-            (Value::Float8(a), Value::Int8(b)) => Ok(a.partial_cmp(&(*b as f64)).unwrap_or(Ordering::Equal)),
-            (Value::Float4(a), Value::Float8(b)) => Ok((*a as f64).partial_cmp(b).unwrap_or(Ordering::Equal)),
-            (Value::Float8(a), Value::Float4(b)) => Ok(a.partial_cmp(&(*b as f64)).unwrap_or(Ordering::Equal)),
+            (Value::Int4(a), Value::Float8(b)) => Ok(cmp_pg_f64(f64::from(*a), *b)),
+            (Value::Float8(a), Value::Int4(b)) => Ok(cmp_pg_f64(*a, f64::from(*b))),
+            (Value::Int8(a), Value::Float8(b)) => Ok(cmp_pg_f64(*a as f64, *b)),
+            (Value::Float8(a), Value::Int8(b)) => Ok(cmp_pg_f64(*a, *b as f64)),
+            (Value::Float4(a), Value::Float8(b)) => Ok(cmp_pg_f64(f64::from(*a), *b)),
+            (Value::Float8(a), Value::Float4(b)) => Ok(cmp_pg_f64(*a, f64::from(*b))),
 
             // Numeric (DECIMAL) cross-type comparisons — Numeric stores decimal as String
             (Value::Numeric(a), Value::Float8(b)) => {
                 let af = a
                     .parse::<f64>()
                     .map_err(|_| Error::query_execution(format!("Invalid NUMERIC value '{}' in comparison", a)))?;
-                Ok(af.partial_cmp(b).unwrap_or(Ordering::Equal))
+                Ok(cmp_pg_f64(af, *b))
             }
             (Value::Float8(a), Value::Numeric(b)) => {
                 let bf = b
                     .parse::<f64>()
                     .map_err(|_| Error::query_execution(format!("Invalid NUMERIC value '{}' in comparison", b)))?;
-                Ok(a.partial_cmp(&bf).unwrap_or(Ordering::Equal))
+                Ok(cmp_pg_f64(*a, bf))
             }
             (Value::Numeric(a), Value::Float4(b)) => {
                 let af = a
                     .parse::<f64>()
                     .map_err(|_| Error::query_execution(format!("Invalid NUMERIC value '{}' in comparison", a)))?;
-                Ok(af.partial_cmp(&f64::from(*b)).unwrap_or(Ordering::Equal))
+                Ok(cmp_pg_f64(af, f64::from(*b)))
             }
             (Value::Float4(a), Value::Numeric(b)) => {
                 let bf = b
                     .parse::<f64>()
                     .map_err(|_| Error::query_execution(format!("Invalid NUMERIC value '{}' in comparison", b)))?;
-                Ok(f64::from(*a).partial_cmp(&bf).unwrap_or(Ordering::Equal))
+                Ok(cmp_pg_f64(f64::from(*a), bf))
             }
             (Value::Numeric(a), Value::Int4(b)) => {
                 let ad = a
@@ -10069,5 +10090,95 @@ mod tests {
         assert!(err
             .to_string()
             .contains("cannot subscript type json because it is not subscriptable"));
+    }
+
+    #[test]
+    fn pg_float_nan_ordering_and_equality() {
+        use std::cmp::Ordering;
+
+        assert_eq!(cmp_pg_f64(-0.0, 0.0), Ordering::Equal);
+        assert_eq!(cmp_pg_f64(0.0, -0.0), Ordering::Equal);
+        assert_eq!(cmp_pg_f64(f64::NAN, f64::NAN), Ordering::Equal);
+        assert_eq!(cmp_pg_f64(-f64::NAN, f64::NAN), Ordering::Equal);
+        assert_eq!(cmp_pg_f64(f64::NAN, f64::INFINITY), Ordering::Greater);
+        assert_eq!(cmp_pg_f64(f64::INFINITY, f64::NAN), Ordering::Less);
+        assert_eq!(cmp_pg_f64(f64::NAN, 5.0), Ordering::Greater);
+        assert_eq!(cmp_pg_f64(f64::NEG_INFINITY, f64::NAN), Ordering::Less);
+        assert_eq!(cmp_pg_f64(f64::NEG_INFINITY, -1e300), Ordering::Less);
+        assert_eq!(cmp_pg_f64(f64::INFINITY, 1e300), Ordering::Greater);
+
+        let schema = Arc::new(Schema::new(vec![]));
+        let ev = Evaluator::new(schema);
+
+        // compare_values: NaN == NaN, NaN > +Inf > finite, -0.0 == +0.0
+        let eq = |a: &Value, b: &Value| {
+            Evaluator::compare_values(a, b, |o| o == Ordering::Equal).unwrap() == Value::Boolean(true)
+        };
+        let gt = |a: &Value, b: &Value| {
+            Evaluator::compare_values(a, b, |o| o == Ordering::Greater).unwrap() == Value::Boolean(true)
+        };
+        let lt = |a: &Value, b: &Value| {
+            Evaluator::compare_values(a, b, |o| o == Ordering::Less).unwrap() == Value::Boolean(true)
+        };
+
+        for (nan_val, inf_val, fin_val, neg_zero, pos_zero) in [
+            (
+                Value::Float8(f64::NAN),
+                Value::Float8(f64::INFINITY),
+                Value::Float8(5.0),
+                Value::Float8(-0.0),
+                Value::Float8(0.0),
+            ),
+            (
+                Value::Float4(f32::NAN),
+                Value::Float4(f32::INFINITY),
+                Value::Float4(5.0),
+                Value::Float4(-0.0),
+                Value::Float4(0.0),
+            ),
+        ] {
+            assert!(eq(&nan_val, &nan_val));
+            assert!(!eq(&nan_val, &fin_val));
+            assert!(!eq(&nan_val, &inf_val));
+            assert!(gt(&nan_val, &inf_val));
+            assert!(gt(&nan_val, &fin_val));
+            assert!(lt(&fin_val, &nan_val));
+            assert!(lt(&inf_val, &nan_val));
+            assert!(eq(&neg_zero, &pos_zero));
+        }
+
+        // Cross-type: Float4 <-> Float8, Int8 <-> Float8, Numeric <-> Float8, String <-> Float8
+        assert!(eq(&Value::Float4(f32::NAN), &Value::Float8(f64::NAN)));
+        assert!(gt(&Value::Float8(f64::NAN), &Value::Int8(i64::MAX)));
+        assert!(gt(&Value::Float8(f64::NAN), &Value::Numeric("123.45".into())));
+        assert!(lt(&Value::Numeric("123.45".into()), &Value::Float8(f64::NAN)));
+        assert!(eq(&Value::String("NaN".into()), &Value::Float8(f64::NAN)));
+        assert!(gt(&Value::Float4(f32::NAN), &Value::String("5.0".into())));
+
+        // values_equal (IN, CASE, IS DISTINCT FROM)
+        assert!(ev.values_equal(&Value::Float8(f64::NAN), &Value::Float8(f64::NAN)));
+        assert!(ev.values_equal(&Value::Float4(f32::NAN), &Value::Float4(f32::NAN)));
+        assert!(ev.values_equal(&Value::Float4(f32::NAN), &Value::Float8(f64::NAN)));
+        assert!(ev.values_equal(&Value::Float8(-0.0), &Value::Float8(0.0)));
+        assert!(!ev.values_equal(&Value::Float8(f64::NAN), &Value::Float8(5.0)));
+        assert!(ev.values_equal(&Value::String("NaN".into()), &Value::Float8(f64::NAN)));
+        assert!(ev.values_equal(&Value::String("NaN".into()), &Value::Float4(f32::NAN)));
+
+        // compare_values_internal (GREATEST / LEAST)
+        assert_eq!(
+            ev.compare_values_internal(&Value::Float8(f64::NAN), &Value::Float8(f64::INFINITY))
+                .unwrap(),
+            Ordering::Greater
+        );
+        assert_eq!(
+            ev.compare_values_internal(&Value::Float8(f64::NAN), &Value::Float8(f64::NAN))
+                .unwrap(),
+            Ordering::Equal
+        );
+        assert_eq!(
+            ev.compare_values_internal(&Value::Float8(-0.0), &Value::Float8(0.0))
+                .unwrap(),
+            Ordering::Equal
+        );
     }
 }

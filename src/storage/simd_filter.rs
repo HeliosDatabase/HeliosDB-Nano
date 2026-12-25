@@ -226,10 +226,18 @@ impl FilterPredicate {
             (Value::Int8(a), Value::Int2(b)) => *a == (*b as i64),
             (Value::Int4(a), Value::Int8(b)) => (*a as i64) == *b,
             (Value::Int8(a), Value::Int4(b)) => *a == (*b as i64),
-            (Value::Float4(a), Value::Float4(b)) => (a - b).abs() < f32::EPSILON,
-            (Value::Float8(a), Value::Float8(b)) => (a - b).abs() < f64::EPSILON,
-            (Value::Float4(a), Value::Float8(b)) => ((*a as f64) - b).abs() < f64::EPSILON,
-            (Value::Float8(a), Value::Float4(b)) => (a - (*b as f64)).abs() < f64::EPSILON,
+            (Value::Float4(a), Value::Float4(b)) => {
+                (a.is_nan() && b.is_nan()) || (!a.is_nan() && !b.is_nan() && (a - b).abs() < f32::EPSILON)
+            }
+            (Value::Float8(a), Value::Float8(b)) => {
+                (a.is_nan() && b.is_nan()) || (!a.is_nan() && !b.is_nan() && (a - b).abs() < f64::EPSILON)
+            }
+            (Value::Float4(a), Value::Float8(b)) => {
+                (a.is_nan() && b.is_nan()) || (!a.is_nan() && !b.is_nan() && (f64::from(*a) - b).abs() < f64::EPSILON)
+            }
+            (Value::Float8(a), Value::Float4(b)) => {
+                (a.is_nan() && b.is_nan()) || (!a.is_nan() && !b.is_nan() && (a - f64::from(*b)).abs() < f64::EPSILON)
+            }
             (Value::String(a), Value::String(b)) => a == b,
             (Value::Bytes(a), Value::Bytes(b)) => a == b,
             (Value::Uuid(a), Value::Uuid(b)) => a == b,
@@ -268,10 +276,18 @@ impl FilterPredicate {
             (Value::Int8(a), Value::Int2(b)) => *a < (*b as i64),
             (Value::Int4(a), Value::Int8(b)) => (*a as i64) < *b,
             (Value::Int8(a), Value::Int4(b)) => *a < (*b as i64),
-            (Value::Float4(a), Value::Float4(b)) => a < b,
-            (Value::Float8(a), Value::Float8(b)) => a < b,
-            (Value::Float4(a), Value::Float8(b)) => (*a as f64) < *b,
-            (Value::Float8(a), Value::Float4(b)) => *a < (*b as f64),
+            (Value::Float4(a), Value::Float4(b)) => {
+                crate::sql::evaluator::cmp_pg_f64(f64::from(*a), f64::from(*b)) == std::cmp::Ordering::Less
+            }
+            (Value::Float8(a), Value::Float8(b)) => {
+                crate::sql::evaluator::cmp_pg_f64(*a, *b) == std::cmp::Ordering::Less
+            }
+            (Value::Float4(a), Value::Float8(b)) => {
+                crate::sql::evaluator::cmp_pg_f64(f64::from(*a), *b) == std::cmp::Ordering::Less
+            }
+            (Value::Float8(a), Value::Float4(b)) => {
+                crate::sql::evaluator::cmp_pg_f64(*a, f64::from(*b)) == std::cmp::Ordering::Less
+            }
             (Value::String(a), Value::String(b)) => a < b,
             (Value::Bytes(a), Value::Bytes(b)) => a < b,
             (Value::Timestamp(a), Value::Timestamp(b)) => a < b,
@@ -298,10 +314,18 @@ impl FilterPredicate {
             (Value::Int8(a), Value::Int2(b)) => *a > (*b as i64),
             (Value::Int4(a), Value::Int8(b)) => (*a as i64) > *b,
             (Value::Int8(a), Value::Int4(b)) => *a > (*b as i64),
-            (Value::Float4(a), Value::Float4(b)) => a > b,
-            (Value::Float8(a), Value::Float8(b)) => a > b,
-            (Value::Float4(a), Value::Float8(b)) => (*a as f64) > *b,
-            (Value::Float8(a), Value::Float4(b)) => *a > (*b as f64),
+            (Value::Float4(a), Value::Float4(b)) => {
+                crate::sql::evaluator::cmp_pg_f64(f64::from(*a), f64::from(*b)) == std::cmp::Ordering::Greater
+            }
+            (Value::Float8(a), Value::Float8(b)) => {
+                crate::sql::evaluator::cmp_pg_f64(*a, *b) == std::cmp::Ordering::Greater
+            }
+            (Value::Float4(a), Value::Float8(b)) => {
+                crate::sql::evaluator::cmp_pg_f64(f64::from(*a), *b) == std::cmp::Ordering::Greater
+            }
+            (Value::Float8(a), Value::Float4(b)) => {
+                crate::sql::evaluator::cmp_pg_f64(*a, f64::from(*b)) == std::cmp::Ordering::Greater
+            }
             (Value::String(a), Value::String(b)) => a > b,
             (Value::Bytes(a), Value::Bytes(b)) => a > b,
             (Value::Timestamp(a), Value::Timestamp(b)) => a > b,
@@ -1009,7 +1033,9 @@ impl SimdPredicateFilteringEngine {
     fn value_lt(&self, a: &Value, b: &Value) -> bool {
         match (a, b) {
             (Value::Int8(a), Value::Int8(b)) => a < b,
-            (Value::Float8(a), Value::Float8(b)) => a < b,
+            (Value::Float8(a), Value::Float8(b)) => {
+                crate::sql::evaluator::cmp_pg_f64(*a, *b) == std::cmp::Ordering::Less
+            }
             (Value::String(a), Value::String(b)) => a < b,
             (Value::Timestamp(a), Value::Timestamp(b)) => a < b,
             _ => false,
@@ -1019,7 +1045,9 @@ impl SimdPredicateFilteringEngine {
     fn value_le(&self, a: &Value, b: &Value) -> bool {
         match (a, b) {
             (Value::Int8(a), Value::Int8(b)) => a <= b,
-            (Value::Float8(a), Value::Float8(b)) => a <= b,
+            (Value::Float8(a), Value::Float8(b)) => {
+                crate::sql::evaluator::cmp_pg_f64(*a, *b) != std::cmp::Ordering::Greater
+            }
             (Value::String(a), Value::String(b)) => a <= b,
             (Value::Timestamp(a), Value::Timestamp(b)) => a <= b,
             _ => false,
@@ -1029,7 +1057,9 @@ impl SimdPredicateFilteringEngine {
     fn value_gt(&self, a: &Value, b: &Value) -> bool {
         match (a, b) {
             (Value::Int8(a), Value::Int8(b)) => a > b,
-            (Value::Float8(a), Value::Float8(b)) => a > b,
+            (Value::Float8(a), Value::Float8(b)) => {
+                crate::sql::evaluator::cmp_pg_f64(*a, *b) == std::cmp::Ordering::Greater
+            }
             (Value::String(a), Value::String(b)) => a > b,
             (Value::Timestamp(a), Value::Timestamp(b)) => a > b,
             _ => false,
@@ -1039,7 +1069,9 @@ impl SimdPredicateFilteringEngine {
     fn value_ge(&self, a: &Value, b: &Value) -> bool {
         match (a, b) {
             (Value::Int8(a), Value::Int8(b)) => a >= b,
-            (Value::Float8(a), Value::Float8(b)) => a >= b,
+            (Value::Float8(a), Value::Float8(b)) => {
+                crate::sql::evaluator::cmp_pg_f64(*a, *b) != std::cmp::Ordering::Less
+            }
             (Value::String(a), Value::String(b)) => a >= b,
             (Value::Timestamp(a), Value::Timestamp(b)) => a >= b,
             _ => false,

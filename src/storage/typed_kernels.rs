@@ -283,19 +283,25 @@ fn mask_float_cmp(
     mask: &mut [u8],
 ) {
     let eq = move |v: f64| -> bool {
-        if f32_math {
+        if c.is_nan() {
+            v.is_nan()
+        } else if v.is_nan() {
+            false
+        } else if f32_math {
             (v as f32 - c as f32).abs() < f32::EPSILON
         } else {
             (v - c).abs() < f64::EPSILON
         }
     };
+    let lt = move |v: f64| -> bool { (!v.is_nan() && c.is_nan()) || (!v.is_nan() && !c.is_nan() && v < c) };
+    let gt = move |v: f64| -> bool { (v.is_nan() && !c.is_nan()) || (!v.is_nan() && !c.is_nan() && v > c) };
     match op {
         FilterOp::Eq => mask_lanes(data, validity, null_result, mask, eq),
         FilterOp::NotEq => mask_lanes(data, validity, null_result, mask, move |v| !eq(v)),
-        FilterOp::Lt => mask_lanes(data, validity, null_result, mask, move |v| v < c),
-        FilterOp::LtEq => mask_lanes(data, validity, null_result, mask, move |v| v < c || eq(v)),
-        FilterOp::Gt => mask_lanes(data, validity, null_result, mask, move |v| v > c),
-        FilterOp::GtEq => mask_lanes(data, validity, null_result, mask, move |v| v > c || eq(v)),
+        FilterOp::Lt => mask_lanes(data, validity, null_result, mask, lt),
+        FilterOp::LtEq => mask_lanes(data, validity, null_result, mask, move |v| lt(v) || eq(v)),
+        FilterOp::Gt => mask_lanes(data, validity, null_result, mask, gt),
+        FilterOp::GtEq => mask_lanes(data, validity, null_result, mask, move |v| gt(v) || eq(v)),
         _ => mask_lanes(data, validity, null_result, mask, |_| false),
     }
 }
@@ -452,10 +458,8 @@ pub(crate) fn sum_f64_from_int_selected(data: &[i64], validity: &[u8], mask: &[u
     (sum, n)
 }
 
-/// MIN/MAX over selected non-NULL float lanes, mirroring
-/// `compare_values`'s `partial_cmp(..).unwrap_or(Equal)` first-wins
-/// semantics in slot order (NaN never displaces an incumbent, and an
-/// incumbent NaN is never displaced — deliberately a serial dependent loop).
+/// MIN/MAX over selected non-NULL float lanes, using PostgreSQL NaN ordering
+/// (`NaN > +Inf > finite > -Inf`, `-0.0 == +0.0`, first-wins on ties).
 pub(crate) fn min_max_float_selected(data: &[f64], validity: &[u8], mask: &[u8]) -> (Option<f64>, Option<f64>) {
     let mut mn: Option<f64> = None;
     let mut mx: Option<f64> = None;
@@ -466,7 +470,7 @@ pub(crate) fn min_max_float_selected(data: &[f64], validity: &[u8], mask: &[u8])
         mn = Some(match mn {
             None => v,
             Some(c) => {
-                if v.partial_cmp(&c).unwrap_or(std::cmp::Ordering::Equal) == std::cmp::Ordering::Less {
+                if crate::sql::evaluator::cmp_pg_f64(v, c) == std::cmp::Ordering::Less {
                     v
                 } else {
                     c
@@ -476,7 +480,7 @@ pub(crate) fn min_max_float_selected(data: &[f64], validity: &[u8], mask: &[u8])
         mx = Some(match mx {
             None => v,
             Some(c) => {
-                if v.partial_cmp(&c).unwrap_or(std::cmp::Ordering::Equal) == std::cmp::Ordering::Greater {
+                if crate::sql::evaluator::cmp_pg_f64(v, c) == std::cmp::Ordering::Greater {
                     v
                 } else {
                     c

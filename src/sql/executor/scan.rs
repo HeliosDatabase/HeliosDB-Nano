@@ -371,7 +371,9 @@ fn storage_filter_value_matches_type(data_type: &DataType, value: &Value) -> boo
         DataType::Int2 | DataType::Int4 | DataType::Int8 => {
             matches!(value, Value::Int2(_) | Value::Int4(_) | Value::Int8(_))
         }
-        DataType::Float4 | DataType::Float8 => matches!(value, Value::Float4(_) | Value::Float8(_)),
+        DataType::Float4 | DataType::Float8 => {
+            matches!(value, Value::Float4(f) if !f.is_nan()) || matches!(value, Value::Float8(f) if !f.is_nan())
+        }
         DataType::Text | DataType::Varchar(_) | DataType::Char(_) => {
             matches!(value, Value::String(_))
         }

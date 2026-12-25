@@ -3631,14 +3631,13 @@ impl ColumnRestriction {
     }
 
     /// `x >= 5 AND x <= 5` is `x = 5`, by which HASH and LIST partitions and later
-    /// elements of the key are found. Not for floats: a comparison takes NaN for equal to
-    /// every number, and its row has another place.
+    /// elements of the key are found.
     fn pin_single_value(&mut self) {
         if self.points.is_some() {
             return;
         }
         if let (Some((lower, true)), Some((upper, true))) = (&self.lower, &self.upper) {
-            if lower.total_cmp(upper) == Ordering::Equal && !matches!(lower, KeyDatum::Float(_)) {
+            if lower.total_cmp(upper) == Ordering::Equal {
                 self.points = Some(vec![lower.clone()]);
             }
         }
@@ -3877,9 +3876,7 @@ impl EqualValues {
             }
             _ => {
                 let datum = KeyDatum::for_predicate(value, data_type)?;
-                // A comparison takes NaN for equal to every number.
-                let says_nothing = matches!(datum, KeyDatum::Float(f) if f.is_nan());
-                (!says_nothing).then(|| one(datum, true, true))
+                Some(one(datum, true, true))
             }
         }
     }

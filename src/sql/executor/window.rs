@@ -765,8 +765,8 @@ fn compare_values(a: &Value, b: &Value) -> std::cmp::Ordering {
         (Value::Int2(a), Value::Int2(b)) => a.cmp(b),
         (Value::Int4(a), Value::Int4(b)) => a.cmp(b),
         (Value::Int8(a), Value::Int8(b)) => a.cmp(b),
-        (Value::Float4(a), Value::Float4(b)) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
-        (Value::Float8(a), Value::Float8(b)) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
+        (Value::Float4(a), Value::Float4(b)) => crate::sql::evaluator::cmp_pg_f64(f64::from(*a), f64::from(*b)),
+        (Value::Float8(a), Value::Float8(b)) => crate::sql::evaluator::cmp_pg_f64(*a, *b),
         (Value::String(a), Value::String(b)) => a.cmp(b),
         (Value::Boolean(a), Value::Boolean(b)) => a.cmp(b),
         // Numeric-vs-Numeric: finite payloads compare by exact NUMERIC value —
@@ -783,7 +783,7 @@ fn compare_values(a: &Value, b: &Value) -> std::cmp::Ordering {
         // Cross-type numeric comparison
         _ => {
             if let (Some(a), Some(b)) = (value_to_f64(a), value_to_f64(b)) {
-                a.partial_cmp(&b).unwrap_or(Ordering::Equal)
+                crate::sql::evaluator::cmp_pg_f64(a, b)
             } else {
                 Ordering::Equal
             }

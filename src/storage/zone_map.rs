@@ -234,10 +234,12 @@ impl ValueRange {
             (Value::Int4(a), Value::Int8(b)) => Some((*a as i64).cmp(b)),
             (Value::Int8(a), Value::Int4(b)) => Some(a.cmp(&(*b as i64))),
 
-            (Value::Float4(a), Value::Float4(b)) => a.partial_cmp(b),
-            (Value::Float8(a), Value::Float8(b)) => a.partial_cmp(b),
-            (Value::Float4(a), Value::Float8(b)) => (*a as f64).partial_cmp(b),
-            (Value::Float8(a), Value::Float4(b)) => a.partial_cmp(&(*b as f64)),
+            (Value::Float4(a), Value::Float4(b)) => {
+                Some(crate::sql::evaluator::cmp_pg_f64(f64::from(*a), f64::from(*b)))
+            }
+            (Value::Float8(a), Value::Float8(b)) => Some(crate::sql::evaluator::cmp_pg_f64(*a, *b)),
+            (Value::Float4(a), Value::Float8(b)) => Some(crate::sql::evaluator::cmp_pg_f64(f64::from(*a), *b)),
+            (Value::Float8(a), Value::Float4(b)) => Some(crate::sql::evaluator::cmp_pg_f64(*a, f64::from(*b))),
 
             (Value::String(a), Value::String(b)) => Some(a.cmp(b)),
             (Value::Bytes(a), Value::Bytes(b)) => Some(a.cmp(b)),

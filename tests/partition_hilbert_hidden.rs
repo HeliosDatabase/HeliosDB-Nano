@@ -1374,7 +1374,7 @@ fn a_condition_reaches_every_element_over_its_column() {
     assert_eq!(read(&db, "c IN ('7')", &[]), (1, 2));
 }
 
-/// Constants whose text is read in more than one way, and NaN, which equals every number.
+/// Constants whose text is read in more than one way, and NaN, which sorts greatest in PostgreSQL.
 #[test]
 fn constants_that_say_less_than_they_seem() {
     let values = [
@@ -1440,18 +1440,20 @@ fn constants_that_say_less_than_they_seem() {
             "FOR VALUES FROM (0) TO (10)",
             "FOR VALUES FROM (10) TO (MAXVALUE)",
         ],
-        &["-1.5", "0", "5", "50"],
+        &["-1.5", "0", "5", "50", "'NaN'::float8"],
     );
-    for condition in [
-        "c = 'NaN'::float8",
-        "c < 'NaN'::float8",
-        "c > 'NaN'::float8",
-        "c <= 'NaN'::float8",
-        "c >= 'NaN'::float8",
-        "c BETWEEN 1 AND 'NaN'::float8",
-        "c IN ('NaN'::float8, 5)",
+    for (condition, expected_count, expected_scanned) in [
+        ("c = 'NaN'::float8", 1, 1),
+        ("c < 'NaN'::float8", 4, 3),
+        ("c > 'NaN'::float8", 0, 1),
+        ("c <= 'NaN'::float8", 5, 3),
+        ("c >= 'NaN'::float8", 1, 1),
+        ("c BETWEEN 1::float8 AND 'NaN'::float8", 3, 2),
+        ("c IN ('NaN'::float8, 5::float8)", 2, 2),
+        ("c BETWEEN 1 AND 'NaN'::float8", 3, 3),
+        ("c IN ('NaN'::float8, 5)", 2, 3),
     ] {
-        assert_eq!(read(&db, condition, &[]).1, 3, "{condition}");
+        assert_eq!(read(&db, condition, &[]), (expected_count, expected_scanned), "{condition}");
     }
     check(&db, "floats", &[("c = 5::float8", 1), ("c < 0::float8", 1)]);
 
@@ -1463,18 +1465,20 @@ fn constants_that_say_less_than_they_seem() {
             "FOR VALUES FROM (0) TO (10)",
             "FOR VALUES FROM (10) TO (MAXVALUE)",
         ],
-        &["-1.5", "0", "5", "50"],
+        &["-1.5", "0", "5", "50", "'NaN'::float4"],
     );
-    for condition in [
-        "c = 'NaN'::float4",
-        "c < 'NaN'::float4",
-        "c > 'NaN'::float4",
-        "c <= 'NaN'::float4",
-        "c >= 'NaN'::float4",
-        "c BETWEEN 1 AND 'NaN'::float4",
-        "c IN ('NaN'::float4, 5)",
+    for (condition, expected_count, expected_scanned) in [
+        ("c = 'NaN'::float4", 1, 1),
+        ("c < 'NaN'::float4", 4, 3),
+        ("c > 'NaN'::float4", 0, 1),
+        ("c <= 'NaN'::float4", 5, 3),
+        ("c >= 'NaN'::float4", 1, 1),
+        ("c BETWEEN 1::float4 AND 'NaN'::float4", 3, 2),
+        ("c IN ('NaN'::float4, 5::float4)", 2, 2),
+        ("c BETWEEN 1 AND 'NaN'::float4", 3, 3),
+        ("c IN ('NaN'::float4, 5)", 2, 3),
     ] {
-        assert_eq!(read(&db, condition, &[]).1, 3, "{condition}");
+        assert_eq!(read(&db, condition, &[]), (expected_count, expected_scanned), "{condition}");
     }
     check(&db, "float4", &[("c = 5::float4", 1), ("c < 0::float4", 1)]);
 }

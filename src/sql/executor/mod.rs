@@ -8383,8 +8383,8 @@ pub(crate) fn compare_values(a: &crate::Value, b: &crate::Value) -> std::cmp::Or
         (Value::Int4(a), Value::Int4(b)) => a.cmp(b),
         (Value::Int8(a), Value::Int8(b)) => a.cmp(b),
 
-        (Value::Float4(a), Value::Float4(b)) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
-        (Value::Float8(a), Value::Float8(b)) => a.partial_cmp(b).unwrap_or(Ordering::Equal),
+        (Value::Float4(a), Value::Float4(b)) => crate::sql::evaluator::cmp_pg_f64(f64::from(*a), f64::from(*b)),
+        (Value::Float8(a), Value::Float8(b)) => crate::sql::evaluator::cmp_pg_f64(*a, *b),
 
         (Value::String(a), Value::String(b)) => a.cmp(b),
         (Value::Bytes(a), Value::Bytes(b)) => a.cmp(b),
@@ -8423,7 +8423,7 @@ pub(crate) fn compare_values(a: &crate::Value, b: &crate::Value) -> std::cmp::Or
             // Compare vector length first, then lexicographically
             a.len().cmp(&b.len()).then_with(|| {
                 for (val_a, val_b) in a.iter().zip(b.iter()) {
-                    let cmp = val_a.partial_cmp(val_b).unwrap_or(Ordering::Equal);
+                    let cmp = crate::sql::evaluator::cmp_pg_f64(f64::from(*val_a), f64::from(*val_b));
                     if cmp != Ordering::Equal {
                         return cmp;
                     }

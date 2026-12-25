@@ -3341,10 +3341,16 @@ impl ArtIndexManager {
             Value::Int2(v) => key.extend_from_slice(&((*v as u16) ^ 0x8000).to_be_bytes()),
             Value::Int4(v) => key.extend_from_slice(&((*v as u32) ^ 0x8000_0000).to_be_bytes()),
             Value::Int8(v) => key.extend_from_slice(&((*v as u64) ^ 0x8000_0000_0000_0000).to_be_bytes()),
-            // IEEE-754 total order: positive floats get the sign bit set,
-            // negative floats are bitwise inverted.
+            // IEEE-754 total order with PostgreSQL canonicalization:
+            // `-0.0 == +0.0` and every NaN encodes as canonical +qNaN (> +Inf).
             Value::Float4(v) => {
-                let bits = v.to_bits();
+                let bits = if *v == 0.0 {
+                    0u32
+                } else if v.is_nan() {
+                    0x7fc0_0000u32
+                } else {
+                    v.to_bits()
+                };
                 let ordered = if bits & 0x8000_0000 == 0 {
                     bits ^ 0x8000_0000
                 } else {
@@ -3353,7 +3359,13 @@ impl ArtIndexManager {
                 key.extend_from_slice(&ordered.to_be_bytes());
             }
             Value::Float8(v) => {
-                let bits = v.to_bits();
+                let bits = if *v == 0.0 {
+                    0u64
+                } else if v.is_nan() {
+                    0x7ff8_0000_0000_0000u64
+                } else {
+                    v.to_bits()
+                };
                 let ordered = if bits & 0x8000_0000_0000_0000 == 0 {
                     bits ^ 0x8000_0000_0000_0000
                 } else {
