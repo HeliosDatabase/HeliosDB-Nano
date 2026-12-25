@@ -3774,17 +3774,46 @@ impl Parser {
         } else {
             sql
         };
-        if let Some(Ok(clause)) = super::partition::extract_partition_by(base_sql) {
-            if clause.mysql_style
-                || clause.auto_spec.is_some()
-                || clause.lifecycle.is_some()
-                || clause.vector_subpartition.is_some()
-                || clause.strategy.makes_its_partitions()
-            {
-                if let Some(head) = super::partition::partition_by_offset(base_sql).and_then(|at| base_sql.get(..at)) {
-                    return Some(Self::preprocess_partition_of(head.trim_end()));
+        match super::partition::extract_partition_by(base_sql) {
+            Some(Ok(clause)) => {
+                if clause.mysql_style
+                    || clause.auto_spec.is_some()
+                    || clause.lifecycle.is_some()
+                    || clause.vector_subpartition.is_some()
+                    || clause.strategy.makes_its_partitions()
+                {
+                    if let Some(head) =
+                        super::partition::partition_by_offset(base_sql).and_then(|at| base_sql.get(..at))
+                    {
+                        return Some(Self::preprocess_partition_of(head.trim_end()));
+                    }
                 }
             }
+            Some(Err(_)) => {
+                if let Some(at) = super::partition::partition_by_offset(base_sql) {
+                    if let Some(after_by) = base_sql
+                        .get(at + "PARTITION".len()..)
+                        .map(str::trim_start)
+                        .and_then(|s| s.get("BY".len()..))
+                        .map(str::trim_start)
+                    {
+                        let kw = after_by
+                            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+                            .next()
+                            .unwrap_or("");
+                        if kw.eq_ignore_ascii_case("VECTOR")
+                            || kw.eq_ignore_ascii_case("HILBERT")
+                            || kw.eq_ignore_ascii_case("ZORDER")
+                            || kw.eq_ignore_ascii_case("COMMUNITY")
+                        {
+                            if let Some(head) = base_sql.get(..at) {
+                                return Some(Self::preprocess_partition_of(head.trim_end()));
+                            }
+                        }
+                    }
+                }
+            }
+            None => {}
         }
         let after_of = Self::preprocess_partition_of(base_sql);
         let rewritten = Self::preprocess_strip_partition_by(&after_of);
@@ -4501,6 +4530,8 @@ impl Parser {
                             || s.eq_ignore_ascii_case("HASH")
                             || s.eq_ignore_ascii_case("VECTOR")
                             || s.eq_ignore_ascii_case("REFERENCE")
+                            || s.eq_ignore_ascii_case("HILBERT")
+                            || s.eq_ignore_ascii_case("ZORDER")
                             || s.eq_ignore_ascii_case("COMMUNITY")
                             || s.eq_ignore_ascii_case("AUTO LIST")
                             || s.to_ascii_uppercase().starts_with("AUTO ")

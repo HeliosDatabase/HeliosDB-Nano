@@ -308,11 +308,31 @@ pub struct ReferencePartitionSpec {
     pub ref_columns: Vec<String>,
 }
 
+/// Default automatic split threshold for `PARTITION BY HILBERT` / `ZORDER`.
+pub const DEFAULT_CURVE_AUTO_SPLIT_ROWS: u64 = 100_000;
+/// Minimum allowed `auto_split_rows` for `PARTITION BY HILBERT` / `ZORDER`.
+pub const MIN_CURVE_AUTO_SPLIT_ROWS: u64 = 4;
+
 /// Declarative spec for `PARTITION BY HILBERT` / `PARTITION BY ZORDER` (Wave P8 Gap R).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct CurveSpec {
     /// Row count threshold triggering an automatic split of a growing cluster.
     pub auto_split_rows: u64,
+}
+
+impl Default for CurveSpec {
+    fn default() -> Self {
+        Self {
+            auto_split_rows: DEFAULT_CURVE_AUTO_SPLIT_ROWS,
+        }
+    }
+}
+
+impl CurveSpec {
+    /// What follows `PARTITION BY HILBERT|ZORDER (...)` in the statement that declares this.
+    pub fn to_sql(&self) -> String {
+        format!("WITH (auto_split_rows = {})", self.auto_split_rows)
+    }
 }
 
 /// Declarative spec for `PARTITION BY COMMUNITY` (Wave P8 Gap S).
@@ -691,12 +711,30 @@ impl KeyDatum {
         if matches!(value, Value::Null) {
             return Ok(KeyDatum::Null);
         }
+        if matches!(data_type, DataType::Numeric) {
+            if let Value::Numeric(s) = value {
+                if super::numeric_special::parse_special(s).is_some() {
+                    return Err(unsupported(format!(
+                        "NUMERIC special value \"{s}\" cannot be used in a partition key"
+                    )));
+                }
+            }
+        }
         let direct = Self::from_typed_value(value, data_type);
         if let Some(datum) = direct {
             return Ok(datum);
         }
         let evaluator = super::Evaluator::new(std::sync::Arc::new(crate::Schema { columns: vec![] }));
         let cast = evaluator.cast_value(value.clone(), data_type)?;
+        if matches!(data_type, DataType::Numeric) {
+            if let Value::Numeric(s) = &cast {
+                if super::numeric_special::parse_special(s).is_some() {
+                    return Err(unsupported(format!(
+                        "NUMERIC special value \"{s}\" cannot be used in a partition key"
+                    )));
+                }
+            }
+        }
         Self::from_typed_value(&cast, data_type).ok_or_else(|| {
             Error::type_conversion(format!(
                 "value {value:?} cannot be used as a partition key of type {data_type}"
@@ -1727,6 +1765,8 @@ pub struct PartitionByClause {
     pub vector_subpartition: Option<VectorPartitionSpec>,
     /// Optional FK name or column name for `PARTITION BY REFERENCE (<fk>)` (Wave P7 Gap Q).
     pub reference_fk: Option<String>,
+    /// Optional `PARTITION BY HILBERT` / `ZORDER` configuration (Wave P8 Gap R).
+    pub curve_spec: Option<CurveSpec>,
     /// Optional `PARTITION BY COMMUNITY (...)` configuration (Wave P8 Gap S).
     pub community_spec: Option<ParsedCommunitySpec>,
 }
@@ -3133,6 +3173,124 @@ pub fn parse_rebalance_command(sql: &str) -> Result<Option<RebalanceCommand>> {
     }))
 }
 
+fn parse_curve_spec(
+    strategy: PartitionStrategy,
+    inner: &str,
+    tail_raw: &str,
+) -> Result<(Vec<ParsedKeyItem>, Vec<String>, CurveSpec)> {
+    let raw_items = split_top_level(inner);
+    if raw_items.is_empty() || raw_items.iter().all(|s| s.trim().is_empty()) {
+        return Err(Error::sql_state(
+            "42P17",
+            format!("PARTITION BY {} requires 2 to 4 columns", strategy.keyword()),
+        ));
+    }
+    if !(2..=4).contains(&raw_items.len()) {
+        return Err(Error::sql_state(
+            "42P17",
+            format!(
+                "PARTITION BY {} requires 2 to 4 columns, got {}",
+                strategy.keyword(),
+                raw_items.len()
+            ),
+        ));
+    }
+    let mut items = Vec::with_capacity(raw_items.len());
+    let mut columns: Vec<String> = Vec::with_capacity(raw_items.len());
+    for raw in raw_items {
+        let parsed = parse_key_item(&raw)?;
+        if parsed.expr_sql.is_some() {
+            return Err(unsupported(format!(
+                "expressions or transforms in PARTITION BY {}",
+                strategy.keyword()
+            )));
+        }
+        if parsed.opclass.is_some() {
+            return Err(unsupported(format!(
+                "operator classes in PARTITION BY {}",
+                strategy.keyword()
+            )));
+        }
+        if parsed
+            .collation
+            .as_ref()
+            .is_some_and(|c| !c.eq_ignore_ascii_case("C"))
+        {
+            return Err(unsupported(format!(
+                "non-C collation in PARTITION BY {}",
+                strategy.keyword()
+            )));
+        }
+        let col = parsed.column.clone().unwrap_or_default();
+        if columns.iter().any(|existing| existing.eq_ignore_ascii_case(&col)) {
+            return Err(Error::sql_state(
+                "42P17",
+                format!("duplicate column \"{col}\" in PARTITION BY {}", strategy.keyword()),
+            ));
+        }
+        columns.push(col);
+        items.push(parsed);
+    }
+
+    let mut auto_split_rows = DEFAULT_CURVE_AUTO_SPLIT_ROWS;
+    let mut tail = tail_raw.trim_start();
+    if let Some(after_with) = strip_keyword(tail, "WITH") {
+        let (opts_inner, after_opts) =
+            take_parenthesized(after_with).ok_or_else(|| Error::sql_parse("WITH requires parenthesized options"))?;
+        for opt in split_top_level(opts_inner) {
+            let opt = opt.trim();
+            if opt.is_empty() {
+                continue;
+            }
+            let Some((k, v)) = opt.split_once('=') else {
+                return Err(Error::sql_parse(format!(
+                    "invalid WITH option \"{opt}\" (expected key = value)"
+                )));
+            };
+            let key_lc = k.trim().to_ascii_lowercase();
+            let val_s = v.trim();
+            match key_lc.as_str() {
+                "auto_split_rows" => {
+                    let r: u64 = val_s
+                        .parse()
+                        .map_err(|_| Error::sql_state("22023", format!("invalid auto_split_rows \"{val_s}\"")))?;
+                    if r < MIN_CURVE_AUTO_SPLIT_ROWS {
+                        return Err(Error::sql_state(
+                            "22023",
+                            format!(
+                                "auto_split_rows for PARTITION BY {} must be at least {MIN_CURVE_AUTO_SPLIT_ROWS}",
+                                strategy.keyword()
+                            ),
+                        ));
+                    }
+                    auto_split_rows = r;
+                }
+                other => {
+                    return Err(Error::sql_state(
+                        "22023",
+                        format!("unknown {} partition WITH option \"{other}\"", strategy.keyword()),
+                    ));
+                }
+            }
+        }
+        tail = after_opts.trim_start();
+    }
+    if strip_keyword(tail, "AUTOMATIC").is_some()
+        || strip_keyword(tail, "INTERVAL").is_some()
+        || strip_keyword(tail, "SUBPARTITION").is_some()
+        || strip_keyword(tail, "LIFECYCLE").is_some()
+        || strip_keyword(tail, "PARTITIONS").is_some()
+        || tail.starts_with('(')
+    {
+        return Err(unsupported(format!(
+            "AUTOMATIC, INTERVAL, SUBPARTITION, LIFECYCLE, or inline partitions with PARTITION BY {}",
+            strategy.keyword()
+        )));
+    }
+    nothing_follows(&format!("PARTITION BY {} (...)", strategy.keyword()), tail)?;
+    Ok((items, columns, CurveSpec { auto_split_rows }))
+}
+
 fn parse_partition_by(rest: &str) -> Result<PartitionByClause> {
     let mut auto_spec: Option<PartitionAutoSpec> = None;
     let (strategy, rest) = if let Some(after_auto) = strip_keyword(rest, "AUTO") {
@@ -3152,13 +3310,40 @@ fn parse_partition_by(rest: &str) -> Result<PartitionByClause> {
         (PartitionStrategy::Vector, r)
     } else if let Some(r) = strip_keyword(rest, "REFERENCE") {
         (PartitionStrategy::Reference, r)
+    } else if let Some(r) = strip_keyword(rest, "HILBERT") {
+        (PartitionStrategy::Hilbert, r)
+    } else if let Some(r) = strip_keyword(rest, "ZORDER") {
+        (PartitionStrategy::Zorder, r)
     } else if let Some(r) = strip_keyword(rest, "COMMUNITY") {
         (PartitionStrategy::Community, r)
     } else {
         return Err(Error::sql_parse(
-            "PARTITION BY must be followed by RANGE, LIST, HASH, VECTOR, REFERENCE or COMMUNITY",
+            "PARTITION BY must be followed by RANGE, LIST, HASH, VECTOR, REFERENCE, HILBERT, ZORDER or COMMUNITY",
         ));
     };
+    if matches!(strategy, PartitionStrategy::Hilbert | PartitionStrategy::Zorder) {
+        let (inner, tail) = take_parenthesized(rest).ok_or_else(|| {
+            Error::sql_parse(format!(
+                "PARTITION BY {} needs a parenthesized column list",
+                strategy.keyword()
+            ))
+        })?;
+        let (items, columns, curve_spec) = parse_curve_spec(strategy, inner, tail)?;
+        return Ok(PartitionByClause {
+            strategy,
+            columns,
+            items,
+            mysql_style: false,
+            mysql_inline: None,
+            auto_spec: None,
+            lifecycle: None,
+            vector_spec: None,
+            vector_subpartition: None,
+            reference_fk: None,
+            curve_spec: Some(curve_spec),
+            community_spec: None,
+        });
+    }
     if strategy == PartitionStrategy::Community {
         let (inner, tail) = take_parenthesized(rest)
             .ok_or_else(|| Error::sql_parse("PARTITION BY COMMUNITY needs a parenthesized specification"))?;
@@ -3180,6 +3365,7 @@ fn parse_partition_by(rest: &str) -> Result<PartitionByClause> {
             vector_spec: None,
             vector_subpartition: None,
             reference_fk: None,
+            curve_spec: None,
             community_spec: Some(spec),
         });
     }
@@ -3221,6 +3407,7 @@ fn parse_partition_by(rest: &str) -> Result<PartitionByClause> {
             vector_spec: Some(vector_spec),
             vector_subpartition: None,
             reference_fk: None,
+            curve_spec: None,
             community_spec: None,
         });
     }
@@ -3247,6 +3434,7 @@ fn parse_partition_by(rest: &str) -> Result<PartitionByClause> {
             vector_spec: None,
             vector_subpartition: None,
             reference_fk: Some(fk_name),
+            curve_spec: None,
             community_spec: None,
         });
     }
@@ -3296,6 +3484,9 @@ fn parse_partition_by(rest: &str) -> Result<PartitionByClause> {
             if strip_keyword(after_by, "COMMUNITY").is_some() {
                 return Err(unsupported("SUBPARTITION BY COMMUNITY is not supported"));
             }
+            if strip_keyword(after_by, "HILBERT").is_some() || strip_keyword(after_by, "ZORDER").is_some() {
+                return Err(unsupported("SUBPARTITION BY HILBERT/ZORDER is not supported"));
+            }
             if let Some(after_vec) = strip_keyword(after_by, "VECTOR") {
                 let (v_inner, after_vp) = take_parenthesized(after_vec)
                     .ok_or_else(|| Error::sql_parse("SUBPARTITION BY VECTOR needs a parenthesized specification"))?;
@@ -3322,6 +3513,7 @@ fn parse_partition_by(rest: &str) -> Result<PartitionByClause> {
                         vector_spec: None,
                         vector_subpartition,
                         reference_fk: None,
+                        curve_spec: None,
                         community_spec: None,
                     });
                 }
@@ -3408,6 +3600,7 @@ fn parse_partition_by(rest: &str) -> Result<PartitionByClause> {
         vector_spec: None,
         vector_subpartition,
         reference_fk: None,
+        curve_spec: None,
         community_spec: None,
     })
 }
@@ -4913,18 +5106,27 @@ pub fn row_belongs_in(
     partition: &str,
     value_of: impl Fn(&str) -> Option<Value>,
 ) -> Result<bool> {
-    let nearest = |table: &PartitionedTable, child: &str| {
-        let Some(spec) = &table.vector_spec else {
-            return Ok(true);
-        };
-        let vector = match value_of(&spec.column) {
-            Some(Value::Vector(vector)) => Some(vector),
-            _ => None,
-        };
-        let home = table.partition_of_vector(vector.as_deref());
-        Ok(home.is_some_and(|home| home.name == child))
+    let placed = |table: &PartitionedTable, child: &str| {
+        if let Some(spec) = &table.vector_spec {
+            let vector = match value_of(&spec.column) {
+                Some(Value::Vector(vector)) => Some(vector),
+                _ => None,
+            };
+            let home = table.partition_of_vector(vector.as_deref());
+            return Ok(home.is_some_and(|home| home.name == child));
+        }
+        if table.curve_layout.is_some() {
+            let mut key = Vec::with_capacity(table.key.columns.len());
+            for (col, ty) in table.key.columns.iter().zip(table.key_types.iter()) {
+                let val = value_of(col).unwrap_or(Value::Null);
+                key.push(KeyDatum::from_value(&val, ty)?);
+            }
+            let home = table.partition_of_curve(&key);
+            return Ok(home.is_some_and(|home| home.name == child));
+        }
+        Ok(true)
     };
-    row_passes(engine, partition, &value_of, nearest)
+    row_passes(engine, partition, &value_of, placed)
 }
 
 /// [`row_belongs_in`] with the answer for a level by VECTOR or by REFERENCE from

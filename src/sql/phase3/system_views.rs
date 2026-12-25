@@ -2837,6 +2837,24 @@ impl SystemViewRegistry {
         });
 
         self.register_view(SystemViewSchema {
+            name: "hdb_curve_partitions".to_string(),
+            schema: Schema {
+                columns: vec![
+                    sv_col("parent_table", DataType::Text),
+                    sv_col("partition_name", DataType::Text),
+                    sv_col("cluster_id", DataType::Int4),
+                    sv_col("curve", DataType::Text),
+                    sv_col("live_rows", DataType::Int8),
+                    sv_col("settled", DataType::Boolean),
+                    sv_col("auto_split_rows", DataType::Int8),
+                    sv_col("zones", DataType::Text),
+                ],
+            },
+            description: "Space-filling curve partitions, row counts, settle status, and column zones"
+                .to_string(),
+        });
+
+        self.register_view(SystemViewSchema {
             name: "pg_publication".to_string(),
             schema: Schema {
                 columns: vec![
@@ -4668,6 +4686,7 @@ impl SystemViewRegistry {
             "hdb_vector_partitions" => Self::execute_hdb_vector_partitions(ctx.storage()),
             "hdb_community_partitions" => Self::execute_hdb_community_partitions(ctx.storage()),
             "hdb_community_rebalance" => Self::execute_hdb_community_rebalance(ctx.storage()),
+            "hdb_curve_partitions" => Self::execute_hdb_curve_partitions(ctx.storage()),
             "pg_description" => comment_views::execute_pg_description(ctx.storage()),
             "pg_publication" | "pg_statistic_ext" => Ok(vec![]),
             // 5.0: policies are stored with the database (`crate::rls`).
@@ -5249,6 +5268,67 @@ impl SystemViewRegistry {
                     int8(entities),
                     int8(storage.count_table_rows(&partition.name)?),
                     Value::Boolean(settled),
+                ]));
+            }
+        }
+        Ok(rows)
+    }
+
+    /// `hdb_curve_partitions`: clusters and column zone summaries for each
+    /// `PARTITION BY HILBERT` / `ZORDER` table.
+    fn execute_hdb_curve_partitions(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+        use crate::privileges::gate::Gate;
+        use crate::sql::partition::PartitionBound;
+        use crate::storage::partition_catalog::partitioned_tables;
+        use crate::storage::partition_curve::format_zones;
+
+        fn int4<T>(n: T) -> Value
+        where
+            i32: TryFrom<T>,
+        {
+            Value::Int4(i32::try_from(n).unwrap_or(i32::MAX))
+        }
+        fn int8<T>(n: T) -> Value
+        where
+            i64: TryFrom<T>,
+        {
+            Value::Int8(i64::try_from(n).unwrap_or(i64::MAX))
+        }
+
+        if !storage.has_partitions() {
+            return Ok(Vec::new());
+        }
+        let gate = Gate::current(storage)?;
+        let mut rows = Vec::new();
+        for table in partitioned_tables(storage)? {
+            let (Some(spec), Some(cached)) = (&table.curve_spec, &table.curve_layout) else {
+                continue;
+            };
+            let show_zones = match &gate {
+                None => true,
+                Some(g) => g.is_superuser() || g.require_relation_owner(&table.name).is_ok(),
+            };
+            let curve_name = cached.layout.kind.as_str();
+            let zones_cache = if show_zones { Some(cached.zones()) } else { None };
+            for partition in &table.partitions {
+                let PartitionBound::VectorCluster { cluster_id } = &partition.bound else {
+                    continue;
+                };
+                let zones_val = match zones_cache
+                    .and_then(|z| format_zones(&cached.layout, z, &table.key.columns, *cluster_id))
+                {
+                    Some(text) => Value::String(text),
+                    None => Value::Null,
+                };
+                rows.push(Tuple::new(vec![
+                    Value::String(table.name.clone()),
+                    Value::String(partition.name.clone()),
+                    int4(*cluster_id),
+                    Value::String(curve_name.to_string()),
+                    int8(storage.count_table_rows(&partition.name)?),
+                    Value::Boolean(!cached.layout.state.unsettled.contains(cluster_id)),
+                    int8(spec.auto_split_rows),
+                    zones_val,
                 ]));
             }
         }

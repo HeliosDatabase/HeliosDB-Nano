@@ -645,7 +645,11 @@ fn partitions_now(
                 };
                 // Nothing a predicate says about a row tells its cluster/community, or the
                 // partition of the row it refers to.
-                if level.key.strategy != PartitionStrategy::Community && !level.bound_tells() {
+                if !matches!(
+                    level.key.strategy,
+                    PartitionStrategy::Community | PartitionStrategy::Hilbert | PartitionStrategy::Zorder
+                ) && !level.bound_tells()
+                {
                     continue;
                 }
                 // Leaves with predicates of their own are judged one by one.
@@ -670,6 +674,44 @@ fn partitions_now(
                                 catalog::current_read_snapshot_ts()
                             };
                             crate::storage::partition_community::keep(storage, &level, &points, snap_ts)?
+                        } else if matches!(
+                            level.key.strategy,
+                            PartitionStrategy::Hilbert | PartitionStrategy::Zorder
+                        ) {
+                            if storage.is_branch_active() || as_of_leaf(template.plan).is_some() {
+                                vec![true; level.partitions.len()]
+                            } else if let Some(cached) = level.curve_layout.as_ref() {
+                                let restrictions = super::partition::collect_restrictions(
+                                    &level.key,
+                                    &level.key_exprs,
+                                    &level.key_transforms,
+                                    &level.key_types,
+                                    &level.key_collations,
+                                    &predicates,
+                                    &names,
+                                    params,
+                                );
+                                let kept_ids = crate::storage::partition_curve::curve_partitions(
+                                    &cached.layout,
+                                    cached.zones(),
+                                    &restrictions,
+                                    false,
+                                    false,
+                                    catalog::current_read_snapshot_ts(),
+                                );
+                                level
+                                    .partitions
+                                    .iter()
+                                    .map(|p| match p.bound {
+                                        PartitionBound::VectorCluster { cluster_id } => {
+                                            kept_ids.binary_search(&cluster_id).is_ok()
+                                        }
+                                        _ => true,
+                                    })
+                                    .collect()
+                            } else {
+                                vec![true; level.partitions.len()]
+                            }
                         } else {
                             let bounds: Vec<&PartitionBound> = level.partitions.iter().map(|p| &p.bound).collect();
                             super::partition::prune_with(

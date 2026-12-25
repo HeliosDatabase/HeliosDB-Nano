@@ -67,8 +67,12 @@ use crate::sql::partition::{
 };
 use crate::sql::partition_transform::KeyTransform;
 use crate::storage::partition_community::{self, CommunityHead};
+use crate::storage::partition_curve::{CurveKind, CurveLayout, CurveNode, CurveZones};
 use crate::storage::partition_vector::VectorCentroidTable;
 use crate::{DataType, Error, Result, Value};
+
+const CENTROID_KIND_VECTOR: u8 = 1;
+const CENTROID_KIND_CURVE: u8 = 2;
 
 const RECORD_VERSION_V1: u8 = 1;
 const RECORD_VERSION_V2: u8 = 2;
@@ -167,6 +171,49 @@ impl PartitionKeyRecord {
     }
 }
 
+/// Cached space-filling curve layout paired with lazily computed 256-bit zone bitmaps.
+#[derive(Debug)]
+pub struct CachedCurveLayout {
+    pub layout: CurveLayout,
+    zones: OnceLock<CurveZones>,
+}
+
+impl Clone for CachedCurveLayout {
+    fn clone(&self) -> Self {
+        Self {
+            layout: self.layout.clone(),
+            zones: OnceLock::new(),
+        }
+    }
+}
+
+impl PartialEq for CachedCurveLayout {
+    fn eq(&self, other: &Self) -> bool {
+        self.layout == other.layout
+    }
+}
+
+impl std::ops::Deref for CachedCurveLayout {
+    type Target = CurveLayout;
+
+    fn deref(&self) -> &Self::Target {
+        &self.layout
+    }
+}
+
+impl CachedCurveLayout {
+    pub fn new(layout: CurveLayout) -> Self {
+        Self {
+            layout,
+            zones: OnceLock::new(),
+        }
+    }
+
+    pub fn zones(&self) -> &CurveZones {
+        self.zones.get_or_init(|| self.layout.zones())
+    }
+}
+
 /// One partition of a partitioned table.
 #[derive(Debug, Clone, PartialEq)]
 pub struct Partition {
@@ -224,6 +271,8 @@ pub struct PartitionedTable {
     /// With `vector_spec`: which cluster a vector belongs to, over the clusters
     /// that have a partition.
     pub centroids: Option<Arc<VectorCentroidTable>>,
+    /// With `curve_spec`: durable space-filling curve layout + lazy zone bitmaps (`meta:partcentroids:<table>`).
+    pub curve_layout: Option<Arc<CachedCurveLayout>>,
     /// With `community_spec`: durable community placement map head (`meta:partcomm:<table>`).
     pub community: Option<Arc<CommunityHead>>,
     /// A `PARTITION BY REFERENCE` table takes its placement from this one.
@@ -340,6 +389,16 @@ impl PartitionedTable {
             Some(cluster) => self.cluster_partition(cluster),
             None => self.cluster_partition(*self.cluster_ids().first()?),
         }
+    }
+
+    /// The partition that a row with curve key `key` belongs to.
+    pub fn partition_of_curve(&self, key: &[KeyDatum]) -> Option<&Partition> {
+        let cid = self
+            .curve_layout
+            .as_ref()
+            .and_then(|cached| cached.layout.route(key))
+            .or_else(|| self.cluster_ids().first().copied())?;
+        self.cluster_partition(cid)
     }
 
     /// The key of a row. `value_of` gives its value of a column, `None` when it does not
@@ -1230,6 +1289,33 @@ fn assemble_partitioned_table(
         }
         _ => None,
     };
+    let curve_layout = match record.key.strategy {
+        PartitionStrategy::Hilbert | PartitionStrategy::Zorder => {
+            let ids: Vec<u32> = partitions
+                .iter()
+                .filter_map(|p| match p.bound {
+                    PartitionBound::VectorCluster { cluster_id } => Some(cluster_id),
+                    _ => None,
+                })
+                .collect();
+            let kind = CurveKind::from_strategy(record.key.strategy).unwrap_or(CurveKind::Hilbert);
+            let dims = u8::try_from(record.key.columns.len()).unwrap_or(2);
+            let mut layout = match curve_layout(engine, name)? {
+                Some(l) => l.retain(&|cluster| ids.contains(&cluster)),
+                None => CurveLayout::initial(kind, dims),
+            };
+            if layout.nodes.is_empty() {
+                if let Some(&first_id) = ids.first() {
+                    layout.root = 0;
+                    layout.nodes.push(CurveNode::Cluster(first_id));
+                }
+            }
+            let after_the_last = ids.iter().max().map_or(0, |id| id.saturating_add(1));
+            layout.state.next_cluster_id = layout.state.next_cluster_id.max(after_the_last);
+            Some(Arc::new(CachedCurveLayout::new(layout)))
+        }
+        _ => None,
+    };
     let community = match record.key.strategy {
         PartitionStrategy::Community => Some(Arc::new(community_head_uncached(engine, name)?)),
         _ => None,
@@ -1241,6 +1327,7 @@ fn assemble_partitioned_table(
     };
     Ok(PartitionedTable {
         centroids,
+        curve_layout,
         community,
         referenced: !reference_children(engine, name)?.is_empty(),
         has_reference_key: engine.get(&ref_children_key(name))?.is_some(),
@@ -1416,10 +1503,42 @@ pub(crate) fn top_of(engine: &StorageEngine, name: &str) -> Result<String> {
     Ok(top)
 }
 
-/// Stage setting or clearing `meta:partcentroids:<parent>`.
+/// Stage setting or clearing `meta:partcentroids:<parent>` (`VECTOR`, byte `1`).
 pub fn stage_vector_centroids(parent: &str, table: Option<&VectorCentroidTable>, ddl: &mut DdlBatch<'_>) -> Result<()> {
     match table {
         Some(t) => ddl.put(centroids_key(parent), &encode(t, "centroids")?)?,
+        None => ddl.delete(centroids_key(parent)),
+    }
+    publish_on_commit(ddl);
+    Ok(())
+}
+
+/// The stored curve layout of a `PARTITION BY HILBERT` / `ZORDER` table (`meta:partcentroids:<parent>`, byte `2`).
+pub fn curve_layout(engine: &StorageEngine, parent: &str) -> Result<Option<CurveLayout>> {
+    match engine.get(&centroids_key(parent))? {
+        Some(bytes) => match bytes.split_first() {
+            Some((&CENTROID_KIND_CURVE, body)) => bincode::deserialize(body)
+                .map(Some)
+                .map_err(|e| Error::storage(format!("partition curve record of \"{parent}\" does not decode: {e}"))),
+            Some((version, _)) => Err(Error::storage(format!(
+                "partition curve record of \"{parent}\" has version {version}, which this build does not read"
+            ))),
+            None => Err(Error::storage(format!(
+                "partition curve record of \"{parent}\" is empty"
+            ))),
+        },
+        None => Ok(None),
+    }
+}
+
+/// Stage setting or clearing `meta:partcentroids:<parent>` (`HILBERT` / `ZORDER`, byte `2`).
+pub fn stage_curve_layout(parent: &str, layout: Option<&CurveLayout>, ddl: &mut DdlBatch<'_>) -> Result<()> {
+    match layout {
+        Some(l) => {
+            let mut out = vec![CENTROID_KIND_CURVE];
+            out.extend(bincode::serialize(l).map_err(|e| Error::storage(format!("partition curve record: {e}")))?);
+            ddl.put(centroids_key(parent), &out)?;
+        }
         None => ddl.delete(centroids_key(parent)),
     }
     publish_on_commit(ddl);
@@ -1533,7 +1652,27 @@ pub fn stage_dumped_record(table: &str, kind: &str, value: &[u8], ddl: &mut DdlB
     };
     match kind {
         "key" => decode_key_record(value, table).map(drop)?,
-        "centroids" => decode::<VectorCentroidTable>(value, "centroids", table).map(drop)?,
+        "centroids" => match value.first() {
+            Some(&CENTROID_KIND_CURVE) => {
+                let body = value.get(1..).unwrap_or_default();
+                let _: CurveLayout = bincode::deserialize(body).map_err(|e| {
+                    Error::storage(format!("partition curve record of \"{table}\" does not decode: {e}"))
+                })?;
+            }
+            Some(&CENTROID_KIND_VECTOR) => {
+                decode::<VectorCentroidTable>(value, "centroids", table).map(drop)?;
+            }
+            Some(&version) => {
+                return Err(Error::storage(format!(
+                    "partition centroids record of \"{table}\" has version {version}, which this build does not read"
+                )));
+            }
+            None => {
+                return Err(Error::storage(format!(
+                    "partition centroids record of \"{table}\" is empty"
+                )));
+            }
+        },
         "community" => partition_community::decode_head(value, table).map(drop)?,
         _ => {}
     }
@@ -1572,10 +1711,8 @@ pub fn declaration(engine: &StorageEngine, table: &str, postgres: bool) -> Resul
             }
         }
         PartitionStrategy::Hilbert | PartitionStrategy::Zorder => {
-            return Err(crate::sql::partition::unsupported(format!(
-                "PARTITION BY {} declaration",
-                record.key.strategy.keyword()
-            )));
+            let spec = record.curve_spec.clone().unwrap_or_default();
+            declaration.clause = format!("PARTITION BY {} {}", record.key.to_sql(), spec.to_sql());
         }
         PartitionStrategy::Range | PartitionStrategy::List | PartitionStrategy::Hash => {
             if postgres {
@@ -2643,6 +2780,7 @@ mod tests {
                 curve_spec: None,
                 community_spec: None,
                 centroids: None,
+                curve_layout: None,
                 community: None,
                 referenced: false,
                 has_reference_key,
@@ -2691,5 +2829,34 @@ mod tests {
         assert!(ref_child.shares_key(&s(&["id"])));
         assert!(!ref_child.shares_key(&s(&["pid", "id"])));
         assert!(!ref_child.key_came_with_a_reference(&s(&["id"])));
+    }
+
+    #[test]
+    fn curve_layout_byte2_round_trip() {
+        let engine = StorageEngine::new_in_memory().unwrap();
+        let mut layout = CurveLayout::initial(CurveKind::Hilbert, 2);
+        layout.split_cluster_by_value(
+            0,
+            0,
+            crate::storage::partition_curve::Cut {
+                value: KeyDatum::Numeric(rust_decimal::Decimal::new(125, 2)),
+                after: false,
+            },
+            1,
+            true,
+        );
+        let mut ddl = DdlBatch::new(&engine);
+        stage_curve_layout("public.t", Some(&layout), &mut ddl).unwrap();
+        ddl.commit().unwrap().wait_replicated();
+
+        let loaded = curve_layout(&engine, "public.t").unwrap().unwrap();
+        assert_eq!(loaded, layout);
+
+        let raw = engine.get(&centroids_key("public.t")).unwrap().unwrap();
+        assert_eq!(raw.first(), Some(&CENTROID_KIND_CURVE));
+        let mut ddl2 = DdlBatch::new(&engine);
+        stage_dumped_record("public.t2", "centroids", &raw, &mut ddl2).unwrap();
+        ddl2.commit().unwrap().wait_replicated();
+        assert_eq!(curve_layout(&engine, "public.t2").unwrap().unwrap(), layout);
     }
 }
