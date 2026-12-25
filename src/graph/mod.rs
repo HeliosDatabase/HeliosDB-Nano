@@ -23,6 +23,7 @@
 //! - [`traverse`] -- BFS, Dijkstra, bidirectional BFS, k-hop neighbors
 //! - [`sql`] -- SQL function adapters (`graph_traverse`, `graph_shortest_path`)
 
+pub mod community;
 pub mod sql;
 pub mod storage;
 pub mod traverse;

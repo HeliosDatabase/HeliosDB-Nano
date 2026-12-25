@@ -220,6 +220,7 @@ pub const REGISTERED_PARAMETERS: &[&str] = &[
     "max_connections",
     "mv_auto_refresh",
     "mv_max_cpu_percent",
+    "helios.rebalance_memory_mb",
     "helios.vector_nprobe",
     "null_ordering",
     "optimizer",
@@ -413,6 +414,10 @@ impl SessionSettings {
         settings.insert(
             "partition_hash_mode".to_string(),
             SettingValue::String("helios_v1".to_string()),
+        );
+        settings.insert(
+            "helios.rebalance_memory_mb".to_string(),
+            SettingValue::Integer(1024),
         );
         settings.insert("helios.vector_nprobe".to_string(), SettingValue::Integer(0));
         settings.insert("sql_dialect".to_string(), SettingValue::String("polyglot".to_string()));
@@ -635,6 +640,27 @@ impl SessionSettings {
                         "22023",
                         format!(
                             "invalid value for parameter \"partition_hash_mode\": \"{raw}\" (expected 'helios_v1' or 'postgres')"
+                        ),
+                    ));
+                }
+            }
+            "helios.rebalance_memory_mb" => {
+                let ok = match value {
+                    SettingValue::Integer(v) => *v >= 16,
+                    SettingValue::String(s) => {
+                        let trimmed = s.trim();
+                        trimmed.eq_ignore_ascii_case("default")
+                            || trimmed.parse::<i64>().is_ok_and(|v| v >= 16)
+                    }
+                    _ => false,
+                };
+                if !ok {
+                    return Err(Error::sql_state(
+                        "22023",
+                        format!(
+                            "invalid value for parameter \"helios.rebalance_memory_mb\": \"{}\" \
+                             (expected integer >= 16 or 'default')",
+                            value.as_string()
                         ),
                     ));
                 }
@@ -898,5 +924,30 @@ mod tests {
         // Reset it
         settings.reset("optimizer").unwrap();
         assert!(settings.optimizer_enabled());
+    }
+
+    #[test]
+    fn rebalance_memory_mb_validation_and_default() {
+        let settings = SessionSettings::new();
+        assert_eq!(
+            settings.get("helios.rebalance_memory_mb"),
+            Some(SettingValue::Integer(1024))
+        );
+        settings
+            .set("helios.rebalance_memory_mb", SettingValue::Integer(32))
+            .unwrap();
+        settings
+            .set("helios.rebalance_memory_mb", SettingValue::String("default".to_string()))
+            .unwrap();
+        for bad in [
+            SettingValue::Integer(15),
+            SettingValue::Integer(-1),
+            SettingValue::Boolean(true),
+            SettingValue::String("15".to_string()),
+            SettingValue::String("abc".to_string()),
+        ] {
+            let err = settings.set("helios.rebalance_memory_mb", bad).unwrap_err();
+            assert_eq!(err.raised_sqlstate(), Some("22023"), "{err:?}");
+        }
     }
 }

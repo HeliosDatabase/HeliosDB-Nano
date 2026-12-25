@@ -335,6 +335,14 @@ pub static PARAMS: &[ParamDef] = &[
         None,
     ),
     p(
+        "helios.rebalance_memory_mb",
+        "Query Tuning / Other",
+        "Maximum memory in megabytes for edge-graph clustering during REBALANCE PARTITIONS (minimum 16).",
+        User,
+        "integer",
+        Some("MB"),
+    ),
+    p(
         "helios.vector_nprobe",
         "Query Tuning / Other",
         "Overrides default top-nprobe centroid count when pruning PARTITION BY VECTOR tables (0 = table default).",
@@ -1104,6 +1112,25 @@ pub fn vector_nprobe() -> Option<usize> {
         return None;
     }
     trimmed.parse::<usize>().ok().filter(|&n| n >= 1)
+}
+
+/// Session memory cap (in MiB) for `ALTER TABLE ... REBALANCE PARTITIONS` (default 1024, min 16).
+pub fn rebalance_memory_mb() -> usize {
+    let Some(raw) = crate::session_guc_tls("helios.rebalance_memory_mb") else {
+        return 1024;
+    };
+    match raw {
+        super::settings::SettingValue::Integer(v) if v >= 16 => usize::try_from(v).unwrap_or(usize::MAX),
+        super::settings::SettingValue::String(s) => {
+            let t = s.trim();
+            if t.eq_ignore_ascii_case("default") {
+                1024
+            } else {
+                t.parse::<usize>().ok().filter(|&v| v >= 16).unwrap_or(1024)
+            }
+        }
+        _ => 1024,
+    }
 }
 
 /// Are routine bodies checked at `CREATE FUNCTION` / `CREATE PROCEDURE` for
