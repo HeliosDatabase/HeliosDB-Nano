@@ -17,6 +17,7 @@
 //! parent's key columns when it is read, so the record does not depend on how
 //! values are encoded in memory.
 
+use std::borrow::Cow;
 use std::cell::Cell;
 use std::collections::{BTreeMap, HashMap};
 use std::sync::{Arc, OnceLock};
@@ -60,11 +61,12 @@ use super::{DdlBatch, StorageEngine};
 use crate::sql::collation::CollationSpec;
 use crate::sql::logical_plan::LogicalExpr;
 use crate::sql::partition::{
-    parse_bound, route_with, PartitionAutoSpec, PartitionBound, PartitionHashMode, PartitionKey,
+    parse_bound, route_with, KeyDatum, PartitionAutoSpec, PartitionBound, PartitionHashMode, PartitionKey,
     PartitionLifecyclePolicy, PartitionStrategy, PartitionTierState, ReferencePartitionSpec, VectorPartitionSpec,
 };
+use crate::sql::partition_transform::KeyTransform;
 use crate::storage::partition_vector::VectorCentroidTable;
-use crate::{DataType, Error, Result};
+use crate::{DataType, Error, Result, Value};
 
 const RECORD_VERSION_V1: u8 = 1;
 const RECORD_VERSION_V2: u8 = 2;
@@ -153,6 +155,12 @@ pub struct PartitionedTable {
     pub is_all_plain_cols: bool,
     /// Decoded `LogicalExpr` per element (`None` for plain columns).
     pub key_exprs: Vec<Option<LogicalExpr>>,
+    /// The hidden transform that an element is (`None` for a column or another
+    /// expression). Empty for a key of plain columns.
+    pub key_transforms: Vec<Option<KeyTransform>>,
+    /// With a key of transforms and columns: the columns they are over
+    /// ([`PartitionKey::placing_columns`]).
+    pub placing: Option<Vec<String>>,
     /// Resolved collation spec per element (`None` = default byte-order).
     pub key_collations: Vec<Option<CollationSpec>>,
     /// Data type of each key element.
@@ -189,6 +197,8 @@ impl PartitionedTable {
         match (&self.vector_spec, &self.reference_spec) {
             (Some(spec), _) => Some(std::slice::from_ref(&spec.column)),
             (None, Some(spec)) => Some(&spec.fk_columns),
+            // A key over the columns themselves holds in each partition alone.
+            (None, None) if self.placing.is_some() => self.placing.as_deref(),
             (None, None) if self.has_reference_key => Some(&self.key.columns),
             (None, None) => None,
         }
@@ -198,7 +208,7 @@ impl PartitionedTable {
     /// each of them has to be asked for it?
     pub fn shares_key(&self, columns: &[String]) -> bool {
         self.placed_by().is_some_and(|placed_by| {
-            !self.is_all_plain_cols
+            (!self.is_all_plain_cols && self.placing.is_none())
                 || !placed_by
                     .iter()
                     .all(|c| columns.iter().any(|key| key.eq_ignore_ascii_case(c)))
@@ -208,7 +218,10 @@ impl PartitionedTable {
     /// Is a unique key over `columns` one that only a table `PARTITION BY REFERENCE` can
     /// have given this RANGE, LIST or HASH table?
     pub fn key_came_with_a_reference(&self, columns: &[String]) -> bool {
-        self.vector_spec.is_none() && self.reference_spec.is_none() && self.shares_key(columns)
+        self.vector_spec.is_none()
+            && self.reference_spec.is_none()
+            && self.placing.is_none()
+            && self.shares_key(columns)
     }
 
     /// Where among the partitions of this table, one `PARTITION BY REFERENCE`, the mirror
@@ -252,6 +265,41 @@ impl PartitionedTable {
             Some(cluster) => self.cluster_partition(cluster),
             None => self.cluster_partition(*self.cluster_ids().first()?),
         }
+    }
+
+    /// The key of a row. `value_of` gives its value of a column, `None` when it does not
+    /// know it; `expression` evaluates an element that is neither a column nor a transform.
+    pub fn key_of<'v>(
+        &self,
+        value_of: impl Fn(&str) -> Option<Cow<'v, Value>>,
+        mut expression: impl FnMut(&LogicalExpr) -> Result<Value>,
+    ) -> Result<Vec<KeyDatum>> {
+        let known = |column: &str| {
+            value_of(column).ok_or_else(|| {
+                Error::query_execution(format!(
+                    "the value of column \"{column}\" is missing, by which \"{}\" is partitioned",
+                    self.name.rsplit('.').next().unwrap_or(&self.name)
+                ))
+            })
+        };
+        let mut key = Vec::with_capacity(self.key_types.len());
+        for (slot, data_type) in self.key_types.iter().enumerate() {
+            if let Some(Some(transform)) = self.key_transforms.get(slot) {
+                let raw = KeyDatum::from_value(known(&transform.column)?.as_ref(), &transform.raw_type)?;
+                key.push(transform.apply(&raw));
+                continue;
+            }
+            key.push(match (self.key_exprs.get(slot), self.key.columns.get(slot)) {
+                (Some(Some(expr)), _) => KeyDatum::from_value(&expression(expr)?, data_type)?,
+                (_, Some(column)) => KeyDatum::from_value(known(column)?.as_ref(), data_type)?,
+                _ => {
+                    return Err(Error::internal(
+                        "a partition key element without a column or an expression",
+                    ))
+                }
+            });
+        }
+        Ok(key)
     }
 
     /// The partition named `name`.
@@ -962,6 +1010,7 @@ fn assemble_partitioned_table(
     let mut key_types = Vec::with_capacity(elems.len());
     let mut key_indices = Vec::with_capacity(elems.len());
     let mut key_exprs = Vec::with_capacity(elems.len());
+    let mut key_transforms = Vec::new();
     let mut key_collations = Vec::with_capacity(elems.len());
     if record.key.strategy != PartitionStrategy::Reference {
         for elem in &elems {
@@ -1006,6 +1055,8 @@ fn assemble_partitioned_table(
                 let ty = expr.infer_type(schema)?;
                 key_types.push(ty);
                 key_indices.push(None);
+                key_transforms.resize(key_exprs.len(), None);
+                key_transforms.push(KeyTransform::of(&expr, schema));
                 key_exprs.push(Some(expr));
             }
         }
@@ -1044,6 +1095,11 @@ fn assemble_partitioned_table(
         }
         _ => None,
     };
+    let placing = if is_all_plain_cols {
+        None
+    } else {
+        record.key.placing_columns()
+    };
     Ok(PartitionedTable {
         centroids,
         referenced: !reference_children(engine, name)?.is_empty(),
@@ -1052,6 +1108,8 @@ fn assemble_partitioned_table(
         key: record.key,
         hash_mode: record.hash_mode,
         is_all_plain_cols,
+        placing,
+        key_transforms,
         key_exprs,
         key_collations,
         key_types,
@@ -1262,6 +1320,17 @@ pub fn declaration(engine: &StorageEngine, table: &str, postgres: bool) -> Resul
             let name = spec.fk_name.replace('"', "\"\"");
             declaration.clause = format!("PARTITION BY REFERENCE (\"{name}\")");
             declaration.foreign_key = Some(spec.fk_name.clone());
+        }
+        (None, None) if postgres => {
+            let schema = engine.catalog().get_table_schema(table)?;
+            let Some(key) = record.key.to_postgres_sql(&schema) else {
+                return Ok(None);
+            };
+            // PostgreSQL has no unique key on a table partitioned by an expression.
+            if !record.key.is_all_plain_cols() && engine.art_indexes().has_unique_index(table) {
+                return Ok(None);
+            }
+            declaration.clause = format!("PARTITION BY {key}");
         }
         (None, None) => declaration.clause = format!("PARTITION BY {}", record.key.to_sql()),
     }

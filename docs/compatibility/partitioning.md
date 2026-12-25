@@ -28,6 +28,36 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
   (`COLLATE "C"`, ICU collations), or `text_pattern_ops`. With an ICU collation
   only equality, `IN` and `IS NULL` prune partitions: conditions compare text byte
   by byte, in another order than the bounds.
+- **Hidden transforms.** `PARTITION BY RANGE (day(ts))`, also `hour(ts)`,
+  `month(ts)`, `year(ts)`, `truncate(k, N)` and `bucket(k, N)`. Conditions on the
+  column itself choose the partitions: `WHERE ts >= '2026-05-01'` needs no rewriting.
+  - `day` and `month` give a date (`month` the first of the month), `hour` a
+    timestamp, `year` a number. Days and hours are UTC. `hour` takes timestamps, the
+    others dates too.
+  - `truncate(k, N)` gives the largest multiple of N that is not above an integer
+    `k`, or the first N characters of a text. `bucket(k, N)` gives a number from 0 to
+    N - 1 by the hash of the value (see below), for integers, numeric, text, varchar,
+    bytea, date, time, timestamps and uuid.
+  - `bucket` helps `=` and `IN` only. `ts > now() - interval '1 day'` reads all
+    partitions: pass the time as a parameter.
+  - The conditions of a query name the column. `WHERE day(ts) = 5` is the function
+    `day` of a query, the day of the month, and reads all partitions.
+  - To divide by tenant and time, write `RANGE (day(ts), bucket(tenant, 16))` rather
+    than `(tenant, day(ts))`: a period of time then reads its own partitions only.
+  - A primary key need not contain the column: `id BIGINT PRIMARY KEY` is unique over
+    all partitions, and over the rows the table itself still holds before
+    `REDISTRIBUTE`. Each `INSERT` then asks every partition for the key. On a branch,
+    a table whose partitions share a key in this way gets no new partitions (0A000).
+  - `LIFECYCLE` is refused (0A000) when the key begins with `year`, `truncate` or
+    `bucket`: their bounds are no times. With `month` a partition ages from the end of
+    its last month, also when its bound lies within the month.
+  - A name counts as a transform when it is written without quotes and schema, its
+    first argument is a column and N is a whole number. A function of your own with
+    the same name is not used in the key.
+  - In the MySQL form `DAY()`, `MONTH()` and `HOUR()` keep their MySQL meaning, the
+    day of the month and so on, and `TRUNCATE` is refused. The MySQL form is a
+    partition list in the statement, a MySQL connection, or `SET sql_dialect =
+    'mysql'`.
 - **MySQL inline syntax.** `CREATE TABLE … PARTITION BY RANGE|RANGE COLUMNS|LIST|HASH|KEY (…) (PARTITION … VALUES LESS THAN (…) | VALUES IN (…))`,
   `PARTITIONS N`, and `SUBPARTITION BY HASH|KEY (…) SUBPARTITIONS M` are
   accepted and materialized atomically (duplicate names refused with 42P07).
@@ -168,9 +198,9 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
   defaults and `CHECK` constraints declared on the partitioned table apply to
   every partition, including those created later. As in PostgreSQL a primary
   key or unique constraint must include every partition key column (0A000
-  otherwise). `ALTER TABLE` on the partitioned table (`ADD` / `DROP` / `RENAME
-  COLUMN`, `ALTER COLUMN … TYPE`, `SET` / `DROP NOT NULL`, `ADD` / `DROP
-  CONSTRAINT`) is applied to every partition. A column that places rows, in the
+  otherwise), unless the key has a hidden transform. `ALTER TABLE` on the
+  partitioned table (`ADD` / `DROP` / `RENAME COLUMN`, `ALTER COLUMN … TYPE`, `SET` /
+  `DROP NOT NULL`, `ADD` / `DROP CONSTRAINT`) is applied to every partition. A column that places rows, in the
   key of the table or of a partition with partitions at any level, keeps its name
   and type: `DROP` and `RENAME COLUMN` give 0A000, `TYPE` gives 42P16.
 - **Indexes.** `CREATE INDEX` (and `CREATE UNIQUE INDEX`) on the partitioned
@@ -182,9 +212,9 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
   `ALTER INDEX … RENAME TO` and `ALTER INDEX … ATTACH PARTITION` keep the
   hierarchy consistent across partition renames and `DETACH`/`DROP INDEX`.
   A unique index must include every partition key column (0A000 otherwise); each
-  partition enforces it. Tables partitioned by VECTOR or REFERENCE are exempt:
-  their partitions share the keys. Direct `DROP INDEX` of an inherited child partition
-  index is refused with SQLSTATE 2BP01; `DROP INDEX i` on the parent drops its
+  partition enforces it. Tables partitioned by VECTOR, REFERENCE or a hidden
+  transform are exempt: their partitions share the keys. Direct `DROP INDEX` of an
+  inherited child partition index is refused with SQLSTATE 2BP01; `DROP INDEX i` on the parent drops its
   inherited children atomically. Ordinary and vector indexes can also be
   created on a single partition.
 - **Catalogs & PG 18 helpers.** `pg_class.relkind` is `p` for a partitioned
@@ -249,7 +279,9 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
   or REFERENCE is one table with all its rows in an SQL dump: loading it stores
   them in partitions again. A dump for PostgreSQL, which has neither, creates a
   plain table and says so in a comment, as it does for the foreign key of a
-  REFERENCE table whose columns are no key there. Rows of HASH partitions are
+  REFERENCE table whose columns are no key there. It writes the hidden transforms as
+  expressions of PostgreSQL. A table partitioned by `bucket`, or by any transform
+  while it has a primary or unique key, is one plain table with all its rows there. Rows of HASH partitions are
   loaded through the partitioned table in it, because PostgreSQL's hash
   functions choose other partitions unless the table was created with
   `partition_hash_mode = 'postgres'`.
@@ -265,7 +297,7 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
   `satisfies_hash_partition()` honors the table's persisted mode.
 - **Not supported, refused with 0A000:** `MERGE INTO` a partitioned table;
   `PRIMARY KEY` or `UNIQUE` constraints
-  on tables partitioned by an expression key; `CREATE INDEX` / `DROP INDEX` on
+  on tables partitioned by an expression other than a hidden transform; `CREATE INDEX` / `DROP INDEX` on
   non-main branches (engine-wide branch invariant); on such a branch, creating a
   table `PARTITION BY VECTOR` or `REFERENCE` or changing the partitions of one or
   of a table it references (its rows can be changed there, and merged); a foreign

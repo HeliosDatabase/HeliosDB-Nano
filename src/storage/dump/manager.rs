@@ -203,20 +203,57 @@ pub struct PartitionRecordsDump {
     pub records: Vec<(String, Vec<u8>)>,
 }
 
-/// The partitions that `PARTITION BY VECTOR` or `REFERENCE` makes, by name, with the table
-/// that makes them. A dump in SQL has only that table, with the rows of all of them.
-fn partitions_made_by_their_table(partitions: &[PartitionDump]) -> HashMap<String, String> {
-    let makes_its_own = |table: &str| {
-        partitions
-            .iter()
-            .find(|p| p.table == table)
-            .is_some_and(|p| matches!(p.strategy.as_deref(), Some("VECTOR" | "REFERENCE")))
-    };
-    partitions
+/// Of the tables `selected` for a dump in SQL, those written as one table with the rows of
+/// all their partitions: the ones `PARTITION BY VECTOR` or `REFERENCE`, which make their
+/// partitions, and for PostgreSQL the ones it cannot partition in the same way.
+fn tables_written_whole<D: DatabaseInterface>(
+    db: &D,
+    partitions: &[PartitionDump],
+    selected: &[String],
+    postgres: bool,
+) -> Result<HashSet<String>> {
+    let mut whole = HashSet::new();
+    for table in partitions
         .iter()
-        .filter_map(|p| Some((p.table.clone(), p.parent.clone()?)))
-        .filter(|(_, parent)| makes_its_own(parent))
-        .collect()
+        .filter(|p| p.strategy.is_some() && selected.contains(&p.table))
+    {
+        let makes_its_own = matches!(table.strategy.as_deref(), Some("VECTOR" | "REFERENCE"));
+        let is_whole = makes_its_own
+            || (postgres
+                && db.get_partition_declaration(&table.table, false)?.is_some()
+                && db.get_partition_declaration(&table.table, true)?.is_none());
+        if is_whole {
+            whole.insert(table.table.clone());
+        }
+    }
+    Ok(whole)
+}
+
+/// The partitions at any depth under a table of `whole`, by name, with the topmost such
+/// table: the dump has their rows there, and nothing else of them.
+fn partitions_written_with_their_table(
+    partitions: &[PartitionDump],
+    whole: &HashSet<String>,
+) -> HashMap<String, String> {
+    let above: HashMap<&str, &str> = partitions
+        .iter()
+        .filter_map(|p| Some((p.table.as_str(), p.parent.as_deref()?)))
+        .collect();
+    let mut within = HashMap::new();
+    for table in above.keys() {
+        let mut at = *table;
+        // No hierarchy is deeper; a record that names a table above itself must not hang.
+        for _ in 0..64 {
+            let Some(parent) = above.get(at) else {
+                break;
+            };
+            at = parent;
+            if whole.contains(at) {
+                within.insert((*table).to_string(), at.to_string());
+            }
+        }
+    }
+    within
 }
 
 /// Can PostgreSQL have foreign key `fk` of `table`? Only the key that a table is partitioned
@@ -1166,11 +1203,10 @@ impl DumpManager {
                 picked
             }
         };
-        // A table that makes its partitions itself is written as one table with their rows.
         let partitions = db.get_partitions()?;
-        let made = partitions_made_by_their_table(&partitions);
-        let kept_whole: HashSet<&String> = tables.iter().filter(|t| !made.contains_key(*t)).collect();
-        let within_its_table = |t: &str| made.get(t).is_some_and(|maker| kept_whole.contains(maker));
+        let whole = tables_written_whole(db, &partitions, &tables, postgres)?;
+        let made = partitions_written_with_their_table(&partitions, &whole);
+        let within_its_table = |t: &str| made.contains_key(t);
         let tables: Vec<String> = tables.iter().filter(|t| !within_its_table(t)).cloned().collect();
         metadata.table_count = tables.len() as u32;
         let in_dump = |t: &str| tables.iter().any(|x| x == t);
@@ -1444,6 +1480,21 @@ impl DumpManager {
             let mut ddl = sql_text::table_ddl_with_identity(table, schema, &constraints, objects.identity_for(table))?;
             if let Some(partition) = partitions.iter().find(|p| p.table == *table) {
                 let clause = match (&declaration, &partition.strategy) {
+                    // How it is partitioned here says more than the strategy alone.
+                    (None, Some(strategy)) if whole.contains(table) => {
+                        let here = db.get_partition_declaration(table, false)?.map(|d| d.clause);
+                        let vector_or_reference = matches!(strategy.as_str(), "VECTOR" | "REFERENCE");
+                        let clause = here
+                            .filter(|_| !vector_or_reference)
+                            .unwrap_or_else(|| format!("PARTITION BY {strategy}"));
+                        writeln!(
+                            writer,
+                            "-- NOT CARRIED: {}; this is one table with all rows",
+                            sql_text::sanitize_comment(&clause)
+                        )
+                        .map_err(w)?;
+                        None
+                    }
                     (Some(d), _) if d.foreign_key.is_none() || follows.is_some() => Some(d.clause.clone()),
                     (None, Some(strategy)) if !matches!(strategy.as_str(), "VECTOR" | "REFERENCE") => {
                         let key: Vec<String> = partition.key_columns.iter().map(|c| sql_text::quote_ident(c)).collect();

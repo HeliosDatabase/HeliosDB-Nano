@@ -7244,7 +7244,7 @@ impl EmbeddedDatabase {
     fn try_handle_partition_attach_detach(&self, sql: &str) -> Result<Option<u64>> {
         // What these lock stays locked until the transaction they are in ends. A session's
         // own transaction was bound by the caller.
-        let alters = crate::starts_with_icase(sql.trim_start(), "ALTER");
+        let alters = crate::starts_with_icase(sql::Parser::strip_sql_comments(sql).trim_start(), "ALTER");
         if alters && storage::ddl_journal::current().is_some() && Self::partition_moves_rows(sql) {
             // In the transaction of a session, whose caller goes on to run it there.
             return Ok(None);
@@ -7322,7 +7322,7 @@ impl EmbeddedDatabase {
     /// rows of a table into its partitions. `None`: another statement.
     fn partition_attach_detach(&self, sql: &str, txn: Option<&storage::Transaction>) -> Result<Option<u64>> {
         if let Some(txn) = txn.filter(|txn| {
-            crate::starts_with_icase(sql.trim_start(), "ALTER")
+            crate::starts_with_icase(sql::Parser::strip_sql_comments(sql).trim_start(), "ALTER")
                 && !txn.is_statement_scoped()
                 && Self::partition_moves_rows(sql)
         }) {
@@ -7893,7 +7893,7 @@ impl EmbeddedDatabase {
         session_id: crate::session::SessionId,
         sql: &str,
     ) -> Result<Option<storage::table_locks::BoundLockOwner>> {
-        if !crate::starts_with_icase(sql.trim_start(), "ALTER") {
+        if !crate::starts_with_icase(sql::Parser::strip_sql_comments(sql).trim_start(), "ALTER") {
             return Ok(None);
         }
         let Some(slot) = self.session_txn_slot(session_id) else {
@@ -27774,7 +27774,7 @@ impl EmbeddedDatabase {
             if let Some(count) = self.try_handle_config_statement(sql)? {
                 return Ok(count);
             }
-            if starts_with_icase(sql.trim_start(), "ALTER") {
+            if starts_with_icase(sql::Parser::strip_sql_comments(sql).trim_start(), "ALTER") {
                 if let Some(count) = self.try_handle_partition_attach_detach(sql)? {
                     return Ok(count);
                 }
@@ -28068,7 +28068,7 @@ impl EmbeddedDatabase {
             if let Some(count) = self.try_handle_analyze_statement(sql)? {
                 return Ok((count, Vec::new()));
             }
-            if starts_with_icase(sql.trim_start(), "ALTER") {
+            if starts_with_icase(sql::Parser::strip_sql_comments(sql).trim_start(), "ALTER") {
                 if let Some(count) = self.try_handle_partition_attach_detach(sql)? {
                     return Ok((count, Vec::new()));
                 }

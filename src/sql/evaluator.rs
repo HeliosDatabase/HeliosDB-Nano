@@ -1786,6 +1786,10 @@ impl Evaluator {
                 Self::extract_field(field, &arg_values)
             }
 
+            f if super::partition_transform::is_stored_name(f) => {
+                super::partition_transform::KeyTransform::evaluate(f, args, &self.schema, arg_values.first())
+            }
+
             // ---- Postgres full-text search (FTS) ----
             // `to_tsvector(text)` and `to_tsvector(config, text)`:
             // tokenise with the shared search::tokenizer and return a
@@ -4387,7 +4391,7 @@ impl Evaluator {
     /// RFC 3339 (`2026-04-23T00:00:00Z`, `…+00:00`), space-separated
     /// (`2026-04-23 00:00:00[.ffffff]`), and date-only
     /// (`2026-04-23`, treated as midnight UTC).
-    fn parse_timestamp_string(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
+    pub(crate) fn parse_timestamp_string(s: &str) -> Option<chrono::DateTime<chrono::Utc>> {
         use chrono::Utc;
         if let Ok(ts) = chrono::DateTime::parse_from_rfc3339(s) {
             return Some(ts.with_timezone(&Utc));
@@ -4408,7 +4412,7 @@ impl Evaluator {
 
     /// Parse a date string into a NaiveDate. Accepts `YYYY-MM-DD` and
     /// the leading date portion of an ISO 8601 timestamp.
-    fn parse_date_string(s: &str) -> Option<chrono::NaiveDate> {
+    pub(crate) fn parse_date_string(s: &str) -> Option<chrono::NaiveDate> {
         if let Ok(d) = chrono::NaiveDate::parse_from_str(s, "%Y-%m-%d") {
             return Some(d);
         }
@@ -4633,6 +4637,7 @@ impl Evaluator {
             // Timestamp comparisons
             (Value::Timestamp(a), Value::Timestamp(b)) => a.cmp(b),
             (Value::Date(a), Value::Date(b)) => a.cmp(b),
+            (Value::Time(a), Value::Time(b)) => a.cmp(b),
             // Timestamp to Date comparisons (compare dates only)
             (Value::Timestamp(a), Value::Date(b)) => a.date_naive().cmp(b),
             (Value::Date(a), Value::Timestamp(b)) => a.cmp(&b.date_naive()),
@@ -7012,6 +7017,7 @@ impl Evaluator {
             (Value::Float4(a), Value::Float4(b)) => a == b,
             (Value::Float8(a), Value::Float8(b)) => a == b,
             (Value::String(a), Value::String(b)) => a == b,
+            (Value::Bytes(a), Value::Bytes(b)) => a == b,
             (Value::Boolean(a), Value::Boolean(b)) => a == b,
             (Value::Numeric(a), Value::Numeric(b)) => a == b,
             (Value::Uuid(a), Value::Uuid(b)) => a == b,
@@ -9382,6 +9388,15 @@ mod tests {
                 storage_mode: crate::ColumnStorageMode::Default,
             },
         ]))
+    }
+
+    #[test]
+    fn times_are_compared() {
+        let at = |text: &str| Value::Time(text.parse().unwrap());
+        let less = |a: &str, b: &str| Evaluator::compare_values(&at(a), &at(b), |order| order.is_lt()).unwrap();
+        assert_eq!(less("10:00:00", "10:30:00"), Value::Boolean(true));
+        assert_eq!(less("10:30:00", "10:30:00"), Value::Boolean(false));
+        assert_eq!(less("23:59:59.999999", "00:00:00"), Value::Boolean(false));
     }
 
     #[test]

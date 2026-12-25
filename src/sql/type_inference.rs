@@ -336,6 +336,13 @@ impl TypeInference for LogicalExpr {
                             _ => Ok(DataType::Int4),
                         }
                     }
+                    name if crate::sql::partition_transform::is_stored_name(name) => {
+                        crate::sql::partition_transform::KeyTransform::of_call(name, args, schema)
+                            .map(|transform| transform.key_type())
+                            .ok_or_else(|| {
+                                crate::Error::query_execution(format!("function {name} exists only in a partition key"))
+                            })
+                    }
                     "year" | "month" | "day" | "dayofmonth" | "to_days" => Ok(DataType::Int4),
                     "array_sort"
                     | "pg_catalog.array_sort"

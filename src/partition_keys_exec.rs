@@ -68,7 +68,8 @@ struct SharedKey {
     table: String,
     columns: Vec<String>,
     primary: bool,
-    /// The partitions that hold rows.
+    /// The partitions that hold rows, and the table itself while it holds some
+    /// (`ALTER TABLE .. PARTITION BY` before `REDISTRIBUTE`).
     leaves: Vec<String>,
     indexes: KeyAcrossTables,
 }
@@ -222,7 +223,13 @@ impl EmbeddedDatabase {
             }
             let leaves = match &leaves {
                 Some(known) => known.clone(),
-                None => leaves.insert(catalog::leaves(&self.storage, &table.name)?).clone(),
+                None => {
+                    let mut holders = catalog::leaves(&self.storage, &table.name)?;
+                    if table.unrouted_rows {
+                        holders.push(table.name.clone());
+                    }
+                    leaves.insert(holders).clone()
+                }
             };
             let primary = position == 0
                 && self
@@ -355,7 +362,7 @@ impl EmbeddedDatabase {
                     Err(e) => failed = Some(e),
                 }
             }
-            let answer = above.as_ref().is_some_and(|above| above.contains(&routing.table));
+            let answer = leaf == routing.table || above.as_ref().is_some_and(|above| above.contains(&routing.table));
             routing.asked.replace(Some((leaf.to_string(), answer)));
             answer
         });
@@ -453,7 +460,10 @@ impl EmbeddedDatabase {
                     continue;
                 };
                 if update {
-                    routing.refused.replace(Some(Refused::KeyIsIn(holder)));
+                    // A row that the table itself still holds is in no partition.
+                    if holder != routing.table {
+                        routing.refused.replace(Some(Refused::KeyIsIn(holder)));
+                    }
                     return Err(key.duplicate());
                 }
                 return Ok(true);
@@ -514,6 +524,10 @@ impl EmbeddedDatabase {
 }
 
 impl SharedKeys {
+    pub(crate) fn is_empty(&self) -> bool {
+        self.keys.is_empty()
+    }
+
     /// Lock the keys of a `row` that is about to move to another partition: nobody may
     /// look for them while it is in neither.
     pub(crate) fn hold(&self, txn: &storage::Transaction, schema: &Schema, row: &Tuple) -> Result<()> {
@@ -578,8 +592,9 @@ impl EmbeddedDatabase {
             // The number of a tenant, say, is part of the key but nobody counts it up.
             let places = key_columns > 1
                 && partitioned
-                    .key
-                    .columns
+                    .placing
+                    .as_ref()
+                    .unwrap_or(&partitioned.key.columns)
                     .iter()
                     .any(|name| name.eq_ignore_ascii_case(&column.name));
             let slot = match columns.iter().position(|name| name.eq_ignore_ascii_case(&column.name)) {

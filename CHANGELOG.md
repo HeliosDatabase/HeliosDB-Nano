@@ -5,6 +5,24 @@ All notable changes to HeliosDB Nano will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+- **Hidden transforms in a partition key:** `PARTITION BY RANGE | LIST | HASH` over
+  `day(ts)`, `month(ts)`, `year(ts)`, `hour(ts)`, `truncate(k, N)` and `bucket(k, N)`.
+  Conditions on the column itself choose the partitions, and a primary or unique key need
+  not contain the column. See [Partitioning](docs/compatibility/partitioning.md).
+
+### Changed
+- `x >= 5 AND x <= 5` on a partition key now finds the partitions `x = 5` does, for `HASH`
+  and `LIST` as well. A `DATE` constant prunes the partitions of a timestamp key.
+
+### Fixed
+- `=`, `<`, `<=`, `>`, `>=` and `BETWEEN` compare two `TIME` values. In conditions that are
+  evaluated row by row they failed with "Cannot compare".
+- A condition on a partition key no longer skips partitions with matching rows when the
+  constant is `NaN`, or a text that a comparison and a cast read as two different times.
+
 ## [5.5.0] - 2026-12-23
 
 Full release notes: [`docs/release-notes/v5.5.0.md`](docs/release-notes/v5.5.0.md).

@@ -658,6 +658,7 @@ fn partitions_now(
                     super::partition::prune_with(
                         &level.key,
                         &level.key_exprs,
+                        &level.key_transforms,
                         &level.key_types,
                         level.hash_mode,
                         &level.key_collations,

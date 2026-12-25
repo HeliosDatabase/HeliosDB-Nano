@@ -35,7 +35,15 @@ fn sharing_above(engine: &StorageEngine, chain: &[u64], leaf: &str) -> Result<Ve
         let Some(table) = catalog::partitioned_table_for_chain(engine, chain, &name)? else {
             break;
         };
-        if table.placed_by().is_some() {
+        // A table of hidden transforms is like any RANGE table while no key is shared.
+        let concerned = table.placing.is_none()
+            || table.referenced
+            || engine
+                .art_indexes()
+                .unique_column_sets(&table.name)
+                .iter()
+                .any(|columns| table.shares_key(columns));
+        if table.placed_by().is_some() && concerned {
             found.push(table);
         }
     }

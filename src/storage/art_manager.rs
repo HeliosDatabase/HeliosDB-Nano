@@ -4413,6 +4413,11 @@ impl ArtIndexManager {
             .collect()
     }
 
+    /// Does `table` have a PRIMARY KEY, UNIQUE constraint or unique index of any form?
+    pub fn has_unique_index(&self, table: &str) -> bool {
+        !self.unique_index_names(table).is_empty()
+    }
+
     /// sprinter 6bc4a4040eb7 (phase B2): an index of `table` over exactly the
     /// column SET `columns` (case-insensitive, order-independent), with its
     /// columns in INDEX order — PRIMARY KEY / UNIQUE preferred, then any

@@ -3785,7 +3785,7 @@ impl Parser {
                 )
             {
                 if let Some(head) = super::partition::partition_by_offset(base_sql).and_then(|at| base_sql.get(..at)) {
-                    return Some(head.trim_end().to_string());
+                    return Some(Self::preprocess_partition_of(head.trim_end()));
                 }
             }
         }

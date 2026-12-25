@@ -26,9 +26,11 @@
 
 use crate::{DataType, Error, Result, Tuple, Value};
 use serde::{Deserialize, Serialize};
+use std::borrow::Cow;
 use std::cmp::Ordering;
 
 use super::logical_plan::{BinaryOperator, LogicalExpr, UnaryOperator};
+use super::partition_transform::KeyTransform;
 use crate::storage::index_form::{function_name, is_user_defined, visit_expr, NOT_IMMUTABLE_FUNCTIONS};
 use crate::storage::partition_catalog::PartitionedTable;
 
@@ -426,24 +428,69 @@ impl PartitionKey {
         }
     }
 
+    /// The columns that place a row when every element is a column or a transform of one,
+    /// and at least one a transform. Rows with the same values in them share a partition, as
+    /// they do under a key of plain columns, but a unique key need not contain them.
+    pub fn placing_columns(&self) -> Option<Vec<String>> {
+        let mut transforms = 0;
+        for elem in self.elems.iter().filter(|elem| !elem.is_plain()) {
+            let expr = serde_json::from_str::<LogicalExpr>(elem.expr_json.as_deref()?).ok()?;
+            if !super::partition_transform::is_stored_transform(&expr) {
+                return None;
+            }
+            transforms += 1;
+        }
+        (transforms > 0).then(|| self.referenced_columns())
+    }
+
+    /// What messages call each element: its column or its expression.
+    pub fn labels(&self) -> Vec<String> {
+        self.effective_elems()
+            .into_iter()
+            .map(|elem| elem.column.or(elem.expr_sql).unwrap_or_default())
+            .collect()
+    }
+
     /// `RANGE (a, (lower(b)))`: this key in the statement that declares it.
     pub fn to_sql(&self) -> String {
-        let items: Vec<String> = self
+        self.sql_with(|expr, _| Some(expr.to_string())).unwrap_or_default()
+    }
+
+    /// The same for PostgreSQL, which has other words for the hidden transforms. `None` when
+    /// it has none.
+    pub fn to_postgres_sql(&self, schema: &crate::Schema) -> Option<String> {
+        self.sql_with(|expr, json| {
+            let stored = serde_json::from_str::<LogicalExpr>(json).ok()?;
+            if super::partition_transform::is_stored_transform(&stored) {
+                return KeyTransform::of(&stored, schema)?.postgres_sql();
+            }
+            Some(expr.to_string())
+        })
+    }
+
+    /// This key, with `spell(text, stored form)` for each expression in it.
+    fn sql_with(&self, spell: impl Fn(&str, &str) -> Option<String>) -> Option<String> {
+        let items: Option<Vec<String>> = self
             .effective_elems()
             .into_iter()
             .map(|elem| {
                 let what = match (&elem.column, &elem.expr_sql) {
                     (Some(column), _) => key_column_sql(column),
-                    (None, expr) => format!("({})", expr.as_deref().unwrap_or_default()),
+                    (None, expr) => {
+                        let expr = expr.as_deref().unwrap_or_default();
+                        format!("({})", spell(expr, elem.expr_json.as_deref().unwrap_or_default())?)
+                    }
                 };
-                PartitionKeyElem {
-                    column: Some(what),
-                    ..elem
-                }
-                .definition_item()
+                Some(
+                    PartitionKeyElem {
+                        column: Some(what),
+                        ..elem
+                    }
+                    .definition_item(),
+                )
             })
             .collect();
-        format!("{} ({})", self.strategy.keyword(), items.join(", "))
+        Some(format!("{} ({})", self.strategy.keyword(), items?.join(", ")))
     }
 
     /// `RANGE (a, b)`: what `pg_get_partkeydef` answers.
@@ -1578,6 +1625,22 @@ fn find_top_level_keyword(sql: &str, word: &str, start: usize) -> Option<usize> 
                     i += 1;
                 }
             }
+            b'/' if bytes.get(i + 1) == Some(&b'*') => {
+                i += 2;
+                let mut cdepth = 1usize;
+                while cdepth > 0 && i < bytes.len() {
+                    if bytes.get(i) == Some(&b'/') && bytes.get(i + 1) == Some(&b'*') {
+                        cdepth += 1;
+                        i += 2;
+                    } else if bytes.get(i) == Some(&b'*') && bytes.get(i + 1) == Some(&b'/') {
+                        cdepth -= 1;
+                        i += 2;
+                    } else {
+                        i += 1;
+                    }
+                }
+                continue;
+            }
             b'(' => depth += 1,
             b')' => depth -= 1,
             _ => {
@@ -1695,8 +1758,9 @@ fn strip_keyword<'a>(text: &'a str, word: &str) -> Option<&'a str> {
 /// BY`) statement: `None` when the statement has none, an error when it has
 /// one this engine refuses (an expression in the key).
 pub fn extract_partition_by(sql: &str) -> Option<Result<PartitionByClause>> {
-    let at = partition_by_offset(sql)?;
-    let after = sql.get(at + "PARTITION".len()..)?;
+    let clean = super::parser::Parser::strip_sql_comments(sql);
+    let at = partition_by_offset(&clean)?;
+    let after = clean.get(at + "PARTITION".len()..)?;
     strip_keyword(after, "BY").map(parse_partition_by)
 }
 
@@ -1707,10 +1771,43 @@ pub fn mentions_partition(sql: &str) -> bool {
         .any(|word| word.eq_ignore_ascii_case(b"PARTITION"))
 }
 
+fn skip_ws_and_comments(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(after_dash) = s.strip_prefix("--") {
+            match after_dash.find('\n') {
+                Some(nl) => s = after_dash.get(nl + 1..).unwrap_or_default(),
+                None => return "",
+            }
+        } else if let Some(after_open) = s.strip_prefix("/*") {
+            let bytes = after_open.as_bytes();
+            let mut depth = 1usize;
+            let mut i = 0usize;
+            while depth > 0 && i < bytes.len() {
+                if bytes.get(i) == Some(&b'/') && bytes.get(i + 1) == Some(&b'*') {
+                    depth += 1;
+                    i += 2;
+                } else if bytes.get(i) == Some(&b'*') && bytes.get(i + 1) == Some(&b'/') {
+                    depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            if depth > 0 {
+                return "";
+            }
+            s = after_open.get(i..).unwrap_or_default();
+        } else {
+            return s;
+        }
+    }
+}
+
 /// Byte offset of the `PARTITION BY` clause of a `CREATE TABLE` / `ALTER
 /// TABLE` statement (outside parentheses, quotes and comments), if it has one.
 pub fn partition_by_offset(sql: &str) -> Option<usize> {
-    let trimmed = sql.trim_start();
+    let trimmed = skip_ws_and_comments(sql);
     if !(crate::starts_with_icase(trimmed, "CREATE") || crate::starts_with_icase(trimmed, "ALTER")) {
         return None;
     }
@@ -1751,10 +1848,7 @@ fn parse_key_item(raw: &str) -> Result<ParsedKeyItem> {
             }
         }
         base = base.get(..coll_pos).unwrap_or_default().trim();
-    } else if !base.starts_with('"')
-        && !base.ends_with(')')
-        && base.contains(char::is_whitespace)
-    {
+    } else if !base.starts_with('"') && !base.contains(')') && base.contains(char::is_whitespace) {
         // Plain `col opclass` (must have two bare identifier tokens; otherwise treat as expression).
         let tokens: Vec<&str> = base.split_whitespace().collect();
         if let [first, second] = tokens.as_slice() {
@@ -1768,7 +1862,8 @@ fn parse_key_item(raw: &str) -> Result<ParsedKeyItem> {
         }
     } else if let Some(last_close) = base.rfind(')') {
         let tail = base.get(last_close + 1..).unwrap_or_default().trim();
-        if !tail.is_empty() && tail.bytes().all(is_ident_byte) {
+        // `lower(s) text_pattern_ops`; `(a) ISNULL` is an expression.
+        if tail.bytes().all(is_ident_byte) && tail.to_ascii_lowercase().ends_with("_ops") {
             opclass = Some(tail.to_lowercase());
             base = base.get(..=last_close).unwrap_or_default().trim();
         }
@@ -1818,8 +1913,23 @@ fn parse_key_item(raw: &str) -> Result<ParsedKeyItem> {
 fn read_sql_ident_or_quoted(s: &str) -> Option<(String, &str)> {
     let s = s.trim_start();
     if let Some(q) = s.strip_prefix('"') {
-        let end = q.find('"')?;
-        Some((q.get(..end)?.to_string(), q.get(end + 1..)?))
+        let bytes = q.as_bytes();
+        let mut out = String::new();
+        let mut i = 0usize;
+        while i < bytes.len() {
+            if bytes.get(i) == Some(&b'"') {
+                if bytes.get(i + 1) == Some(&b'"') {
+                    out.push('"');
+                    i += 2;
+                    continue;
+                }
+                return Some((out, q.get(i + 1..)?));
+            }
+            let ch = q.get(i..)?.chars().next()?;
+            out.push(ch);
+            i += ch.len_utf8();
+        }
+        None
     } else {
         let len = s.bytes().take_while(|b| is_ident_byte(*b) || *b == b'-').count();
         if len == 0 {
@@ -1829,46 +1939,67 @@ fn read_sql_ident_or_quoted(s: &str) -> Option<(String, &str)> {
     }
 }
 
+fn parse_mysql_subpartition_by(rest: &str) -> Result<(MySqlSubpartitionSpec, &str)> {
+    let after_sp = strip_keyword(rest, "SUBPARTITION")
+        .ok_or_else(|| Error::sql_parse("expected SUBPARTITION"))?;
+    let after_by = strip_keyword(after_sp, "BY")
+        .ok_or_else(|| Error::sql_parse("expected BY after SUBPARTITION"))?;
+    let (sp_strat, after_strat) = if let Some(r) = strip_keyword(after_by, "HASH") {
+        (PartitionStrategy::Hash, r)
+    } else if let Some(r) = strip_keyword(after_by, "KEY") {
+        (PartitionStrategy::Hash, r)
+    } else {
+        return Err(Error::sql_parse(
+            "MySQL inline SUBPARTITION BY supports HASH or KEY",
+        ));
+    };
+    let (sp_inner, after_cols) = take_parenthesized(after_strat)
+        .ok_or_else(|| Error::sql_parse("SUBPARTITION BY needs a parenthesized column list"))?;
+    let sp_cols: Vec<String> = split_top_level(sp_inner)
+        .into_iter()
+        .map(|c| c.trim().trim_matches('"').to_lowercase())
+        .filter(|c| !c.is_empty())
+        .collect();
+    let after_cnt_kw = strip_keyword(after_cols, "SUBPARTITIONS")
+        .ok_or_else(|| Error::sql_parse("expected SUBPARTITIONS <count> after SUBPARTITION BY"))?;
+    let after_cnt_kw = after_cnt_kw.trim_start();
+    let n_len = after_cnt_kw.bytes().take_while(|b| b.is_ascii_digit()).count();
+    let count: usize = after_cnt_kw
+        .get(..n_len)
+        .and_then(|d| d.parse().ok())
+        .filter(|&c| c >= 1)
+        .ok_or_else(|| Error::sql_parse("SUBPARTITIONS count must be a positive integer"))?;
+    let tail = after_cnt_kw.get(n_len..).unwrap_or_default().trim_start();
+    Ok((
+        MySqlSubpartitionSpec {
+            strategy: sp_strat,
+            columns: sp_cols,
+            count,
+        },
+        tail,
+    ))
+}
+
+fn reject_trailing_mysql_subpartition(tail: &str, before_clause: &str) -> Result<()> {
+    let (sub, _) = parse_mysql_subpartition_by(tail)?;
+    for item in &sub.columns {
+        super::partition_transform::mysql_item(item)?;
+    }
+    Err(Error::sql_parse(format!(
+        "SUBPARTITION BY must precede {before_clause}"
+    )))
+}
+
 fn parse_mysql_inline(strategy: PartitionStrategy, tail: &str) -> Result<Option<MySqlInlineSpec>> {
     let mut rest = tail.trim_start();
     if rest.is_empty() || rest.starts_with(';') {
         return Ok(None);
     }
     let mut subpartition: Option<MySqlSubpartitionSpec> = None;
-    if let Some(after_sp) = strip_keyword(rest, "SUBPARTITION") {
-        let after_by = strip_keyword(after_sp, "BY")
-            .ok_or_else(|| Error::sql_parse("expected BY after SUBPARTITION"))?;
-        let (sp_strat, after_strat) = if let Some(r) = strip_keyword(after_by, "HASH") {
-            (PartitionStrategy::Hash, r)
-        } else if let Some(r) = strip_keyword(after_by, "KEY") {
-            (PartitionStrategy::Hash, r)
-        } else {
-            return Err(Error::sql_parse(
-                "MySQL inline SUBPARTITION BY supports HASH or KEY",
-            ));
-        };
-        let (sp_inner, after_cols) = take_parenthesized(after_strat)
-            .ok_or_else(|| Error::sql_parse("SUBPARTITION BY needs a parenthesized column list"))?;
-        let sp_cols: Vec<String> = split_top_level(sp_inner)
-            .into_iter()
-            .map(|c| c.trim().trim_matches('"').to_lowercase())
-            .filter(|c| !c.is_empty())
-            .collect();
-        let after_cnt_kw = strip_keyword(after_cols, "SUBPARTITIONS")
-            .ok_or_else(|| Error::sql_parse("expected SUBPARTITIONS <count> after SUBPARTITION BY"))?;
-        let after_cnt_kw = after_cnt_kw.trim_start();
-        let n_len = after_cnt_kw.bytes().take_while(|b| b.is_ascii_digit()).count();
-        let count: usize = after_cnt_kw
-            .get(..n_len)
-            .and_then(|d| d.parse().ok())
-            .filter(|&c| c >= 1)
-            .ok_or_else(|| Error::sql_parse("SUBPARTITIONS count must be a positive integer"))?;
-        subpartition = Some(MySqlSubpartitionSpec {
-            strategy: sp_strat,
-            columns: sp_cols,
-            count,
-        });
-        rest = after_cnt_kw.get(n_len..).unwrap_or_default().trim_start();
+    if strip_keyword(rest, "SUBPARTITION").is_some() {
+        let (spec, after_sub) = parse_mysql_subpartition_by(rest)?;
+        subpartition = Some(spec);
+        rest = after_sub;
     }
 
     if let Some(after_p) = strip_keyword(rest, "PARTITIONS") {
@@ -1884,6 +2015,13 @@ fn parse_mysql_inline(strategy: PartitionStrategy, tail: &str) -> Result<Option<
             .and_then(|d| d.parse().ok())
             .filter(|&c| c >= 1)
             .ok_or_else(|| Error::sql_parse("PARTITIONS count must be a positive integer"))?;
+        let after_count_raw = after_p.get(n_len..).unwrap_or_default();
+        let after_count_clean = super::parser::Parser::strip_sql_comments(after_count_raw);
+        let after_count = after_count_clean.trim_start();
+        if strip_keyword(after_count, "SUBPARTITION").is_some() {
+            reject_trailing_mysql_subpartition(after_count, "PARTITIONS <n>")?;
+        }
+        nothing_follows("PARTITIONS <n>", after_count)?;
         let partitions = (0..n)
             .map(|i| MySqlInlinePartition {
                 name: None,
@@ -1897,10 +2035,24 @@ fn parse_mysql_inline(strategy: PartitionStrategy, tail: &str) -> Result<Option<
     }
 
     if !rest.starts_with('(') {
+        if let Some(sub) = &subpartition {
+            for item in &sub.columns {
+                super::partition_transform::mysql_item(item)?;
+            }
+            return Err(Error::sql_parse(
+                "SUBPARTITION BY requires an inline partition list (...) or PARTITIONS <n>",
+            ));
+        }
         return Ok(None);
     }
-    let (list_inner, _) = take_parenthesized(rest)
+    let (list_inner, after_list) = take_parenthesized(rest)
         .ok_or_else(|| Error::sql_parse("unclosed inline partition list"))?;
+    let after_list_clean = super::parser::Parser::strip_sql_comments(after_list);
+    let after_list_trimmed = after_list_clean.trim_start();
+    if strip_keyword(after_list_trimmed, "SUBPARTITION").is_some() {
+        reject_trailing_mysql_subpartition(after_list_trimmed, "the inline partition list (...)")?;
+    }
+    nothing_follows("inline partition list (...)", after_list_trimmed)?;
     let defs = split_top_level(list_inner);
     if defs.is_empty() || defs.iter().all(|d| d.trim().is_empty()) {
         return Err(Error::sql_parse("inline partition list cannot be empty"));
@@ -1932,15 +2084,21 @@ fn parse_mysql_inline(strategy: PartitionStrategy, tail: &str) -> Result<Option<
                         Error::sql_parse(format!("expected VALUES LESS THAN (...) in \"{def}\""))
                     })?
                     .trim();
-                let upper_raw = if let Some((inner, _)) = take_parenthesized(after_less) {
-                    inner.trim().to_string()
-                } else if strip_keyword(after_less, "MAXVALUE").is_some() {
-                    "MAXVALUE".to_string()
+                let (upper_raw, tail) = if let Some((inner, rest)) = take_parenthesized(after_less) {
+                    (inner.trim().to_string(), rest)
+                } else if let Some(rest) = strip_keyword(after_less, "MAXVALUE") {
+                    ("MAXVALUE".to_string(), rest)
                 } else {
                     return Err(Error::sql_parse(format!(
                         "expected (<bound>) or MAXVALUE after VALUES LESS THAN in \"{def}\""
                     )));
                 };
+                if !tail.trim().is_empty() {
+                    return Err(Error::sql_parse(format!(
+                        "unexpected trailing tokens \"{}\" in inline partition definition \"{def}\"",
+                        tail.trim()
+                    )));
+                }
                 let upper_arity = split_top_level(&upper_raw).len().max(1);
                 let from_sql = match &prev_upper {
                     None => vec!["MINVALUE"; upper_arity].join(", "),
@@ -1953,11 +2111,22 @@ fn parse_mysql_inline(strategy: PartitionStrategy, tail: &str) -> Result<Option<
                 let after_in = strip_keyword(after_name, "VALUES")
                     .and_then(|r| strip_keyword(r, "IN"))
                     .ok_or_else(|| Error::sql_parse(format!("expected VALUES IN (...) in \"{def}\"")))?;
-                let (inner, _) = take_parenthesized(after_in)
+                let (inner, tail) = take_parenthesized(after_in)
                     .ok_or_else(|| Error::sql_parse(format!("VALUES IN needs parenthesized list in \"{def}\"")))?;
+                if !tail.trim().is_empty() {
+                    return Err(Error::sql_parse(format!(
+                        "unexpected trailing tokens \"{}\" in inline partition definition \"{def}\"",
+                        tail.trim()
+                    )));
+                }
                 format!("FOR VALUES IN ({})", inner.trim())
             }
             PartitionStrategy::Hash => {
+                if !after_name.is_empty() {
+                    return Err(Error::sql_parse(format!(
+                        "unexpected trailing tokens \"{after_name}\" in inline partition definition \"{def}\""
+                    )));
+                }
                 let total = defs.len() as u64;
                 format!("FOR VALUES WITH (modulus {total}, remainder {idx})")
             }
@@ -2437,17 +2606,43 @@ pub fn auto_child_spec(
 }
 
 /// Extract a temporal RANGE partition's exclusive upper bound as Unix epoch seconds (UTC).
-/// Returns `None` for non-range, multi-column, `MAXVALUE`, or non-temporal bounds.
-pub fn partition_upper_bound_unix_secs(bound: &PartitionBound) -> Option<i64> {
+/// Returns `None` for non-range, `MAXVALUE`, or non-temporal bounds. `first`: the hidden
+/// transform that the first element of the key is. No row of the partition is as late as
+/// the answer.
+pub fn partition_upper_bound_unix_secs(bound: &PartitionBound, first: Option<&KeyTransform>) -> Option<i64> {
     let PartitionBound::Range { to, .. } = bound else {
         return None;
     };
-    match to.first()? {
-        RangeDatum::Value(KeyDatum::Date(days)) => chrono::NaiveDate::from_num_days_from_ce_opt(*days)
+    let RangeDatum::Value(upper) = to.first()? else {
+        return None;
+    };
+    let end = match first {
+        Some(transform) => {
+            let with_its_unit = to.get(1).is_some_and(|next| *next != RangeDatum::MinValue);
+            transform.end_of(upper, with_its_unit)
+        }
+        None => upper.clone(),
+    };
+    match end {
+        KeyDatum::Date(days) => chrono::NaiveDate::from_num_days_from_ce_opt(days)
             .and_then(|d| d.and_hms_opt(0, 0, 0))
             .map(|dt| dt.and_utc().timestamp()),
-        RangeDatum::Value(KeyDatum::Timestamp(us)) => Some(us.div_euclid(1_000_000)),
+        KeyDatum::Timestamp(us) => Some(us.div_euclid(1_000_000)),
         _ => None,
+    }
+}
+
+/// Refuse a LIFECYCLE for a table partitioned by `key` when the bounds of its partitions
+/// tell no time, by which the partitions would age.
+pub fn refuse_lifecycle_without_time(key: &PartitionKey) -> Result<()> {
+    let first = key.elems.first().filter(|elem| !elem.is_plain());
+    let stored = first.and_then(|elem| serde_json::from_str::<LogicalExpr>(elem.expr_json.as_deref()?).ok());
+    match stored {
+        Some(expr) if super::partition_transform::is_stored_timeless(&expr) => Err(unsupported(format!(
+            "LIFECYCLE for a table partitioned by {}, whose bounds are no times (day, month and hour give times)",
+            key.labels().first().map(String::as_str).unwrap_or_default()
+        ))),
+        _ => Ok(()),
     }
 }
 
@@ -2456,7 +2651,8 @@ const MOST_CLUSTERS_AT_CREATION: u32 = 1024;
 
 /// A clause ends the statement: `tail` is what follows it.
 fn nothing_follows(clause: &str, tail: &str) -> Result<()> {
-    match tail.trim_matches(|c: char| c.is_whitespace() || c == ';') {
+    let stripped = super::parser::Parser::strip_sql_comments(tail);
+    match stripped.trim_matches(|c: char| c.is_whitespace() || c == ';') {
         "" => Ok(()),
         rest => Err(Error::sql_parse(format!(
             "syntax error at or near \"{}\" after {clause}",
@@ -2820,7 +3016,11 @@ fn parse_partition_by(rest: &str) -> Result<PartitionByClause> {
 
 /// Lower a partition key expression SQL snippet against `schema`, enforcing
 /// PostgreSQL immutability rules (`42P17`) and column existence (`42703`).
+/// `day(ts)` and the other hidden transforms become their stored form.
 pub fn compile_key_expr(expr_sql: &str, schema: &crate::Schema) -> Result<(LogicalExpr, DataType)> {
+    if let Some(transform) = super::partition_transform::KeyTransform::recognise(expr_sql, schema)? {
+        return Ok((transform.to_expr(), transform.key_type()));
+    }
     let wrapped = format!("SELECT {expr_sql}");
     let stmt = super::Parser::new()
         .parse_one(&wrapped)
@@ -3017,7 +3217,7 @@ fn parse_range_end(inner: &str, key: &PartitionKey, key_types: &[DataType]) -> R
         )));
     }
     let mut out = Vec::with_capacity(items.len());
-    for ((item, data_type), column) in items.iter().zip(key_types.iter()).zip(key.columns.iter()) {
+    for ((item, data_type), column) in items.iter().zip(key_types.iter()).zip(key.labels().iter()) {
         out.push(match parse_bound_token(item)? {
             BoundToken::MinValue => RangeDatum::MinValue,
             BoundToken::MaxValue => RangeDatum::MaxValue,
@@ -3129,11 +3329,11 @@ pub fn parse_bound(text: &str, key: &PartitionKey, key_types: &[DataType]) -> Re
         let data_type = key_types
             .first()
             .ok_or_else(|| Error::internal("list key without a column"))?;
-        let column = key.columns.first().map(String::as_str).unwrap_or_default();
+        let column = key.labels().into_iter().next().unwrap_or_default();
         let mut values: Vec<KeyDatum> = Vec::with_capacity(items.len());
         for item in &items {
             let token = parse_bound_token(item)?;
-            let datum = type_token(&token, data_type, column)?;
+            let datum = type_token(&token, data_type, &column)?;
             if !values.iter().any(|v| v.total_cmp(&datum) == Ordering::Equal) {
                 values.push(datum);
             }
@@ -3430,6 +3630,20 @@ impl ColumnRestriction {
         }
     }
 
+    /// `x >= 5 AND x <= 5` is `x = 5`, by which HASH and LIST partitions and later
+    /// elements of the key are found. Not for floats: a comparison takes NaN for equal to
+    /// every number, and its row has another place.
+    fn pin_single_value(&mut self) {
+        if self.points.is_some() {
+            return;
+        }
+        if let (Some((lower, true)), Some((upper, true))) = (&self.lower, &self.upper) {
+            if lower.total_cmp(upper) == Ordering::Equal && !matches!(lower, KeyDatum::Float(_)) {
+                self.points = Some(vec![lower.clone()]);
+            }
+        }
+    }
+
     fn admits(&self, datum: &KeyDatum) -> bool {
         self.admits_with(datum, None)
     }
@@ -3513,6 +3727,8 @@ fn constant_value(expr: &LogicalExpr, params: &[Value]) -> Option<Value> {
             Value::Int8(i) => i.checked_neg().map(Value::Int8),
             Value::Float4(f) => Some(Value::Float4(-f)),
             Value::Float8(f) => Some(Value::Float8(-f)),
+            // `-2.25::numeric` is the negative of a cast. NaN and the infinities are no decimals.
+            Value::Numeric(text) => parse_decimal(&text).map(|n| Value::Numeric((-n).to_string())),
             _ => None,
         },
         LogicalExpr::UnaryExpr {
@@ -3594,161 +3810,285 @@ fn exprs_match_ignoring_qualifier(a: &LogicalExpr, b: &LogicalExpr, names: &Rela
     }
 }
 
-fn key_column_index(
-    expr: &LogicalExpr,
-    key: &PartitionKey,
-    key_exprs: &[Option<LogicalExpr>],
-    names: &RelationNames,
-) -> Option<usize> {
-    if let LogicalExpr::Column { table, name } = expr {
-        if names.accepts(table.as_ref()) {
-            if let Some(pos) = key.columns.iter().position(|c| !c.is_empty() && c.eq_ignore_ascii_case(name)) {
-                return Some(pos);
-            }
-        }
-    }
-    for (idx, ke) in key_exprs.iter().enumerate() {
-        if let Some(target) = ke {
-            if exprs_match_ignoring_qualifier(expr, target, names) {
-                return Some(idx);
-            }
-        }
-    }
-    None
+/// The stored values of a column that a comparison takes for equal to a constant: all those
+/// from `lo` to `hi`, as datums.
+#[derive(Debug, Clone, PartialEq)]
+struct EqualValues {
+    lo: KeyDatum,
+    hi: KeyDatum,
+    /// No value below the constant has the datum `lo`.
+    apart_below: bool,
+    /// No value above the constant has the datum `hi`.
+    apart_above: bool,
 }
 
-fn collect_conjunct(
-    expr: &LogicalExpr,
-    key: &PartitionKey,
-    key_exprs: &[Option<LogicalExpr>],
-    key_types: &[DataType],
-    names: &RelationNames,
-    params: &[Value],
-    out: &mut [ColumnRestriction],
-) {
-    match expr {
-        LogicalExpr::BinaryExpr {
-            left,
-            op: BinaryOperator::And,
-            right,
-        } => {
-            collect_conjunct(left, key, key_exprs, key_types, names, params, out);
-            collect_conjunct(right, key, key_exprs, key_types, names, params, out);
+impl EqualValues {
+    /// Those of `value` in a column of type `data_type`, `None` when what the datums say
+    /// could differ from what `Evaluator::compare_values` answers for the values. Where IN
+    /// finds two values equal (`Evaluator::values_equal`), that comparison does too.
+    fn of(value: &Value, data_type: &DataType) -> Option<Self> {
+        use chrono::Timelike;
+        // A datum keeps the microseconds, a stored time may have nanoseconds.
+        let whole = |nanoseconds: u32| nanoseconds % 1_000 == 0;
+        let one = |datum: KeyDatum, apart_below: bool, apart_above: bool| Self {
+            lo: datum.clone(),
+            hi: datum,
+            apart_below,
+            apart_above,
+        };
+        match (data_type, value) {
+            (DataType::Timestamp | DataType::Timestamptz, Value::Date(day)) => {
+                // Such a comparison looks at the date alone.
+                let first = day.and_hms_opt(0, 0, 0)?.and_utc().timestamp_micros();
+                Some(Self {
+                    lo: KeyDatum::Timestamp(first),
+                    hi: KeyDatum::Timestamp(first.checked_add(86_400_000_000 - 1)?),
+                    apart_below: true,
+                    apart_above: true,
+                })
+            }
+            (DataType::Timestamp | DataType::Timestamptz, Value::Timestamp(at)) => Some(one(
+                KeyDatum::Timestamp(at.timestamp_micros()),
+                whole(at.nanosecond()),
+                false,
+            )),
+            (DataType::Timestamp | DataType::Timestamptz, Value::String(text)) => {
+                let at = super::Evaluator::parse_timestamp_string(text)?;
+                // The bounds and the rows were cast, which may read the text differently.
+                let cast = super::Evaluator::new(std::sync::Arc::new(crate::Schema { columns: vec![] }))
+                    .cast_value(value.clone(), data_type)
+                    .ok()?;
+                (cast == Value::Timestamp(at)).then_some(())?;
+                Self::of(&cast, data_type)
+            }
+            (DataType::Date, Value::String(text)) => {
+                let datum = KeyDatum::from_value(&Value::Date(super::Evaluator::parse_date_string(text)?), data_type);
+                let datum = datum.ok()?;
+                (KeyDatum::for_predicate(value, data_type).as_ref() == Some(&datum)).then_some(())?;
+                Some(one(datum, true, true))
+            }
+            (DataType::Time, _) => {
+                let datum = KeyDatum::for_predicate(value, data_type)?;
+                let apart_below = match value {
+                    Value::Time(at) => whole(at.nanosecond()),
+                    _ => false,
+                };
+                Some(one(datum, apart_below, false))
+            }
+            _ => {
+                let datum = KeyDatum::for_predicate(value, data_type)?;
+                // A comparison takes NaN for equal to every number.
+                let says_nothing = matches!(datum, KeyDatum::Float(f) if f.is_nan());
+                (!says_nothing).then(|| one(datum, true, true))
+            }
         }
-        LogicalExpr::BinaryExpr { left, op, right } => {
-            let (index, constant, flipped) = match (
-                key_column_index(left, key, key_exprs, names),
-                key_column_index(right, key, key_exprs, names),
-            ) {
-                (Some(i), None) => (i, constant_value(right, params), false),
-                (None, Some(i)) => (i, constant_value(left, params), true),
-                _ => return,
-            };
-            let (Some(value), Some(data_type), Some(slot)) = (constant, key_types.get(index), out.get_mut(index))
-            else {
-                return;
-            };
-            let comparison = matches!(
-                op,
-                BinaryOperator::Eq
+    }
+}
+
+/// The key of a table as conditions are read against it.
+struct KeyConditions<'a> {
+    key: &'a PartitionKey,
+    exprs: &'a [Option<LogicalExpr>],
+    transforms: &'a [Option<KeyTransform>],
+    types: &'a [DataType],
+    names: &'a RelationNames,
+    params: &'a [Value],
+}
+
+impl KeyConditions<'_> {
+    /// Is `expr` the element `slot` of the key, or the column that element transforms?
+    /// Then: the type of `expr`, and the transform.
+    fn element(&self, slot: usize, expr: &LogicalExpr) -> Option<(&DataType, Option<&KeyTransform>)> {
+        let transform = self.transforms.get(slot).and_then(Option::as_ref);
+        if let LogicalExpr::Column { table, name } = expr {
+            if self.names.accepts(table.as_ref()) {
+                if let Some(transform) = transform {
+                    let over_it = transform.column.eq_ignore_ascii_case(name);
+                    return over_it.then_some((&transform.raw_type, Some(transform)));
+                }
+                let column = self.key.columns.get(slot).filter(|column| !column.is_empty());
+                if column.is_some_and(|column| column.eq_ignore_ascii_case(name)) {
+                    return Some((self.types.get(slot)?, None));
+                }
+            }
+        }
+        let same = self
+            .exprs
+            .get(slot)
+            .and_then(Option::as_ref)
+            .is_some_and(|element| exprs_match_ignoring_qualifier(expr, element, self.names));
+        same.then_some((self.types.get(slot)?, None))
+    }
+
+    fn is_read_by(&self, expr: &LogicalExpr) -> bool {
+        (0..self.key.len()).any(|slot| self.element(slot, expr).is_some())
+    }
+
+    /// Tell `out`, one restriction per element, what the conjunct `expr` says about it.
+    fn collect(&self, expr: &LogicalExpr, out: &mut [ColumnRestriction]) {
+        match expr {
+            LogicalExpr::BinaryExpr {
+                left,
+                op: BinaryOperator::And,
+                right,
+            } => {
+                self.collect(left, out);
+                self.collect(right, out);
+            }
+            LogicalExpr::BinaryExpr { left, op, right } => {
+                let op = match op {
+                    BinaryOperator::Eq
                     | BinaryOperator::Lt
                     | BinaryOperator::LtEq
                     | BinaryOperator::Gt
-                    | BinaryOperator::GtEq
-            );
-            if !comparison {
-                return;
+                    | BinaryOperator::GtEq => *op,
+                    _ => return,
+                };
+                let (element, constant, op) = match (self.is_read_by(left), self.is_read_by(right)) {
+                    (true, false) => (left, right, op),
+                    (false, true) => (
+                        right,
+                        left,
+                        match op {
+                            BinaryOperator::Lt => BinaryOperator::Gt,
+                            BinaryOperator::LtEq => BinaryOperator::GtEq,
+                            BinaryOperator::Gt => BinaryOperator::Lt,
+                            BinaryOperator::GtEq => BinaryOperator::LtEq,
+                            op => op,
+                        },
+                    ),
+                    _ => return,
+                };
+                if let Some(constant) = constant_value(constant, self.params) {
+                    self.compare(element, op, &constant, out);
+                }
             }
-            if matches!(value, Value::Null) {
-                // A comparison with NULL is never true.
-                slot.never = true;
-                return;
+            LogicalExpr::InList {
+                expr,
+                list,
+                negated: false,
+            } if self.is_read_by(expr) => {
+                let values: Option<Vec<Value>> = list.iter().map(|item| constant_value(item, self.params)).collect();
+                if let Some(values) = values {
+                    self.among(expr, values.iter(), out);
+                }
             }
-            let Some(datum) = KeyDatum::for_predicate(&value, data_type) else {
-                return;
+            LogicalExpr::InSet {
+                expr,
+                values,
+                negated: false,
+            } => self.among(expr, values.iter(), out),
+            LogicalExpr::Between {
+                expr,
+                low,
+                high,
+                negated: false,
+            } if self.is_read_by(expr) => {
+                for (limit, op) in [(low, BinaryOperator::GtEq), (high, BinaryOperator::LtEq)] {
+                    if let Some(limit) = constant_value(limit, self.params) {
+                        self.compare(expr, op, &limit, out);
+                    }
+                }
+            }
+            LogicalExpr::IsNull { expr, is_null: true } => {
+                for (slot, restriction) in out.iter_mut().enumerate() {
+                    restriction.is_null |= self.element(slot, expr).is_some();
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// `expr op constant`. A transform keeps the order, so what is said of the column holds
+    /// of its keys with the limit included: 10:45 is after 10:30 and in the same hour.
+    fn compare(&self, expr: &LogicalExpr, op: BinaryOperator, constant: &Value, out: &mut [ColumnRestriction]) {
+        for (slot, restriction) in out.iter_mut().enumerate() {
+            let Some((data_type, transform)) = self.element(slot, expr) else {
+                continue;
             };
-            match (op, flipped) {
-                (BinaryOperator::Eq, _) => slot.add_points(vec![datum]),
-                (BinaryOperator::Lt, false) | (BinaryOperator::Gt, true) => slot.add_upper(datum, false),
-                (BinaryOperator::LtEq, false) | (BinaryOperator::GtEq, true) => slot.add_upper(datum, true),
-                (BinaryOperator::Gt, false) | (BinaryOperator::Lt, true) => slot.add_lower(datum, false),
-                (BinaryOperator::GtEq, false) | (BinaryOperator::LtEq, true) => slot.add_lower(datum, true),
+            if matches!(constant, Value::Null) {
+                // A comparison with NULL is never true.
+                restriction.never = true;
+                continue;
+            }
+            let Some(equal) = EqualValues::of(constant, data_type) else {
+                continue;
+            };
+            if op == BinaryOperator::Eq && equal.lo == equal.hi {
+                restriction.add_points(vec![key_of(transform, equal.lo)]);
+                continue;
+            }
+            if transform.is_some_and(|transform| !transform.is_monotone()) {
+                continue;
+            }
+            let apart = transform.is_none();
+            match op {
+                BinaryOperator::Eq => {
+                    restriction.add_lower(key_of(transform, equal.lo), true);
+                    restriction.add_upper(key_of(transform, equal.hi), true);
+                }
+                BinaryOperator::Lt => {
+                    restriction.add_upper(key_of(transform, equal.lo), !(apart && equal.apart_below));
+                }
+                BinaryOperator::LtEq => restriction.add_upper(key_of(transform, equal.hi), true),
+                BinaryOperator::Gt => {
+                    restriction.add_lower(key_of(transform, equal.hi), !(apart && equal.apart_above));
+                }
+                BinaryOperator::GtEq => restriction.add_lower(key_of(transform, equal.lo), true),
                 _ => {}
             }
         }
-        LogicalExpr::InList {
-            expr,
-            list,
-            negated: false,
-        } => {
-            let Some(index) = key_column_index(expr, key, key_exprs, names) else {
-                return;
+    }
+
+    /// `expr IN (values)`.
+    fn among<'v>(
+        &self,
+        expr: &LogicalExpr,
+        values: impl Iterator<Item = &'v Value> + Clone,
+        out: &mut [ColumnRestriction],
+    ) {
+        for (slot, restriction) in out.iter_mut().enumerate() {
+            let Some((data_type, transform)) = self.element(slot, expr) else {
+                continue;
             };
-            let (Some(data_type), Some(slot)) = (key_types.get(index), out.get_mut(index)) else {
-                return;
+            // A NULL in the list matches no row.
+            let equal: Option<Vec<EqualValues>> = values
+                .clone()
+                .filter(|value| !matches!(value, Value::Null))
+                .map(|value| EqualValues::of(value, data_type))
+                .collect();
+            let Some(equal) = equal else {
+                continue;
             };
-            let mut points = Vec::with_capacity(list.len());
-            for item in list {
-                match constant_value(item, params) {
-                    // `k IN (.., NULL)`: the NULL item matches no row.
-                    Some(Value::Null) => {}
-                    Some(value) => match KeyDatum::for_predicate(&value, data_type) {
-                        Some(datum) => points.push(datum),
-                        None => return,
-                    },
-                    None => return,
+            if equal.iter().all(|one| one.lo == one.hi) {
+                let mut points: Vec<KeyDatum> = equal.into_iter().map(|one| key_of(transform, one.lo)).collect();
+                if transform.is_some() {
+                    // Many values may have one key.
+                    points.sort_by(KeyDatum::total_cmp);
+                    points.dedup_by(|a, b| a.total_cmp(b) == Ordering::Equal);
                 }
+                restriction.add_points(points);
+                continue;
             }
-            slot.add_points(points);
-        }
-        LogicalExpr::InSet {
-            expr,
-            values,
-            negated: false,
-        } => {
-            let Some(index) = key_column_index(expr, key, key_exprs, names) else {
-                return;
-            };
-            let (Some(data_type), Some(slot)) = (key_types.get(index), out.get_mut(index)) else {
-                return;
-            };
-            let mut points = Vec::with_capacity(values.len());
-            for value in values {
-                if matches!(value, Value::Null) {
-                    continue;
-                }
-                match KeyDatum::for_predicate(value, data_type) {
-                    Some(datum) => points.push(datum),
-                    None => return,
-                }
+            if transform.is_some_and(|transform| !transform.is_monotone()) {
+                continue;
             }
-            slot.add_points(points);
-        }
-        LogicalExpr::Between {
-            expr,
-            low,
-            high,
-            negated: false,
-        } => {
-            let Some(index) = key_column_index(expr, key, key_exprs, names) else {
-                return;
-            };
-            let (Some(data_type), Some(slot)) = (key_types.get(index), out.get_mut(index)) else {
-                return;
-            };
-            if let Some(datum) = constant_value(low, params).and_then(|v| KeyDatum::for_predicate(&v, data_type)) {
-                slot.add_lower(datum, true);
-            }
-            if let Some(datum) = constant_value(high, params).and_then(|v| KeyDatum::for_predicate(&v, data_type)) {
-                slot.add_upper(datum, true);
+            // From the least of them to the greatest.
+            let lowest = equal.iter().map(|one| &one.lo).min_by(|a, b| a.total_cmp(b));
+            let highest = equal.iter().map(|one| &one.hi).max_by(|a, b| a.total_cmp(b));
+            if let (Some(lowest), Some(highest)) = (lowest, highest) {
+                restriction.add_lower(key_of(transform, lowest.clone()), true);
+                restriction.add_upper(key_of(transform, highest.clone()), true);
             }
         }
-        LogicalExpr::IsNull { expr, is_null: true } => {
-            if let Some(slot) = key_column_index(expr, key, key_exprs, names).and_then(|i| out.get_mut(i)) {
-                slot.is_null = true;
-            }
-        }
-        _ => {}
+    }
+}
+
+/// The key value of a column value `raw`: itself, for an element that is no transform.
+fn key_of(transform: Option<&KeyTransform>, raw: KeyDatum) -> KeyDatum {
+    match transform {
+        Some(transform) => transform.apply(&raw),
+        None => raw,
     }
 }
 
@@ -3766,6 +4106,7 @@ pub fn prune(
     prune_with(
         key,
         &[],
+        &[],
         key_types,
         PartitionHashMode::HeliosV1,
         &[],
@@ -3776,11 +4117,13 @@ pub fn prune(
     )
 }
 
-/// Like [`prune`], supporting expression keys, collations, and table [`PartitionHashMode`].
+/// Like [`prune`], supporting expression keys, hidden transforms, collations, and table
+/// [`PartitionHashMode`].
 #[allow(clippy::too_many_arguments)]
 pub fn prune_with(
     key: &PartitionKey,
     key_exprs: &[Option<LogicalExpr>],
+    key_transforms: &[Option<KeyTransform>],
     key_types: &[DataType],
     hash_mode: PartitionHashMode,
     collations: &[Option<super::collation::CollationSpec>],
@@ -3791,8 +4134,16 @@ pub fn prune_with(
 ) -> Vec<bool> {
     let key_len = key.len();
     let mut restrictions = vec![ColumnRestriction::default(); key_len];
+    let conditions = KeyConditions {
+        key,
+        exprs: key_exprs,
+        transforms: key_transforms,
+        types: key_types,
+        names,
+        params,
+    };
     for predicate in predicates {
-        collect_conjunct(predicate, key, key_exprs, key_types, names, params, &mut restrictions);
+        conditions.collect(predicate, &mut restrictions);
     }
     // A condition compares text byte by byte, whatever the collation of the key: the order
     // of the bounds says nothing about it.
@@ -3801,6 +4152,9 @@ pub fn prune_with(
             restriction.lower = None;
             restriction.upper = None;
         }
+    }
+    for restriction in &mut restrictions {
+        restriction.pin_single_value();
     }
     if restrictions.iter().all(ColumnRestriction::is_unrestricted) {
         return vec![true; bounds.len()];
@@ -4079,22 +4433,25 @@ fn row_passes(
                 key.push(KeyDatum::from_value(&value, data_type)?);
             }
         } else {
-            let schema = engine.catalog().get_table_schema(&parent)?;
-            let mut row_vals = Vec::with_capacity(schema.columns.len());
-            for col in &schema.columns {
-                row_vals.push(value_of(&col.name).unwrap_or(Value::Null));
-            }
-            let tuple = Tuple::new(row_vals);
-            let evaluator = super::Evaluator::new(std::sync::Arc::new(schema));
-            for (idx, data_type) in table.key_types.iter().enumerate() {
-                let value = if let Some(Some(expr)) = table.key_exprs.get(idx) {
-                    evaluator.evaluate(expr, &tuple)?
-                } else {
-                    let col = table.key.columns.get(idx).map(String::as_str).unwrap_or_default();
-                    value_of(col).unwrap_or(Value::Null)
-                };
-                key.push(KeyDatum::from_value(&value, data_type)?);
-            }
+            let mut row: Option<(super::Evaluator, Tuple)> = None;
+            key = table.key_of(
+                |column| value_of(column).map(Cow::Owned),
+                |expr| {
+                    let (evaluator, tuple) = match &mut row {
+                        Some(row) => row,
+                        None => {
+                            let schema = engine.catalog().get_table_schema(&parent)?;
+                            let values = schema
+                                .columns
+                                .iter()
+                                .map(|col| value_of(&col.name).unwrap_or(Value::Null))
+                                .collect();
+                            row.insert((super::Evaluator::new(std::sync::Arc::new(schema)), Tuple::new(values)))
+                        }
+                    };
+                    evaluator.evaluate(expr, tuple)
+                },
+            )?;
         }
         let target = route_with(
             table.partitions.iter().map(|p| &p.bound),
@@ -4893,6 +5250,250 @@ mod tests {
         LogicalExpr::Literal(Value::Int4(i))
     }
 
+    /// What a condition says of a stored value, the pruning may not deny: the rows that
+    /// pass it lie in partitions that are read. Every pair of a stored value and a constant
+    /// here, by every comparison, for the column and all its transforms.
+    #[test]
+    fn a_row_that_passes_is_in_a_partition_that_is_read() {
+        use super::super::Evaluator;
+        use crate::{Column, Schema, Tuple};
+        use rust_decimal::Decimal;
+
+        let at = |text: &str| Value::Timestamp(text.parse::<chrono::DateTime<chrono::Utc>>().unwrap());
+        let on = |text: &str| Value::Date(text.parse().unwrap());
+        let time = |text: &str| Value::Time(text.parse().unwrap());
+        let text = |text: &str| Value::String(text.to_string());
+        let decimal = |text: &str| Value::Numeric(text.parse::<Decimal>().unwrap().to_string());
+
+        let instants: Vec<Value> = [
+            "1969-12-31T23:59:59.999999Z",
+            "1970-01-01T00:00:00Z",
+            "2026-04-30T23:30:00Z",
+            "2026-05-01T00:00:00Z",
+            "2026-05-01T00:00:00.000001Z",
+            "2026-05-01T00:00:00.000001500Z",
+            "2026-05-01T10:30:00Z",
+            "2026-05-01T23:59:59.999999999Z",
+            "2026-05-02T00:00:00Z",
+        ]
+        .map(at)
+        .to_vec();
+        let days = ["1969-12-31", "2026-04-30", "2026-05-01", "2026-05-02"]
+            .map(on)
+            .to_vec();
+        let written: Vec<Value> = [
+            "2026-05-01",
+            "2026-05-01 00:00:00",
+            "2026-05-01T00:00:00",
+            "2026-05-01 10:30",
+            "2026-05-01 10:30:00",
+            "2026-05-01 10:30:00+02",
+            "2026-05-01T00:30:00+02:00",
+            "2026-05-01T00:30:00-02:00",
+            "2026-05-01 00:00:00.0000015",
+            "20260501",
+            "today",
+            "epoch",
+            "x",
+            "",
+        ]
+        .map(text)
+        .to_vec();
+        let times = ["00:00:00", "10:30:00", "10:30:00.0000005", "23:59:59.999999"]
+            .map(time)
+            .to_vec();
+        let whole = |most: i64| -> Vec<i64> { vec![-most - 1, -11, -10, -1, 0, 1, 7, 9, 10, most] };
+        let int2 = whole(i64::from(i16::MAX))
+            .into_iter()
+            .map(|n| Value::Int2(n as i16))
+            .collect::<Vec<_>>();
+        let int4 = whole(i64::from(i32::MAX))
+            .into_iter()
+            .map(|n| Value::Int4(n as i32))
+            .collect::<Vec<_>>();
+        let int8 = whole(i64::MAX).into_iter().map(Value::Int8).collect::<Vec<_>>();
+        let floats = [-1.5, -0.0, 0.0, 7.0, 9_007_199_254_740_993.0, f64::INFINITY]
+            .map(Value::Float8)
+            .to_vec();
+        let not_a_number = vec![Value::Float8(f64::NAN), Value::Float4(f32::NAN)];
+        let decimals = ["-1.5", "0", "7", "7.0", "7.00", "9.999"].map(decimal).to_vec();
+        let texts = [
+            "",
+            "7",
+            "a",
+            "ab",
+            "abc",
+            "abd",
+            "b",
+            "\u{e9}",
+            "\u{1F600}x",
+            "7.0",
+            " 7",
+        ]
+        .map(text)
+        .to_vec();
+        let bytes = [&[][..], &[0], &[0, 1], b"abc", b"\xff"]
+            .map(|b| Value::Bytes(b.to_vec()))
+            .to_vec();
+        let ids: Vec<Value> = (0..4).map(|n| Value::Uuid(uuid::Uuid::from_u128(n * 77))).collect();
+        let id_texts: Vec<Value> = ids
+            .iter()
+            .flat_map(|id| {
+                [
+                    id.to_string(),
+                    id.to_string().to_uppercase(),
+                    id.to_string().replace('-', ""),
+                ]
+            })
+            .map(Value::String)
+            .collect();
+        let booleans = [true, false].map(Value::Boolean).to_vec();
+
+        let constants: Vec<Value> = [
+            &instants,
+            &days,
+            &written,
+            &times,
+            &int2,
+            &int4,
+            &int8,
+            &floats,
+            &not_a_number,
+            &decimals,
+            &texts,
+            &bytes,
+            &ids,
+            &id_texts,
+            &booleans,
+        ]
+        .into_iter()
+        .flatten()
+        .cloned()
+        .chain([Value::Null])
+        .collect();
+
+        let mut lost: Vec<String> = Vec::new();
+        let mut pruned = 0_usize;
+        let mut passed = 0_usize;
+        for (data_type, stored) in [
+            (DataType::Timestamp, &instants),
+            (DataType::Timestamptz, &instants),
+            (DataType::Date, &days),
+            (DataType::Time, &times),
+            (DataType::Int2, &int2),
+            (DataType::Int4, &int4),
+            (DataType::Int8, &int8),
+            (DataType::Float8, &floats),
+            (DataType::Numeric, &decimals),
+            (DataType::Text, &texts),
+            (DataType::Varchar(None), &texts),
+            (DataType::Bytea, &bytes),
+            (DataType::Uuid, &ids),
+            (DataType::Boolean, &booleans),
+        ] {
+            let schema = Schema::new(vec![Column::new("c", data_type.clone())]);
+            let evaluator = Evaluator::new(std::sync::Arc::new(schema.clone()));
+            let mut elements = vec![(None, data_type.clone())];
+            for item in [
+                "day(c)",
+                "month(c)",
+                "year(c)",
+                "hour(c)",
+                "truncate(c, 10)",
+                "truncate(c, 2)",
+                "bucket(c, 7)",
+            ] {
+                if let Ok(Some(transform)) = KeyTransform::recognise(item, &schema) {
+                    let key_type = transform.key_type();
+                    elements.push((Some(transform), key_type));
+                }
+            }
+            for (transform, key_type) in elements {
+                let name = if transform.is_some() { "" } else { "c" };
+                let key = key(PartitionStrategy::List, &[name]);
+                // One partition for each key, as no two partitions may have the same one.
+                let mut keys: Vec<KeyDatum> = Vec::new();
+                let places: Vec<usize> = stored
+                    .iter()
+                    .map(|value| {
+                        let datum = KeyDatum::from_value(value, &data_type).unwrap();
+                        let datum = key_of(transform.as_ref(), datum);
+                        let known = keys.iter().position(|k| k.total_cmp(&datum) == Ordering::Equal);
+                        known.unwrap_or_else(|| {
+                            keys.push(datum);
+                            keys.len() - 1
+                        })
+                    })
+                    .collect();
+                let partitions: Vec<PartitionBound> = keys
+                    .into_iter()
+                    .map(|datum| PartitionBound::List(vec![datum]))
+                    .collect();
+                let bounds: Vec<&PartitionBound> = partitions.iter().collect();
+                let transforms = [transform.clone()];
+                let mut try_out = |condition: &LogicalExpr| {
+                    let read = prune_with(
+                        &key,
+                        &[],
+                        &transforms,
+                        std::slice::from_ref(&key_type),
+                        PartitionHashMode::HeliosV1,
+                        &[],
+                        &bounds,
+                        &[condition],
+                        &RelationNames::default(),
+                        &[],
+                    );
+                    for (value, place) in stored.iter().zip(&places) {
+                        let read = read[*place];
+                        let answer = evaluator.evaluate(condition, &Tuple::new(vec![value.clone()]));
+                        let passes = matches!(answer, Ok(Value::Boolean(true)));
+                        if passes && !read {
+                            lost.push(format!("{data_type:?} {transform:?}: {value:?} passes {condition:?}"));
+                        }
+                        pruned += usize::from(!read);
+                        passed += usize::from(passes);
+                    }
+                };
+                for constant in &constants {
+                    let literal = || LogicalExpr::Literal(constant.clone());
+                    for op in [
+                        BinaryOperator::Eq,
+                        BinaryOperator::Lt,
+                        BinaryOperator::LtEq,
+                        BinaryOperator::Gt,
+                        BinaryOperator::GtEq,
+                    ] {
+                        try_out(&cmp(col("c"), op, literal()));
+                        try_out(&cmp(literal(), op, col("c")));
+                    }
+                    for other in stored.iter().chain([&Value::Null, constant]) {
+                        try_out(&LogicalExpr::InList {
+                            expr: Box::new(col("c")),
+                            list: vec![literal(), LogicalExpr::Literal(other.clone())],
+                            negated: false,
+                        });
+                        for (low, high) in [(constant, other), (other, constant)] {
+                            try_out(&LogicalExpr::Between {
+                                expr: Box::new(col("c")),
+                                low: Box::new(LogicalExpr::Literal(low.clone())),
+                                high: Box::new(LogicalExpr::Literal(high.clone())),
+                                negated: false,
+                            });
+                        }
+                    }
+                }
+            }
+        }
+        let first: Vec<&String> = lost.iter().take(20).collect();
+        assert!(
+            lost.is_empty(),
+            "{} rows are not read, among them {first:#?}",
+            lost.len()
+        );
+        assert!(pruned > 10_000 && passed > 10_000, "{pruned} {passed}");
+    }
+
     #[test]
     fn pruning_range_by_equality_range_in_and_parameter() {
         let r = key(PartitionStrategy::Range, &["a"]);
@@ -5068,5 +5669,173 @@ mod tests {
                 parent_partition: "docs_auto_acme".to_string(),
             }
         );
+    }
+
+    #[test]
+    fn refuses_mysql_subpartition_without_partition_list() {
+        for sql in [
+            "CREATE TABLE t (id INT, k INT) PARTITION BY RANGE (id) SUBPARTITION BY HASH (TRUNCATE(k, 2)) SUBPARTITIONS 4",
+            "ALTER TABLE t PARTITION BY RANGE (id) SUBPARTITION BY HASH (TRUNCATE(k, 2)) SUBPARTITIONS 4",
+            "CREATE TABLE t (id INT, k INT) PARTITION BY HASH (id) SUBPARTITION BY HASH (TRUNCATE(k, 2)) SUBPARTITIONS 4",
+        ] {
+            let err = extract_partition_by(sql).unwrap().unwrap_err();
+            assert_eq!(crate::protocol::postgres::handler::sqlstate_for_error(&err), "0A000", "{sql}: {err}");
+        }
+        for sql in [
+            "CREATE TABLE t (id INT, k INT) PARTITION BY RANGE (id) SUBPARTITION BY HASH (k) SUBPARTITIONS 4",
+            "ALTER TABLE t PARTITION BY RANGE (id) SUBPARTITION BY HASH (k) SUBPARTITIONS 4",
+            "CREATE TABLE t (id INT, k INT) PARTITION BY HASH (id) SUBPARTITION BY HASH (k) SUBPARTITIONS 4",
+        ] {
+            let err = extract_partition_by(sql).unwrap().unwrap_err();
+            assert_eq!(crate::protocol::postgres::handler::sqlstate_for_error(&err), "42601", "{sql}: {err}");
+        }
+        let with_partitions = extract_partition_by(
+            "CREATE TABLE t (id INT, k INT) PARTITION BY HASH (id) SUBPARTITION BY HASH (k) SUBPARTITIONS 4 PARTITIONS 2",
+        )
+        .unwrap()
+        .unwrap();
+        let inline = with_partitions.mysql_inline.unwrap();
+        assert_eq!(inline.partitions.len(), 2);
+        assert_eq!(inline.subpartition.unwrap().count, 4);
+
+        for sql in [
+            "CREATE TABLE t (id INT, k INT) PARTITION BY HASH (id) PARTITIONS 4 SUBPARTITION BY HASH (TRUNCATE(k, 2)) SUBPARTITIONS 4;",
+            "ALTER TABLE t PARTITION BY HASH (id) PARTITIONS 4 SUBPARTITION BY HASH (TRUNCATE(k, 2)) SUBPARTITIONS 4;",
+            "CREATE TABLE t (id INT, k INT) PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10)) SUBPARTITION BY HASH (TRUNCATE(k, 2)) SUBPARTITIONS 4;",
+        ] {
+            let err = extract_partition_by(sql).unwrap().unwrap_err();
+            assert_eq!(crate::protocol::postgres::handler::sqlstate_for_error(&err), "0A000", "{sql}: {err}");
+        }
+        for sql in [
+            "CREATE TABLE t (id INT, k INT) PARTITION BY HASH (id) PARTITIONS 4 SUBPARTITION BY HASH (k) SUBPARTITIONS 4;",
+            "CREATE TABLE t (id INT, k INT) PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10)) SUBPARTITION BY HASH (k) SUBPARTITIONS 4;",
+            "CREATE TABLE t (id INT, k INT) PARTITION BY HASH (id) PARTITIONS 4 EXTRA_GARBAGE;",
+            "CREATE TABLE t (id INT, k INT) PARTITION BY HASH (id) PARTITIONS 4abc;",
+            "CREATE TABLE t (id INT, k INT) PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10)) EXTRA_GARBAGE;",
+            "CREATE TABLE t (id INT, k INT) PARTITION BY RANGE (id) SUBPARTITION BY HASH (k) SUBPARTITIONS 4 (PARTITION p0 VALUES LESS THAN (10)) EXTRA_GARBAGE;",
+        ] {
+            let err = extract_partition_by(sql).unwrap().unwrap_err();
+            assert_eq!(crate::protocol::postgres::handler::sqlstate_for_error(&err), "42601", "{sql}: {err}");
+        }
+        for sql in [
+            "CREATE TABLE t (id INT, k INT) PARTITION BY HASH (id) PARTITIONS 4;",
+            "CREATE TABLE t (id INT, k INT) PARTITION BY HASH (id) PARTITIONS 4 /* comment */;",
+            "CREATE TABLE t (id INT, k INT) PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10));",
+            "CREATE TABLE t (id INT, k INT) PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10)) /* comment */;",
+        ] {
+            let clause = extract_partition_by(sql).unwrap().unwrap();
+            assert!(clause.mysql_inline.is_some(), "{sql}");
+        }
+    }
+
+    #[test]
+    fn mysql_inline_comments_quotes_and_per_partition_tails() {
+        for (sql, expected_parts, expected_sub) in [
+            (
+                "CREATE TABLE t (id INT, k INT) PARTITION BY HASH (id) /* c */ PARTITIONS 4;",
+                4,
+                None,
+            ),
+            (
+                "ALTER TABLE t PARTITION BY HASH (id) -- c\n PARTITIONS 4;",
+                4,
+                None,
+            ),
+            (
+                "/* lead */ CREATE TABLE t (id INT, k INT) PARTITION BY HASH (id) \
+                 SUBPARTITION BY HASH (k) SUBPARTITIONS 4 /* /* nested */ ok */ PARTITIONS 2;",
+                2,
+                Some(4),
+            ),
+            (
+                "ALTER TABLE t PARTITION BY RANGE (id) /* ok */ (PARTITION p0 VALUES LESS THAN (10) /* ok */);",
+                1,
+                None,
+            ),
+        ] {
+            let clause = extract_partition_by(sql).unwrap().unwrap();
+            let inline = clause.mysql_inline.expect(sql);
+            assert_eq!(inline.partitions.len(), expected_parts, "{sql}");
+            assert_eq!(inline.subpartition.map(|s| s.count), expected_sub, "{sql}");
+        }
+
+        for (sql, code) in [
+            (
+                "CREATE TABLE t (id INT, k INT) PARTITION BY HASH (id) /* c */ \
+                 PARTITIONS 4 SUBPARTITION BY HASH (TRUNCATE(k, 2)) SUBPARTITIONS 4;",
+                "0A000",
+            ),
+            (
+                "ALTER TABLE t PARTITION BY HASH (id) /* c */ \
+                 PARTITIONS 4 SUBPARTITION BY HASH (TRUNCATE(k, 2)) SUBPARTITIONS 4;",
+                "0A000",
+            ),
+            (
+                "ALTER TABLE t PARTITION BY HASH (id) -- c\n \
+                 PARTITIONS 4 SUBPARTITION BY HASH (k) SUBPARTITIONS 4;",
+                "42601",
+            ),
+            (
+                "ALTER TABLE t PARTITION BY RANGE (id) /* c */ (PARTITION p0 VALUES LESS THAN (10)) EXTRA_GARBAGE;",
+                "42601",
+            ),
+            (
+                "CREATE TABLE t (id INT) PARTITION BY RANGE (id) \
+                 (PARTITION p0 VALUES LESS THAN (10) EXTRA_GARBAGE);",
+                "42601",
+            ),
+            (
+                "CREATE TABLE t (id INT) PARTITION BY RANGE (id) \
+                 (PARTITION p0 VALUES LESS THAN MAXVALUE EXTRA_GARBAGE);",
+                "42601",
+            ),
+            (
+                "CREATE TABLE t (id INT) PARTITION BY RANGE (id) \
+                 (PARTITION p0 VALUES LESS THAN (10) (SUBPARTITION s0));",
+                "42601",
+            ),
+            (
+                "CREATE TABLE t (id INT) PARTITION BY LIST (id) (PARTITION p0 VALUES IN (1, 2) EXTRA_GARBAGE);",
+                "42601",
+            ),
+            (
+                "CREATE TABLE t (id INT) PARTITION BY HASH (id) (PARTITION p0 EXTRA_GARBAGE, PARTITION p1);",
+                "42601",
+            ),
+            (
+                "ALTER TABLE t PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10) EXTRA_GARBAGE);",
+                "42601",
+            ),
+        ] {
+            let err = extract_partition_by(sql).unwrap().unwrap_err();
+            assert_eq!(crate::protocol::postgres::handler::sqlstate_for_error(&err), code, "{sql}: {err}");
+        }
+
+        for sql in [
+            "ALTER TABLE t /* PARTITION BY RANGE (id) */ ADD COLUMN x INT;",
+            "/* PARTITION BY RANGE (id) */ CREATE TABLE t (id INT);",
+        ] {
+            assert!(partition_by_offset(sql).is_none(), "{sql}");
+            assert!(extract_partition_by(sql).is_none(), "{sql}");
+        }
+
+        let real_sql = "/* PARTITION BY RANGE (id) */ CREATE TABLE t (id INT) PARTITION BY HASH (id) PARTITIONS 2;";
+        let offset = partition_by_offset(real_sql).unwrap();
+        assert!(real_sql[offset..].starts_with("PARTITION BY HASH"));
+        assert_eq!(
+            extract_partition_by(real_sql).unwrap().unwrap().mysql_inline.unwrap().partitions.len(),
+            2
+        );
+
+        let lit_sql = "CREATE TABLE t (id INT, s TEXT) PARTITION BY LIST (s) \
+                       (PARTITION \"p\"\"0\" VALUES IN ('/* keep */', '-- keep'));";
+        let lit_inline = extract_partition_by(lit_sql).unwrap().unwrap().mysql_inline.unwrap();
+        assert_eq!(lit_inline.partitions[0].name.as_deref(), Some("p\"0"));
+        assert_eq!(lit_inline.partitions[0].bound_sql, "FOR VALUES IN ('/* keep */', '-- keep')");
+
+        let ident_sql = "CREATE TABLE t (id INT, s TEXT) PARTITION BY LIST (s) \
+                         (PARTITION \"p/*x*/\" VALUES IN ('a'));";
+        let ident_inline = extract_partition_by(ident_sql).unwrap().unwrap().mysql_inline.unwrap();
+        assert_eq!(ident_inline.partitions[0].name.as_deref(), Some("p/*x*/"));
     }
 }

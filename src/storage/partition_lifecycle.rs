@@ -234,9 +234,11 @@ impl EmbeddedDatabase {
             let Some(pt) = pcat::partitioned_table(&self.storage, &parent_name)? else {
                 continue;
             };
+            let transform = pt.key_transforms.first().and_then(Option::as_ref);
             let parts = pt.partitions.clone();
             for part in parts {
-                let Some(upper_ts) = crate::sql::partition::partition_upper_bound_unix_secs(&part.bound) else {
+                let upper = crate::sql::partition::partition_upper_bound_unix_secs(&part.bound, transform);
+                let Some(upper_ts) = upper else {
                     continue;
                 };
                 let age_secs = now_unix_secs.saturating_sub(upper_ts);

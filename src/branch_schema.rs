@@ -960,7 +960,7 @@ impl EmbeddedDatabase {
                     crate::partition_exec::display_name(&parent)
                 )));
             };
-            Self::partition_refuse_change_on_branch(&table)?;
+            self.partition_refuse_change_on_branch(&table)?;
             let bound = sql::partition::parse_bound(&spec.bound, &table.key, &table.key_types)?;
             sql::partition::validate_new_bound_with(
                 crate::partition_exec::display_name(name),
@@ -1066,53 +1066,33 @@ impl EmbeddedDatabase {
         let schema = Schema::new(Self::create_table_schema_columns(&new_columns));
         let key_record = if let Some(clause) = &by_clause {
             let record = Self::build_partition_key_record(clause, &schema)?;
-            let is_all_plain = record.key.is_all_plain_cols();
-            let key_columns = record.key.columns.clone();
+            let placing = record.key.placing_columns();
+            let admit = |columns: &[String], what: &str| {
+                Self::partition_refuse_unique_for(&record.key, columns, what)?;
+                match &placing {
+                    Some(placing) if !crate::partition_exec::contains_columns(columns, placing) => {
+                        Err(crate::partition_exec::unique_key_shared_on_branch(what))
+                    }
+                    _ => Ok(()),
+                }
+            };
             let primary: Vec<String> = new_columns
                 .iter()
                 .filter(|c| c.primary_key)
                 .map(|c| c.name.clone())
                 .collect();
             if !primary.is_empty() {
-                if !is_all_plain {
-                    return Err(sql::partition::unsupported(
-                        "PRIMARY KEY constraint on a table partitioned by an expression",
-                    ));
-                }
-                Self::partition_refuse_unique_without_key(&key_columns, &primary, "PRIMARY KEY")?;
+                admit(&primary, "PRIMARY KEY")?;
             }
             for column in &new_columns {
                 if column.unique && !column.primary_key {
-                    if !is_all_plain {
-                        return Err(sql::partition::unsupported(
-                            "UNIQUE constraint on a table partitioned by an expression",
-                        ));
-                    }
-                    Self::partition_refuse_unique_without_key(
-                        &key_columns,
-                        std::slice::from_ref(&column.name),
-                        "UNIQUE",
-                    )?;
+                    admit(std::slice::from_ref(&column.name), "UNIQUE")?;
                 }
             }
             for constraint in &new_constraints {
                 match constraint {
-                    sql::logical_plan::TableConstraint::PrimaryKey { columns: pk_cols, .. } => {
-                        if !is_all_plain {
-                            return Err(sql::partition::unsupported(
-                                "PRIMARY KEY constraint on a table partitioned by an expression",
-                            ));
-                        }
-                        Self::partition_refuse_unique_without_key(&key_columns, pk_cols, "PRIMARY KEY")?;
-                    }
-                    sql::logical_plan::TableConstraint::Unique { columns: uq_cols, .. } => {
-                        if !is_all_plain {
-                            return Err(sql::partition::unsupported(
-                                "UNIQUE constraint on a table partitioned by an expression",
-                            ));
-                        }
-                        Self::partition_refuse_unique_without_key(&key_columns, uq_cols, "UNIQUE")?;
-                    }
+                    sql::logical_plan::TableConstraint::PrimaryKey { columns, .. } => admit(columns, "PRIMARY KEY")?,
+                    sql::logical_plan::TableConstraint::Unique { columns, .. } => admit(columns, "UNIQUE")?,
                     sql::logical_plan::TableConstraint::ForeignKey { .. }
                     | sql::logical_plan::TableConstraint::Check { .. } => {}
                 }
@@ -1442,7 +1422,7 @@ impl EmbeddedDatabase {
             if let Some(parent) = crate::storage::partition_catalog::parent_of(&self.storage, name)? {
                 if !dropping.contains(&parent) && !surviving_parents.contains(&parent) {
                     if let Some(table) = crate::storage::partition_catalog::partitioned_table(&self.storage, &parent)? {
-                        Self::partition_refuse_change_on_branch(&table)?;
+                        self.partition_refuse_change_on_branch(&table)?;
                     }
                     surviving_parents.push(parent);
                 }
