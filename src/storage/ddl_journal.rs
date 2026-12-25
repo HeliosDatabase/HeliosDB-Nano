@@ -759,6 +759,8 @@ pub fn table_touched_by_catalog_key(key: &[u8]) -> Option<String> {
         "meta:parttier:",
         "meta:partcentroids:",
         "meta:partref:",
+        "meta:partcomm:",
+        "meta:partedges:",
         "meta:shardkey:",
         "meta:shardclass:",
         "table_constraints:",

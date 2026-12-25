@@ -332,6 +332,33 @@ pub struct CommunityPartitionSpec {
     pub weight: Option<String>,
 }
 
+impl CommunityPartitionSpec {
+    /// What follows `PARTITION BY COMMUNITY` in the statement that declares this.
+    pub fn to_sql(&self) -> String {
+        let edges_sql: String = self
+            .edges
+            .split('.')
+            .map(key_column_sql)
+            .collect::<Vec<_>>()
+            .join(".");
+        let cols = match &self.weight {
+            Some(w) => format!(
+                "{}, {}, {}",
+                key_column_sql(&self.from),
+                key_column_sql(&self.to),
+                key_column_sql(w)
+            ),
+            None => format!("{}, {}", key_column_sql(&self.from), key_column_sql(&self.to)),
+        };
+        format!(
+            "({} USING {} ({cols}), PARTITIONS {})",
+            key_column_sql(&self.column),
+            edges_sql,
+            self.partitions
+        )
+    }
+}
+
 /// Hash algorithm stored on a HASH-partitioned table.
 ///
 /// Existing `RECORD_VERSION = 1` tables always decode as [`HeliosV1`]
@@ -4073,6 +4100,24 @@ impl KeyConditions<'_> {
                 list,
                 negated: false,
             } if self.is_read_by(expr) => {
+                if list.len() == 1 {
+                    if let Some(LogicalExpr::ScalarFunction { fun, args }) = list.first() {
+                        if fun == super::evaluator::ANY_ARRAY_MARKER_FUNCTION && args.len() == 1 {
+                            if let Some(arg) = args.first() {
+                                match constant_value(arg, self.params) {
+                                    Some(Value::Array(values)) => self.among(expr, values.iter(), out),
+                                    Some(Value::String(text)) => {
+                                        if let Some(values) = super::Evaluator::parse_pg_text_array(&text) {
+                                            self.among(expr, values.iter(), out);
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            }
+                            return;
+                        }
+                    }
+                }
                 let values: Option<Vec<Value>> = list.iter().map(|item| constant_value(item, self.params)).collect();
                 if let Some(values) = values {
                     self.among(expr, values.iter(), out);
@@ -4194,6 +4239,69 @@ fn key_of(transform: Option<&KeyTransform>, raw: KeyDatum) -> KeyDatum {
     match transform {
         Some(transform) => transform.apply(&raw),
         None => raw,
+    }
+}
+
+/// Point-restriction summary extracted from predicates on a 1-column placement key
+/// (without the 256-combination limit of [`prune_with`]).
+#[derive(Debug, Clone, PartialEq)]
+pub enum KeyPoints {
+    /// Predicates do not restrict the key to a finite point set.
+    All,
+    /// Predicates are unsatisfiable (`x = 1 AND x = 2`, empty `IN`/`ANY`).
+    Nothing,
+    /// Finite set of candidate datums (`IS NULL` is `KeyDatum::Null`).
+    Points(Vec<KeyDatum>),
+}
+
+/// Extract point restrictions for a 1-column key (`PARTITION BY COMMUNITY`) from `predicates`
+/// without imposing the 256-item cap of [`prune_with`].
+#[allow(clippy::too_many_arguments)]
+pub fn key_points(
+    key: &PartitionKey,
+    key_exprs: &[Option<LogicalExpr>],
+    key_transforms: &[Option<KeyTransform>],
+    key_types: &[DataType],
+    collations: &[Option<super::collation::CollationSpec>],
+    predicates: &[&LogicalExpr],
+    names: &RelationNames,
+    params: &[Value],
+) -> KeyPoints {
+    if key.len() != 1 || predicates.is_empty() {
+        return KeyPoints::All;
+    }
+    let mut restrictions = vec![ColumnRestriction::default(); 1];
+    let conditions = KeyConditions {
+        key,
+        exprs: key_exprs,
+        transforms: key_transforms,
+        types: key_types,
+        names,
+        params,
+    };
+    for predicate in predicates {
+        conditions.collect(predicate, &mut restrictions);
+    }
+    if let (Some(restriction), Some(collation)) = (restrictions.first_mut(), collations.first()) {
+        if collation.as_ref().is_some_and(|spec| !spec.binary) {
+            restriction.lower = None;
+            restriction.upper = None;
+        }
+    }
+    let Some(restriction) = restrictions.first_mut() else {
+        return KeyPoints::All;
+    };
+    restriction.pin_single_value();
+    if restriction.never {
+        return KeyPoints::Nothing;
+    }
+    if restriction.is_unrestricted() {
+        return KeyPoints::All;
+    }
+    match restriction.candidates() {
+        Some(pts) if pts.is_empty() => KeyPoints::Nothing,
+        Some(pts) => KeyPoints::Points(pts),
+        None => KeyPoints::All,
     }
 }
 

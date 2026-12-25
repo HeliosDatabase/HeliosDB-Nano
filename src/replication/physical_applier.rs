@@ -2576,7 +2576,8 @@ impl Touched {
             | KeyClass::ElideSentinel
             | KeyClass::VgcAnchor
             | KeyClass::LegacyCounter
-            | KeyClass::SnapshotMap => {}
+            | KeyClass::SnapshotMap
+            | KeyClass::PartitionMap => {}
             KeyClass::Delta => {
                 if let Some(id) = crate::storage::mv_delta::delta_key_id(key) {
                     self.delta_id_max = self.delta_id_max.max(id);

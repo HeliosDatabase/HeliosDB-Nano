@@ -3339,6 +3339,11 @@ impl<'a> Catalog<'a> {
             storage.forget_table_dictionaries(&table);
             storage.row_cache().invalidate_table(&table);
             storage.refresh_inherits_and_rules_flags();
+            if storage.has_partitions() {
+                if let Err(e) = super::partition_community::community_drop_orphans(storage) {
+                    tracing::warn!("DROP TABLE '{}': failed to drop orphan community maps: {}", table, e);
+                }
+            }
         });
         Ok(children)
     }
@@ -3575,6 +3580,18 @@ impl<'a> Catalog<'a> {
             if !dropping.contains(&parent) {
                 let key_manager = self.storage.key_manager_arc();
                 batch.put(key, super::tde::seal(key_manager.as_deref(), &children)?.as_ref());
+            }
+        }
+        if let Some((edges, key, users, delete)) =
+            super::partition_catalog::community_edges_without(self.storage, table_name, dropping)?
+        {
+            if !dropping.contains(&edges) {
+                if delete {
+                    batch.delete(key);
+                } else {
+                    let key_manager = self.storage.key_manager_arc();
+                    batch.put(key, super::tde::seal(key_manager.as_deref(), &users)?.as_ref());
+                }
             }
         }
         for key in super::partition_catalog::record_keys_of(table_name) {

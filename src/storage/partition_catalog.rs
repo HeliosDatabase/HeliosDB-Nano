@@ -66,6 +66,7 @@ use crate::sql::partition::{
     ReferencePartitionSpec, VectorPartitionSpec,
 };
 use crate::sql::partition_transform::KeyTransform;
+use crate::storage::partition_community::{self, CommunityHead};
 use crate::storage::partition_vector::VectorCentroidTable;
 use crate::{DataType, Error, Result, Value};
 
@@ -223,6 +224,8 @@ pub struct PartitionedTable {
     /// With `vector_spec`: which cluster a vector belongs to, over the clusters
     /// that have a partition.
     pub centroids: Option<Arc<VectorCentroidTable>>,
+    /// With `community_spec`: durable community placement map head (`meta:partcomm:<table>`).
+    pub community: Option<Arc<CommunityHead>>,
     /// A `PARTITION BY REFERENCE` table takes its placement from this one.
     pub referenced: bool,
     /// One does or did, and so this table may have a unique key without its partition
@@ -443,6 +446,14 @@ fn centroids_key(parent: &str) -> Vec<u8> {
 
 fn ref_children_key(parent: &str) -> Vec<u8> {
     format!("meta:partref:{parent}").into_bytes()
+}
+
+fn community_head_key(parent: &str) -> Vec<u8> {
+    format!("meta:partcomm:{parent}").into_bytes()
+}
+
+fn partedges_key(edges: &str) -> Vec<u8> {
+    format!("meta:partedges:{edges}").into_bytes()
 }
 
 fn branch_partkey_key(level: u64, parent: &str) -> Vec<u8> {
@@ -1219,6 +1230,10 @@ fn assemble_partitioned_table(
         }
         _ => None,
     };
+    let community = match record.key.strategy {
+        PartitionStrategy::Community => Some(Arc::new(community_head_uncached(engine, name)?)),
+        _ => None,
+    };
     let placing = if is_all_plain_cols {
         None
     } else {
@@ -1226,6 +1241,7 @@ fn assemble_partitioned_table(
     };
     Ok(PartitionedTable {
         centroids,
+        community,
         referenced: !reference_children(engine, name)?.is_empty(),
         has_reference_key: engine.get(&ref_children_key(name))?.is_some(),
         name: name.to_string(),
@@ -1295,8 +1311,8 @@ pub fn stage_detach(parent: &str, child: &str, ddl: &mut DdlBatch<'_>) -> Result
     Ok(true)
 }
 
-/// The key, bound, lifecycle, tier, vector centroid, and reference records of `table`, for drop and rename.
-pub fn record_keys_of(table: &str) -> [Vec<u8>; 6] {
+/// The key, bound, lifecycle, tier, vector centroid, reference, community head, and edge-ref records of `table`.
+pub fn record_keys_of(table: &str) -> [Vec<u8>; 8] {
     [
         key_record_key(table),
         bound_record_key(table),
@@ -1304,7 +1320,73 @@ pub fn record_keys_of(table: &str) -> [Vec<u8>; 6] {
         tier_key(table),
         centroids_key(table),
         ref_children_key(table),
+        community_head_key(table),
+        partedges_key(table),
     ]
+}
+
+/// Read `meta:partcomm:<parent>` directly from the store/journal, bypassing `EngineCache`.
+pub fn community_head_uncached(engine: &StorageEngine, parent: &str) -> Result<CommunityHead> {
+    match engine.get(&community_head_key(parent))? {
+        Some(bytes) => partition_community::decode_head(&bytes, parent),
+        None => Ok(CommunityHead::default()),
+    }
+}
+
+/// Stage setting `meta:partcomm:<parent>`.
+pub fn stage_community_head(parent: &str, head: &CommunityHead, ddl: &mut DdlBatch<'_>) -> Result<()> {
+    ddl.put(community_head_key(parent), &partition_community::encode_head(head)?)?;
+    publish_on_commit(ddl);
+    Ok(())
+}
+
+/// All `PARTITION BY COMMUNITY` tables whose spec names `edges` (excluding self-edges).
+pub fn community_edge_users(engine: &StorageEngine, edges: &str) -> Result<Vec<String>> {
+    if !can_see_any(engine) {
+        return Ok(Vec::new());
+    }
+    match engine.get(&partedges_key(edges))? {
+        Some(bytes) => decode(&bytes, "community_edge_users", edges),
+        None => Ok(Vec::new()),
+    }
+}
+
+/// Register `table` as a `PARTITION BY COMMUNITY` consumer of `edges` (`edges == table` is a no-op).
+pub fn stage_community_edges_ref(edges: &str, table: &str, ddl: &mut DdlBatch<'_>) -> Result<()> {
+    if edges == table {
+        return Ok(());
+    }
+    let mut users = community_edge_users(ddl.engine(), edges)?;
+    if !users.iter().any(|u| u == table) {
+        users.push(table.to_string());
+        ddl.put(partedges_key(edges), &encode(&users, "community_edge_users")?)?;
+        publish_on_commit(ddl);
+    }
+    Ok(())
+}
+
+/// Compute the updated `meta:partedges:<edges>` record when `table` (and `dropping`) is dropped.
+/// Returns `Some((edges_table, key, value, delete_when_empty))`.
+pub(super) fn community_edges_without(
+    engine: &StorageEngine,
+    table: &str,
+    dropping: &[String],
+) -> Result<Option<(String, Vec<u8>, Vec<u8>, bool)>> {
+    if !can_see_any(engine) {
+        return Ok(None);
+    }
+    let Some(spec) = key_record(engine, table)?.and_then(|record| record.community_spec) else {
+        return Ok(None);
+    };
+    if spec.edges == table {
+        return Ok(None);
+    }
+    let mut users = community_edge_users(engine, &spec.edges)?;
+    users.retain(|u| u != table && !dropping.contains(u));
+    let delete = users.is_empty();
+    let key = partedges_key(&spec.edges);
+    let val = encode(&users, "community_edge_users")?;
+    Ok(Some((spec.edges, key, val, delete)))
 }
 
 /// The stored centroids of a `PARTITION BY VECTOR` table: none until it is
@@ -1390,16 +1472,43 @@ pub(super) fn records_naming(engine: &StorageEngine, old: &str, new: &str) -> Re
             encode(&children, "reference_children")?,
         ));
     }
+    for user in community_edge_users(engine, old)? {
+        if let Some(mut record) = key_record(engine, &user)? {
+            if let Some(spec) = &mut record.community_spec {
+                spec.edges = new.to_string();
+            }
+            records.push((key_record_key(&user), encode_key_record(&record)?));
+        }
+    }
+    if let Some(mut record) = key_record(engine, old)? {
+        if let Some(spec) = &mut record.community_spec {
+            if spec.edges == old {
+                spec.edges = new.to_string();
+                records.push((key_record_key(new), encode_key_record(&record)?));
+            } else {
+                let mut users = community_edge_users(engine, &spec.edges)?;
+                users
+                    .iter_mut()
+                    .filter(|u| *u == old)
+                    .for_each(|u| *u = new.to_string());
+                records.push((
+                    partedges_key(&spec.edges),
+                    encode(&users, "community_edge_users")?,
+                ));
+            }
+        }
+    }
     Ok(records)
 }
 
 /// The kinds of record about `table`'s own partitioning that a dump carries as they are
 /// stored, with the key of each.
-fn dumped_record_keys(table: &str) -> [(&'static str, Vec<u8>); 3] {
+fn dumped_record_keys(table: &str) -> [(&'static str, Vec<u8>); 4] {
     [
         ("key", key_record_key(table)),
         ("lifecycle", lifecycle_key(table)),
         ("centroids", centroids_key(table)),
+        ("community", community_head_key(table)),
     ]
 }
 
@@ -1425,6 +1534,7 @@ pub fn stage_dumped_record(table: &str, kind: &str, value: &[u8], ddl: &mut DdlB
     match kind {
         "key" => decode_key_record(value, table).map(drop)?,
         "centroids" => decode::<VectorCentroidTable>(value, "centroids", table).map(drop)?,
+        "community" => partition_community::decode_head(value, table).map(drop)?,
         _ => {}
     }
     ddl.put(key, value)?;
@@ -1455,7 +1565,13 @@ pub fn declaration(engine: &StorageEngine, table: &str, postgres: bool) -> Resul
                 declaration.foreign_key = Some(spec.fk_name.clone());
             }
         }
-        PartitionStrategy::Hilbert | PartitionStrategy::Zorder | PartitionStrategy::Community => {
+        PartitionStrategy::Community => {
+            if let Some(spec) = &record.community_spec {
+                declaration.clause = format!("PARTITION BY COMMUNITY {}", spec.to_sql());
+                declaration.edges_table = Some(spec.edges.clone());
+            }
+        }
+        PartitionStrategy::Hilbert | PartitionStrategy::Zorder => {
             return Err(crate::sql::partition::unsupported(format!(
                 "PARTITION BY {} declaration",
                 record.key.strategy.keyword()
@@ -1512,6 +1628,8 @@ pub struct PartitionDeclaration {
     pub hash_mode: Option<PartitionHashMode>,
     /// The foreign key of `PARTITION BY REFERENCE`, which `CREATE TABLE` must contain.
     pub foreign_key: Option<String>,
+    /// The edges table of `PARTITION BY COMMUNITY`, which must precede this table in SQL dumps.
+    pub edges_table: Option<String>,
 }
 
 /// Read all `REFERENCE`-partitioned child tables registered on `parent`.
@@ -2525,6 +2643,7 @@ mod tests {
                 curve_spec: None,
                 community_spec: None,
                 centroids: None,
+                community: None,
                 referenced: false,
                 has_reference_key,
             }

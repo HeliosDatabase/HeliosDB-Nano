@@ -3438,6 +3438,8 @@ pub struct StorageEngine {
     /// True once any partition key or bound record has been observed or staged
     /// on this engine (zero-lock fast-path bypass for non-partitioned databases).
     has_partitions: AtomicBool,
+    /// Active REBALANCE runs, active map writers (S-11), and cancelled state (S-10).
+    community_rebalance: Arc<super::partition_community::CommunityRebalanceRegistry>,
     /// Monotonic DDL invalidation epoch for SMFI structures; bumped alongside
     /// `schema_generation` on global layout-mutating DDL, while per-table DDL
     /// (`create_table`, `EngineLayoutHook::publish`) bumps only that table's stripe.
@@ -6021,6 +6023,7 @@ impl StorageEngine {
             existence_cache: Arc::new(dashmap::DashMap::new()),
             schema_generation,
             has_partitions: AtomicBool::new(Self::db_has_partition_records(&db)),
+            community_rebalance: Arc::new(super::partition_community::CommunityRebalanceRegistry::default()),
             smfi_ddl_generation,
             smfi_table_ddl_stripes,
             generic_mutation_generation: Arc::new(AtomicU64::new(0)),
@@ -6451,6 +6454,7 @@ impl StorageEngine {
             existence_cache: Arc::new(dashmap::DashMap::new()),
             schema_generation,
             has_partitions: AtomicBool::new(false),
+            community_rebalance: Arc::new(super::partition_community::CommunityRebalanceRegistry::default()),
             smfi_ddl_generation,
             smfi_table_ddl_stripes,
             generic_mutation_generation: Arc::new(AtomicU64::new(0)),
@@ -6547,6 +6551,12 @@ impl StorageEngine {
     /// generation-stamped existence cache.
     pub fn schema_generation(&self) -> u64 {
         self.schema_generation.load(Ordering::Acquire)
+    }
+
+    /// Registry tracking active `REBALANCE PARTITIONS` runs, active map writers (`S-11`),
+    /// and cancelled runs (`S-10`).
+    pub(crate) fn community_rebalance(&self) -> &Arc<super::partition_community::CommunityRebalanceRegistry> {
+        &self.community_rebalance
     }
 
     pub(crate) fn generic_mutation_generation(&self) -> u64 {

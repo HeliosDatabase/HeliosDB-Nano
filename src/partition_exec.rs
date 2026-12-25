@@ -3619,27 +3619,81 @@ impl EmbeddedDatabase {
 
     /// The tables a statement on `table` runs on: the partitions `selection`
     /// does not exclude, and the table's own storage while it holds rows.
+    /// For `PARTITION BY COMMUNITY` on main, acquires shared locks on the kept
+    /// partitions in sorted name order and reloads `table` until `CommunityHead.version`
+    /// matches (`RS-22`).
     fn partition_sources(
         &self,
-        table: &PartitionedTable,
+        table: &mut Cow<'_, PartitionedTable>,
         selection: Option<&LogicalExpr>,
         params: &[Value],
-    ) -> Vec<(String, bool)> {
-        let bounds: Vec<&PartitionBound> = table.partitions.iter().map(|p| &p.bound).collect();
-        let keep = match selection {
-            Some(predicate) => partition::prune_with(
-                &table.key,
-                &table.key_exprs,
-                &table.key_transforms,
-                &table.key_types,
-                table.hash_mode,
-                &table.key_collations,
-                &bounds,
-                &[predicate],
-                &RelationNames::new([table.name.clone(), display_name(&table.name).to_string()]),
-                params,
-            ),
-            None => vec![true; bounds.len()],
+    ) -> Result<Vec<(String, bool)>> {
+        let keep = if table.key.strategy == PartitionStrategy::Community {
+            let names = RelationNames::new([table.name.clone(), display_name(&table.name).to_string()]);
+            let points = match selection {
+                Some(predicate) => partition::key_points(
+                    &table.key,
+                    &table.key_exprs,
+                    &table.key_transforms,
+                    &table.key_types,
+                    &table.key_collations,
+                    &[predicate],
+                    &names,
+                    params,
+                ),
+                None => partition::KeyPoints::All,
+            };
+            if self.storage.is_branch_active() {
+                crate::storage::partition_community::keep(&self.storage, table, &points, None)?
+            } else {
+                let reader_ts = catalog::current_read_snapshot_ts();
+                let locks = self.storage.table_locks().statement_scope();
+                loop {
+                    let keep_vec = crate::storage::partition_community::keep(&self.storage, table, &points, None)?;
+                    let mut to_lock: Vec<String> = table
+                        .partitions
+                        .iter()
+                        .zip(keep_vec.iter())
+                        .filter(|(p, kept)| {
+                            **kept
+                                && (!p.detach_pending
+                                    || reader_ts.is_some_and(|ts| p.detach_commit_ts.is_none_or(|cts| ts <= cts)))
+                        })
+                        .map(|(p, _)| p.name.clone())
+                        .collect();
+                    to_lock.sort_unstable();
+                    to_lock.dedup();
+                    for part in &to_lock {
+                        locks.lock_shared(self.storage.statement_lock_level(), part)?;
+                    }
+                    let Some(fresh) = catalog::partitioned_table(&self.storage, &table.name)? else {
+                        return Ok(Vec::new());
+                    };
+                    let old_ver = table.community.as_ref().map(|h| h.version);
+                    let new_ver = fresh.community.as_ref().map(|h| h.version);
+                    *table = Cow::Owned(fresh.as_ref().clone());
+                    if old_ver == new_ver {
+                        break keep_vec;
+                    }
+                }
+            }
+        } else {
+            let bounds: Vec<&PartitionBound> = table.partitions.iter().map(|p| &p.bound).collect();
+            match selection {
+                Some(predicate) => partition::prune_with(
+                    &table.key,
+                    &table.key_exprs,
+                    &table.key_transforms,
+                    &table.key_types,
+                    table.hash_mode,
+                    &table.key_collations,
+                    &bounds,
+                    &[predicate],
+                    &RelationNames::new([table.name.clone(), display_name(&table.name).to_string()]),
+                    params,
+                ),
+                None => vec![true; bounds.len()],
+            }
         };
         let mut sources: Vec<(String, bool)> = Vec::new();
         if table.unrouted_rows {
@@ -3659,7 +3713,7 @@ impl EmbeddedDatabase {
             }
             sources.push((partition.name.clone(), false));
         }
-        sources
+        Ok(sources)
     }
 
     fn partition_run_on(
@@ -3718,8 +3772,9 @@ impl EmbeddedDatabase {
         params: &[Value],
         txn: Option<&storage::Transaction>,
     ) -> Result<(u64, Vec<Tuple>)> {
-        let sources = self.partition_sources(table, selection, params);
-        let run = || self.partition_run_on_each(table, plan, &sources, params, txn);
+        let mut table = Cow::Borrowed(table);
+        let sources = self.partition_sources(&mut table, selection, params)?;
+        let run = || self.partition_run_on_each(&table, plan, &sources, params, txn);
         if sources.len() > 1 {
             self.partition_atomic(txn, || self.partition_ends_once(txn, run))
         } else {
@@ -3788,7 +3843,9 @@ impl EmbeddedDatabase {
             return self.partition_each_source(table, plan, selection.as_ref(), params, txn);
         }
         let schema = self.storage.catalog().get_table_schema(&table.name)?;
-        let sources = self.partition_sources(table, selection.as_ref(), params);
+        let mut table = Cow::Borrowed(table);
+        let sources = self.partition_sources(&mut table, selection.as_ref(), params)?;
+        let table = table.as_ref();
         self.partition_atomic(txn, || {
             self.partition_ends_once(txn, || {
                 let leaving = Rc::new(LeavingRows::default());

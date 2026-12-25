@@ -10,7 +10,7 @@ use rust_decimal::prelude::ToPrimitive;
 use rust_decimal::Decimal;
 use std::sync::Arc;
 
-const ANY_ARRAY_MARKER_FUNCTION: &str = "__hdb_any_array";
+pub(crate) const ANY_ARRAY_MARKER_FUNCTION: &str = "__hdb_any_array";
 /// v01.10: `x op ANY / ALL (array)`, built by `Planner::quantified_to_logical`.
 const QUANTIFIED_MARKER_FUNCTION: &str = "__hdb_quantified";
 

@@ -1442,6 +1442,8 @@ impl DumpManager {
         for (table, schema) in &schemas {
             let constraints = db.get_table_constraints(table)?;
             let declaration = db.get_partition_declaration(table, postgres)?;
+            let edges_dep = declaration.as_ref().and_then(|d| d.edges_table.as_deref());
+            let missing_edges = edges_dep.filter(|edges| !in_dump(edges));
             let follows = declaration
                 .as_ref()
                 .and_then(|d| d.foreign_key.as_ref())
@@ -1486,6 +1488,16 @@ impl DumpManager {
             if let Some(partition) = partitions.iter().find(|p| p.table == *table) {
                 let clause = match (&declaration, &partition.strategy) {
                     // How it is partitioned here says more than the strategy alone.
+                    (Some(d), _) if missing_edges.is_some() => {
+                        writeln!(
+                            writer,
+                            "-- NOT CARRIED: {} (edges table \"{}\" not in dump)",
+                            sql_text::sanitize_comment(&d.clause),
+                            sql_text::sanitize_comment(missing_edges.unwrap_or_default())
+                        )
+                        .map_err(w)?;
+                        None
+                    }
                     (None, Some(strategy)) if whole.contains(table) => {
                         let here = db.get_partition_declaration(table, false)?.map(|d| d.clause);
                         let makes_its_own = PartitionStrategy::from_keyword(strategy)
@@ -1565,6 +1577,12 @@ impl DumpManager {
                     }
                 }
             }
+            if edges_dep.is_some() && missing_edges.is_none() {
+                ddl = format!(
+                    "-- rows are placed by hash until ALTER TABLE {} REBALANCE PARTITIONS runs\n{ddl}",
+                    sql_text::quote_table_name(table)
+                );
+            }
             match follows {
                 Some(fk) => {
                     writeln!(
@@ -1574,6 +1592,16 @@ impl DumpManager {
                     )
                     .map_err(w)?;
                     followers.push((table.clone(), ddl, fk.references_table.clone()));
+                }
+                None if missing_edges.is_none() && edges_dep.is_some_and(|e| e != table) => {
+                    let edges = edges_dep.unwrap_or_default();
+                    writeln!(
+                        writer,
+                        "-- (follows {}, see below)",
+                        sql_text::sanitize_comment(edges)
+                    )
+                    .map_err(w)?;
+                    followers.push((table.clone(), ddl, edges.to_string()));
                 }
                 None => writeln!(writer, "{}", ddl).map_err(w)?,
             }

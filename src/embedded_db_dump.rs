@@ -393,7 +393,21 @@ impl DatabaseInterface for EmbeddedDatabase {
         let mut out = Vec::new();
         for table in self.storage.catalog().list_tables()? {
             let mut records = match partitions::key_record(&self.storage, &table)? {
-                Some(_) => partitions::dumped_records(&self.storage, &table)?,
+                Some(rec) => {
+                    let mut r = partitions::dumped_records(&self.storage, &table)?;
+                    if rec.community_spec.is_some() {
+                        let head = partitions::community_head_uncached(&self.storage, &table)?;
+                        if head.map != 0 {
+                            let pairs = crate::storage::partition_community::scan_map(&self.storage, head.map)?;
+                            for chunk in pairs.chunks(1_000_000) {
+                                let bytes = bincode::serialize(chunk)
+                                    .map_err(|e| Error::storage(format!("community map dump: {e}")))?;
+                                r.push(("community_map".to_string(), bytes));
+                            }
+                        }
+                    }
+                    r
+                }
                 None => Vec::new(),
             };
             // Also when it has none: a restore looks for them only if the dump does not say.
@@ -1404,11 +1418,16 @@ impl DatabaseRestoreInterface for EmbeddedDatabase {
 
     fn restore_partition_records(&mut self, tables: &[crate::storage::dump::PartitionRecordsDump]) -> Result<()> {
         use crate::storage::partition_catalog as records;
+        use crate::storage::partition_community::{self, CommunityHead};
         let exists = |table: &str| self.storage.catalog().table_exists(table).unwrap_or(false);
         let tables: Vec<_> = tables.iter().filter(|t| exists(&t.table)).collect();
         let mut ddl = crate::storage::DdlBatch::new(&self.storage);
         for table in &tables {
-            for (kind, value) in table.records.iter().filter(|(kind, _)| kind != LINKS_RECORD) {
+            for (kind, value) in table
+                .records
+                .iter()
+                .filter(|(kind, _)| kind != LINKS_RECORD && kind != "community" && kind != "community_map")
+            {
                 records::stage_dumped_record(&table.table, kind, value, &mut ddl)?;
             }
         }
@@ -1426,7 +1445,56 @@ impl DatabaseRestoreInterface for EmbeddedDatabase {
                 ddl.commit()?.wait_replicated();
                 self.reference_key_of_parent(spec, None)?;
             }
-            // The rows are as old as the dump's snapshot, the centroids may be a little newer.
+            if let Some(spec) = &restored.community_spec {
+                if spec.edges != table.table && exists(&spec.edges) {
+                    let mut ddl = crate::storage::DdlBatch::new(&self.storage);
+                    records::stage_community_edges_ref(&spec.edges, &table.table, &mut ddl)?;
+                    ddl.commit()?.wait_replicated();
+                }
+                let mut head = match table.records.iter().find(|(k, _)| k == "community") {
+                    Some((_, bytes)) => partition_community::decode_head(bytes, &table.table)?,
+                    None => CommunityHead::default(),
+                };
+                let mut pairs: Vec<(u64, u32)> = Vec::new();
+                for (_, bytes) in table.records.iter().filter(|(k, _)| k == "community_map") {
+                    let mut chunk: Vec<(u64, u32)> = bincode::deserialize(bytes)
+                        .map_err(|e| Error::storage(format!("community map restore: {e}")))?;
+                    pairs.append(&mut chunk);
+                }
+                let n_parts = spec.partitions.max(1);
+                if !pairs.is_empty() || head.map != 0 {
+                    let (new_map_id, _guard) = self.storage.community_rebalance().allocate_map_id(&self.storage);
+                    let entities = partition_community::write_map(
+                        &self.storage,
+                        new_map_id,
+                        &pairs,
+                        n_parts,
+                        || Ok(()),
+                    )?;
+                    head.map = new_map_id;
+                    head.prev_map = None;
+                    head.prev_partitions = 0;
+                    head.entities = entities;
+                    let all_ids: Vec<u32> = (0..n_parts).collect();
+                    head.unsettled.clear();
+                    head.strays.clear();
+                    head.mark_strays(&all_ids);
+                    let mut ddl = crate::storage::DdlBatch::new(&self.storage);
+                    records::stage_community_head(&table.table, &head, &mut ddl)?;
+                    ddl.commit()?.wait_replicated();
+                } else {
+                    head.map = 0;
+                    head.prev_map = None;
+                    head.prev_partitions = 0;
+                    head.unsettled.clear();
+                    head.strays.clear();
+                    let mut ddl = crate::storage::DdlBatch::new(&self.storage);
+                    records::stage_community_head(&table.table, &head, &mut ddl)?;
+                    ddl.commit()?.wait_replicated();
+                }
+                records::forget(&self.storage);
+            }
+            // The rows are as old as the dump's snapshot, the placement metadata may be a little newer.
             self.placement_settle_restored(&table.table)?;
         }
         Ok(())

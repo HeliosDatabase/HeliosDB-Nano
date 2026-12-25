@@ -260,6 +260,8 @@ pub enum KeyClass {
     VgcAnchor,
     /// `w3_2_elide_used` — the W3.2 elision sentinel.
     ElideSentinel,
+    /// `partmap:{map_id_16hex}:{hash_16hex}` — external community partition map entry.
+    PartitionMap,
     /// No entry matches. Never guessed: the caller decides what an
     /// unattributable key means.
     Unknown,
@@ -386,6 +388,12 @@ pub const PREFIXES: &[(&[u8], KeyClass)] = &[
     (b"meta:partcentroids:", KeyClass::MetaPartition),
     // storage/partition_catalog.rs `ref_children_key`: REFERENCE-partitioned child tables referencing parent
     (b"meta:partref:", KeyClass::MetaPartition),
+    // storage/partition_catalog.rs `community_head_key`: PARTITION BY COMMUNITY placement head
+    (b"meta:partcomm:", KeyClass::MetaPartition),
+    // storage/partition_catalog.rs `partedges_key`: community tables naming an edges table
+    (b"meta:partedges:", KeyClass::MetaPartition),
+    // storage/partition_community.rs `PARTMAP_PREFIX`: external community placement map entry
+    (b"partmap:", KeyClass::PartitionMap),
     // storage/shard_catalog.rs `shard_key_record_key` & `shard_class_record_key`
     (b"meta:shardkey:", KeyClass::MetaShardKey),
     (b"meta:shardclass:", KeyClass::MetaShardKey),
@@ -717,6 +725,13 @@ mod tests {
         (b"meta:parttier:events_2026", KeyClass::MetaPartition, None),
         (b"meta:partcentroids:vec_docs", KeyClass::MetaPartition, None),
         (b"meta:partref:docs", KeyClass::MetaPartition, None),
+        (b"meta:partcomm:chunks", KeyClass::MetaPartition, None),
+        (b"meta:partedges:edges", KeyClass::MetaPartition, None),
+        (
+            b"partmap:0000000000000001:deadbeef01234567",
+            KeyClass::PartitionMap,
+            None,
+        ),
         (b"meta:shardkey:orders", KeyClass::MetaShardKey, None),
         (b"meta:shardclass:countries", KeyClass::MetaShardKey, None),
         (b"meta:shardrefver:countries", KeyClass::ShardState, None),

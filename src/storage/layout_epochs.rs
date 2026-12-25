@@ -123,7 +123,7 @@ pub const LAYOUT_PREFIXES: &[&[u8]] = &[
 /// transactions are not aborted with 40001 on concurrent centroid/layout
 /// publishes), yet still isolate physical-standby replay runs (`run_bounds`)
 /// and hold `in_flight` across `write_source`..`bump_schema_generation` (RS-9).
-pub const STANDBY_PLACEMENT_PREFIXES: &[&[u8]] = &[b"meta:partcentroids:"];
+pub const STANDBY_PLACEMENT_PREFIXES: &[&[u8]] = &[b"meta:partcentroids:", b"meta:partcomm:"];
 
 /// One table name's epoch, cache-line aligned so `ArcInner` refcount updates never
 /// false-share with concurrent `value` loads.
@@ -687,8 +687,10 @@ pub(crate) fn standby_layout_key(key: &[u8]) -> Option<LayoutKey<'_>> {
         return Some(found);
     }
     let text = std::str::from_utf8(key).ok()?;
-    if let Some(table) = text.strip_prefix("meta:partcentroids:") {
-        return (!table.is_empty()).then_some(LayoutKey::Tables(table, None));
+    for prefix in ["meta:partcentroids:", "meta:partcomm:"] {
+        if let Some(table) = text.strip_prefix(prefix) {
+            return (!table.is_empty()).then_some(LayoutKey::Tables(table, None));
+        }
     }
     None
 }

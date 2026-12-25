@@ -595,7 +595,8 @@ pub(super) fn rows_arrive_in_clusters(engine: &StorageEngine, tables: &[String])
     if !engine.has_partitions() {
         return Ok(());
     }
-    let mut arriving: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+    let mut arriving_vector: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+    let mut arriving_community: BTreeMap<String, Vec<u32>> = BTreeMap::new();
     let mut known: HashMap<String, Option<PartitionedTable>> = HashMap::new();
     for table in tables {
         let Some(parent) = catalog::parent_of_for_chain(engine, &[], table)? else {
@@ -610,11 +611,17 @@ pub(super) fn rows_arrive_in_clusters(engine: &StorageEngine, tables: &[String])
             .and_then(Option::as_ref)
             .and_then(|above| above.partition(table))
             .map(|partition| &partition.bound);
-        if let Some(PartitionBound::VectorCluster { cluster_id }) = bound {
-            arriving.entry(parent).or_default().push(*cluster_id);
+        match bound {
+            Some(PartitionBound::VectorCluster { cluster_id }) => {
+                arriving_vector.entry(parent).or_default().push(*cluster_id);
+            }
+            Some(PartitionBound::Community { id }) => {
+                arriving_community.entry(parent).or_default().push(*id);
+            }
+            _ => {}
         }
     }
-    for (parent, clusters) in arriving {
+    for (parent, clusters) in arriving_vector {
         let writes = engine.layout_epochs().centroid_writes(&parent);
         let _one_at_a_time = writes.lock();
         let mut centroids = catalog::vector_centroids(engine, &parent)?;
@@ -624,6 +631,15 @@ pub(super) fn rows_arrive_in_clusters(engine: &StorageEngine, tables: &[String])
             catalog::stage_vector_centroids(&parent, Some(&centroids), &mut ddl)?;
             ddl.commit()?.wait_replicated();
         }
+    }
+    for (parent, ids) in arriving_community {
+        let writes = engine.layout_epochs().centroid_writes(&parent);
+        let _one_at_a_time = writes.lock();
+        let mut head = catalog::community_head_uncached(engine, &parent)?;
+        head.mark_strays(&ids);
+        let mut ddl = DdlBatch::new(engine);
+        catalog::stage_community_head(&parent, &head, &mut ddl)?;
+        ddl.commit()?.wait_replicated();
     }
     Ok(())
 }

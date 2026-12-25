@@ -645,26 +645,49 @@ fn partitions_now(
                 };
                 // Nothing a predicate says about a row tells its cluster/community, or the
                 // partition of the row it refers to.
-                if !level.bound_tells() {
+                if level.key.strategy != PartitionStrategy::Community && !level.bound_tells() {
                     continue;
                 }
                 // Leaves with predicates of their own are judged one by one.
                 let judged_as = (parent, if own.is_empty() { usize::MAX } else { index });
-                let verdict = verdicts.entry(judged_as).or_insert_with(|| {
-                    let bounds: Vec<&PartitionBound> = level.partitions.iter().map(|p| &p.bound).collect();
-                    super::partition::prune_with(
-                        &level.key,
-                        &level.key_exprs,
-                        &level.key_transforms,
-                        &level.key_types,
-                        level.hash_mode,
-                        &level.key_collations,
-                        &bounds,
-                        &predicates,
-                        &names,
-                        params,
-                    )
-                });
+                let verdict = match verdicts.entry(judged_as) {
+                    std::collections::hash_map::Entry::Occupied(entry) => entry.into_mut(),
+                    std::collections::hash_map::Entry::Vacant(entry) => {
+                        let computed = if level.key.strategy == PartitionStrategy::Community {
+                            let points = super::partition::key_points(
+                                &level.key,
+                                &level.key_exprs,
+                                &level.key_transforms,
+                                &level.key_types,
+                                &level.key_collations,
+                                &predicates,
+                                &names,
+                                params,
+                            );
+                            let snap_ts = if as_of_leaf(template.plan).is_some() {
+                                Some(0)
+                            } else {
+                                catalog::current_read_snapshot_ts()
+                            };
+                            crate::storage::partition_community::keep(storage, &level, &points, snap_ts)?
+                        } else {
+                            let bounds: Vec<&PartitionBound> = level.partitions.iter().map(|p| &p.bound).collect();
+                            super::partition::prune_with(
+                                &level.key,
+                                &level.key_exprs,
+                                &level.key_transforms,
+                                &level.key_types,
+                                level.hash_mode,
+                                &level.key_collations,
+                                &bounds,
+                                &predicates,
+                                &names,
+                                params,
+                            )
+                        };
+                        entry.insert(computed)
+                    }
+                };
                 let position = level.partitions.iter().position(|p| p.name == child);
                 if position.and_then(|i| verdict.get(i)) == Some(&false) {
                     continue 'sources;
