@@ -92,7 +92,7 @@ use tokio_postgres::SimpleQueryMessage;
 
 /// `the_exact_forms_proxy_sends_are_answered` tests `pg_promote(true, 5)`
 /// (a 5.75s deadline under continuous writes). Running all 7-12 multi-daemon
-/// tests concurrently spawns 16-24 RocksDB servers fsyncing at once; hold a
+/// tests concurrently spawns 16-24 `RocksDB` servers fsyncing at once; hold a
 /// shared guard in the other tests and an exclusive guard in the 5s test so
 /// it runs uncontended within this binary without weakening `pg_promote(true, 5)`.
 static DAEMON_GATE: tokio::sync::RwLock<()> = tokio::sync::RwLock::const_new(());

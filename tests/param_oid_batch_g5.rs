@@ -1025,6 +1025,15 @@ async fn boolean_literals_are_read_like_postgresql() {
         );
     }
 
+    assert_boolean_comparisons(&db);
+}
+
+fn assert_boolean_comparisons(db: &EmbeddedDatabase) {
+    use heliosdb_nano::Value;
+    let one = |sql: &str| -> Value {
+        let rows = db.query(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        rows[0].values[0].clone()
+    };
     // Direct comparisons: valid boolean texts and integers succeed, while
     // non-boolean text raises 22P02 across all comparison operators.
     for valid_cmp in [

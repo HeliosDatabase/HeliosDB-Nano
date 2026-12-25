@@ -99,7 +99,7 @@ fn returning_start(tail: &str) -> Option<usize> {
 /// Split a limited `UPDATE`/`DELETE` into `(dml_sql_with_returning, tail_clauses)`
 /// for `PgDialect` parsing, returning `Ok(None)` when `sql` has no top-level
 /// `ORDER BY`/`LIMIT` tail.
-pub(crate) fn split_dml_and_tail_for_parse(sql: &str) -> Result<Option<(String, String)>> {
+pub fn split_dml_and_tail_for_parse(sql: &str) -> Result<Option<(String, String)>> {
     let text = crate::sql::Parser::strip_sql_comments(sql);
     // Numbered over the whole statement, so that both halves name their parameters.
     let text = crate::sql::sqlite_compat::rewrite_question_placeholders(text.trim())?;

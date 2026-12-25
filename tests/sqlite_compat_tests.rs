@@ -525,7 +525,11 @@ mod limited_dml_returning_wire {
         assert_eq!(stmt_dollar.params()[2].oid(), 20); // int8 (LIMIT)
         assert_eq!(stmt_dollar.params()[3].oid(), 20); // int8 (OFFSET)
         assert_eq!(
-            stmt_dollar.columns().iter().map(|c| c.name()).collect::<Vec<_>>(),
+            stmt_dollar
+                .columns()
+                .iter()
+                .map(tokio_postgres::Column::name)
+                .collect::<Vec<_>>(),
             vec!["id", "tagged"]
         );
         let rows = client
@@ -577,14 +581,22 @@ mod limited_dml_returning_wire {
             .await
             .unwrap();
         let stale_err = client.query(&star_stmt, &[&1_i64]).await.unwrap_err();
-        assert_eq!(stale_err.code().map(|c| c.code()), Some("0A000"), "{stale_err}");
+        assert_eq!(
+            stale_err.code().map(tokio_postgres::error::SqlState::code),
+            Some("0A000"),
+            "{stale_err}"
+        );
 
         let refreshed_stmt = client
             .prepare("DELETE FROM alt_items ORDER BY id ASC LIMIT $1 RETURNING *")
             .await
             .unwrap();
         assert_eq!(
-            refreshed_stmt.columns().iter().map(|c| c.name()).collect::<Vec<_>>(),
+            refreshed_stmt
+                .columns()
+                .iter()
+                .map(tokio_postgres::Column::name)
+                .collect::<Vec<_>>(),
             vec!["id", "k", "v", "ord", "extra"]
         );
         let deleted = client.query(&refreshed_stmt, &[&1_i64]).await.unwrap();
