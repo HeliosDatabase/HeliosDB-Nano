@@ -143,7 +143,7 @@ pub(crate) fn reads_anew(sql: &str) -> bool {
 }
 
 fn expressions(dialect: &dyn Dialect, sql: &str) -> Option<Vec<Expr>> {
-    let mut parser = Parser::new(dialect).try_with_sql(sql).ok()?;
+    let mut parser = super::stmt_depth::parser(dialect, sql).ok()?;
     parser.parse_comma_separated(|parser| parser.parse_expr()).ok()
 }
 
