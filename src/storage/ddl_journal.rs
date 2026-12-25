@@ -755,6 +755,10 @@ pub fn table_touched_by_catalog_key(key: &[u8]) -> Option<String> {
         "meta:partchild:",
         "meta:partparent:",
         "meta:partdetach:",
+        "meta:partlife:",
+        "meta:parttier:",
+        "meta:partcentroids:",
+        "meta:partref:",
         "meta:shardkey:",
         "meta:shardclass:",
         "table_constraints:",
@@ -796,4 +800,39 @@ pub fn table_touched_by_catalog_key(key: &[u8]) -> Option<String> {
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::table_touched_by_catalog_key;
+
+    #[test]
+    fn table_touched_by_catalog_key_covers_partition_prefixes() {
+        for key in [
+            b"meta:partkey:orders".as_slice(),
+            b"meta:partbound:orders",
+            b"meta:partchild:orders",
+            b"meta:partparent:orders",
+            b"meta:partdetach:orders",
+            b"meta:partlife:orders",
+            b"meta:parttier:orders",
+            b"meta:partcentroids:orders",
+            b"meta:partref:orders",
+            b"meta:parttrig:orders:tr_ins",
+            b"meta:partfk:orders:fk_cust",
+        ] {
+            assert_eq!(
+                table_touched_by_catalog_key(key).as_deref(),
+                Some("orders"),
+                "key={}",
+                String::from_utf8_lossy(key)
+            );
+        }
+        // Index-keyed prefix and empty table suffixes must not fabricate a table name.
+        assert_eq!(table_touched_by_catalog_key(b"meta:partidx:idx_orders_p0"), None);
+        assert_eq!(table_touched_by_catalog_key(b"meta:partcentroids:"), None);
+        assert_eq!(table_touched_by_catalog_key(b"meta:partref:"), None);
+        assert_eq!(table_touched_by_catalog_key(b"meta:parttrig::tr"), None);
+        assert_eq!(table_touched_by_catalog_key(b"meta:partfk::fk"), None);
+    }
 }

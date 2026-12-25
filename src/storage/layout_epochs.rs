@@ -119,6 +119,12 @@ pub const LAYOUT_PREFIXES: &[&[u8]] = &[
     b"bmeta:",
 ];
 
+/// Placement-head key prefixes that do not alter SQL schema (so primary
+/// transactions are not aborted with 40001 on concurrent centroid/layout
+/// publishes), yet still isolate physical-standby replay runs (`run_bounds`)
+/// and hold `in_flight` across `write_source`..`bump_schema_generation` (RS-9).
+pub const STANDBY_PLACEMENT_PREFIXES: &[&[u8]] = &[b"meta:partcentroids:"];
+
 /// One table name's epoch, cache-line aligned so `ArcInner` refcount updates never
 /// false-share with concurrent `value` loads.
 #[repr(C, align(64))]
@@ -655,6 +661,19 @@ pub(crate) fn layout_key(key: &[u8]) -> Option<LayoutKey<'_>> {
         let level = level.parse().ok()?;
         let table = rest.strip_prefix("table:").or_else(|| rest.strip_prefix("missing:"))?;
         return (!table.is_empty()).then_some(LayoutKey::BranchTable(level, table));
+    }
+    None
+}
+
+/// Like [`layout_key`], also matching [`STANDBY_PLACEMENT_PREFIXES`] for physical-standby
+/// run splitting and in-flight epoch isolation (`physical_applier`).
+pub(crate) fn standby_layout_key(key: &[u8]) -> Option<LayoutKey<'_>> {
+    if let Some(found) = layout_key(key) {
+        return Some(found);
+    }
+    let text = std::str::from_utf8(key).ok()?;
+    if let Some(table) = text.strip_prefix("meta:partcentroids:") {
+        return (!table.is_empty()).then_some(LayoutKey::Tables(table, None));
     }
     None
 }
@@ -1765,6 +1784,16 @@ mod tests {
         assert_eq!(layout_key(b"meta:table_incarnation:t"), None);
         assert_eq!(layout_key(b"data:t:1"), None);
         assert_eq!(layout_key(b"meta:history_purge:t"), None);
+        assert_eq!(layout_key(b"meta:partcentroids:t"), None);
+        assert_eq!(
+            standby_layout_key(b"meta:partcentroids:t"),
+            Some(LayoutKey::Tables("t", None))
+        );
+        assert_eq!(standby_layout_key(b"meta:partcentroids:"), None);
+        assert_eq!(
+            standby_layout_key(b"meta:table:t"),
+            Some(LayoutKey::Tables("t", None))
+        );
     }
 
     #[test]

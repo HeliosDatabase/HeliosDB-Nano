@@ -589,6 +589,9 @@ fn cached<T: Clone>(
     } else {
         None
     };
+    if branch_id.is_none() && engine.layout_epochs().in_flight(name) {
+        return None;
+    }
     let guard = caches().read();
     let cache = guard.get(&engine.instance_id())?;
     if cache.generation != engine.schema_generation() {
@@ -623,6 +626,9 @@ fn store<T>(
     } else {
         None
     };
+    if branch_id.is_none() && engine.layout_epochs().in_flight(name) {
+        return;
+    }
     let mut guard = caches().write();
     // An entry is kept per open engine and nothing removes it when an engine
     // closes. A process that opens many databases one after another (tests,
@@ -674,6 +680,9 @@ pub(crate) fn can_see_any(engine: &StorageEngine) -> bool {
 pub fn partitioned_table(engine: &StorageEngine, name: &str) -> Result<Option<Arc<PartitionedTable>>> {
     if !can_see_any(engine) {
         return Ok(None);
+    }
+    if !engine.is_branch_active() {
+        super::layout_epochs::note_table(engine.layout_epochs(), name);
     }
     if let Some(hit) = cached(engine, name, |c| &c.tables, |c| &c.branch_tables) {
         return Ok(hit);

@@ -235,7 +235,7 @@ fn run_bounds(batch: &PhysicalBatch) -> Result<(bool, bool)> {
                 start
             }
         };
-        layout |= crate::storage::layout_epochs::layout_key(key).is_some();
+        layout |= crate::storage::layout_epochs::standby_layout_key(key).is_some();
         registry |= matches!(classify(key).class, KeyClass::Branch | KeyClass::Git);
     })?;
     Ok((layout, registry))
@@ -1258,8 +1258,8 @@ impl PhysicalApplier {
         tables: &mut BTreeSet<String>,
         branches: &mut BTreeSet<(u64, String)>,
     ) {
-        use crate::storage::layout_epochs::{layout_key, LayoutKey};
-        match layout_key(key) {
+        use crate::storage::layout_epochs::{standby_layout_key, LayoutKey};
+        match standby_layout_key(key) {
             None => {}
             Some(LayoutKey::Tables(table, other)) => {
                 tables.insert(table.to_string());
