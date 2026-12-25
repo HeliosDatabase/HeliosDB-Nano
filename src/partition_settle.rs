@@ -18,7 +18,7 @@ use parking_lot::Mutex;
 use crate::sql::logical_plan::LogicalPlan;
 use crate::sql::partition;
 use crate::storage::partition_catalog::{self as catalog, Partition, PartitionedTable};
-use crate::storage::table_locks::{ShortWait, StatementLockScope, MAIN_LEVEL};
+use crate::storage::table_locks::{SeparateLockOwner, ShortWait, MAIN_LEVEL};
 use crate::storage::{self, ddl_journal, layout_epochs};
 use crate::{EmbeddedDatabase, Error, LockedRow, Result, Schema, Tuple};
 
@@ -321,7 +321,8 @@ impl EmbeddedDatabase {
         &self,
         parent: &str,
         expected_incarnation: Option<Option<u64>>,
-    ) -> Result<(StatementLockScope<'_>, Arc<PartitionedTable>)> {
+    ) -> Result<(SeparateLockOwner, Arc<PartitionedTable>)> {
+        let own = self.storage.table_locks().separate_owner();
         let locks = self.storage.table_locks().statement_scope();
         locks.lock_shared(MAIN_LEVEL, parent)?;
         let Some(table) = catalog::partitioned_table(&self.storage, parent)? else {
@@ -338,7 +339,7 @@ impl EmbeddedDatabase {
                 )));
             }
         }
-        Ok((locks, table))
+        Ok((own, table))
     }
 
     /// Route rows using `targets_for`, lock distinct target partitions shared in
@@ -683,6 +684,9 @@ impl EmbeddedDatabase {
                     continue;
                 }
                 Err(e) => return Err(e),
+            }
+            if until.is_none() {
+                patience.check()?;
             }
             if through {
                 return Ok((moved, true));

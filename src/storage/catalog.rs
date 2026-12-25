@@ -3359,10 +3359,8 @@ impl<'a> Catalog<'a> {
             storage.forget_table_dictionaries(&table);
             storage.row_cache().invalidate_table(&table);
             storage.refresh_inherits_and_rules_flags();
-            if storage.has_partitions() {
-                if let Err(e) = super::partition_community::community_drop_orphans(storage) {
-                    tracing::warn!("DROP TABLE '{}': failed to drop orphan community maps: {}", table, e);
-                }
+            if let Err(e) = super::partition_community::community_drop_orphans(storage) {
+                tracing::warn!("DROP TABLE '{}': failed to drop orphan community maps: {}", table, e);
             }
         });
         Ok(children)

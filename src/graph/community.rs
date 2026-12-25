@@ -44,6 +44,24 @@ pub enum CommunityAlgorithm {
 }
 
 impl CommunityAlgorithm {
+    /// Parse a SQL `USING <algo>` algorithm name case-insensitively (`42601` if unknown).
+    pub fn parse(raw: &str) -> Result<Self> {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("LEIDEN") {
+            Ok(Self::Leiden)
+        } else if trimmed.eq_ignore_ascii_case("LABEL_PROPAGATION") {
+            Ok(Self::LabelPropagation)
+        } else {
+            Err(Error::sql_state(
+                "42601",
+                format!(
+                    "unknown REBALANCE PARTITIONS algorithm \"{trimmed}\": \
+                     expected LEIDEN or LABEL_PROPAGATION"
+                ),
+            ))
+        }
+    }
+
     /// Canonical SQL name stored in `CommunityRun::algorithm` and views.
     pub fn as_str(self) -> &'static str {
         match self {
@@ -2164,5 +2182,19 @@ mod tests {
         .unwrap();
         assert!(res4.should_publish);
         assert!(res4.assignments.iter().all(|&(_, p)| p < 4));
+    }
+
+    #[test]
+    fn community_algorithm_parse_is_case_insensitive_and_rejects_unknown() {
+        assert_eq!(CommunityAlgorithm::parse("LEIDEN").unwrap(), CommunityAlgorithm::Leiden);
+        assert_eq!(CommunityAlgorithm::parse("leiden").unwrap(), CommunityAlgorithm::Leiden);
+        assert_eq!(
+            CommunityAlgorithm::parse("  Label_Propagation  ").unwrap(),
+            CommunityAlgorithm::LabelPropagation
+        );
+        for bad in ["", "louvain", "LEIDEN_2"] {
+            let err = CommunityAlgorithm::parse(bad).unwrap_err();
+            assert_eq!(err.raised_sqlstate(), Some("42601"), "input: {bad}");
+        }
     }
 }

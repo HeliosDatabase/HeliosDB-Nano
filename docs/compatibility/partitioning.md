@@ -115,17 +115,18 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
   - A row the table moves to another cluster counts as changed: a `REPEATABLE READ`
     or `SERIALIZABLE` transaction that writes it afterwards fails with 40001, and is
     to be repeated, as after a change by another user.
-- **`PARTITION BY COMMUNITY (entity_id USING edges [(from, to [, weight])] [, PARTITIONS n])`** keeps rows of entities that are
-  linked in a graph together, so that queries by `entity_id = …` or `IN (…)` along the graph read few partitions.
-  The table makes its `n` partitions (8 if not set, `2..=1024`). Until the first
+- **`PARTITION BY COMMUNITY (entity_id USING edges [(from, to [, weight])] [, PARTITIONS n])`** keeps rows of entities
+  that are linked in a graph together, so that queries by `entity_id = …` or `IN (…)` along the graph read few
+  partitions. The table makes its `n` partitions (8 if not set, `2..=1024`). Until the first
   `ALTER TABLE t REBALANCE PARTITIONS USING LEIDEN` (or `LABEL_PROPAGATION`: faster, coarser) rows are placed by hash.
-  - `REBALANCE PARTITIONS` reads the edges, finds communities and moves rows while other sessions read and write. It returns
-    when done, can be cancelled, and runs outside a transaction block. Run it from a scheduler after the graph has changed;
-    it does not run by itself. After a crash or cancel queries stay correct and read more partitions until it, or later
-    `INSERT`s, finish.
-  - New entities are placed by hash until the next run. Partitions are kept near equal size; rows of one entity stay together.
-  - It holds the edges in memory, at most `helios.rebalance_memory_mb` (default 1024, minimum 16), and refuses with SQLSTATE
-    `54000` beyond that.
+  - `REBALANCE PARTITIONS` reads the edges, finds communities and moves rows while other sessions read and write. It
+    returns when done, can be cancelled, and runs outside a transaction block. Run it from a scheduler after the graph
+    has changed; it does not run by itself. After a crash or cancel queries stay correct and read more partitions until
+    it, or later `INSERT`s, finish.
+  - New entities are placed by hash until the next run. Partitions are kept near equal size; rows of one entity stay
+    together.
+  - It holds the edges in memory, at most `helios.rebalance_memory_mb` (default 1024, minimum 16), and refuses with
+    SQLSTATE `54000` beyond that.
   - Joins and `IN (SELECT …)` read all partitions. `hdb_community_rebalance` shows progress and the share of cut edges;
     `hdb_community_partitions` lists the partitions, mapped entity counts, row counts, and settle status.
   - The edges table can be changed and renamed, not dropped before `t`. Branches read all partitions and merge as usual.

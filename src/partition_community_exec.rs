@@ -6,6 +6,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap};
+use std::sync::Arc;
 use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use crate::graph::community::{
@@ -40,7 +41,7 @@ pub(crate) struct CommunityPlacement;
 
 /// Snapshot of a community-partitioned table under one [`CommunityHead`] version.
 pub(crate) struct CommunitySnapshot<'a> {
-    engine: &'a storage::StorageEngine,
+    engine: Arc<storage::StorageEngine>,
     table: &'a PartitionedTable,
     head: &'a CommunityHead,
     col_idx: usize,
@@ -71,7 +72,7 @@ impl PlacementSnapshot for CommunitySnapshot<'_> {
     fn home(&self, row: &Tuple) -> Result<Option<&Partition>> {
         let val = row.values.get(self.col_idx).unwrap_or(&Value::Null);
         let datum = KeyDatum::from_value(val, &self.col_type)?;
-        let pid = partition_community::home_of_datum(self.engine, self.head, &datum, self.partitions)?;
+        let pid = partition_community::home_of_datum(&self.engine, self.head, &datum, self.partitions)?;
         Ok(self.partition(pid))
     }
 
@@ -111,7 +112,7 @@ impl PlacementBackend for CommunityPlacement {
             }
         };
         Ok(Some(CommunitySnapshot {
-            engine: &db.storage,
+            engine: Arc::clone(&db.storage),
             table,
             head,
             col_idx,
@@ -734,6 +735,7 @@ impl EmbeddedDatabase {
             for holder in &edge_holders {
                 lock_tables.insert(holder.clone());
             }
+            let _phase1_locks = self.storage.table_locks().separate_owner();
             let locks = self.storage.table_locks().statement_scope();
             for tbl in &lock_tables {
                 locks.lock_shared(MAIN_LEVEL, tbl)?;
@@ -930,6 +932,7 @@ impl EmbeddedDatabase {
         self.storage
             .community_rebalance()
             .update(name, |info| info.phase = "clustering");
+        partition_community::hit_failpoint("phase3_clustering")?;
         let result = cluster_graph(
             &csr,
             algo,
@@ -943,6 +946,7 @@ impl EmbeddedDatabase {
         drop(entities);
 
         // Phase 4: diff & write new external map.
+        patience.check()?;
         self.storage
             .community_rebalance()
             .update(name, |info| info.phase = "writing");
@@ -985,6 +989,7 @@ impl EmbeddedDatabase {
         partition_community::hit_failpoint("phase4_writing")?;
 
         // Phase 5: create extra partitions if growing (`S-29`), then publish head + spec atomically.
+        patience.check()?;
         {
             let _alone = self
                 .storage

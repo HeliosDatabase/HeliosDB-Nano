@@ -1159,7 +1159,7 @@ fn system_views_resize_self_edges_cancel_oom_and_dumps() {
     assert_eq!(text(&reb_stats[0].values[0]), "public.edges");
     assert_eq!(int(&reb_stats[0].values[1]), 8);
     assert_eq!(reb_stats[0].values[2], Value::Null);
-    assert_eq!(text(&reb_stats[0].values[3]), "leiden");
+    assert_eq!(text(&reb_stats[0].values[3]), "LEIDEN");
     assert_eq!(int(&reb_stats[0].values[4]), 128);
     assert_eq!(int(&reb_stats[0].values[9]), 0);
     let (Value::Float8(cut_before), Value::Float8(cut_after)) = (&reb_stats[0].values[7], &reb_stats[0].values[8])
@@ -1259,15 +1259,45 @@ fn system_views_resize_self_edges_cancel_oom_and_dumps() {
     assert!(pg_text.contains("-- NOT CARRIED: PARTITION BY COMMUNITY"));
 
     // RS-23 & S-10: Cancel REBALANCE via pg_cancel_backend -> 57014.
+    // Use a fresh table (old_map == 0) so Phase 4 cannot early-exit via same_as_current.
     {
+        db.execute("CREATE TABLE cancel_edges (from_node INT NOT NULL, to_node INT NOT NULL)")
+            .unwrap();
+        let mut ce = Vec::new();
+        for g in 0..4_i64 {
+            let base = g * 8;
+            for i in 0..8_i64 {
+                for j in (i + 1)..8_i64 {
+                    ce.push(format!("({}, {})", base + i, base + j));
+                }
+            }
+        }
+        db.execute(&format!("INSERT INTO cancel_edges VALUES {}", ce.join(", ")))
+            .unwrap();
+        db.execute(
+            "CREATE TABLE cancel_nodes (id INT PRIMARY KEY) \
+             PARTITION BY COMMUNITY (id USING cancel_edges PARTITIONS 4)",
+        )
+        .unwrap();
+        let cn: Vec<String> = (0..32_i64).map(|i| format!("({i})")).collect();
+        db.execute(&format!("INSERT INTO cancel_nodes VALUES {}", cn.join(", ")))
+            .unwrap();
+
         let _lock = FAILPOINT_GUARD.lock().unwrap();
         let _reset = FailpointReset;
         let entered = Arc::new(AtomicBool::new(false));
+        let cancel_sent = Arc::new(AtomicBool::new(false));
         let entered_c = Arc::clone(&entered);
+        let cancel_sent_c = Arc::clone(&cancel_sent);
         set_test_failpoint(Some(Arc::new(move |stage| {
             if stage == "phase4_writing" {
                 entered_c.store(true, Ordering::Release);
-                std::thread::sleep(Duration::from_millis(80));
+                for _ in 0..400 {
+                    if cancel_sent_c.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
             }
             Ok(())
         })));
@@ -1281,21 +1311,24 @@ fn system_views_resize_self_edges_cancel_oom_and_dumps() {
                 .spawn_scoped(scope, || {
                     db.execute_for_session(
                         cancel_sid,
-                        "ALTER TABLE nodes REBALANCE PARTITIONS USING LABEL_PROPAGATION",
+                        "ALTER TABLE cancel_nodes REBALANCE PARTITIONS USING LEIDEN",
                     )
                 })
                 .unwrap();
-            for _ in 0..100 {
+            for _ in 0..400 {
                 if entered.load(Ordering::Acquire) {
                     break;
                 }
                 std::thread::sleep(Duration::from_millis(5));
             }
+            assert!(entered.load(Ordering::Acquire), "phase4_writing failpoint not hit");
             db.query(&format!("SELECT pg_cancel_backend({pid})"), &[])
                 .unwrap();
+            cancel_sent.store(true, Ordering::Release);
             h.join().unwrap()
         });
         assert_eq!(sqlstate(&cancel_res.unwrap_err()), "57014");
+        assert!(community_drop_orphans(&db.storage).unwrap() > 0);
     }
 
     // Memory limit check -> 54000.
@@ -1325,4 +1358,145 @@ fn system_views_resize_self_edges_cancel_oom_and_dumps() {
         exec_err_code(&oom_db, "ALTER TABLE big_n REBALANCE PARTITIONS USING LABEL_PROPAGATION"),
         "54000"
     );
+}
+
+#[test]
+fn hops_stay_local() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    db.execute("CREATE TABLE edges (from_node INT NOT NULL, to_node INT NOT NULL, w FLOAT8)")
+        .unwrap();
+    let mut edge_vals = Vec::with_capacity(64 * (32 * 8 + 1));
+    for g in 0..64_usize {
+        let base = g * 32;
+        for i in 0..32_usize {
+            let u = base + i;
+            for step in 1..=8_usize {
+                let v = base + (i + step) % 32;
+                edge_vals.push(format!("({u}, {v}, 2.0)"));
+            }
+        }
+        let next_base = ((g + 1) % 64) * 32;
+        edge_vals.push(format!("({base}, {next_base}, 0.25)"));
+    }
+    for chunk in edge_vals.chunks(500) {
+        db.execute(&format!("INSERT INTO edges VALUES {}", chunk.join(", ")))
+            .unwrap();
+    }
+
+    db.execute(
+        "CREATE TABLE nodes (id INT PRIMARY KEY) \
+         PARTITION BY COMMUNITY (id USING edges PARTITIONS 8)",
+    )
+    .unwrap();
+    let node_vals: Vec<String> = (0..2048_i64).map(|id| format!("({id})")).collect();
+    for chunk in node_vals.chunks(256) {
+        db.execute(&format!("INSERT INTO nodes VALUES {}", chunk.join(", ")))
+            .unwrap();
+    }
+
+    // Measure hop-1 neighbor pruning under initial hash placement (before REBALANCE).
+    let hop1_bridge = ints(&db, "SELECT to_node FROM edges WHERE from_node = 0 ORDER BY to_node");
+    assert_eq!(hop1_bridge.len(), 9);
+    let in_bridge: String = hop1_bridge
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    reset_last_pruning();
+    assert_eq!(
+        ints(
+            &db,
+            &format!("SELECT id FROM nodes WHERE id IN ({in_bridge}) ORDER BY id")
+        ),
+        hop1_bridge
+    );
+    let (hash_total, hash_kept) = last_pruning().expect("hash pruning recorded");
+    assert_eq!(hash_total, 8);
+    assert!(hash_kept >= 3, "expected hash placement to scatter across >=3 partitions, got {hash_kept}");
+
+    // Rebalance with LEIDEN and verify hop-1 queries stay within <= 2 of 8 partitions.
+    db.execute("ALTER TABLE nodes REBALANCE PARTITIONS USING LEIDEN")
+        .unwrap();
+    check_invariant_i(&db, "nodes", "id", &DataType::Int4);
+
+    reset_last_pruning();
+    assert_eq!(
+        ints(
+            &db,
+            &format!("SELECT id FROM nodes WHERE id IN ({in_bridge}) ORDER BY id")
+        ),
+        hop1_bridge
+    );
+    let (leiden_total, leiden_kept) = last_pruning().expect("leiden pruning recorded");
+    assert_eq!(leiden_total, 8);
+    assert!(
+        leiden_kept <= 2 && leiden_kept < hash_kept,
+        "expected LEIDEN hop-1 pruning <= 2 of 8 and < hash ({hash_kept}), got {leiden_kept}"
+    );
+
+    // Interior node (no inter-group edges) reads a single partition after LEIDEN.
+    let hop1_interior = ints(&db, "SELECT to_node FROM edges WHERE from_node = 1 ORDER BY to_node");
+    let in_interior: String = hop1_interior
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    reset_last_pruning();
+    assert_eq!(
+        ints(
+            &db,
+            &format!("SELECT id FROM nodes WHERE id IN ({in_interior}) ORDER BY id")
+        ),
+        hop1_interior
+    );
+    assert_eq!(last_pruning(), Some((8, 1)));
+}
+
+#[test]
+fn as_of_query_reads_historical_community_rows_across_rebalance() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    seed_planted_graph(&db, 4, 8);
+    db.execute(
+        "CREATE TABLE nodes (id INT PRIMARY KEY, v TEXT) \
+         PARTITION BY COMMUNITY (id USING edges PARTITIONS 4)",
+    )
+    .unwrap();
+    let rows: Vec<String> = (0..32_i64).map(|i| format!("({i}, 'v_{i}')")).collect();
+    db.execute(&format!("INSERT INTO nodes VALUES {}", rows.join(", ")))
+        .unwrap();
+
+    let before_scn = db.storage.snapshot_manager().current_scn().saturating_sub(1);
+    db.execute("DELETE FROM nodes WHERE id % 4 = 3").unwrap();
+    db.execute("UPDATE nodes SET v = 'updated' WHERE id % 8 = 1")
+        .unwrap();
+    db.execute("ALTER TABLE nodes REBALANCE PARTITIONS USING LEIDEN")
+        .unwrap();
+
+    assert_eq!(
+        ints(&db, &format!("SELECT id FROM nodes AS OF SCN {before_scn} ORDER BY id")),
+        (0..32_i64).collect::<Vec<_>>()
+    );
+    for id in [1_i64, 3, 5, 9] {
+        reset_last_pruning();
+        let past = db
+            .query(
+                &format!("SELECT v FROM nodes AS OF SCN {before_scn} WHERE id = {id}"),
+                &[],
+            )
+            .unwrap();
+        assert_eq!(past.len(), 1);
+        assert_eq!(text(&past[0].values[0]), format!("v_{id}"));
+        assert_eq!(last_pruning(), Some((4, 4)));
+    }
+
+    reset_last_pruning();
+    let cur = db.query("SELECT v FROM nodes WHERE id = 1", &[]).unwrap();
+    assert_eq!(cur.len(), 1);
+    assert_eq!(text(&cur[0].values[0]), "updated");
+    assert_eq!(last_pruning(), Some((4, 1)));
+
+    // Dropping the last partitioned table must clean up all partmap: keys automatically.
+    db.execute("DROP TABLE nodes").unwrap();
+    assert!(!db.storage.has_partitions());
+    assert_eq!(community_drop_orphans(&db.storage).unwrap(), 0);
 }
