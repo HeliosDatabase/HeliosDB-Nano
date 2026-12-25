@@ -27,7 +27,7 @@ use std::ops::ControlFlow;
 
 /// A chain of up to this many associative operators keeps the tree the parser
 /// builds, and with it the plans that are recognised by their shape.
-pub(crate) const LONG_CHAIN: usize = 64;
+pub const LONG_CHAIN: usize = 64;
 
 /// Statements with fewer tokens cannot hold a chain that matters.
 const SHORT_STATEMENT: usize = 256;
@@ -46,7 +46,7 @@ const LINK_STACK: usize = if cfg!(debug_assertions) { 1024 } else { 512 };
 const ARRAY_TYPE_LEVELS: usize = 32;
 
 /// [`Parser::parse_sql`] for statements of any length.
-pub(crate) fn parse_sql(dialect: &dyn Dialect, sql: &str) -> Result<Vec<Statement>, ParserError> {
+pub fn parse_sql(dialect: &dyn Dialect, sql: &str) -> Result<Vec<Statement>, ParserError> {
     let tokens = Tokenizer::new(dialect, sql).tokenize_with_location()?;
     let long = check(&tokens)?;
     let mut statements = Parser::new(dialect)
@@ -64,12 +64,12 @@ pub(crate) fn parse_sql(dialect: &dyn Dialect, sql: &str) -> Result<Vec<Statemen
 }
 
 /// How many levels a tree may have that this thread builds and reads.
-pub(crate) fn levels_left() -> usize {
+pub fn levels_left() -> usize {
     crate::stack_guard::remaining_or_assumed() / LEVEL_STACK
 }
 
 /// A parser over `sql` for callers that read a part of a statement themselves.
-pub(crate) fn parser<'a>(dialect: &'a dyn Dialect, sql: &str) -> Result<Parser<'a>, ParserError> {
+pub fn parser<'a>(dialect: &'a dyn Dialect, sql: &str) -> Result<Parser<'a>, ParserError> {
     let tokens = Tokenizer::new(dialect, sql).tokenize_with_location()?;
     check(&tokens)?;
     Ok(Parser::new(dialect).with_tokens_with_locations(tokens))
@@ -90,7 +90,7 @@ fn check(tokens: &[TokenWithSpan]) -> Result<bool, ParserError> {
 
 /// Join `items` pairwise, neighbours first, so that the result is
 /// `log2(items)` levels deep and reads them in their order. `None` for no items.
-pub(crate) fn balanced<T>(mut items: Vec<T>, mut join: impl FnMut(T, T) -> T) -> Option<T> {
+pub fn balanced<T>(mut items: Vec<T>, mut join: impl FnMut(T, T) -> T) -> Option<T> {
     while items.len() > 1 {
         let mut halved = Vec::with_capacity(items.len().div_ceil(2));
         let mut rest = items.into_iter();
@@ -117,7 +117,7 @@ fn balanced_before_last<T>(mut items: Vec<T>, mut join: impl FnMut(T, T) -> T) -
 
 /// Join `items` from the left as the parser would (`((a, b), c)`), or
 /// [`balanced_before_last`] when there are more than [`LONG_CHAIN`].
-pub(crate) fn join_chain<T>(items: Vec<T>, join: impl FnMut(T, T) -> T) -> Option<T> {
+pub fn join_chain<T>(items: Vec<T>, join: impl FnMut(T, T) -> T) -> Option<T> {
     if items.len() > LONG_CHAIN {
         return balanced_before_last(items, join);
     }

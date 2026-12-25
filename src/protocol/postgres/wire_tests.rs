@@ -5734,12 +5734,19 @@ async fn gh26_extended_protocol_advisory_lock_with_a_bound_parameter_key() {
 /// extended one — is a distinct key space from the `bigint` overload.
 #[tokio::test]
 async fn gh26_int_pair_overload_over_the_wire() {
+    fn single_query<'a>(
+        h: &'a mut PgConnectionHandler<DuplexStream>,
+        sql: &'a str,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::Result<()>> + 'a>> {
+        Box::pin(h.handle_single_query(sql))
+    }
+
     let db = Arc::new(EmbeddedDatabase::new_in_memory().expect("db"));
     let (mut a, mut ca) = test_handler(Arc::clone(&db));
     let (mut b, mut cb) = test_handler(Arc::clone(&db));
 
     // Simple protocol: (7, 91100020) is exclusive…
-    a.handle_single_query("SELECT pg_advisory_lock(7, 91100020)")
+    single_query(&mut a, "SELECT pg_advisory_lock(7, 91100020)")
         .await
         .expect("pair lock");
     let out = drain(&mut ca).await;
@@ -5750,7 +5757,7 @@ async fn gh26_int_pair_overload_over_the_wire() {
     );
     assert!(data_rows(&out)[0][0].is_none(), "pg_advisory_lock(int,int) is void");
 
-    b.handle_single_query("SELECT pg_try_advisory_lock(7, 91100020)")
+    single_query(&mut b, "SELECT pg_try_advisory_lock(7, 91100020)")
         .await
         .expect("try pair");
     assert_eq!(
@@ -5760,7 +5767,7 @@ async fn gh26_int_pair_overload_over_the_wire() {
     );
 
     // … but the bigint key 91100020 is a DIFFERENT lock and is still free.
-    b.handle_single_query("SELECT pg_try_advisory_lock(91100020)")
+    single_query(&mut b, "SELECT pg_try_advisory_lock(91100020)")
         .await
         .expect("try bigint");
     assert_eq!(
@@ -5770,24 +5777,19 @@ async fn gh26_int_pair_overload_over_the_wire() {
     );
 
     // Extended protocol, both key components bound as parameters.
-    a.handle_parse_extended("pair".into(), "SELECT pg_try_advisory_lock($1, $2)".into(), vec![])
-        .await
-        .expect("parse");
-    a.handle_bind_extended(
-        "ppair".into(),
-        "pair".into(),
-        vec![0, 0],
-        vec![Some(b"7".to_vec()), Some(b"91100021".to_vec())],
+    let out = wire_extended(
+        &mut a,
+        &mut ca,
+        "pair",
+        "SELECT pg_try_advisory_lock($1, $2)",
         vec![],
+        vec![Some(b"7".to_vec()), Some(b"91100021".to_vec())],
     )
-    .await
-    .expect("bind");
-    a.handle_execute_extended("ppair".into(), 0).await.expect("execute");
-    let out = drain(&mut ca).await;
+    .await;
     assert!(sqlstates(&out).is_empty(), "extended pair lock: {:?}", sqlstates(&out));
     assert_eq!(first_data_row_text(&out).as_deref(), Some("t"));
 
-    b.handle_single_query("SELECT pg_try_advisory_lock(7, 91100021)")
+    single_query(&mut b, "SELECT pg_try_advisory_lock(7, 91100021)")
         .await
         .expect("try");
     assert_eq!(
@@ -5797,7 +5799,7 @@ async fn gh26_int_pair_overload_over_the_wire() {
     );
 
     // The holder's unlock releases the pair key.
-    a.handle_single_query("SELECT pg_advisory_unlock(7, 91100021)")
+    single_query(&mut a, "SELECT pg_advisory_unlock(7, 91100021)")
         .await
         .expect("unlock pair");
     assert_eq!(
@@ -5805,7 +5807,7 @@ async fn gh26_int_pair_overload_over_the_wire() {
         Some("t"),
         "pg_advisory_unlock(int,int) must release the holder's pair lock"
     );
-    b.handle_single_query("SELECT pg_try_advisory_lock(7, 91100021)")
+    single_query(&mut b, "SELECT pg_try_advisory_lock(7, 91100021)")
         .await
         .expect("try");
     assert_eq!(
@@ -11310,38 +11312,53 @@ async fn gh29_c2_extended_derived_alias_join_with_bound_parameter() {
     // SQLSTATE, on the empty table `u`.
     wire_setup(&mut h, &mut c, "CREATE TABLE u (id INT PRIMARY KEY, v TEXT)").await;
     use super::messages::FrontendMessage;
+    fn dispatch<'a>(
+        h: &'a mut PgConnectionHandler<DuplexStream>,
+        msg: FrontendMessage,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::Result<()>> + 'a>> {
+        Box::pin(h.dispatch_message(msg))
+    }
     let sql = "UPDATE u SET v = nosuch WHERE id = $1";
     let mut all = Vec::new();
-    h.dispatch_message(FrontendMessage::Parse {
-        statement_name: "gh29_c2_dml".into(),
-        query: sql.into(),
-        param_types: vec![23],
-    })
+    dispatch(
+        &mut h,
+        FrontendMessage::Parse {
+            statement_name: "gh29_c2_dml".into(),
+            query: sql.into(),
+            param_types: vec![23],
+        },
+    )
     .await
     .unwrap_or_else(|e| panic!("parse `{sql}`: {e}"));
     all.extend(drain(&mut c).await);
     if sqlstates(&all).is_empty() {
-        h.dispatch_message(FrontendMessage::Bind {
-            portal_name: "gh29_c2_dml_portal".into(),
-            statement_name: "gh29_c2_dml".into(),
-            param_formats: vec![0],
-            params: vec![Some(b"1".to_vec())],
-            result_formats: vec![],
-        })
+        dispatch(
+            &mut h,
+            FrontendMessage::Bind {
+                portal_name: "gh29_c2_dml_portal".into(),
+                statement_name: "gh29_c2_dml".into(),
+                param_formats: vec![0],
+                params: vec![Some(b"1".to_vec())],
+                result_formats: vec![],
+            },
+        )
         .await
         .unwrap_or_else(|e| panic!("bind `{sql}`: {e}"));
         all.extend(drain(&mut c).await);
     }
     if sqlstates(&all).is_empty() {
-        h.dispatch_message(FrontendMessage::Execute {
-            portal_name: "gh29_c2_dml_portal".into(),
-            max_rows: 0,
-        })
+        dispatch(
+            &mut h,
+            FrontendMessage::Execute {
+                portal_name: "gh29_c2_dml_portal".into(),
+                max_rows: 0,
+            },
+        )
         .await
         .unwrap_or_else(|e| panic!("execute `{sql}`: {e}"));
         all.extend(drain(&mut c).await);
     }
-    h.dispatch_message(FrontendMessage::Sync)
+    dispatch(&mut h, FrontendMessage::Sync)
         .await
         .unwrap_or_else(|e| panic!("sync `{sql}`: {e}"));
     all.extend(drain(&mut c).await);
@@ -14631,19 +14648,26 @@ async fn show_command_tag_is_show_on_both_protocols() {
     clippy::indexing_slicing,
     clippy::large_futures
 )]
-async fn v014_parse(handler: &mut PgConnectionHandler<DuplexStream>, client: &mut DuplexStream, name: &str, sql: &str) {
+fn v014_parse<'a>(
+    handler: &'a mut PgConnectionHandler<DuplexStream>,
+    client: &'a mut DuplexStream,
+    name: &'a str,
+    sql: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = ()> + 'a>> {
     use super::messages::FrontendMessage;
-    handler
-        .dispatch_message(FrontendMessage::Parse {
-            statement_name: name.into(),
-            query: sql.into(),
-            param_types: vec![],
-        })
-        .await
-        .expect("parse");
-    handler.dispatch_message(FrontendMessage::Sync).await.expect("sync");
-    let out = drain(client).await;
-    assert!(sqlstates(&out).is_empty(), "parse `{sql}`: {:?}", sqlstates(&out));
+    Box::pin(async move {
+        handler
+            .dispatch_message(FrontendMessage::Parse {
+                statement_name: name.into(),
+                query: sql.into(),
+                param_types: vec![],
+            })
+            .await
+            .expect("parse");
+        handler.dispatch_message(FrontendMessage::Sync).await.expect("sync");
+        let out = drain(client).await;
+        assert!(sqlstates(&out).is_empty(), "parse `{sql}`: {:?}", sqlstates(&out));
+    })
 }
 
 /// Bind + Execute + Sync of a stored statement; the wire bytes.
@@ -14654,31 +14678,33 @@ async fn v014_parse(handler: &mut PgConnectionHandler<DuplexStream>, client: &mu
     clippy::indexing_slicing,
     clippy::large_futures
 )]
-async fn v014_bind_execute(
-    handler: &mut PgConnectionHandler<DuplexStream>,
-    client: &mut DuplexStream,
-    name: &str,
-) -> Vec<u8> {
+fn v014_bind_execute<'a>(
+    handler: &'a mut PgConnectionHandler<DuplexStream>,
+    client: &'a mut DuplexStream,
+    name: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + 'a>> {
     use super::messages::FrontendMessage;
-    handler
-        .dispatch_message(FrontendMessage::Bind {
-            portal_name: String::new(),
-            statement_name: name.into(),
-            param_formats: vec![],
-            params: vec![],
-            result_formats: vec![],
-        })
-        .await
-        .expect("bind dispatch");
-    handler
-        .dispatch_message(FrontendMessage::Execute {
-            portal_name: String::new(),
-            max_rows: 0,
-        })
-        .await
-        .expect("execute dispatch");
-    handler.dispatch_message(FrontendMessage::Sync).await.expect("sync");
-    drain(client).await
+    Box::pin(async move {
+        handler
+            .dispatch_message(FrontendMessage::Bind {
+                portal_name: String::new(),
+                statement_name: name.into(),
+                param_formats: vec![],
+                params: vec![],
+                result_formats: vec![],
+            })
+            .await
+            .expect("bind dispatch");
+        handler
+            .dispatch_message(FrontendMessage::Execute {
+                portal_name: String::new(),
+                max_rows: 0,
+            })
+            .await
+            .expect("execute dispatch");
+        handler.dispatch_message(FrontendMessage::Sync).await.expect("sync");
+        drain(client).await
+    })
 }
 
 #[tokio::test]
@@ -14766,14 +14792,13 @@ async fn v014_deallocate_all_through_the_extended_protocol_keeps_its_portal() {
     wire_setup(&mut handler, &mut client, "PREPARE sqlp AS SELECT 3").await;
 
     // psycopg 3 sends DEALLOCATE ALL on the unnamed statement.
-    handler
-        .dispatch_message(FrontendMessage::Parse {
-            statement_name: String::new(),
-            query: "DEALLOCATE ALL".into(),
-            param_types: vec![],
-        })
-        .await
-        .expect("parse");
+    Box::pin(handler.dispatch_message(FrontendMessage::Parse {
+        statement_name: String::new(),
+        query: "DEALLOCATE ALL".into(),
+        param_types: vec![],
+    }))
+    .await
+    .expect("parse");
     let out = v014_bind_execute(&mut handler, &mut client, "").await;
     assert!(sqlstates(&out).is_empty(), "DEALLOCATE ALL: {:?}", sqlstates(&out));
     assert_eq!(command_tags(&out), vec!["DEALLOCATE ALL".to_string()]);

@@ -7016,10 +7016,11 @@ impl<'a> Executor<'a> {
                             } else {
                                 (*offset, *limit)
                             };
+                            let storage_table_name = self.fast_path_storage_table_name(table_name)?;
                             let rows_of_now = matches!(as_of, None | Some(AsOfClause::Now))
-                                && !self.txn_forces_slow_reads_for_table(table_name);
+                                && !self.txn_forces_slow_reads_for_table(&storage_table_name);
                             let (tuples, scan_schema) = if rows_of_now {
-                                let tuples = storage.scan_table_with_offset_limit(table_name, skip, most)?;
+                                let tuples = storage.scan_table_with_offset_limit(&storage_table_name, skip, most)?;
                                 (tuples, schema.clone())
                             } else {
                                 let tuples = scan::first_rows_of_view(

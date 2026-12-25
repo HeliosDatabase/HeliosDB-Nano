@@ -8796,13 +8796,37 @@ mod tests {
 
         let dir = tempfile::tempdir().unwrap();
         let db = Arc::new(crate::EmbeddedDatabase::new(dir.path()).unwrap());
+        db.storage.write_gate().disarm_row_lock_detector_for_test();
         db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)").unwrap();
+        db.execute("CREATE TABLE t_busy (id INT PRIMARY KEY, v INT)").unwrap();
         // With another transaction open a commit is left to the combiner's thread.
         let other = db.create_session("other", IsolationLevel::ReadCommitted).unwrap();
         db.begin_transaction_for_session(other).unwrap();
+        let stop_busy = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let busy_done = Arc::clone(&stop_busy);
+        let busy_db = Arc::clone(&db);
+        let busy = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            let s = busy_db.create_session("busy", IsolationLevel::ReadCommitted).unwrap();
+            let h = busy_db.session_handles(s).unwrap();
+            let mut k = 0i64;
+            while !busy_done.load(std::sync::atomic::Ordering::Relaxed) {
+                k += 1;
+                busy_db.begin_transaction_for_session_with_handles(s, &h).unwrap();
+                busy_db
+                    .execute_for_session(s, &format!("INSERT INTO t_busy VALUES ({k}, 0)"))
+                    .unwrap();
+                rt.block_on(busy_db.commit_transaction_for_session_with_handles_async(s, &h))
+                    .unwrap();
+            }
+            busy_db.destroy_session(s).unwrap();
+        });
         let mut committed = 0;
         let mut dropped = false;
-        while !dropped && committed < 200 {
+        while !dropped && committed < 2000 {
             committed += 1;
             let session = db.create_session("writer", IsolationLevel::ReadCommitted).unwrap();
             let handles = db.session_handles(session).unwrap();
@@ -8820,6 +8844,8 @@ mod tests {
             }
             db.destroy_session(session).unwrap();
         }
+        stop_busy.store(true, std::sync::atomic::Ordering::Release);
+        busy.join().unwrap();
         assert!(dropped, "no commit was still being written when its task was dropped");
 
         let (done, seen) = std::sync::mpsc::channel();

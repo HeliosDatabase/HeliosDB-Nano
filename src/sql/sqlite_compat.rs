@@ -171,7 +171,7 @@ fn spell_code(code: &str, out: &mut String) {
     while !rest.is_empty() {
         let name_end = rest.find(|c: char| !in_name(c)).unwrap_or(rest.len());
         let (name, after) = rest.split_at(name_end);
-        spell_name(name, out);
+        spell_unquoted_name(name, out);
         let next_name = after.find(in_name).unwrap_or(after.len());
         let (between, after) = after.split_at(next_name);
         out.push_str(between);
@@ -184,6 +184,20 @@ fn spell_name(name: &str, out: &mut String) {
         out.push_str(name);
     } else {
         out.extend(name.bytes().map(char::from));
+    }
+}
+
+/// Unquoted identifiers with non-ASCII characters are folded to lowercase and
+/// quoted after byte-widening, because widened UTF-8 continuation bytes
+/// (such as `±`) are not alphabetic and would otherwise fail `sqlparser`.
+fn spell_unquoted_name(name: &str, out: &mut String) {
+    if name.is_ascii() || narrowed(name).is_some() {
+        out.push_str(name);
+    } else {
+        let lowered = name.to_lowercase();
+        out.push('"');
+        out.extend(lowered.bytes().map(char::from));
+        out.push('"');
     }
 }
 
@@ -588,7 +602,7 @@ mod tests {
         // `ñ` is the bytes C3 B1.
         assert_eq!(
             translate("SELECT año, \"ñ\", 'año' FROM t").unwrap(),
-            "SELECT aÃ±o, \"Ã±\", 'año' FROM t"
+            "SELECT \"aÃ±o\", \"Ã±\", 'año' FROM t"
         );
         // A name read back from the catalog is found again.
         assert_eq!(translate("SELECT aÃ±o, \"Ã±\"").unwrap(), "SELECT aÃ±o, \"Ã±\"");

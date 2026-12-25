@@ -247,6 +247,20 @@ fn compile(
     if is_view && !whole {
         return Err(unsupported("a view"));
     }
+    let elsewhere = if storage::partition_catalog::partitioned_table(storage, &table)?.is_some() {
+        Some("a partitioned table")
+    } else if storage.has_any_inherits() && !catalog.get_inherits_descendants(&table)?.is_empty() {
+        Some("a table with inheriting tables")
+    } else if storage.has_any_rules() && !catalog.list_rules_for_table(&table)?.is_empty() {
+        Some("a table with rules")
+    } else {
+        None
+    };
+    if let Some(what) = elsewhere {
+        if !whole {
+            return Err(unsupported(what));
+        }
+    }
 
     let order_reads = if order.is_empty() {
         None
@@ -261,7 +275,7 @@ fn compile(
     };
     // Every column is read to pick the rows, but none is shown: what the
     // statement needs to read is checked with `dml` and `order_reads`.
-    let rows = if is_view || by_constant {
+    let rows = if is_view || elsewhere.is_some() || by_constant {
         None
     } else {
         Some(planner.statement_to_plan_unchecked(Statement::Query(query))?)

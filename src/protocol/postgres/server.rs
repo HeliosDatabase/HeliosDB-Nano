@@ -1477,7 +1477,7 @@ mod tests {
         use std::time::{Duration, Instant};
 
         const SESSIONS: usize = 48;
-        let config = PgServerConfig::default().with_max_connections(SESSIONS);
+        let config = PgServerConfig::with_address("127.0.0.1:0".parse().unwrap()).with_max_connections(SESSIONS);
         let server = PgServer::new(config, Arc::new(EmbeddedDatabase::new_in_memory().unwrap())).unwrap();
         let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
         let _client = TcpStream::connect(listener.local_addr().unwrap()).await.unwrap();

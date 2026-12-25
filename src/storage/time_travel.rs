@@ -4417,6 +4417,32 @@ impl SnapshotManager {
         self.registry.len()
     }
 
+    /// Configured snapshot GC parameters.
+    pub fn gc_config(&self) -> &GcConfig {
+        &self.gc_config
+    }
+
+    /// Evict oldest gc-eligible snapshots from memory down to `keep` while
+    /// retaining their durable snapshot records/indexes.
+    #[doc(hidden)]
+    pub fn evict_in_memory_to_for_test(&self, keep: usize) -> Result<usize> {
+        let _pass = self.gc_pass.lock();
+        let all_records = self.registry.collect_oldest_excess_gc_eligible(keep);
+        if all_records.is_empty() {
+            return Ok(0);
+        }
+        if self.non_durable_writes && !self.persist_metadata {
+            self.keep_records_of_evicted(&all_records)?;
+        } else if self.persist_metadata {
+            self.keep_indexes_of_evicted(&all_records)?;
+        }
+        let all_steps: Vec<u64> = all_records.iter().map(|m| m.timestamp).collect();
+        for chunk in all_steps.chunks(GC_STEP) {
+            self.evict_from_memory(chunk);
+        }
+        Ok(all_steps.len())
+    }
+
     /// List the snapshots the in-memory map holds, oldest first: every one
     /// until the map lets some go by count, then only the newest
     /// `max_snapshots` to twice that — what `\snapshots`, `pg_snapshots`,

@@ -6,7 +6,7 @@ use crate::{Error, Result};
 /// What PostgreSQL reads from `text`: any unique prefix of `true`, `false`,
 /// `yes`, `no`, `on` and `off`, in any case, or `1` and `0`; blanks around it
 /// do not count. `None` for anything else (`o` alone could be either word).
-pub(crate) fn read(text: &str) -> Option<bool> {
+pub fn read(text: &str) -> Option<bool> {
     let word = text
         .trim_matches(|c: char| matches!(c, ' ' | '\t'..='\r'))
         .to_ascii_lowercase();
@@ -21,7 +21,7 @@ pub(crate) fn read(text: &str) -> Option<bool> {
 }
 
 /// [`read`], with PostgreSQL's error for a text that is no boolean (22P02).
-pub(crate) fn parse(text: &str) -> Result<bool> {
+pub fn parse(text: &str) -> Result<bool> {
     read(text).ok_or_else(|| Error::sql_state("22P02", format!("invalid input syntax for type boolean: \"{text}\"")))
 }
 

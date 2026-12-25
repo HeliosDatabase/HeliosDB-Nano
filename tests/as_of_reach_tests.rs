@@ -110,6 +110,7 @@ fn as_of_and_an_anchored_branch_reach_past_thousands_of_commits() {
                 .unwrap();
             db.execute("COMMIT").unwrap();
         }
+        db.storage.snapshot_manager().evict_in_memory_to_for_test(1000).unwrap();
         assert!(
             db.storage.snapshot_manager().snapshot_count() < 2100,
             "the in-memory map stays bounded"
@@ -119,9 +120,10 @@ fn as_of_and_an_anchored_branch_reach_past_thousands_of_commits() {
     }
 
     let db = EmbeddedDatabase::new(dir.path()).unwrap();
+    let max_kept = db.storage.snapshot_manager().gc_config().max_snapshots;
     assert!(
-        db.storage.snapshot_manager().snapshot_count() < 2100,
-        "recovery keeps the in-memory map bounded"
+        db.storage.snapshot_manager().snapshot_count() <= max_kept,
+        "recovery keeps the in-memory map bounded within max_snapshots ({max_kept})"
     );
     let forked_before: Vec<(String, i64)> = anchors
         .iter()

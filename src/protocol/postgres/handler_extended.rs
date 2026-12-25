@@ -292,30 +292,59 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
                 Some((pinned, epoch)) => (Some(pinned.plan), epoch, pinned.layout),
                 None => (None, 0, crate::storage::LayoutStamp::empty()),
             };
-            // The grammar has no parameter positions. Preserve the client's
-            // declared vector, including unused typed parameters, as the normal
-            // Parse path does; unresolved OID0 uses its existing safe fallback.
-            let param_types = param_types
-                .into_iter()
-                .map(|oid| if oid == 0 { super::param_infer::UNKNOWN_OID } else { oid })
-                .collect();
+            let (param_types, result_schema) = if crate::limited_dml::is_limited(&query) {
+                let count = Self::prepared_parameter_count(&query)?.max(param_types.len());
+                let inferred = if count == 0 {
+                    Vec::new()
+                } else {
+                    let dialect = crate::sql::pg_dialect::PgDialect;
+                    match crate::sql::stmt_depth::parse_sql(&dialect, &query) {
+                        Ok(statements) => match statements.as_slice() {
+                            [statement] => self.infer_param_types(statement, count),
+                            _ => Vec::new(),
+                        },
+                        Err(_) => Vec::new(),
+                    }
+                };
+                let resolved_params = (0..count)
+                    .map(|i| match param_types.get(i).copied() {
+                        Some(oid) if oid != 0 => oid,
+                        _ => inferred.get(i).copied().unwrap_or(super::param_infer::UNKNOWN_OID),
+                    })
+                    .collect();
+                let schema = {
+                    let _temp_ns = self.temp_namespace_guard();
+                    self.database.limited_dml_returning_schema(&query).ok().flatten()
+                };
+                (resolved_params, schema)
+            } else {
+                // The grammar has no parameter positions. Preserve the client's
+                // declared vector, including unused typed parameters, as the normal
+                // Parse path does; unresolved OID0 uses its existing safe fallback.
+                let resolved_params = param_types
+                    .into_iter()
+                    .map(|oid| if oid == 0 { super::param_infer::UNKNOWN_OID } else { oid })
+                    .collect();
+                (resolved_params, None)
+            };
+            let has_schema = result_schema.is_some();
             self.prepared_statements.store_statement(PreparedStatement {
                 name: statement_name,
                 query,
                 normalized_sql: None,
                 normalized_params: Vec::new(),
                 param_types,
-                result_schema: None,
+                result_schema: result_schema.clone(),
                 cached_plan,
                 cached_plan_epoch,
                 cached_plan_layout,
                 is_catalog: Some(false),
                 result_shape: super::prepared::ResultShapeState {
-                    described: None,
+                    described: pre_mark_described.then_some(result_schema).flatten(),
                     stamp: self.result_schema_stamp(),
                     scope: self.session_scope(),
                     synthesised: false,
-                    described_verified: false,
+                    described_verified: pre_mark_described && has_schema,
                 },
             })?;
             return Ok(());

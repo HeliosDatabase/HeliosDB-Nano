@@ -134,7 +134,7 @@ impl Dialect for PgDialect {
 /// Does `sql`, one expression or a list of them, mean something else to
 /// [`PgDialect`] than to the library's dialect? A text that an earlier version
 /// stored was read with the latter, and so was everything made from it.
-pub(crate) fn reads_anew(sql: &str) -> bool {
+pub fn reads_anew(sql: &str) -> bool {
     let mentioned = sql
         .as_bytes()
         .windows(8)

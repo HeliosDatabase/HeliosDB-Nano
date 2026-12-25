@@ -176,15 +176,28 @@ mod tests {
     #[test]
     fn a_recursion_that_checks_ends_before_the_stack_does() {
         for size in [1024 * 1024, 2 * 1024 * 1024, STATEMENT_THREAD_STACK] {
-            let (left, levels) = std::thread::Builder::new()
+            let (left, actual, levels) = std::thread::Builder::new()
                 .stack_size(size)
-                .spawn(|| (remaining(), levels_if_known()))
+                .spawn(|| {
+                    (
+                        remaining(),
+                        stack_of_thread().map(|(_, actual)| actual),
+                        levels_if_known(),
+                    )
+                })
                 .unwrap()
                 .join()
                 .unwrap();
             if let Some(left) = left {
-                assert!(left > size / 2 && left <= size + 64 * 1024, "{left} of {size}");
-                assert!(levels > 100, "{levels} levels of {size}");
+                // `pthread_attr_setstacksize` guarantees at least `size`; glibc's
+                // stack cache may satisfy a 2 MiB request with an 8 MiB stack.
+                let actual = actual.unwrap_or(size);
+                assert!(actual >= size, "actual {actual} < requested {size}");
+                assert!(
+                    left > actual / 2 && left <= actual + 64 * 1024,
+                    "{left} of {actual} (requested {size})"
+                );
+                assert!(levels > 100, "{levels} levels of {actual}");
             }
         }
     }

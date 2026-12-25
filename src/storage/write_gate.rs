@@ -2864,6 +2864,13 @@ impl WriteGate {
         self.row_lock_detector.store(true, Ordering::Relaxed);
     }
 
+    /// Disarm the row-lock detector in unit tests that exercise the async combiner
+    /// path (`try_enqueue_or_apply_combiner`), which debug builds otherwise bypass.
+    #[cfg(test)]
+    pub(crate) fn disarm_row_lock_detector_for_test(&self) {
+        self.row_lock_detector.store(false, Ordering::Relaxed);
+    }
+
     /// `DB::write` / `DB::write_opt` behind the gate.
     ///
     /// A batch with no operations changes nothing, so on a closed gate it is a
