@@ -514,14 +514,29 @@ impl LayoutEpochs {
                 .is_none_or(|ended| ended.load(Ordering::SeqCst) <= snapshot)
     }
 
+    /// Record an attempt at reading moving partitions directly from the live store.
+    /// Returns `true` once 3 attempts have already failed so the caller falls back
+    /// to a snapshot (RS-2(b)).
+    pub(crate) fn begin_partition_read_attempt(&self) -> bool {
+        STATE.with(|state| {
+            let mut state = state.borrow_mut();
+            if state.move_attempts >= 3 {
+                true
+            } else {
+                state.move_attempts = state.move_attempts.saturating_add(1);
+                false
+            }
+        })
+    }
+
     /// The running statement is about to read partitions of `table`, one after the
     /// other, from the live store. A row that moves meanwhile could be read twice or
     /// not at all: the statement is then refused at its end, and run again. `true`:
-    /// it must not even try (a move is under way, or this is that second run) and
-    /// reads a snapshot.
+    /// it must not even try (a move is under way, or 3 live attempts already failed)
+    /// and reads a snapshot.
     pub(crate) fn note_partition_reads(&self, table: &str) -> bool {
         let name = row_moves(table);
-        if self.in_flight(&name) || STATE.with(|state| state.borrow().attempt > 1) {
+        if self.in_flight(&name) || STATE.with(|state| state.borrow().move_attempts > 3) {
             return true;
         }
         note_table(self, &name);
@@ -900,6 +915,8 @@ struct State {
     looked_up_in_flight: Vec<Arc<EpochSlot>>,
     /// Which run of the statement this is, from 1.
     attempt: u32,
+    /// Number of direct partition-read attempts tried while rows may move (RS-2(b)).
+    move_attempts: u32,
 }
 
 impl State {
@@ -1330,6 +1347,7 @@ impl StatementScope {
             if state.depth == 1 {
                 state.reset_statement();
                 state.attempt = 0;
+                state.move_attempts = 0;
                 true
             } else {
                 false

@@ -959,16 +959,7 @@ impl TimeoutContext {
         const CANCEL_CHECK_INTERVAL: usize = 256;
         let count = self.rows_since_check.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         if count % CANCEL_CHECK_INTERVAL == 0 {
-            if let Some(scoped) = crate::session_scoped_state_tls() {
-                if scoped.is_terminated() {
-                    let _ = crate::session_take_cancel_request();
-                    return Err(Error::query_execution(crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE));
-                }
-            }
-            if crate::session_take_cancel_request() {
-                return Err(Error::query_cancelled("canceling statement due to user request"));
-            }
-            crate::session::role_limits::check_role_statement_timeout()?;
+            Self::check_abort()?;
         }
 
         // Skip check if no timeout is set
@@ -994,6 +985,36 @@ impl TimeoutContext {
             )));
         }
 
+        Ok(())
+    }
+
+    /// Check termination, user cancel, and role statement timeout unconditionally.
+    fn check_abort() -> Result<()> {
+        if let Some(scoped) = crate::session_scoped_state_tls() {
+            if scoped.is_terminated() {
+                let _ = crate::session_take_cancel_request();
+                return Err(Error::query_execution(crate::session::scoped::ADMIN_SHUTDOWN_MESSAGE));
+            }
+        }
+        if crate::session_take_cancel_request() {
+            return Err(Error::query_cancelled("canceling statement due to user request"));
+        }
+        crate::session::role_limits::check_role_statement_timeout()
+    }
+
+    /// Unconditional deadline/cancel check used while briefly waiting for partition moves (RS-2(b)).
+    fn check_deadline(&self) -> Result<()> {
+        Self::check_abort()?;
+        if let Some(timeout) = self.timeout {
+            let elapsed = self.start_time.elapsed();
+            if elapsed >= timeout {
+                return Err(Error::query_timeout(format!(
+                    "Query exceeded timeout limit of {}ms (elapsed: {}ms)",
+                    timeout.as_millis(),
+                    elapsed.as_millis()
+                )));
+            }
+        }
         Ok(())
     }
 
@@ -1363,9 +1384,12 @@ impl<'a> Executor<'a> {
                 if let Some(done) = self.run_while_rows_stay(plan, storage, &tables, once, &run)? {
                     return Ok(done);
                 }
-            } else if !once && !crate::sql::partition_plan::note_partition_reads(&tables, storage) {
-                // The statement has noted what it reads, and is run again as a whole.
-                return run(self, plan);
+            } else if !once {
+                self.wait_for_moving_rows(&tables, storage)?;
+                if !crate::sql::partition_plan::note_partition_reads(&tables, storage) {
+                    // The statement has noted what it reads, and is run again as a whole.
+                    return run(self, plan);
+                }
             }
             let snapshot = storage.begin_autocommit_transaction()?;
             let _until_done = snapshot.read_only_its_snapshot();
@@ -1384,6 +1408,27 @@ impl<'a> Executor<'a> {
         }
         let _until_done = transaction.read_only_its_snapshot();
         self.run_in_parts(plan, storage, run)
+    }
+
+    /// Wait briefly (`<= 6ms`) off-worker while a background move holds `rows_moving`
+    /// on any partition table in `tables`, checking cancel/timeout before each step (RS-2(b)).
+    fn wait_for_moving_rows(&self, tables: &[String], storage: &StorageEngine) -> Result<()> {
+        if tables.is_empty() {
+            return Ok(());
+        }
+        let epochs = storage.layout_epochs();
+        for _ in 0..3 {
+            if tables.iter().all(|table| epochs.partition_moves(table).is_some()) {
+                return Ok(());
+            }
+            if let Some(ctx) = &self.timeout_ctx {
+                ctx.check_deadline()?;
+            } else {
+                TimeoutContext::check_abort()?;
+            }
+            crate::runtime_offload::off_worker(|| std::thread::sleep(std::time::Duration::from_millis(2)));
+        }
+        Ok(())
     }
 
     /// Run `plan`, which reads partitions of `tables`, over the newest rows. `None`: it has
@@ -1413,15 +1458,18 @@ impl<'a> Executor<'a> {
             let epochs = storage.layout_epochs();
             tables.iter().map(|table| epochs.partition_moves(table)).collect()
         };
-        let Some(before) = epochs() else {
-            return Ok(None);
-        };
-        let done = run(self, plan)?;
-        if epochs().is_some_and(|after| after == before) {
-            return Ok(Some(done));
-        }
-        if !statement_may_retry() {
-            return Err(layout_changed(table));
+        for _attempt in 0..3 {
+            self.wait_for_moving_rows(tables, storage)?;
+            let Some(before) = epochs() else {
+                return Ok(None);
+            };
+            let done = run(self, plan)?;
+            if epochs().is_some_and(|after| after == before) {
+                return Ok(Some(done));
+            }
+            if !statement_may_retry() {
+                return Err(layout_changed(table));
+            }
         }
         Ok(None)
     }

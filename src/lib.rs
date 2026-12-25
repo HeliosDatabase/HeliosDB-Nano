@@ -332,7 +332,8 @@ mod partition_exec;
 mod partition_keys_exec; // keys that the partitions of one table share
 mod partition_move_exec; // rows that leave a partition which a foreign key names
 mod partition_reference_exec; // PARTITION BY REFERENCE: rows go where their parent row is
-mod partition_vector_exec; // PARTITION BY VECTOR: training, splits, rows moving to their cluster
+mod partition_settle; // shared placement settling, sweeping, and upkeep scheduling
+mod partition_vector_exec; // PARTITION BY VECTOR: training, splits, routing
 mod routine_body; // one statement of a routine body, run for its interpreter
 mod sharded_lru;
 mod sql_prepared; // SQL PREPARE / EXECUTE as a client sees them, and pg_prepared_statements
@@ -2113,7 +2114,7 @@ pub struct EmbeddedDatabase {
     /// Statement-owned slots use `RaiiArtUndoSlot` for bounded cleanup.
     raii_art_undo: std::sync::Arc<dashmap::DashMap<u64, Vec<ArtUndoOp>>>,
     /// What the `PARTITION BY VECTOR` tables of this database still need done.
-    vector_upkeep: std::sync::Arc<partition_vector_exec::VectorUpkeep>,
+    placement_upkeep: std::sync::Arc<partition_settle::PlacementUpkeep>,
     /// Partitioned tables whose id counter is above the ids in their partitions, and how
     /// many partitions each had then.
     partition_counters: std::sync::Arc<dashmap::DashMap<String, usize>>,
@@ -9025,7 +9026,7 @@ impl EmbeddedDatabase {
             }
         }
         if self.storage.has_partitions() && !self.storage.is_branch_active() {
-            self.vector_rows_gone(&targets);
+            self.placement_rows_gone(&targets);
         }
         Ok(())
     }
@@ -13352,7 +13353,7 @@ impl EmbeddedDatabase {
             crate::ddl_txn::check_plan_allowed_in_transaction_block(&plan)?;
         }
         let plan_may_write = Self::plan_may_write(&plan);
-        self.vector_upkeep_before(&plan, Some(txn));
+        self.placement_upkeep_before(&plan, Some(txn));
         let _bound_locks = plan_may_write.then(|| txn.bind_table_locks());
         let _statement_locks = if plan_may_write {
             Some(self.statement_table_locks(&plan)?)
@@ -16079,7 +16080,7 @@ impl EmbeddedDatabase {
             session_art_undo: std::sync::Arc::new(dashmap::DashMap::new()),
             session_art_undo_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             raii_art_undo: std::sync::Arc::new(dashmap::DashMap::new()),
-            vector_upkeep: std::sync::Arc::default(),
+            placement_upkeep: std::sync::Arc::default(),
             partition_counters: std::sync::Arc::default(),
             open_raii_txns: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             session_txn_count,
@@ -16276,7 +16277,7 @@ impl EmbeddedDatabase {
             session_art_undo: std::sync::Arc::new(dashmap::DashMap::new()),
             session_art_undo_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             raii_art_undo: std::sync::Arc::new(dashmap::DashMap::new()),
-            vector_upkeep: std::sync::Arc::default(),
+            placement_upkeep: std::sync::Arc::default(),
             partition_counters: std::sync::Arc::default(),
             open_raii_txns: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             session_txn_count,
@@ -16627,7 +16628,7 @@ impl EmbeddedDatabase {
             session_art_undo: std::sync::Arc::new(dashmap::DashMap::new()),
             session_art_undo_count: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             raii_art_undo: std::sync::Arc::new(dashmap::DashMap::new()),
-            vector_upkeep: std::sync::Arc::default(),
+            placement_upkeep: std::sync::Arc::default(),
             partition_counters: std::sync::Arc::default(),
             open_raii_txns: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             session_txn_count,
@@ -28804,7 +28805,7 @@ impl EmbeddedDatabase {
             crate::ddl_txn::check_plan_allowed_in_transaction_block(plan)?;
         }
         let plan_may_write = Self::plan_may_write(plan);
-        self.vector_upkeep_before(plan, session_txn);
+        self.placement_upkeep_before(plan, session_txn);
         let _bound_locks = plan_may_write.then(|| self.bind_statement_transaction(session_txn));
         let _statement_locks = if plan_may_write {
             Some(self.statement_table_locks(plan)?)
@@ -41608,7 +41609,7 @@ impl EmbeddedDatabase {
             // trigger body re-enters on the SAME transaction, so its eager ART
             // ops must land in that transaction's slot.
             raii_art_undo: self.raii_art_undo.clone(),
-            vector_upkeep: std::sync::Arc::clone(&self.vector_upkeep),
+            placement_upkeep: std::sync::Arc::clone(&self.placement_upkeep),
             partition_counters: std::sync::Arc::clone(&self.partition_counters),
             open_raii_txns: std::sync::Arc::clone(&self.open_raii_txns),
             session_txn_count: self.session_txn_count.clone(),

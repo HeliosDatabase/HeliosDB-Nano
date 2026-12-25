@@ -1,116 +1,34 @@
 //! Keeping a `PARTITION BY VECTOR` table clustered: its clusters are created,
-//! trained and split here, and rows move to the cluster they belong to.
-//! `storage::partition_vector` says which one that is.
+//! trained and split here, while shared row settling, sweeping, and upkeep
+//! scheduling live in `partition_settle`.
 //!
 //! **New centroids move no row.** Training and splitting publish them in one
 //! catalog write that marks every cluster whose rows may now belong elsewhere
-//! *unsettled*. The rows follow, a few at a time ([`EmbeddedDatabase::vector_settle`]).
-//!
-//! **No background thread does it.** `ALTER TABLE … TRAIN VECTOR CENTROIDS` and
-//! `… SPLIT VECTOR PARTITION …` run to the end. Whatever else a table needs is
-//! done in slices of some milliseconds before an INSERT into it takes its first
-//! lock ([`EmbeddedDatabase::vector_upkeep_before`]): the statements that make a
-//! cluster grow pay for its split. A training that needs more time than one slice
-//! goes on where it was with the next INSERT.
-//!
-//! **No row is missed or lost on the way:**
-//!
-//! * A query reads the unsettled clusters whatever their distance.
-//! * A writer that has routed its rows locks their clusters (shared, until its
-//!   transaction ends) and looks at the centroids again. A cluster is searched
-//!   for misplaced rows only after it was locked exclusively once: from then on
-//!   every writer in it has routed by the new centroids, so one pass finds all.
-//! * A move holds both clusters exclusively, for one short transaction. An
-//!   UPDATE or DELETE that has read one of them holds it shared, so no row jumps
-//!   over the scan of a statement that changes rows. A SELECT locks nothing: it
-//!   is told that rows moved, and runs again
-//!   (`storage::layout_epochs::LayoutEpochs::rows_moving`).
+//! *unsettled*. The rows follow, a few at a time ([`EmbeddedDatabase::settle_placement`]).
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
-use parking_lot::Mutex;
-
-use crate::sql::logical_plan::{LogicalExpr, LogicalPlan};
+use crate::partition_settle::{LOCK_WAIT, Patience, PlacementBackend, PlacementSnapshot};
+use crate::sql::logical_plan::LogicalExpr;
 use crate::sql::partition::{self, VectorPartitionSpec};
 use crate::storage::partition_catalog::{self as catalog, Partition, PartitionedTable};
 use crate::storage::partition_vector::{self, Training, VectorCentroidTable};
 use crate::storage::table_locks::{ShortWait, MAIN_LEVEL};
-use crate::storage::{self, ddl_journal, layout_epochs};
-use crate::{sql, EmbeddedDatabase, Error, LockedRow, Result, Schema, Tuple, Value};
+use crate::storage::{self, ddl_journal};
+use crate::{sql, EmbeddedDatabase, Error, Result, Schema, Tuple, Value};
 
-/// How long the upkeep before one INSERT may take.
-const SLICE: Duration = Duration::from_millis(20);
 /// How long it may train new centroids: until that is done every search reads all rows.
 /// At most this part of the statement's timeout.
 const TRAINING_SLICE: Duration = Duration::from_millis(200);
 const PART_OF_TIMEOUT: u32 = 4;
-/// How long it waits for each lock, and how long it is left alone after it failed.
-const LOCK_WAIT: Duration = Duration::from_millis(20);
-const PAUSE_AFTER_FAILURE: Duration = Duration::from_millis(500);
-/// The most rows one transaction moves: their clusters are locked meanwhile.
-const MOST_ROWS_MOVED_AT_ONCE: usize = 64;
 /// With this many rows per cluster, centroids trained on fewer are trained again.
 const ROWS_PER_CLUSTER_TO_TRAIN: u64 = 40;
 /// A cluster with fewer rows is not split, whatever `auto_split_rows` says.
 const FEWEST_ROWS_TO_SPLIT: u64 = 4;
 /// The most clusters automatic splits make of one table.
 const MOST_CLUSTERS: usize = 4096;
-
-/// What the `PARTITION BY VECTOR` tables of one database still need done. Kept in
-/// memory only: what a restart forgets, the next INSERTs find out again.
-#[derive(Default)]
-pub struct VectorUpkeep {
-    /// Whether any table needs anything: all that an INSERT into another table reads.
-    any_due: AtomicBool,
-    tables: Mutex<HashMap<String, Upkeep>>,
-}
-
-/// What is known of one table.
-#[derive(Default)]
-struct Upkeep {
-    due: bool,
-    /// Not before this moment.
-    not_before: Option<Instant>,
-    /// How often in a row, or almost, others had not let go of its clusters in time.
-    failures: u32,
-    /// At most this many rows are in each cluster.
-    rows: HashMap<u32, u64>,
-    /// Clusters no two points separate, and the number of rows to try again at.
-    inseparable: HashMap<u32, u64>,
-    sweep: Option<Sweep>,
-    training: Option<TrainingRun>,
-    /// What moving one row took lately.
-    per_row: Option<Duration>,
-}
-
-/// Did a move fail for a reason that has nothing to do with the row: another transaction
-/// was in the way, or the statement was stopped?
-/// The time a command has, and its user: it moves rows for as long as it takes.
-struct Patience {
-    began: Instant,
-    limit: Option<Duration>,
-}
-
-impl Patience {
-    fn check(&self) -> Result<()> {
-        if crate::session_take_cancel_request() {
-            return Err(Error::query_cancelled("canceling statement due to user request"));
-        }
-        match self.limit {
-            Some(limit) if self.began.elapsed() >= limit => Err(Error::query_timeout(
-                "canceling statement due to statement timeout. The rows that have not moved follow with later INSERTs",
-            )),
-            _ => Ok(()),
-        }
-    }
-}
-
-fn goes_on_later(error: &Error) -> bool {
-    error.is_retryable() || matches!(error, Error::QueryTimeout(_) | Error::QueryCancelled(_))
-}
 
 /// A training that later INSERTs go on with.
 struct TrainingRun {
@@ -121,65 +39,11 @@ struct TrainingRun {
     of: Training<Vec<f32>>,
 }
 
-/// The search for misplaced rows, under one version of the centroids.
-struct Sweep {
-    version: u64,
-    /// The clusters it is through with.
-    clean: Vec<u32>,
-    /// Those that keep a row that would not move.
-    stuck: Vec<u32>,
-    /// The cluster it is in, and the key of the last row it looked at.
-    at: Option<(u32, Option<Vec<u8>>)>,
-}
-
-impl VectorUpkeep {
-    fn with<T>(&self, table: &str, act: impl FnOnce(&mut Upkeep) -> T) -> T {
-        let mut tables = self.tables.lock();
-        let out = act(tables.entry(table.to_string()).or_default());
-        self.any_due
-            .store(tables.values().any(|upkeep| upkeep.due), Ordering::Relaxed);
-        out
-    }
-
-    /// Is something due for `table`, and may it be done now? Then it is this
-    /// caller's to do.
-    fn take_due(&self, table: &str) -> bool {
-        if !self.tables.lock().get(table).is_some_and(|upkeep| upkeep.due) {
-            return false;
-        }
-        self.with(table, |upkeep| {
-            let now = upkeep.not_before.is_none_or(|moment| Instant::now() >= moment);
-            upkeep.due = !now;
-            now
-        })
-    }
-
-    /// The tables something is due for, if it may be done now.
-    fn due_tables(&self) -> Vec<String> {
-        let now = Instant::now();
-        let ready = |upkeep: &Upkeep| upkeep.due && upkeep.not_before.is_none_or(|moment| now >= moment);
-        let tables = self.tables.lock();
-        tables
-            .iter()
-            .filter(|(_, upkeep)| ready(upkeep))
-            .map(|(name, _)| name.clone())
-            .collect()
-    }
-
-    fn forget(&self, table: &str) {
-        self.with(table, |upkeep| *upkeep = Upkeep::default());
-        self.tables.lock().remove(table);
-    }
-}
-
-/// A row that is in another cluster than its vector belongs to.
-struct Misplaced {
-    row: Tuple,
-    key: Vec<u8>,
-}
+/// Strategy backend plugging `PARTITION BY VECTOR` into the shared placement engine.
+pub(crate) struct VectorPlacement;
 
 /// The vector-partitioned table `table` with what every step here needs of it.
-struct Clustered<'a> {
+pub(crate) struct Clustered<'a> {
     table: &'a PartitionedTable,
     spec: &'a VectorPartitionSpec,
     centroids: &'a VectorCentroidTable,
@@ -195,9 +59,82 @@ impl Clustered<'_> {
             _ => None,
         }
     }
+}
 
-    fn home(&self, row: &Tuple) -> Option<&Partition> {
-        self.table.partition_of_vector(self.vector(row))
+impl PlacementSnapshot for Clustered<'_> {
+    fn table(&self) -> &PartitionedTable {
+        self.table
+    }
+
+    fn version(&self) -> u64 {
+        self.centroids.version
+    }
+
+    fn unsettled(&self) -> &[u32] {
+        &self.centroids.unsettled
+    }
+
+    fn partition(&self, id: u32) -> Option<&Partition> {
+        self.table.cluster_partition(id)
+    }
+
+    fn home(&self, row: &Tuple) -> Result<Option<&Partition>> {
+        Ok(self.table.partition_of_vector(self.vector(row)))
+    }
+
+    fn partition_id(&self, partition: &Partition) -> Option<u32> {
+        match partition.bound {
+            partition::PartitionBound::VectorCluster { cluster_id } => Some(cluster_id),
+            _ => None,
+        }
+    }
+}
+
+impl PlacementBackend for VectorPlacement {
+    type Snapshot<'a> = Clustered<'a>;
+
+    fn kind_label(&self) -> &'static str {
+        "VECTOR"
+    }
+
+    fn load<'a>(&self, db: &EmbeddedDatabase, table: &'a PartitionedTable) -> Result<Option<Self::Snapshot<'a>>> {
+        db.vector_clustered(table)
+    }
+
+    fn table_version(&self, table: &PartitionedTable) -> Option<u64> {
+        table.centroids.as_ref().map(|centroids| centroids.version)
+    }
+
+    fn report_clean(
+        &self,
+        db: &EmbeddedDatabase,
+        parent: &str,
+        version: u64,
+        clean: &[u32],
+        settled_at: u64,
+    ) -> Result<bool> {
+        db.vector_publish(parent, |stored| {
+            let current = stored.version == version;
+            if current {
+                stored.unsettled.retain(|cluster| !clean.contains(cluster));
+                stored.settled_at = settled_at;
+            }
+            current
+        })
+    }
+
+    fn mark_restored_unsettled(&self, db: &EmbeddedDatabase, parent: &str, ids: &[u32]) -> Result<bool> {
+        db.vector_publish(parent, |centroids| {
+            let trained = centroids.is_trained();
+            if trained {
+                centroids.rows_arrived(ids);
+            }
+            trained
+        })
+    }
+
+    fn partition_ids(&self, table: &PartitionedTable) -> Vec<u32> {
+        table.cluster_ids()
     }
 }
 
@@ -257,7 +194,7 @@ impl EmbeddedDatabase {
             .map(|_| ())
         })?;
         catalog::forget(&self.storage);
-        self.vector_upkeep.forget(parent);
+        self.placement_upkeep.forget(parent);
         Ok(())
     }
 
@@ -284,23 +221,14 @@ impl EmbeddedDatabase {
     /// changed anything. The caller holds the table (any lock of it), so it is not
     /// dropped meanwhile. No statement counts the write as its own.
     fn vector_publish(&self, parent: &str, change: impl FnOnce(&mut VectorCentroidTable) -> bool) -> Result<bool> {
-        let written = {
-            let writes = self.storage.layout_epochs().centroid_writes(parent);
-            let _one_at_a_time = writes
-                .try_lock_for(self.storage.table_locks().timeout())
-                .ok_or_else(|| Error::table_lock_timeout(parent, "its centroids are being changed", Duration::ZERO))?;
+        self.publish_placement(parent, |ddl| {
             let mut centroids = catalog::vector_centroids(&self.storage, parent)?;
             if !change(&mut centroids) {
                 return Ok(false);
             }
-            layout_epochs::outside_statement(|| {
-                let mut ddl = storage::DdlBatch::new(&self.storage);
-                catalog::stage_vector_centroids(parent, Some(&centroids), &mut ddl)?;
-                ddl.commit()
-            })?
-        };
-        written.wait_replicated();
-        Ok(true)
+            catalog::stage_vector_centroids(parent, Some(&centroids), ddl)?;
+            Ok(true)
+        })
     }
 
     // -----------------------------------------------------------------
@@ -352,185 +280,120 @@ impl EmbeddedDatabase {
         if self.vector_train_on_insert(table, &vectors.iter().flatten().copied().collect::<Vec<_>>())? {
             reload(table)?;
         }
-        let locks = self.storage.table_locks().statement_scope();
-        loop {
-            let mut positions: HashMap<&str, usize> = HashMap::new();
-            for (position, partition) in table.partitions.iter().enumerate() {
-                positions.insert(&partition.name, position);
-            }
-            let mut targets = Vec::with_capacity(vectors.len());
-            for vector in &vectors {
-                let target = table
-                    .partition_of_vector(*vector)
-                    .and_then(|partition| positions.get(partition.name.as_str()))
-                    .ok_or_else(|| partition::wrong_object(format!("\"{}\" has no vector cluster", table.name)))?;
-                targets.push(*target);
-            }
-            if self.storage.is_branch_active() {
-                return Ok(targets);
-            }
-            // By name, as whoever locks several of them exclusively does.
-            let mut distinct: Vec<&str> = targets
-                .iter()
-                .filter_map(|at| table.partitions.get(*at))
-                .map(|partition| partition.name.as_str())
-                .collect();
-            distinct.sort_unstable();
-            distinct.dedup();
-            for partition in distinct {
-                locks.lock_shared(MAIN_LEVEL, partition)?;
-            }
-            let routed_by = table.centroids.as_ref().map(|centroids| centroids.version);
-            reload(table)?;
-            if routed_by == table.centroids.as_ref().map(|centroids| centroids.version) {
-                return Ok(targets);
-            }
-        }
+        self.route_and_lock(
+            table,
+            |table, positions| {
+                let mut targets = Vec::with_capacity(vectors.len());
+                for vector in &vectors {
+                    let target = table
+                        .partition_of_vector(*vector)
+                        .and_then(|partition| positions.get(partition.name.as_str()))
+                        .ok_or_else(|| partition::wrong_object(format!("\"{}\" has no vector cluster", table.name)))?;
+                    targets.push(*target);
+                }
+                Ok(targets)
+            },
+            |table| table.centroids.as_ref().map(|centroids| centroids.version),
+            reload,
+        )
     }
 
     // -----------------------------------------------------------------
-    // Before and after an INSERT
+    // Upkeep steps
     // -----------------------------------------------------------------
-
-    /// `plan` is about to run in `txn` and has locked nothing yet: if it is an INSERT
-    /// into a table that needs upkeep, do a slice of it. One atomic load otherwise.
-    #[inline]
-    pub(crate) fn vector_upkeep_before(&self, plan: &LogicalPlan, txn: Option<&storage::Transaction>) {
-        if self.vector_upkeep.any_due.load(Ordering::Relaxed) {
-            self.vector_upkeep_slice(plan, txn);
-        }
-    }
-
-    #[cold]
-    fn vector_upkeep_slice(&self, plan: &LogicalPlan, txn: Option<&storage::Transaction>) {
-        let (LogicalPlan::Insert { table_name, .. } | LogicalPlan::InsertSelect { table_name, .. }) = plan else {
-            return;
-        };
-        // Upkeep commits on its own. The transaction it runs in front of must hold no
-        // lock it would wait for, and no snapshot that a moved row would conflict with.
-        let unburdened = |txn: &storage::Transaction| !txn.has_any_writes() && !txn.validates_writes();
-        let free = match txn {
-            Some(txn) => unburdened(txn),
-            None if self.global_txn_visible() => {
-                let open = self.lock_owned_global_txn();
-                open.as_ref().and_then(|txn| txn.as_ref()).is_some_and(unburdened)
-            }
-            None => true,
-        };
-        if !free || self.storage.is_branch_active() || ddl_journal::current_non_empty().is_some() {
-            return;
-        }
-        let own_locks = self.storage.table_locks().separate_owner();
-        let mut due_tables = self.vector_upkeep.due_tables();
-        due_tables.retain(|due| {
-            // It was dropped or has another name now.
-            let gone = matches!(catalog::partitioned_table(&self.storage, due), Ok(None));
-            if gone {
-                self.vector_upkeep.forget(due);
-            }
-            !gone
-        });
-        let due = due_tables
-            .into_iter()
-            .find(|due| due == table_name || catalog::top_of(&self.storage, due).is_ok_and(|top| top == *table_name));
-        let Some(table_name) = &due else {
-            return;
-        };
-        if own_locks.outer_holds(MAIN_LEVEL, table_name) || !self.vector_upkeep.take_due(table_name) {
-            return;
-        }
-        let _commits_itself = ddl_journal::unbound();
-        // Where writers never pause, it waits longer for them, but more rarely.
-        let failures = self.vector_upkeep.with(table_name, |upkeep| upkeep.failures);
-        let _soon_or_not_now = ShortWait::at_most(LOCK_WAIT * (1 << failures.min(4)));
-        let outcome = layout_epochs::outside_statement(|| self.vector_upkeep_step(table_name, Instant::now() + SLICE));
-        match outcome {
-            Ok(more) => self.vector_upkeep.with(table_name, |upkeep| {
-                upkeep.not_before = None;
-                upkeep.failures = failures.saturating_sub(1);
-                upkeep.due |= more;
-            }),
-            Err(e) => {
-                tracing::debug!(table = %table_name, error = %e, "vector cluster upkeep put off");
-                self.vector_upkeep.with(table_name, |upkeep| {
-                    upkeep.not_before = Some(Instant::now() + PAUSE_AFTER_FAILURE * (1 << failures.min(3)));
-                    upkeep.failures = failures.saturating_add(1);
-                    upkeep.due = true;
-                });
-            }
-        }
-    }
-
-    /// `tables` were emptied: forget what was found out about their rows.
-    pub(crate) fn vector_rows_gone(&self, tables: &[String]) {
-        if self.vector_upkeep.tables.lock().is_empty() {
-            return;
-        }
-        for table in tables {
-            self.vector_upkeep.forget(table);
-            // A cluster may have been emptied by its own name.
-            if let Ok(Some(parent)) = catalog::parent_of(&self.storage, table) {
-                self.vector_upkeep.forget(&parent);
-            }
-        }
-    }
 
     /// The next thing `parent` needs. `true`: there is more to do.
-    fn vector_upkeep_step(&self, parent: &str, until: Instant) -> Result<bool> {
-        let locks = self.storage.table_locks().statement_scope();
-        locks.lock_shared(MAIN_LEVEL, parent)?;
-        let Some(table) = catalog::partitioned_table(&self.storage, parent)? else {
-            self.vector_upkeep.forget(parent);
-            return Ok(false);
-        };
-        let Some(clustered) = self.vector_clustered(&table)? else {
-            return Ok(false);
+    pub(crate) fn vector_upkeep_step(&self, parent: &str, until: Instant) -> Result<bool> {
+        let has_unsettled = {
+            let locks = self.storage.table_locks().statement_scope();
+            locks.lock_shared(MAIN_LEVEL, parent)?;
+            let Some(table) = catalog::partitioned_table(&self.storage, parent)? else {
+                self.placement_upkeep.forget(parent);
+                return Ok(false);
+            };
+            let Some(clustered) = self.vector_clustered(&table)? else {
+                return Ok(false);
+            };
+            !clustered.centroids.unsettled.is_empty()
         };
         // Rows go where they belong before that changes again.
-        if !clustered.centroids.unsettled.is_empty() {
-            let (_, done) = self.vector_settle(parent, Some(until))?;
+        if has_unsettled {
+            let (_, done) = self.settle_placement(&VectorPlacement, parent, Some(until), None)?;
             // A row that cannot move leaves its cluster unsettled; the others go on growing.
-            let only_stuck = done
-                && self.vector_upkeep.with(parent, |upkeep| {
-                    let stuck = upkeep.sweep.as_ref().map_or(&[][..], |sweep| sweep.stuck.as_slice());
-                    !stuck.is_empty()
-                        && clustered
-                            .centroids
-                            .unsettled
-                            .iter()
-                            .all(|cluster| stuck.contains(cluster))
-                });
+            let only_stuck = done && {
+                let locks = self.storage.table_locks().statement_scope();
+                locks.lock_shared(MAIN_LEVEL, parent)?;
+                let Some(table) = catalog::partitioned_table(&self.storage, parent)? else {
+                    self.placement_upkeep.forget(parent);
+                    return Ok(false);
+                };
+                let Some(clustered) = self.vector_clustered(&table)? else {
+                    return Ok(false);
+                };
+                self.placement_upkeep.with(parent, |upkeep| {
+                    let stuck = upkeep
+                        .sweep
+                        .as_ref()
+                        .filter(|sweep| sweep.version == clustered.centroids.version);
+                    stuck.is_some_and(|sweep| {
+                        !sweep.stuck.is_empty()
+                            && clustered
+                                .centroids
+                                .unsettled
+                                .iter()
+                                .all(|cluster| sweep.stuck.contains_key(cluster))
+                    })
+                })
+            };
             if !only_stuck {
                 return Ok(!done);
             }
         }
-        let clusters = clustered.table.partitions.len() as u64;
-        let enough = clusters.saturating_mul(ROWS_PER_CLUSTER_TO_TRAIN);
-        if clustered.centroids.trained_on < enough {
-            let version = clustered.centroids.version;
-            let begun = self
-                .vector_upkeep
-                .with(parent, |upkeep| upkeep.training.take())
-                .filter(|run| run.version == version);
-            let run = match begun {
-                Some(run) => Some(run),
-                None => {
-                    let rows = self.vector_rows(&table)?;
-                    match rows.values().sum::<u64>() >= enough {
-                        true => Some(self.vector_begin_training(&clustered, rows, None)?),
-                        false => None,
-                    }
-                }
+        let next_split = {
+            let locks = self.storage.table_locks().statement_scope();
+            locks.lock_shared(MAIN_LEVEL, parent)?;
+            let Some(table) = catalog::partitioned_table(&self.storage, parent)? else {
+                self.placement_upkeep.forget(parent);
+                return Ok(false);
             };
-            if let Some(run) = run {
-                return self.vector_train_on(&clustered, run, enough);
+            let Some(clustered) = self.vector_clustered(&table)? else {
+                return Ok(false);
+            };
+            let clusters = clustered.table.partitions.len() as u64;
+            let enough = clusters.saturating_mul(ROWS_PER_CLUSTER_TO_TRAIN);
+            if clustered.centroids.trained_on < enough {
+                let version = clustered.centroids.version;
+                let begun = self
+                    .placement_upkeep
+                    .with(parent, |upkeep| {
+                        upkeep
+                            .training
+                            .take()
+                            .and_then(|run| run.downcast::<TrainingRun>().ok())
+                            .map(|run| *run)
+                    })
+                    .filter(|run| run.version == version);
+                let run = match begun {
+                    Some(run) => Some(run),
+                    None => {
+                        let rows = self.vector_rows(&table)?;
+                        match rows.values().sum::<u64>() >= enough {
+                            true => Some(self.vector_begin_training(&clustered, rows)?),
+                            false => None,
+                        }
+                    }
+                };
+                if let Some(run) = run {
+                    return self.vector_train_on(&clustered, run, enough);
+                }
+            } else {
+                // Somebody else was faster.
+                self.placement_upkeep.with(parent, |upkeep| upkeep.training = None);
             }
-        } else {
-            // Somebody else was faster.
-            self.vector_upkeep.with(parent, |upkeep| upkeep.training = None);
-        }
-        match self.vector_cluster_to_split(&clustered)? {
-            Some(cluster) => self.vector_split(&clustered, cluster).map(|_| true),
+            self.vector_cluster_to_split(&clustered)?
+        };
+        match next_split {
+            Some(cluster) => self.vector_split(parent, cluster, None).map(|_| true),
             None => Ok(false),
         }
     }
@@ -540,12 +403,7 @@ impl EmbeddedDatabase {
         let (Some(spec), Some(centroids)) = (&table.vector_spec, &table.centroids) else {
             return;
         };
-        let known = self
-            .vector_upkeep
-            .tables
-            .lock()
-            .get(&table.name)
-            .is_some_and(|u| !u.rows.is_empty());
+        let known = self.placement_upkeep.has_rows(&table.name);
         let at_most = if known {
             HashMap::new()
         } else {
@@ -553,7 +411,7 @@ impl EmbeddedDatabase {
         };
         let clusters = table.partitions.len();
         let enough = (clusters as u64).saturating_mul(ROWS_PER_CLUSTER_TO_TRAIN);
-        self.vector_upkeep.with(&table.name, |upkeep| {
+        self.placement_upkeep.with(&table.name, |upkeep| {
             if upkeep.rows.is_empty() {
                 // Counted after the rows were stored, so with them.
                 upkeep.rows = at_most;
@@ -574,7 +432,8 @@ impl EmbeddedDatabase {
                 && clusters < MOST_CLUSTERS
                 && added.iter().any(|(cluster, _)| too_large(*cluster));
             let train = centroids.trained_on < enough && upkeep.rows.values().sum::<u64>() >= enough;
-            upkeep.due |= split || train || !centroids.unsettled.is_empty();
+            let settle = upkeep.has_workable_unsettled(centroids.version, &centroids.unsettled);
+            upkeep.due |= split || train || settle;
         });
     }
 
@@ -597,7 +456,7 @@ impl EmbeddedDatabase {
                 rows.insert(cluster, self.storage.count_table_rows(&partition.name)? as u64);
             }
         }
-        self.vector_upkeep
+        self.placement_upkeep
             .with(&table.name, |upkeep| upkeep.rows.clone_from(&rows));
         Ok(rows)
     }
@@ -612,7 +471,7 @@ impl EmbeddedDatabase {
         }
         let limit = limit.max(FEWEST_ROWS_TO_SPLIT);
         for cluster in clustered.table.cluster_ids() {
-            let (at_most, limit) = self.vector_upkeep.with(&clustered.table.name, |upkeep| {
+            let (at_most, limit) = self.placement_upkeep.with(&clustered.table.name, |upkeep| {
                 (
                     upkeep.rows.get(&cluster).copied().unwrap_or(0),
                     limit.max(upkeep.inseparable.get(&cluster).copied().unwrap_or(0)),
@@ -622,7 +481,7 @@ impl EmbeddedDatabase {
                 continue;
             };
             let rows = self.storage.count_table_rows(&partition.name)? as u64;
-            self.vector_upkeep
+            self.placement_upkeep
                 .with(&clustered.table.name, |upkeep| upkeep.rows.insert(cluster, rows));
             if rows > limit {
                 return Ok(Some(cluster));
@@ -711,19 +570,75 @@ impl EmbeddedDatabase {
         Ok(())
     }
 
-    /// Train the centroids on the `rows` each cluster holds. `false`: there is no vector.
-    fn vector_train(&self, clustered: &Clustered<'_>, rows: HashMap<u32, u64>) -> Result<bool> {
-        let patience = self.vector_patience();
-        let mut run = self.vector_begin_training(clustered, rows, Some(&patience))?;
+    /// Train the centroids of `parent` on the rows each cluster holds (RS-4 per-step locking).
+    /// `false`: there is no vector.
+    #[allow(clippy::option_option)]
+    fn vector_train(&self, parent: &str, expected_incarnation: Option<Option<u64>>) -> Result<bool> {
+        let patience = Patience::new(self);
+        let (rows, version, metric, clusters, dim) = {
+            let (_step_lock, table) = self.verify_table_step(parent, expected_incarnation)?;
+            let Some(clustered) = self.vector_clustered(&table)? else {
+                return Err(partition::wrong_object(format!(
+                    "\"{}\" is not partitioned by VECTOR",
+                    parent.rsplit('.').next().unwrap_or(parent)
+                )));
+            };
+            let dim = clustered
+                .schema
+                .columns
+                .get(clustered.column)
+                .map_or(0, |c| match c.data_type {
+                    crate::DataType::Vector(dim) => dim,
+                    _ => 0,
+                });
+            (
+                self.vector_rows(&table)?,
+                clustered.centroids.version,
+                clustered.spec.metric,
+                clustered.table.cluster_ids().len(),
+                dim,
+            )
+        };
+        let total: u64 = rows.values().sum();
+        let mut non_empty = rows;
+        non_empty.retain(|_, count| *count > 0);
+        let wanted = partition_vector::training_sample_size(clusters, dim) as u64;
+        let mut sample = Vec::new();
+        for (cluster, count) in &non_empty {
+            patience.check()?;
+            let (_step_lock, table) = self.verify_table_step(parent, expected_incarnation)?;
+            let Some(clustered) = self.vector_clustered(&table)? else {
+                return Err(partition::wrong_object(format!(
+                    "\"{}\" is not partitioned by VECTOR",
+                    parent.rsplit('.').next().unwrap_or(parent)
+                )));
+            };
+            if let Some(partition) = clustered.table.cluster_partition(*cluster) {
+                let share = (wanted.saturating_mul(*count) / total.max(1)).max(1);
+                self.vector_sample(&clustered, partition, *count, share, &mut sample)?;
+            }
+        }
+        let mut run = TrainingRun {
+            version,
+            rows: total.max(sample.len() as u64),
+            of: Training::new(sample, clusters, metric),
+        };
         let mut stopped = None;
         run.of.go_on(&mut || {
             stopped = patience.check().err();
             stopped.is_some()
         });
-        match stopped {
-            Some(error) => Err(error),
-            None => self.vector_end_training(clustered, &run),
+        if let Some(error) = stopped {
+            return Err(error);
         }
+        let (_step_lock, table) = self.verify_table_step(parent, expected_incarnation)?;
+        let Some(clustered) = self.vector_clustered(&table)? else {
+            return Err(partition::wrong_object(format!(
+                "\"{}\" is not partitioned by VECTOR",
+                parent.rsplit('.').next().unwrap_or(parent)
+            )));
+        };
+        self.vector_end_training(&clustered, &run)
     }
 
     /// Go on with `run` for a slice of the time of the INSERT this is done in front of. It is
@@ -757,17 +672,12 @@ impl EmbeddedDatabase {
     }
 
     fn vector_keep_training(&self, clustered: &Clustered<'_>, run: TrainingRun) {
-        self.vector_upkeep
-            .with(&clustered.table.name, |upkeep| upkeep.training = Some(run));
+        self.placement_upkeep
+            .with(&clustered.table.name, |upkeep| upkeep.training = Some(Box::new(run)));
     }
 
     /// Read what the centroids are trained on: vectors from the `rows` each cluster holds.
-    fn vector_begin_training(
-        &self,
-        clustered: &Clustered<'_>,
-        mut rows: HashMap<u32, u64>,
-        patience: Option<&Patience>,
-    ) -> Result<TrainingRun> {
+    fn vector_begin_training(&self, clustered: &Clustered<'_>, mut rows: HashMap<u32, u64>) -> Result<TrainingRun> {
         let clusters = clustered.table.cluster_ids().len();
         let total: u64 = rows.values().sum();
         rows.retain(|_, rows| *rows > 0);
@@ -782,9 +692,6 @@ impl EmbeddedDatabase {
         let wanted = partition_vector::training_sample_size(clusters, dim) as u64;
         let mut sample = Vec::new();
         for (cluster, rows) in &rows {
-            if let Some(patience) = patience {
-                patience.check()?;
-            }
             if let Some(partition) = clustered.table.cluster_partition(*cluster) {
                 let share = (wanted.saturating_mul(*rows) / total.max(1)).max(1);
                 self.vector_sample(clustered, partition, *rows, share, &mut sample)?;
@@ -809,13 +716,6 @@ impl EmbeddedDatabase {
         })
     }
 
-    fn vector_patience(&self) -> Patience {
-        Patience {
-            began: Instant::now(),
-            limit: self.effective_statement_timeout_ms().map(Duration::from_millis),
-        }
-    }
-
     /// Up to about `share` vectors of `partition`, which has `rows` rows, from all over it.
     fn vector_sample(
         &self,
@@ -832,24 +732,39 @@ impl EmbeddedDatabase {
             })
     }
 
-    /// Split `cluster` in two by its own rows: it keeps its partition, and a new one
-    /// is added for the other half. The rows follow later. `None`: no two points
-    /// separate them.
-    fn vector_split(&self, clustered: &Clustered<'_>, cluster: u32) -> Result<Option<String>> {
-        let parent = clustered.table.name.as_str();
-        let Some(partition) = clustered.table.cluster_partition(cluster) else {
-            return Err(partition::wrong_object(format!(
-                "\"{parent}\" has no cluster {cluster}"
-            )));
+    /// Split `cluster` of `parent` in two by its own rows: it keeps its partition, and a
+    /// new one is added for the other half. The rows follow later. `None`: no two points
+    /// separate them (RS-4 per-step locking).
+    #[allow(clippy::option_option)]
+    fn vector_split(
+        &self,
+        parent: &str,
+        cluster: u32,
+        expected_incarnation: Option<Option<u64>>,
+    ) -> Result<Option<String>> {
+        let (version, metric, rows, sample) = {
+            let (_step_lock, table) = self.verify_table_step(parent, expected_incarnation)?;
+            let Some(clustered) = self.vector_clustered(&table)? else {
+                return Err(partition::wrong_object(format!(
+                    "\"{}\" is not partitioned by VECTOR",
+                    parent.rsplit('.').next().unwrap_or(parent)
+                )));
+            };
+            let Some(partition) = clustered.table.cluster_partition(cluster) else {
+                return Err(partition::wrong_object(format!(
+                    "\"{parent}\" has no cluster {cluster}"
+                )));
+            };
+            let rows = self.storage.count_table_rows(&partition.name)? as u64;
+            let dim = clustered.centroids.dim();
+            let wanted = partition_vector::training_sample_size(2, dim) as u64;
+            let mut sample = Vec::new();
+            self.vector_sample(&clustered, partition, rows, wanted, &mut sample)?;
+            (clustered.centroids.version, clustered.spec.metric, rows, sample)
         };
-        let rows = self.storage.count_table_rows(&partition.name)? as u64;
-        let dim = clustered.centroids.dim();
-        let wanted = partition_vector::training_sample_size(2, dim) as u64;
-        let mut sample = Vec::new();
-        self.vector_sample(clustered, partition, rows, wanted, &mut sample)?;
         let vectors: Vec<&[f32]> = sample.iter().map(Vec::as_slice).collect();
-        let Some((kept, added)) = partition_vector::train_split(&vectors, clustered.spec.metric) else {
-            self.vector_upkeep.with(parent, |upkeep| {
+        let Some((kept, added)) = partition_vector::train_split(&vectors, metric) else {
+            self.placement_upkeep.with(parent, |upkeep| {
                 upkeep.inseparable.insert(cluster, rows.saturating_mul(2));
             });
             return Ok(None);
@@ -859,10 +774,18 @@ impl EmbeddedDatabase {
             .storage
             .lock_tables_exclusive(MAIN_LEVEL, &[parent], "splitting a vector cluster")?;
         let name = ddl_journal::run_atomic_ddl(&self.storage, || {
+            if let Some(expected) = expected_incarnation {
+                if self.storage.catalog().main_table_incarnation(parent)? != expected {
+                    return Err(partition::wrong_object(format!(
+                        "table \"{}\" was dropped or replaced",
+                        parent.rsplit('.').next().unwrap_or(parent)
+                    )));
+                }
+            }
             let id = catalog::vector_centroids(&self.storage, parent)?.next_cluster_id;
             let name = self.vector_create_cluster(parent, id, None)?;
             let split = self.vector_publish(parent, |stored| {
-                stored.version == clustered.centroids.version && stored.split(cluster, kept, id, added)
+                stored.version == version && stored.split(cluster, kept.clone(), id, added.clone())
             })?;
             if !split {
                 return Err(Error::concurrent_update(parent));
@@ -871,298 +794,6 @@ impl EmbeddedDatabase {
         })?;
         catalog::forget(&self.storage);
         Ok(Some(name))
-    }
-
-    // -----------------------------------------------------------------
-    // Rows follow
-    // -----------------------------------------------------------------
-
-    /// Move the rows of `parent`'s unsettled clusters to where they belong, until
-    /// that moment if there is one. How many moved, and whether that is all.
-    fn vector_settle(&self, parent: &str, until: Option<Instant>) -> Result<(u64, bool)> {
-        let mut moved = 0_u64;
-        let patience = self.vector_patience();
-        loop {
-            if until.is_none() {
-                patience.check()?;
-            }
-            let Some(table) = catalog::partitioned_table(&self.storage, parent)? else {
-                return Ok((moved, true));
-            };
-            let Some(clustered) = self.vector_clustered(&table)? else {
-                return Ok((moved, true));
-            };
-            let version = clustered.centroids.version;
-            let mut sweep = self
-                .vector_upkeep
-                .with(parent, |upkeep| upkeep.sweep.take())
-                .filter(|sweep| sweep.version == version)
-                .unwrap_or(Sweep {
-                    version,
-                    clean: Vec::new(),
-                    stuck: Vec::new(),
-                    at: None,
-                });
-            let unsettled = &clustered.centroids.unsettled;
-            let next = unsettled
-                .iter()
-                .copied()
-                .find(|cluster| !sweep.clean.contains(cluster) && !sweep.stuck.contains(cluster));
-            let outcome = match next {
-                Some(cluster) => self.vector_sweep_on(&clustered, cluster, &mut sweep, until),
-                None => Ok(0),
-            };
-            // Each write of the list rewrites all centroids, so not after every cluster.
-            let through = next.is_none();
-            let report = !sweep.clean.is_empty() && (through || sweep.clean.len() * 8 >= unsettled.len());
-            if report && outcome.is_ok() {
-                self.vector_publish(parent, |stored| {
-                    let current = stored.version == version;
-                    if current {
-                        stored.unsettled.retain(|cluster| !sweep.clean.contains(cluster));
-                        stored.settled_at = self.storage.next_timestamp();
-                    }
-                    current
-                })?;
-                sweep.clean.clear();
-            }
-            self.vector_upkeep.with(parent, |upkeep| upkeep.sweep = Some(sweep));
-            moved = moved.saturating_add(outcome?);
-            if through {
-                return Ok((moved, true));
-            }
-            if until.is_some_and(|moment| Instant::now() >= moment) {
-                return Ok((moved, false));
-            }
-        }
-    }
-
-    /// The rows of `table`, if it is clustered, come from a dump whose centroids can be a
-    /// little newer than they are: see that each is in its cluster.
-    pub(crate) fn vector_settle_restored(&self, table: &str) -> Result<()> {
-        let clusters = match catalog::partitioned_table(&self.storage, table)? {
-            Some(table) if table.vector_spec.is_some() => table.cluster_ids(),
-            _ => return Ok(()),
-        };
-        self.vector_publish(table, |centroids| {
-            let trained = centroids.is_trained();
-            if trained {
-                centroids.rows_arrived(&clusters);
-            }
-            trained
-        })?;
-        if let Err(e) = self.vector_settle(table, None) {
-            if matches!(e, Error::QueryTimeout(_) | Error::QueryCancelled(_)) {
-                return Err(e);
-            }
-            // Queries read every cluster until a later INSERT has finished it.
-            tracing::warn!(table = %table, error = %e, "the rows of a restored table were not settled in its clusters");
-        }
-        Ok(())
-    }
-
-    /// Search on in `cluster` for rows of other clusters and move what is found first.
-    fn vector_sweep_on(
-        &self,
-        clustered: &Clustered<'_>,
-        cluster: u32,
-        sweep: &mut Sweep,
-        until: Option<Instant>,
-    ) -> Result<u64> {
-        let Some(partition) = clustered.table.cluster_partition(cluster) else {
-            sweep.clean.push(cluster);
-            return Ok(0);
-        };
-        if sweep.at.as_ref().is_none_or(|(at, _)| *at != cluster) {
-            // Every writer that routed by older centroids is done once this is granted.
-            drop(self.storage.lock_tables_exclusive(
-                MAIN_LEVEL,
-                &[&partition.name],
-                "starting to settle a vector cluster",
-            )?);
-            sweep.at = Some((cluster, None));
-        }
-        // Not all of the slice may go by waiting for that.
-        let until = until.map(|moment| moment.max(Instant::now() + SLICE / 4));
-        let after = sweep.at.take().and_then(|(_, key)| key);
-        let per_row = self
-            .vector_upkeep
-            .with(&clustered.table.name, |upkeep| upkeep.per_row)
-            .filter(|_| until.is_some());
-        let most = per_row.map_or(MOST_ROWS_MOVED_AT_ONCE, |per_row| {
-            let fit = SLICE.as_nanos() / per_row.as_nanos().max(1);
-            usize::try_from(fit).unwrap_or(1).clamp(1, MOST_ROWS_MOVED_AT_ONCE)
-        });
-
-        let epoch = self.storage.row_locks().table_epoch(&partition.name);
-        let schema = self.storage.catalog().get_table_schema(&partition.name)?;
-        let mut last = after.clone();
-        let mut found: Vec<Misplaced> = Vec::new();
-        let mut stopped = false;
-        self.storage.visit_rows(
-            &partition.name,
-            &schema,
-            after.as_deref(),
-            after.is_some(),
-            &mut |key, row| {
-                last = Some(key.to_vec());
-                if clustered.home(&row).is_some_and(|home| home.name != partition.name) {
-                    found.push(Misplaced { row, key: key.to_vec() });
-                }
-                stopped = found.len() >= most || until.is_some_and(|moment| Instant::now() >= moment);
-                Ok(!stopped)
-            },
-        )?;
-
-        let started = Instant::now();
-        let mut moved = 0_u64;
-        if !found.is_empty() {
-            let count = found.len();
-            let mut left_behind = false;
-            match self.vector_move(clustered, partition, &schema, epoch, &found) {
-                Ok(done) => moved = done,
-                Err(e) if goes_on_later(&e) => {
-                    // Try the same rows again.
-                    sweep.at = Some((cluster, after));
-                    return Err(e);
-                }
-                // One row that cannot move must not keep the others.
-                Err(_) => {
-                    for one in found.chunks(1) {
-                        match self.vector_move(clustered, partition, &schema, epoch, one) {
-                            Ok(done) => moved = moved.saturating_add(done),
-                            Err(e) if goes_on_later(&e) => {
-                                sweep.at = Some((cluster, after));
-                                return Err(e);
-                            }
-                            Err(e) => {
-                                left_behind = true;
-                                tracing::warn!(
-                                    table = %clustered.table.name,
-                                    partition = %partition.name,
-                                    row = %String::from_utf8_lossy(&one.first().map(|m| m.key.clone()).unwrap_or_default()),
-                                    error = %e,
-                                    "a row cannot be moved to its vector cluster; queries keep reading this cluster"
-                                );
-                            }
-                        }
-                    }
-                }
-            }
-            if left_behind {
-                sweep.stuck.push(cluster);
-                return Ok(moved);
-            }
-            let took = started.elapsed() / u32::try_from(count).unwrap_or(u32::MAX);
-            self.vector_upkeep
-                .with(&clustered.table.name, |upkeep| upkeep.per_row = Some(took));
-        }
-        if stopped {
-            sweep.at = Some((cluster, last));
-        } else {
-            sweep.clean.push(cluster);
-        }
-        Ok(moved)
-    }
-
-    /// Move `rows`, read from `from` after `epoch`, to where they belong.
-    ///
-    /// This holds locks while it waits for others, and so do transactions, in whatever
-    /// order their statements came: it never waits long, but lets go and begins again.
-    fn vector_move(
-        &self,
-        clustered: &Clustered<'_>,
-        from: &Partition,
-        schema: &Schema,
-        epoch: u64,
-        rows: &[Misplaced],
-    ) -> Result<u64> {
-        if ShortWait::in_force() {
-            return self.vector_move_now(clustered, from, schema, epoch, rows);
-        }
-        let give_up = Instant::now() + self.storage.table_locks().timeout();
-        let mut pause = Duration::from_millis(5);
-        loop {
-            let outcome = {
-                let _not_long = ShortWait::at_most(LOCK_WAIT * 5);
-                self.vector_move_now(clustered, from, schema, epoch, rows)
-            };
-            match outcome {
-                Err(e) if e.is_retryable() && Instant::now() < give_up => {
-                    std::thread::sleep(pause);
-                    pause = (pause * 2).min(LOCK_WAIT * 5);
-                }
-                outcome => return outcome,
-            }
-        }
-    }
-
-    fn vector_move_now(
-        &self,
-        clustered: &Clustered<'_>,
-        from: &Partition,
-        schema: &Schema,
-        epoch: u64,
-        rows: &[Misplaced],
-    ) -> Result<u64> {
-        let mut targets: HashMap<&str, Schema> = HashMap::new();
-        for misplaced in rows {
-            if let Some(home) = clustered.home(&misplaced.row) {
-                if !targets.contains_key(home.name.as_str()) {
-                    targets.insert(&home.name, self.storage.catalog().get_table_schema(&home.name)?);
-                }
-            }
-        }
-        let root = catalog::top_of(&self.storage, &clustered.table.name)?;
-        let mut names: Vec<&str> = targets.keys().copied().collect();
-        names.push(&from.name);
-        let _locked = self
-            .storage
-            .lock_tables_exclusive(MAIN_LEVEL, &names, "moving rows to their vector cluster")?;
-        // With other centroids the rows may belong elsewhere: a new search finds them.
-        let now = catalog::partitioned_table(&self.storage, &clustered.table.name)?;
-        let version = now.and_then(|table| table.centroids.as_ref().map(|centroids| centroids.version));
-        if version != Some(clustered.centroids.version) {
-            return Ok(0);
-        }
-        let _readers_told = self.storage.layout_epochs().rows_moving(&root);
-        let shared_keys = self.partition_shared_keys(clustered.table)?;
-        let mut counts: HashMap<u32, u64> = HashMap::new();
-        let moved = self.in_own_transaction(true, |txn| {
-            let mut moved = 0_u64;
-            for misplaced in rows {
-                let row = match self.lock_row_for_change(txn, &from.name, schema, misplaced.row.clone(), epoch)? {
-                    LockedRow::Same(row) | LockedRow::Moved(row) => row,
-                    LockedRow::Gone => continue,
-                };
-                // It may have been given another vector since.
-                let Some(home) = clustered.home(&row).filter(|home| home.name != from.name) else {
-                    continue;
-                };
-                let Some(target) = targets.get(home.name.as_str()) else {
-                    continue;
-                };
-                shared_keys.hold(txn, schema, &row)?;
-                self.relocate_row(txn, None, (&from.name, schema), (&home.name, target), &row)?;
-                if let partition::PartitionBound::VectorCluster { cluster_id } = home.bound {
-                    *counts.entry(cluster_id).or_default() += 1;
-                }
-                moved = moved.saturating_add(1);
-            }
-            Ok(moved)
-        })?;
-        self.vector_upkeep.with(&clustered.table.name, |upkeep| {
-            if let partition::PartitionBound::VectorCluster { cluster_id } = from.bound {
-                if let Some(rows) = upkeep.rows.get_mut(&cluster_id) {
-                    *rows = rows.saturating_sub(moved);
-                }
-            }
-            for (cluster, more) in counts {
-                let rows = upkeep.rows.entry(cluster).or_default();
-                *rows = rows.saturating_add(more);
-            }
-        });
-        Ok(moved)
     }
 
     // -----------------------------------------------------------------
@@ -1182,9 +813,8 @@ impl EmbeddedDatabase {
         }
         let mut moved = 0_u64;
         for parent in tables {
-            moved = moved.saturating_add(self.vector_command_on(&parent, |clustered| {
-                self.vector_train(clustered, self.vector_rows(clustered.table)?)
-                    .map(|_| ())
+            moved = moved.saturating_add(self.command_on(&VectorPlacement, &parent, |db, incarnation| {
+                db.vector_train(&parent, Some(incarnation)).map(|_| ())
             })?);
         }
         Ok(moved)
@@ -1192,51 +822,40 @@ impl EmbeddedDatabase {
 
     /// `ALTER TABLE parent SPLIT VECTOR PARTITION child`. How many rows moved.
     pub(crate) fn vector_split_command(&self, parent: &str, child: &str) -> Result<u64> {
-        self.vector_command_on(parent, |clustered| {
-            let short = child.rsplit('.').next().unwrap_or(child);
-            let cluster = match clustered.table.partition(child).map(|p| &p.bound) {
-                Some(partition::PartitionBound::VectorCluster { cluster_id }) => *cluster_id,
-                _ => {
+        self.command_on(&VectorPlacement, parent, |db, incarnation| {
+            let cluster = {
+                let (_step_lock, table) = db.verify_table_step(parent, Some(incarnation))?;
+                let Some(clustered) = db.vector_clustered(&table)? else {
                     return Err(partition::wrong_object(format!(
-                        "\"{short}\" is not a cluster of \"{}\"",
+                        "\"{}\" is not partitioned by VECTOR",
                         parent.rsplit('.').next().unwrap_or(parent)
-                    )))
+                    )));
+                };
+                let short = child.rsplit('.').next().unwrap_or(child);
+                let cluster = match clustered.table.partition(child).map(|p| &p.bound) {
+                    Some(partition::PartitionBound::VectorCluster { cluster_id }) => *cluster_id,
+                    _ => {
+                        return Err(partition::wrong_object(format!(
+                            "\"{short}\" is not a cluster of \"{}\"",
+                            parent.rsplit('.').next().unwrap_or(parent)
+                        )))
+                    }
+                };
+                if !clustered.centroids.is_trained() {
+                    return Err(partition::wrong_object(format!(
+                        "\"{}\" has no centroids yet: run ALTER TABLE … TRAIN VECTOR CENTROIDS first",
+                        parent.rsplit('.').next().unwrap_or(parent)
+                    )));
                 }
+                cluster
             };
-            if !clustered.centroids.is_trained() {
-                return Err(partition::wrong_object(format!(
-                    "\"{}\" has no centroids yet: run ALTER TABLE … TRAIN VECTOR CENTROIDS first",
-                    parent.rsplit('.').next().unwrap_or(parent)
-                )));
-            }
-            match self.vector_split(clustered, cluster)? {
+            match db.vector_split(parent, cluster, Some(incarnation))? {
                 Some(_) => Ok(()),
                 None => Err(Error::query_execution(format!(
-                    "cluster \"{short}\" cannot be split: its vectors do not form two groups"
+                    "cluster \"{}\" cannot be split: its vectors do not form two groups",
+                    child.rsplit('.').next().unwrap_or(child)
                 ))),
             }
-        })
-    }
-
-    /// Settle `parent`, change its centroids by `change` and settle it again.
-    fn vector_command_on(&self, parent: &str, change: impl FnOnce(&Clustered<'_>) -> Result<()>) -> Result<u64> {
-        let _own = self.storage.table_locks().separate_owner();
-        let locks = self.storage.table_locks().statement_scope();
-        locks.lock_shared(MAIN_LEVEL, parent)?;
-        layout_epochs::outside_statement(|| {
-            let (before, _) = self.vector_settle(parent, None)?;
-            let Some(table) = catalog::partitioned_table(&self.storage, parent)? else {
-                return Ok(before);
-            };
-            let Some(clustered) = self.vector_clustered(&table)? else {
-                return Err(partition::wrong_object(format!(
-                    "\"{}\" is not partitioned by VECTOR",
-                    parent.rsplit('.').next().unwrap_or(parent)
-                )));
-            };
-            change(&clustered)?;
-            let (after, _) = self.vector_settle(parent, None)?;
-            Ok(before.saturating_add(after))
         })
     }
 
@@ -1274,7 +893,7 @@ mod tests {
                 db.execute(&format!("INSERT INTO q VALUES ({id}, '[{id},{}]')", id % 7))
                     .unwrap();
             }
-            let known = || db.vector_upkeep.tables.lock().contains_key("q");
+            let known = || db.placement_upkeep.contains_table("q");
             assert!(known());
             db.execute(gone).unwrap();
             db.execute("INSERT INTO o SELECT 1").unwrap();

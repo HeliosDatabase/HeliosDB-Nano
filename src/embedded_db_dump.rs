@@ -1427,7 +1427,7 @@ impl DatabaseRestoreInterface for EmbeddedDatabase {
                 self.reference_key_of_parent(spec, None)?;
             }
             // The rows are as old as the dump's snapshot, the centroids may be a little newer.
-            self.vector_settle_restored(&table.table)?;
+            self.placement_settle_restored(&table.table)?;
         }
         Ok(())
     }

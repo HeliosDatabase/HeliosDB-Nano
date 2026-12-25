@@ -695,9 +695,19 @@ fn has_partition_scan(plan: &LogicalPlan) -> bool {
 /// [`LayoutEpochs::note_partition_reads`]: crate::storage::layout_epochs::LayoutEpochs::note_partition_reads
 #[inline(never)]
 pub(crate) fn note_partition_reads(tables: &[String], storage: &StorageEngine) -> bool {
+    if tables.is_empty() {
+        return false;
+    }
+    let epochs = storage.layout_epochs();
+    if tables.iter().any(|top| epochs.partition_moves(top).is_none()) {
+        return true;
+    }
+    if epochs.begin_partition_read_attempt() {
+        return true;
+    }
     let mut moving = false;
     for top in tables {
-        moving |= storage.layout_epochs().note_partition_reads(top);
+        moving |= epochs.note_partition_reads(top);
     }
     moving
 }
