@@ -912,11 +912,12 @@ impl EmbeddedDatabase {
         let by_clause = original_sql
             .and_then(sql::partition::extract_partition_by)
             .transpose()?;
-        if by_clause.as_ref().is_some_and(|clause| {
-            clause.vector_spec.is_some() || clause.vector_subpartition.is_some() || clause.reference_fk.is_some()
-        }) {
+        if by_clause
+            .as_ref()
+            .is_some_and(|clause| clause.strategy.makes_its_partitions() || clause.vector_subpartition.is_some())
+        {
             return Err(sql::partition::unsupported(
-                "creating a table partitioned by VECTOR or REFERENCE on a branch",
+                "creating a self-partitioning table on a branch",
             ));
         }
         let catalog = self.storage.catalog();

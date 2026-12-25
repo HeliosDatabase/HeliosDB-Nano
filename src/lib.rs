@@ -43702,8 +43702,8 @@ impl EmbeddedDatabase {
 
         if let Some(pt) = storage::partition_catalog::partitioned_table(&self.storage, table_name)? {
             let mut key = Vec::with_capacity(pt.key.len());
-            // The columns of a VECTOR or REFERENCE key do not tell the partition by themselves.
-            let mut covers_key = pt.is_all_plain_cols && pt.vector_spec.is_none() && pt.reference_spec.is_none();
+            // The columns of a self-made partition key do not tell the partition by themselves.
+            let mut covers_key = pt.is_all_plain_cols && pt.bound_tells();
             if covers_key {
                 for (kcol, ktype) in pt.key.columns.iter().zip(pt.key_types.iter()) {
                     let Some(pos) = column_names.iter().position(|c| c.eq_ignore_ascii_case(kcol)) else {

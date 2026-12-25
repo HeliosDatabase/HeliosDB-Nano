@@ -61,8 +61,9 @@ use super::{DdlBatch, StorageEngine};
 use crate::sql::collation::CollationSpec;
 use crate::sql::logical_plan::LogicalExpr;
 use crate::sql::partition::{
-    parse_bound, route_with, KeyDatum, PartitionAutoSpec, PartitionBound, PartitionHashMode, PartitionKey,
-    PartitionLifecyclePolicy, PartitionStrategy, PartitionTierState, ReferencePartitionSpec, VectorPartitionSpec,
+    parse_bound, route_with, CommunityPartitionSpec, CurveSpec, KeyDatum, PartitionAutoSpec, PartitionBound,
+    PartitionHashMode, PartitionKey, PartitionLifecyclePolicy, PartitionStrategy, PartitionTierState,
+    ReferencePartitionSpec, VectorPartitionSpec,
 };
 use crate::sql::partition_transform::KeyTransform;
 use crate::storage::partition_vector::VectorCentroidTable;
@@ -72,6 +73,7 @@ const RECORD_VERSION_V1: u8 = 1;
 const RECORD_VERSION_V2: u8 = 2;
 const RECORD_VERSION_V3: u8 = 3;
 const RECORD_VERSION_V4: u8 = 4;
+const RECORD_VERSION_V5: u8 = 5;
 
 /// Legacy V1 on-disk partition key (preserved for backward decoding).
 #[derive(Debug, Clone, Deserialize)]
@@ -95,13 +97,25 @@ struct PartitionKeyRecordV2 {
     hash_mode: PartitionHashMode,
 }
 
-/// Legacy V3 on-disk key record (decodes with vector/reference specs = `None`).
+/// Legacy V3 on-disk key record (decodes with vector/reference/curve/community specs = `None`).
 #[derive(Debug, Clone, Deserialize)]
 struct PartitionKeyRecordV3 {
     key: PartitionKey,
     unrouted_rows: bool,
     hash_mode: PartitionHashMode,
     auto_spec: Option<PartitionAutoSpec>,
+}
+
+/// Legacy V4 on-disk key record (decodes with curve/community specs = `None`).
+#[derive(Debug, Clone, Deserialize)]
+struct PartitionKeyRecordV4 {
+    key: PartitionKey,
+    unrouted_rows: bool,
+    hash_mode: PartitionHashMode,
+    auto_spec: Option<PartitionAutoSpec>,
+    vector_spec: Option<VectorPartitionSpec>,
+    vector_subpartition: Option<VectorPartitionSpec>,
+    reference_spec: Option<ReferencePartitionSpec>,
 }
 
 /// The durable description of a partitioned table.
@@ -127,6 +141,29 @@ pub struct PartitionKeyRecord {
     /// Resolved `PARTITION BY REFERENCE` spec (Wave P7 Gap Q).
     #[serde(default)]
     pub reference_spec: Option<ReferencePartitionSpec>,
+    /// `PARTITION BY HILBERT` / `ZORDER` spec (Wave P8 Gap R).
+    #[serde(default)]
+    pub curve_spec: Option<CurveSpec>,
+    /// `PARTITION BY COMMUNITY` spec (Wave P8 Gap S).
+    #[serde(default)]
+    pub community_spec: Option<CommunityPartitionSpec>,
+}
+
+impl PartitionKeyRecord {
+    /// Engine creates and manages child partitions.
+    pub fn makes_its_partitions(&self) -> bool {
+        self.key.strategy.makes_its_partitions()
+    }
+
+    /// Engine moves rows between partitions itself.
+    pub fn moves_rows_itself(&self) -> bool {
+        self.key.strategy.moves_rows_itself()
+    }
+
+    /// Stored bound is a pure predicate over the row key.
+    pub fn bound_tells(&self) -> bool {
+        self.key.strategy.bound_tells()
+    }
 }
 
 /// One partition of a partitioned table.
@@ -179,6 +216,10 @@ pub struct PartitionedTable {
     pub vector_subpartition: Option<VectorPartitionSpec>,
     /// Resolved `PARTITION BY REFERENCE` spec, if configured.
     pub reference_spec: Option<ReferencePartitionSpec>,
+    /// `PARTITION BY HILBERT` / `ZORDER` spec, if configured.
+    pub curve_spec: Option<CurveSpec>,
+    /// `PARTITION BY COMMUNITY` spec, if configured.
+    pub community_spec: Option<CommunityPartitionSpec>,
     /// With `vector_spec`: which cluster a vector belongs to, over the clusters
     /// that have a partition.
     pub centroids: Option<Arc<VectorCentroidTable>>,
@@ -190,23 +231,57 @@ pub struct PartitionedTable {
 }
 
 impl PartitionedTable {
+    /// Engine creates and manages child partitions.
+    pub fn makes_its_partitions(&self) -> bool {
+        self.key.strategy.makes_its_partitions()
+    }
+
+    /// Engine moves rows between partitions itself.
+    pub fn moves_rows_itself(&self) -> bool {
+        self.key.strategy.moves_rows_itself()
+    }
+
+    /// Stored bound is a pure predicate over the row key.
+    pub fn bound_tells(&self) -> bool {
+        self.key.strategy.bound_tells()
+    }
+
     /// The columns that decide a row's partition when a unique key of the table need not
     /// contain them: its partitions then share the key. `None` for a table whose
     /// partition key every unique key contains, as in PostgreSQL.
     pub fn placed_by(&self) -> Option<&[String]> {
-        match (&self.vector_spec, &self.reference_spec) {
-            (Some(spec), _) => Some(std::slice::from_ref(&spec.column)),
-            (None, Some(spec)) => Some(&spec.fk_columns),
-            // A key over the columns themselves holds in each partition alone.
-            (None, None) if self.placing.is_some() => self.placing.as_deref(),
-            (None, None) if self.has_reference_key => Some(&self.key.columns),
-            (None, None) => None,
+        match self.key.strategy {
+            PartitionStrategy::Vector => self
+                .vector_spec
+                .as_ref()
+                .map(|spec| std::slice::from_ref(&spec.column)),
+            PartitionStrategy::Reference => self
+                .reference_spec
+                .as_ref()
+                .map(|spec| spec.fk_columns.as_slice()),
+            PartitionStrategy::Hilbert | PartitionStrategy::Zorder | PartitionStrategy::Community => {
+                Some(&self.key.columns)
+            }
+            PartitionStrategy::Range | PartitionStrategy::List | PartitionStrategy::Hash => {
+                // Keep placing before has_reference_key: transform tables with a REFERENCE child
+                // store `[""]` in `key.columns` and real raw columns in `placing`.
+                if self.placing.is_some() {
+                    self.placing.as_deref()
+                } else if self.has_reference_key {
+                    Some(&self.key.columns)
+                } else {
+                    None
+                }
+            }
         }
     }
 
     /// Can two partitions hold rows with the same unique key over `columns`, so that
     /// each of them has to be asked for it?
     pub fn shares_key(&self, columns: &[String]) -> bool {
+        if self.moves_rows_itself() {
+            return true;
+        }
         self.placed_by().is_some_and(|placed_by| {
             (!self.is_all_plain_cols && self.placing.is_none())
                 || !placed_by
@@ -218,10 +293,7 @@ impl PartitionedTable {
     /// Is a unique key over `columns` one that only a table `PARTITION BY REFERENCE` can
     /// have given this RANGE, LIST or HASH table?
     pub fn key_came_with_a_reference(&self, columns: &[String]) -> bool {
-        self.vector_spec.is_none()
-            && self.reference_spec.is_none()
-            && self.placing.is_none()
-            && self.shares_key(columns)
+        self.bound_tells() && self.placing.is_none() && self.shares_key(columns)
     }
 
     /// Where among the partitions of this table, one `PARTITION BY REFERENCE`, the mirror
@@ -394,7 +466,7 @@ fn branch_partbase_key(level: u64, parent: &str) -> Vec<u8> {
 }
 
 fn encode_opt_key_record(record: Option<&PartitionKeyRecord>) -> Result<Vec<u8>> {
-    let mut out = vec![RECORD_VERSION_V4];
+    let mut out = vec![RECORD_VERSION_V5];
     out.extend(bincode::serialize(&record).map_err(|e| Error::storage(format!("branch partition key record: {e}")))?);
     Ok(out)
 }
@@ -415,6 +487,8 @@ fn decode_opt_key_record(bytes: &[u8], table: &str) -> Result<Option<PartitionKe
                 vector_spec: None,
                 vector_subpartition: None,
                 reference_spec: None,
+                curve_spec: None,
+                community_spec: None,
             }))
         }
         Some((&RECORD_VERSION_V3, body)) => {
@@ -431,11 +505,31 @@ fn decode_opt_key_record(bytes: &[u8], table: &str) -> Result<Option<PartitionKe
                 vector_spec: None,
                 vector_subpartition: None,
                 reference_spec: None,
+                curve_spec: None,
+                community_spec: None,
             }))
         }
-        Some((&RECORD_VERSION_V4, body)) => bincode::deserialize(body).map_err(|e| {
+        Some((&RECORD_VERSION_V4, body)) => {
+            let v4: Option<PartitionKeyRecordV4> = bincode::deserialize(body).map_err(|e| {
+                Error::storage(format!(
+                    "branch partition key v4 record of \"{table}\" does not decode: {e}"
+                ))
+            })?;
+            Ok(v4.map(|r| PartitionKeyRecord {
+                key: r.key,
+                unrouted_rows: r.unrouted_rows,
+                hash_mode: r.hash_mode,
+                auto_spec: r.auto_spec,
+                vector_spec: r.vector_spec,
+                vector_subpartition: r.vector_subpartition,
+                reference_spec: r.reference_spec,
+                curve_spec: None,
+                community_spec: None,
+            }))
+        }
+        Some((&RECORD_VERSION_V5, body)) => bincode::deserialize(body).map_err(|e| {
             Error::storage(format!(
-                "branch partition key v4 record of \"{table}\" does not decode: {e}"
+                "branch partition key v5 record of \"{table}\" does not decode: {e}"
             ))
         }),
         Some((version, _)) => Err(Error::storage(format!(
@@ -476,7 +570,7 @@ fn encode<T: Serialize>(value: &T, what: &str) -> Result<Vec<u8>> {
 }
 
 fn encode_key_record(record: &PartitionKeyRecord) -> Result<Vec<u8>> {
-    let mut out = vec![RECORD_VERSION_V4];
+    let mut out = vec![RECORD_VERSION_V5];
     out.extend(bincode::serialize(record).map_err(|e| Error::storage(format!("partition key record: {e}")))?);
     Ok(out)
 }
@@ -511,6 +605,8 @@ fn decode_key_record(bytes: &[u8], table: &str) -> Result<PartitionKeyRecord> {
                 vector_spec: None,
                 vector_subpartition: None,
                 reference_spec: None,
+                curve_spec: None,
+                community_spec: None,
             })
         }
         Some((&RECORD_VERSION_V2, body)) => {
@@ -524,6 +620,8 @@ fn decode_key_record(bytes: &[u8], table: &str) -> Result<PartitionKeyRecord> {
                 vector_spec: None,
                 vector_subpartition: None,
                 reference_spec: None,
+                curve_spec: None,
+                community_spec: None,
             })
         }
         Some((&RECORD_VERSION_V3, body)) => {
@@ -537,10 +635,27 @@ fn decode_key_record(bytes: &[u8], table: &str) -> Result<PartitionKeyRecord> {
                 vector_spec: None,
                 vector_subpartition: None,
                 reference_spec: None,
+                curve_spec: None,
+                community_spec: None,
             })
         }
-        Some((&RECORD_VERSION_V4, body)) => bincode::deserialize(body)
-            .map_err(|e| Error::storage(format!("partition key v4 record of \"{table}\" does not decode: {e}"))),
+        Some((&RECORD_VERSION_V4, body)) => {
+            let v4: PartitionKeyRecordV4 = bincode::deserialize(body)
+                .map_err(|e| Error::storage(format!("partition key v4 record of \"{table}\" does not decode: {e}")))?;
+            Ok(PartitionKeyRecord {
+                key: v4.key,
+                unrouted_rows: v4.unrouted_rows,
+                hash_mode: v4.hash_mode,
+                auto_spec: v4.auto_spec,
+                vector_spec: v4.vector_spec,
+                vector_subpartition: v4.vector_subpartition,
+                reference_spec: v4.reference_spec,
+                curve_spec: None,
+                community_spec: None,
+            })
+        }
+        Some((&RECORD_VERSION_V5, body)) => bincode::deserialize(body)
+            .map_err(|e| Error::storage(format!("partition key v5 record of \"{table}\" does not decode: {e}"))),
         Some((version, _)) => Err(Error::storage(format!(
             "partition key record of \"{table}\" has version {version}, which this build does not read"
         ))),
@@ -1129,6 +1244,8 @@ fn assemble_partitioned_table(
         vector_spec: record.vector_spec,
         vector_subpartition: record.vector_subpartition,
         reference_spec: record.reference_spec,
+        curve_spec: record.curve_spec,
+        community_spec: record.community_spec,
     })
 }
 
@@ -1322,26 +1439,43 @@ pub fn declaration(engine: &StorageEngine, table: &str, postgres: bool) -> Resul
         return Ok(None);
     };
     let mut declaration = PartitionDeclaration::default();
-    match (&record.vector_spec, &record.reference_spec) {
-        (Some(_), _) | (_, Some(_)) if postgres => return Ok(None),
-        (Some(spec), _) => declaration.clause = format!("PARTITION BY VECTOR {}", spec.to_sql()),
-        (None, Some(spec)) => {
-            let name = spec.fk_name.replace('"', "\"\"");
-            declaration.clause = format!("PARTITION BY REFERENCE (\"{name}\")");
-            declaration.foreign_key = Some(spec.fk_name.clone());
-        }
-        (None, None) if postgres => {
-            let schema = engine.catalog().get_table_schema(table)?;
-            let Some(key) = record.key.to_postgres_sql(&schema) else {
-                return Ok(None);
-            };
-            // PostgreSQL has no unique key on a table partitioned by an expression.
-            if !record.key.is_all_plain_cols() && engine.art_indexes().has_unique_index(table) {
-                return Ok(None);
+    if postgres && !record.bound_tells() {
+        return Ok(None);
+    }
+    match record.key.strategy {
+        PartitionStrategy::Vector => {
+            if let Some(spec) = &record.vector_spec {
+                declaration.clause = format!("PARTITION BY VECTOR {}", spec.to_sql());
             }
-            declaration.clause = format!("PARTITION BY {key}");
         }
-        (None, None) => declaration.clause = format!("PARTITION BY {}", record.key.to_sql()),
+        PartitionStrategy::Reference => {
+            if let Some(spec) = &record.reference_spec {
+                let name = spec.fk_name.replace('"', "\"\"");
+                declaration.clause = format!("PARTITION BY REFERENCE (\"{name}\")");
+                declaration.foreign_key = Some(spec.fk_name.clone());
+            }
+        }
+        PartitionStrategy::Hilbert | PartitionStrategy::Zorder | PartitionStrategy::Community => {
+            return Err(crate::sql::partition::unsupported(format!(
+                "PARTITION BY {} declaration",
+                record.key.strategy.keyword()
+            )));
+        }
+        PartitionStrategy::Range | PartitionStrategy::List | PartitionStrategy::Hash => {
+            if postgres {
+                let schema = engine.catalog().get_table_schema(table)?;
+                let Some(key) = record.key.to_postgres_sql(&schema) else {
+                    return Ok(None);
+                };
+                // PostgreSQL has no unique key on a table partitioned by an expression.
+                if !record.key.is_all_plain_cols() && engine.art_indexes().has_unique_index(table) {
+                    return Ok(None);
+                }
+                declaration.clause = format!("PARTITION BY {key}");
+            } else {
+                declaration.clause = format!("PARTITION BY {}", record.key.to_sql());
+            }
+        }
     }
     if postgres {
         return Ok(Some(declaration));
@@ -2092,4 +2226,351 @@ pub fn ancestor_key_columns(engine: &StorageEngine, parent: &str, parent_key: &P
         current = above;
     }
     Ok(columns)
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use crate::sql::partition::{IntervalStep, PartitionKeyElem, VectorMetric};
+
+    #[test]
+    fn key_record_golden_v1_through_v5_and_strategy_discriminants() {
+        const GOLDEN_V1: &[u8] = &[
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x74, 0x73, 0x00,
+        ];
+        const GOLDEN_V2: &[u8] = &[
+            0x02, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x6b, 0x01, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x6b, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00,
+            0x00,
+        ];
+        const GOLDEN_OPT_V2: &[u8] = &[
+            0x02, 0x01, 0x02, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x6b, 0x01,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x6b, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00,
+            0x00, 0x00,
+        ];
+        const GOLDEN_V3: &[u8] = &[
+            0x03, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x74, 0x73, 0x01,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x74, 0x73, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x80, 0x51, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        const GOLDEN_OPT_V3: &[u8] = &[
+            0x03, 0x01, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x74, 0x73,
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x74, 0x73, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x80, 0x51, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        const GOLDEN_V4: &[u8] = &[
+            0x04, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x65, 0x6d, 0x62,
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x03, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x65, 0x6d, 0x62, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x03, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x65, 0x6d, 0x62, 0x01, 0x00, 0x00, 0x00, 0x04, 0x00,
+            0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0xe8, 0x03, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+        ];
+        const GOLDEN_OPT_V4: &[u8] = &[
+            0x04, 0x01, 0x03, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x65, 0x6d,
+            0x62, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x03, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x65, 0x6d, 0x62, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x03, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x65, 0x6d, 0x62, 0x01, 0x00, 0x00, 0x00, 0x04,
+            0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x01, 0xe8, 0x03, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+        ];
+        const GOLDEN_V5_RANGE: &[u8] = &[
+            0x05, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x74, 0x73, 0x01,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x02, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x74, 0x73, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+        ];
+        const GOLDEN_V5_HILBERT: &[u8] = &[
+            0x05, 0x05, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x61, 0x01, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x62, 0x02, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x61, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x62, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x01, 0xa0, 0x86, 0x01, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        const GOLDEN_V5_ZORDER: &[u8] = &[
+            0x05, 0x06, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x61, 0x01, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x62, 0x02, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x61, 0x00, 0x00, 0x00, 0x00, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x62, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x01, 0x50, 0xc3, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00,
+        ];
+        const GOLDEN_V5_COMMUNITY: &[u8] = &[
+            0x05, 0x07, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x65, 0x6e, 0x74,
+            0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x03, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x65, 0x6e, 0x74, 0x00, 0x00, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x03,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x65, 0x6e, 0x74, 0x08, 0x00,
+            0x00, 0x00, 0x05, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x65, 0x64,
+            0x67, 0x65, 0x73, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x73,
+            0x72, 0x63, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x64, 0x73,
+            0x74, 0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x77,
+        ];
+
+        assert_eq!(decode_key_record(GOLDEN_V1, "t").unwrap().key.strategy, PartitionStrategy::Range);
+        let expected_v2 = PartitionKeyRecord {
+            key: PartitionKey {
+                strategy: PartitionStrategy::Hash,
+                columns: vec!["k".to_string()],
+                elems: vec![PartitionKeyElem::plain("k")],
+            },
+            unrouted_rows: true,
+            hash_mode: PartitionHashMode::Postgres,
+            auto_spec: None,
+            vector_spec: None,
+            vector_subpartition: None,
+            reference_spec: None,
+            curve_spec: None,
+            community_spec: None,
+        };
+        assert_eq!(decode_key_record(GOLDEN_V2, "t").unwrap(), expected_v2);
+        assert_eq!(decode_opt_key_record(GOLDEN_OPT_V2, "t").unwrap(), Some(expected_v2));
+
+        let expected_v3 = PartitionKeyRecord {
+            key: PartitionKey {
+                strategy: PartitionStrategy::Range,
+                columns: vec!["ts".to_string()],
+                elems: vec![PartitionKeyElem::plain("ts")],
+            },
+            unrouted_rows: false,
+            hash_mode: PartitionHashMode::HeliosV1,
+            auto_spec: Some(PartitionAutoSpec::Interval {
+                step: IntervalStep::Seconds(86_400),
+            }),
+            vector_spec: None,
+            vector_subpartition: None,
+            reference_spec: None,
+            curve_spec: None,
+            community_spec: None,
+        };
+        assert_eq!(decode_key_record(GOLDEN_V3, "t").unwrap(), expected_v3);
+        assert_eq!(decode_opt_key_record(GOLDEN_OPT_V3, "t").unwrap(), Some(expected_v3));
+
+        let expected_v4 = PartitionKeyRecord {
+            key: PartitionKey {
+                strategy: PartitionStrategy::Vector,
+                columns: vec!["emb".to_string()],
+                elems: vec![PartitionKeyElem::plain("emb")],
+            },
+            unrouted_rows: false,
+            hash_mode: PartitionHashMode::HeliosV1,
+            auto_spec: None,
+            vector_spec: Some(VectorPartitionSpec {
+                column: "emb".to_string(),
+                metric: VectorMetric::L2,
+                clusters: 4,
+                nprobe_default: 2,
+                auto_split_rows: Some(1_000),
+                boundary_replication: 1,
+            }),
+            vector_subpartition: None,
+            reference_spec: None,
+            curve_spec: None,
+            community_spec: None,
+        };
+        assert_eq!(decode_key_record(GOLDEN_V4, "t").unwrap(), expected_v4);
+        assert_eq!(decode_opt_key_record(GOLDEN_OPT_V4, "t").unwrap(), Some(expected_v4));
+        assert_eq!(decode_opt_key_record(&[4, 0], "t").unwrap(), None);
+        assert_eq!(decode_opt_key_record(&[5, 0], "t").unwrap(), None);
+
+        let v5_range = PartitionKeyRecord {
+            key: PartitionKey {
+                strategy: PartitionStrategy::Range,
+                columns: vec!["ts".to_string()],
+                elems: vec![PartitionKeyElem::plain("ts")],
+            },
+            unrouted_rows: false,
+            hash_mode: PartitionHashMode::HeliosV1,
+            auto_spec: None,
+            vector_spec: None,
+            vector_subpartition: None,
+            reference_spec: None,
+            curve_spec: None,
+            community_spec: None,
+        };
+        let v5_hilbert = PartitionKeyRecord {
+            key: PartitionKey {
+                strategy: PartitionStrategy::Hilbert,
+                columns: vec!["a".to_string(), "b".to_string()],
+                elems: vec![PartitionKeyElem::plain("a"), PartitionKeyElem::plain("b")],
+            },
+            unrouted_rows: false,
+            hash_mode: PartitionHashMode::HeliosV1,
+            auto_spec: None,
+            vector_spec: None,
+            vector_subpartition: None,
+            reference_spec: None,
+            curve_spec: Some(CurveSpec {
+                auto_split_rows: 100_000,
+            }),
+            community_spec: None,
+        };
+        let v5_zorder = PartitionKeyRecord {
+            key: PartitionKey {
+                strategy: PartitionStrategy::Zorder,
+                columns: vec!["a".to_string(), "b".to_string()],
+                elems: vec![PartitionKeyElem::plain("a"), PartitionKeyElem::plain("b")],
+            },
+            unrouted_rows: false,
+            hash_mode: PartitionHashMode::HeliosV1,
+            auto_spec: None,
+            vector_spec: None,
+            vector_subpartition: None,
+            reference_spec: None,
+            curve_spec: Some(CurveSpec {
+                auto_split_rows: 50_000,
+            }),
+            community_spec: None,
+        };
+        let v5_community = PartitionKeyRecord {
+            key: PartitionKey {
+                strategy: PartitionStrategy::Community,
+                columns: vec!["ent".to_string()],
+                elems: vec![PartitionKeyElem::plain("ent")],
+            },
+            unrouted_rows: false,
+            hash_mode: PartitionHashMode::HeliosV1,
+            auto_spec: None,
+            vector_spec: None,
+            vector_subpartition: None,
+            reference_spec: None,
+            curve_spec: None,
+            community_spec: Some(CommunityPartitionSpec {
+                column: "ent".to_string(),
+                partitions: 8,
+                edges: "edges".to_string(),
+                from: "src".to_string(),
+                to: "dst".to_string(),
+                weight: Some("w".to_string()),
+            }),
+        };
+
+        for (rec, golden) in [
+            (&v5_range, GOLDEN_V5_RANGE),
+            (&v5_hilbert, GOLDEN_V5_HILBERT),
+            (&v5_zorder, GOLDEN_V5_ZORDER),
+            (&v5_community, GOLDEN_V5_COMMUNITY),
+        ] {
+            let enc = encode_key_record(rec).unwrap();
+            assert_eq!(enc.as_slice(), golden);
+            assert_eq!(&decode_key_record(&enc, "t").unwrap(), rec);
+            let opt_enc = encode_opt_key_record(Some(rec)).unwrap();
+            assert_eq!(decode_opt_key_record(&opt_enc, "t").unwrap(), Some(rec.clone()));
+        }
+    }
+
+    #[test]
+    fn r1_shares_key_and_placed_by_truth_table() {
+        let make_table = |strategy: PartitionStrategy,
+                          cols: Vec<&str>,
+                          is_all_plain_cols: bool,
+                          placing: Option<Vec<&str>>,
+                          has_reference_key: bool| {
+            PartitionedTable {
+                name: "t".to_string(),
+                key: PartitionKey {
+                    strategy,
+                    columns: cols.iter().map(|s| (*s).to_string()).collect(),
+                    elems: cols.iter().map(|s| PartitionKeyElem::plain(*s)).collect(),
+                },
+                hash_mode: PartitionHashMode::HeliosV1,
+                is_all_plain_cols,
+                key_exprs: Vec::new(),
+                key_transforms: Vec::new(),
+                placing: placing.map(|v| v.into_iter().map(str::to_string).collect()),
+                key_collations: Vec::new(),
+                key_types: Vec::new(),
+                key_indices: Vec::new(),
+                unrouted_rows: false,
+                partitions: Vec::new(),
+                auto_spec: None,
+                vector_spec: (strategy == PartitionStrategy::Vector).then(|| VectorPartitionSpec {
+                    column: "emb".to_string(),
+                    metric: VectorMetric::L2,
+                    clusters: 4,
+                    nprobe_default: 2,
+                    auto_split_rows: None,
+                    boundary_replication: 0,
+                }),
+                vector_subpartition: None,
+                reference_spec: (strategy == PartitionStrategy::Reference).then(|| ReferencePartitionSpec {
+                    fk_name: "fk_p".to_string(),
+                    parent_table: "p".to_string(),
+                    fk_columns: vec!["pid".to_string()],
+                    ref_columns: vec!["id".to_string()],
+                }),
+                curve_spec: None,
+                community_spec: None,
+                centroids: None,
+                referenced: false,
+                has_reference_key,
+            }
+        };
+
+        let s = |xs: &[&str]| xs.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+
+        // Plain Range without reference child
+        let plain = make_table(PartitionStrategy::Range, vec!["ts"], true, None, false);
+        assert_eq!(plain.placed_by(), None);
+        assert!(!plain.shares_key(&s(&["id"])));
+        assert!(!plain.key_came_with_a_reference(&s(&["id"])));
+
+        // Plain Range with reference child
+        let ref_parent = make_table(PartitionStrategy::Range, vec!["ts"], true, None, true);
+        assert_eq!(ref_parent.placed_by(), Some(s(&["ts"]).as_slice()));
+        assert!(ref_parent.shares_key(&s(&["id"])));
+        assert!(ref_parent.key_came_with_a_reference(&s(&["id"])));
+        assert!(!ref_parent.shares_key(&s(&["ts", "id"])));
+
+        // Part A transform with reference child: placing takes precedence over key.columns
+        let xform = make_table(PartitionStrategy::Range, vec![""], false, Some(vec!["ts"]), true);
+        assert_eq!(xform.placed_by(), Some(s(&["ts"]).as_slice()));
+        assert!(xform.shares_key(&s(&["id"])));
+        assert!(!xform.shares_key(&s(&["ts", "id"])));
+        assert!(!xform.key_came_with_a_reference(&s(&["id"])));
+
+        // R-1: moves_rows_itself() kinds ALWAYS share keys, even when key contains all placing cols
+        for (strategy, cols) in [
+            (PartitionStrategy::Vector, vec!["emb"]),
+            (PartitionStrategy::Hilbert, vec!["tenant", "ts"]),
+            (PartitionStrategy::Zorder, vec!["tenant", "ts"]),
+            (PartitionStrategy::Community, vec!["ent"]),
+        ] {
+            let tbl = make_table(strategy, cols.clone(), true, None, false);
+            assert!(tbl.moves_rows_itself());
+            assert!(tbl.shares_key(&s(&["id"])));
+            assert!(tbl.shares_key(&s(&cols)));
+            assert!(!tbl.key_came_with_a_reference(&s(&["id"])));
+        }
+
+        // Reference child: shares_key only when unique key omits fk_columns
+        let ref_child = make_table(PartitionStrategy::Reference, vec!["fk_p"], true, None, false);
+        assert!(!ref_child.moves_rows_itself());
+        assert!(ref_child.shares_key(&s(&["id"])));
+        assert!(!ref_child.shares_key(&s(&["pid", "id"])));
+        assert!(!ref_child.key_came_with_a_reference(&s(&["id"])));
+    }
 }

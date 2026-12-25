@@ -68,6 +68,8 @@ pub fn export_sharded_schemas(engine: &StorageEngine) -> Result<Vec<ShardedTable
             vector_spec: pt.vector_spec.clone(),
             vector_subpartition: pt.vector_subpartition.clone(),
             reference_spec: pt.reference_spec.clone(),
+            curve_spec: pt.curve_spec.clone(),
+            community_spec: pt.community_spec.clone(),
         });
         let partition_parent = if let Some(parent) = partition_catalog::parent_of(engine, &name)? {
             partition_catalog::bound_text(engine, &name)?.map(|b| (parent, b))

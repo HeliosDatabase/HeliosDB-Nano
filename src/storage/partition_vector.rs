@@ -37,23 +37,67 @@ pub enum CentroidBody {
     Split(Vec<CentroidNode>),
 }
 
+/// Shared placement metadata tail of [`VectorCentroidTable`] and curve layouts.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PlacementState {
+    /// The id the next new cluster gets. Ids are never reused.
+    pub next_cluster_id: u32,
+    /// Raised by every change that makes a row belong to another partition.
+    pub version: u64,
+    /// Clusters that may hold rows that belong elsewhere, ascending.
+    pub unsettled: Vec<u32>,
+    /// When a cluster last left that list (an engine timestamp): in an older
+    /// snapshot its rows are still where they were before.
+    pub settled_at: u64,
+    /// How many rows/vectors the layout was trained or cut on.
+    pub trained_on: u64,
+}
+
+impl PlacementState {
+    /// Record that `cluster` may hold rows that belong elsewhere.
+    pub fn mark_unsettled(&mut self, cluster: u32) {
+        if let Err(at) = self.unsettled.binary_search(&cluster) {
+            self.unsettled.insert(at, cluster);
+        }
+    }
+
+    /// Record that rows were stored in `clusters` without being routed.
+    pub fn rows_arrived(&mut self, clusters: &[u32]) {
+        for cluster in clusters {
+            self.mark_unsettled(*cluster);
+        }
+        // A search for misplaced rows that has been through them starts again.
+        self.version = self.version.saturating_add(1);
+    }
+
+    /// Retain only unsettled cluster ids permitted by `keep`.
+    pub fn retain_unsettled(&mut self, keep: &dyn Fn(u32) -> bool) {
+        self.unsettled.retain(|id| keep(*id));
+    }
+}
+
 /// The centroids of one `PARTITION BY VECTOR` table (or vector-subpartitioned
 /// partition).
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct VectorCentroidTable {
     /// The trained points, empty while untrained.
     pub roots: Vec<CentroidNode>,
-    /// The id the next new cluster gets. Ids are never reused.
-    pub next_cluster_id: u32,
-    /// Raised by every change that makes a vector belong to another cluster.
-    pub version: u64,
-    /// Clusters that may hold rows that belong in another one, ascending.
-    pub unsettled: Vec<u32>,
-    /// When a cluster last left that list (an engine timestamp): in an older
-    /// snapshot its rows are still where they were before.
-    pub settled_at: u64,
-    /// How many vectors the roots were trained on.
-    pub trained_on: u64,
+    /// Shared placement state (must remain the last field for bincode wire compatibility).
+    pub state: PlacementState,
+}
+
+impl std::ops::Deref for VectorCentroidTable {
+    type Target = PlacementState;
+
+    fn deref(&self) -> &Self::Target {
+        &self.state
+    }
+}
+
+impl std::ops::DerefMut for VectorCentroidTable {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        &mut self.state
+    }
 }
 
 /// The distance used to compare a vector with a centroid. Inner product ranks
@@ -122,8 +166,11 @@ impl VectorCentroidTable {
     /// The centroids of a new table with clusters `0..clusters`: none yet.
     pub fn untrained(clusters: u32) -> Self {
         Self {
-            next_cluster_id: clusters,
-            ..Self::default()
+            roots: Vec::new(),
+            state: PlacementState {
+                next_cluster_id: clusters,
+                ..PlacementState::default()
+            },
         }
     }
 
@@ -252,29 +299,14 @@ impl VectorCentroidTable {
         }
     }
 
-    /// Record that `cluster` may hold rows that belong elsewhere.
-    pub fn mark_unsettled(&mut self, cluster: u32) {
-        if let Err(at) = self.unsettled.binary_search(&cluster) {
-            self.unsettled.insert(at, cluster);
-        }
-    }
-
-    /// Record that rows were stored in `clusters` without being routed.
-    pub fn rows_arrived(&mut self, clusters: &[u32]) {
-        for cluster in clusters {
-            self.mark_unsettled(*cluster);
-        }
-        // A search for misplaced rows that has been through them starts again.
-        self.version = self.version.saturating_add(1);
-    }
-
     /// This table without the clusters `keep` refuses (their partition was
     /// dropped or detached): their neighbours take over.
     pub fn retain(self, keep: &dyn Fn(u32) -> bool) -> Self {
+        let mut state = self.state;
+        state.retain_unsettled(keep);
         Self {
             roots: self.roots.into_iter().filter_map(|root| root.retain(keep)).collect(),
-            unsettled: self.unsettled.into_iter().filter(|id| keep(*id)).collect(),
-            ..self
+            state,
         }
     }
 }
@@ -521,8 +553,8 @@ mod tests {
     }
 
     fn trained(centroids: Vec<Vec<f32>>) -> VectorCentroidTable {
+        let next_cluster_id = centroids.len() as u32;
         VectorCentroidTable {
-            next_cluster_id: centroids.len() as u32,
             roots: centroids
                 .into_iter()
                 .enumerate()
@@ -531,7 +563,10 @@ mod tests {
                     body: CentroidBody::Cluster(id as u32),
                 })
                 .collect(),
-            ..VectorCentroidTable::default()
+            state: PlacementState {
+                next_cluster_id,
+                ..PlacementState::default()
+            },
         }
     }
 
@@ -676,5 +711,36 @@ mod tests {
         assert_eq!(training_sample_size(8, 16), 2048);
         assert_eq!(training_sample_size(1000, 1536), 16_000);
         assert!(training_sample_size(64, 1536) >= 1024);
+    }
+
+    #[test]
+    fn placement_state_preserves_vector_centroids_golden_bytes() {
+        const GOLDEN_CENTROIDS_V1: &[u8] = &[
+            0x01, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x80, 0x3f, 0x00, 0x00, 0x00,
+            0x40, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x02, 0x00, 0x00,
+            0x00, 0x03, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x01, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x2a, 0x00, 0x00,
+            0x00, 0x00, 0x00, 0x00, 0x00, 0x64, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+            0x00,
+        ];
+        let table = VectorCentroidTable {
+            roots: vec![CentroidNode {
+                centroid: vec![1.0, 2.0],
+                body: CentroidBody::Cluster(0),
+            }],
+            state: PlacementState {
+                next_cluster_id: 2,
+                version: 3,
+                unsettled: vec![0],
+                settled_at: 42,
+                trained_on: 100,
+            },
+        };
+        let mut encoded = vec![1u8];
+        encoded.extend(bincode::serialize(&table).unwrap());
+        assert_eq!(encoded.as_slice(), GOLDEN_CENTROIDS_V1);
+        let decoded: VectorCentroidTable = bincode::deserialize(&GOLDEN_CENTROIDS_V1[1..]).unwrap();
+        assert_eq!(decoded, table);
     }
 }

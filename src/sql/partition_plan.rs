@@ -643,12 +643,9 @@ fn partitions_now(
                 let Some(level) = catalog::partitioned_table(storage, &parent)? else {
                     continue;
                 };
-                // Nothing a predicate says about a row tells its cluster, or the
+                // Nothing a predicate says about a row tells its cluster/community, or the
                 // partition of the row it refers to.
-                if matches!(
-                    level.key.strategy,
-                    PartitionStrategy::Vector | PartitionStrategy::Reference
-                ) {
+                if !level.bound_tells() {
                     continue;
                 }
                 // Leaves with predicates of their own are judged one by one.

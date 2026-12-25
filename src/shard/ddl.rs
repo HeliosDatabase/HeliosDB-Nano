@@ -287,12 +287,15 @@ pub fn check_no_active_move_for_ddl(engine: &StorageEngine, action: &str) -> Res
 /// A shard move finds the partition of a row by its bound: a table partitioned by VECTOR
 /// or REFERENCE has none that tells.
 pub fn refuse_shard_key_with(table_name: &str, record: &partition_catalog::PartitionKeyRecord) -> Result<()> {
-    if record.vector_spec.is_none() && record.vector_subpartition.is_none() && record.reference_spec.is_none() {
+    if !record.makes_its_partitions() && record.vector_subpartition.is_none() {
         return Ok(());
     }
     Err(Error::sql_state(
         "0A000",
-        format!("\"{table_name}\" is partitioned by VECTOR or REFERENCE and cannot declare a SHARD KEY"),
+        format!(
+            "\"{table_name}\" is partitioned by {} and cannot declare a SHARD KEY",
+            record.key.strategy.keyword()
+        ),
     ))
 }
 

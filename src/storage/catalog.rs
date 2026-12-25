@@ -9347,7 +9347,7 @@ impl<'a> Catalog<'a> {
         let mut at = referenced.to_string();
         while let Some(parent) = super::partition_catalog::parent_of(self.storage, &at)? {
             if super::partition_catalog::partitioned_table(self.storage, &parent)?
-                .is_some_and(|table| table.vector_spec.is_some() || table.reference_spec.is_some())
+                .is_some_and(|table| table.makes_its_partitions())
             {
                 let bare = |name: &str| name.rsplit('.').next().unwrap_or(name).to_string();
                 return Err(crate::sql::partition::unsupported(format!(

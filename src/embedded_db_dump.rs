@@ -1357,7 +1357,7 @@ impl DatabaseRestoreInterface for EmbeddedDatabase {
                     "LIST" => PartitionStrategy::List,
                     "HASH" => PartitionStrategy::Hash,
                     // Their records follow (`restore_partition_records`).
-                    "VECTOR" | "REFERENCE" => continue,
+                    "VECTOR" | "REFERENCE" | "HILBERT" | "ZORDER" | "COMMUNITY" => continue,
                     other => {
                         return Err(Error::storage(format!(
                             "the dump names partition strategy \"{other}\" for \"{}\", which this build does not know",
@@ -1377,6 +1377,8 @@ impl DatabaseRestoreInterface for EmbeddedDatabase {
                     vector_spec: None,
                     vector_subpartition: None,
                     reference_spec: None,
+                    curve_spec: None,
+                    community_spec: None,
                 };
                 records::stage_key_record(&partition.table, &record, &mut ddl)?;
             }

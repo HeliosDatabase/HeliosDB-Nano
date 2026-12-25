@@ -133,6 +133,12 @@ pub enum PartitionStrategy {
     Vector,
     /// `PARTITION BY REFERENCE` (Wave P7 Gap Q: FK co-located hierarchy).
     Reference,
+    /// `PARTITION BY HILBERT` (Wave P8 Gap R: Hilbert curve multi-column layout).
+    Hilbert,
+    /// `PARTITION BY ZORDER` (Wave P8 Gap R: Z-order curve multi-column layout).
+    Zorder,
+    /// `PARTITION BY COMMUNITY` (Wave P8 Gap S: graph-community placement).
+    Community,
 }
 
 impl PartitionStrategy {
@@ -144,6 +150,9 @@ impl PartitionStrategy {
             PartitionStrategy::Hash => "HASH",
             PartitionStrategy::Vector => "VECTOR",
             PartitionStrategy::Reference => "REFERENCE",
+            PartitionStrategy::Hilbert => "HILBERT",
+            PartitionStrategy::Zorder => "ZORDER",
+            PartitionStrategy::Community => "COMMUNITY",
         }
     }
 
@@ -155,7 +164,44 @@ impl PartitionStrategy {
             PartitionStrategy::Hash => "h",
             PartitionStrategy::Vector => "v",
             PartitionStrategy::Reference => "f",
+            PartitionStrategy::Hilbert => "b",
+            PartitionStrategy::Zorder => "z",
+            PartitionStrategy::Community => "c",
         }
+    }
+
+    /// Parse canonical uppercase strategy keyword.
+    pub fn from_keyword(kw: &str) -> Option<Self> {
+        match kw {
+            "RANGE" => Some(Self::Range),
+            "LIST" => Some(Self::List),
+            "HASH" => Some(Self::Hash),
+            "VECTOR" => Some(Self::Vector),
+            "REFERENCE" => Some(Self::Reference),
+            "HILBERT" => Some(Self::Hilbert),
+            "ZORDER" => Some(Self::Zorder),
+            "COMMUNITY" => Some(Self::Community),
+            _ => None,
+        }
+    }
+
+    /// Engine creates and manages child partitions (user `PARTITION OF` / `ATTACH`
+    /// refused; SQL dump writes the table whole).
+    pub fn makes_its_partitions(self) -> bool {
+        matches!(
+            self,
+            Self::Vector | Self::Reference | Self::Hilbert | Self::Zorder | Self::Community
+        )
+    }
+
+    /// Placement-data-driven strategy whose rows the engine moves between partitions.
+    pub fn moves_rows_itself(self) -> bool {
+        matches!(self, Self::Vector | Self::Hilbert | Self::Zorder | Self::Community)
+    }
+
+    /// Stored bound is a pure predicate over the row key (`contains_with`, `route_with`, `prune_with`).
+    pub fn bound_tells(self) -> bool {
+        matches!(self, Self::Range | Self::List | Self::Hash)
     }
 }
 
@@ -260,6 +306,30 @@ pub struct ReferencePartitionSpec {
     pub fk_columns: Vec<String>,
     /// Referenced columns on the parent table.
     pub ref_columns: Vec<String>,
+}
+
+/// Declarative spec for `PARTITION BY HILBERT` / `PARTITION BY ZORDER` (Wave P8 Gap R).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CurveSpec {
+    /// Row count threshold triggering an automatic split of a growing cluster.
+    pub auto_split_rows: u64,
+}
+
+/// Declarative spec for `PARTITION BY COMMUNITY` (Wave P8 Gap S).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CommunityPartitionSpec {
+    /// Entity key column name.
+    pub column: String,
+    /// Number of partitions (`2..=1024`).
+    pub partitions: u32,
+    /// Canonical edges table name.
+    pub edges: String,
+    /// Source endpoint column in `edges`.
+    pub from: String,
+    /// Target endpoint column in `edges`.
+    pub to: String,
+    /// Optional edge weight column in `edges`.
+    pub weight: Option<String>,
 }
 
 /// Hash algorithm stored on a HASH-partitioned table.
@@ -827,7 +897,7 @@ pub enum PartitionBound {
     },
     /// `DEFAULT`: every row no other partition accepts.
     Default,
-    /// `FOR VALUES CLUSTER <id>` (Wave P7 Gap P: `PARTITION BY VECTOR`).
+    /// `FOR VALUES CLUSTER <id>` (`PARTITION BY VECTOR`, `HILBERT`, or `ZORDER`).
     VectorCluster {
         /// Monotonic cluster id.
         cluster_id: u32,
@@ -836,6 +906,11 @@ pub enum PartitionBound {
     Reference {
         /// Mirrored parent leaf partition catalog key.
         parent_partition: String,
+    },
+    /// `FOR VALUES COMMUNITY <id>` (Wave P8 Gap S: `PARTITION BY COMMUNITY`).
+    Community {
+        /// Partition id (`0..partitions`).
+        id: u32,
     },
 }
 
@@ -860,6 +935,7 @@ impl PartitionBound {
             PartitionBound::Reference { parent_partition } => {
                 format!("FOR VALUES REFERENCE \"{}\"", parent_partition.replace('"', "\"\""))
             }
+            PartitionBound::Community { id } => format!("FOR VALUES COMMUNITY {id}"),
         }
     }
 
@@ -900,7 +976,10 @@ impl PartitionBound {
             PartitionBound::Hash { modulus, remainder } => {
                 *modulus > 0 && partition_hash_with_mode(key, key_types, hash_mode) % *modulus == *remainder
             }
-            PartitionBound::Default | PartitionBound::VectorCluster { .. } | PartitionBound::Reference { .. } => false,
+            PartitionBound::Default
+            | PartitionBound::VectorCluster { .. }
+            | PartitionBound::Reference { .. }
+            | PartitionBound::Community { .. } => false,
         }
     }
 }
@@ -2130,10 +2209,15 @@ fn parse_mysql_inline(strategy: PartitionStrategy, tail: &str) -> Result<Option<
                 let total = defs.len() as u64;
                 format!("FOR VALUES WITH (modulus {total}, remainder {idx})")
             }
-            PartitionStrategy::Vector | PartitionStrategy::Reference => {
-                return Err(unsupported(
-                    "MySQL inline partition definitions with VECTOR or REFERENCE strategy",
-                ));
+            PartitionStrategy::Vector
+            | PartitionStrategy::Reference
+            | PartitionStrategy::Hilbert
+            | PartitionStrategy::Zorder
+            | PartitionStrategy::Community => {
+                return Err(unsupported(format!(
+                    "MySQL inline partition definitions with {} strategy",
+                    strategy.keyword()
+                )));
             }
         };
         partitions.push(MySqlInlinePartition {
@@ -3390,8 +3474,11 @@ pub fn parse_bound(text: &str, key: &PartitionKey, key_types: &[DataType]) -> Re
         return Ok(PartitionBound::Hash { modulus, remainder });
     }
     if let Some(after_cluster) = strip_keyword(rest, "CLUSTER") {
-        if key.strategy != PartitionStrategy::Vector {
-            return Err(strategy_mismatch("vector cluster"));
+        if !matches!(
+            key.strategy,
+            PartitionStrategy::Vector | PartitionStrategy::Hilbert | PartitionStrategy::Zorder
+        ) {
+            return Err(strategy_mismatch("cluster"));
         }
         let trimmed = after_cluster.trim();
         let (tok, tail) = trimmed
@@ -3399,7 +3486,7 @@ pub fn parse_bound(text: &str, key: &PartitionKey, key_types: &[DataType]) -> Re
             .map_or((trimmed, ""), |(a, b)| (a, b));
         if !only_table_options(tail) {
             return Err(Error::sql_parse(format!(
-                "unexpected text after VECTOR cluster bound: {}",
+                "unexpected text after cluster bound: {}",
                 tail.trim()
             )));
         }
@@ -3407,6 +3494,25 @@ pub fn parse_bound(text: &str, key: &PartitionKey, key_types: &[DataType]) -> Re
             .parse()
             .map_err(|_| Error::sql_parse(format!("cluster id \"{tok}\" is not a non-negative integer")))?;
         return Ok(PartitionBound::VectorCluster { cluster_id });
+    }
+    if let Some(after_comm) = strip_keyword(rest, "COMMUNITY") {
+        if key.strategy != PartitionStrategy::Community {
+            return Err(strategy_mismatch("community"));
+        }
+        let trimmed = after_comm.trim();
+        let (tok, tail) = trimmed
+            .split_once(char::is_whitespace)
+            .map_or((trimmed, ""), |(a, b)| (a, b));
+        if !only_table_options(tail) {
+            return Err(Error::sql_parse(format!(
+                "unexpected text after COMMUNITY bound: {}",
+                tail.trim()
+            )));
+        }
+        let id: u32 = tok
+            .parse()
+            .map_err(|_| Error::sql_parse(format!("community id \"{tok}\" is not a non-negative integer")))?;
+        return Ok(PartitionBound::Community { id });
     }
     if let Some(after_ref) = strip_keyword(rest, "REFERENCE") {
         if key.strategy != PartitionStrategy::Reference {
@@ -3423,7 +3529,8 @@ pub fn parse_bound(text: &str, key: &PartitionKey, key_types: &[DataType]) -> Re
         return Ok(PartitionBound::Reference { parent_partition });
     }
     Err(Error::sql_parse(
-        "a partition bound is FOR VALUES FROM (…) TO (…), FOR VALUES IN (…), FOR VALUES WITH (…), FOR VALUES CLUSTER …, FOR VALUES REFERENCE … or DEFAULT",
+        "a partition bound is FOR VALUES FROM (…) TO (…), FOR VALUES IN (…), FOR VALUES WITH (…), \
+         FOR VALUES CLUSTER …, FOR VALUES COMMUNITY …, FOR VALUES REFERENCE … or DEFAULT",
     ))
 }
 
@@ -3467,6 +3574,7 @@ fn bounds_overlap_with(
         (PartitionBound::VectorCluster { cluster_id: c1 }, PartitionBound::VectorCluster { cluster_id: c2 }) => {
             c1 == c2
         }
+        (PartitionBound::Community { id: c1 }, PartitionBound::Community { id: c2 }) => c1 == c2,
         (PartitionBound::Reference { parent_partition: p1 }, PartitionBound::Reference { parent_partition: p2 }) => {
             p1 == p2
         }
@@ -4159,9 +4267,9 @@ pub fn prune_with(
     if restrictions.iter().any(|r| r.never) {
         return vec![false; bounds.len()];
     }
-    // What such a bound names is not a set of values: where a value lies is in the
-    // centroids, or in another table.
-    if matches!(key.strategy, PartitionStrategy::Vector | PartitionStrategy::Reference) {
+    // What such a bound names is not a set of values: where a value lies is in
+    // placement metadata, or in another table.
+    if !key.strategy.bound_tells() {
         return vec![true; bounds.len()];
     }
 
@@ -4203,6 +4311,7 @@ pub fn prune_with(
             PartitionBound::Default
             | PartitionBound::Hash { .. }
             | PartitionBound::VectorCluster { .. }
+            | PartitionBound::Community { .. }
             | PartitionBound::Reference { .. } => true,
             PartitionBound::List(values) => values.iter().any(|v| first.admits_with(v, first_coll)),
             PartitionBound::Range { from, to } => {
@@ -4357,10 +4466,16 @@ pub(crate) fn words(sql: &str) -> impl Iterator<Item = &str> {
 fn written_directly(table: &PartitionedTable, child: &str) -> Error {
     let short = |name: &str| name.rsplit('.').next().unwrap_or(name).to_string();
     let (child, parent) = (short(child), short(&table.name));
-    let reason = if table.vector_spec.is_some() {
-        "the centroids of that table decide which cluster a row belongs to"
-    } else {
-        "rows of that table go where the row they reference is"
+    let reason = match table.key.strategy {
+        PartitionStrategy::Vector => "the centroids of that table decide which cluster a row belongs to",
+        PartitionStrategy::Hilbert | PartitionStrategy::Zorder => {
+            "the curve layout of that table decides which cluster a row belongs to"
+        }
+        PartitionStrategy::Community => "the community map of that table decides which partition a row belongs to",
+        PartitionStrategy::Reference => "rows of that table go where the row they reference is",
+        PartitionStrategy::Range | PartitionStrategy::List | PartitionStrategy::Hash => {
+            "the partition key of that table decides which partition a row belongs to"
+        }
     };
     wrong_object(format!(
         "cannot write to \"{child}\" directly, it is a partition of \"{parent}\" and {reason}: write to \"{parent}\""
@@ -4408,10 +4523,7 @@ fn row_passes(
         let Some(table) = crate::storage::partition_catalog::partitioned_table(engine, &parent)? else {
             return Ok(true);
         };
-        if matches!(
-            table.key.strategy,
-            PartitionStrategy::Vector | PartitionStrategy::Reference
-        ) {
+        if !table.bound_tells() {
             if table.partition(&child).is_none() || !placed(&table, &child)? {
                 return Ok(false);
             }
@@ -5834,5 +5946,89 @@ mod tests {
                          (PARTITION \"p/*x*/\" VALUES IN ('a'));";
         let ident_inline = extract_partition_by(ident_sql).unwrap().unwrap().mysql_inline.unwrap();
         assert_eq!(ident_inline.partitions[0].name.as_deref(), Some("p/*x*/"));
+    }
+
+    #[test]
+    fn strategy_b9_predicates_and_discriminants() {
+        let cases = [
+            (PartitionStrategy::Range, 0u32, "RANGE", "r", false, false, true),
+            (PartitionStrategy::List, 1u32, "LIST", "l", false, false, true),
+            (PartitionStrategy::Hash, 2u32, "HASH", "h", false, false, true),
+            (PartitionStrategy::Vector, 3u32, "VECTOR", "v", true, true, false),
+            (PartitionStrategy::Reference, 4u32, "REFERENCE", "f", true, false, false),
+            (PartitionStrategy::Hilbert, 5u32, "HILBERT", "b", true, true, false),
+            (PartitionStrategy::Zorder, 6u32, "ZORDER", "z", true, true, false),
+            (PartitionStrategy::Community, 7u32, "COMMUNITY", "c", true, true, false),
+        ];
+        for (strat, disc, kw, pg, makes, moves, tells) in cases {
+            assert_eq!(bincode::serialize(&strat).unwrap(), disc.to_le_bytes());
+            assert_eq!(strat.keyword(), kw);
+            assert_eq!(strat.pg_char(), pg);
+            assert_eq!(PartitionStrategy::from_keyword(kw), Some(strat));
+            assert_eq!(strat.makes_its_partitions(), makes);
+            assert_eq!(strat.moves_rows_itself(), moves);
+            assert_eq!(strat.bound_tells(), tells);
+        }
+        assert_eq!(PartitionStrategy::from_keyword("UNKNOWN"), None);
+    }
+
+    #[test]
+    fn bound_discriminants_and_cluster_community_round_trips() {
+        let bounds = [
+            (
+                PartitionBound::Range {
+                    from: vec![RangeDatum::MinValue],
+                    to: vec![RangeDatum::MaxValue],
+                },
+                0u32,
+            ),
+            (PartitionBound::List(vec![KeyDatum::Int(1)]), 1u32),
+            (
+                PartitionBound::Hash {
+                    modulus: 4,
+                    remainder: 1,
+                },
+                2u32,
+            ),
+            (PartitionBound::Default, 3u32),
+            (PartitionBound::VectorCluster { cluster_id: 7 }, 4u32),
+            (
+                PartitionBound::Reference {
+                    parent_partition: "p_0".to_string(),
+                },
+                5u32,
+            ),
+            (PartitionBound::Community { id: 3 }, 6u32),
+        ];
+        for (bound, disc) in bounds {
+            let encoded = bincode::serialize(&bound).unwrap();
+            assert_eq!(&encoded[..4], &disc.to_le_bytes(), "bound={bound:?}");
+        }
+
+        for strategy in [
+            PartitionStrategy::Vector,
+            PartitionStrategy::Hilbert,
+            PartitionStrategy::Zorder,
+        ] {
+            let key = PartitionKey {
+                strategy,
+                columns: vec!["k".to_string()],
+                elems: vec![PartitionKeyElem::plain("k")],
+            };
+            let parsed = parse_bound("FOR VALUES CLUSTER 7", &key, &[DataType::Int8]).unwrap();
+            assert_eq!(parsed, PartitionBound::VectorCluster { cluster_id: 7 });
+            assert_eq!(parsed.to_sql(), "FOR VALUES CLUSTER 7");
+            assert!(parse_bound("FOR VALUES COMMUNITY 3", &key, &[DataType::Int8]).is_err());
+        }
+
+        let comm_key = PartitionKey {
+            strategy: PartitionStrategy::Community,
+            columns: vec!["ent".to_string()],
+            elems: vec![PartitionKeyElem::plain("ent")],
+        };
+        let parsed = parse_bound("FOR VALUES COMMUNITY 3", &comm_key, &[DataType::Int8]).unwrap();
+        assert_eq!(parsed, PartitionBound::Community { id: 3 });
+        assert_eq!(parsed.to_sql(), "FOR VALUES COMMUNITY 3");
+        assert!(parse_bound("FOR VALUES CLUSTER 3", &comm_key, &[DataType::Int8]).is_err());
     }
 }

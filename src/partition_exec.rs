@@ -923,6 +923,17 @@ impl EmbeddedDatabase {
         clause: &partition::PartitionByClause,
         schema: &Schema,
     ) -> Result<PartitionKeyRecord> {
+        if matches!(
+            clause.strategy,
+            partition::PartitionStrategy::Hilbert
+                | partition::PartitionStrategy::Zorder
+                | partition::PartitionStrategy::Community
+        ) {
+            return Err(partition::unsupported(format!(
+                "PARTITION BY {}",
+                clause.strategy.keyword()
+            )));
+        }
         if clause.strategy == partition::PartitionStrategy::Reference {
             let fk_name = clause.reference_fk.clone().unwrap_or_default();
             return Ok(PartitionKeyRecord {
@@ -937,6 +948,8 @@ impl EmbeddedDatabase {
                 vector_spec: None,
                 vector_subpartition: None,
                 reference_spec: None,
+                curve_spec: None,
+                community_spec: None,
             });
         }
         if clause.strategy == partition::PartitionStrategy::Vector {
@@ -978,6 +991,8 @@ impl EmbeddedDatabase {
                 }),
                 vector_subpartition: None,
                 reference_spec: None,
+                curve_spec: None,
+                community_spec: None,
             });
         }
         if let Some(ref vsub) = clause.vector_subpartition {
@@ -1116,6 +1131,8 @@ impl EmbeddedDatabase {
             vector_spec: None,
             vector_subpartition: clause.vector_subpartition.clone(),
             reference_spec: None,
+            curve_spec: None,
+            community_spec: None,
         })
     }
 
@@ -1261,7 +1278,7 @@ impl EmbeddedDatabase {
         if ANY_UNIQUE_KEY.with(Cell::get) {
             return Ok(());
         }
-        if table.vector_spec.is_none() && table.reference_spec.is_none() && table.placing.is_none() {
+        if !table.makes_its_partitions() && table.placing.is_none() {
             return Self::partition_refuse_unique_for(&table.key, columns, what);
         }
         if table.shares_key(columns) {
@@ -1332,11 +1349,7 @@ impl EmbeddedDatabase {
                 )));
             };
             let bound = parse_bound(&spec.bound, &table.key, &table.key_types)?;
-            if matches!(
-                table.key.strategy,
-                partition::PartitionStrategy::Vector | partition::PartitionStrategy::Reference
-            ) && !INTERNAL_PARTITION.with(Cell::get)
-            {
+            if table.makes_its_partitions() && !INTERNAL_PARTITION.with(Cell::get) {
                 return Err(partition::wrong_object(format!(
                     "\"{}\" creates its partitions itself",
                     display_name(&parent)
@@ -1535,10 +1548,7 @@ impl EmbeddedDatabase {
                 self.reference_check_parent(name, &rspec)?;
                 record.reference_spec = Some(rspec);
             }
-            let skip_unique_key_rule = matches!(
-                clause.strategy,
-                partition::PartitionStrategy::Vector | partition::PartitionStrategy::Reference
-            );
+            let skip_unique_key_rule = clause.strategy.makes_its_partitions();
             if !skip_unique_key_rule {
                 // The columns marked as the primary key are one key together.
                 let primary: Vec<String> = new_columns
@@ -1943,7 +1953,7 @@ impl EmbeddedDatabase {
                 display_name(parent)
             )));
         };
-        if table.vector_spec.is_some() || table.reference_spec.is_some() {
+        if table.makes_its_partitions() {
             return Err(partition::wrong_object(format!(
                 "\"{}\" creates its partitions itself",
                 display_name(parent)
@@ -2955,7 +2965,7 @@ impl EmbeddedDatabase {
         let mut record = Self::build_partition_key_record(&clause, &schema)?;
         record.unrouted_rows = true;
         // Keys without the partition key: shared by the partitions (`partition_keys_exec`).
-        let _any_key = record.vector_spec.is_some().then(KeyWithoutPartitionColumns::allow);
+        let _any_key = record.moves_rows_itself().then(KeyWithoutPartitionColumns::allow);
         let mut constraints = meta.load_table_constraints(&name)?;
         for (columns, primary) in table_keys(&schema, &constraints) {
             let what = if primary { "PRIMARY KEY" } else { "UNIQUE" };
@@ -3062,6 +3072,8 @@ impl EmbeddedDatabase {
             vector_spec: table.vector_spec.clone(),
             vector_subpartition: table.vector_subpartition.clone(),
             reference_spec: table.reference_spec.clone(),
+            curve_spec: table.curve_spec.clone(),
+            community_spec: table.community_spec.clone(),
         };
         let mut ddl = storage::DdlBatch::new(&self.storage);
         catalog::stage_key_record(name, &record, &mut ddl)?;
@@ -3758,9 +3770,11 @@ impl EmbeddedDatabase {
             Some(rspec) => rspec.fk_columns.clone(),
             None => table.key.referenced_columns(),
         };
-        if let Some(ref vspec) = table.vector_spec {
-            if !ref_cols.iter().any(|c| c.eq_ignore_ascii_case(&vspec.column)) {
-                ref_cols.push(vspec.column.clone());
+        if let Some(placed) = table.placed_by() {
+            for col in placed {
+                if !ref_cols.iter().any(|c| c.eq_ignore_ascii_case(col)) {
+                    ref_cols.push(col.clone());
+                }
             }
         }
         let changes_key = assignments
@@ -4212,6 +4226,16 @@ impl EmbeddedDatabase {
                 &evaluator,
                 txn,
             )?;
+        } else if matches!(
+            current_table.key.strategy,
+            partition::PartitionStrategy::Hilbert
+                | partition::PartitionStrategy::Zorder
+                | partition::PartitionStrategy::Community
+        ) {
+            return Err(partition::unsupported(format!(
+                "routing rows for PARTITION BY {}",
+                current_table.key.strategy.keyword()
+            )));
         } else if current_table.is_all_plain_cols {
             let mut key_slots: Vec<(usize, Option<LogicalExpr>)> = Vec::with_capacity(current_table.key.columns.len());
             for key_column in &current_table.key.columns {
@@ -5047,11 +5071,13 @@ impl EmbeddedDatabase {
                 at = parent;
                 continue;
             }
-            // A vector that did not change keeps its row where it is, moved or not yet.
-            let kept = table
-                .as_ref()
-                .and_then(|t| t.vector_spec.as_ref())
-                .is_some_and(|spec| value(old, &spec.column) == value(new, &spec.column));
+            // Rows whose own-moving placement columns did not change stay where they are,
+            // moved or not yet.
+            let kept = table.as_ref().is_some_and(|t| {
+                t.moves_rows_itself()
+                    && t.placed_by()
+                        .is_some_and(|cols| cols.iter().all(|c| value(old, c) == value(new, c)))
+            });
             if kept {
                 at = parent;
                 continue;
@@ -5306,7 +5332,7 @@ impl EmbeddedDatabase {
                 let Some(pt) = catalog::partitioned_table_for_chain(&self.storage, effective_chain, &parent)? else {
                     break;
                 };
-                if pt.vector_spec.is_none() && pt.reference_spec.is_none() {
+                if pt.bound_tells() {
                     levels.push((pt, cur));
                 }
                 cur = parent;
@@ -5418,6 +5444,8 @@ impl EmbeddedDatabase {
                             vector_spec: Some(vsub.clone()),
                             vector_subpartition: None,
                             reference_spec: None,
+                            curve_spec: None,
+                            community_spec: None,
                         };
                         let mut ddl = storage::DdlBatch::new(&self.storage);
                         catalog::stage_key_record(name, &sub_rec, &mut ddl)?;

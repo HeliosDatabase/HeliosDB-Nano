@@ -3779,10 +3779,7 @@ impl Parser {
                 || clause.auto_spec.is_some()
                 || clause.lifecycle.is_some()
                 || clause.vector_subpartition.is_some()
-                || matches!(
-                    clause.strategy,
-                    super::partition::PartitionStrategy::Vector | super::partition::PartitionStrategy::Reference
-                )
+                || clause.strategy.makes_its_partitions()
             {
                 if let Some(head) = super::partition::partition_by_offset(base_sql).and_then(|at| base_sql.get(..at)) {
                     return Some(Self::preprocess_partition_of(head.trim_end()));

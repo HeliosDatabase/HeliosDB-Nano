@@ -16,6 +16,7 @@ use super::format::{CompressionType, DUMP_MAGIC_NUMBER, DUMP_VERSION};
 // use it — only `create_sql_dump` does.
 use super::partition_links::{LeftOutCopies, PartitionLinksDump};
 use super::sql_text;
+use crate::sql::partition::PartitionStrategy;
 use crate::storage::ArtIndexManager;
 use crate::{Error, Result, Schema, Tuple};
 use parking_lot::{Mutex, RwLock};
@@ -217,7 +218,11 @@ fn tables_written_whole<D: DatabaseInterface>(
         .iter()
         .filter(|p| p.strategy.is_some() && selected.contains(&p.table))
     {
-        let makes_its_own = matches!(table.strategy.as_deref(), Some("VECTOR" | "REFERENCE"));
+        let makes_its_own = table
+            .strategy
+            .as_deref()
+            .and_then(PartitionStrategy::from_keyword)
+            .is_some_and(PartitionStrategy::makes_its_partitions);
         let is_whole = makes_its_own
             || (postgres
                 && db.get_partition_declaration(&table.table, false)?.is_some()
@@ -1483,9 +1488,10 @@ impl DumpManager {
                     // How it is partitioned here says more than the strategy alone.
                     (None, Some(strategy)) if whole.contains(table) => {
                         let here = db.get_partition_declaration(table, false)?.map(|d| d.clause);
-                        let vector_or_reference = matches!(strategy.as_str(), "VECTOR" | "REFERENCE");
+                        let makes_its_own = PartitionStrategy::from_keyword(strategy)
+                            .is_some_and(PartitionStrategy::makes_its_partitions);
                         let clause = here
-                            .filter(|_| !vector_or_reference)
+                            .filter(|_| !makes_its_own)
                             .unwrap_or_else(|| format!("PARTITION BY {strategy}"));
                         writeln!(
                             writer,
@@ -1496,7 +1502,10 @@ impl DumpManager {
                         None
                     }
                     (Some(d), _) if d.foreign_key.is_none() || follows.is_some() => Some(d.clause.clone()),
-                    (None, Some(strategy)) if !matches!(strategy.as_str(), "VECTOR" | "REFERENCE") => {
+                    (None, Some(strategy))
+                        if !PartitionStrategy::from_keyword(strategy)
+                            .is_some_and(PartitionStrategy::makes_its_partitions) =>
+                    {
                         let key: Vec<String> = partition.key_columns.iter().map(|c| sql_text::quote_ident(c)).collect();
                         Some(format!("PARTITION BY {} ({})", strategy, key.join(", ")))
                     }

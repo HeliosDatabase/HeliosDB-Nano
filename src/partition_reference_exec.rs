@@ -374,9 +374,9 @@ impl EmbeddedDatabase {
             let Some(parent) = catalog::partitioned_table(&self.storage, &name)? else {
                 continue;
             };
-            if parent.vector_spec.is_some() || parent.vector_subpartition.is_some() {
+            if parent.moves_rows_itself() || parent.vector_subpartition.is_some() {
                 return Err(partition::unsupported(format!(
-                    "PARTITION BY REFERENCE to \"{}\", whose rows move between vector clusters,",
+                    "PARTITION BY REFERENCE to \"{}\", whose rows move between partitions itself",
                     short(&spec.parent_table)
                 )));
             }

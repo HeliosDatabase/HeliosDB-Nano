@@ -577,7 +577,7 @@ impl ArrivingRows<'_, '_> {
                                 now: other.name.clone(),
                                 now_row_id,
                                 row,
-                                moves_freely: table.vector_spec.is_some(),
+                                moves_freely: table.moves_rows_itself(),
                             }));
                         }
                     }
@@ -603,7 +603,7 @@ pub(super) fn rows_arrive_in_clusters(engine: &StorageEngine, tables: &[String])
         };
         if !known.contains_key(&parent) {
             let loaded = catalog::partitioned_table_for_chain(engine, &[], &parent)?;
-            known.insert(parent.clone(), loaded.filter(|table| table.vector_spec.is_some()));
+            known.insert(parent.clone(), loaded.filter(|table| table.moves_rows_itself()));
         }
         let bound = known
             .get(&parent)
