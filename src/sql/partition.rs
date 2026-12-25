@@ -4000,17 +4000,17 @@ pub fn partition_constraint_error(table: &str) -> Error {
 
 /// What a predicate says about one key column.
 #[derive(Debug, Clone, Default)]
-struct ColumnRestriction {
+pub(crate) struct ColumnRestriction {
     /// The column equals one of these (from `=` and `IN`); `None`: unrestricted.
-    points: Option<Vec<KeyDatum>>,
+    pub(crate) points: Option<Vec<KeyDatum>>,
     /// Lower limit and whether it is inclusive.
-    lower: Option<(KeyDatum, bool)>,
+    pub(crate) lower: Option<(KeyDatum, bool)>,
     /// Upper limit and whether it is inclusive.
-    upper: Option<(KeyDatum, bool)>,
+    pub(crate) upper: Option<(KeyDatum, bool)>,
     /// `IS NULL`.
-    is_null: bool,
+    pub(crate) is_null: bool,
     /// The conjuncts contradict each other: no row passes.
-    never: bool,
+    pub(crate) never: bool,
 }
 
 impl ColumnRestriction {
@@ -4065,7 +4065,7 @@ impl ColumnRestriction {
         }
     }
 
-    fn admits(&self, datum: &KeyDatum) -> bool {
+    pub(crate) fn admits(&self, datum: &KeyDatum) -> bool {
         self.admits_with(datum, None)
     }
 
@@ -4118,7 +4118,7 @@ impl ColumnRestriction {
             .map(|points| points.iter().filter(|p| self.admits(p)).cloned().collect())
     }
 
-    fn is_unrestricted(&self) -> bool {
+    pub(crate) fn is_unrestricted(&self) -> bool {
         !self.never && !self.is_null && self.points.is_none() && self.lower.is_none() && self.upper.is_none()
     }
 }
@@ -4617,21 +4617,18 @@ pub fn prune(
     )
 }
 
-/// Like [`prune`], supporting expression keys, hidden transforms, collations, and table
-/// [`PartitionHashMode`].
+/// Collect per-column predicate restrictions over `key` without any combination cap.
 #[allow(clippy::too_many_arguments)]
-pub fn prune_with(
+pub(crate) fn collect_restrictions(
     key: &PartitionKey,
     key_exprs: &[Option<LogicalExpr>],
     key_transforms: &[Option<KeyTransform>],
     key_types: &[DataType],
-    hash_mode: PartitionHashMode,
     collations: &[Option<super::collation::CollationSpec>],
-    bounds: &[&PartitionBound],
     predicates: &[&LogicalExpr],
     names: &RelationNames,
     params: &[Value],
-) -> Vec<bool> {
+) -> Vec<ColumnRestriction> {
     let key_len = key.len();
     let mut restrictions = vec![ColumnRestriction::default(); key_len];
     let conditions = KeyConditions {
@@ -4656,6 +4653,35 @@ pub fn prune_with(
     for restriction in &mut restrictions {
         restriction.pin_single_value();
     }
+    restrictions
+}
+
+/// Like [`prune`], supporting expression keys, hidden transforms, collations, and table
+/// [`PartitionHashMode`].
+#[allow(clippy::too_many_arguments)]
+pub fn prune_with(
+    key: &PartitionKey,
+    key_exprs: &[Option<LogicalExpr>],
+    key_transforms: &[Option<KeyTransform>],
+    key_types: &[DataType],
+    hash_mode: PartitionHashMode,
+    collations: &[Option<super::collation::CollationSpec>],
+    bounds: &[&PartitionBound],
+    predicates: &[&LogicalExpr],
+    names: &RelationNames,
+    params: &[Value],
+) -> Vec<bool> {
+    let key_len = key.len();
+    let restrictions = collect_restrictions(
+        key,
+        key_exprs,
+        key_transforms,
+        key_types,
+        collations,
+        predicates,
+        names,
+        params,
+    );
     if restrictions.iter().all(ColumnRestriction::is_unrestricted) {
         return vec![true; bounds.len()];
     }

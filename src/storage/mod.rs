@@ -59,6 +59,7 @@ mod mv_system_views;
 mod mvcc;
 pub mod partition_catalog;
 pub mod partition_community;
+pub mod partition_curve;
 pub mod partition_lifecycle;
 mod partition_merge;
 pub mod partition_vector;
