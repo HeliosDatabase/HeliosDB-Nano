@@ -15,7 +15,7 @@ use super::branch_catalog::BranchTableDefinition;
 use super::branch_view::BranchView;
 use super::partition_catalog::{self as catalog, PartitionedTable};
 use super::{DdlBatch, StorageEngine};
-use crate::sql::partition::{PartitionBound, PARTITION_CONSTRAINT_VIOLATED_BY_ROW};
+use crate::sql::partition::{PartitionBound, PartitionStrategy, PARTITION_CONSTRAINT_VIOLATED_BY_ROW};
 use crate::{Error, Result, Schema, Tuple, Value};
 
 fn short(name: &str) -> &str {
@@ -596,6 +596,7 @@ pub(super) fn rows_arrive_in_clusters(engine: &StorageEngine, tables: &[String])
         return Ok(());
     }
     let mut arriving_vector: BTreeMap<String, Vec<u32>> = BTreeMap::new();
+    let mut arriving_curve: BTreeMap<String, Vec<u32>> = BTreeMap::new();
     let mut arriving_community: BTreeMap<String, Vec<u32>> = BTreeMap::new();
     let mut known: HashMap<String, Option<PartitionedTable>> = HashMap::new();
     for table in tables {
@@ -606,16 +607,21 @@ pub(super) fn rows_arrive_in_clusters(engine: &StorageEngine, tables: &[String])
             let loaded = catalog::partitioned_table_for_chain(engine, &[], &parent)?;
             known.insert(parent.clone(), loaded.filter(|table| table.moves_rows_itself()));
         }
-        let bound = known
-            .get(&parent)
-            .and_then(Option::as_ref)
+        let parent_table = known.get(&parent).and_then(Option::as_ref);
+        let bound = parent_table
             .and_then(|above| above.partition(table))
             .map(|partition| &partition.bound);
-        match bound {
-            Some(PartitionBound::VectorCluster { cluster_id }) => {
+        match (parent_table.map(|t| t.key.strategy), bound) {
+            (Some(PartitionStrategy::Vector), Some(PartitionBound::VectorCluster { cluster_id })) => {
                 arriving_vector.entry(parent).or_default().push(*cluster_id);
             }
-            Some(PartitionBound::Community { id }) => {
+            (
+                Some(PartitionStrategy::Hilbert | PartitionStrategy::Zorder),
+                Some(PartitionBound::VectorCluster { cluster_id }),
+            ) => {
+                arriving_curve.entry(parent).or_default().push(*cluster_id);
+            }
+            (_, Some(PartitionBound::Community { id })) => {
                 arriving_community.entry(parent).or_default().push(*id);
             }
             _ => {}
@@ -629,6 +635,16 @@ pub(super) fn rows_arrive_in_clusters(engine: &StorageEngine, tables: &[String])
             centroids.rows_arrived(&clusters);
             let mut ddl = DdlBatch::new(engine);
             catalog::stage_vector_centroids(&parent, Some(&centroids), &mut ddl)?;
+            ddl.commit()?.wait_replicated();
+        }
+    }
+    for (parent, clusters) in arriving_curve {
+        let writes = engine.layout_epochs().centroid_writes(&parent);
+        let _one_at_a_time = writes.lock();
+        if let Some(mut layout) = catalog::curve_layout(engine, &parent)? {
+            layout.state.rows_arrived(&clusters);
+            let mut ddl = DdlBatch::new(engine);
+            catalog::stage_curve_layout(&parent, Some(&layout), &mut ddl)?;
             ddl.commit()?.wait_replicated();
         }
     }

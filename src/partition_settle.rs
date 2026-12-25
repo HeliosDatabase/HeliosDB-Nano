@@ -465,6 +465,9 @@ impl EmbeddedDatabase {
         };
         match table.key.strategy {
             partition::PartitionStrategy::Vector => self.vector_upkeep_step(parent, until),
+            partition::PartitionStrategy::Hilbert | partition::PartitionStrategy::Zorder => {
+                self.curve_upkeep_step(parent, until)
+            }
             partition::PartitionStrategy::Community => self.community_upkeep_step(parent, until),
             _ => Ok(false),
         }
@@ -492,6 +495,9 @@ impl EmbeddedDatabase {
         match pt.key.strategy {
             partition::PartitionStrategy::Vector => {
                 self.settle_restored_with(&crate::partition_vector_exec::VectorPlacement, &pt)
+            }
+            partition::PartitionStrategy::Hilbert | partition::PartitionStrategy::Zorder => {
+                self.settle_restored_with(&crate::partition_curve_exec::CurvePlacement, &pt)
             }
             partition::PartitionStrategy::Community => {
                 self.settle_restored_with(&crate::partition_community_exec::CommunityPlacement, &pt)

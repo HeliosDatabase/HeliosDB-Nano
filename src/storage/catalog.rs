@@ -9091,11 +9091,15 @@ impl<'a> Catalog<'a> {
         // sprinter 6bc4a4040eb7 (B3 second fix pass): a table an unfinished merge
         // holds is refused (55006), whatever route got here. Held until the write.
         let scope = self.storage.table_locks().statement_scope();
-        let mut tables: Vec<&str> = constraints
-            .foreign_keys
-            .iter()
-            .map(|fk| fk.references_table.as_str())
-            .collect();
+        let mut tables: Vec<&str> = if crate::partition_exec::is_empty_cluster_creation() {
+            Vec::new()
+        } else {
+            constraints
+                .foreign_keys
+                .iter()
+                .map(|fk| fk.references_table.as_str())
+                .collect()
+        };
         tables.push(table_name);
         let locks = self.storage.table_locks();
         if locks.current_statement_holds_any()

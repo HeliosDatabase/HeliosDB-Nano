@@ -115,6 +115,18 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
   - A row the table moves to another cluster counts as changed: a `REPEATABLE READ`
     or `SERIALIZABLE` transaction that writes it afterwards fails with 40001, and is
     to be repeated, as after a change by another user.
+- **`PARTITION BY HILBERT (c1, c2 [, c3 [, c4]])`** and **`PARTITION BY ZORDER (c1, c2 [, c3 [, c4]])`** keep
+  rows with nearby values across two to four columns together, so range predicates (`=`, `<`, `<=`, `>`, `>=`,
+  `BETWEEN`, `IN (...)`) on any subset of those columns prune to the partitions whose zones intersect the box.
+  - Partitions are created automatically as rows arrive (`WITH (auto_split_rows = n)`, default `100000`, minimum
+    `4`), splitting busy partitions lazily without blocking writes to other clusters.
+  - Each partition holds its own indexes; a `PRIMARY KEY` or `UNIQUE` key on any columns holds across the table and
+    probes only the row's cluster (plus unsettled clusters while moves are in flight).
+  - `ALTER TABLE t REBALANCE PARTITIONS` runs outside a transaction block to re-cut from a table sample and move rows
+    while readers and writers continue. It cannot run on a non-main branch (0A000); on `main` while open branches
+    exist, it emits a `NOTICE` and proceeds. Detaching or dropping the last partition is refused (42809).
+  - `hdb_curve_partitions` lists each cluster, row count, settle status, and (for the table owner or a superuser) its
+    axis zones.
 - **`PARTITION BY COMMUNITY (entity_id USING edges [(from, to [, weight])] [, PARTITIONS n])`** keeps rows of entities
   that are linked in a graph together, so that queries by `entity_id = …` or `IN (…)` along the graph read few
   partitions. The table makes its `n` partitions (8 if not set, `2..=1024`). Until the first
@@ -290,10 +302,10 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
   they are written in the same write as the table, survive a restart, are on a
   physical standby, and are in dumps of both formats. An SQL dump writes
   `PARTITION BY` on the table and `ALTER TABLE … ATTACH PARTITION … FOR VALUES …`
-  for each partition, which PostgreSQL reads too. A table partitioned by VECTOR
-  or REFERENCE is one table with all its rows in an SQL dump: loading it stores
-  them in partitions again. A dump for PostgreSQL, which has neither, creates a
-  plain table and says so in a comment, as it does for the foreign key of a
+  for each partition, which PostgreSQL reads too. A table partitioned by VECTOR,
+  COMMUNITY, HILBERT, ZORDER or REFERENCE is one table with all its rows in an SQL dump:
+  loading it stores them in partitions again. A dump for PostgreSQL, which has none
+  of them, creates a plain table and says so in a comment, as it does for the foreign key of a
   REFERENCE table whose columns are no key there. It writes the hidden transforms as
   expressions of PostgreSQL. A table partitioned by `bucket`, or by any transform
   while it has a primary or unique key, is one plain table with all its rows there. Rows of HASH partitions are
@@ -314,10 +326,12 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
   `PRIMARY KEY` or `UNIQUE` constraints
   on tables partitioned by an expression other than a hidden transform; `CREATE INDEX` / `DROP INDEX` on
   non-main branches (engine-wide branch invariant); on such a branch, creating a
-  table `PARTITION BY VECTOR` or `REFERENCE` or changing the partitions of one or
-  of a table it references (its rows can be changed there, and merged); a foreign
-  key to a single partition of such a table; `ALTER TABLE … PARTITION BY
-  REFERENCE` for an existing table.
+  table `PARTITION BY VECTOR`, `HILBERT`, `ZORDER`, `COMMUNITY`, or `REFERENCE`,
+  or changing the partitions of one or of a table it references (its rows can be
+  changed there, and merged); `ALTER TABLE t REBALANCE PARTITIONS` on a curve table
+  on an open non-main branch is a no-op (`NOTICE`); a foreign key to a single
+  partition of such a table; `ALTER TABLE … PARTITION BY REFERENCE` for an existing
+  table.
 - **Foreign keys to one partition.** While a row references it, a row cannot
   leave a partition that the foreign key names instead of the partitioned table
   (23503), whatever its `ON DELETE` action.

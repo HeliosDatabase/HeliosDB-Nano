@@ -62,6 +62,8 @@ const LAYOUTS: &[(&str, &[&str])] = &[
         &[],
     ),
     ("PARTITION BY COMMUNITY (id USING g_edges PARTITIONS 4)", &[]),
+    ("PARTITION BY HILBERT (id, n) WITH (auto_split_rows = 30)", &[]),
+    ("PARTITION BY ZORDER (id, n) WITH (auto_split_rows = 30)", &[]),
 ];
 
 fn rows() -> Vec<String> {

@@ -68,6 +68,8 @@ thread_local! {
     static LOCK_FOR_PARTITION: Cell<bool> = const { Cell::new(false) };
     /// See [`KeyWithoutPartitionColumns`].
     static ANY_UNIQUE_KEY: Cell<bool> = const { Cell::new(false) };
+    /// See [`EmptyClusterCreation`].
+    static EMPTY_CLUSTER_CREATION: Cell<bool> = const { Cell::new(false) };
 }
 
 /// What this module tells the statements below it ([`crate::user_code`]).
@@ -75,7 +77,7 @@ pub type SetAsideForUserCode = (
     SetAside<Vec<String>>,
     SetAside<Option<String>>,
     SetAside<Option<Rc<LeavingRows>>>,
-    [CellSetAside<bool>; 5],
+    [CellSetAside<bool>; 6],
 );
 
 pub fn set_aside_for_user_code() -> SetAsideForUserCode {
@@ -89,6 +91,7 @@ pub fn set_aside_for_user_code() -> SetAsideForUserCode {
             CellSetAside::of(&SUPPRESS_DELETE_FK_FOR_PARTITION_MOVE),
             CellSetAside::of(&INTERNAL_PARTITION),
             CellSetAside::of(&ANY_UNIQUE_KEY),
+            CellSetAside::of(&EMPTY_CLUSTER_CREATION),
         ],
     )
 }
@@ -399,6 +402,27 @@ impl Drop for InternalPartition {
     fn drop(&mut self) {
         INTERNAL_PARTITION.with(|f| f.set(self.0));
     }
+}
+
+/// Scoped guard for `R-8` empty curve cluster creation under `lock_shared(parent)`:
+/// creates empty child partitions without taking `EXCLUSIVE` on `parent` or
+/// `fk.references_table`.
+pub struct EmptyClusterCreation(bool);
+
+impl EmptyClusterCreation {
+    pub(crate) fn enter() -> Self {
+        Self(EMPTY_CLUSTER_CREATION.with(|f| f.replace(true)))
+    }
+}
+
+impl Drop for EmptyClusterCreation {
+    fn drop(&mut self) {
+        EMPTY_CLUSTER_CREATION.with(|f| f.set(self.0));
+    }
+}
+
+pub(crate) fn is_empty_cluster_creation() -> bool {
+    EMPTY_CLUSTER_CREATION.with(Cell::get)
 }
 
 /// While it lives, a unique index on a partitioned table may leave out the partition key:
@@ -927,16 +951,113 @@ impl EmbeddedDatabase {
         clause: &partition::PartitionByClause,
         schema: &Schema,
     ) -> Result<PartitionKeyRecord> {
-        if matches!(
-            clause.strategy,
-            partition::PartitionStrategy::Hilbert
-                | partition::PartitionStrategy::Zorder
-                | partition::PartitionStrategy::Community
-        ) {
+        if clause.strategy == partition::PartitionStrategy::Community {
             return Err(partition::unsupported(format!(
                 "PARTITION BY {}",
                 clause.strategy.keyword()
             )));
+        }
+        if matches!(
+            clause.strategy,
+            partition::PartitionStrategy::Hilbert | partition::PartitionStrategy::Zorder
+        ) {
+            if !(2..=4).contains(&clause.items.len()) {
+                return Err(Error::sql_state(
+                    "42P17",
+                    format!(
+                        "PARTITION BY {} requires 2 to 4 columns",
+                        clause.strategy.keyword()
+                    ),
+                ));
+            }
+            if clause.lifecycle.is_some()
+                || clause.auto_spec.is_some()
+                || clause.vector_subpartition.is_some()
+                || clause.mysql_inline.is_some()
+            {
+                return Err(partition::unsupported(format!(
+                    "LIFECYCLE, AUTOMATIC, INTERVAL, or SUBPARTITION with PARTITION BY {}",
+                    clause.strategy.keyword()
+                )));
+            }
+            let mut columns = Vec::with_capacity(clause.items.len());
+            let mut elems = Vec::with_capacity(clause.items.len());
+            for item in &clause.items {
+                if item.expr_sql.is_some() || item.opclass.is_some() {
+                    return Err(partition::unsupported(format!(
+                        "expressions or operator classes in PARTITION BY {}",
+                        clause.strategy.keyword()
+                    )));
+                }
+                if item
+                    .collation
+                    .as_ref()
+                    .is_some_and(|c| !c.eq_ignore_ascii_case("C"))
+                {
+                    return Err(partition::unsupported(format!(
+                        "non-C collation in PARTITION BY {}",
+                        clause.strategy.keyword()
+                    )));
+                }
+                let wanted = item.column.as_deref().unwrap_or_default();
+                let column = schema
+                    .columns
+                    .iter()
+                    .find(|c| c.name == wanted)
+                    .or_else(|| schema.columns.iter().find(|c| c.name.eq_ignore_ascii_case(wanted)))
+                    .ok_or_else(|| {
+                        if matches!(
+                            wanted.to_ascii_lowercase().as_str(),
+                            "ctid" | "xmin" | "xmax" | "cmin" | "cmax" | "tableoid"
+                        ) {
+                            Error::sql_state(
+                                "42P17",
+                                format!("system column \"{wanted}\" cannot be used in partition key"),
+                            )
+                        } else {
+                            Error::query_execution(format!(
+                                "column \"{wanted}\" named in partition key does not exist"
+                            ))
+                        }
+                    })?;
+                if !partition::key_type_supported(&column.data_type)
+                    || matches!(column.data_type, crate::DataType::Char(_))
+                {
+                    return Err(partition::unsupported(format!(
+                        "column \"{}\" of type {} in PARTITION BY {}",
+                        column.name,
+                        column.data_type,
+                        clause.strategy.keyword()
+                    )));
+                }
+                if columns.iter().any(|c: &String| c.eq_ignore_ascii_case(&column.name)) {
+                    return Err(Error::sql_state(
+                        "42P17",
+                        format!(
+                            "duplicate column \"{}\" in PARTITION BY {}",
+                            column.name,
+                            clause.strategy.keyword()
+                        ),
+                    ));
+                }
+                columns.push(column.name.clone());
+                elems.push(partition::PartitionKeyElem::plain(column.name.clone()));
+            }
+            return Ok(PartitionKeyRecord {
+                key: PartitionKey {
+                    strategy: clause.strategy,
+                    columns,
+                    elems,
+                },
+                unrouted_rows: false,
+                hash_mode: sql::params::partition_hash_mode(),
+                auto_spec: None,
+                vector_spec: None,
+                vector_subpartition: None,
+                reference_spec: None,
+                curve_spec: Some(clause.curve_spec.clone().unwrap_or_default()),
+                community_spec: None,
+            });
         }
         if clause.strategy == partition::PartitionStrategy::Reference {
             let fk_name = clause.reference_fk.clone().unwrap_or_default();
@@ -1660,6 +1781,9 @@ impl EmbeddedDatabase {
         name: &str,
         constraints: &[TableConstraint],
     ) -> Result<BTreeSet<String>> {
+        if is_empty_cluster_creation() {
+            return Ok(BTreeSet::from([name.to_string()]));
+        }
         let mut touched = BTreeSet::from([name.to_string()]);
         for constraint in constraints {
             if let TableConstraint::ForeignKey { references_table, .. } = constraint {
@@ -2656,6 +2780,15 @@ impl EmbeddedDatabase {
             )));
         }
         if catalog::partitioned_table(&self.storage, parent)?
+            .is_some_and(|pt| pt.moves_rows_itself() && pt.partitions.len() <= 1)
+            && !INTERNAL_PARTITION.with(Cell::get)
+        {
+            return Err(partition::wrong_object(format!(
+                "cannot detach the last partition of \"{}\"",
+                display_name(parent)
+            )));
+        }
+        if catalog::partitioned_table(&self.storage, parent)?
             .is_some_and(|pt| pt.makes_its_partitions())
             && !INTERNAL_PARTITION.with(Cell::get)
         {
@@ -2880,19 +3013,16 @@ impl EmbeddedDatabase {
                     self.community_rebalance(&name, reb.partitions, algo).map(Some)
                 }
                 partition::PartitionStrategy::Hilbert | partition::PartitionStrategy::Zorder => {
-                    if reb.algorithm_raw.is_some() {
+                    if reb.algorithm_raw.is_some() || reb.partitions.is_some() {
                         return Err(Error::sql_state(
                             "42601",
                             format!(
-                                "REBALANCE PARTITIONS on a {} table does not accept a USING clause",
+                                "REBALANCE PARTITIONS on a {} table does not accept USING or PARTITIONS",
                                 table.key.strategy.keyword()
                             ),
                         ));
                     }
-                    Err(partition::unsupported(format!(
-                        "REBALANCE PARTITIONS on PARTITION BY {}",
-                        table.key.strategy.keyword()
-                    )))
+                    self.curve_rebalance_command(&name).map(Some)
                 }
                 _ => Err(partition::wrong_object(format!(
                     "\"{}\" does not support REBALANCE PARTITIONS",
@@ -2999,10 +3129,16 @@ impl EmbeddedDatabase {
             let Some(table) = catalog::partitioned_table(&self.storage, &name)? else {
                 return Err(partition::wrong_object(format!("\"{}\" is not partitioned", display_name(&name))));
             };
-            if table.key.strategy == partition::PartitionStrategy::Community {
-                return Err(partition::unsupported(
-                    "LIFECYCLE on PARTITION BY COMMUNITY",
-                ));
+            if matches!(
+                table.key.strategy,
+                partition::PartitionStrategy::Community
+                    | partition::PartitionStrategy::Hilbert
+                    | partition::PartitionStrategy::Zorder
+            ) {
+                return Err(partition::unsupported(format!(
+                    "LIFECYCLE on PARTITION BY {}",
+                    table.key.strategy.keyword()
+                )));
             }
             partition::refuse_lifecycle_without_time(&table.key)?;
             let mut ddl = storage::DdlBatch::new(&self.storage);
@@ -3147,6 +3283,9 @@ impl EmbeddedDatabase {
         if let Some(spec) = &record.vector_spec {
             self.vector_create_clusters(&name, spec, None)?;
         }
+        if record.curve_spec.is_some() {
+            self.curve_create_cluster_zero(&name, None)?;
+        }
         if let Some(cspec) = &record.community_spec {
             self.community_create_partitions(&name, cspec, None)?;
         }
@@ -3207,6 +3346,9 @@ impl EmbeddedDatabase {
         };
         if !table.unrouted_rows {
             return Ok(0);
+        }
+        if table.curve_spec.is_some() {
+            self.curve_redistribute_pre_cut(name, txn)?;
         }
         let plan = LogicalPlan::Delete {
             table_name: name.to_string(),
@@ -3531,6 +3673,16 @@ impl EmbeddedDatabase {
                         .map(Some);
                 };
                 let _shared_afterwards = self.partition_locks_shared_afterwards();
+                let table = if table.moves_rows_itself() && !self.storage.is_branch_active() {
+                    let locks = self.storage.table_locks().statement_scope();
+                    locks.lock_shared(self.storage.statement_lock_level(), &table.name)?;
+                    let Some(fresh) = catalog::partitioned_table(&self.storage, table_name)? else {
+                        return Ok(None);
+                    };
+                    fresh
+                } else {
+                    table
+                };
                 let operation = match plan {
                     LogicalPlan::Insert { .. } | LogicalPlan::InsertSelect { .. } => "INSERT",
                     LogicalPlan::Update { .. } => "UPDATE",
@@ -3830,6 +3982,78 @@ impl EmbeddedDatabase {
                     };
                     let old_ver = table.community.as_ref().map(|h| h.version);
                     let new_ver = fresh.community.as_ref().map(|h| h.version);
+                    *table = Cow::Owned(fresh.as_ref().clone());
+                    if old_ver == new_ver {
+                        break keep_vec;
+                    }
+                }
+            }
+        } else if matches!(
+            table.key.strategy,
+            partition::PartitionStrategy::Hilbert | partition::PartitionStrategy::Zorder
+        ) {
+            if self.storage.is_branch_active() {
+                vec![true; table.partitions.len()]
+            } else {
+                let names = RelationNames::new([table.name.clone(), display_name(&table.name).to_string()]);
+                let preds: Vec<&LogicalExpr> = selection.into_iter().collect();
+                let restrictions = partition::collect_restrictions(
+                    &table.key,
+                    &table.key_exprs,
+                    &table.key_transforms,
+                    &table.key_types,
+                    &table.key_collations,
+                    &preds,
+                    &names,
+                    params,
+                );
+                let reader_ts = catalog::current_read_snapshot_ts();
+                let locks = self.storage.table_locks().statement_scope();
+                loop {
+                    let keep_vec = match table.curve_layout.as_deref() {
+                        Some(cached) => {
+                            let kept_ids = crate::storage::partition_curve::curve_partitions(
+                                &cached.layout,
+                                cached.zones(),
+                                &restrictions,
+                                false,
+                                false,
+                                reader_ts,
+                            );
+                            table
+                                .partitions
+                                .iter()
+                                .map(|p| match p.bound {
+                                    PartitionBound::VectorCluster { cluster_id } => {
+                                        kept_ids.binary_search(&cluster_id).is_ok()
+                                    }
+                                    _ => true,
+                                })
+                                .collect()
+                        }
+                        None => vec![true; table.partitions.len()],
+                    };
+                    let mut to_lock: Vec<String> = table
+                        .partitions
+                        .iter()
+                        .zip(keep_vec.iter())
+                        .filter(|(p, kept)| {
+                            **kept
+                                && (!p.detach_pending
+                                    || reader_ts.is_some_and(|ts| p.detach_commit_ts.is_none_or(|cts| ts <= cts)))
+                        })
+                        .map(|(p, _)| p.name.clone())
+                        .collect();
+                    to_lock.sort_unstable();
+                    to_lock.dedup();
+                    for part in &to_lock {
+                        locks.lock_shared(self.storage.statement_lock_level(), part)?;
+                    }
+                    let Some(fresh) = catalog::partitioned_table(&self.storage, &table.name)? else {
+                        return Ok(Vec::new());
+                    };
+                    let old_ver = table.curve_layout.as_ref().map(|c| c.layout.state.version);
+                    let new_ver = fresh.curve_layout.as_ref().map(|c| c.layout.state.version);
                     *table = Cow::Owned(fresh.as_ref().clone());
                     if old_ver == new_ver {
                         break keep_vec;
@@ -4455,10 +4679,14 @@ impl EmbeddedDatabase {
             current_table.key.strategy,
             partition::PartitionStrategy::Hilbert | partition::PartitionStrategy::Zorder
         ) {
-            return Err(partition::unsupported(format!(
-                "routing rows for PARTITION BY {}",
-                current_table.key.strategy.keyword()
-            )));
+            targets = self.curve_route(
+                &mut current_table,
+                &schema,
+                &mut column_list,
+                &mut rows,
+                &evaluator,
+                txn,
+            )?;
         } else if current_table.is_all_plain_cols {
             let mut key_slots: Vec<(usize, Option<LogicalExpr>)> = Vec::with_capacity(current_table.key.columns.len());
             for key_column in &current_table.key.columns {
@@ -4611,7 +4839,7 @@ impl EmbeddedDatabase {
         let row_by_row = routing.has_shared_keys()
             && matches!(on_conflict, Some(sql::logical_plan::OnConflictAction::DoUpdate { .. }));
         let mut added: Vec<(u32, u64)> = Vec::new();
-        if current_table.vector_spec.is_some() {
+        if current_table.vector_spec.is_some() || current_table.curve_spec.is_some() {
             for target in &targets {
                 let cluster = match current_table.partitions.get(*target).map(|p| &p.bound) {
                     Some(partition::PartitionBound::VectorCluster { cluster_id }) => *cluster_id,
@@ -4702,7 +4930,12 @@ impl EmbeddedDatabase {
             run()
         }?;
         if !added.is_empty() {
-            self.vector_rows_added(&current_table, &added);
+            if current_table.vector_spec.is_some() {
+                self.vector_rows_added(&current_table, &added);
+            }
+            if current_table.curve_spec.is_some() {
+                self.curve_rows_added(&current_table, &added);
+            }
         }
         if current_table.community_spec.is_some() {
             self.community_rows_added(&current_table);
@@ -5704,6 +5937,9 @@ impl EmbeddedDatabase {
                 if pt.partitions.is_empty() {
                     self.vector_create_clusters(name, vspec, txn)?;
                 }
+            }
+            if pt.curve_spec.is_some() && pt.partitions.is_empty() {
+                self.curve_create_cluster_zero(name, txn)?;
             }
             if let Some(cspec) = &pt.community_spec {
                 if pt.partitions.is_empty() {

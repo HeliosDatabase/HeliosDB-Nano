@@ -27,7 +27,7 @@ use std::sync::Arc;
 use crate::sql::logical_plan::{LogicalExpr, OnConflictAction};
 use crate::sql::partition::{partition_hash, KeyDatum, PartitionBound, PartitionStrategy, VectorMetric};
 use crate::storage::art_manager::{KeyAcrossTables, KeyFound};
-use crate::storage::partition_catalog::{self as catalog, PartitionedTable};
+use crate::storage::partition_catalog::{self as catalog, CachedCurveLayout, PartitionedTable};
 use crate::storage::partition_community::CommunityHead;
 use crate::storage::partition_vector::VectorCentroidTable;
 use crate::user_code::{CellSetAside, SetAside};
@@ -82,6 +82,7 @@ struct ProbeScope {
     community_partitions: u32,
     centroids: Option<Arc<VectorCentroidTable>>,
     vector_metric: Option<VectorMetric>,
+    curve_layout: Option<Arc<CachedCurveLayout>>,
 }
 
 impl ProbeScope {
@@ -108,6 +109,9 @@ impl ProbeScope {
         let version = match table.key.strategy {
             PartitionStrategy::Community => table.community.as_ref().map(|h| h.version),
             PartitionStrategy::Vector => table.centroids.as_ref().map(|c| c.version),
+            PartitionStrategy::Hilbert | PartitionStrategy::Zorder => {
+                table.curve_layout.as_ref().map(|c| c.layout.state.version)
+            }
             _ => None,
         };
         Some(Self {
@@ -126,6 +130,7 @@ impl ProbeScope {
                 .map_or(table.partitions.len() as u32, |s| s.partitions.max(1)),
             centroids: table.centroids.clone(),
             vector_metric: table.vector_spec.as_ref().map(|s| s.metric),
+            curve_layout: table.curve_layout.clone(),
         })
     }
 
@@ -173,6 +178,25 @@ impl ProbeScope {
                     _ => self.first_cluster,
                 };
                 if let Some(hid) = home {
+                    push_id(hid);
+                }
+            }
+            PartitionStrategy::Hilbert | PartitionStrategy::Zorder => {
+                let Some(cached) = self.curve_layout.as_deref() else {
+                    return Ok(None);
+                };
+                if self.placed_cols.len() != self.placed_types.len() {
+                    return Ok(None);
+                }
+                let mut key = Vec::with_capacity(self.placed_cols.len());
+                for (col, ty) in self.placed_cols.iter().zip(self.placed_types.iter()) {
+                    let val = row_value_ci(row, col).unwrap_or(&Value::Null);
+                    key.push(KeyDatum::from_value(val, ty)?);
+                }
+                for &uid in &cached.layout.state.unsettled {
+                    push_id(uid);
+                }
+                if let Some(hid) = cached.layout.route(&key).or(self.first_cluster) {
                     push_id(hid);
                 }
             }

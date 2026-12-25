@@ -329,6 +329,7 @@ mod lock_census;
 mod merge_into; // MERGE INTO, the SQL-standard statement
 mod partition_end_exec; // what an UPDATE or DELETE does once all its partitions are done
 mod partition_community_exec; // PARTITION BY COMMUNITY: routing, rebalance, and guards
+mod partition_curve_exec; // PARTITION BY HILBERT / ZORDER: routing, splits, rebalance
 mod partition_exec;
 mod partition_keys_exec; // keys that the partitions of one table share
 mod partition_move_exec; // rows that leave a partition which a foreign key names
@@ -43781,9 +43782,11 @@ impl EmbeddedDatabase {
                                 (
                                     f.community.as_ref().map(|h| h.version),
                                     f.centroids.as_ref().map(|c| c.version),
+                                    f.curve_layout.as_ref().map(|c| c.layout.state.version),
                                 ) != (
                                     cur_pt.community.as_ref().map(|h| h.version),
                                     cur_pt.centroids.as_ref().map(|c| c.version),
+                                    cur_pt.curve_layout.as_ref().map(|c| c.layout.state.version),
                                 )
                             });
                             let moves_changed = moves_before.is_none()
@@ -43879,6 +43882,34 @@ impl EmbeddedDatabase {
                 let home = pt.partition_of_vector(vec_slice);
                 let home_name = home.map(|p| p.name.as_str());
                 for &uid in &centroids.unsettled {
+                    if let Some(p) = pt.cluster_partition(uid) {
+                        if Some(p.name.as_str()) != home_name {
+                            push_part(p);
+                        }
+                    }
+                }
+                if let Some(h) = home {
+                    push_part(h);
+                }
+                Ok(Some(out))
+            }
+            sql::partition::PartitionStrategy::Hilbert | sql::partition::PartitionStrategy::Zorder => {
+                let Some(cached) = pt.curve_layout.as_deref() else {
+                    return Ok(None);
+                };
+                if placed_vals.len() != pt.key_types.len() {
+                    return Ok(None);
+                }
+                let mut key = Vec::with_capacity(pt.key_types.len());
+                for ((_, val), ty) in placed_vals.iter().zip(pt.key_types.iter()) {
+                    let Ok(datum) = sql::partition::KeyDatum::from_value(val, ty) else {
+                        return Ok(None);
+                    };
+                    key.push(datum);
+                }
+                let home = pt.partition_of_curve(&key);
+                let home_name = home.map(|p| p.name.as_str());
+                for &uid in &cached.layout.state.unsettled {
                     if let Some(p) = pt.cluster_partition(uid) {
                         if Some(p.name.as_str()) != home_name {
                             push_part(p);

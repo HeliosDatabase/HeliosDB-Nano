@@ -2066,3 +2066,720 @@ fn lifecycle_waits_for_the_month() {
         "ALTER TABLE d SET PARTITION LIFECYCLE (HOT '2 days' PRECISION F32, EXPIRE '20 days')",
     );
 }
+
+fn state_in(db: &EmbeddedDatabase, session: heliosdb_nano::session::SessionId, sql: &str) -> &'static str {
+    match db.execute_in_session(session, sql) {
+        Ok(_) => panic!("accepted in session: {sql}"),
+        Err(e) => sqlstate_for_error(&e),
+    }
+}
+
+fn rows_in(db: &EmbeddedDatabase, session: heliosdb_nano::session::SessionId, sql: &str) -> Vec<String> {
+    let mut out: Vec<String> = db
+        .query_in_session(session, sql, &[])
+        .unwrap_or_else(|e| panic!("session `{sql}`: {e}"))
+        .iter()
+        .map(|row| row.values.iter().map(shown).collect::<Vec<_>>().join("|"))
+        .collect();
+    out.sort();
+    out
+}
+
+struct CurveRng(u64);
+
+impl CurveRng {
+    fn next_u64(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+
+    fn below(&mut self, bound: u64) -> u64 {
+        self.next_u64() % bound
+    }
+}
+
+#[test]
+fn every_row_is_found_by_its_key_and_by_boxes() {
+    for curve in ["HILBERT", "ZORDER"] {
+        let db = database();
+        run(
+            &db,
+            &format!(
+                "CREATE TABLE curve_pts (id INT PRIMARY KEY, x INT, s TEXT, n NUMERIC, ts TIMESTAMP, v INT) \
+                 PARTITION BY {curve} (x, s, n, ts) WITH (auto_split_rows = 8)"
+            ),
+        );
+        run(&db, "CREATE UNIQUE INDEX curve_pts_v_idx ON curve_pts (v)");
+        run(
+            &db,
+            "CREATE TABLE plain_pts (id INT PRIMARY KEY, x INT, s TEXT, n NUMERIC, ts TIMESTAMP, v INT)",
+        );
+
+        let texts = ["alpha", "beta", "gamma", "élan", "omega", "zz"];
+        let mut batch = Vec::new();
+        for i in 0..64_i32 {
+            let x = if i % 11 == 0 {
+                "NULL".to_string()
+            } else {
+                (((i * 7) % 40) - 10).to_string()
+            };
+            let s = if i % 13 == 0 {
+                "NULL".to_string()
+            } else {
+                format!("'{}'", texts[(i as usize) % texts.len()])
+            };
+            let n = if i % 9 == 0 {
+                "NULL".to_string()
+            } else {
+                format!("{:.2}", f64::from((i % 25) - 5) * 1.25)
+            };
+            let ts = if i % 17 == 0 {
+                "NULL".to_string()
+            } else {
+                format!("'2026-05-{:02} {:02}:00:00'", 1 + (i % 10), i % 24)
+            };
+            batch.push(format!("({i}, {x}, {s}, {n}, {ts}, {})", 1000 + i));
+        }
+        run(&db, &format!("INSERT INTO curve_pts VALUES {}", batch.join(", ")));
+        run(&db, &format!("INSERT INTO plain_pts VALUES {}", batch.join(", ")));
+
+        assert_eq!(
+            state(&db, "INSERT INTO curve_pts VALUES (1, 0, 'alpha', 1.0, '2026-05-01 00:00:00', 9999)"),
+            "23505",
+            "{curve} PK"
+        );
+        assert_eq!(
+            state(&db, "INSERT INTO curve_pts VALUES (999, 0, 'alpha', 1.0, '2026-05-01 00:00:00', 1001)"),
+            "23505",
+            "{curve} UNIQUE"
+        );
+
+        run(&db, "ALTER TABLE curve_pts REBALANCE PARTITIONS");
+        let part_count: usize = one(
+            &db,
+            "SELECT count(*) FROM pg_partition_tree('curve_pts') WHERE level = 1",
+        )
+        .parse()
+        .unwrap();
+        assert!(part_count >= 2, "{curve} expected split after rebalance, got {part_count}");
+
+        for probe in [
+            "SELECT id, v FROM curve_pts WHERE x = 4 AND s = 'omega' ORDER BY id",
+            "SELECT id, v FROM curve_pts WHERE x BETWEEN -2 AND 8 AND n >= 0 AND n <= 12 ORDER BY id",
+            "SELECT id, v FROM curve_pts WHERE s >= 'beta' AND s <= 'élan' ORDER BY id",
+            "SELECT id, v FROM curve_pts WHERE ts >= '2026-05-02 00:00:00' AND ts < '2026-05-05 00:00:00' ORDER BY id",
+            "SELECT id, v FROM curve_pts WHERE x IN (-3, 4, 18) ORDER BY id",
+            "SELECT id, v FROM curve_pts WHERE x IS NULL ORDER BY id",
+        ] {
+            let plain_sql = probe.replace("curve_pts", "plain_pts");
+            reset_last_pruning();
+            let got = rows(&db, probe, &[]);
+            let pruned = last_pruning();
+            let want = rows(&db, &plain_sql, &[]);
+            assert_eq!(got, want, "{curve}: {probe}");
+            if probe.contains("x = 4 AND s = 'omega'") && part_count > 2 {
+                let (total, scanned) = pruned.expect("pruning stats");
+                assert_eq!(total, part_count);
+                assert!(scanned < total, "{curve}: point query did not prune ({scanned}/{total})");
+            }
+        }
+        assert_eq!(
+            rows(&db, "SELECT id, x, s, n, ts, v FROM curve_pts ORDER BY id", &[]),
+            rows(&db, "SELECT id, x, s, n, ts, v FROM plain_pts ORDER BY id", &[]),
+            "{curve} full table match"
+        );
+    }
+}
+
+#[test]
+fn random_statements_match_a_plain_table() {
+    for (seed, curve) in [(41_u64, "HILBERT"), (73_u64, "ZORDER")] {
+        let db = database();
+        run(
+            &db,
+            &format!(
+                "CREATE TABLE rng_t (id INT PRIMARY KEY, a INT, b TEXT, c DOUBLE PRECISION, tag INT) \
+                 PARTITION BY {curve} (a, b, c) WITH (auto_split_rows = 6)"
+            ),
+        );
+        run(
+            &db,
+            "CREATE TABLE rng_p (id INT PRIMARY KEY, a INT, b TEXT, c DOUBLE PRECISION, tag INT)",
+        );
+
+        let mut rng = CurveRng(seed);
+        let words = ["ant", "bat", "cat", "dog", "elk", "fox"];
+        for step in 0..80_i64 {
+            let id = rng.below(40) as i64;
+            let a_val = (rng.below(30) as i64) - 5;
+            let b_val = words[rng.below(words.len() as u64) as usize];
+            let c_val = (rng.below(50) as f64) / 4.0 - 2.5;
+            let tag = step;
+            match rng.below(5) {
+                0 | 1 => {
+                    for tbl in ["rng_t", "rng_p"] {
+                        let sql = format!(
+                            "INSERT INTO {tbl} VALUES ({id}, {a_val}, '{b_val}', {c_val}, {tag}) \
+                             ON CONFLICT (id) DO UPDATE SET a = EXCLUDED.a, b = EXCLUDED.b, \
+                             c = EXCLUDED.c, tag = EXCLUDED.tag"
+                        );
+                        run(&db, &sql);
+                    }
+                }
+                2 => {
+                    for tbl in ["rng_t", "rng_p"] {
+                        run(
+                            &db,
+                            &format!(
+                                "UPDATE {tbl} SET a = {a_val}, b = '{b_val}', tag = {tag} WHERE id = {id}"
+                            ),
+                        );
+                    }
+                }
+                3 => {
+                    let lo = (rng.below(15) as i64) - 5;
+                    let hi = lo + (rng.below(6) as i64);
+                    for tbl in ["rng_t", "rng_p"] {
+                        run(&db, &format!("DELETE FROM {tbl} WHERE a BETWEEN {lo} AND {hi}"));
+                    }
+                }
+                _ => {
+                    if step % 20 == 19 {
+                        run(&db, "ALTER TABLE rng_t REBALANCE PARTITIONS");
+                    } else {
+                        let lo = (rng.below(15) as i64) - 5;
+                        let hi = lo + 8;
+                        let got = rows(
+                            &db,
+                            &format!("SELECT id, a, b, tag FROM rng_t WHERE a BETWEEN {lo} AND {hi}"),
+                            &[],
+                        );
+                        let want = rows(
+                            &db,
+                            &format!("SELECT id, a, b, tag FROM rng_p WHERE a BETWEEN {lo} AND {hi}"),
+                            &[],
+                        );
+                        assert_eq!(got, want, "{curve} step {step}");
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            rows(&db, "SELECT id, a, b, c, tag FROM rng_t ORDER BY id", &[]),
+            rows(&db, "SELECT id, a, b, c, tag FROM rng_p ORDER BY id", &[]),
+            "{curve} final state"
+        );
+    }
+}
+
+#[test]
+fn layout_follows_growth() {
+    use heliosdb_nano::session::IsolationLevel;
+
+    let db = database();
+    run(
+        &db,
+        "CREATE TABLE grow_t (id INT PRIMARY KEY, a INT, b INT) \
+         PARTITION BY HILBERT (a, b) WITH (auto_split_rows = 10)",
+    );
+    assert_eq!(
+        one(&db, "SELECT count(*) FROM pg_partition_tree('grow_t') WHERE level = 1"),
+        "1"
+    );
+    assert_eq!(
+        one(&db, "SELECT cluster_id FROM hdb_curve_partitions WHERE parent_table LIKE '%grow_t'"),
+        "0"
+    );
+
+    run(&db, "INSERT INTO grow_t VALUES (0, 1, 1)");
+    assert_eq!(
+        one(&db, "SELECT count(*) FROM pg_partition_tree('grow_t') WHERE level = 1"),
+        "1"
+    );
+    assert_eq!(
+        one(&db, "SELECT cluster_id FROM hdb_curve_partitions WHERE parent_table LIKE '%grow_t'"),
+        "0"
+    );
+
+    for chunk in 0..5_i32 {
+        let vals: Vec<String> = (1..=10)
+            .map(|j| {
+                let id = chunk * 10 + j;
+                format!("({id}, {}, {})", id * 3, (id * 7) % 100)
+            })
+            .collect();
+        run(&db, &format!("INSERT INTO grow_t VALUES {}", vals.join(", ")));
+    }
+
+    let part_count: usize = one(
+        &db,
+        "SELECT count(*) FROM pg_partition_tree('grow_t') WHERE level = 1",
+    )
+    .parse()
+    .unwrap();
+    assert!(part_count > 1, "expected growth splits, got {part_count}");
+    assert_eq!(
+        one(
+            &db,
+            "SELECT count(*) FROM hdb_curve_partitions WHERE parent_table LIKE '%grow_t' AND settled = false"
+        ),
+        "0"
+    );
+    assert_eq!(
+        one(
+            &db,
+            "SELECT sum(live_rows) FROM hdb_curve_partitions WHERE parent_table LIKE '%grow_t'"
+        ),
+        "51"
+    );
+    let owner_zones = rows(
+        &db,
+        "SELECT zones FROM hdb_curve_partitions WHERE parent_table LIKE '%grow_t' AND zones IS NOT NULL",
+        &[],
+    );
+    assert_eq!(owner_zones.len(), part_count);
+
+    run(&db, "CREATE ROLE viewer LOGIN");
+    let viewer = db.create_session("viewer", IsolationLevel::ReadCommitted).unwrap();
+    let hidden = rows_in(
+        &db,
+        viewer,
+        "SELECT zones FROM hdb_curve_partitions WHERE parent_table LIKE '%grow_t'",
+    );
+    assert!(hidden.iter().all(|z| z == "NULL"), "non-owner saw zones: {hidden:?}");
+    db.destroy_session(viewer).unwrap();
+
+    run(&db, "ALTER TABLE grow_t REBALANCE PARTITIONS");
+    assert_eq!(one(&db, "SELECT count(*) FROM grow_t"), "51");
+    assert_eq!(
+        one(
+            &db,
+            "SELECT sum(live_rows) FROM hdb_curve_partitions WHERE parent_table LIKE '%grow_t'"
+        ),
+        "51"
+    );
+}
+
+#[test]
+fn readers_and_writers_during_moves() {
+    use heliosdb_nano::session::IsolationLevel;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+
+    let db = Arc::new(database());
+    run(
+        &db,
+        "CREATE TABLE conc_t (id INT PRIMARY KEY, a INT, b INT, v INT) \
+         PARTITION BY HILBERT (a, b) WITH (auto_split_rows = 8)",
+    );
+    let seed: Vec<String> = (0..60_i32)
+        .map(|i| format!("({i}, {}, {}, {})", i % 20, (i * 3) % 25, i * 10))
+        .collect();
+    run(&db, &format!("INSERT INTO conc_t VALUES {}", seed.join(", ")));
+
+    let done = Arc::new(AtomicBool::new(false));
+    std::thread::scope(|scope| {
+        let db_r = Arc::clone(&db);
+        let done_r = Arc::clone(&done);
+        scope.spawn(move || {
+            let sid = db_r.create_session("reader", IsolationLevel::RepeatableRead).unwrap();
+            while !done_r.load(Ordering::Relaxed) {
+                db_r.begin_transaction_for_session(sid).unwrap();
+                let seen = rows_in(
+                    &db_r,
+                    sid,
+                    "SELECT count(*) FROM conc_t WHERE id >= 0 AND id < 60",
+                );
+                assert_eq!(seen, ["60"], "reader missed or duplicated base rows");
+                db_r.commit_transaction_for_session(sid).unwrap();
+            }
+            db_r.destroy_session(sid).unwrap();
+        });
+
+        let db_w = Arc::clone(&db);
+        let done_w = Arc::clone(&done);
+        scope.spawn(move || {
+            for i in 60..100_i32 {
+                let sql = format!("INSERT INTO conc_t VALUES ({i}, {}, {}, {})", i % 19, i % 23, i);
+                for _ in 0..8 {
+                    match db_w.execute(&sql) {
+                        Ok(_) => break,
+                        Err(e) if sqlstate_for_error(&e) == "40001" => continue,
+                        Err(e) => panic!("writer failed: {e}"),
+                    }
+                }
+            }
+            done_w.store(true, Ordering::Relaxed);
+        });
+
+        for _ in 0..3 {
+            run(&db, "ALTER TABLE conc_t REBALANCE PARTITIONS");
+        }
+    });
+
+    assert_eq!(one(&db, "SELECT count(*) FROM conc_t"), "100");
+    assert_eq!(
+        one(&db, "SELECT count(DISTINCT id) FROM conc_t"),
+        "100"
+    );
+    assert_eq!(
+        one(
+            &db,
+            "SELECT count(*) FROM hdb_curve_partitions WHERE parent_table LIKE '%conc_t' AND settled = false"
+        ),
+        "0"
+    );
+}
+
+#[test]
+fn an_old_snapshot_sees_everything() {
+    use heliosdb_nano::session::IsolationLevel;
+
+    let db = database();
+    run(
+        &db,
+        "CREATE TABLE snap_t (id INT PRIMARY KEY, a INT, b INT, v INT) \
+         PARTITION BY ZORDER (a, b) WITH (auto_split_rows = 8)",
+    );
+    let seed: Vec<String> = (0..40_i32)
+        .map(|i| format!("({i}, {}, {}, {i})", i * 2, 40 - i))
+        .collect();
+    run(&db, &format!("INSERT INTO snap_t VALUES {}", seed.join(", ")));
+
+    let old_reader = db.create_session("old_r", IsolationLevel::RepeatableRead).unwrap();
+    db.begin_transaction_for_session(old_reader).unwrap();
+    let expected = rows_in(&db, old_reader, "SELECT id, a, b, v FROM snap_t ORDER BY id");
+    assert_eq!(expected.len(), 40);
+
+    let ts_before = one(&db, "SELECT CURRENT_TIMESTAMP::TEXT");
+    std::thread::sleep(std::time::Duration::from_millis(20));
+
+    let more: Vec<String> = (40..70_i32)
+        .map(|i| format!("({i}, {}, {}, {i})", i * 3, i % 15))
+        .collect();
+    run(&db, &format!("INSERT INTO snap_t VALUES {}", more.join(", ")));
+    run(&db, "ALTER TABLE snap_t REBALANCE PARTITIONS");
+    run(&db, "UPDATE snap_t SET a = a + 100 WHERE id < 20");
+
+    assert_eq!(
+        rows_in(&db, old_reader, "SELECT id, a, b, v FROM snap_t ORDER BY id"),
+        expected
+    );
+    assert_eq!(
+        rows_in(&db, old_reader, "SELECT id, v FROM snap_t WHERE a = 10 ORDER BY id"),
+        ["5|5"]
+    );
+    db.commit_transaction_for_session(old_reader).unwrap();
+    db.destroy_session(old_reader).unwrap();
+
+    assert_eq!(
+        rows(
+            &db,
+            &format!("SELECT id, a, b, v FROM snap_t AS OF TIMESTAMP '{ts_before}' ORDER BY id"),
+            &[]
+        ),
+        expected
+    );
+}
+
+const KILLED_CURVE_ENV: &str = "HDB_CURVE_KILLED_DIR";
+
+#[test]
+fn the_curve_killed_process() {
+    let Ok(dir) = std::env::var(KILLED_CURVE_ENV) else {
+        return;
+    };
+    let db = EmbeddedDatabase::new(dir).unwrap();
+    let start: i64 = one(&db, "SELECT COALESCE(max(id), -1) + 1 FROM crash_curve")
+        .parse()
+        .unwrap();
+    for id in start..i64::MAX {
+        let a = (id * 11) % 97;
+        let b = (id * 29) % 83;
+        db.execute(&format!(
+            "INSERT INTO crash_curve VALUES ({id}, {a}, {b}) ON CONFLICT DO NOTHING"
+        ))
+        .unwrap();
+        if id % 18 == 17 {
+            let _ = db.execute("ALTER TABLE crash_curve REBALANCE PARTITIONS");
+        }
+        println!("\nwritten {id}");
+    }
+}
+
+#[test]
+fn killed_again_and_again() {
+    use std::io::{BufRead, BufReader};
+
+    let dir = tempfile::tempdir().unwrap();
+    {
+        let db = EmbeddedDatabase::new(dir.path()).unwrap();
+        run(
+            &db,
+            "CREATE TABLE crash_curve (id INT PRIMARY KEY, a INT, b INT) \
+             PARTITION BY HILBERT (a, b) WITH (auto_split_rows = 6)",
+        );
+    }
+
+    let mut acknowledged = -1_i64;
+    for delta in [16_i64, 20, 20] {
+        let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["--exact", "the_curve_killed_process", "--nocapture", "--test-threads", "1"])
+            .env(KILLED_CURVE_ENV, dir.path())
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let target = acknowledged + delta;
+        for line in BufReader::new(child.stdout.take().unwrap()).lines() {
+            if let Some(raw) = line.unwrap().strip_prefix("written ") {
+                acknowledged = raw.parse().unwrap();
+                if acknowledged >= target {
+                    break;
+                }
+            }
+        }
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(acknowledged >= target);
+
+        let db = EmbeddedDatabase::new(dir.path()).unwrap();
+        for id in 0..=acknowledged {
+            let found = rows(&db, &format!("SELECT id FROM crash_curve WHERE id = {id}"), &[]);
+            assert_eq!(found, vec![id.to_string()], "row {id} lost or duplicated");
+        }
+        run(&db, "ALTER TABLE crash_curve REBALANCE PARTITIONS");
+        let total: i64 = one(&db, "SELECT count(*) FROM crash_curve").parse().unwrap();
+        assert!(total >= acknowledged + 1);
+    }
+}
+
+#[cfg(all(feature = "ha-tier1", target_os = "linux"))]
+#[test]
+fn standby_follows() {
+    use heliosdb_nano::replication::checkpoint_transfer::{
+        OnlineCheckpointExport, ReceiverStaging, TransferLimits,
+    };
+    use heliosdb_nano::replication::history::load_or_create_primary_history;
+    use heliosdb_nano::replication::physical::{poll_source, FlushMemo, MAX_BATCH_BYTES};
+    use heliosdb_nano::replication::physical_applier::{DerivedStateListener, PhysicalApplier};
+    use heliosdb_nano::storage::{StorageEngine, WriteGate};
+    use heliosdb_nano::Config;
+    use std::sync::Arc;
+
+    let root = tempfile::tempdir().unwrap();
+    let p_path = root.path().join("primary");
+    let mut cfg = Config::default();
+    cfg.storage.path = Some(p_path.clone());
+    cfg.storage.memory_only = false;
+    cfg.replication.physical.enabled = true;
+
+    let primary = EmbeddedDatabase::with_config(cfg.clone()).unwrap();
+    run(
+        &primary,
+        "CREATE TABLE st_curve (id INT PRIMARY KEY, a INT, b INT) \
+         PARTITION BY HILBERT (a, b) WITH (auto_split_rows = 6)",
+    );
+    let raw = primary.storage.db();
+    let history = load_or_create_primary_history(raw.path()).unwrap();
+    let limits = TransferLimits::default();
+    let export = OnlineCheckpointExport::create(&raw, history, root.path(), limits).unwrap();
+    let mut receiver = ReceiverStaging::begin(
+        &root.path().join("standby"),
+        &export.manifest_bytes().unwrap(),
+        history,
+        limits,
+    )
+    .unwrap();
+    for (idx, file) in export.manifest().files.iter().enumerate() {
+        let mut off = 0;
+        while off < file.size {
+            let chunk = export.read_chunk(idx as u32, off, 64 * 1024).unwrap();
+            receiver.append_chunk(idx as u32, off, &chunk).unwrap();
+            off += chunk.len() as u64;
+        }
+    }
+    let stage = receiver.finish_download(&cfg).unwrap().open(&cfg).unwrap();
+    let s_path = stage.staging_path().to_path_buf();
+    let mut s_cfg = cfg;
+    s_cfg.storage.path = Some(s_path);
+    let engine = Arc::new(
+        StorageEngine::open_physical_standby(
+            stage.staging_path(),
+            &s_cfg,
+            Arc::clone(stage.writer()),
+            WriteGate::closed("physical standby"),
+        )
+        .unwrap(),
+    );
+    let standby = Arc::new(EmbeddedDatabase::with_physical_standby(s_cfg, Arc::clone(&engine)).unwrap());
+    let listener: Arc<dyn DerivedStateListener> = standby.clone();
+    let applier = PhysicalApplier::new(Arc::clone(&engine), Arc::clone(stage.writer()), listener).unwrap();
+
+    let sync = || loop {
+        let after = applier.writer().cursor().source_sequence();
+        let batches = poll_source(&raw, history, after, MAX_BATCH_BYTES, &FlushMemo::new())
+            .unwrap()
+            .batches;
+        if batches.is_empty() {
+            break;
+        }
+        for batch in &batches {
+            applier.apply(batch).unwrap();
+        }
+    };
+
+    let seed: Vec<String> = (0..30_i32).map(|i| format!("({i}, {}, {})", i % 10, i * 2)).collect();
+    run(&primary, &format!("INSERT INTO st_curve VALUES {}", seed.join(", ")));
+    run(&primary, "ALTER TABLE st_curve REBALANCE PARTITIONS");
+    run(&primary, "UPDATE st_curve SET a = a + 50 WHERE id < 5");
+    run(&primary, "DELETE FROM st_curve WHERE id = 29");
+    sync();
+
+    assert_eq!(
+        rows(&standby, "SELECT id, a, b FROM st_curve ORDER BY id", &[]),
+        rows(&primary, "SELECT id, a, b FROM st_curve ORDER BY id", &[])
+    );
+    assert_eq!(
+        rows(&standby, "SELECT id FROM st_curve WHERE a >= 50 ORDER BY id", &[]),
+        rows(&primary, "SELECT id FROM st_curve WHERE a >= 50 ORDER BY id", &[])
+    );
+}
+
+#[test]
+fn lifecycle_ops_and_refusals_of_curves() {
+    let db = database();
+
+    // Parser and DDL refusals.
+    for (sql, code) in [
+        ("CREATE TABLE c1 (a INT, b INT) PARTITION BY HILBERT (a)", "42P17"),
+        ("CREATE TABLE c5 (a INT, b INT, c INT, d INT, e INT) PARTITION BY ZORDER (a, b, c, d, e)", "42P17"),
+        ("CREATE TABLE cdup (a INT, b INT) PARTITION BY HILBERT (a, a)", "42P17"),
+        ("CREATE TABLE csys (a INT, b INT) PARTITION BY HILBERT (a, xmin)", "42P17"),
+        ("CREATE TABLE cexpr (a INT, b INT) PARTITION BY HILBERT (a, (b + 1))", "0A000"),
+        ("CREATE TABLE ccol (a TEXT, b INT) PARTITION BY ZORDER (a COLLATE \"en_US\", b)", "0A000"),
+        ("CREATE TABLE csmall (a INT, b INT) PARTITION BY HILBERT (a, b) WITH (auto_split_rows = 3)", "22023"),
+        ("CREATE TABLE cbadopt (a INT, b INT) PARTITION BY HILBERT (a, b) WITH (bogus = 1)", "22023"),
+        ("CREATE TABLE csub (a INT, b INT) PARTITION BY RANGE (a) SUBPARTITION BY HILBERT (a, b)", "0A000"),
+        (
+            "CREATE TABLE clife (a INT, b INT) PARTITION BY HILBERT (a, b) \
+             LIFECYCLE (HOT '1 day' PRECISION F32, EXPIRE '10 days')",
+            "0A000",
+        ),
+        ("CREATE TABLE cauto (a INT, b INT) PARTITION BY HILBERT (a, b) AUTOMATIC", "0A000"),
+        ("CREATE TABLE cint (a INT, b INT) PARTITION BY HILBERT (a, b) INTERVAL ('1 day')", "0A000"),
+        ("CREATE TABLE cchar (a CHAR(4), b INT) PARTITION BY HILBERT (a, b)", "0A000"),
+    ] {
+        assert_eq!(state(&db, sql), code, "{sql}");
+    }
+
+    run(&db, "CREATE TABLE num_t (a NUMERIC, b INT) PARTITION BY HILBERT (a, b)");
+    assert_eq!(state(&db, "INSERT INTO num_t VALUES ('NaN'::numeric, 1)"), "0A000");
+    assert_eq!(state(&db, "INSERT INTO num_t VALUES ('Infinity'::numeric, 1)"), "0A000");
+
+    run(
+        &db,
+        "CREATE TABLE lc (id INT PRIMARY KEY, a INT, b INT) \
+         PARTITION BY HILBERT (a, b) WITH (auto_split_rows = 6)",
+    );
+    assert_eq!(
+        state(&db, "ALTER TABLE lc REBALANCE PARTITIONS USING LEIDEN"),
+        "42601"
+    );
+    assert_eq!(state(&db, "ALTER TABLE lc REBALANCE PARTITIONS PARTITIONS 4"), "42601");
+    assert_eq!(
+        state(&db, "CREATE TABLE lc_bad PARTITION OF lc FOR VALUES CLUSTER 0"),
+        "42809"
+    );
+
+    run(&db, "INSERT INTO lc VALUES (1, 2, 3)");
+    let only_child = one(
+        &db,
+        "SELECT c.relname FROM pg_partition_tree('lc') t JOIN pg_class c ON c.oid = t.relid WHERE t.level = 1",
+    );
+    assert_eq!(
+        state(&db, &format!("ALTER TABLE lc DETACH PARTITION \"{only_child}\"")),
+        "42809"
+    );
+    run(&db, "BEGIN");
+    assert_eq!(state(&db, "ALTER TABLE lc REBALANCE PARTITIONS"), "25001");
+    run(&db, "ROLLBACK");
+
+    let extra: Vec<String> = (2..=20_i32).map(|i| format!("({i}, {}, {})", i * 5, i)).collect();
+    run(&db, &format!("INSERT INTO lc VALUES {}", extra.join(", ")));
+    run(&db, "ALTER TABLE lc REBALANCE PARTITIONS");
+    let first_child = rows(
+        &db,
+        "SELECT c.relname FROM pg_partition_tree('lc') t JOIN pg_class c ON c.oid = t.relid WHERE t.level = 1",
+        &[],
+    )[0]
+    .clone();
+    assert_eq!(
+        state(&db, &format!("ALTER TABLE lc DETACH PARTITION \"{first_child}\"")),
+        "0A000"
+    );
+
+    // Branch REBALANCE is refused (0A000); REBALANCE on main with open branches emits NOTICE;
+    // MERGE BRANCH preserves curve table writes.
+    run(&db, "CREATE BRANCH curve_br FROM main AS OF NOW");
+    run(&db, "USE BRANCH curve_br");
+    assert_eq!(state(&db, "ALTER TABLE lc REBALANCE PARTITIONS"), "0A000");
+    run(&db, "INSERT INTO lc VALUES (99, 500, 500)");
+    run(&db, "USE BRANCH main");
+    let _ = db.take_embedded_notices();
+    run(&db, "ALTER TABLE lc REBALANCE PARTITIONS");
+    let notices = db.take_embedded_notices();
+    assert!(
+        notices.iter().any(|n| n.severity == "NOTICE"),
+        "expected branch NOTICE, got {notices:?}"
+    );
+    run(&db, "MERGE BRANCH curve_br");
+    assert_eq!(one(&db, "SELECT count(*) FROM lc WHERE id = 99"), "1");
+
+    // Plain table conversion + RS-19 unrouted refusal + REDISTRIBUTE.
+    run(&db, "CREATE TABLE conv (id INT PRIMARY KEY, a INT, b INT)");
+    run(&db, "INSERT INTO conv VALUES (1, 10, 20), (2, 30, 40), (3, 50, 60), (4, 70, 80)");
+    run(&db, "ALTER TABLE conv PARTITION BY ZORDER (a, b) WITH (auto_split_rows = 4)");
+    assert_eq!(state(&db, "ALTER TABLE conv REBALANCE PARTITIONS"), "55000");
+    run(&db, "ALTER TABLE conv REDISTRIBUTE");
+    assert_eq!(one(&db, "SELECT count(*) FROM conv"), "4");
+
+    // Dump round-trip (binary full + SQL dump + PG dialect plain fallback).
+    let dir = tempfile::tempdir().unwrap();
+    let full = dir.path().join("curve.dump");
+    db.dump_full(&full).unwrap();
+    let mut restored = database();
+    restored.restore_from_dump(&full).unwrap();
+    let via_sql = through_sql(&db);
+    for copy in [restored, via_sql] {
+        assert_eq!(
+            rows(&copy, "SELECT id, a, b FROM lc ORDER BY id", &[]),
+            rows(&db, "SELECT id, a, b FROM lc ORDER BY id", &[])
+        );
+        assert_eq!(
+            rows(&copy, "SELECT id, a, b FROM conv ORDER BY id", &[]),
+            rows(&db, "SELECT id, a, b FROM conv ORDER BY id", &[])
+        );
+    }
+
+    let pg_sql = dir.path().join("curve_pg.sql");
+    let mgr = heliosdb_nano::storage::DumpManager::new(
+        dir.path().to_path_buf(),
+        heliosdb_nano::storage::DumpCompressionType::None,
+    );
+    mgr.create_sql_dump_with(
+        &pg_sql,
+        &db,
+        &heliosdb_nano::storage::SqlDumpOptions {
+            dialect: heliosdb_nano::storage::DumpSqlDialect::Postgres,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let pg_script = std::fs::read_to_string(&pg_sql).unwrap();
+    assert!(pg_script.contains("CREATE TABLE IF NOT EXISTS \"lc\""), "{pg_script}");
+    assert!(!pg_script.contains("PARTITION BY HILBERT"), "{pg_script}");
+}
