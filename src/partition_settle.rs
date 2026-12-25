@@ -43,6 +43,8 @@ pub struct PlacementUpkeep {
     tables: Mutex<HashMap<String, Upkeep>>,
     /// Tables with an explicit placement command (`TRAIN`, `SPLIT`, `REBALANCE`) in flight (S-10).
     active_commands: Mutex<HashSet<String>>,
+    /// Tables whose last explicit command was cancelled or timed out (`S-10` suppresses INSERT upkeep).
+    cancelled: Mutex<HashSet<String>>,
 }
 
 /// What is known of one table's placement upkeep.
@@ -211,6 +213,18 @@ impl PlacementUpkeep {
         self.active_commands.lock().contains(table)
     }
 
+    pub(crate) fn mark_cancelled(&self, table: &str) {
+        self.cancelled.lock().insert(table.to_string());
+    }
+
+    pub(crate) fn clear_cancelled(&self, table: &str) {
+        self.cancelled.lock().remove(table);
+    }
+
+    pub(crate) fn is_cancelled(&self, table: &str) -> bool {
+        self.cancelled.lock().contains(table)
+    }
+
     pub(crate) fn begin_command(&self, table: &str) -> Result<ActiveCommandGuard<'_>> {
         let mut active = self.active_commands.lock();
         if !active.insert(table.to_string()) {
@@ -222,6 +236,7 @@ impl PlacementUpkeep {
                 ),
             ));
         }
+        self.cancelled.lock().remove(table);
         Ok(ActiveCommandGuard {
             upkeep: self,
             table: table.to_string(),
@@ -410,6 +425,7 @@ impl EmbeddedDatabase {
             return;
         };
         if self.placement_upkeep.is_command_active(table_name)
+            || self.placement_upkeep.is_cancelled(table_name)
             || own_locks.outer_holds(MAIN_LEVEL, table_name)
             || !self.placement_upkeep.take_due(table_name)
         {
@@ -448,6 +464,7 @@ impl EmbeddedDatabase {
         };
         match table.key.strategy {
             partition::PartitionStrategy::Vector => self.vector_upkeep_step(parent, until),
+            partition::PartitionStrategy::Community => self.community_upkeep_step(parent, until),
             _ => Ok(false),
         }
     }
@@ -474,6 +491,9 @@ impl EmbeddedDatabase {
         match pt.key.strategy {
             partition::PartitionStrategy::Vector => {
                 self.settle_restored_with(&crate::partition_vector_exec::VectorPlacement, &pt)
+            }
+            partition::PartitionStrategy::Community => {
+                self.settle_restored_with(&crate::partition_community_exec::CommunityPlacement, &pt)
             }
             _ => Ok(()),
         }
@@ -671,6 +691,7 @@ impl EmbeddedDatabase {
                 return Ok((moved, false));
             }
             if until.is_none() && batch_moved > 0 && !through {
+                crate::storage::partition_community::hit_failpoint("settle_batch")?;
                 patience.check()?;
                 let mut pause = (move_elapsed / 2).min(MAX_INTER_BATCH_PAUSE);
                 if let Some(rem) = patience.remaining() {
@@ -956,6 +977,7 @@ impl EmbeddedDatabase {
         let root = catalog::top_of(&self.storage, parent)?;
         let mut names: Vec<&str> = targets.keys().map(String::as_str).collect();
         names.push(&from.name);
+        crate::storage::partition_community::hit_failpoint("move_before_lock")?;
         let _locked = self
             .storage
             .lock_tables_exclusive(MAIN_LEVEL, &names, "moving rows to their partition")?;

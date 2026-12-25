@@ -4501,6 +4501,7 @@ impl Parser {
                             || s.eq_ignore_ascii_case("HASH")
                             || s.eq_ignore_ascii_case("VECTOR")
                             || s.eq_ignore_ascii_case("REFERENCE")
+                            || s.eq_ignore_ascii_case("COMMUNITY")
                             || s.eq_ignore_ascii_case("AUTO LIST")
                             || s.to_ascii_uppercase().starts_with("AUTO ")
                     };

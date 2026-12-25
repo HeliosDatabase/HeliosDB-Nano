@@ -7657,8 +7657,10 @@ impl<'a> Executor<'a> {
                                 "cannot drop schema {name} because other objects depend on it (use CASCADE)"
                             )));
                         }
-                        for member in members {
-                            ddl::handle_drop_table(self, &member, true, true)?;
+                        if !members.is_empty() {
+                            let req: Vec<(&str, bool, bool)> =
+                                members.iter().map(|m| (m.as_str(), true, true)).collect();
+                            ddl::handle_drop_tables(self, &req)?;
                         }
                         catalog.drop_schema_marker(name)?;
                     }

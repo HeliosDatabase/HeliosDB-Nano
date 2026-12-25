@@ -1678,6 +1678,32 @@ pub struct PartitionTierState {
     pub updated_at_unix_secs: i64,
 }
 
+/// Parsed `PARTITION BY COMMUNITY (...)` clause before `edges` column resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ParsedCommunitySpec {
+    /// Entity column name.
+    pub column: String,
+    /// Partition count (`2..=1024`, default `8`).
+    pub partitions: u32,
+    /// Edges table name as written (may be schema-qualified).
+    pub edges: String,
+    /// Optional explicit `(from, to [, weight])` column names.
+    pub explicit_cols: Option<(String, String, Option<String>)>,
+}
+
+/// Parsed `ALTER TABLE [IF EXISTS] [ONLY] <name> REBALANCE PARTITIONS ...` command (`RS-18`, `S-29`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RebalanceCommand {
+    /// Target table name as written.
+    pub table: String,
+    /// Whether `IF EXISTS` was present.
+    pub if_exists: bool,
+    /// Optional `PARTITIONS m` resize (`S-29`).
+    pub partitions: Option<u32>,
+    /// Optional `USING <algo>` keyword as written (validated per strategy in `RS-18`).
+    pub algorithm_raw: Option<String>,
+}
+
 /// What `CREATE TABLE … PARTITION BY …` declares, as written.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PartitionByClause {
@@ -1701,6 +1727,8 @@ pub struct PartitionByClause {
     pub vector_subpartition: Option<VectorPartitionSpec>,
     /// Optional FK name or column name for `PARTITION BY REFERENCE (<fk>)` (Wave P7 Gap Q).
     pub reference_fk: Option<String>,
+    /// Optional `PARTITION BY COMMUNITY (...)` configuration (Wave P8 Gap S).
+    pub community_spec: Option<ParsedCommunitySpec>,
 }
 
 /// Byte offset of the keyword `word` at parenthesis depth 0 of `sql`, at or
@@ -2879,6 +2907,232 @@ fn parse_vector_spec(inner: &str, tail: &mut &str) -> Result<VectorPartitionSpec
     })
 }
 
+fn read_sql_table_name(text: &str) -> Option<(String, &str)> {
+    let (first, rem) = read_sql_ident_or_quoted(text.trim_start())?;
+    if let Some(after_dot) = rem.trim_start().strip_prefix('.') {
+        let (second, rem2) = read_sql_ident_or_quoted(after_dot.trim_start())?;
+        Some((format!("{first}.{second}"), rem2))
+    } else {
+        Some((first, rem))
+    }
+}
+
+fn parse_community_spec(inner: &str, tail: &str) -> Result<ParsedCommunitySpec> {
+    let parts = split_top_level(inner);
+    let Some(first) = parts.first().map(|s| s.trim()).filter(|s| !s.is_empty()) else {
+        return Err(Error::sql_parse("PARTITION BY COMMUNITY requires an entity column"));
+    };
+    if first.starts_with('(') {
+        return Err(Error::sql_state(
+            "42P17",
+            "expression keys are not supported in PARTITION BY COMMUNITY",
+        ));
+    }
+    let (column, after_col) = read_sql_ident_or_quoted(first)
+        .ok_or_else(|| Error::sql_parse(format!("invalid COMMUNITY partition column \"{first}\"")))?;
+    let after_col = after_col.trim();
+    if strip_keyword(after_col, "COLLATE").is_some() {
+        return Err(Error::sql_state(
+            "42P17",
+            "COLLATE is not supported in PARTITION BY COMMUNITY",
+        ));
+    }
+    let Some(after_using) = strip_keyword(after_col, "USING") else {
+        if after_col.starts_with('(') || after_col.starts_with('+') || after_col.starts_with('-') {
+            return Err(Error::sql_state(
+                "42P17",
+                "expression keys are not supported in PARTITION BY COMMUNITY",
+            ));
+        }
+        return Err(Error::sql_parse(
+            "PARTITION BY COMMUNITY requires USING <edges_table>",
+        ));
+    };
+    let (edges, after_edges) = read_sql_table_name(after_using)
+        .ok_or_else(|| Error::sql_parse("PARTITION BY COMMUNITY USING requires an edges table name"))?;
+    let after_edges = after_edges.trim();
+    let (explicit_cols, after_cols) = if after_edges.starts_with('(') {
+        let (cols_inner, rem) = take_parenthesized(after_edges)
+            .ok_or_else(|| Error::sql_parse("unclosed edge column list in PARTITION BY COMMUNITY"))?;
+        let col_parts = split_top_level(cols_inner);
+        if !(2..=3).contains(&col_parts.len()) {
+            return Err(Error::sql_parse(
+                "PARTITION BY COMMUNITY edge column list must have 2 or 3 columns: (from, to [, weight])",
+            ));
+        }
+        let mut names = Vec::with_capacity(col_parts.len());
+        for cp in col_parts {
+            let (cname, crem) = read_sql_ident_or_quoted(cp.trim())
+                .ok_or_else(|| Error::sql_parse(format!("invalid edge column name \"{}\"", cp.trim())))?;
+            if !crem.trim().is_empty() {
+                return Err(Error::sql_parse(format!(
+                    "unexpected token \"{}\" after edge column \"{cname}\"",
+                    crem.trim()
+                )));
+            }
+            names.push(cname);
+        }
+        let from = names.first().cloned().unwrap_or_default();
+        let to = names.get(1).cloned().unwrap_or_default();
+        let weight = names.get(2).cloned();
+        (Some((from, to, weight)), rem.trim())
+    } else {
+        (None, after_edges)
+    };
+    if !after_cols.is_empty() {
+        return Err(Error::sql_parse(format!(
+            "unexpected token \"{after_cols}\" after edges table in PARTITION BY COMMUNITY"
+        )));
+    }
+
+    let mut partitions: u32 = 8;
+    let mut seen_partitions = false;
+    for part in parts.iter().skip(1) {
+        let p = part.trim();
+        if let Some(after_p) = strip_keyword(p, "PARTITIONS") {
+            if seen_partitions {
+                return Err(Error::sql_parse("duplicate PARTITIONS clause in PARTITION BY COMMUNITY"));
+            }
+            let n: u32 = after_p
+                .trim()
+                .parse()
+                .map_err(|_| Error::sql_state("22023", format!("invalid PARTITIONS count \"{}\"", after_p.trim())))?;
+            if !(2..=1024).contains(&n) {
+                return Err(Error::sql_state("22023", "PARTITIONS must be between 2 and 1024"));
+            }
+            partitions = n;
+            seen_partitions = true;
+        } else if !p.is_empty() {
+            return Err(Error::sql_parse(format!(
+                "unexpected clause \"{p}\" in PARTITION BY COMMUNITY (only one entity column is supported)"
+            )));
+        }
+    }
+
+    let tail_trimmed = tail.trim_start();
+    if strip_keyword(tail_trimmed, "LIFECYCLE").is_some() {
+        return Err(unsupported("LIFECYCLE is not supported with PARTITION BY COMMUNITY"));
+    }
+    if strip_keyword(tail_trimmed, "SUBPARTITION").is_some() {
+        return Err(unsupported("SUBPARTITION BY is not supported with PARTITION BY COMMUNITY"));
+    }
+    nothing_follows("PARTITION BY COMMUNITY (...)", tail)?;
+
+    Ok(ParsedCommunitySpec {
+        column,
+        partitions,
+        edges,
+        explicit_cols,
+    })
+}
+
+/// Fast-path detector for `ddl_txn.rs` (`25001` inside a transaction block).
+pub fn rebalance_command_name(sql: &str) -> Option<&'static str> {
+    matches!(parse_rebalance_command(sql), Ok(Some(_)) | Err(_))
+        .then(|| {
+            let clean = super::parser::Parser::strip_sql_comments(sql);
+            let mut words = words(clean.trim().trim_end_matches(';'));
+            let is = |w: Option<&str>, k: &str| w.is_some_and(|x| x.eq_ignore_ascii_case(k));
+            if !is(words.next(), "ALTER") || !is(words.next(), "TABLE") {
+                return None;
+            }
+            let rest = words.collect::<Vec<_>>();
+            rest.windows(2)
+                .any(|w| w.first().is_some_and(|a| a.eq_ignore_ascii_case("REBALANCE"))
+                    && w.get(1).is_some_and(|b| b.eq_ignore_ascii_case("PARTITIONS")))
+                .then_some("REBALANCE PARTITIONS")
+        })
+        .flatten()
+}
+
+/// Parse `ALTER TABLE [IF EXISTS] [ONLY] <name> REBALANCE PARTITIONS [PARTITIONS <m>] [USING <algo>]`.
+pub fn parse_rebalance_command(sql: &str) -> Result<Option<RebalanceCommand>> {
+    let clean = super::parser::Parser::strip_sql_comments(sql);
+    let trimmed = clean.trim().trim_end_matches(';').trim_end();
+    let Some(after_alter) = strip_keyword(trimmed, "ALTER") else {
+        return Ok(None);
+    };
+    let Some(mut rest) = strip_keyword(after_alter, "TABLE") else {
+        return Ok(None);
+    };
+    let mut if_exists = false;
+    if let Some(after_if) = strip_keyword(rest, "IF") {
+        let Some(after_ex) = strip_keyword(after_if, "EXISTS") else {
+            return Ok(None);
+        };
+        if_exists = true;
+        rest = after_ex;
+    }
+    if let Some(after_only) = strip_keyword(rest, "ONLY") {
+        rest = after_only;
+    }
+    let Some((table, after_tbl)) = read_sql_table_name(rest) else {
+        return Ok(None);
+    };
+    let Some(after_reb) = strip_keyword(after_tbl, "REBALANCE") else {
+        return Ok(None);
+    };
+    let Some(mut tail) = strip_keyword(after_reb, "PARTITIONS") else {
+        return Err(Error::sql_parse("expected PARTITIONS after REBALANCE"));
+    };
+
+    let mut partitions: Option<u32> = None;
+    let mut algorithm_raw: Option<String> = None;
+    loop {
+        tail = tail.trim_start();
+        if tail.is_empty() {
+            break;
+        }
+        if let Some(after_p) = strip_keyword(tail, "PARTITIONS") {
+            if partitions.is_some() {
+                return Err(Error::sql_parse("duplicate PARTITIONS clause in REBALANCE PARTITIONS"));
+            }
+            let (tok, rem) = after_p
+                .trim_start()
+                .split_once(char::is_whitespace)
+                .map_or((after_p.trim_start(), ""), |(a, b)| (a, b));
+            if tok.is_empty() {
+                return Err(Error::sql_parse("expected partition count after PARTITIONS"));
+            }
+            let m: u32 = tok
+                .parse()
+                .map_err(|_| Error::sql_state("22023", format!("invalid PARTITIONS count \"{tok}\"")))?;
+            if !(2..=1024).contains(&m) {
+                return Err(Error::sql_state("22023", "PARTITIONS must be between 2 and 1024"));
+            }
+            partitions = Some(m);
+            tail = rem;
+            continue;
+        }
+        if let Some(after_u) = strip_keyword(tail, "USING") {
+            if algorithm_raw.is_some() {
+                return Err(Error::sql_parse("duplicate USING clause in REBALANCE PARTITIONS"));
+            }
+            let (tok, rem) = after_u
+                .trim_start()
+                .split_once(char::is_whitespace)
+                .map_or((after_u.trim_start(), ""), |(a, b)| (a, b));
+            if tok.is_empty() {
+                return Err(Error::sql_parse("expected algorithm name after USING"));
+            }
+            algorithm_raw = Some(tok.to_string());
+            tail = rem;
+            continue;
+        }
+        return Err(Error::sql_parse(format!(
+            "unexpected token \"{}\" in REBALANCE PARTITIONS",
+            tail.split_whitespace().next().unwrap_or(tail)
+        )));
+    }
+
+    Ok(Some(RebalanceCommand {
+        table,
+        if_exists,
+        partitions,
+        algorithm_raw,
+    }))
+}
+
 fn parse_partition_by(rest: &str) -> Result<PartitionByClause> {
     let mut auto_spec: Option<PartitionAutoSpec> = None;
     let (strategy, rest) = if let Some(after_auto) = strip_keyword(rest, "AUTO") {
@@ -2898,11 +3152,37 @@ fn parse_partition_by(rest: &str) -> Result<PartitionByClause> {
         (PartitionStrategy::Vector, r)
     } else if let Some(r) = strip_keyword(rest, "REFERENCE") {
         (PartitionStrategy::Reference, r)
+    } else if let Some(r) = strip_keyword(rest, "COMMUNITY") {
+        (PartitionStrategy::Community, r)
     } else {
         return Err(Error::sql_parse(
-            "PARTITION BY must be followed by RANGE, LIST, HASH, VECTOR or REFERENCE",
+            "PARTITION BY must be followed by RANGE, LIST, HASH, VECTOR, REFERENCE or COMMUNITY",
         ));
     };
+    if strategy == PartitionStrategy::Community {
+        let (inner, tail) = take_parenthesized(rest)
+            .ok_or_else(|| Error::sql_parse("PARTITION BY COMMUNITY needs a parenthesized specification"))?;
+        let spec = parse_community_spec(inner, tail)?;
+        let col = spec.column.clone();
+        return Ok(PartitionByClause {
+            strategy,
+            columns: vec![col.clone()],
+            items: vec![ParsedKeyItem {
+                column: Some(col),
+                expr_sql: None,
+                collation: None,
+                opclass: None,
+            }],
+            mysql_style: false,
+            mysql_inline: None,
+            auto_spec: None,
+            lifecycle: None,
+            vector_spec: None,
+            vector_subpartition: None,
+            reference_fk: None,
+            community_spec: Some(spec),
+        });
+    }
     if strategy == PartitionStrategy::Vector {
         let (inner, tail_raw) = take_parenthesized(rest)
             .ok_or_else(|| Error::sql_parse("PARTITION BY VECTOR needs a parenthesized specification"))?;
@@ -2941,6 +3221,7 @@ fn parse_partition_by(rest: &str) -> Result<PartitionByClause> {
             vector_spec: Some(vector_spec),
             vector_subpartition: None,
             reference_fk: None,
+            community_spec: None,
         });
     }
     if strategy == PartitionStrategy::Reference {
@@ -2966,6 +3247,7 @@ fn parse_partition_by(rest: &str) -> Result<PartitionByClause> {
             vector_spec: None,
             vector_subpartition: None,
             reference_fk: Some(fk_name),
+            community_spec: None,
         });
     }
     // MySQL writes `RANGE COLUMNS (a)` / `LIST COLUMNS (a)`.
@@ -3011,6 +3293,9 @@ fn parse_partition_by(rest: &str) -> Result<PartitionByClause> {
     let mut vector_subpartition: Option<VectorPartitionSpec> = None;
     if let Some(after_sub) = strip_keyword(tail, "SUBPARTITION") {
         if let Some(after_by) = strip_keyword(after_sub, "BY") {
+            if strip_keyword(after_by, "COMMUNITY").is_some() {
+                return Err(unsupported("SUBPARTITION BY COMMUNITY is not supported"));
+            }
             if let Some(after_vec) = strip_keyword(after_by, "VECTOR") {
                 let (v_inner, after_vp) = take_parenthesized(after_vec)
                     .ok_or_else(|| Error::sql_parse("SUBPARTITION BY VECTOR needs a parenthesized specification"))?;
@@ -3037,6 +3322,7 @@ fn parse_partition_by(rest: &str) -> Result<PartitionByClause> {
                         vector_spec: None,
                         vector_subpartition,
                         reference_fk: None,
+                        community_spec: None,
                     });
                 }
             }
@@ -3122,6 +3408,7 @@ fn parse_partition_by(rest: &str) -> Result<PartitionByClause> {
         vector_spec: None,
         vector_subpartition,
         reference_fk: None,
+        community_spec: None,
     })
 }
 

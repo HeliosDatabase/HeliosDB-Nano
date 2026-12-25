@@ -14323,6 +14323,90 @@ impl StorageEngine {
             .map_err(|e| Error::storage(format!("Iterator error: {e}")))
     }
 
+    /// Stream only the requested `columns` of main's committed rows of `table_name`,
+    /// decoding via [`super::prefix_decode::decode_tuple_column_values_into`] when all
+    /// requested columns use `ColumnStorageMode::Default`, falling back to
+    /// [`Self::decode_stored_row`] otherwise.
+    pub(crate) fn visit_rows_columns(
+        &self,
+        table_name: &str,
+        schema: &crate::Schema,
+        columns: &[usize],
+        from: Option<&[u8]>,
+        after: bool,
+        visit: &mut dyn FnMut(&[u8], &[Value]) -> Result<bool>,
+    ) -> Result<()> {
+        self.check_table_readable(table_name)?;
+        let shape = self.row_shape(table_name, schema.columns.len())?;
+        let missing = shape.missing();
+        let mut sorted_cols: Vec<usize> = columns.to_vec();
+        sorted_cols.sort_unstable();
+        sorted_cols.dedup();
+        let all_default = sorted_cols.iter().all(|&idx| {
+            schema
+                .columns
+                .get(idx)
+                .is_some_and(|c| c.storage_mode == ColumnStorageMode::Default)
+        });
+        let remap: Option<Vec<usize>> = if sorted_cols.as_slice() == columns {
+            None
+        } else {
+            Some(
+                columns
+                    .iter()
+                    .map(|c| sorted_cols.binary_search(c).unwrap_or(0))
+                    .collect(),
+            )
+        };
+        let mut sorted_buf: Vec<Value> = Vec::with_capacity(sorted_cols.len());
+        let mut out_buf: Vec<Value> = Vec::with_capacity(columns.len());
+        let prefix = format!("data:{table_name}:").into_bytes();
+        let mut options = ReadOptions::default();
+        options.set_total_order_seek(true);
+        let mut rows = self.db.raw_iterator_opt(options);
+        rows.seek(from.unwrap_or(&prefix));
+        while let (Some(key), Some(value)) = (rows.key(), rows.value()) {
+            if !key.starts_with(&prefix) {
+                break;
+            }
+            let wanted = !(after && from == Some(key));
+            if let Some(row_id) = Self::parse_row_id_after_prefix(key, prefix.len()).filter(|_| wanted) {
+                let stored = self.decode_stored_ref(key, value)?;
+                let fast_ok = all_default
+                    && super::prefix_decode::decode_tuple_column_values_into(
+                        &stored,
+                        &sorted_cols,
+                        schema.columns.len(),
+                        missing,
+                        &mut sorted_buf,
+                    )
+                    .is_ok();
+                if !fast_ok {
+                    let row = self.decode_stored_row(table_name, schema, row_id, &stored)?;
+                    sorted_buf.clear();
+                    for &idx in &sorted_cols {
+                        sorted_buf.push(row.values.get(idx).cloned().unwrap_or(Value::Null));
+                    }
+                }
+                let slice: &[Value] = if let Some(map) = &remap {
+                    out_buf.clear();
+                    for &pos in map {
+                        out_buf.push(sorted_buf.get(pos).cloned().unwrap_or(Value::Null));
+                    }
+                    &out_buf
+                } else {
+                    &sorted_buf
+                };
+                if !visit(key, slice)? {
+                    return Ok(());
+                }
+            }
+            rows.next();
+        }
+        rows.status()
+            .map_err(|e| Error::storage(format!("Iterator error: {e}")))
+    }
+
     /// Show `visit` some of main's committed rows of `table_name`, which has about `rows`:
     /// at most about `wanted`, and not many fewer, from all over the table.
     pub(crate) fn visit_spread_rows(

@@ -389,6 +389,10 @@ impl InternalPartition {
     pub(crate) fn enter() -> Self {
         Self(INTERNAL_PARTITION.with(|f| f.replace(true)))
     }
+
+    pub(crate) fn is_active() -> bool {
+        INTERNAL_PARTITION.with(Cell::get)
+    }
 }
 
 impl Drop for InternalPartition {
@@ -829,7 +833,7 @@ impl EmbeddedDatabase {
             .resolve_partition_name(raw)
     }
 
-    fn partition_notice(&self, severity: &str, message: String) {
+    pub(crate) fn partition_notice(&self, severity: &str, message: String) {
         if let Some(state) = crate::session_scoped_state_tls() {
             state.push_notice(SessionNotice {
                 severity: severity.to_string(),
@@ -1475,7 +1479,25 @@ impl EmbeddedDatabase {
                     })
                     .collect(),
             };
-            let mut record = Self::build_partition_key_record(&clause, &temp_schema)?;
+            let mut record = if clause.strategy == partition::PartitionStrategy::Community {
+                if clause.lifecycle.is_some() || clause.vector_subpartition.is_some() {
+                    return Err(partition::unsupported(
+                        "PARTITION BY COMMUNITY with LIFECYCLE or SUBPARTITION",
+                    ));
+                }
+                let parsed = clause
+                    .community_spec
+                    .as_ref()
+                    .ok_or_else(|| Error::sql_parse("PARTITION BY COMMUNITY requires a specification"))?;
+                let (col_name, _col_type, spec) = self.resolve_community_spec(name, &temp_schema, parsed)?;
+                crate::partition_community_exec::build_community_key_record(
+                    col_name,
+                    spec,
+                    sql::params::partition_hash_mode(),
+                )
+            } else {
+                Self::build_partition_key_record(&clause, &temp_schema)?
+            };
             if clause.strategy == partition::PartitionStrategy::Reference {
                 let target_fk = clause.reference_fk.as_deref().unwrap_or_default();
                 let mut resolved_ref = None;
@@ -1909,6 +1931,9 @@ impl EmbeddedDatabase {
             catalog::stage_key_record(name, record, ddl)?;
             if let Some(ref rspec) = record.reference_spec {
                 catalog::stage_reference_child(&rspec.parent_table, name, ddl)?;
+            }
+            if let Some(ref cspec) = record.community_spec {
+                catalog::stage_community_edges_ref(&cspec.edges, name, ddl)?;
             }
         }
         if let Some((parent, bound_sql)) = &create.partition_of {
@@ -2630,6 +2655,15 @@ impl EmbeddedDatabase {
                 display_name(parent)
             )));
         }
+        if catalog::partitioned_table(&self.storage, parent)?
+            .is_some_and(|pt| pt.makes_its_partitions())
+            && !INTERNAL_PARTITION.with(Cell::get)
+        {
+            return Err(partition::unsupported(format!(
+                "DETACH PARTITION on \"{}\" (its partitions are managed by the engine)",
+                display_name(parent)
+            )));
+        }
         let pending_ts = catalog::detach_pending_ts(&self.storage, child)?;
         match (mode, pending_ts) {
             (DetachMode::Plain | DetachMode::Concurrently, Some(_)) => {
@@ -2806,6 +2840,66 @@ impl EmbeddedDatabase {
         if !crate::starts_with_icase(trimmed, "ALTER TABLE") {
             return Ok(None);
         }
+        if let Some(reb) = partition::parse_rebalance_command(&clean)? {
+            let name = self.partition_planner_name(&reb.table);
+            crate::sql::dict::reserved::refuse_engine_table_ddl(&name, "ALTER TABLE")?;
+            let meta = self.storage.catalog();
+            if reb.if_exists && !meta.table_exists(&name)? {
+                return Ok(Some(0));
+            }
+            if let Some(gate) = crate::privileges::gate::Gate::current(&self.storage)? {
+                gate.require_relation_owner(&name)?;
+            }
+            if !meta.table_exists(&name)? {
+                return Err(Error::query_execution(format!(
+                    "relation \"{}\" does not exist",
+                    reb.table.trim_matches('"')
+                )));
+            }
+            if self.storage.is_branch_active() {
+                return Err(partition::unsupported(
+                    "REBALANCE PARTITIONS cannot run on a branch",
+                ));
+            }
+            let Some(table) = catalog::partitioned_table(&self.storage, &name)? else {
+                return Err(partition::wrong_object(format!(
+                    "\"{}\" is not partitioned",
+                    display_name(&name)
+                )));
+            };
+            return match table.key.strategy {
+                partition::PartitionStrategy::Community => {
+                    let Some(raw_algo) = reb.algorithm_raw.as_deref() else {
+                        return Err(Error::sql_state(
+                            "42601",
+                            "REBALANCE PARTITIONS on a COMMUNITY table requires USING LEIDEN or \
+                             USING LABEL_PROPAGATION",
+                        ));
+                    };
+                    let algo = crate::graph::community::CommunityAlgorithm::parse(raw_algo)?;
+                    self.community_rebalance(&name, reb.partitions, algo).map(Some)
+                }
+                partition::PartitionStrategy::Hilbert | partition::PartitionStrategy::Zorder => {
+                    if reb.algorithm_raw.is_some() {
+                        return Err(Error::sql_state(
+                            "42601",
+                            format!(
+                                "REBALANCE PARTITIONS on a {} table does not accept a USING clause",
+                                table.key.strategy.keyword()
+                            ),
+                        ));
+                    }
+                    Err(partition::unsupported(format!(
+                        "REBALANCE PARTITIONS on PARTITION BY {}",
+                        table.key.strategy.keyword()
+                    )))
+                }
+                _ => Err(partition::wrong_object(format!(
+                    "\"{}\" does not support REBALANCE PARTITIONS",
+                    display_name(&name)
+                ))),
+            };
+        }
         let mut words = partition::words(trimmed).skip(2).peekable();
         if words.peek().is_some_and(|w| w.eq_ignore_ascii_case("IF")) {
             words.next();
@@ -2817,11 +2911,12 @@ impl EmbeddedDatabase {
         let (Some(raw_name), Some(verb)) = (words.next(), words.next()) else {
             return Ok(None);
         };
-        let redistribute = verb.eq_ignore_ascii_case("REDISTRIBUTE") && words.peek().is_none();
+        let redistribute = verb.eq_ignore_ascii_case("REDISTRIBUTE");
         let partition_by =
             verb.eq_ignore_ascii_case("PARTITION") && words.peek().is_some_and(|w| w.eq_ignore_ascii_case("BY"));
         // Wave P6 (Gap O): SET PARTITION TIER / SET PARTITION LIFECYCLE / DROP PARTITION LIFECYCLE / RUN PARTITION LIFECYCLE.
         let rest_tokens: Vec<&str> = words.collect();
+        let redistribute_extra = redistribute && !rest_tokens.is_empty();
         let set_tier = verb.eq_ignore_ascii_case("SET")
             && rest_tokens.len() >= 3
             && rest_tokens.first().is_some_and(|w| w.eq_ignore_ascii_case("PARTITION"))
@@ -2858,6 +2953,7 @@ impl EmbeddedDatabase {
             return Ok(None);
         }
         let name = self.partition_planner_name(raw_name);
+        crate::sql::dict::reserved::refuse_engine_table_ddl(&name, "ALTER TABLE")?;
         if let Some(gate) = crate::privileges::gate::Gate::current(&self.storage)? {
             gate.require_relation_owner(&name)?;
         }
@@ -2903,6 +2999,11 @@ impl EmbeddedDatabase {
             let Some(table) = catalog::partitioned_table(&self.storage, &name)? else {
                 return Err(partition::wrong_object(format!("\"{}\" is not partitioned", display_name(&name))));
             };
+            if table.key.strategy == partition::PartitionStrategy::Community {
+                return Err(partition::unsupported(
+                    "LIFECYCLE on PARTITION BY COMMUNITY",
+                ));
+            }
             partition::refuse_lifecycle_without_time(&table.key)?;
             let mut ddl = storage::DdlBatch::new(&self.storage);
             catalog::stage_lifecycle_policy(&name, Some(&policy), &mut ddl)?;
@@ -2937,6 +3038,11 @@ impl EmbeddedDatabase {
             return self.vector_split_command(&name, &child_full).map(Some);
         }
         if redistribute {
+            if redistribute_extra {
+                return Err(partition::unsupported(
+                    "ALTER TABLE … REDISTRIBUTE does not accept extra clauses (use REBALANCE PARTITIONS PARTITIONS m)",
+                ));
+            }
             return self.partition_redistribute(&name, txn).map(Some);
         }
 
@@ -2962,7 +3068,25 @@ impl EmbeddedDatabase {
             ));
         }
         let schema = meta.get_table_schema(&name)?;
-        let mut record = Self::build_partition_key_record(&clause, &schema)?;
+        let mut record = if clause.strategy == partition::PartitionStrategy::Community {
+            if clause.lifecycle.is_some() || clause.vector_subpartition.is_some() {
+                return Err(partition::unsupported(
+                    "PARTITION BY COMMUNITY with LIFECYCLE or SUBPARTITION",
+                ));
+            }
+            let parsed = clause
+                .community_spec
+                .as_ref()
+                .ok_or_else(|| Error::sql_parse("PARTITION BY COMMUNITY requires a specification"))?;
+            let (col_name, _col_type, spec) = self.resolve_community_spec(&name, &schema, parsed)?;
+            crate::partition_community_exec::build_community_key_record(
+                col_name,
+                spec,
+                sql::params::partition_hash_mode(),
+            )
+        } else {
+            Self::build_partition_key_record(&clause, &schema)?
+        };
         record.unrouted_rows = true;
         // Keys without the partition key: shared by the partitions (`partition_keys_exec`).
         let _any_key = record.moves_rows_itself().then(KeyWithoutPartitionColumns::allow);
@@ -3011,6 +3135,9 @@ impl EmbeddedDatabase {
         ));
         let mut ddl = storage::DdlBatch::new(&self.storage);
         catalog::stage_key_record(&name, &record, &mut ddl)?;
+        if let Some(cspec) = &record.community_spec {
+            catalog::stage_community_edges_ref(&cspec.edges, &name, &mut ddl)?;
+        }
         if let Some(policy) = &clause.lifecycle {
             catalog::stage_lifecycle_policy(&name, Some(policy), &mut ddl)?;
         }
@@ -3020,18 +3147,25 @@ impl EmbeddedDatabase {
         if let Some(spec) = &record.vector_spec {
             self.vector_create_clusters(&name, spec, None)?;
         }
+        if let Some(cspec) = &record.community_spec {
+            self.community_create_partitions(&name, cspec, None)?;
+        }
         if let Some(inline) = &clause.mysql_inline {
             self.partition_materialize_mysql_inline(&name, inline)?;
             self.partition_redistribute(&name, txn)?;
             return Ok(Some(0));
         }
+        let move_hint = if record.community_spec.is_some() {
+            format!("ALTER TABLE {} REBALANCE PARTITIONS USING LEIDEN | LABEL_PROPAGATION", display_name(&name))
+        } else {
+            format!("ALTER TABLE {} REDISTRIBUTE", display_name(&name))
+        };
         self.partition_notice(
             "NOTICE",
             format!(
                 "table \"{}\" is now partitioned; the rows it holds stay readable through it and are moved into \
-                 partitions by ALTER TABLE {} REDISTRIBUTE",
+                 partitions by {move_hint}",
                 display_name(&name),
-                display_name(&name)
             ),
         );
         Ok(Some(0))
@@ -3040,6 +3174,31 @@ impl EmbeddedDatabase {
     /// `ALTER TABLE t REDISTRIBUTE`: move the rows the table itself still
     /// holds into its partitions, all or none.
     fn partition_redistribute(&self, name: &str, txn: Option<&storage::Transaction>) -> Result<u64> {
+        let Some(table) = catalog::partitioned_table(&self.storage, name)? else {
+            return Err(partition::wrong_object(format!(
+                "\"{}\" is not partitioned",
+                display_name(name)
+            )));
+        };
+        if table.key.strategy == partition::PartitionStrategy::Community {
+            return Err(Error::sql_state(
+                "55000",
+                format!(
+                    "cannot REDISTRIBUTE \"{}\" directly; use ALTER TABLE {} REBALANCE PARTITIONS USING LEIDEN",
+                    display_name(name),
+                    display_name(name),
+                ),
+            ));
+        }
+        self.partition_redistribute_unrouted(name, txn)
+    }
+
+    /// Sweep unrouted rows still residing directly in `name` into its partitions.
+    pub(crate) fn partition_redistribute_unrouted(
+        &self,
+        name: &str,
+        txn: Option<&storage::Transaction>,
+    ) -> Result<u64> {
         let Some(table) = catalog::partitioned_table(&self.storage, name)? else {
             return Err(partition::wrong_object(format!(
                 "\"{}\" is not partitioned",
@@ -4283,11 +4442,18 @@ impl EmbeddedDatabase {
                 &evaluator,
                 txn,
             )?;
+        } else if current_table.key.strategy == partition::PartitionStrategy::Community {
+            targets = self.community_route(
+                &mut current_table,
+                &schema,
+                &mut column_list,
+                &mut rows,
+                &evaluator,
+                txn,
+            )?;
         } else if matches!(
             current_table.key.strategy,
-            partition::PartitionStrategy::Hilbert
-                | partition::PartitionStrategy::Zorder
-                | partition::PartitionStrategy::Community
+            partition::PartitionStrategy::Hilbert | partition::PartitionStrategy::Zorder
         ) {
             return Err(partition::unsupported(format!(
                 "routing rows for PARTITION BY {}",
@@ -4537,6 +4703,9 @@ impl EmbeddedDatabase {
         }?;
         if !added.is_empty() {
             self.vector_rows_added(&current_table, &added);
+        }
+        if current_table.community_spec.is_some() {
+            self.community_rows_added(&current_table);
         }
         Ok(res)
     }
@@ -5536,6 +5705,11 @@ impl EmbeddedDatabase {
                     self.vector_create_clusters(name, vspec, txn)?;
                 }
             }
+            if let Some(cspec) = &pt.community_spec {
+                if pt.partitions.is_empty() {
+                    self.community_create_partitions(name, cspec, txn)?;
+                }
+            }
             if let Some(rspec) = &pt.reference_spec {
                 self.reference_key_of_parent(rspec, txn)?;
                 for leaf in catalog::leaves(&self.storage, &rspec.parent_table)? {
@@ -5676,6 +5850,43 @@ impl EmbeddedDatabase {
         params: &[Value],
         txn: Option<&storage::Transaction>,
     ) -> Result<()> {
+        if catalog::can_see_any(&self.storage) {
+            for user in catalog::community_edge_users(&self.storage, target)? {
+                let Some(pt) = catalog::partitioned_table(&self.storage, &user)? else {
+                    continue;
+                };
+                let Some(spec) = &pt.community_spec else {
+                    continue;
+                };
+                for clause in clauses {
+                    let col = match clause {
+                        LogicalPlan::AlterTableDropColumn { column_name, .. }
+                        | LogicalPlan::AlterTableRenameColumn {
+                            old_column_name: column_name,
+                            ..
+                        } => Some(column_name.as_str()),
+                        LogicalPlan::AlterTableAlterColumn {
+                            column_name,
+                            action: AlterColumnAction::SetDataType { .. },
+                            ..
+                        } => Some(column_name.as_str()),
+                        _ => None,
+                    };
+                    if let Some(c) = col {
+                        let used = spec.from.eq_ignore_ascii_case(c)
+                            || spec.to.eq_ignore_ascii_case(c)
+                            || spec.weight.as_deref().is_some_and(|w| w.eq_ignore_ascii_case(c));
+                        if used {
+                            return Err(partition::unsupported(format!(
+                                "altering edge column \"{c}\" of \"{}\", used by PARTITION BY COMMUNITY on \"{}\"",
+                                display_name(target),
+                                display_name(&user),
+                            )));
+                        }
+                    }
+                }
+            }
+        }
         let is_partition = catalog::parent_of(&self.storage, target)?.is_some();
         let table = catalog::partitioned_table(&self.storage, target)?;
         if !is_partition && table.is_none() {
@@ -5755,6 +5966,16 @@ impl EmbeddedDatabase {
                     ..
                 } => {
                     if let Some(keyed) = self.partitioned_by_column(table, column_name)? {
+                        let keyed_tbl = catalog::partitioned_table(&self.storage, &keyed)?;
+                        if keyed_tbl
+                            .as_deref()
+                            .is_some_and(|pt| pt.key.strategy == partition::PartitionStrategy::Community)
+                        {
+                            return Err(partition::unsupported(format!(
+                                "altering the type of COMMUNITY partition key column \"{column_name}\" on \"{}\"",
+                                display_name(&keyed)
+                            )));
+                        }
                         return Err(Error::sql_state(
                             "42P16",
                             format!(

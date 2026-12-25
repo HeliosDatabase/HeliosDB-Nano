@@ -1416,6 +1416,22 @@ impl EmbeddedDatabase {
                 }
                 return Err(Error::table_drop_has_dependents(name, &fk.name, &fk.table_name));
             }
+            for child in crate::storage::partition_catalog::reference_children(&self.storage, name)? {
+                if !dropping.contains(&child) && catalog.table_exists(&child)? {
+                    return Err(Error::query_execution(format!(
+                        "table \"{name}\" cannot be dropped because some objects depend on it: table \"{child}\" is \
+                         partitioned by reference to it; drop that table first"
+                    )));
+                }
+            }
+            for user in crate::storage::partition_catalog::community_edge_users(&self.storage, name)? {
+                if !dropping.contains(&user) && catalog.table_exists(&user)? {
+                    return Err(Error::query_execution(format!(
+                        "table \"{name}\" cannot be dropped because some objects depend on it: table \"{user}\" uses \
+                         it for PARTITION BY COMMUNITY; drop that table first"
+                    )));
+                }
+            }
         }
         // Sorted: the locks of a statement that takes several (spec R5.1).
         let mut surviving_parents: Vec<String> = Vec::new();

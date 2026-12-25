@@ -22,12 +22,16 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::sql::logical_plan::{LogicalExpr, OnConflictAction};
+use crate::sql::partition::{partition_hash, KeyDatum, PartitionBound, PartitionStrategy, VectorMetric};
 use crate::storage::art_manager::{KeyAcrossTables, KeyFound};
 use crate::storage::partition_catalog::{self as catalog, PartitionedTable};
+use crate::storage::partition_community::CommunityHead;
+use crate::storage::partition_vector::VectorCentroidTable;
 use crate::user_code::{CellSetAside, SetAside};
-use crate::{sql, storage, EmbeddedDatabase, Error, Result, Schema, Tuple, Value};
+use crate::{sql, storage, DataType, EmbeddedDatabase, Error, Result, Schema, Tuple, Value};
 
 thread_local! {
     /// The partitioned tables whose statement is running on their partitions,
@@ -39,6 +43,8 @@ thread_local! {
 pub struct Routing {
     table: String,
     keys: SharedKeys,
+    /// Placement metadata for `RS-14(a)` probe narrowing when a unique key contains placing columns.
+    probe_scope: Option<RefCell<ProbeScope>>,
     /// Not a statement on the table, but one that writes to a partition by its own name.
     direct: bool,
     /// Why an upsert's row was refused where it was tried.
@@ -63,11 +69,134 @@ pub struct SharedKeys {
     keys: Vec<SharedKey>,
 }
 
+struct ProbeScope {
+    table_name: String,
+    strategy: PartitionStrategy,
+    placed_cols: Vec<String>,
+    placed_types: Vec<DataType>,
+    unrouted_rows: bool,
+    version: Option<u64>,
+    by_id: HashMap<u32, String>,
+    first_cluster: Option<u32>,
+    community: Option<Arc<CommunityHead>>,
+    community_partitions: u32,
+    centroids: Option<Arc<VectorCentroidTable>>,
+    vector_metric: Option<VectorMetric>,
+}
+
+impl ProbeScope {
+    fn from_table(table: &PartitionedTable) -> Option<Self> {
+        if !table.moves_rows_itself() {
+            return None;
+        }
+        let placed_cols = table.placed_by()?.to_vec();
+        let placed_types = table.key_types.clone();
+        let mut by_id = HashMap::with_capacity(table.partitions.len());
+        let mut first_cluster: Option<u32> = None;
+        for p in &table.partitions {
+            match p.bound {
+                PartitionBound::Community { id } => {
+                    by_id.insert(id, p.name.clone());
+                }
+                PartitionBound::VectorCluster { cluster_id } => {
+                    by_id.insert(cluster_id, p.name.clone());
+                    first_cluster = Some(first_cluster.map_or(cluster_id, |c| c.min(cluster_id)));
+                }
+                _ => {}
+            }
+        }
+        let version = match table.key.strategy {
+            PartitionStrategy::Community => table.community.as_ref().map(|h| h.version),
+            PartitionStrategy::Vector => table.centroids.as_ref().map(|c| c.version),
+            _ => None,
+        };
+        Some(Self {
+            table_name: table.name.clone(),
+            strategy: table.key.strategy,
+            placed_cols,
+            placed_types,
+            unrouted_rows: table.unrouted_rows,
+            version,
+            by_id,
+            first_cluster,
+            community: table.community.clone(),
+            community_partitions: table
+                .community_spec
+                .as_ref()
+                .map_or(table.partitions.len() as u32, |s| s.partitions.max(1)),
+            centroids: table.centroids.clone(),
+            vector_metric: table.vector_spec.as_ref().map(|s| s.metric),
+        })
+    }
+
+    fn candidates(&self, engine: &storage::StorageEngine, row: &HashMap<String, Value>) -> Result<Option<Vec<String>>> {
+        let mut out: Vec<String> = Vec::new();
+        let mut push_id = |id: u32| {
+            if let Some(name) = self.by_id.get(&id) {
+                if !out.contains(name) {
+                    out.push(name.clone());
+                }
+            }
+        };
+        match self.strategy {
+            PartitionStrategy::Community => {
+                let Some(head) = self.community.as_deref() else {
+                    return Ok(None);
+                };
+                let (Some(col), Some(ty)) = (self.placed_cols.first(), self.placed_types.first()) else {
+                    return Ok(None);
+                };
+                let val = row_value_ci(row, col).unwrap_or(&Value::Null);
+                let datum = KeyDatum::from_value(val, ty)?;
+                let h = partition_hash(std::slice::from_ref(&datum));
+                if let Some(old_id) = head.prev_home(engine, h, self.community_partitions)? {
+                    push_id(old_id);
+                }
+                for &sid in &head.strays {
+                    push_id(sid);
+                }
+                let new_id = head.home(engine, h, self.community_partitions)?;
+                push_id(new_id);
+            }
+            PartitionStrategy::Vector => {
+                let Some(centroids) = self.centroids.as_deref() else {
+                    return Ok(None);
+                };
+                for &uid in &centroids.unsettled {
+                    push_id(uid);
+                }
+                let home = match (
+                    self.vector_metric,
+                    self.placed_cols.first().and_then(|c| row_value_ci(row, c)),
+                ) {
+                    (Some(metric), Some(Value::Vector(v))) => centroids.route(metric, v).or(self.first_cluster),
+                    _ => self.first_cluster,
+                };
+                if let Some(hid) = home {
+                    push_id(hid);
+                }
+            }
+            _ => return Ok(None),
+        }
+        if self.unrouted_rows && !out.contains(&self.table_name) {
+            out.push(self.table_name.clone());
+        }
+        Ok(Some(out))
+    }
+}
+
+fn row_value_ci<'a>(row: &'a HashMap<String, Value>, col: &str) -> Option<&'a Value> {
+    row.get(col)
+        .or_else(|| row.iter().find(|(k, _)| k.eq_ignore_ascii_case(col)).map(|(_, v)| v))
+}
+
 struct SharedKey {
     /// The table in whose name the key is locked.
     table: String,
     columns: Vec<String>,
     primary: bool,
+    /// True when the table moves rows itself and this key contains all placing columns (`RS-14(a)`).
+    contains_placing: bool,
     /// The partitions that hold rows, and the table itself while it holds some
     /// (`ALTER TABLE .. PARTITION BY` before `REDISTRIBUTE`).
     leaves: Vec<String>,
@@ -237,11 +366,18 @@ impl EmbeddedDatabase {
                     .catalog()
                     .primary_key_columns(&table.name)
                     .is_ok_and(|pk| same_columns(&pk, &columns));
+            let contains_placing = table.moves_rows_itself()
+                && table.placed_by().is_some_and(|placed| {
+                    placed
+                        .iter()
+                        .all(|c| columns.iter().any(|k| k.eq_ignore_ascii_case(c)))
+                });
             keys.push(SharedKey {
                 table: table.name.clone(),
                 indexes: art.key_across_tables(&leaves, &columns),
                 columns,
                 primary,
+                contains_placing,
                 leaves,
             });
         }
@@ -299,9 +435,15 @@ impl EmbeddedDatabase {
     }
 
     fn open_routing(table: &PartitionedTable, keys: SharedKeys, direct: bool) -> RoutingGuard {
+        let probe_scope = if keys.keys.is_empty() {
+            None
+        } else {
+            ProbeScope::from_table(table).map(RefCell::new)
+        };
         let routing = Rc::new(Routing {
             table: table.name.clone(),
             keys,
+            probe_scope,
             direct,
             refused: RefCell::new(None),
             sent: Cell::new(false),
@@ -395,6 +537,7 @@ impl EmbeddedDatabase {
     /// transaction can change the answer before `txn` ends.
     fn shared_key_holder(
         &self,
+        routing: &Routing,
         key: &SharedKey,
         leaf: &str,
         schema: &Schema,
@@ -413,11 +556,39 @@ impl EmbeddedDatabase {
             return Ok(None);
         }
         txn.lock_unique_value(&key.table, &encoded(&key.columns, &values))?;
+        let mut refreshed_once = false;
         loop {
-            match key.indexes.find(row, leaf, txn.transaction_id()) {
+            let only = if key.contains_placing && !refreshed_once {
+                match &routing.probe_scope {
+                    Some(scope) => scope.borrow().candidates(&self.storage, row)?,
+                    None => None,
+                }
+            } else {
+                None
+            };
+            match key.indexes.find_in(row, leaf, txn.transaction_id(), only.as_deref()) {
                 Some(KeyFound::In(table)) => return Ok(Some(table.to_string())),
                 Some(KeyFound::TakenOutOf(table, hold)) => self.storage.wait_out_key_hold(table, &hold, Some(txn))?,
-                None => return Ok(None),
+                None => {
+                    if only.is_some() && !refreshed_once {
+                        if let Some(scope_cell) = &routing.probe_scope {
+                            let (tbl_name, cur_ver) = {
+                                let s = scope_cell.borrow();
+                                (s.table_name.clone(), s.version)
+                            };
+                            if let Some(fresh) = catalog::partitioned_table(&self.storage, &tbl_name)? {
+                                if let Some(new_scope) = ProbeScope::from_table(&fresh) {
+                                    if new_scope.version != cur_ver {
+                                        *scope_cell.borrow_mut() = new_scope;
+                                        refreshed_once = true;
+                                        continue;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    return Ok(None);
+                }
             }
         }
     }
@@ -447,7 +618,7 @@ impl EmbeddedDatabase {
                     continue;
                 }
                 let txn = in_transaction(txn)?;
-                let Some(holder) = self.shared_key_holder(key, leaf, schema, row, txn)? else {
+                let Some(holder) = self.shared_key_holder(&routing, key, leaf, schema, row, txn)? else {
                     // The key decides on its own table, before the keys after it do.
                     let here = key.values(row).is_some_and(|values| {
                         self.storage
@@ -484,7 +655,7 @@ impl EmbeddedDatabase {
         for routing in self.shared_keys_over(leaf)? {
             for key in &routing.keys.keys {
                 if self
-                    .shared_key_holder(key, leaf, schema, row, in_transaction(txn)?)?
+                    .shared_key_holder(&routing, key, leaf, schema, row, in_transaction(txn)?)?
                     .is_some()
                 {
                     return Err(key.duplicate());
@@ -512,7 +683,7 @@ impl EmbeddedDatabase {
                 });
                 if changed
                     && self
-                        .shared_key_holder(key, leaf, schema, &by_column(schema, new), in_transaction(txn)?)?
+                        .shared_key_holder(&routing, key, leaf, schema, &by_column(schema, new), in_transaction(txn)?)?
                         .is_some()
                 {
                     return Err(key.duplicate());
@@ -695,6 +866,7 @@ mod tests {
             table: "s.t".into(),
             columns: vec!["a".into(), "b".into()],
             primary: false,
+            contains_placing: false,
             leaves: Vec::new(),
             indexes: storage::ArtIndexManager::new().key_across_tables(&[], &[]),
         };

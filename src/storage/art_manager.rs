@@ -296,9 +296,24 @@ impl KeyAcrossTables {
     /// Where the row with the key `row[column]…` is, apart from the table `except` and
     /// from what the transaction `own` itself took out.
     pub(crate) fn find(&self, row: &HashMap<String, Value>, except: &str, own: u64) -> Option<KeyFound<'_>> {
+        self.find_in(row, except, own, None)
+    }
+
+    /// Like [`Self::find`], optionally restricting probes to tables in `only` (`RS-14(a)`).
+    pub(crate) fn find_in(
+        &self,
+        row: &HashMap<String, Value>,
+        except: &str,
+        own: u64,
+        only: Option<&[String]>,
+    ) -> Option<KeyFound<'_>> {
         // The indexes agree on their column order as a rule: encode once.
         let mut encoded: Option<(&[String], Vec<u8>)> = None;
-        for (table, name, entry) in self.held_in.iter().filter(|(table, _, _)| table != except) {
+        for (table, name, entry) in self
+            .held_in
+            .iter()
+            .filter(|(table, _, _)| table != except && only.is_none_or(|allowed| allowed.iter().any(|a| a == table)))
+        {
             if encoded.as_ref().is_none_or(|(columns, _)| *columns != entry.columns) {
                 let values: Option<Vec<&Value>> = entry
                     .columns

@@ -2962,14 +2962,34 @@ impl<'a> Catalog<'a> {
                 }
             }
         }
-        // A table goes before the one it is partitioned by reference to, or with it: not
-        // even CASCADE leaves it behind with partitions of nothing.
+        // A table goes before the one it is partitioned by reference to or referenced
+        // as a COMMUNITY edge table, or with it: not even CASCADE leaves it behind.
         for (name, _) in &targets {
+            if let Some(parent) = super::partition_catalog::parent_of(self.storage, name)? {
+                if !targets.iter().any(|(seen, _)| *seen == parent)
+                    && !crate::partition_exec::InternalPartition::is_active()
+                    && super::partition_catalog::partitioned_table(self.storage, &parent)?
+                        .is_some_and(|pt| pt.key.strategy == crate::sql::partition::PartitionStrategy::Community)
+                {
+                    return Err(crate::sql::partition::unsupported(format!(
+                        "dropping community partition \"{name}\" directly \
+                         (drop \"{parent}\" or shrink via REBALANCE PARTITIONS)"
+                    )));
+                }
+            }
             for child in super::partition_catalog::reference_children(self.storage, name)? {
                 if !targets.iter().any(|(seen, _)| *seen == child) && self.main_table_exists(&child)? {
                     return Err(Error::query_execution(format!(
                         "table \"{name}\" cannot be dropped because some objects depend on it: table \"{child}\" is \
                          partitioned by reference to it; drop that table first"
+                    )));
+                }
+            }
+            for user in super::partition_catalog::community_edge_users(self.storage, name)? {
+                if !targets.iter().any(|(seen, _)| *seen == user) && self.main_table_exists(&user)? {
+                    return Err(Error::query_execution(format!(
+                        "table \"{name}\" cannot be dropped because some objects depend on it: table \"{user}\" uses \
+                         it for PARTITION BY COMMUNITY; drop that table first"
                     )));
                 }
             }

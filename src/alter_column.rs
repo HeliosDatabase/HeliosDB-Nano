@@ -440,6 +440,45 @@ impl EmbeddedDatabase {
                 ));
             }
         }
+        if crate::storage::partition_catalog::can_see_any(&self.storage) {
+            if let Some(pt) = crate::storage::partition_catalog::partitioned_table(&self.storage, &table)? {
+                if let Some(spec) = &pt.community_spec {
+                    if spec.column.eq_ignore_ascii_case(&column.name) {
+                        return Err(unsupported(
+                            format_args!(
+                                "{clause} of COMMUNITY partition key column \"{}\" of relation \"{table}\"",
+                                column.name
+                            ),
+                            "",
+                        ));
+                    }
+                }
+            }
+            for user in crate::storage::partition_catalog::community_edge_users(&self.storage, &table)? {
+                let Some(pt) = crate::storage::partition_catalog::partitioned_table(&self.storage, &user)? else {
+                    continue;
+                };
+                let Some(spec) = &pt.community_spec else {
+                    continue;
+                };
+                let used = spec.from.eq_ignore_ascii_case(&column.name)
+                    || spec.to.eq_ignore_ascii_case(&column.name)
+                    || spec
+                        .weight
+                        .as_deref()
+                        .is_some_and(|w| w.eq_ignore_ascii_case(&column.name));
+                if used {
+                    return Err(unsupported(
+                        format_args!(
+                            "{clause} of edge column \"{}\" of relation \"{table}\", used by PARTITION BY COMMUNITY \
+                             on \"{user}\"",
+                            column.name
+                        ),
+                        "",
+                    ));
+                }
+            }
+        }
         // A foreign key compares the two columns' values: between integer types a
         // value keeps its meaning; anything else would have to be validated again.
         let integers = is_integer(&column.data_type) && is_integer(new_type);

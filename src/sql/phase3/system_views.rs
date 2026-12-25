@@ -2796,6 +2796,47 @@ impl SystemViewRegistry {
         });
 
         self.register_view(SystemViewSchema {
+            name: "hdb_community_partitions".to_string(),
+            schema: Schema {
+                columns: vec![
+                    sv_col("table_name", DataType::Text),
+                    sv_col("partition_name", DataType::Text),
+                    sv_col("community_partition", DataType::Int4),
+                    sv_col("entities", DataType::Int8),
+                    sv_col("row_count", DataType::Int8),
+                    sv_col("settled", DataType::Boolean),
+                ],
+            },
+            description: "Partition membership counts and settle status for COMMUNITY-partitioned tables"
+                .to_string(),
+        });
+
+        self.register_view(SystemViewSchema {
+            name: "hdb_community_rebalance".to_string(),
+            schema: Schema {
+                columns: vec![
+                    sv_col("table_name", DataType::Text),
+                    sv_col("edges_table", DataType::Text),
+                    sv_col("partitions", DataType::Int4),
+                    sv_col("phase", DataType::Text),
+                    sv_col("edges_read", DataType::Int8),
+                    sv_col("rows_moved", DataType::Int8),
+                    sv_col("algorithm", DataType::Text),
+                    sv_col("nodes", DataType::Int8),
+                    sv_col("edges", DataType::Int8),
+                    sv_col("communities", DataType::Int4),
+                    sv_col("modularity", DataType::Float8),
+                    sv_col("cut_before", DataType::Float8),
+                    sv_col("cut_after", DataType::Float8),
+                    sv_col("rebalanced_at", DataType::Timestamptz),
+                    sv_col("unsettled_partitions", DataType::Int4),
+                ],
+            },
+            description: "Active progress and latest run metrics for COMMUNITY-partitioned tables"
+                .to_string(),
+        });
+
+        self.register_view(SystemViewSchema {
             name: "pg_publication".to_string(),
             schema: Schema {
                 columns: vec![
@@ -4625,6 +4666,8 @@ impl SystemViewRegistry {
             "pg_partitioned_table" => Self::execute_pg_partitioned_table(ctx.storage()),
             "hdb_partition_tiers" => Self::execute_hdb_partition_tiers(ctx.storage()),
             "hdb_vector_partitions" => Self::execute_hdb_vector_partitions(ctx.storage()),
+            "hdb_community_partitions" => Self::execute_hdb_community_partitions(ctx.storage()),
+            "hdb_community_rebalance" => Self::execute_hdb_community_rebalance(ctx.storage()),
             "pg_description" => comment_views::execute_pg_description(ctx.storage()),
             "pg_publication" | "pg_statistic_ext" => Ok(vec![]),
             // 5.0: policies are stored with the database (`crate::rls`).
@@ -5160,6 +5203,143 @@ impl SystemViewRegistry {
                     Value::Boolean(!centroids.unsettled.contains(cluster_id)),
                 ]));
             }
+        }
+        Ok(rows)
+    }
+
+    /// `hdb_community_partitions`: partitions and entity/row counts for each `PARTITION BY COMMUNITY` table.
+    fn execute_hdb_community_partitions(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+        use crate::sql::partition::PartitionBound;
+        use crate::storage::partition_catalog::partitioned_tables;
+
+        fn int4<T>(n: T) -> Value
+        where
+            i32: TryFrom<T>,
+        {
+            Value::Int4(i32::try_from(n).unwrap_or(i32::MAX))
+        }
+        fn int8<T>(n: T) -> Value
+        where
+            i64: TryFrom<T>,
+        {
+            Value::Int8(i64::try_from(n).unwrap_or(i64::MAX))
+        }
+
+        if !storage.has_partitions() {
+            return Ok(Vec::new());
+        }
+        let mut rows = Vec::new();
+        for table in partitioned_tables(storage)? {
+            if table.community_spec.is_none() {
+                continue;
+            }
+            let head = table.community.as_deref();
+            for partition in &table.partitions {
+                let PartitionBound::Community { id } = &partition.bound else {
+                    continue;
+                };
+                let entities = head
+                    .and_then(|h| h.entities.get(*id as usize).copied())
+                    .unwrap_or(0);
+                let settled = head.is_none_or(|h| !h.unsettled.contains(id));
+                rows.push(Tuple::new(vec![
+                    Value::String(table.name.clone()),
+                    Value::String(partition.name.clone()),
+                    int4(*id),
+                    int8(entities),
+                    int8(storage.count_table_rows(&partition.name)?),
+                    Value::Boolean(settled),
+                ]));
+            }
+        }
+        Ok(rows)
+    }
+
+    /// `hdb_community_rebalance`: active phase and latest REBALANCE stats per `PARTITION BY COMMUNITY` table.
+    fn execute_hdb_community_rebalance(storage: &StorageEngine) -> Result<Vec<Tuple>> {
+        use crate::storage::partition_catalog::partitioned_tables;
+        use chrono::TimeZone;
+
+        fn int4<T>(n: T) -> Value
+        where
+            i32: TryFrom<T>,
+        {
+            Value::Int4(i32::try_from(n).unwrap_or(i32::MAX))
+        }
+        fn int8<T>(n: T) -> Value
+        where
+            i64: TryFrom<T>,
+        {
+            Value::Int8(i64::try_from(n).unwrap_or(i64::MAX))
+        }
+
+        if !storage.has_partitions() {
+            return Ok(Vec::new());
+        }
+        let mut rows = Vec::new();
+        let registry = storage.community_rebalance();
+        for table in partitioned_tables(storage)? {
+            let Some(spec) = &table.community_spec else {
+                continue;
+            };
+            let head = table.community.as_deref();
+            let last = head.and_then(|h| h.last.as_ref());
+            let live = registry.active_snapshot(&table.name);
+            let phase = live
+                .as_ref()
+                .map_or(Value::Null, |l| Value::String(l.phase.to_string()));
+            let edges_read = live
+                .as_ref()
+                .map(|l| int8(l.edges_read))
+                .or_else(|| last.map(|r| int8(r.edges)))
+                .unwrap_or(Value::Null);
+            let rows_moved = live
+                .as_ref()
+                .map(|l| int8(l.rows_moved))
+                .or_else(|| last.map(|r| int8(r.rows_moved)))
+                .unwrap_or(Value::Null);
+            let algorithm = live
+                .as_ref()
+                .map(|l| Value::String(l.algorithm.clone()))
+                .or_else(|| last.map(|r| Value::String(r.algorithm.clone())))
+                .unwrap_or(Value::Null);
+            let nodes = live
+                .as_ref()
+                .filter(|l| l.nodes > 0)
+                .map(|l| int8(l.nodes))
+                .or_else(|| last.map(|r| int8(r.nodes)))
+                .unwrap_or(Value::Null);
+            let edges = live
+                .as_ref()
+                .filter(|l| l.edges > 0)
+                .map(|l| int8(l.edges))
+                .or_else(|| last.map(|r| int8(r.edges)))
+                .unwrap_or(Value::Null);
+            let communities = last.map_or(Value::Null, |r| int4(r.communities));
+            let modularity = last.map_or(Value::Null, |r| Value::Float8(r.modularity));
+            let cut_before = last.map_or(Value::Null, |r| Value::Float8(r.cut_before));
+            let cut_after = last.map_or(Value::Null, |r| Value::Float8(r.cut_after));
+            let rebalanced_at = last
+                .and_then(|r| chrono::Utc.timestamp_micros(r.finished_at).single())
+                .map_or(Value::Null, Value::Timestamp);
+            let unsettled = int4(head.map_or(0, |h| h.unsettled.len()));
+            rows.push(Tuple::new(vec![
+                Value::String(table.name.clone()),
+                Value::String(spec.edges.clone()),
+                int4(spec.partitions),
+                phase,
+                edges_read,
+                rows_moved,
+                algorithm,
+                nodes,
+                edges,
+                communities,
+                modularity,
+                cut_before,
+                cut_after,
+                rebalanced_at,
+                unsettled,
+            ]));
         }
         Ok(rows)
     }

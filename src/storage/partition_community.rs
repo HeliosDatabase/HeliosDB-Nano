@@ -3,6 +3,8 @@
 //! orphan map garbage collection.
 
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
 
 use parking_lot::Mutex;
 use rocksdb::ReadOptions;
@@ -21,6 +23,32 @@ const RECORD_VERSION_V1: u8 = 1;
 const MAP_WRITE_BATCH_SIZE: usize = 10_000;
 const ORPHAN_DELETE_BATCH_SIZE: usize = 10_000;
 const TICK_MASK: usize = 1023;
+
+type FailpointFn = Arc<dyn Fn(&str) -> Result<()> + Send + Sync>;
+
+static FAILPOINT_ACTIVE: AtomicBool = AtomicBool::new(false);
+static FAILPOINT_HOOK: Mutex<Option<FailpointFn>> = Mutex::new(None);
+
+/// Install or clear an in-process diagnostic hook invoked at `REBALANCE` / `settle_placement` stages.
+#[doc(hidden)]
+pub fn set_test_failpoint(hook: Option<Arc<dyn Fn(&str) -> Result<()> + Send + Sync>>) {
+    let mut slot = FAILPOINT_HOOK.lock();
+    FAILPOINT_ACTIVE.store(hook.is_some(), Ordering::Release);
+    *slot = hook;
+}
+
+/// Invoke the active diagnostic failpoint if any (`1` relaxed atomic load on the hot path).
+#[inline]
+pub(crate) fn hit_failpoint(stage: &str) -> Result<()> {
+    if !FAILPOINT_ACTIVE.load(Ordering::Acquire) {
+        return Ok(());
+    }
+    let hook = FAILPOINT_HOOK.lock().clone();
+    match hook {
+        Some(f) => f(stage),
+        None => Ok(()),
+    }
+}
 
 /// Summary statistics of the last completed (or no-op) `REBALANCE PARTITIONS` run.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

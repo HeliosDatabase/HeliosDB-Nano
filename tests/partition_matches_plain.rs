@@ -61,6 +61,7 @@ const LAYOUTS: &[(&str, &[&str])] = &[
         "PARTITION BY VECTOR (emb USING l2, CLUSTERS 5) WITH (auto_split_rows = 30)",
         &[],
     ),
+    ("PARTITION BY COMMUNITY (id USING g_edges PARTITIONS 4)", &[]),
 ];
 
 fn rows() -> Vec<String> {
@@ -82,10 +83,23 @@ fn rows() -> Vec<String> {
 
 /// Two databases, one with `t` partitioned: `u` is a plain second table in both.
 fn pair(clause: &str, partitions: &[&str]) -> [EmbeddedDatabase; 2] {
-    [clause, ""].map(|clause| {
+    let is_community = clause.contains("COMMUNITY");
+    [true, false].map(|is_part| {
         let db = EmbeddedDatabase::new_in_memory().unwrap();
-        db.execute(&format!("CREATE TABLE t ({COLUMNS}) {clause}")).unwrap();
-        if !clause.is_empty() {
+        if is_community {
+            db.execute("CREATE TABLE g_edges (from_node INT NOT NULL, to_node INT NOT NULL)")
+                .unwrap();
+            let mut edges = Vec::new();
+            for i in 0..120 {
+                let target = (i / 15) * 15 + ((i + 1) % 15);
+                edges.push(format!("({i}, {target})"));
+            }
+            db.execute(&format!("INSERT INTO g_edges VALUES {}", edges.join(", ")))
+                .unwrap();
+        }
+        let table_clause = if is_part { clause } else { "" };
+        db.execute(&format!("CREATE TABLE t ({COLUMNS}) {table_clause}")).unwrap();
+        if is_part {
             for (number, bound) in partitions.iter().enumerate() {
                 db.execute(&format!("CREATE TABLE t_{number} PARTITION OF t {bound}"))
                     .unwrap();
@@ -95,6 +109,9 @@ fn pair(clause: &str, partitions: &[&str]) -> [EmbeddedDatabase; 2] {
         for some in rows().chunks(17) {
             db.execute(&format!("INSERT INTO t VALUES {}", some.join(", ")))
                 .unwrap();
+        }
+        if is_part && is_community {
+            db.execute("ALTER TABLE t REBALANCE PARTITIONS USING LEIDEN").unwrap();
         }
         db.execute("INSERT INTO u SELECT * FROM t WHERE id % 3 = 0 OR id > 100")
             .unwrap();
@@ -279,6 +296,11 @@ fn by_interval() {
 #[test]
 fn by_vector() {
     compare(4);
+}
+
+#[test]
+fn by_community() {
+    compare(5);
 }
 
 /// `5 < id` finds what `id > 5` finds, with and without partitions.

@@ -750,3 +750,34 @@ fn a_snapshot_on_a_standby_outlives_changes_of_its_tables() {
         standby.both(&format!("SELECT * FROM {table}"));
     }
 }
+
+/// Community placement (`meta:partcomm:`, `partmap:`) replicates to a physical standby,
+/// and `REBALANCE PARTITIONS` splits without aborting live `REPEATABLE READ` snapshots (`RS-9`).
+#[test]
+fn community_rebalance_on_standby_with_live_snapshots() {
+    let standby = Standby::new(&[
+        "CREATE TABLE edges (from_node INT NOT NULL, to_node INT NOT NULL)",
+        "INSERT INTO edges VALUES (1,2),(2,3),(3,1),(10,11),(11,12),(12,10),\
+         (20,21),(21,22),(22,20),(30,31),(31,32),(32,30)",
+        "CREATE TABLE entities (id INT PRIMARY KEY, label TEXT) \
+         PARTITION BY COMMUNITY (id USING edges PARTITIONS 4)",
+        "INSERT INTO entities VALUES (1,'a'),(2,'a'),(3,'a'),(10,'b'),(11,'b'),\
+         (12,'b'),(20,'c'),(21,'c'),(22,'c'),(30,'d'),(31,'d'),(32,'d')",
+    ]);
+    standby.sync();
+    standby.both("SELECT id, label FROM entities ORDER BY id");
+    standby.both("SELECT id FROM entities WHERE id = 11");
+
+    standby.run(&[
+        "ALTER TABLE entities REBALANCE PARTITIONS USING LEIDEN",
+        "INSERT INTO entities VALUES (4, 'a_new'), (40, 'e')",
+    ]);
+    standby.sync_with_a_snapshot_per_group(&[
+        "SELECT count(*) FROM entities",
+        "SELECT id, label FROM entities WHERE id = 11",
+        "SELECT id FROM entities WHERE id IN (1, 10, 20, 30) ORDER BY id",
+    ]);
+    standby.both("SELECT id, label FROM entities ORDER BY id");
+    standby.both("SELECT id FROM entities WHERE id = 11");
+    standby.both("SELECT id FROM entities WHERE id IN (1, 2, 3, 4, 40) ORDER BY id");
+}

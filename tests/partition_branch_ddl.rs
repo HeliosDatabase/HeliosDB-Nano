@@ -243,3 +243,42 @@ fn merge_branch_replays_partition_ddl_and_detects_divergence_55000() {
     db.execute("USE BRANCH main").unwrap();
     assert!(db.query("SELECT * FROM bp", &[]).is_err());
 }
+
+#[test]
+fn community_branch_reads_merges_and_edge_drop_guard() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    db.execute("CREATE TABLE br_edges (from_node INT NOT NULL, to_node INT NOT NULL)")
+        .unwrap();
+    db.execute("INSERT INTO br_edges VALUES (1, 2), (2, 3), (10, 11), (11, 12)")
+        .unwrap();
+    db.execute(
+        "CREATE TABLE br_nodes (id INT PRIMARY KEY, v TEXT) \
+         PARTITION BY COMMUNITY (id USING br_edges PARTITIONS 4)",
+    )
+    .unwrap();
+    db.execute("INSERT INTO br_nodes VALUES (1, 'a'), (2, 'b'), (10, 'c')")
+        .unwrap();
+
+    db.execute("CREATE BRANCH dev AS OF NOW").unwrap();
+    db.execute("USE BRANCH dev").unwrap();
+    // Cannot rebalance on a branch.
+    assert!(db.execute("ALTER TABLE br_nodes REBALANCE PARTITIONS USING LEIDEN").is_err());
+    // Dropping edge table alone on branch refuses with 2BP01 dependency error.
+    let err = db.execute("DROP TABLE br_edges").unwrap_err().to_string();
+    assert!(err.contains("depend on it"), "expected 2BP01 guard, got: {err}");
+    db.execute("INSERT INTO br_nodes VALUES (11, 'd')").unwrap();
+    assert_eq!(ints(&db, "SELECT id FROM br_nodes ORDER BY id"), vec![1, 2, 10, 11]);
+
+    db.execute("USE BRANCH main").unwrap();
+    db.execute("ALTER TABLE br_nodes REBALANCE PARTITIONS USING LEIDEN")
+        .unwrap();
+    db.execute("MERGE BRANCH dev INTO main").unwrap();
+    assert_eq!(ints(&db, "SELECT id FROM br_nodes ORDER BY id"), vec![1, 2, 10, 11]);
+    // Dropping both on branch removes both cleanly.
+    db.execute("CREATE BRANCH dev2 AS OF NOW").unwrap();
+    db.execute("USE BRANCH dev2").unwrap();
+    db.execute("DROP TABLE br_nodes, br_edges").unwrap();
+    assert!(db.query("SELECT * FROM br_edges", &[]).is_err());
+    db.execute("USE BRANCH main").unwrap();
+    assert_eq!(ints(&db, "SELECT id FROM br_nodes ORDER BY id"), vec![1, 2, 10, 11]);
+}

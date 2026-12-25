@@ -328,6 +328,7 @@ pub(crate) mod inherits_rules_exec;
 mod lock_census;
 mod merge_into; // MERGE INTO, the SQL-standard statement
 mod partition_end_exec; // what an UPDATE or DELETE does once all its partitions are done
+mod partition_community_exec; // PARTITION BY COMMUNITY: routing, rebalance, and guards
 mod partition_exec;
 mod partition_keys_exec; // keys that the partitions of one table share
 mod partition_move_exec; // rows that leave a partition which a foreign key names
@@ -43737,6 +43738,69 @@ impl EmbeddedDatabase {
                     Ok(None)
                 };
             }
+            if pt.moves_rows_itself() && self.storage.branch_view()?.is_none() {
+                if let Some(placed_cols) = pt.placed_by() {
+                    let mut placed_vals: Vec<(&str, &Value)> = Vec::with_capacity(placed_cols.len());
+                    let mut all_present = true;
+                    for pcol in placed_cols {
+                        if let Some(val) = column_names
+                            .iter()
+                            .position(|c| c.eq_ignore_ascii_case(pcol))
+                            .and_then(|pos| values.get(pos))
+                        {
+                            placed_vals.push((pcol.as_str(), val));
+                        } else {
+                            all_present = false;
+                            break;
+                        }
+                    }
+                    if all_present {
+                        let mut cur_pt = pt;
+                        let mut probe_narrowed = true;
+                        for _round in 0..3 {
+                            let moves_before = self.storage.layout_epochs().partition_moves(&cur_pt.name);
+                            let Some(candidates) = self.partition_placing_probe_candidates(&cur_pt, &placed_vals)?
+                            else {
+                                probe_narrowed = false;
+                                break;
+                            };
+                            for pname in &candidates {
+                                let leaf = self.partition_leaf_with_key(pname, column_names, values, active_txn)?;
+                                if leaf.is_some() {
+                                    return Ok(leaf);
+                                }
+                            }
+                            if cur_pt.unrouted_rows {
+                                let leaf = in_own_storage(values)?;
+                                if leaf.is_some() {
+                                    return Ok(leaf);
+                                }
+                            }
+                            let fresh = storage::partition_catalog::partitioned_table(&self.storage, table_name)?;
+                            let ver_changed = fresh.as_ref().is_some_and(|f| {
+                                (
+                                    f.community.as_ref().map(|h| h.version),
+                                    f.centroids.as_ref().map(|c| c.version),
+                                ) != (
+                                    cur_pt.community.as_ref().map(|h| h.version),
+                                    cur_pt.centroids.as_ref().map(|c| c.version),
+                                )
+                            });
+                            let moves_changed = moves_before.is_none()
+                                || self.storage.layout_epochs().partition_moves(&cur_pt.name) != moves_before;
+                            if !ver_changed && !moves_changed {
+                                return Ok(None);
+                            }
+                            let Some(next_pt) = fresh else {
+                                return Ok(None);
+                            };
+                            cur_pt = next_pt;
+                        }
+                        let _ = probe_narrowed;
+                        pt = cur_pt;
+                    }
+                }
+            }
             // The rows of a partition that is being detached are no longer the table's.
             for p in pt.partitions.iter().filter(|p| !p.detach_pending) {
                 let leaf = self.partition_leaf_with_key(&p.name, column_names, values, active_txn)?;
@@ -43752,6 +43816,82 @@ impl EmbeddedDatabase {
         }
 
         in_own_storage(values)
+    }
+
+    /// Candidate partitions for `RS-14(b)` foreign-key probes on tables that move rows
+    /// themselves, ordered `{home_old / unsettled / strays}` first and `home_new` last.
+    fn partition_placing_probe_candidates(
+        &self,
+        pt: &storage::partition_catalog::PartitionedTable,
+        placed_vals: &[(&str, &Value)],
+    ) -> Result<Option<Vec<String>>> {
+        let mut out: Vec<String> = Vec::new();
+        let mut push_part = |p: &storage::partition_catalog::Partition| {
+            if !p.detach_pending && !out.contains(&p.name) {
+                out.push(p.name.clone());
+            }
+        };
+        match pt.key.strategy {
+            sql::partition::PartitionStrategy::Community => {
+                let Some(head) = pt.community.as_deref() else {
+                    return Ok(None);
+                };
+                let (Some((_, val)), Some(ty)) = (placed_vals.first(), pt.key_types.first()) else {
+                    return Ok(None);
+                };
+                let Ok(datum) = sql::partition::KeyDatum::from_value(val, ty) else {
+                    return Ok(None);
+                };
+                let h = sql::partition::partition_hash(std::slice::from_ref(&datum));
+                let n = pt
+                    .community_spec
+                    .as_ref()
+                    .map_or(pt.partitions.len() as u32, |s| s.partitions.max(1));
+                let find_id = |target_id: u32| {
+                    pt.partitions.iter().find(|p| {
+                        matches!(p.bound, sql::partition::PartitionBound::Community { id } if id == target_id)
+                    })
+                };
+                if let Some(old_id) = head.prev_home(&self.storage, h, n)? {
+                    if let Some(p) = find_id(old_id) {
+                        push_part(p);
+                    }
+                }
+                for &sid in &head.strays {
+                    if let Some(p) = find_id(sid) {
+                        push_part(p);
+                    }
+                }
+                let new_id = head.home(&self.storage, h, n)?;
+                if let Some(p) = find_id(new_id) {
+                    push_part(p);
+                }
+                Ok(Some(out))
+            }
+            sql::partition::PartitionStrategy::Vector => {
+                let Some(centroids) = pt.centroids.as_deref() else {
+                    return Ok(None);
+                };
+                let vec_slice = placed_vals.first().and_then(|(_, v)| match v {
+                    Value::Vector(vec) => Some(vec.as_slice()),
+                    _ => None,
+                });
+                let home = pt.partition_of_vector(vec_slice);
+                let home_name = home.map(|p| p.name.as_str());
+                for &uid in &centroids.unsettled {
+                    if let Some(p) = pt.cluster_partition(uid) {
+                        if Some(p.name.as_str()) != home_name {
+                            push_part(p);
+                        }
+                    }
+                }
+                if let Some(h) = home {
+                    push_part(h);
+                }
+                Ok(Some(out))
+            }
+            _ => Ok(None),
+        }
     }
 
     fn check_ordinary_referencing_rows_exist(
