@@ -1230,7 +1230,7 @@ async fn run_target_session_once(
                         let mut added_bytes = 0u64;
                         for (_rid, raw_tuple) in rows {
                             added_bytes = added_bytes.saturating_add(raw_tuple.len() as u64);
-                            let tuple: Tuple = bincode::deserialize(&raw_tuple)
+                            let tuple: Tuple = crate::storage::row_format_v2::decode_row_auto(&raw_tuple)
                                 .map_err(|e| Error::storage(format!("imported row decode failed: {e}")))?;
                             apply_imported_upsert(engine, table_name, tuple)?;
                             rec.rows_copied = rec.rows_copied.saturating_add(1);
@@ -1293,7 +1293,7 @@ async fn run_target_session_once(
                 require_verify,
             } => {
                 for (root_table, raw_tuple) in upserts {
-                    let tuple: Tuple = bincode::deserialize(&raw_tuple)
+                    let tuple: Tuple = crate::storage::row_format_v2::decode_row_auto(&raw_tuple)
                         .map_err(|e| Error::storage(format!("delta upsert decode failed: {e}")))?;
                     apply_imported_upsert(engine, &root_table, tuple)?;
                 }

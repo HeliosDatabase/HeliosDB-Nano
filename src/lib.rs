@@ -13980,9 +13980,7 @@ impl EmbeddedDatabase {
                                                     None => return Err(Error::concurrent_update(table_name)),
                                                 };
                                                 let mut row: Tuple =
-                                                    bincode::deserialize(&existing_raw).map_err(|err| {
-                                                        Error::storage(format!("Failed to deserialize tuple: {}", err))
-                                                    })?;
+                                                    crate::storage::row_format_v2::decode_row_auto(&existing_raw)?;
                                                 self.storage.resolve_column_storage_refs(
                                                     table_name,
                                                     &schema,
@@ -18380,7 +18378,8 @@ impl EmbeddedDatabase {
             }
         };
 
-        if tuples.len() >= storage::sst_bulk_copy::SST_BULK_COPY_MIN_ROWS
+        if (tuples.len() >= storage::sst_bulk_copy::SST_BULK_COPY_MIN_ROWS
+            || (omit_rows_kv_when_unneeded && txn.has_pending_sst_copies()))
             && !has_uniqueness_checks
             && self
                 .storage
@@ -21984,8 +21983,7 @@ impl EmbeddedDatabase {
 
         let prefix = format!("data:{table_name}:");
         let image = |row_id: u64, bytes: &[u8]| -> Result<Tuple> {
-            let mut tuple: Tuple =
-                bincode::deserialize(bytes).map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+            let mut tuple: Tuple = crate::storage::row_format_v2::decode_row_auto(bytes)?;
             tuple.row_id = Some(row_id);
             self.storage.shape_row(table_name, schema.columns.len(), &mut tuple)?;
             Ok(tuple)
@@ -24359,8 +24357,7 @@ impl EmbeddedDatabase {
             }
             return Ok(LockedRow::Gone);
         };
-        let mut latest: Tuple =
-            bincode::deserialize(&raw).map_err(|e| Error::storage(format!("Failed to deserialize tuple: {}", e)))?;
+        let mut latest: Tuple = crate::storage::row_format_v2::decode_row_auto(&raw)?;
         self.storage
             .resolve_column_storage_refs(table_name, schema, row_id, &mut latest)?;
         self.storage.shape_row(table_name, schema.columns.len(), &mut latest)?;
@@ -29575,9 +29572,8 @@ impl EmbeddedDatabase {
                                             ))
                                         }
                                     };
-                                    let mut current: Tuple = bincode::deserialize(&existing_raw).map_err(|err| {
-                                        Error::storage(format!("Failed to deserialize tuple: {}", err))
-                                    })?;
+                                    let mut current: Tuple =
+                                        crate::storage::row_format_v2::decode_row_auto(&existing_raw)?;
                                     // What `data:` holds may be storage references, and
                                     // this row is written back through the storage
                                     // transform: a COLUMNAR column's reference became
@@ -37186,11 +37182,34 @@ impl EmbeddedDatabase {
         sql: &str,
         plan_hint: Option<&sql::LogicalPlan>,
     ) -> bool {
+        self.pgwire_fast_priv_check_ok_inner(handles, sql, plan_hint, true)
+    }
+
+    fn pgwire_fast_priv_check_ok_inner(
+        &self,
+        handles: &WireSessionHandles,
+        sql: &str,
+        plan_hint: Option<&sql::LogicalPlan>,
+        allow_execute: bool,
+    ) -> bool {
         if crate::privileges::access::scoped_is_unconditional_superuser_fast(&handles.1, &self.storage) {
             return true;
         }
         if self.tenant_manager.has_rls() {
             return false;
+        }
+        if let Some(rest) = strip_prefix_icase(sql.trim_start(), "EXECUTE ") {
+            if !allow_execute {
+                return false;
+            }
+            let Some((name, _)) = Self::split_fast_execute(rest) else {
+                return false;
+            };
+            let key = (handles.1.backend_pid(), name);
+            let Some(body) = self.prepared_statement_sql.read().get(&key).cloned() else {
+                return false;
+            };
+            return self.pgwire_fast_priv_check_ok_inner(handles, &body, None, false);
         }
         let schema_gen = self.storage.schema_generation();
         if handles.1.is_fast_sql_allowed(schema_gen, sql) {
@@ -37217,6 +37236,16 @@ impl EmbeddedDatabase {
                 Err(_) => return false,
             },
         };
+        if let sql::LogicalPlan::Execute { name, .. } = plan {
+            if !allow_execute {
+                return false;
+            }
+            let key = (handles.1.backend_pid(), name.clone());
+            let Some(body) = self.prepared_statement_sql.read().get(&key).cloned() else {
+                return false;
+            };
+            return self.pgwire_fast_priv_check_ok_inner(handles, &body, None, false);
+        }
         if let sql::LogicalPlan::Insert {
             table_name, columns, ..
         } = plan
@@ -39000,10 +39029,18 @@ impl EmbeddedDatabase {
             && !self.vector_dml_gate(&spec.table_name)
         {
             let row_id = self.storage.next_row_id_volatile(&spec.table_name);
-            let mut val = Vec::with_capacity(96);
-            if let Err(e) = bincode::serialize_into(&mut val, &tuple) {
-                return Some(Err(Error::storage(e.to_string())));
-            }
+            let val = if self.storage.config().storage.row_format_v2 {
+                match storage::row_format_v2::encode_tuple_v2(&tuple) {
+                    Ok(v) => v,
+                    Err(e) => return Some(Err(e)),
+                }
+            } else {
+                let mut v = Vec::with_capacity(96);
+                if let Err(e) = bincode::serialize_into(&mut v, &tuple) {
+                    return Some(Err(Error::storage(e.to_string())));
+                }
+                v
+            };
             let key = storage::StackDataKey::build(&spec.table_name, row_id)
                 .as_slice()
                 .to_vec();

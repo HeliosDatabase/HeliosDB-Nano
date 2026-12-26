@@ -767,3 +767,157 @@ async fn f1_t1_04_pgwire_simple_and_extended_explain_analyze() {
         );
     }
 }
+
+// ---------------------------------------------------------------------------
+// Iteration 2 Remediation Regression Tests
+// ---------------------------------------------------------------------------
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stor10_autocommit_unindexed_streaming_copy_preserves_trailing_batch() {
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+    db.execute("CREATE TABLE no_pk_t (id INT, note TEXT)").unwrap();
+    let addr = serve_pg(Arc::clone(&db)).await;
+    let mut pg = RawPg::connect(addr).await;
+
+    // 32,768 (1 full SST batch with omitted rows_kv) + 100 (trailing < 16,384 batch) = 32,868 rows.
+    let mut payload = String::new();
+    for i in 1..=32_868 {
+        let _ = writeln!(payload, "{i},row-{i}");
+    }
+    let ok = pg
+        .copy_from_stdin_chunks("COPY no_pk_t (id, note) FROM STDIN WITH CSV", &[payload.as_bytes()])
+        .await;
+    assert_eq!(ok.error_code, None, "unindexed COPY failed: {ok:?}");
+    assert_eq!(ok.tag.as_deref(), Some("COPY 32868"));
+
+    let cnt = db.query("SELECT COUNT(*) FROM no_pk_t", &[]).unwrap();
+    assert_eq!(
+        as_i64(&cnt[0].values[0]),
+        32_868,
+        "autocommit streaming COPY must not drop prior PendingSstCopy batch on < 16384 trailing batch"
+    );
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn stor10_schema_qualified_multi_batch_copy_preserves_schema() {
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+    db.execute("CREATE SCHEMA copy_app").unwrap();
+    db.execute("CREATE TABLE copy_app.items (id INT PRIMARY KEY, note TEXT)")
+        .unwrap();
+    let addr = serve_pg(Arc::clone(&db)).await;
+    let mut pg = RawPg::connect(addr).await;
+
+    let mut payload = String::new();
+    for i in 1..=35_000 {
+        let _ = writeln!(payload, "{i},item-{i}");
+    }
+    let ok = pg
+        .copy_from_stdin_chunks(
+            "COPY copy_app.items (id, note) FROM STDIN WITH CSV",
+            &[payload.as_bytes()],
+        )
+        .await;
+    assert_eq!(ok.error_code, None, "schema-qualified COPY failed: {ok:?}");
+    assert_eq!(ok.tag.as_deref(), Some("COPY 35000"));
+
+    let cnt = db.query("SELECT COUNT(*) FROM copy_app.items", &[]).unwrap();
+    assert_eq!(as_i64(&cnt[0].values[0]), 35_000);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn wire12_prepared_execute_enforces_revoke_immediately() {
+    let db = setup_wire12_fixture();
+    let addr = serve_pg(Arc::clone(&db)).await;
+    let admin = connect_pg(addr, "postgres").await;
+    let client = connect_pg(addr, "worker").await;
+
+    // Also verify initial cache-miss in-txn PK SELECT obeys RLS.
+    timeout(TIMEOUT, client.simple_query("BEGIN")).await.unwrap().unwrap();
+    let rls_stmt = timeout(TIMEOUT, client.prepare("SELECT id FROM rls_t WHERE id = $1"))
+        .await
+        .unwrap()
+        .unwrap();
+    let hidden = timeout(TIMEOUT, client.query(&rls_stmt, &[&2_i32]))
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(hidden.is_empty(), "in-txn cache-miss PK SELECT must not bypass RLS");
+    timeout(TIMEOUT, client.simple_query("COMMIT")).await.unwrap().unwrap();
+
+    // PREPARE -> EXECUTE fast path -> REVOKE -> EXECUTE must fail with 42501.
+    timeout(
+        TIMEOUT,
+        client.simple_query("PREPARE p(INT) AS SELECT val FROM public.items WHERE id = $1"),
+    )
+    .await
+    .unwrap()
+    .unwrap();
+    assert_eq!(simple_scalar(&client, "EXECUTE p(1)").await, "100");
+
+    timeout(TIMEOUT, admin.execute("REVOKE SELECT ON public.items FROM worker", &[]))
+        .await
+        .unwrap()
+        .unwrap();
+
+    let err = timeout(TIMEOUT, client.simple_query("EXECUTE p(1)"))
+        .await
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(
+        err.as_db_error().map(|e| e.code().code()),
+        Some("42501"),
+        "revoking SELECT must immediately reject EXECUTE p(1) on fast path"
+    );
+}
+
+#[test]
+fn nl17_phase1_row_format_v2_sql_paths_on_conflict_for_update_versions_between() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = Config::default();
+    cfg.storage.path = Some(dir.path().to_path_buf());
+    cfg.storage.memory_only = false;
+    cfg.storage.row_format_v2 = true;
+    cfg.storage.version_gc_interval_secs = Some(0);
+    let db = Arc::new(EmbeddedDatabase::with_config(cfg).unwrap());
+
+    db.execute("CREATE TABLE v2_sql (id INT PRIMARY KEY, name TEXT, qty INT)")
+        .unwrap();
+    db.execute("INSERT INTO v2_sql VALUES (1, 'v1', 10)").unwrap();
+    let scn_before = db.storage.snapshot_manager().current_scn().saturating_sub(1);
+    db.execute(
+        "INSERT INTO v2_sql VALUES (1, 'v2', 20) ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, qty = EXCLUDED.qty",
+    )
+    .unwrap();
+    let after_upsert = db.query("SELECT name, qty FROM v2_sql WHERE id = 1", &[]).unwrap();
+    assert_eq!(after_upsert[0].values[0], Value::String("v2".to_string()));
+    assert_eq!(as_i64(&after_upsert[0].values[1]), 20);
+
+    let scn_after = db.storage.snapshot_manager().current_scn().saturating_sub(1);
+    let versions = db
+        .query(
+            &format!("SELECT name, qty FROM v2_sql VERSIONS BETWEEN SCN {scn_before} AND SCN {scn_after} ORDER BY qty"),
+            &[],
+        )
+        .unwrap();
+    assert!(versions.len() >= 2, "VERSIONS BETWEEN must decode all V2 versions without dropping rows");
+
+    // Trigger SELECT ... FOR UPDATE EPQ recheck against concurrent committed V2 update.
+    let sid = db
+        .create_session("v2_writer", heliosdb_nano::session::IsolationLevel::ReadCommitted)
+        .unwrap();
+    db.begin_transaction_for_session(sid).unwrap();
+    db.execute_for_session(sid, "UPDATE v2_sql SET name = 'v3', qty = 30 WHERE id = 1")
+        .unwrap();
+    let db_bg = Arc::clone(&db);
+    let handle = std::thread::spawn(move || {
+        db_bg
+            .query("SELECT name, qty FROM v2_sql WHERE id = 1 FOR UPDATE", &[])
+            .unwrap()
+    });
+    std::thread::sleep(Duration::from_millis(80));
+    db.commit_transaction_for_session(sid).unwrap();
+    let locked = handle.join().unwrap();
+    assert_eq!(locked.len(), 1);
+    assert_eq!(locked[0].values[0], Value::String("v3".to_string()));
+    assert_eq!(as_i64(&locked[0].values[1]), 30);
+}

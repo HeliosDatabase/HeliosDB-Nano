@@ -401,24 +401,46 @@ impl RowCache {
     }
 
     #[inline]
+    fn record_peak_bytes(&self, cur: usize) {
+        let cur_u64 = cur as u64;
+        let mut peak = self.stat_peak_bytes.load(Ordering::Relaxed);
+        while cur_u64 > peak {
+            match self.stat_peak_bytes.compare_exchange_weak(
+                peak,
+                cur_u64,
+                Ordering::Relaxed,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => peak = actual,
+            }
+        }
+    }
+
+    #[inline]
+    fn try_reserve_total_bytes(&self, bytes: usize, max_total: usize) -> std::result::Result<usize, usize> {
+        let mut cur = self.total_bytes.load(Ordering::Acquire);
+        loop {
+            let Some(next) = cur.checked_add(bytes).filter(|&n| n <= max_total) else {
+                return Err(cur);
+            };
+            match self
+                .total_bytes
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => return Ok(next),
+                Err(actual) => cur = actual,
+            }
+        }
+    }
+
+    #[inline]
     fn record_bytes_delta(&self, shard: &CacheShard, added: usize, removed: usize) {
         if added > removed {
             let delta = added - removed;
             shard.live_bytes.fetch_add(delta, Ordering::Relaxed);
             let cur = self.total_bytes.fetch_add(delta, Ordering::Relaxed) + delta;
-            let cur_u64 = cur as u64;
-            let mut peak = self.stat_peak_bytes.load(Ordering::Relaxed);
-            while cur_u64 > peak {
-                match self.stat_peak_bytes.compare_exchange_weak(
-                    peak,
-                    cur_u64,
-                    Ordering::Relaxed,
-                    Ordering::Relaxed,
-                ) {
-                    Ok(_) => break,
-                    Err(actual) => peak = actual,
-                }
-            }
+            self.record_peak_bytes(cur);
         } else if removed > added {
             let delta = removed - added;
             sub_atomic_saturating(&shard.live_bytes, delta);
@@ -731,7 +753,7 @@ impl RowCache {
             let per_shard_bytes = if max_total == 0 {
                 0
             } else {
-                (max_total / self.shards.len()).max(256).min(max_total)
+                (max_total / self.shards.len()).max(16_384).min(max_total)
             };
             if new_bytes > max_total || new_bytes > per_shard_bytes {
                 if removed_count > 0 {
@@ -760,26 +782,52 @@ impl RowCache {
                 evicted_count += 1;
             }
 
-            let remaining_total = self.total_bytes.load(Ordering::Relaxed).saturating_sub(removed_bytes);
-            if remaining_total.saturating_add(new_bytes) > max_total {
-                let needed = remaining_total.saturating_add(new_bytes).saturating_sub(max_total);
-                self.evict_other_shards_for_budget(shard, key.row_id as usize, needed);
+            if removed_count > 0 {
+                shard.live_entries.fetch_sub(removed_count, Ordering::Relaxed);
+            }
+            if removed_bytes > 0 {
+                self.record_bytes_delta(shard, 0, removed_bytes);
             }
 
-            let final_shard = shard.live_bytes.load(Ordering::Relaxed).saturating_sub(removed_bytes);
-            let final_total = self.total_bytes.load(Ordering::Relaxed).saturating_sub(removed_bytes);
-            if final_shard.saturating_add(new_bytes) > per_shard_bytes
-                || final_total.saturating_add(new_bytes) > max_total
+            if shard.live_bytes.load(Ordering::Relaxed).saturating_add(new_bytes) > per_shard_bytes
                 || cache.len() >= per_shard_cap
             {
-                if removed_count > 0 {
-                    shard.live_entries.fetch_sub(removed_count, Ordering::Relaxed);
-                }
-                if removed_bytes > 0 {
-                    self.record_bytes_delta(shard, 0, removed_bytes);
-                }
                 return (false, evicted_count, cache.len());
             }
+
+            let mut reserved_total = self.try_reserve_total_bytes(new_bytes, max_total);
+            if let Err(mut cur_total) = reserved_total {
+                for _ in 0..2 {
+                    let needed = cur_total.saturating_add(new_bytes).saturating_sub(max_total);
+                    let freed = self.evict_other_shards_for_budget(shard, key.row_id as usize, needed);
+                    match self.try_reserve_total_bytes(new_bytes, max_total) {
+                        Ok(after) => {
+                            reserved_total = Ok(after);
+                            break;
+                        }
+                        Err(actual) => {
+                            reserved_total = Err(actual);
+                            cur_total = actual;
+                            if freed == 0 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            let Ok(new_total) = reserved_total else {
+                return (false, evicted_count, cache.len());
+            };
+
+            cache.put(key, entry);
+            let after_len = cache.len();
+            shard.live_entries.fetch_add(1, Ordering::Relaxed);
+            shard.live_bytes.fetch_add(new_bytes, Ordering::Relaxed);
+            self.record_peak_bytes(new_total);
+            if let Some(ref b) = self.budget {
+                b.record_row_cache_delta(new_bytes, 0);
+            }
+            return (true, evicted_count, after_len);
         } else if cache.len() >= per_shard_cap {
             if let Some((_, victim)) = cache.pop_lru() {
                 removed_bytes = removed_bytes.saturating_add(victim.approx_bytes());
@@ -1241,6 +1289,46 @@ mod tests {
         cache.evict_table("wide");
         assert_eq!(cache.stats().current_bytes, 0);
         assert!(cache.get("wide", 42).is_none());
+    }
+
+    #[test]
+    fn test_small_max_bytes_accepts_wide_row_and_enforces_concurrent_cap() {
+        let small = RowCache::with_config(RowCacheConfig {
+            max_entries: 128,
+            max_bytes: Some(2048),
+            ..Default::default()
+        });
+        let wide_val = "x".repeat(400);
+        small.put("t", 1, make_tuple(1, &wide_val));
+        assert!(
+            small.get("t", 1).is_some(),
+            "wide row fitting inside max_bytes <= 16384 must not be rejected by 256B shard floor"
+        );
+        assert!(small.stats().current_bytes <= 2048);
+
+        let concurrent = Arc::new(RowCache::with_config(RowCacheConfig {
+            max_entries: 4096,
+            max_bytes: Some(4096),
+            ..Default::default()
+        }));
+        std::thread::scope(|s| {
+            for t in 0..8u64 {
+                let c = Arc::clone(&concurrent);
+                s.spawn(move || {
+                    for i in 0..100u64 {
+                        let rid = t * 1000 + i;
+                        c.put("race", rid, make_tuple(rid as i32, "concurrent-payload-value"));
+                        assert!(
+                            c.stats().current_bytes <= 4096,
+                            "concurrent multi-shard put overshot max_bytes"
+                        );
+                    }
+                });
+            }
+        });
+        let stats = concurrent.stats();
+        assert!(stats.current_bytes <= 4096);
+        assert!(stats.peak_bytes <= 4096);
     }
 
     #[test]

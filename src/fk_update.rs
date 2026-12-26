@@ -139,8 +139,8 @@ pub fn row_at(
     let Some(raw) = txn.get_latest(&storage::StorageEngine::build_data_key(table, row_id))? else {
         return Ok(None);
     };
-    let mut row: Tuple =
-        bincode::deserialize(&raw).map_err(|error| Error::storage(format!("FK current child image: {error}")))?;
+    let mut row: Tuple = storage::row_format_v2::decode_row_auto(&raw)
+        .map_err(|error| Error::storage(format!("FK current child image: {error}")))?;
     storage.shape_row(table, schema.columns.len(), &mut row)?;
     storage.resolve_column_storage_refs(table, schema, row_id, &mut row)?;
     row.row_id = Some(row_id);

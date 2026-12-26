@@ -217,6 +217,11 @@ impl MemoryBudget {
         self.conflict_used.store(bytes, Ordering::Relaxed);
     }
 
+    #[inline]
+    pub fn record_conflict_delta(&self, added: usize, removed: usize) {
+        add_sub_atomic(&self.conflict_used, added, removed);
+    }
+
     /// Take a consistent-enough live usage snapshot across all budgeted subsystems.
     pub fn snapshot(&self) -> MemoryBudgetSnapshot {
         let rocksdb_cache_used_bytes = self.rocksdb_cache.get_usage();

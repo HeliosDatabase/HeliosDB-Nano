@@ -6796,8 +6796,9 @@ where
 
         const BATCH: usize = 500;
         let _wv = crate::write_volume::stmt_scope(crate::write_volume::StmtClass::Copy);
+        let quoted_rel = copy.quoted_relation();
         for chunk in rows.chunks(BATCH) {
-            if let Some(sql) = super::copy::build_insert_sql(&copy.table, &copy.columns, chunk) {
+            if let Some(sql) = super::copy::build_insert_sql_quoted(&quoted_rel, &copy.columns, chunk) {
                 if let Err(e) = self.database.execute_for_session(self.session_id, &sql) {
                     return Ok(Err(e));
                 }

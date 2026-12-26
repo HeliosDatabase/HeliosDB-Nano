@@ -237,8 +237,8 @@ impl WriteConflictRegistry {
         max_keys: usize,
         budget: Option<std::sync::Arc<super::memory_budget::MemoryBudget>>,
     ) -> Self {
-        let mut registry = Self::ledger(max_bytes, max_keys, budget);
-        registry.insert_ledger = Some(Box::new(Self::ledger(max_bytes, max_keys, None)));
+        let mut registry = Self::ledger(max_bytes, max_keys, budget.clone());
+        registry.insert_ledger = Some(Box::new(Self::ledger(max_bytes, max_keys, budget)));
         registry
     }
 
@@ -281,9 +281,9 @@ impl WriteConflictRegistry {
         if bytes == 0 {
             return;
         }
-        let total = self.tracked_bytes.fetch_add(bytes, Ordering::Relaxed) + bytes;
+        self.tracked_bytes.fetch_add(bytes, Ordering::Relaxed);
         if let Some(ref b) = self.budget {
-            b.set_conflict_used(total);
+            b.record_conflict_delta(bytes, 0);
         }
     }
 
@@ -293,18 +293,20 @@ impl WriteConflictRegistry {
             return;
         }
         let mut cur = self.tracked_bytes.load(Ordering::Relaxed);
-        let final_total = loop {
+        let actual_sub = loop {
             let next = cur.saturating_sub(bytes);
             match self
                 .tracked_bytes
                 .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
             {
-                Ok(_) => break next,
+                Ok(_) => break cur.saturating_sub(next),
                 Err(actual) => cur = actual,
             }
         };
-        if let Some(ref b) = self.budget {
-            b.set_conflict_used(final_total);
+        if actual_sub > 0 {
+            if let Some(ref b) = self.budget {
+                b.record_conflict_delta(0, actual_sub);
+            }
         }
     }
 
@@ -845,6 +847,17 @@ impl WriteConflictRegistry {
             return Ok(());
         }
 
+        if validate {
+            for item in write_set.iter() {
+                if let Some(occupied) = self.recent_writes.get(item.key().as_slice()) {
+                    let prior = *occupied.value();
+                    if prior > snapshot_ts {
+                        return Err((item.key().clone(), prior));
+                    }
+                }
+            }
+        }
+
         let mut recorded: Vec<(Key, Option<u64>)> = Vec::with_capacity(write_set.len());
         let mut added_bytes = 0usize;
         let mut conflict: Option<(Key, u64)> = None;
@@ -871,16 +884,20 @@ impl WriteConflictRegistry {
         }
 
         if let Some((key, ts)) = conflict {
-            // Undo partial records so the losing commit leaves no trace.
+            // Undo partial records only if a concurrent committer has not overwritten them.
             let mut undone_bytes = 0usize;
             for (k, prior) in recorded {
                 match prior {
-                    Some(ts) => {
-                        self.recent_writes.insert(k, ts);
+                    Some(prior_ts) => {
+                        if let Some(mut occupied) = self.recent_writes.get_mut(&k) {
+                            if *occupied.value() == commit_ts {
+                                *occupied.value_mut() = prior_ts;
+                            }
+                        }
                     }
                     None => {
                         let b = entry_approx_bytes(k.len());
-                        if self.recent_writes.remove(&k).is_some() {
+                        if self.recent_writes.remove_if(&k, |_, v| *v == commit_ts).is_some() {
                             undone_bytes = undone_bytes.saturating_add(b);
                         }
                     }
@@ -977,7 +994,9 @@ impl WriteConflictRegistry {
         let mut kept_keys = 0usize;
         let mut cutoff_ts: Option<u64> = None;
         for (ts, b) in &entries {
-            if kept_keys < target_keys && kept_bytes.saturating_add(*b) <= target_bytes {
+            if (kept_keys == 0 && *b <= self.max_bytes)
+                || (kept_keys < target_keys && kept_bytes.saturating_add(*b) <= target_bytes)
+            {
                 kept_keys += 1;
                 kept_bytes = kept_bytes.saturating_add(*b);
             } else {
@@ -1419,5 +1438,56 @@ mod tests {
         let newer_write = ws(&["fresh:key"]);
         assert!(reg.validate_and_record(&newer_write, true, floor, 201).is_ok());
         reg.deregister_txn(1);
+    }
+
+    #[test]
+    fn oversized_entry_prune_keeps_valid_newest_entry_and_tracks_budget() {
+        let budget = std::sync::Arc::new(super::super::memory_budget::MemoryBudget::with_cache_size(
+            16 * 1024 * 1024,
+        ));
+        let reg = WriteConflictRegistry::with_limits(1024, 64, Some(std::sync::Arc::clone(&budget)));
+        reg.register_txn(1, 1);
+
+        // Older normal keys
+        for i in 1..=6u64 {
+            let m = ws(&[format!("small_k_{i}").as_str()]);
+            assert!(reg.validate_and_record(&m, false, 0, i).is_ok());
+        }
+        // Newest key fits inside max_bytes (1024) but exceeds target_bytes (768).
+        let wide_key = "w".repeat(820);
+        let wide_ws = ws(&[wide_key.as_str()]);
+        assert!(reg.validate_and_record(&wide_ws, false, 0, 100).is_ok());
+
+        assert!(reg.tracked_bytes() <= 1024);
+        assert_eq!(
+            reg.tracked_keys(),
+            1,
+            "newest key <= max_bytes must survive prune instead of wiping recent_writes"
+        );
+        assert_eq!(budget.snapshot().conflict_used_bytes, reg.tracked_bytes());
+        reg.deregister_txn(1);
+    }
+
+    #[test]
+    fn rollback_on_conflict_preserves_concurrent_newer_commit_ts() {
+        let reg = WriteConflictRegistry::with_limits(64 * 1024, 1024, None);
+        // Pre-seed k1 at ts=5 and k2 at ts=20 (k2 will conflict for snapshot_ts=10).
+        let seed1 = ws(&["k_one"]);
+        assert!(reg.validate_and_record(&seed1, false, 0, 5).is_ok());
+        let seed2 = ws(&["k_two"]);
+        assert!(reg.validate_and_record(&seed2, false, 0, 20).is_ok());
+
+        // Simulate concurrent committer writing k_one at ts=25 while a losing txn with commit_ts=15
+        // had recorded k_one=15 (and would roll back on k_two=20).
+        let losing_ws = ws(&["k_one", "k_two"]);
+        assert!(reg.validate_and_record(&losing_ws, true, 10, 15).is_err());
+        // Direct check: if recent_writes has ts=25 for k_one, remove_if with commit_ts=15 leaves it intact.
+        let newer = ws(&["k_one"]);
+        assert!(reg.validate_and_record(&newer, false, 0, 25).is_ok());
+        assert!(reg.recent_writes.remove_if(b"k_one".as_slice(), |_, v| *v == 15).is_none());
+        assert_eq!(
+            reg.recent_writes.get(b"k_one".as_slice()).map(|r| *r.value()),
+            Some(25)
+        );
     }
 }

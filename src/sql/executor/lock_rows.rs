@@ -167,7 +167,7 @@ fn reread_and_recheck(
     let Some(raw) = latest_raw else {
         return Ok(None);
     };
-    let mut latest: Tuple = bincode::deserialize(&raw)
+    let mut latest: Tuple = crate::storage::row_format_v2::decode_row_auto(&raw)
         .map_err(|e| Error::storage(format!("Failed to deserialize tuple during FOR UPDATE recheck: {e}")))?;
     storage.resolve_column_storage_refs(table, &epq.base_schema, row_id, &mut latest)?;
     storage.shape_row(table, epq.base_schema.columns.len(), &mut latest)?;

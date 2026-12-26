@@ -392,9 +392,14 @@ fn sql_value(v: &Option<String>) -> String {
     }
 }
 
-/// Build an injection-safe multi-row INSERT for a batch of COPY rows.
+/// Build an injection-safe multi-row INSERT for a batch of COPY rows using a
+/// pre-quoted relation reference (`"table"` or `"schema"."table"`).
 /// `None` if the batch is empty.
-pub(crate) fn build_insert_sql(table: &str, columns: &[String], rows: &[Vec<Option<String>>]) -> Option<String> {
+pub(super) fn build_insert_sql_quoted(
+    quoted_relation: &str,
+    columns: &[String],
+    rows: &[Vec<Option<String>>],
+) -> Option<String> {
     if rows.is_empty() {
         return None;
     }
@@ -413,10 +418,16 @@ pub(crate) fn build_insert_sql(table: &str, columns: &[String], rows: &[Vec<Opti
         .collect();
     Some(format!(
         "INSERT INTO {}{} VALUES {}",
-        quote_ident(table),
+        quoted_relation,
         cols_clause,
         values.join(", ")
     ))
+}
+
+/// Build an injection-safe multi-row INSERT for a batch of COPY rows.
+/// `None` if the batch is empty.
+pub(super) fn build_insert_sql(table: &str, columns: &[String], rows: &[Vec<Option<String>>]) -> Option<String> {
+    build_insert_sql_quoted(&quote_ident(table), columns, rows)
 }
 
 /// Encode one field for COPY-text OUTPUT (inverse of `decode_text_field`):

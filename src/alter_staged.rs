@@ -91,7 +91,7 @@ impl EmbeddedDatabase {
             else {
                 continue;
             };
-            let mut tuple: Tuple = bincode::deserialize(&bytes)
+            let mut tuple: Tuple = crate::storage::row_format_v2::decode_row_auto(&bytes)
                 .map_err(|e| Error::storage(format!("Failed to deserialize a staged row: {e}")))?;
             tuple.row_id = Some(row_id);
             st.base_shape.apply(&mut tuple);

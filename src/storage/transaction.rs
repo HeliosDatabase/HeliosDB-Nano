@@ -3622,18 +3622,38 @@ impl Transaction {
 
     /// Materialize staged `.sst` COPY batches back into `insert_log` if intra-txn reads or mutations
     /// inspect uncommitted rows before `COMMIT`.
+    ///
+    /// Autocommit streaming `COPY` batches that omitted `rows_kv` (`rows_kv.is_empty() && row_count > 0`)
+    /// cannot be materialized into `insert_log`; keep those `.sst` files intact in
+    /// `pending_sst_copies` so they still ingest at `COMMIT`.
     pub(crate) fn materialize_all_pending_sst(&self) {
         if !self.has_pending_sst.load(Ordering::Acquire) {
             return;
         }
-        let drained = std::mem::take(&mut *self.pending_sst_copies.write());
-        self.has_pending_sst.store(false, Ordering::Release);
-        if drained.is_empty() {
+        let mut pending = self.pending_sst_copies.write();
+        if pending.is_empty() {
+            self.has_pending_sst.store(false, Ordering::Release);
+            return;
+        }
+        let mut retained = Vec::new();
+        let mut to_materialize = Vec::new();
+        for sc in std::mem::take(&mut *pending) {
+            if sc.rows_kv.is_empty() && sc.row_count > 0 {
+                retained.push(sc);
+            } else {
+                to_materialize.push(sc);
+            }
+        }
+        let still_has_pending = !retained.is_empty();
+        *pending = retained;
+        self.has_pending_sst.store(still_has_pending, Ordering::Release);
+        drop(pending);
+        if to_materialize.is_empty() {
             return;
         }
         let mut log = self.insert_log.write();
         let mut added = 0usize;
-        for mut sc in drained {
+        for mut sc in to_materialize {
             for (k, v) in std::mem::take(&mut sc.rows_kv) {
                 added += k.len() + v.len();
                 log.push((k, v));
@@ -3641,6 +3661,11 @@ impl Transaction {
         }
         drop(log);
         let _ = self.note_staged_bytes(added, 0);
+    }
+
+    #[inline]
+    pub(crate) fn has_pending_sst_copies(&self) -> bool {
+        self.has_pending_sst.load(Ordering::Acquire)
     }
 
     /// Stage a table row-counter update to be written once at commit.
@@ -7556,10 +7581,18 @@ impl Transaction {
             || self.has_pending_sst.load(Ordering::Acquire)
     }
 
-    /// True if `insert_log` holds at least one staged `data:{table_name}:` insert.
+    /// True if `insert_log` or staged external `.sst` copies hold at least one staged `data:{table_name}:` insert.
     pub fn has_staged_inserts_for_table(&self, table_name: &str) -> bool {
         if self.has_pending_sst.load(Ordering::Acquire) {
             self.materialize_all_pending_sst();
+            if self
+                .pending_sst_copies
+                .read()
+                .iter()
+                .any(|sc| sc.table_name == table_name && sc.row_count > 0)
+            {
+                return true;
+            }
         }
         let log = self.insert_log.read();
         if log.is_empty() {

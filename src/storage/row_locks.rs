@@ -2040,67 +2040,97 @@ impl RowLocks {
     ) -> Vec<CachedEscrowRow> {
         let new_bytes = cached.approx_bytes();
         let mut evicted: Vec<CachedEscrowRow> = Vec::new();
-        if self.escrow_max_bytes == 0 || new_bytes > self.escrow_max_bytes {
+        if self.escrow_max_bytes == 0 || new_bytes > self.escrow_max_bytes || new_bytes > self.escrow_shard_cap_bytes {
             if let Some(removed) = self.remove_escrow_cache_entry(state, &key) {
                 evicted.push(removed);
             }
             evicted.push(cached);
             return evicted;
         }
-        let is_existing = state.escrow_cache.contains_key(&key);
-        let mut removed_bytes = 0usize;
-        if !is_existing {
-            let mut deferred_active: Vec<RowKey> = Vec::new();
-            let max_steps = state.escrow_order.len();
-            let mut steps = 0usize;
-            while (state.escrow_bytes.saturating_add(new_bytes) > self.escrow_shard_cap_bytes
-                || self.escrow_used_bytes.load(Ordering::Relaxed).saturating_add(new_bytes) > self.escrow_max_bytes)
-                && steps < max_steps
-            {
-                steps += 1;
-                let Some(victim) = state.escrow_order.pop_front() else {
-                    break;
-                };
-                if !state.escrow_cache.contains_key(&victim) {
-                    continue;
+        if let Some(old_bytes) = state.escrow_cache.get(&key).map(CachedEscrowRow::approx_bytes) {
+            if new_bytes <= old_bytes {
+                if let Some(old_entry) = state.escrow_cache.insert(key, cached) {
+                    evicted.push(old_entry);
                 }
-                if state.rows.contains_key(&victim) {
-                    deferred_active.push(victim);
-                    continue;
+                let freed = old_bytes - new_bytes;
+                if freed > 0 {
+                    state.escrow_bytes = state.escrow_bytes.saturating_sub(freed);
+                    self.record_escrow_bytes_delta(0, freed);
                 }
-                if let Some(entry) = state.escrow_cache.remove(&victim) {
-                    let b = entry.approx_bytes();
-                    state.escrow_bytes = state.escrow_bytes.saturating_sub(b);
-                    removed_bytes = removed_bytes.saturating_add(b);
-                    evicted.push(entry);
-                }
-            }
-            for active_key in deferred_active {
-                state.escrow_order.push_back(active_key);
-            }
-            if state.escrow_bytes.saturating_add(new_bytes) > self.escrow_shard_cap_bytes
-                || self
-                    .escrow_used_bytes
-                    .load(Ordering::Relaxed)
-                    .saturating_sub(removed_bytes)
-                    .saturating_add(new_bytes)
-                    > self.escrow_max_bytes
-            {
-                if removed_bytes > 0 {
-                    self.record_escrow_bytes_delta(0, removed_bytes);
-                }
-                evicted.push(cached);
                 return evicted;
             }
-            state.escrow_order.push_back(key);
+            if let Some(old_entry) = self.remove_escrow_cache_entry(state, &key) {
+                evicted.push(old_entry);
+            }
+            state.escrow_order.retain(|k| *k != key);
         }
-        let replaced = state.escrow_cache.insert(key, cached);
-        let old_bytes = replaced.as_ref().map_or(0, CachedEscrowRow::approx_bytes);
-        if let Some(old_entry) = replaced {
-            evicted.push(old_entry);
+
+        let mut removed_bytes = 0usize;
+        let mut deferred_active: Vec<RowKey> = Vec::new();
+        let max_steps = state.escrow_order.len();
+        let mut steps = 0usize;
+        while (state.escrow_bytes.saturating_add(new_bytes) > self.escrow_shard_cap_bytes
+            || self
+                .escrow_used_bytes
+                .load(Ordering::Relaxed)
+                .saturating_sub(removed_bytes)
+                .saturating_add(new_bytes)
+                > self.escrow_max_bytes)
+            && steps < max_steps
+        {
+            steps += 1;
+            let Some(victim) = state.escrow_order.pop_front() else {
+                break;
+            };
+            if !state.escrow_cache.contains_key(&victim) {
+                continue;
+            }
+            if state.rows.contains_key(&victim) {
+                deferred_active.push(victim);
+                continue;
+            }
+            if let Some(entry) = state.escrow_cache.remove(&victim) {
+                let b = entry.approx_bytes();
+                state.escrow_bytes = state.escrow_bytes.saturating_sub(b);
+                removed_bytes = removed_bytes.saturating_add(b);
+                evicted.push(entry);
+            }
         }
-        state.escrow_bytes = state.escrow_bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
-        self.record_escrow_bytes_delta(new_bytes, old_bytes.saturating_add(removed_bytes));
+        for active_key in deferred_active {
+            state.escrow_order.push_back(active_key);
+        }
+        if removed_bytes > 0 {
+            self.record_escrow_bytes_delta(0, removed_bytes);
+        }
+        if state.escrow_bytes.saturating_add(new_bytes) > self.escrow_shard_cap_bytes {
+            evicted.push(cached);
+            return evicted;
+        }
+        let reserved = {
+            let mut cur = self.escrow_used_bytes.load(Ordering::Acquire);
+            loop {
+                let Some(next) = cur.checked_add(new_bytes).filter(|&n| n <= self.escrow_max_bytes) else {
+                    break false;
+                };
+                match self
+                    .escrow_used_bytes
+                    .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+                {
+                    Ok(_) => break true,
+                    Err(actual) => cur = actual,
+                }
+            }
+        };
+        if !reserved {
+            evicted.push(cached);
+            return evicted;
+        }
+        if let Some(ref b) = self.budget {
+            b.record_escrow_delta(new_bytes, 0);
+        }
+        state.escrow_order.push_back(key);
+        state.escrow_bytes = state.escrow_bytes.saturating_add(new_bytes);
+        state.escrow_cache.insert(key, cached);
         evicted
     }
 
@@ -2452,8 +2482,10 @@ impl RowLocks {
             }
 
             deferred_cached = match committed_update {
-                Some(upd) => self.apply_cached_escrow_update(&mut state, key, upd),
-                None => self.remove_escrow_cache_entry(&mut state, &key).into_iter().collect(),
+                Some(upd) if self.non_escrow_epoch_slot_of(key.table).load(Ordering::SeqCst) == upd.non_escrow_epoch => {
+                    self.apply_cached_escrow_update(&mut state, key, upd)
+                }
+                _ => self.remove_escrow_cache_entry(&mut state, &key).into_iter().collect(),
             };
 
             if remove_entry {
@@ -2509,8 +2541,10 @@ impl RowLocks {
             }
 
             deferred_cached = match committed_update {
-                Some(upd) => self.apply_cached_escrow_update(&mut state, key, upd),
-                None => self.remove_escrow_cache_entry(&mut state, &key).into_iter().collect(),
+                Some(upd) if self.non_escrow_epoch_slot_of(key.table).load(Ordering::SeqCst) == upd.non_escrow_epoch => {
+                    self.apply_cached_escrow_update(&mut state, key, upd)
+                }
+                _ => self.remove_escrow_cache_entry(&mut state, &key).into_iter().collect(),
             };
 
             if remove_entry {
@@ -2903,5 +2937,90 @@ mod tests {
         assert_eq!(locks.escrow_cache_bytes(), 0);
         assert_eq!(budget.snapshot().escrow_cache_used_bytes, 0);
         assert_ne!(locks.non_escrow_table_epoch("hot_tbl"), before_epoch);
+    }
+
+    #[test]
+    fn escrow_cache_enforces_existing_growth_cap_and_rejects_stale_commit_after_invalidate() {
+        let max_bytes = 2048;
+        let locks = RowLocks::with_budget(max_bytes, None);
+        let key = RowKey::new("tbl_stale", 1);
+        let pre_epoch = locks.non_escrow_table_epoch("tbl_stale");
+        let tup = crate::Tuple::new(vec![crate::Value::Int4(1), crate::Value::Int8(10)]);
+        let small_raw = bincode::serialize(&tup).unwrap();
+        let outcome = locks
+            .try_claim_escrow(100, "tbl_stale", 1, 1, false, 1, 1, || {
+                Ok(Some((Some(tup), small_raw, Some(10), None)))
+            })
+            .unwrap();
+        let (pos, neg) = match outcome {
+            EscrowClaimOutcome::Claimed { pos_added, neg_added } => (pos_added, neg_added),
+            other => {
+                assert!(
+                    matches!(other, EscrowClaimOutcome::Claimed { .. }),
+                    "unexpected outcome: {other:?}"
+                );
+                return;
+            }
+        };
+
+        // Growing update exceeding shard/total cap must not bypass budget.
+        let big_raw = vec![0xAAu8; 4096];
+        locks.finish_escrow_commit(
+            100,
+            key,
+            pos,
+            neg,
+            Some(CachedEscrowUpdate {
+                non_escrow_epoch: pre_epoch,
+                schema_gen: 1,
+                col_idx: 1,
+                is_int4: false,
+                new_val: 11,
+                hot_version_ready_epoch: None,
+                tuple: None,
+                raw_bytes: Some(Arc::new(big_raw)),
+                raw_val_offset: None,
+            }),
+        );
+        assert!(locks.escrow_cache_bytes() <= max_bytes);
+
+        // In-flight commit finishing after invalidate_table must not resurrect stale entry.
+        let stale_epoch = locks.non_escrow_table_epoch("tbl_stale");
+        let tup2 = crate::Tuple::new(vec![crate::Value::Int4(1), crate::Value::Int8(20)]);
+        let raw2 = bincode::serialize(&tup2).unwrap();
+        let outcome2 = locks
+            .try_claim_escrow(101, "tbl_stale", 1, 1, false, 1, 1, || {
+                Ok(Some((Some(tup2), raw2.clone(), Some(20), None)))
+            })
+            .unwrap();
+        let (pos2, neg2) = match outcome2 {
+            EscrowClaimOutcome::Claimed { pos_added, neg_added } => (pos_added, neg_added),
+            other => panic!("unexpected outcome: {other:?}"),
+        };
+        locks.invalidate_table("tbl_stale");
+        assert_eq!(locks.escrow_cache_bytes(), 0);
+
+        locks.finish_escrow_commit(
+            101,
+            key,
+            pos2,
+            neg2,
+            Some(CachedEscrowUpdate {
+                non_escrow_epoch: stale_epoch,
+                schema_gen: 1,
+                col_idx: 1,
+                is_int4: false,
+                new_val: 21,
+                hot_version_ready_epoch: None,
+                tuple: None,
+                raw_bytes: Some(Arc::new(raw2)),
+                raw_val_offset: None,
+            }),
+        );
+        assert_eq!(
+            locks.escrow_cache_bytes(),
+            0,
+            "stale commit after invalidate_table must not resurrect escrow_cache entry"
+        );
     }
 }

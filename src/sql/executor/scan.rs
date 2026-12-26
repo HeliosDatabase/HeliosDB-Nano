@@ -3291,8 +3291,8 @@ pub(super) fn handle_scan(executor: &Executor, plan: &LogicalPlan) -> Result<Box
                     // Convert raw version bytes to tuples (RocksDB handles decompression at block level)
                     let mut tuples = Vec::with_capacity(versions.len());
                     for (row_id, timestamp, value_bytes) in versions {
-                        // Deserialize tuple directly (RocksDB LZ4 handles decompression)
-                        match bincode::deserialize::<crate::Tuple>(&value_bytes) {
+                        // Deserialize tuple directly (dual-read V1 bincode and RowFormatV2)
+                        match crate::storage::row_format_v2::decode_row_auto(&value_bytes) {
                             Ok(mut tuple) => {
                                 tuple.row_id = Some(row_id);
                                 // Spec R5.5: a version older than a DROP COLUMN in
@@ -3845,7 +3845,7 @@ pub(super) fn handle_filtered_scan(executor: &Executor, plan: &LogicalPlan) -> R
                     let versions = snapshot_mgr.scan_versions_between(&actual_table_name, start_ts, end_ts)?;
                     let mut version_tuples = Vec::with_capacity(versions.len());
                     for (row_id, timestamp, value_bytes) in versions {
-                        match bincode::deserialize::<crate::Tuple>(&value_bytes) {
+                        match crate::storage::row_format_v2::decode_row_auto(&value_bytes) {
                             Ok(mut tuple) => {
                                 tuple.row_id = Some(row_id);
                                 // Spec R5.5 and R5.2: as in `handle_scan`.
