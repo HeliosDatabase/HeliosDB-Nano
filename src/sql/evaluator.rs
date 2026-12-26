@@ -817,18 +817,28 @@ impl Evaluator {
                             // `{a,b,c}` in a `Value::String`. Accept both so
                             // the parameter form behaves like an IN-list.
                             // See NANO-DEFICIENCIES A1.
-                            let resolved_array: Option<Vec<Value>> = match &array_value {
-                                Value::Array(values) => Some(values.clone()),
-                                Value::String(s) => Self::parse_pg_text_array(s),
-                                _ => None,
+                            let (resolved_array, from_text_array) = match &array_value {
+                                Value::Array(values) => (Some(values.clone()), false),
+                                Value::String(s) => (Self::parse_pg_text_array(s), true),
+                                _ => (None, false),
                             };
                             match resolved_array {
                                 Some(values) => {
+                                    let left_type = value.data_type();
                                     for item_value in values {
                                         if matches!(item_value, Value::Null) {
                                             has_null = true;
                                             continue;
                                         }
+                                        let item_value = if from_text_array
+                                            && matches!(item_value, Value::String(_))
+                                            && !matches!(value, Value::String(_))
+                                        {
+                                            self.cast_value(item_value.clone(), &left_type)
+                                                .unwrap_or(item_value)
+                                        } else {
+                                            item_value
+                                        };
                                         if self.values_equal(&value, &item_value) {
                                             found = true;
                                             break;
@@ -7030,7 +7040,13 @@ impl Evaluator {
             (Value::String(a), Value::String(b)) => a == b,
             (Value::Bytes(a), Value::Bytes(b)) => a == b,
             (Value::Boolean(a), Value::Boolean(b)) => a == b,
-            (Value::Numeric(a), Value::Numeric(b)) => a == b,
+            (Value::Numeric(a), Value::Numeric(b)) => {
+                a == b
+                    || matches!(
+                        (a.parse::<Decimal>(), b.parse::<Decimal>()),
+                        (Ok(da), Ok(db)) if da == db
+                    )
+            }
             (Value::Uuid(a), Value::Uuid(b)) => a == b,
             // String-to-UUID coercion for IN lists and equality
             (Value::Uuid(a), Value::String(b)) => uuid::Uuid::parse_str(b).is_ok_and(|b_uuid| *a == b_uuid),
@@ -10178,5 +10194,32 @@ mod tests {
                 .unwrap(),
             Ordering::Equal
         );
+    }
+
+    #[test]
+    fn any_text_array_numeric_and_boolean_equality() {
+        let schema = Arc::new(Schema::new(vec![
+            Column::new("k", DataType::Numeric),
+            Column::new("flag", DataType::Boolean),
+        ]));
+        let ev = Evaluator::new(schema);
+        let tuple = Tuple::new(vec![Value::Numeric("2.5".to_string()), Value::Boolean(true)]);
+        let mk_any = |col: &str, text_arr: &str| LogicalExpr::InList {
+            expr: Box::new(LogicalExpr::Column {
+                table: None,
+                name: col.to_string(),
+            }),
+            list: vec![LogicalExpr::ScalarFunction {
+                fun: ANY_ARRAY_MARKER_FUNCTION.to_string(),
+                args: vec![LogicalExpr::Literal(Value::String(text_arr.to_string()))],
+            }],
+            negated: false,
+        };
+
+        assert_eq!(ev.evaluate(&mk_any("k", "{2.5}"), &tuple).ok(), Some(Value::Boolean(true)));
+        assert_eq!(ev.evaluate(&mk_any("k", "{2.50}"), &tuple).ok(), Some(Value::Boolean(true)));
+        assert_eq!(ev.evaluate(&mk_any("k", "{3.5,bad}"), &tuple).ok(), Some(Value::Boolean(false)));
+        assert_eq!(ev.evaluate(&mk_any("flag", "{t}"), &tuple).ok(), Some(Value::Boolean(true)));
+        assert_eq!(ev.evaluate(&mk_any("flag", "{f}"), &tuple).ok(), Some(Value::Boolean(false)));
     }
 }
