@@ -325,15 +325,6 @@ fn syntax_and_refusals() {
         "0A000"
     );
 
-    // HILBERT / ZORDER remain closed until M4.4.
-    assert_eq!(
-        exec_err_code(
-            &db,
-            "CREATE TABLE m_hilb (x INT, y INT) PARTITION BY HILBERT (x, y)",
-        ),
-        "0A000"
-    );
-
     // Verify refused CREATEs left zero catalog entries.
     assert!(db.query("SELECT * FROM bad_ty", &[]).is_err());
     assert!(db.query("SELECT * FROM m10", &[]).is_err());

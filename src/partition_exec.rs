@@ -4129,6 +4129,7 @@ impl EmbeddedDatabase {
         params: &[Value],
         txn: Option<&storage::Transaction>,
     ) -> Result<(u64, Vec<Tuple>)> {
+        let _snap = txn.map(|t| catalog::ReadSnapshotScope::enter(Some(t.snapshot_id())));
         let frozen = self.partition_freeze_plan(table, plan, params, txn)?;
         let plan = frozen.as_ref().unwrap_or(plan);
         match plan {

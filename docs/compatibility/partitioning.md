@@ -329,9 +329,8 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
   table `PARTITION BY VECTOR`, `HILBERT`, `ZORDER`, `COMMUNITY`, or `REFERENCE`,
   or changing the partitions of one or of a table it references (its rows can be
   changed there, and merged); `ALTER TABLE t REBALANCE PARTITIONS` on a curve table
-  on an open non-main branch is a no-op (`NOTICE`); a foreign key to a single
-  partition of such a table; `ALTER TABLE … PARTITION BY REFERENCE` for an existing
-  table.
+  on a non-main branch (refused with 0A000); a foreign key to a single partition
+  of such a table; `ALTER TABLE … PARTITION BY REFERENCE` for an existing table.
 - **Foreign keys to one partition.** While a row references it, a row cannot
   leave a partition that the foreign key names instead of the partitioned table
   (23503), whatever its `ON DELETE` action.

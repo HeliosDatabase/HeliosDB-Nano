@@ -12,8 +12,20 @@
 )]
 
 use heliosdb_nano::protocol::postgres::handler::sqlstate_for_error;
+use heliosdb_nano::session::IsolationLevel;
 use heliosdb_nano::sql::partition_plan::{last_pruning, reset_last_pruning};
-use heliosdb_nano::{EmbeddedDatabase, Value};
+use heliosdb_nano::storage::partition_community::set_test_failpoint;
+use heliosdb_nano::{EmbeddedDatabase, Error, Value};
+
+static CURVE_FAILPOINT_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+struct CurveFailpointReset;
+
+impl Drop for CurveFailpointReset {
+    fn drop(&mut self) {
+        set_test_failpoint(None);
+    }
+}
 
 fn database() -> EmbeddedDatabase {
     EmbeddedDatabase::new_in_memory().unwrap()
@@ -2437,8 +2449,6 @@ fn readers_and_writers_during_moves() {
 
 #[test]
 fn an_old_snapshot_sees_everything() {
-    use heliosdb_nano::session::IsolationLevel;
-
     let db = database();
     run(
         &db,
@@ -2450,10 +2460,36 @@ fn an_old_snapshot_sees_everything() {
         .collect();
     run(&db, &format!("INSERT INTO snap_t VALUES {}", seed.join(", ")));
 
+    let mut part_before = std::collections::HashMap::new();
+    let tree_before = rows(
+        &db,
+        "SELECT c.relname FROM pg_partition_tree('snap_t') t JOIN pg_class c ON c.oid = t.relid WHERE t.level > 0",
+        &[],
+    );
+    for pname in &tree_before {
+        for id_str in rows(&db, &format!("SELECT id FROM \"{pname}\" WHERE id >= 20"), &[]) {
+            part_before.insert(id_str, pname.clone());
+        }
+    }
+
     let old_reader = db.create_session("old_r", IsolationLevel::RepeatableRead).unwrap();
     db.begin_transaction_for_session(old_reader).unwrap();
     let expected = rows_in(&db, old_reader, "SELECT id, a, b, v FROM snap_t ORDER BY id");
     assert_eq!(expected.len(), 40);
+
+    let old_updater = db.create_session("old_u", IsolationLevel::RepeatableRead).unwrap();
+    db.begin_transaction_for_session(old_updater).unwrap();
+    assert_eq!(
+        rows_in(&db, old_updater, "SELECT id FROM snap_t WHERE id = 20"),
+        ["20"]
+    );
+
+    let old_box_updater = db.create_session("old_bu", IsolationLevel::RepeatableRead).unwrap();
+    db.begin_transaction_for_session(old_box_updater).unwrap();
+    assert_eq!(
+        rows_in(&db, old_box_updater, "SELECT id FROM snap_t WHERE id = 20"),
+        ["20"]
+    );
 
     let ts_before = one(&db, "SELECT CURRENT_TIMESTAMP::TEXT");
     std::thread::sleep(std::time::Duration::from_millis(20));
@@ -2465,6 +2501,31 @@ fn an_old_snapshot_sees_everything() {
     run(&db, "ALTER TABLE snap_t REBALANCE PARTITIONS");
     run(&db, "UPDATE snap_t SET a = a + 100 WHERE id < 20");
 
+    let tree_after = rows(
+        &db,
+        "SELECT c.relname FROM pg_partition_tree('snap_t') t JOIN pg_class c ON c.oid = t.relid WHERE t.level > 0",
+        &[],
+    );
+    let mut moved_id: Option<i32> = None;
+    for pname in &tree_after {
+        for id_str in rows(
+            &db,
+            &format!("SELECT id FROM \"{pname}\" WHERE id >= 20 AND id < 40"),
+            &[],
+        ) {
+            if part_before.get(&id_str).is_some_and(|old_p| old_p != pname) {
+                moved_id = Some(id_str.parse().unwrap());
+                break;
+            }
+        }
+        if moved_id.is_some() {
+            break;
+        }
+    }
+    let moved_id = moved_id.expect("REBALANCE PARTITIONS moved at least one row with id in 20..40");
+    let moved_a = moved_id * 2;
+    let moved_b = 40 - moved_id;
+
     assert_eq!(
         rows_in(&db, old_reader, "SELECT id, a, b, v FROM snap_t ORDER BY id"),
         expected
@@ -2475,6 +2536,33 @@ fn an_old_snapshot_sees_everything() {
     );
     db.commit_transaction_for_session(old_reader).unwrap();
     db.destroy_session(old_reader).unwrap();
+
+    // REPEATABLE READ UPDATE on a row relocated by REBALANCE PARTITIONS must fail with 40001
+    // (never silently update 0 rows).
+    for (sid, predicate) in [
+        (old_updater, format!("id = {moved_id}")),
+        (old_box_updater, format!("a = {moved_a} AND b = {moved_b}")),
+    ] {
+        let upd = db.execute_for_session(sid, &format!("UPDATE snap_t SET v = v + 1 WHERE {predicate}"));
+        let err = match upd {
+            Ok(affected) => {
+                assert_eq!(
+                    affected, 1,
+                    "REPEATABLE READ UPDATE must see moved row ({predicate}), not 0 rows"
+                );
+                db.commit_transaction_for_session(sid)
+                    .expect_err("REPEATABLE READ commit on moved row must fail 40001")
+            }
+            Err(err) => err,
+        };
+        assert_eq!(sqlstate_for_error(&err), "40001", "{predicate}: {err}");
+        let _ = db.rollback_transaction_for_session(sid);
+        db.destroy_session(sid).unwrap();
+    }
+    assert_eq!(
+        one(&db, &format!("SELECT v FROM snap_t WHERE id = {moved_id}")),
+        moved_id.to_string()
+    );
 
     assert_eq!(
         rows(
@@ -2568,12 +2656,21 @@ fn standby_follows() {
     use heliosdb_nano::replication::physical_applier::{DerivedStateListener, PhysicalApplier};
     use heliosdb_nano::storage::{StorageEngine, WriteGate};
     use heliosdb_nano::Config;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::Arc;
+    use std::time::Duration;
+
+    struct SetDone<'a>(&'a AtomicBool);
+    impl Drop for SetDone<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
 
     let root = tempfile::tempdir().unwrap();
     let p_path = root.path().join("primary");
     let mut cfg = Config::default();
-    cfg.storage.path = Some(p_path.clone());
+    cfg.storage.path = Some(p_path);
     cfg.storage.memory_only = false;
     cfg.replication.physical.enabled = true;
 
@@ -2597,8 +2694,8 @@ fn standby_follows() {
     for (idx, file) in export.manifest().files.iter().enumerate() {
         let mut off = 0;
         while off < file.size {
-            let chunk = export.read_chunk(idx as u32, off, 64 * 1024).unwrap();
-            receiver.append_chunk(idx as u32, off, &chunk).unwrap();
+            let chunk = export.read_chunk(u32::try_from(idx).unwrap(), off, 64 * 1024).unwrap();
+            receiver.append_chunk(u32::try_from(idx).unwrap(), off, &chunk).unwrap();
             off += chunk.len() as u64;
         }
     }
@@ -2632,9 +2729,120 @@ fn standby_follows() {
         }
     };
 
+    assert_eq!(state(&standby, "ALTER TABLE st_curve REBALANCE PARTITIONS"), "25006");
+
     let seed: Vec<String> = (0..30_i32).map(|i| format!("({i}, {}, {})", i % 10, i * 2)).collect();
     run(&primary, &format!("INSERT INTO st_curve VALUES {}", seed.join(", ")));
-    run(&primary, "ALTER TABLE st_curve REBALANCE PARTITIONS");
+    sync();
+
+    let mut expected_box: Vec<String> = (0..30_i32)
+        .filter(|i| (2..=6).contains(&(i % 10)))
+        .map(|i| i.to_string())
+        .collect();
+    expected_box.sort();
+    let mut expected_base: Vec<String> = (0..30_i32).map(|i| i.to_string()).collect();
+    expected_base.sort();
+
+    let done = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let writer = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn_scoped(scope, || {
+                let _done = SetDone(&done);
+                for batch in 0..4_i32 {
+                    let vals: Vec<String> = (0..10_i32)
+                        .map(|j| {
+                            let id = 30 + batch * 10 + j;
+                            format!("({id}, {}, {})", id % 10, id * 2)
+                        })
+                        .collect();
+                    run(&primary, &format!("INSERT INTO st_curve VALUES {}", vals.join(", ")));
+                    if batch == 1 || batch == 3 {
+                        run(&primary, "ALTER TABLE st_curve REBALANCE PARTITIONS");
+                    }
+                    std::thread::sleep(Duration::from_millis(2));
+                }
+            })
+            .unwrap();
+
+        let standby_r = Arc::clone(&standby);
+        let reader = std::thread::Builder::new()
+            .stack_size(16 * 1024 * 1024)
+            .spawn_scoped(scope, || {
+                let rr = standby_r.create_session("st_rr", IsolationLevel::RepeatableRead).unwrap();
+                let mut turn = 0_i64;
+                while !done.load(Ordering::Acquire) || turn < 20 {
+                    let pt = rows(
+                        &standby_r,
+                        &format!("SELECT id FROM st_curve WHERE a = 3 AND b = 6 AND id > -1 - {turn}"),
+                        &[],
+                    );
+                    assert_eq!(pt, ["3"], "standby point query turn {turn}");
+                    let bx = rows(
+                        &standby_r,
+                        &format!(
+                            "SELECT id FROM st_curve WHERE a >= 2 AND a <= 6 AND id < 30 AND id > -1 - {turn}"
+                        ),
+                        &[],
+                    );
+                    assert_eq!(bx, expected_box, "standby box query turn {turn}");
+                    let base = rows(
+                        &standby_r,
+                        &format!("SELECT id FROM st_curve WHERE id >= 0 AND id < 30 AND id > -1 - {turn}"),
+                        &[],
+                    );
+                    assert_eq!(base, expected_base, "standby base query turn {turn}");
+                    if turn % 4 == 0 {
+                        standby_r.begin_transaction_for_session(rr).unwrap();
+                        let snap_bx = rows_in(
+                            &standby_r,
+                            rr,
+                            &format!(
+                                "SELECT id FROM st_curve WHERE a >= 2 AND a <= 6 AND id < 30 AND id > -1 - {turn}"
+                            ),
+                        );
+                        assert_eq!(snap_bx, expected_box, "standby RR box turn {turn}");
+                        let snap_cnt = rows_in(
+                            &standby_r,
+                            rr,
+                            &format!("SELECT count(*) FROM st_curve WHERE id > -1 - {turn}"),
+                        );
+                        std::thread::yield_now();
+                        assert_eq!(
+                            rows_in(
+                                &standby_r,
+                                rr,
+                                &format!("SELECT count(*) FROM st_curve WHERE id > -1 - {turn}"),
+                            ),
+                            snap_cnt,
+                            "standby RR snapshot shifted at turn {turn}"
+                        );
+                        standby_r.commit_transaction_for_session(rr).unwrap();
+                    }
+                    turn += 1;
+                }
+                standby_r.destroy_session(rr).unwrap();
+            })
+            .unwrap();
+
+        while !done.load(Ordering::Acquire) || !reader.is_finished() {
+            let after = applier.writer().cursor().source_sequence();
+            let batches = poll_source(&raw, history, after, MAX_BATCH_BYTES, &FlushMemo::new())
+                .unwrap()
+                .batches;
+            if batches.is_empty() {
+                std::thread::sleep(Duration::from_millis(1));
+            } else {
+                for batch in &batches {
+                    applier.apply(batch).unwrap();
+                }
+            }
+        }
+        writer.join().unwrap();
+        reader.join().unwrap();
+    });
+
+    sync();
     run(&primary, "UPDATE st_curve SET a = a + 50 WHERE id < 5");
     run(&primary, "DELETE FROM st_curve WHERE id = 29");
     sync();
@@ -2782,4 +2990,204 @@ fn lifecycle_ops_and_refusals_of_curves() {
     let pg_script = std::fs::read_to_string(&pg_sql).unwrap();
     assert!(pg_script.contains("CREATE TABLE IF NOT EXISTS \"lc\""), "{pg_script}");
     assert!(!pg_script.contains("PARTITION BY HILBERT"), "{pg_script}");
+
+    // REBALANCE PARTITIONS cancel (57014) + S-10 (subsequent INSERT does not hijack work).
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+
+        run(
+            &db,
+            "CREATE TABLE cancel_curve (id INT PRIMARY KEY, a INT, b INT) \
+             PARTITION BY HILBERT (a, b) WITH (auto_split_rows = 4)",
+        );
+        let init_rows: Vec<String> = (0..100_i32)
+            .map(|i| format!("({i}, {}, {})", i % 5, i * 10))
+            .collect();
+        run(&db, &format!("INSERT INTO cancel_curve VALUES {}", init_rows.join(", ")));
+        run(&db, "ALTER TABLE cancel_curve REBALANCE PARTITIONS");
+        let shift_rows: Vec<String> = (100..200_i32)
+            .map(|i| format!("({i}, {}, {})", 1000 + i, 5000 - i))
+            .collect();
+        run(&db, &format!("INSERT INTO cancel_curve VALUES {}", shift_rows.join(", ")));
+
+        let cancel_sid = db.create_session("canceller", IsolationLevel::ReadCommitted).unwrap();
+        let pid = db.session_backend_pid(cancel_sid).unwrap();
+        let cancel_res = {
+            let _lock = CURVE_FAILPOINT_GUARD.lock().unwrap();
+            let _reset = CurveFailpointReset;
+            let entered = Arc::new(AtomicBool::new(false));
+            let cancel_sent = Arc::new(AtomicBool::new(false));
+            let entered_c = Arc::clone(&entered);
+            let cancel_sent_c = Arc::clone(&cancel_sent);
+            set_test_failpoint(Some(Arc::new(move |stage| {
+                if stage == "move_before_lock" {
+                    entered_c.store(true, Ordering::Release);
+                    for _ in 0..400 {
+                        if cancel_sent_c.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                }
+                Ok(())
+            })));
+            std::thread::scope(|scope| {
+                let h = std::thread::Builder::new()
+                    .stack_size(16 * 1024 * 1024)
+                    .spawn_scoped(scope, || {
+                        db.execute_for_session(cancel_sid, "ALTER TABLE cancel_curve REBALANCE PARTITIONS")
+                    })
+                    .unwrap();
+                for _ in 0..400 {
+                    if entered.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+                assert!(entered.load(Ordering::Acquire), "move_before_lock failpoint not hit");
+                db.query(&format!("SELECT pg_cancel_backend({pid})"), &[]).unwrap();
+                cancel_sent.store(true, Ordering::Release);
+                h.join().unwrap()
+            })
+        };
+        assert_eq!(sqlstate_for_error(&cancel_res.unwrap_err()), "57014");
+        db.destroy_session(cancel_sid).unwrap();
+
+        assert_eq!(one(&db, "SELECT count(*) FROM cancel_curve"), "200");
+        assert_eq!(one(&db, "SELECT count(DISTINCT id) FROM cancel_curve"), "200");
+        let unsettled_after_cancel: i64 = one(
+            &db,
+            "SELECT count(*) FROM hdb_curve_partitions WHERE parent_table LIKE '%cancel_curve' AND settled = false",
+        )
+        .parse()
+        .unwrap();
+        assert!(unsettled_after_cancel > 0, "expected unsettled partitions after cancel");
+
+        // S-10: subsequent INSERT must not hijack remaining work of cancelled REBALANCE.
+        run(&db, "INSERT INTO cancel_curve VALUES (900, 10, 10)");
+        assert_eq!(one(&db, "SELECT count(*) FROM cancel_curve"), "201");
+        let unsettled_after_insert: i64 = one(
+            &db,
+            "SELECT count(*) FROM hdb_curve_partitions WHERE parent_table LIKE '%cancel_curve' AND settled = false",
+        )
+        .parse()
+        .unwrap();
+        assert_eq!(
+            unsettled_after_insert, unsettled_after_cancel,
+            "S-10: INSERT hijacked cancelled REBALANCE work"
+        );
+
+        run(&db, "ALTER TABLE cancel_curve REBALANCE PARTITIONS");
+        assert_eq!(one(&db, "SELECT count(*) FROM cancel_curve"), "201");
+        assert_eq!(one(&db, "SELECT count(DISTINCT id) FROM cancel_curve"), "201");
+        assert_eq!(
+            one(
+                &db,
+                "SELECT count(*) FROM hdb_curve_partitions WHERE parent_table LIKE '%cancel_curve' AND settled = false",
+            ),
+            "0"
+        );
+    }
+
+    // RS-14 verification across >10 partitions: PK covering placing cols (ProbeScope),
+    // PK excluding placing cols, and inbound FK (settled + unsettled).
+    {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        run(
+            &db,
+            "CREATE TABLE pk_covers (tenant INT NOT NULL, ts INT NOT NULL, id INT NOT NULL, \
+             v TEXT, PRIMARY KEY (tenant, ts, id)) \
+             PARTITION BY HILBERT (tenant, ts) WITH (auto_split_rows = 4)",
+        );
+        let init_cov: Vec<String> = (0..40_i32)
+            .map(|i| format!("({}, {}, {i}, 'init')", i % 8, i * 10))
+            .collect();
+        run(&db, &format!("INSERT INTO pk_covers VALUES {}", init_cov.join(", ")));
+        let cov_parts: usize = one(
+            &db,
+            "SELECT count(*) FROM pg_partition_tree('pk_covers') WHERE level = 1",
+        )
+        .parse()
+        .unwrap();
+        assert!(cov_parts > 10, "expected >10 partitions for pk_covers, got {cov_parts}");
+        assert_eq!(state(&db, "INSERT INTO pk_covers VALUES (7, 70, 7, 'dup')"), "23505");
+        run(&db, "INSERT INTO pk_covers VALUES (0, 0, 999, 'ok')");
+
+        run(
+            &db,
+            "CREATE TABLE fk_child (cid INT PRIMARY KEY, tenant INT NOT NULL, ts INT NOT NULL, \
+             p_id INT NOT NULL, FOREIGN KEY (tenant, ts, p_id) REFERENCES pk_covers(tenant, ts, id))",
+        );
+        run(&db, "INSERT INTO fk_child VALUES (1, 7, 70, 7)");
+        assert_eq!(state(&db, "INSERT INTO fk_child VALUES (2, 7, 70, 999)"), "23503");
+
+        let shift_cov: Vec<String> = (40..80_i32)
+            .map(|i| format!("({}, {}, {i}, 'shift')", 100 + i, 5000 - i * 10))
+            .collect();
+        run(&db, &format!("INSERT INTO pk_covers VALUES {}", shift_cov.join(", ")));
+        let pause_err = {
+            let _lock = CURVE_FAILPOINT_GUARD.lock().unwrap();
+            let _reset = CurveFailpointReset;
+            let hit = Arc::new(AtomicBool::new(false));
+            let hit_c = Arc::clone(&hit);
+            set_test_failpoint(Some(Arc::new(move |stage| {
+                if stage == "move_before_lock" && !hit_c.swap(true, Ordering::AcqRel) {
+                    return Err(Error::query_cancelled("stop_for_rs14"));
+                }
+                Ok(())
+            })));
+            db.execute("ALTER TABLE pk_covers REBALANCE PARTITIONS").unwrap_err()
+        };
+        assert_eq!(sqlstate_for_error(&pause_err), "57014");
+        let cov_unsettled: i64 = one(
+            &db,
+            "SELECT count(*) FROM hdb_curve_partitions WHERE parent_table LIKE '%pk_covers' AND settled = false",
+        )
+        .parse()
+        .unwrap();
+        assert!(cov_unsettled > 0, "expected unsettled partitions for RS-14 check");
+        assert_eq!(
+            state(&db, "INSERT INTO pk_covers VALUES (5, 50, 5, 'dup_unsettled')"),
+            "23505"
+        );
+        run(&db, "INSERT INTO fk_child VALUES (3, 5, 50, 5)");
+        assert_eq!(state(&db, "INSERT INTO fk_child VALUES (4, 5, 50, 999)"), "23503");
+        run(&db, "ALTER TABLE pk_covers REBALANCE PARTITIONS");
+        assert_eq!(
+            one(
+                &db,
+                "SELECT count(*) FROM hdb_curve_partitions WHERE parent_table LIKE '%pk_covers' AND settled = false",
+            ),
+            "0"
+        );
+
+        run(
+            &db,
+            "CREATE TABLE pk_id_only (id INT PRIMARY KEY, a INT NOT NULL, b INT NOT NULL) \
+             PARTITION BY ZORDER (a, b) WITH (auto_split_rows = 4)",
+        );
+        let init_id: Vec<String> = (0..40_i32)
+            .map(|i| format!("({i}, {}, {})", i * 3, (i * 7) % 100))
+            .collect();
+        run(&db, &format!("INSERT INTO pk_id_only VALUES {}", init_id.join(", ")));
+        let id_parts: usize = one(
+            &db,
+            "SELECT count(*) FROM pg_partition_tree('pk_id_only') WHERE level = 1",
+        )
+        .parse()
+        .unwrap();
+        assert!(id_parts > 10, "expected >10 partitions for pk_id_only, got {id_parts}");
+        assert_eq!(state(&db, "INSERT INTO pk_id_only VALUES (5, 9999, 9999)"), "23505");
+
+        run(
+            &db,
+            "CREATE TABLE fk_id_child (cid INT PRIMARY KEY, pid INT NOT NULL REFERENCES pk_id_only(id))",
+        );
+        run(&db, "INSERT INTO fk_id_child VALUES (1, 5)");
+        assert_eq!(state(&db, "INSERT INTO fk_id_child VALUES (2, 999)"), "23503");
+    }
 }
