@@ -938,7 +938,7 @@ impl EmbeddedDatabase {
         self.storage
             .community_rebalance()
             .update(name, |info| info.phase = "clustering");
-        partition_community::hit_failpoint("phase3_clustering")?;
+        partition_community::hit_failpoint_for(self.storage.instance_id(), "phase3_clustering")?;
         let result = cluster_graph(
             &csr,
             algo,
@@ -992,7 +992,7 @@ impl EmbeddedDatabase {
             target_n,
             || patience.check(),
         )?;
-        partition_community::hit_failpoint("phase4_writing")?;
+        partition_community::hit_failpoint_for(self.storage.instance_id(), "phase4_writing")?;
 
         // Phase 5: create extra partitions if growing (`S-29`), then publish head + spec atomically.
         patience.check()?;
@@ -1049,7 +1049,7 @@ impl EmbeddedDatabase {
         }
         drop(map_guard);
         catalog::forget(&self.storage);
-        partition_community::hit_failpoint("phase5_published")?;
+        partition_community::hit_failpoint_for(self.storage.instance_id(), "phase5_published")?;
 
         // Phase 6: settle misplaced rows across partitions (`RS-2`, `RS-4`, `S-25`, `RS-23`).
         self.storage
@@ -1062,7 +1062,7 @@ impl EmbeddedDatabase {
             .update(name, |info| info.rows_moved = total_moved);
 
         // Update `rows_moved` in `head.last` and drop shrunk tail partitions if settled (`S-29`, `RS-9`).
-        partition_community::hit_failpoint("phase7_before_cleanup")?;
+        partition_community::hit_failpoint_for(self.storage.instance_id(), "phase7_before_cleanup")?;
         let mut to_drop: Vec<String> = Vec::new();
         {
             let _step_lock = self.verify_table_step(name, Some(incarnation))?;

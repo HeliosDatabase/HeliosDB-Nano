@@ -662,6 +662,20 @@ impl EmbeddedDatabase {
                 && flush_clean
                 && (through || primary_done || sweep.clean.len() * 8 >= unsettled.len());
             if report {
+                if until.is_none() {
+                    if let Err(e) = patience.check() {
+                        self.placement_upkeep.with(parent, |upkeep| {
+                            upkeep
+                                .stuck
+                                .retain(|id, (v, _)| *v == version && unsettled.contains(id));
+                            for (id, reason) in &sweep.stuck {
+                                upkeep.stuck.insert(*id, (version, reason.clone()));
+                            }
+                            upkeep.sweep = Some(sweep);
+                        });
+                        return Err(e);
+                    }
+                }
                 let _step_lock = if until.is_none() {
                     Some(self.verify_table_step(parent, expected_incarnation)?)
                 } else {
@@ -701,7 +715,10 @@ impl EmbeddedDatabase {
                 return Ok((moved, false));
             }
             if until.is_none() && batch_moved > 0 && !through {
-                crate::storage::partition_community::hit_failpoint("settle_batch")?;
+                crate::storage::partition_community::hit_failpoint_for(
+                    self.storage.instance_id(),
+                    "settle_batch",
+                )?;
                 patience.check()?;
                 let mut pause = (move_elapsed / 2).min(MAX_INTER_BATCH_PAUSE);
                 if let Some(rem) = patience.remaining() {
@@ -924,8 +941,9 @@ impl EmbeddedDatabase {
         patience: &Patience,
         until: Option<Instant>,
     ) -> Result<u64> {
+        let check_patience = until.is_none().then_some(patience);
         if ShortWait::in_force() {
-            return self.move_now(backend, parent, version, from, schema, epoch, rows);
+            return self.move_now(backend, parent, version, from, schema, epoch, rows, check_patience);
         }
         let give_up = Instant::now() + self.storage.table_locks().timeout();
         let mut pause = Duration::from_millis(5);
@@ -935,7 +953,7 @@ impl EmbeddedDatabase {
             }
             let outcome = {
                 let _not_long = ShortWait::at_most(LOCK_WAIT * 5);
-                self.move_now(backend, parent, version, from, schema, epoch, rows)
+                self.move_now(backend, parent, version, from, schema, epoch, rows, check_patience)
             };
             match outcome {
                 Err(e) if e.is_retryable() && Instant::now() < give_up => {
@@ -966,6 +984,7 @@ impl EmbeddedDatabase {
         schema: &Schema,
         epoch: u64,
         rows: &[Misplaced],
+        patience: Option<&Patience>,
     ) -> Result<u64> {
         let Some(table) = catalog::partitioned_table(&self.storage, parent)? else {
             return Ok(0);
@@ -987,7 +1006,13 @@ impl EmbeddedDatabase {
         let root = catalog::top_of(&self.storage, parent)?;
         let mut names: Vec<&str> = targets.keys().map(String::as_str).collect();
         names.push(&from.name);
-        crate::storage::partition_community::hit_failpoint("move_before_lock")?;
+        crate::storage::partition_community::hit_failpoint_for(
+            self.storage.instance_id(),
+            "move_before_lock",
+        )?;
+        if let Some(patience) = patience {
+            patience.check()?;
+        }
         let _locked = self
             .storage
             .lock_tables_exclusive(MAIN_LEVEL, &names, "moving rows to their partition")?;
@@ -1125,5 +1150,91 @@ mod tests {
 
         let ok = Patience::new(&db);
         assert!(ok.check().is_ok());
+    }
+
+    #[test]
+    fn move_before_lock_checks_patience_and_leaves_unsettled_on_timeout() {
+        struct Reset(u64);
+        impl Drop for Reset {
+            fn drop(&mut self) {
+                crate::storage::partition_community::set_test_failpoint_for(self.0, None);
+            }
+        }
+
+        let db = EmbeddedDatabase::new_in_memory().unwrap();
+        db.execute(
+            "CREATE TABLE settle_timeout_curve (id INT PRIMARY KEY, a INT, b INT) \
+             PARTITION BY HILBERT (a, b) WITH (auto_split_rows = 4)",
+        )
+        .unwrap();
+        let init_rows: Vec<String> = (0..40_i32).map(|i| format!("({i}, {}, {})", i % 5, i * 10)).collect();
+        db.execute(&format!("INSERT INTO settle_timeout_curve VALUES {}", init_rows.join(", ")))
+            .unwrap();
+        db.execute("ALTER TABLE settle_timeout_curve REBALANCE PARTITIONS")
+            .unwrap();
+        let shift_rows: Vec<String> = (40..80_i32)
+            .map(|i| format!("({i}, {}, {})", 1000 + i, 5000 - i))
+            .collect();
+        db.execute(&format!("INSERT INTO settle_timeout_curve VALUES {}", shift_rows.join(", ")))
+            .unwrap();
+
+        let _reset = Reset(db.instance_id());
+        let sid = db
+            .create_session("cancel_rebalance", crate::session::IsolationLevel::ReadCommitted)
+            .unwrap();
+        let pid = db.session_backend_pid(sid).unwrap();
+        let engine_id = db.instance_id();
+        let hit = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let hit_c = Arc::clone(&hit);
+        crate::storage::partition_community::set_test_failpoint_for(
+            engine_id,
+            Some(Arc::new(move |stage| {
+                if stage == "move_before_lock" {
+                    hit_c.store(true, Ordering::Release);
+                    crate::session::scoped::live_backend(engine_id, pid)
+                        .unwrap()
+                        .request_cancel_now();
+                }
+                Ok(())
+            })),
+        );
+        let err = db
+            .execute_for_session(sid, "ALTER TABLE settle_timeout_curve REBALANCE PARTITIONS")
+            .unwrap_err();
+        drop(_reset);
+        db.destroy_session(sid).unwrap();
+
+        assert!(hit.load(Ordering::Acquire), "move_before_lock failpoint not hit");
+        assert!(matches!(err, Error::QueryCancelled(_)), "expected QueryCancelled, got {err:?}");
+
+        let unsettled_rows = db
+            .query(
+                "SELECT count(*) FROM hdb_curve_partitions \
+                 WHERE parent_table LIKE '%settle_timeout_curve' AND settled = false",
+                &[],
+            )
+            .unwrap();
+        let unsettled: i64 = unsettled_rows
+            .first()
+            .and_then(|row| row.values.first())
+            .unwrap()
+            .to_string()
+            .parse()
+            .unwrap();
+        assert!(unsettled > 0, "expected unsettled partitions after timeout");
+
+        db.execute("ALTER TABLE settle_timeout_curve REBALANCE PARTITIONS")
+            .unwrap();
+        let settled_rows = db
+            .query(
+                "SELECT count(*) FROM hdb_curve_partitions \
+                 WHERE parent_table LIKE '%settle_timeout_curve' AND settled = false",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(
+            settled_rows.first().and_then(|row| row.values.first()).unwrap().to_string(),
+            "0"
+        );
     }
 }

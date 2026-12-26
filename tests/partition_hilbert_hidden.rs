@@ -14,16 +14,14 @@
 use heliosdb_nano::protocol::postgres::handler::sqlstate_for_error;
 use heliosdb_nano::session::IsolationLevel;
 use heliosdb_nano::sql::partition_plan::{last_pruning, reset_last_pruning};
-use heliosdb_nano::storage::partition_community::set_test_failpoint;
+use heliosdb_nano::storage::partition_community::set_test_failpoint_for;
 use heliosdb_nano::{EmbeddedDatabase, Error, Value};
 
-static CURVE_FAILPOINT_GUARD: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-struct CurveFailpointReset;
+struct CurveFailpointReset(u64);
 
 impl Drop for CurveFailpointReset {
     fn drop(&mut self) {
-        set_test_failpoint(None);
+        set_test_failpoint_for(self.0, None);
     }
 }
 
@@ -3060,24 +3058,26 @@ fn lifecycle_ops_and_refusals_of_curves() {
         let cancel_sid = db.create_session("canceller", IsolationLevel::ReadCommitted).unwrap();
         let pid = db.session_backend_pid(cancel_sid).unwrap();
         let cancel_res = {
-            let _lock = CURVE_FAILPOINT_GUARD.lock().unwrap();
-            let _reset = CurveFailpointReset;
+            let _reset = CurveFailpointReset(db.instance_id());
             let entered = Arc::new(AtomicBool::new(false));
             let cancel_sent = Arc::new(AtomicBool::new(false));
             let entered_c = Arc::clone(&entered);
             let cancel_sent_c = Arc::clone(&cancel_sent);
-            set_test_failpoint(Some(Arc::new(move |stage| {
-                if stage == "move_before_lock" {
-                    entered_c.store(true, Ordering::Release);
-                    for _ in 0..400 {
-                        if cancel_sent_c.load(Ordering::Acquire) {
-                            break;
+            set_test_failpoint_for(
+                db.instance_id(),
+                Some(Arc::new(move |stage| {
+                    if stage == "move_before_lock" {
+                        entered_c.store(true, Ordering::Release);
+                        for _ in 0..2000 {
+                            if cancel_sent_c.load(Ordering::Acquire) {
+                                break;
+                            }
+                            std::thread::sleep(Duration::from_millis(5));
                         }
-                        std::thread::sleep(Duration::from_millis(5));
                     }
-                }
-                Ok(())
-            })));
+                    Ok(())
+                })),
+            );
             std::thread::scope(|scope| {
                 let h = std::thread::Builder::new()
                     .stack_size(16 * 1024 * 1024)
@@ -3085,7 +3085,7 @@ fn lifecycle_ops_and_refusals_of_curves() {
                         db.execute_for_session(cancel_sid, "ALTER TABLE cancel_curve REBALANCE PARTITIONS")
                     })
                     .unwrap();
-                for _ in 0..400 {
+                for _ in 0..2000 {
                     if entered.load(Ordering::Acquire) {
                         break;
                     }
@@ -3175,16 +3175,18 @@ fn lifecycle_ops_and_refusals_of_curves() {
             .collect();
         run(&db, &format!("INSERT INTO pk_covers VALUES {}", shift_cov.join(", ")));
         let pause_err = {
-            let _lock = CURVE_FAILPOINT_GUARD.lock().unwrap();
-            let _reset = CurveFailpointReset;
+            let _reset = CurveFailpointReset(db.instance_id());
             let hit = Arc::new(AtomicBool::new(false));
             let hit_c = Arc::clone(&hit);
-            set_test_failpoint(Some(Arc::new(move |stage| {
-                if stage == "move_before_lock" && !hit_c.swap(true, Ordering::AcqRel) {
-                    return Err(Error::query_cancelled("stop_for_rs14"));
-                }
-                Ok(())
-            })));
+            set_test_failpoint_for(
+                db.instance_id(),
+                Some(Arc::new(move |stage| {
+                    if stage == "move_before_lock" && !hit_c.swap(true, Ordering::AcqRel) {
+                        return Err(Error::query_cancelled("stop_for_rs14"));
+                    }
+                    Ok(())
+                })),
+            );
             db.execute("ALTER TABLE pk_covers REBALANCE PARTITIONS").unwrap_err()
         };
         assert_eq!(sqlstate_for_error(&pause_err), "57014");
@@ -3317,24 +3319,26 @@ fn repeatable_read_and_interrupted_rebalance_preserve_dropped_clusters() {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::Arc;
         use std::time::Duration;
-        let _lock = CURVE_FAILPOINT_GUARD.lock().unwrap();
-        let _reset = CurveFailpointReset;
+        let _reset = CurveFailpointReset(db.instance_id());
         let entered = Arc::new(AtomicBool::new(false));
         let cancel_sent = Arc::new(AtomicBool::new(false));
         let entered_c = Arc::clone(&entered);
         let cancel_sent_c = Arc::clone(&cancel_sent);
-        set_test_failpoint(Some(Arc::new(move |stage| {
-            if stage == "move_before_lock" {
-                entered_c.store(true, Ordering::Release);
-                for _ in 0..400 {
-                    if cancel_sent_c.load(Ordering::Acquire) {
-                        break;
+        set_test_failpoint_for(
+            db.instance_id(),
+            Some(Arc::new(move |stage| {
+                if stage == "move_before_lock" {
+                    entered_c.store(true, Ordering::Release);
+                    for _ in 0..2000 {
+                        if cancel_sent_c.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
                     }
-                    std::thread::sleep(Duration::from_millis(5));
                 }
-            }
-            Ok(())
-        })));
+                Ok(())
+            })),
+        );
         std::thread::scope(|scope| {
             let h = std::thread::Builder::new()
                 .stack_size(16 * 1024 * 1024)
@@ -3342,7 +3346,7 @@ fn repeatable_read_and_interrupted_rebalance_preserve_dropped_clusters() {
                     db.execute_for_session(cancel_sid, "ALTER TABLE cancel_dropped REBALANCE PARTITIONS")
                 })
                 .unwrap();
-            for _ in 0..400 {
+            for _ in 0..2000 {
                 if entered.load(Ordering::Acquire) {
                     break;
                 }

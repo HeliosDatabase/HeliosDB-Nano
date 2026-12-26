@@ -16114,6 +16114,12 @@ impl EmbeddedDatabase {
         .install_trigger_runtime()
     }
 
+    /// Unique engine instance identifier for this database handle.
+    #[doc(hidden)]
+    pub fn instance_id(&self) -> u64 {
+        self.storage.instance_id()
+    }
+
     /// Create an in-memory database
     ///
     /// Data is stored in RAM only. Useful for testing or caching.
