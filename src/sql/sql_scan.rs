@@ -444,6 +444,164 @@ fn is_label(toks: &[Tok], at: usize, sql: &str) -> bool {
             .any(|tok| tok.depth == previous.depth && tok.is_word(sql, "SELECT"))
 }
 
+/// Byte offset of a top-level `RETURNING` clause in `sql`, if one exists.
+///
+/// Checks both the preceding token (which must be able to end a DML clause or
+/// expression) and the following token (which must be able to start a
+/// `RETURNING` expression) at parenthesis depth `0`, stopping at a depth-0 `;`.
+/// This distinguishes a real `RETURNING` clause from columns, tables, or aliases
+/// named `returning` (e.g. `UPDATE t SET returning = 88`, `ORDER BY returning`,
+/// `WHERE returning = 1`, `INSERT INTO t SELECT returning FROM u`,
+/// `DELETE FROM t returning`) as well as `RETURNING` inside strings or comments.
+pub fn top_level_returning_start(sql: &str) -> Option<usize> {
+    if !sql.as_bytes().windows(9).any(|w| w.eq_ignore_ascii_case(b"returning")) {
+        return None;
+    }
+    let toks = tokens(sql);
+    for (at, tok) in toks.iter().enumerate() {
+        if tok.depth != 0 {
+            continue;
+        }
+        if tok.is_punct(sql, ';') {
+            return None;
+        }
+        if tok.is_word(sql, "RETURNING") {
+            let prev = at.checked_sub(1).and_then(|p| toks.get(p));
+            let next = toks.get(at + 1);
+            if prev.is_some_and(|p| prev_allows_returning(p, sql))
+                && next.is_some_and(|n| next_starts_returning_expr(n, sql))
+            {
+                return Some(tok.start);
+            }
+        }
+    }
+    None
+}
+
+fn prev_allows_returning(prev: &Tok, sql: &str) -> bool {
+    const BEFORE_NON_RETURNING_WORD: &[&str] = &[
+        "INSERT",
+        "INTO",
+        "REPLACE",
+        "UPDATE",
+        "DELETE",
+        "ONLY",
+        "FROM",
+        "USING",
+        "JOIN",
+        "INNER",
+        "LEFT",
+        "RIGHT",
+        "FULL",
+        "CROSS",
+        "NATURAL",
+        "OUTER",
+        "LATERAL",
+        "ON",
+        "SET",
+        "SELECT",
+        "DISTINCT",
+        "WHERE",
+        "HAVING",
+        "GROUP",
+        "ORDER",
+        "BY",
+        "LIMIT",
+        "OFFSET",
+        "FETCH",
+        "CONFLICT",
+        "DO",
+        "AS",
+        "AND",
+        "OR",
+        "NOT",
+        "IS",
+        "IN",
+        "ANY",
+        "SOME",
+        "LIKE",
+        "ILIKE",
+        "SIMILAR",
+        "TO",
+        "BETWEEN",
+        "ESCAPE",
+        "CASE",
+        "WHEN",
+        "THEN",
+        "ELSE",
+        "OVER",
+        "PARTITION",
+        "FILTER",
+        "CAST",
+        "COLLATE",
+        "EXISTS",
+        "UNION",
+        "INTERSECT",
+        "EXCEPT",
+        "RETURNING",
+    ];
+    match prev.kind {
+        TokKind::Quoted | TokKind::Str | TokKind::Number => true,
+        TokKind::Punct => matches!(
+            prev.text(sql).as_bytes().first().copied(),
+            Some(b')' | b']' | b'?' | b'*')
+        ),
+        TokKind::Word => !BEFORE_NON_RETURNING_WORD.iter().any(|w| prev.is_word(sql, w)),
+    }
+}
+
+fn next_starts_returning_expr(next: &Tok, sql: &str) -> bool {
+    const AFTER_IDENT_NOT_RETURNING_WORD: &[&str] = &[
+        "SET",
+        "WHERE",
+        "FROM",
+        "INTO",
+        "VALUES",
+        "ORDER",
+        "GROUP",
+        "HAVING",
+        "LIMIT",
+        "OFFSET",
+        "FETCH",
+        "FOR",
+        "USING",
+        "JOIN",
+        "INNER",
+        "LEFT",
+        "RIGHT",
+        "FULL",
+        "CROSS",
+        "NATURAL",
+        "OUTER",
+        "ON",
+        "UNION",
+        "INTERSECT",
+        "EXCEPT",
+        "CONFLICT",
+        "DO",
+        "ASC",
+        "DESC",
+        "NULLS",
+        "AND",
+        "OR",
+        "IS",
+        "IN",
+        "LIKE",
+        "ILIKE",
+        "SIMILAR",
+        "BETWEEN",
+        "AS",
+    ];
+    match next.kind {
+        TokKind::Quoted | TokKind::Str | TokKind::Number => true,
+        TokKind::Punct => matches!(
+            next.text(sql).as_bytes().first().copied(),
+            Some(b'*' | b'(' | b'+' | b'-' | b'~' | b'@' | b'|' | b'$' | b'?' | b':')
+        ),
+        TokKind::Word => !AFTER_IDENT_NOT_RETURNING_WORD.iter().any(|w| next.is_word(sql, w)),
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::indexing_slicing)]
 mod tests {
@@ -543,5 +701,50 @@ mod tests {
     fn escaped_quotes_stay_inside_the_literal() {
         let sql = "'it''s THEN' x E'a\\' THEN' y";
         assert_eq!(words(sql), vec!["X", "Y"]);
+    }
+
+    #[test]
+    fn top_level_returning_start_ignores_identifiers_and_literals_but_finds_real_clause() {
+        for no_returning in [
+            "UPDATE t SET returning = 88 WHERE id = 1",
+            "UPDATE t SET a = 1, returning = 88 WHERE id = 1",
+            "UPDATE t SET v = 88 ORDER BY returning ASC LIMIT 1",
+            "UPDATE t SET v = 88 ORDER BY t.returning, id",
+            "DELETE FROM t WHERE returning = 1",
+            "DELETE FROM t returning",
+            "DELETE FROM t returning WHERE returning = 1",
+            "INSERT INTO t(returning) VALUES (1)",
+            "INSERT INTO t SELECT returning FROM u",
+            "INSERT INTO t SELECT a returning FROM u",
+            "INSERT INTO returning VALUES (1)",
+            "UPDATE ONLY returning SET v = 1",
+            r#"UPDATE t SET "returning" = 1 WHERE "returning" = 2"#,
+            "UPDATE t SET v = 'RETURNING id'",
+            "UPDATE t SET v = $$RETURNING id$$",
+            "UPDATE t SET v = $tag$RETURNING id$tag$",
+            "UPDATE t SET v = E'x\\'RETURNING id'",
+            "UPDATE t SET v = 1 /* RETURNING id */ -- RETURNING id",
+            "UPDATE t SET v = 1; SELECT 1 RETURNING id",
+        ] {
+            assert_eq!(top_level_returning_start(no_returning), None, "{no_returning}");
+        }
+
+        for (sql, expected_suffix) in [
+            ("UPDATE t SET v = 1 RETURNING returning", "RETURNING returning"),
+            ("UPDATE t SET returning = 1 RETURNING id", "RETURNING id"),
+            ("INSERT INTO t(id) VALUES (1) RETURNING *", "RETURNING *"),
+            ("INSERT INTO t DEFAULT VALUES RETURNING *", "RETURNING *"),
+            ("UPDATE t SET v = 1 WHERE id = $1 RETURNING 'ok'", "RETURNING 'ok'"),
+            ("UPDATE t SET v = 1 WHERE id = $1 RETURNING $2", "RETURNING $2"),
+            ("UPDATE t SET v = 1 WHERE id = $1 RETURNING id", "RETURNING id"),
+            (
+                "UPDATE t SET v = 1 WHERE id = ? ORDER BY returning LIMIT ? RETURNING returning",
+                "RETURNING returning",
+            ),
+            ("DELETE FROM t LIMIT ALL RETURNING *", "RETURNING *"),
+        ] {
+            let at = top_level_returning_start(sql).unwrap_or_else(|| panic!("expected Some for: {sql}"));
+            assert_eq!(&sql[at..], expected_suffix, "{sql}");
+        }
     }
 }

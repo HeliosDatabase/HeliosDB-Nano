@@ -603,4 +603,53 @@ mod limited_dml_returning_wire {
         assert_eq!(deleted.len(), 1);
         assert_eq!(deleted[0].get::<_, i32>(0), 1);
     }
+
+    #[tokio::test]
+    async fn wire_simple_query_column_named_returning_emits_no_spurious_row_description() {
+        let client = pg_connect().await;
+        client
+            .batch_execute(
+                "CREATE TABLE ret_col_wire (id INT PRIMARY KEY, v INT, returning INT); \
+                 INSERT INTO ret_col_wire VALUES (1, 10, 30), (2, 20, 10); \
+                 SET sql_dialect = 'sqlite';",
+            )
+            .await
+            .unwrap();
+
+        for sql in [
+            "UPDATE ret_col_wire SET v = 88 ORDER BY returning ASC LIMIT 1",
+            "UPDATE ret_col_wire SET returning = 88 WHERE id = 1",
+        ] {
+            let msgs = client.simple_query(sql).await.unwrap();
+            assert!(
+                !msgs.iter().any(|m| matches!(m, SimpleQueryMessage::RowDescription(_))),
+                "{sql} must not emit RowDescription: {msgs:?}"
+            );
+            assert!(
+                msgs.iter().any(|m| matches!(m, SimpleQueryMessage::CommandComplete(1))),
+                "{sql} must report CommandComplete(1): {msgs:?}"
+            );
+        }
+
+        let msgs = client
+            .simple_query("UPDATE ret_col_wire SET returning = 99 ORDER BY returning ASC LIMIT 1 RETURNING returning")
+            .await
+            .unwrap();
+        let desc_cols: Vec<String> = msgs
+            .iter()
+            .find_map(|m| match m {
+                SimpleQueryMessage::RowDescription(cols) => Some(cols.iter().map(|c| c.name().to_string()).collect()),
+                _ => None,
+            })
+            .expect("real RETURNING clause must emit RowDescription");
+        assert_eq!(desc_cols, vec!["returning"]);
+        let row_val = msgs
+            .iter()
+            .find_map(|m| match m {
+                SimpleQueryMessage::Row(row) => row.get(0).map(str::to_string),
+                _ => None,
+            })
+            .expect("real RETURNING clause must emit DataRow");
+        assert_eq!(row_val, "99");
+    }
 }

@@ -71,6 +71,28 @@ pub(crate) fn embedded_positional_params_active() -> bool {
     EMBEDDED_POSITIONAL_PARAMS.with(std::cell::Cell::get)
 }
 
+/// True when `sql` contains a bare `?` token outside string literals,
+/// quoted identifiers, dollar-quoted strings, and comments (excluding
+/// PostgreSQL multi-character JSON operators `@?`, `?|`, `?&`, `?-`, `?#`).
+pub(crate) fn has_bare_question_mark(sql: &str) -> bool {
+    if !sql.contains('?') {
+        return false;
+    }
+    let bytes = sql.as_bytes();
+    for tok in sql_scan::tokens(sql) {
+        if !tok.is_punct(sql, '?') {
+            continue;
+        }
+        let prev = tok.start.checked_sub(1).and_then(|k| bytes.get(k)).copied();
+        let next = bytes.get(tok.end).copied();
+        if prev == Some(b'@') || matches!(next, Some(b'|' | b'&' | b'-' | b'#')) {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
 /// Replace `?` placeholders with PostgreSQL-style `$1, $2, ...` markers.
 /// Everything else is copied as it is; a `?` in a literal, a quoted name or a
 /// comment is not a placeholder.
@@ -696,5 +718,33 @@ mod tests {
     #[test]
     fn parse_pragma_none_for_select() {
         assert!(parse_pragma("SELECT 1").is_none());
+    }
+
+    #[test]
+    fn has_bare_question_mark_distinguishes_placeholders_from_literals_and_json_ops() {
+        for yes in [
+            "SELECT * FROM t WHERE id = ?",
+            "SELECT id FROM t WHERE id = ? AND k = 'abc'",
+            "UPDATE t SET v = ? WHERE id = ?",
+            "SELECT payload ? 'a' FROM t",
+        ] {
+            assert!(has_bare_question_mark(yes), "expected true for: {yes}");
+        }
+        for no in [
+            "SELECT 1 FROM t WHERE id = 1",
+            "SELECT '?' FROM t",
+            "SELECT 'a?b' FROM t WHERE id = 1",
+            r#"SELECT "col?" FROM t"#,
+            "SELECT $$?$$ FROM t",
+            "SELECT /* ? */ 1",
+            "SELECT 1 -- ?\nFROM t",
+            "SELECT p ?| ARRAY['a'] FROM t",
+            "SELECT p ?& ARRAY['a'] FROM t",
+            "SELECT p @? '$.a' FROM t",
+            "SELECT p ?- 'a' FROM t",
+            "SELECT p ?# '{a}' FROM t",
+        ] {
+            assert!(!has_bare_question_mark(no), "expected false for: {no}");
+        }
     }
 }

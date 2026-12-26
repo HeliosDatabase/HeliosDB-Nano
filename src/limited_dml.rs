@@ -70,30 +70,8 @@ fn tail_start(sql: &str) -> Option<usize> {
 }
 
 /// Where a trailing top-level `RETURNING` clause starts inside `tail`, if any.
-///
-/// Excludes `RETURNING` preceded by `BY`, `ORDER`, `LIMIT`, `OFFSET`, `FROM`,
-/// `USING`, or `ON` (as well as `.` / `,` / operators via `ends_operand`) so a
-/// column named `returning` (e.g. `ORDER BY returning LIMIT 1`) stays intact.
 fn returning_start(tail: &str) -> Option<usize> {
-    const BEFORE_COLUMN: &[&str] = &["BY", "ORDER", "LIMIT", "OFFSET", "FROM", "USING", "ON"];
-    let toks = sql_scan::tokens(tail);
-    for (at, tok) in toks.iter().enumerate() {
-        if tok.depth != 0 {
-            continue;
-        }
-        if tok.is_punct(tail, ';') {
-            return None;
-        }
-        if tok.is_word(tail, "RETURNING") {
-            let previous = at.checked_sub(1).and_then(|before| toks.get(before));
-            if previous.is_some_and(|prev| {
-                ends_operand(prev, tail) && !BEFORE_COLUMN.iter().any(|word| prev.is_word(tail, word))
-            }) {
-                return Some(tok.start);
-            }
-        }
-    }
-    None
+    sql_scan::top_level_returning_start(tail)
 }
 
 /// Split a limited `UPDATE`/`DELETE` into `(dml_sql_with_returning, tail_clauses)`

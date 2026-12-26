@@ -15398,3 +15398,104 @@ async fn normalized_select_bind_rejects_unexpected_parameters() {
         "unexpected error message: {err}"
     );
 }
+
+#[tokio::test]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+async fn simple_and_extended_dml_with_column_named_returning_wires_cleanly() {
+    use super::messages::{DescribeTarget, FrontendMessage};
+
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().expect("db"));
+    db.execute("CREATE TABLE ret_col_t (id INT PRIMARY KEY, v INT, returning INT)")
+        .expect("create");
+    db.execute("INSERT INTO ret_col_t VALUES (1, 10, 20)").expect("seed");
+
+    let (mut handler, mut client) = test_handler(Arc::clone(&db));
+
+    // SimpleQuery DML touching column `returning` without a RETURNING clause must NOT emit 'T' (RowDescription).
+    for (sql, expected_tag) in [
+        ("UPDATE ret_col_t SET returning = 88 WHERE id = 1", "UPDATE 1"),
+        (
+            "INSERT INTO ret_col_t (id, v, returning) VALUES (2, 30, 40)",
+            "INSERT 0 1",
+        ),
+        ("DELETE FROM ret_col_t WHERE returning = 40", "DELETE 1"),
+    ] {
+        handler
+            .dispatch_message(FrontendMessage::Query { query: sql.into() })
+            .await
+            .expect("simple query");
+        let out = drain(&mut client).await;
+        assert!(sqlstates(&out).is_empty(), "{sql}: {:?}", sqlstates(&out));
+        let tags: Vec<u8> = parse_messages(&out).into_iter().map(|(ty, _)| ty).collect();
+        assert!(!tags.contains(&b'T'), "{sql} emitted spurious RowDescription: {tags:?}");
+        assert_eq!(command_tags(&out), vec![expected_tag.to_string()], "{sql}");
+    }
+
+    // SimpleQuery DML with a real RETURNING clause (including `RETURNING returning`) emits 'T', 'D', 'C', 'Z'.
+    for (sql, expected_col, expected_cell, expected_tag) in [
+        (
+            "UPDATE ret_col_t SET returning = 99 WHERE id = 1 RETURNING id",
+            "id",
+            b"1".as_slice(),
+            "UPDATE 1",
+        ),
+        (
+            "UPDATE ret_col_t SET v = 55 WHERE id = 1 RETURNING returning",
+            "returning",
+            b"99".as_slice(),
+            "UPDATE 1",
+        ),
+    ] {
+        handler
+            .dispatch_message(FrontendMessage::Query { query: sql.into() })
+            .await
+            .expect("simple query returning");
+        let out = drain(&mut client).await;
+        assert!(sqlstates(&out).is_empty(), "{sql}: {:?}", sqlstates(&out));
+        assert_eq!(row_description_names(&out), vec![expected_col.to_string()], "{sql}");
+        assert_eq!(data_rows(&out), vec![vec![Some(expected_cell.to_vec())]], "{sql}");
+        assert_eq!(command_tags(&out), vec![expected_tag.to_string()], "{sql}");
+    }
+
+    // Extended protocol: Parse/Describe/Bind/Execute for `UPDATE ... SET returning = $1 WHERE id = $2` emits NoData ('n').
+    handler
+        .handle_parse_extended(
+            "u_ret".into(),
+            "UPDATE ret_col_t SET returning = $1 WHERE id = $2".into(),
+            vec![],
+        )
+        .await
+        .expect("parse");
+    handler
+        .handle_describe_extended(DescribeTarget::Statement, "u_ret".into())
+        .await
+        .expect("describe");
+    let desc_out = drain(&mut client).await;
+    let desc_tags: Vec<u8> = parse_messages(&desc_out).into_iter().map(|(ty, _)| ty).collect();
+    assert!(
+        desc_tags.contains(&b't'),
+        "expected ParameterDescription: {desc_tags:?}"
+    );
+    assert!(desc_tags.contains(&b'n'), "expected NoData ('n'): {desc_tags:?}");
+    assert!(
+        !desc_tags.contains(&b'T'),
+        "must not emit RowDescription: {desc_tags:?}"
+    );
+
+    handler
+        .handle_bind_extended(
+            "p_ret".into(),
+            "u_ret".into(),
+            vec![0, 0],
+            vec![Some(b"123".to_vec()), Some(b"1".to_vec())],
+            vec![],
+        )
+        .await
+        .expect("bind");
+    handler
+        .handle_execute_extended("p_ret".into(), 0)
+        .await
+        .expect("execute");
+    let exec_out = drain(&mut client).await;
+    assert_eq!(command_tags(&exec_out), vec!["UPDATE 1".to_string()]);
+}

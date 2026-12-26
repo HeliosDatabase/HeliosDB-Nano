@@ -25536,6 +25536,17 @@ impl EmbeddedDatabase {
         self.parameterized_plan_stamped_with_stmt(sql, None)
     }
 
+    #[inline]
+    fn params_plan_cache_key(sql: &str) -> String {
+        if sql.as_bytes().contains(&b'?') {
+            let preserve_q =
+                sql::params::sql_dialect_is_postgres() && !sql::sqlite_compat::embedded_positional_params_active();
+            format!("\0params\0__pgq{}:{sql}", u8::from(preserve_q))
+        } else {
+            format!("\0params\0{sql}")
+        }
+    }
+
     fn parameterized_plan_stamped_with_stmt(
         &self,
         sql: &str,
@@ -25548,7 +25559,7 @@ impl EmbeddedDatabase {
         // fresh) so the shared cache stays public-schema-only — the invariant
         // that lets the default public path keep using it unchanged.
         let schema_active = self.shared_sql_cache_bypassed();
-        let cache_key = format!("\0params\0{sql}");
+        let cache_key = Self::params_plan_cache_key(sql);
         if !schema_active {
             if let Some(stamped) = self.plan_cache.get_stamped(&cache_key) {
                 return Ok(stamped);
@@ -25975,7 +25986,7 @@ impl EmbeddedDatabase {
         if self.shared_sql_cache_bypassed() {
             return None;
         }
-        self.plan_cache.get(&format!("\0params\0{sql}"))
+        self.plan_cache.get(&Self::params_plan_cache_key(sql))
     }
 
     /// sprinter ccebc95977f1: the BOUNDED reads among `query_with_schema`'s
@@ -27028,7 +27039,7 @@ impl EmbeddedDatabase {
         if self.shared_sql_cache_bypassed() {
             return None;
         }
-        let cache_key = format!("\0params\0{sql}");
+        let cache_key = Self::params_plan_cache_key(sql);
         let epoch = self.plan_cache.epoch();
         let stamped = self.plan_cache.get_stamped(&cache_key)?;
         if !stamped.layout.is_current() || !Self::is_optimizable_read_plan(&stamped.plan) {
@@ -58077,6 +58088,34 @@ mod layout_epoch_tests {
         let after = db.storage.layout_epochs().current("pin");
         assert!(after > before, "{before} -> {after}");
         assert!(!db.storage.layout_epochs().in_flight("pin"));
+    }
+
+    #[test]
+    fn params_plan_cache_key_isolates_qmark_queries_across_dialects() {
+        let db = table_of_three();
+        let sql = "SELECT a FROM pin WHERE id = ?";
+        let sqlite_session = db.create_wire_session("sqlite_q").unwrap();
+        db.execute_params_for_session(sqlite_session, "SET sql_dialect = 'sqlite'", &[])
+            .unwrap();
+        let pg_session = db.create_wire_session("pg_q").unwrap();
+        db.execute_params_for_session(pg_session, "SET sql_dialect = 'postgres'", &[])
+            .unwrap();
+
+        db.wire_parameterized_plan_for_session(sqlite_session, sql).unwrap();
+        {
+            let _guard = db.session_statement_context_guard(sqlite_session).unwrap();
+            assert!(
+                db.try_cached_wire_parameterized_plan(sql).is_some(),
+                "sqlite dialect should hit its own __pgq0 cache key"
+            );
+        }
+        {
+            let _guard = db.session_statement_context_guard(pg_session).unwrap();
+            assert!(
+                db.try_cached_wire_parameterized_plan(sql).is_none(),
+                "postgres dialect must not be poisoned by sqlite __pgq0 cache key"
+            );
+        }
     }
 }
 

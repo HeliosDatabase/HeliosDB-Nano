@@ -1061,3 +1061,185 @@ fn assert_boolean_comparisons(db: &EmbeddedDatabase) {
         assert_eq!(error.raised_sqlstate(), Some("22P02"), "{invalid_cmp}: {error}");
     }
 }
+
+/// Bug 1 regression: `?` placeholders in `sqlite` dialect must not poison
+/// `plan_cache` / `try_cached_wire_parameterized_plan` with `param_types = []`,
+/// mix `$N` and `?` in `normalize_select_literals`, or cross-contaminate
+/// `postgres` dialect / `unnamed_parse_cache` / post-DDL `resolve_pinned_plan`.
+#[tokio::test]
+async fn g5_qmark_sqlite_cache_isolation_and_repeated_parse_across_sessions() {
+    let db = users_db();
+    db.execute("CREATE SCHEMA alt").expect("create schema");
+    db.execute("CREATE TABLE alt.alt_items (id INT PRIMARY KEY, label TEXT)")
+        .expect("create alt table");
+    db.execute("INSERT INTO alt.alt_items VALUES (10, 'alt_ten')")
+        .expect("seed alt");
+
+    let (addr, conn_string, _server) = serve(Arc::clone(&db)).await;
+
+    // Raw wire Client 1 (`sqlite` dialect): Parse + Describe `s1`, then `s2`, then unnamed `""`
+    // for the same `?` query. Every Parse must infer `[23]`, never cached `[]`.
+    let mut raw1 = raw_session(addr).await;
+    write_frames(
+        &mut raw1,
+        &[
+            parse_message("set_sq", "SET sql_dialect = 'sqlite'", &[]),
+            bind_message("", "set_sq", &[], &[]),
+            execute_message(""),
+            sync_message(),
+        ],
+    )
+    .await;
+    let setup_frames = read_until_ready(&mut raw1).await;
+    assert!(error_sqlstates(&setup_frames).is_empty(), "{setup_frames:?}");
+
+    let q_sql = "SELECT name FROM g5_users WHERE id = ?";
+    for stmt_name in ["q_s1", "q_s2", ""] {
+        let oids = described_param_oids(&mut raw1, stmt_name, q_sql).await;
+        assert_eq!(oids, vec![23], "Parse `{stmt_name}` returned {oids:?}");
+    }
+
+    // Mixed `?` + string literal (`SELECT id FROM g5_users WHERE id = ? AND name = 'alice'`)
+    // must bail cleanly from `normalize_select_literals` and infer `[23]` repeatedly.
+    let mixed_sql = "SELECT id FROM g5_users WHERE id = ? AND name = 'alice'";
+    for stmt_name in ["mix_1", "mix_2"] {
+        let oids = described_param_oids(&mut raw1, stmt_name, mixed_sql).await;
+        assert_eq!(oids, vec![23], "mixed `{stmt_name}` returned {oids:?}");
+    }
+
+    // Literal `'?'` (no bare placeholder) keeps `param_oids: []` and executes cleanly across repeats.
+    for lit_sql in [
+        "SELECT '?' FROM g5_users WHERE id = 1",
+        "SELECT '?' FROM g5_users WHERE id = 1",
+        "SELECT '?' FROM g5_users",
+    ] {
+        let oids = described_param_oids(&mut raw1, "", lit_sql).await;
+        assert!(oids.is_empty(), "literal `{lit_sql}` returned {oids:?}");
+        write_frames(
+            &mut raw1,
+            &[bind_message("", "", &[], &[]), execute_message(""), sync_message()],
+        )
+        .await;
+        let frames = read_until_ready(&mut raw1).await;
+        assert!(error_sqlstates(&frames).is_empty(), "{lit_sql}: {frames:?}");
+        let cells = data_row_cells(&frames);
+        assert_ne!(cells.len(), 0, "{lit_sql} returned 0 rows");
+        assert_eq!(cells[0], vec![Some("?".to_string())]);
+    }
+
+    // Non-empty explicit param_types (`[23]`) followed by empty `param_types` (`[]`) in Client 2.
+    write_frames(
+        &mut raw1,
+        &[
+            parse_message("explicit_q", q_sql, &[23]),
+            describe_message(b'S', "explicit_q"),
+            sync_message(),
+        ],
+    )
+    .await;
+    let exp_frames = read_until_ready(&mut raw1).await;
+    assert_eq!(error_sqlstates(&exp_frames), Vec::<String>::new(), "{exp_frames:?}");
+
+    // Client 2 via tokio_postgres (`sqlite` dialect): repeated `?` queries & mixed `?` + literal.
+    let (client2, _task2) = connect_client(&conn_string).await;
+    timeout(FRAME_TIMEOUT, client2.batch_execute("SET sql_dialect = 'sqlite'"))
+        .await
+        .expect("set dialect timeout")
+        .expect("set dialect");
+
+    let rows = timeout(FRAME_TIMEOUT, client2.query(q_sql, &[&1_i32]))
+        .await
+        .expect("client2 query timeout")
+        .expect("client2 query with ? must succeed (no Parameters(1, 0))");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<_, String>(0), "alice");
+
+    let rows_mixed = timeout(FRAME_TIMEOUT, client2.query(mixed_sql, &[&1_i32]))
+        .await
+        .expect("client2 mixed timeout")
+        .expect("client2 mixed ? + literal query must succeed");
+    assert_eq!(rows_mixed.len(), 1);
+    assert_eq!(rows_mixed[0].get::<_, i32>(0), 1);
+
+    // Non-public search_path (`SET search_path TO alt`) with repeated `?` Parse.
+    timeout(FRAME_TIMEOUT, client2.batch_execute("SET search_path TO alt"))
+        .await
+        .expect("search_path timeout")
+        .expect("search_path");
+    for _ in 0..2 {
+        let rows_alt = timeout(
+            FRAME_TIMEOUT,
+            client2.query("SELECT label FROM alt_items WHERE id = ?", &[&10_i32]),
+        )
+        .await
+        .expect("alt query timeout")
+        .expect("alt query");
+        assert_eq!(rows_alt.len(), 1);
+        assert_eq!(rows_alt[0].get::<_, String>(0), "alt_ten");
+    }
+}
+
+#[tokio::test]
+async fn g5_qmark_ddl_replan_and_dialect_switch_no_cache_reuse() {
+    let db = users_db();
+    let (addr, conn_string, _server) = serve(Arc::clone(&db)).await;
+    let q_sql = "SELECT name FROM g5_users WHERE id = ?";
+
+    let (client, _task) = connect_client(&conn_string).await;
+    timeout(FRAME_TIMEOUT, client.batch_execute("SET sql_dialect = 'sqlite'"))
+        .await
+        .expect("set dialect timeout")
+        .expect("set dialect");
+
+    // DDL invalidation between Client Parse (pinned `?` plan) and Execute / Client 2 Parse.
+    let pinned_stmt = timeout(FRAME_TIMEOUT, client.prepare(q_sql))
+        .await
+        .expect("prepare before ddl")
+        .expect("prepare");
+    db.execute("ALTER TABLE g5_users ADD COLUMN extra TEXT DEFAULT 'ok'")
+        .expect("alter table");
+    let after_ddl_rows = timeout(FRAME_TIMEOUT, client.query(&pinned_stmt, &[&2_i32]))
+        .await
+        .expect("execute pinned after ddl")
+        .expect("pinned ? statement must replan cleanly in sqlite dialect after DDL");
+    assert_eq!(after_ddl_rows.len(), 1);
+    assert_eq!(after_ddl_rows[0].get::<_, String>(0), "bob");
+
+    let mut raw = raw_session(addr).await;
+    write_frames(
+        &mut raw,
+        &[
+            parse_message("set_sq2", "SET sql_dialect = 'sqlite'", &[]),
+            bind_message("", "set_sq2", &[], &[]),
+            execute_message(""),
+            sync_message(),
+        ],
+    )
+    .await;
+    assert_eq!(error_sqlstates(&read_until_ready(&mut raw).await), Vec::<String>::new());
+    assert_eq!(described_param_oids(&mut raw, "", q_sql).await, vec![23]);
+
+    // Dialect switch on same connection (`sqlite` -> `postgres`) must NOT reuse unnamed `?` cache.
+    write_frames(&mut raw, &[parse_message("", q_sql, &[]), sync_message()]).await;
+    assert_eq!(error_sqlstates(&read_until_ready(&mut raw).await), Vec::<String>::new());
+
+    write_frames(
+        &mut raw,
+        &[
+            parse_message("set_pg", "SET sql_dialect = 'postgres'", &[]),
+            bind_message("", "set_pg", &[], &[]),
+            execute_message(""),
+            sync_message(),
+        ],
+    )
+    .await;
+    assert_eq!(error_sqlstates(&read_until_ready(&mut raw).await), Vec::<String>::new());
+
+    write_frames(&mut raw, &[parse_message("", q_sql, &[]), sync_message()]).await;
+    let pg_frames = read_until_ready(&mut raw).await;
+    assert_ne!(
+        error_sqlstates(&pg_frames).len(),
+        0,
+        "postgres dialect must reject bare `?` placeholder rather than reusing unnamed sqlite cache"
+    );
+}

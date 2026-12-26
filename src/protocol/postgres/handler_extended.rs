@@ -119,6 +119,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
         let stamp = self.result_schema_stamp();
         let reuse_allowed = statement_name.is_empty()
             && !pre_mark_described
+            && !query.as_bytes().contains(&b'?')
             && !self.database.shared_sql_cache_bypassed()
             && !self.database.session_holds_temp_tables(self.session_id)
             && !self.database.session_null_ordering_is_legacy(self.session_id);
@@ -354,6 +355,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
         // optimized parameterized plan without re-running sqlparser/planner/optimizer.
         if param_types.is_empty()
             && !query.contains('$')
+            && !crate::sql::sqlite_compat::has_bare_question_mark(&query)
             && crate::EmbeddedDatabase::query_normalization_enabled()
             && !crate::EmbeddedDatabase::query_is_non_deterministic(&query)
             && !super::catalog::PgCatalog::may_intercept(&query)
@@ -400,6 +402,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
         let leading_byte = query.trim_start().as_bytes().first().copied();
         if param_types.is_empty()
             && !query.contains('$')
+            && !crate::sql::sqlite_compat::has_bare_question_mark(&query)
             && matches!(leading_byte, Some(b'S' | b's' | b'W' | b'w' | b'('))
             && !super::catalog::PgCatalog::may_intercept(&query)
             && !crate::sql::Parser::is_show_branches(query.trim())
@@ -2505,7 +2508,13 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
             }
         }
         let plan_sql = statement.normalized_sql.as_deref().unwrap_or(&statement.query);
-        let (pinned, epoch) = database.wire_parameterized_plan(plan_sql).ok()?;
+        let (pinned, epoch) = if plan_sql.as_bytes().contains(&b'?') && crate::session_scoped_state_tls().is_none() {
+            database
+                .wire_parameterized_plan_for_session(session_id, plan_sql)
+                .ok()?
+        } else {
+            database.wire_parameterized_plan(plan_sql).ok()?
+        };
         let _ = prepared_statements.set_cached_plan(
             &statement.name,
             std::sync::Arc::clone(&pinned.plan),

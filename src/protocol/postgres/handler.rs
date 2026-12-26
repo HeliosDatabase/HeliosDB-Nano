@@ -9006,78 +9006,7 @@ pub(super) fn is_row_returning_sql(sql: &str) -> bool {
 /// Quote-, comment-, and parenthesis-aware check for a top-level `RETURNING`
 /// clause on an `INSERT` / `UPDATE` / `DELETE` statement.
 pub(super) fn has_top_level_returning_clause(sql: &str) -> bool {
-    let bytes = sql.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut depth = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
-    while i < len {
-        let b = bytes.get(i).copied().unwrap_or(0);
-        if in_single {
-            if b == b'\'' {
-                if bytes.get(i + 1) == Some(&b'\'') {
-                    i += 2;
-                    continue;
-                }
-                in_single = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_double {
-            if b == b'"' {
-                if bytes.get(i + 1) == Some(&b'"') {
-                    i += 2;
-                    continue;
-                }
-                in_double = false;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
-            while i < len && bytes.get(i) != Some(&b'\n') {
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            let skip = sql.get(i..).map_or(2, pg_block_comment_len);
-            i = i.saturating_add(skip.max(2));
-            continue;
-        }
-        match b {
-            b'\'' => {
-                in_single = true;
-                i += 1;
-            }
-            b'"' => {
-                in_double = true;
-                i += 1;
-            }
-            b'(' => {
-                depth += 1;
-                i += 1;
-            }
-            b')' => {
-                depth = depth.saturating_sub(1);
-                i += 1;
-            }
-            _ if depth == 0 && (b == b'r' || b == b'R') => {
-                let before_ok = i == 0 || bytes.get(i - 1).is_none_or(|p| !pg_is_identifier_byte(*p));
-                let after_ok = bytes.get(i + 9).is_none_or(|n| !pg_is_identifier_byte(*n));
-                if before_ok && after_ok && sql.get(i..i + 9).is_some_and(|w| w.eq_ignore_ascii_case("RETURNING")) {
-                    return true;
-                }
-                i += 1;
-            }
-            _ => {
-                i += 1;
-            }
-        }
-    }
-    false
+    crate::sql::sql_scan::top_level_returning_start(sql).is_some()
 }
 
 /// Split a SQL string on `;` while respecting single-quoted strings,
@@ -13556,6 +13485,37 @@ mod guarded_standby_admission_tests {
                 matches!(super::parse_pg_promote(sql), Some(Ok(_))),
                 "pg_promote not answered by the session: {sql}"
             );
+        }
+    }
+}
+
+#[cfg(test)]
+mod returning_clause_tests {
+    use super::has_top_level_returning_clause;
+
+    #[test]
+    fn column_or_table_named_returning_is_not_a_returning_clause() {
+        for sql in [
+            "UPDATE t SET returning = 88 WHERE id = 1",
+            "UPDATE t SET v = 88 ORDER BY returning ASC LIMIT 1",
+            "DELETE FROM t WHERE returning = 1",
+            "DELETE FROM t returning",
+            "INSERT INTO t(returning) VALUES (1)",
+            "INSERT INTO t SELECT returning FROM u",
+            "UPDATE t SET v = $$RETURNING id$$",
+            "UPDATE t SET v = E'x\\'RETURNING id'",
+        ] {
+            assert!(!has_top_level_returning_clause(sql), "false positive for: {sql}");
+        }
+        for sql in [
+            "UPDATE t SET v = 1 RETURNING returning",
+            "UPDATE t SET returning = 1 RETURNING id",
+            "INSERT INTO t(id) VALUES (1) RETURNING *",
+            "INSERT INTO t DEFAULT VALUES RETURNING *",
+            "UPDATE t SET v = 1 WHERE id = $1 RETURNING $2",
+            "DELETE FROM t WHERE id = ? ORDER BY returning LIMIT ? RETURNING returning",
+        ] {
+            assert!(has_top_level_returning_clause(sql), "missed RETURNING in: {sql}");
         }
     }
 }
