@@ -124,7 +124,10 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
     probes only the row's cluster (plus unsettled clusters while moves are in flight).
   - `ALTER TABLE t REBALANCE PARTITIONS` runs outside a transaction block to re-cut from a table sample and move rows
     while readers and writers continue. It cannot run on a non-main branch (0A000); on `main` while open branches
-    exist, it emits a `NOTICE` and proceeds. Detaching or dropping the last partition is refused (42809).
+    exist, it emits a `NOTICE` and proceeds. If `t` still holds unrouted rows after `ALTER TABLE t PARTITION BY …`,
+    `REBALANCE PARTITIONS` is refused (55000) until `ALTER TABLE t REDISTRIBUTE` moves them into partitions. Detaching
+    any non-last partition is refused (0A000); dropping a non-last partition folds its range into a neighbour, while
+    detaching or dropping the last partition is refused (42809).
   - `hdb_curve_partitions` lists each cluster, row count, settle status, and (for the table owner or a superuser) its
     axis zones.
 - **`PARTITION BY COMMUNITY (entity_id USING edges [(from, to [, weight])] [, PARTITIONS n])`** keeps rows of entities
@@ -132,16 +135,18 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
   partitions. The table makes its `n` partitions (8 if not set, `2..=1024`). Until the first
   `ALTER TABLE t REBALANCE PARTITIONS USING LEIDEN` (or `LABEL_PROPAGATION`: faster, coarser) rows are placed by hash.
   - `REBALANCE PARTITIONS` reads the edges, finds communities and moves rows while other sessions read and write. It
-    returns when done, can be cancelled, and runs outside a transaction block. Run it from a scheduler after the graph
-    has changed; it does not run by itself. After a crash or cancel queries stay correct and read more partitions until
-    it, or later `INSERT`s, finish.
+    returns when done, can be cancelled, and runs outside a transaction block. It sweeps any unrouted rows from
+    `ALTER TABLE t PARTITION BY …` automatically, whereas direct `ALTER TABLE t REDISTRIBUTE` is refused (55000).
+    Run it from a scheduler after the graph has changed; it does not run by itself. After a crash or cancel queries
+    stay correct and read more partitions until it, or later `INSERT`s, finish.
   - New entities are placed by hash until the next run. Partitions are kept near equal size; rows of one entity stay
     together.
   - It holds the edges in memory, at most `helios.rebalance_memory_mb` (default 1024, minimum 16), and refuses with
     SQLSTATE `54000` beyond that.
   - Joins and `IN (SELECT …)` read all partitions. `hdb_community_rebalance` shows progress and the share of cut edges;
     `hdb_community_partitions` lists the partitions, mapped entity counts, row counts, and settle status.
-  - The edges table can be changed and renamed, not dropped before `t`. Branches read all partitions and merge as usual.
+  - The edges table can be changed and renamed, not dropped before `t`. Branches read all partitions and merge as usual;
+    `REBALANCE PARTITIONS` cannot run on a non-main branch (0A000).
 - **`PARTITION BY REFERENCE (fk)`** stores the rows of a table next to the rows
   they reference, without a copy of the partition key: `CREATE TABLE chunks (…,
   CONSTRAINT fk FOREIGN KEY (doc_id) REFERENCES docs(id)) PARTITION BY REFERENCE
@@ -328,8 +333,8 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
   non-main branches (engine-wide branch invariant); on such a branch, creating a
   table `PARTITION BY VECTOR`, `HILBERT`, `ZORDER`, `COMMUNITY`, or `REFERENCE`,
   or changing the partitions of one or of a table it references (its rows can be
-  changed there, and merged); `ALTER TABLE t REBALANCE PARTITIONS` on a curve table
-  on a non-main branch (refused with 0A000); a foreign key to a single partition
+  changed there, and merged); `ALTER TABLE t REBALANCE PARTITIONS` on a `HILBERT`,
+  `ZORDER`, or `COMMUNITY` table on a non-main branch (refused with 0A000); a foreign key to a single partition
   of such a table; `ALTER TABLE … PARTITION BY REFERENCE` for an existing table.
 - **Foreign keys to one partition.** While a row references it, a row cannot
   leave a partition that the foreign key names instead of the partitioned table
@@ -438,7 +443,11 @@ ALTER TABLE events REDISTRIBUTE;                      -- moves the table's own r
 - `ALTER TABLE t REDISTRIBUTE` moves the rows the table itself still holds
   into the partitions, all or none: if one row has no partition the statement
   fails with 23514 and moves nothing (add the partition, or a `DEFAULT`
-  partition, and run it again). It returns the number of rows moved. The log
+  partition, and run it again). For `HILBERT` and `ZORDER`, unrouted rows must
+  be moved with `ALTER TABLE t REDISTRIBUTE` before `REBALANCE PARTITIONS`
+  (which refuses with 55000 while unrouted rows remain); for `COMMUNITY`,
+  `REBALANCE PARTITIONS` sweeps unrouted rows automatically and direct
+  `ALTER TABLE t REDISTRIBUTE` is refused (55000). It returns the number of rows moved. The log
   names the tables that still hold rows of their own at every open.
 
 ## The `storage.partition_policy` setting

@@ -7224,12 +7224,34 @@ impl<'a> Planner<'a> {
         // string-equality semantics will at least cover identical
         // textual comparisons.
         let is_regtype = format!("{:?}", elem_type).to_uppercase().contains("REGTYPE");
+        let cast_elem_type = if is_regtype {
+            None
+        } else {
+            match self.sql_data_type_to_data_type(&elem_type) {
+                Ok(DataType::Array(inner)) => match *inner {
+                    DataType::Int2 | DataType::Int4 | DataType::Int8 | DataType::Numeric | DataType::Boolean => {
+                        Some(*inner)
+                    }
+                    _ => None,
+                },
+                _ => None,
+            }
+        };
         let items: Vec<LogicalExpr> = labels
             .into_iter()
             .map(|s| {
                 if is_regtype {
                     let oid = regtype_label_to_oid(s);
                     LogicalExpr::Literal(Value::Int4(oid))
+                } else if let Some(ref target_dt) = cast_elem_type {
+                    if s.eq_ignore_ascii_case("NULL") {
+                        LogicalExpr::Literal(Value::Null)
+                    } else {
+                        LogicalExpr::Cast {
+                            expr: Box::new(LogicalExpr::Literal(Value::String(s.to_string()))),
+                            data_type: target_dt.clone(),
+                        }
+                    }
                 } else {
                     LogicalExpr::Literal(Value::String(s.to_string()))
                 }

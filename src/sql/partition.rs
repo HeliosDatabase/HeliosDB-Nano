@@ -4511,6 +4511,43 @@ impl EqualValues {
             }
         }
     }
+
+    /// Like [`Self::of`], but also parses PG text-encoded array/IN elements (`Value::String`)
+    /// for integer, numeric, and boolean key columns (`S-24`: `= ANY($1)` / `ANY('{1,2}'::int[])`).
+    /// Invalid or out-of-range strings return `None` so pruning safely skips restricting.
+    fn of_in_element(value: &Value, data_type: &DataType) -> Option<Self> {
+        if let Value::String(text) = value {
+            let trimmed = text.trim();
+            match data_type {
+                DataType::Int2 => {
+                    let n = trimmed.parse::<i16>().ok()?;
+                    return Self::of(&Value::Int2(n), data_type);
+                }
+                DataType::Int4 => {
+                    let n = trimmed.parse::<i32>().ok()?;
+                    return Self::of(&Value::Int4(n), data_type);
+                }
+                DataType::Int8 => {
+                    let n = trimmed.parse::<i64>().ok()?;
+                    return Self::of(&Value::Int8(n), data_type);
+                }
+                DataType::Numeric => {
+                    let norm = super::numeric_special::parse_numeric_text(trimmed)?;
+                    return Self::of(&Value::Numeric(norm), data_type);
+                }
+                DataType::Boolean => {
+                    let b = match trimmed.to_ascii_lowercase().as_str() {
+                        "true" | "t" | "1" => true,
+                        "false" | "f" | "0" => false,
+                        _ => return None,
+                    };
+                    return Self::of(&Value::Boolean(b), data_type);
+                }
+                _ => {}
+            }
+        }
+        Self::of(value, data_type)
+    }
 }
 
 /// The key of a table as conditions are read against it.
@@ -4604,7 +4641,7 @@ impl KeyConditions<'_> {
                                     Some(Value::Array(values)) => self.among(expr, values.iter(), out),
                                     Some(Value::String(text)) => {
                                         if let Some(values) = super::Evaluator::parse_pg_text_array(&text) {
-                                            self.among(expr, values.iter(), out);
+                                            self.among_text_array(expr, values.iter(), out);
                                         }
                                     }
                                     _ => {}
@@ -4693,6 +4730,26 @@ impl KeyConditions<'_> {
         values: impl Iterator<Item = &'v Value> + Clone,
         out: &mut [ColumnRestriction],
     ) {
+        self.among_with(expr, values, out, EqualValues::of);
+    }
+
+    /// `expr = ANY(text_array)` where elements arrive as `Value::String` from PG text arrays (`S-24`).
+    fn among_text_array<'v>(
+        &self,
+        expr: &LogicalExpr,
+        values: impl Iterator<Item = &'v Value> + Clone,
+        out: &mut [ColumnRestriction],
+    ) {
+        self.among_with(expr, values, out, EqualValues::of_in_element);
+    }
+
+    fn among_with<'v>(
+        &self,
+        expr: &LogicalExpr,
+        values: impl Iterator<Item = &'v Value> + Clone,
+        out: &mut [ColumnRestriction],
+        resolve: fn(&Value, &DataType) -> Option<EqualValues>,
+    ) {
         for (slot, restriction) in out.iter_mut().enumerate() {
             let Some((data_type, transform)) = self.element(slot, expr) else {
                 continue;
@@ -4701,7 +4758,7 @@ impl KeyConditions<'_> {
             let equal: Option<Vec<EqualValues>> = values
                 .clone()
                 .filter(|value| !matches!(value, Value::Null))
-                .map(|value| EqualValues::of(value, data_type))
+                .map(|value| resolve(value, data_type))
                 .collect();
             let Some(equal) = equal else {
                 continue;

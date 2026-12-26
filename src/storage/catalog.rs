@@ -2968,13 +2968,26 @@ impl<'a> Catalog<'a> {
             if let Some(parent) = super::partition_catalog::parent_of(self.storage, name)? {
                 if !targets.iter().any(|(seen, _)| *seen == parent)
                     && !crate::partition_exec::InternalPartition::is_active()
-                    && super::partition_catalog::partitioned_table(self.storage, &parent)?
-                        .is_some_and(|pt| pt.key.strategy == crate::sql::partition::PartitionStrategy::Community)
                 {
-                    return Err(crate::sql::partition::unsupported(format!(
-                        "dropping community partition \"{name}\" directly \
-                         (drop \"{parent}\" or shrink via REBALANCE PARTITIONS)"
-                    )));
+                    if let Some(pt) = super::partition_catalog::partitioned_table(self.storage, &parent)? {
+                        if pt.key.strategy == crate::sql::partition::PartitionStrategy::Community {
+                            return Err(crate::sql::partition::unsupported(format!(
+                                "dropping community partition \"{name}\" directly \
+                                 (drop \"{parent}\" or shrink via REBALANCE PARTITIONS)"
+                            )));
+                        }
+                        if pt.moves_rows_itself()
+                            && pt
+                                .partitions
+                                .iter()
+                                .all(|p| targets.iter().any(|(seen, _)| *seen == p.name))
+                        {
+                            return Err(crate::sql::partition::wrong_object(format!(
+                                "cannot drop the last partition of \"{}\"",
+                                crate::partition_exec::display_name(&parent)
+                            )));
+                        }
+                    }
                 }
             }
             for child in super::partition_catalog::reference_children(self.storage, name)? {

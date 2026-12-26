@@ -1205,7 +1205,7 @@ impl CurveLayout {
 }
 
 /// Choose `k - 1` split positions in sorted `sample_indices` (`len = m`), maximizing
-/// `trailing_zeros()` within a quarter-share window around `(j * m) / k` (`B4` step 3).
+/// `trailing_zeros()` within a quarter-share window around the proportional target (`B4` step 3).
 pub fn choose_quarter_share_starts(sample_indices: &[u64], k: usize) -> Vec<u64> {
     let m = sample_indices.len();
     let mut starts = Vec::with_capacity(k);
@@ -1213,29 +1213,32 @@ pub fn choose_quarter_share_starts(sample_indices: &[u64], k: usize) -> Vec<u64>
     if k <= 1 || m < 2 {
         return starts;
     }
-    let quarter = (m / (4 * k)).max(1);
     let mut prev_pos = 0usize;
-    let mut prev_idx = 0u64;
-    for j in 1..k {
-        let target = (j * m) / k;
+    let Some(&first_idx) = sample_indices.first() else {
+        return starts;
+    };
+    let mut prev_idx = first_idx;
+    while starts.len() < k && prev_pos + 1 < m {
+        let rem_parts = k - (starts.len() - 1);
+        let rem_rows = m - prev_pos;
+        let step = (rem_rows / rem_parts).max(1);
+        let target = (prev_pos + step).min(m - 1);
+        let quarter = (rem_rows / (4 * rem_parts)).max(1);
         let lo_pos = target.saturating_sub(quarter).max(prev_pos + 1);
-        let hi_pos = (target + quarter).min(m.saturating_sub(k - j));
-        if lo_pos > hi_pos {
-            break;
-        }
+        let max_pos = m.saturating_sub(rem_parts - 1).max(lo_pos).min(m - 1);
+        let hi_pos = (target + quarter).min(max_pos);
+
+        let is_boundary = |pos: usize, cur_prev: u64| -> Option<u64> {
+            let idx = *sample_indices.get(pos)?;
+            let prev_sample = *sample_indices.get(pos - 1)?;
+            (idx > cur_prev && idx > prev_sample).then_some(idx)
+        };
+
         let mut best: Option<(u32, usize, usize, u64)> = None;
         for pos in lo_pos..=hi_pos {
-            let Some(&idx) = sample_indices.get(pos) else {
+            let Some(idx) = is_boundary(pos, prev_idx) else {
                 continue;
             };
-            if idx <= prev_idx {
-                continue;
-            }
-            // Also require a strict boundary against the previous sample element if possible.
-            let prev_sample = sample_indices.get(pos - 1).copied().unwrap_or(0);
-            if idx == prev_sample {
-                continue;
-            }
             let tz = idx.trailing_zeros();
             let dist = pos.abs_diff(target);
             let better = match best {
@@ -1246,16 +1249,28 @@ pub fn choose_quarter_share_starts(sample_indices: &[u64], k: usize) -> Vec<u64>
                 best = Some((tz, dist, pos, idx));
             }
         }
-        // Fallback: scan outward across remaining distinct indices if window was uniform.
+        // Fallback: if the quarter-share window landed inside a uniform duplicate run, pick the
+        // closest distinct boundary (preferring the earlier side on ties so later cuts stay balanced).
         if best.is_none() {
-            for pos in (prev_pos + 1)..m {
-                let Some(&idx) = sample_indices.get(pos) else {
-                    continue;
-                };
-                if idx > prev_idx {
-                    best = Some((idx.trailing_zeros(), pos.abs_diff(target), pos, idx));
-                    break;
+            let back = ((prev_pos + 1)..lo_pos)
+                .rev()
+                .find_map(|pos| is_boundary(pos, prev_idx).map(|idx| (pos, idx)));
+            let fwd = ((hi_pos + 1)..m)
+                .find_map(|pos| is_boundary(pos, prev_idx).map(|idx| (pos, idx)));
+            let chosen = match (back, fwd) {
+                (Some((bp, bi)), Some((fp, fi))) => {
+                    if bp.abs_diff(target) <= fp.abs_diff(target) {
+                        Some((bp, bi))
+                    } else {
+                        Some((fp, fi))
+                    }
                 }
+                (Some(b), None) => Some(b),
+                (None, Some(f)) => Some(f),
+                (None, None) => None,
+            };
+            if let Some((pos, idx)) = chosen {
+                best = Some((idx.trailing_zeros(), pos.abs_diff(target), pos, idx));
             }
         }
         if let Some((_, _, pos, idx)) = best {
@@ -1573,29 +1588,36 @@ fn admitted_bitmap(cuts: &[Cut], r: &ColumnRestriction) -> AxisBitmap {
 
 /// Return the sorted, deduplicated cluster ids that can contain a row matching `restrictions`.
 ///
-/// Always sound: includes all clusters on branches, `AS OF` scans, or snapshots older than
-/// `layout.state.settled_at`, and always unions `layout.state.unsettled` (intersected with
-/// existing clusters).
+/// Always sound: uses `table_clusters` (sorted ascending physical cluster ids on the table)
+/// so clusters absent from `layout.nodes` after `REBALANCE` are still included on branches,
+/// `AS OF` scans, snapshots older than `layout.state.settled_at`, and while `unsettled`.
 pub(crate) fn curve_partitions(
     layout: &CurveLayout,
     zones: &CurveZones,
+    table_clusters: &[u32],
     restrictions: &[ColumnRestriction],
     is_branch: bool,
     is_as_of: bool,
     snapshot_ts: Option<u64>,
 ) -> Vec<u32> {
+    let all_clusters = || {
+        let mut out = table_clusters.to_vec();
+        out.sort_unstable();
+        out.dedup();
+        out
+    };
     if layout.nodes.is_empty() {
-        return Vec::new();
+        return all_clusters();
     }
     if is_branch || is_as_of || snapshot_ts.is_some_and(|ts| ts < layout.state.settled_at) {
-        return layout.cluster_ids();
+        return all_clusters();
     }
     if restrictions.iter().any(|r| r.never) {
         return Vec::new();
     }
     let dims = usize::from(layout.dims);
     if restrictions.len() != dims {
-        return layout.cluster_ids();
+        return all_clusters();
     }
 
     let mut kept = Vec::new();
@@ -1643,9 +1665,8 @@ pub(crate) fn curve_partitions(
     }
 
     if !layout.state.unsettled.is_empty() {
-        let existing = layout.cluster_ids();
         for &uid in &layout.state.unsettled {
-            if existing.binary_search(&uid).is_ok() {
+            if table_clusters.binary_search(&uid).is_ok() {
                 kept.push(uid);
             }
         }
@@ -1987,6 +2008,7 @@ mod tests {
                 let kept = curve_partitions(
                     &decoded,
                     &zones,
+                    &decoded.cluster_ids(),
                     &[ColumnRestriction::default(), ColumnRestriction::default()],
                     false,
                     false,
@@ -2162,8 +2184,9 @@ mod tests {
                 &names,
                 &[],
             );
-            let kept = curve_partitions(&layout, &zones, &restrictions, false, false, None);
-            if kept.len() < layout.cluster_ids().len() {
+            let layout_clusters = layout.cluster_ids();
+            let kept = curve_partitions(&layout, &zones, &layout_clusters, &restrictions, false, false, None);
+            if kept.len() < layout_clusters.len() {
                 saw_pruned = true;
             }
             for row in &rows {
@@ -2222,7 +2245,15 @@ mod tests {
                 &names,
                 &[],
             );
-            let kept = curve_partitions(&layout, &shrunk_zones, &restrictions, false, false, None);
+            let kept = curve_partitions(
+                &layout,
+                &shrunk_zones,
+                &layout.cluster_ids(),
+                &restrictions,
+                false,
+                false,
+                None,
+            );
             let home = layout.route(&row.1).unwrap();
             if !kept.contains(&home) {
                 detected_mutation_loss = true;
@@ -2230,5 +2261,100 @@ mod tests {
             }
         }
         assert!(detected_mutation_loss, "shrinking a zone by 1 bit must detect a missed row");
+    }
+
+    #[test]
+    fn choose_quarter_share_starts_handles_duplicate_runs_and_skew() {
+        assert_eq!(choose_quarter_share_starts(&[], 4), vec![0]);
+        assert_eq!(choose_quarter_share_starts(&[5], 4), vec![0]);
+        assert_eq!(choose_quarter_share_starts(&[1, 2, 3], 1), vec![0]);
+        assert_eq!(choose_quarter_share_starts(&vec![7u64; 100], 16), vec![0]);
+        assert_eq!(choose_quarter_share_starts(&[10, 10, 20, 30], 4), vec![0, 20, 30]);
+
+        // Duplicate-heavy prefix (120 rows across 30 groups of 4) followed by 140 distinct indices.
+        let mut skewed = Vec::with_capacity(260);
+        for g in 0..30u64 {
+            skewed.extend(std::iter::repeat_n(g * 4, 4));
+        }
+        for i in 0..140u64 {
+            skewed.push(1000 + i * 2);
+        }
+        let starts = choose_quarter_share_starts(&skewed, 130);
+        assert!(starts.windows(2).all(|w| w[0] < w[1]), "starts must be strictly increasing");
+        assert!(starts.len() >= 120, "expected >= 120 starts, got {}", starts.len());
+        let mut bucket_counts = vec![0usize; starts.len()];
+        for &idx in &skewed {
+            let p = starts.partition_point(|&s| s <= idx).saturating_sub(1);
+            bucket_counts[p] += 1;
+        }
+        let max_bucket = bucket_counts.iter().copied().max().unwrap_or(0);
+        assert!(max_bucket <= 6, "max bucket {max_bucket} collapsed");
+
+        // Large single duplicate run followed by distinct tail must not collapse tail.
+        let mut one_run = vec![0u64; 120];
+        one_run.extend(1u64..=140);
+        let starts_tail = choose_quarter_share_starts(&one_run, 65);
+        assert!(
+            starts_tail.len() >= 60,
+            "expected >= 60 starts with single duplicate run, got {}",
+            starts_tail.len()
+        );
+        let mut tail_counts = vec![0usize; starts_tail.len()];
+        for &idx in &one_run {
+            let p = starts_tail.partition_point(|&s| s <= idx).saturating_sub(1);
+            tail_counts[p] += 1;
+        }
+        assert!(
+            tail_counts[1..].iter().copied().max().unwrap_or(0) <= 6,
+            "tail collapsed: {:?}",
+            &tail_counts[1..]
+        );
+    }
+
+    #[test]
+    fn curve_partitions_preserves_dropped_table_clusters_when_unsettled_or_historical() {
+        let mut samples = Vec::new();
+        for i in 0..80i64 {
+            samples.push((0, vec![KeyDatum::Int(i % 4), KeyDatum::Int(i % 5)]));
+        }
+        let (grid, cids, next_id) = build_grid_from_sample(CurveKind::Hilbert, 2, 0, &samples, 6, 1, false).unwrap();
+        let mut layout = CurveLayout::initial(CurveKind::Hilbert, 2);
+        layout.set_root_grid(grid, &cids, next_id);
+        layout.state.settled_at = 500;
+        // Simulate physical clusters 0..=10 where clusters 7..=10 are absent from `layout.nodes`.
+        let physical_clusters: Vec<u32> = {
+            let mut v = cids.clone();
+            v.extend([70, 80, 90]);
+            v.sort_unstable();
+            v.dedup();
+            v
+        };
+        layout.state.unsettled = vec![70, 80];
+        let zones = layout.zones();
+        let r = ColumnRestriction {
+            points: Some(vec![KeyDatum::Int(0)]),
+            ..ColumnRestriction::default()
+        };
+        let restrictions = vec![r, ColumnRestriction::default()];
+
+        // Live scan (`snapshot_ts = None`) includes unsettled physical clusters absent from `layout.nodes`.
+        let kept_live = curve_partitions(&layout, &zones, &physical_clusters, &restrictions, false, false, None);
+        assert!(kept_live.contains(&70) && kept_live.contains(&80));
+        assert!(!kept_live.contains(&90));
+
+        // Settled layout + snapshot older than `settled_at` scans ALL physical clusters including 70, 80, 90.
+        layout.state.unsettled.clear();
+        let kept_rr = curve_partitions(&layout, &zones, &physical_clusters, &restrictions, false, false, Some(400));
+        assert_eq!(kept_rr, physical_clusters);
+
+        // `is_branch` and `is_as_of` likewise include all physical clusters.
+        assert_eq!(
+            curve_partitions(&layout, &zones, &physical_clusters, &restrictions, true, false, None),
+            physical_clusters
+        );
+        assert_eq!(
+            curve_partitions(&layout, &zones, &physical_clusters, &restrictions, false, true, None),
+            physical_clusters
+        );
     }
 }

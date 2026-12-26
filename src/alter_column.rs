@@ -443,10 +443,19 @@ impl EmbeddedDatabase {
         if crate::storage::partition_catalog::can_see_any(&self.storage) {
             if let Some(pt) = crate::storage::partition_catalog::partitioned_table(&self.storage, &table)? {
                 if let Some(spec) = &pt.community_spec {
-                    if spec.column.eq_ignore_ascii_case(&column.name) {
+                    let is_key = spec.column.eq_ignore_ascii_case(&column.name);
+                    let is_self_edge = spec.edges == table
+                        && (spec.from.eq_ignore_ascii_case(&column.name)
+                            || spec.to.eq_ignore_ascii_case(&column.name)
+                            || spec
+                                .weight
+                                .as_deref()
+                                .is_some_and(|w| w.eq_ignore_ascii_case(&column.name)));
+                    if is_key || is_self_edge {
+                        let role = if is_key { "partition key" } else { "edge" };
                         return Err(unsupported(
                             format_args!(
-                                "{clause} of COMMUNITY partition key column \"{}\" of relation \"{table}\"",
+                                "{clause} of COMMUNITY {role} column \"{}\" of relation \"{table}\"",
                                 column.name
                             ),
                             "",

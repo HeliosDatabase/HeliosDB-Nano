@@ -2942,6 +2942,12 @@ fn lifecycle_ops_and_refusals_of_curves() {
         state(&db, &format!("ALTER TABLE lc DETACH PARTITION \"{only_child}\"")),
         "42809"
     );
+    assert_eq!(state(&db, &format!("DROP TABLE \"{only_child}\"")), "42809");
+    assert_eq!(
+        state(&db, &format!("DROP TABLE IF EXISTS \"{only_child}\" CASCADE")),
+        "42809"
+    );
+    assert_eq!(one(&db, "SELECT count(*) FROM lc"), "1");
     run(&db, "BEGIN");
     assert_eq!(state(&db, "ALTER TABLE lc REBALANCE PARTITIONS"), "25001");
     run(&db, "ROLLBACK");
@@ -3229,4 +3235,177 @@ fn lifecycle_ops_and_refusals_of_curves() {
         run(&db, "INSERT INTO fk_id_child VALUES (1, 5)");
         assert_eq!(state(&db, "INSERT INTO fk_id_child VALUES (2, 999)"), "23503");
     }
+}
+
+#[test]
+fn repeatable_read_and_interrupted_rebalance_preserve_dropped_clusters() {
+    for kind in ["HILBERT", "ZORDER"] {
+        let db = EmbeddedDatabase::new_in_memory().unwrap();
+        run(
+            &db,
+            &format!(
+                "CREATE TABLE rr_curve (id INT PRIMARY KEY, a INT, b INT) \
+                 PARTITION BY {kind} (a, b) WITH (auto_split_rows = 4)"
+            ),
+        );
+        // 8 chunks of 10 rows followed by 80 identical-key rows so incremental splits create
+        // many clusters that REBALANCE subsequently consolidates out of CurveLayout.nodes.
+        for chunk in 0..8_i32 {
+            let batch: Vec<String> = (0..10_i32)
+                .map(|j| {
+                    let i = chunk * 10 + j;
+                    format!("({i}, {}, {})", i % 5, (i * 3) % 7)
+                })
+                .collect();
+            run(&db, &format!("INSERT INTO rr_curve VALUES {}", batch.join(", ")));
+        }
+        let batch_dup: Vec<String> = (80..160_i32).map(|i| format!("({i}, 999, 999)")).collect();
+        run(&db, &format!("INSERT INTO rr_curve VALUES {}", batch_dup.join(", ")));
+
+        let rr = db.create_session("rr", IsolationLevel::RepeatableRead).unwrap();
+        db.begin_transaction_for_session(rr).unwrap();
+        assert_eq!(
+            rows_in(&db, rr, "SELECT count(*) FROM rr_curve WHERE id >= 0"),
+            ["160"],
+            "{kind}: initial RR count"
+        );
+
+        run(&db, "ALTER TABLE rr_curve REBALANCE PARTITIONS");
+
+        assert_eq!(
+            rows_in(&db, rr, "SELECT count(*) FROM rr_curve"),
+            ["160"],
+            "{kind}: RR full count after REBALANCE"
+        );
+        assert_eq!(
+            rows_in(&db, rr, "SELECT count(*) FROM rr_curve WHERE id >= 0"),
+            ["160"],
+            "{kind}: RR WHERE count after REBALANCE"
+        );
+        assert_eq!(
+            rows_in(&db, rr, "SELECT id FROM rr_curve WHERE id = 1"),
+            ["1"],
+            "{kind}: RR point lookup after REBALANCE"
+        );
+        db.commit_transaction_for_session(rr).unwrap();
+        db.destroy_session(rr).unwrap();
+    }
+
+    // Interrupted REBALANCE (57014) leaving `unsettled` with physical clusters absent from
+    // CurveLayout.nodes must still return/update every live row on main.
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    run(
+        &db,
+        "CREATE TABLE cancel_dropped (id INT PRIMARY KEY, a INT, b INT) \
+         PARTITION BY HILBERT (a, b) WITH (auto_split_rows = 4)",
+    );
+    for chunk in 0..8_i32 {
+        let batch: Vec<String> = (0..10_i32)
+            .map(|j| {
+                let i = chunk * 10 + j;
+                format!("({i}, {}, {})", i % 5, (i * 3) % 7)
+            })
+            .collect();
+        run(&db, &format!("INSERT INTO cancel_dropped VALUES {}", batch.join(", ")));
+    }
+    let batch_dup: Vec<String> = (80..160_i32).map(|i| format!("({i}, 999, 999)")).collect();
+    run(&db, &format!("INSERT INTO cancel_dropped VALUES {}", batch_dup.join(", ")));
+
+    let cancel_sid = db.create_session("canceller_dropped", IsolationLevel::ReadCommitted).unwrap();
+    let pid = db.session_backend_pid(cancel_sid).unwrap();
+    let cancel_err = {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Duration;
+        let _lock = CURVE_FAILPOINT_GUARD.lock().unwrap();
+        let _reset = CurveFailpointReset;
+        let entered = Arc::new(AtomicBool::new(false));
+        let cancel_sent = Arc::new(AtomicBool::new(false));
+        let entered_c = Arc::clone(&entered);
+        let cancel_sent_c = Arc::clone(&cancel_sent);
+        set_test_failpoint(Some(Arc::new(move |stage| {
+            if stage == "move_before_lock" {
+                entered_c.store(true, Ordering::Release);
+                for _ in 0..400 {
+                    if cancel_sent_c.load(Ordering::Acquire) {
+                        break;
+                    }
+                    std::thread::sleep(Duration::from_millis(5));
+                }
+            }
+            Ok(())
+        })));
+        std::thread::scope(|scope| {
+            let h = std::thread::Builder::new()
+                .stack_size(16 * 1024 * 1024)
+                .spawn_scoped(scope, || {
+                    db.execute_for_session(cancel_sid, "ALTER TABLE cancel_dropped REBALANCE PARTITIONS")
+                })
+                .unwrap();
+            for _ in 0..400 {
+                if entered.load(Ordering::Acquire) {
+                    break;
+                }
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            assert!(entered.load(Ordering::Acquire), "move_before_lock failpoint not hit");
+            db.query(&format!("SELECT pg_cancel_backend({pid})"), &[]).unwrap();
+            cancel_sent.store(true, Ordering::Release);
+            h.join().unwrap()
+        })
+        .unwrap_err()
+    };
+    assert_eq!(sqlstate_for_error(&cancel_err), "57014");
+    db.destroy_session(cancel_sid).unwrap();
+
+    assert_eq!(one(&db, "SELECT count(*) FROM cancel_dropped"), "160");
+    assert_eq!(one(&db, "SELECT count(*) FROM cancel_dropped WHERE id >= 0"), "160");
+    assert_eq!(
+        db.execute("UPDATE cancel_dropped SET b = 888 WHERE id = 1").unwrap(),
+        1
+    );
+    assert_eq!(one(&db, "SELECT b FROM cancel_dropped WHERE id = 1"), "888");
+}
+
+#[test]
+fn rebalance_skewed_duplicates_preserves_balanced_clusters() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    run(
+        &db,
+        "CREATE TABLE q_skew (id INT PRIMARY KEY, a INT, b INT) \
+         PARTITION BY HILBERT (a, b) WITH (auto_split_rows = 4)",
+    );
+    let dup_batch: Vec<String> = (0..120_i32)
+        .map(|i| format!("({i}, {}, {})", i % 10, (i * 7) % 30))
+        .collect();
+    run(&db, &format!("INSERT INTO q_skew VALUES {}", dup_batch.join(", ")));
+    let distinct_batch: Vec<String> = (120..260_i32)
+        .map(|i| format!("({i}, {}, {})", 500 + i, 1000 - i))
+        .collect();
+    run(&db, &format!("INSERT INTO q_skew VALUES {}", distinct_batch.join(", ")));
+
+    run(&db, "ALTER TABLE q_skew REBALANCE PARTITIONS");
+
+    assert_eq!(one(&db, "SELECT count(*) FROM q_skew"), "260");
+    assert_eq!(one(&db, "SELECT count(*) FROM q_skew WHERE id >= 0"), "260");
+    let non_empty_parts: i64 = one(
+        &db,
+        "SELECT count(*) FROM hdb_curve_partitions WHERE parent_table LIKE '%q_skew' AND live_rows > 0",
+    )
+    .parse()
+    .unwrap();
+    let max_live: i64 = one(
+        &db,
+        "SELECT max(live_rows) FROM hdb_curve_partitions WHERE parent_table LIKE '%q_skew'",
+    )
+    .parse()
+    .unwrap();
+    assert!(
+        non_empty_parts >= 40,
+        "expected >= 40 non-empty partitions after REBALANCE, got {non_empty_parts}"
+    );
+    assert!(
+        max_live <= 8,
+        "expected max live_rows <= 2 * auto_split_rows (8), got {max_live}"
+    );
 }

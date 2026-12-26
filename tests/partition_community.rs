@@ -827,15 +827,25 @@ fn readers_and_writers_during_rebalance() {
             .unwrap();
     }
 
-    let in_rebalance = Arc::new(AtomicBool::new(false));
-    let in_reb_fp = Arc::clone(&in_rebalance);
-    // Pause inside phase4_writing/settle_batch so concurrent writers/readers and 55006 overlap cleanly.
+    let entered_p4 = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let release_p4 = Arc::new((std::sync::Mutex::new(false), std::sync::Condvar::new()));
+    let entered_fp = Arc::clone(&entered_p4);
+    let release_fp = Arc::clone(&release_p4);
+    // Pause inside phase4_writing/settle_batch so concurrent writers/readers and 55006 overlap deterministically.
     set_test_failpoint(Some(Arc::new(move |stage| {
         if stage == "phase4_writing" {
-            in_reb_fp.store(true, Ordering::Release);
-            std::thread::sleep(Duration::from_millis(20));
+            {
+                let (lock, cv) = &*entered_fp;
+                let mut g = lock.lock().unwrap();
+                *g = true;
+                cv.notify_all();
+            }
+            let (lock, cv) = &*release_fp;
+            let mut g = lock.lock().unwrap();
+            while !*g {
+                g = cv.wait(g).unwrap();
+            }
         } else if stage == "settle_batch" {
-            in_reb_fp.store(true, Ordering::Release);
             std::thread::sleep(Duration::from_millis(8));
         }
         Ok(())
@@ -845,6 +855,16 @@ fn readers_and_writers_during_rebalance() {
     let acknowledged = Arc::new(AtomicUsize::new(64));
 
     std::thread::scope(|scope| {
+        struct ReleaseGuard(Arc<(std::sync::Mutex<bool>, std::sync::Condvar)>);
+        impl Drop for ReleaseGuard {
+            fn drop(&mut self) {
+                let (lock, cv) = &*self.0;
+                let mut g = lock.lock().unwrap();
+                *g = true;
+                cv.notify_all();
+            }
+        }
+
         let _stop_guard = StopGuard(Arc::clone(&stop));
         let mut handles = Vec::new();
         for wid in 0..2_usize {
@@ -887,6 +907,7 @@ fn readers_and_writers_during_rebalance() {
             .unwrap();
 
         // Launch primary REBALANCE.
+        let _release_guard = ReleaseGuard(Arc::clone(&release_p4));
         let db_reb = Arc::clone(&db);
         let reb_h = std::thread::Builder::new()
             .stack_size(16 * 1024 * 1024)
@@ -897,19 +918,22 @@ fn readers_and_writers_during_rebalance() {
             })
             .unwrap();
 
-        // Wait until primary REBALANCE is active inside begin_command before probing 55006.
-        for _ in 0..400 {
-            if in_rebalance.load(Ordering::Acquire) {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(2));
-        }
-        if in_rebalance.load(Ordering::Acquire) {
-            if let Err(e) = db.execute("ALTER TABLE items REBALANCE PARTITIONS USING LEIDEN") {
-                assert_eq!(sqlstate(&e), "55006");
+        // Wait deterministically until primary REBALANCE is active inside begin_command.
+        {
+            let (lock, cv) = &*entered_p4;
+            let mut g = lock.lock().unwrap();
+            while !*g {
+                let (ng, res) = cv.wait_timeout(g, Duration::from_secs(10)).unwrap();
+                g = ng;
+                assert!(!res.timed_out(), "REBALANCE never reached phase4_writing");
             }
         }
+        let err = db
+            .execute("ALTER TABLE items REBALANCE PARTITIONS USING LEIDEN")
+            .expect_err("concurrent REBALANCE must fail with 55006");
+        assert_eq!(sqlstate(&err), "55006");
 
+        drop(_release_guard);
         reb_h.join().unwrap();
         stop.store(true, Ordering::Release);
         for h in handles {
@@ -1504,4 +1528,156 @@ fn as_of_query_reads_historical_community_rows_across_rebalance() {
     db.execute("DROP TABLE nodes").unwrap();
     assert!(!db.storage.has_partitions());
     assert_eq!(community_drop_orphans(&db.storage).unwrap(), 0);
+}
+
+#[test]
+fn any_text_array_prunes_integer_numeric_and_boolean_keys() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    seed_planted_graph(&db, 8, 8);
+    db.execute(
+        "CREATE TABLE nodes (id INT PRIMARY KEY, eid INT NOT NULL) \
+         PARTITION BY COMMUNITY (eid USING edges PARTITIONS 8)",
+    )
+    .unwrap();
+    let rows: Vec<String> = (0..64_i64).map(|i| format!("({i}, {i})")).collect();
+    db.execute(&format!("INSERT INTO nodes VALUES {}", rows.join(", ")))
+        .unwrap();
+    db.execute("ALTER TABLE nodes REBALANCE PARTITIONS USING LEIDEN")
+        .unwrap();
+
+    // PG text-encoded array parameter (`OID 25`, `Value::String("{1,2}")`) must prune like `ARRAY[1,2]`.
+    reset_last_pruning();
+    assert_eq!(
+        ints(&db, "SELECT id FROM nodes WHERE eid = ANY(ARRAY[1, 2]) ORDER BY id"),
+        vec![1, 2]
+    );
+    let (arr_total, arr_kept) = last_pruning().expect("ARRAY pruning recorded");
+    assert_eq!(arr_total, 8);
+    assert_eq!(arr_kept, 1, "clique members 1,2 should prune to 1 partition");
+
+    reset_last_pruning();
+    let got_param = db
+        .query_params(
+            "SELECT id FROM nodes WHERE eid = ANY($1) ORDER BY id",
+            &[Value::String("{1,2}".to_string())],
+        )
+        .unwrap();
+    assert_eq!(
+        got_param.iter().map(|r| int(&r.values[0])).collect::<Vec<_>>(),
+        vec![1, 2]
+    );
+    assert_eq!(last_pruning(), Some((8, 1)));
+
+    reset_last_pruning();
+    assert_eq!(
+        ints(&db, "SELECT id FROM nodes WHERE eid = ANY('{1,2}'::int[]) ORDER BY id"),
+        vec![1, 2]
+    );
+    assert_eq!(last_pruning(), Some((8, 1)));
+
+    // Empty / NULL-only arrays prune to 0 partitions and return 0 rows.
+    reset_last_pruning();
+    assert!(
+        db.query_params(
+            "SELECT id FROM nodes WHERE eid = ANY($1)",
+            &[Value::String("{}".to_string())],
+        )
+        .unwrap()
+        .is_empty()
+    );
+    assert_eq!(last_pruning(), Some((8, 0)));
+
+    // Unparseable element must fall back safely without dropping valid matching rows.
+    reset_last_pruning();
+    let got_mixed = db
+        .query_params(
+            "SELECT id FROM nodes WHERE eid = ANY($1) ORDER BY id",
+            &[Value::String("{1,not_an_int}".to_string())],
+        )
+        .unwrap();
+    assert_eq!(
+        got_mixed.iter().map(|r| int(&r.values[0])).collect::<Vec<_>>(),
+        vec![1]
+    );
+    assert_eq!(last_pruning(), Some((8, 8)));
+
+    // NUMERIC and BOOLEAN range/list keys also prune with PG text-encoded arrays.
+    db.execute("CREATE TABLE num_p (k NUMERIC NOT NULL) PARTITION BY RANGE (k)")
+        .unwrap();
+    db.execute("CREATE TABLE num_p_lo PARTITION OF num_p FOR VALUES FROM (0) TO (10)")
+        .unwrap();
+    db.execute("CREATE TABLE num_p_hi PARTITION OF num_p FOR VALUES FROM (10) TO (20)")
+        .unwrap();
+    db.execute("INSERT INTO num_p VALUES (2.5), (15.5)").unwrap();
+    reset_last_pruning();
+    assert_eq!(
+        db.query_params(
+            "SELECT k FROM num_p WHERE k = ANY($1)",
+            &[Value::String("{2.5}".to_string())],
+        )
+        .unwrap()
+        .len(),
+        1
+    );
+    assert_eq!(last_pruning(), Some((2, 1)));
+
+    db.execute("CREATE TABLE bool_p (flag BOOLEAN NOT NULL) PARTITION BY LIST (flag)")
+        .unwrap();
+    db.execute("CREATE TABLE bool_p_t PARTITION OF bool_p FOR VALUES IN (true)")
+        .unwrap();
+    db.execute("CREATE TABLE bool_p_f PARTITION OF bool_p FOR VALUES IN (false)")
+        .unwrap();
+    db.execute("INSERT INTO bool_p VALUES (true), (false)").unwrap();
+    reset_last_pruning();
+    assert_eq!(
+        db.query_params(
+            "SELECT flag FROM bool_p WHERE flag = ANY($1)",
+            &[Value::String("{t}".to_string())],
+        )
+        .unwrap()
+        .len(),
+        1
+    );
+    assert_eq!(last_pruning(), Some((2, 1)));
+}
+
+#[test]
+fn self_edged_community_guards_edge_columns_and_allows_payload() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    db.execute(
+        "CREATE TABLE self_g (id INT PRIMARY KEY, from_node INT, to_node INT, weight FLOAT8, payload INT) \
+         PARTITION BY COMMUNITY (id USING self_g PARTITIONS 4)",
+    )
+    .unwrap();
+    db.execute("INSERT INTO self_g VALUES (1, 1, 2, 1.0, 10), (2, 2, 3, 1.0, 20), (3, 3, 1, 1.0, 30)")
+        .unwrap();
+
+    for ddl in [
+        "ALTER TABLE self_g DROP COLUMN id",
+        "ALTER TABLE self_g RENAME COLUMN id TO id2",
+        "ALTER TABLE self_g ALTER COLUMN id TYPE BIGINT",
+        "ALTER TABLE self_g DROP COLUMN from_node",
+        "ALTER TABLE self_g RENAME COLUMN from_node TO f2",
+        "ALTER TABLE self_g ALTER COLUMN from_node TYPE BIGINT",
+        "ALTER TABLE self_g DROP COLUMN to_node",
+        "ALTER TABLE self_g RENAME COLUMN to_node TO t2",
+        "ALTER TABLE self_g ALTER COLUMN to_node TYPE BIGINT",
+        "ALTER TABLE self_g DROP COLUMN weight",
+        "ALTER TABLE self_g RENAME COLUMN weight TO w2",
+        "ALTER TABLE self_g ALTER COLUMN weight TYPE TEXT",
+    ] {
+        let err = db.execute(ddl).expect_err(ddl);
+        assert_eq!(sqlstate(&err), "0A000", "{ddl}: {err}");
+    }
+
+    // Non-edge payload columns remain freely alterable and droppable.
+    db.execute("ALTER TABLE self_g ALTER COLUMN payload TYPE BIGINT")
+        .unwrap();
+    db.execute("ALTER TABLE self_g RENAME COLUMN payload TO note_num")
+        .unwrap();
+    db.execute("ALTER TABLE self_g DROP COLUMN note_num").unwrap();
+
+    db.execute("ALTER TABLE self_g REBALANCE PARTITIONS USING LEIDEN")
+        .unwrap();
+    assert_eq!(ints(&db, "SELECT count(*) FROM self_g"), vec![3]);
 }

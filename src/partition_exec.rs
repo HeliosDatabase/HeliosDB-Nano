@@ -4012,9 +4012,11 @@ impl EmbeddedDatabase {
                 loop {
                     let keep_vec = match table.curve_layout.as_deref() {
                         Some(cached) => {
+                            let table_clusters = table.cluster_ids();
                             let kept_ids = crate::storage::partition_curve::curve_partitions(
                                 &cached.layout,
                                 cached.zones(),
+                                &table_clusters,
                                 &restrictions,
                                 false,
                                 false,
@@ -6063,6 +6065,15 @@ impl EmbeddedDatabase {
         key.extend(table.placed_by().unwrap_or_default().iter().cloned());
         // What the partitions to come will be partitioned by.
         key.extend(table.vector_subpartition.as_ref().map(|spec| spec.column.clone()));
+        if let Some(spec) = &table.community_spec {
+            if spec.edges == table.name {
+                key.push(spec.from.clone());
+                key.push(spec.to.clone());
+                if let Some(w) = &spec.weight {
+                    key.push(w.clone());
+                }
+            }
+        }
         if key.iter().any(|k| k.eq_ignore_ascii_case(column)) {
             return Ok(Some(table.name.clone()));
         }

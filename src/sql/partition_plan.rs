@@ -691,9 +691,11 @@ fn partitions_now(
                                     &names,
                                     params,
                                 );
+                                let table_clusters = level.cluster_ids();
                                 let kept_ids = crate::storage::partition_curve::curve_partitions(
                                     &cached.layout,
                                     cached.zones(),
+                                    &table_clusters,
                                     &restrictions,
                                     false,
                                     false,
