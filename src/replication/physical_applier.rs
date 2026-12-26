@@ -2223,6 +2223,7 @@ impl PhysicalApplier {
         self.engine.invalidate_schema_cache(table);
         self.engine.invalidate_table_constraints_cache(table);
         self.engine.row_cache().invalidate_table(table);
+        self.engine.row_locks().invalidate_table(table);
         self.invalidate_statistics(table);
     }
 

@@ -1577,15 +1577,28 @@ pub struct StorageConfig {
     /// mutation materializes the real `v:`. Only meaningful with
     /// `time_travel_enabled = true` (no version chain is written otherwise).
     ///
-    /// Default: false. Enabling it is a ONE-WAY, release-noted decision: a row
+    /// Default: true on fresh stores (disabled on legacy pre-Phase-0 stores
+    /// lacking the `w3_2_elide_used` sentinel unless `elide_latest_version_on_existing`
+    /// is set). Enabling it is a ONE-WAY, release-noted decision: a row
     /// written elided cannot be read by a binary that predates W3.2 (its `AS OF`
     /// at the insert timestamp of a never-mutated elided row mis-resolves — see
     /// `W3_2_DESIGN.md` §4). The downgrade escape hatch is dump/restore, which
     /// re-serializes through logical row values and is format-agnostic. The flag
     /// is per-row and durable, so toggling this off leaves already-elided rows
     /// elided (no migration) and stops eliding new inserts.
-    #[serde(default)]
+    #[serde(default = "default_true")]
     pub elide_latest_version: bool,
+    /// Opt-in to enable `elide_latest_version` when opening an existing store
+    /// that does not yet carry the `w3_2_elide_used` sentinel.
+    ///
+    /// Default: false (preserves existing pre-Phase-0 stores unchanged).
+    #[serde(default)]
+    pub elide_latest_version_on_existing: bool,
+    /// Opt-in to write rows using slotted `RowFormatV2` (dual-read is always active).
+    ///
+    /// Default: false (staged behind opt-in flag while storage upgrade path is finalized).
+    #[serde(default)]
+    pub row_format_v2: bool,
     /// Query timeout in milliseconds (None for unlimited)
     ///
     /// If set, queries that exceed this duration will be automatically
@@ -2199,8 +2212,10 @@ impl Default for StorageConfig {
             wal_sync_mode: WalSyncModeConfig::Sync, // Safest default for single-user workloads
             cache_size: 512 * 1024 * 1024,          // 512 MB
             compression: CompressionType::Zstd,
-            time_travel_enabled: true,   // Enable by default for zero-config transparency
-            elide_latest_version: false, // W3.2: single-copy latest version OFF by default (one-way door)
+            time_travel_enabled: true,              // Enable by default for zero-config transparency
+            elide_latest_version: true,             // W3.2 / N-L17: single-copy latest version ON by default for fresh stores
+            elide_latest_version_on_existing: false, // Preserve existing pre-Phase-0 stores unless opted in
+            row_format_v2: false,                   // N-L17 Phase 1: dual-read active, writes opt-in
             query_timeout_ms: None,      // Unlimited by default
             statement_timeout_ms: None,  // Unlimited by default
             transaction_isolation: TransactionIsolation::ReadCommitted, // PostgreSQL default

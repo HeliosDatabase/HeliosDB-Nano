@@ -19,7 +19,7 @@ use parking_lot::{Condvar, Mutex};
 use rocksdb::{WriteBatch, WriteOptions, DB};
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -57,6 +57,7 @@ const DIRTY_WATERMARK_BYTES: u64 = 131_072; // 128 KiB
 const HEARTBEAT_US: u64 = 200;
 const DURABLE_HEARTBEAT_US: u64 = 10_000;
 const EARLY_FLUSH_WAITERS: u64 = 8;
+const NUM_READ_PINS: usize = 64;
 
 const LGWR_PARKED: u8 = 0;
 const LGWR_AWAKE: u8 = 1;
@@ -192,6 +193,8 @@ struct AlignedRedoRing {
     lgwr: CacheAlignedState,
     space_mu: Mutex<()>,
     space_cv: Condvar,
+    space_waiters: AtomicUsize,
+    read_pins: [CacheAlignedU64; NUM_READ_PINS],
     doorbell_mu: Mutex<()>,
     doorbell_cv: Condvar,
     durable_mu: Mutex<(u64, u64)>,
@@ -238,6 +241,8 @@ impl AlignedRedoRing {
             lgwr: CacheAlignedState::new(),
             space_mu: Mutex::new(()),
             space_cv: Condvar::new(),
+            space_waiters: AtomicUsize::new(0),
+            read_pins: std::array::from_fn(|_| CacheAlignedU64::new(0)),
             doorbell_mu: Mutex::new(()),
             doorbell_cv: Condvar::new(),
             durable_mu: Mutex::new((initial_seq, initial_next_block)),
@@ -295,23 +300,45 @@ impl AlignedRedoRing {
         ((slot_seq / SLOT_BYTES as u64) as usize) & (self.num_slots - 1)
     }
 
+    #[inline]
+    fn has_space_for(&self, end_seq: u64) -> bool {
+        let cap = self.buf.len() as u64;
+        if end_seq.saturating_sub(self.flushed_lsn.val.load(Ordering::Acquire)) > cap {
+            return false;
+        }
+        for pin in &self.read_pins {
+            let p = pin.val.load(Ordering::Acquire);
+            if p != 0 && end_seq.saturating_sub(p) > cap {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Wait until `[start_seq, end_seq)` has free space in the ring.
     fn wait_for_space(&self, end_seq: u64) -> Result<()> {
-        let cap = self.buf.len() as u64;
-        if end_seq.saturating_sub(self.flushed_lsn.val.load(Ordering::Acquire)) <= cap {
+        if self.has_space_for(end_seq) {
             return Ok(());
         }
+        struct SpaceWaiterGuard<'a>(&'a AtomicUsize);
+        impl Drop for SpaceWaiterGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.space_waiters.fetch_add(1, Ordering::SeqCst);
+        let _waiter_guard = SpaceWaiterGuard(&self.space_waiters);
         self.wake_lgwr();
         loop {
             self.check_error()?;
             if self.lgwr.stop.load(Ordering::Acquire) {
                 return Err(Error::storage("nano-lgwr stopped while staging redo record"));
             }
-            if end_seq.saturating_sub(self.flushed_lsn.val.load(Ordering::Acquire)) <= cap {
+            if self.has_space_for(end_seq) {
                 return Ok(());
             }
             let mut g = self.space_mu.lock();
-            if end_seq.saturating_sub(self.flushed_lsn.val.load(Ordering::Acquire)) <= cap {
+            if self.has_space_for(end_seq) {
                 return Ok(());
             }
             self.wake_lgwr();
@@ -339,6 +366,19 @@ impl AlignedRedoRing {
     }
 
     fn stage_bytes(&self, payload: &[u8]) -> Result<u64> {
+        let (end_seq, _) = self.stage_bytes_inner(payload, false)?;
+        Ok(end_seq)
+    }
+
+    fn stage_bytes_pinned(&self, payload: &[u8]) -> Result<(u64, Option<(usize, u64, u64, usize)>)> {
+        self.stage_bytes_inner(payload, true)
+    }
+
+    fn stage_bytes_inner(
+        &self,
+        payload: &[u8],
+        pin_for_read: bool,
+    ) -> Result<(u64, Option<(usize, u64, u64, usize)>)> {
         self.check_error()?;
         let payload_len = payload.len();
         let total_raw = REC_HDR_BYTES.saturating_add(payload_len);
@@ -349,6 +389,20 @@ impl AlignedRedoRing {
         let end_seq = start_seq + padded_len as u64;
 
         self.wait_for_space(end_seq)?;
+
+        let mut pin_slot = None;
+        if pin_for_read {
+            for (idx, slot) in self.read_pins.iter().enumerate() {
+                if slot
+                    .val
+                    .compare_exchange(0, start_seq, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    pin_slot = Some(idx);
+                    break;
+                }
+            }
+        }
 
         let mut hdr = [0u8; REC_HDR_BYTES];
         if let Some(s) = hdr.get_mut(0..4) {
@@ -389,7 +443,7 @@ impl AlignedRedoRing {
         if end_seq.saturating_sub(self.flushed_lsn.val.load(Ordering::Relaxed)) >= DIRTY_WATERMARK_BYTES {
             self.force_wake_lgwr();
         }
-        Ok(end_seq)
+        Ok((end_seq, pin_slot.map(|idx| (idx, start_seq, end_seq, payload_len))))
     }
 
     fn stage_point_op(&self, is_put: bool, key: &[u8], value: Option<&[u8]>) -> Result<u64> {
@@ -1172,6 +1226,49 @@ impl LgwrTailState {
     }
 }
 
+/// RAII pin protecting a staged record in `AlignedRedoRing` until the memtable
+/// write completes, enabling zero-copy normal execution and CRC-verified
+/// ring readback only on `ErrorKind::Incomplete` write stalls.
+pub struct RedoRingReadPin<'a> {
+    ring: &'a AlignedRedoRing,
+    slot_idx: usize,
+    start_seq: u64,
+    end_seq: u64,
+    payload_len: usize,
+}
+
+impl RedoRingReadPin<'_> {
+    /// Read and CRC-verify the staged payload directly from the pinned ring slot.
+    pub fn read_payload_verified(&self) -> Option<Vec<u8>> {
+        let mut raw = vec![0u8; REC_HDR_BYTES.checked_add(self.payload_len)?];
+        self.ring.copy_ready_range(self.start_seq, &mut raw);
+        let magic = u32::from_le_bytes(raw.get(0..4)?.try_into().ok()?);
+        let len = u32::from_le_bytes(raw.get(4..8)?.try_into().ok()?) as usize;
+        let end_seq = u64::from_le_bytes(raw.get(8..16)?.try_into().ok()?);
+        let stored_crc = u32::from_le_bytes(raw.get(16..20)?.try_into().ok()?);
+        if magic != REC_MAGIC || len != self.payload_len || end_seq != self.end_seq {
+            return None;
+        }
+        let payload = raw.split_off(REC_HDR_BYTES);
+        if crc32fast::hash(&payload) != stored_crc {
+            return None;
+        }
+        Some(payload)
+    }
+}
+
+impl Drop for RedoRingReadPin<'_> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.ring.read_pins.get(self.slot_idx) {
+            slot.val.store(0, Ordering::Release);
+        }
+        if self.ring.space_waiters.load(Ordering::SeqCst) > 0 {
+            let _g = self.ring.space_mu.lock();
+            self.ring.space_cv.notify_all();
+        }
+    }
+}
+
 /// Dedicated Option 2 `DirectRedoLgwr` durability engine.
 pub struct DirectRedoLgwr {
     redo_dir: PathBuf,
@@ -1486,6 +1583,29 @@ impl DirectRedoLgwr {
         self.maybe_trigger_async_checkpoint();
         self.ensure_checkpoint_headroom()?;
         self.ring.stage_bytes(raw_batch)
+    }
+
+    /// Stage a RocksDB `WriteBatch` into the lock-free redo ring and acquire a
+    /// temporary read pin so the caller can skip copying `batch.data()` into
+    /// scratch unless RocksDB returns `Incomplete`.
+    pub fn stage_batch_pinned(&self, raw_batch: &[u8]) -> Result<(u64, Option<RedoRingReadPin<'_>>)> {
+        if raw_batch.is_empty() {
+            return Ok((self.durable_lsn(), None));
+        }
+        if !self.fits_in_ring(raw_batch.len()) {
+            return Ok((self.stage_oversized_batch(raw_batch)?, None));
+        }
+        self.maybe_trigger_async_checkpoint();
+        self.ensure_checkpoint_headroom()?;
+        let (end_seq, pin_meta) = self.ring.stage_bytes_pinned(raw_batch)?;
+        let pin = pin_meta.map(|(slot_idx, start_seq, end_seq, payload_len)| RedoRingReadPin {
+            ring: &self.ring,
+            slot_idx,
+            start_seq,
+            end_seq,
+            payload_len,
+        });
+        Ok((end_seq, pin))
     }
 
     /// Stage a single CF0 Put/Delete into the lock-free redo ring without

@@ -135,7 +135,7 @@ impl VectorRowPlan {
                     .context
                     .snapshots
                     .logical_current_row_for_history(table, row, plain, pending)?;
-                let mut tuple: Tuple = bincode::deserialize(logical.as_ref())
+                let mut tuple: Tuple = super::row_format_v2::decode_row_auto(logical.as_ref())
                     .map_err(|error| Error::storage(format!("vector row image: {error}")))?;
                 while tuple.values.len() < schema.columns.len() {
                     let column = schema

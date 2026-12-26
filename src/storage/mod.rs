@@ -93,6 +93,8 @@ pub(crate) mod store_view;
 // the dataset key through the same codec.
 pub mod tde;
 pub mod time_travel;
+pub mod memory_budget;
+pub mod row_format_v2;
 // Spec R5.1: the per-table writer lock.
 pub(crate) mod table_locks;
 // Spec R5.5: what a row version written before a table's layout changed needs to be

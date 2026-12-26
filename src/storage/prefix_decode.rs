@@ -185,6 +185,9 @@ pub(crate) fn decode_tuple_prefix(
     total_cols: usize,
     missing: Option<&MissingValues>,
 ) -> bincode::Result<Tuple> {
+    if super::row_format_v2::is_v2_row(bytes) {
+        return super::row_format_v2::decode_v2_prefix(bytes, prefix_len, total_cols, missing);
+    }
     let values = row_blob_opts().deserialize_seed(
         PrefixValues {
             prefix_len,
@@ -210,6 +213,9 @@ pub(crate) fn decode_tuple_columns(
     total_cols: usize,
     missing: Option<&MissingValues>,
 ) -> bincode::Result<Tuple> {
+    if super::row_format_v2::is_v2_row(bytes) {
+        return super::row_format_v2::decode_v2_columns(bytes, columns, total_cols, missing);
+    }
     if let Some(tuple) = try_decode_tuple_columns_fast(bytes, columns, total_cols, missing) {
         return Ok(tuple);
     }
@@ -238,6 +244,11 @@ pub(crate) fn decode_tuple_column_values(
     total_cols: usize,
     missing: Option<&MissingValues>,
 ) -> bincode::Result<Vec<Value>> {
+    if super::row_format_v2::is_v2_row(bytes) {
+        let mut out = Vec::with_capacity(columns.len());
+        super::row_format_v2::decode_v2_column_values_into(bytes, columns, missing, &mut out)?;
+        return Ok(out);
+    }
     if let Some(values) = try_decode_tuple_column_values_fast(bytes, columns, missing) {
         return Ok(values);
     }
@@ -262,6 +273,9 @@ pub(crate) fn decode_tuple_column_values_into(
     missing: Option<&MissingValues>,
     out: &mut Vec<Value>,
 ) -> bincode::Result<()> {
+    if super::row_format_v2::is_v2_row(bytes) {
+        return super::row_format_v2::decode_v2_column_values_into(bytes, columns, missing, out);
+    }
     if try_decode_tuple_column_values_fast_into(bytes, columns, missing, out).is_some() {
         return Ok(());
     }
@@ -288,6 +302,11 @@ pub(crate) fn decode_tuple_numeric_column_values_into(
     missing: Option<&MissingValues>,
     out: &mut Vec<DecodedNumericValue>,
 ) -> Option<()> {
+    if super::row_format_v2::is_v2_row(bytes) {
+        return super::row_format_v2::decode_v2_numeric_column_values_into(
+            bytes, columns, missing, out,
+        );
+    }
     out.clear();
     let mut cur = ByteCursor::new(bytes);
     let stored_cols = cur.read_len()?;
@@ -330,6 +349,9 @@ pub(crate) fn decode_tuple_numeric_column_value(
     column: usize,
     missing: Option<&MissingValues>,
 ) -> Option<DecodedNumericValue> {
+    if super::row_format_v2::is_v2_row(bytes) {
+        return super::row_format_v2::decode_v2_numeric_column_value(bytes, column, missing);
+    }
     let mut cur = ByteCursor::new(bytes);
     let stored_cols = cur.read_len()?;
 
@@ -354,6 +376,9 @@ pub(crate) fn tuple_string_column_eq(
     expected: &str,
     missing: Option<&MissingValues>,
 ) -> Option<bool> {
+    if super::row_format_v2::is_v2_row(bytes) {
+        return super::row_format_v2::v2_string_column_eq(bytes, column, expected, missing);
+    }
     let mut cur = ByteCursor::new(bytes);
     let stored_cols = cur.read_len()?;
 
@@ -394,6 +419,14 @@ pub(crate) fn decode_tuple_text_and_int_columns<'a>(
     int_column: usize,
     missing: Option<&'a MissingValues>,
 ) -> Option<(Option<&'a str>, Option<i64>)> {
+    if super::row_format_v2::is_v2_row(bytes) {
+        return super::row_format_v2::decode_v2_text_and_int_columns(
+            bytes,
+            text_column,
+            int_column,
+            missing,
+        );
+    }
     if text_column == int_column {
         return None;
     }

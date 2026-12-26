@@ -192,6 +192,19 @@ impl<'a> Gate<'a> {
         Self::for_principal(storage, principal).map(Some)
     }
 
+    /// The gate for an explicit `SessionScopedState`, without requiring thread-local
+    /// `SessionScopedStateGuard` installation.
+    pub(crate) fn for_scoped(
+        storage: &'a StorageEngine,
+        state: &crate::session::scoped::SessionScopedState,
+    ) -> Result<Option<Self>> {
+        let principal = super::access::scoped_principal(state, storage);
+        if principal == Principal::Unrestricted {
+            return Ok(None);
+        }
+        Self::for_principal(storage, principal).map(Some)
+    }
+
     /// The gate for a given principal.
     pub(crate) fn for_principal(storage: &'a StorageEngine, principal: Principal) -> Result<Self> {
         let snapshot = catalog::snapshot(storage)?;
@@ -252,7 +265,7 @@ impl<'a> Gate<'a> {
         self.principal.name().unwrap_or("")
     }
 
-    fn is_anonymous(&self) -> bool {
+    pub(crate) fn is_anonymous(&self) -> bool {
         self.principal == Principal::Anonymous
     }
 

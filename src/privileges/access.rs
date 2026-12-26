@@ -19,7 +19,7 @@
 //! a thread-local, so the planner, the executor and the expression evaluator
 //! all read the same answer without a session handle.
 
-use std::sync::atomic::{AtomicBool, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 
 use crate::storage::StorageEngine;
@@ -94,12 +94,20 @@ pub struct SessionAccess {
     overridden: AtomicBool,
     /// Whether the login names a catalog role; see [`Principal::Role`].
     login_kind: AtomicU8,
+    /// Bumped on every change to network/override/login posture so per-session caches invalidate in O(1).
+    epoch: AtomicU64,
 }
 
 impl SessionAccess {
+    #[inline]
+    pub(crate) fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
     /// Mark the session as belonging to a network listener.
     pub fn mark_network(&self) {
         self.network.store(true, Ordering::Release);
+        self.epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     /// True for a session a network listener created.
@@ -112,6 +120,7 @@ impl SessionAccess {
     pub fn reset_login(&self) {
         self.login_kind.store(LOGIN_UNCLASSIFIED, Ordering::Release);
         self.clear_overrides();
+        self.epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     /// The `SET ROLE` target, if any.
@@ -138,6 +147,7 @@ impl SessionAccess {
     pub(crate) fn set_role(&self, role: Option<&str>) {
         *self.role.write() = role.map(Arc::<str>::from);
         self.refresh_overridden();
+        self.epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     pub(crate) fn set_authorization(&self, role: Option<&str>) {
@@ -145,6 +155,7 @@ impl SessionAccess {
         // PostgreSQL: changing the session authorization resets the role.
         *self.role.write() = None;
         self.refresh_overridden();
+        self.epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     /// Reset both `SET ROLE` and `SET SESSION AUTHORIZATION` overrides.
@@ -155,6 +166,7 @@ impl SessionAccess {
         *self.role.write() = None;
         *self.authorization.write() = None;
         self.overridden.store(false, Ordering::Release);
+        self.epoch.fetch_add(1, Ordering::AcqRel);
     }
 
     fn refresh_overridden(&self) {
@@ -313,6 +325,63 @@ pub fn nothing_to_check() -> bool {
 #[inline]
 pub fn current_is_unconditional_superuser(storage: &StorageEngine) -> bool {
     nothing_to_check() || current_principal(storage).is_unconditional_superuser()
+}
+
+/// Resolve the active `Principal` directly from an explicit `SessionScopedState`
+/// without requiring thread-local scoped guards to be installed.
+pub fn scoped_principal(
+    state: &crate::session::scoped::SessionScopedState,
+    storage: &StorageEngine,
+) -> Principal {
+    if let Some(principal) = ACTING_AS.with(|acting| acting.borrow().clone()) {
+        return principal;
+    }
+    if super::request::account_is_set() {
+        return current_principal(storage);
+    }
+    let access = state.access();
+    if access.is_overridden() {
+        if let Some(role) = access.role() {
+            return Principal::Role {
+                name: role,
+                operator: false,
+            };
+        }
+        if let Some(authorization) = access.authorization() {
+            return Principal::Role {
+                name: authorization,
+                operator: false,
+            };
+        }
+    }
+    match state.login_identity_arc() {
+        Some(name) => {
+            let operator = access.login_is_operator(&name, storage);
+            Principal::Role { name, operator }
+        }
+        None if access.is_network() => Principal::Anonymous,
+        None => Principal::Unrestricted,
+    }
+}
+
+/// Fast lock-free check whether `state` represents an anonymous network session
+/// with no authenticated role.
+#[inline]
+pub fn scoped_is_anonymous(
+    state: &crate::session::scoped::SessionScopedState,
+    storage: &StorageEngine,
+) -> bool {
+    if super::request::account_is_set() {
+        return false;
+    }
+    let access = state.access();
+    if !access.is_network() || access.is_overridden() {
+        return false;
+    }
+    if state.login_identity_arc().is_some() {
+        return false;
+    }
+    matches!(scoped_principal(state, storage), Principal::Anonymous)
 }
 
 /// Fast lock-free check against an explicit `SessionScopedState` and optional

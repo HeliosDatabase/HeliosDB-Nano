@@ -3573,6 +3573,18 @@ impl Transaction {
         self.note_staged_bytes(added, 0)
     }
 
+    /// True when pending external SST copies must be materialized into the write-set/WAL
+    /// at commit time rather than moving the `.sst` files directly into RocksDB.
+    pub(crate) fn needs_sst_commit_materialization(&self, engine: Option<&super::engine::StorageEngine>) -> bool {
+        self.key_manager.is_some()
+            || self.is_on_branch()
+            || (self.wal.is_some() && self.dml_logical_wal_enabled)
+            || self.derive_wal_at_commit.load(Ordering::Acquire)
+            || self.vector_rows.get().is_some()
+            || (self.versioning_enabled && !super::engine::copy_vrange_enabled())
+            || engine.is_some_and(|e| e.should_track_mv_deltas() || e.commit_bus().has_any_listeners())
+    }
+
     /// Stage a sorted external `.sst` bulk COPY for zero-WAL O(1) ingestion on COMMIT.
     pub(crate) fn stage_pending_sst_copy(&self, copy: super::sst_bulk_copy::PendingSstCopy) -> Result<()> {
         let state = TransactionState::from_u8(self.state.load(Ordering::Acquire));
@@ -4158,15 +4170,7 @@ impl Transaction {
             };
         let mut insert_sidecars: Vec<(Key, Vec<u8>)> = Vec::new();
         let has_pending_sst_pre = self.has_pending_sst.load(Ordering::Acquire);
-        if has_pending_sst_pre
-            && (self.key_manager.is_some()
-                || self.is_on_branch()
-                || (self.wal.is_some() && self.dml_logical_wal_enabled)
-                || self.derive_wal_at_commit.load(Ordering::Acquire)
-                || self.vector_rows.get().is_some()
-                || (self.versioning_enabled && !super::engine::copy_vrange_enabled())
-                || engine_ref.is_some_and(|e| e.should_track_mv_deltas() || e.commit_bus().has_any_listeners()))
-        {
+        if has_pending_sst_pre && self.needs_sst_commit_materialization(engine_ref.map(Arc::as_ref)) {
             self.materialize_all_pending_sst();
         }
         let mut sst_copies = if self.has_pending_sst.swap(false, Ordering::AcqRel) {
@@ -4174,7 +4178,7 @@ impl Transaction {
         } else {
             Vec::new()
         };
-        let sst_row_count: usize = sst_copies.iter().map(|s| s.rows_kv.len()).sum();
+        let sst_row_count: usize = sst_copies.iter().map(|s| s.row_count).sum();
         for sc in &mut sst_copies {
             sc.rows_kv = Vec::new();
         }
@@ -7439,11 +7443,10 @@ impl Transaction {
         }
         let prefix = format!("data:{}:", table_name).into_bytes();
         let mut rewrite = |key: &[u8], value: &mut Vec<u8>| -> Result<()> {
-            let mut tuple: Tuple = bincode::deserialize(value.as_slice())
-                .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {}", e)))?;
+            let was_v2 = super::row_format_v2::is_v2_row(value.as_slice());
+            let mut tuple: Tuple = super::row_format_v2::decode_row_auto(value.as_slice())?;
             each(key, &mut tuple)?;
-            *value =
-                bincode::serialize(&tuple).map_err(|e| Error::storage(format!("Failed to serialize tuple: {}", e)))?;
+            *value = super::row_format_v2::encode_row_for_storage(&tuple, was_v2)?;
             Ok(())
         };
         let mut rewritten = 0usize;
@@ -7594,8 +7597,7 @@ impl Transaction {
             if let Some(entry) = self.write_set.get(&key) {
                 return match entry.value() {
                     Some(bytes) => {
-                        let mut tuple: crate::Tuple = bincode::deserialize(bytes)
-                            .map_err(|e| Error::storage(format!("Failed to deserialize staged tuple: {e}")))?;
+                        let mut tuple: crate::Tuple = super::row_format_v2::decode_row_auto(bytes)?;
                         tuple.row_id = Some(row_id);
                         Ok(Some(Some(tuple)))
                     }
@@ -7606,8 +7608,7 @@ impl Transaction {
         let log = self.insert_log.read();
         if !log.is_empty() {
             if let Some((_, bytes)) = log.iter().rev().find(|(k, _)| k == &key) {
-                let mut tuple: crate::Tuple = bincode::deserialize(bytes)
-                    .map_err(|e| Error::storage(format!("Failed to deserialize staged insert tuple: {e}")))?;
+                let mut tuple: crate::Tuple = super::row_format_v2::decode_row_auto(bytes)?;
                 tuple.row_id = Some(row_id);
                 return Ok(Some(Some(tuple)));
             }
@@ -7628,8 +7629,7 @@ impl Transaction {
                     return Ok(Some(Some(tuple)));
                 }
                 if let Some(raw) = self.read_raw_decoded(&key)? {
-                    let mut tuple: crate::Tuple = bincode::deserialize(&raw)
-                        .map_err(|e| Error::storage(format!("Failed to deserialize committed tuple: {e}")))?;
+                    let mut tuple: crate::Tuple = super::row_format_v2::decode_row_auto(&raw)?;
                     self.shape_escrow_tuple_if_possible(table_name, &schema, &mut tuple)?;
                     let _ = Self::apply_delta_to_tuple(&mut tuple, col_idx, is_int4, net_delta)?;
                     tuple.row_id = Some(row_id);
@@ -7848,12 +7848,11 @@ impl Transaction {
         let Some(raw) = self.read_raw_decoded(key)? else {
             return Ok(StagedValue::Nothing);
         };
-        let mut tuple: crate::Tuple = bincode::deserialize(&raw)
-            .map_err(|e| Error::storage(format!("Failed to deserialize committed tuple: {e}")))?;
+        let was_v2 = super::row_format_v2::is_v2_row(&raw);
+        let mut tuple: crate::Tuple = super::row_format_v2::decode_row_auto(&raw)?;
         self.shape_escrow_tuple_if_possible(table, &schema, &mut tuple)?;
         let _ = Self::apply_delta_to_tuple(&mut tuple, col_idx, is_int4, net_delta)?;
-        let encoded = bincode::serialize(&tuple)
-            .map_err(|e| Error::storage(format!("Failed to serialize escrow overlay tuple: {e}")))?;
+        let encoded = super::row_format_v2::encode_row_for_storage(&tuple, was_v2)?;
         Ok(StagedValue::Put(encoded))
     }
 
@@ -7888,8 +7887,7 @@ impl Transaction {
         } else {
             match self.read_raw_decoded(&key)? {
                 Some(raw) => {
-                    let mut tuple: Tuple = bincode::deserialize(&raw)
-                        .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                    let mut tuple: Tuple = super::row_format_v2::decode_row_auto(&raw)?;
                     self.shape_escrow_tuple_if_possible(table_name, &schema, &mut tuple)?;
                     tuple.row_id = Some(row_id);
                     Some((tuple, raw))
@@ -8255,8 +8253,7 @@ impl Transaction {
                 let loaded = if let Some(cached) = cached.filter(|_| self.key_manager.is_none()) {
                     let mut t = match cached.tuple {
                         Some(tup) => (*tup).clone(),
-                        None => bincode::deserialize::<crate::Tuple>(&cached.raw_bytes)
-                            .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?,
+                        None => super::row_format_v2::decode_row_auto(&cached.raw_bytes)?,
                     };
                     if let Some(slot) = t.values.get_mut(cached.col_idx) {
                         *slot = if cached.is_int4 {
@@ -8271,8 +8268,7 @@ impl Transaction {
                 } else {
                     match self.read_raw_decoded(&data_key)? {
                         Some(raw) => {
-                            let mut tuple: crate::Tuple = bincode::deserialize(&raw)
-                                .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                            let mut tuple: crate::Tuple = super::row_format_v2::decode_row_auto(&raw)?;
                             self.shape_escrow_tuple_if_possible(&item.table_name, &item.schema, &mut tuple)?;
                             Some((tuple, raw))
                         }
@@ -8586,8 +8582,7 @@ impl Transaction {
                     if let Some(staged_opt) = effective {
                         match staged_opt {
                             Some(data) => {
-                                let mut updated_tuple: Tuple = bincode::deserialize(&data)
-                                    .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                                let mut updated_tuple: Tuple = super::row_format_v2::decode_row_auto(&data)?;
                                 updated_tuple.row_id = Some(row_id);
                                 pad(&mut updated_tuple);
                                 if let Some(slot) = tuples.get_mut(i) {
@@ -8628,8 +8623,7 @@ impl Transaction {
                         if let Some(row_id_str) = key_str.strip_prefix(&prefix) {
                             if let Ok(row_id) = row_id_str.parse::<u64>() {
                                 if handled_row_ids.insert(row_id) {
-                                    let mut new_tuple: Tuple = bincode::deserialize(data)
-                                        .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                                    let mut new_tuple: Tuple = super::row_format_v2::decode_row_auto(data)?;
                                     new_tuple.row_id = Some(row_id);
                                     pad(&mut new_tuple);
                                     tuples.push(new_tuple);
@@ -8649,8 +8643,7 @@ impl Transaction {
                         if let Ok(row_id) = row_id_str.parse::<u64>() {
                             if !handled_row_ids.contains(&row_id) {
                                 if let Some(data) = entry.value() {
-                                    let mut new_tuple: Tuple = bincode::deserialize(data)
-                                        .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                                    let mut new_tuple: Tuple = super::row_format_v2::decode_row_auto(data)?;
                                     new_tuple.row_id = Some(row_id);
                                     pad(&mut new_tuple);
                                     tuples.push(new_tuple);
@@ -8675,8 +8668,7 @@ impl Transaction {
                     if let Some(row_id_str) = key_str.strip_prefix(&prefix) {
                         if let Ok(row_id) = row_id_str.parse::<u64>() {
                             if handled_row_ids.insert(row_id) {
-                                let mut new_tuple: Tuple = bincode::deserialize(data)
-                                    .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                                let mut new_tuple: Tuple = super::row_format_v2::decode_row_auto(data)?;
                                 new_tuple.row_id = Some(row_id);
                                 pad(&mut new_tuple);
                                 tuples.push(new_tuple);
@@ -8703,8 +8695,7 @@ impl Transaction {
                     match entry.value() {
                         Some(data) => {
                             // Replace with updated version
-                            let mut updated_tuple: Tuple = bincode::deserialize(data)
-                                .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {}", e)))?;
+                            let mut updated_tuple: Tuple = super::row_format_v2::decode_row_auto(data)?;
                             updated_tuple.row_id = Some(row_id);
                             pad(&mut updated_tuple);
                             if let Some(slot) = tuples.get_mut(i) {
@@ -8747,8 +8738,7 @@ impl Transaction {
                     if let Ok(row_id) = row_id_str.parse::<u64>() {
                         if !handled_row_ids.contains(&row_id) {
                             if let Some(data) = entry.value() {
-                                let mut new_tuple: Tuple = bincode::deserialize(data)
-                                    .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {}", e)))?;
+                                let mut new_tuple: Tuple = super::row_format_v2::decode_row_auto(data)?;
                                 new_tuple.row_id = Some(row_id);
                                 pad(&mut new_tuple);
                                 tuples.push(new_tuple);
@@ -8768,11 +8758,11 @@ impl Transaction {
                 if let Some(row_id_str) = key_str.strip_prefix(&prefix) {
                     if let Ok(row_id) = row_id_str.parse::<u64>() {
                         if handled_row_ids.insert(row_id) {
-                            let mut new_tuple: Tuple = match bincode::deserialize(data) {
+                            let mut new_tuple: Tuple = match super::row_format_v2::decode_row_auto(data) {
                                 Ok(t) => t,
                                 Err(e) => {
                                     handled_row_ids.remove(&row_id);
-                                    return Err(Error::storage(format!("Failed to deserialize tuple: {}", e)));
+                                    return Err(e);
                                 }
                             };
                             new_tuple.row_id = Some(row_id);

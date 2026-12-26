@@ -645,8 +645,17 @@ pub(crate) fn compute_bincode_numeric_offset(
     compute_bincode_numeric_offset_and_tail(raw, tuple, col_idx, is_int4).map(|(off, _)| off)
 }
 
-const ESCROW_SHARD_CACHE_CAP: usize = 20_480;
+const DEFAULT_ESCROW_CACHE_MAX_BYTES: usize = 32 * 1024 * 1024;
 const ESCROW_FREE_HOLD_CAP: usize = 256;
+
+impl CachedEscrowRow {
+    #[inline]
+    pub(crate) fn approx_bytes(&self) -> usize {
+        128usize
+            .saturating_add(self.raw_bytes.len())
+            .saturating_add(self.tuple.as_ref().map_or(0, |_| self.raw_bytes.len().saturating_add(64)))
+    }
+}
 
 #[derive(Debug)]
 enum LockHolders {
@@ -673,6 +682,10 @@ struct ShardState {
     rows: HashMap<RowKey, LockHolders>,
     /// Bounded hot committed base-row cache for O'Neil Escrow updates.
     escrow_cache: HashMap<RowKey, CachedEscrowRow>,
+    /// FIFO insertion order for O(1) idle eviction under byte cap.
+    escrow_order: std::collections::VecDeque<RowKey>,
+    /// Tracked bytes in `escrow_cache` for this shard.
+    escrow_bytes: usize,
     /// Reusable per-shard `EscrowHoldState` boxes to eliminate cross-thread malloc/free churn.
     #[allow(clippy::vec_box)]
     free_escrow_holds: Vec<Box<EscrowHoldState>>,
@@ -764,6 +777,14 @@ pub struct RowLocks {
     /// The partitioned tables whose rows went to another partition, by table hash
     /// ([`RowsLanding`]).
     landings: Mutex<HashMap<u64, Landings>>,
+    /// Total byte budget across all shards for `escrow_cache`.
+    escrow_max_bytes: usize,
+    /// Soft per-shard byte cap (`max_bytes / SHARDS`).
+    escrow_shard_cap_bytes: usize,
+    /// Live tracked bytes currently held in `escrow_cache` across all shards.
+    escrow_used_bytes: AtomicUsize,
+    /// Optional shared memory budget coordinator for live accounting.
+    budget: Option<Arc<super::memory_budget::MemoryBudget>>,
 }
 
 /// Rows of one partition were stored again in another one.
@@ -871,6 +892,19 @@ impl Default for RowLocks {
 impl RowLocks {
     /// No row locked, every epoch at zero.
     pub fn new() -> Self {
+        Self::with_budget(DEFAULT_ESCROW_CACHE_MAX_BYTES, None)
+    }
+
+    /// Construct with an explicit `escrow_cache` byte budget and optional shared `MemoryBudget`.
+    pub(crate) fn with_budget(
+        max_bytes: usize,
+        budget: Option<Arc<super::memory_budget::MemoryBudget>>,
+    ) -> Self {
+        let escrow_shard_cap_bytes = if max_bytes == 0 {
+            0
+        } else {
+            (max_bytes / SHARDS).max(1024).min(max_bytes)
+        };
         Self {
             shards: (0..SHARDS).map(|_| Shard::default()).collect(),
             waits_for: Mutex::new(HashMap::new()),
@@ -884,7 +918,77 @@ impl RowLocks {
             has_thread_bound: AtomicUsize::new(0),
             left: Mutex::new(HashMap::new()),
             landings: Mutex::new(HashMap::new()),
+            escrow_max_bytes: max_bytes,
+            escrow_shard_cap_bytes,
+            escrow_used_bytes: AtomicUsize::new(0),
+            budget,
         }
+    }
+
+    /// Current tracked bytes resident in `escrow_cache`.
+    pub fn escrow_cache_bytes(&self) -> usize {
+        self.escrow_used_bytes.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    fn record_escrow_bytes_delta(&self, added: usize, removed: usize) {
+        if added > removed {
+            self.escrow_used_bytes.fetch_add(added - removed, Ordering::Relaxed);
+        } else if removed > added {
+            let diff = removed - added;
+            let mut cur = self.escrow_used_bytes.load(Ordering::Relaxed);
+            loop {
+                let next = cur.saturating_sub(diff);
+                match self
+                    .escrow_used_bytes
+                    .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+                {
+                    Ok(_) => break,
+                    Err(actual) => cur = actual,
+                }
+            }
+        }
+        if let Some(ref b) = self.budget {
+            b.record_escrow_delta(added, removed);
+        }
+    }
+
+    /// Evict all cached escrow base rows belonging to `table` and bump its
+    /// non-escrow epoch so in-flight loads cannot re-populate stale entries.
+    pub fn invalidate_table(&self, table: &str) {
+        let target_hash = table_hash(table);
+        self.non_escrow_epoch_slot_of(target_hash).fetch_add(1, Ordering::SeqCst);
+        let mut total_removed = 0usize;
+        let mut deferred: Vec<CachedEscrowRow> = Vec::new();
+        for shard in self.shards.iter() {
+            let mut state = shard.state.lock();
+            if state.escrow_cache.is_empty() {
+                continue;
+            }
+            let matching: Vec<RowKey> = state
+                .escrow_cache
+                .keys()
+                .copied()
+                .filter(|k| k.table == target_hash)
+                .collect();
+            if matching.is_empty() {
+                continue;
+            }
+            let mut removed_shard_bytes = 0usize;
+            for k in matching {
+                if let Some(entry) = state.escrow_cache.remove(&k) {
+                    removed_shard_bytes = removed_shard_bytes.saturating_add(entry.approx_bytes());
+                    deferred.push(entry);
+                }
+            }
+            state.escrow_bytes = state.escrow_bytes.saturating_sub(removed_shard_bytes);
+            state.escrow_order.retain(|k| k.table != target_hash);
+            total_removed = total_removed.saturating_add(removed_shard_bytes);
+        }
+        if total_removed > 0 {
+            self.record_escrow_bytes_delta(0, total_removed);
+        }
+        drop(deferred);
     }
 
     /// A transaction stores rows of partition `table` (of branch level `level`) again in
@@ -1142,7 +1246,7 @@ impl RowLocks {
     ) -> Result<RowLockOutcome> {
         {
             let mut state = self.shard(key).state.lock();
-            if let Some(outcome) = Self::try_acquire_in_shard(&mut state, owner, key, mode) {
+            if let Some(outcome) = self.try_acquire_in_shard(&mut state, owner, key, mode) {
                 return Ok(outcome);
             }
             match wait_policy {
@@ -1156,6 +1260,7 @@ impl RowLocks {
 
     #[inline]
     fn try_acquire_in_shard(
+        &self,
         state: &mut ShardState,
         owner: u64,
         key: RowKey,
@@ -1209,7 +1314,11 @@ impl RowLocks {
                             && esc.commit_holder.is_none_or(|(h, _)| h == owner)
                 );
                 if sole_owner {
-                    state.escrow_cache.remove(&key);
+                    if let Some(removed) = state.escrow_cache.remove(&key) {
+                        let b = removed.approx_bytes();
+                        state.escrow_bytes = state.escrow_bytes.saturating_sub(b);
+                        self.record_escrow_bytes_delta(0, b);
+                    }
                     *holders = LockHolders::Exclusive { owner, pid };
                     Some(RowLockOutcome::Acquired)
                 } else {
@@ -1274,7 +1383,7 @@ impl RowLocks {
             });
             let mut last_recorded_blocker: Option<u64> = None;
             let outcome = loop {
-                if let Some(acquired) = Self::try_acquire_in_shard(&mut state, owner, key, mode) {
+                if let Some(acquired) = self.try_acquire_in_shard(&mut state, owner, key, mode) {
                     break Ok(acquired);
                 }
                 let blockers = Self::blockers_of(&state, key, owner);
@@ -1724,14 +1833,7 @@ impl RowLocks {
             return Ok(EscrowClaimOutcome::Fallback);
         };
         let (tuple_opt, raw_val_offset) = if let Some(val_off) = precomputed_val_off {
-            (
-                maybe_tuple.map(|mut t| {
-                    t.row_id = None;
-                    t.branch_id = None;
-                    Arc::new(t)
-                }),
-                Some(val_off),
-            )
+            (None, Some(val_off))
         } else if let Some(mut tuple) = maybe_tuple {
             tuple.row_id = None;
             tuple.branch_id = None;
@@ -1746,13 +1848,17 @@ impl RowLocks {
                     Some(val_off)
                 }
                 None => {
-                    if let Ok(norm) = bincode::serialize(&tuple) {
-                        raw_bytes = norm;
+                    if !super::row_format_v2::is_v2_row(&raw_bytes) {
+                        if let Ok(norm) = bincode::serialize(&tuple) {
+                            raw_bytes = norm;
+                        }
+                        compute_bincode_numeric_offset(&raw_bytes, &tuple, col_idx, is_int4)
+                    } else {
+                        None
                     }
-                    compute_bincode_numeric_offset(&raw_bytes, &tuple, col_idx, is_int4)
                 }
             };
-            (Some(Arc::new(tuple)), val_off)
+            (None, val_off)
         } else {
             return Ok(EscrowClaimOutcome::Fallback);
         };
@@ -1767,7 +1873,7 @@ impl RowLocks {
                 return Ok(outcome);
             }
 
-            let evicted = Self::upsert_escrow_cache(
+            let evicted = self.upsert_escrow_cache(
                 &mut state,
                 key,
                 CachedEscrowRow {
@@ -1799,7 +1905,7 @@ impl RowLocks {
         if cached.non_escrow_epoch == cur_epoch && cached.schema_gen == schema_gen {
             let mut tuple = match cached.tuple {
                 Some(ref t) => (**t).clone(),
-                None => bincode::deserialize::<crate::Tuple>(&cached.raw_bytes).ok()?,
+                None => super::row_format_v2::decode_row_auto(&cached.raw_bytes).ok()?,
             };
             if let Some(slot) = tuple.values.get_mut(cached.col_idx) {
                 *slot = if cached.is_int4 {
@@ -1867,11 +1973,13 @@ impl RowLocks {
                 }
             } else if let Some(ref t) = cached.tuple {
                 t.values.get(idx)?.clone()
+            } else if super::row_format_v2::is_v2_row(&cached.raw_bytes) {
+                super::row_format_v2::RowV2Ref::parse(&cached.raw_bytes)?.decode_column(idx)?
             } else if let Some(extracted) = extract_bincode_col_value(&cached.raw_bytes, idx) {
                 extracted
             } else {
                 if fallback_tuple.is_none() {
-                    fallback_tuple = bincode::deserialize::<crate::Tuple>(&cached.raw_bytes).ok();
+                    fallback_tuple = super::row_format_v2::decode_row_auto(&cached.raw_bytes).ok();
                 }
                 fallback_tuple.as_ref()?.values.get(idx)?.clone()
             };
@@ -1913,29 +2021,98 @@ impl RowLocks {
     }
 
     #[inline]
-    fn upsert_escrow_cache(state: &mut ShardState, key: RowKey, cached: CachedEscrowRow) -> Option<CachedEscrowRow> {
-        let mut evicted = None;
-        if state.escrow_cache.len() >= ESCROW_SHARD_CACHE_CAP && !state.escrow_cache.contains_key(&key) {
-            if let Some(&victim) = state.escrow_cache.keys().find(|k| !state.rows.contains_key(*k)) {
-                evicted = state.escrow_cache.remove(&victim);
-            } else {
-                // Every cached key is currently pinned by an active claim in `state.rows`;
-                // skip caching this idle entry instead of evicting an active claim.
-                return Some(cached);
+    fn remove_escrow_cache_entry(&self, state: &mut ShardState, key: &RowKey) -> Option<CachedEscrowRow> {
+        let removed = state.escrow_cache.remove(key);
+        if let Some(ref e) = removed {
+            let b = e.approx_bytes();
+            state.escrow_bytes = state.escrow_bytes.saturating_sub(b);
+            self.record_escrow_bytes_delta(0, b);
+        }
+        removed
+    }
+
+    #[inline]
+    fn upsert_escrow_cache(
+        &self,
+        state: &mut ShardState,
+        key: RowKey,
+        cached: CachedEscrowRow,
+    ) -> Vec<CachedEscrowRow> {
+        let new_bytes = cached.approx_bytes();
+        let mut evicted: Vec<CachedEscrowRow> = Vec::new();
+        if self.escrow_max_bytes == 0 || new_bytes > self.escrow_max_bytes {
+            if let Some(removed) = self.remove_escrow_cache_entry(state, &key) {
+                evicted.push(removed);
             }
+            evicted.push(cached);
+            return evicted;
+        }
+        let is_existing = state.escrow_cache.contains_key(&key);
+        let mut removed_bytes = 0usize;
+        if !is_existing {
+            let mut deferred_active: Vec<RowKey> = Vec::new();
+            let max_steps = state.escrow_order.len();
+            let mut steps = 0usize;
+            while (state.escrow_bytes.saturating_add(new_bytes) > self.escrow_shard_cap_bytes
+                || self.escrow_used_bytes.load(Ordering::Relaxed).saturating_add(new_bytes) > self.escrow_max_bytes)
+                && steps < max_steps
+            {
+                steps += 1;
+                let Some(victim) = state.escrow_order.pop_front() else {
+                    break;
+                };
+                if !state.escrow_cache.contains_key(&victim) {
+                    continue;
+                }
+                if state.rows.contains_key(&victim) {
+                    deferred_active.push(victim);
+                    continue;
+                }
+                if let Some(entry) = state.escrow_cache.remove(&victim) {
+                    let b = entry.approx_bytes();
+                    state.escrow_bytes = state.escrow_bytes.saturating_sub(b);
+                    removed_bytes = removed_bytes.saturating_add(b);
+                    evicted.push(entry);
+                }
+            }
+            for active_key in deferred_active {
+                state.escrow_order.push_back(active_key);
+            }
+            if state.escrow_bytes.saturating_add(new_bytes) > self.escrow_shard_cap_bytes
+                || self
+                    .escrow_used_bytes
+                    .load(Ordering::Relaxed)
+                    .saturating_sub(removed_bytes)
+                    .saturating_add(new_bytes)
+                    > self.escrow_max_bytes
+            {
+                if removed_bytes > 0 {
+                    self.record_escrow_bytes_delta(0, removed_bytes);
+                }
+                evicted.push(cached);
+                return evicted;
+            }
+            state.escrow_order.push_back(key);
         }
         let replaced = state.escrow_cache.insert(key, cached);
-        replaced.or(evicted)
+        let old_bytes = replaced.as_ref().map_or(0, CachedEscrowRow::approx_bytes);
+        if let Some(old_entry) = replaced {
+            evicted.push(old_entry);
+        }
+        state.escrow_bytes = state.escrow_bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
+        self.record_escrow_bytes_delta(new_bytes, old_bytes.saturating_add(removed_bytes));
+        evicted
     }
 
     #[inline]
     fn apply_cached_escrow_update(
+        &self,
         state: &mut ShardState,
         key: RowKey,
         upd: CachedEscrowUpdate,
-    ) -> Option<CachedEscrowRow> {
+    ) -> Vec<CachedEscrowRow> {
         match upd.raw_bytes {
-            Some(raw_bytes) => Self::upsert_escrow_cache(
+            Some(raw_bytes) => self.upsert_escrow_cache(
                 state,
                 key,
                 CachedEscrowRow {
@@ -1945,13 +2122,14 @@ impl RowLocks {
                     is_int4: upd.is_int4,
                     committed_val: upd.new_val,
                     hot_version_ready_epoch: upd.hot_version_ready_epoch,
-                    tuple: upd.tuple,
+                    tuple: None,
                     raw_bytes,
                     raw_val_offset: upd.raw_val_offset,
                 },
             ),
             None => {
                 if let (Some(existing), Some(val_off)) = (state.escrow_cache.get_mut(&key), upd.raw_val_offset) {
+                    let old_bytes = existing.approx_bytes();
                     let raw = Arc::make_mut(&mut existing.raw_bytes);
                     let patched_ok = if upd.is_int4 {
                         raw.get_mut(val_off..val_off + 4).is_some_and(|slot| {
@@ -1971,14 +2149,18 @@ impl RowLocks {
                         existing.is_int4 = upd.is_int4;
                         existing.committed_val = upd.new_val;
                         existing.hot_version_ready_epoch = upd.hot_version_ready_epoch;
-                        if upd.tuple.is_some() {
-                            existing.tuple = upd.tuple;
-                        }
+                        existing.tuple = None;
                         existing.raw_val_offset = Some(val_off);
-                        return None;
+                        let new_bytes = existing.approx_bytes();
+                        if new_bytes != old_bytes {
+                            state.escrow_bytes =
+                                state.escrow_bytes.saturating_sub(old_bytes).saturating_add(new_bytes);
+                            self.record_escrow_bytes_delta(new_bytes, old_bytes);
+                        }
+                        return Vec::new();
                     }
                 }
-                state.escrow_cache.remove(&key)
+                self.remove_escrow_cache_entry(state, &key).into_iter().collect()
             }
         }
     }
@@ -2270,8 +2452,8 @@ impl RowLocks {
             }
 
             deferred_cached = match committed_update {
-                Some(upd) => Self::apply_cached_escrow_update(&mut state, key, upd),
-                None => state.escrow_cache.remove(&key),
+                Some(upd) => self.apply_cached_escrow_update(&mut state, key, upd),
+                None => self.remove_escrow_cache_entry(&mut state, &key).into_iter().collect(),
             };
 
             if remove_entry {
@@ -2327,8 +2509,8 @@ impl RowLocks {
             }
 
             deferred_cached = match committed_update {
-                Some(upd) => Self::apply_cached_escrow_update(&mut state, key, upd),
-                None => state.escrow_cache.remove(&key),
+                Some(upd) => self.apply_cached_escrow_update(&mut state, key, upd),
+                None => self.remove_escrow_cache_entry(&mut state, &key).into_iter().collect(),
             };
 
             if remove_entry {
@@ -2418,7 +2600,7 @@ impl OwnedRowLockGuard {
         let cur_epoch = locks.non_escrow_table_epoch(table);
         {
             let mut state = locks.shard(key).state.lock();
-            if let Some(outcome) = RowLocks::try_acquire_in_shard(&mut state, owner, key, RowLockMode::Update) {
+            if let Some(outcome) = locks.try_acquire_in_shard(&mut state, owner, key, RowLockMode::Update) {
                 let taken = matches!(outcome, RowLockOutcome::Acquired);
                 let peeked = state
                     .escrow_cache
@@ -2477,9 +2659,9 @@ impl OwnedRowLockGuard {
         let deferred_cached = {
             let mut state = shard.state.lock();
             let evicted = if store_ok && self.locks.non_escrow_table_epoch(table) == upd.non_escrow_epoch {
-                RowLocks::apply_cached_escrow_update(&mut state, self.key, upd)
+                self.locks.apply_cached_escrow_update(&mut state, self.key, upd)
             } else {
-                None
+                Vec::new()
             };
             if was_taken {
                 RowLocks::unlock_in_shard(shard, &mut state, self.owner, self.key);
@@ -2670,5 +2852,56 @@ mod tests {
             assert!(locks.holder("t", 3).is_some());
         }
         assert_eq!(locks.holder("t", 3), None);
+    }
+
+    #[test]
+    fn escrow_cache_respects_byte_budget_and_invalidates_table() {
+        let budget = Arc::new(super::super::memory_budget::MemoryBudget::with_cache_size(
+            16 * 1024 * 1024,
+        ));
+        let max_bytes = 8 * 1024;
+        let locks = RowLocks::with_budget(max_bytes, Some(Arc::clone(&budget)));
+
+        for rid in 1..=200u64 {
+            let tup = crate::Tuple::new(vec![
+                crate::Value::Int4(rid as i32),
+                crate::Value::String("escrow-row-payload".to_string()),
+                crate::Value::Int8(100),
+            ]);
+            let raw = bincode::serialize(&tup).unwrap();
+            let outcome = locks
+                .try_claim_escrow(rid, "hot_tbl", rid, 2, false, 10, 1, || {
+                    Ok(Some((Some(tup), raw, Some(100), None)))
+                })
+                .unwrap();
+            match outcome {
+                EscrowClaimOutcome::Claimed { pos_added, neg_added } => {
+                    locks.release_escrow_claim(rid, RowKey::new("hot_tbl", rid), pos_added, neg_added, true);
+                }
+                other => {
+                    assert!(
+                        matches!(other, EscrowClaimOutcome::Claimed { .. }),
+                        "expected EscrowClaimOutcome::Claimed, got {other:?}"
+                    );
+                }
+            }
+        }
+
+        assert!(
+            locks.escrow_cache_bytes() <= max_bytes,
+            "escrow cache bytes {} must stay within budget {}",
+            locks.escrow_cache_bytes(),
+            max_bytes
+        );
+        assert_eq!(
+            budget.snapshot().escrow_cache_used_bytes,
+            locks.escrow_cache_bytes()
+        );
+
+        let before_epoch = locks.non_escrow_table_epoch("hot_tbl");
+        locks.invalidate_table("hot_tbl");
+        assert_eq!(locks.escrow_cache_bytes(), 0);
+        assert_eq!(budget.snapshot().escrow_cache_used_bytes, 0);
+        assert_ne!(locks.non_escrow_table_epoch("hot_tbl"), before_epoch);
     }
 }

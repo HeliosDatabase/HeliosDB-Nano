@@ -3338,6 +3338,7 @@ impl<'a> Catalog<'a> {
             storage.invalidate_table_constraints_cache(&table);
             storage.forget_table_dictionaries(&table);
             storage.row_cache().invalidate_table(&table);
+            storage.row_locks().invalidate_table(&table);
             storage.refresh_inherits_and_rules_flags();
         });
         Ok(children)
@@ -5801,6 +5802,8 @@ impl<'a> Catalog<'a> {
         // the new name belong to a table that was dropped to make room for it.
         self.storage.row_cache().invalidate_table(old_name);
         self.storage.row_cache().invalidate_table(new_name);
+        self.storage.row_locks().invalidate_table(old_name);
+        self.storage.row_locks().invalidate_table(new_name);
 
         // Spec R1 §4: the standbys' acknowledgement last, after the row
         // counter, the ART and index-definition moves and the caches.

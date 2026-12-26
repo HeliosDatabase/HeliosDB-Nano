@@ -629,7 +629,8 @@ pub(crate) enum CopyOverflow {
 pub(crate) struct CopyStreamDecoder {
     format: CopyFormat,
     rows: Vec<Vec<Option<String>>>,
-    /// Maximum rows to buffer; 0 = unlimited.
+    buffered_bytes: usize,
+    /// Maximum rows to buffer per batch; 0 = unlimited.
     max_rows: usize,
     /// Maximum bytes for a single in-progress record; 0 = unlimited.
     max_record_bytes: usize,
@@ -664,6 +665,7 @@ impl CopyStreamDecoder {
         Self {
             format,
             rows: Vec::new(),
+            buffered_bytes: 0,
             max_rows,
             max_record_bytes,
             record_bytes: 0,
@@ -715,7 +717,21 @@ impl CopyStreamDecoder {
             CopyFormat::Csv => self.finish_csv(),
             _ => self.finish_text(),
         }
+        self.buffered_bytes = 0;
         self.rows
+    }
+
+    pub(crate) fn buffered_rows(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub(crate) fn buffered_bytes(&self) -> usize {
+        self.buffered_bytes
+    }
+
+    pub(crate) fn take_buffered_rows(&mut self) -> Vec<Vec<Option<String>>> {
+        self.buffered_bytes = 0;
+        std::mem::take(&mut self.rows)
     }
 
     /// Append a completed row, tripping the row cap (and releasing everything
@@ -724,6 +740,12 @@ impl CopyStreamDecoder {
         if self.overflow {
             return;
         }
+        let approx_bytes = 32usize.saturating_add(
+            row.iter()
+                .map(|c| 24usize.saturating_add(c.as_ref().map_or(0, String::len)))
+                .sum::<usize>(),
+        );
+        self.buffered_bytes = self.buffered_bytes.saturating_add(approx_bytes);
         self.rows.push(row);
         if self.max_rows != 0 && self.rows.len() > self.max_rows {
             self.trip_overflow(CopyOverflow::Rows);
@@ -752,6 +774,7 @@ impl CopyStreamDecoder {
         self.overflow = true;
         self.overflow_kind = Some(kind);
         self.rows = Vec::new();
+        self.buffered_bytes = 0;
         self.pending = Vec::new();
         self.csv_field = String::new();
         self.csv_row = Vec::new();

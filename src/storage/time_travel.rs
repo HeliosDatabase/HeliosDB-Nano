@@ -1505,7 +1505,7 @@ impl SnapshotManager {
                 let plain = bincode::serialize(tuple)
                     .map_err(|e| Error::storage(format!("snapshot current tuple does not encode: {e}")))?;
                 if let Some(logical) = codec.logical_row(table, row, &plain, None)? {
-                    *tuple = bincode::deserialize(&logical)
+                    *tuple = super::row_format_v2::decode_row_auto(&logical)
                         .map_err(|e| Error::storage(format!("logical snapshot tuple does not decode: {e}")))?;
                 }
                 super::table_layout::refuse_physical_version(table, row, tuple)?;
@@ -1546,13 +1546,26 @@ impl SnapshotManager {
     }
 
     pub fn configure_elision(&self, elide_latest_version: bool) {
-        self.elide_latest_version.store(elide_latest_version, Ordering::Relaxed);
+        self.configure_elision_for_store(elide_latest_version, false, false);
+    }
 
-        let sentinel_present = matches!(self.db.get(ELIDE_SENTINEL_KEY), Ok(Some(_)));
+    pub fn configure_elision_for_store(
+        &self,
+        elide_latest_version: bool,
+        is_existing_store: bool,
+        elide_existing_opt_in: bool,
+    ) {
+        let sentinel_present = matches!(
+            self.db.get(ELIDE_SENTINEL_KEY),
+            Ok(Some(ref bytes)) if bytes.as_slice() == [1u8]
+        );
         if sentinel_present {
             self.maybe_elided_rows.store(true, Ordering::Relaxed);
         }
-        if elide_latest_version {
+        let enable = elide_latest_version && (!is_existing_store || sentinel_present || elide_existing_opt_in);
+        self.elide_latest_version.store(enable, Ordering::Relaxed);
+
+        if enable {
             // Persist the sentinel eagerly (idempotent) so it is durable ahead of
             // the first flagged insert. Memory-only DBs (persist_metadata=false)
             // never reopen, so the sentinel is unnecessary and the in-process flag
@@ -2401,8 +2414,7 @@ impl SnapshotManager {
         let Some((source, value)) = self.read_at_snapshot_sourced(table_name, row_id, snapshot_ts)? else {
             return Ok(None);
         };
-        let mut tuple: crate::Tuple =
-            bincode::deserialize(&value).map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+        let mut tuple: crate::Tuple = super::row_format_v2::decode_row_auto(&value)?;
         tuple.row_id = Some(row_id);
         if let (Some(layout), ImageSource::Version(written)) = (layout.as_deref(), source) {
             if layout.changed_since(written) {
@@ -2431,8 +2443,7 @@ impl SnapshotManager {
         let Some((source, value)) = self.read_at_snapshot_sourced(table_name, row_id, snapshot_ts)? else {
             return Ok(None);
         };
-        let mut tuple: crate::Tuple =
-            bincode::deserialize(&value).map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+        let mut tuple: crate::Tuple = super::row_format_v2::decode_row_auto(&value)?;
         tuple.row_id = Some(row_id);
         tuple.branch_id = None;
         if let (Some(layout), ImageSource::Version(written)) = (layout.as_deref(), source) {
@@ -2720,7 +2731,7 @@ impl SnapshotManager {
         if !changed_layout && !side_storage {
             return Ok(Some(image));
         }
-        let mut tuple: crate::Tuple = bincode::deserialize(&image)
+        let mut tuple: crate::Tuple = super::row_format_v2::decode_row_auto(&image)
             .map_err(|e| Error::storage(format!("Failed to deserialize a row version: {}", e)))?;
         if let (ImageSource::Version(written), Some(layout)) = (source, layout) {
             if changed_layout {
@@ -2783,8 +2794,7 @@ impl SnapshotManager {
             let plain = self
                 .decode_stored_opt(b"data:<row in a view>", Some(stored))?
                 .unwrap_or_default();
-            let mut tuple: crate::Tuple = bincode::deserialize(&plain)
-                .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+            let mut tuple: crate::Tuple = super::row_format_v2::decode_row_auto(&plain)?;
             if let Some(layout) = viewed.layout.as_deref() {
                 layout.bring_forward(table, written, &mut tuple)?;
             }

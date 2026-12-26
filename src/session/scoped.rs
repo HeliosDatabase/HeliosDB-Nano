@@ -754,6 +754,10 @@ pub struct SessionScopedState {
     login_superuser_code: AtomicU8,
     /// Lock-free per-session `plpgsql.trace` mode (`0` = off, `1` = calls, `2` = all/statements).
     plpgsql_trace_mode: AtomicU8,
+    /// Per-session mirror indicating whether this connection has a non-`public` schema/`search_path`.
+    schema_active: AtomicBool,
+    /// Per-session fast-path SQL privilege allow-cache stamped by `(schema_generation, access_epoch)`.
+    fast_priv_cache: parking_lot::Mutex<(u64, u64, std::collections::HashSet<String>)>,
 }
 
 #[derive(Default)]
@@ -872,6 +876,8 @@ impl SessionScopedState {
             result_cache_override_code: AtomicU8::new(0),
             login_superuser_code: AtomicU8::new(0),
             plpgsql_trace_mode: AtomicU8::new(0),
+            schema_active: AtomicBool::new(false),
+            fast_priv_cache: parking_lot::Mutex::new((u64::MAX, u64::MAX, std::collections::HashSet::new())),
         });
         live_backends().insert(state.backend_pid, Arc::downgrade(&state));
         state
@@ -965,6 +971,8 @@ impl SessionScopedState {
             result_cache_override_code: AtomicU8::new(0),
             login_superuser_code: AtomicU8::new(0),
             plpgsql_trace_mode: AtomicU8::new(0),
+            schema_active: AtomicBool::new(false),
+            fast_priv_cache: parking_lot::Mutex::new((u64::MAX, u64::MAX, std::collections::HashSet::new())),
         })
     }
 
@@ -1981,6 +1989,41 @@ impl SessionScopedState {
         *self.login_identity_mirror.write() = identity;
         self.has_login_identity.store(has, Ordering::Release);
         self.login_superuser_code.store(code, Ordering::Release);
+        let mut cache = self.fast_priv_cache.lock();
+        cache.0 = u64::MAX;
+        cache.2.clear();
+    }
+
+    #[inline]
+    pub fn is_schema_active(&self) -> bool {
+        self.schema_active.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn set_schema_active(&self, active: bool) -> bool {
+        self.schema_active.swap(active, Ordering::AcqRel)
+    }
+
+    #[inline]
+    pub(crate) fn is_fast_sql_allowed(&self, schema_gen: u64, sql: &str) -> bool {
+        let access_epoch = self.access.epoch();
+        let cache = self.fast_priv_cache.lock();
+        cache.0 == schema_gen && cache.1 == access_epoch && cache.2.contains(sql)
+    }
+
+    pub(crate) fn cache_fast_sql_allowed(&self, schema_gen: u64, sql: &str) {
+        const FAST_PRIV_CACHE_CAP: usize = 256;
+        let access_epoch = self.access.epoch();
+        let mut cache = self.fast_priv_cache.lock();
+        if cache.0 != schema_gen || cache.1 != access_epoch {
+            cache.0 = schema_gen;
+            cache.1 = access_epoch;
+            cache.2.clear();
+        }
+        if cache.2.len() >= FAST_PRIV_CACHE_CAP {
+            cache.2.clear();
+        }
+        cache.2.insert(sql.to_string());
     }
 
     #[inline]

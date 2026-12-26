@@ -6277,17 +6277,36 @@ where
         .await?;
         self.flush().await?;
 
+        const STREAM_BATCH_ROWS: usize = 32_768;
+        const STREAM_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
         let max_buffered_rows = self.database.copy_max_buffered_rows();
         let max_record_bytes = self.database.copy_max_record_bytes();
+        let batch_row_limit = if max_buffered_rows == 0 {
+            STREAM_BATCH_ROWS
+        } else {
+            max_buffered_rows.min(STREAM_BATCH_ROWS)
+        };
         let mut decoder = super::copy::CopyStreamDecoder::new(copy.format, max_buffered_rows, max_record_bytes);
+        let fast_table = match copy.schema.as_deref() {
+            Some(schema) if !schema.eq_ignore_ascii_case("public") => copy.relation_name(),
+            _ => copy.table.clone(),
+        };
+        let copy_owns_txn = !self.database.session_in_transaction(self.session_id);
+        let mut txn_started = false;
+        let mut header_stripped = false;
+        let mut total_inserted: usize = 0;
+        let mut stream_err: Option<Error> = None;
         let mut client_fail: Option<String> = None;
         let mut cancelled = false;
+
         loop {
             let next_msg = if self.buffer.is_empty() {
                 match tokio::time::timeout(std::time::Duration::from_millis(25), self.read_message()).await {
                     Ok(res) => res?,
                     Err(_elapsed) => {
                         if cancelled || self.take_cancel_flag() {
+                            self.cleanup_failed_copy_txn(copy_owns_txn, txn_started);
                             return self
                                 .send_error("ERROR", "57014", "canceling statement due to user request", None, None)
                                 .await;
@@ -6303,9 +6322,45 @@ where
                     if !cancelled && self.take_cancel_flag() {
                         cancelled = true;
                     }
-                    if !cancelled {
-                        let _cps = crate::copy_phase_stats::time(crate::copy_phase_stats::Phase::Decode, 0);
-                        decoder.push(&chunk);
+                    if !cancelled && stream_err.is_none() && !decoder.overflowed() {
+                        {
+                            let _cps = crate::copy_phase_stats::time(crate::copy_phase_stats::Phase::Decode, 0);
+                            decoder.push(&chunk);
+                        }
+                        if !decoder.overflowed()
+                            && (decoder.buffered_rows() >= batch_row_limit
+                                || decoder.buffered_bytes() >= STREAM_BATCH_BYTES)
+                        {
+                            let mut batch = decoder.take_buffered_rows();
+                            if copy.header && !header_stripped && !batch.is_empty() {
+                                batch.remove(0);
+                                header_stripped = true;
+                            }
+                            if !batch.is_empty() {
+                                if copy_owns_txn && !txn_started {
+                                    if let Err(e) = self.database.begin_transaction_for_session(self.session_id) {
+                                        stream_err = Some(e);
+                                        continue;
+                                    }
+                                    txn_started = true;
+                                }
+                                match crate::runtime_offload::offload_statement(|| {
+                                    self.apply_copy_batch_in_open_txn(
+                                        &copy,
+                                        &fast_table,
+                                        batch,
+                                        copy_owns_txn,
+                                    )
+                                })? {
+                                    Ok(n) => total_inserted = total_inserted.saturating_add(n),
+                                    Err(e) => {
+                                        self.cleanup_failed_copy_txn(copy_owns_txn, txn_started);
+                                        txn_started = false;
+                                        stream_err = Some(e);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 Some(FrontendMessage::CopyDone) => break,
@@ -6314,9 +6369,13 @@ where
                     break;
                 }
                 // Connection ending mid-copy: abort without inserting.
-                None | Some(FrontendMessage::Terminate) => return Ok(()),
+                None | Some(FrontendMessage::Terminate) => {
+                    self.cleanup_failed_copy_txn(copy_owns_txn, txn_started);
+                    return Ok(());
+                }
                 Some(FrontendMessage::Flush | FrontendMessage::Sync) => continue,
                 Some(_) => {
+                    self.cleanup_failed_copy_txn(copy_owns_txn, txn_started);
                     return self
                         .send_error(
                             "ERROR",
@@ -6330,17 +6389,20 @@ where
             }
         }
         if let Some(msg) = client_fail {
+            self.cleanup_failed_copy_txn(copy_owns_txn, txn_started);
             return self
                 .send_error("ERROR", "57014", &format!("COPY from stdin failed: {msg}"), None, None)
                 .await;
         }
         if cancelled || self.take_cancel_flag() {
+            self.cleanup_failed_copy_txn(copy_owns_txn, txn_started);
             return self
                 .send_error("ERROR", "57014", "canceling statement due to user request", None, None)
                 .await;
         }
 
         if let Some(reason) = decoder.overflow_reason() {
+            self.cleanup_failed_copy_txn(copy_owns_txn, txn_started);
             let detail = match reason {
                 super::copy::CopyOverflow::Rows => {
                     format!("buffered row count exceeded copy_max_buffered_rows ({max_buffered_rows})")
@@ -6360,8 +6422,48 @@ where
                 .await;
         }
 
-        let applied = crate::runtime_offload::offload_statement(|| self.apply_copy_from_rows(&copy, decoder))?;
-        match applied {
+        if let Some(e) = stream_err {
+            self.cleanup_failed_copy_txn(copy_owns_txn, txn_started);
+            let code = sqlstate_for_error(&e);
+            return self
+                .send_error("ERROR", code, &format!("COPY insert failed: {e}"), None, None)
+                .await;
+        }
+
+        let mut remaining = {
+            let _cps = crate::copy_phase_stats::time(crate::copy_phase_stats::Phase::Decode, 0);
+            decoder.finish()
+        };
+        if copy.header && !header_stripped && !remaining.is_empty() {
+            remaining.remove(0);
+        }
+
+        let finish_res = (|| -> Result<std::result::Result<usize, Error>> {
+            if !remaining.is_empty() {
+                if copy_owns_txn && !txn_started {
+                    self.database.begin_transaction_for_session(self.session_id)?;
+                    txn_started = true;
+                }
+                match crate::runtime_offload::offload_statement(|| {
+                    self.apply_copy_batch_in_open_txn(&copy, &fast_table, remaining, copy_owns_txn)
+                })? {
+                    Ok(n) => total_inserted = total_inserted.saturating_add(n),
+                    Err(e) => {
+                        self.cleanup_failed_copy_txn(copy_owns_txn, txn_started);
+                        return Ok(Err(e));
+                    }
+                }
+            }
+            if copy_owns_txn && txn_started {
+                if let Err(e) = self.database.commit_transaction_for_session(self.session_id) {
+                    self.cleanup_failed_copy_txn(copy_owns_txn, true);
+                    return Ok(Err(e));
+                }
+            }
+            Ok(Ok(total_inserted))
+        })()?;
+
+        match finish_res {
             Ok(total) => {
                 self.send_command_complete(&format!("COPY {total}")).await?;
                 self.send_ready_for_query().await
@@ -6460,9 +6562,22 @@ where
         .await?;
         self.flush().await?;
 
+        const STREAM_BATCH_ROWS: usize = 32_768;
+        const STREAM_BATCH_BYTES: usize = 16 * 1024 * 1024;
+
         let max_buffered_rows = self.database.copy_max_buffered_rows();
         let max_record_bytes = self.database.copy_max_record_bytes();
+        let batch_row_limit = if max_buffered_rows == 0 {
+            STREAM_BATCH_ROWS
+        } else {
+            max_buffered_rows.min(STREAM_BATCH_ROWS)
+        };
         let mut decoder = super::copy_binary::BinaryCopyDecoder::new(col_types, max_buffered_rows, max_record_bytes);
+        let quoted_rel = copy.quoted_relation();
+        let copy_owns_txn = !self.database.session_in_transaction(self.session_id);
+        let mut txn_started = false;
+        let mut total_inserted: usize = 0;
+        let mut stream_err: Option<Error> = None;
         let mut client_fail: Option<String> = None;
         let mut cancelled = false;
 
@@ -6472,6 +6587,7 @@ where
                     Ok(res) => res?,
                     Err(_elapsed) => {
                         if cancelled || self.take_cancel_flag() {
+                            self.cleanup_failed_copy_txn(copy_owns_txn, txn_started);
                             return self
                                 .send_error("ERROR", "57014", "canceling statement due to user request", None, None)
                                 .await;
@@ -6487,9 +6603,36 @@ where
                     if !cancelled && self.take_cancel_flag() {
                         cancelled = true;
                     }
-                    if !cancelled {
-                        let _cps = crate::copy_phase_stats::time(crate::copy_phase_stats::Phase::Decode, 0);
-                        decoder.push(&chunk);
+                    if !cancelled && stream_err.is_none() && decoder.error().is_none() {
+                        {
+                            let _cps = crate::copy_phase_stats::time(crate::copy_phase_stats::Phase::Decode, 0);
+                            decoder.push(&chunk);
+                        }
+                        if decoder.error().is_none()
+                            && (decoder.buffered_rows() >= batch_row_limit
+                                || decoder.buffered_bytes() >= STREAM_BATCH_BYTES)
+                        {
+                            let batch = decoder.take_buffered_rows();
+                            if !batch.is_empty() {
+                                if copy_owns_txn && !txn_started {
+                                    if let Err(e) = self.database.begin_transaction_for_session(self.session_id) {
+                                        stream_err = Some(e);
+                                        continue;
+                                    }
+                                    txn_started = true;
+                                }
+                                match crate::runtime_offload::offload_statement(|| {
+                                    self.apply_copy_binary_batch_in_open_txn(&quoted_rel, &col_names, &batch)
+                                })? {
+                                    Ok(n) => total_inserted = total_inserted.saturating_add(n),
+                                    Err(e) => {
+                                        self.cleanup_failed_copy_txn(copy_owns_txn, txn_started);
+                                        txn_started = false;
+                                        stream_err = Some(e);
+                                    }
+                                }
+                            }
+                        }
                     }
                 }
                 Some(FrontendMessage::CopyDone) => break,
@@ -6497,9 +6640,13 @@ where
                     client_fail = Some(msg);
                     break;
                 }
-                None | Some(FrontendMessage::Terminate) => return Ok(()),
+                None | Some(FrontendMessage::Terminate) => {
+                    self.cleanup_failed_copy_txn(copy_owns_txn, txn_started);
+                    return Ok(());
+                }
                 Some(FrontendMessage::Flush | FrontendMessage::Sync) => continue,
                 Some(_) => {
+                    self.cleanup_failed_copy_txn(copy_owns_txn, txn_started);
                     return self
                         .send_error(
                             "ERROR",
@@ -6514,11 +6661,13 @@ where
         }
 
         if let Some(msg) = client_fail {
+            self.cleanup_failed_copy_txn(copy_owns_txn, txn_started);
             return self
                 .send_error("ERROR", "57014", &format!("COPY from stdin failed: {msg}"), None, None)
                 .await;
         }
         if cancelled || self.take_cancel_flag() {
+            self.cleanup_failed_copy_txn(copy_owns_txn, txn_started);
             return self
                 .send_error("ERROR", "57014", "canceling statement due to user request", None, None)
                 .await;
@@ -6527,15 +6676,49 @@ where
         let decoded_rows = match decoder.finish() {
             Ok(rows) => rows,
             Err(cb_err) => {
+                self.cleanup_failed_copy_txn(copy_owns_txn, txn_started);
                 return self.send_error("ERROR", cb_err.code, &cb_err.message, None, None).await;
             }
         };
 
-        let quoted_rel = copy.quoted_relation();
-        let applied = crate::runtime_offload::offload_statement(|| {
-            self.apply_copy_binary_rows(&quoted_rel, &col_names, &decoded_rows)
-        })?;
-        match applied {
+        if let Some(e) = stream_err {
+            self.cleanup_failed_copy_txn(copy_owns_txn, txn_started);
+            let code = sqlstate_for_error(&e);
+            return self
+                .send_error_for_query_with_sql(
+                    &Error::sql_state(code, format!("COPY insert failed: {e}")),
+                    false,
+                    Some(&format!("INSERT INTO {quoted_rel}")),
+                )
+                .await;
+        }
+
+        let finish_res = (|| -> Result<std::result::Result<usize, Error>> {
+            if !decoded_rows.is_empty() {
+                if copy_owns_txn && !txn_started {
+                    self.database.begin_transaction_for_session(self.session_id)?;
+                    txn_started = true;
+                }
+                match crate::runtime_offload::offload_statement(|| {
+                    self.apply_copy_binary_batch_in_open_txn(&quoted_rel, &col_names, &decoded_rows)
+                })? {
+                    Ok(n) => total_inserted = total_inserted.saturating_add(n),
+                    Err(e) => {
+                        self.cleanup_failed_copy_txn(copy_owns_txn, txn_started);
+                        return Ok(Err(e));
+                    }
+                }
+            }
+            if copy_owns_txn && txn_started {
+                if let Err(e) = self.database.commit_transaction_for_session(self.session_id) {
+                    self.cleanup_failed_copy_txn(copy_owns_txn, true);
+                    return Ok(Err(e));
+                }
+            }
+            Ok(Ok(total_inserted))
+        })()?;
+
+        match finish_res {
             Ok(total) => {
                 self.send_command_complete(&format!("COPY {total}")).await?;
                 self.send_ready_for_query().await
@@ -6552,7 +6735,19 @@ where
         }
     }
 
-    fn apply_copy_binary_rows(
+    fn cleanup_failed_copy_txn(&self, copy_owns_txn: bool, txn_started: bool) {
+        if copy_owns_txn {
+            if txn_started && self.database.session_in_transaction(self.session_id) {
+                if let Err(e) = self.database.rollback_transaction_for_session(self.session_id) {
+                    tracing::warn!("rolling back a failed streaming COPY transaction failed: {e}");
+                }
+            }
+        } else if self.database.session_in_transaction(self.session_id) {
+            self.database.mark_session_transaction_aborted(self.session_id);
+        }
+    }
+
+    fn apply_copy_binary_batch_in_open_txn(
         &self,
         quoted_rel: &str,
         col_names: &[String],
@@ -6563,169 +6758,52 @@ where
             return Ok(Ok(0));
         }
         const BIN_BATCH: usize = 200;
-        let copy_owns_txn = !self.database.session_in_transaction(self.session_id);
-        if copy_owns_txn {
-            self.database.begin_transaction_for_session(self.session_id)?;
-        }
-        let mut copy_err = {
-            let _wv = crate::write_volume::stmt_scope(crate::write_volume::StmtClass::Copy);
-            let mut err = None;
-            for chunk in rows.chunks(BIN_BATCH) {
-                if let Some((sql, params)) =
-                    super::copy_binary::build_parameterized_insert_batch(quoted_rel, col_names, chunk)
-                {
-                    if let Err(e) = self.database.execute_params_for_session(self.session_id, &sql, &params) {
-                        err = Some(e);
-                        break;
-                    }
-                }
-            }
-            err
-        };
-        if copy_owns_txn {
-            if copy_err.is_none() {
-                if let Err(e) = self.database.commit_transaction_for_session(self.session_id) {
-                    copy_err = Some(e);
-                }
-            }
-            if copy_err.is_some() && self.database.session_in_transaction(self.session_id) {
-                if let Err(e) = self.database.rollback_transaction_for_session(self.session_id) {
-                    tracing::warn!("rolling back a failed binary COPY transaction failed: {e}");
+        let _wv = crate::write_volume::stmt_scope(crate::write_volume::StmtClass::Copy);
+        for chunk in rows.chunks(BIN_BATCH) {
+            if let Some((sql, params)) =
+                super::copy_binary::build_parameterized_insert_batch(quoted_rel, col_names, chunk)
+            {
+                if let Err(e) = self.database.execute_params_for_session(self.session_id, &sql, &params) {
+                    return Ok(Err(e));
                 }
             }
         }
-        Ok(match copy_err {
-            Some(e) => Err(e),
-            None => Ok(total),
-        })
+        Ok(Ok(total))
     }
 
-    /// The synchronous half of `COPY … FROM STDIN`, run in one offload by
-    /// [`Self::handle_copy`] (sprinter ccebc95977f1): flush the decoder,
-    /// apply the rows — the typed fast path or the generic fallback — and
-    /// close the transaction the fallback opened. `Ok(Ok(rows))` when every
-    /// row landed, `Ok(Err(e))` for a failed insert (the client is told
-    /// `COPY insert failed: e`), `Err` when the fallback's own transaction
-    /// cannot begin.
-    fn apply_copy_from_rows(
+    fn apply_copy_batch_in_open_txn(
         &self,
         copy: &super::copy::CopyStatement,
-        decoder: super::copy::CopyStreamDecoder,
+        fast_table: &str,
+        rows: Vec<Vec<Option<String>>>,
+        omit_rows_kv_when_unneeded: bool,
     ) -> Result<std::result::Result<usize, Error>> {
-        // Flush the decoder into the typed row batch and bulk-insert.
-        let mut rows = {
-            let _cps = crate::copy_phase_stats::time(crate::copy_phase_stats::Phase::Decode, 0);
-            decoder.finish()
-        };
-        // `HEADER`: the first line holds column names, not a row.
-        if copy.header && !rows.is_empty() {
-            rows.remove(0);
-        }
         let total = rows.len();
-
-        // R-B1: typed fast path — apply the whole COPY as one atomic batch
-        // through the fast insert-batch machinery, skipping the per-chunk
-        // render-to-SQL → parse → generic-plan-arm round-trip. Covers both
-        // autocommit COPY and clean in-transaction COPY (e.g. `pgbench -i`,
-        // `pg_restore`); declines safely for shapes it does not cover, in which
-        // case we fall through to the generic SQL path below with identical
-        // semantics.
-        let fast_table = match copy.schema.as_deref() {
-            Some(schema) if !schema.eq_ignore_ascii_case("public") => copy.relation_name(),
-            _ => copy.table.clone(),
-        };
-        let rows = if !self.database.session_in_transaction(self.session_id) {
-            // HDB-009: `_for_session`, so a `DEFAULT current_user` column this
-            // path evaluates itself records THIS connection's login — the
-            // generic fallback below already did (it goes through
-            // `execute_for_session`), and the two must not disagree.
-            match self
-                .database
-                .copy_bulk_insert_owned_for_session(self.session_id, &fast_table, &copy.columns, rows)
-            {
-                Ok(Ok(_)) => return Ok(Ok(total)),
-                Ok(Err(e)) => return Ok(Err(e)),
-                Err(rows) => rows, // fall back to the generic SQL path
-            }
-        } else {
-            match self
-                .database
-                .copy_bulk_insert_in_session_txn_owned(self.session_id, &fast_table, &copy.columns, rows)
-            {
-                Ok(Ok(_)) => return Ok(Ok(total)),
-                Ok(Err(e)) => return Ok(Err(e)),
-                Err(rows) => rows,
-            }
+        if total == 0 {
+            return Ok(Ok(0));
+        }
+        let rows = match self.database.copy_bulk_insert_in_session_txn_streaming(
+            self.session_id,
+            fast_table,
+            &copy.columns,
+            rows,
+            omit_rows_kv_when_unneeded,
+        ) {
+            Ok(Ok(_)) => return Ok(Ok(total)),
+            Ok(Err(e)) => return Ok(Err(e)),
+            Err(rows) => rows,
         };
 
-        // R-B4: route the generic fallback through the SESSION so that COPY
-        // inside `BEGIN … ROLLBACK` participates in the transaction (previously
-        // it used the session-unaware `execute()` and leaked rows on rollback).
-        // HDB-004: outside a session transaction `execute_for_session` used to
-        // AUTOCOMMIT EVERY 500-ROW CHUNK, so a COPY that failed at row 501 or
-        // beyond left the earlier chunks permanently committed — the
-        // `copy_bulk_insert` fast path above is all-or-nothing, and the
-        // fallback (triggers, dictionary/CAS columns, deferred FKs …) silently
-        // was not. Give the whole chunk loop ONE session transaction of its own
-        // so every COPY is atomic whichever path serves it. When a session
-        // transaction is already open — an explicit `BEGIN`, or the implicit
-        // block of a multi-statement simple query — the COPY keeps
-        // participating in it and that owner decides the outcome.
-        //
-        // sprinter 6bc4a4040eb7 (phase B2): on a branch too — B1 had to
-        // autocommit a branch COPY chunk by chunk (not atomic) while a data
-        // statement inside a transaction on a branch was refused; transactions
-        // on a branch work now, so a COPY there is all-or-nothing like on main,
-        // and each chunk's rows are checked over the branch's view.
         const BATCH: usize = 500;
-        let copy_owns_txn = !self.database.session_in_transaction(self.session_id);
-        if copy_owns_txn {
-            self.database.begin_transaction_for_session(self.session_id)?;
-        }
-        // W3.2: attribute this generic COPY fallback to the `copy` write-volume
-        // class. copy_bulk_insert declined the fast batch (constrained /
-        // columnar / trigger / session-transaction shape), so each chunk is
-        // re-issued as an `INSERT … VALUES` through the buffered generic arm —
-        // which, absent a scope, would land in `other` (or `insert_multi` with
-        // the arm's class upgrade), never in `copy`, so a routed-around COPY
-        // reads `rows = 0` in the census. The generic arm's upgrade is
-        // `if_other`, so this enclosing `Copy` scope wins. Hoisted once per COPY
-        // (per-statement, zero per-row cost). The loop is fully synchronous
-        // (`execute_for_session` does not await), so the guard is dropped before
-        // any `.await` below — no cross-thread thread-local hazard; the error is
-        // captured and reported after the guard drops.
-        let mut copy_fallback_err = {
-            let _wv = crate::write_volume::stmt_scope(crate::write_volume::StmtClass::Copy);
-            let mut err = None;
-            for chunk in rows.chunks(BATCH) {
-                if let Some(sql) = super::copy::build_insert_sql(&copy.table, &copy.columns, chunk) {
-                    if let Err(e) = self.database.execute_for_session(self.session_id, &sql) {
-                        err = Some(e);
-                        break;
-                    }
-                }
-            }
-            err
-        };
-        // HDB-004: close the transaction this COPY opened — commit when every
-        // chunk landed, roll back otherwise (and roll back a failed commit too,
-        // so the session never keeps a half-finished transaction).
-        if copy_owns_txn {
-            if copy_fallback_err.is_none() {
-                if let Err(e) = self.database.commit_transaction_for_session(self.session_id) {
-                    copy_fallback_err = Some(e);
-                }
-            }
-            if copy_fallback_err.is_some() && self.database.session_in_transaction(self.session_id) {
-                if let Err(e) = self.database.rollback_transaction_for_session(self.session_id) {
-                    tracing::warn!("rolling back a failed COPY fallback transaction failed: {e}");
+        let _wv = crate::write_volume::stmt_scope(crate::write_volume::StmtClass::Copy);
+        for chunk in rows.chunks(BATCH) {
+            if let Some(sql) = super::copy::build_insert_sql(&copy.table, &copy.columns, chunk) {
+                if let Err(e) = self.database.execute_for_session(self.session_id, &sql) {
+                    return Ok(Err(e));
                 }
             }
         }
-        Ok(match copy_fallback_err {
-            Some(e) => Err(e),
-            None => Ok(total),
-        })
+        Ok(Ok(total))
     }
 
     /// COPY ... TO STDOUT (text, CSV, or binary format) — runs either
@@ -8945,8 +9023,9 @@ pub(crate) fn pg_rewrite_table_shorthand(sql: &str) -> String {
     format!("SELECT * FROM {target}")
 }
 
-/// True if `sql` is a plain `EXPLAIN` (not `EXPLAIN ANALYZE`) that returns its
-/// plan rows with the PostgreSQL `"EXPLAIN"` command tag.
+/// True if `sql` is an `EXPLAIN` statement (including `EXPLAIN ANALYZE` and
+/// `EXPLAIN (...)`) that returns its `"QUERY PLAN"` rows with the PostgreSQL
+/// `"EXPLAIN"` command tag.
 pub(super) fn is_plain_explain(sql: &str) -> bool {
     let trimmed = pg_skip_leading_comments(sql).trim();
     starts_with_icase(trimmed, "EXPLAIN")
@@ -8954,7 +9033,6 @@ pub(super) fn is_plain_explain(sql: &str) -> bool {
             .as_bytes()
             .get(7)
             .is_some_and(|c| c.is_ascii_whitespace() || *c == b'(')
-        && !pg_contains_keyword(&trimmed.to_ascii_uppercase(), "ANALYZE")
 }
 
 /// Single unified row-returning statement classifier shared across Simple Query,

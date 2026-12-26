@@ -463,8 +463,7 @@ impl StorageEngine {
                 break;
             }
             let stored = self.decode_stored_ref(&key, &raw)?;
-            let mut tuple: Tuple = bincode::deserialize(&stored)
-                .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+            let mut tuple: Tuple = super::row_format_v2::decode_row_auto(&stored)?;
             shape.apply(&mut tuple);
             let row_id = Self::parse_row_id_after_prefix(&key, prefix.len())
                 .ok_or_else(|| Error::storage("malformed row key in ADD COLUMN rewrite"))?;

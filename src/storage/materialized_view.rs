@@ -1048,7 +1048,7 @@ impl<'a> MaterializedViewCatalog<'a> {
                 let logical = storage
                     .snapshot_manager()
                     .logical_current_row_for_history(table, id, &plain, None)?;
-                let mut tuple: Tuple = bincode::deserialize(&logical)
+                let mut tuple: Tuple = super::row_format_v2::decode_row_auto(&logical)
                     .map_err(|error| Error::storage(format!("MV actual row: {error}")))?;
                 if tuple.values.len() > schema.columns.len() {
                     return Err(Error::storage("MV actual row is wider than its durable schema"));

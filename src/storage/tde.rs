@@ -645,7 +645,7 @@ enum KeyEvidence {
 /// for every element. The probe additionally requires this to hold for EVERY
 /// value it samples, so a single sealed value anywhere in the sample is enough
 /// to reach [`KeyEvidence::Contradicted`].
-fn value_is_recognisable_plaintext(storage_key: &[u8], value: &[u8]) -> bool {
+pub(super) fn value_is_recognisable_plaintext(storage_key: &[u8], value: &[u8]) -> bool {
     use bincode::Options;
 
     if value.len() < crypto::MIN_CIPHERTEXT_LEN {
@@ -666,6 +666,9 @@ fn value_is_recognisable_plaintext(storage_key: &[u8], value: &[u8]) -> bool {
         .with_little_endian();
     if storage_key.starts_with(b"meta:table:") {
         return strict.deserialize::<crate::Schema>(value).is_ok();
+    }
+    if super::row_format_v2::is_valid_v2_row(value) {
+        return true;
     }
     strict.deserialize::<crate::Tuple>(value).is_ok()
 }

@@ -444,7 +444,7 @@ impl super::time_travel::CurrentRowHistoryCodec for EngineCurrentRowHistoryCodec
         if !schema_uses_column_storage(&schema) {
             return Ok(None);
         }
-        let mut tuple: Tuple = bincode::deserialize(plain)
+        let mut tuple: Tuple = super::row_format_v2::decode_row_auto(plain)
             .map_err(|e| Error::storage(format!("row history tuple does not decode: {e}")))?;
         let mut changed = false;
         for (position, value) in tuple.values.iter_mut().enumerate() {
@@ -1449,6 +1449,7 @@ struct EngineLayoutHook {
     schema_cache: Arc<dashmap::DashMap<String, crate::Schema>>,
     missing_values_cache: Arc<dashmap::DashMap<String, Option<Arc<super::row_shape::MissingValues>>>>,
     row_cache: Arc<super::RowCache>,
+    row_locks: Arc<super::row_locks::RowLocks>,
     schema_generation: Arc<AtomicU64>,
     smfi_table_ddl_stripes: Arc<[AtomicU64]>,
     write_watermarks: Arc<dashmap::DashMap<String, AtomicU64>>,
@@ -1483,6 +1484,7 @@ impl super::layout_epochs::LayoutHook for EngineLayoutHook {
         for table in tables {
             self.implicit_smfi.invalidate_table(table);
             self.smfi_slab_cache.invalidate_table(table);
+            self.row_locks.invalidate_table(table);
         }
         if let Some(snapshots) = self.snapshots.upgrade() {
             for table in tables {
@@ -3390,6 +3392,8 @@ pub struct StorageEngine {
     /// Row-level result cache for frequently accessed rows
     /// LRU cache with TTL for single-row lookups
     pub(super) row_cache: Arc<super::RowCache>,
+    /// Unified memory budget partitioning `cache_size` across RocksDB & in-process caches.
+    memory_budget: Arc<super::memory_budget::MemoryBudget>,
     /// Approximate data bytes written (for memory limit enforcement)
     data_bytes_written: Arc<AtomicU64>,
     /// Memory limit in bytes (0 = unlimited)
@@ -4164,7 +4168,7 @@ impl StorageEngine {
             if !table_rt && !table_mv {
                 continue;
             }
-            let Ok(new_tuple) = bincode::deserialize::<Tuple>(val) else {
+            let Ok(new_tuple) = super::row_format_v2::decode_row_auto(val) else {
                 continue;
             };
             if table_mv {
@@ -4210,7 +4214,7 @@ impl StorageEngine {
 
                 match (old_tuple, maybe_bytes) {
                     (None, Some(bytes)) => {
-                        let Ok(new_tuple) = bincode::deserialize::<Tuple>(&bytes) else {
+                        let Ok(new_tuple) = super::row_format_v2::decode_row_auto(&bytes) else {
                             continue;
                         };
                         if table_mv {
@@ -4229,7 +4233,7 @@ impl StorageEngine {
                         }
                     }
                     (Some(old), Some(bytes)) => {
-                        let Ok(new_tuple) = bincode::deserialize::<Tuple>(&bytes) else {
+                        let Ok(new_tuple) = super::row_format_v2::decode_row_auto(&bytes) else {
                             continue;
                         };
                         if table_mv {
@@ -5001,9 +5005,18 @@ impl StorageEngine {
     /// flushing often enough that it does not pin old WAL files the much
     /// larger default family has long since flushed.
     pub fn local_cf_options() -> Options {
+        Self::local_cf_options_with(None)
+    }
+
+    pub(crate) fn local_cf_options_with(
+        budget: Option<&super::memory_budget::MemoryBudget>,
+    ) -> Options {
         let mut opts = Options::default();
         opts.set_compression_type(rocksdb::DBCompressionType::Lz4);
         opts.set_write_buffer_size(4 * 1024 * 1024);
+        if let Some(b) = budget {
+            opts.set_write_buffer_manager(b.write_buffer_manager());
+        }
         opts
     }
 
@@ -5036,13 +5049,15 @@ impl StorageEngine {
     /// store holds the node-local family (the engine's own opens: the refusal
     /// that precedes them has just read the MANIFEST).
     fn db_options(config: &Config, with_local_family: bool) -> Result<(Options, Vec<ColumnFamilyDescriptor>)> {
-        Self::db_options_inner(config, with_local_family, true)
+        let budget = super::memory_budget::MemoryBudget::from_storage_config(&config.storage);
+        Self::db_options_inner(config, with_local_family, true, Some(&budget))
     }
 
     fn db_options_inner(
         config: &Config,
         with_local_family: bool,
         allow_direct_io: bool,
+        budget: Option<&super::memory_budget::MemoryBudget>,
     ) -> Result<(Options, Vec<ColumnFamilyDescriptor>)> {
         let mut opts = Options::default();
         opts.set_compression_type(match config.storage.compression {
@@ -5079,25 +5094,28 @@ impl StorageEngine {
         // Performance optimization: Configure cache allocation
         // - Block cache: 75% of cache_size for read-heavy workloads (decompressed block caching)
         // - Write buffer: 25% of cache_size for write batching
-        let cache_size = config.storage.cache_size;
-        // Item 8: an explicit rocksdb_write_buffer_size sets the memtable
-        // directly and gives the FULL cache_size to the block cache (so a
-        // write-only ingest gets a big memtable without over-allocating read
-        // cache). None = legacy 75/25 split — byte-identical to pre-3.58.
-        let (block_cache_size, write_buffer_size) = match config.storage.rocksdb_write_buffer_size {
-            Some(wb) => (cache_size, wb),
-            None => {
-                let wb = if cache_size >= 512 * 1024 * 1024 {
-                    cache_size / 2
-                } else {
-                    cache_size / 4
-                };
-                (cache_size.saturating_sub(wb), wb)
-            }
+        let (block_cache, write_buffer_size) = if let Some(b) = budget {
+            let wb = config
+                .storage
+                .rocksdb_write_buffer_size
+                .unwrap_or_else(|| b.per_memtable_write_buffer_bytes());
+            opts.set_write_buffer_manager(b.write_buffer_manager());
+            (b.rocksdb_cache().clone(), wb)
+        } else {
+            let cache_size = config.storage.cache_size;
+            let (block_cache_size, write_buffer_size) = match config.storage.rocksdb_write_buffer_size {
+                Some(wb) => (cache_size, wb),
+                None => {
+                    let wb = if cache_size >= 512 * 1024 * 1024 {
+                        cache_size / 2
+                    } else {
+                        cache_size / 4
+                    };
+                    (cache_size.saturating_sub(wb), wb)
+                }
+            };
+            (Cache::new_lru_cache(block_cache_size), write_buffer_size)
         };
-
-        // Create LRU block cache for optimized read performance
-        let block_cache = Cache::new_lru_cache(block_cache_size);
         let block_opts = Self::build_oltp_block_options(Some(&block_cache));
 
         // Prefix extractor still used for prefix-based iteration (table scans)
@@ -5105,7 +5123,7 @@ impl StorageEngine {
 
         opts.set_block_based_table_factory(&block_opts);
         opts.set_level_compaction_dynamic_level_bytes(true);
-        opts.set_optimize_filters_for_hits(true);
+        opts.set_optimize_filters_for_hits(false);
 
         opts.set_write_buffer_size(write_buffer_size);
         // Write path performance tuning (item 8: config-overridable; None = the
@@ -5166,7 +5184,7 @@ impl StorageEngine {
         if with_local_family {
             families.push(ColumnFamilyDescriptor::new(
                 super::keyspace::LOCAL_CF,
-                Self::local_cf_options(),
+                Self::local_cf_options_with(budget),
             ));
         }
         Ok((opts, families))
@@ -5543,9 +5561,12 @@ impl StorageEngine {
             None
         };
 
+        let memory_budget = Arc::new(super::memory_budget::MemoryBudget::from_storage_config(&config.storage));
+        let existing_store;
         let (db, read_only_log_dir) = match &mode {
             // The applier opened (and owns) the handle; the engine shares it.
             OpenMode::PhysicalStandby { db, .. } => {
+                existing_store = true;
                 if db.cf_handle(super::keyspace::LOCAL_CF).is_none() {
                     return Err(Error::storage(format!(
                         "a physical standby's RocksDB handle must be opened with its '{}' column family",
@@ -5559,10 +5580,12 @@ impl StorageEngine {
             // above proved the store has no node-local family.
             OpenMode::Primary | OpenMode::ReadOnly | OpenMode::PhysicalSnapshot => {
                 let allow_direct_io = !config.storage.memory_only && Self::path_supports_direct_io(&db_path);
-                let (mut opts, column_families) = Self::db_options_inner(config, false, allow_direct_io)?;
+                let (mut opts, column_families) =
+                    Self::db_options_inner(config, false, allow_direct_io, Some(&memory_budget))?;
                 opts.create_if_missing(mode.engine_may_write());
                 let path_ref = path.as_ref();
                 if mode.rocksdb_read_only() {
+                    existing_store = true;
                     // A read-only RocksDB open can still write `LOG`, which
                     // would mutate the very data directory a read-only handle
                     // promises not to touch. Redirect that log to a unique
@@ -5581,7 +5604,8 @@ impl StorageEngine {
                     {
                         Ok(db) => db,
                         Err(e) if allow_direct_io && Self::is_direct_io_open_error(&e) => {
-                            let (mut retry_opts, retry_cfs) = Self::db_options_inner(config, false, false)?;
+                            let (mut retry_opts, retry_cfs) =
+                                Self::db_options_inner(config, false, false, Some(&memory_budget))?;
                             retry_opts.create_if_missing(mode.engine_may_write());
                             retry_opts.set_db_log_dir(log_dir.path());
                             DB::open_cf_descriptors_read_only(&retry_opts, path_ref, retry_cfs, false)
@@ -5593,11 +5617,13 @@ impl StorageEngine {
                     };
                     (Arc::new(db), Some(log_dir))
                 } else {
+                    existing_store = Self::is_existing_store(&db_path)?;
                     Self::preflight_existing_store(&db_path, &opts, key_manager.as_deref())?;
                     let db = match DB::open_cf_descriptors(&opts, path_ref, column_families) {
                         Ok(db) => db,
                         Err(e) if allow_direct_io && Self::is_direct_io_open_error(&e) => {
-                            let (mut retry_opts, retry_cfs) = Self::db_options_inner(config, false, false)?;
+                            let (mut retry_opts, retry_cfs) =
+                                Self::db_options_inner(config, false, false, Some(&memory_budget))?;
                             retry_opts.create_if_missing(mode.engine_may_write());
                             DB::open_cf_descriptors(&retry_opts, path_ref, retry_cfs)
                                 .map_err(|e2| Error::storage(format!("Failed to open RocksDB: {}", e2)))?
@@ -5740,7 +5766,11 @@ impl StorageEngine {
         if !writes {
             snapshot_manager.configure_elision_read_only()?;
         } else {
-            snapshot_manager.configure_elision(config.storage.elide_latest_version);
+            snapshot_manager.configure_elision_for_store(
+                config.storage.elide_latest_version,
+                existing_store,
+                config.storage.elide_latest_version_on_existing,
+            );
         }
 
         // R4.3: seed the logical MVCC timestamp counter from recovered
@@ -5889,7 +5919,10 @@ impl StorageEngine {
         // R4.3: MVCC version GC (watermark recovery + optional background
         // collector). Retention parse errors fail the open: a misread
         // retention must not silently disable (or enable) collection.
-        let conflict_registry = Arc::new(super::conflict::WriteConflictRegistry::new());
+        let conflict_registry = Arc::new(super::conflict::WriteConflictRegistry::with_budget(
+            memory_budget.conflict_registry_bytes(),
+            Some(Arc::clone(&memory_budget)),
+        ));
         if mode.is_physical() {
             if let Some(raw) = db
                 .get(super::version_gc::LOW_WATERMARK_KEY)
@@ -5967,7 +6000,10 @@ impl StorageEngine {
             serializable_registry,
             write_census: Arc::new(super::UncommittedWriteCensus::new()),
             table_locks,
-            row_locks: Arc::new(super::row_locks::RowLocks::new()),
+            row_locks: Arc::new(super::row_locks::RowLocks::with_budget(
+                memory_budget.escrow_cache_bytes(),
+                Some(Arc::clone(&memory_budget)),
+            )),
             layout_epochs: Arc::new(super::layout_epochs::LayoutEpochs::with_clock(layout_clock)),
             version_gc,
             version_gc_worker,
@@ -5996,7 +6032,10 @@ impl StorageEngine {
             filter_delta_tracker,
             speculative_filter_manager,
             implicit_smfi: Arc::new(super::implicit_smfi::ImplicitSmfiManager::new()),
-            smfi_slab_cache: Arc::new(super::smfi_batch_agg::SmfiColumnSlabCache::new()),
+            smfi_slab_cache: Arc::new(super::smfi_batch_agg::SmfiColumnSlabCache::with_budget(
+                memory_budget.smfi_slab_cache_bytes(),
+                Arc::clone(&memory_budget),
+            )),
             parallel_filter_engine,
             cpu_monitor,
             _temp_dir: None,
@@ -6006,7 +6045,11 @@ impl StorageEngine {
             lockfree_engine: Arc::new(RwLock::new(None)),
             dict_manager,
             art_index_manager: Arc::new(ArtIndexManager::new()),
-            row_cache: Arc::new(super::RowCache::for_cache_size(config.storage.cache_size)),
+            row_cache: Arc::new(super::RowCache::with_budget(
+                memory_budget.row_cache_bytes(),
+                Arc::clone(&memory_budget),
+            )),
+            memory_budget,
             data_bytes_written: Arc::new(AtomicU64::new(0)),
             memory_limit_bytes: 0, // Unlimited for disk-backed mode
             write_counter: Arc::new(AtomicU64::new(0)),
@@ -6185,12 +6228,19 @@ impl StorageEngine {
         }
         .map_err(|e| Error::storage(format!("Failed to create temp dir: {}", e)))?;
 
+        let memory_budget = Arc::new(super::memory_budget::MemoryBudget::from_storage_config(&config.storage));
         let mut opts = Options::default();
         opts.create_if_missing(true);
         // Ephemeral in-memory tmpfs store: skip Snappy/LZ4 CPU cost on flush.
         opts.set_compression_type(rocksdb::DBCompressionType::None);
         // In-memory optimizations: maximize write speed, minimize fsync
-        opts.set_write_buffer_size(64 * 1024 * 1024); // 64MB write buffer (large for in-memory)
+        opts.set_write_buffer_size(
+            config
+                .storage
+                .rocksdb_write_buffer_size
+                .unwrap_or_else(|| memory_budget.per_memtable_write_buffer_bytes()),
+        );
+        opts.set_write_buffer_manager(memory_budget.write_buffer_manager());
         opts.set_max_write_buffer_number(4);
         opts.set_min_write_buffer_number_to_merge(2);
         opts.set_level_zero_file_num_compaction_trigger(8); // Delay compaction
@@ -6198,12 +6248,12 @@ impl StorageEngine {
         opts.set_enable_pipelined_write(true);
 
         // Shared OLTP block options (Ribbon filter + 2-level index + BinaryAndHash)
-        let block_cache = Cache::new_lru_cache(64 * 1024 * 1024);
-        let block_opts = Self::build_oltp_block_options(Some(&block_cache));
+        let block_opts = Self::build_oltp_block_options(Some(memory_budget.rocksdb_cache()));
         opts.set_prefix_extractor(rocksdb::SliceTransform::create_fixed_prefix(5));
         opts.set_block_based_table_factory(&block_opts);
 
-        let db = DB::open(&opts, temp_dir.path())
+        let cf_desc = ColumnFamilyDescriptor::new(rocksdb::DEFAULT_COLUMN_FAMILY_NAME, opts.clone());
+        let db = DB::open_cf_descriptors(&opts, temp_dir.path(), vec![cf_desc])
             .map_err(|e| Error::storage(format!("Failed to open in-memory RocksDB: {}", e)))?;
 
         let db = Arc::new(db);
@@ -6343,7 +6393,10 @@ impl StorageEngine {
 
         // R4.3: MVCC version GC (also active for memory-only databases —
         // version keys accumulate in the tmpfs RocksDB all the same).
-        let conflict_registry = Arc::new(super::conflict::WriteConflictRegistry::new());
+        let conflict_registry = Arc::new(super::conflict::WriteConflictRegistry::with_budget(
+            memory_budget.conflict_registry_bytes(),
+            Some(Arc::clone(&memory_budget)),
+        ));
         let (version_gc, version_gc_worker) = Self::init_version_gc(
             &config,
             Arc::clone(&db),
@@ -6396,7 +6449,10 @@ impl StorageEngine {
             serializable_registry,
             write_census: Arc::new(super::UncommittedWriteCensus::new()),
             table_locks,
-            row_locks: Arc::new(super::row_locks::RowLocks::new()),
+            row_locks: Arc::new(super::row_locks::RowLocks::with_budget(
+                memory_budget.escrow_cache_bytes(),
+                Some(Arc::clone(&memory_budget)),
+            )),
             layout_epochs: Arc::new(super::layout_epochs::LayoutEpochs::with_clock(layout_clock)),
             version_gc,
             version_gc_worker,
@@ -6425,7 +6481,10 @@ impl StorageEngine {
             filter_delta_tracker,
             speculative_filter_manager,
             implicit_smfi: Arc::new(super::implicit_smfi::ImplicitSmfiManager::new()),
-            smfi_slab_cache: Arc::new(super::smfi_batch_agg::SmfiColumnSlabCache::new()),
+            smfi_slab_cache: Arc::new(super::smfi_batch_agg::SmfiColumnSlabCache::with_budget(
+                memory_budget.smfi_slab_cache_bytes(),
+                Arc::clone(&memory_budget),
+            )),
             parallel_filter_engine,
             cpu_monitor,
             _temp_dir: Some(temp_dir),
@@ -6435,7 +6494,11 @@ impl StorageEngine {
             lockfree_engine: Arc::new(RwLock::new(None)),
             dict_manager,
             art_index_manager: Arc::new(ArtIndexManager::new()),
-            row_cache: Arc::new(super::RowCache::for_cache_size(config.storage.cache_size)),
+            row_cache: Arc::new(super::RowCache::with_budget(
+                memory_budget.row_cache_bytes(),
+                Arc::clone(&memory_budget),
+            )),
+            memory_budget,
             data_bytes_written: Arc::new(AtomicU64::new(0)),
             // Default 4GB limit for in-memory mode (configurable via resource_quotas)
             memory_limit_bytes: config.resource_quotas.memory_limit_per_user_mb * 1024 * 1024,
@@ -6493,6 +6556,16 @@ impl StorageEngine {
     /// Get configuration
     pub fn config(&self) -> &Config {
         &self.config
+    }
+
+    /// Unified memory budget shared across RocksDB and in-process storage caches.
+    pub fn memory_budget(&self) -> &Arc<super::memory_budget::MemoryBudget> {
+        &self.memory_budget
+    }
+
+    /// Live point-in-time memory accounting across all budgeted storage subsystems.
+    pub fn memory_budget_snapshot(&self) -> super::memory_budget::MemoryBudgetSnapshot {
+        self.memory_budget.snapshot()
     }
 
     /// Get a cached schema, or look it up and cache it
@@ -8032,6 +8105,7 @@ impl StorageEngine {
             schema_cache: Arc::clone(&self.schema_cache),
             missing_values_cache: Arc::clone(&self.missing_values_cache),
             row_cache: Arc::clone(&self.row_cache),
+            row_locks: Arc::clone(&self.row_locks),
             schema_generation: Arc::clone(&self.schema_generation),
             smfi_table_ddl_stripes: Arc::clone(&self.smfi_table_ddl_stripes),
             write_watermarks: Arc::clone(&self.write_watermarks),
@@ -8060,6 +8134,7 @@ impl StorageEngine {
         for table in tables {
             self.implicit_smfi.invalidate_table(table);
             self.smfi_slab_cache.invalidate_table(table);
+            self.row_locks.invalidate_table(table);
             self.snapshot_manager.invalidate_table_layout(table);
         }
     }
@@ -14120,8 +14195,7 @@ impl StorageEngine {
         row_id: u64,
         stored: &[u8],
     ) -> Result<Tuple> {
-        let mut tuple: Tuple =
-            bincode::deserialize(stored).map_err(|e| Error::storage(format!("Failed to deserialize tuple: {}", e)))?;
+        let mut tuple: Tuple = super::row_format_v2::decode_row_auto(stored)?;
         self.shape_row(table_name, schema.columns.len(), &mut tuple)?;
         tuple.row_id = Some(row_id);
         self.resolve_column_storage_refs(table_name, schema, row_id, &mut tuple)?;
@@ -14184,7 +14258,7 @@ impl StorageEngine {
                         schema.columns.len(),
                         missing,
                     ),
-                    RowDecodeHint::Full => bincode::deserialize(&stored),
+                    RowDecodeHint::Full => super::row_format_v2::decode_row_auto_bincode(&stored),
                 }
                 .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {}", e)))?;
 
@@ -14617,8 +14691,7 @@ impl StorageEngine {
                 continue;
             }
             let stored = self.decode_stored_ref(&key, &raw_value)?;
-            let mut tuple: Tuple = bincode::deserialize(&stored)
-                .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {}", e)))?;
+            let mut tuple: Tuple = super::row_format_v2::decode_row_auto(&stored)?;
             self.shape_row(table_name, schema.columns.len(), &mut tuple)?;
             if let Some(rid) = Self::parse_row_id_after_prefix(&key, prefix_bytes.len()) {
                 tuple.row_id = Some(rid);
@@ -14729,8 +14802,7 @@ impl StorageEngine {
             let (key, raw_value) = item.map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
             if key.starts_with(prefix_bytes) {
                 let stored = self.decode_stored_ref(&key, &raw_value)?;
-                let mut tuple: Tuple = bincode::deserialize(&stored)
-                    .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {}", e)))?;
+                let mut tuple: Tuple = super::row_format_v2::decode_row_auto(&stored)?;
                 self.shape_row(table_name, schema.columns.len(), &mut tuple)?;
                 if let Some(rid) = Self::parse_row_id_after_prefix(&key, prefix_bytes.len()) {
                     tuple.row_id = Some(rid);
@@ -14956,10 +15028,7 @@ impl StorageEngine {
             use_row_cache.then(|| self.row_cache.fill_ticket(table_name, row_id, &self.schema_generation));
         // Fetch directly using stack key + pinned slice (zero heap copy when unencrypted)
         let mut tuple: Tuple = match self.with_branch_aware_data_key(table_name, row_id, |storage_key| {
-            self.get_committed_pinned_with(storage_key, |raw_value| {
-                bincode::deserialize::<Tuple>(raw_value)
-                    .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {}", e)))
-            })
+            self.get_committed_pinned_with(storage_key, super::row_format_v2::decode_row_auto)
         })? {
             Some(t) => t,
             None => return Ok(None),
@@ -15044,6 +15113,26 @@ impl StorageEngine {
         }
         self.check_table_readable(table_name)?;
 
+        if let Some(cols) = partial_cols {
+            let all_default = cols.iter().all(|&idx| {
+                schema
+                    .columns
+                    .get(idx)
+                    .is_some_and(|c| c.storage_mode == ColumnStorageMode::Default)
+            });
+            if all_default {
+                let missing = self.missing_values(table_name)?;
+                if let Some(tuple) = self.row_cache.get_projected(
+                    table_name,
+                    row_id,
+                    cols,
+                    width,
+                    missing.as_deref(),
+                ) {
+                    return Ok(Some(tuple));
+                }
+            }
+        }
         // If the full row is already in `row_cache`, borrow via `get_arc` and
         // clone only the requested columns when none use side storage.
         if let Some(cached) = self.row_cache.get_arc(table_name, row_id) {
@@ -15108,8 +15197,7 @@ impl StorageEngine {
                 match decoded {
                     Ok(t) => Ok(t),
                     Err(_) => {
-                        let mut full: Tuple = bincode::deserialize(raw_value)
-                            .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                        let mut full: Tuple = super::row_format_v2::decode_row_auto(raw_value)?;
                         self.shape_row(table_name, width, &mut full)?;
                         Ok(full)
                     }
@@ -15203,8 +15291,7 @@ impl StorageEngine {
             return Ok(None);
         };
         let decoded = self.decode_stored_ref(storage_key, pinned.as_ref())?;
-        let mut tuple: Tuple = bincode::deserialize(decoded.as_ref())
-            .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+        let mut tuple: Tuple = super::row_format_v2::decode_row_auto(decoded.as_ref())?;
         let raw_value = decoded.into_owned();
         tuple.row_id = Some(row_id);
         if schema_uses_column_storage(schema) {
@@ -15384,34 +15471,39 @@ impl StorageEngine {
 
         let use_row_cache = !schema_uses_column_storage(schema) && !self.has_uncommitted_writes_for_table(table_name);
         if use_row_cache {
-            for (pos, &rid) in row_ids.iter().enumerate() {
-                if let Some(cached) = self.row_cache.get_arc(table_name, rid) {
-                    let shaped = self.shaped_row_arc(table_name, width, cached)?;
-                    let tuple = if let Some(cols) = partial_cols {
-                        let mut vals = vec![crate::Value::Null; width];
-                        for &idx in cols {
-                            if let (Some(src), Some(dst)) = (shaped.values.get(idx), vals.get_mut(idx)) {
-                                *dst = src.clone();
-                            }
+            if let Some(cols) = partial_cols {
+                let missing = self.missing_values(table_name)?;
+                for (pos, &rid) in row_ids.iter().enumerate() {
+                    if let Some(tuple) = self.row_cache.get_projected(
+                        table_name,
+                        rid,
+                        cols,
+                        width,
+                        missing.as_deref(),
+                    ) {
+                        if let Some(slot) = results.get_mut(pos) {
+                            *slot = Some(tuple);
                         }
-                        Tuple {
-                            values: vals,
-                            row_id: Some(rid),
-                            branch_id: None,
-                        }
-                    } else {
-                        Tuple {
+                        continue;
+                    }
+                    pending.push((pos, rid));
+                }
+            } else {
+                for (pos, &rid) in row_ids.iter().enumerate() {
+                    if let Some(cached) = self.row_cache.get_arc(table_name, rid) {
+                        let shaped = self.shaped_row_arc(table_name, width, cached)?;
+                        let tuple = Tuple {
                             values: shaped.values.clone(),
                             row_id: Some(rid),
                             branch_id: None,
+                        };
+                        if let Some(slot) = results.get_mut(pos) {
+                            *slot = Some(tuple);
                         }
-                    };
-                    if let Some(slot) = results.get_mut(pos) {
-                        *slot = Some(tuple);
+                        continue;
                     }
-                    continue;
+                    pending.push((pos, rid));
                 }
-                pending.push((pos, rid));
             }
         } else {
             pending.extend(row_ids.iter().copied().enumerate());
@@ -15513,8 +15605,7 @@ impl StorageEngine {
                 continue;
             };
             let mut tuple = if let Some(ticket) = ticket_opt {
-                let mut full: Tuple = bincode::deserialize(&raw_value)
-                    .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                let mut full: Tuple = super::row_format_v2::decode_row_auto(&raw_value)?;
                 full.row_id = Some(rid);
                 if full.values.len() <= width {
                     self.row_cache
@@ -15541,15 +15632,13 @@ impl StorageEngine {
                 match super::prefix_decode::decode_tuple_columns(&raw_value, cols, width, missing.as_deref()) {
                     Ok(t) => t,
                     Err(_) => {
-                        let mut full: Tuple = bincode::deserialize(&raw_value)
-                            .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                        let mut full: Tuple = super::row_format_v2::decode_row_auto(&raw_value)?;
                         self.shape_row(table_name, width, &mut full)?;
                         full
                     }
                 }
             } else {
-                let mut full: Tuple = bincode::deserialize(&raw_value)
-                    .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                let mut full: Tuple = super::row_format_v2::decode_row_auto(&raw_value)?;
                 self.shape_row(table_name, width, &mut full)?;
                 full.branch_id = None;
                 full
@@ -15734,10 +15823,7 @@ impl StorageEngine {
             .then(|| self.row_cache.fill_ticket(table_name, row_id, &self.schema_generation));
         // Fetch directly using stack key + pinned slice (zero heap copy when unencrypted)
         let mut tuple: Tuple = match self.with_branch_aware_data_key(table_name, row_id, |storage_key| {
-            self.get_committed_pinned_with(storage_key, |raw_value| {
-                bincode::deserialize::<Tuple>(raw_value)
-                    .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {}", e)))
-            })
+            self.get_committed_pinned_with(storage_key, super::row_format_v2::decode_row_auto)
         })? {
             Some(t) => t,
             // sprinter 5a78b8288153: "not in storage" is no longer only a
@@ -16177,6 +16263,7 @@ impl StorageEngine {
         let art = Arc::clone(&self.art_index_manager);
         let vectors = Arc::clone(&self.vector_indexes);
         let row_cache = Arc::clone(&self.row_cache);
+        let row_locks = Arc::clone(&self.row_locks);
         let gate = Arc::clone(&self.gate);
         let epoch = Arc::clone(&self.generic_mutation_generation);
         move |txn| {
@@ -16227,7 +16314,7 @@ impl StorageEngine {
                     };
                     let plain = super::tde::open_ref(key_manager.as_deref(), &key, &raw)?;
                     let logical = snapshots.logical_current_row_for_history(&table, id, &plain, None)?;
-                    let mut row: Tuple = bincode::deserialize(&logical)
+                    let mut row: Tuple = super::row_format_v2::decode_row_auto(&logical)
                         .map_err(|error| Error::storage(format!("TRUNCATE reconciliation row: {error}")))?;
                     shape.apply(&mut row);
                     row.row_id = Some(id);
@@ -16266,6 +16353,7 @@ impl StorageEngine {
                 );
             }
             row_cache.invalidate_table(&table);
+            row_locks.invalidate_table(&table);
         }
     }
 
@@ -16280,10 +16368,12 @@ impl StorageEngine {
     /// existing transaction snapshots. Shared by direct TRUNCATE and MV refresh.
     pub(crate) fn data_write_attempt_publication(&self, table: String) -> impl FnOnce() + Send + 'static {
         let row_cache = Arc::clone(&self.row_cache);
+        let row_locks = Arc::clone(&self.row_locks);
         let pushdown = Arc::clone(&self.predicate_pushdown);
         let epoch = Arc::clone(&self.generic_mutation_generation);
         move || {
             row_cache.invalidate_table(&table);
+            row_locks.invalidate_table(&table);
             pushdown.remove_table(&table);
             epoch.fetch_add(1, Ordering::Release);
         }
@@ -21747,7 +21837,7 @@ impl StorageEngine {
             )));
         }
         let decode = |bytes: &[u8], stored: bool| -> Result<Tuple> {
-            let mut tuple: Tuple = bincode::deserialize(bytes)
+            let mut tuple: Tuple = super::row_format_v2::decode_row_auto(bytes)
                 .map_err(|error| Error::storage(format!("invalid live replication tuple: {error}")))?;
             // Spec R5.2: the row ALREADY STORED may be older than a column, which is
             // ordinary: it reads the column's missing value. The row being APPLIED
@@ -22962,7 +23052,7 @@ impl StorageEngine {
         let uses_side_storage = schema_uses_column_storage(schema);
         // Physical refs and sidecar writes are planned inside the durable group.
         let value =
-            bincode::serialize(&tuple).map_err(|e| Error::storage(format!("Failed to serialize tuple: {e}")))?;
+            super::row_format_v2::encode_row_for_storage(&tuple, self.config.storage.row_format_v2)?;
         let logical_value = value.clone();
 
         // W2.5: allocate the version timestamp and raise the committed-write
@@ -23196,7 +23286,7 @@ impl StorageEngine {
 
         let uses_side_storage = schema_uses_column_storage(schema);
         let value =
-            bincode::serialize(&tuple).map_err(|e| Error::storage(format!("Failed to serialize tuple: {e}")))?;
+            super::row_format_v2::encode_row_for_storage(&tuple, self.config.storage.row_format_v2)?;
 
         let key = Self::build_data_key(table_name, row_id);
         let requires_logical_wal = self.fast_dml_requires_logical_wal();
@@ -23390,7 +23480,7 @@ impl StorageEngine {
                 }
                 if let Some(new_bytes) = entry.value().as_ref() {
                     if !self.implicit_smfi.table_has_any_filter(table_name) {
-                        if let Ok(mut t) = bincode::deserialize::<Tuple>(new_bytes) {
+                        if let Ok(mut t) = super::row_format_v2::decode_row_auto(new_bytes) {
                             if self.shape_row(table_name, width, &mut t).is_ok()
                                 && self.implicit_smfi.on_fast_row_mutation(
                                     self,
@@ -23409,7 +23499,7 @@ impl StorageEngine {
                 self.implicit_smfi.invalidate_table(table_name);
                 return false;
             };
-            let Ok(mut old_tuple) = bincode::deserialize::<Tuple>(&pre_bytes) else {
+            let Ok(mut old_tuple) = super::row_format_v2::decode_row_auto(&pre_bytes) else {
                 self.implicit_smfi.invalidate_table(table_name);
                 return false;
             };
@@ -23419,7 +23509,7 @@ impl StorageEngine {
             }
             let new_tuple = match entry.value() {
                 Some(new_bytes) => {
-                    let Ok(mut t) = bincode::deserialize::<Tuple>(new_bytes) else {
+                    let Ok(mut t) = super::row_format_v2::decode_row_auto(new_bytes) else {
                         self.implicit_smfi.invalidate_table(table_name);
                         return false;
                     };
@@ -23468,7 +23558,7 @@ impl StorageEngine {
             } else {
                 new_bytes.clone()
             };
-            let Ok(mut t) = bincode::deserialize::<Tuple>(&bytes) else {
+            let Ok(mut t) = super::row_format_v2::decode_row_auto(&bytes) else {
                 self.implicit_smfi.invalidate_table(table_name);
                 return false;
             };
@@ -23608,9 +23698,21 @@ impl StorageEngine {
                 .should_publish()
                 .then(|| prepared.iter().map(|(rid, _)| *rid).collect::<Vec<u64>>());
             let mut batch_claim = BatchIndexClaim::acquire(self, table_name, schema, &prepared)?;
+            let sst_compression = if self.config.storage.memory_only {
+                crate::config::CompressionType::None
+            } else {
+                self.config.storage.compression
+            };
             let (mut sst_file, _rows_kv, vfirst, vlast) = {
                 let _cps_bb = crate::copy_phase_stats::time(crate::copy_phase_stats::Phase::BatchBuild, batch_rows);
-                super::sst_bulk_copy::build_sorted_table_sst(self.sst_staging_dir(), table_name, &prepared)?
+                super::sst_bulk_copy::build_sorted_table_sst(
+                    self.sst_staging_dir(),
+                    table_name,
+                    &prepared,
+                    sst_compression,
+                    self.config.storage.row_format_v2,
+                    false,
+                )?
             };
             drop(_rows_kv);
 
@@ -23698,6 +23800,7 @@ impl StorageEngine {
         // Serialize the storage-format row into a reusable buffer: columnar slots
         // are replaced by `ColumnarRef` markers; the values themselves travel through
         // the grouped batch writes appended to the same WriteBatch below.
+        let use_v2 = self.config.storage.row_format_v2;
         let serialize_stored_into = |tuple: &Tuple, out: &mut Vec<u8>| -> Result<()> {
             out.clear();
             if uses_columnar {
@@ -23707,8 +23810,16 @@ impl StorageEngine {
                         *val = crate::Value::ColumnarRef;
                     }
                 }
-                bincode::serialize_into(out, &stored)
-                    .map_err(|e| Error::storage(format!("Failed to serialize tuple: {}", e)))
+                if use_v2 {
+                    *out = super::row_format_v2::encode_tuple_v2(&stored)?;
+                    Ok(())
+                } else {
+                    bincode::serialize_into(out, &stored)
+                        .map_err(|e| Error::storage(format!("Failed to serialize tuple: {}", e)))
+                }
+            } else if use_v2 {
+                *out = super::row_format_v2::encode_tuple_v2(tuple)?;
+                Ok(())
             } else {
                 bincode::serialize_into(out, tuple)
                     .map_err(|e| Error::storage(format!("Failed to serialize tuple: {}", e)))
@@ -24114,8 +24225,10 @@ impl StorageEngine {
             let (batch_id, _) = ColumnarStore::batch_location(row);
             ColumnarStore::apply_presence_updates(&self.db, batch, table, batch_id, &[row], &[])?;
         }
-        let value = bincode::serialize(&stored)
-            .map_err(|e| Error::storage(format!("Failed to serialize physical row: {e}")))?;
+        let value = super::row_format_v2::encode_row_for_storage(
+            &stored,
+            self.config.storage.row_format_v2,
+        )?;
         Ok((value, locks))
     }
 
@@ -24629,8 +24742,10 @@ impl StorageEngine {
         raw_pre_image: Option<&[u8]>,
         publication: Option<&mut VectorRowWrite<'_>>,
     ) -> Result<()> {
-        let logical =
-            bincode::serialize(new_tuple).map_err(|e| Error::storage(format!("Failed to serialize tuple: {}", e)))?;
+        let logical = super::row_format_v2::encode_row_for_storage(
+            new_tuple,
+            self.config.storage.row_format_v2,
+        )?;
         let key = Self::build_data_key(table_name, row_id);
         let side_storage = schema_uses_column_storage(schema).then_some((new_tuple, schema));
         self.write_fast_row_change(
@@ -24697,7 +24812,7 @@ impl StorageEngine {
                 .and_then(|s| self.current_generic_mutation_row(table_name, row_id, &s).ok().flatten());
             let post = side_storage
                 .map(|(t, _)| t.clone())
-                .or_else(|| image.and_then(|(_, logical)| bincode::deserialize::<Tuple>(logical).ok()));
+                .or_else(|| image.and_then(|(_, logical)| super::row_format_v2::decode_row_auto(logical).ok()));
             (pre, post)
         } else {
             (None, None)
@@ -25154,7 +25269,7 @@ impl StorageEngine {
                     val == *pk_value
                         || super::ArtIndexManager::encode_key(std::slice::from_ref(&val))
                             == super::ArtIndexManager::encode_key(std::slice::from_ref(pk_value))
-                } else if let Ok(tup) = bincode::deserialize::<Tuple>(&hit.raw_bytes) {
+                } else if let Ok(tup) = super::row_format_v2::decode_row_auto(&hit.raw_bytes) {
                     pk_matches(&tup)
                 } else {
                     false
@@ -25238,8 +25353,7 @@ impl StorageEngine {
         } else {
             let mut updated = match tuple_opt.as_ref() {
                 Some(t) => (**t).clone(),
-                None => bincode::deserialize::<Tuple>(&pre_raw_arc)
-                    .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {}", e)))?,
+                None => super::row_format_v2::decode_row_auto(&pre_raw_arc)?,
             };
             updated.row_id = None;
             updated.branch_id = None;
@@ -25251,9 +25365,13 @@ impl StorageEngine {
             } else {
                 Value::Int8(new_val)
             };
-            let serialized = bincode::serialize(&updated)
-                .map_err(|e| Error::storage(format!("Failed to serialize tuple: {}", e)))?;
-            raw_val_offset = super::row_locks::compute_bincode_numeric_offset(&serialized, &updated, col_idx, is_int4);
+            let use_v2 = self.config.storage.row_format_v2 || super::row_format_v2::is_v2_row(&pre_raw_arc);
+            let serialized = super::row_format_v2::encode_row_for_storage(&updated, use_v2)?;
+            raw_val_offset = if use_v2 {
+                None
+            } else {
+                super::row_locks::compute_bincode_numeric_offset(&serialized, &updated, col_idx, is_int4)
+            };
             new_raw_vec = Some(serialized);
         }
 
@@ -25829,8 +25947,7 @@ impl StorageEngine {
                 self.snapshot_manager
                     .read_at_snapshot_sourced(table_name, row_id, snapshot_ts)?
             {
-                let mut tuple: Tuple = bincode::deserialize(&value)
-                    .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {}", e)))?;
+                let mut tuple: Tuple = super::row_format_v2::decode_row_auto(&value)?;
                 tuple.row_id = Some(row_id);
                 if let (Some(layout), super::time_travel::ImageSource::Version(written)) = (layout.as_deref(), source) {
                     let time = self.snapshot_manager.version_layout_time(table_name, row_id, written)?;
@@ -26031,8 +26148,7 @@ impl StorageEngine {
                     .read_at_snapshot_sourced(table_name, row_id, snapshot_ts)?
             {
                 // Deserialize tuple directly (RocksDB handles decompression)
-                let mut tuple: Tuple = bincode::deserialize(&value)
-                    .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {}", e)))?;
+                let mut tuple: Tuple = super::row_format_v2::decode_row_auto(&value)?;
 
                 // Attach row_id to tuple for DML operations
                 tuple.row_id = Some(row_id);

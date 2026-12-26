@@ -2668,10 +2668,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
     /// beyond the two flags every Execute already reads.
     pub(super) fn session_scope(&self) -> Option<String> {
         if let Some(handles) = &self.session_handles {
-            if !self
-                .database
-                .any_session_schema_active
-                .load(std::sync::atomic::Ordering::Relaxed)
+            if !handles.1.is_schema_active()
                 && !handles.1.on_branch_of(self.database.storage.instance_id())
                 && !handles.1.holds_temp_tables()
             {
@@ -3051,7 +3048,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
                     Ok(None)
                 }
             }
-            Statement::Explain { analyze: false, .. } => Ok(Some(crate::Schema::new(vec![crate::Column::new(
+            Statement::Explain { .. } => Ok(Some(crate::Schema::new(vec![crate::Column::new(
                 "QUERY PLAN",
                 crate::DataType::Text,
             )]))),

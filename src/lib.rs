@@ -1948,13 +1948,10 @@ pub struct EmbeddedDatabase {
     /// by the same `current_schema_set` atomic, so the default path never reads
     /// this lock.
     search_path: std::sync::Arc<parking_lot::RwLock<Vec<String>>>,
-    /// Monotonic "some session has used a non-`public` `search_path`" gate.
-    /// `false` until the first `SET search_path TO <non-public>` on ANY wire
-    /// session; while `false` the `_for_session` paths skip the per-session
-    /// schema lookup entirely, so the default wire workload (pg35, always
-    /// `public`) pays zero extra thread-local / session traffic — mirroring the
-    /// cheap-atomic gate `result_cache_nonempty` uses for the result cache.
-    any_session_schema_active: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// Count of active wire sessions with a non-`public` `search_path` / `current_schema`.
+    /// When 0, `_for_session` global-path guards skip per-session schema lookup;
+    /// each `try_pgwire_*` fast path checks `handles.1.is_schema_active()` per session.
+    active_schema_sessions: std::sync::Arc<std::sync::atomic::AtomicUsize>,
     /// Hot-path mirror of "`current_schema` is set (non-`public`)". The literal
     /// fast paths (fast INSERT/UPDATE/DELETE/SELECT) resolve bare names directly
     /// and must yield to the planner when a `search_path` is active; they check
@@ -4594,6 +4591,7 @@ impl EmbeddedDatabase {
                 std::sync::Arc::clone(&session.scoped)
             };
             scoped.reset_all_gucs();
+            self.sync_session_schema_active(&scoped, false);
             if reset_role_and_auth {
                 scoped.access().clear_overrides();
             }
@@ -8924,9 +8922,23 @@ impl EmbeddedDatabase {
         // were still there, and a commit that then failed left them so for good.
         if !explicit {
             let art = std::sync::Arc::clone(self.storage.art_indexes());
+            let row_locks = std::sync::Arc::clone(self.storage.row_locks());
+            let row_cache = std::sync::Arc::clone(self.storage.row_cache());
             let table = table_name.to_string();
-            txn.after_commit(move || art.clear_table_indexes(&table));
-        } else if !self.storage.art_indexes().list_table_indexes(table_name).is_empty() {
+            txn.after_commit(move || {
+                art.clear_table_indexes(&table);
+                row_locks.invalidate_table(&table);
+                row_cache.invalidate_table(&table);
+            });
+        } else {
+            let row_locks = std::sync::Arc::clone(self.storage.row_locks());
+            let row_cache = std::sync::Arc::clone(self.storage.row_cache());
+            let table = table_name.to_string();
+            txn.after_commit(move || {
+                row_locks.invalidate_table(&table);
+                row_cache.invalidate_table(&table);
+            });
+            if !self.storage.art_indexes().list_table_indexes(table_name).is_empty() {
             for tuple in &rows {
                 let Some(row_id) = tuple.row_id else {
                     continue;
@@ -8943,6 +8955,7 @@ impl EmbeddedDatabase {
                         col_values,
                     },
                 );
+            }
             }
         }
         // R5.V1: the truncated rows leave the HNSW vector indexes too, undone
@@ -16033,9 +16046,7 @@ impl EmbeddedDatabase {
             embedded_scoped: crate::session::scoped::SessionScopedState::new_for_engine(
                 engine_instance,
             ),
-            any_session_schema_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-                false,
-            )),
+            active_schema_sessions: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             plan_cache: std::sync::Arc::new(PlanCache::new(
                 sharded_lru::ShardedLruCache::new(
                     std::num::NonZeroUsize::new(256).unwrap_or(std::num::NonZeroUsize::MIN),
@@ -16230,9 +16241,7 @@ impl EmbeddedDatabase {
             embedded_scoped: crate::session::scoped::SessionScopedState::new_for_engine(
                 engine_instance,
             ),
-            any_session_schema_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(
-                false,
-            )),
+            active_schema_sessions: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             plan_cache: std::sync::Arc::new(PlanCache::new(
                 sharded_lru::ShardedLruCache::new(
                     std::num::NonZeroUsize::new(256).unwrap_or(std::num::NonZeroUsize::MIN),
@@ -16585,7 +16594,7 @@ impl EmbeddedDatabase {
             search_path: std::sync::Arc::new(parking_lot::RwLock::new(Vec::new())),
             current_schema_set: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             embedded_scoped: crate::session::scoped::SessionScopedState::new_for_engine(engine_instance),
-            any_session_schema_active: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
+            active_schema_sessions: std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0)),
             plan_cache: std::sync::Arc::new(PlanCache::new(
                 sharded_lru::ShardedLruCache::new(
                     std::num::NonZeroUsize::new(256).unwrap_or(std::num::NonZeroUsize::MIN),
@@ -18245,6 +18254,34 @@ impl EmbeddedDatabase {
         columns: &[String],
         rows: Vec<Vec<Option<String>>>,
     ) -> std::result::Result<Result<u64>, Vec<Vec<Option<String>>>> {
+        self.copy_bulk_insert_in_session_txn_owned_inner(session_id, table_name, columns, rows, false)
+    }
+
+    pub(crate) fn copy_bulk_insert_in_session_txn_streaming(
+        &self,
+        session_id: crate::session::SessionId,
+        table_name: &str,
+        columns: &[String],
+        rows: Vec<Vec<Option<String>>>,
+        omit_rows_kv_when_unneeded: bool,
+    ) -> std::result::Result<Result<u64>, Vec<Vec<Option<String>>>> {
+        self.copy_bulk_insert_in_session_txn_owned_inner(
+            session_id,
+            table_name,
+            columns,
+            rows,
+            omit_rows_kv_when_unneeded,
+        )
+    }
+
+    fn copy_bulk_insert_in_session_txn_owned_inner(
+        &self,
+        session_id: crate::session::SessionId,
+        table_name: &str,
+        columns: &[String],
+        rows: Vec<Vec<Option<String>>>,
+        omit_rows_kv_when_unneeded: bool,
+    ) -> std::result::Result<Result<u64>, Vec<Vec<Option<String>>>> {
         let _identity_override = match self.session_statement_context_guard(session_id) {
             Ok(guard) => guard,
             Err(e) => return Ok(Err(e)),
@@ -18388,10 +18425,20 @@ impl EmbeddedDatabase {
                 }
                 prepared.push((row_id, tuple));
             }
+            let sst_compression = if self.storage.config().storage.memory_only {
+                crate::config::CompressionType::None
+            } else {
+                self.storage.config().storage.compression
+            };
+            let keep_rows_kv = !omit_rows_kv_when_unneeded
+                || txn.needs_sst_commit_materialization(Some(&self.storage));
             let (sst_file, rows_kv, first_row_id, last_row_id) = match storage::sst_bulk_copy::build_sorted_table_sst(
                 self.storage.sst_staging_dir(),
                 &spec.table_name,
                 &prepared,
+                sst_compression,
+                self.storage.config().storage.row_format_v2,
+                keep_rows_kv,
             ) {
                 Ok(built) => built,
                 Err(e) => {
@@ -18412,6 +18459,7 @@ impl EmbeddedDatabase {
                 sst_file,
                 first_row_id,
                 last_row_id,
+                row_count: row_count as usize,
                 rows_kv,
             };
             match txn.stage_pending_sst_copy(staged_copy) {
@@ -32097,14 +32145,15 @@ impl EmbeddedDatabase {
         // plan under the normalized key instead of re-parsing/planning every
         // literal variant. Only fires for deterministic autocommit SELECTs it
         // can prove safe; everything else falls through to the raw path below.
-        if !schema_active && !Self::query_is_non_deterministic(sql) {
+        let is_explain = cls.kind == sql::classifier::SqlHeadKind::Explain;
+        if !schema_active && !is_explain && !Self::query_is_non_deterministic(sql) {
             if let Some(result) = self.try_normalized_query_with_schema(sql) {
                 return result;
             }
         }
 
-        let cacheable = !schema_active && !self.in_transaction() && !Self::query_is_non_deterministic(sql);
-        if !schema_active {
+        let cacheable = !schema_active && !is_explain && !self.in_transaction() && !Self::query_is_non_deterministic(sql);
+        if !schema_active && !is_explain {
             if let Some((cached_results, columns)) = self.try_cached_query_with_schema(sql) {
                 return Ok(((*cached_results).clone(), columns));
             }
@@ -32957,6 +33006,10 @@ impl EmbeddedDatabase {
         // closes. BEFORE `session_manager.destroy_session`, which is what the
         // backend-pid lookup needs. One relaxed atomic load on every disconnect
         // that never created a temp table.
+        if let Ok(session_lock) = self.session_manager.get_session(session_id) {
+            let scoped = std::sync::Arc::clone(&session_lock.read().scoped);
+            self.sync_session_schema_active(&scoped, false);
+        }
         if let Ok(backend_pid) = self.session_backend_pid(session_id) {
             self.clear_prepared_statements_for_backend(backend_pid);
             sql::temp_tables::drop_backend_temp_tables(&self.storage, backend_pid);
@@ -33945,6 +33998,14 @@ impl EmbeddedDatabase {
 
         Self::apply_session_commit_ok_state(&mut session, None, recycled_txn);
         Ok(())
+    }
+
+    pub(crate) fn mark_session_transaction_aborted(&self, session_id: crate::session::SessionId) {
+        if let Some(slot) = self.session_txn_slot(session_id) {
+            if let Some(txn) = slot.read().as_ref() {
+                txn.mark_sql_aborted();
+            }
+        }
     }
 
     /// Rollback transaction for a specific session
@@ -35315,13 +35376,29 @@ impl EmbeddedDatabase {
     /// process-wide `any_session_schema_active` gate so the `_for_session` paths
     /// begin consulting per-session schema; the default (always-`public`) wire
     /// workload never trips it and pays nothing.
+    #[inline]
+    fn sync_session_schema_active(
+        &self,
+        scoped: &crate::session::scoped::SessionScopedState,
+        active: bool,
+    ) {
+        let prev = scoped.set_schema_active(active);
+        if !prev && active {
+            self.active_schema_sessions
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        } else if prev && !active {
+            self.active_schema_sessions
+                .fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
     pub(crate) fn set_session_current_schema(
         &self,
         session_id: crate::session::SessionId,
         schema: Option<String>,
     ) -> Result<()> {
         let session_lock = self.session_manager.get_session(session_id)?;
-        {
+        let scoped = {
             let mut session = session_lock.write();
             session.current_schema = schema.clone();
             // Keep the ordered path in lock-step: single-entry (or empty on
@@ -35330,35 +35407,30 @@ impl EmbeddedDatabase {
                 Some(s) => vec![s.clone()],
                 None => Vec::new(),
             };
-        }
-        if schema.is_some() {
-            self.any_session_schema_active
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-        }
+            std::sync::Arc::clone(&session.scoped)
+        };
+        self.sync_session_schema_active(&scoped, schema.is_some());
         Ok(())
     }
 
     /// Store this session's FULL ordered `search_path` (I-SP). The single
     /// `current_schema` selector becomes the first non-`public` entry (the CREATE
-    /// target + `current_schema()` scalar); the `any_session_schema_active` gate
-    /// flips exactly when such an entry exists, so a `public`-only path costs the
-    /// default workload nothing.
+    /// target + `current_schema()` scalar); updates per-session `schema_active`
+    /// and `active_schema_sessions` cleanly on set and reset.
     pub(crate) fn set_session_search_path(
         &self,
         session_id: crate::session::SessionId,
         path: Vec<String>,
     ) -> Result<()> {
         let cs = Self::first_non_public(&path);
-        {
+        let scoped = {
             let session_lock = self.session_manager.get_session(session_id)?;
             let mut session = session_lock.write();
             session.current_schema = cs.clone();
             session.search_path = path;
-        }
-        if cs.is_some() {
-            self.any_session_schema_active
-                .store(true, std::sync::atomic::Ordering::Relaxed);
-        }
+            std::sync::Arc::clone(&session.scoped)
+        };
+        self.sync_session_schema_active(&scoped, cs.is_some());
         Ok(())
     }
 
@@ -35497,9 +35569,13 @@ impl EmbeddedDatabase {
     /// SQL-keyed caches (which are public-schema-only, see `query_with_columns`)
     /// without cost until some connection actually uses a schema.
     pub(crate) fn session_schema_active(&self, session_id: crate::session::SessionId) -> bool {
-        self.any_session_schema_active
+        self.active_schema_sessions
             .load(std::sync::atomic::Ordering::Relaxed)
-            && matches!(self.session_current_schema(session_id), Ok(Some(_)))
+            > 0
+            && self
+                .session_manager
+                .get_session(session_id)
+                .is_ok_and(|s| s.read().scoped.is_schema_active())
     }
 
     /// sprinter 6bc4a4040eb7 (phase B3): is session `session_id` bound to a
@@ -35636,9 +35712,10 @@ impl EmbeddedDatabase {
         &self,
         session_id: crate::session::SessionId,
     ) -> Option<SessionSchemaOverrideGuard> {
-        if !self
-            .any_session_schema_active
+        if self
+            .active_schema_sessions
             .load(std::sync::atomic::Ordering::Relaxed)
+            == 0
         {
             return None;
         }
@@ -37102,6 +37179,72 @@ impl EmbeddedDatabase {
         })
     }
 
+    #[inline]
+    fn pgwire_fast_priv_check_ok(
+        &self,
+        handles: &WireSessionHandles,
+        sql: &str,
+        plan_hint: Option<&sql::LogicalPlan>,
+    ) -> bool {
+        if crate::privileges::access::scoped_is_unconditional_superuser_fast(&handles.1, &self.storage) {
+            return true;
+        }
+        if self.tenant_manager.has_rls() {
+            return false;
+        }
+        let schema_gen = self.storage.schema_generation();
+        if handles.1.is_fast_sql_allowed(schema_gen, sql) {
+            return true;
+        }
+        let Ok(Some(gate)) = crate::privileges::gate::Gate::for_scoped(&self.storage, &handles.1) else {
+            return false;
+        };
+        if gate.is_anonymous() {
+            return false;
+        }
+        if gate.is_superuser() {
+            handles.1.cache_fast_sql_allowed(schema_gen, sql);
+            return true;
+        }
+        let owned_plan;
+        let plan: &sql::LogicalPlan = match plan_hint {
+            Some(p) => p,
+            None => match self.parameterized_plan_cached(sql) {
+                Ok(p) => {
+                    owned_plan = p;
+                    &owned_plan
+                }
+                Err(_) => return false,
+            },
+        };
+        if let sql::LogicalPlan::Insert {
+            table_name, columns, ..
+        } = plan
+        {
+            if let Ok(schema) = self.storage.catalog().get_table_schema(table_name) {
+                let explicit_names: Option<Vec<&str>> =
+                    columns.as_ref().map(|cols| cols.iter().map(String::as_str).collect());
+                let has_omitted_default = schema.columns.iter().any(|col| {
+                    let supplied = explicit_names
+                        .as_ref()
+                        .is_some_and(|cols| cols.iter().any(|c| c.eq_ignore_ascii_case(&col.name)));
+                    !supplied && (col.default_expr.is_some() || col.primary_key)
+                });
+                if has_omitted_default {
+                    return false;
+                }
+            } else {
+                return false;
+            }
+        }
+        if gate.statement(plan).is_ok() {
+            handles.1.cache_fast_sql_allowed(schema_gen, sql);
+            true
+        } else {
+            false
+        }
+    }
+
     fn run_pgwire_in_txn_fast_inner<T>(
         &self,
         session_id: crate::session::SessionId,
@@ -37110,6 +37253,7 @@ impl EmbeddedDatabase {
         stmt_id: u64,
         require_writable_dml: bool,
         install_scoped_guard: bool,
+        plan_hint: Option<&sql::LogicalPlan>,
         mut body: impl FnMut(&storage::Transaction) -> Result<Option<T>>,
     ) -> Option<Result<T>> {
         if crate::session::scoped::is_session_terminated_id(self.storage.instance_id(), session_id.0)
@@ -37130,14 +37274,12 @@ impl EmbeddedDatabase {
             || self.storage.has_any_inherits()
             || self.storage.has_any_rules()
             || handles.1.holds_temp_tables()
-            || self
-                .any_session_schema_active
-                .load(std::sync::atomic::Ordering::Relaxed)
+            || handles.1.is_schema_active()
             || crate::session::role_limits::engine_has_any_role_query_limits(&self.storage).unwrap_or(true)
         {
             return None;
         }
-        if !crate::privileges::access::scoped_is_unconditional_superuser_fast(&handles.1, &self.storage) {
+        if !self.pgwire_fast_priv_check_ok(handles, sql, plan_hint) {
             return None;
         }
         let _identity_guard = install_scoped_guard
@@ -37199,7 +37341,7 @@ impl EmbeddedDatabase {
         require_writable_dml: bool,
         body: impl FnMut(&storage::Transaction) -> Result<Option<T>>,
     ) -> Option<Result<T>> {
-        self.run_pgwire_in_txn_fast_inner(session_id, handles, sql, 0, require_writable_dml, true, body)
+        self.run_pgwire_in_txn_fast_inner(session_id, handles, sql, 0, require_writable_dml, true, None, body)
     }
 
     pub(crate) fn try_pgwire_in_txn_fast_dml(
@@ -37222,7 +37364,20 @@ impl EmbeddedDatabase {
         plan_override: Option<&PinnedPlan>,
         stmt_id: u64,
     ) -> Option<Result<u64>> {
-        self.run_pgwire_in_txn_fast_inner(session_id, handles, sql, stmt_id, true, false, |txn| {
+        let plan_hint = if crate::privileges::access::scoped_is_unconditional_superuser_fast(&handles.1, &self.storage) {
+            None
+        } else {
+            plan_override.and_then(PinnedPlan::current)
+        };
+        self.run_pgwire_in_txn_fast_inner(
+            session_id,
+            handles,
+            sql,
+            stmt_id,
+            true,
+            false,
+            plan_hint.as_deref(),
+            |txn| {
             let is_insert = matches!(sql.trim_start().as_bytes().first(), Some(b'I' | b'i'));
             if is_insert {
                 let _identity_guard = handles
@@ -37295,7 +37450,7 @@ impl EmbeddedDatabase {
         if self.tenant_manager.has_rls() {
             return None;
         }
-        self.run_pgwire_in_txn_fast_inner(session_id, handles, sql, stmt_id, false, false, |txn| {
+        self.run_pgwire_in_txn_fast_inner(session_id, handles, sql, stmt_id, false, false, None, |txn| {
             match self.try_session_txn_fast_select_into(sql, params, stmt_id, txn, false, out_vals) {
                 Some(res) => res.map(Some),
                 None => Ok(None),
@@ -37320,11 +37475,12 @@ impl EmbeddedDatabase {
             || Self::contains_sql_keyword(sql, b"BRANCH"))
     }
 
-    fn pgwire_autocommit_select_gates_ok(
+    fn pgwire_autocommit_select_gates_ok_inner(
         &self,
         session_id: crate::session::SessionId,
         handles: &WireSessionHandles,
         sql: &str,
+        is_select_one: bool,
     ) -> Option<Result<()>> {
         if crate::session::scoped::is_session_terminated_id(self.storage.instance_id(), session_id.0)
             || handles.1.is_terminated()
@@ -37346,17 +37502,28 @@ impl EmbeddedDatabase {
             || self.storage.has_any_inherits()
             || self.storage.has_any_rules()
             || handles.1.holds_temp_tables()
-            || self
-                .any_session_schema_active
-                .load(std::sync::atomic::Ordering::Relaxed)
+            || handles.1.is_schema_active()
             || crate::session::role_limits::engine_has_any_role_query_limits(&self.storage).unwrap_or(true)
         {
             return None;
         }
-        if !crate::privileges::access::scoped_is_unconditional_superuser_fast(&handles.1, &self.storage) {
+        if is_select_one {
+            if crate::privileges::access::scoped_is_anonymous(&handles.1, &self.storage) {
+                return None;
+            }
+        } else if !self.pgwire_fast_priv_check_ok(handles, sql, None) {
             return None;
         }
         Some(Ok(()))
+    }
+
+    fn pgwire_autocommit_select_gates_ok(
+        &self,
+        session_id: crate::session::SessionId,
+        handles: &WireSessionHandles,
+        sql: &str,
+    ) -> Option<Result<()>> {
+        self.pgwire_autocommit_select_gates_ok_inner(session_id, handles, sql, false)
     }
 
     pub(crate) fn try_pgwire_autocommit_select_one_allowed(
@@ -37365,7 +37532,7 @@ impl EmbeddedDatabase {
         handles: &WireSessionHandles,
         sql: &str,
     ) -> Option<Result<()>> {
-        match self.pgwire_autocommit_select_gates_ok(session_id, handles, sql) {
+        match self.pgwire_autocommit_select_gates_ok_inner(session_id, handles, sql, true) {
             None => None,
             Some(Err(e)) => Some(Err(e)),
             Some(Ok(())) => {
@@ -37672,14 +37839,12 @@ impl EmbeddedDatabase {
             || self.storage.has_any_inherits()
             || self.storage.has_any_rules()
             || handles.1.holds_temp_tables()
-            || self
-                .any_session_schema_active
-                .load(std::sync::atomic::Ordering::Relaxed)
+            || handles.1.is_schema_active()
             || crate::session::role_limits::engine_has_any_role_query_limits(&self.storage).unwrap_or(true)
         {
             return None;
         }
-        if !crate::privileges::access::scoped_is_unconditional_superuser_fast(&handles.1, &self.storage) {
+        if !self.pgwire_fast_priv_check_ok(handles, sql, None) {
             return None;
         }
         let _qps = match self.charge_tenant_query_against(true, || None) {
@@ -37825,9 +37990,7 @@ impl EmbeddedDatabase {
             || self.storage.has_any_inherits()
             || self.storage.has_any_rules()
             || handles.1.holds_temp_tables()
-            || self
-                .any_session_schema_active
-                .load(std::sync::atomic::Ordering::Relaxed)
+            || handles.1.is_schema_active()
             || self.shared_sql_cache_bypassed()
             || handles.1.default_transaction_read_only()
             || handles.1.default_transaction_isolation_pg() == "serializable"
@@ -37835,7 +37998,13 @@ impl EmbeddedDatabase {
         {
             return None;
         }
-        if !crate::privileges::access::scoped_is_unconditional_superuser_fast(&handles.1, &self.storage) {
+        let priv_plan_hint =
+            if crate::privileges::access::scoped_is_unconditional_superuser_fast(&handles.1, &self.storage) {
+                None
+            } else {
+                plan_override.and_then(PinnedPlan::current)
+            };
+        if !self.pgwire_fast_priv_check_ok(handles, sql, priv_plan_hint.as_deref()) {
             return None;
         }
         if let Err(e) = crate::shard::pins::check(&handles.1, &self.storage, sql) {
@@ -38012,9 +38181,7 @@ impl EmbeddedDatabase {
             || self.storage.has_any_inherits()
             || self.storage.has_any_rules()
             || handles.1.holds_temp_tables()
-            || self
-                .any_session_schema_active
-                .load(std::sync::atomic::Ordering::Relaxed)
+            || handles.1.is_schema_active()
             || self.shared_sql_cache_bypassed()
             || handles.1.default_transaction_read_only()
             || handles.1.default_transaction_isolation_pg() == "serializable"
@@ -38022,7 +38189,7 @@ impl EmbeddedDatabase {
         {
             return None;
         }
-        if !crate::privileges::access::scoped_is_unconditional_superuser_fast(&handles.1, &self.storage) {
+        if !self.pgwire_fast_priv_check_ok(handles, sql, None) {
             return None;
         }
         let _qps = match self.charge_tenant_query_against(true, || None) {
@@ -38134,9 +38301,7 @@ impl EmbeddedDatabase {
             || self.storage.has_any_inherits()
             || self.storage.has_any_rules()
             || handles.1.holds_temp_tables()
-            || self
-                .any_session_schema_active
-                .load(std::sync::atomic::Ordering::Relaxed)
+            || handles.1.is_schema_active()
             || self.current_schema_is_set()
             || self.shared_sql_cache_bypassed()
             || handles.1.default_transaction_read_only()
@@ -38145,7 +38310,7 @@ impl EmbeddedDatabase {
         {
             return None;
         }
-        if !crate::privileges::access::scoped_is_unconditional_superuser_fast(&handles.1, &self.storage) {
+        if !self.pgwire_fast_priv_check_ok(handles, sql, None) {
             return None;
         }
 
@@ -41578,7 +41743,7 @@ impl EmbeddedDatabase {
             // connection: it is the SAME backend, so it shares the handle's
             // scoped state rather than minting a second pid.
             embedded_scoped: std::sync::Arc::clone(&self.embedded_scoped),
-            any_session_schema_active: self.any_session_schema_active.clone(),
+            active_schema_sessions: self.active_schema_sessions.clone(),
             plan_cache: self.plan_cache.clone(),
             parse_cache: self.parse_cache.clone(),
             result_cache: self.result_cache.clone(),
