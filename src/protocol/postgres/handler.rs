@@ -13504,6 +13504,16 @@ mod returning_clause_tests {
             "INSERT INTO t SELECT returning FROM u",
             "UPDATE t SET v = $$RETURNING id$$",
             "UPDATE t SET v = E'x\\'RETURNING id'",
+            "UPDATE ret_tbl SET v = 2 * returning + 1 WHERE id = 1",
+            "DELETE FROM ret_tbl WHERE 2 * returning - 1 = 999",
+            "UPDATE ret_tbl SET v = 2 * returning * 3 WHERE id = 1",
+            "ORDER BY 2 * returning + 1 LIMIT 1",
+            "UPDATE ret_json SET v = 99 WHERE payload ? returning::text",
+            "UPDATE ret_json SET v = 99 WHERE payload ? returning || 'x'",
+            "UPDATE ret_json SET v = 99 WHERE payload ? returning + 1",
+            "UPDATE ret_json SET v = 99 WHERE payload ? returning - 1",
+            "UPDATE ret_json SET v = 99 WHERE payload ? returning * 2",
+            "UPDATE ret_json SET v = 99 WHERE payload ? returning -> 'k'",
         ] {
             assert!(!has_top_level_returning_clause(sql), "false positive for: {sql}");
         }
@@ -13511,7 +13521,12 @@ mod returning_clause_tests {
             "UPDATE t SET v = 1 RETURNING returning",
             "UPDATE t SET returning = 1 RETURNING id",
             "INSERT INTO t(id) VALUES (1) RETURNING *",
+            "INSERT INTO t VALUES (1) RETURNING *",
             "INSERT INTO t DEFAULT VALUES RETURNING *",
+            "UPDATE t SET v = 1 RETURNING *, id",
+            "UPDATE t SET v = 1 WHERE id = ? RETURNING *",
+            "UPDATE t SET v = 1 WHERE id = ? RETURNING -1",
+            "ORDER BY id LIMIT ? RETURNING +1",
             "UPDATE t SET v = 1 WHERE id = $1 RETURNING $2",
             "DELETE FROM t WHERE id = ? ORDER BY returning LIMIT ? RETURNING returning",
         ] {

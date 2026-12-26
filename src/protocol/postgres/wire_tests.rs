@@ -15499,3 +15499,77 @@ async fn simple_and_extended_dml_with_column_named_returning_wires_cleanly() {
     let exec_out = drain(&mut client).await;
     assert_eq!(command_tags(&exec_out), vec!["UPDATE 1".to_string()]);
 }
+
+#[test]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+fn simple_query_returning_arithmetic_and_json_qmark_wire_cleanly() {
+    use super::messages::FrontendMessage;
+
+    std::thread::Builder::new()
+        .stack_size(16 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(async move {
+                    let db = Arc::new(EmbeddedDatabase::new_in_memory().expect("db"));
+                    db.execute("CREATE TABLE ret_expr_t (id INT PRIMARY KEY, v INT, returning INT)")
+                        .expect("create");
+                    db.execute("INSERT INTO ret_expr_t VALUES (1, 10, 20), (3, 10, 500)")
+                        .expect("seed");
+                    db.execute("CREATE TABLE ret_json_t (id INT PRIMARY KEY, v INT, returning TEXT, payload JSONB)")
+                        .expect("create json");
+                    db.execute(r#"INSERT INTO ret_json_t VALUES (1, 10, 'k', '{"k": 1, "kx": 2}'::jsonb)"#)
+                        .expect("seed json");
+
+                    let (mut handler, mut client) = test_handler(Arc::clone(&db));
+
+                    for (sql, expected_tag) in [
+                        ("UPDATE ret_expr_t SET v = 2 * returning + 1 WHERE id = 1", "UPDATE 1"),
+                        ("UPDATE ret_expr_t SET v = 2 * returning * 3 WHERE id = 1", "UPDATE 1"),
+                        ("DELETE FROM ret_expr_t WHERE 2 * returning - 1 = 999", "DELETE 1"),
+                        (
+                            "INSERT INTO ret_expr_t (id, v, returning) SELECT id + 200, 2 * returning + 1, returning FROM ret_expr_t WHERE id = 1",
+                            "INSERT 0 1",
+                        ),
+                    ] {
+                        handler
+                            .dispatch_message(FrontendMessage::Query { query: sql.into() })
+                            .await
+                            .expect("simple query");
+                        let out = drain(&mut client).await;
+                        assert!(sqlstates(&out).is_empty(), "{sql}: {:?}", sqlstates(&out));
+                        let tags: Vec<u8> = parse_messages(&out).into_iter().map(|(ty, _)| ty).collect();
+                        assert!(!tags.contains(&b'T'), "{sql} emitted spurious RowDescription: {tags:?}");
+                        assert_eq!(command_tags(&out), vec![expected_tag.to_string()], "{sql}");
+                    }
+
+                    handler
+                        .dispatch_message(FrontendMessage::Query {
+                            query: "SET sql_dialect = 'postgres'".into(),
+                        })
+                        .await
+                        .expect("set dialect");
+                    let _ = drain(&mut client).await;
+                    for (sql, expected_tag) in [
+                        ("UPDATE ret_json_t SET v = 99 WHERE payload ? returning::text", "UPDATE 1"),
+                        ("UPDATE ret_json_t SET v = 99 WHERE payload ? (returning || 'x')", "UPDATE 1"),
+                        ("UPDATE ret_json_t SET v = 99 WHERE payload ? returning || 'x'", "UPDATE 0"),
+                    ] {
+                        handler
+                            .dispatch_message(FrontendMessage::Query { query: sql.into() })
+                            .await
+                            .expect("simple query json");
+                        let out = drain(&mut client).await;
+                        let tags: Vec<u8> = parse_messages(&out).into_iter().map(|(ty, _)| ty).collect();
+                        assert!(!tags.contains(&b'T'), "{sql} emitted spurious RowDescription: {tags:?}");
+                        assert!(sqlstates(&out).is_empty(), "{sql}: {:?}", sqlstates(&out));
+                        assert_eq!(command_tags(&out), vec![expected_tag.to_string()], "{sql}");
+                    }
+                });
+        })
+        .expect("spawn")
+        .join()
+        .expect("join");
+}

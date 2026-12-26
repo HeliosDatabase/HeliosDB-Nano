@@ -610,7 +610,7 @@ mod limited_dml_returning_wire {
         client
             .batch_execute(
                 "CREATE TABLE ret_col_wire (id INT PRIMARY KEY, v INT, returning INT); \
-                 INSERT INTO ret_col_wire VALUES (1, 10, 30), (2, 20, 10); \
+                 INSERT INTO ret_col_wire VALUES (1, 10, 30), (2, 20, 10), (3, 30, 500); \
                  SET sql_dialect = 'sqlite';",
             )
             .await
@@ -618,6 +618,9 @@ mod limited_dml_returning_wire {
 
         for sql in [
             "UPDATE ret_col_wire SET v = 88 ORDER BY returning ASC LIMIT 1",
+            "UPDATE ret_col_wire SET v = 77 ORDER BY 2 * returning + 1 LIMIT 1",
+            "UPDATE ret_col_wire SET v = 2 * returning + 1 WHERE id = 1",
+            "DELETE FROM ret_col_wire WHERE 2 * returning - 1 = 999",
             "UPDATE ret_col_wire SET returning = 88 WHERE id = 1",
         ] {
             let msgs = client.simple_query(sql).await.unwrap();

@@ -465,20 +465,17 @@ pub fn top_level_returning_start(sql: &str) -> Option<usize> {
         if tok.is_punct(sql, ';') {
             return None;
         }
-        if tok.is_word(sql, "RETURNING") {
-            let prev = at.checked_sub(1).and_then(|p| toks.get(p));
-            let next = toks.get(at + 1);
-            if prev.is_some_and(|p| prev_allows_returning(p, sql))
-                && next.is_some_and(|n| next_starts_returning_expr(n, sql))
-            {
-                return Some(tok.start);
-            }
+        if tok.is_word(sql, "RETURNING")
+            && prev_allows_returning(&toks, at, sql)
+            && next_starts_returning_expr(&toks, at, sql)
+        {
+            return Some(tok.start);
         }
     }
     None
 }
 
-fn prev_allows_returning(prev: &Tok, sql: &str) -> bool {
+fn prev_allows_returning(toks: &[Tok], at: usize, sql: &str) -> bool {
     const BEFORE_NON_RETURNING_WORD: &[&str] = &[
         "INSERT",
         "INTO",
@@ -522,6 +519,11 @@ fn prev_allows_returning(prev: &Tok, sql: &str) -> bool {
         "LIKE",
         "ILIKE",
         "SIMILAR",
+        "GLOB",
+        "MATCH",
+        "REGEXP",
+        "RLIKE",
+        "XOR",
         "TO",
         "BETWEEN",
         "ESCAPE",
@@ -540,17 +542,40 @@ fn prev_allows_returning(prev: &Tok, sql: &str) -> bool {
         "EXCEPT",
         "RETURNING",
     ];
+    // SQL clauses/operators where an immediately following `?` is a positional
+    // placeholder (`LIMIT ? RETURNING ...`, `WHERE x LIKE ? RETURNING ...`), as
+    // opposed to an infix JSONB `?` operator after an operand (`payload ? returning`).
+    const BEFORE_QMARK_PLACEHOLDER_WORD: &[&str] = &[
+        "LIMIT", "OFFSET", "BY", "WHERE", "HAVING", "ON", "FROM", "AND", "OR", "NOT", "IS", "IN", "LIKE", "ILIKE",
+        "SIMILAR", "GLOB", "MATCH", "REGEXP", "RLIKE", "XOR", "TO", "BETWEEN", "ESCAPE", "CASE", "WHEN", "THEN",
+        "ELSE", "SET", "VALUES", "SELECT", "ANY", "SOME",
+    ];
+    let Some(prev) = at.checked_sub(1).and_then(|p| toks.get(p)) else {
+        return false;
+    };
     match prev.kind {
         TokKind::Quoted | TokKind::Str | TokKind::Number => true,
-        TokKind::Punct => matches!(
-            prev.text(sql).as_bytes().first().copied(),
-            Some(b')' | b']' | b'?' | b'*')
-        ),
+        TokKind::Punct => match prev.text(sql).as_bytes().first().copied() {
+            Some(b')' | b']') => true,
+            Some(b'?') => {
+                let Some(before_prev) = at.checked_sub(2).and_then(|k| toks.get(k)) else {
+                    return false;
+                };
+                match before_prev.kind {
+                    TokKind::Quoted | TokKind::Str | TokKind::Number => false,
+                    TokKind::Punct => !matches!(before_prev.text(sql).as_bytes().first().copied(), Some(b')' | b']')),
+                    TokKind::Word => BEFORE_QMARK_PLACEHOLDER_WORD
+                        .iter()
+                        .any(|w| before_prev.is_word(sql, w)),
+                }
+            }
+            _ => false,
+        },
         TokKind::Word => !BEFORE_NON_RETURNING_WORD.iter().any(|w| prev.is_word(sql, w)),
     }
 }
 
-fn next_starts_returning_expr(next: &Tok, sql: &str) -> bool {
+fn next_starts_returning_expr(toks: &[Tok], at: usize, sql: &str) -> bool {
     const AFTER_IDENT_NOT_RETURNING_WORD: &[&str] = &[
         "SET",
         "WHERE",
@@ -592,12 +617,25 @@ fn next_starts_returning_expr(next: &Tok, sql: &str) -> bool {
         "BETWEEN",
         "AS",
     ];
+    let Some(next) = toks.get(at + 1) else {
+        return false;
+    };
+    let next_byte = next.text(sql).as_bytes().first().copied();
+    let adjacent_byte = sql.as_bytes().get(next.end).copied();
+    let after_next = toks.get(at + 2);
     match next.kind {
         TokKind::Quoted | TokKind::Str | TokKind::Number => true,
-        TokKind::Punct => matches!(
-            next.text(sql).as_bytes().first().copied(),
-            Some(b'*' | b'(' | b'+' | b'-' | b'~' | b'@' | b'|' | b'$' | b'?' | b':')
-        ),
+        TokKind::Punct => match next_byte {
+            Some(b'*') => {
+                after_next.is_none_or(|a| a.is_punct(sql, ',') || a.is_punct(sql, ';') || a.is_punct(sql, ')'))
+            }
+            Some(b'(' | b'+' | b'~' | b'$' | b'?') => true,
+            Some(b'-') => adjacent_byte != Some(b'>'),
+            Some(b'@') => !matches!(adjacent_byte, Some(b'>' | b'?' | b'@')),
+            Some(b'|') => adjacent_byte == Some(b'/'),
+            Some(b':') => !matches!(adjacent_byte, Some(b':' | b'=')),
+            _ => false,
+        },
         TokKind::Word => !AFTER_IDENT_NOT_RETURNING_WORD.iter().any(|w| next.is_word(sql, w)),
     }
 }
@@ -725,6 +763,24 @@ mod tests {
             "UPDATE t SET v = E'x\\'RETURNING id'",
             "UPDATE t SET v = 1 /* RETURNING id */ -- RETURNING id",
             "UPDATE t SET v = 1; SELECT 1 RETURNING id",
+            "UPDATE ret_tbl SET v = 2 * returning + 1 WHERE id = 1",
+            "DELETE FROM ret_tbl WHERE 2 * returning - 1 = 999",
+            "UPDATE ret_tbl SET v = 2 * returning * 3 WHERE id = 1",
+            "ORDER BY 2 * returning + 1 LIMIT 1",
+            "UPDATE ret_tbl SET v = 77 ORDER BY 2 * returning + 1 LIMIT 1",
+            "UPDATE ret_json SET v = 99 WHERE payload ? returning::text",
+            "UPDATE ret_json SET v = 99 WHERE payload ? returning || 'x'",
+            "UPDATE ret_json SET v = 99 WHERE payload ? returning + 1",
+            "UPDATE ret_json SET v = 99 WHERE payload ? returning - 1",
+            "UPDATE ret_json SET v = 99 WHERE payload ? returning * 2",
+            "UPDATE ret_json SET v = 99 WHERE payload ? returning * (x + 1)",
+            "UPDATE ret_json SET v = 99 WHERE payload ? returning -> 'k'",
+            "UPDATE ret_json SET v = 99 WHERE payload ? returning ->> 'k'",
+            "UPDATE ret_json SET v = 99 WHERE payload ? returning | 1",
+            "UPDATE ret_json SET v = 99 WHERE payload ? returning @> '{}'",
+            r#"UPDATE ret_json SET v = 99 WHERE "payload" ? returning + 1"#,
+            "UPDATE ret_json SET v = 99 WHERE (payload::jsonb) ? returning + 1",
+            "UPDATE ret_json SET v = 99 WHERE returning ? returning + 1",
         ] {
             assert_eq!(top_level_returning_start(no_returning), None, "{no_returning}");
         }
@@ -733,7 +789,12 @@ mod tests {
             ("UPDATE t SET v = 1 RETURNING returning", "RETURNING returning"),
             ("UPDATE t SET returning = 1 RETURNING id", "RETURNING id"),
             ("INSERT INTO t(id) VALUES (1) RETURNING *", "RETURNING *"),
+            ("INSERT INTO t VALUES (1) RETURNING *", "RETURNING *"),
             ("INSERT INTO t DEFAULT VALUES RETURNING *", "RETURNING *"),
+            ("UPDATE t SET v = 1 RETURNING *, id", "RETURNING *, id"),
+            ("UPDATE t SET v = 1 WHERE id = ? RETURNING *", "RETURNING *"),
+            ("UPDATE t SET v = 1 WHERE id = ? RETURNING -1", "RETURNING -1"),
+            ("UPDATE t SET v = 1 ORDER BY id LIMIT ? RETURNING +1", "RETURNING +1"),
             ("UPDATE t SET v = 1 WHERE id = $1 RETURNING 'ok'", "RETURNING 'ok'"),
             ("UPDATE t SET v = 1 WHERE id = $1 RETURNING $2", "RETURNING $2"),
             ("UPDATE t SET v = 1 WHERE id = $1 RETURNING id", "RETURNING id"),
@@ -741,7 +802,12 @@ mod tests {
                 "UPDATE t SET v = 1 WHERE id = ? ORDER BY returning LIMIT ? RETURNING returning",
                 "RETURNING returning",
             ),
+            (
+                "UPDATE t SET v = 77 ORDER BY 2 * returning + 1 LIMIT 1 RETURNING returning",
+                "RETURNING returning",
+            ),
             ("DELETE FROM t LIMIT ALL RETURNING *", "RETURNING *"),
+            ("UPDATE t SET v = 1 WHERE id = ? RETURNING |/ 9", "RETURNING |/ 9"),
         ] {
             let at = top_level_returning_start(sql).unwrap_or_else(|| panic!("expected Some for: {sql}"));
             assert_eq!(&sql[at..], expected_suffix, "{sql}");
