@@ -8736,6 +8736,12 @@ impl StorageEngine {
         self.has_partitions.store(true, Ordering::Release);
     }
 
+    /// Recomputes `has_partitions` from persisted partition metadata (e.g. after `DROP TABLE`).
+    pub fn refresh_has_partitions(&self) {
+        self.has_partitions
+            .store(Self::db_has_partition_records(&self.db), Ordering::Release);
+    }
+
     /// Records may have arrived as bytes, from a primary: look whether a partition record
     /// is among them.
     pub(crate) fn look_for_partitions(&self) {

@@ -30,8 +30,8 @@ use crate::sql::logical_plan::{
     AlterColumnAction, IndexOption, LogicalExpr, LogicalPlan, ReturningItem, TableConstraint,
 };
 use crate::sql::partition::{
-    self, extract_partition_by, parse_bound, KeyDatum, PartitionBound, PartitionKey, RelationNames,
-    BOUND_CONSTRAINT_NAME, PARENT_CONSTRAINT_NAME,
+    self, extract_partition_by, parse_bound, KeyDatum, PartitionBound, PartitionKey, PartitionStrategy,
+    RelationNames, BOUND_CONSTRAINT_NAME, PARENT_CONSTRAINT_NAME,
 };
 use crate::sql::partition_transform;
 use crate::sql::trigger_exec::TriggerOp;
@@ -421,7 +421,7 @@ impl Drop for EmptyClusterCreation {
     }
 }
 
-pub(crate) fn is_empty_cluster_creation() -> bool {
+pub fn is_empty_cluster_creation() -> bool {
     EMPTY_CLUSTER_CREATION.with(Cell::get)
 }
 

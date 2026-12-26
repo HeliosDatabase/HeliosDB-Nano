@@ -3019,14 +3019,30 @@ fn parse_community_spec(inner: &str, tail: &str) -> Result<ParsedCommunitySpec> 
     } else {
         (None, after_edges)
     };
-    if !after_cols.is_empty() {
-        return Err(Error::sql_parse(format!(
-            "unexpected token \"{after_cols}\" after edges table in PARTITION BY COMMUNITY"
-        )));
-    }
-
     let mut partitions: u32 = 8;
     let mut seen_partitions = false;
+    let rem_after_parts = if let Some(after_p) = strip_keyword(after_cols, "PARTITIONS") {
+        let mut toks = after_p.split_whitespace();
+        let raw_n = toks
+            .next()
+            .ok_or_else(|| Error::sql_state("22023", "invalid PARTITIONS count \"\""))?;
+        let n: u32 = raw_n
+            .parse()
+            .map_err(|_| Error::sql_state("22023", format!("invalid PARTITIONS count \"{raw_n}\"")))?;
+        if !(2..=1024).contains(&n) {
+            return Err(Error::sql_state("22023", "PARTITIONS must be between 2 and 1024"));
+        }
+        partitions = n;
+        seen_partitions = true;
+        toks.collect::<Vec<_>>().join(" ")
+    } else {
+        after_cols.to_string()
+    };
+    if !rem_after_parts.is_empty() {
+        return Err(Error::sql_parse(format!(
+            "unexpected token \"{rem_after_parts}\" after edges table in PARTITION BY COMMUNITY"
+        )));
+    }
     for part in parts.iter().skip(1) {
         let p = part.trim();
         if let Some(after_p) = strip_keyword(p, "PARTITIONS") {
@@ -5122,6 +5138,23 @@ pub fn row_belongs_in(
                 key.push(KeyDatum::from_value(&val, ty)?);
             }
             let home = table.partition_of_curve(&key);
+            return Ok(home.is_some_and(|home| home.name == child));
+        }
+        if let Some(spec) = &table.community_spec {
+            let (Some(col), Some(ty)) = (table.key.columns.first(), table.key_types.first()) else {
+                return Ok(true);
+            };
+            let val = value_of(col).unwrap_or(Value::Null);
+            let datum = KeyDatum::from_value(&val, ty)?;
+            let h = partition_hash(std::slice::from_ref(&datum));
+            let n = spec.partitions.max(1);
+            let default_head = crate::storage::partition_community::CommunityHead::default();
+            let head = table.community.as_deref().unwrap_or(&default_head);
+            let pid = head.home(engine, h, n)?;
+            let home = table
+                .partitions
+                .iter()
+                .find(|p| matches!(p.bound, PartitionBound::Community { id } if id == pid));
             return Ok(home.is_some_and(|home| home.name == child));
         }
         Ok(true)

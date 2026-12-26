@@ -4436,8 +4436,6 @@ impl Evaluator {
     where
         F: FnOnce(std::cmp::Ordering) -> bool,
     {
-        use std::cmp::Ordering;
-
         // SQL standard: any comparison with NULL yields NULL (three-valued logic)
         if matches!(left, Value::Null) || matches!(right, Value::Null) {
             return Ok(Value::Null);

@@ -739,7 +739,7 @@ mod tests {
         assert_eq!(head.prev_map, Some(0));
         assert_eq!(head.prev_partitions, 4);
         assert_eq!(head.unsettled, vec![0, 1, 2, 3]);
-        assert!(head.strays.is_empty());
+        assert_eq!(head.strays, Vec::<u32>::new());
 
         head.mark_clean(&[0, 1], 500);
         assert_eq!(head.unsettled, vec![2, 3]);

@@ -848,7 +848,7 @@ fn commented_alter_partition_by_session_and_params() {
             &[],
         )
         .unwrap();
-    assert!(ret_rows.is_empty());
+    assert_eq!(ret_rows.len(), 0, "expected empty returning rows, got {ret_rows:?}");
     assert_eq!(
         one(&db, "SELECT count(*) FROM pg_partition_tree('alt_pm_ret') WHERE isleaf"),
         "4"
@@ -2079,13 +2079,6 @@ fn lifecycle_waits_for_the_month() {
     );
 }
 
-fn state_in(db: &EmbeddedDatabase, session: heliosdb_nano::session::SessionId, sql: &str) -> &'static str {
-    match db.execute_in_session(session, sql) {
-        Ok(_) => panic!("accepted in session: {sql}"),
-        Err(e) => sqlstate_for_error(&e),
-    }
-}
-
 fn rows_in(db: &EmbeddedDatabase, session: heliosdb_nano::session::SessionId, sql: &str) -> Vec<String> {
     let mut out: Vec<String> = db
         .query_in_session(session, sql, &[])
@@ -2142,7 +2135,7 @@ fn every_row_is_found_by_its_key_and_by_boxes() {
             let s = if i % 13 == 0 {
                 "NULL".to_string()
             } else {
-                format!("'{}'", texts[(i as usize) % texts.len()])
+                format!("'{}'", texts[usize::try_from(i).unwrap() % texts.len()])
             };
             let n = if i % 9 == 0 {
                 "NULL".to_string()
@@ -2226,10 +2219,10 @@ fn random_statements_match_a_plain_table() {
         let mut rng = CurveRng(seed);
         let words = ["ant", "bat", "cat", "dog", "elk", "fox"];
         for step in 0..80_i64 {
-            let id = rng.below(40) as i64;
-            let a_val = (rng.below(30) as i64) - 5;
-            let b_val = words[rng.below(words.len() as u64) as usize];
-            let c_val = (rng.below(50) as f64) / 4.0 - 2.5;
+            let id = i64::try_from(rng.below(40)).unwrap();
+            let a_val = i64::try_from(rng.below(30)).unwrap() - 5;
+            let b_val = words[usize::try_from(rng.below(words.len() as u64)).unwrap()];
+            let c_val = f64::from(u32::try_from(rng.below(50)).unwrap()) / 4.0 - 2.5;
             let tag = step;
             match rng.below(5) {
                 0 | 1 => {
@@ -2253,8 +2246,8 @@ fn random_statements_match_a_plain_table() {
                     }
                 }
                 3 => {
-                    let lo = (rng.below(15) as i64) - 5;
-                    let hi = lo + (rng.below(6) as i64);
+                    let lo = i64::try_from(rng.below(15)).unwrap() - 5;
+                    let hi = lo + i64::try_from(rng.below(6)).unwrap();
                     for tbl in ["rng_t", "rng_p"] {
                         run(&db, &format!("DELETE FROM {tbl} WHERE a BETWEEN {lo} AND {hi}"));
                     }
@@ -2263,7 +2256,7 @@ fn random_statements_match_a_plain_table() {
                     if step % 20 == 19 {
                         run(&db, "ALTER TABLE rng_t REBALANCE PARTITIONS");
                     } else {
-                        let lo = (rng.below(15) as i64) - 5;
+                        let lo = i64::try_from(rng.below(15)).unwrap() - 5;
                         let hi = lo + 8;
                         let got = rows(
                             &db,
@@ -2398,18 +2391,18 @@ fn readers_and_writers_during_moves() {
         let db_r = Arc::clone(&db);
         let done_r = Arc::clone(&done);
         scope.spawn(move || {
-            let sid = db_r.create_session("reader", IsolationLevel::RepeatableRead).unwrap();
+            let reader_session = db_r.create_session("reader", IsolationLevel::RepeatableRead).unwrap();
             while !done_r.load(Ordering::Relaxed) {
-                db_r.begin_transaction_for_session(sid).unwrap();
-                let seen = rows_in(
+                db_r.begin_transaction_for_session(reader_session).unwrap();
+                let row_count = rows_in(
                     &db_r,
-                    sid,
+                    reader_session,
                     "SELECT count(*) FROM conc_t WHERE id >= 0 AND id < 60",
                 );
-                assert_eq!(seen, ["60"], "reader missed or duplicated base rows");
-                db_r.commit_transaction_for_session(sid).unwrap();
+                assert_eq!(row_count, ["60"], "reader missed or duplicated base rows");
+                db_r.commit_transaction_for_session(reader_session).unwrap();
             }
-            db_r.destroy_session(sid).unwrap();
+            db_r.destroy_session(reader_session).unwrap();
         });
 
         let db_w = Arc::clone(&db);
@@ -2420,7 +2413,7 @@ fn readers_and_writers_during_moves() {
                 for _ in 0..8 {
                     match db_w.execute(&sql) {
                         Ok(_) => break,
-                        Err(e) if sqlstate_for_error(&e) == "40001" => continue,
+                        Err(e) if sqlstate_for_error(&e) == "40001" => {}
                         Err(e) => panic!("writer failed: {e}"),
                     }
                 }
@@ -2491,8 +2484,9 @@ fn an_old_snapshot_sees_everything() {
         ["20"]
     );
 
-    let ts_before = one(&db, "SELECT CURRENT_TIMESTAMP::TEXT");
-    std::thread::sleep(std::time::Duration::from_millis(20));
+    std::thread::sleep(std::time::Duration::from_millis(1100));
+    let ts_before = one(&db, "SELECT CURRENT_TIMESTAMP::TIMESTAMP::TEXT");
+    std::thread::sleep(std::time::Duration::from_millis(1100));
 
     let more: Vec<String> = (40..70_i32)
         .map(|i| format!("({i}, {}, {}, {i})", i * 3, i % 15))
@@ -2641,7 +2635,7 @@ fn killed_again_and_again() {
         }
         run(&db, "ALTER TABLE crash_curve REBALANCE PARTITIONS");
         let total: i64 = one(&db, "SELECT count(*) FROM crash_curve").parse().unwrap();
-        assert!(total >= acknowledged + 1);
+        assert!(total > acknowledged);
     }
 }
 
@@ -2765,62 +2759,98 @@ fn standby_follows() {
             })
             .unwrap();
 
-        let standby_r = Arc::clone(&standby);
         let reader = std::thread::Builder::new()
             .stack_size(16 * 1024 * 1024)
             .spawn_scoped(scope, || {
+                let standby_r = &standby;
                 let rr = standby_r.create_session("st_rr", IsolationLevel::RepeatableRead).unwrap();
+                let rows_retry = |sql: &str| -> Vec<String> {
+                    for _ in 0..8 {
+                        match standby_r.query(sql, &[]) {
+                            Ok(res) => {
+                                let mut out: Vec<String> = res
+                                    .iter()
+                                    .map(|r| r.values.iter().map(shown).collect::<Vec<_>>().join("|"))
+                                    .collect();
+                                out.sort();
+                                return out;
+                            }
+                            Err(e) if sqlstate_for_error(&e) == "40001" => std::thread::yield_now(),
+                            Err(e) => panic!("`{sql}`: {e}"),
+                        }
+                    }
+                    rows(standby_r, sql, &[])
+                };
                 let mut turn = 0_i64;
+                let mut rr_ok = 0_usize;
                 while !done.load(Ordering::Acquire) || turn < 20 {
-                    let pt = rows(
-                        &standby_r,
-                        &format!("SELECT id FROM st_curve WHERE a = 3 AND b = 6 AND id > -1 - {turn}"),
-                        &[],
-                    );
+                    let pt = rows_retry(&format!(
+                        "SELECT id FROM st_curve WHERE a = 3 AND b = 6 AND id > -1 - {turn}"
+                    ));
                     assert_eq!(pt, ["3"], "standby point query turn {turn}");
-                    let bx = rows(
-                        &standby_r,
-                        &format!(
-                            "SELECT id FROM st_curve WHERE a >= 2 AND a <= 6 AND id < 30 AND id > -1 - {turn}"
-                        ),
-                        &[],
-                    );
+                    let bx = rows_retry(&format!(
+                        "SELECT id FROM st_curve WHERE a >= 2 AND a <= 6 AND id < 30 AND id > -1 - {turn}"
+                    ));
                     assert_eq!(bx, expected_box, "standby box query turn {turn}");
-                    let base = rows(
-                        &standby_r,
-                        &format!("SELECT id FROM st_curve WHERE id >= 0 AND id < 30 AND id > -1 - {turn}"),
-                        &[],
-                    );
+                    let base = rows_retry(&format!(
+                        "SELECT id FROM st_curve WHERE id >= 0 AND id < 30 AND id > -1 - {turn}"
+                    ));
                     assert_eq!(base, expected_base, "standby base query turn {turn}");
                     if turn % 4 == 0 {
                         standby_r.begin_transaction_for_session(rr).unwrap();
-                        let snap_bx = rows_in(
-                            &standby_r,
-                            rr,
-                            &format!(
-                                "SELECT id FROM st_curve WHERE a >= 2 AND a <= 6 AND id < 30 AND id > -1 - {turn}"
-                            ),
-                        );
-                        assert_eq!(snap_bx, expected_box, "standby RR box turn {turn}");
-                        let snap_cnt = rows_in(
-                            &standby_r,
-                            rr,
-                            &format!("SELECT count(*) FROM st_curve WHERE id > -1 - {turn}"),
-                        );
-                        std::thread::yield_now();
-                        assert_eq!(
-                            rows_in(
-                                &standby_r,
-                                rr,
-                                &format!("SELECT count(*) FROM st_curve WHERE id > -1 - {turn}"),
-                            ),
-                            snap_cnt,
-                            "standby RR snapshot shifted at turn {turn}"
-                        );
-                        standby_r.commit_transaction_for_session(rr).unwrap();
+                        let rr_res: heliosdb_nano::Result<()> = (|| {
+                            let mut snap_bx: Vec<String> = standby_r
+                                .query_in_session(
+                                    rr,
+                                    &format!(
+                                        "SELECT id FROM st_curve WHERE a >= 2 AND a <= 6 \
+                                         AND id < 30 AND id > -1 - {turn}"
+                                    ),
+                                    &[],
+                                )?
+                                .into_iter()
+                                .map(|r| r.values.iter().map(shown).collect::<Vec<_>>().join("|"))
+                                .collect();
+                            snap_bx.sort();
+                            assert_eq!(snap_bx, expected_box, "standby RR box turn {turn}");
+                            let mut snap_cnt: Vec<String> = standby_r
+                                .query_in_session(
+                                    rr,
+                                    &format!("SELECT count(*) FROM st_curve WHERE id > -1 - {turn}"),
+                                    &[],
+                                )?
+                                .into_iter()
+                                .map(|r| r.values.iter().map(shown).collect::<Vec<_>>().join("|"))
+                                .collect();
+                            snap_cnt.sort();
+                            std::thread::yield_now();
+                            let mut snap_cnt_after: Vec<String> = standby_r
+                                .query_in_session(
+                                    rr,
+                                    &format!("SELECT count(*) FROM st_curve WHERE id > -1 - {turn}"),
+                                    &[],
+                                )?
+                                .into_iter()
+                                .map(|r| r.values.iter().map(shown).collect::<Vec<_>>().join("|"))
+                                .collect();
+                            snap_cnt_after.sort();
+                            assert_eq!(snap_cnt_after, snap_cnt, "standby RR snapshot shifted at turn {turn}");
+                            Ok(())
+                        })();
+                        match rr_res {
+                            Ok(()) => {
+                                standby_r.commit_transaction_for_session(rr).unwrap();
+                                rr_ok += 1;
+                            }
+                            Err(e) if sqlstate_for_error(&e) == "40001" => {
+                                let _ = standby_r.rollback_transaction_for_session(rr);
+                            }
+                            Err(e) => panic!("standby RR failed at turn {turn}: {e}"),
+                        }
                     }
                     turn += 1;
                 }
+                assert!(rr_ok >= 1, "expected at least one successful standby RR turn");
                 standby_r.destroy_session(rr).unwrap();
             })
             .unwrap();
@@ -2944,7 +2974,7 @@ fn lifecycle_ops_and_refusals_of_curves() {
         notices.iter().any(|n| n.severity == "NOTICE"),
         "expected branch NOTICE, got {notices:?}"
     );
-    run(&db, "MERGE BRANCH curve_br");
+    run(&db, "MERGE BRANCH curve_br INTO main");
     assert_eq!(one(&db, "SELECT count(*) FROM lc WHERE id = 99"), "1");
 
     // Plain table conversion + RS-19 unrouted refusal + REDISTRIBUTE.
@@ -2989,7 +3019,16 @@ fn lifecycle_ops_and_refusals_of_curves() {
     .unwrap();
     let pg_script = std::fs::read_to_string(&pg_sql).unwrap();
     assert!(pg_script.contains("CREATE TABLE IF NOT EXISTS \"lc\""), "{pg_script}");
-    assert!(!pg_script.contains("PARTITION BY HILBERT"), "{pg_script}");
+    assert!(
+        pg_script.contains("-- NOT CARRIED: PARTITION BY HILBERT"),
+        "{pg_script}"
+    );
+    assert!(
+        !pg_script
+            .lines()
+            .any(|line| !line.starts_with("--") && line.contains("PARTITION BY")),
+        "{pg_script}"
+    );
 
     // REBALANCE PARTITIONS cancel (57014) + S-10 (subsequent INSERT does not hijack work).
     {

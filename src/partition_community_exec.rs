@@ -37,10 +37,10 @@ const EDGE_COLUMN_PAIR_CANDIDATES: [(&str, &str); 5] = [
 const CANCEL_CHECK_INTERVAL_ROWS: usize = 1024;
 
 /// Strategy backend plugging `PARTITION BY COMMUNITY` into [`EmbeddedDatabase::settle_placement`].
-pub(crate) struct CommunityPlacement;
+pub struct CommunityPlacement;
 
 /// Snapshot of a community-partitioned table under one [`CommunityHead`] version.
-pub(crate) struct CommunitySnapshot<'a> {
+pub struct CommunitySnapshot<'a> {
     engine: Arc<storage::StorageEngine>,
     table: &'a PartitionedTable,
     head: &'a CommunityHead,
@@ -391,10 +391,13 @@ impl EmbeddedDatabase {
                 if let Some(w) = &weight_col {
                     req_cols.push(w.clone());
                 }
-                gate.require_relation(&edges_name, "SELECT", &RequiredColumns::Named(req_cols))?;
+                gate.require_relation(&edges_name, "SELECT", &RequiredColumns::named(req_cols))?;
                 gate.require_relation(&edges_name, "REFERENCES", &RequiredColumns::TableWide)?;
             }
-            if Self::storage_rls_select_predicate(&self.storage, &edges_name, None)?.is_some() {
+            let rls_switched_on = crate::rls::catalog::table_switches(&self.storage)?
+                .get(&edges_name)
+                .is_some_and(|s| s.enabled);
+            if rls_switched_on || Self::storage_rls_select_predicate(&self.storage, &edges_name, None)?.is_some() {
                 return Err(partition::unsupported(format!(
                     "row-level security on edges table \"{}\", which \"{}\" uses for PARTITION BY COMMUNITY",
                     display_name(&edges_name),
@@ -636,10 +639,13 @@ impl EmbeddedDatabase {
                 if let Some(w) = &spec.weight {
                     req_cols.push(w.clone());
                 }
-                gate.require_relation(&spec.edges, "SELECT", &RequiredColumns::Named(req_cols))?;
+                gate.require_relation(&spec.edges, "SELECT", &RequiredColumns::named(req_cols))?;
             }
         }
-        if Self::storage_rls_select_predicate(&self.storage, &spec.edges, None)?.is_some() {
+        let rls_switched_on = crate::rls::catalog::table_switches(&self.storage)?
+            .get(&spec.edges)
+            .is_some_and(|s| s.enabled);
+        if rls_switched_on || Self::storage_rls_select_predicate(&self.storage, &spec.edges, None)?.is_some() {
             return Err(partition::unsupported(format!(
                 "row-level security on edges table \"{}\", which \"{}\" uses for PARTITION BY COMMUNITY",
                 display_name(&spec.edges),
@@ -1127,7 +1133,7 @@ impl EmbeddedDatabase {
 }
 
 /// Parse `PartitionKeyRecord` check helper for `CREATE`/`ALTER TABLE ... PARTITION BY COMMUNITY`.
-pub(crate) fn build_community_key_record(
+pub fn build_community_key_record(
     column: String,
     spec: CommunityPartitionSpec,
     hash_mode: partition::PartitionHashMode,

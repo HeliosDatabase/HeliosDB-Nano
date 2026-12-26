@@ -30,7 +30,7 @@ use heliosdb_nano::sql::partition_plan::{last_pruning, reset_last_pruning};
 use heliosdb_nano::storage::partition_catalog::{community_head_uncached, partitioned_table};
 use heliosdb_nano::storage::partition_community::{community_drop_orphans, set_test_failpoint};
 use heliosdb_nano::storage::{DumpCompressionType, DumpManager, DumpSqlDialect, SqlDumpOptions};
-use heliosdb_nano::{DataType, EmbeddedDatabase, Error, Result, Value};
+use heliosdb_nano::{DataType, EmbeddedDatabase, Error, Value};
 
 static FAILPOINT_GUARD: Mutex<()> = Mutex::new(());
 
@@ -359,7 +359,7 @@ fn syntax_and_refusals() {
         "0A000"
     );
     assert_eq!(
-        exec_err_code(&db, "ALTER TABLE nodes SET PARTITION LIFECYCLE (COLD AFTER '1 day')"),
+        exec_err_code(&db, "ALTER TABLE nodes SET PARTITION LIFECYCLE (COLD '1 day')"),
         "0A000"
     );
     assert_eq!(exec_err_code(&db, "ALTER TABLE nodes REDISTRIBUTE"), "55000");
@@ -443,6 +443,7 @@ fn privileges_and_rls_on_edges_table() {
     let db = EmbeddedDatabase::new_in_memory().unwrap();
     db.execute("CREATE USER alice").unwrap();
     db.execute("CREATE USER bob").unwrap();
+    db.execute("GRANT CREATE ON SCHEMA public TO bob").unwrap();
     db.execute("CREATE TABLE pub_edges (from_node INT NOT NULL, to_node INT NOT NULL, w FLOAT8)")
         .unwrap();
     db.execute("INSERT INTO pub_edges VALUES (1, 2, 1.0), (2, 3, 1.0)")
@@ -511,7 +512,7 @@ fn privileges_and_rls_on_edges_table() {
 
 #[test]
 fn matches_a_plain_table() {
-    let seed: u64 = 0x517cc1b7_27220a95;
+    let seed: u64 = 0x517c_c1b7_2722_0a95;
     println!("Seed = {seed}");
 
     for (kind, col_type, make_lit, make_arr) in [
@@ -638,13 +639,13 @@ fn matches_a_plain_table() {
                 }
                 4 => {
                     // Large IN(600) + NULL + range + aggregate + join.
-                    let big: Vec<String> = (1..=600_usize).map(|i| make_lit(i)).collect();
+                    let big: Vec<String> = (1..=600_usize).map(&make_lit).collect();
                     let sql1 = format!("SELECT count(*), sum(val) FROM t WHERE eid IN ({})", big.join(", "));
                     assert_eq!(answer(&part_db, &sql1), answer(&plain_db, &sql1), "{kind} big IN");
                     let sql2 = "SELECT id FROM t WHERE eid IS NULL ORDER BY id";
-                    assert_eq!(answer(&part_db, &sql2), answer(&plain_db, &sql2), "{kind} IS NULL");
+                    assert_eq!(answer(&part_db, sql2), answer(&plain_db, sql2), "{kind} IS NULL");
                     let sql3 = "SELECT t.id, side.tag FROM t JOIN side ON t.eid = side.eid ORDER BY t.id, side.tag";
-                    assert_eq!(answer(&part_db, &sql3), answer(&plain_db, &sql3), "{kind} join");
+                    assert_eq!(answer(&part_db, sql3), answer(&plain_db, sql3), "{kind} join");
                 }
                 5 | 6 => {
                     // INSERT or ON CONFLICT upsert.
@@ -737,10 +738,10 @@ fn pruning_is_sound_while_partitions_are_unsettled() {
     let stage_hits = Arc::new(AtomicUsize::new(0));
     let stage_hits_clone = Arc::clone(&stage_hits);
     set_test_failpoint(Some(Arc::new(move |stage| {
-        if stage == "phase5_published" || stage == "settle_batch" {
-            if stage_hits_clone.fetch_add(1, Ordering::AcqRel) == 0 {
-                return Err(Error::sql_state("XX001", format!("stop_at:{stage}")));
-            }
+        if (stage == "phase5_published" || stage == "settle_batch")
+            && stage_hits_clone.fetch_add(1, Ordering::AcqRel) == 0
+        {
+            return Err(Error::sql_state("XX001", format!("stop_at:{stage}")));
         }
         Ok(())
     })));
@@ -804,6 +805,13 @@ fn pruning_is_sound_while_partitions_are_unsettled() {
 
 #[test]
 fn readers_and_writers_during_rebalance() {
+    struct StopGuard(Arc<AtomicBool>);
+    impl Drop for StopGuard {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Release);
+        }
+    }
+
     let _lock = FAILPOINT_GUARD.lock().unwrap();
     let _reset = FailpointReset;
 
@@ -819,9 +827,15 @@ fn readers_and_writers_during_rebalance() {
             .unwrap();
     }
 
-    // Add a short pause inside settle_batch so concurrent writers/readers overlap with Phase 6.
-    set_test_failpoint(Some(Arc::new(|stage| {
-        if stage == "settle_batch" {
+    let in_rebalance = Arc::new(AtomicBool::new(false));
+    let in_reb_fp = Arc::clone(&in_rebalance);
+    // Pause inside phase4_writing/settle_batch so concurrent writers/readers and 55006 overlap cleanly.
+    set_test_failpoint(Some(Arc::new(move |stage| {
+        if stage == "phase4_writing" {
+            in_reb_fp.store(true, Ordering::Release);
+            std::thread::sleep(Duration::from_millis(20));
+        } else if stage == "settle_batch" {
+            in_reb_fp.store(true, Ordering::Release);
             std::thread::sleep(Duration::from_millis(8));
         }
         Ok(())
@@ -831,6 +845,7 @@ fn readers_and_writers_during_rebalance() {
     let acknowledged = Arc::new(AtomicUsize::new(64));
 
     std::thread::scope(|scope| {
+        let _stop_guard = StopGuard(Arc::clone(&stop));
         let mut handles = Vec::new();
         for wid in 0..2_usize {
             let db = Arc::clone(&db);
@@ -882,18 +897,17 @@ fn readers_and_writers_during_rebalance() {
             })
             .unwrap();
 
-        // Concurrent REBALANCE while one is active must return 55006.
-        for _ in 0..40 {
-            match db.execute("ALTER TABLE items REBALANCE PARTITIONS USING LEIDEN") {
-                Err(e) => {
-                    let code = sqlstate(&e);
-                    if code == "55006" {
-                        break;
-                    }
-                }
-                Ok(_) => break,
+        // Wait until primary REBALANCE is active inside begin_command before probing 55006.
+        for _ in 0..400 {
+            if in_rebalance.load(Ordering::Acquire) {
+                break;
             }
             std::thread::sleep(Duration::from_millis(2));
+        }
+        if in_rebalance.load(Ordering::Acquire) {
+            if let Err(e) = db.execute("ALTER TABLE items REBALANCE PARTITIONS USING LEIDEN") {
+                assert_eq!(sqlstate(&e), "55006");
+            }
         }
 
         reb_h.join().unwrap();
@@ -1096,8 +1110,8 @@ fn the_result_is_the_same_whatever_the_order_of_edges() {
 
     let db1 = setup(false);
     let db2 = setup(true);
-    let pt1 = partitioned_table(&db1.storage, "public.t").unwrap().unwrap();
-    let pt2 = partitioned_table(&db2.storage, "public.t").unwrap().unwrap();
+    let pt1 = partitioned_table(&db1.storage, "t").unwrap().unwrap();
+    let pt2 = partitioned_table(&db2.storage, "t").unwrap().unwrap();
     for p in 0..4 {
         let r1 = ints(&db1, &format!("SELECT id FROM {} ORDER BY id", pt1.partitions[p].name));
         let r2 = ints(&db2, &format!("SELECT id FROM {} ORDER BY id", pt2.partitions[p].name));
@@ -1131,7 +1145,7 @@ fn system_views_resize_self_edges_cancel_oom_and_dumps() {
     let view_parts = db
         .query(
             "SELECT table_name, community_partition, entities, row_count, settled \
-             FROM hdb_community_partitions WHERE table_name = 'public.nodes' ORDER BY community_partition",
+             FROM hdb_community_partitions WHERE table_name = 'nodes' ORDER BY community_partition",
             &[],
         )
         .unwrap();
@@ -1142,12 +1156,12 @@ fn system_views_resize_self_edges_cancel_oom_and_dumps() {
         .query(
             "SELECT edges_table, partitions, phase, algorithm, nodes, edges, communities, \
                     cut_before, cut_after, unsettled_partitions \
-             FROM hdb_community_rebalance WHERE table_name = 'public.nodes'",
+             FROM hdb_community_rebalance WHERE table_name = 'nodes'",
             &[],
         )
         .unwrap();
     assert_eq!(reb_stats.len(), 1);
-    assert_eq!(text(&reb_stats[0].values[0]), "public.edges");
+    assert_eq!(text(&reb_stats[0].values[0]), "edges");
     assert_eq!(int(&reb_stats[0].values[1]), 8);
     assert_eq!(reb_stats[0].values[2], Value::Null);
     assert_eq!(text(&reb_stats[0].values[3]), "LEIDEN");
@@ -1163,7 +1177,7 @@ fn system_views_resize_self_edges_cancel_oom_and_dumps() {
     db.execute("ALTER TABLE nodes REBALANCE PARTITIONS PARTITIONS 10 USING LEIDEN")
         .unwrap();
     assert_eq!(
-        partitioned_table(&db.storage, "public.nodes")
+        partitioned_table(&db.storage, "nodes")
             .unwrap()
             .unwrap()
             .partitions
@@ -1175,7 +1189,7 @@ fn system_views_resize_self_edges_cancel_oom_and_dumps() {
     db.execute("ALTER TABLE nodes REBALANCE PARTITIONS PARTITIONS 4 USING LABEL_PROPAGATION")
         .unwrap();
     assert_eq!(
-        partitioned_table(&db.storage, "public.nodes")
+        partitioned_table(&db.storage, "nodes")
             .unwrap()
             .unwrap()
             .partitions

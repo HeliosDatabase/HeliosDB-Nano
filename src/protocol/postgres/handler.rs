@@ -10550,6 +10550,7 @@ fn sqlstate_for_query_execution_message(message: &str) -> &'static str {
         Some("0A000") => return sqlstate::FEATURE_NOT_SUPPORTED,
         Some("42809") => return sqlstate::WRONG_OBJECT_TYPE,
         Some("23514") => return sqlstate::CHECK_VIOLATION,
+        Some("55000") => return sqlstate::OBJECT_NOT_IN_PREREQUISITE_STATE,
         _ => {}
     }
 

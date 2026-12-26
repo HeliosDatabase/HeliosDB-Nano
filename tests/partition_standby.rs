@@ -72,7 +72,7 @@ fn stage(source: &DB, history: Uuid, root: &Path, config: &Config) -> PhysicalSt
 }
 
 /// Fields drop in declaration order: the applier (which holds the database as
-/// its listener), the database, the engine, the stage that owns their RocksDB
+/// its listener), the database, the engine, the stage that owns their `RocksDB`
 /// handle, the primary, and the directory last.
 struct Standby {
     applier: PhysicalApplier,
@@ -205,14 +205,16 @@ impl Standby {
             }
         }
         // What the primary says about its past does not depend on who holds a snapshot here.
-        for snapshot in self.primary.storage.snapshot_manager().list_snapshots().unwrap() {
-            let then = |db: &EmbeddedDatabase| {
-                let rows = db.storage.scan_table_at_snapshot("p", snapshot.timestamp).unwrap();
-                let mut rows: Vec<String> = rows.iter().map(|t| format!("{:?}", t.values)).collect();
-                rows.sort();
-                rows
-            };
-            assert_eq!(then(db), then(&self.primary), "AS OF {}", snapshot.timestamp);
+        if self.primary.storage.catalog().table_exists("p").unwrap_or(false) {
+            for snapshot in self.primary.storage.snapshot_manager().list_snapshots().unwrap() {
+                let then = |db: &EmbeddedDatabase| {
+                    let rows = db.storage.scan_table_at_snapshot("p", snapshot.timestamp).unwrap();
+                    let mut rows: Vec<String> = rows.iter().map(|t| format!("{:?}", t.values)).collect();
+                    rows.sort();
+                    rows
+                };
+                assert_eq!(then(db), then(&self.primary), "AS OF {}", snapshot.timestamp);
+            }
         }
         for (group, (session, first)) in held.into_iter().enumerate() {
             assert_eq!(

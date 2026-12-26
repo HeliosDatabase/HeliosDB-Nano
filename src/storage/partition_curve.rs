@@ -66,9 +66,11 @@ impl CurveKind {
             *slot = coords.get((first + j) % d).copied().unwrap_or(0) & mask;
         }
         if self == Self::Hilbert {
-            hilbert_axes_to_transpose(&mut x[..d], b);
+            if let Some(slice) = x.get_mut(..d) {
+                hilbert_axes_to_transpose(slice, b);
+            }
         }
-        interleave_msb(&x[..d], b)
+        x.get(..d).map_or(0, |slice| interleave_msb(slice, b))
     }
 
     /// Inverse of [`Self::encode`]. Returns coordinates `[0..dims]` in the first
@@ -82,7 +84,9 @@ impl CurveKind {
         let first = usize::from(first_axis) % dims;
         let mut x = uninterleave_msb(index, dims, b);
         if self == Self::Hilbert {
-            hilbert_transpose_to_axes(&mut x[..dims], b);
+            if let Some(slice) = x.get_mut(..dims) {
+                hilbert_transpose_to_axes(slice, b);
+            }
         }
         for (j, &val) in x.iter().take(dims).enumerate() {
             if let Some(slot) = out.get_mut((first + j) % dims) {
@@ -118,95 +122,95 @@ fn uninterleave_msb(index: u64, d: usize, b: usize) -> [u32; 4] {
     x
 }
 
-/// Skilling (2004) axes-to-transpose transform in `d` dimensions, `b` bits/axis.
-/// Preserves the top bit `b - 1` of `x[0]`.
-fn hilbert_axes_to_transpose(x: &mut [u32], b: usize) {
-    let d = x.len();
-    let m = 1u32 << (b - 1);
-    let mut q = m;
-    while q > 1 {
-        let p = q - 1;
-        for i in 0..d {
-            let xi = x.get(i).copied().unwrap_or(0);
-            if (xi & q) != 0 {
-                if let Some(x0) = x.first_mut() {
-                    *x0 ^= p;
+/// Skilling (2004) axes-to-transpose transform in `dims` dimensions, `bits` bits/axis.
+/// Preserves the top bit `bits - 1` of `axes[0]`.
+fn hilbert_axes_to_transpose(axes: &mut [u32], bits: usize) {
+    let dims = axes.len();
+    let top_bit = 1u32 << (bits - 1);
+    let mut step = top_bit;
+    while step > 1 {
+        let mask = step - 1;
+        for idx in 0..dims {
+            let cur = axes.get(idx).copied().unwrap_or(0);
+            if (cur & step) != 0 {
+                if let Some(first) = axes.first_mut() {
+                    *first ^= mask;
                 }
             } else {
-                let x0 = x.first().copied().unwrap_or(0);
-                let t = (x0 ^ xi) & p;
-                if let Some(s0) = x.first_mut() {
-                    *s0 ^= t;
+                let first_val = axes.first().copied().unwrap_or(0);
+                let swap = (first_val ^ cur) & mask;
+                if let Some(first) = axes.first_mut() {
+                    *first ^= swap;
                 }
-                if let Some(si) = x.get_mut(i) {
-                    *si ^= t;
+                if let Some(slot) = axes.get_mut(idx) {
+                    *slot ^= swap;
                 }
             }
         }
-        q >>= 1;
+        step >>= 1;
     }
-    for i in 1..d {
-        let prev = x.get(i - 1).copied().unwrap_or(0);
-        if let Some(cur) = x.get_mut(i) {
+    for idx in 1..dims {
+        let prev = axes.get(idx - 1).copied().unwrap_or(0);
+        if let Some(cur) = axes.get_mut(idx) {
             *cur ^= prev;
         }
     }
-    let mut t = 0u32;
-    let mut q2 = m;
-    while q2 > 1 {
-        let last = x.get(d - 1).copied().unwrap_or(0);
-        if (last & q2) != 0 {
-            t ^= q2 - 1;
+    let mut gray_xor = 0u32;
+    let mut probe = top_bit;
+    while probe > 1 {
+        let last = axes.get(dims - 1).copied().unwrap_or(0);
+        if (last & probe) != 0 {
+            gray_xor ^= probe - 1;
         }
-        q2 >>= 1;
+        probe >>= 1;
     }
-    for slot in x.iter_mut() {
-        *slot ^= t;
+    for slot in axes.iter_mut() {
+        *slot ^= gray_xor;
     }
 }
 
 /// Skilling (2004) transpose-to-axes inverse transform.
-fn hilbert_transpose_to_axes(x: &mut [u32], b: usize) {
-    let d = x.len();
-    let n = 1u32 << b;
-    let t = x.get(d - 1).copied().unwrap_or(0) >> 1;
-    for i in (1..d).rev() {
-        let prev = x.get(i - 1).copied().unwrap_or(0);
-        if let Some(cur) = x.get_mut(i) {
+fn hilbert_transpose_to_axes(axes: &mut [u32], bits: usize) {
+    let dims = axes.len();
+    let limit = 1u32 << bits;
+    let gray_xor = axes.get(dims - 1).copied().unwrap_or(0) >> 1;
+    for idx in (1..dims).rev() {
+        let prev = axes.get(idx - 1).copied().unwrap_or(0);
+        if let Some(cur) = axes.get_mut(idx) {
             *cur ^= prev;
         }
     }
-    if let Some(x0) = x.first_mut() {
-        *x0 ^= t;
+    if let Some(first) = axes.first_mut() {
+        *first ^= gray_xor;
     }
-    let mut q = 2u32;
-    while q < n {
-        let p = q - 1;
-        for i in (0..d).rev() {
-            let xi = x.get(i).copied().unwrap_or(0);
-            if (xi & q) != 0 {
-                if let Some(x0) = x.first_mut() {
-                    *x0 ^= p;
+    let mut step = 2u32;
+    while step < limit {
+        let mask = step - 1;
+        for idx in (0..dims).rev() {
+            let cur = axes.get(idx).copied().unwrap_or(0);
+            if (cur & step) != 0 {
+                if let Some(first) = axes.first_mut() {
+                    *first ^= mask;
                 }
             } else {
-                let x0 = x.first().copied().unwrap_or(0);
-                let swap = (x0 ^ xi) & p;
-                if let Some(s0) = x.first_mut() {
-                    *s0 ^= swap;
+                let first_val = axes.first().copied().unwrap_or(0);
+                let swap = (first_val ^ cur) & mask;
+                if let Some(first) = axes.first_mut() {
+                    *first ^= swap;
                 }
-                if let Some(si) = x.get_mut(i) {
-                    *si ^= swap;
+                if let Some(slot) = axes.get_mut(idx) {
+                    *slot ^= swap;
                 }
             }
         }
-        q <<= 1;
+        step <<= 1;
     }
 }
 
 /// Normalize float `-0.0 -> +0.0` and any `NaN -> f64::NAN`.
 pub fn normalize_datum(datum: KeyDatum) -> KeyDatum {
     match datum {
-        KeyDatum::Float(f) if f == 0.0 => KeyDatum::Float(0.0),
+        KeyDatum::Float(0.0) => KeyDatum::Float(0.0),
         KeyDatum::Float(f) if f.is_nan() => KeyDatum::Float(f64::NAN),
         other => other,
     }
@@ -444,7 +448,19 @@ pub fn cuts_from_sample(sample: &[KeyDatum], bits: u8) -> Vec<Cut> {
         return cuts;
     }
 
-    // Equal-share cuts, giving heavy values their own cell when budget allows.
+    // Equal-share cuts, isolating NULL/NaN endpoints and giving heavy values their own cell when budget allows.
+    let has_null = runs.first().is_some_and(|(v, _)| matches!(v, KeyDatum::Null));
+    let has_nan = runs
+        .last()
+        .is_some_and(|(v, _)| matches!(v, KeyDatum::Float(f) if f.is_nan()));
+    if has_null && cuts.len() < max_cuts {
+        cuts.push(Cut {
+            value: KeyDatum::Null,
+            after: true,
+        });
+    }
+    let loop_max_cuts = max_cuts.saturating_sub(usize::from(has_nan && max_cuts >= 2));
+
     let n = sample.len();
     let mut prefix = Vec::with_capacity(runs.len());
     let mut acc = 0usize;
@@ -455,7 +471,7 @@ pub fn cuts_from_sample(sample: &[KeyDatum], bits: u8) -> Vec<Cut> {
     }
 
     let mut k = 1usize;
-    while k < max_cells && cuts.len() < max_cuts {
+    while k < max_cells && cuts.len() < loop_max_cuts {
         let pos = (k * n) / max_cells;
         let run_idx = prefix.partition_point(|&(_, end)| end <= pos).min(runs.len() - 1);
         let Some((val, run_len)) = runs.get(run_idx) else {
@@ -464,7 +480,7 @@ pub fn cuts_from_sample(sample: &[KeyDatum], bits: u8) -> Vec<Cut> {
         let (run_start, run_end) = prefix.get(run_idx).copied().unwrap_or((0, n));
         let full_share = n / max_cells;
         if *run_len >= full_share && full_share > 0 {
-            if !matches!(val, KeyDatum::Null) && run_start > 0 && cuts.len() + 2 <= max_cuts && run_end < n {
+            if !matches!(val, KeyDatum::Null) && run_start > 0 && cuts.len() + 2 <= loop_max_cuts && run_end < n {
                 cuts.push(Cut {
                     value: val.clone(),
                     after: false,
@@ -473,7 +489,7 @@ pub fn cuts_from_sample(sample: &[KeyDatum], bits: u8) -> Vec<Cut> {
                     value: val.clone(),
                     after: true,
                 });
-            } else if cuts.len() < max_cuts {
+            } else if cuts.len() < loop_max_cuts {
                 if run_end < n {
                     cuts.push(Cut {
                         value: val.clone(),
@@ -489,25 +505,29 @@ pub fn cuts_from_sample(sample: &[KeyDatum], bits: u8) -> Vec<Cut> {
             while k < max_cells && (k * n) / max_cells < run_end {
                 k += 1;
             }
-        } else {
-            if run_end < n {
-                cuts.push(Cut {
-                    value: val.clone(),
-                    after: true,
-                });
-                while k < max_cells && (k * n) / max_cells < run_end {
-                    k += 1;
-                }
-            } else if run_start > 0 {
-                cuts.push(Cut {
-                    value: val.clone(),
-                    after: false,
-                });
-                k += 1;
-            } else {
+        } else if run_end < n {
+            cuts.push(Cut {
+                value: val.clone(),
+                after: true,
+            });
+            while k < max_cells && (k * n) / max_cells < run_end {
                 k += 1;
             }
+        } else if run_start > 0 {
+            cuts.push(Cut {
+                value: val.clone(),
+                after: false,
+            });
+            k += 1;
+        } else {
+            k += 1;
         }
+    }
+    if has_nan && cuts.len() < max_cuts {
+        cuts.push(Cut {
+            value: KeyDatum::Float(f64::NAN),
+            after: false,
+        });
     }
 
     finalize_cuts(&mut cuts);
@@ -562,7 +582,9 @@ impl CurveGrid {
                 *slot = coord_of(cuts, val, self.bits);
             }
         }
-        let idx = kind.encode(&coords[..self.cuts.len()], self.bits, self.first_axis);
+        let idx = coords
+            .get(..self.cuts.len())
+            .map_or(0, |slice| kind.encode(slice, self.bits, self.first_axis));
         let pos = self.parts.partition_point(|&(start, _)| start <= idx);
         self.parts.get(pos.saturating_sub(1)).map(|&(_, child)| child)
     }
@@ -1286,7 +1308,9 @@ pub fn build_grid_from_sample(
                 *slot = coord_of(c, v, bits);
             }
         }
-        let idx = kind.encode(&coords[..dims], bits, first_axis);
+        let idx = coords
+            .get(..dims)
+            .map_or(0, |slice| kind.encode(slice, bits, first_axis));
         encoded.push((idx, *old_id));
     }
     if encoded.len() < 2 {
@@ -1778,8 +1802,8 @@ mod tests {
     fn encode_decode_inverse() {
         for kind in [CurveKind::Hilbert, CurveKind::Zorder] {
             for d in 2..=4 {
-                for b in 1..=4 {
-                    let total = 1u64 << (d * b);
+                for b in 1u8..=4 {
+                    let total = 1u64 << (d * usize::from(b));
                     for first_axis in 0..d {
                         for idx in 0..total {
                             let coords = kind.decode(idx, d, b, first_axis as u8);
@@ -1795,8 +1819,8 @@ mod tests {
     #[test]
     fn hilbert_neighbors_differ_by_one_step() {
         for d in 2..=4 {
-            for b in 1..=4 {
-                let total = 1u64 << (d * b);
+            for b in 1u8..=4 {
+                let total = 1u64 << (d * usize::from(b));
                 let mut prev = CurveKind::Hilbert.decode(0, d, b, 0);
                 for idx in 1..total {
                     let cur = CurveKind::Hilbert.decode(idx, d, b, 0);
@@ -1960,7 +1984,14 @@ mod tests {
                 let key = vec![KeyDatum::Int(1), KeyDatum::Int(499_950)];
                 let routed = decoded.route(&key).unwrap();
                 assert_eq!(routed, 4999);
-                let kept = curve_partitions(&decoded, &zones, &[ColumnRestriction::default(); 2], false, false, None);
+                let kept = curve_partitions(
+                    &decoded,
+                    &zones,
+                    &[ColumnRestriction::default(), ColumnRestriction::default()],
+                    false,
+                    false,
+                    None,
+                );
                 assert_eq!(kept.len(), 5000);
             })
             .unwrap();
@@ -1982,7 +2013,7 @@ mod tests {
         assert!(drop_first.route(&[KeyDatum::Int(0), KeyDatum::Int(0)]).is_some());
 
         let drop_all = layout.retain(&|_| false);
-        assert!(drop_all.cluster_ids().is_empty());
+        assert_eq!(drop_all.cluster_ids(), Vec::<u32>::new());
         assert_eq!(drop_all.route(&[KeyDatum::Int(0), KeyDatum::Int(0)]), None);
     }
 
@@ -2163,16 +2194,23 @@ mod tests {
             }
         }
         for row in &samples {
-            let p1 = crate::sql::logical_plan::LogicalExpr::BinaryExpr {
-                left: Box::new(crate::sql::logical_plan::LogicalExpr::Column {
-                    table: None,
-                    name: "a".to_string(),
-                }),
-                op: crate::sql::logical_plan::BinaryOperator::Eq,
-                right: Box::new(crate::sql::logical_plan::LogicalExpr::Literal(match &row.1[0] {
-                    KeyDatum::Int(v) => Value::Int8(*v),
-                    _ => continue,
-                })),
+            let p1 = match &row.1[0] {
+                KeyDatum::Int(v) => crate::sql::logical_plan::LogicalExpr::BinaryExpr {
+                    left: Box::new(crate::sql::logical_plan::LogicalExpr::Column {
+                        table: None,
+                        name: "a".to_string(),
+                    }),
+                    op: crate::sql::logical_plan::BinaryOperator::Eq,
+                    right: Box::new(crate::sql::logical_plan::LogicalExpr::Literal(Value::Int8(*v))),
+                },
+                KeyDatum::Null => crate::sql::logical_plan::LogicalExpr::IsNull {
+                    expr: Box::new(crate::sql::logical_plan::LogicalExpr::Column {
+                        table: None,
+                        name: "a".to_string(),
+                    }),
+                    is_null: true,
+                },
+                _ => continue,
             };
             let restrictions = crate::sql::partition::collect_restrictions(
                 &key,

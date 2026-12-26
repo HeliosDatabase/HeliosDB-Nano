@@ -2833,7 +2833,7 @@ mod tests {
 
     #[test]
     fn curve_layout_byte2_round_trip() {
-        let engine = StorageEngine::new_in_memory().unwrap();
+        let engine = StorageEngine::open_in_memory(&crate::Config::in_memory()).unwrap();
         let mut layout = CurveLayout::initial(CurveKind::Hilbert, 2);
         layout.split_cluster_by_value(
             0,

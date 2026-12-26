@@ -43703,7 +43703,7 @@ impl EmbeddedDatabase {
             values
         };
 
-        if let Some(pt) = storage::partition_catalog::partitioned_table(&self.storage, table_name)? {
+        if let Some(mut pt) = storage::partition_catalog::partitioned_table(&self.storage, table_name)? {
             let mut key = Vec::with_capacity(pt.key.len());
             // The columns of a self-made partition key do not tell the partition by themselves.
             let mut covers_key = pt.is_all_plain_cols && pt.bound_tells();
@@ -43741,7 +43741,8 @@ impl EmbeddedDatabase {
             }
             if pt.moves_rows_itself() && self.storage.branch_view()?.is_none() {
                 if let Some(placed_cols) = pt.placed_by() {
-                    let mut placed_vals: Vec<(&str, &Value)> = Vec::with_capacity(placed_cols.len());
+                    let mut placed_col_names: Vec<String> = Vec::with_capacity(placed_cols.len());
+                    let mut placed_val_refs: Vec<&Value> = Vec::with_capacity(placed_cols.len());
                     let mut all_present = true;
                     for pcol in placed_cols {
                         if let Some(val) = column_names
@@ -43749,13 +43750,16 @@ impl EmbeddedDatabase {
                             .position(|c| c.eq_ignore_ascii_case(pcol))
                             .and_then(|pos| values.get(pos))
                         {
-                            placed_vals.push((pcol.as_str(), val));
+                            placed_col_names.push(pcol.clone());
+                            placed_val_refs.push(val);
                         } else {
                             all_present = false;
                             break;
                         }
                     }
                     if all_present {
+                        let placed_vals: Vec<(&str, &Value)> =
+                            placed_col_names.iter().map(String::as_str).zip(placed_val_refs).collect();
                         let mut cur_pt = pt;
                         let mut probe_narrowed = true;
                         for _round in 0..3 {

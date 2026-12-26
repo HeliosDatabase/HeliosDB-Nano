@@ -1727,6 +1727,8 @@ impl SnapshotManager {
             dt.timestamp() as u64
         } else if let Ok(dt) = DateTime::parse_from_str(ts_str, "%Y-%m-%d %H:%M:%S%.f%:z")
             .or_else(|_| DateTime::parse_from_str(ts_str, "%Y-%m-%d %H:%M:%S%:z"))
+            .or_else(|_| DateTime::parse_from_str(ts_str, "%Y-%m-%d %H:%M:%S%.f%#z"))
+            .or_else(|_| DateTime::parse_from_str(ts_str, "%Y-%m-%d %H:%M:%S%#z"))
         {
             dt.timestamp() as u64
         } else {
@@ -1830,6 +1832,12 @@ impl SnapshotManager {
             AsOfClause::Timestamp(ts_str) => {
                 // Parse the target timestamp
                 let target_time = if let Ok(dt) = DateTime::parse_from_rfc3339(ts_str) {
+                    dt.timestamp() as u64
+                } else if let Ok(dt) = DateTime::parse_from_str(ts_str, "%Y-%m-%d %H:%M:%S%.f%:z")
+                    .or_else(|_| DateTime::parse_from_str(ts_str, "%Y-%m-%d %H:%M:%S%:z"))
+                    .or_else(|_| DateTime::parse_from_str(ts_str, "%Y-%m-%d %H:%M:%S%.f%#z"))
+                    .or_else(|_| DateTime::parse_from_str(ts_str, "%Y-%m-%d %H:%M:%S%#z"))
+                {
                     dt.timestamp() as u64
                 } else {
                     let dt = NaiveDateTime::parse_from_str(ts_str, "%Y-%m-%d %H:%M:%S")

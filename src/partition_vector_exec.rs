@@ -40,10 +40,10 @@ struct TrainingRun {
 }
 
 /// Strategy backend plugging `PARTITION BY VECTOR` into the shared placement engine.
-pub(crate) struct VectorPlacement;
+pub struct VectorPlacement;
 
 /// The vector-partitioned table `table` with what every step here needs of it.
-pub(crate) struct Clustered<'a> {
+pub struct Clustered<'a> {
     table: &'a PartitionedTable,
     spec: &'a VectorPartitionSpec,
     centroids: &'a VectorCentroidTable,

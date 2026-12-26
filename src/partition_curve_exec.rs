@@ -41,10 +41,10 @@ struct CurveSplitPlan {
 }
 
 /// Strategy backend plugging `PARTITION BY HILBERT` / `ZORDER` into [`EmbeddedDatabase::settle_placement`].
-pub(crate) struct CurvePlacement;
+pub struct CurvePlacement;
 
 /// Snapshot of a curve-partitioned table under one [`CurveLayout`] version.
-pub(crate) struct CurveSnapshot<'a> {
+pub struct CurveSnapshot<'a> {
     table: &'a PartitionedTable,
     cached: &'a CachedCurveLayout,
     key_indices: Vec<usize>,
@@ -357,7 +357,7 @@ impl EmbeddedDatabase {
                 stored.state.trained_on = batch_len;
                 let mut ddl = storage::DdlBatch::new(&self.storage);
                 catalog::stage_curve_layout(&table.name, Some(&stored), &mut ddl)?;
-                ddl.commit()?;
+                ddl.commit()?.wait_replicated();
                 Ok(Some(stored.state.version))
             })?;
             Ok(published)
@@ -503,7 +503,16 @@ impl EmbeddedDatabase {
         }
         let next_split = self.curve_cluster_to_split(parent)?;
         match next_split {
-            Some(cluster) => self.curve_split_slice(parent, cluster, None),
+            Some(cluster) => {
+                if self.curve_split_slice(parent, cluster, None)? {
+                    if Instant::now() < until {
+                        let (_, done) = self.settle_placement(&CurvePlacement, parent, Some(until), None)?;
+                        return Ok(!done);
+                    }
+                    return Ok(true);
+                }
+                Ok(false)
+            }
             None => Ok(false),
         }
     }
@@ -741,7 +750,7 @@ impl EmbeddedDatabase {
             }
             let mut ddl = storage::DdlBatch::new(&self.storage);
             catalog::stage_curve_layout(parent, Some(&stored), &mut ddl)?;
-            ddl.commit()?;
+            ddl.commit()?.wait_replicated();
             Ok(true)
         })?;
         if applied {

@@ -23,12 +23,12 @@ use crate::storage::{self, ddl_journal, layout_epochs};
 use crate::{EmbeddedDatabase, Error, LockedRow, Result, Schema, Tuple};
 
 /// How long the upkeep before one INSERT may take.
-pub(crate) const SLICE: Duration = Duration::from_millis(20);
+pub const SLICE: Duration = Duration::from_millis(20);
 /// How long it waits for each lock, and how long it is left alone after it failed.
-pub(crate) const LOCK_WAIT: Duration = Duration::from_millis(20);
-pub(crate) const PAUSE_AFTER_FAILURE: Duration = Duration::from_millis(500);
+pub const LOCK_WAIT: Duration = Duration::from_millis(20);
+pub const PAUSE_AFTER_FAILURE: Duration = Duration::from_millis(500);
 /// The most rows one transaction moves: their partitions are locked meanwhile.
-pub(crate) const MOST_ROWS_MOVED_AT_ONCE: usize = 64;
+pub const MOST_ROWS_MOVED_AT_ONCE: usize = 64;
 /// How often `sweep_on` checks for cancel/timeout during an explicit command scan.
 const CANCEL_CHECK_INTERVAL_ROWS: usize = 1024;
 /// Maximum inter-batch pause on explicit settle commands (RS-2(c)).
@@ -49,7 +49,7 @@ pub struct PlacementUpkeep {
 
 /// What is known of one table's placement upkeep.
 #[derive(Default)]
-pub(crate) struct Upkeep {
+pub struct Upkeep {
     pub(crate) due: bool,
     /// Not before this moment.
     pub(crate) not_before: Option<Instant>,
@@ -81,7 +81,7 @@ impl Upkeep {
 }
 
 /// The search for misplaced rows, under one version of the placement layout.
-pub(crate) struct Sweep {
+pub struct Sweep {
     pub(crate) version: u64,
     /// The partitions it is through with.
     pub(crate) clean: Vec<u32>,
@@ -92,13 +92,13 @@ pub(crate) struct Sweep {
 }
 
 /// A row that is in another partition than its placement layout says.
-pub(crate) struct Misplaced {
+pub struct Misplaced {
     pub(crate) row: Tuple,
     pub(crate) key: Vec<u8>,
 }
 
 /// Snapshot of a placement-partitioned table under one layout version.
-pub(crate) trait PlacementSnapshot {
+pub trait PlacementSnapshot {
     fn table(&self) -> &PartitionedTable;
     fn version(&self) -> u64;
     fn unsettled(&self) -> &[u32];
@@ -108,7 +108,7 @@ pub(crate) trait PlacementSnapshot {
 }
 
 /// Strategy-specific placement backend used by [`EmbeddedDatabase::settle_placement`].
-pub(crate) trait PlacementBackend {
+pub trait PlacementBackend {
     type Snapshot<'a>: PlacementSnapshot
     where
         Self: 'a;
@@ -129,7 +129,7 @@ pub(crate) trait PlacementBackend {
 }
 
 /// RAII guard preventing concurrent commands and background upkeep slices on one table (S-10).
-pub(crate) struct ActiveCommandGuard<'a> {
+pub struct ActiveCommandGuard<'a> {
     upkeep: &'a PlacementUpkeep,
     table: String,
 }
@@ -141,7 +141,7 @@ impl Drop for ActiveCommandGuard<'_> {
 }
 
 /// Cancel, termination, role-limit, and statement-timeout tracker (RS-23).
-pub(crate) struct Patience {
+pub struct Patience {
     began: Instant,
     limit: Option<Duration>,
 }
@@ -180,7 +180,7 @@ impl Patience {
 
 /// True when `error` is a transient lock retry or a statement cancel/timeout/termination
 /// that must propagate out of `sweep_on` rather than marking a partition stuck (RS-23).
-pub(crate) fn is_transient_or_abort(error: &Error) -> bool {
+pub fn is_transient_or_abort(error: &Error) -> bool {
     error.is_retryable()
         || matches!(error, Error::QueryTimeout(_) | Error::QueryCancelled(_))
         || crate::session::role_limits::is_limit_exceeded_error(error)
@@ -1117,7 +1117,7 @@ mod tests {
     fn patience_check_detects_timeout_and_role_limit() {
         let db = EmbeddedDatabase::new_in_memory().unwrap();
         let expired = Patience {
-            began: Instant::now() - Duration::from_secs(5),
+            began: Instant::now().checked_sub(Duration::from_secs(5)).unwrap(),
             limit: Some(Duration::from_millis(1)),
         };
         let err = expired.check().unwrap_err();

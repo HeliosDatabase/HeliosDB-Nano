@@ -192,11 +192,9 @@ impl GraphBuilder {
         } else {
             (edge.to_hash, edge.from_hash)
         };
-        if self.edges.len() == self.edges.capacity() {
-            let next_est = 40_u64.saturating_mul((self.edges.len() as u64).saturating_add(1));
-            if next_est > self.limit_bytes {
-                return Err(memory_limit_error(next_est, self.edges_read, self.limit_mb));
-            }
+        let next_est = 40_u64.saturating_mul((self.edges.len() as u64).saturating_add(1));
+        if next_est > self.limit_bytes {
+            return Err(memory_limit_error(next_est, self.edges_read, self.limit_mb));
         }
         self.edges.push(NormalizedEdge { u, v, w });
         Ok(())
@@ -209,7 +207,7 @@ impl GraphBuilder {
         }
         // Total deterministic order independent of input row order.
         self.edges
-            .sort_unstable_by(|a, b| (a.u, a.v, a.w.to_bits()).cmp(&(b.u, b.v, b.w.to_bits())));
+            .sort_unstable_by_key(|e| (e.u, e.v, e.w.to_bits()));
 
         let mut dedup: Vec<CoalescedEdge> = Vec::with_capacity(self.edges.len());
         let mut step = 0_u64;
@@ -1155,7 +1153,7 @@ fn aggregate_level(
         }
     }
 
-    raw_pairs.sort_unstable_by(|a, b| (a.0, a.1, a.2.to_bits()).cmp(&(b.0, b.1, b.2.to_bits())));
+    raw_pairs.sort_unstable_by_key(|e| (e.0, e.1, e.2.to_bits()));
     let mut coalesced: Vec<(u32, u32, f32)> = Vec::with_capacity(raw_pairs.len());
     let mut deg_counts = vec![0_usize; n_next];
     let mut iter = raw_pairs.into_iter();
@@ -1501,6 +1499,7 @@ fn pack_communities(
 
     let mut part_load: Vec<u64> = (0..n).map(|p| base_load.get(p).copied().unwrap_or(0)).collect();
     let mut node_part = vec![u32::MAX; csr.node_count()];
+    let mut comm_part = Vec::with_capacity(infos.len());
     let max_fit_load = 1.25_f64 * mean_load;
     let mut edge_w = vec![0.0_f64; n];
     let mut old_sz = vec![0_u64; n];
@@ -1512,6 +1511,7 @@ fn pack_communities(
         edge_w.fill(0.0);
         old_sz.fill(0);
 
+        let mut c_total_w = 0.0_f64;
         for &v_u32 in &c.nodes {
             let v = v_u32 as usize;
             let ph = present_homes.get(v).copied().unwrap_or(u32::MAX);
@@ -1522,10 +1522,21 @@ fn pack_communities(
             }
             let (nbs, wts) = csr.adj(v);
             for (&nb_u32, &wt_f32) in nbs.iter().zip(wts.iter()) {
-                let p_nb = node_part.get(nb_u32 as usize).copied().unwrap_or(u32::MAX);
-                if (p_nb as usize) < n {
-                    if let Some(slot) = edge_w.get_mut(p_nb as usize) {
-                        *slot += f64::from(wt_f32);
+                let wf = f64::from(wt_f32);
+                c_total_w += wf;
+                let nb = nb_u32 as usize;
+                if comp.get(nb).copied() == Some(c.id) {
+                    continue;
+                }
+                let p_nb = node_part.get(nb).copied().unwrap_or(u32::MAX);
+                let target_p = if (p_nb as usize) < n {
+                    p_nb
+                } else {
+                    present_homes.get(nb).copied().unwrap_or(u32::MAX)
+                };
+                if (target_p as usize) < n {
+                    if let Some(slot) = edge_w.get_mut(target_p as usize) {
+                        *slot += wf;
                     }
                 }
             }
@@ -1579,7 +1590,11 @@ fn pack_communities(
                 Some(home_p) if home_p != best_p => {
                     let ew_best = edge_w.get(best_p).copied().unwrap_or(0.0);
                     let ew_home = edge_w.get(home_p).copied().unwrap_or(0.0);
-                    if ew_best > ew_home * (1.0 + PACK_STABILITY_REL_MARGIN) + PACK_STABILITY_ABS_EPS {
+                    let home_majority = old_sz.get(home_p).copied().unwrap_or(0).saturating_mul(2) >= c.size;
+                    let stability_floor = if home_majority { 0.01 * c_total_w } else { 0.0 };
+                    if ew_best
+                        > ew_home * (1.0 + PACK_STABILITY_REL_MARGIN) + PACK_STABILITY_ABS_EPS + stability_floor
+                    {
                         best_p
                     } else {
                         home_p
@@ -1596,12 +1611,103 @@ fn pack_communities(
             *load = load.saturating_add(c.size);
         }
         let chosen_u32 = chosen as u32;
+        comm_part.push(chosen_u32);
         for &v_u32 in &c.nodes {
             if let Some(slot) = node_part.get_mut(v_u32 as usize) {
                 *slot = chosen_u32;
             }
         }
         let _ = c.id;
+    }
+
+    // Refine initial greedy placement once all communities have a concrete partition,
+    // avoiding stale `present_homes` guesses on unplaced neighbors.
+    for _pass in 0..4 {
+        let mut moved_any = false;
+        for (idx, c) in infos.iter().enumerate() {
+            if ((idx as u64) & TICK_MASK) == 0 {
+                tick()?;
+            }
+            let cur_p = comm_part.get(idx).copied().unwrap_or(0) as usize;
+            edge_w.fill(0.0);
+            old_sz.fill(0);
+            let mut c_total_w = 0.0_f64;
+            for &v_u32 in &c.nodes {
+                let v = v_u32 as usize;
+                let ph = present_homes.get(v).copied().unwrap_or(u32::MAX);
+                if (ph as usize) < n {
+                    if let Some(slot) = old_sz.get_mut(ph as usize) {
+                        *slot = slot.saturating_add(node_sizes.get(v).copied().unwrap_or(1));
+                    }
+                }
+                let (nbs, wts) = csr.adj(v);
+                for (&nb_u32, &wt_f32) in nbs.iter().zip(wts.iter()) {
+                    let wf = f64::from(wt_f32);
+                    c_total_w += wf;
+                    let nb = nb_u32 as usize;
+                    if comp.get(nb).copied() == Some(c.id) {
+                        continue;
+                    }
+                    let p_nb = node_part.get(nb).copied().unwrap_or(u32::MAX);
+                    if (p_nb as usize) < n {
+                        if let Some(slot) = edge_w.get_mut(p_nb as usize) {
+                            *slot += wf;
+                        }
+                    }
+                }
+            }
+            let mut best_p = cur_p;
+            let mut best_ew = edge_w.get(cur_p).copied().unwrap_or(0.0);
+            let mut best_load = part_load.get(cur_p).copied().unwrap_or(0);
+            for p in 0..n {
+                if p == cur_p {
+                    continue;
+                }
+                let after_load = part_load.get(p).copied().unwrap_or(0).saturating_add(c.size);
+                if (after_load as f64) > max_fit_load {
+                    continue;
+                }
+                let ew_p = edge_w.get(p).copied().unwrap_or(0.0);
+                let better = match ew_p.total_cmp(&best_ew) {
+                    std::cmp::Ordering::Greater => true,
+                    std::cmp::Ordering::Less => false,
+                    std::cmp::Ordering::Equal => {
+                        (Reverse(after_load), Reverse(p)) > (Reverse(best_load), Reverse(best_p))
+                    }
+                };
+                if better {
+                    best_p = p;
+                    best_ew = ew_p;
+                    best_load = after_load;
+                }
+            }
+            if best_p != cur_p {
+                let ew_cur = edge_w.get(cur_p).copied().unwrap_or(0.0);
+                let cur_is_home = old_sz.get(cur_p).copied().unwrap_or(0).saturating_mul(2) >= c.size;
+                let floor = if cur_is_home { 0.01 * c_total_w } else { 0.0 };
+                if best_ew > ew_cur * (1.0 + PACK_STABILITY_REL_MARGIN) + PACK_STABILITY_ABS_EPS + floor {
+                    if let Some(load) = part_load.get_mut(cur_p) {
+                        *load = load.saturating_sub(c.size);
+                    }
+                    if let Some(load) = part_load.get_mut(best_p) {
+                        *load = load.saturating_add(c.size);
+                    }
+                    let best_u32 = best_p as u32;
+                    if let Some(slot) = comm_part.get_mut(idx) {
+                        *slot = best_u32;
+                    }
+                    for &v_u32 in &c.nodes {
+                        if let Some(slot) = node_part.get_mut(v_u32 as usize) {
+                            *slot = best_u32;
+                        }
+                    }
+                    moved_any = true;
+                }
+            }
+        }
+        if !moved_any {
+            break;
+        }
     }
 
     Ok(node_part)
@@ -1692,12 +1798,12 @@ mod tests {
 
     #[test]
     fn planted_groups_recovered_by_leiden_and_label_propagation() {
-        let edges = planted_cliques_edges(8, 16, 42);
+        let edges = planted_cliques_edges(32, 8, 42);
         let csr = build_from_slice(&edges, 128).unwrap();
         for algo in [CommunityAlgorithm::Leiden, CommunityAlgorithm::LabelPropagation] {
             for parts in [4_u32, 8_u32] {
                 let res = cluster_graph(&csr, algo, parts, parts, &[], &[], &mut || Ok(())).unwrap();
-                assert_eq!(res.nodes, 128);
+                assert_eq!(res.nodes, 256);
                 assert!(res.modularity > 0.5, "low modularity for {algo:?}: {}", res.modularity);
                 assert!(
                     res.cut_after < res.cut_before,
@@ -1798,7 +1904,7 @@ mod tests {
         let csr = build_from_slice(&edges, 64).unwrap();
         let sizes = vec![1_u64; csr.node_count()];
         let (_, qs) = run_leiden_levels(&csr, &sizes, 48, &mut || Ok(())).unwrap();
-        assert!(!qs.is_empty());
+        assert_ne!(qs, Vec::<f64>::new());
         for pair in qs.windows(2) {
             assert!(
                 pair[1] >= pair[0] - 1e-12,
