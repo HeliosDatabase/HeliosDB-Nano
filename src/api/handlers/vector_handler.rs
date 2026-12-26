@@ -413,6 +413,18 @@ pub async fn upsert_vectors(
     }))))
 }
 
+fn sanitize_json_score(score: f32) -> f32 {
+    if score.is_finite() {
+        score
+    } else if score.is_nan() {
+        0.0
+    } else if score.is_sign_positive() {
+        f32::MAX
+    } else {
+        -f32::MAX
+    }
+}
+
 /// Search vectors by similarity
 pub async fn search_vectors(
     State(state): State<AppState>,
@@ -436,7 +448,7 @@ pub async fn search_vectors(
         .into_iter()
         .map(|result| crate::api::models::VectorSearchResult {
             id: result.id,
-            score: result.score,
+            score: sanitize_json_score(result.score),
             values: result.vector,
             metadata: result.metadata.map(|metadata| serde_json::json!(metadata)),
         })
@@ -446,7 +458,7 @@ pub async fn search_vectors(
         .into_iter()
         .map(|r| SearchResult {
             id: r.id,
-            score: r.score,
+            score: sanitize_json_score(r.score),
             values: if req.include_values { r.values } else { None },
             metadata: if req.include_metadata {
                 r.metadata.and_then(|v| {
@@ -492,7 +504,7 @@ pub async fn text_search(
         .into_iter()
         .map(|r| SearchResult {
             id: r.id,
-            score: r.score,
+            score: sanitize_json_score(r.score),
             values: None,
             metadata: if req.include_metadata { r.metadata } else { None },
         })
@@ -514,6 +526,13 @@ pub async fn store_texts(
     if let Some(ref explicit_ids) = req.ids {
         if explicit_ids.len() != req.texts.len() {
             return Err(ApiError::bad_request("Number of IDs must match number of texts"));
+        }
+    }
+    if let Some(ref metadatas) = req.metadatas {
+        if metadatas.len() != req.texts.len() {
+            return Err(ApiError::bad_request(
+                "Number of metadata entries must match number of texts",
+            ));
         }
     }
 
@@ -561,7 +580,7 @@ pub async fn hybrid_search(
                 .into_iter()
                 .map(|r| SearchResult {
                     id: r.id,
-                    score: r.score,
+                    score: sanitize_json_score(r.score),
                     values: None,
                     metadata: r.metadata,
                 })
@@ -582,7 +601,7 @@ pub async fn hybrid_search(
             raw.into_iter()
                 .map(|r| SearchResult {
                     id: r.id,
-                    score: r.score,
+                    score: sanitize_json_score(r.score),
                     values: None,
                     metadata: r.metadata,
                 })

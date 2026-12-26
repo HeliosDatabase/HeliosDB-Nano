@@ -453,4 +453,40 @@ async fn branchgym_d5_blocks_main_non_gym_branches_sql_escapes_and_merges() {
         indirect_merge_err.contains("[BG001]"),
         "expected [BG001] indirect ephemeral merge rejection, got {indirect_merge_err}"
     );
+    assert_ephemeral_fork_batch_rejected(&app, &db, &gym_branch).await;
+}
+
+async fn assert_ephemeral_fork_batch_rejected(
+    app: &axum::Router,
+    db: &EmbeddedDatabase,
+    gym_branch: &str,
+) {
+    let (st, resp) = http_json(
+        app,
+        "POST",
+        "/gym/fork_batch",
+        Some(json!({"parent": gym_branch, "count": 1})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{resp}");
+    assert_eq!(resp["code"], "BG001", "{resp}");
+
+    let storage_err = db
+        .storage
+        .fork_ephemeral_batch(gym_branch, "nested_pool", 1, None, None, None)
+        .unwrap_err()
+        .to_string();
+    assert!(
+        storage_err.contains("[BG001]"),
+        "expected [BG001] from fork_ephemeral_batch, got {storage_err}"
+    );
+
+    let sql_err = db
+        .execute(&format!("FORK GYM BATCH nested_sql COUNT 1 FROM {gym_branch}"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        sql_err.contains("[BG001]"),
+        "expected [BG001] from FORK GYM BATCH, got {sql_err}"
+    );
 }

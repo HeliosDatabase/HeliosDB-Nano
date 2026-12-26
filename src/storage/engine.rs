@@ -17834,6 +17834,11 @@ impl StorageEngine {
                 "[GB001] ghost branch '{parent_name}' cannot be cloned (one-way sink invariant)"
             )));
         }
+        if parent_meta.storage_mode() == super::branch::BranchStorageMode::Ephemeral {
+            return Err(Error::query_execution(format!(
+                "[BG001] ephemeral branch '{parent_name}' cannot be forked into a child branch"
+            )));
+        }
         let parent_id = parent_meta.branch_id;
         let parent_is_main = parent_id == MAIN_LEVEL;
         let _parent_hold = if parent_is_main {

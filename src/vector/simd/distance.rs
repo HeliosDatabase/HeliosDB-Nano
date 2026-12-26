@@ -19,7 +19,19 @@ use super::cpu_features;
 /// # Panics
 /// Panics if vector dimensions don't match
 pub fn l2_distance(a: &[f32], b: &[f32]) -> f32 {
-    l2_distance_squared(a, b).sqrt()
+    let sq = l2_distance_squared(a, b);
+    if sq.is_finite() {
+        sq.sqrt()
+    } else {
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| {
+                let d = f64::from(*x) - f64::from(*y);
+                d * d
+            })
+            .sum::<f64>()
+            .sqrt() as f32
+    }
 }
 
 /// Calculate squared L2 distance (avoids sqrt for better performance when comparing distances)
@@ -77,6 +89,19 @@ pub fn cosine_distance(a: &[f32], b: &[f32]) -> f32 {
 pub fn dot_product(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len(), "Vector dimensions must match");
 
+    let d = dot_product_fast(a, b);
+    if d.is_finite() {
+        d
+    } else {
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| f64::from(*x) * f64::from(*y))
+            .sum::<f64>() as f32
+    }
+}
+
+#[inline]
+fn dot_product_fast(a: &[f32], b: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     {
         let features = cpu_features();
@@ -106,24 +131,39 @@ fn l2_distance_squared_scalar(a: &[f32], b: &[f32]) -> f32 {
 
 #[inline]
 fn cosine_distance_scalar(a: &[f32], b: &[f32]) -> f32 {
-    let mut dot_product = 0.0f32;
-    let mut norm_a_sq = 0.0f32;
-    let mut norm_b_sq = 0.0f32;
+    let mut dot_product = 0.0f64;
+    let mut norm_a_sq = 0.0f64;
+    let mut norm_b_sq = 0.0f64;
 
     for (&x, &y) in a.iter().zip(b.iter()) {
-        dot_product += x * y;
-        norm_a_sq += x * x;
-        norm_b_sq += y * y;
+        let xf = f64::from(x);
+        let yf = f64::from(y);
+        dot_product += xf * yf;
+        norm_a_sq += xf * xf;
+        norm_b_sq += yf * yf;
     }
 
-    let norm_a = norm_a_sq.sqrt();
-    let norm_b = norm_b_sq.sqrt();
-
-    if norm_a == 0.0 || norm_b == 0.0 {
+    if norm_a_sq == 0.0 || norm_b_sq == 0.0 {
         return 1.0; // Maximum distance for zero vectors
     }
 
-    1.0 - (dot_product / (norm_a * norm_b))
+    let prod = norm_a_sq * norm_b_sq;
+    let denom = if prod.is_finite() {
+        prod.sqrt()
+    } else {
+        norm_a_sq.sqrt() * norm_b_sq.sqrt()
+    };
+
+    if !denom.is_finite() || denom == 0.0 {
+        return 1.0;
+    }
+
+    let d = (1.0 - (dot_product / denom)).clamp(0.0, 2.0) as f32;
+    if d.is_finite() {
+        d
+    } else {
+        1.0
+    }
 }
 
 #[inline]
@@ -230,14 +270,33 @@ unsafe fn cosine_distance_avx2(a: &[f32], b: &[f32]) -> f32 {
         norm_b_sum += bx * bx;
     }
 
+    if !dot_sum.is_finite()
+        || !norm_a_sum.is_finite()
+        || !norm_b_sum.is_finite()
+        || norm_a_sum == 0.0
+        || norm_b_sum == 0.0
+    {
+        return cosine_distance_scalar(a, b);
+    }
+
     let norm_a_val = norm_a_sum.sqrt();
     let norm_b_val = norm_b_sum.sqrt();
 
     if norm_a_val == 0.0 || norm_b_val == 0.0 {
-        return 1.0;
+        return cosine_distance_scalar(a, b);
     }
 
-    1.0 - (dot_sum / (norm_a_val * norm_b_val))
+    let denom = f64::from(norm_a_val) * f64::from(norm_b_val);
+    if !denom.is_finite() || denom == 0.0 {
+        return cosine_distance_scalar(a, b);
+    }
+
+    let d = (1.0 - (f64::from(dot_sum) / denom)).clamp(0.0, 2.0) as f32;
+    if d.is_finite() {
+        d
+    } else {
+        cosine_distance_scalar(a, b)
+    }
 }
 
 // SAFETY: `i` iterates from remainder_start..len where len = a.len() = b.len()

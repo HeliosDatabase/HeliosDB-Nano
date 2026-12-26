@@ -1251,3 +1251,150 @@ async fn ddb_query_and_scan_reject_invalid_exclusive_start_key() {
         }
     }
 }
+
+async fn assert_bad_limit_rejected(app: &axum::Router, action: &str, body: JsonValue) {
+    let (st, resp) = ddb_call(app, "/", action, &[], body.clone()).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{action} {body} -> {resp}");
+    assert!(
+        resp["__type"].as_str().unwrap_or("").contains("ValidationException"),
+        "{action} {body} -> {resp}"
+    );
+}
+
+async fn setup_limit_tables(app: &axum::Router) {
+    for tbl in ["LimitTbl", "LimitTbl2"] {
+        let (st, _) = ddb_call(
+            app,
+            "/",
+            "CreateTable",
+            &[],
+            json!({
+                "TableName": tbl,
+                "KeySchema": [
+                    { "AttributeName": "pk", "KeyType": "HASH" },
+                    { "AttributeName": "sk", "KeyType": "RANGE" }
+                ],
+                "AttributeDefinitions": [
+                    { "AttributeName": "pk", "AttributeType": "S" },
+                    { "AttributeName": "sk", "AttributeType": "S" }
+                ],
+                "BillingMode": "PAY_PER_REQUEST"
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    for sk in ["s1", "s2"] {
+        let (st, _) = ddb_call(
+            app,
+            "/",
+            "PutItem",
+            &[],
+            json!({
+                "TableName": "LimitTbl",
+                "Item": { "pk": { "S": "p1" }, "sk": { "S": sk } }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+}
+
+async fn assert_limit_valid_pagination(app: &axum::Router) {
+    for extra in [json!({}), json!({ "Limit": null })] {
+        let mut q_body = json!({
+            "TableName": "LimitTbl",
+            "KeyConditionExpression": "pk = :p",
+            "ExpressionAttributeValues": { ":p": { "S": "p1" } }
+        });
+        let mut s_body = json!({ "TableName": "LimitTbl" });
+        if let Some(lim) = extra.get("Limit") {
+            q_body.as_object_mut().unwrap().insert("Limit".to_string(), lim.clone());
+            s_body.as_object_mut().unwrap().insert("Limit".to_string(), lim.clone());
+        }
+        let (st, q_resp) = ddb_call(app, "/", "Query", &[], q_body).await;
+        assert_eq!(st, StatusCode::OK, "{q_resp}");
+        assert_eq!(q_resp["Count"], 2, "{q_resp}");
+        let (st, s_resp) = ddb_call(app, "/", "Scan", &[], s_body).await;
+        assert_eq!(st, StatusCode::OK, "{s_resp}");
+        assert_eq!(s_resp["Count"], 2, "{s_resp}");
+        let (st, lt_resp) = ddb_call(app, "/", "ListTables", &[], extra).await;
+        assert_eq!(st, StatusCode::OK, "{lt_resp}");
+        assert_eq!(lt_resp["TableNames"].as_array().unwrap().len(), 2, "{lt_resp}");
+    }
+
+    let (st, q1) = ddb_call(
+        app,
+        "/",
+        "Query",
+        &[],
+        json!({
+            "TableName": "LimitTbl",
+            "KeyConditionExpression": "pk = :p",
+            "ExpressionAttributeValues": { ":p": { "S": "p1" } },
+            "Limit": 1
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{q1}");
+    assert_eq!(q1["Count"], 1, "{q1}");
+    assert!(q1.get("LastEvaluatedKey").is_some(), "{q1}");
+
+    let (st, s1) = ddb_call(app, "/", "Scan", &[], json!({ "TableName": "LimitTbl", "Limit": 1 })).await;
+    assert_eq!(st, StatusCode::OK, "{s1}");
+    assert_eq!(s1["Count"], 1, "{s1}");
+    assert!(s1.get("LastEvaluatedKey").is_some(), "{s1}");
+
+    let (st, lt1) = ddb_call(app, "/", "ListTables", &[], json!({ "Limit": 1 })).await;
+    assert_eq!(st, StatusCode::OK, "{lt1}");
+    assert_eq!(lt1["TableNames"].as_array().unwrap().len(), 1, "{lt1}");
+    assert!(lt1.get("LastEvaluatedTableName").is_some(), "{lt1}");
+}
+
+#[tokio::test]
+async fn ddb_query_scan_and_list_tables_limit_validation() {
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+    let app = test_router_with_main_health(Arc::clone(&db));
+    setup_limit_tables(&app).await;
+
+    let over_i64_max = u64::try_from(i64::MAX).unwrap() + 1;
+    for bad_lim in [
+        json!(0),
+        json!(-1),
+        json!("1"),
+        json!(1.5),
+        json!(0.0),
+        json!(true),
+        json!(over_i64_max),
+        json!(u64::MAX),
+        json!(1e30),
+    ] {
+        assert_bad_limit_rejected(
+            &app,
+            "Query",
+            json!({
+                "TableName": "LimitTbl",
+                "KeyConditionExpression": "pk = :p",
+                "ExpressionAttributeValues": { ":p": { "S": "p1" } },
+                "Limit": bad_lim
+            }),
+        )
+        .await;
+        assert_bad_limit_rejected(&app, "Scan", json!({ "TableName": "LimitTbl", "Limit": bad_lim })).await;
+    }
+
+    for bad_list_lim in [
+        json!(0),
+        json!(-1),
+        json!("1"),
+        json!(1.5),
+        json!(true),
+        json!(101),
+        json!(u64::MAX),
+    ] {
+        assert_bad_limit_rejected(&app, "ListTables", json!({ "Limit": bad_list_lim })).await;
+    }
+
+    assert_limit_valid_pagination(&app).await;
+}

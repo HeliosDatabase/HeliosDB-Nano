@@ -782,6 +782,52 @@ fn validate_exclusive_start_key<'a>(
     Ok(Some(obj))
 }
 
+fn parse_limit(body: &JsonValue, max_limit: Option<usize>) -> Result<Option<usize>, Box<Response>> {
+    let Some(raw) = body.get("Limit").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let Some(n) = raw.as_u64() else {
+        return Err(Box::new(ddb_err(
+            StatusCode::BAD_REQUEST,
+            "ValidationException",
+            "Limit must be a positive integer",
+        )));
+    };
+    if n == 0 {
+        return Err(Box::new(ddb_err(
+            StatusCode::BAD_REQUEST,
+            "ValidationException",
+            "Limit must be greater than or equal to 1",
+        )));
+    }
+    let max_allowed = (i64::MAX as u64).min(usize::MAX as u64);
+    if n > max_allowed {
+        return Err(Box::new(ddb_err(
+            StatusCode::BAD_REQUEST,
+            "ValidationException",
+            "Limit exceeds maximum allowed integer value",
+        )));
+    }
+    let lim = usize::try_from(n).map_err(|_| {
+        Box::new(ddb_err(
+            StatusCode::BAD_REQUEST,
+            "ValidationException",
+            "Limit exceeds maximum allowed integer value",
+        ))
+    })?;
+    match max_limit {
+        Some(upper) if lim > upper => {
+            return Err(Box::new(ddb_err(
+                StatusCode::BAD_REQUEST,
+                "ValidationException",
+                format!("Limit must be less than or equal to {upper}"),
+            )));
+        }
+        _ => {}
+    }
+    Ok(Some(lim))
+}
+
 fn key_matches_exclusive_start(
     item: &ItemMap,
     start: &Map<String, JsonValue>,
@@ -1150,6 +1196,11 @@ fn handle_list_tables(db: &EmbeddedDatabase, guard: &ProtocolSessionGuard, body:
     if let Err(e) = ensure_meta_table(db, guard) {
         return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e);
     }
+    let limit = match parse_limit(body, Some(100)) {
+        Ok(Some(l)) => l,
+        Ok(None) => 100,
+        Err(r) => return *r,
+    };
     let sql = format!("SELECT table_name FROM {META_TABLE} ORDER BY table_name");
     let rows = match run_as_role(guard.catalog_role(), || {
         db.query_params_for_session(guard.session_id(), &sql, &[])
@@ -1158,10 +1209,6 @@ fn handle_list_tables(db: &EmbeddedDatabase, guard: &ProtocolSessionGuard, body:
         Err(e) => return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e.to_string()),
     };
     let start_after = body.get("ExclusiveStartTableName").and_then(JsonValue::as_str);
-    let limit = body
-        .get("Limit")
-        .and_then(JsonValue::as_u64)
-        .map_or(100usize, |n| (n as usize).clamp(1, 100));
 
     let matched: Vec<String> = rows
         .iter()
@@ -1636,7 +1683,10 @@ fn handle_query(db: &EmbeddedDatabase, guard: &ProtocolSessionGuard, body: &Json
     let filter_expr = body.get("FilterExpression").and_then(JsonValue::as_str);
     let proj_expr = body.get("ProjectionExpression").and_then(JsonValue::as_str);
     let forward = body.get("ScanIndexForward").and_then(JsonValue::as_bool).unwrap_or(true);
-    let limit = body.get("Limit").and_then(JsonValue::as_u64).map(|n| n as usize);
+    let limit = match parse_limit(body, None) {
+        Ok(l) => l,
+        Err(r) => return *r,
+    };
     let start_key = match validate_exclusive_start_key(body, &pk_def, sk_def.as_ref(), &meta.pk, meta.sk.as_ref()) {
         Ok(k) => k,
         Err(r) => return *r,
@@ -1762,7 +1812,10 @@ fn handle_scan(db: &EmbeddedDatabase, guard: &ProtocolSessionGuard, body: &JsonV
     let values = parse_attr_values_map(body.get("ExpressionAttributeValues"));
     let filter_expr = body.get("FilterExpression").and_then(JsonValue::as_str);
     let proj_expr = body.get("ProjectionExpression").and_then(JsonValue::as_str);
-    let limit = body.get("Limit").and_then(JsonValue::as_u64).map(|n| n as usize);
+    let limit = match parse_limit(body, None) {
+        Ok(l) => l,
+        Err(r) => return *r,
+    };
     let start_key = match validate_exclusive_start_key(body, &pk_def, sk_def.as_ref(), &meta.pk, meta.sk.as_ref()) {
         Ok(k) => k,
         Err(r) => return *r,

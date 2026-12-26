@@ -1144,7 +1144,7 @@ fn query_impl(
             let row = filtered.get(i)?;
             let mut obj = Map::new();
             obj.insert("id".to_string(), JsonValue::String(row.id.clone()));
-            obj.insert("score".to_string(), json!(score));
+            obj.insert("score".to_string(), json!(sanitize_json_score(score)));
             if req.include_values {
                 obj.insert("values".to_string(), json!(row.embedding));
                 if let Some(ref sp) = row.sparse_values {
@@ -1204,7 +1204,7 @@ fn try_hnsw_fast_query(
         let Some(row) = parse_stored_row(&t.values) else {
             continue;
         };
-        let score = score_dense(&meta.metric, qvec, &row.embedding);
+        let score = sanitize_json_score(score_dense(&meta.metric, qvec, &row.embedding));
         let mut obj = Map::new();
         obj.insert("id".to_string(), JsonValue::String(row.id));
         obj.insert("score".to_string(), json!(score));
@@ -1220,6 +1220,18 @@ fn try_hnsw_fast_query(
         matches.push(JsonValue::Object(obj));
     }
     Ok(Some(matches))
+}
+
+fn sanitize_json_score(score: f64) -> f64 {
+    if score.is_finite() {
+        score
+    } else if score.is_nan() {
+        0.0
+    } else if score.is_sign_positive() {
+        f64::MAX
+    } else {
+        -f64::MAX
+    }
 }
 
 fn score_dense(metric: &str, a: &[f32], b: &[f32]) -> f64 {

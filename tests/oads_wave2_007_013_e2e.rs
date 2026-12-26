@@ -586,3 +586,112 @@ async fn oads_ghostbranch_d5_blocks_unmasked_endpoints_and_sql_diff_tvfs() {
     let use_err = db.execute("USE BRANCH gb_d5").unwrap_err().to_string();
     assert!(use_err.contains("[GB001]"), "{use_err}");
 }
+
+async fn assert_ghost_branch_local_base_table_ok(app: &axum::Router, db: &EmbeddedDatabase) {
+    db.execute("CREATE BRANCH dev").unwrap();
+    db.execute("USE BRANCH dev").unwrap();
+    db.execute("CREATE TABLE branch_pii (id INT PRIMARY KEY, email TEXT)")
+        .unwrap();
+    db.execute("INSERT INTO branch_pii VALUES (1, 'branch@corp.internal')")
+        .unwrap();
+    db.execute("USE BRANCH main").unwrap();
+
+    let (st, dev_gb) = req_json(
+        app,
+        "POST",
+        "/v1/ghostbranch/branches",
+        Some(serde_json::json!({
+            "name": "gb_dev",
+            "parent": "dev",
+            "masks": [{"table": "*", "column": "email", "kind": "REDACT"}]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{dev_gb}");
+    let (st, dev_q) = req_json(
+        app,
+        "POST",
+        "/v1/ghostbranch/branches/gb_dev/query",
+        Some(serde_json::json!({"sql": "SELECT id, email FROM branch_pii"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{dev_q}");
+    assert!(!dev_q.to_string().contains("branch@corp.internal"), "{dev_q}");
+}
+
+#[tokio::test]
+async fn oads_ghostbranch_d5_blocks_views_matviews_and_system_relations() {
+    let dir = tempfile::tempdir().unwrap();
+    let db = open_temp_db(dir.path());
+    db.execute("CREATE TABLE pii_users (id INT PRIMARY KEY, email TEXT, ssn TEXT)")
+        .unwrap();
+    db.execute("INSERT INTO pii_users VALUES (1, 'zoe@corp.internal', '999-00-0001')")
+        .unwrap();
+    db.execute("CREATE VIEW v_pii AS SELECT id, email AS e FROM pii_users")
+        .unwrap();
+    db.execute("CREATE VIEW \"V_PII_QUOTED\" AS SELECT id, email AS e FROM pii_users")
+        .unwrap();
+    db.execute("CREATE MATERIALIZED VIEW mv_pii AS SELECT id, email AS e FROM pii_users")
+        .unwrap();
+    db.execute("REFRESH MATERIALIZED VIEW mv_pii").unwrap();
+    let app = ApiServer::new("127.0.0.1:0".parse().unwrap(), Arc::clone(&db)).into_router();
+
+    let (st, ok_gb) = req_json(
+        &app,
+        "POST",
+        "/v1/ghostbranch/branches",
+        Some(serde_json::json!({
+            "name": "gb_wild",
+            "parent": "main",
+            "masks": [{"table": "*", "column": "email", "kind": "REDACT"}]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ok_gb}");
+
+    let (st, ok_q) = req_json(
+        &app,
+        "POST",
+        "/v1/ghostbranch/branches/gb_wild/query",
+        Some(serde_json::json!({"sql": "SELECT id, email FROM pii_users"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{ok_q}");
+    assert!(!ok_q.to_string().contains("zoe@corp.internal"), "{ok_q}");
+
+    for blocked_sql in [
+        "SELECT id, e FROM v_pii",
+        "SELECT id FROM v_pii WHERE e LIKE 'z%'",
+        "SELECT id, e FROM V_PII",
+        "SELECT id, e FROM public.v_pii",
+        "SELECT id, e FROM \"Public\".\"v_pii\"",
+        "SELECT id, e FROM other_schema.v_pii",
+        "SELECT id, e FROM \"V_PII_QUOTED\"",
+        "SELECT id, e FROM mv_pii",
+        "SELECT * FROM __mv_mv_pii",
+        "SELECT viewname, definition FROM pg_views",
+        "SELECT viewname, definition FROM pg_catalog.pg_views",
+        "SELECT viewname, definition FROM \"PG_CATALOG\".\"PG_VIEWS\"",
+        "SELECT tablename FROM pg_tables",
+        "SELECT table_name FROM information_schema.tables",
+        "SELECT table_name FROM \"information_schema\".\"TABLES\"",
+        "SELECT * FROM hdb_branches",
+        "SELECT * FROM sqlite_master",
+    ] {
+        assert_ghost_query_gb001(&app, "gb_wild", blocked_sql).await;
+    }
+
+    for blocked_tbl in ["v_pii", "mv_pii", "__mv_mv_pii", "pg_views"] {
+        let (st, exp_err) = req_json(
+            &app,
+            "POST",
+            "/v1/ghostbranch/branches/gb_wild/export",
+            Some(serde_json::json!({"table": blocked_tbl})),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{blocked_tbl} -> {exp_err}");
+        assert_eq!(exp_err["code"], "GB001", "{blocked_tbl} -> {exp_err}");
+    }
+
+    assert_ghost_branch_local_base_table_ok(&app, &db).await;
+}

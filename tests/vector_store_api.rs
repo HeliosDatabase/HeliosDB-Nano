@@ -627,3 +627,157 @@ async fn vector_http_secondary_routes_map_store_and_ai_errors(
     assert_eq!(st_unconf_ai, StatusCode::UNPROCESSABLE_ENTITY);
     Ok(())
 }
+
+async fn assert_vector_search_finite_scores(
+    app: &axum::Router,
+    store: &str,
+    body: serde_json::Value,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use axum::http::{Method, StatusCode};
+
+    let uri = format!("/v1/vectors/stores/{store}/search");
+    let (st, resp) = vector_http_req(app, Method::POST, &uri, Some(body)).await?;
+    assert_eq!(st, StatusCode::OK, "{uri} failed: {resp}");
+    let results = resp
+        .pointer("/data/results")
+        .and_then(|v| v.as_array())
+        .ok_or("missing /data/results")?;
+    assert!(!results.is_empty(), "expected non-empty results for {uri}: {resp}");
+    for hit in results {
+        let hit_score = hit
+            .get("score")
+            .and_then(serde_json::Value::as_f64)
+            .ok_or("expected finite numeric score (not null)")?;
+        assert!(hit_score.is_finite(), "score must be finite: {resp}");
+    }
+    Ok(())
+}
+
+async fn check_large_cosine_http_store(
+    app: &axum::Router,
+    store: &str,
+    dim: usize,
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use axum::http::{Method, StatusCode};
+
+    let mut v1 = vec![0.0_f64; dim];
+    let mut v2 = vec![0.0_f64; dim];
+    if let Some(first) = v1.first_mut() {
+        *first = 1e20_f64;
+    }
+    if let Some(first) = v2.first_mut() {
+        *first = 1e38_f64;
+    }
+    let (st, _) = vector_http_req(
+        app,
+        Method::POST,
+        "/v1/vectors/stores",
+        Some(serde_json::json!({ "name": store, "dimensions": dim, "metric": "cosine" })),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::CREATED);
+
+    let (st, up_resp) = vector_http_req(
+        app,
+        Method::POST,
+        &format!("/v1/vectors/stores/{store}/upsert"),
+        Some(serde_json::json!({
+            "vectors": [
+                { "id": "a", "values": v1, "metadata": { "k": "v" } },
+                { "id": "b", "values": v2, "metadata": { "k": "v" } }
+            ]
+        })),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::OK, "{up_resp}");
+
+    let (st, ns_resp) = vector_http_req(
+        app,
+        Method::POST,
+        &format!("/v1/vectors/stores/{store}/upsert"),
+        Some(serde_json::json!({
+            "namespace": "ns-1",
+            "vectors": [{ "id": "c", "values": v1, "metadata": { "k": "v" } }]
+        })),
+    )
+    .await?;
+    assert_eq!(st, StatusCode::OK, "{ns_resp}");
+
+    assert_vector_search_finite_scores(app, store, serde_json::json!({ "vector": v1, "top_k": 2 })).await?;
+    assert_vector_search_finite_scores(
+        app,
+        store,
+        serde_json::json!({ "vector": v1, "top_k": 2, "filter": { "k": "v" } }),
+    )
+    .await?;
+    assert_vector_search_finite_scores(
+        app,
+        store,
+        serde_json::json!({ "vector": v1, "top_k": 2, "namespace": "ns-1" }),
+    )
+    .await?;
+    Ok(())
+}
+
+#[tokio::test]
+async fn vector_http_large_finite_vectors_and_texts_metadata_validation(
+) -> std::result::Result<(), Box<dyn std::error::Error>> {
+    use axum::http::{Method, StatusCode};
+    use heliosdb_nano::api::ApiServer;
+    use heliosdb_nano::config::ApiConfig;
+    use std::sync::Arc;
+
+    let db = Arc::new(EmbeddedDatabase::new_in_memory()?);
+    let (server, _) = ApiServer::from_config("127.0.0.1:0".parse()?, Arc::clone(&db), &ApiConfig::default());
+    let app = server.into_router();
+
+    // 3-dim (scalar) and 16-dim (AVX2) cosine stores with [1e20, 0, ...] and [1e38, 0, ...]
+    check_large_cosine_http_store(&app, "cos_large_3", 3).await?;
+    check_large_cosine_http_store(&app, "cos_large_16", 16).await?;
+
+    // Single-vector cosine upsert + search, plus euclidean and dot_product large finite vectors.
+    for (name, metric) in [("cos_one", "cosine"), ("euc_large", "euclidean"), ("dot_large", "dot")] {
+        let (st, _) = vector_http_req(
+            &app,
+            Method::POST,
+            "/v1/vectors/stores",
+            Some(serde_json::json!({ "name": name, "dimensions": 3, "metric": metric })),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::CREATED);
+        let (st, up) = vector_http_req(
+            &app,
+            Method::POST,
+            &format!("/v1/vectors/stores/{name}/upsert"),
+            Some(serde_json::json!({
+                "vectors": [
+                    { "id": "v1", "values": [1e20_f64, 0.0, 0.0] },
+                    { "id": "v2", "values": [1e38_f64, 0.0, 0.0] }
+                ]
+            })),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::OK, "{up}");
+        assert_vector_search_finite_scores(&app, name, serde_json::json!({ "vector": [1e20_f64, 0.0, 0.0], "top_k": 2 }))
+            .await?;
+    }
+
+    // /texts must reject mismatched metadatas array lengths with 400 Bad Request (before AI embed).
+    for bad_metadatas in [
+        serde_json::json!([]),
+        serde_json::json!([{ "a": 1 }, { "b": 2 }]),
+    ] {
+        let (st, err_resp) = vector_http_req(
+            &app,
+            Method::POST,
+            "/v1/vectors/stores/cos_one/texts",
+            Some(serde_json::json!({
+                "texts": ["only one"],
+                "metadatas": bad_metadatas
+            })),
+        )
+        .await?;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{err_resp}");
+    }
+    Ok(())
+}

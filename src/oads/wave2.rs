@@ -559,7 +559,7 @@ impl GhostBranchStore {
             )));
         }
 
-        let plan = plan_ghost_query_masks(sql, &rec.masks)?;
+        let plan = plan_ghost_query_masks(db, &rec.name, sql, &rec.masks)?;
         let (cols, rows) = db
             .storage
             .with_ghost_branch_access(&rec.name, || query_on_branch(db, &rec.name, sql, true))
@@ -611,7 +611,7 @@ impl GhostBranchStore {
         if !rec
             .masks
             .iter()
-            .any(|m| m.table == "*" || m.table.eq_ignore_ascii_case(table))
+            .any(|m| mask_rule_matches_table(&m.table, table))
         {
             return Err(OadsError::MaskPolicyError(format!(
                 "no mask rule matches table '{table}' on ghost branch '{name}' (fail-closed)"
@@ -802,7 +802,95 @@ fn check_safe_clause_expr(
     check_safe_ghost_expr(expr, source_table, table_alias, table_masks, masked_aliases)
 }
 
-fn plan_ghost_query_masks(sql: &str, all_masks: &[MaskRuleRecord]) -> Result<GhostQueryPlan, OadsError> {
+fn mask_rule_matches_table(rule_table: &str, resolved_table: &str) -> bool {
+    if rule_table == "*" || rule_table.eq_ignore_ascii_case(resolved_table) {
+        return true;
+    }
+    if !resolved_table.contains('.') {
+        return rule_table
+            .split_once('.')
+            .is_some_and(|(schema, bare)| schema.eq_ignore_ascii_case("public") && bare.eq_ignore_ascii_case(resolved_table));
+    }
+    false
+}
+
+fn ensure_ghost_base_table(
+    db: &EmbeddedDatabase,
+    branch: &str,
+    name: &sqlparser::ast::ObjectName,
+) -> Result<(String, String), OadsError> {
+    let resolved_table = crate::sql::Planner::normalize_object_name(name);
+    let flat_name = crate::sql::Planner::normalize_nontable_name(name);
+    let bare_table = name
+        .0
+        .last()
+        .map(crate::sql::Planner::normalize_ident)
+        .ok_or_else(|| OadsError::MaskPolicyError("missing source table in ghost query".into()))?;
+
+    if crate::sql::dict::alias::dictionary_key(&name.0).is_some()
+        || crate::sql::dict::alias::qualified_by_pg_catalog(&name.0)
+        || crate::sql::dict::reserved::is_reserved_relation_name(&resolved_table)
+        || crate::sql::dict::reserved::is_reserved_relation_name(&flat_name)
+        || resolved_table.to_ascii_lowercase().starts_with("information_schema.")
+        || flat_name.to_ascii_lowercase().starts_with("information_schema.")
+    {
+        return Err(OadsError::MaskPolicyError(format!(
+            "ghost branch query cannot access system or dictionary relation '{resolved_table}'"
+        )));
+    }
+    if crate::storage::internal_relations::is_internal_relation(&resolved_table).is_some()
+        || resolved_table.starts_with("pg_temp.")
+    {
+        return Err(OadsError::MaskPolicyError(format!(
+            "ghost branch query cannot access internal relation '{resolved_table}'"
+        )));
+    }
+
+    // Bind statement branch TLS briefly so branch-local base tables/drops resolve accurately.
+    let _branch_scope = db
+        .oads_branch_override(branch)
+        .map_err(|e| OadsError::MaskPolicyError(e.to_string()))?;
+    let catalog = db.storage.catalog();
+    let view_catalog = db.storage.view_catalog();
+    let mv_catalog = db.storage.mv_catalog();
+    let table_exists = catalog
+        .table_exists(&resolved_table)
+        .map_err(|e| OadsError::MaskPolicyError(e.to_string()))?;
+    let is_regular_view = view_catalog
+        .view_exists(&resolved_table)
+        .map_err(|e| OadsError::MaskPolicyError(e.to_string()))?
+        || (flat_name != resolved_table
+            && !table_exists
+            && view_catalog
+                .view_exists(&flat_name)
+                .map_err(|e| OadsError::MaskPolicyError(e.to_string()))?);
+    let is_mat_view = mv_catalog
+        .view_exists(&resolved_table)
+        .map_err(|e| OadsError::MaskPolicyError(e.to_string()))?
+        || (flat_name != resolved_table
+            && !table_exists
+            && mv_catalog
+                .view_exists(&flat_name)
+                .map_err(|e| OadsError::MaskPolicyError(e.to_string()))?);
+    if is_regular_view || is_mat_view {
+        return Err(OadsError::MaskPolicyError(format!(
+            "ghost branch query cannot select from view or materialized view '{resolved_table}'"
+        )));
+    }
+    if !table_exists || catalog.get_table_schema(&resolved_table).is_err() {
+        return Err(OadsError::MaskPolicyError(format!(
+            "ghost branch query target '{resolved_table}' is not an accessible base table"
+        )));
+    }
+    Ok((resolved_table, bare_table))
+}
+
+fn plan_ghost_query_masks(
+    db: &EmbeddedDatabase,
+    branch: &str,
+    sql: &str,
+    all_masks: &[MaskRuleRecord],
+) -> Result<GhostQueryPlan, OadsError> {
     use sqlparser::ast::{Distinct, GroupByExpr, SelectItem, SetExpr, Statement, TableFactor};
     use sqlparser::dialect::PostgreSqlDialect;
 
@@ -884,21 +972,17 @@ fn plan_ghost_query_masks(sql: &str, all_masks: &[MaskRuleRecord]) -> Result<Gho
             "table-valued functions and table modifiers are not allowed on ghost branches".into(),
         ));
     }
-    let source_table = name
-        .0
-        .last()
-        .map(|i| i.value.clone())
-        .ok_or_else(|| OadsError::MaskPolicyError("missing source table in ghost query".into()))?;
+    let (resolved_table, source_table) = ensure_ghost_base_table(db, branch, name)?;
     let table_alias = alias.as_ref().map(|a| a.name.value.as_str());
 
     let table_masks: Vec<MaskRuleRecord> = all_masks
         .iter()
-        .filter(|m| m.table == "*" || m.table.eq_ignore_ascii_case(&source_table))
+        .filter(|m| mask_rule_matches_table(&m.table, &resolved_table))
         .cloned()
         .collect();
     if table_masks.is_empty() {
         return Err(OadsError::MaskPolicyError(format!(
-            "no mask rule matches table '{source_table}' on ghost branch (fail-closed)"
+            "no mask rule matches table '{resolved_table}' on ghost branch (fail-closed)"
         )));
     }
 

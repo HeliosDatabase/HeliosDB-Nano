@@ -40524,6 +40524,26 @@ impl EmbeddedDatabase {
     ) -> Result<Vec<String>> {
         offload_statement(|| -> Result<Vec<String>> {
             self.refuse_write_on_physical_standby("store_texts")?;
+            if let Some(ref requested_ids) = ids {
+                if requested_ids.len() != texts.len() {
+                    return Err(Error::query_execution(
+                        "Number of vector IDs must match number of texts".to_string(),
+                    ));
+                }
+                if requested_ids.iter().any(|id| id.is_empty()) {
+                    return Err(Error::VectorIndex("Vector ID must not be empty".to_string()));
+                }
+            }
+            if let Some(ref metadata_items) = metadata {
+                if metadata_items.len() != texts.len() {
+                    return Err(Error::query_execution(
+                        "Number of metadata entries must match number of texts".to_string(),
+                    ));
+                }
+            }
+            if self.ai_runtime.has_default_embedding() {
+                let _ = self.storage.vector_indexes().get_metadata(store)?;
+            }
             let vectors = self.ai_runtime.embed_texts(&texts, None)?;
             let mut merged_meta = Vec::with_capacity(texts.len());
             for (idx, text) in texts.into_iter().enumerate() {
@@ -40558,12 +40578,20 @@ impl EmbeddedDatabase {
         namespace: Option<&str>,
     ) -> Result<Vec<storage::StoredVectorSearchResult>> {
         offload_statement(|| -> Result<Vec<storage::StoredVectorSearchResult>> {
+            let vector_mgr = self.storage.vector_indexes();
+            let preloaded_meta = if query_vector.is_some() || self.ai_runtime.has_default_embedding() {
+                Some(vector_mgr.get_metadata(store)?)
+            } else {
+                None
+            };
             let query_vec = match query_vector {
                 Some(v) => v,
                 None => self.ai_runtime.embed_one(query, None)?,
             };
-            let vector_mgr = self.storage.vector_indexes();
-            let store_meta = vector_mgr.get_metadata(store)?;
+            let store_meta = match preloaded_meta {
+                Some(meta) => meta,
+                None => vector_mgr.get_metadata(store)?,
+            };
             Self::validate_vector_store_query(store, &store_meta, &query_vec)?;
             if k == 0 {
                 return Ok(Vec::new());
