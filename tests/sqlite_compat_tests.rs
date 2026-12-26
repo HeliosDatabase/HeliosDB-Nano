@@ -605,6 +605,40 @@ mod limited_dml_returning_wire {
     }
 
     #[tokio::test]
+    async fn wire_limited_dml_returning_left_right_functions() {
+        let client = pg_connect().await;
+        client
+            .batch_execute(
+                "CREATE TABLE fn_items (id INT PRIMARY KEY, v TEXT); \
+                 INSERT INTO fn_items VALUES (1, 'init1'), (2, 'init2'); \
+                 SET sql_dialect = 'sqlite';",
+            )
+            .await
+            .unwrap();
+
+        let left_msgs = client
+            .simple_query("UPDATE fn_items SET v = 'hello' ORDER BY id LIMIT 1 RETURNING left(v, 2)")
+            .await
+            .unwrap();
+        let left_val = left_msgs
+            .iter()
+            .find_map(|m| match m {
+                SimpleQueryMessage::Row(row) => row.get(0).map(str::to_string),
+                _ => None,
+            })
+            .expect("RETURNING left(v, 2) must emit DataRow");
+        assert_eq!(left_val, "he");
+
+        let right_stmt = client
+            .prepare("UPDATE fn_items SET v = ? ORDER BY id DESC LIMIT ? RETURNING right(v, 2)")
+            .await
+            .unwrap();
+        let right_rows = client.query(&right_stmt, &[&"world", &1_i64]).await.unwrap();
+        assert_eq!(right_rows.len(), 1);
+        assert_eq!(right_rows[0].get::<_, String>(0), "ld");
+    }
+
+    #[tokio::test]
     async fn wire_simple_query_column_named_returning_emits_no_spurious_row_description() {
         let client = pg_connect().await;
         client

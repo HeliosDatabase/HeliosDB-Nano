@@ -13514,6 +13514,18 @@ mod returning_clause_tests {
             "UPDATE ret_json SET v = 99 WHERE payload ? returning - 1",
             "UPDATE ret_json SET v = 99 WHERE payload ? returning * 2",
             "UPDATE ret_json SET v = 99 WHERE payload ? returning -> 'k'",
+            "UPDATE ret_json SET v = 99 WHERE payload @? returning + 1",
+            "INSERT INTO t (v) SELECT ALL returning + 1 FROM u",
+            "INSERT INTO t (v) SELECT DISTINCT ALL returning + 1 FROM u",
+            "INSERT INTO t (v) SELECT DISTINCT ON (id) returning + 1 FROM u",
+            "DELETE FROM t WHERE 5 BETWEEN SYMMETRIC returning + 1 AND 10",
+            "DELETE FROM t WHERE 5 BETWEEN ASYMMETRIC returning + 1 AND 10",
+            "UPDATE t SET v = ts AT TIME ZONE returning || 'x'",
+            "UPDATE t SET v = 2 OPERATOR(+) returning + 1 WHERE id = 1",
+            "INSERT INTO t (v) SELECT id FROM u returning WINDOW w AS (ORDER BY id)",
+            "INSERT INTO t (v) SELECT id FROM u returning QUALIFY row_number() OVER () = 1",
+            "DELETE FROM t returning LEFT JOIN u ON u.id = t.id",
+            "UPDATE t SET v = 1 WHERE returning.col = 1",
         ] {
             assert!(!has_top_level_returning_clause(sql), "false positive for: {sql}");
         }
@@ -13529,6 +13541,17 @@ mod returning_clause_tests {
             "ORDER BY id LIMIT ? RETURNING +1",
             "UPDATE t SET v = 1 WHERE id = $1 RETURNING $2",
             "DELETE FROM t WHERE id = ? ORDER BY returning LIMIT ? RETURNING returning",
+            "UPDATE t SET name = 'hello' RETURNING left(name, 2)",
+            "UPDATE t SET name = 'world' RETURNING right(name, 2)",
+            "UPDATE t SET v = 1 RETURNING ||/ 27",
+            "UPDATE t SET v = 1 RETURNING .5",
+            "DELETE FROM t LIMIT ALL RETURNING *",
+            "INSERT INTO t SELECT a FROM u FETCH FIRST 5 ROWS ONLY RETURNING *",
+            "INSERT INTO t SELECT a FROM u FOR UPDATE RETURNING *",
+            "DELETE FROM zone RETURNING *",
+            "DELETE FROM t returning RETURNING *",
+            "UPDATE t SET v = 1 RETURNING qualify",
+            "UPDATE t SET v = 1 RETURNING qualify + 1",
         ] {
             assert!(has_top_level_returning_clause(sql), "missed RETURNING in: {sql}");
         }

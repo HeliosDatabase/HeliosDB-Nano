@@ -15522,6 +15522,15 @@ fn simple_query_returning_arithmetic_and_json_qmark_wire_cleanly() {
                         .expect("create json");
                     db.execute(r#"INSERT INTO ret_json_t VALUES (1, 10, 'k', '{"k": 1, "kx": 2}'::jsonb)"#)
                         .expect("seed json");
+                    db.execute("CREATE TABLE ret_nopk_t (v INT)").expect("create nopk");
+                    db.execute("CREATE TABLE ret_str_t (id INT PRIMARY KEY, name TEXT)")
+                        .expect("create str");
+                    db.execute("INSERT INTO ret_str_t VALUES (1, 'init1'), (2, 'init2')")
+                        .expect("seed str");
+                    db.execute("CREATE TABLE ret_h4_t (id INT PRIMARY KEY, name TEXT)")
+                        .expect("create h4");
+                    db.execute("INSERT INTO ret_h4_t VALUES (1, 'alpha')")
+                        .expect("seed h4");
 
                     let (mut handler, mut client) = test_handler(Arc::clone(&db));
 
@@ -15533,6 +15542,14 @@ fn simple_query_returning_arithmetic_and_json_qmark_wire_cleanly() {
                             "INSERT INTO ret_expr_t (id, v, returning) SELECT id + 200, 2 * returning + 1, returning FROM ret_expr_t WHERE id = 1",
                             "INSERT 0 1",
                         ),
+                        (
+                            "INSERT INTO ret_nopk_t (v) SELECT ALL returning + 1 FROM ret_expr_t WHERE id = 1",
+                            "INSERT 0 1",
+                        ),
+                        (
+                            "INSERT INTO ret_nopk_t (v) SELECT id FROM ret_expr_t returning WINDOW w AS (ORDER BY id)",
+                            "INSERT 0 2",
+                        ),
                     ] {
                         handler
                             .dispatch_message(FrontendMessage::Query { query: sql.into() })
@@ -15543,6 +15560,135 @@ fn simple_query_returning_arithmetic_and_json_qmark_wire_cleanly() {
                         let tags: Vec<u8> = parse_messages(&out).into_iter().map(|(ty, _)| ty).collect();
                         assert!(!tags.contains(&b'T'), "{sql} emitted spurious RowDescription: {tags:?}");
                         assert_eq!(command_tags(&out), vec![expected_tag.to_string()], "{sql}");
+                    }
+
+                    // BETWEEN [A]SYMMETRIC is rejected by parser (42601), and must NOT be
+                    // misclassified as RETURNING (no spurious RowDescription 'T').
+                    for sql in [
+                        "DELETE FROM ret_expr_t WHERE 5 BETWEEN SYMMETRIC returning + 1 AND 1",
+                        "DELETE FROM ret_expr_t WHERE 5 BETWEEN ASYMMETRIC returning + 1 AND 1",
+                    ] {
+                        handler
+                            .dispatch_message(FrontendMessage::Query { query: sql.into() })
+                            .await
+                            .expect("simple query symmetric");
+                        let out = drain(&mut client).await;
+                        let tags: Vec<u8> = parse_messages(&out).into_iter().map(|(ty, _)| ty).collect();
+                        assert!(!tags.contains(&b'T'), "{sql} emitted spurious RowDescription: {tags:?}");
+                        assert_eq!(sqlstates(&out), vec!["42601".to_string()], "{sql}");
+                    }
+
+                    // SimpleQuery RETURNING left/right, ||/, .5, and table alias `returning` before `RETURNING *`
+                    for (sql, expected_cell, expected_tag) in [
+                        (
+                            "UPDATE ret_str_t SET name = 'hello' WHERE id = 1 RETURNING left(name, 2)",
+                            b"he".as_slice(),
+                            "UPDATE 1",
+                        ),
+                        (
+                            "UPDATE ret_str_t SET name = 'world' WHERE id = 2 RETURNING right(name, 2)",
+                            b"ld".as_slice(),
+                            "UPDATE 1",
+                        ),
+                        (
+                            "UPDATE ret_str_t SET name = 'hello' WHERE id = 1 RETURNING ||/ 27",
+                            b"3.0".as_slice(),
+                            "UPDATE 1",
+                        ),
+                        (
+                            "UPDATE ret_str_t SET name = 'hello' WHERE id = 1 RETURNING .5",
+                            b"0.5".as_slice(),
+                            "UPDATE 1",
+                        ),
+                        (
+                            "DELETE FROM ret_str_t returning WHERE returning.id = 2 RETURNING returning.id",
+                            b"2".as_slice(),
+                            "DELETE 1",
+                        ),
+                    ] {
+                        handler
+                            .dispatch_message(FrontendMessage::Query { query: sql.into() })
+                            .await
+                            .expect("simple query returning expr");
+                        let out = drain(&mut client).await;
+                        assert!(sqlstates(&out).is_empty(), "{sql}: {:?}", sqlstates(&out));
+                        let tags: Vec<u8> = parse_messages(&out).into_iter().map(|(ty, _)| ty).collect();
+                        assert!(tags.contains(&b'T'), "{sql} missing RowDescription: {tags:?}");
+                        assert!(tags.contains(&b'D'), "{sql} missing DataRow: {tags:?}");
+                        assert_eq!(data_rows(&out), vec![vec![Some(expected_cell.to_vec())]], "{sql}");
+                        assert_eq!(command_tags(&out), vec![expected_tag.to_string()], "{sql}");
+                    }
+
+                    // H4: `DELETE FROM t returning RETURNING *` (bare alias `returning` immediately before `RETURNING *`)
+                    handler
+                        .dispatch_message(FrontendMessage::Query {
+                            query: "DELETE FROM ret_h4_t returning RETURNING *".into(),
+                        })
+                        .await
+                        .expect("simple query h4");
+                    let h4_out = drain(&mut client).await;
+                    assert!(sqlstates(&h4_out).is_empty(), "h4: {:?}", sqlstates(&h4_out));
+                    let h4_tags: Vec<u8> = parse_messages(&h4_out).into_iter().map(|(ty, _)| ty).collect();
+                    assert!(h4_tags.contains(&b'T'), "h4 missing RowDescription: {h4_tags:?}");
+                    assert!(h4_tags.contains(&b'D'), "h4 missing DataRow: {h4_tags:?}");
+                    assert_eq!(row_description_names(&h4_out), vec!["id", "name"]);
+                    assert_eq!(
+                        data_rows(&h4_out),
+                        vec![vec![Some(b"1".to_vec()), Some(b"alpha".to_vec())]]
+                    );
+                    assert_eq!(command_tags(&h4_out), vec!["DELETE 1".to_string()]);
+
+                    // Extended Parse/Describe/Bind/Execute for `RETURNING left(name, 2)` and `RETURNING right(name, 2)`
+                    for (stmt_name, portal_name, sql, param_id, expected_cell) in [
+                        (
+                            "ext_ret_left",
+                            "p_left",
+                            "UPDATE ret_str_t SET name = 'hello' WHERE id = $1 RETURNING left(name, 2)",
+                            b"1".as_slice(),
+                            b"he".as_slice(),
+                        ),
+                        (
+                            "ext_ret_right",
+                            "p_right",
+                            "INSERT INTO ret_str_t (id, name) VALUES ($1, 'world') RETURNING right(name, 2)",
+                            b"10".as_slice(),
+                            b"ld".as_slice(),
+                        ),
+                    ] {
+                        handler
+                            .handle_parse_extended(stmt_name.into(), sql.into(), vec![])
+                            .await
+                            .expect("parse ext returning");
+                        handler
+                            .handle_describe_extended(
+                                super::messages::DescribeTarget::Statement,
+                                stmt_name.into(),
+                            )
+                            .await
+                            .expect("describe ext returning");
+                        let desc_out = drain(&mut client).await;
+                        assert!(sqlstates(&desc_out).is_empty(), "{sql}: {:?}", sqlstates(&desc_out));
+                        let desc_tags: Vec<u8> = parse_messages(&desc_out).into_iter().map(|(ty, _)| ty).collect();
+                        assert!(desc_tags.contains(&b'T'), "{sql} describe missing RowDescription: {desc_tags:?}");
+                        assert!(!desc_tags.contains(&b'n'), "{sql} describe emitted NoData: {desc_tags:?}");
+
+                        handler
+                            .handle_bind_extended(
+                                portal_name.into(),
+                                stmt_name.into(),
+                                vec![0],
+                                vec![Some(param_id.to_vec())],
+                                vec![],
+                            )
+                            .await
+                            .expect("bind ext returning");
+                        handler
+                            .handle_execute_extended(portal_name.into(), 0)
+                            .await
+                            .expect("execute ext returning");
+                        let exec_out = drain(&mut client).await;
+                        assert!(sqlstates(&exec_out).is_empty(), "{sql}: {:?}", sqlstates(&exec_out));
+                        assert_eq!(data_rows(&exec_out), vec![vec![Some(expected_cell.to_vec())]], "{sql}");
                     }
 
                     handler

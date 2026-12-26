@@ -597,5 +597,43 @@ mod tests {
             split_dml_and_tail_for_parse("DELETE FROM t WHERE id = 1").unwrap(),
             None
         );
+        assert_eq!(
+            split_dml_and_tail_for_parse("UPDATE t SET name = 'hello' ORDER BY id LIMIT 1 RETURNING left(name, 2)")
+                .unwrap(),
+            Some((
+                "UPDATE t SET name = 'hello' RETURNING left(name, 2)".to_string(),
+                "ORDER BY id LIMIT 1".to_string()
+            ))
+        );
+        assert_eq!(
+            split_dml_and_tail_for_parse("UPDATE t SET name = 'world' ORDER BY id LIMIT 1 RETURNING right(name, 2)")
+                .unwrap(),
+            Some((
+                "UPDATE t SET name = 'world' RETURNING right(name, 2)".to_string(),
+                "ORDER BY id LIMIT 1".to_string()
+            ))
+        );
+        assert_eq!(
+            split_dml_and_tail_for_parse("UPDATE t SET v = 1 ORDER BY id LIMIT 1 RETURNING .5").unwrap(),
+            Some((
+                "UPDATE t SET v = 1 RETURNING .5".to_string(),
+                "ORDER BY id LIMIT 1".to_string()
+            ))
+        );
+        assert_eq!(
+            split_dml_and_tail_for_parse("UPDATE t SET v = 1 ORDER BY id LIMIT 1 RETURNING ||/ 27").unwrap(),
+            Some((
+                "UPDATE t SET v = 1 RETURNING ||/ 27".to_string(),
+                "ORDER BY id LIMIT 1".to_string()
+            ))
+        );
+        assert_eq!(
+            split_dml_and_tail_for_parse("DELETE FROM t ORDER BY 5 BETWEEN SYMMETRIC returning + 1 AND 10 LIMIT 1")
+                .unwrap(),
+            Some((
+                "DELETE FROM t".to_string(),
+                "ORDER BY 5 BETWEEN SYMMETRIC returning + 1 AND 10 LIMIT 1".to_string()
+            ))
+        );
     }
 }

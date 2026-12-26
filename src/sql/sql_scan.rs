@@ -469,10 +469,205 @@ pub fn top_level_returning_start(sql: &str) -> Option<usize> {
             && prev_allows_returning(&toks, at, sql)
             && next_starts_returning_expr(&toks, at, sql)
         {
+            if is_table_alias_before_returning(&toks, at, sql) {
+                if let Some(actual_returning) = toks.get(at + 1) {
+                    return Some(actual_returning.start);
+                }
+            }
             return Some(tok.start);
         }
     }
     None
+}
+
+fn is_table_alias_before_returning(toks: &[Tok], at: usize, sql: &str) -> bool {
+    let Some(next) = toks.get(at + 1) else {
+        return false;
+    };
+    if !next.is_word(sql, "RETURNING") {
+        return false;
+    }
+    if !ends_table_ref_without_alias(toks, at, sql) {
+        return false;
+    }
+    if !next_starts_returning_expr(toks, at + 1, sql) {
+        return false;
+    }
+    // Preserve `DELETE FROM t RETURNING returning + 1`, `returning - 1`, and
+    // `returning(1)`, which are lexically identical at depth 0 to a bare alias
+    // `returning` followed by `RETURNING +1` / `-1` / `(1)`.
+    !toks
+        .get(at + 2)
+        .is_some_and(|t| t.is_punct(sql, '+') || t.is_punct(sql, '-') || t.is_punct(sql, '('))
+}
+
+fn ends_table_ref_without_alias(toks: &[Tok], at: usize, sql: &str) -> bool {
+    let Some(mut idx) = at.checked_sub(1) else {
+        return false;
+    };
+    let Some(last) = toks.get(idx) else {
+        return false;
+    };
+    if last.depth != 0 {
+        return false;
+    }
+    let mut from_paren = false;
+    match last.kind {
+        TokKind::Word | TokKind::Quoted => {
+            while idx >= 2
+                && toks.get(idx - 1).is_some_and(|t| t.is_punct(sql, '.'))
+                && toks
+                    .get(idx - 2)
+                    .is_some_and(|t| matches!(t.kind, TokKind::Word | TokKind::Quoted))
+            {
+                idx -= 2;
+            }
+            if idx >= 1 && toks.get(idx - 1).is_some_and(|t| t.is_word(sql, "ONLY")) {
+                idx -= 1;
+            }
+        }
+        TokKind::Punct if last.is_punct(sql, ')') => {
+            let target_depth = last.depth;
+            let Some(open_idx) = (0..idx).rev().find(|&k| {
+                toks.get(k)
+                    .is_some_and(|t| t.depth == target_depth && t.is_punct(sql, '('))
+            }) else {
+                return false;
+            };
+            idx = open_idx;
+            from_paren = true;
+            if idx >= 1
+                && toks.get(idx - 1).is_some_and(|t| {
+                    matches!(t.kind, TokKind::Word | TokKind::Quoted)
+                        && !t.is_word(sql, "LATERAL")
+                        && !t.is_word(sql, "VALUES")
+                        && !t.is_word(sql, "IN")
+                        && !t.is_word(sql, "EXISTS")
+                        && !t.is_word(sql, "USING")
+                        && !t.is_word(sql, "ON")
+                        && !t.is_word(sql, "WHERE")
+                        && !t.is_word(sql, "AND")
+                        && !t.is_word(sql, "OR")
+                        && !t.is_word(sql, "NOT")
+                        && !t.is_word(sql, "WHEN")
+                        && !t.is_word(sql, "CASE")
+                        && !t.is_word(sql, "SELECT")
+                        && !t.is_word(sql, "FROM")
+                        && !t.is_word(sql, "HAVING")
+                        && !t.is_word(sql, "FILTER")
+                        && !t.is_word(sql, "OVER")
+                })
+            {
+                idx -= 1;
+                while idx >= 2
+                    && toks.get(idx - 1).is_some_and(|t| t.is_punct(sql, '.'))
+                    && toks
+                        .get(idx - 2)
+                        .is_some_and(|t| matches!(t.kind, TokKind::Word | TokKind::Quoted))
+                {
+                    idx -= 2;
+                }
+            }
+            if idx >= 1 && toks.get(idx - 1).is_some_and(|t| t.is_word(sql, "LATERAL")) {
+                idx -= 1;
+            }
+        }
+        _ => return false,
+    }
+    let Some(before_ref) = idx.checked_sub(1).and_then(|k| toks.get(k)) else {
+        return false;
+    };
+    if before_ref.is_word(sql, "JOIN") {
+        return true;
+    }
+    if before_ref.is_word(sql, "FROM") {
+        return !idx
+            .checked_sub(2)
+            .and_then(|k| toks.get(k))
+            .is_some_and(|t| t.is_word(sql, "DISTINCT"));
+    }
+    if before_ref.is_word(sql, "USING") {
+        // Distinguish `DELETE FROM t USING u` from `JOIN u USING (col)`.
+        if from_paren {
+            return toks
+                .iter()
+                .skip(idx + 1)
+                .take_while(|t| t.start < last.start)
+                .any(|t| t.is_word(sql, "SELECT") || t.is_word(sql, "VALUES") || t.is_word(sql, "TABLE"));
+        }
+        return true;
+    }
+    if before_ref.is_punct(sql, ',') {
+        let mut scan = idx - 1;
+        while let Some(prev_idx) = scan.checked_sub(1) {
+            scan = prev_idx;
+            let Some(t) = toks.get(scan) else {
+                break;
+            };
+            if t.depth != 0 {
+                continue;
+            }
+            if t.is_punct(sql, ';') {
+                return false;
+            }
+            if t.is_word(sql, "FROM") {
+                return !scan
+                    .checked_sub(1)
+                    .and_then(|k| toks.get(k))
+                    .is_some_and(|w| w.is_word(sql, "DISTINCT"));
+            }
+            if t.is_word(sql, "USING") {
+                return true;
+            }
+            if t.kind == TokKind::Word
+                && [
+                    "SELECT",
+                    "SET",
+                    "VALUES",
+                    "WHERE",
+                    "GROUP",
+                    "HAVING",
+                    "WINDOW",
+                    "QUALIFY",
+                    "ORDER",
+                    "LIMIT",
+                    "OFFSET",
+                    "FETCH",
+                    "FOR",
+                    "UNION",
+                    "INTERSECT",
+                    "EXCEPT",
+                    "INTO",
+                    "UPDATE",
+                    "DELETE",
+                    "INSERT",
+                    "REPLACE",
+                    "RETURNING",
+                ]
+                .iter()
+                .any(|kw| t.is_word(sql, kw))
+            {
+                return false;
+            }
+        }
+    }
+    false
+}
+
+fn is_distinct_on_or_operator_rparen(toks: &[Tok], rparen_idx: usize, sql: &str) -> bool {
+    let Some(target_depth) = toks.get(rparen_idx).map(|t| t.depth) else {
+        return false;
+    };
+    let Some(open_idx) = (0..rparen_idx).rev().find(|&k| {
+        toks.get(k)
+            .is_some_and(|t| t.depth == target_depth && t.is_punct(sql, '('))
+    }) else {
+        return false;
+    };
+    let prev1 = open_idx.checked_sub(1).and_then(|k| toks.get(k));
+    let prev2 = open_idx.checked_sub(2).and_then(|k| toks.get(k));
+    prev1.is_some_and(|w| w.is_word(sql, "OPERATOR"))
+        || (prev1.is_some_and(|w| w.is_word(sql, "ON")) && prev2.is_some_and(|w| w.is_word(sql, "DISTINCT")))
 }
 
 fn prev_allows_returning(toks: &[Tok], at: usize, sql: &str) -> bool {
@@ -526,6 +721,8 @@ fn prev_allows_returning(toks: &[Tok], at: usize, sql: &str) -> bool {
         "XOR",
         "TO",
         "BETWEEN",
+        "SYMMETRIC",
+        "ASYMMETRIC",
         "ESCAPE",
         "CASE",
         "WHEN",
@@ -540,7 +737,6 @@ fn prev_allows_returning(toks: &[Tok], at: usize, sql: &str) -> bool {
         "UNION",
         "INTERSECT",
         "EXCEPT",
-        "RETURNING",
     ];
     // SQL clauses/operators where an immediately following `?` is a positional
     // placeholder (`LIMIT ? RETURNING ...`, `WHERE x LIKE ? RETURNING ...`), as
@@ -548,30 +744,67 @@ fn prev_allows_returning(toks: &[Tok], at: usize, sql: &str) -> bool {
     const BEFORE_QMARK_PLACEHOLDER_WORD: &[&str] = &[
         "LIMIT", "OFFSET", "BY", "WHERE", "HAVING", "ON", "FROM", "AND", "OR", "NOT", "IS", "IN", "LIKE", "ILIKE",
         "SIMILAR", "GLOB", "MATCH", "REGEXP", "RLIKE", "XOR", "TO", "BETWEEN", "ESCAPE", "CASE", "WHEN", "THEN",
-        "ELSE", "SET", "VALUES", "SELECT", "ANY", "SOME",
+        "ELSE", "SET", "VALUES", "SELECT", "DISTINCT", "ANY", "SOME",
     ];
     let Some(prev) = at.checked_sub(1).and_then(|p| toks.get(p)) else {
         return false;
     };
+    let before_prev = at.checked_sub(2).and_then(|k| toks.get(k));
     match prev.kind {
         TokKind::Quoted | TokKind::Str | TokKind::Number => true,
         TokKind::Punct => match prev.text(sql).as_bytes().first().copied() {
-            Some(b')' | b']') => true,
+            Some(b')') => !is_distinct_on_or_operator_rparen(toks, at - 1, sql),
+            Some(b']') => true,
             Some(b'?') => {
-                let Some(before_prev) = at.checked_sub(2).and_then(|k| toks.get(k)) else {
+                let Some(bp) = before_prev else {
                     return false;
                 };
-                match before_prev.kind {
+                match bp.kind {
                     TokKind::Quoted | TokKind::Str | TokKind::Number => false,
-                    TokKind::Punct => !matches!(before_prev.text(sql).as_bytes().first().copied(), Some(b')' | b']')),
-                    TokKind::Word => BEFORE_QMARK_PLACEHOLDER_WORD
-                        .iter()
-                        .any(|w| before_prev.is_word(sql, w)),
+                    TokKind::Punct => {
+                        !(matches!(bp.text(sql).as_bytes().first().copied(), Some(b')' | b']'))
+                            || (bp.is_punct(sql, '@') && bp.end == prev.start))
+                    }
+                    TokKind::Word => {
+                        if bp.is_word(sql, "ZONE") {
+                            at >= 4
+                                && toks.get(at - 4).is_some_and(|w| w.is_word(sql, "AT"))
+                                && toks.get(at - 3).is_some_and(|w| w.is_word(sql, "TIME"))
+                        } else {
+                            BEFORE_QMARK_PLACEHOLDER_WORD.iter().any(|w| bp.is_word(sql, w))
+                        }
+                    }
                 }
             }
             _ => false,
         },
-        TokKind::Word => !BEFORE_NON_RETURNING_WORD.iter().any(|w| prev.is_word(sql, w)),
+        TokKind::Word => {
+            if prev.is_word(sql, "ALL") {
+                return before_prev.is_some_and(|bp| bp.is_word(sql, "LIMIT"));
+            }
+            if prev.is_word(sql, "ONLY") {
+                return before_prev.is_some_and(|bp| bp.is_word(sql, "ROW") || bp.is_word(sql, "ROWS"));
+            }
+            if prev.is_word(sql, "UPDATE") {
+                return before_prev.is_some_and(|bp| {
+                    bp.is_word(sql, "FOR")
+                        || (bp.is_word(sql, "KEY")
+                            && at >= 3
+                            && (toks.get(at - 3).is_some_and(|w| w.is_word(sql, "FOR"))
+                                || (at >= 4
+                                    && toks.get(at - 4).is_some_and(|w| w.is_word(sql, "FOR"))
+                                    && toks.get(at - 3).is_some_and(|w| w.is_word(sql, "NO")))))
+                });
+            }
+            if prev.is_word(sql, "ZONE")
+                && at >= 3
+                && toks.get(at - 3).is_some_and(|w| w.is_word(sql, "AT"))
+                && toks.get(at - 2).is_some_and(|w| w.is_word(sql, "TIME"))
+            {
+                return false;
+            }
+            !BEFORE_NON_RETURNING_WORD.iter().any(|w| prev.is_word(sql, w))
+        }
     }
 }
 
@@ -585,10 +818,14 @@ fn next_starts_returning_expr(toks: &[Tok], at: usize, sql: &str) -> bool {
         "ORDER",
         "GROUP",
         "HAVING",
+        "WINDOW",
         "LIMIT",
         "OFFSET",
         "FETCH",
         "FOR",
+        "WITH",
+        "END",
+        "LATERAL",
         "USING",
         "JOIN",
         "INNER",
@@ -626,17 +863,84 @@ fn next_starts_returning_expr(toks: &[Tok], at: usize, sql: &str) -> bool {
     match next.kind {
         TokKind::Quoted | TokKind::Str | TokKind::Number => true,
         TokKind::Punct => match next_byte {
-            Some(b'*') => {
-                after_next.is_none_or(|a| a.is_punct(sql, ',') || a.is_punct(sql, ';') || a.is_punct(sql, ')'))
-            }
-            Some(b'(' | b'+' | b'~' | b'$' | b'?') => true,
+            Some(b'*') => after_next.is_none_or(|a| {
+                a.is_punct(sql, ',')
+                    || a.is_punct(sql, ';')
+                    || a.is_punct(sql, ')')
+                    || a.is_word(sql, "LIMIT")
+                    || (a.is_word(sql, "ORDER") && toks.get(at + 3).is_some_and(|w| w.is_word(sql, "BY")))
+            }),
+            Some(b'(' | b'+' | b'$' | b'?') => true,
+            Some(b'~') => !matches!(adjacent_byte, Some(b'*' | b'=')),
             Some(b'-') => adjacent_byte != Some(b'>'),
             Some(b'@') => !matches!(adjacent_byte, Some(b'>' | b'?' | b'@')),
-            Some(b'|') => adjacent_byte == Some(b'/'),
+            Some(b'|') => {
+                adjacent_byte == Some(b'/')
+                    || sql
+                        .as_bytes()
+                        .get(next.end..)
+                        .is_some_and(|rest| rest.starts_with(b"|/"))
+            }
             Some(b':') => !matches!(adjacent_byte, Some(b':' | b'=')),
+            Some(b'.') => adjacent_byte.is_some_and(|b| b.is_ascii_digit()),
             _ => false,
         },
-        TokKind::Word => !AFTER_IDENT_NOT_RETURNING_WORD.iter().any(|w| next.is_word(sql, w)),
+        TokKind::Word => {
+            if next.is_word(sql, "LEFT") || next.is_word(sql, "RIGHT") {
+                return after_next.is_some_and(|a| a.is_punct(sql, '('));
+            }
+            if next.is_word(sql, "QUALIFY") || next.is_word(sql, "PREWHERE") {
+                return after_next.is_none_or(|a| {
+                    a.is_word(sql, "AS")
+                        || a.is_word(sql, "LIMIT")
+                        || a.is_word(sql, "ORDER")
+                        || (a.kind == TokKind::Punct
+                            && matches!(
+                                a.text(sql).as_bytes().first().copied(),
+                                Some(
+                                    b',' | b';'
+                                        | b')'
+                                        | b'+'
+                                        | b'-'
+                                        | b'*'
+                                        | b'/'
+                                        | b'%'
+                                        | b':'
+                                        | b'|'
+                                        | b'.'
+                                        | b'['
+                                        | b'='
+                                        | b'<'
+                                        | b'>'
+                                        | b'!'
+                                        | b'&'
+                                        | b'^'
+                                        | b'~'
+                                )
+                            ))
+                });
+            }
+            if (next.is_word(sql, "START") && after_next.is_some_and(|a| a.is_word(sql, "WITH")))
+                || (next.is_word(sql, "CONNECT") && after_next.is_some_and(|a| a.is_word(sql, "BY")))
+                || ((next.is_word(sql, "CLUSTER") || next.is_word(sql, "DISTRIBUTE") || next.is_word(sql, "SORT"))
+                    && after_next.is_some_and(|a| a.is_word(sql, "BY")))
+                || ((next.is_word(sql, "ANTI") || next.is_word(sql, "SEMI") || next.is_word(sql, "ASOF"))
+                    && after_next.is_some_and(|a| a.is_word(sql, "JOIN")))
+                || ((next.is_word(sql, "PIVOT")
+                    || next.is_word(sql, "UNPIVOT")
+                    || next.is_word(sql, "MATCH_RECOGNIZE"))
+                    && after_next.is_some_and(|a| a.is_punct(sql, '(')))
+                || (next.is_word(sql, "AT")
+                    && toks.get(at + 2).is_some_and(|w| w.is_word(sql, "TIME"))
+                    && toks.get(at + 3).is_some_and(|w| w.is_word(sql, "ZONE")))
+                || (next.is_word(sql, "SETTINGS")
+                    && after_next.is_some_and(|a| a.kind == TokKind::Word)
+                    && toks.get(at + 3).is_some_and(|w| w.is_punct(sql, '=')))
+            {
+                return false;
+            }
+            !AFTER_IDENT_NOT_RETURNING_WORD.iter().any(|w| next.is_word(sql, w))
+        }
     }
 }
 
@@ -781,17 +1085,93 @@ mod tests {
             r#"UPDATE ret_json SET v = 99 WHERE "payload" ? returning + 1"#,
             "UPDATE ret_json SET v = 99 WHERE (payload::jsonb) ? returning + 1",
             "UPDATE ret_json SET v = 99 WHERE returning ? returning + 1",
+            "UPDATE ret_json SET v = 99 WHERE payload @? returning + 1",
+            "UPDATE ret_json SET v = 99 WHERE zone ? returning + 1",
+            "INSERT INTO t (v) SELECT ALL returning + 1 FROM u",
+            "INSERT INTO t (v) SELECT DISTINCT ALL returning + 1 FROM u",
+            "INSERT INTO t (v) SELECT DISTINCT ON (id) returning + 1 FROM u",
+            "DELETE FROM t WHERE 5 BETWEEN SYMMETRIC returning + 1 AND 10",
+            "DELETE FROM t WHERE 5 BETWEEN ASYMMETRIC returning + 1 AND 10",
+            "UPDATE t SET v = ts AT TIME ZONE returning || 'x'",
+            "UPDATE t SET v = 2 OPERATOR(+) returning + 1 WHERE id = 1",
+            "DELETE FROM t returning LEFT JOIN u ON u.id = t.id",
+            "DELETE FROM t returning RIGHT JOIN u ON u.id = t.id",
+            "DELETE FROM t returning LEFT OUTER JOIN u ON u.id = t.id",
+            "INSERT INTO t (v) SELECT id FROM u returning WINDOW w AS (ORDER BY id)",
+            "INSERT INTO t (v) SELECT id FROM u returning QUALIFY row_number() OVER () = 1",
+            "INSERT INTO t (v) SELECT id FROM u returning PREWHERE id > 0",
+            "INSERT INTO t (v) SELECT id FROM u returning START WITH id = 1 CONNECT BY PRIOR id = parent",
+            "INSERT INTO t (v) SELECT id FROM u returning SORT BY id",
+            "INSERT INTO t (v) SELECT id FROM u returning PIVOT (SUM(v) FOR k IN ('a'))",
+            "INSERT INTO t (v) SELECT id FROM u returning WITH (NOLOCK)",
+            "INSERT INTO t (v) SELECT id FROM u returning LATERAL VIEW explode(arr) e",
+            "UPDATE t SET v = CASE WHEN ok THEN returning END",
+            "UPDATE t returning SET (a, b) = (1, 2)",
+            "INSERT INTO t returning VALUES (1, 2)",
+            "UPDATE t SET v = 1 WHERE returning || 'x' = 'ax'",
+            "UPDATE t SET v = 1 WHERE returning.col = 1",
+            "UPDATE t SET v = 1 WHERE returning.* IS NOT NULL",
+            "UPDATE t SET v = 1 WHERE returning ~* 'abc'",
+            "UPDATE t SET v = 1 WHERE returning ~= point(0, 0)",
+            "UPDATE t SET v = 1 WHERE returning | 1 = 1",
+            "UPDATE t SET v = 1 WHERE returning[1] = 1",
+            "SELECT * FROM t returning",
         ] {
             assert_eq!(top_level_returning_start(no_returning), None, "{no_returning}");
         }
 
         for (sql, expected_suffix) in [
             ("UPDATE t SET v = 1 RETURNING returning", "RETURNING returning"),
+            ("UPDATE t SET v = 1 RETURNING returning + 1", "RETURNING returning + 1"),
+            ("DELETE FROM t RETURNING returning", "RETURNING returning"),
+            ("DELETE FROM t RETURNING returning + 1", "RETURNING returning + 1"),
+            ("DELETE FROM t RETURNING returning, id", "RETURNING returning, id"),
+            (
+                "DELETE FROM t WHERE returning = 1 RETURNING returning",
+                "RETURNING returning",
+            ),
+            (
+                "UPDATE t SET v = 1 ORDER BY a, b RETURNING returning + 1",
+                "RETURNING returning + 1",
+            ),
+            (
+                "INSERT INTO t(returning) VALUES (1) RETURNING returning + 1",
+                "RETURNING returning + 1",
+            ),
+            ("DELETE FROM t returning RETURNING *", "RETURNING *"),
+            ("DELETE FROM schema.t returning RETURNING *", "RETURNING *"),
+            ("DELETE FROM ONLY t returning RETURNING *", "RETURNING *"),
+            ("DELETE FROM t AS returning RETURNING *", "RETURNING *"),
+            ("UPDATE t SET v = returning RETURNING *", "RETURNING *"),
+            ("DELETE FROM t WHERE returning RETURNING *", "RETURNING *"),
+            ("UPDATE t SET v = 1 ORDER BY returning RETURNING *", "RETURNING *"),
+            ("UPDATE t returning SET v = 1 RETURNING *", "RETURNING *"),
+            ("UPDATE t SET v = 1 FROM u1, u2 returning RETURNING *", "RETURNING *"),
+            ("INSERT INTO u SELECT * FROM t returning RETURNING *", "RETURNING *"),
+            (
+                "INSERT INTO u SELECT * FROM (SELECT 1) returning RETURNING *",
+                "RETURNING *",
+            ),
+            ("DELETE FROM t returning RETURNING returning", "RETURNING returning"),
+            (
+                "DELETE FROM t returning RETURNING returning + 1",
+                "RETURNING returning + 1",
+            ),
+            ("DELETE FROM t USING u returning RETURNING *", "RETURNING *"),
+            (
+                "DELETE FROM t JOIN u USING (id) RETURNING returning",
+                "RETURNING returning",
+            ),
             ("UPDATE t SET returning = 1 RETURNING id", "RETURNING id"),
             ("INSERT INTO t(id) VALUES (1) RETURNING *", "RETURNING *"),
             ("INSERT INTO t VALUES (1) RETURNING *", "RETURNING *"),
             ("INSERT INTO t DEFAULT VALUES RETURNING *", "RETURNING *"),
             ("UPDATE t SET v = 1 RETURNING *, id", "RETURNING *, id"),
+            ("DELETE FROM t RETURNING * LIMIT 1", "RETURNING * LIMIT 1"),
+            (
+                "DELETE FROM t RETURNING * ORDER BY id LIMIT 1",
+                "RETURNING * ORDER BY id LIMIT 1",
+            ),
             ("UPDATE t SET v = 1 WHERE id = ? RETURNING *", "RETURNING *"),
             ("UPDATE t SET v = 1 WHERE id = ? RETURNING -1", "RETURNING -1"),
             ("UPDATE t SET v = 1 ORDER BY id LIMIT ? RETURNING +1", "RETURNING +1"),
@@ -807,7 +1187,52 @@ mod tests {
                 "RETURNING returning",
             ),
             ("DELETE FROM t LIMIT ALL RETURNING *", "RETURNING *"),
+            (
+                "INSERT INTO t SELECT a FROM u FETCH FIRST 5 ROWS ONLY RETURNING *",
+                "RETURNING *",
+            ),
+            (
+                "INSERT INTO t SELECT a FROM u FETCH NEXT ROW ONLY RETURNING id",
+                "RETURNING id",
+            ),
+            ("INSERT INTO t SELECT a FROM u FOR UPDATE RETURNING *", "RETURNING *"),
+            (
+                "INSERT INTO t SELECT a FROM u FOR NO KEY UPDATE RETURNING *",
+                "RETURNING *",
+            ),
+            ("DELETE FROM zone RETURNING *", "RETURNING *"),
+            ("DELETE FROM t WHERE ts AT TIME ZONE ? RETURNING *", "RETURNING *"),
+            ("INSERT INTO t SELECT DISTINCT ? RETURNING *", "RETURNING *"),
+            (
+                "UPDATE t SET name = 'hello' WHERE id = 1 RETURNING left(name, 2)",
+                "RETURNING left(name, 2)",
+            ),
+            (
+                "UPDATE t SET name = 'world' WHERE id = 2 RETURNING right(name, 2)",
+                "RETURNING right(name, 2)",
+            ),
+            (
+                "UPDATE t SET name = 'hello' WHERE id = 1 RETURNING left (name, 2)",
+                "RETURNING left (name, 2)",
+            ),
             ("UPDATE t SET v = 1 WHERE id = ? RETURNING |/ 9", "RETURNING |/ 9"),
+            ("UPDATE t SET v = 1 RETURNING ||/ 27", "RETURNING ||/ 27"),
+            ("UPDATE t SET v = 1 RETURNING ||/27", "RETURNING ||/27"),
+            ("UPDATE t SET v = 1 RETURNING -|/ 9", "RETURNING -|/ 9"),
+            ("UPDATE t SET v = 1 RETURNING @ -5", "RETURNING @ -5"),
+            ("UPDATE t SET v = 1 RETURNING ~1", "RETURNING ~1"),
+            ("UPDATE t SET v = 1 RETURNING .5", "RETURNING .5"),
+            (
+                "UPDATE t SET v = 1 RETURNING .5, returning.col",
+                "RETURNING .5, returning.col",
+            ),
+            ("UPDATE t SET v = 1 RETURNING qualify", "RETURNING qualify"),
+            ("UPDATE t SET v = 1 RETURNING qualify + 1", "RETURNING qualify + 1"),
+            (
+                "UPDATE t SET v = 1 RETURNING sort, start, model, qualify, format",
+                "RETURNING sort, start, model, qualify, format",
+            ),
+            ("UPDATE t SET v = 1 RETURNING text 'ok'", "RETURNING text 'ok'"),
         ] {
             let at = top_level_returning_start(sql).unwrap_or_else(|| panic!("expected Some for: {sql}"));
             assert_eq!(&sql[at..], expected_suffix, "{sql}");
