@@ -836,15 +836,11 @@ fn readers_and_writers_during_rebalance() {
         if stage == "phase4_writing" {
             {
                 let (lock, cv) = &*entered_fp;
-                let mut g = lock.lock().unwrap();
-                *g = true;
+                *lock.lock().unwrap() = true;
                 cv.notify_all();
             }
             let (lock, cv) = &*release_fp;
-            let mut g = lock.lock().unwrap();
-            while !*g {
-                g = cv.wait(g).unwrap();
-            }
+            drop(cv.wait_while(lock.lock().unwrap(), |done| !*done).unwrap());
         } else if stage == "settle_batch" {
             std::thread::sleep(Duration::from_millis(8));
         }
@@ -859,8 +855,7 @@ fn readers_and_writers_during_rebalance() {
         impl Drop for ReleaseGuard {
             fn drop(&mut self) {
                 let (lock, cv) = &*self.0;
-                let mut g = lock.lock().unwrap();
-                *g = true;
+                *lock.lock().unwrap() = true;
                 cv.notify_all();
             }
         }
@@ -907,7 +902,7 @@ fn readers_and_writers_during_rebalance() {
             .unwrap();
 
         // Launch primary REBALANCE.
-        let _release_guard = ReleaseGuard(Arc::clone(&release_p4));
+        let release_guard = ReleaseGuard(Arc::clone(&release_p4));
         let db_reb = Arc::clone(&db);
         let reb_h = std::thread::Builder::new()
             .stack_size(16 * 1024 * 1024)
@@ -921,19 +916,18 @@ fn readers_and_writers_during_rebalance() {
         // Wait deterministically until primary REBALANCE is active inside begin_command.
         {
             let (lock, cv) = &*entered_p4;
-            let mut g = lock.lock().unwrap();
-            while !*g {
-                let (ng, res) = cv.wait_timeout(g, Duration::from_secs(10)).unwrap();
-                g = ng;
-                assert!(!res.timed_out(), "REBALANCE never reached phase4_writing");
-            }
+            let (guard, res) = cv
+                .wait_timeout_while(lock.lock().unwrap(), Duration::from_secs(10), |entered| !*entered)
+                .unwrap();
+            drop(guard);
+            assert!(!res.timed_out(), "REBALANCE never reached phase4_writing");
         }
         let err = db
             .execute("ALTER TABLE items REBALANCE PARTITIONS USING LEIDEN")
             .expect_err("concurrent REBALANCE must fail with 55006");
         assert_eq!(sqlstate(&err), "55006");
 
-        drop(_release_guard);
+        drop(release_guard);
         reb_h.join().unwrap();
         stop.store(true, Ordering::Release);
         for h in handles {
@@ -1577,14 +1571,13 @@ fn any_text_array_prunes_integer_numeric_and_boolean_keys() {
 
     // Empty / NULL-only arrays prune to 0 partitions and return 0 rows.
     reset_last_pruning();
-    assert!(
-        db.query_params(
+    let empty_rows = db
+        .query_params(
             "SELECT id FROM nodes WHERE eid = ANY($1)",
             &[Value::String("{}".to_string())],
         )
-        .unwrap()
-        .is_empty()
-    );
+        .unwrap();
+    assert_eq!(empty_rows.len(), 0);
     assert_eq!(last_pruning(), Some((8, 0)));
 
     // Unparseable element must fall back safely without dropping valid matching rows.
