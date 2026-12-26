@@ -521,6 +521,7 @@ impl LayoutEpochs {
         STATE.with(|state| {
             let mut state = state.borrow_mut();
             if state.move_attempts >= 3 {
+                state.move_attempts = 4;
                 true
             } else {
                 state.move_attempts = state.move_attempts.saturating_add(1);
@@ -1494,6 +1495,23 @@ pub fn next_pause(spent: Duration, pause: Duration) -> Option<Duration> {
     Some(pause.min(left))
 }
 
+/// If `RETRY_BUDGET` expired on a `row_moves` serialization failure before the statement
+/// ran its snapshot-fallback pass, force one snapshot-backed pass instead of surfacing 40001.
+pub(crate) fn force_partition_snapshot_on_budget(error: &Error) -> bool {
+    if !is_layout_changed(error) || !error.to_string().contains("\u{0}moves\"") {
+        return false;
+    }
+    STATE.with(|state| {
+        let mut state = state.borrow_mut();
+        if state.move_attempts > 0 && state.move_attempts < 4 {
+            state.move_attempts = 3;
+            true
+        } else {
+            false
+        }
+    })
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
@@ -1843,6 +1861,18 @@ mod tests {
             Some(Duration::from_millis(1))
         );
         assert_eq!(next_pause(RETRY_BUDGET, FIRST_PAUSE), None);
+    }
+
+    #[test]
+    fn row_moves_budget_exhaustion_forces_one_snapshot_pass() {
+        let epochs = LayoutEpochs::default();
+        let _scope = StatementScope::enter();
+        assert!(!force_partition_snapshot_on_budget(&layout_changed("m\u{0}moves")));
+        assert!(!epochs.begin_partition_read_attempt());
+        assert!(!force_partition_snapshot_on_budget(&layout_changed("m")));
+        assert!(force_partition_snapshot_on_budget(&layout_changed("m\u{0}moves")));
+        assert!(epochs.begin_partition_read_attempt());
+        assert!(!force_partition_snapshot_on_budget(&layout_changed("m\u{0}moves")));
     }
 }
 

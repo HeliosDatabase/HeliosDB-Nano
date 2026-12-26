@@ -5972,6 +5972,10 @@ impl EmbeddedDatabase {
             }
             let retrying = retrying_since.get_or_insert_with(std::time::Instant::now).elapsed();
             let Some(wait) = storage::layout_epochs::next_pause(retrying, pause) else {
+                if storage::layout_epochs::force_partition_snapshot_on_budget(&failure) {
+                    storage::layout_epochs::count_retry();
+                    continue;
+                }
                 storage::layout_epochs::count_refusal();
                 return Err(failure);
             };
