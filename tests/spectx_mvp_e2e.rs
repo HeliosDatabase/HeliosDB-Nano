@@ -708,3 +708,39 @@ async fn spectx_d5_inline_guards_enforced_across_prove_promote_race_and_ddl() {
     assert_eq!(race_resp["winner"], json!("race_good"), "{race_resp}");
     assert_eq!(scalar_i64(&db, "SELECT balance FROM d5_acct WHERE id = 1"), 200);
 }
+
+#[tokio::test]
+async fn spectx_http_branch_execute_allows_proposal_verbs_and_rejects_plain_begin() {
+    let db = Arc::new(open_db());
+    db.execute("CREATE TABLE d5_acct (id INT PRIMARY KEY, balance INT)").unwrap();
+    let full_app = heliosdb_nano::api::ApiServer::new("127.0.0.1:0".parse().unwrap(), Arc::clone(&db)).into_router();
+
+    let (st_prop, resp_prop) = http_json(
+        &full_app,
+        "POST",
+        "/v1/branches/main/execute",
+        Some(json!({"sql": "BEGIN PROPOSAL http_g GUARD 'ON d5_acct CHECK (balance >= 0) SEVERITY BLOCK'"})),
+        None,
+    )
+    .await;
+    assert_eq!(st_prop, StatusCode::OK, "{resp_prop}");
+    let (st_abort, resp_abort) = http_json(
+        &full_app,
+        "POST",
+        "/v1/branches/main/execute",
+        Some(json!({"sql": "ABORT PROPOSAL http_g"})),
+        None,
+    )
+    .await;
+    assert_eq!(st_abort, StatusCode::OK, "{resp_abort}");
+
+    let (st_begin, resp_begin) = http_json(
+        &full_app,
+        "POST",
+        "/v1/branches/main/execute",
+        Some(json!({"sql": "BEGIN"})),
+        None,
+    )
+    .await;
+    assert_eq!(st_begin, StatusCode::UNPROCESSABLE_ENTITY, "{resp_begin}");
+}

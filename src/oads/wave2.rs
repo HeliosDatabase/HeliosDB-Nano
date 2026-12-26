@@ -685,6 +685,7 @@ fn check_safe_ghost_expr(
     source_table: &str,
     table_alias: Option<&str>,
     table_masks: &[MaskRuleRecord],
+    masked_aliases: &std::collections::BTreeSet<String>,
 ) -> Result<(), OadsError> {
     use sqlparser::ast::{Expr, FunctionArg, FunctionArgExpr, FunctionArguments};
     use std::ops::ControlFlow;
@@ -696,12 +697,13 @@ fn check_safe_ghost_expr(
         }
         match node {
             Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. } => {
-                violation = Some("subqueries are not allowed in masked ghost projections".to_string());
+                violation = Some("subqueries are not allowed in masked ghost queries".to_string());
                 return ControlFlow::Break(());
             }
             Expr::Identifier(ident) => {
                 let name = ident.value.as_str();
                 if find_mask_rule(table_masks, name).is_some()
+                    || masked_aliases.contains(&name.to_ascii_lowercase())
                     || name.eq_ignore_ascii_case(source_table)
                     || table_alias.is_some_and(|a| name.eq_ignore_ascii_case(a))
                 {
@@ -712,15 +714,22 @@ fn check_safe_ghost_expr(
                 }
             }
             Expr::CompoundIdentifier(parts) => {
-                if let Some(last) = parts.last() {
-                    let col = last.value.as_str();
-                    if find_mask_rule(table_masks, col).is_some() {
-                        violation = Some(format!(
-                            "expression cannot reference masked column '{col}'"
-                        ));
-                        return ControlFlow::Break(());
-                    }
+                let allowed = if let [qual, col] = parts.as_slice() {
+                    let q = qual.value.as_str();
+                    let qual_ok = q.eq_ignore_ascii_case(source_table)
+                        || table_alias.is_some_and(|a| q.eq_ignore_ascii_case(a));
+                    qual_ok && find_mask_rule(table_masks, &col.value).is_none()
+                } else {
+                    false
+                };
+                if !allowed {
+                    violation = Some("ambiguous or masked column reference in ghost query".to_string());
+                    return ControlFlow::Break(());
                 }
+            }
+            Expr::MatchAgainst { .. } => {
+                violation = Some("MATCH ... AGAINST is not allowed in masked ghost queries".to_string());
+                return ControlFlow::Break(());
             }
             Expr::Function(func) => {
                 let fname = func
@@ -729,6 +738,10 @@ fn check_safe_ghost_expr(
                     .last()
                     .map(|i| i.value.to_ascii_lowercase())
                     .unwrap_or_default();
+                if matches!(&func.args, FunctionArguments::Subquery(_)) {
+                    violation = Some("subqueries inside function calls are not allowed in masked ghost queries".to_string());
+                    return ControlFlow::Break(());
+                }
                 let has_wildcard = match &func.args {
                     FunctionArguments::List(list) => list.args.iter().any(|a| {
                         matches!(
@@ -760,8 +773,37 @@ fn check_safe_ghost_expr(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
+fn check_safe_clause_expr(
+    expr: &sqlparser::ast::Expr,
+    source_table: &str,
+    table_alias: Option<&str>,
+    table_masks: &[MaskRuleRecord],
+    masked_aliases: &std::collections::BTreeSet<String>,
+    masked_slots: &[bool],
+    has_wildcard: bool,
+    allow_positional: bool,
+) -> Result<(), OadsError> {
+    if allow_positional {
+        if let sqlparser::ast::Expr::Value(sqlparser::ast::Value::Number(raw, _)) = unwrap_nested_expr(expr) {
+            let pos = raw.parse::<usize>().map_err(|_| {
+                OadsError::MaskPolicyError(format!(
+                    "positional reference '{raw}' is not allowed in ghost query"
+                ))
+            })?;
+            if has_wildcard || pos == 0 || pos > masked_slots.len() || masked_slots.get(pos - 1) == Some(&true) {
+                return Err(OadsError::MaskPolicyError(format!(
+                    "positional reference '{pos}' cannot target a masked or wildcard column"
+                )));
+            }
+            return Ok(());
+        }
+    }
+    check_safe_ghost_expr(expr, source_table, table_alias, table_masks, masked_aliases)
+}
+
 fn plan_ghost_query_masks(sql: &str, all_masks: &[MaskRuleRecord]) -> Result<GhostQueryPlan, OadsError> {
-    use sqlparser::ast::{SelectItem, SetExpr, Statement, TableFactor};
+    use sqlparser::ast::{Distinct, GroupByExpr, SelectItem, SetExpr, Statement, TableFactor};
     use sqlparser::dialect::PostgreSqlDialect;
 
     let stmts = sqlparser::parser::Parser::parse_sql(&PostgreSqlDialect {}, sql)
@@ -776,11 +818,36 @@ fn plan_ghost_query_masks(sql: &str, all_masks: &[MaskRuleRecord]) -> Result<Gho
             "CTEs (WITH) are not allowed on ghost branches".into(),
         ));
     }
+    if !query.limit_by.is_empty()
+        || !query.locks.is_empty()
+        || query.for_clause.is_some()
+        || query.settings.is_some()
+        || query.format_clause.is_some()
+    {
+        return Err(OadsError::MaskPolicyError(
+            "unsupported query modifier in ghost branch query".into(),
+        ));
+    }
     let SetExpr::Select(select) = query.body.as_ref() else {
         return Err(OadsError::MaskPolicyError(
             "set operations and subqueries are not allowed on ghost branches".into(),
         ));
     };
+    if select.into.is_some()
+        || select.top.is_some()
+        || !select.lateral_views.is_empty()
+        || select.prewhere.is_some()
+        || !select.cluster_by.is_empty()
+        || !select.distribute_by.is_empty()
+        || !select.sort_by.is_empty()
+        || !select.named_window.is_empty()
+        || select.value_table_mode.is_some()
+        || select.connect_by.is_some()
+    {
+        return Err(OadsError::MaskPolicyError(
+            "unsupported SELECT clause in ghost branch query".into(),
+        ));
+    }
     let [from_item] = select.from.as_slice() else {
         return Err(OadsError::MaskPolicyError(
             "JOINs and multi-table queries are not allowed on ghost branches".into(),
@@ -791,11 +858,32 @@ fn plan_ghost_query_masks(sql: &str, all_masks: &[MaskRuleRecord]) -> Result<Gho
             "JOINs and multi-table queries are not allowed on ghost branches".into(),
         ));
     }
-    let TableFactor::Table { name, alias, .. } = &from_item.relation else {
+    let TableFactor::Table {
+        name,
+        alias,
+        args,
+        with_hints,
+        version,
+        with_ordinality,
+        partitions,
+        json_path,
+    } = &from_item.relation
+    else {
         return Err(OadsError::MaskPolicyError(
             "ghost branch query must select directly from a base table".into(),
         ));
     };
+    if args.is_some()
+        || !with_hints.is_empty()
+        || version.is_some()
+        || *with_ordinality
+        || !partitions.is_empty()
+        || json_path.is_some()
+    {
+        return Err(OadsError::MaskPolicyError(
+            "table-valued functions and table modifiers are not allowed on ghost branches".into(),
+        ));
+    }
     let source_table = name
         .0
         .last()
@@ -815,6 +903,8 @@ fn plan_ghost_query_masks(sql: &str, all_masks: &[MaskRuleRecord]) -> Result<Gho
     }
 
     let mut projections = Vec::with_capacity(select.projection.len());
+    let mut masked_slots = Vec::with_capacity(select.projection.len());
+    let mut masked_aliases = std::collections::BTreeSet::new();
     let mut has_wildcard = false;
     for item in &select.projection {
         match item {
@@ -825,6 +915,7 @@ fn plan_ghost_query_masks(sql: &str, all_masks: &[MaskRuleRecord]) -> Result<Gho
                     ));
                 }
                 has_wildcard = true;
+                masked_slots.push(true);
                 projections.push(GhostProjection::Wildcard);
             }
             SelectItem::QualifiedWildcard(q, _) => {
@@ -842,17 +933,189 @@ fn plan_ghost_query_masks(sql: &str, all_masks: &[MaskRuleRecord]) -> Result<Gho
                     ));
                 }
                 has_wildcard = true;
+                masked_slots.push(true);
                 projections.push(GhostProjection::Wildcard);
             }
-            SelectItem::UnnamedExpr(expr) | SelectItem::ExprWithAlias { expr, .. } => {
+            SelectItem::UnnamedExpr(expr) => {
                 if let Some(col) = resolve_plain_column_ref(expr, &source_table, table_alias)? {
+                    masked_slots.push(find_mask_rule(&table_masks, &col).is_some());
                     projections.push(GhostProjection::Column(col));
                 } else {
-                    check_safe_ghost_expr(expr, &source_table, table_alias, &table_masks)?;
+                    check_safe_ghost_expr(expr, &source_table, table_alias, &table_masks, &masked_aliases)?;
+                    masked_slots.push(false);
+                    projections.push(GhostProjection::SafeExpr);
+                }
+            }
+            SelectItem::ExprWithAlias { expr, alias } => {
+                if let Some(col) = resolve_plain_column_ref(expr, &source_table, table_alias)? {
+                    let is_masked = find_mask_rule(&table_masks, &col).is_some();
+                    masked_slots.push(is_masked);
+                    if is_masked {
+                        masked_aliases.insert(alias.value.to_ascii_lowercase());
+                    }
+                    projections.push(GhostProjection::Column(col));
+                } else {
+                    check_safe_ghost_expr(expr, &source_table, table_alias, &table_masks, &masked_aliases)?;
+                    masked_slots.push(false);
                     projections.push(GhostProjection::SafeExpr);
                 }
             }
         }
+    }
+
+    if let Some(distinct) = &select.distinct {
+        match distinct {
+            Distinct::Distinct => {
+                if has_wildcard || masked_slots.iter().any(|&m| m) {
+                    return Err(OadsError::MaskPolicyError(
+                        "DISTINCT cannot be used on masked columns in ghost queries".into(),
+                    ));
+                }
+            }
+            Distinct::On(exprs) => {
+                for expr in exprs {
+                    check_safe_clause_expr(
+                        expr,
+                        &source_table,
+                        table_alias,
+                        &table_masks,
+                        &masked_aliases,
+                        &masked_slots,
+                        has_wildcard,
+                        false,
+                    )?;
+                }
+            }
+        }
+    }
+    if let Some(selection) = &select.selection {
+        check_safe_clause_expr(
+            selection,
+            &source_table,
+            table_alias,
+            &table_masks,
+            &masked_aliases,
+            &masked_slots,
+            has_wildcard,
+            false,
+        )?;
+    }
+    match &select.group_by {
+        GroupByExpr::All(_) => {
+            return Err(OadsError::MaskPolicyError(
+                "GROUP BY ALL is not allowed on ghost branches".into(),
+            ));
+        }
+        GroupByExpr::Expressions(exprs, _) => {
+            for expr in exprs {
+                check_safe_clause_expr(
+                    expr,
+                    &source_table,
+                    table_alias,
+                    &table_masks,
+                    &masked_aliases,
+                    &masked_slots,
+                    has_wildcard,
+                    true,
+                )?;
+            }
+        }
+    }
+    if let Some(having) = &select.having {
+        check_safe_clause_expr(
+            having,
+            &source_table,
+            table_alias,
+            &table_masks,
+            &masked_aliases,
+            &masked_slots,
+            has_wildcard,
+            false,
+        )?;
+    }
+    if let Some(qualify) = &select.qualify {
+        check_safe_clause_expr(
+            qualify,
+            &source_table,
+            table_alias,
+            &table_masks,
+            &masked_aliases,
+            &masked_slots,
+            has_wildcard,
+            false,
+        )?;
+    }
+    if let Some(order_by) = &query.order_by {
+        if order_by.interpolate.is_some() || order_by.exprs.iter().any(|e| e.with_fill.is_some()) {
+            return Err(OadsError::MaskPolicyError(
+                "unsupported ORDER BY modifier in ghost query".into(),
+            ));
+        }
+        for ob_expr in &order_by.exprs {
+            check_safe_clause_expr(
+                &ob_expr.expr,
+                &source_table,
+                table_alias,
+                &table_masks,
+                &masked_aliases,
+                &masked_slots,
+                has_wildcard,
+                true,
+            )?;
+        }
+    }
+    if let Some(limit) = &query.limit {
+        check_safe_clause_expr(
+            limit,
+            &source_table,
+            table_alias,
+            &table_masks,
+            &masked_aliases,
+            &masked_slots,
+            has_wildcard,
+            false,
+        )?;
+    }
+    if let Some(offset) = &query.offset {
+        check_safe_clause_expr(
+            &offset.value,
+            &source_table,
+            table_alias,
+            &table_masks,
+            &masked_aliases,
+            &masked_slots,
+            has_wildcard,
+            false,
+        )?;
+    }
+    if let Some(fetch) = &query.fetch {
+        if let Some(quantity) = &fetch.quantity {
+            check_safe_clause_expr(
+                quantity,
+                &source_table,
+                table_alias,
+                &table_masks,
+                &masked_aliases,
+                &masked_slots,
+                has_wildcard,
+                false,
+            )?;
+        }
+    }
+
+    let mut relation_count = 0usize;
+    let mut bad_relation = false;
+    let _ = sqlparser::ast::visit_relations(query, |rel| {
+        relation_count += 1;
+        if rel != name {
+            bad_relation = true;
+        }
+        std::ops::ControlFlow::<()>::Continue(())
+    });
+    if bad_relation || relation_count != 1 {
+        return Err(OadsError::MaskPolicyError(
+            "ghost branch query must reference only the target base table".into(),
+        ));
     }
 
     Ok(GhostQueryPlan {

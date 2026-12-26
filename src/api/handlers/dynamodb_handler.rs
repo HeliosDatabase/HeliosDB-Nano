@@ -712,19 +712,13 @@ fn compare_cursor_keys(
     std::cmp::Ordering::Equal
 }
 
-fn key_matches_exclusive_start(
-    item: &ItemMap,
-    start: &Map<String, JsonValue>,
-    idx_pk: &KeyDef,
-    idx_sk: Option<&KeyDef>,
-    base_pk: &KeyDef,
-    base_sk: Option<&KeyDef>,
-    forward: bool,
-) -> bool {
-    if start.is_empty() {
-        return true;
-    }
-    let mut keys: Vec<&KeyDef> = Vec::with_capacity(4);
+fn cursor_key_defs<'a>(
+    idx_pk: &'a KeyDef,
+    idx_sk: Option<&'a KeyDef>,
+    base_pk: &'a KeyDef,
+    base_sk: Option<&'a KeyDef>,
+) -> Vec<&'a KeyDef> {
+    let mut keys = Vec::with_capacity(4);
     keys.push(idx_pk);
     if let Some(sk) = idx_sk {
         keys.push(sk);
@@ -737,6 +731,70 @@ fn key_matches_exclusive_start(
             keys.push(sk);
         }
     }
+    keys
+}
+
+fn validate_exclusive_start_key<'a>(
+    body: &'a JsonValue,
+    idx_pk: &KeyDef,
+    idx_sk: Option<&KeyDef>,
+    base_pk: &KeyDef,
+    base_sk: Option<&KeyDef>,
+) -> Result<Option<&'a Map<String, JsonValue>>, Box<Response>> {
+    let Some(raw) = body.get("ExclusiveStartKey").filter(|v| !v.is_null()) else {
+        return Ok(None);
+    };
+    let Some(obj) = raw.as_object() else {
+        return Err(Box::new(ddb_err(
+            StatusCode::BAD_REQUEST,
+            "ValidationException",
+            "ExclusiveStartKey must be an AttributeValue map",
+        )));
+    };
+    let expected = cursor_key_defs(idx_pk, idx_sk, base_pk, base_sk);
+    for kdef in &expected {
+        let Some(val) = obj.get(&kdef.name) else {
+            return Err(Box::new(ddb_err(
+                StatusCode::BAD_REQUEST,
+                "ValidationException",
+                format!("ExclusiveStartKey missing required key attribute '{}'", kdef.name),
+            )));
+        };
+        if val.as_object().is_none_or(|m| m.len() != 1) {
+            return Err(Box::new(ddb_err(
+                StatusCode::BAD_REQUEST,
+                "ValidationException",
+                format!(
+                    "ExclusiveStartKey attribute '{}' must be a single-typed AttributeValue",
+                    kdef.name
+                ),
+            )));
+        }
+        encode_key_attr(val, &kdef.attr_type).map_err(|e| Box::new(from_expr_err(e)))?;
+    }
+    if obj.len() != expected.len() {
+        return Err(Box::new(ddb_err(
+            StatusCode::BAD_REQUEST,
+            "ValidationException",
+            "ExclusiveStartKey contains unrecognized non-key attribute(s)",
+        )));
+    }
+    Ok(Some(obj))
+}
+
+fn key_matches_exclusive_start(
+    item: &ItemMap,
+    start: &Map<String, JsonValue>,
+    idx_pk: &KeyDef,
+    idx_sk: Option<&KeyDef>,
+    base_pk: &KeyDef,
+    base_sk: Option<&KeyDef>,
+    forward: bool,
+) -> bool {
+    if start.is_empty() {
+        return true;
+    }
+    let keys = cursor_key_defs(idx_pk, idx_sk, base_pk, base_sk);
     let mut matched_any = false;
     for kdef in keys {
         let Some(start_v) = start.get(&kdef.name) else {
@@ -1579,7 +1637,10 @@ fn handle_query(db: &EmbeddedDatabase, guard: &ProtocolSessionGuard, body: &Json
     let proj_expr = body.get("ProjectionExpression").and_then(JsonValue::as_str);
     let forward = body.get("ScanIndexForward").and_then(JsonValue::as_bool).unwrap_or(true);
     let limit = body.get("Limit").and_then(JsonValue::as_u64).map(|n| n as usize);
-    let start_key = body.get("ExclusiveStartKey").and_then(JsonValue::as_object);
+    let start_key = match validate_exclusive_start_key(body, &pk_def, sk_def.as_ref(), &meta.pk, meta.sk.as_ref()) {
+        Ok(k) => k,
+        Err(r) => return *r,
+    };
     let select_count = body.get("Select").and_then(JsonValue::as_str) == Some("COUNT");
     let now = now_epoch_secs();
 
@@ -1702,7 +1763,10 @@ fn handle_scan(db: &EmbeddedDatabase, guard: &ProtocolSessionGuard, body: &JsonV
     let filter_expr = body.get("FilterExpression").and_then(JsonValue::as_str);
     let proj_expr = body.get("ProjectionExpression").and_then(JsonValue::as_str);
     let limit = body.get("Limit").and_then(JsonValue::as_u64).map(|n| n as usize);
-    let start_key = body.get("ExclusiveStartKey").and_then(JsonValue::as_object);
+    let start_key = match validate_exclusive_start_key(body, &pk_def, sk_def.as_ref(), &meta.pk, meta.sk.as_ref()) {
+        Ok(k) => k,
+        Err(r) => return *r,
+    };
     let select_count = body.get("Select").and_then(JsonValue::as_str) == Some("COUNT");
     let now = now_epoch_secs();
 

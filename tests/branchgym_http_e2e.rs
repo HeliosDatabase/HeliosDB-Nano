@@ -427,15 +427,30 @@ async fn branchgym_d5_blocks_main_non_gym_branches_sql_escapes_and_merges() {
         );
     }
 
-    // Merging an EPHEMERAL/gym branch into main must be blocked by the engine.
+    // Merging an EPHEMERAL/gym branch into main or any non-ephemeral branch, or forking from it, must be blocked.
     let merge_err = db
         .execute(&format!("MERGE BRANCH {gym_branch} INTO main"))
         .unwrap_err()
         .to_string();
     assert!(
-        merge_err.to_ascii_lowercase().contains("ephemeral")
-            || merge_err.to_ascii_lowercase().contains("gym")
-            || merge_err.to_ascii_lowercase().contains("cannot merge"),
-        "expected ephemeral merge rejection, got {merge_err}"
+        merge_err.contains("[BG001]"),
+        "expected [BG001] ephemeral merge rejection, got {merge_err}"
+    );
+    let fork_err = db
+        .execute(&format!("CREATE BRANCH child_from_gym FROM {gym_branch}"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        fork_err.contains("[BG001]"),
+        "expected [BG001] ephemeral fork rejection, got {fork_err}"
+    );
+    db.execute("CREATE BRANCH dev_target").unwrap();
+    let indirect_merge_err = db
+        .execute(&format!("MERGE BRANCH {gym_branch} INTO dev_target"))
+        .unwrap_err()
+        .to_string();
+    assert!(
+        indirect_merge_err.contains("[BG001]"),
+        "expected [BG001] indirect ephemeral merge rejection, got {indirect_merge_err}"
     );
 }

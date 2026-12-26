@@ -17540,6 +17540,11 @@ impl StorageEngine {
                 "[GB001] ghost branch '{parent}' cannot be cloned (one-way sink invariant)"
             )));
         }
+        if parent_meta.storage_mode() == super::branch::BranchStorageMode::Ephemeral {
+            return Err(Error::query_execution(format!(
+                "[BG001] ephemeral branch '{parent}' cannot be forked into a child branch"
+            )));
+        }
         let parent_id = parent_meta.branch_id;
         let parent_is_main = parent_id == MAIN_LEVEL;
         let _parent_hold = if parent_is_main {
@@ -18032,13 +18037,7 @@ impl StorageEngine {
         let source_id = source.branch_id;
         let target_id = target.branch_id;
         let merge_to_main = target_name == "main" || target_id == 1;
-        if merge_to_main
-            && source
-                .options
-                .metadata
-                .get(super::branch::BRANCH_STORAGE_MODE)
-                .is_some_and(|m| m.eq_ignore_ascii_case("ephemeral"))
-        {
+        if source.storage_mode() == super::branch::BranchStorageMode::Ephemeral {
             return Err(Error::query_execution(format!(
                 "[BG001] ephemeral/gym branch '{source_name}' cannot be merged into '{target_name}'"
             )));

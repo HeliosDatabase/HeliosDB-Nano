@@ -163,6 +163,15 @@ impl OadsRuntime {
         }
     }
 
+    pub fn clear_session_proposal_for_pid(&self, pid: i32) {
+        if self.session_proposals.remove(&pid).is_some() {
+            #[allow(deprecated)] // `try_update` needs Rust 1.95; the MSRV is 1.88
+            let _ = self
+                .active_proposal_sessions
+                .fetch_update(Ordering::Release, Ordering::Relaxed, |n| Some(n.saturating_sub(1)));
+        }
+    }
+
     /// Check active proposal fast-fail rules for `DROP` / `TRUNCATE` inside a proposal branch.
     pub fn record_and_check_proposal_ddl(
         &self,

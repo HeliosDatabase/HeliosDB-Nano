@@ -625,6 +625,18 @@ fn datatype_to_string(data_type: &DataType) -> String {
 /// Determine statement type from SQL.
 fn determine_statement_type(sql: &str) -> String {
     let trimmed = sql.trim().to_uppercase();
+    let mut words = trimmed.split_whitespace();
+    let w0 = words.next().unwrap_or("");
+    let w1 = words.next().map(|w| w.trim_end_matches(';'));
+    if w0 == "BEGIN" && w1 == Some("PROPOSAL") {
+        return "BEGIN PROPOSAL".to_string();
+    }
+    if matches!(w0, "COMMIT" | "PROMOTE") && w1 == Some("PROPOSAL") {
+        return "PROMOTE PROPOSAL".to_string();
+    }
+    if matches!(w0, "ROLLBACK" | "ABORT") && w1 == Some("PROPOSAL") {
+        return "ROLLBACK PROPOSAL".to_string();
+    }
 
     if trimmed.starts_with("INSERT") {
         "INSERT".to_string()
@@ -742,7 +754,17 @@ mod tests {
         assert_eq!(determine_statement_type("CREATE TABLE test (id INT)"), "CREATE TABLE");
         assert_eq!(determine_statement_type("TRUNCATE test"), "TRUNCATE");
         assert_eq!(determine_statement_type("BEGIN"), "BEGIN");
+        assert_eq!(determine_statement_type("START TRANSACTION"), "BEGIN");
         assert_eq!(determine_statement_type("COMMIT"), "COMMIT");
+        assert_eq!(determine_statement_type("ROLLBACK"), "ROLLBACK");
+        assert_eq!(
+            determine_statement_type("BEGIN PROPOSAL p1 GUARD 'ON t CHECK (x >= 0)'"),
+            "BEGIN PROPOSAL"
+        );
+        assert_eq!(determine_statement_type("COMMIT PROPOSAL p1"), "PROMOTE PROPOSAL");
+        assert_eq!(determine_statement_type("PROMOTE PROPOSAL p1"), "PROMOTE PROPOSAL");
+        assert_eq!(determine_statement_type("ROLLBACK PROPOSAL p1"), "ROLLBACK PROPOSAL");
+        assert_eq!(determine_statement_type("ABORT PROPOSAL p1"), "ROLLBACK PROPOSAL");
     }
 
     #[test]

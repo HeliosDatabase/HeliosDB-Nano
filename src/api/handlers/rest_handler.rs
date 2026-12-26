@@ -205,9 +205,16 @@ pub async fn rest_select(
 pub async fn rest_insert(
     State(state): State<AppState>,
     Path(table): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
     Json(body): Json<serde_json::Value>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     info!(table = %table, "REST INSERT");
+
+    if params.contains_key("as_of") {
+        return Err(ApiError::bad_request(
+            "as_of query parameter is only supported on GET /rest/v1/:table",
+        ));
+    }
 
     let executor = RestExecutor::new(state.db.clone());
 
@@ -507,7 +514,13 @@ mod tests {
 
         let body = serde_json::json!({"id": 1, "label": "test"});
 
-        let result = rest_insert(State(state), Path("items".to_string()), Json(body)).await;
+        let result = rest_insert(
+            State(state),
+            Path("items".to_string()),
+            Query(HashMap::new()),
+            Json(body),
+        )
+        .await;
 
         assert!(result.is_ok());
         let (status, json) = result.unwrap();
@@ -525,7 +538,13 @@ mod tests {
             {"id": 2, "label": "b"},
         ]);
 
-        let result = rest_insert(State(state), Path("items".to_string()), Json(body)).await;
+        let result = rest_insert(
+            State(state),
+            Path("items".to_string()),
+            Query(HashMap::new()),
+            Json(body),
+        )
+        .await;
 
         assert!(result.is_ok());
         let (_, json) = result.unwrap();
@@ -599,7 +618,13 @@ mod tests {
 
         let body = serde_json::json!("not an object");
 
-        let result = rest_insert(State(state), Path("t".to_string()), Json(body)).await;
+        let result = rest_insert(
+            State(state),
+            Path("t".to_string()),
+            Query(HashMap::new()),
+            Json(body),
+        )
+        .await;
 
         assert!(result.is_err());
     }

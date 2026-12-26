@@ -536,7 +536,7 @@ async fn graphql_d4_int_bounds_and_multi_row_insert_atomicity() {
         json!({ "query": "mutation { insert_items_one(object: { id: 2, small: 65537, big: 1, qty: 1 }) { id } }" }),
         json!({
             "query": "mutation($b: Int) { insert_items_one(object: { id: 2, small: 1, big: $b, qty: 1 }) { id } }",
-            "variables": { "b": 9223372036854775808u64 }
+            "variables": { "b": 9_223_372_036_854_775_808_u64 }
         }),
         json!({
             "query": "mutation($q: Int) { insert_items_one(object: { id: 2, small: 1, big: 1, qty: $q }) { id } }",

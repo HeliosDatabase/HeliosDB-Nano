@@ -327,6 +327,9 @@ pub async fn delete_store(
 }
 
 fn map_vector_err(op: &str, e: crate::Error) -> ApiError {
+    if crate::privileges::gate::is_permission_error(&e) || matches!(e, crate::Error::Raised { .. }) {
+        return ApiError::from(e);
+    }
     let msg = e.to_string();
     let lower = msg.to_ascii_lowercase();
     if lower.contains("not found") {
@@ -339,8 +342,10 @@ fn map_vector_err(op: &str, e: crate::Error) -> ApiError {
         || lower.contains("invalid")
     {
         ApiError::bad_request(msg)
-    } else {
+    } else if matches!(e, crate::Error::VectorIndex(_)) {
         ApiError::internal(format!("{op}: {msg}"))
+    } else {
+        ApiError::from(e)
     }
 }
 
@@ -481,7 +486,7 @@ pub async fn text_search(
             req.filter.as_ref(),
             req.namespace.as_deref(),
         )
-        .map_err(ApiError::from)?;
+        .map_err(|e| map_vector_err("Text search failed", e))?;
 
     let search_results: Vec<SearchResult> = raw_results
         .into_iter()
@@ -515,7 +520,7 @@ pub async fn store_texts(
     let stored_ids = state
         .db
         .store_texts_with_options(&store_name, req.ids, req.texts, req.metadatas, req.namespace)
-        .map_err(ApiError::from)?;
+        .map_err(|e| map_vector_err("Failed to store texts", e))?;
     let count = stored_ids.len();
 
     Ok((
@@ -543,15 +548,22 @@ pub async fn hybrid_search(
         Some(text) => {
             let raw_results = state
                 .db
-                .hybrid_search(&store_name, text, req.top_k)
-                .map_err(ApiError::from)?;
+                .hybrid_search_with_options(
+                    &store_name,
+                    text,
+                    req.vector,
+                    req.top_k,
+                    req.filter.as_ref(),
+                    req.namespace.as_deref(),
+                )
+                .map_err(|e| map_vector_err("Hybrid search failed", e))?;
             raw_results
                 .into_iter()
-                .map(|(id, score)| SearchResult {
-                    id,
-                    score,
+                .map(|r| SearchResult {
+                    id: r.id,
+                    score: r.score,
                     values: None,
-                    metadata: None,
+                    metadata: r.metadata,
                 })
                 .collect()
         }
@@ -566,7 +578,7 @@ pub async fn hybrid_search(
                     req.filter.as_ref(),
                     req.namespace.as_deref(),
                 )
-                .map_err(ApiError::from)?;
+                .map_err(|e| map_vector_err("Hybrid search failed", e))?;
             raw.into_iter()
                 .map(|r| SearchResult {
                     id: r.id,

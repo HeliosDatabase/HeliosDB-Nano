@@ -1145,3 +1145,109 @@ async fn dynamodb_d2_gsi_and_lsi_multi_page_pagination() {
     }
     assert_eq!(scan_items, vec!["s1", "s2", "s4", "s3", "s5"]);
 }
+
+async fn assert_bad_esk_rejected(
+    app: &axum::Router,
+    op: &str,
+    index_name: Option<&str>,
+    bad_esk: JsonValue,
+) {
+    let mut req = json!({ "TableName": "CursorTbl", "ExclusiveStartKey": bad_esk });
+    if let Some(idx) = index_name {
+        req["IndexName"] = json!(idx);
+    }
+    if op == "Query" {
+        if index_name.is_some() {
+            req["KeyConditionExpression"] = json!("cat = :c");
+            req["ExpressionAttributeValues"] = json!({ ":c": { "S": "books" } });
+        } else {
+            req["KeyConditionExpression"] = json!("pk = :p");
+            req["ExpressionAttributeValues"] = json!({ ":p": { "S": "p1" } });
+        }
+    }
+    let (st, resp) = ddb_call(app, "/", op, &[], req).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{op} {index_name:?} {bad_esk} -> {resp}");
+    assert!(
+        resp["__type"].as_str().is_some_and(|t| t.contains("ValidationException")),
+        "{op} {index_name:?} {bad_esk} -> {resp}"
+    );
+}
+
+#[tokio::test]
+async fn ddb_query_and_scan_reject_invalid_exclusive_start_key() {
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+    let app = test_router_with_main_health(db);
+
+    let (st, _) = ddb_call(
+        &app,
+        "/",
+        "CreateTable",
+        &[],
+        json!({
+            "TableName": "CursorTbl",
+            "KeySchema": [
+                { "AttributeName": "pk", "KeyType": "HASH" },
+                { "AttributeName": "sk", "KeyType": "RANGE" }
+            ],
+            "AttributeDefinitions": [
+                { "AttributeName": "pk", "AttributeType": "S" },
+                { "AttributeName": "sk", "AttributeType": "S" },
+                { "AttributeName": "cat", "AttributeType": "S" },
+                { "AttributeName": "score", "AttributeType": "N" }
+            ],
+            "GlobalSecondaryIndexes": [{
+                "IndexName": "cat-score-idx",
+                "KeySchema": [
+                    { "AttributeName": "cat", "KeyType": "HASH" },
+                    { "AttributeName": "score", "KeyType": "RANGE" }
+                ],
+                "Projection": { "ProjectionType": "ALL" }
+            }],
+            "BillingMode": "PAY_PER_REQUEST"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = ddb_call(
+        &app,
+        "/",
+        "PutItem",
+        &[],
+        json!({
+            "TableName": "CursorTbl",
+            "Item": {
+                "pk": { "S": "p1" },
+                "sk": { "S": "s1" },
+                "cat": { "S": "books" },
+                "score": { "N": "10" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    for bad_esk in [
+        json!({}),
+        json!("not-a-map"),
+        json!({ "unrelated": { "S": "x" } }),
+        json!({ "pk": { "S": "p1" } }),
+        json!({ "pk": { "S": "p1" }, "sk": { "S": "s1" }, "extra": { "S": "z" } }),
+        json!({ "pk": { "N": "123" }, "sk": { "S": "s1" } }),
+    ] {
+        for op in ["Query", "Scan"] {
+            assert_bad_esk_rejected(&app, op, None, bad_esk.clone()).await;
+        }
+    }
+
+    // Partial GSI key (missing base pk/sk) and extra attribute on GSI must also fail with 400 ValidationException.
+    for bad_gsi_esk in [
+        json!({ "cat": { "S": "books" }, "score": { "N": "10" } }),
+        json!({ "cat": { "S": "books" }, "score": { "N": "10" }, "pk": { "S": "p1" }, "sk": { "S": "s1" }, "extra": { "S": "x" } }),
+        json!({ "cat": { "S": "books" }, "score": { "S": "wrong-type" }, "pk": { "S": "p1" }, "sk": { "S": "s1" } }),
+    ] {
+        for op in ["Query", "Scan"] {
+            assert_bad_esk_rejected(&app, op, Some("cat-score-idx"), bad_gsi_esk.clone()).await;
+        }
+    }
+}

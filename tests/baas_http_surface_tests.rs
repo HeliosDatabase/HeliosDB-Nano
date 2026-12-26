@@ -761,7 +761,10 @@ async fn d5_branch_data_insert_enforces_constraints_defaults_and_atomic_batch() 
         .query_with_columns("SELECT id, score FROM d5_children ORDER BY id")
         .unwrap();
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0].values[1], heliosdb_nano::Value::Int4(10));
+    assert_eq!(
+        rows.first().and_then(|r| r.values.get(1)),
+        Some(&heliosdb_nano::Value::Int4(10))
+    );
 
     // CHECK failure -> 409/400 client error.
     let (st, err_chk) = json_request(
@@ -817,6 +820,31 @@ async fn d5_branch_data_insert_enforces_constraints_defaults_and_atomic_batch() 
     );
 }
 
+async fn assert_as_of_rejected(
+    app: &axum::Router,
+    method: &str,
+    path: &str,
+    body: Option<serde_json::Value>,
+) {
+    let builder = Request::builder().method(method).uri(path);
+    let req = match body {
+        Some(json) => builder
+            .header("content-type", "application/json")
+            .body(Body::from(json.to_string()))
+            .unwrap(),
+        None => builder.body(Body::empty()).unwrap(),
+    };
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let st = resp.status();
+    let raw_bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+    let err_text = String::from_utf8_lossy(&raw_bytes);
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "{method} {path} must reject invalid/unsupported as_of with 400, got {err_text}"
+    );
+}
+
 #[tokio::test]
 async fn d5_rest_and_branch_as_of_time_travel_and_validation() {
     let db = Arc::new(EmbeddedDatabase::new_in_memory().expect("db"));
@@ -857,9 +885,9 @@ async fn d5_rest_and_branch_as_of_time_travel_and_validation() {
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{data_hist}");
-    assert_eq!(data_hist["metadata"]["as_of_timestamp"], ts1_ms, "{data_hist}");
-    assert_eq!(data_hist["pagination"]["total"], 1, "{data_hist}");
-    assert_eq!(data_hist["rows"][0]["val"], "v1", "{data_hist}");
+    assert_eq!(data_hist.pointer("/metadata/as_of_timestamp"), Some(&serde_json::json!(ts1_ms)), "{data_hist}");
+    assert_eq!(data_hist.pointer("/pagination/total"), Some(&serde_json::json!(1)), "{data_hist}");
+    assert_eq!(data_hist.pointer("/rows/0/val"), Some(&serde_json::json!("v1")), "{data_hist}");
 
     // /v1/branches/:name/query as_of sees historical v1 state.
     let (st, q_hist) = json_request(
@@ -873,12 +901,13 @@ async fn d5_rest_and_branch_as_of_time_travel_and_validation() {
     )
     .await;
     assert_eq!(st, StatusCode::OK, "{q_hist}");
-    assert_eq!(q_hist["row_count"], 1, "{q_hist}");
-    assert_eq!(q_hist["rows"][0]["val"], "v1", "{q_hist}");
+    assert_eq!(q_hist.get("row_count"), Some(&serde_json::json!(1)), "{q_hist}");
+    assert_eq!(q_hist.pointer("/rows/0/val"), Some(&serde_json::json!("v1")), "{q_hist}");
 
     // Invalid as_of shapes and non-GET /rest/v1 mutations with as_of must fail with 400 (never silently ignored).
     for (method, path, body) in [
         ("GET", "/rest/v1/d5_tt?as_of=not-a-timestamp", None),
+        ("POST", "/rest/v1/d5_tt?as_of=now", Some(serde_json::json!({"id": 99, "val": "x"}))),
         ("PATCH", "/rest/v1/d5_tt?id=eq.1&as_of=now", Some(serde_json::json!({"val": "x"}))),
         ("DELETE", "/rest/v1/d5_tt?id=eq.1&as_of=now", None),
         ("GET", "/v1/main/tables/d5_tt/data?as_of=bad-ts", None),
@@ -899,22 +928,9 @@ async fn d5_rest_and_branch_as_of_time_travel_and_validation() {
             })),
         ),
     ] {
-        let builder = Request::builder().method(method).uri(path);
-        let req = match body {
-            Some(json) => builder
-                .header("content-type", "application/json")
-                .body(Body::from(json.to_string()))
-                .unwrap(),
-            None => builder.body(Body::empty()).unwrap(),
-        };
-        let resp = app.clone().oneshot(req).await.unwrap();
-        let st = resp.status();
-        let raw_bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
-        let err_text = String::from_utf8_lossy(&raw_bytes);
-        assert_eq!(
-            st,
-            StatusCode::BAD_REQUEST,
-            "{method} {path} must reject invalid/unsupported as_of with 400, got {err_text}"
-        );
+        assert_as_of_rejected(&app, method, path, body).await;
     }
+
+    let (rows_final, _) = db.query_with_columns("SELECT id FROM d5_tt ORDER BY id").unwrap();
+    assert_eq!(rows_final.len(), 2, "rejected POST ?as_of=now must not insert row 99");
 }
