@@ -3530,13 +3530,10 @@ impl Drop for LogicalPlan {
             }
         }
 
-        fn drain_as_of(as_of: &mut Option<AsOfClause>, expr_stack: &mut Vec<LogicalExpr>) {
-            let mut stack = Vec::new();
-            if let Some(a) = as_of.take() {
-                stack.push(a);
-            }
-            while let Some(clause) = stack.pop() {
-                match clause {
+        fn drain_as_of_val(clause: AsOfClause, expr_stack: &mut Vec<LogicalExpr>) {
+            let mut stack = vec![clause];
+            while let Some(c) = stack.pop() {
+                match c {
                     AsOfClause::TimestampExpr(e) => expr_stack.push(*e),
                     AsOfClause::VersionsBetween { start, end } => {
                         stack.push(*end);
@@ -3548,6 +3545,12 @@ impl Drop for LogicalPlan {
                     | AsOfClause::Scn(_)
                     | AsOfClause::Commit(_) => {}
                 }
+            }
+        }
+
+        fn drain_as_of(as_of: &mut Option<AsOfClause>, expr_stack: &mut Vec<LogicalExpr>) {
+            if let Some(a) = as_of.take() {
+                drain_as_of_val(a, expr_stack);
             }
         }
 
@@ -3809,7 +3812,6 @@ impl Drop for LogicalPlan {
                 | LogicalPlan::AlterTableAddForeignKey { .. }
                 | LogicalPlan::AlterTableAlterConstraintEnforcement { .. }
                 | LogicalPlan::AlterTableDropConstraint { .. }
-                | LogicalPlan::CreateBranch { .. }
                 | LogicalPlan::DropBranch { .. }
                 | LogicalPlan::AlterBranch { .. }
                 | LogicalPlan::ResetBranch { .. }
@@ -3849,6 +3851,9 @@ impl Drop for LogicalPlan {
                 | LogicalPlan::MergeInto { .. }
                 | LogicalPlan::Do { .. }
                 | LogicalPlan::TruncateTables { .. } => {}
+                LogicalPlan::CreateBranch { as_of, .. } => {
+                    drain_as_of_val(std::mem::replace(as_of, AsOfClause::Now), expr_stack);
+                }
                 #[cfg(feature = "ha-tier1")]
                 LogicalPlan::Switchover { .. }
                 | LogicalPlan::SwitchoverCheck { .. }

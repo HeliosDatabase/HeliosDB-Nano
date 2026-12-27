@@ -12314,11 +12314,11 @@ mod tests {
     fn rename_target_reads_the_source_schema_from_the_parsed_name() {
         let parser = Parser::new();
         let plan = |sql: &str| Planner::new().statement_to_plan(parser.parse_one(sql).expect("parse"));
-        let renamed = |sql: &str| match plan(sql).unwrap_or_else(|e| panic!("`{sql}` failed to plan: {e}")) {
+        let renamed = |sql: &str| match &plan(sql).unwrap_or_else(|e| panic!("`{sql}` failed to plan: {e}")) {
             LogicalPlan::AlterTableRename {
                 table_name,
                 new_table_name,
-            } => (table_name, new_table_name),
+            } => (table_name.clone(), new_table_name.clone()),
             other => panic!("expected AlterTableRename for `{sql}`, got {other:?}"),
         };
 
@@ -12422,17 +12422,17 @@ mod tests {
         let plan = |sql: &str| Planner::new().statement_to_plan(parser.parse_one(sql).expect("parse"));
 
         // TRUNCATE — the target resolves through `resolve_table_ref`.
-        match plan("TRUNCATE TABLE public.pk").expect("truncate plan") {
+        match &plan("TRUNCATE TABLE public.pk").expect("truncate plan") {
             LogicalPlan::Truncate { table_name } => assert_eq!(table_name, "pk"),
             other => panic!("expected Truncate, got {other:?}"),
         }
-        match plan("TRUNCATE TABLE myschema.pk").expect("truncate plan") {
+        match &plan("TRUNCATE TABLE myschema.pk").expect("truncate plan") {
             LogicalPlan::Truncate { table_name } => assert_eq!(table_name, "myschema.pk"),
             other => panic!("expected Truncate, got {other:?}"),
         }
 
         // CREATE TRIGGER — the ON <table> target resolves through the choke point.
-        match plan("CREATE TRIGGER t AFTER INSERT ON public.orders FOR EACH ROW EXECUTE FUNCTION f()")
+        match &plan("CREATE TRIGGER t AFTER INSERT ON public.orders FOR EACH ROW EXECUTE FUNCTION f()")
             .expect("trigger plan")
         {
             LogicalPlan::CreateTrigger { table_name, .. } => assert_eq!(table_name, "orders"),
@@ -12440,7 +12440,7 @@ mod tests {
         }
 
         // DROP TRIGGER — the ON <table> target resolves through the choke point.
-        match plan("DROP TRIGGER t ON public.orders").expect("drop trigger plan") {
+        match &plan("DROP TRIGGER t ON public.orders").expect("drop trigger plan") {
             LogicalPlan::DropTrigger { table_name, .. } => {
                 assert_eq!(table_name.as_deref(), Some("orders"));
             }
@@ -12449,7 +12449,7 @@ mod tests {
 
         // CREATE VIEW — a non-table object: its NAME collapses on BOTH create and
         // reference (views stay flat), so a qualified create name collapses.
-        match plan("CREATE VIEW alter2.v1 AS SELECT 1").expect("view plan") {
+        match &plan("CREATE VIEW alter2.v1 AS SELECT 1").expect("view plan") {
             LogicalPlan::CreateView { name, .. } => assert_eq!(name, "v1"),
             other => panic!("expected CreateView, got {other:?}"),
         }
@@ -12464,28 +12464,28 @@ mod tests {
         let parser = Parser::new();
         let plan = |sql: &str| Planner::new().statement_to_plan(parser.parse_one(sql).expect("parse"));
 
-        match plan("DROP ROLE analyst").expect("drop role plan") {
+        match &plan("DROP ROLE analyst").expect("drop role plan") {
             LogicalPlan::DropRole { name, if_exists } => {
                 assert_eq!(name, "analyst");
-                assert!(!if_exists, "no IF EXISTS was written");
+                assert!(!*if_exists, "no IF EXISTS was written");
             }
             other => panic!("DROP ROLE must plan as DropRole, got {other:?}"),
         }
 
-        match plan("DROP ROLE IF EXISTS analyst").expect("drop role if exists plan") {
+        match &plan("DROP ROLE IF EXISTS analyst").expect("drop role if exists plan") {
             LogicalPlan::DropRole { name, if_exists } => {
                 assert_eq!(name, "analyst");
-                assert!(if_exists, "IF EXISTS must survive planning");
+                assert!(*if_exists, "IF EXISTS must survive planning");
             }
             other => panic!("DROP ROLE IF EXISTS must plan as DropRole, got {other:?}"),
         }
 
         // The comma list composes through DropMulti — every element must be a
         // role drop, not a table drop.
-        match plan("DROP ROLE analyst, auditor").expect("drop role multi plan") {
+        match &plan("DROP ROLE analyst, auditor").expect("drop role multi plan") {
             LogicalPlan::DropMulti { drops } => {
                 assert_eq!(drops.len(), 2);
-                for drop in &drops {
+                for drop in drops {
                     assert!(
                         matches!(drop, LogicalPlan::DropRole { .. }),
                         "every DROP ROLE element must be DropRole, got {drop:?}"
@@ -12498,7 +12498,7 @@ mod tests {
         // The `_ => DropTable` fallback has been REMOVED (the match is now
         // exhaustive over `ObjectType`); an explicit `DROP TABLE` must of
         // course still plan as a table drop.
-        match plan("DROP TABLE analyst").expect("drop table plan") {
+        match &plan("DROP TABLE analyst").expect("drop table plan") {
             LogicalPlan::DropTable { name, .. } => assert_eq!(name, "analyst"),
             other => panic!("expected DropTable, got {other:?}"),
         }
@@ -12516,26 +12516,26 @@ mod tests {
         let parser = Parser::new();
         let plan = |sql: &str| Planner::new().statement_to_plan(parser.parse_one(sql).expect("parse"));
 
-        match plan("DROP INDEX users").expect("DROP INDEX must plan") {
+        match &plan("DROP INDEX users").expect("DROP INDEX must plan") {
             LogicalPlan::DropIndex { name, if_exists } => {
                 assert_eq!(name, "users");
-                assert!(!if_exists);
+                assert!(!*if_exists);
             }
             other => panic!("DROP INDEX must plan as DropIndex, got {other:?}"),
         }
 
-        match plan("DROP INDEX IF EXISTS users").expect("DROP INDEX IF EXISTS must plan") {
+        match &plan("DROP INDEX IF EXISTS users").expect("DROP INDEX IF EXISTS must plan") {
             LogicalPlan::DropIndex { name, if_exists } => {
                 assert_eq!(name, "users");
-                assert!(if_exists, "IF EXISTS must reach the executor as if_exists = true");
+                assert!(*if_exists, "IF EXISTS must reach the executor as if_exists = true");
             }
             other => panic!("DROP INDEX IF EXISTS must plan as DropIndex, got {other:?}"),
         }
 
-        match plan("DROP INDEX users, orders").expect("comma list must plan") {
+        match &plan("DROP INDEX users, orders").expect("comma list must plan") {
             LogicalPlan::DropMulti { drops } => {
                 assert_eq!(drops.len(), 2);
-                for drop in &drops {
+                for drop in drops {
                     assert!(
                         matches!(drop, LogicalPlan::DropIndex { .. }),
                         "every DROP INDEX element must be DropIndex, got {drop:?}"
@@ -12607,14 +12607,14 @@ mod tests {
             events,
             for_each,
             ..
-        }) = plan
+        }) = &plan
         {
             assert_eq!(name, "audit_insert");
             assert_eq!(table_name, "users");
-            assert_eq!(timing, TriggerTiming::After);
+            assert_eq!(*timing, TriggerTiming::After);
             assert_eq!(events.len(), 1);
-            assert_eq!(events[0], TriggerEvent::Insert);
-            assert_eq!(for_each, TriggerFor::Row);
+            assert_eq!(events.first(), Some(&TriggerEvent::Insert));
+            assert_eq!(*for_each, TriggerFor::Row);
         } else {
             panic!("Expected CreateTrigger plan");
         }
@@ -12641,14 +12641,14 @@ mod tests {
             timing,
             events,
             ..
-        }) = plan
+        }) = &plan
         {
             assert_eq!(name, "update_timestamp");
             assert_eq!(table_name, "products");
-            assert_eq!(timing, TriggerTiming::Before);
+            assert_eq!(*timing, TriggerTiming::Before);
             assert_eq!(events.len(), 1);
-            match &events[0] {
-                TriggerEvent::Update(None) => {}
+            match events.first() {
+                Some(TriggerEvent::Update(None)) => {}
                 _ => panic!("Expected UPDATE event without column list"),
             }
         } else {
@@ -12671,11 +12671,11 @@ mod tests {
             plan.err()
         );
 
-        if let Ok(LogicalPlan::CreateTrigger { name, events, .. }) = plan {
+        if let Ok(LogicalPlan::CreateTrigger { name, events, .. }) = &plan {
             assert_eq!(name, "track_price_change");
             assert_eq!(events.len(), 1);
-            match &events[0] {
-                TriggerEvent::Update(Some(cols)) => {
+            match events.first() {
+                Some(TriggerEvent::Update(Some(cols))) => {
                     assert_eq!(cols.len(), 2);
                     assert!(cols.contains(&"price".to_string()));
                     assert!(cols.contains(&"discount".to_string()));
@@ -12702,9 +12702,9 @@ mod tests {
             plan.err()
         );
 
-        if let Ok(LogicalPlan::CreateTrigger { timing, events, .. }) = plan {
-            assert_eq!(timing, TriggerTiming::InsteadOf);
-            assert_eq!(events[0], TriggerEvent::Delete);
+        if let Ok(LogicalPlan::CreateTrigger { timing, events, .. }) = &plan {
+            assert_eq!(*timing, TriggerTiming::InsteadOf);
+            assert_eq!(events.first(), Some(&TriggerEvent::Delete));
         } else {
             panic!("Expected CreateTrigger plan");
         }
@@ -12725,8 +12725,8 @@ mod tests {
             plan.err()
         );
 
-        if let Ok(LogicalPlan::CreateTrigger { for_each, .. }) = plan {
-            assert_eq!(for_each, TriggerFor::Statement);
+        if let Ok(LogicalPlan::CreateTrigger { for_each, .. }) = &plan {
+            assert_eq!(*for_each, TriggerFor::Statement);
         } else {
             panic!("Expected CreateTrigger plan");
         }
@@ -12749,10 +12749,10 @@ mod tests {
 
         if let Ok(LogicalPlan::CreateTrigger {
             name, if_not_exists, ..
-        }) = plan
+        }) = &plan
         {
             assert_eq!(name, "replace_audit");
-            assert!(if_not_exists); // OR REPLACE treated as if_not_exists
+            assert!(*if_not_exists); // OR REPLACE treated as if_not_exists
         } else {
             panic!("Expected CreateTrigger plan");
         }
@@ -12773,7 +12773,7 @@ mod tests {
             plan.err()
         );
 
-        if let Ok(LogicalPlan::CreateTrigger { events, .. }) = plan {
+        if let Ok(LogicalPlan::CreateTrigger { events, .. }) = &plan {
             assert_eq!(events.len(), 3);
             assert!(events.contains(&TriggerEvent::Insert));
             assert!(events.iter().any(|e| matches!(e, TriggerEvent::Update(None))));
@@ -12798,11 +12798,11 @@ mod tests {
             name,
             table_name,
             if_exists,
-        }) = plan
+        }) = &plan
         {
             assert_eq!(name, "audit_insert");
-            assert_eq!(table_name, Some("users".to_string()));
-            assert!(!if_exists);
+            assert_eq!(table_name.as_deref(), Some("users"));
+            assert!(!*if_exists);
         } else {
             panic!("Expected DropTrigger plan");
         }
@@ -12827,11 +12827,11 @@ mod tests {
             name,
             table_name,
             if_exists,
-        }) = plan
+        }) = &plan
         {
             assert_eq!(name, "old_trigger");
-            assert_eq!(table_name, Some("products".to_string()));
-            assert!(if_exists);
+            assert_eq!(table_name.as_deref(), Some("products"));
+            assert!(*if_exists);
         } else {
             panic!("Expected DropTrigger plan");
         }
@@ -12852,7 +12852,7 @@ mod tests {
             plan.err()
         );
 
-        if let Ok(LogicalPlan::DropTrigger { name, .. }) = plan {
+        if let Ok(LogicalPlan::DropTrigger { name, .. }) = &plan {
             assert_eq!(name, "legacy_trigger");
         } else {
             panic!("Expected DropTrigger plan");

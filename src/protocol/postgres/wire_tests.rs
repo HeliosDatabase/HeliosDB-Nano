@@ -15444,16 +15444,54 @@ fn extended_query_deep_set_ops_and_54001_on_2mib_stack() {
                 assert!(sqlstates(&out_ns).is_empty(), "sqlstates={:?}", sqlstates(&out_ns));
                 assert_eq!(data_rows(&out_ns).len(), 1);
 
-                // 6. 4098-way EXCEPT rejects cleanly with SQLSTATE 54001 & keeps session healthy
+                // 6. Deep subquery inside COALESCE in FROM subquery via Extended Query
+                let coalesce_sub_sql = format!(
+                    "SELECT * FROM (SELECT COALESCE(({sql_3000_except}), 0) AS v) AS sub"
+                );
+                let out_coal = extended_run(&mut handler, &mut client, &coalesce_sub_sql, &[]).await;
+                assert!(sqlstates(&out_coal).is_empty(), "sqlstates={:?}", sqlstates(&out_coal));
+                assert_eq!(data_rows(&out_coal).len(), 1);
+                assert_eq!(data_rows(&out_coal)[0][0].as_deref(), Some(b"0".as_slice()));
+
+                // 7. 4098-way EXCEPT (top-level, window OVER, ON CONFLICT DO UPDATE) rejects with 54001
                 let sql_4098_except = (0..4098_i32)
                     .map(|i| format!("SELECT {i} AS v"))
                     .collect::<Vec<_>>()
                     .join(" EXCEPT ");
                 let err = handler
-                    .handle_parse_extended("too_deep".into(), sql_4098_except, vec![])
+                    .handle_parse_extended("too_deep".into(), sql_4098_except.clone(), vec![])
                     .await
                     .expect_err("4098-way EXCEPT must return 54001");
                 assert_eq!(super::handler::sqlstate_for_error(&err), "54001", "got {err}");
+
+                let win_sql = format!("SELECT count(*) OVER (PARTITION BY ({sql_4098_except}))");
+                let win_err = handler
+                    .handle_parse_extended("too_deep_win".into(), win_sql, vec![])
+                    .await
+                    .expect_err("4098-way window PARTITION BY must return 54001");
+                assert_eq!(super::handler::sqlstate_for_error(&win_err), "54001", "got {win_err}");
+
+                let _ = extended_run(
+                    &mut handler,
+                    &mut client,
+                    "CREATE TABLE pg_conf_t (id INT PRIMARY KEY, v INT)",
+                    &[],
+                )
+                .await;
+                let upsert_sql = format!(
+                    "INSERT INTO pg_conf_t VALUES (1, 10) ON CONFLICT (id) \
+                     DO UPDATE SET v = ({sql_4098_except})"
+                );
+                let upsert_err = handler
+                    .handle_parse_extended("too_deep_upsert".into(), upsert_sql, vec![])
+                    .await
+                    .expect_err("4098-way ON CONFLICT DO UPDATE must return 54001");
+                assert_eq!(
+                    super::handler::sqlstate_for_error(&upsert_err),
+                    "54001",
+                    "got {upsert_err}"
+                );
+
                 let ok_after = extended_run(&mut handler, &mut client, "SELECT 42 AS v", &[]).await;
                 assert!(sqlstates(&ok_after).is_empty());
                 assert_eq!(data_rows(&ok_after)[0][0].as_deref(), Some(b"42".as_slice()));

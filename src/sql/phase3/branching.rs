@@ -502,7 +502,7 @@ mod tests {
         )
         .unwrap();
 
-        match plan {
+        match &plan {
             LogicalPlan::CreateBranch {
                 branch_name,
                 parent,
@@ -510,8 +510,8 @@ mod tests {
                 ..
             } => {
                 assert_eq!(branch_name, "test");
-                assert_eq!(parent, None);
-                assert_eq!(as_of, AsOfClause::Now);
+                assert_eq!(*parent, None);
+                assert_eq!(*as_of, AsOfClause::Now);
             }
             _ => panic!("Expected CreateBranch plan"),
         }
@@ -521,10 +521,10 @@ mod tests {
     fn test_parse_drop_branch() {
         let plan = BranchingParser::parse_drop_branch("test".to_string(), true).unwrap();
 
-        match plan {
+        match &plan {
             LogicalPlan::DropBranch { branch_name, if_exists } => {
                 assert_eq!(branch_name, "test");
-                assert_eq!(if_exists, true);
+                assert_eq!(*if_exists, true);
             }
             _ => panic!("Expected DropBranch plan"),
         }
@@ -539,7 +539,7 @@ mod tests {
         )
         .unwrap();
 
-        match plan {
+        match &plan {
             LogicalPlan::MergeBranch {
                 source,
                 target,

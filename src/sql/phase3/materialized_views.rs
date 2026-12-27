@@ -162,15 +162,15 @@ mod tests {
     fn test_parse_refresh_mv() {
         let plan = MaterializedViewParser::parse_refresh_mv("user_stats".to_string(), true, false).unwrap();
 
-        match plan {
+        match &plan {
             LogicalPlan::RefreshMaterializedView {
                 name,
                 concurrent,
                 incremental,
             } => {
                 assert_eq!(name, "user_stats");
-                assert_eq!(concurrent, true);
-                assert_eq!(incremental, false);
+                assert_eq!(*concurrent, true);
+                assert_eq!(*incremental, false);
             }
             _ => panic!("Expected RefreshMaterializedView plan"),
         }
@@ -180,10 +180,10 @@ mod tests {
     fn test_parse_drop_mv() {
         let plan = MaterializedViewParser::parse_drop_mv("user_stats".to_string(), true).unwrap();
 
-        match plan {
+        match &plan {
             LogicalPlan::DropMaterializedView { name, if_exists } => {
                 assert_eq!(name, "user_stats");
-                assert_eq!(if_exists, true);
+                assert_eq!(*if_exists, true);
             }
             _ => panic!("Expected DropMaterializedView plan"),
         }

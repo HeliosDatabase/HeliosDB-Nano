@@ -1782,7 +1782,7 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        match plan {
+        match &plan {
             LogicalPlan::CreateFunction {
                 name,
                 or_replace,
@@ -1792,11 +1792,11 @@ mod tests {
                 ..
             } => {
                 assert_eq!(name, "get_items");
-                assert!(or_replace);
+                assert!(*or_replace);
                 assert_eq!(params.len(), 1);
                 assert!(params[0].default.is_some());
                 assert_eq!(language, "plpgsql");
-                let (_, meta) = unpack_body(&body);
+                let (_, meta) = unpack_body(body);
                 assert!(meta.security_definer);
                 assert_eq!(meta.search_path, Some(vec!["app".to_string(), "public".to_string()]));
                 assert!(matches!(meta.return_shape, RoutineReturnShape::Table(cols) if cols.len() == 2));
@@ -1814,12 +1814,12 @@ mod tests {
         )
         .unwrap()
         .unwrap();
-        match plan {
+        match &plan {
             LogicalPlan::CreateProcedure { name, params, body, .. } => {
                 assert_eq!(name, "bump");
                 assert_eq!(params.len(), 2);
                 assert_eq!(params[1].mode, ParamMode::Out);
-                let (_, meta) = unpack_body(&body);
+                let (_, meta) = unpack_body(body);
                 let my = meta.mysql.unwrap();
                 assert_eq!(my.definer, "admin@localhost");
                 assert!(my.deterministic);

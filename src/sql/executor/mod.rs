@@ -9543,6 +9543,60 @@ mod union_stack_and_equivalence_tests {
                 let cloned = safe_3000.clone();
                 drop(safe_3000);
                 drop(cloned);
+
+                // 7. Deep subquery inside Expr::Function (COALESCE) in FROM subquery
+                let coalesce_sql = format!(
+                    "SELECT * FROM (SELECT COALESCE(({sql_3000_except}), 0) AS v) AS sub"
+                );
+                let stmt_coalesce = crate::sql::Parser::new()
+                    .parse_one(&coalesce_sql)
+                    .unwrap();
+                let safe_coalesce = SafeStatement::new(stmt_coalesce);
+                validate_set_op_depth(&safe_coalesce, MAX_UNBALANCED_SET_OP_DEPTH).unwrap();
+                let cloned_coalesce = safe_coalesce.clone();
+                drop(safe_coalesce);
+                drop(cloned_coalesce);
+
+                // 8. Window OVER (PARTITION BY (4098-way EXCEPT)) -> 54001 + iterative drop
+                let win_sql = format!(
+                    "SELECT count(*) OVER (PARTITION BY ({sql_4098_except}))"
+                );
+                let stmt_win = crate::sql::Parser::new().parse_one(&win_sql).unwrap();
+                let safe_win = SafeStatement::new(stmt_win);
+                let err_win = validate_set_op_depth(&safe_win, MAX_UNBALANCED_SET_OP_DEPTH)
+                    .unwrap_err();
+                assert_eq!(err_win.raised_sqlstate(), Some("54001"), "got {err_win}");
+                drop(safe_win);
+
+                // 9. INSERT ... ON CONFLICT DO UPDATE SET ... = (4098-way EXCEPT) -> 54001
+                let upsert_sql = format!(
+                    "INSERT INTO t VALUES (1, 2) ON CONFLICT (id) \
+                     DO UPDATE SET v = ({sql_4098_except})"
+                );
+                let stmt_upsert = crate::sql::Parser::new().parse_one(&upsert_sql).unwrap();
+                let safe_upsert = SafeStatement::new(stmt_upsert);
+                let err_upsert =
+                    validate_set_op_depth(&safe_upsert, MAX_UNBALANCED_SET_OP_DEPTH)
+                        .unwrap_err();
+                assert_eq!(
+                    err_upsert.raised_sqlstate(),
+                    Some("54001"),
+                    "got {err_upsert}"
+                );
+                drop(safe_upsert);
+
+                // 10. PREPARE ... AS CREATE VIEW ... AS <3000-way EXCEPT> format & clone
+                let prep_view_sql = format!("PREPARE p AS CREATE VIEW v AS {sql_3000_except}");
+                let stmt_pv = crate::sql::Parser::new()
+                    .parse_one(&prep_view_sql)
+                    .unwrap();
+                let safe_pv = SafeStatement::new(stmt_pv);
+                validate_set_op_depth(&safe_pv, MAX_UNBALANCED_SET_OP_DEPTH).unwrap();
+                let cloned_pv = safe_pv.clone();
+                let rendered = crate::sql::ast_safety::format_statement_iterative(&cloned_pv);
+                assert!(rendered.starts_with("PREPARE p AS CREATE VIEW v AS "));
+                drop(safe_pv);
+                drop(cloned_pv);
             })
             .unwrap();
         handle.join().unwrap();
@@ -9562,7 +9616,10 @@ mod union_stack_and_equivalence_tests {
                     .join(" EXCEPT ");
                 let (rows, _) = db.query_with_columns(&sql_4096).unwrap();
                 assert_eq!(rows.len(), 1);
-                assert_eq!(rows[0].values, vec![Value::Int4(0)]);
+                assert_eq!(
+                    rows.first().map(|t| t.values.as_slice()),
+                    Some([Value::Int4(0)].as_slice())
+                );
 
                 // 2. 4098-way UNION ALL succeeds (contiguous flattening)
                 let sql_4098_union = (0..4098_i32)
@@ -9571,8 +9628,14 @@ mod union_stack_and_equivalence_tests {
                     .join(" UNION ALL ");
                 let (rows, _) = db.query_with_columns(&sql_4098_union).unwrap();
                 assert_eq!(rows.len(), 4098);
-                assert_eq!(rows[0].values, vec![Value::Int4(0)]);
-                assert_eq!(rows[4097].values, vec![Value::Int4(4097)]);
+                assert_eq!(
+                    rows.first().map(|t| t.values.as_slice()),
+                    Some([Value::Int4(0)].as_slice())
+                );
+                assert_eq!(
+                    rows.get(4097).map(|t| t.values.as_slice()),
+                    Some([Value::Int4(4097)].as_slice())
+                );
 
                 // 3. 3000-way EXCEPT in FROM subquery and EXPLAIN
                 let sql_3000 = (0..3000_i32)
@@ -9582,7 +9645,10 @@ mod union_stack_and_equivalence_tests {
                 let sub_sql = format!("SELECT * FROM ({sql_3000}) AS sub");
                 let (sub_rows, _) = db.query_with_columns(&sub_sql).unwrap();
                 assert_eq!(sub_rows.len(), 1);
-                assert_eq!(sub_rows[0].values, vec![Value::Int4(0)]);
+                assert_eq!(
+                    sub_rows.first().map(|t| t.values.as_slice()),
+                    Some([Value::Int4(0)].as_slice())
+                );
 
                 let explain_sql = format!("EXPLAIN {sql_3000}");
                 let (explain_rows, _) = db.query_with_columns(&explain_sql).unwrap();
@@ -9595,6 +9661,48 @@ mod union_stack_and_equivalence_tests {
                     .join(" EXCEPT ");
                 let err = db.query_with_columns(&sql_4098_except).unwrap_err();
                 assert_eq!(err.raised_sqlstate(), Some("54001"), "got {err}");
+
+                // 5. Deep subquery inside COALESCE / IS NULL in FROM subquery
+                let coalesce_sub_sql = format!(
+                    "SELECT * FROM (SELECT COALESCE(({sql_3000}), 0) AS v) AS sub"
+                );
+                let (c_rows, _) = db.query_with_columns(&coalesce_sub_sql).unwrap();
+                assert_eq!(c_rows.len(), 1);
+                assert_eq!(
+                    c_rows.first().map(|t| t.values.as_slice()),
+                    Some([Value::Int4(0)].as_slice())
+                );
+
+                let is_null_sub_sql = format!(
+                    "SELECT * FROM (SELECT ({sql_3000}) IS NULL AS is_null) AS sub"
+                );
+                let (n_rows, _) = db.query_with_columns(&is_null_sub_sql).unwrap();
+                assert_eq!(n_rows.len(), 1);
+                assert_eq!(
+                    n_rows.first().map(|t| t.values.as_slice()),
+                    Some([Value::Bool(false)].as_slice())
+                );
+
+                // 6. Window OVER (PARTITION BY (4098-way EXCEPT)) -> 54001
+                let win_sql = format!(
+                    "SELECT count(*) OVER (PARTITION BY ({sql_4098_except}))"
+                );
+                let win_err = db.query_with_columns(&win_sql).unwrap_err();
+                assert_eq!(win_err.raised_sqlstate(), Some("54001"), "got {win_err}");
+
+                // 7. INSERT ... ON CONFLICT DO UPDATE SET ... = (4098-way EXCEPT) -> 54001
+                db.execute("CREATE TABLE ins_conf_t (id INT PRIMARY KEY, v INT)")
+                    .unwrap();
+                let upsert_sql = format!(
+                    "INSERT INTO ins_conf_t VALUES (1, 10) ON CONFLICT (id) \
+                     DO UPDATE SET v = ({sql_4098_except})"
+                );
+                let upsert_err = db.execute(&upsert_sql).unwrap_err();
+                assert_eq!(
+                    upsert_err.raised_sqlstate(),
+                    Some("54001"),
+                    "got {upsert_err}"
+                );
             })
             .unwrap();
         handle.join().unwrap();
