@@ -323,13 +323,14 @@ pub fn expand_table_scan_rule_or_inherits(
     }
 
     let parent_schema = Arc::new(catalog.get_table_schema(table_name)?);
-    let mut combined = LogicalPlan::Scan {
+    let mut union_branches = Vec::with_capacity(descendants.len() + 1);
+    union_branches.push(LogicalPlan::Scan {
         table_name: table_name.to_string(),
         alias: None,
         schema: Arc::clone(&parent_schema),
         projection: None,
         as_of: as_of.clone(),
-    };
+    });
 
     for child_name in descendants {
         let child_schema = Arc::new(catalog.get_table_schema(&child_name)?);
@@ -366,20 +367,16 @@ pub fn expand_table_scan_rule_or_inherits(
             }
             aliases.push(pcol.name.clone());
         }
-        let child_proj = LogicalPlan::Project {
+        union_branches.push(LogicalPlan::Project {
             input: Box::new(child_scan),
             exprs,
             aliases,
             distinct: false,
             distinct_on: None,
             source_alias: None,
-        };
-        combined = LogicalPlan::Union {
-            left: Box::new(combined),
-            right: Box::new(child_proj),
-            all: true,
-        };
+        });
     }
+    let combined = LogicalPlan::balanced_union(union_branches, true);
 
     let stamped = Planner::stamp_derived_plan(combined, alias_name, &[])?;
     Ok(Some(stamped))

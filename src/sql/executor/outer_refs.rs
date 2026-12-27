@@ -263,7 +263,6 @@ fn expr_names_outer(expr: &LogicalExpr, names: Names, level: Option<&Level<'_>>,
 /// Does `plan`, a query with the levels `around` it, name a column of the outer
 /// row? [`bind_plan`] replaces exactly the names found here.
 fn plan_names_outer(plan: &LogicalPlan, around: Option<&Level<'_>>, outer: Outer<'_>) -> bool {
-    let below = |input: &LogicalPlan| plan_names_outer(input, around, outer);
     let above = |input: &LogicalPlan, exprs: &mut dyn Iterator<Item = (&LogicalExpr, Names)>| {
         let level = Level::above(input, around);
         for (expr, names) in exprs {
@@ -273,59 +272,102 @@ fn plan_names_outer(plan: &LogicalPlan, around: Option<&Level<'_>>, outer: Outer
         }
         false
     };
-    match plan {
-        LogicalPlan::FilteredScan {
-            predicate: Some(predicate),
-            ..
-        } => above(plan, &mut std::iter::once((predicate, Names::All))),
-        LogicalPlan::Filter { input, predicate } => {
-            above(input, &mut std::iter::once((predicate, Names::All))) || below(input)
+    let mut stack = vec![plan];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            LogicalPlan::FilteredScan {
+                predicate: Some(predicate),
+                ..
+            } => {
+                if above(cur, &mut std::iter::once((predicate, Names::All))) {
+                    return true;
+                }
+            }
+            LogicalPlan::Filter { input, predicate } => {
+                if above(input, &mut std::iter::once((predicate, Names::All))) {
+                    return true;
+                }
+                stack.push(input);
+            }
+            LogicalPlan::Project {
+                input,
+                exprs,
+                distinct_on,
+                ..
+            } => {
+                let distinct_on = distinct_on.iter().flatten().map(|e| (e, Names::Qualified));
+                if above(input, &mut exprs.iter().map(|e| (e, Names::All)).chain(distinct_on)) {
+                    return true;
+                }
+                stack.push(input);
+            }
+            LogicalPlan::Aggregate {
+                input,
+                group_by,
+                aggr_exprs,
+                having,
+            } => {
+                let grouping = group_by.iter().chain(having).map(|e| (e, Names::Qualified));
+                if above(input, &mut aggr_exprs.iter().map(|e| (e, Names::All)).chain(grouping)) {
+                    return true;
+                }
+                stack.push(input);
+            }
+            LogicalPlan::Sort { input, exprs, .. } => {
+                if above(input, &mut exprs.iter().map(|e| (e, Names::Qualified))) {
+                    return true;
+                }
+                stack.push(input);
+            }
+            LogicalPlan::Limit { input, .. } | LogicalPlan::LockRows { input, .. } => {
+                stack.push(input);
+            }
+            LogicalPlan::Join {
+                left,
+                right,
+                on,
+                lateral,
+                ..
+            } => {
+                let both = Level::between(left, right, around);
+                if on
+                    .as_ref()
+                    .is_some_and(|on| expr_names_outer(on, Names::All, Some(&both), outer))
+                {
+                    return true;
+                }
+                if *lateral {
+                    let left_row = Level::above(left, around);
+                    if plan_names_outer(right, Some(&left_row), outer) {
+                        return true;
+                    }
+                    stack.push(left);
+                } else {
+                    stack.push(right);
+                    stack.push(left);
+                }
+            }
+            LogicalPlan::Union { left, right, .. }
+            | LogicalPlan::Intersect { left, right, .. }
+            | LogicalPlan::Except { left, right, .. } => {
+                stack.push(right);
+                stack.push(left);
+            }
+            LogicalPlan::With { ctes, query, .. } => {
+                stack.push(query);
+                for (_, cte, _) in ctes {
+                    stack.push(cte);
+                }
+            }
+            LogicalPlan::TableFunction { args, .. } => {
+                if args.iter().any(|arg| expr_names_outer(arg, Names::All, around, outer)) {
+                    return true;
+                }
+            }
+            _ => {}
         }
-        LogicalPlan::Project {
-            input,
-            exprs,
-            distinct_on,
-            ..
-        } => {
-            let distinct_on = distinct_on.iter().flatten().map(|e| (e, Names::Qualified));
-            above(input, &mut exprs.iter().map(|e| (e, Names::All)).chain(distinct_on)) || below(input)
-        }
-        LogicalPlan::Aggregate {
-            input,
-            group_by,
-            aggr_exprs,
-            having,
-        } => {
-            let grouping = group_by.iter().chain(having).map(|e| (e, Names::Qualified));
-            above(input, &mut aggr_exprs.iter().map(|e| (e, Names::All)).chain(grouping)) || below(input)
-        }
-        LogicalPlan::Sort { input, exprs, .. } => {
-            above(input, &mut exprs.iter().map(|e| (e, Names::Qualified))) || below(input)
-        }
-        LogicalPlan::Limit { input, .. } | LogicalPlan::LockRows { input, .. } => below(input),
-        LogicalPlan::Join {
-            left,
-            right,
-            on,
-            lateral,
-            ..
-        } => {
-            let both = Level::between(left, right, around);
-            let left_row = Level::above(left, around);
-            on.as_ref()
-                .is_some_and(|on| expr_names_outer(on, Names::All, Some(&both), outer))
-                || below(left)
-                || plan_names_outer(right, if *lateral { Some(&left_row) } else { around }, outer)
-        }
-        LogicalPlan::Union { left, right, .. }
-        | LogicalPlan::Intersect { left, right, .. }
-        | LogicalPlan::Except { left, right, .. } => below(left) || below(right),
-        LogicalPlan::With { ctes, query, .. } => ctes.iter().any(|(_, cte, _)| below(cte)) || below(query),
-        LogicalPlan::TableFunction { args, .. } => {
-            args.iter().any(|arg| expr_names_outer(arg, Names::All, around, outer))
-        }
-        _ => false,
     }
+    false
 }
 
 struct OuterRow<'a> {
@@ -354,95 +396,101 @@ fn bind_expr(expr: &mut LogicalExpr, names: Names, level: Option<&Level<'_>>, ou
 
 /// Replace the names [`plan_names_outer`] finds in `plan` by the row's values.
 fn bind_plan(plan: &mut LogicalPlan, around: Option<&Level<'_>>, outer: &OuterRow<'_>) {
-    match plan {
-        LogicalPlan::FilteredScan { predicate, .. } => {
-            if let Some(mut bound) = predicate.take() {
-                bind_expr(&mut bound, Names::All, Some(&Level::above(plan, around)), outer);
-                if let LogicalPlan::FilteredScan { predicate, .. } = plan {
-                    *predicate = Some(bound);
+    let mut stack = vec![plan];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            LogicalPlan::FilteredScan { predicate, .. } => {
+                if let Some(mut bound) = predicate.take() {
+                    bind_expr(&mut bound, Names::All, Some(&Level::above(cur, around)), outer);
+                    if let LogicalPlan::FilteredScan { predicate, .. } = cur {
+                        *predicate = Some(bound);
+                    }
                 }
             }
-        }
-        LogicalPlan::Filter { input, predicate } => {
-            bind_expr(predicate, Names::All, Some(&Level::above(input, around)), outer);
-            bind_plan(input, around, outer);
-        }
-        LogicalPlan::Project {
-            input,
-            exprs,
-            distinct_on,
-            ..
-        } => {
-            let level = Level::above(input, around);
-            for expr in exprs {
-                bind_expr(expr, Names::All, Some(&level), outer);
+            LogicalPlan::Filter { input, predicate } => {
+                bind_expr(predicate, Names::All, Some(&Level::above(input, around)), outer);
+                stack.push(input);
             }
-            for expr in distinct_on.iter_mut().flatten() {
-                bind_expr(expr, Names::Qualified, Some(&level), outer);
+            LogicalPlan::Project {
+                input,
+                exprs,
+                distinct_on,
+                ..
+            } => {
+                let level = Level::above(input, around);
+                for expr in exprs {
+                    bind_expr(expr, Names::All, Some(&level), outer);
+                }
+                for expr in distinct_on.iter_mut().flatten() {
+                    bind_expr(expr, Names::Qualified, Some(&level), outer);
+                }
+                drop(level);
+                stack.push(input);
             }
-            drop(level);
-            bind_plan(input, around, outer);
+            LogicalPlan::Aggregate {
+                input,
+                group_by,
+                aggr_exprs,
+                having,
+            } => {
+                let level = Level::above(input, around);
+                for expr in aggr_exprs {
+                    bind_expr(expr, Names::All, Some(&level), outer);
+                }
+                for expr in group_by.iter_mut().chain(having) {
+                    bind_expr(expr, Names::Qualified, Some(&level), outer);
+                }
+                drop(level);
+                stack.push(input);
+            }
+            LogicalPlan::Sort { input, exprs, .. } => {
+                let level = Level::above(input, around);
+                for expr in exprs {
+                    bind_expr(expr, Names::Qualified, Some(&level), outer);
+                }
+                drop(level);
+                stack.push(input);
+            }
+            LogicalPlan::Limit { input, .. } | LogicalPlan::LockRows { input, .. } => {
+                stack.push(input);
+            }
+            LogicalPlan::Join {
+                left,
+                right,
+                on,
+                lateral,
+                ..
+            } => {
+                if let Some(on) = on {
+                    bind_expr(on, Names::All, Some(&Level::between(left, right, around)), outer);
+                }
+                if *lateral {
+                    bind_plan(right, Some(&Level::above(left, around)), outer);
+                    stack.push(left);
+                } else {
+                    stack.push(right);
+                    stack.push(left);
+                }
+            }
+            LogicalPlan::Union { left, right, .. }
+            | LogicalPlan::Intersect { left, right, .. }
+            | LogicalPlan::Except { left, right, .. } => {
+                stack.push(right);
+                stack.push(left);
+            }
+            LogicalPlan::With { ctes, query, .. } => {
+                stack.push(query);
+                for (_, cte, _) in ctes {
+                    stack.push(cte);
+                }
+            }
+            LogicalPlan::TableFunction { args, .. } => {
+                for arg in args {
+                    bind_expr(arg, Names::All, around, outer);
+                }
+            }
+            _ => {}
         }
-        LogicalPlan::Aggregate {
-            input,
-            group_by,
-            aggr_exprs,
-            having,
-        } => {
-            let level = Level::above(input, around);
-            for expr in aggr_exprs {
-                bind_expr(expr, Names::All, Some(&level), outer);
-            }
-            for expr in group_by.iter_mut().chain(having) {
-                bind_expr(expr, Names::Qualified, Some(&level), outer);
-            }
-            drop(level);
-            bind_plan(input, around, outer);
-        }
-        LogicalPlan::Sort { input, exprs, .. } => {
-            let level = Level::above(input, around);
-            for expr in exprs {
-                bind_expr(expr, Names::Qualified, Some(&level), outer);
-            }
-            drop(level);
-            bind_plan(input, around, outer);
-        }
-        LogicalPlan::Limit { input, .. } | LogicalPlan::LockRows { input, .. } => bind_plan(input, around, outer),
-        LogicalPlan::Join {
-            left,
-            right,
-            on,
-            lateral,
-            ..
-        } => {
-            if let Some(on) = on {
-                bind_expr(on, Names::All, Some(&Level::between(left, right, around)), outer);
-            }
-            if *lateral {
-                bind_plan(right, Some(&Level::above(left, around)), outer);
-            } else {
-                bind_plan(right, around, outer);
-            }
-            bind_plan(left, around, outer);
-        }
-        LogicalPlan::Union { left, right, .. }
-        | LogicalPlan::Intersect { left, right, .. }
-        | LogicalPlan::Except { left, right, .. } => {
-            bind_plan(left, around, outer);
-            bind_plan(right, around, outer);
-        }
-        LogicalPlan::With { ctes, query, .. } => {
-            for (_, cte, _) in ctes {
-                bind_plan(cte, around, outer);
-            }
-            bind_plan(query, around, outer);
-        }
-        LogicalPlan::TableFunction { args, .. } => {
-            for arg in args {
-                bind_expr(arg, Names::All, around, outer);
-            }
-        }
-        _ => {}
     }
 }
 

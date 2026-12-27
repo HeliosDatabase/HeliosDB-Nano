@@ -4190,112 +4190,153 @@ impl<'a> Executor<'a> {
     /// True if `plan` scans or references `cte_name` anywhere (including nested
     /// joins, set operations, CTEs, or subquery expressions). Conservatively returns
     /// `true` on unrecognized plan/expr variants so recursive anchor splitting stays sound.
-    fn expr_references_cte_name(expr: &crate::sql::LogicalExpr, cte_name: &str) -> bool {
-        use crate::sql::LogicalExpr as E;
-        match expr {
-            E::Exists { subquery, .. } | E::ScalarSubquery { subquery } | E::InSubquery { subquery, .. } => {
-                Self::plan_references_cte_name(subquery, cte_name)
-            }
-            E::BinaryExpr { left, right, .. } => {
-                Self::expr_references_cte_name(left, cte_name) || Self::expr_references_cte_name(right, cte_name)
-            }
-            E::UnaryExpr { expr, .. } | E::IsNull { expr, .. } | E::Cast { expr, .. } | E::InSet { expr, .. } => {
-                Self::expr_references_cte_name(expr, cte_name)
-            }
-            E::Between { expr, low, high, .. } => {
-                Self::expr_references_cte_name(expr, cte_name)
-                    || Self::expr_references_cte_name(low, cte_name)
-                    || Self::expr_references_cte_name(high, cte_name)
-            }
-            E::InList { expr, list, .. } => {
-                Self::expr_references_cte_name(expr, cte_name)
-                    || list.iter().any(|e| Self::expr_references_cte_name(e, cte_name))
-            }
-            E::ScalarFunction { args, .. } | E::AggregateFunction { args, .. } => {
-                args.iter().any(|e| Self::expr_references_cte_name(e, cte_name))
-            }
-            E::Case {
-                expr,
-                when_then,
-                else_result,
-            } => {
-                expr.as_ref()
-                    .is_some_and(|e| Self::expr_references_cte_name(e, cte_name))
-                    || when_then.iter().any(|(w, t)| {
-                        Self::expr_references_cte_name(w, cte_name) || Self::expr_references_cte_name(t, cte_name)
-                    })
-                    || else_result
-                        .as_ref()
-                        .is_some_and(|e| Self::expr_references_cte_name(e, cte_name))
-            }
-            E::Column { .. } | E::BoundColumn { .. } | E::Literal(_) | E::Parameter { .. } | E::Wildcard => false,
-            _ => true,
-        }
-    }
-
     fn plan_references_cte_name(plan: &LogicalPlan, cte_name: &str) -> bool {
-        match plan {
-            LogicalPlan::Scan { table_name, .. } => table_name == cte_name,
-            LogicalPlan::FilteredScan {
-                table_name, predicate, ..
-            } => {
-                table_name == cte_name
-                    || predicate
-                        .as_ref()
-                        .is_some_and(|p| Self::expr_references_cte_name(p, cte_name))
-            }
-            LogicalPlan::DualScan | LogicalPlan::SystemView { .. } => false,
-            LogicalPlan::Filter { input, predicate } => {
-                Self::plan_references_cte_name(input, cte_name) || Self::expr_references_cte_name(predicate, cte_name)
-            }
-            LogicalPlan::Project {
-                input,
-                exprs,
-                distinct_on,
-                ..
-            } => {
-                Self::plan_references_cte_name(input, cte_name)
-                    || exprs.iter().any(|e| Self::expr_references_cte_name(e, cte_name))
-                    || distinct_on
-                        .as_ref()
-                        .is_some_and(|es| es.iter().any(|e| Self::expr_references_cte_name(e, cte_name)))
-            }
-            LogicalPlan::Aggregate {
-                input,
-                group_by,
-                aggr_exprs,
-                having,
-            } => {
-                Self::plan_references_cte_name(input, cte_name)
-                    || group_by.iter().any(|e| Self::expr_references_cte_name(e, cte_name))
-                    || aggr_exprs.iter().any(|e| Self::expr_references_cte_name(e, cte_name))
-                    || having
-                        .as_ref()
-                        .is_some_and(|e| Self::expr_references_cte_name(e, cte_name))
-            }
-            LogicalPlan::Sort { input, exprs, .. } => {
-                Self::plan_references_cte_name(input, cte_name)
-                    || exprs.iter().any(|e| Self::expr_references_cte_name(e, cte_name))
-            }
-            LogicalPlan::Limit { input, .. } | LogicalPlan::LockRows { input, .. } => {
-                Self::plan_references_cte_name(input, cte_name)
-            }
-            LogicalPlan::Join { left, right, on, .. } => {
-                Self::plan_references_cte_name(left, cte_name)
-                    || Self::plan_references_cte_name(right, cte_name)
-                    || on.as_ref().is_some_and(|e| Self::expr_references_cte_name(e, cte_name))
-            }
-            LogicalPlan::Union { left, right, .. }
-            | LogicalPlan::Intersect { left, right, .. }
-            | LogicalPlan::Except { left, right, .. } => {
-                Self::plan_references_cte_name(left, cte_name) || Self::plan_references_cte_name(right, cte_name)
-            }
-            LogicalPlan::With { ctes, query, .. } => {
-                Self::plan_references_cte_name(query, cte_name)
-                    || ctes.iter().any(|(_, p, _)| Self::plan_references_cte_name(p, cte_name))
-            }
-            _ => true,
+        use crate::sql::LogicalExpr as E;
+
+        enum Item<'a> {
+            Plan(&'a LogicalPlan),
+            Expr(&'a E),
         }
+
+        let mut stack = vec![Item::Plan(plan)];
+        while let Some(item) = stack.pop() {
+            match item {
+                Item::Plan(cur) => match cur {
+                    LogicalPlan::Scan { table_name, .. } => {
+                        if table_name == cte_name {
+                            return true;
+                        }
+                    }
+                    LogicalPlan::FilteredScan {
+                        table_name, predicate, ..
+                    } => {
+                        if table_name == cte_name {
+                            return true;
+                        }
+                        if let Some(p) = predicate {
+                            stack.push(Item::Expr(p));
+                        }
+                    }
+                    LogicalPlan::DualScan | LogicalPlan::SystemView { .. } => {}
+                    LogicalPlan::Filter { input, predicate } => {
+                        stack.push(Item::Plan(input));
+                        stack.push(Item::Expr(predicate));
+                    }
+                    LogicalPlan::Project {
+                        input,
+                        exprs,
+                        distinct_on,
+                        ..
+                    } => {
+                        stack.push(Item::Plan(input));
+                        for e in exprs {
+                            stack.push(Item::Expr(e));
+                        }
+                        if let Some(es) = distinct_on {
+                            for e in es {
+                                stack.push(Item::Expr(e));
+                            }
+                        }
+                    }
+                    LogicalPlan::Aggregate {
+                        input,
+                        group_by,
+                        aggr_exprs,
+                        having,
+                    } => {
+                        stack.push(Item::Plan(input));
+                        for e in group_by.iter().chain(aggr_exprs.iter()) {
+                            stack.push(Item::Expr(e));
+                        }
+                        if let Some(e) = having {
+                            stack.push(Item::Expr(e));
+                        }
+                    }
+                    LogicalPlan::Sort { input, exprs, .. } => {
+                        stack.push(Item::Plan(input));
+                        for e in exprs {
+                            stack.push(Item::Expr(e));
+                        }
+                    }
+                    LogicalPlan::Limit { input, .. } | LogicalPlan::LockRows { input, .. } => {
+                        stack.push(Item::Plan(input));
+                    }
+                    LogicalPlan::Join { left, right, on, .. } => {
+                        stack.push(Item::Plan(right));
+                        stack.push(Item::Plan(left));
+                        if let Some(e) = on {
+                            stack.push(Item::Expr(e));
+                        }
+                    }
+                    LogicalPlan::Union { left, right, .. }
+                    | LogicalPlan::Intersect { left, right, .. }
+                    | LogicalPlan::Except { left, right, .. } => {
+                        stack.push(Item::Plan(right));
+                        stack.push(Item::Plan(left));
+                    }
+                    LogicalPlan::With { ctes, query, .. } => {
+                        stack.push(Item::Plan(query));
+                        for (_, p, _) in ctes {
+                            stack.push(Item::Plan(p));
+                        }
+                    }
+                    _ => return true,
+                },
+                Item::Expr(expr) => match expr {
+                    E::Exists { subquery, .. } | E::ScalarSubquery { subquery } | E::InSubquery { subquery, .. } => {
+                        stack.push(Item::Plan(subquery));
+                        if let E::InSubquery { expr, .. } = expr {
+                            stack.push(Item::Expr(expr));
+                        }
+                    }
+                    E::BinaryExpr { left, right, .. } => {
+                        stack.push(Item::Expr(right));
+                        stack.push(Item::Expr(left));
+                    }
+                    E::UnaryExpr { expr, .. }
+                    | E::IsNull { expr, .. }
+                    | E::Cast { expr, .. }
+                    | E::InSet { expr, .. } => {
+                        stack.push(Item::Expr(expr));
+                    }
+                    E::Between { expr, low, high, .. } => {
+                        stack.push(Item::Expr(high));
+                        stack.push(Item::Expr(low));
+                        stack.push(Item::Expr(expr));
+                    }
+                    E::InList { expr, list, .. } => {
+                        stack.push(Item::Expr(expr));
+                        for e in list {
+                            stack.push(Item::Expr(e));
+                        }
+                    }
+                    E::ScalarFunction { args, .. } | E::AggregateFunction { args, .. } => {
+                        for e in args {
+                            stack.push(Item::Expr(e));
+                        }
+                    }
+                    E::Case {
+                        expr,
+                        when_then,
+                        else_result,
+                    } => {
+                        if let Some(e) = expr {
+                            stack.push(Item::Expr(e));
+                        }
+                        for (w, t) in when_then {
+                            stack.push(Item::Expr(w));
+                            stack.push(Item::Expr(t));
+                        }
+                        if let Some(e) = else_result {
+                            stack.push(Item::Expr(e));
+                        }
+                    }
+                    E::Column { .. } | E::BoundColumn { .. } | E::Literal(_) | E::Parameter { .. } | E::Wildcard => {}
+                    _ => return true,
+                },
+            }
+        }
+        false
     }
 
     /// True if `expr` contains a correlated subquery (vs the predicate's `outer` schema).
@@ -6399,9 +6440,9 @@ impl<'a> Executor<'a> {
                 on,
                 lateral,
             } => join::handle_join(self, left, right, join_type, on, *lateral),
-            LogicalPlan::Union { all, .. } => self.handle_union_plan(plan, *all),
-            LogicalPlan::Intersect { left, right, all } => self.handle_set_op_plan(left, right, *all, true),
-            LogicalPlan::Except { left, right, all } => self.handle_set_op_plan(left, right, *all, false),
+            LogicalPlan::Union { .. } | LogicalPlan::Intersect { .. } | LogicalPlan::Except { .. } => {
+                self.handle_set_op_tree(plan, true)
+            }
             LogicalPlan::CreateIndex { .. } => ddl::handle_create_index(self, plan),
             LogicalPlan::CreateSequence { .. }
             | LogicalPlan::AlterSequence(_)
@@ -7211,47 +7252,90 @@ impl<'a> Executor<'a> {
     }
 
     #[inline(never)]
-    fn handle_union_plan(&mut self, plan: &LogicalPlan, all: bool) -> Result<Box<dyn PhysicalOperator>> {
-        let branches = Self::collect_union_branches(plan, !all);
-        if let Some(storage) = self.storage {
-            if branches.iter().any(|b| crate::sql::partition_plan::is_marked_leaf(b)) {
-                if let Some(pruned) = crate::sql::partition_plan::prune_plan(plan, Some(storage), &self.parameters) {
-                    return match pruned.as_ref() {
-                        LogicalPlan::Union { all: pruned_all, .. } => {
-                            let pruned_branches = Self::collect_union_branches(&pruned, !*pruned_all);
-                            let mut ops = Vec::with_capacity(pruned_branches.len());
-                            for branch in pruned_branches {
-                                ops.push(self.plan_to_operator(branch)?);
+    fn handle_set_op_tree(&mut self, root: &LogicalPlan, allow_prune: bool) -> Result<Box<dyn PhysicalOperator>> {
+        enum SetOpTask<'a> {
+            Visit(&'a LogicalPlan),
+            BuildUnion { count: usize, all: bool },
+            BuildIntersect { all: bool },
+            BuildExcept { all: bool },
+        }
+
+        let mut work = vec![SetOpTask::Visit(root)];
+        let mut out: Vec<Box<dyn PhysicalOperator>> = Vec::new();
+
+        while let Some(task) = work.pop() {
+            match task {
+                SetOpTask::Visit(node) => match node {
+                    LogicalPlan::Union { all, .. } => {
+                        let branches = Self::collect_union_branches(node, !*all);
+                        if allow_prune {
+                            if let Some(storage) = self.storage {
+                                if branches.iter().any(|b| crate::sql::partition_plan::is_marked_leaf(b)) {
+                                    if let Some(pruned) =
+                                        crate::sql::partition_plan::prune_plan(node, Some(storage), &self.parameters)
+                                    {
+                                        let op = match pruned.as_ref() {
+                                            LogicalPlan::Union { .. }
+                                            | LogicalPlan::Intersect { .. }
+                                            | LogicalPlan::Except { .. } => self.handle_set_op_tree(&pruned, false)?,
+                                            other => self.plan_to_operator(other)?,
+                                        };
+                                        out.push(op);
+                                        continue;
+                                    }
+                                }
                             }
-                            Ok(Box::new(UnionOperator::from_operators(ops, *pruned_all)?))
                         }
-                        other => self.plan_to_operator(other),
-                    };
+                        work.push(SetOpTask::BuildUnion {
+                            count: branches.len(),
+                            all: *all,
+                        });
+                        for branch in branches.into_iter().rev() {
+                            work.push(SetOpTask::Visit(branch));
+                        }
+                    }
+                    LogicalPlan::Intersect { left, right, all } => {
+                        work.push(SetOpTask::BuildIntersect { all: *all });
+                        work.push(SetOpTask::Visit(right));
+                        work.push(SetOpTask::Visit(left));
+                    }
+                    LogicalPlan::Except { left, right, all } => {
+                        work.push(SetOpTask::BuildExcept { all: *all });
+                        work.push(SetOpTask::Visit(right));
+                        work.push(SetOpTask::Visit(left));
+                    }
+                    other => {
+                        out.push(self.plan_to_operator(other)?);
+                    }
+                },
+                SetOpTask::BuildUnion { count, all } => {
+                    let start = out.len().saturating_sub(count);
+                    let ops: Vec<Box<dyn PhysicalOperator>> = out.drain(start..).collect();
+                    out.push(Box::new(UnionOperator::from_operators(ops, all)?));
+                }
+                SetOpTask::BuildIntersect { all } => {
+                    let right_op = out
+                        .pop()
+                        .ok_or_else(|| Error::query_execution("missing right intersect operator"))?;
+                    let left_op = out
+                        .pop()
+                        .ok_or_else(|| Error::query_execution("missing left intersect operator"))?;
+                    out.push(Box::new(IntersectOperator::new(left_op, right_op, all)?));
+                }
+                SetOpTask::BuildExcept { all } => {
+                    let right_op = out
+                        .pop()
+                        .ok_or_else(|| Error::query_execution("missing right except operator"))?;
+                    let left_op = out
+                        .pop()
+                        .ok_or_else(|| Error::query_execution("missing left except operator"))?;
+                    out.push(Box::new(ExceptOperator::new(left_op, right_op, all)?));
                 }
             }
         }
-        let mut ops = Vec::with_capacity(branches.len());
-        for branch in branches {
-            ops.push(self.plan_to_operator(branch)?);
-        }
-        Ok(Box::new(UnionOperator::from_operators(ops, all)?))
-    }
 
-    #[inline(never)]
-    fn handle_set_op_plan(
-        &mut self,
-        left: &LogicalPlan,
-        right: &LogicalPlan,
-        all: bool,
-        is_intersect: bool,
-    ) -> Result<Box<dyn PhysicalOperator>> {
-        let left_op = self.plan_to_operator(left)?;
-        let right_op = self.plan_to_operator(right)?;
-        if is_intersect {
-            Ok(Box::new(IntersectOperator::new(left_op, right_op, all)?))
-        } else {
-            Ok(Box::new(ExceptOperator::new(left_op, right_op, all)?))
-        }
+        out.pop()
+            .ok_or_else(|| Error::query_execution("empty set-operation operator stack"))
     }
 
     #[inline(never)]
@@ -8504,108 +8588,107 @@ fn insert_relation_spellings(name: &str, relations: &mut std::collections::HashS
 /// See [`scalar_subquery_is_correlated`].
 fn collect_plan_relations(plan: &crate::sql::LogicalPlan, relations: &mut std::collections::HashSet<String>) {
     use crate::sql::LogicalPlan;
-    match plan {
-        // An aliased scan is visible by its alias only: its real name names an
-        // outer relation when one exists (the planner rewrites a lenient
-        // real-name reference to the alias when none does).
-        LogicalPlan::Scan { table_name, alias, .. } => match alias {
-            Some(alias) => insert_relation_spellings(alias, relations),
-            None => insert_relation_spellings(table_name, relations),
-        },
-        LogicalPlan::FilteredScan {
-            table_name,
-            alias,
-            predicate,
-            ..
-        } => {
-            match alias {
+    let mut stack = vec![plan];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            // An aliased scan is visible by its alias only: its real name names an
+            // outer relation when one exists (the planner rewrites a lenient
+            // real-name reference to the alias when none does).
+            LogicalPlan::Scan { table_name, alias, .. } => match alias {
                 Some(alias) => insert_relation_spellings(alias, relations),
                 None => insert_relation_spellings(table_name, relations),
+            },
+            LogicalPlan::FilteredScan {
+                table_name,
+                alias,
+                predicate,
+                ..
+            } => {
+                match alias {
+                    Some(alias) => insert_relation_spellings(alias, relations),
+                    None => insert_relation_spellings(table_name, relations),
+                }
+                if let Some(predicate) = predicate {
+                    collect_expr_relations(predicate, relations);
+                }
             }
-            // Symmetric with `collect_plan_qualifiers`, which reads this
-            // predicate: a subquery pushed into a scan brings its own scope.
-            if let Some(predicate) = predicate {
+            LogicalPlan::TableFunction {
+                function_name,
+                alias,
+                args,
+                ..
+            } => {
+                relations.insert(function_name.to_ascii_lowercase());
+                if let Some(alias) = alias {
+                    relations.insert(alias.to_ascii_lowercase());
+                }
+                for arg in args {
+                    collect_expr_relations(arg, relations);
+                }
+            }
+            LogicalPlan::Project {
+                input,
+                exprs,
+                source_alias,
+                ..
+            } => {
+                if let Some(source_alias) = source_alias {
+                    relations.insert(source_alias.to_ascii_lowercase());
+                }
+                for expr in exprs {
+                    collect_expr_relations(expr, relations);
+                }
+                stack.push(input);
+            }
+            LogicalPlan::Filter { input, predicate } => {
                 collect_expr_relations(predicate, relations);
+                stack.push(input);
             }
-        }
-        LogicalPlan::TableFunction {
-            function_name,
-            alias,
-            args,
-            ..
-        } => {
-            relations.insert(function_name.to_ascii_lowercase());
-            if let Some(alias) = alias {
-                relations.insert(alias.to_ascii_lowercase());
+            LogicalPlan::Aggregate {
+                input,
+                group_by,
+                aggr_exprs,
+                having,
+            } => {
+                for expr in group_by.iter().chain(aggr_exprs.iter()) {
+                    collect_expr_relations(expr, relations);
+                }
+                if let Some(having) = having {
+                    collect_expr_relations(having, relations);
+                }
+                stack.push(input);
             }
-            for arg in args {
-                collect_expr_relations(arg, relations);
+            LogicalPlan::Sort { input, exprs, .. } => {
+                for expr in exprs {
+                    collect_expr_relations(expr, relations);
+                }
+                stack.push(input);
             }
-        }
-        LogicalPlan::Project {
-            input,
-            exprs,
-            source_alias,
-            ..
-        } => {
-            if let Some(source_alias) = source_alias {
-                relations.insert(source_alias.to_ascii_lowercase());
+            LogicalPlan::Limit { input, .. } | LogicalPlan::LockRows { input, .. } => {
+                stack.push(input);
             }
-            for expr in exprs {
-                collect_expr_relations(expr, relations);
+            LogicalPlan::Join { left, right, on, .. } => {
+                if let Some(on) = on {
+                    collect_expr_relations(on, relations);
+                }
+                stack.push(right);
+                stack.push(left);
             }
-            collect_plan_relations(input, relations);
-        }
-        LogicalPlan::Filter { input, predicate } => {
-            collect_expr_relations(predicate, relations);
-            collect_plan_relations(input, relations);
-        }
-        LogicalPlan::Aggregate {
-            input,
-            group_by,
-            aggr_exprs,
-            having,
-        } => {
-            for expr in group_by.iter().chain(aggr_exprs.iter()) {
-                collect_expr_relations(expr, relations);
+            LogicalPlan::Union { left, right, .. }
+            | LogicalPlan::Intersect { left, right, .. }
+            | LogicalPlan::Except { left, right, .. } => {
+                stack.push(right);
+                stack.push(left);
             }
-            if let Some(having) = having {
-                collect_expr_relations(having, relations);
+            LogicalPlan::With { ctes, query, .. } => {
+                stack.push(query);
+                for (name, cte, _) in ctes {
+                    relations.insert(name.to_ascii_lowercase());
+                    stack.push(cte);
+                }
             }
-            collect_plan_relations(input, relations);
+            _ => {}
         }
-        LogicalPlan::Sort { input, exprs, .. } => {
-            for expr in exprs {
-                collect_expr_relations(expr, relations);
-            }
-            collect_plan_relations(input, relations);
-        }
-        LogicalPlan::Limit { input, .. } | LogicalPlan::LockRows { input, .. } => {
-            collect_plan_relations(input, relations)
-        }
-        LogicalPlan::Join { left, right, on, .. } => {
-            if let Some(on) = on {
-                collect_expr_relations(on, relations);
-            }
-            collect_plan_relations(left, relations);
-            collect_plan_relations(right, relations);
-        }
-        LogicalPlan::Union { left, right, .. }
-        | LogicalPlan::Intersect { left, right, .. }
-        | LogicalPlan::Except { left, right, .. } => {
-            collect_plan_relations(left, relations);
-            collect_plan_relations(right, relations);
-        }
-        LogicalPlan::With { ctes, query, .. } => {
-            for (name, cte, _) in ctes {
-                relations.insert(name.to_ascii_lowercase());
-                collect_plan_relations(cte, relations);
-            }
-            collect_plan_relations(query, relations);
-        }
-        // No FROM scope of its own; a reference inside it is judged against
-        // the levels that do have one.
-        _ => {}
     }
 }
 
@@ -8619,79 +8702,82 @@ fn collect_expr_relations(expr: &crate::sql::LogicalExpr, relations: &mut std::c
 /// level. See [`scalar_subquery_is_correlated`].
 fn collect_plan_qualifiers(plan: &crate::sql::LogicalPlan, qualifiers: &mut Vec<String>) {
     use crate::sql::LogicalPlan;
-    match plan {
-        LogicalPlan::FilteredScan {
-            predicate: Some(predicate),
-            ..
-        } => collect_expr_qualifiers(predicate, qualifiers),
-        LogicalPlan::Filter { input, predicate } => {
-            collect_expr_qualifiers(predicate, qualifiers);
-            collect_plan_qualifiers(input, qualifiers);
-        }
-        LogicalPlan::Project {
-            input,
-            exprs,
-            distinct_on,
-            ..
-        } => {
-            for expr in exprs {
-                collect_expr_qualifiers(expr, qualifiers);
+    let mut stack = vec![plan];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            LogicalPlan::FilteredScan {
+                predicate: Some(predicate),
+                ..
+            } => collect_expr_qualifiers(predicate, qualifiers),
+            LogicalPlan::Filter { input, predicate } => {
+                collect_expr_qualifiers(predicate, qualifiers);
+                stack.push(input);
             }
-            if let Some(distinct_on) = distinct_on {
-                for expr in distinct_on {
+            LogicalPlan::Project {
+                input,
+                exprs,
+                distinct_on,
+                ..
+            } => {
+                for expr in exprs {
                     collect_expr_qualifiers(expr, qualifiers);
                 }
+                if let Some(distinct_on) = distinct_on {
+                    for expr in distinct_on {
+                        collect_expr_qualifiers(expr, qualifiers);
+                    }
+                }
+                stack.push(input);
             }
-            collect_plan_qualifiers(input, qualifiers);
-        }
-        LogicalPlan::Aggregate {
-            input,
-            group_by,
-            aggr_exprs,
-            having,
-        } => {
-            for expr in group_by.iter().chain(aggr_exprs.iter()) {
-                collect_expr_qualifiers(expr, qualifiers);
+            LogicalPlan::Aggregate {
+                input,
+                group_by,
+                aggr_exprs,
+                having,
+            } => {
+                for expr in group_by.iter().chain(aggr_exprs.iter()) {
+                    collect_expr_qualifiers(expr, qualifiers);
+                }
+                if let Some(having) = having {
+                    collect_expr_qualifiers(having, qualifiers);
+                }
+                stack.push(input);
             }
-            if let Some(having) = having {
-                collect_expr_qualifiers(having, qualifiers);
+            LogicalPlan::Sort { input, exprs, .. } => {
+                for expr in exprs {
+                    collect_expr_qualifiers(expr, qualifiers);
+                }
+                stack.push(input);
             }
-            collect_plan_qualifiers(input, qualifiers);
-        }
-        LogicalPlan::Sort { input, exprs, .. } => {
-            for expr in exprs {
-                collect_expr_qualifiers(expr, qualifiers);
+            LogicalPlan::Limit { input, .. } | LogicalPlan::LockRows { input, .. } => {
+                stack.push(input);
             }
-            collect_plan_qualifiers(input, qualifiers);
-        }
-        LogicalPlan::Limit { input, .. } | LogicalPlan::LockRows { input, .. } => {
-            collect_plan_qualifiers(input, qualifiers)
-        }
-        LogicalPlan::Join { left, right, on, .. } => {
-            if let Some(on) = on {
-                collect_expr_qualifiers(on, qualifiers);
+            LogicalPlan::Join { left, right, on, .. } => {
+                if let Some(on) = on {
+                    collect_expr_qualifiers(on, qualifiers);
+                }
+                stack.push(right);
+                stack.push(left);
             }
-            collect_plan_qualifiers(left, qualifiers);
-            collect_plan_qualifiers(right, qualifiers);
-        }
-        LogicalPlan::Union { left, right, .. }
-        | LogicalPlan::Intersect { left, right, .. }
-        | LogicalPlan::Except { left, right, .. } => {
-            collect_plan_qualifiers(left, qualifiers);
-            collect_plan_qualifiers(right, qualifiers);
-        }
-        LogicalPlan::With { ctes, query, .. } => {
-            for (_, cte, _) in ctes {
-                collect_plan_qualifiers(cte, qualifiers);
+            LogicalPlan::Union { left, right, .. }
+            | LogicalPlan::Intersect { left, right, .. }
+            | LogicalPlan::Except { left, right, .. } => {
+                stack.push(right);
+                stack.push(left);
             }
-            collect_plan_qualifiers(query, qualifiers);
-        }
-        LogicalPlan::TableFunction { args, .. } => {
-            for arg in args {
-                collect_expr_qualifiers(arg, qualifiers);
+            LogicalPlan::With { ctes, query, .. } => {
+                stack.push(query);
+                for (_, cte, _) in ctes {
+                    stack.push(cte);
+                }
             }
+            LogicalPlan::TableFunction { args, .. } => {
+                for arg in args {
+                    collect_expr_qualifiers(arg, qualifiers);
+                }
+            }
+            _ => {}
         }
-        _ => {}
     }
 }
 
@@ -8709,7 +8795,10 @@ fn collect_expr_qualifiers(expr: &crate::sql::LogicalExpr, qualifiers: &mut Vec<
 
 /// Apply `visit` to every directly nested expression of `expr`. The one place
 /// the `LogicalExpr` shape is walked for [`scalar_subquery_is_correlated`].
-pub(crate) fn walk_expr_children(expr: &crate::sql::LogicalExpr, visit: &mut dyn FnMut(&crate::sql::LogicalExpr)) {
+pub(crate) fn walk_expr_children<'a>(
+    expr: &'a crate::sql::LogicalExpr,
+    visit: &mut dyn FnMut(&'a crate::sql::LogicalExpr),
+) {
     use crate::sql::LogicalExpr;
     match expr {
         LogicalExpr::BinaryExpr { left, right, .. } => {
@@ -9171,6 +9260,170 @@ mod union_stack_and_equivalence_tests {
                     vals,
                     vec![Value::Int4(1), Value::Int4(2), Value::Int4(2), Value::Int4(2)]
                 );
+            })
+            .unwrap();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn deep_left_deep_execute_and_optimizer_on_2mib_stack() {
+        use crate::optimizer::cost::StatsCatalog;
+        use crate::optimizer::Optimizer;
+
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                for with_partitioned in [false, true] {
+                    let db = EmbeddedDatabase::new_in_memory().unwrap();
+                    if with_partitioned {
+                        db.execute(
+                            "CREATE TABLE pt_stack (a INT NOT NULL, b INT NOT NULL) PARTITION BY HILBERT (a, b)",
+                        )
+                        .unwrap();
+                        db.execute("INSERT INTO pt_stack VALUES (1, 2)").unwrap();
+                    }
+                    let optimizer = Optimizer::new(StatsCatalog::new());
+
+                    // 2000-deep left-deep UNION ALL
+                    let mut deep_all = project_int_leaf(0);
+                    for i in 1..2000_i32 {
+                        deep_all = LogicalPlan::Union {
+                            left: Box::new(deep_all),
+                            right: Box::new(project_int_leaf(i)),
+                            all: true,
+                        };
+                    }
+                    let opt_all = optimizer.optimize_recursive(deep_all).unwrap();
+                    let mut exec = Executor::with_storage(&db.storage);
+                    let rows = exec.execute(&opt_all).unwrap();
+                    assert_eq!(rows.len(), 2000);
+                    assert_eq!(rows[0].values, vec![Value::Int4(0)]);
+                    assert_eq!(rows[1999].values, vec![Value::Int4(1999)]);
+
+                    // 2000-deep alternating UNION / UNION ALL
+                    let mut deep_alt = project_int_leaf(1);
+                    for i in 1..2000_i32 {
+                        deep_alt = LogicalPlan::Union {
+                            left: Box::new(deep_alt),
+                            right: Box::new(project_int_leaf(i % 2)),
+                            all: i % 2 == 1,
+                        };
+                    }
+                    let opt_alt = optimizer.optimize_recursive(deep_alt).unwrap();
+                    let mut exec = Executor::with_storage(&db.storage);
+                    let alt_rows = exec.execute(&opt_alt).unwrap();
+                    assert_eq!(alt_rows.len(), 3);
+
+                    // 2000-deep left-deep EXCEPT
+                    let mut deep_exc = project_int_leaf(9999);
+                    for i in 1..2000_i32 {
+                        deep_exc = LogicalPlan::Except {
+                            left: Box::new(deep_exc),
+                            right: Box::new(project_int_leaf(i)),
+                            all: false,
+                        };
+                    }
+                    let opt_exc = optimizer.optimize_recursive(deep_exc).unwrap();
+                    let mut exec = Executor::with_storage(&db.storage);
+                    let exc_rows = exec.execute(&opt_exc).unwrap();
+                    assert_eq!(exc_rows.len(), 1);
+                    assert_eq!(exc_rows[0].values, vec![Value::Int4(9999)]);
+
+                    // 2000-deep left-deep INTERSECT
+                    let mut deep_int = project_int_leaf(5);
+                    for _ in 1..2000_i32 {
+                        deep_int = LogicalPlan::Intersect {
+                            left: Box::new(deep_int),
+                            right: Box::new(project_int_leaf(5)),
+                            all: false,
+                        };
+                    }
+                    let opt_int = optimizer.optimize_recursive(deep_int).unwrap();
+                    let mut exec = Executor::with_storage(&db.storage);
+                    let int_rows = exec.execute(&opt_int).unwrap();
+                    assert_eq!(int_rows.len(), 1);
+                    assert_eq!(int_rows[0].values, vec![Value::Int4(5)]);
+                }
+            })
+            .unwrap();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn sql_2000_way_union_all_union_intersect_except_on_2mib_stack() {
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let db = EmbeddedDatabase::new_in_memory().unwrap();
+                db.execute("CREATE TABLE h_u (a INT NOT NULL, b INT NOT NULL) PARTITION BY HILBERT (a, b)")
+                    .unwrap();
+                db.execute("INSERT INTO h_u VALUES (10, 20), (30, 40)").unwrap();
+
+                // 1. 2000-way UNION ALL
+                let sql_all = (0..2000_i32)
+                    .map(|i| format!("SELECT {i} AS v"))
+                    .collect::<Vec<_>>()
+                    .join(" UNION ALL ");
+                let (rows_all, _) = db.query_with_columns(&sql_all).unwrap();
+                assert_eq!(rows_all.len(), 2000);
+                assert_eq!(rows_all[0].values, vec![Value::Int4(0)]);
+                assert_eq!(rows_all[1999].values, vec![Value::Int4(1999)]);
+
+                // 2. 2000-way UNION (deduplicated)
+                let sql_dist = (0..2000_i32)
+                    .map(|i| format!("SELECT {} AS v", i % 7))
+                    .collect::<Vec<_>>()
+                    .join(" UNION ");
+                let (rows_dist, _) = db.query_with_columns(&sql_dist).unwrap();
+                assert_eq!(rows_dist.len(), 7);
+
+                // 3. Mixed (UNION) UNION ALL + ORDER BY / LIMIT precedence
+                let (rows_mixed, _) = db
+                    .query_with_columns("(SELECT 1 AS v UNION SELECT 1 AS v) UNION ALL SELECT 1 AS v")
+                    .unwrap();
+                assert_eq!(
+                    rows_mixed.iter().map(|r| r.values[0].clone()).collect::<Vec<_>>(),
+                    vec![Value::Int4(1), Value::Int4(1)]
+                );
+                let (rows_ord, _) = db
+                    .query_with_columns(
+                        "(SELECT 2 AS v UNION ALL SELECT 1 AS v ORDER BY v LIMIT 1) UNION ALL SELECT 3 AS v",
+                    )
+                    .unwrap();
+                assert_eq!(
+                    rows_ord.iter().map(|r| r.values[0].clone()).collect::<Vec<_>>(),
+                    vec![Value::Int4(1), Value::Int4(3)]
+                );
+
+                // 4. 2000-way EXCEPT (left-associative: 1 EXCEPT 2 EXCEPT ... -> [1]; 5 EXCEPT 5 EXCEPT 1 -> [])
+                let sql_exc = std::iter::once("SELECT 9999 AS v".to_string())
+                    .chain((1..2000_i32).map(|i| format!("SELECT {i} AS v")))
+                    .collect::<Vec<_>>()
+                    .join(" EXCEPT ");
+                let (rows_exc, _) = db.query_with_columns(&sql_exc).unwrap();
+                assert_eq!(rows_exc.len(), 1);
+                assert_eq!(rows_exc[0].values, vec![Value::Int4(9999)]);
+
+                let (rows_exc_assoc, _) = db
+                    .query_with_columns("SELECT 1 AS v EXCEPT SELECT 1 AS v EXCEPT SELECT 2 AS v")
+                    .unwrap();
+                assert!(rows_exc_assoc.is_empty());
+
+                // 5. 2000-way UNION ALL with PARTITION BY HILBERT branch 0 (no duplicate partition rows)
+                let sql_part = std::iter::once("SELECT a AS v FROM h_u".to_string())
+                    .chain((1..2000_i32).map(|i| format!("SELECT {i} AS v")))
+                    .collect::<Vec<_>>()
+                    .join(" UNION ALL ");
+                let (rows_part, _) = db.query_with_columns(&sql_part).unwrap();
+                assert_eq!(rows_part.len(), 2001);
+
+                // 6. Extreme 4098-way EXCEPT returns clean 54001 without stack overflow
+                let sql_too_deep = (0..4098_i32)
+                    .map(|i| format!("SELECT {i} AS v"))
+                    .collect::<Vec<_>>()
+                    .join(" EXCEPT ");
+                let err = db.query_with_columns(&sql_too_deep).unwrap_err();
+                assert_eq!(err.raised_sqlstate(), Some("54001"), "got {err}");
             })
             .unwrap();
         handle.join().unwrap();

@@ -1397,9 +1397,28 @@ impl<'g, 'a> Walk<'g, 'a> {
                 scope
             }
             P::Union { left, right, .. } | P::Intersect { left, right, .. } | P::Except { left, right, .. } => {
-                let mut scope = self.plan(left);
-                let right_scope = self.plan(right);
-                scope.absorb(right_scope);
+                let mut stack = vec![&**right, &**left];
+                let mut scope = Scope::default();
+                let mut first = true;
+                while let Some(cur) = stack.pop() {
+                    match cur {
+                        P::Union { left, right, .. }
+                        | P::Intersect { left, right, .. }
+                        | P::Except { left, right, .. } => {
+                            stack.push(right);
+                            stack.push(left);
+                        }
+                        other => {
+                            let next_scope = self.plan(other);
+                            if first {
+                                scope = next_scope;
+                                first = false;
+                            } else {
+                                scope.absorb(next_scope);
+                            }
+                        }
+                    }
+                }
                 scope
             }
             P::With { ctes, query, recursive } => {

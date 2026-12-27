@@ -575,6 +575,10 @@ impl ExplainPlanner {
                 })
             }
 
+            LogicalPlan::Union { .. } | LogicalPlan::Intersect { .. } | LogicalPlan::Except { .. } => {
+                self.plan_to_node_set_op(plan)
+            }
+
             _ => {
                 // Default for other plan types
                 Ok(PlanNode {
@@ -587,6 +591,80 @@ impl ExplainPlanner {
                 })
             }
         }
+    }
+
+    fn plan_to_node_set_op(&self, root: &LogicalPlan) -> Result<PlanNode> {
+        enum Task<'a> {
+            Visit(&'a LogicalPlan),
+            Build { kind: &'static str, all: bool },
+        }
+
+        let mut stack = vec![Task::Visit(root)];
+        let mut out: Vec<PlanNode> = Vec::new();
+
+        while let Some(task) = stack.pop() {
+            match task {
+                Task::Visit(node) => match node {
+                    LogicalPlan::Union { left, right, all } => {
+                        stack.push(Task::Build {
+                            kind: "Union",
+                            all: *all,
+                        });
+                        stack.push(Task::Visit(right));
+                        stack.push(Task::Visit(left));
+                    }
+                    LogicalPlan::Intersect { left, right, all } => {
+                        stack.push(Task::Build {
+                            kind: "Intersect",
+                            all: *all,
+                        });
+                        stack.push(Task::Visit(right));
+                        stack.push(Task::Visit(left));
+                    }
+                    LogicalPlan::Except { left, right, all } => {
+                        stack.push(Task::Build {
+                            kind: "Except",
+                            all: *all,
+                        });
+                        stack.push(Task::Visit(right));
+                        stack.push(Task::Visit(left));
+                    }
+                    other => out.push(self.plan_to_node(other)?),
+                },
+                Task::Build { kind, all } => {
+                    let right = out
+                        .pop()
+                        .ok_or_else(|| crate::Error::query_execution("missing right explain child"))?;
+                    let left = out
+                        .pop()
+                        .ok_or_else(|| crate::Error::query_execution("missing left explain child"))?;
+                    let mut details = HashMap::new();
+                    details.insert("all".to_string(), all.to_string());
+                    let rows = match kind {
+                        "Union" => left.rows.saturating_add(right.rows),
+                        "Intersect" => left.rows.min(right.rows),
+                        _ => left.rows,
+                    };
+                    let cost = left.cost + right.cost + (rows as f64 * 0.01).max(1.0);
+                    let op = if all {
+                        format!("{} ALL", kind.to_ascii_uppercase())
+                    } else {
+                        kind.to_ascii_uppercase()
+                    };
+                    out.push(PlanNode {
+                        node_type: kind.to_string(),
+                        operation: op,
+                        cost,
+                        rows,
+                        details,
+                        children: vec![left, right],
+                    });
+                }
+            }
+        }
+
+        out.pop()
+            .ok_or_else(|| crate::Error::query_execution("empty explain set-op stack"))
     }
 
     fn calculate_total_cost(&self, node: &PlanNode) -> f64 {
@@ -819,57 +897,67 @@ impl ExplainPlanner {
         steps
     }
 
-    #[allow(clippy::self_only_used_in_recursion)]
-    fn walkthrough_recursive(&self, node: &PlanNode, step: usize, steps: &mut Vec<String>) {
-        // Process children first (bottom-up execution)
-        for (i, child) in node.children.iter().enumerate() {
-            self.walkthrough_recursive(child, step + i, steps);
+    fn walkthrough_recursive(&self, root: &PlanNode, initial_step: usize, steps: &mut Vec<String>) {
+        enum Task<'a> {
+            Visit(&'a PlanNode, usize),
+            Emit(&'a PlanNode, usize),
         }
 
-        // Add current node
-        let step_desc = match node.node_type.as_str() {
-            "Scan" => {
-                format!(
-                    "Step {}: Read {} rows from table {} (Cost: {:.2})",
-                    step,
-                    node.rows,
-                    node.details.get("table").unwrap_or(&"unknown".to_string()),
-                    node.cost
-                )
+        let mut stack = vec![Task::Visit(root, initial_step)];
+        while let Some(task) = stack.pop() {
+            match task {
+                Task::Visit(node, step) => {
+                    stack.push(Task::Emit(node, step));
+                    for (i, child) in node.children.iter().enumerate().rev() {
+                        stack.push(Task::Visit(child, step + i));
+                    }
+                }
+                Task::Emit(node, step) => {
+                    let step_desc = match node.node_type.as_str() {
+                        "Scan" => {
+                            format!(
+                                "Step {}: Read {} rows from table {} (Cost: {:.2})",
+                                step,
+                                node.rows,
+                                node.details.get("table").unwrap_or(&"unknown".to_string()),
+                                node.cost
+                            )
+                        }
+                        "Filter" => {
+                            format!(
+                                "Step {}: Filter rows using predicate, keeping {} rows (Cost: {:.2})",
+                                step, node.rows, node.cost
+                            )
+                        }
+                        "Join" => {
+                            format!(
+                                "Step {}: Join {} rows from left input with right input using hash join (Cost: {:.2})",
+                                step, node.rows, node.cost
+                            )
+                        }
+                        "Aggregate" => {
+                            format!(
+                                "Step {}: Group and aggregate data into {} groups (Cost: {:.2})",
+                                step, node.rows, node.cost
+                            )
+                        }
+                        "Sort" => {
+                            format!("Step {}: Sort {} rows (Cost: {:.2})", step, node.rows, node.cost)
+                        }
+                        "Limit" => {
+                            format!(
+                                "Step {}: Limit output to {} rows (Cost: {:.2})",
+                                step, node.rows, node.cost
+                            )
+                        }
+                        _ => {
+                            format!("Step {}: {} (Cost: {:.2})", step, node.operation, node.cost)
+                        }
+                    };
+                    steps.push(step_desc);
+                }
             }
-            "Filter" => {
-                format!(
-                    "Step {}: Filter rows using predicate, keeping {} rows (Cost: {:.2})",
-                    step, node.rows, node.cost
-                )
-            }
-            "Join" => {
-                format!(
-                    "Step {}: Join {} rows from left input with right input using hash join (Cost: {:.2})",
-                    step, node.rows, node.cost
-                )
-            }
-            "Aggregate" => {
-                format!(
-                    "Step {}: Group and aggregate data into {} groups (Cost: {:.2})",
-                    step, node.rows, node.cost
-                )
-            }
-            "Sort" => {
-                format!("Step {}: Sort {} rows (Cost: {:.2})", step, node.rows, node.cost)
-            }
-            "Limit" => {
-                format!(
-                    "Step {}: Limit output to {} rows (Cost: {:.2})",
-                    step, node.rows, node.cost
-                )
-            }
-            _ => {
-                format!("Step {}: {} (Cost: {:.2})", step, node.operation, node.cost)
-            }
-        };
-
-        steps.push(step_desc);
+        }
     }
 
     fn predict_performance(&self, total_cost: f64, _total_rows: usize) -> PerformancePrediction {

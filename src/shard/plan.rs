@@ -186,45 +186,69 @@ fn rewrite<'p>(plan: &'p LogicalPlan, above: &Above<'p>, ctx: &GuardCtx<'_>) -> 
                 }))
             }
         }
-        LogicalPlan::Union { left, right, all } => {
-            let next = if *all { above } else { &fresh };
-            let l = rewrite(left, next, ctx)?;
-            let r = rewrite(right, next, ctx)?;
-            if l.is_none() && r.is_none() {
-                Ok(None)
-            } else {
-                Ok(Some(LogicalPlan::Union {
-                    left: Box::new(l.unwrap_or_else(|| (**left).clone())),
-                    right: Box::new(r.unwrap_or_else(|| (**right).clone())),
-                    all: *all,
-                }))
+        LogicalPlan::Union { .. } | LogicalPlan::Intersect { .. } | LogicalPlan::Except { .. } => {
+            enum ShardSetOp<'a> {
+                Visit(&'a LogicalPlan, bool),
+                RebuildUnion(&'a LogicalPlan, &'a LogicalPlan, bool),
+                RebuildIntersect(&'a LogicalPlan, &'a LogicalPlan, bool),
+                RebuildExcept(&'a LogicalPlan, &'a LogicalPlan, bool),
             }
-        }
-        LogicalPlan::Intersect { left, right, all } => {
-            let l = rewrite(left, &fresh, ctx)?;
-            let r = rewrite(right, &fresh, ctx)?;
-            if l.is_none() && r.is_none() {
-                Ok(None)
-            } else {
-                Ok(Some(LogicalPlan::Intersect {
-                    left: Box::new(l.unwrap_or_else(|| (**left).clone())),
-                    right: Box::new(r.unwrap_or_else(|| (**right).clone())),
-                    all: *all,
-                }))
+            let mut stack = vec![ShardSetOp::Visit(plan, true)];
+            let mut out: Vec<Option<LogicalPlan>> = Vec::new();
+            while let Some(task) = stack.pop() {
+                match task {
+                    ShardSetOp::Visit(node, use_above) => match node {
+                        LogicalPlan::Union { left, right, all } => {
+                            let child_above = use_above && *all;
+                            stack.push(ShardSetOp::RebuildUnion(left, right, *all));
+                            stack.push(ShardSetOp::Visit(right, child_above));
+                            stack.push(ShardSetOp::Visit(left, child_above));
+                        }
+                        LogicalPlan::Intersect { left, right, all } => {
+                            stack.push(ShardSetOp::RebuildIntersect(left, right, *all));
+                            stack.push(ShardSetOp::Visit(right, false));
+                            stack.push(ShardSetOp::Visit(left, false));
+                        }
+                        LogicalPlan::Except { left, right, all } => {
+                            stack.push(ShardSetOp::RebuildExcept(left, right, *all));
+                            stack.push(ShardSetOp::Visit(right, false));
+                            stack.push(ShardSetOp::Visit(left, false));
+                        }
+                        other => {
+                            let cur_above = if use_above { above } else { &fresh };
+                            out.push(rewrite(other, cur_above, ctx)?);
+                        }
+                    },
+                    ShardSetOp::RebuildUnion(left, right, all) => {
+                        let r = out.pop().flatten();
+                        let l = out.pop().flatten();
+                        out.push((l.is_some() || r.is_some()).then(|| LogicalPlan::Union {
+                            left: Box::new(l.unwrap_or_else(|| left.clone())),
+                            right: Box::new(r.unwrap_or_else(|| right.clone())),
+                            all,
+                        }));
+                    }
+                    ShardSetOp::RebuildIntersect(left, right, all) => {
+                        let r = out.pop().flatten();
+                        let l = out.pop().flatten();
+                        out.push((l.is_some() || r.is_some()).then(|| LogicalPlan::Intersect {
+                            left: Box::new(l.unwrap_or_else(|| left.clone())),
+                            right: Box::new(r.unwrap_or_else(|| right.clone())),
+                            all,
+                        }));
+                    }
+                    ShardSetOp::RebuildExcept(left, right, all) => {
+                        let r = out.pop().flatten();
+                        let l = out.pop().flatten();
+                        out.push((l.is_some() || r.is_some()).then(|| LogicalPlan::Except {
+                            left: Box::new(l.unwrap_or_else(|| left.clone())),
+                            right: Box::new(r.unwrap_or_else(|| right.clone())),
+                            all,
+                        }));
+                    }
+                }
             }
-        }
-        LogicalPlan::Except { left, right, all } => {
-            let l = rewrite(left, &fresh, ctx)?;
-            let r = rewrite(right, &fresh, ctx)?;
-            if l.is_none() && r.is_none() {
-                Ok(None)
-            } else {
-                Ok(Some(LogicalPlan::Except {
-                    left: Box::new(l.unwrap_or_else(|| (**left).clone())),
-                    right: Box::new(r.unwrap_or_else(|| (**right).clone())),
-                    all: *all,
-                }))
-            }
+            Ok(out.pop().flatten())
         }
         LogicalPlan::Join {
             left,

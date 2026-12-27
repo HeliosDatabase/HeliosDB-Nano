@@ -195,7 +195,7 @@ impl TriggerCharacteristics {
 }
 
 /// Logical plan node
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[derive(Debug, Serialize, Deserialize)]
 pub enum LogicalPlan {
     /// Scan a table
     Scan {
@@ -2736,8 +2736,48 @@ impl LogicalPlan {
         super::mv_destamp::destamp_source_aliases(self)
     }
 
+    /// Combine `plans` into a balanced `LogicalPlan::Union` tree, preserving
+    /// left-to-right branch order in O(log N) height.
+    pub(crate) fn balanced_union(mut plans: Vec<LogicalPlan>, all: bool) -> LogicalPlan {
+        if plans.is_empty() {
+            return LogicalPlan::DualScan;
+        }
+        while plans.len() > 1 {
+            let mut next = Vec::with_capacity(plans.len().div_ceil(2));
+            let mut iter = plans.into_iter();
+            while let Some(left) = iter.next() {
+                if let Some(right) = iter.next() {
+                    next.push(LogicalPlan::Union {
+                        left: Box::new(left),
+                        right: Box::new(right),
+                        all,
+                    });
+                } else {
+                    next.push(left);
+                }
+            }
+            plans = next;
+        }
+        plans.pop().unwrap_or(LogicalPlan::DualScan)
+    }
+
     pub fn schema(&self) -> Arc<Schema> {
-        match self {
+        let mut cur = self;
+        loop {
+            match cur {
+                LogicalPlan::Filter { input, .. }
+                | LogicalPlan::ViewAsOwner { input, .. }
+                | LogicalPlan::Sort { input, .. }
+                | LogicalPlan::Limit { input, .. }
+                | LogicalPlan::LockRows { input, .. } => cur = input,
+                LogicalPlan::Union { left, .. }
+                | LogicalPlan::Intersect { left, .. }
+                | LogicalPlan::Except { left, .. } => cur = left,
+                LogicalPlan::With { query, .. } => cur = query,
+                _ => break,
+            }
+        }
+        match cur {
             LogicalPlan::Scan { schema, projection, .. } => {
                 if let Some(indices) = projection {
                     let columns: Vec<_> = indices.iter().filter_map(|&i| schema.columns.get(i).cloned()).collect();
@@ -3355,6 +3395,2268 @@ impl LogicalPlan {
                 // KanttBan #20 (v3.31.0): DDL — no output rows.
                 Arc::new(Schema { columns: vec![] })
             }
+        }
+    }
+}
+
+impl Clone for LogicalPlan {
+    fn clone(&self) -> Self {
+        enum CloneShell<'a> {
+            Filter(&'a LogicalExpr),
+            Project {
+                exprs: &'a [LogicalExpr],
+                aliases: &'a [String],
+                distinct: bool,
+                distinct_on: &'a Option<Vec<LogicalExpr>>,
+                source_alias: &'a Option<String>,
+            },
+            Aggregate {
+                group_by: &'a [LogicalExpr],
+                aggr_exprs: &'a [LogicalExpr],
+                having: &'a Option<LogicalExpr>,
+            },
+            Join {
+                join_type: JoinType,
+                on: &'a Option<LogicalExpr>,
+                lateral: bool,
+            },
+            Sort {
+                exprs: &'a [LogicalExpr],
+                asc: &'a [bool],
+            },
+            Limit {
+                limit: usize,
+                offset: usize,
+                limit_param: Option<usize>,
+                offset_param: Option<usize>,
+            },
+            LockRows {
+                tables: &'a [String],
+                mode: crate::storage::row_locks::RowLockMode,
+                wait_policy: crate::storage::row_locks::RowLockWaitPolicy,
+            },
+            Union {
+                all: bool,
+            },
+            Intersect {
+                all: bool,
+            },
+            Except {
+                all: bool,
+            },
+            InsertSelect {
+                table_name: &'a str,
+                columns: &'a Option<Vec<String>>,
+                returning: &'a Option<Vec<ReturningItem>>,
+                on_conflict: &'a Option<OnConflictAction>,
+            },
+            CreateTableAs {
+                name: &'a str,
+                column_names: &'a [String],
+                if_not_exists: bool,
+                with_data: bool,
+            },
+            ViewAsOwner {
+                view: &'a str,
+                owner: &'a Option<String>,
+            },
+            Explain {
+                options: &'a ExplainOptions,
+            },
+            With {
+                cte_meta: Vec<(&'a str, &'a Option<Vec<String>>)>,
+                recursive: bool,
+            },
+        }
+        enum Task<'a> {
+            Visit(&'a LogicalPlan),
+            Build(CloneShell<'a>),
+        }
+
+        let mut stack = vec![Task::Visit(self)];
+        let mut out: Vec<LogicalPlan> = Vec::new();
+        while let Some(task) = stack.pop() {
+            match task {
+                Task::Visit(node) => match node {
+                    LogicalPlan::Filter { input, predicate } => {
+                        stack.push(Task::Build(CloneShell::Filter(predicate)));
+                        stack.push(Task::Visit(input));
+                    }
+                    LogicalPlan::Project {
+                        input,
+                        exprs,
+                        aliases,
+                        distinct,
+                        distinct_on,
+                        source_alias,
+                    } => {
+                        stack.push(Task::Build(CloneShell::Project {
+                            exprs,
+                            aliases,
+                            distinct: *distinct,
+                            distinct_on,
+                            source_alias,
+                        }));
+                        stack.push(Task::Visit(input));
+                    }
+                    LogicalPlan::Aggregate {
+                        input,
+                        group_by,
+                        aggr_exprs,
+                        having,
+                    } => {
+                        stack.push(Task::Build(CloneShell::Aggregate {
+                            group_by,
+                            aggr_exprs,
+                            having,
+                        }));
+                        stack.push(Task::Visit(input));
+                    }
+                    LogicalPlan::Join {
+                        left,
+                        right,
+                        join_type,
+                        on,
+                        lateral,
+                    } => {
+                        stack.push(Task::Build(CloneShell::Join {
+                            join_type: *join_type,
+                            on,
+                            lateral: *lateral,
+                        }));
+                        stack.push(Task::Visit(right));
+                        stack.push(Task::Visit(left));
+                    }
+                    LogicalPlan::Sort { input, exprs, asc } => {
+                        stack.push(Task::Build(CloneShell::Sort { exprs, asc }));
+                        stack.push(Task::Visit(input));
+                    }
+                    LogicalPlan::Limit {
+                        input,
+                        limit,
+                        offset,
+                        limit_param,
+                        offset_param,
+                    } => {
+                        stack.push(Task::Build(CloneShell::Limit {
+                            limit: *limit,
+                            offset: *offset,
+                            limit_param: *limit_param,
+                            offset_param: *offset_param,
+                        }));
+                        stack.push(Task::Visit(input));
+                    }
+                    LogicalPlan::LockRows {
+                        input,
+                        tables,
+                        mode,
+                        wait_policy,
+                    } => {
+                        stack.push(Task::Build(CloneShell::LockRows {
+                            tables,
+                            mode: *mode,
+                            wait_policy: *wait_policy,
+                        }));
+                        stack.push(Task::Visit(input));
+                    }
+                    LogicalPlan::Union { left, right, all } => {
+                        stack.push(Task::Build(CloneShell::Union { all: *all }));
+                        stack.push(Task::Visit(right));
+                        stack.push(Task::Visit(left));
+                    }
+                    LogicalPlan::Intersect { left, right, all } => {
+                        stack.push(Task::Build(CloneShell::Intersect { all: *all }));
+                        stack.push(Task::Visit(right));
+                        stack.push(Task::Visit(left));
+                    }
+                    LogicalPlan::Except { left, right, all } => {
+                        stack.push(Task::Build(CloneShell::Except { all: *all }));
+                        stack.push(Task::Visit(right));
+                        stack.push(Task::Visit(left));
+                    }
+                    LogicalPlan::InsertSelect {
+                        table_name,
+                        columns,
+                        source,
+                        returning,
+                        on_conflict,
+                    } => {
+                        stack.push(Task::Build(CloneShell::InsertSelect {
+                            table_name,
+                            columns,
+                            returning,
+                            on_conflict,
+                        }));
+                        stack.push(Task::Visit(source));
+                    }
+                    LogicalPlan::CreateTableAs {
+                        name,
+                        column_names,
+                        if_not_exists,
+                        query,
+                        with_data,
+                    } => {
+                        stack.push(Task::Build(CloneShell::CreateTableAs {
+                            name,
+                            column_names,
+                            if_not_exists: *if_not_exists,
+                            with_data: *with_data,
+                        }));
+                        stack.push(Task::Visit(query));
+                    }
+                    LogicalPlan::ViewAsOwner { input, view, owner } => {
+                        stack.push(Task::Build(CloneShell::ViewAsOwner { view, owner }));
+                        stack.push(Task::Visit(input));
+                    }
+                    LogicalPlan::Explain { input, options } => {
+                        stack.push(Task::Build(CloneShell::Explain { options }));
+                        stack.push(Task::Visit(input));
+                    }
+                    LogicalPlan::With { ctes, query, recursive } => {
+                        let cte_meta = ctes
+                            .iter()
+                            .map(|(n, _, cols)| (n.as_str(), cols))
+                            .collect::<Vec<_>>();
+                        stack.push(Task::Build(CloneShell::With {
+                            cte_meta,
+                            recursive: *recursive,
+                        }));
+                        stack.push(Task::Visit(query));
+                        for (_, cte_plan, _) in ctes.iter().rev() {
+                            stack.push(Task::Visit(cte_plan));
+                        }
+                    }
+                    other => out.push(Self::clone_non_spine(other)),
+                },
+                Task::Build(shell) => {
+                    let built = match shell {
+                        CloneShell::Filter(predicate) => LogicalPlan::Filter {
+                            input: Box::new(out.pop().unwrap_or(LogicalPlan::DualScan)),
+                            predicate: predicate.clone(),
+                        },
+                        CloneShell::Project {
+                            exprs,
+                            aliases,
+                            distinct,
+                            distinct_on,
+                            source_alias,
+                        } => LogicalPlan::Project {
+                            input: Box::new(out.pop().unwrap_or(LogicalPlan::DualScan)),
+                            exprs: exprs.to_vec(),
+                            aliases: aliases.to_vec(),
+                            distinct,
+                            distinct_on: distinct_on.clone(),
+                            source_alias: source_alias.clone(),
+                        },
+                        CloneShell::Aggregate {
+                            group_by,
+                            aggr_exprs,
+                            having,
+                        } => LogicalPlan::Aggregate {
+                            input: Box::new(out.pop().unwrap_or(LogicalPlan::DualScan)),
+                            group_by: group_by.to_vec(),
+                            aggr_exprs: aggr_exprs.to_vec(),
+                            having: having.clone(),
+                        },
+                        CloneShell::Join {
+                            join_type,
+                            on,
+                            lateral,
+                        } => {
+                            let right = Box::new(out.pop().unwrap_or(LogicalPlan::DualScan));
+                            let left = Box::new(out.pop().unwrap_or(LogicalPlan::DualScan));
+                            LogicalPlan::Join {
+                                left,
+                                right,
+                                join_type,
+                                on: on.clone(),
+                                lateral,
+                            }
+                        }
+                        CloneShell::Sort { exprs, asc } => LogicalPlan::Sort {
+                            input: Box::new(out.pop().unwrap_or(LogicalPlan::DualScan)),
+                            exprs: exprs.to_vec(),
+                            asc: asc.to_vec(),
+                        },
+                        CloneShell::Limit {
+                            limit,
+                            offset,
+                            limit_param,
+                            offset_param,
+                        } => LogicalPlan::Limit {
+                            input: Box::new(out.pop().unwrap_or(LogicalPlan::DualScan)),
+                            limit,
+                            offset,
+                            limit_param,
+                            offset_param,
+                        },
+                        CloneShell::LockRows {
+                            tables,
+                            mode,
+                            wait_policy,
+                        } => LogicalPlan::LockRows {
+                            input: Box::new(out.pop().unwrap_or(LogicalPlan::DualScan)),
+                            tables: tables.to_vec(),
+                            mode,
+                            wait_policy,
+                        },
+                        CloneShell::Union { all } => {
+                            let right = Box::new(out.pop().unwrap_or(LogicalPlan::DualScan));
+                            let left = Box::new(out.pop().unwrap_or(LogicalPlan::DualScan));
+                            LogicalPlan::Union { left, right, all }
+                        }
+                        CloneShell::Intersect { all } => {
+                            let right = Box::new(out.pop().unwrap_or(LogicalPlan::DualScan));
+                            let left = Box::new(out.pop().unwrap_or(LogicalPlan::DualScan));
+                            LogicalPlan::Intersect { left, right, all }
+                        }
+                        CloneShell::Except { all } => {
+                            let right = Box::new(out.pop().unwrap_or(LogicalPlan::DualScan));
+                            let left = Box::new(out.pop().unwrap_or(LogicalPlan::DualScan));
+                            LogicalPlan::Except { left, right, all }
+                        }
+                        CloneShell::InsertSelect {
+                            table_name,
+                            columns,
+                            returning,
+                            on_conflict,
+                        } => LogicalPlan::InsertSelect {
+                            table_name: table_name.to_string(),
+                            columns: columns.clone(),
+                            source: Box::new(out.pop().unwrap_or(LogicalPlan::DualScan)),
+                            returning: returning.clone(),
+                            on_conflict: on_conflict.clone(),
+                        },
+                        CloneShell::CreateTableAs {
+                            name,
+                            column_names,
+                            if_not_exists,
+                            with_data,
+                        } => LogicalPlan::CreateTableAs {
+                            name: name.to_string(),
+                            column_names: column_names.to_vec(),
+                            if_not_exists,
+                            query: Box::new(out.pop().unwrap_or(LogicalPlan::DualScan)),
+                            with_data,
+                        },
+                        CloneShell::ViewAsOwner { view, owner } => LogicalPlan::ViewAsOwner {
+                            input: Box::new(out.pop().unwrap_or(LogicalPlan::DualScan)),
+                            view: view.to_string(),
+                            owner: owner.clone(),
+                        },
+                        CloneShell::Explain { options } => LogicalPlan::Explain {
+                            input: Box::new(out.pop().unwrap_or(LogicalPlan::DualScan)),
+                            options: options.clone(),
+                        },
+                        CloneShell::With { cte_meta, recursive } => {
+                            let query = Box::new(out.pop().unwrap_or(LogicalPlan::DualScan));
+                            let start = out.len().saturating_sub(cte_meta.len());
+                            let cte_plans: Vec<_> = out.drain(start..).collect();
+                            let ctes = cte_meta
+                                .into_iter()
+                                .zip(cte_plans)
+                                .map(|((name, cols), p)| (name.to_string(), Box::new(p), cols.clone()))
+                                .collect();
+                            LogicalPlan::With {
+                                ctes,
+                                query,
+                                recursive,
+                            }
+                        }
+                    };
+                    out.push(built);
+                }
+            }
+        }
+        out.pop().unwrap_or(LogicalPlan::DualScan)
+    }
+}
+
+impl LogicalPlan {
+    #[inline(never)]
+    fn clone_non_spine(&self) -> Self {
+        match self {
+            Self::Scan {
+                table_name,
+                alias,
+                schema,
+                projection,
+                as_of,
+            } => Self::Scan {
+                table_name: table_name.clone(),
+                alias: alias.clone(),
+                schema: schema.clone(),
+                projection: projection.clone(),
+                as_of: as_of.clone(),
+            },
+            Self::FilteredScan {
+                table_name,
+                alias,
+                schema,
+                projection,
+                predicate,
+                as_of,
+            } => Self::FilteredScan {
+                table_name: table_name.clone(),
+                alias: alias.clone(),
+                schema: schema.clone(),
+                projection: projection.clone(),
+                predicate: predicate.clone(),
+                as_of: as_of.clone(),
+            },
+            Self::Insert {
+                table_name,
+                columns,
+                values,
+                returning,
+                on_conflict,
+            } => Self::Insert {
+                table_name: table_name.clone(),
+                columns: columns.clone(),
+                values: values.clone(),
+                returning: returning.clone(),
+                on_conflict: on_conflict.clone(),
+            },
+            Self::CreateTable {
+                name,
+                columns,
+                if_not_exists,
+                constraints,
+            } => Self::CreateTable {
+                name: name.clone(),
+                columns: columns.clone(),
+                if_not_exists: *if_not_exists,
+                constraints: constraints.clone(),
+            },
+            Self::DropTable { name, if_exists } => Self::DropTable {
+                name: name.clone(),
+                if_exists: *if_exists,
+            },
+            Self::DropMulti { drops } => Self::DropMulti { drops: drops.clone() },
+            Self::Truncate { table_name } => Self::Truncate {
+                table_name: table_name.clone(),
+            },
+            Self::Update {
+                table_name,
+                assignments,
+                selection,
+                returning,
+                only,
+            } => Self::Update {
+                table_name: table_name.clone(),
+                assignments: assignments.clone(),
+                selection: selection.clone(),
+                returning: returning.clone(),
+                only: *only,
+            },
+            Self::Delete {
+                table_name,
+                selection,
+                returning,
+                only,
+            } => Self::Delete {
+                table_name: table_name.clone(),
+                selection: selection.clone(),
+                returning: returning.clone(),
+                only: *only,
+            },
+            Self::CreateIndex {
+                name,
+                table_name,
+                column_name,
+                index_type,
+                options,
+                if_not_exists,
+            } => Self::CreateIndex {
+                name: name.clone(),
+                table_name: table_name.clone(),
+                column_name: column_name.clone(),
+                index_type: index_type.clone(),
+                options: options.clone(),
+                if_not_exists: *if_not_exists,
+            },
+            Self::CreateSequence {
+                name,
+                if_not_exists,
+                data_type,
+                start_value,
+                increment_by,
+                min_value,
+                no_minvalue,
+                max_value,
+                no_maxvalue,
+                cache,
+                cycle,
+                owned_by,
+            } => Self::CreateSequence {
+                name: name.clone(),
+                if_not_exists: *if_not_exists,
+                data_type: data_type.clone(),
+                start_value: *start_value,
+                increment_by: *increment_by,
+                min_value: *min_value,
+                no_minvalue: *no_minvalue,
+                max_value: *max_value,
+                no_maxvalue: *no_maxvalue,
+                cache: *cache,
+                cycle: *cycle,
+                owned_by: owned_by.clone(),
+            },
+            Self::AlterSequence(a) => Self::AlterSequence(a.clone()),
+            Self::DropSequence { name, if_exists } => Self::DropSequence {
+                name: name.clone(),
+                if_exists: *if_exists,
+            },
+            Self::CreateEnumType { name, labels } => Self::CreateEnumType {
+                name: name.clone(),
+                labels: labels.clone(),
+            },
+            Self::DropEnumType { name, if_exists } => Self::DropEnumType {
+                name: name.clone(),
+                if_exists: *if_exists,
+            },
+            Self::PgUtilityDdl(p) => Self::PgUtilityDdl(p.clone()),
+            Self::CreateSchema { name, if_not_exists } => Self::CreateSchema {
+                name: name.clone(),
+                if_not_exists: *if_not_exists,
+            },
+            Self::DropSchema {
+                names,
+                if_exists,
+                cascade,
+            } => Self::DropSchema {
+                names: names.clone(),
+                if_exists: *if_exists,
+                cascade: *cascade,
+            },
+            Self::CreateExtension { name, if_not_exists } => Self::CreateExtension {
+                name: name.clone(),
+                if_not_exists: *if_not_exists,
+            },
+            Self::CreateDatabase { name, if_not_exists } => Self::CreateDatabase {
+                name: name.clone(),
+                if_not_exists: *if_not_exists,
+            },
+            Self::DropDatabase { name, if_exists } => Self::DropDatabase {
+                name: name.clone(),
+                if_exists: *if_exists,
+            },
+            Self::DropExtension { name, if_exists } => Self::DropExtension {
+                name: name.clone(),
+                if_exists: *if_exists,
+            },
+            Self::AlterColumnStorage {
+                table_name,
+                column_name,
+                storage_mode,
+            } => Self::AlterColumnStorage {
+                table_name: table_name.clone(),
+                column_name: column_name.clone(),
+                storage_mode: *storage_mode,
+            },
+            Self::AlterTableAddColumn {
+                table_name,
+                column_def,
+                if_not_exists,
+            } => Self::AlterTableAddColumn {
+                table_name: table_name.clone(),
+                column_def: column_def.clone(),
+                if_not_exists: *if_not_exists,
+            },
+            Self::AlterTableDropColumn {
+                table_name,
+                column_name,
+                if_exists,
+                cascade,
+            } => Self::AlterTableDropColumn {
+                table_name: table_name.clone(),
+                column_name: column_name.clone(),
+                if_exists: *if_exists,
+                cascade: *cascade,
+            },
+            Self::AlterTableRenameColumn {
+                table_name,
+                old_column_name,
+                new_column_name,
+            } => Self::AlterTableRenameColumn {
+                table_name: table_name.clone(),
+                old_column_name: old_column_name.clone(),
+                new_column_name: new_column_name.clone(),
+            },
+            Self::AlterTableAlterColumnNullability {
+                table_name,
+                column_name,
+                nullable,
+            } => Self::AlterTableAlterColumnNullability {
+                table_name: table_name.clone(),
+                column_name: column_name.clone(),
+                nullable: *nullable,
+            },
+            Self::AlterTableRename {
+                table_name,
+                new_table_name,
+            } => Self::AlterTableRename {
+                table_name: table_name.clone(),
+                new_table_name: new_table_name.clone(),
+            },
+            Self::AlterTableSetSchema {
+                table_name,
+                new_schema,
+                if_exists,
+            } => Self::AlterTableSetSchema {
+                table_name: table_name.clone(),
+                new_schema: new_schema.clone(),
+                if_exists: *if_exists,
+            },
+            Self::AlterTableAddForeignKey {
+                table_name,
+                constraint_name,
+                columns,
+                references_table,
+                references_columns,
+                on_delete,
+                on_update,
+                deferrable,
+                initially_deferred,
+                enforcement,
+            } => Self::AlterTableAddForeignKey {
+                table_name: table_name.clone(),
+                constraint_name: constraint_name.clone(),
+                columns: columns.clone(),
+                references_table: references_table.clone(),
+                references_columns: references_columns.clone(),
+                on_delete: *on_delete,
+                on_update: *on_update,
+                deferrable: *deferrable,
+                initially_deferred: *initially_deferred,
+                enforcement: *enforcement,
+            },
+            Self::AlterTableAlterConstraintEnforcement {
+                table_name,
+                constraint_name,
+                enforcement,
+            } => Self::AlterTableAlterConstraintEnforcement {
+                table_name: table_name.clone(),
+                constraint_name: constraint_name.clone(),
+                enforcement: *enforcement,
+            },
+            Self::AlterTableDropConstraint {
+                table_name,
+                constraint_name,
+                if_exists,
+            } => Self::AlterTableDropConstraint {
+                table_name: table_name.clone(),
+                constraint_name: constraint_name.clone(),
+                if_exists: *if_exists,
+            },
+            Self::AlterTableMulti { operations } => Self::AlterTableMulti {
+                operations: operations.clone(),
+            },
+            Self::CreateBranch {
+                branch_name,
+                if_not_exists,
+                parent,
+                as_of,
+                options,
+            } => Self::CreateBranch {
+                branch_name: branch_name.clone(),
+                if_not_exists: *if_not_exists,
+                parent: parent.clone(),
+                as_of: as_of.clone(),
+                options: options.clone(),
+            },
+            Self::DropBranch { branch_name, if_exists } => Self::DropBranch {
+                branch_name: branch_name.clone(),
+                if_exists: *if_exists,
+            },
+            Self::AlterBranch { branch_name, action } => Self::AlterBranch {
+                branch_name: branch_name.clone(),
+                action: action.clone(),
+            },
+            Self::ResetBranch {
+                branch_name,
+                keep_snapshot,
+            } => Self::ResetBranch {
+                branch_name: branch_name.clone(),
+                keep_snapshot: *keep_snapshot,
+            },
+            Self::MergeBranch {
+                source,
+                target,
+                options,
+            } => Self::MergeBranch {
+                source: source.clone(),
+                target: target.clone(),
+                options: options.clone(),
+            },
+            Self::UseBranch { branch_name } => Self::UseBranch {
+                branch_name: branch_name.clone(),
+            },
+            Self::ShowBranches => Self::ShowBranches,
+            Self::CreateMaterializedView {
+                name,
+                query,
+                options,
+                if_not_exists,
+            } => Self::CreateMaterializedView {
+                name: name.clone(),
+                query: query.clone(),
+                options: options.clone(),
+                if_not_exists: *if_not_exists,
+            },
+            Self::RefreshMaterializedView {
+                name,
+                concurrent,
+                incremental,
+            } => Self::RefreshMaterializedView {
+                name: name.clone(),
+                concurrent: *concurrent,
+                incremental: *incremental,
+            },
+            Self::DropMaterializedView { name, if_exists } => Self::DropMaterializedView {
+                name: name.clone(),
+                if_exists: *if_exists,
+            },
+            Self::AlterMaterializedView { name, options } => Self::AlterMaterializedView {
+                name: name.clone(),
+                options: options.clone(),
+            },
+            Self::CreateView {
+                name,
+                query_sql,
+                if_not_exists,
+                or_replace,
+                creator_schema,
+                security_invoker,
+            } => Self::CreateView {
+                name: name.clone(),
+                query_sql: query_sql.clone(),
+                if_not_exists: *if_not_exists,
+                or_replace: *or_replace,
+                creator_schema: creator_schema.clone(),
+                security_invoker: *security_invoker,
+            },
+            Self::DropView { name, if_exists } => Self::DropView {
+                name: name.clone(),
+                if_exists: *if_exists,
+            },
+            Self::SystemView { name, args } => Self::SystemView {
+                name: name.clone(),
+                args: args.clone(),
+            },
+            Self::TableFunction {
+                function_name,
+                args,
+                alias,
+                column_alias,
+            } => Self::TableFunction {
+                function_name: function_name.clone(),
+                args: args.clone(),
+                alias: alias.clone(),
+                column_alias: column_alias.clone(),
+            },
+            Self::CreateTrigger {
+                name,
+                table_name,
+                timing,
+                events,
+                for_each,
+                when_condition,
+                body,
+                if_not_exists,
+                referencing,
+                characteristics,
+                trigger_type,
+                from_constraint,
+                function_name,
+            } => Self::CreateTrigger {
+                name: name.clone(),
+                table_name: table_name.clone(),
+                timing: timing.clone(),
+                events: events.clone(),
+                for_each: for_each.clone(),
+                when_condition: when_condition.clone(),
+                body: body.clone(),
+                if_not_exists: *if_not_exists,
+                referencing: referencing.clone(),
+                characteristics: characteristics.clone(),
+                trigger_type: *trigger_type,
+                from_constraint: from_constraint.clone(),
+                function_name: function_name.clone(),
+            },
+            Self::DropTrigger {
+                name,
+                table_name,
+                if_exists,
+            } => Self::DropTrigger {
+                name: name.clone(),
+                table_name: table_name.clone(),
+                if_exists: *if_exists,
+            },
+            Self::StartTransaction => Self::StartTransaction,
+            Self::Commit => Self::Commit,
+            Self::Rollback => Self::Rollback,
+            Self::Savepoint { name } => Self::Savepoint { name: name.clone() },
+            Self::ReleaseSavepoint { name } => Self::ReleaseSavepoint { name: name.clone() },
+            Self::RollbackToSavepoint { name } => Self::RollbackToSavepoint { name: name.clone() },
+            Self::Prepare {
+                name,
+                param_types,
+                statement,
+                source_sql,
+            } => Self::Prepare {
+                name: name.clone(),
+                param_types: param_types.clone(),
+                statement: statement.clone(),
+                source_sql: source_sql.clone(),
+            },
+            Self::Execute { name, parameters } => Self::Execute {
+                name: name.clone(),
+                parameters: parameters.clone(),
+            },
+            Self::Deallocate { name } => Self::Deallocate { name: name.clone() },
+            Self::SetConstraints { names, deferred } => Self::SetConstraints {
+                names: names.clone(),
+                deferred: *deferred,
+            },
+            Self::CreateFunction {
+                name,
+                or_replace,
+                params,
+                return_type,
+                body,
+                language,
+                volatility,
+            } => Self::CreateFunction {
+                name: name.clone(),
+                or_replace: *or_replace,
+                params: params.clone(),
+                return_type: return_type.clone(),
+                body: body.clone(),
+                language: language.clone(),
+                volatility: volatility.clone(),
+            },
+            Self::CreateProcedure {
+                name,
+                or_replace,
+                params,
+                body,
+                language,
+            } => Self::CreateProcedure {
+                name: name.clone(),
+                or_replace: *or_replace,
+                params: params.clone(),
+                body: body.clone(),
+                language: language.clone(),
+            },
+            Self::DropFunction { name, if_exists } => Self::DropFunction {
+                name: name.clone(),
+                if_exists: *if_exists,
+            },
+            Self::DropProcedure { name, if_exists } => Self::DropProcedure {
+                name: name.clone(),
+                if_exists: *if_exists,
+            },
+            Self::Call { name, args } => Self::Call {
+                name: name.clone(),
+                args: args.clone(),
+            },
+            Self::DualScan => Self::DualScan,
+            #[cfg(feature = "ha-tier1")]
+            Self::Switchover { target_node } => Self::Switchover {
+                target_node: target_node.clone(),
+            },
+            #[cfg(feature = "ha-tier1")]
+            Self::SwitchoverCheck { target_node } => Self::SwitchoverCheck {
+                target_node: target_node.clone(),
+            },
+            #[cfg(feature = "ha-tier1")]
+            Self::ClusterStatus => Self::ClusterStatus,
+            #[cfg(feature = "ha-tier1")]
+            Self::SetNodeAlias { node_id, alias } => Self::SetNodeAlias {
+                node_id: node_id.clone(),
+                alias: alias.clone(),
+            },
+            #[cfg(feature = "ha-tier1")]
+            Self::ShowTopology => Self::ShowTopology,
+            Self::Noop => Self::Noop,
+            Self::DropRole { name, if_exists } => Self::DropRole {
+                name: name.clone(),
+                if_exists: *if_exists,
+            },
+            Self::CreateRole {
+                name,
+                if_not_exists,
+                login,
+                superuser,
+                createdb,
+                createrole,
+                inherit,
+                replication,
+                bypassrls,
+                conn_limit,
+                valid_until,
+                password,
+            } => Self::CreateRole {
+                name: name.clone(),
+                if_not_exists: *if_not_exists,
+                login: *login,
+                superuser: *superuser,
+                createdb: *createdb,
+                createrole: *createrole,
+                inherit: *inherit,
+                replication: *replication,
+                bypassrls: *bypassrls,
+                conn_limit: *conn_limit,
+                valid_until: valid_until.clone(),
+                password: password.clone(),
+            },
+            Self::AlterRole {
+                name,
+                set_login,
+                set_superuser,
+                set_createdb,
+                set_createrole,
+                set_inherit,
+                set_replication,
+                set_bypassrls,
+                set_conn_limit,
+                set_valid_until,
+                set_password,
+            } => Self::AlterRole {
+                name: name.clone(),
+                set_login: *set_login,
+                set_superuser: *set_superuser,
+                set_createdb: *set_createdb,
+                set_createrole: *set_createrole,
+                set_inherit: *set_inherit,
+                set_replication: *set_replication,
+                set_bypassrls: *set_bypassrls,
+                set_conn_limit: *set_conn_limit,
+                set_valid_until: set_valid_until.clone(),
+                set_password: set_password.clone(),
+            },
+            Self::GrantPrivileges {
+                privileges,
+                all_privileges,
+                object_type,
+                objects,
+                grantees,
+                with_grant_option,
+            } => Self::GrantPrivileges {
+                privileges: privileges.clone(),
+                all_privileges: *all_privileges,
+                object_type: object_type.clone(),
+                objects: objects.clone(),
+                grantees: grantees.clone(),
+                with_grant_option: *with_grant_option,
+            },
+            Self::RevokePrivileges {
+                privileges,
+                all_privileges,
+                object_type,
+                objects,
+                grantees,
+            } => Self::RevokePrivileges {
+                privileges: privileges.clone(),
+                all_privileges: *all_privileges,
+                object_type: object_type.clone(),
+                objects: objects.clone(),
+                grantees: grantees.clone(),
+            },
+            Self::DropIndex { name, if_exists } => Self::DropIndex {
+                name: name.clone(),
+                if_exists: *if_exists,
+            },
+            Self::AlterTableAddUnique {
+                table_name,
+                constraint_name,
+                columns,
+            } => Self::AlterTableAddUnique {
+                table_name: table_name.clone(),
+                constraint_name: constraint_name.clone(),
+                columns: columns.clone(),
+            },
+            Self::AlterTableAddPrimaryKey {
+                table_name,
+                constraint_name,
+                columns,
+            } => Self::AlterTableAddPrimaryKey {
+                table_name: table_name.clone(),
+                constraint_name: constraint_name.clone(),
+                columns: columns.clone(),
+            },
+            Self::AlterTableAddCheck {
+                table_name,
+                constraint_name,
+                expression,
+            } => Self::AlterTableAddCheck {
+                table_name: table_name.clone(),
+                constraint_name: constraint_name.clone(),
+                expression: expression.clone(),
+            },
+            Self::DropTableCascade { name, if_exists } => Self::DropTableCascade {
+                name: name.clone(),
+                if_exists: *if_exists,
+            },
+            Self::Notification(n) => Self::Notification(n.clone()),
+            Self::RowSecurity(r) => Self::RowSecurity(r.clone()),
+            Self::AlterTableAlterColumn {
+                table_name,
+                column_name,
+                action,
+            } => Self::AlterTableAlterColumn {
+                table_name: table_name.clone(),
+                column_name: column_name.clone(),
+                action: action.clone(),
+            },
+            Self::AccessControl(a) => Self::AccessControl(a.clone()),
+            Self::MergeInto { sql } => Self::MergeInto { sql: sql.clone() },
+            Self::Do { language, body } => Self::Do {
+                language: language.clone(),
+                body: body.clone(),
+            },
+            Self::TruncateTables {
+                table_names,
+                restart_identity,
+                cascade,
+            } => Self::TruncateTables {
+                table_names: table_names.clone(),
+                restart_identity: *restart_identity,
+                cascade: *cascade,
+            },
+            Self::CopyFile {
+                table_name,
+                columns,
+                query,
+                to,
+                filename,
+                csv,
+                delimiter,
+                header,
+                null_str,
+                quote,
+                escape,
+            } => Self::CopyFile {
+                table_name: table_name.clone(),
+                columns: columns.clone(),
+                query: query.clone(),
+                to: *to,
+                filename: filename.clone(),
+                csv: *csv,
+                delimiter: *delimiter,
+                header: *header,
+                null_str: null_str.clone(),
+                quote: *quote,
+                escape: *escape,
+            },
+            Self::Filter { .. }
+            | Self::Project { .. }
+            | Self::Aggregate { .. }
+            | Self::Join { .. }
+            | Self::Sort { .. }
+            | Self::Limit { .. }
+            | Self::LockRows { .. }
+            | Self::Union { .. }
+            | Self::Intersect { .. }
+            | Self::Except { .. }
+            | Self::InsertSelect { .. }
+            | Self::CreateTableAs { .. }
+            | Self::ViewAsOwner { .. }
+            | Self::Explain { .. }
+            | Self::With { .. } => self.clone(),
+        }
+    }
+}
+
+impl PartialEq for LogicalPlan {
+    fn eq(&self, other: &Self) -> bool {
+        let mut stack = vec![(self, other)];
+        while let Some((a, b)) = stack.pop() {
+            match (a, b) {
+                (
+                    Self::Filter {
+                        input: ia,
+                        predicate: pa,
+                    },
+                    Self::Filter {
+                        input: ib,
+                        predicate: pb,
+                    },
+                ) => {
+                    if pa != pb {
+                        return false;
+                    }
+                    stack.push((ia, ib));
+                }
+                (
+                    Self::Project {
+                        input: ia,
+                        exprs: ea,
+                        aliases: aa,
+                        distinct: da,
+                        distinct_on: doa,
+                        source_alias: saa,
+                    },
+                    Self::Project {
+                        input: ib,
+                        exprs: eb,
+                        aliases: ab,
+                        distinct: db,
+                        distinct_on: dob,
+                        source_alias: sab,
+                    },
+                ) => {
+                    if da != db || aa != ab || saa != sab || ea != eb || doa != dob {
+                        return false;
+                    }
+                    stack.push((ia, ib));
+                }
+                (
+                    Self::Aggregate {
+                        input: ia,
+                        group_by: ga,
+                        aggr_exprs: aa,
+                        having: ha,
+                    },
+                    Self::Aggregate {
+                        input: ib,
+                        group_by: gb,
+                        aggr_exprs: ab,
+                        having: hb,
+                    },
+                ) => {
+                    if ga != gb || aa != ab || ha != hb {
+                        return false;
+                    }
+                    stack.push((ia, ib));
+                }
+                (
+                    Self::Join {
+                        left: la,
+                        right: ra,
+                        join_type: jta,
+                        on: ona,
+                        lateral: lata,
+                    },
+                    Self::Join {
+                        left: lb,
+                        right: rb,
+                        join_type: jtb,
+                        on: onb,
+                        lateral: latb,
+                    },
+                ) => {
+                    if jta != jtb || lata != latb || ona != onb {
+                        return false;
+                    }
+                    stack.push((ra, rb));
+                    stack.push((la, lb));
+                }
+                (
+                    Self::Sort {
+                        input: ia,
+                        exprs: ea,
+                        asc: aa,
+                    },
+                    Self::Sort {
+                        input: ib,
+                        exprs: eb,
+                        asc: ab,
+                    },
+                ) => {
+                    if aa != ab || ea != eb {
+                        return false;
+                    }
+                    stack.push((ia, ib));
+                }
+                (
+                    Self::Limit {
+                        input: ia,
+                        limit: la,
+                        offset: oa,
+                        limit_param: lpa,
+                        offset_param: opa,
+                    },
+                    Self::Limit {
+                        input: ib,
+                        limit: lb,
+                        offset: ob,
+                        limit_param: lpb,
+                        offset_param: opb,
+                    },
+                ) => {
+                    if la != lb || oa != ob || lpa != lpb || opa != opb {
+                        return false;
+                    }
+                    stack.push((ia, ib));
+                }
+                (
+                    Self::LockRows {
+                        input: ia,
+                        tables: ta,
+                        mode: ma,
+                        wait_policy: wa,
+                    },
+                    Self::LockRows {
+                        input: ib,
+                        tables: tb,
+                        mode: mb,
+                        wait_policy: wb,
+                    },
+                ) => {
+                    if ma != mb || wa != wb || ta != tb {
+                        return false;
+                    }
+                    stack.push((ia, ib));
+                }
+                (
+                    Self::Union {
+                        left: la,
+                        right: ra,
+                        all: aa,
+                    },
+                    Self::Union {
+                        left: lb,
+                        right: rb,
+                        all: ab,
+                    },
+                )
+                | (
+                    Self::Intersect {
+                        left: la,
+                        right: ra,
+                        all: aa,
+                    },
+                    Self::Intersect {
+                        left: lb,
+                        right: rb,
+                        all: ab,
+                    },
+                )
+                | (
+                    Self::Except {
+                        left: la,
+                        right: ra,
+                        all: aa,
+                    },
+                    Self::Except {
+                        left: lb,
+                        right: rb,
+                        all: ab,
+                    },
+                ) => {
+                    if aa != ab {
+                        return false;
+                    }
+                    stack.push((ra, rb));
+                    stack.push((la, lb));
+                }
+                (
+                    Self::InsertSelect {
+                        table_name: ta,
+                        columns: ca,
+                        source: sa,
+                        returning: ra,
+                        on_conflict: oa,
+                    },
+                    Self::InsertSelect {
+                        table_name: tb,
+                        columns: cb,
+                        source: sb,
+                        returning: rb,
+                        on_conflict: ob,
+                    },
+                ) => {
+                    if ta != tb || ca != cb || ra != rb || oa != ob {
+                        return false;
+                    }
+                    stack.push((sa, sb));
+                }
+                (
+                    Self::CreateTableAs {
+                        name: na,
+                        column_names: ca,
+                        if_not_exists: ia,
+                        query: qa,
+                        with_data: wa,
+                    },
+                    Self::CreateTableAs {
+                        name: nb,
+                        column_names: cb,
+                        if_not_exists: ib,
+                        query: qb,
+                        with_data: wb,
+                    },
+                ) => {
+                    if na != nb || ia != ib || wa != wb || ca != cb {
+                        return false;
+                    }
+                    stack.push((qa, qb));
+                }
+                (
+                    Self::ViewAsOwner {
+                        input: ia,
+                        view: va,
+                        owner: oa,
+                    },
+                    Self::ViewAsOwner {
+                        input: ib,
+                        view: vb,
+                        owner: ob,
+                    },
+                ) => {
+                    if va != vb || oa != ob {
+                        return false;
+                    }
+                    stack.push((ia, ib));
+                }
+                (
+                    Self::Explain {
+                        input: ia,
+                        options: oa,
+                    },
+                    Self::Explain {
+                        input: ib,
+                        options: ob,
+                    },
+                ) => {
+                    if oa != ob {
+                        return false;
+                    }
+                    stack.push((ia, ib));
+                }
+                (
+                    Self::With {
+                        ctes: ca,
+                        query: qa,
+                        recursive: ra,
+                    },
+                    Self::With {
+                        ctes: cb,
+                        query: qb,
+                        recursive: rb,
+                    },
+                ) => {
+                    if ra != rb || ca.len() != cb.len() {
+                        return false;
+                    }
+                    for ((na, pa, colsa), (nb, pb, colsb)) in ca.iter().zip(cb.iter()) {
+                        if na != nb || colsa != colsb {
+                            return false;
+                        }
+                        stack.push((pa, pb));
+                    }
+                    stack.push((qa, qb));
+                }
+                _ => {
+                    if !Self::eq_non_spine(a, b) {
+                        return false;
+                    }
+                }
+            }
+        }
+        true
+    }
+}
+
+impl LogicalPlan {
+    #[inline(never)]
+    fn eq_non_spine(a: &Self, b: &Self) -> bool {
+        match (a, b) {
+            (
+                Self::Scan {
+                    table_name: ta,
+                    alias: aa,
+                    schema: sa,
+                    projection: pa,
+                    as_of: aoa,
+                },
+                Self::Scan {
+                    table_name: tb,
+                    alias: ab,
+                    schema: sb,
+                    projection: pb,
+                    as_of: aob,
+                },
+            ) => ta == tb && aa == ab && sa == sb && pa == pb && aoa == aob,
+            (
+                Self::FilteredScan {
+                    table_name: ta,
+                    alias: aa,
+                    schema: sa,
+                    projection: pa,
+                    predicate: pra,
+                    as_of: aoa,
+                },
+                Self::FilteredScan {
+                    table_name: tb,
+                    alias: ab,
+                    schema: sb,
+                    projection: pb,
+                    predicate: prb,
+                    as_of: aob,
+                },
+            ) => ta == tb && aa == ab && sa == sb && pa == pb && pra == prb && aoa == aob,
+            (
+                Self::Insert {
+                    table_name: ta,
+                    columns: ca,
+                    values: va,
+                    returning: ra,
+                    on_conflict: oa,
+                },
+                Self::Insert {
+                    table_name: tb,
+                    columns: cb,
+                    values: vb,
+                    returning: rb,
+                    on_conflict: ob,
+                },
+            ) => ta == tb && ca == cb && va == vb && ra == rb && oa == ob,
+            (
+                Self::CreateTable {
+                    name: na,
+                    columns: ca,
+                    if_not_exists: ia,
+                    constraints: coa,
+                },
+                Self::CreateTable {
+                    name: nb,
+                    columns: cb,
+                    if_not_exists: ib,
+                    constraints: cob,
+                },
+            ) => na == nb && ca == cb && ia == ib && coa == cob,
+            (Self::DropTable { name: na, if_exists: ia }, Self::DropTable { name: nb, if_exists: ib }) => {
+                na == nb && ia == ib
+            }
+            (Self::DropMulti { drops: da }, Self::DropMulti { drops: db }) => da == db,
+            (Self::Truncate { table_name: ta }, Self::Truncate { table_name: tb }) => ta == tb,
+            (
+                Self::Update {
+                    table_name: ta,
+                    assignments: aa,
+                    selection: sa,
+                    returning: ra,
+                    only: oa,
+                },
+                Self::Update {
+                    table_name: tb,
+                    assignments: ab,
+                    selection: sb,
+                    returning: rb,
+                    only: ob,
+                },
+            ) => ta == tb && aa == ab && sa == sb && ra == rb && oa == ob,
+            (
+                Self::Delete {
+                    table_name: ta,
+                    selection: sa,
+                    returning: ra,
+                    only: oa,
+                },
+                Self::Delete {
+                    table_name: tb,
+                    selection: sb,
+                    returning: rb,
+                    only: ob,
+                },
+            ) => ta == tb && sa == sb && ra == rb && oa == ob,
+            (
+                Self::CreateIndex {
+                    name: na,
+                    table_name: ta,
+                    column_name: ca,
+                    index_type: ita,
+                    options: oa,
+                    if_not_exists: ia,
+                },
+                Self::CreateIndex {
+                    name: nb,
+                    table_name: tb,
+                    column_name: cb,
+                    index_type: itb,
+                    options: ob,
+                    if_not_exists: ib,
+                },
+            ) => na == nb && ta == tb && ca == cb && ita == itb && oa == ob && ia == ib,
+            (
+                Self::CreateSequence {
+                    name: na,
+                    if_not_exists: ia,
+                    data_type: dta,
+                    start_value: sva,
+                    increment_by: iba,
+                    min_value: mna,
+                    no_minvalue: nmna,
+                    max_value: mxa,
+                    no_maxvalue: nmxa,
+                    cache: ca,
+                    cycle: cya,
+                    owned_by: oba,
+                },
+                Self::CreateSequence {
+                    name: nb,
+                    if_not_exists: ib,
+                    data_type: dtb,
+                    start_value: svb,
+                    increment_by: ibb,
+                    min_value: mnb,
+                    no_minvalue: nmnb,
+                    max_value: mxb,
+                    no_maxvalue: nmxb,
+                    cache: cb,
+                    cycle: cyb,
+                    owned_by: obb,
+                },
+            ) => {
+                na == nb
+                    && ia == ib
+                    && dta == dtb
+                    && sva == svb
+                    && iba == ibb
+                    && mna == mnb
+                    && nmna == nmnb
+                    && mxa == mxb
+                    && nmxa == nmxb
+                    && ca == cb
+                    && cya == cyb
+                    && oba == obb
+            }
+            (Self::AlterSequence(a), Self::AlterSequence(b)) => a == b,
+            (Self::DropSequence { name: na, if_exists: ia }, Self::DropSequence { name: nb, if_exists: ib }) => {
+                na == nb && ia == ib
+            }
+            (Self::CreateEnumType { name: na, labels: la }, Self::CreateEnumType { name: nb, labels: lb }) => {
+                na == nb && la == lb
+            }
+            (Self::DropEnumType { name: na, if_exists: ia }, Self::DropEnumType { name: nb, if_exists: ib }) => {
+                na == nb && ia == ib
+            }
+            (Self::PgUtilityDdl(a), Self::PgUtilityDdl(b)) => a == b,
+            (
+                Self::CreateSchema {
+                    name: na,
+                    if_not_exists: ia,
+                },
+                Self::CreateSchema {
+                    name: nb,
+                    if_not_exists: ib,
+                },
+            ) => na == nb && ia == ib,
+            (
+                Self::DropSchema {
+                    names: na,
+                    if_exists: ia,
+                    cascade: ca,
+                },
+                Self::DropSchema {
+                    names: nb,
+                    if_exists: ib,
+                    cascade: cb,
+                },
+            ) => na == nb && ia == ib && ca == cb,
+            (
+                Self::CreateExtension {
+                    name: na,
+                    if_not_exists: ia,
+                },
+                Self::CreateExtension {
+                    name: nb,
+                    if_not_exists: ib,
+                },
+            ) => na == nb && ia == ib,
+            (
+                Self::CreateDatabase {
+                    name: na,
+                    if_not_exists: ia,
+                },
+                Self::CreateDatabase {
+                    name: nb,
+                    if_not_exists: ib,
+                },
+            ) => na == nb && ia == ib,
+            (Self::DropDatabase { name: na, if_exists: ia }, Self::DropDatabase { name: nb, if_exists: ib }) => {
+                na == nb && ia == ib
+            }
+            (Self::DropExtension { name: na, if_exists: ia }, Self::DropExtension { name: nb, if_exists: ib }) => {
+                na == nb && ia == ib
+            }
+            (
+                Self::AlterColumnStorage {
+                    table_name: ta,
+                    column_name: ca,
+                    storage_mode: sa,
+                },
+                Self::AlterColumnStorage {
+                    table_name: tb,
+                    column_name: cb,
+                    storage_mode: sb,
+                },
+            ) => ta == tb && ca == cb && sa == sb,
+            (
+                Self::AlterTableAddColumn {
+                    table_name: ta,
+                    column_def: cda,
+                    if_not_exists: ia,
+                },
+                Self::AlterTableAddColumn {
+                    table_name: tb,
+                    column_def: cdb,
+                    if_not_exists: ib,
+                },
+            ) => ta == tb && cda == cdb && ia == ib,
+            (
+                Self::AlterTableDropColumn {
+                    table_name: ta,
+                    column_name: ca,
+                    if_exists: ia,
+                    cascade: csa,
+                },
+                Self::AlterTableDropColumn {
+                    table_name: tb,
+                    column_name: cb,
+                    if_exists: ib,
+                    cascade: csb,
+                },
+            ) => ta == tb && ca == cb && ia == ib && csa == csb,
+            (
+                Self::AlterTableRenameColumn {
+                    table_name: ta,
+                    old_column_name: oa,
+                    new_column_name: na,
+                },
+                Self::AlterTableRenameColumn {
+                    table_name: tb,
+                    old_column_name: ob,
+                    new_column_name: nb,
+                },
+            ) => ta == tb && oa == ob && na == nb,
+            (
+                Self::AlterTableAlterColumnNullability {
+                    table_name: ta,
+                    column_name: ca,
+                    nullable: na,
+                },
+                Self::AlterTableAlterColumnNullability {
+                    table_name: tb,
+                    column_name: cb,
+                    nullable: nb,
+                },
+            ) => ta == tb && ca == cb && na == nb,
+            (
+                Self::AlterTableRename {
+                    table_name: ta,
+                    new_table_name: na,
+                },
+                Self::AlterTableRename {
+                    table_name: tb,
+                    new_table_name: nb,
+                },
+            ) => ta == tb && na == nb,
+            (
+                Self::AlterTableSetSchema {
+                    table_name: ta,
+                    new_schema: sa,
+                    if_exists: ia,
+                },
+                Self::AlterTableSetSchema {
+                    table_name: tb,
+                    new_schema: sb,
+                    if_exists: ib,
+                },
+            ) => ta == tb && sa == sb && ia == ib,
+            (
+                Self::AlterTableAddForeignKey {
+                    table_name: ta,
+                    constraint_name: cna,
+                    columns: ca,
+                    references_table: rta,
+                    references_columns: rca,
+                    on_delete: oda,
+                    on_update: oua,
+                    deferrable: da,
+                    initially_deferred: ida,
+                    enforcement: ea,
+                },
+                Self::AlterTableAddForeignKey {
+                    table_name: tb,
+                    constraint_name: cnb,
+                    columns: cb,
+                    references_table: rtb,
+                    references_columns: rcb,
+                    on_delete: odb,
+                    on_update: oub,
+                    deferrable: db,
+                    initially_deferred: idb,
+                    enforcement: eb,
+                },
+            ) => {
+                ta == tb
+                    && cna == cnb
+                    && ca == cb
+                    && rta == rtb
+                    && rca == rcb
+                    && oda == odb
+                    && oua == oub
+                    && da == db
+                    && ida == idb
+                    && ea == eb
+            }
+            (
+                Self::AlterTableAlterConstraintEnforcement {
+                    table_name: ta,
+                    constraint_name: ca,
+                    enforcement: ea,
+                },
+                Self::AlterTableAlterConstraintEnforcement {
+                    table_name: tb,
+                    constraint_name: cb,
+                    enforcement: eb,
+                },
+            ) => ta == tb && ca == cb && ea == eb,
+            (
+                Self::AlterTableDropConstraint {
+                    table_name: ta,
+                    constraint_name: ca,
+                    if_exists: ia,
+                },
+                Self::AlterTableDropConstraint {
+                    table_name: tb,
+                    constraint_name: cb,
+                    if_exists: ib,
+                },
+            ) => ta == tb && ca == cb && ia == ib,
+            (Self::AlterTableMulti { operations: oa }, Self::AlterTableMulti { operations: ob }) => oa == ob,
+            (
+                Self::CreateBranch {
+                    branch_name: ba,
+                    if_not_exists: ia,
+                    parent: pa,
+                    as_of: aoa,
+                    options: oa,
+                },
+                Self::CreateBranch {
+                    branch_name: bb,
+                    if_not_exists: ib,
+                    parent: pb,
+                    as_of: aob,
+                    options: ob,
+                },
+            ) => ba == bb && ia == ib && pa == pb && aoa == aob && oa == ob,
+            (
+                Self::DropBranch {
+                    branch_name: ba,
+                    if_exists: ia,
+                },
+                Self::DropBranch {
+                    branch_name: bb,
+                    if_exists: ib,
+                },
+            ) => ba == bb && ia == ib,
+            (
+                Self::AlterBranch {
+                    branch_name: ba,
+                    action: aa,
+                },
+                Self::AlterBranch {
+                    branch_name: bb,
+                    action: ab,
+                },
+            ) => ba == bb && aa == ab,
+            (
+                Self::ResetBranch {
+                    branch_name: ba,
+                    keep_snapshot: ka,
+                },
+                Self::ResetBranch {
+                    branch_name: bb,
+                    keep_snapshot: kb,
+                },
+            ) => ba == bb && ka == kb,
+            (
+                Self::MergeBranch {
+                    source: sa,
+                    target: ta,
+                    options: oa,
+                },
+                Self::MergeBranch {
+                    source: sb,
+                    target: tb,
+                    options: ob,
+                },
+            ) => sa == sb && ta == tb && oa == ob,
+            (Self::UseBranch { branch_name: ba }, Self::UseBranch { branch_name: bb }) => ba == bb,
+            (Self::ShowBranches, Self::ShowBranches) => true,
+            (
+                Self::CreateMaterializedView {
+                    name: na,
+                    query: qa,
+                    options: oa,
+                    if_not_exists: ia,
+                },
+                Self::CreateMaterializedView {
+                    name: nb,
+                    query: qb,
+                    options: ob,
+                    if_not_exists: ib,
+                },
+            ) => na == nb && qa == qb && oa == ob && ia == ib,
+            (
+                Self::RefreshMaterializedView {
+                    name: na,
+                    concurrent: ca,
+                    incremental: ia,
+                },
+                Self::RefreshMaterializedView {
+                    name: nb,
+                    concurrent: cb,
+                    incremental: ib,
+                },
+            ) => na == nb && ca == cb && ia == ib,
+            (
+                Self::DropMaterializedView {
+                    name: na,
+                    if_exists: ia,
+                },
+                Self::DropMaterializedView {
+                    name: nb,
+                    if_exists: ib,
+                },
+            ) => na == nb && ia == ib,
+            (
+                Self::AlterMaterializedView { name: na, options: oa },
+                Self::AlterMaterializedView { name: nb, options: ob },
+            ) => na == nb && oa == ob,
+            (
+                Self::CreateView {
+                    name: na,
+                    query_sql: qa,
+                    if_not_exists: ia,
+                    or_replace: ora,
+                    creator_schema: csa,
+                    security_invoker: sia,
+                },
+                Self::CreateView {
+                    name: nb,
+                    query_sql: qb,
+                    if_not_exists: ib,
+                    or_replace: orb,
+                    creator_schema: csb,
+                    security_invoker: sib,
+                },
+            ) => na == nb && qa == qb && ia == ib && ora == orb && csa == csb && sia == sib,
+            (Self::DropView { name: na, if_exists: ia }, Self::DropView { name: nb, if_exists: ib }) => {
+                na == nb && ia == ib
+            }
+            (Self::SystemView { name: na, args: aa }, Self::SystemView { name: nb, args: ab }) => {
+                na == nb && aa == ab
+            }
+            (
+                Self::TableFunction {
+                    function_name: fa,
+                    args: aa,
+                    alias: ala,
+                    column_alias: ca,
+                },
+                Self::TableFunction {
+                    function_name: fb,
+                    args: ab,
+                    alias: alb,
+                    column_alias: cb,
+                },
+            ) => fa == fb && aa == ab && ala == alb && ca == cb,
+            (
+                Self::CreateTrigger {
+                    name: na,
+                    table_name: ta,
+                    timing: tia,
+                    events: eva,
+                    for_each: fea,
+                    when_condition: wca,
+                    body: ba,
+                    if_not_exists: ia,
+                    referencing: ra,
+                    characteristics: cha,
+                    trigger_type: tta,
+                    from_constraint: fca,
+                    function_name: fna,
+                },
+                Self::CreateTrigger {
+                    name: nb,
+                    table_name: tb,
+                    timing: tib,
+                    events: evb,
+                    for_each: feb,
+                    when_condition: wcb,
+                    body: bb,
+                    if_not_exists: ib,
+                    referencing: rb,
+                    characteristics: chb,
+                    trigger_type: ttb,
+                    from_constraint: fcb,
+                    function_name: fnb,
+                },
+            ) => {
+                na == nb
+                    && ta == tb
+                    && tia == tib
+                    && eva == evb
+                    && fea == feb
+                    && wca == wcb
+                    && ba == bb
+                    && ia == ib
+                    && ra == rb
+                    && cha == chb
+                    && tta == ttb
+                    && fca == fcb
+                    && fna == fnb
+            }
+            (
+                Self::DropTrigger {
+                    name: na,
+                    table_name: ta,
+                    if_exists: ia,
+                },
+                Self::DropTrigger {
+                    name: nb,
+                    table_name: tb,
+                    if_exists: ib,
+                },
+            ) => na == nb && ta == tb && ia == ib,
+            (Self::StartTransaction, Self::StartTransaction)
+            | (Self::Commit, Self::Commit)
+            | (Self::Rollback, Self::Rollback)
+            | (Self::DualScan, Self::DualScan)
+            | (Self::Noop, Self::Noop) => true,
+            (Self::Savepoint { name: na }, Self::Savepoint { name: nb })
+            | (Self::ReleaseSavepoint { name: na }, Self::ReleaseSavepoint { name: nb })
+            | (Self::RollbackToSavepoint { name: na }, Self::RollbackToSavepoint { name: nb }) => na == nb,
+            (
+                Self::Prepare {
+                    name: na,
+                    param_types: pa,
+                    statement: sa,
+                    source_sql: sqa,
+                },
+                Self::Prepare {
+                    name: nb,
+                    param_types: pb,
+                    statement: sb,
+                    source_sql: sqb,
+                },
+            ) => na == nb && pa == pb && sa == sb && sqa == sqb,
+            (Self::Execute { name: na, parameters: pa }, Self::Execute { name: nb, parameters: pb }) => {
+                na == nb && pa == pb
+            }
+            (Self::Deallocate { name: na }, Self::Deallocate { name: nb }) => na == nb,
+            (
+                Self::SetConstraints {
+                    names: na,
+                    deferred: da,
+                },
+                Self::SetConstraints {
+                    names: nb,
+                    deferred: db,
+                },
+            ) => na == nb && da == db,
+            (
+                Self::CreateFunction {
+                    name: na,
+                    or_replace: oa,
+                    params: pa,
+                    return_type: ra,
+                    body: ba,
+                    language: la,
+                    volatility: va,
+                },
+                Self::CreateFunction {
+                    name: nb,
+                    or_replace: ob,
+                    params: pb,
+                    return_type: rb,
+                    body: bb,
+                    language: lb,
+                    volatility: vb,
+                },
+            ) => na == nb && oa == ob && pa == pb && ra == rb && ba == bb && la == lb && va == vb,
+            (
+                Self::CreateProcedure {
+                    name: na,
+                    or_replace: oa,
+                    params: pa,
+                    body: ba,
+                    language: la,
+                },
+                Self::CreateProcedure {
+                    name: nb,
+                    or_replace: ob,
+                    params: pb,
+                    body: bb,
+                    language: lb,
+                },
+            ) => na == nb && oa == ob && pa == pb && ba == bb && la == lb,
+            (Self::DropFunction { name: na, if_exists: ia }, Self::DropFunction { name: nb, if_exists: ib }) => {
+                na == nb && ia == ib
+            }
+            (Self::DropProcedure { name: na, if_exists: ia }, Self::DropProcedure { name: nb, if_exists: ib }) => {
+                na == nb && ia == ib
+            }
+            (Self::Call { name: na, args: aa }, Self::Call { name: nb, args: ab }) => na == nb && aa == ab,
+            #[cfg(feature = "ha-tier1")]
+            (Self::Switchover { target_node: ta }, Self::Switchover { target_node: tb }) => ta == tb,
+            #[cfg(feature = "ha-tier1")]
+            (Self::SwitchoverCheck { target_node: ta }, Self::SwitchoverCheck { target_node: tb }) => ta == tb,
+            #[cfg(feature = "ha-tier1")]
+            (Self::ClusterStatus, Self::ClusterStatus) | (Self::ShowTopology, Self::ShowTopology) => true,
+            #[cfg(feature = "ha-tier1")]
+            (
+                Self::SetNodeAlias { node_id: na, alias: aa },
+                Self::SetNodeAlias { node_id: nb, alias: ab },
+            ) => na == nb && aa == ab,
+            (Self::DropRole { name: na, if_exists: ia }, Self::DropRole { name: nb, if_exists: ib }) => {
+                na == nb && ia == ib
+            }
+            (
+                Self::CreateRole {
+                    name: na,
+                    if_not_exists: ia,
+                    login: la,
+                    superuser: sa,
+                    createdb: ca,
+                    createrole: cra,
+                    inherit: ina,
+                    replication: ra,
+                    bypassrls: ba,
+                    conn_limit: cla,
+                    valid_until: vua,
+                    password: pa,
+                },
+                Self::CreateRole {
+                    name: nb,
+                    if_not_exists: ib,
+                    login: lb,
+                    superuser: sb,
+                    createdb: cb,
+                    createrole: crb,
+                    inherit: inb,
+                    replication: rb,
+                    bypassrls: bb,
+                    conn_limit: clb,
+                    valid_until: vub,
+                    password: pb,
+                },
+            ) => {
+                na == nb
+                    && ia == ib
+                    && la == lb
+                    && sa == sb
+                    && ca == cb
+                    && cra == crb
+                    && ina == inb
+                    && ra == rb
+                    && ba == bb
+                    && cla == clb
+                    && vua == vub
+                    && pa == pb
+            }
+            (
+                Self::AlterRole {
+                    name: na,
+                    set_login: la,
+                    set_superuser: sa,
+                    set_createdb: ca,
+                    set_createrole: cra,
+                    set_inherit: ina,
+                    set_replication: ra,
+                    set_bypassrls: ba,
+                    set_conn_limit: cla,
+                    set_valid_until: vua,
+                    set_password: pa,
+                },
+                Self::AlterRole {
+                    name: nb,
+                    set_login: lb,
+                    set_superuser: sb,
+                    set_createdb: cb,
+                    set_createrole: crb,
+                    set_inherit: inb,
+                    set_replication: rb,
+                    set_bypassrls: bb,
+                    set_conn_limit: clb,
+                    set_valid_until: vub,
+                    set_password: pb,
+                },
+            ) => {
+                na == nb
+                    && la == lb
+                    && sa == sb
+                    && ca == cb
+                    && cra == crb
+                    && ina == inb
+                    && ra == rb
+                    && ba == bb
+                    && cla == clb
+                    && vua == vub
+                    && pa == pb
+            }
+            (
+                Self::GrantPrivileges {
+                    privileges: pa,
+                    all_privileges: apa,
+                    object_type: ota,
+                    objects: oa,
+                    grantees: ga,
+                    with_grant_option: wa,
+                },
+                Self::GrantPrivileges {
+                    privileges: pb,
+                    all_privileges: apb,
+                    object_type: otb,
+                    objects: ob,
+                    grantees: gb,
+                    with_grant_option: wb,
+                },
+            ) => pa == pb && apa == apb && ota == otb && oa == ob && ga == gb && wa == wb,
+            (
+                Self::RevokePrivileges {
+                    privileges: pa,
+                    all_privileges: apa,
+                    object_type: ota,
+                    objects: oa,
+                    grantees: ga,
+                },
+                Self::RevokePrivileges {
+                    privileges: pb,
+                    all_privileges: apb,
+                    object_type: otb,
+                    objects: ob,
+                    grantees: gb,
+                },
+            ) => pa == pb && apa == apb && ota == otb && oa == ob && ga == gb,
+            (Self::DropIndex { name: na, if_exists: ia }, Self::DropIndex { name: nb, if_exists: ib }) => {
+                na == nb && ia == ib
+            }
+            (
+                Self::AlterTableAddUnique {
+                    table_name: ta,
+                    constraint_name: ca,
+                    columns: coa,
+                },
+                Self::AlterTableAddUnique {
+                    table_name: tb,
+                    constraint_name: cb,
+                    columns: cob,
+                },
+            )
+            | (
+                Self::AlterTableAddPrimaryKey {
+                    table_name: ta,
+                    constraint_name: ca,
+                    columns: coa,
+                },
+                Self::AlterTableAddPrimaryKey {
+                    table_name: tb,
+                    constraint_name: cb,
+                    columns: cob,
+                },
+            ) => ta == tb && ca == cb && coa == cob,
+            (
+                Self::AlterTableAddCheck {
+                    table_name: ta,
+                    constraint_name: ca,
+                    expression: ea,
+                },
+                Self::AlterTableAddCheck {
+                    table_name: tb,
+                    constraint_name: cb,
+                    expression: eb,
+                },
+            ) => ta == tb && ca == cb && ea == eb,
+            (
+                Self::DropTableCascade { name: na, if_exists: ia },
+                Self::DropTableCascade { name: nb, if_exists: ib },
+            ) => na == nb && ia == ib,
+            (Self::Notification(a), Self::Notification(b)) => a == b,
+            (Self::RowSecurity(a), Self::RowSecurity(b)) => a == b,
+            (
+                Self::AlterTableAlterColumn {
+                    table_name: ta,
+                    column_name: ca,
+                    action: aa,
+                },
+                Self::AlterTableAlterColumn {
+                    table_name: tb,
+                    column_name: cb,
+                    action: ab,
+                },
+            ) => ta == tb && ca == cb && aa == ab,
+            (Self::AccessControl(a), Self::AccessControl(b)) => a == b,
+            (Self::MergeInto { sql: sa }, Self::MergeInto { sql: sb }) => sa == sb,
+            (
+                Self::Do {
+                    language: la,
+                    body: ba,
+                },
+                Self::Do {
+                    language: lb,
+                    body: bb,
+                },
+            ) => la == lb && ba == bb,
+            (
+                Self::TruncateTables {
+                    table_names: ta,
+                    restart_identity: ra,
+                    cascade: ca,
+                },
+                Self::TruncateTables {
+                    table_names: tb,
+                    restart_identity: rb,
+                    cascade: cb,
+                },
+            ) => ta == tb && ra == rb && ca == cb,
+            (
+                Self::CopyFile {
+                    table_name: ta,
+                    columns: ca,
+                    query: qa,
+                    to: toa,
+                    filename: fa,
+                    csv: csa,
+                    delimiter: da,
+                    header: ha,
+                    null_str: na,
+                    quote: qta,
+                    escape: ea,
+                },
+                Self::CopyFile {
+                    table_name: tb,
+                    columns: cb,
+                    query: qb,
+                    to: tob,
+                    filename: fb,
+                    csv: csb,
+                    delimiter: db,
+                    header: hb,
+                    null_str: nb,
+                    quote: qtb,
+                    escape: eb,
+                },
+            ) => {
+                ta == tb
+                    && ca == cb
+                    && qa == qb
+                    && toa == tob
+                    && fa == fb
+                    && csa == csb
+                    && da == db
+                    && ha == hb
+                    && na == nb
+                    && qta == qtb
+                    && ea == eb
+            }
+            _ => false,
         }
     }
 }

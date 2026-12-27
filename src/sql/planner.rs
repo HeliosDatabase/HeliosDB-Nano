@@ -296,24 +296,26 @@ impl<'a> Planner<'a> {
         Self::set_expr_writes_out_its_select_list(query.body.as_ref())
     }
 
-    fn set_expr_writes_out_its_select_list(set_expr: &SetExpr) -> bool {
-        match set_expr {
-            SetExpr::Select(select) => {
-                let all_wildcards = !select.projection.is_empty()
-                    && select
-                        .projection
-                        .iter()
-                        .all(|item| matches!(item, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)));
-                !all_wildcards
+    fn set_expr_writes_out_its_select_list(mut set_expr: &SetExpr) -> bool {
+        loop {
+            match set_expr {
+                SetExpr::Select(select) => {
+                    let all_wildcards = !select.projection.is_empty()
+                        && select
+                            .projection
+                            .iter()
+                            .all(|item| matches!(item, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)));
+                    return !all_wildcards;
+                }
+                SetExpr::Query(q) => set_expr = q.body.as_ref(),
+                SetExpr::SetOperation { left, .. } => set_expr = left,
+                // `VALUES`, `TABLE t`, and the DML bodies: no select list was
+                // written at all, so this is never the author-named ambiguity —
+                // the same answer a base-table entry gives (c12, M2). Their output
+                // names (`column1`, `column2`, …, or the catalog's) cannot repeat
+                // anyway.
+                _ => return false,
             }
-            SetExpr::Query(q) => Self::set_expr_writes_out_its_select_list(q.body.as_ref()),
-            SetExpr::SetOperation { left, .. } => Self::set_expr_writes_out_its_select_list(left),
-            // `VALUES`, `TABLE t`, and the DML bodies: no select list was
-            // written at all, so this is never the author-named ambiguity —
-            // the same answer a base-table entry gives (c12, M2). Their output
-            // names (`column1`, `column2`, …, or the catalog's) cannot repeat
-            // anyway.
-            _ => false,
         }
     }
 
@@ -3647,17 +3649,27 @@ impl<'a> Planner<'a> {
     }
 
     fn set_expr_references_table(set_expr: &SetExpr, target: &str) -> bool {
-        match set_expr {
-            SetExpr::SetOperation { left, right, .. } => {
-                Self::set_expr_references_table(left, target) || Self::set_expr_references_table(right, target)
+        let mut stack = vec![set_expr];
+        while let Some(cur) = stack.pop() {
+            match cur {
+                SetExpr::SetOperation { left, right, .. } => {
+                    stack.push(right);
+                    stack.push(left);
+                }
+                SetExpr::Query(q) => stack.push(q.body.as_ref()),
+                SetExpr::Select(select) => {
+                    if select
+                        .from
+                        .iter()
+                        .any(|twj| Self::table_with_joins_references(twj, target))
+                    {
+                        return true;
+                    }
+                }
+                _ => {}
             }
-            SetExpr::Query(q) => Self::set_expr_references_table(q.body.as_ref(), target),
-            SetExpr::Select(select) => select
-                .from
-                .iter()
-                .any(|twj| Self::table_with_joins_references(twj, target)),
-            _ => false,
         }
+        false
     }
 
     fn table_with_joins_references(twj: &TableWithJoins, target: &str) -> bool {
@@ -4169,46 +4181,186 @@ impl<'a> Planner<'a> {
         })
     }
 
-    /// Convert a SetExpr to a logical plan
+    /// Convert a SetExpr to a logical plan iteratively, balancing contiguous
+    /// runs of `UNION` with identical `all` flags and enforcing a depth cap
+    /// on unbalanced chains (`INTERSECT`/`EXCEPT`/alternating `UNION`).
     fn set_expr_to_plan(&self, set_expr: SetExpr) -> Result<LogicalPlan> {
         use sqlparser::ast::{SetOperator, SetQuantifier};
 
-        match set_expr {
-            SetExpr::Select(select) => self.select_to_plan(*select),
-            SetExpr::SetOperation {
-                op,
-                set_quantifier,
-                left,
-                right,
-            } => {
-                let left_plan = self.set_expr_to_plan(*left)?;
-                let right_plan = self.set_expr_to_plan(*right)?;
+        const MAX_UNBALANCED_SET_OP_DEPTH: usize = 4096;
 
-                // ALL keyword means keep duplicates
-                let all = matches!(set_quantifier, SetQuantifier::All | SetQuantifier::AllByName);
+        enum SetExprTask {
+            Visit { expr: SetExpr, depth: usize },
+            BuildSetOp { op: SetOperator, all: bool },
+            BuildBalancedUnion { count: usize, all: bool },
+        }
 
-                match op {
-                    SetOperator::Union => Ok(LogicalPlan::Union {
-                        left: Box::new(left_plan),
-                        right: Box::new(right_plan),
-                        all,
-                    }),
-                    SetOperator::Intersect => Ok(LogicalPlan::Intersect {
-                        left: Box::new(left_plan),
-                        right: Box::new(right_plan),
-                        all,
-                    }),
-                    SetOperator::Except => Ok(LogicalPlan::Except {
-                        left: Box::new(left_plan),
-                        right: Box::new(right_plan),
-                        all,
-                    }),
+        fn drain_set_exprs_iterative(mut seeds: Vec<SetExpr>) {
+            while let Some(expr) = seeds.pop() {
+                match expr {
+                    SetExpr::SetOperation { left, right, .. } => {
+                        seeds.push(*right);
+                        seeds.push(*left);
+                    }
+                    SetExpr::Query(q) => {
+                        seeds.push(*q.body);
+                    }
+                    _ => {}
                 }
             }
-            SetExpr::Query(query) => self.query_to_plan(*query),
-            SetExpr::Values(values) => self.values_to_plan(&values),
-            _ => Err(Error::query_execution("Unsupported set expression")),
         }
+
+        fn drain_tasks(extra: Option<SetExpr>, stack: Vec<SetExprTask>) {
+            let mut seeds = Vec::new();
+            if let Some(e) = extra {
+                seeds.push(e);
+            }
+            for task in stack {
+                if let SetExprTask::Visit { expr, .. } = task {
+                    seeds.push(expr);
+                }
+            }
+            drain_set_exprs_iterative(seeds);
+        }
+
+        let mut stack = vec![SetExprTask::Visit {
+            expr: set_expr,
+            depth: 0,
+        }];
+        let mut out: Vec<LogicalPlan> = Vec::new();
+
+        while let Some(task) = stack.pop() {
+            match task {
+                SetExprTask::Visit { expr, depth } => {
+                    if depth > MAX_UNBALANCED_SET_OP_DEPTH {
+                        drain_tasks(Some(expr), stack);
+                        return Err(Error::sql_state(
+                            "54001",
+                            "query exceeds maximum set-operation nesting depth",
+                        ));
+                    }
+                    match expr {
+                        SetExpr::Select(select) => match self.select_to_plan(*select) {
+                            Ok(plan) => out.push(plan),
+                            Err(e) => {
+                                drain_tasks(None, stack);
+                                return Err(e);
+                            }
+                        },
+                        SetExpr::Query(query) => match self.query_to_plan(*query) {
+                            Ok(plan) => out.push(plan),
+                            Err(e) => {
+                                drain_tasks(None, stack);
+                                return Err(e);
+                            }
+                        },
+                        SetExpr::Values(values) => match self.values_to_plan(&values) {
+                            Ok(plan) => out.push(plan),
+                            Err(e) => {
+                                drain_tasks(None, stack);
+                                return Err(e);
+                            }
+                        },
+                        SetExpr::SetOperation {
+                            op: SetOperator::Union,
+                            set_quantifier,
+                            left,
+                            right,
+                        } => {
+                            let target_all =
+                                matches!(set_quantifier, SetQuantifier::All | SetQuantifier::AllByName);
+                            let mut leaves: Vec<SetExpr> = Vec::new();
+                            let mut walk = vec![*right, *left];
+                            while let Some(node) = walk.pop() {
+                                match node {
+                                    SetExpr::SetOperation {
+                                        op: SetOperator::Union,
+                                        set_quantifier: sq,
+                                        left: l,
+                                        right: r,
+                                    } if matches!(sq, SetQuantifier::All | SetQuantifier::AllByName)
+                                        == target_all =>
+                                    {
+                                        walk.push(*r);
+                                        walk.push(*l);
+                                    }
+                                    other => leaves.push(other),
+                                }
+                            }
+                            stack.push(SetExprTask::BuildBalancedUnion {
+                                count: leaves.len(),
+                                all: target_all,
+                            });
+                            for leaf in leaves.into_iter().rev() {
+                                stack.push(SetExprTask::Visit {
+                                    expr: leaf,
+                                    depth: depth + 1,
+                                });
+                            }
+                        }
+                        SetExpr::SetOperation {
+                            op,
+                            set_quantifier,
+                            left,
+                            right,
+                        } => {
+                            let all = matches!(set_quantifier, SetQuantifier::All | SetQuantifier::AllByName);
+                            stack.push(SetExprTask::BuildSetOp { op, all });
+                            stack.push(SetExprTask::Visit {
+                                expr: *right,
+                                depth: depth + 1,
+                            });
+                            stack.push(SetExprTask::Visit {
+                                expr: *left,
+                                depth: depth + 1,
+                            });
+                        }
+                        _ => {
+                            drain_tasks(None, stack);
+                            return Err(Error::query_execution("Unsupported set expression"));
+                        }
+                    }
+                }
+                SetExprTask::BuildSetOp { op, all } => {
+                    let right_plan = out
+                        .pop()
+                        .ok_or_else(|| Error::query_execution("missing right set-op plan"))?;
+                    let left_plan = out
+                        .pop()
+                        .ok_or_else(|| Error::query_execution("missing left set-op plan"))?;
+                    let combined = match op {
+                        SetOperator::Union => LogicalPlan::Union {
+                            left: Box::new(left_plan),
+                            right: Box::new(right_plan),
+                            all,
+                        },
+                        SetOperator::Intersect => LogicalPlan::Intersect {
+                            left: Box::new(left_plan),
+                            right: Box::new(right_plan),
+                            all,
+                        },
+                        SetOperator::Except => LogicalPlan::Except {
+                            left: Box::new(left_plan),
+                            right: Box::new(right_plan),
+                            all,
+                        },
+                    };
+                    out.push(combined);
+                }
+                SetExprTask::BuildBalancedUnion { count, all } => {
+                    if out.len() < count {
+                        drain_tasks(None, stack);
+                        return Err(Error::query_execution("missing union branch plan"));
+                    }
+                    let start = out.len() - count;
+                    let branches: Vec<LogicalPlan> = out.drain(start..).collect();
+                    out.push(LogicalPlan::balanced_union(branches, all));
+                }
+            }
+        }
+
+        out.pop()
+            .ok_or_else(|| Error::query_execution("empty set expression output"))
     }
 
     /// Plan a `VALUES (…), (…)` relation — top-level (`VALUES (1),(2)`) or as
@@ -4225,7 +4377,7 @@ impl<'a> Planner<'a> {
         let ncols = first.len();
         let aliases: Vec<String> = (1..=ncols).map(|i| format!("column{i}")).collect();
 
-        let mut combined: Option<LogicalPlan> = None;
+        let mut plans = Vec::with_capacity(values.rows.len());
         for row in &values.rows {
             if row.len() != ncols {
                 return Err(Error::query_execution("VALUES lists must all be the same length"));
@@ -4234,24 +4386,16 @@ impl<'a> Planner<'a> {
                 .iter()
                 .map(|e| self.expr_to_logical(e))
                 .collect::<Result<Vec<_>>>()?;
-            let project = LogicalPlan::Project {
+            plans.push(LogicalPlan::Project {
                 input: Box::new(LogicalPlan::DualScan),
                 exprs,
                 aliases: aliases.clone(),
                 distinct: false,
                 distinct_on: None,
                 source_alias: None,
-            };
-            combined = Some(match combined {
-                None => project,
-                Some(prev) => LogicalPlan::Union {
-                    left: Box::new(prev),
-                    right: Box::new(project),
-                    all: true,
-                },
             });
         }
-        combined.ok_or_else(|| Error::query_execution("VALUES requires at least one row"))
+        Ok(LogicalPlan::balanced_union(plans, true))
     }
 
     /// Convert a SELECT to a logical plan

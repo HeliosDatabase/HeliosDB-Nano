@@ -12886,12 +12886,23 @@ pub(crate) fn guarded_standby_statement_allowed(sql: &str) -> bool {
         }
         fn pre_visit_query(&mut self, query: &Query) -> ControlFlow<Self::Break> {
             fn has_into(body: &SetExpr) -> bool {
-                match body {
-                    SetExpr::Select(select) => select.into.is_some(),
-                    SetExpr::SetOperation { left, right, .. } => has_into(left) || has_into(right),
-                    // Nested Query/CTE/subquery nodes are visited independently.
-                    _ => false,
+                let mut stack = vec![body];
+                while let Some(cur) = stack.pop() {
+                    match cur {
+                        SetExpr::Select(select) => {
+                            if select.into.is_some() {
+                                return true;
+                            }
+                        }
+                        SetExpr::SetOperation { left, right, .. } => {
+                            stack.push(right);
+                            stack.push(left);
+                        }
+                        // Nested Query/CTE/subquery nodes are visited independently.
+                        _ => {}
+                    }
                 }
+                false
             }
             if !query.locks.is_empty() || has_into(&query.body) {
                 ControlFlow::Break(())

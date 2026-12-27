@@ -451,21 +451,54 @@ fn destamp_plan(plan: LogicalPlan, stack: &[Ctx]) -> Result<LogicalPlan> {
                 lateral,
             })
         }
-        LogicalPlan::Union { left, right, all } => Ok(LogicalPlan::Union {
-            left: Box::new(destamp_plan(*left, stack)?),
-            right: Box::new(destamp_plan(*right, stack)?),
-            all,
-        }),
-        LogicalPlan::Intersect { left, right, all } => Ok(LogicalPlan::Intersect {
-            left: Box::new(destamp_plan(*left, stack)?),
-            right: Box::new(destamp_plan(*right, stack)?),
-            all,
-        }),
-        LogicalPlan::Except { left, right, all } => Ok(LogicalPlan::Except {
-            left: Box::new(destamp_plan(*left, stack)?),
-            right: Box::new(destamp_plan(*right, stack)?),
-            all,
-        }),
+        LogicalPlan::Union { .. } | LogicalPlan::Intersect { .. } | LogicalPlan::Except { .. } => {
+            enum DestampTask {
+                Visit(LogicalPlan),
+                BuildUnion(bool),
+                BuildIntersect(bool),
+                BuildExcept(bool),
+            }
+            let mut work = vec![DestampTask::Visit(plan)];
+            let mut out: Vec<LogicalPlan> = Vec::new();
+            while let Some(task) = work.pop() {
+                match task {
+                    DestampTask::Visit(node) => match node {
+                        LogicalPlan::Union { left, right, all } => {
+                            work.push(DestampTask::BuildUnion(all));
+                            work.push(DestampTask::Visit(*right));
+                            work.push(DestampTask::Visit(*left));
+                        }
+                        LogicalPlan::Intersect { left, right, all } => {
+                            work.push(DestampTask::BuildIntersect(all));
+                            work.push(DestampTask::Visit(*right));
+                            work.push(DestampTask::Visit(*left));
+                        }
+                        LogicalPlan::Except { left, right, all } => {
+                            work.push(DestampTask::BuildExcept(all));
+                            work.push(DestampTask::Visit(*right));
+                            work.push(DestampTask::Visit(*left));
+                        }
+                        other => out.push(destamp_plan(other, stack)?),
+                    },
+                    DestampTask::BuildUnion(all) => {
+                        let right = Box::new(out.pop().unwrap_or(LogicalPlan::DualScan));
+                        let left = Box::new(out.pop().unwrap_or(LogicalPlan::DualScan));
+                        out.push(LogicalPlan::Union { left, right, all });
+                    }
+                    DestampTask::BuildIntersect(all) => {
+                        let right = Box::new(out.pop().unwrap_or(LogicalPlan::DualScan));
+                        let left = Box::new(out.pop().unwrap_or(LogicalPlan::DualScan));
+                        out.push(LogicalPlan::Intersect { left, right, all });
+                    }
+                    DestampTask::BuildExcept(all) => {
+                        let right = Box::new(out.pop().unwrap_or(LogicalPlan::DualScan));
+                        let left = Box::new(out.pop().unwrap_or(LogicalPlan::DualScan));
+                        out.push(LogicalPlan::Except { left, right, all });
+                    }
+                }
+            }
+            Ok(out.pop().unwrap_or(LogicalPlan::DualScan))
+        }
         LogicalPlan::TableFunction {
             function_name,
             args,

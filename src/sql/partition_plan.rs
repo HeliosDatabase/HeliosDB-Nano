@@ -99,18 +99,26 @@ pub(crate) fn is_marked_leaf(plan: &LogicalPlan) -> bool {
 /// `UNION ALL` of `plans` in order, as a balanced tree: a table with a
 /// thousand partitions is ten levels deep, not a thousand.
 fn append(mut plans: Vec<LogicalPlan>) -> Option<LogicalPlan> {
-    match plans.len() {
-        0 => None,
-        1 => plans.pop(),
-        n => {
-            let right = plans.split_off(n / 2);
-            Some(LogicalPlan::Union {
-                left: Box::new(append(plans)?),
-                right: Box::new(append(right)?),
-                all: true,
-            })
-        }
+    if plans.is_empty() {
+        return None;
     }
+    while plans.len() > 1 {
+        let mut next = Vec::with_capacity(plans.len().div_ceil(2));
+        let mut iter = plans.into_iter();
+        while let Some(left) = iter.next() {
+            if let Some(right) = iter.next() {
+                next.push(LogicalPlan::Union {
+                    left: Box::new(left),
+                    right: Box::new(right),
+                    all: true,
+                });
+            } else {
+                next.push(left);
+            }
+        }
+        plans = next;
+    }
+    plans.pop()
 }
 
 /// The tables that hold the rows of `table`, in order: its own storage while
@@ -308,16 +316,20 @@ fn as_of_leaf(plan: &LogicalPlan) -> &Option<AsOfClause> {
 
 /// The leaves of a tree of `UNION ALL` nodes over scans, left to right.
 fn append_leaves<'p>(plan: &'p LogicalPlan, out: &mut Vec<Leaf<'p>>) -> bool {
-    match plan {
-        LogicalPlan::Union { left, right, all: true } => append_leaves(left, out) && append_leaves(right, out),
-        other => match leaf_of(other) {
-            Some(leaf) => {
-                out.push(leaf);
-                true
+    let mut stack = vec![plan];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            LogicalPlan::Union { left, right, all: true } => {
+                stack.push(right);
+                stack.push(left);
             }
-            None => false,
-        },
+            other => match leaf_of(other) {
+                Some(leaf) => out.push(leaf),
+                None => return false,
+            },
+        }
     }
+    true
 }
 
 /// The partitioned table whose scan these leaves are: every one of them
@@ -797,38 +809,108 @@ pub(crate) fn note_partition_reads(tables: &[String], storage: &StorageEngine) -
 /// Is there a node that `node` picks or an expression that `expr` picks in the query `plan`,
 /// its subqueries included?
 fn any_in_plan(plan: &LogicalPlan, node: &dyn Fn(&LogicalPlan) -> bool, expr: &dyn Fn(&LogicalExpr) -> bool) -> bool {
-    let below = |plan: &LogicalPlan| any_in_plan(plan, node, expr);
-    let picked = |e: &LogicalExpr| any_in_expr(e, node, expr);
-    if node(plan) {
-        return true;
+    enum Item<'a> {
+        Plan(&'a LogicalPlan),
+        Expr(&'a LogicalExpr),
     }
-    match plan {
-        LogicalPlan::Filter { input, predicate } => picked(predicate) || below(input),
-        LogicalPlan::FilteredScan { predicate, .. } => predicate.as_ref().is_some_and(picked),
-        LogicalPlan::Project {
-            input,
-            exprs,
-            distinct_on,
-            ..
-        } => exprs.iter().chain(distinct_on.iter().flatten()).any(picked) || below(input),
-        LogicalPlan::Sort { input, exprs, .. } => exprs.iter().any(picked) || below(input),
-        LogicalPlan::Aggregate {
-            input,
-            group_by,
-            aggr_exprs,
-            having,
-        } => group_by.iter().chain(aggr_exprs).chain(having).any(picked) || below(input),
-        LogicalPlan::Limit { input, .. }
-        | LogicalPlan::LockRows { input, .. }
-        | LogicalPlan::ViewAsOwner { input, .. } => below(input),
-        LogicalPlan::Join { left, right, on, .. } => on.as_ref().is_some_and(picked) || below(left) || below(right),
-        LogicalPlan::Union { left, right, .. }
-        | LogicalPlan::Intersect { left, right, .. }
-        | LogicalPlan::Except { left, right, .. } => below(left) || below(right),
-        LogicalPlan::With { ctes, query, .. } => below(query) || ctes.iter().any(|(_, cte, _)| below(cte)),
-        LogicalPlan::TableFunction { args, .. } | LogicalPlan::SystemView { args, .. } => args.iter().any(picked),
-        _ => false,
+
+    let mut stack = vec![Item::Plan(plan)];
+    while let Some(item) = stack.pop() {
+        match item {
+            Item::Plan(cur) => {
+                if node(cur) {
+                    return true;
+                }
+                match cur {
+                    LogicalPlan::Filter { input, predicate } => {
+                        stack.push(Item::Plan(input));
+                        stack.push(Item::Expr(predicate));
+                    }
+                    LogicalPlan::FilteredScan {
+                        predicate: Some(predicate),
+                        ..
+                    } => {
+                        stack.push(Item::Expr(predicate));
+                    }
+                    LogicalPlan::Project {
+                        input,
+                        exprs,
+                        distinct_on,
+                        ..
+                    } => {
+                        stack.push(Item::Plan(input));
+                        for e in exprs.iter().chain(distinct_on.iter().flatten()) {
+                            stack.push(Item::Expr(e));
+                        }
+                    }
+                    LogicalPlan::Sort { input, exprs, .. } => {
+                        stack.push(Item::Plan(input));
+                        for e in exprs {
+                            stack.push(Item::Expr(e));
+                        }
+                    }
+                    LogicalPlan::Aggregate {
+                        input,
+                        group_by,
+                        aggr_exprs,
+                        having,
+                    } => {
+                        stack.push(Item::Plan(input));
+                        for e in group_by.iter().chain(aggr_exprs).chain(having) {
+                            stack.push(Item::Expr(e));
+                        }
+                    }
+                    LogicalPlan::Limit { input, .. }
+                    | LogicalPlan::LockRows { input, .. }
+                    | LogicalPlan::ViewAsOwner { input, .. } => {
+                        stack.push(Item::Plan(input));
+                    }
+                    LogicalPlan::Join { left, right, on, .. } => {
+                        stack.push(Item::Plan(right));
+                        stack.push(Item::Plan(left));
+                        if let Some(on_expr) = on {
+                            stack.push(Item::Expr(on_expr));
+                        }
+                    }
+                    LogicalPlan::Union { left, right, .. }
+                    | LogicalPlan::Intersect { left, right, .. }
+                    | LogicalPlan::Except { left, right, .. } => {
+                        stack.push(Item::Plan(right));
+                        stack.push(Item::Plan(left));
+                    }
+                    LogicalPlan::With { ctes, query, .. } => {
+                        stack.push(Item::Plan(query));
+                        for (_, cte, _) in ctes {
+                            stack.push(Item::Plan(cte));
+                        }
+                    }
+                    LogicalPlan::TableFunction { args, .. } | LogicalPlan::SystemView { args, .. } => {
+                        for arg in args {
+                            stack.push(Item::Expr(arg));
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            Item::Expr(e) => {
+                if expr(e) {
+                    return true;
+                }
+                match e {
+                    LogicalExpr::ScalarSubquery { subquery }
+                    | LogicalExpr::Exists { subquery, .. }
+                    | LogicalExpr::InSubquery { subquery, .. } => {
+                        stack.push(Item::Plan(subquery));
+                    }
+                    _ => {}
+                }
+                crate::sql::executor::walk_expr_children(e, &mut |child| {
+                    stack.push(Item::Expr(child));
+                });
+            }
+        }
     }
+    false
 }
 
 /// [`any_in_plan`], for an expression of a query.
@@ -894,36 +976,51 @@ pub(crate) enum RowsGiven {
 
 /// See [`RowsGiven`].
 pub(crate) fn rows_given(plan: &LogicalPlan) -> RowsGiven {
-    match plan {
-        LogicalPlan::Filter { input, .. }
-        | LogicalPlan::Project { input, .. }
-        | LogicalPlan::LockRows { input, .. }
-        | LogicalPlan::ViewAsOwner { input, .. } => rows_given(input),
-        // It ends by itself.
-        LogicalPlan::Limit { input, .. } => rows_given(input).min(RowsGiven::Joined),
-        LogicalPlan::With { query, .. } => rows_given(query),
-        LogicalPlan::Union { left, right, .. }
-        | LogicalPlan::Intersect { left, right, .. }
-        | LogicalPlan::Except { left, right, .. } => rows_given(left).max(rows_given(right)),
-        LogicalPlan::Join {
-            left,
-            right,
-            on,
-            lateral: false,
-            ..
-        } => {
-            let by_equality = on
-                .as_ref()
-                .is_some_and(|on| leaf_expr::conjuncts(on).into_iter().any(leaf_expr::compares_columns));
-            let own = if by_equality {
-                RowsGiven::Joined
-            } else {
-                RowsGiven::Product
-            };
-            own.max(rows_given(left)).max(rows_given(right))
+    let mut max_given = RowsGiven::Read;
+    let mut stack = vec![(plan, false)];
+    while let Some((cur, under_limit)) = stack.pop() {
+        match cur {
+            LogicalPlan::Filter { input, .. }
+            | LogicalPlan::Project { input, .. }
+            | LogicalPlan::LockRows { input, .. }
+            | LogicalPlan::ViewAsOwner { input, .. } => stack.push((input, under_limit)),
+            // It ends by itself.
+            LogicalPlan::Limit { input, .. } => stack.push((input, true)),
+            LogicalPlan::With { query, .. } => stack.push((query, under_limit)),
+            LogicalPlan::Union { left, right, .. }
+            | LogicalPlan::Intersect { left, right, .. }
+            | LogicalPlan::Except { left, right, .. } => {
+                stack.push((right, under_limit));
+                stack.push((left, under_limit));
+            }
+            LogicalPlan::Join {
+                left,
+                right,
+                on,
+                lateral: false,
+                ..
+            } => {
+                let by_equality = on
+                    .as_ref()
+                    .is_some_and(|on| leaf_expr::conjuncts(on).into_iter().any(leaf_expr::compares_columns));
+                let own = if by_equality {
+                    RowsGiven::Joined
+                } else {
+                    RowsGiven::Product
+                };
+                let capped = if under_limit {
+                    own.min(RowsGiven::Joined)
+                } else {
+                    own
+                };
+                max_given = max_given.max(capped);
+                stack.push((right, under_limit));
+                stack.push((left, under_limit));
+            }
+            _ => {}
         }
-        _ => RowsGiven::Read,
     }
+    max_given
 }
 
 /// May `plan`, which writes nothing, be run as a statement of its own? Not when it runs other
@@ -1036,26 +1133,38 @@ pub(crate) fn partitioned_tables_read(plan: &LogicalPlan, storage: &StorageEngin
 /// Is there a scan of a partitioned table in `plan` that `wanted` accepts by the table's
 /// name?
 fn finds_partition_scan<'p>(plan: &'p LogicalPlan, wanted: &mut dyn FnMut(&'p str) -> bool) -> bool {
-    match plan {
-        LogicalPlan::Scan { .. } | LogicalPlan::FilteredScan { .. } => scan_of_partitions(plan).is_some_and(wanted),
-        LogicalPlan::Filter { input, .. }
-        | LogicalPlan::Project { input, .. }
-        | LogicalPlan::Aggregate { input, .. }
-        | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. }
-        | LogicalPlan::LockRows { input, .. }
-        | LogicalPlan::ViewAsOwner { input, .. } => finds_partition_scan(input, wanted),
-        LogicalPlan::Join { left, right, .. }
-        | LogicalPlan::Union { left, right, .. }
-        | LogicalPlan::Intersect { left, right, .. }
-        | LogicalPlan::Except { left, right, .. } => {
-            finds_partition_scan(left, wanted) || finds_partition_scan(right, wanted)
+    let mut stack = vec![plan];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            LogicalPlan::Scan { .. } | LogicalPlan::FilteredScan { .. } => {
+                if scan_of_partitions(cur).is_some_and(&mut *wanted) {
+                    return true;
+                }
+            }
+            LogicalPlan::Filter { input, .. }
+            | LogicalPlan::Project { input, .. }
+            | LogicalPlan::Aggregate { input, .. }
+            | LogicalPlan::Sort { input, .. }
+            | LogicalPlan::Limit { input, .. }
+            | LogicalPlan::LockRows { input, .. }
+            | LogicalPlan::ViewAsOwner { input, .. } => stack.push(input),
+            LogicalPlan::Join { left, right, .. }
+            | LogicalPlan::Union { left, right, .. }
+            | LogicalPlan::Intersect { left, right, .. }
+            | LogicalPlan::Except { left, right, .. } => {
+                stack.push(right);
+                stack.push(left);
+            }
+            LogicalPlan::With { ctes, query, .. } => {
+                stack.push(query);
+                for (_, cte, _) in ctes {
+                    stack.push(cte);
+                }
+            }
+            _ => {}
         }
-        LogicalPlan::With { ctes, query, .. } => {
-            finds_partition_scan(query, wanted) || ctes.iter().any(|(_, cte, _)| finds_partition_scan(cte, wanted))
-        }
-        _ => false,
     }
+    false
 }
 
 /// One run of the pass over a plan.
@@ -1107,16 +1216,192 @@ impl Pass<'_> {
     }
 
     fn rewrite<'p>(&self, plan: &'p LogicalPlan, above: &Above<'p>) -> Result<Option<LogicalPlan>> {
-        // The scan of a partitioned table: one scan, or an append of scans.
-        let mut leaves = Vec::new();
-        if append_leaves(plan, &mut leaves) {
-            if let Some(root) = marked_root(&leaves) {
-                return self.current_scan(&leaves, root, above);
+        if matches!(
+            plan,
+            LogicalPlan::Union { .. } | LogicalPlan::Intersect { .. } | LogicalPlan::Except { .. }
+        ) {
+            self.rewrite_set_op_spine(plan, above)
+        } else {
+            self.rewrite_non_set_op(plan, above)
+        }
+    }
+
+    fn collect_pure_marked_unions<'a>(root: &'a LogicalPlan) -> HashSet<*const LogicalPlan> {
+        enum Task<'b> {
+            Visit(&'b LogicalPlan),
+            JoinUnion(&'b LogicalPlan),
+        }
+        let mut pure_nodes = HashSet::new();
+        let mut node_root: HashMap<*const LogicalPlan, Option<&'a str>> = HashMap::new();
+        let mut stack = vec![Task::Visit(root)];
+        while let Some(task) = stack.pop() {
+            match task {
+                Task::Visit(plan) => match plan {
+                    LogicalPlan::Union { left, right, all: true } => {
+                        stack.push(Task::JoinUnion(plan));
+                        stack.push(Task::Visit(right));
+                        stack.push(Task::Visit(left));
+                    }
+                    LogicalPlan::Union { left, right, all: false }
+                    | LogicalPlan::Intersect { left, right, .. }
+                    | LogicalPlan::Except { left, right, .. } => {
+                        stack.push(Task::Visit(right));
+                        stack.push(Task::Visit(left));
+                    }
+                    other => {
+                        let r = leaf_of(other)
+                            .and_then(|leaf| leaf.alias.and_then(|a| a.strip_prefix(PARTITIONS_OF)));
+                        node_root.insert(std::ptr::from_ref(other), r);
+                    }
+                },
+                Task::JoinUnion(plan) => {
+                    if let LogicalPlan::Union { left, right, all: true } = plan {
+                        let lr = node_root.get(&std::ptr::from_ref(&**left)).copied().flatten();
+                        let rr = node_root.get(&std::ptr::from_ref(&**right)).copied().flatten();
+                        let combined = match (lr, rr) {
+                            (Some(a), Some(b)) if a == b => Some(a),
+                            _ => None,
+                        };
+                        if combined.is_some() {
+                            pure_nodes.insert(std::ptr::from_ref(plan));
+                        }
+                        node_root.insert(std::ptr::from_ref(plan), combined);
+                    }
+                }
             }
-            if !matches!(plan, LogicalPlan::Union { .. }) {
-                // A scan of an ordinary table.
-                return Ok(None);
+        }
+        pure_nodes
+    }
+
+    #[inline(never)]
+    fn rewrite_set_op_spine<'p>(
+        &self,
+        root: &'p LogicalPlan,
+        above: &Above<'p>,
+    ) -> Result<Option<LogicalPlan>> {
+        enum SpineTask<'a> {
+            Visit(&'a LogicalPlan),
+            RebuildUnion {
+                left: &'a LogicalPlan,
+                right: &'a LogicalPlan,
+                all: bool,
+            },
+            RebuildIntersect {
+                left: &'a LogicalPlan,
+                right: &'a LogicalPlan,
+                all: bool,
+            },
+            RebuildExcept {
+                left: &'a LogicalPlan,
+                right: &'a LogicalPlan,
+                all: bool,
+            },
+        }
+
+        let pure_unions = Self::collect_pure_marked_unions(root);
+        if matches!(root, LogicalPlan::Union { all: true, .. })
+            && pure_unions.contains(&std::ptr::from_ref(root))
+        {
+            let mut leaves = Vec::new();
+            if append_leaves(root, &mut leaves) {
+                if let Some(root_name) = marked_root(&leaves) {
+                    return self.current_scan(&leaves, root_name, above);
+                }
             }
+        }
+
+        let empty_above = above.nothing();
+        let mut stack = vec![SpineTask::Visit(root)];
+        let mut out: Vec<Option<LogicalPlan>> = Vec::new();
+
+        while let Some(task) = stack.pop() {
+            match task {
+                SpineTask::Visit(node) => match node {
+                    LogicalPlan::Union { left, right, all } => {
+                        if *all && pure_unions.contains(&std::ptr::from_ref(node)) {
+                            let mut leaves = Vec::new();
+                            if append_leaves(node, &mut leaves) {
+                                if let Some(root_name) = marked_root(&leaves) {
+                                    out.push(self.current_scan(&leaves, root_name, &empty_above)?);
+                                    continue;
+                                }
+                            }
+                        }
+                        stack.push(SpineTask::RebuildUnion {
+                            left,
+                            right,
+                            all: *all,
+                        });
+                        stack.push(SpineTask::Visit(right));
+                        stack.push(SpineTask::Visit(left));
+                    }
+                    LogicalPlan::Intersect { left, right, all } => {
+                        stack.push(SpineTask::RebuildIntersect {
+                            left,
+                            right,
+                            all: *all,
+                        });
+                        stack.push(SpineTask::Visit(right));
+                        stack.push(SpineTask::Visit(left));
+                    }
+                    LogicalPlan::Except { left, right, all } => {
+                        stack.push(SpineTask::RebuildExcept {
+                            left,
+                            right,
+                            all: *all,
+                        });
+                        stack.push(SpineTask::Visit(right));
+                        stack.push(SpineTask::Visit(left));
+                    }
+                    other => {
+                        out.push(self.rewrite_non_set_op(other, &empty_above)?);
+                    }
+                },
+                SpineTask::RebuildUnion { left, right, all } => {
+                    let r = out.pop().flatten();
+                    let l = out.pop().flatten();
+                    let combined = (l.is_some() || r.is_some()).then(|| LogicalPlan::Union {
+                        left: Box::new(l.unwrap_or_else(|| left.clone())),
+                        right: Box::new(r.unwrap_or_else(|| right.clone())),
+                        all,
+                    });
+                    out.push(combined);
+                }
+                SpineTask::RebuildIntersect { left, right, all } => {
+                    let r = out.pop().flatten();
+                    let l = out.pop().flatten();
+                    let combined = (l.is_some() || r.is_some()).then(|| LogicalPlan::Intersect {
+                        left: Box::new(l.unwrap_or_else(|| left.clone())),
+                        right: Box::new(r.unwrap_or_else(|| right.clone())),
+                        all,
+                    });
+                    out.push(combined);
+                }
+                SpineTask::RebuildExcept { left, right, all } => {
+                    let r = out.pop().flatten();
+                    let l = out.pop().flatten();
+                    let combined = (l.is_some() || r.is_some()).then(|| LogicalPlan::Except {
+                        left: Box::new(l.unwrap_or_else(|| left.clone())),
+                        right: Box::new(r.unwrap_or_else(|| right.clone())),
+                        all,
+                    });
+                    out.push(combined);
+                }
+            }
+        }
+
+        Ok(out.pop().flatten())
+    }
+
+    #[inline(never)]
+    fn rewrite_non_set_op<'p>(&self, plan: &'p LogicalPlan, above: &Above<'p>) -> Result<Option<LogicalPlan>> {
+        // The scan of a partitioned table: one scan.
+        if let Some(leaf) = leaf_of(plan) {
+            if let Some(root) = leaf.alias.and_then(|a| a.strip_prefix(PARTITIONS_OF)) {
+                return self.current_scan(&[leaf], root, above);
+            }
+            // A scan of an ordinary table.
+            return Ok(None);
         }
         let below = |input: &'p LogicalPlan| self.rewrite(input, &above.nothing());
         // Both inputs of a node, when either changed.
@@ -1170,12 +1455,6 @@ impl Pass<'_> {
                     source_alias: source_alias.clone(),
                 })
             }
-            LogicalPlan::Union { left, right, all } => both(below(left)?, left, below(right)?, right)
-                .map(|(left, right)| LogicalPlan::Union { left, right, all: *all }),
-            LogicalPlan::Intersect { left, right, all } => both(below(left)?, left, below(right)?, right)
-                .map(|(left, right)| LogicalPlan::Intersect { left, right, all: *all }),
-            LogicalPlan::Except { left, right, all } => both(below(left)?, left, below(right)?, right)
-                .map(|(left, right)| LogicalPlan::Except { left, right, all: *all }),
             LogicalPlan::Join {
                 left,
                 right,
@@ -1356,14 +1635,15 @@ pub(crate) fn current_partition_scan(
     storage: &StorageEngine,
     params: &[Value],
 ) -> Result<Option<LogicalPlan>> {
-    fn first_leaf_is_marked(plan: &LogicalPlan) -> bool {
-        match plan {
-            LogicalPlan::Scan { alias, .. } | LogicalPlan::FilteredScan { alias, .. } => {
-                alias.as_deref().is_some_and(|a| a.starts_with(PARTITIONS_OF))
-            }
-            LogicalPlan::Union { left, all: true, .. } => first_leaf_is_marked(left),
-            _ => false,
+    fn first_leaf_is_marked(mut plan: &LogicalPlan) -> bool {
+        while let LogicalPlan::Union { left, all: true, .. } = plan {
+            plan = left;
         }
+        matches!(
+            plan,
+            LogicalPlan::Scan { alias: Some(a), .. } | LogicalPlan::FilteredScan { alias: Some(a), .. }
+                if a.starts_with(PARTITIONS_OF)
+        )
     }
     if !first_leaf_is_marked(plan) {
         return Ok(None);

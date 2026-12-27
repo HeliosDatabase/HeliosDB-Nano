@@ -868,8 +868,76 @@ impl<'a> Rewriter<'a> {
         ))
     }
 
+    /// Iteratively rewrite set-operation trees (`Union`/`Intersect`/`Except`)
+    /// without overflowing the call stack, delegating non-set-op nodes to
+    /// `apply_rls_to_plan_recursive`.
+    #[inline(never)]
+    fn apply_rls_set_op_iterative(&self, root: sql::LogicalPlan) -> Result<sql::LogicalPlan> {
+        enum RlsTask {
+            Visit(sql::LogicalPlan),
+            BuildUnion(bool),
+            BuildIntersect(bool),
+            BuildExcept(bool),
+        }
+
+        let mut stack = vec![RlsTask::Visit(root)];
+        let mut out: Vec<sql::LogicalPlan> = Vec::new();
+
+        while let Some(task) = stack.pop() {
+            match task {
+                RlsTask::Visit(node) => match node {
+                    sql::LogicalPlan::Union { left, right, all } => {
+                        stack.push(RlsTask::BuildUnion(all));
+                        stack.push(RlsTask::Visit(*right));
+                        stack.push(RlsTask::Visit(*left));
+                    }
+                    sql::LogicalPlan::Intersect { left, right, all } => {
+                        stack.push(RlsTask::BuildIntersect(all));
+                        stack.push(RlsTask::Visit(*right));
+                        stack.push(RlsTask::Visit(*left));
+                    }
+                    sql::LogicalPlan::Except { left, right, all } => {
+                        stack.push(RlsTask::BuildExcept(all));
+                        stack.push(RlsTask::Visit(*right));
+                        stack.push(RlsTask::Visit(*left));
+                    }
+                    other => out.push(self.apply_rls_to_non_set_op(other)?),
+                },
+                RlsTask::BuildUnion(all) => {
+                    let right = Box::new(out.pop().unwrap_or(sql::LogicalPlan::DualScan));
+                    let left = Box::new(out.pop().unwrap_or(sql::LogicalPlan::DualScan));
+                    out.push(sql::LogicalPlan::Union { left, right, all });
+                }
+                RlsTask::BuildIntersect(all) => {
+                    let right = Box::new(out.pop().unwrap_or(sql::LogicalPlan::DualScan));
+                    let left = Box::new(out.pop().unwrap_or(sql::LogicalPlan::DualScan));
+                    out.push(sql::LogicalPlan::Intersect { left, right, all });
+                }
+                RlsTask::BuildExcept(all) => {
+                    let right = Box::new(out.pop().unwrap_or(sql::LogicalPlan::DualScan));
+                    let left = Box::new(out.pop().unwrap_or(sql::LogicalPlan::DualScan));
+                    out.push(sql::LogicalPlan::Except { left, right, all });
+                }
+            }
+        }
+
+        out.pop()
+            .ok_or_else(|| crate::Error::query_execution("empty RLS set-op output"))
+    }
+
     /// Recursively apply RLS to all Scan operators in a plan
     pub(crate) fn apply_rls_to_plan_recursive(&self, plan: sql::LogicalPlan) -> Result<sql::LogicalPlan> {
+        if matches!(
+            plan,
+            sql::LogicalPlan::Union { .. } | sql::LogicalPlan::Intersect { .. } | sql::LogicalPlan::Except { .. }
+        ) {
+            return self.apply_rls_set_op_iterative(plan);
+        }
+        self.apply_rls_to_non_set_op(plan)
+    }
+
+    #[inline(never)]
+    fn apply_rls_to_non_set_op(&self, plan: sql::LogicalPlan) -> Result<sql::LogicalPlan> {
         match plan {
             sql::LogicalPlan::Scan {
                 table_name,

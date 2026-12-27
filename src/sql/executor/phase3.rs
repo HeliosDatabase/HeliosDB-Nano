@@ -107,168 +107,176 @@ fn rebind_view_layouts(plan: &mut LogicalPlan, storage: &crate::storage::Storage
         Ok(())
     }
     fn visit(plan: &mut P, storage: &crate::storage::StorageEngine, ctes: &HashSet<String>) -> Result<()> {
-        match plan {
-            P::Scan {
-                table_name,
-                alias,
-                schema,
-                projection,
-                ..
-            }
-            | P::FilteredScan {
-                table_name,
-                alias,
-                schema,
-                projection,
-                ..
-            } => {
-                if ctes.contains(table_name) {
-                    return Ok(());
-                }
-                let current = storage.catalog().get_table_schema(table_name)?;
-                // Scan predicates can contain physical positions in older plans.
-                // Keep their original order; append/storage changes are safe.
-                if current.columns.len() < schema.columns.len()
-                    || !schema
-                        .columns
-                        .iter()
-                        .zip(&current.columns)
-                        .all(|(old, now)| old.name == now.name && old.data_type == now.data_type)
-                {
-                    return Err(Error::query_execution(format!("materialized view definition depends on columns of '{table_name}' whose names, positions or types changed; recreate the view")));
-                }
-                let original_output = if current.columns.len() != schema.columns.len() {
-                    let positions = projection
-                        .clone()
-                        .unwrap_or_else(|| (0..schema.columns.len()).collect());
-                    let mut output = Vec::with_capacity(positions.len());
-                    for index in positions {
-                        output.push(
-                            schema
-                                .columns
-                                .get(index)
-                                .ok_or_else(|| Error::storage("stored materialized-view projection is out of bounds"))?
-                                .clone(),
-                        );
-                    }
-                    let source = alias.as_ref().unwrap_or(table_name).clone();
-                    // Use a real Project node, not just Scan.projection: all
-                    // logical as well as physical operator schemas retain N
-                    // columns when the source now has N+1 (including CTEs).
-                    *projection = None;
-                    Some((output, source))
-                } else {
-                    None
-                };
-                if original_output.is_some()
-                    || schema
-                        .columns
-                        .iter()
-                        .zip(&current.columns)
-                        .any(|(old, now)| old.storage_mode != now.storage_mode)
-                {
-                    *schema = Arc::new(current);
-                }
-                if let P::FilteredScan {
-                    predicate: Some(predicate),
+        let mut stack: Vec<(&mut P, std::borrow::Cow<'_, HashSet<String>>)> =
+            vec![(plan, std::borrow::Cow::Borrowed(ctes))];
+        while let Some((cur, cur_ctes)) = stack.pop() {
+            match cur {
+                P::Scan {
+                    table_name,
+                    alias,
+                    schema,
+                    projection,
                     ..
-                } = plan
-                {
-                    expression(predicate, storage, ctes)?;
                 }
-                if let Some((columns, source)) = original_output {
-                    let input = Box::new(std::mem::replace(plan, P::Noop));
-                    *plan = P::Project {
-                        input,
-                        exprs: columns
+                | P::FilteredScan {
+                    table_name,
+                    alias,
+                    schema,
+                    projection,
+                    ..
+                } => {
+                    if cur_ctes.contains(table_name) {
+                        continue;
+                    }
+                    let current = storage.catalog().get_table_schema(table_name)?;
+                    // Scan predicates can contain physical positions in older plans.
+                    // Keep their original order; append/storage changes are safe.
+                    if current.columns.len() < schema.columns.len()
+                        || !schema
+                            .columns
                             .iter()
-                            .map(|column| E::Column {
-                                table: Some(source.clone()),
-                                name: column.name.clone(),
-                            })
-                            .collect(),
-                        aliases: columns.iter().map(|column| column.name.clone()).collect(),
-                        distinct: false,
-                        distinct_on: None,
-                        source_alias: None,
+                            .zip(&current.columns)
+                            .all(|(old, now)| old.name == now.name && old.data_type == now.data_type)
+                    {
+                        return Err(Error::query_execution(format!(
+                            "materialized view definition depends on columns of '{table_name}' \
+                             whose names, positions or types changed; recreate the view"
+                        )));
+                    }
+                    let original_output = if current.columns.len() != schema.columns.len() {
+                        let positions = projection
+                            .clone()
+                            .unwrap_or_else(|| (0..schema.columns.len()).collect());
+                        let mut output = Vec::with_capacity(positions.len());
+                        for index in positions {
+                            output.push(
+                                schema
+                                    .columns
+                                    .get(index)
+                                    .ok_or_else(|| {
+                                        Error::storage("stored materialized-view projection is out of bounds")
+                                    })?
+                                    .clone(),
+                            );
+                        }
+                        let source = alias.as_ref().unwrap_or(table_name).clone();
+                        *projection = None;
+                        Some((output, source))
+                    } else {
+                        None
                     };
-                }
-            }
-            P::Filter { input, predicate } => {
-                visit(input, storage, ctes)?;
-                expression(predicate, storage, ctes)?;
-            }
-            P::Project {
-                input,
-                exprs,
-                distinct_on,
-                ..
-            } => {
-                visit(input, storage, ctes)?;
-                for expr in exprs {
-                    expression(expr, storage, ctes)?;
-                }
-                if let Some(exprs) = distinct_on {
-                    for expr in exprs {
-                        expression(expr, storage, ctes)?;
+                    if original_output.is_some()
+                        || schema
+                            .columns
+                            .iter()
+                            .zip(&current.columns)
+                            .any(|(old, now)| old.storage_mode != now.storage_mode)
+                    {
+                        *schema = Arc::new(current);
+                    }
+                    if let P::FilteredScan {
+                        predicate: Some(predicate),
+                        ..
+                    } = cur
+                    {
+                        expression(predicate, storage, &cur_ctes)?;
+                    }
+                    if let Some((columns, source)) = original_output {
+                        let input = Box::new(std::mem::replace(cur, P::Noop));
+                        *cur = P::Project {
+                            input,
+                            exprs: columns
+                                .iter()
+                                .map(|column| E::Column {
+                                    table: Some(source.clone()),
+                                    name: column.name.clone(),
+                                })
+                                .collect(),
+                            aliases: columns.iter().map(|column| column.name.clone()).collect(),
+                            distinct: false,
+                            distinct_on: None,
+                            source_alias: None,
+                        };
                     }
                 }
-            }
-            P::Aggregate {
-                input,
-                group_by,
-                aggr_exprs,
-                having,
-            } => {
-                visit(input, storage, ctes)?;
-                for expr in group_by.iter_mut().chain(aggr_exprs.iter_mut()) {
-                    expression(expr, storage, ctes)?;
+                P::Filter { input, predicate } => {
+                    expression(predicate, storage, &cur_ctes)?;
+                    stack.push((input, cur_ctes));
                 }
-                if let Some(expr) = having {
-                    expression(expr, storage, ctes)?;
+                P::Project {
+                    input,
+                    exprs,
+                    distinct_on,
+                    ..
+                } => {
+                    for expr in exprs {
+                        expression(expr, storage, &cur_ctes)?;
+                    }
+                    if let Some(exprs) = distinct_on {
+                        for expr in exprs {
+                            expression(expr, storage, &cur_ctes)?;
+                        }
+                    }
+                    stack.push((input, cur_ctes));
                 }
-            }
-            P::Sort { input, exprs, .. } => {
-                visit(input, storage, ctes)?;
-                for expr in exprs {
-                    expression(expr, storage, ctes)?;
+                P::Aggregate {
+                    input,
+                    group_by,
+                    aggr_exprs,
+                    having,
+                } => {
+                    for expr in group_by.iter_mut().chain(aggr_exprs.iter_mut()) {
+                        expression(expr, storage, &cur_ctes)?;
+                    }
+                    if let Some(expr) = having {
+                        expression(expr, storage, &cur_ctes)?;
+                    }
+                    stack.push((input, cur_ctes));
                 }
-            }
-            P::Limit { input, .. } => visit(input, storage, ctes)?,
-            P::Join { left, right, on, .. } => {
-                visit(left, storage, ctes)?;
-                visit(right, storage, ctes)?;
-                if let Some(expr) = on {
-                    expression(expr, storage, ctes)?;
+                P::Sort { input, exprs, .. } => {
+                    for expr in exprs {
+                        expression(expr, storage, &cur_ctes)?;
+                    }
+                    stack.push((input, cur_ctes));
                 }
-            }
-            P::Union { left, right, .. } | P::Intersect { left, right, .. } | P::Except { left, right, .. } => {
-                visit(left, storage, ctes)?;
-                visit(right, storage, ctes)?;
-            }
-            P::With {
-                ctes: definitions,
-                query,
-                recursive,
-            } => {
-                let mut names = ctes.clone();
-                // Match executor visibility: a nonrecursive definition can
-                // still read a real table bearing its own/later sibling's name.
-                for (name, definition, _) in definitions {
-                    if *recursive {
+                P::Limit { input, .. } => stack.push((input, cur_ctes)),
+                P::Join { left, right, on, .. } => {
+                    if let Some(expr) = on {
+                        expression(expr, storage, &cur_ctes)?;
+                    }
+                    stack.push((right, std::borrow::Cow::Owned(cur_ctes.iter().cloned().collect())));
+                    stack.push((left, cur_ctes));
+                }
+                P::Union { left, right, .. } | P::Intersect { left, right, .. } | P::Except { left, right, .. } => {
+                    stack.push((right, std::borrow::Cow::Owned(cur_ctes.iter().cloned().collect())));
+                    stack.push((left, cur_ctes));
+                }
+                P::With {
+                    ctes: definitions,
+                    query,
+                    recursive,
+                } => {
+                    let mut names = cur_ctes.into_owned();
+                    let mut def_tasks = Vec::with_capacity(definitions.len());
+                    for (name, definition, _) in definitions {
+                        if *recursive {
+                            names.insert(name.clone());
+                        }
+                        def_tasks.push((definition, names.clone()));
                         names.insert(name.clone());
                     }
-                    visit(definition, storage, &names)?;
-                    names.insert(name.clone());
+                    stack.push((query, std::borrow::Cow::Owned(names)));
+                    for (definition, def_names) in def_tasks.into_iter().rev() {
+                        stack.push((definition, std::borrow::Cow::Owned(def_names)));
+                    }
                 }
-                visit(query, storage, &names)?;
-            }
-            P::TableFunction { args, .. } => {
-                for expr in args {
-                    expression(expr, storage, ctes)?;
+                P::TableFunction { args, .. } => {
+                    for expr in args {
+                        expression(expr, storage, &cur_ctes)?;
+                    }
                 }
+                _ => {}
             }
-            _ => {}
         }
         Ok(())
     }
@@ -1325,26 +1333,29 @@ fn stamp_next_refresh_at(metadata: &mut crate::storage::MaterializedViewMetadata
 /// Recursively walks the plan tree and collects all table names from Scan nodes.
 fn extract_base_tables(plan: &LogicalPlan) -> Vec<String> {
     let mut tables = Vec::new();
+    let mut stack = vec![plan];
 
-    match plan {
-        LogicalPlan::Scan { table_name, .. } | LogicalPlan::FilteredScan { table_name, .. } => {
-            tables.push(table_name.clone());
+    while let Some(cur) = stack.pop() {
+        match cur {
+            LogicalPlan::Scan { table_name, .. } | LogicalPlan::FilteredScan { table_name, .. } => {
+                tables.push(table_name.clone());
+            }
+            LogicalPlan::Filter { input, .. }
+            | LogicalPlan::Project { input, .. }
+            | LogicalPlan::Sort { input, .. }
+            | LogicalPlan::Limit { input, .. }
+            | LogicalPlan::Aggregate { input, .. } => {
+                stack.push(input);
+            }
+            LogicalPlan::Join { left, right, .. }
+            | LogicalPlan::Union { left, right, .. }
+            | LogicalPlan::Intersect { left, right, .. }
+            | LogicalPlan::Except { left, right, .. } => {
+                stack.push(right);
+                stack.push(left);
+            }
+            _ => {}
         }
-        LogicalPlan::Filter { input, .. }
-        | LogicalPlan::Project { input, .. }
-        | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. }
-        | LogicalPlan::Aggregate { input, .. } => {
-            tables.extend(extract_base_tables(input));
-        }
-        LogicalPlan::Join { left, right, .. }
-        | LogicalPlan::Union { left, right, .. }
-        | LogicalPlan::Intersect { left, right, .. }
-        | LogicalPlan::Except { left, right, .. } => {
-            tables.extend(extract_base_tables(left));
-            tables.extend(extract_base_tables(right));
-        }
-        _ => {}
     }
 
     tables.sort();

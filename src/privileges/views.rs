@@ -80,149 +80,160 @@ fn collect_scan_schemas(plan: &LogicalPlan, out: &mut Vec<Arc<Schema>>) {
 /// Visit every plan node of a query, including the subqueries inside its
 /// expressions.
 pub fn for_each_node(plan: &LogicalPlan, visit: &mut dyn FnMut(&LogicalPlan)) {
-    visit(plan);
-    let mut exprs: Vec<&LogicalExpr> = Vec::new();
-    let mut children: Vec<&LogicalPlan> = Vec::new();
-    match plan {
-        LogicalPlan::FilteredScan { predicate, .. } => exprs.extend(predicate.iter()),
-        LogicalPlan::Filter { input, predicate } => {
-            children.push(input);
-            exprs.push(predicate);
-        }
-        LogicalPlan::Project {
-            input,
-            exprs: projected,
-            distinct_on,
-            ..
-        } => {
-            children.push(input);
-            exprs.extend(projected.iter());
-            exprs.extend(distinct_on.iter().flatten());
-        }
-        LogicalPlan::Aggregate {
-            input,
-            group_by,
-            aggr_exprs,
-            having,
-        } => {
-            children.push(input);
-            exprs.extend(group_by.iter());
-            exprs.extend(aggr_exprs.iter());
-            exprs.extend(having.iter());
-        }
-        LogicalPlan::Join { left, right, on, .. } => {
-            children.push(left);
-            children.push(right);
-            exprs.extend(on.iter());
-        }
-        LogicalPlan::Sort { input, exprs: keys, .. } => {
-            children.push(input);
-            exprs.extend(keys.iter());
-        }
-        LogicalPlan::Limit { input, .. } | LogicalPlan::LockRows { input, .. } => children.push(input),
-        LogicalPlan::Union { left, right, .. }
-        | LogicalPlan::Intersect { left, right, .. }
-        | LogicalPlan::Except { left, right, .. } => {
-            children.push(left);
-            children.push(right);
-        }
-        LogicalPlan::With { ctes, query, .. } => {
-            for (_, cte, _) in ctes {
-                children.push(cte);
+    let mut stack = vec![plan];
+    while let Some(cur) = stack.pop() {
+        visit(cur);
+        let mut exprs: Vec<&LogicalExpr> = Vec::new();
+        let mut children: Vec<&LogicalPlan> = Vec::new();
+        match cur {
+            LogicalPlan::FilteredScan { predicate, .. } => exprs.extend(predicate.iter()),
+            LogicalPlan::Filter { input, predicate } => {
+                children.push(input);
+                exprs.push(predicate);
             }
-            children.push(query);
+            LogicalPlan::Project {
+                input,
+                exprs: projected,
+                distinct_on,
+                ..
+            } => {
+                children.push(input);
+                exprs.extend(projected.iter());
+                exprs.extend(distinct_on.iter().flatten());
+            }
+            LogicalPlan::Aggregate {
+                input,
+                group_by,
+                aggr_exprs,
+                having,
+            } => {
+                children.push(input);
+                exprs.extend(group_by.iter());
+                exprs.extend(aggr_exprs.iter());
+                exprs.extend(having.iter());
+            }
+            LogicalPlan::Join { left, right, on, .. } => {
+                children.push(left);
+                children.push(right);
+                exprs.extend(on.iter());
+            }
+            LogicalPlan::Sort { input, exprs: keys, .. } => {
+                children.push(input);
+                exprs.extend(keys.iter());
+            }
+            LogicalPlan::Limit { input, .. } | LogicalPlan::LockRows { input, .. } => children.push(input),
+            LogicalPlan::Union { left, right, .. }
+            | LogicalPlan::Intersect { left, right, .. }
+            | LogicalPlan::Except { left, right, .. } => {
+                children.push(left);
+                children.push(right);
+            }
+            LogicalPlan::With { ctes, query, .. } => {
+                for (_, cte, _) in ctes {
+                    children.push(cte);
+                }
+                children.push(query);
+            }
+            LogicalPlan::TableFunction { args, .. } | LogicalPlan::SystemView { args, .. } => {
+                exprs.extend(args.iter());
+            }
+            _ => {}
         }
-        LogicalPlan::TableFunction { args, .. } | LogicalPlan::SystemView { args, .. } => exprs.extend(args.iter()),
-        _ => {}
+        for child in children.into_iter().rev() {
+            stack.push(child);
+        }
+        for expr in exprs {
+            push_subqueries(expr, &mut stack);
+        }
     }
-    for expr in exprs {
-        for_each_subquery(expr, &mut |subquery| for_each_node(subquery, visit));
-    }
-    for child in children {
-        for_each_node(child, visit);
+}
+
+fn push_subqueries<'a>(expr: &'a LogicalExpr, out: &mut Vec<&'a LogicalPlan>) {
+    let mut stack = vec![expr];
+    while let Some(cur) = stack.pop() {
+        match cur {
+            LogicalExpr::BinaryExpr { left, right, .. } => {
+                stack.push(right);
+                stack.push(left);
+            }
+            LogicalExpr::UnaryExpr { expr, .. }
+            | LogicalExpr::Cast { expr, .. }
+            | LogicalExpr::IsNull { expr, .. }
+            | LogicalExpr::InSet { expr, .. } => stack.push(expr),
+            LogicalExpr::AggregateFunction { args, .. } | LogicalExpr::ScalarFunction { args, .. } => {
+                for arg in args.iter().rev() {
+                    stack.push(arg);
+                }
+            }
+            LogicalExpr::Case {
+                expr,
+                when_then,
+                else_result,
+            } => {
+                if let Some(e) = else_result {
+                    stack.push(e);
+                }
+                for (when, then) in when_then.iter().rev() {
+                    stack.push(then);
+                    stack.push(when);
+                }
+                if let Some(e) = expr {
+                    stack.push(e);
+                }
+            }
+            LogicalExpr::Between { expr, low, high, .. } => {
+                stack.push(high);
+                stack.push(low);
+                stack.push(expr);
+            }
+            LogicalExpr::InList { expr, list, .. } => {
+                for item in list.iter().rev() {
+                    stack.push(item);
+                }
+                stack.push(expr);
+            }
+            LogicalExpr::ScalarSubquery { subquery } | LogicalExpr::Exists { subquery, .. } => {
+                out.push(subquery);
+            }
+            LogicalExpr::InSubquery { expr, subquery, .. } => {
+                out.push(subquery);
+                stack.push(expr);
+            }
+            LogicalExpr::ArraySubscript { array, index } => {
+                stack.push(index);
+                stack.push(array);
+            }
+            LogicalExpr::Tuple { items } => {
+                for item in items.iter().rev() {
+                    stack.push(item);
+                }
+            }
+            LogicalExpr::WindowFunction {
+                args,
+                partition_by,
+                order_by,
+                ..
+            } => {
+                for (expr, _) in order_by.iter().rev() {
+                    stack.push(expr);
+                }
+                for expr in partition_by.iter().rev() {
+                    stack.push(expr);
+                }
+                for arg in args.iter().rev() {
+                    stack.push(arg);
+                }
+            }
+            _ => {}
+        }
     }
 }
 
 /// Visit the subquery plans directly inside an expression.
 pub fn for_each_subquery(expr: &LogicalExpr, visit: &mut dyn FnMut(&LogicalPlan)) {
-    match expr {
-        LogicalExpr::Column { .. }
-        | LogicalExpr::Literal(_)
-        | LogicalExpr::DefaultValue
-        | LogicalExpr::Wildcard
-        | LogicalExpr::Parameter { .. }
-        | LogicalExpr::NewRow { .. }
-        | LogicalExpr::OldRow { .. }
-        | LogicalExpr::BoundColumn { .. } => {}
-        LogicalExpr::BinaryExpr { left, right, .. } => {
-            for_each_subquery(left, visit);
-            for_each_subquery(right, visit);
-        }
-        LogicalExpr::UnaryExpr { expr, .. } | LogicalExpr::Cast { expr, .. } | LogicalExpr::IsNull { expr, .. } => {
-            for_each_subquery(expr, visit);
-        }
-        LogicalExpr::AggregateFunction { args, .. } | LogicalExpr::ScalarFunction { args, .. } => {
-            for arg in args {
-                for_each_subquery(arg, visit);
-            }
-        }
-        LogicalExpr::Case {
-            expr,
-            when_then,
-            else_result,
-        } => {
-            if let Some(expr) = expr {
-                for_each_subquery(expr, visit);
-            }
-            for (when, then) in when_then {
-                for_each_subquery(when, visit);
-                for_each_subquery(then, visit);
-            }
-            if let Some(else_result) = else_result {
-                for_each_subquery(else_result, visit);
-            }
-        }
-        LogicalExpr::Between { expr, low, high, .. } => {
-            for_each_subquery(expr, visit);
-            for_each_subquery(low, visit);
-            for_each_subquery(high, visit);
-        }
-        LogicalExpr::InList { expr, list, .. } => {
-            for_each_subquery(expr, visit);
-            for item in list {
-                for_each_subquery(item, visit);
-            }
-        }
-        LogicalExpr::InSet { expr, .. } => for_each_subquery(expr, visit),
-        LogicalExpr::ScalarSubquery { subquery } | LogicalExpr::Exists { subquery, .. } => visit(subquery),
-        LogicalExpr::InSubquery { expr, subquery, .. } => {
-            for_each_subquery(expr, visit);
-            visit(subquery);
-        }
-        LogicalExpr::ArraySubscript { array, index } => {
-            for_each_subquery(array, visit);
-            for_each_subquery(index, visit);
-        }
-        LogicalExpr::Tuple { items } => {
-            for item in items {
-                for_each_subquery(item, visit);
-            }
-        }
-        LogicalExpr::WindowFunction {
-            args,
-            partition_by,
-            order_by,
-            ..
-        } => {
-            for arg in args {
-                for_each_subquery(arg, visit);
-            }
-            for expr in partition_by {
-                for_each_subquery(expr, visit);
-            }
-            for (expr, _) in order_by {
-                for_each_subquery(expr, visit);
-            }
-        }
+    let mut subqueries = Vec::new();
+    push_subqueries(expr, &mut subqueries);
+    for subquery in subqueries {
+        visit(subquery);
     }
 }

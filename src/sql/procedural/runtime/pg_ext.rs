@@ -678,19 +678,22 @@ struct StatementNames {
 
 impl StatementNames {
     fn note_set_expr(&mut self, body: &ast::SetExpr) {
-        match body {
-            ast::SetExpr::Select(select) => {
-                for item in &select.projection {
-                    if let ast::SelectItem::ExprWithAlias { alias, .. } = item {
-                        self.select_aliases.insert(ident_name(alias).0);
+        let mut stack = vec![body];
+        while let Some(cur) = stack.pop() {
+            match cur {
+                ast::SetExpr::Select(select) => {
+                    for item in &select.projection {
+                        if let ast::SelectItem::ExprWithAlias { alias, .. } = item {
+                            self.select_aliases.insert(ident_name(alias).0);
+                        }
                     }
                 }
+                ast::SetExpr::SetOperation { left, right, .. } => {
+                    stack.push(right);
+                    stack.push(left);
+                }
+                _ => {}
             }
-            ast::SetExpr::SetOperation { left, right, .. } => {
-                self.note_set_expr(left);
-                self.note_set_expr(right);
-            }
-            _ => {}
         }
     }
 }

@@ -26007,31 +26007,36 @@ impl EmbeddedDatabase {
     /// Excludes DML (`Insert`/`Update`/`Delete`), `LockRows`, CTAS, and DDL
     /// so DML index-probe and `FOR UPDATE` behavior remain untouched.
     pub(crate) fn is_optimizable_read_plan(plan: &sql::LogicalPlan) -> bool {
-        match plan {
-            sql::LogicalPlan::Scan { .. }
-            | sql::LogicalPlan::FilteredScan { .. }
-            | sql::LogicalPlan::DualScan
-            | sql::LogicalPlan::SystemView { .. } => true,
-            sql::LogicalPlan::Filter { input, .. }
-            | sql::LogicalPlan::Project { input, .. }
-            | sql::LogicalPlan::Aggregate { input, .. }
-            | sql::LogicalPlan::Sort { input, .. }
-            | sql::LogicalPlan::Limit { input, .. }
-            | sql::LogicalPlan::Explain { input, .. } => Self::is_optimizable_read_plan(input),
-            sql::LogicalPlan::Join { left, right, .. }
-            | sql::LogicalPlan::Union { left, right, .. }
-            | sql::LogicalPlan::Intersect { left, right, .. }
-            | sql::LogicalPlan::Except { left, right, .. } => {
-                Self::is_optimizable_read_plan(left) && Self::is_optimizable_read_plan(right)
+        let mut stack = vec![plan];
+        while let Some(cur) = stack.pop() {
+            match cur {
+                sql::LogicalPlan::Scan { .. }
+                | sql::LogicalPlan::FilteredScan { .. }
+                | sql::LogicalPlan::DualScan
+                | sql::LogicalPlan::SystemView { .. } => {}
+                sql::LogicalPlan::Filter { input, .. }
+                | sql::LogicalPlan::Project { input, .. }
+                | sql::LogicalPlan::Aggregate { input, .. }
+                | sql::LogicalPlan::Sort { input, .. }
+                | sql::LogicalPlan::Limit { input, .. }
+                | sql::LogicalPlan::Explain { input, .. } => stack.push(input),
+                sql::LogicalPlan::Join { left, right, .. }
+                | sql::LogicalPlan::Union { left, right, .. }
+                | sql::LogicalPlan::Intersect { left, right, .. }
+                | sql::LogicalPlan::Except { left, right, .. } => {
+                    stack.push(right);
+                    stack.push(left);
+                }
+                sql::LogicalPlan::With { ctes, query, .. } => {
+                    stack.push(query);
+                    for (_, cte_plan, _) in ctes {
+                        stack.push(cte_plan);
+                    }
+                }
+                _ => return false,
             }
-            sql::LogicalPlan::With { ctes, query, .. } => {
-                Self::is_optimizable_read_plan(query)
-                    && ctes
-                        .iter()
-                        .all(|(_, cte_plan, _)| Self::is_optimizable_read_plan(cte_plan))
-            }
-            _ => false,
         }
+        true
     }
 
     /// Parse and plan a parameterized statement with a cache key that cannot
@@ -27433,97 +27438,123 @@ impl EmbeddedDatabase {
             base_tables: &mut usize,
         ) -> bool {
             use sql::LogicalPlan as P;
-            match node {
-                P::Scan {
-                    table_name,
-                    as_of: None,
-                    ..
-                } => {
-                    if cte_names.iter().any(|n| n.eq_ignore_ascii_case(table_name)) {
-                        return true;
+            let mut stack = vec![node];
+            while let Some(cur) = stack.pop() {
+                match cur {
+                    P::Scan {
+                        table_name,
+                        as_of: None,
+                        ..
+                    } => {
+                        if cte_names.iter().any(|n| n.eq_ignore_ascii_case(table_name)) {
+                            continue;
+                        }
+                        *base_tables += 1;
+                        if db.tenant_manager.should_apply_rls(table_name, "SELECT")
+                            || db.storage.has_uncommitted_writes_for_table(table_name)
+                            || !matches!(db.storage.cached_table_kind(table_name), Ok(storage::TableKind::Table))
+                            || !db.storage.agg_row_count_hint(table_name).is_some_and(|n| n <= row_cap)
+                        {
+                            return false;
+                        }
                     }
-                    *base_tables += 1;
-                    !db.tenant_manager.should_apply_rls(table_name, "SELECT")
-                        && !db.storage.has_uncommitted_writes_for_table(table_name)
-                        && matches!(db.storage.cached_table_kind(table_name), Ok(storage::TableKind::Table))
-                        && db.storage.agg_row_count_hint(table_name).is_some_and(|n| n <= row_cap)
-                }
-                P::FilteredScan {
-                    table_name,
-                    predicate,
-                    as_of: None,
-                    ..
-                } => {
-                    if predicate
-                        .as_ref()
-                        .is_some_and(|e| !EmbeddedDatabase::expr_is_bounded_without_sleep_or_subquery(e))
-                    {
-                        return false;
+                    P::FilteredScan {
+                        table_name,
+                        predicate,
+                        as_of: None,
+                        ..
+                    } => {
+                        if predicate
+                            .as_ref()
+                            .is_some_and(|e| !EmbeddedDatabase::expr_is_bounded_without_sleep_or_subquery(e))
+                        {
+                            return false;
+                        }
+                        if cte_names.iter().any(|n| n.eq_ignore_ascii_case(table_name)) {
+                            continue;
+                        }
+                        *base_tables += 1;
+                        if db.tenant_manager.should_apply_rls(table_name, "SELECT")
+                            || db.storage.has_uncommitted_writes_for_table(table_name)
+                            || !matches!(db.storage.cached_table_kind(table_name), Ok(storage::TableKind::Table))
+                            || !db.storage.agg_row_count_hint(table_name).is_some_and(|n| n <= row_cap)
+                        {
+                            return false;
+                        }
                     }
-                    if cte_names.iter().any(|n| n.eq_ignore_ascii_case(table_name)) {
-                        return true;
+                    P::DualScan => {}
+                    P::Filter { input, predicate } => {
+                        if !EmbeddedDatabase::expr_is_bounded_without_sleep_or_subquery(predicate) {
+                            return false;
+                        }
+                        stack.push(input);
                     }
-                    *base_tables += 1;
-                    !db.tenant_manager.should_apply_rls(table_name, "SELECT")
-                        && !db.storage.has_uncommitted_writes_for_table(table_name)
-                        && matches!(db.storage.cached_table_kind(table_name), Ok(storage::TableKind::Table))
-                        && db.storage.agg_row_count_hint(table_name).is_some_and(|n| n <= row_cap)
-                }
-                P::DualScan => true,
-                P::Filter { input, predicate } => {
-                    EmbeddedDatabase::expr_is_bounded_without_sleep_or_subquery(predicate)
-                        && walk(db, input, cte_names, row_cap, base_tables)
-                }
-                P::Project {
-                    input,
-                    exprs,
-                    distinct_on,
-                    ..
-                } => {
-                    exprs
-                        .iter()
-                        .all(EmbeddedDatabase::expr_is_bounded_without_sleep_or_subquery)
-                        && distinct_on.as_ref().is_none_or(|d| {
-                            d.iter()
-                                .all(EmbeddedDatabase::expr_is_bounded_without_sleep_or_subquery)
-                        })
-                        && walk(db, input, cte_names, row_cap, base_tables)
-                }
-                P::Aggregate {
-                    input,
-                    group_by,
-                    aggr_exprs,
-                    having,
-                } => {
-                    group_by
-                        .iter()
-                        .all(EmbeddedDatabase::expr_is_bounded_without_sleep_or_subquery)
-                        && aggr_exprs
+                    P::Project {
+                        input,
+                        exprs,
+                        distinct_on,
+                        ..
+                    } => {
+                        if !exprs
                             .iter()
                             .all(EmbeddedDatabase::expr_is_bounded_without_sleep_or_subquery)
-                        && having
+                            || !distinct_on.as_ref().is_none_or(|d| {
+                                d.iter()
+                                    .all(EmbeddedDatabase::expr_is_bounded_without_sleep_or_subquery)
+                            })
+                        {
+                            return false;
+                        }
+                        stack.push(input);
+                    }
+                    P::Aggregate {
+                        input,
+                        group_by,
+                        aggr_exprs,
+                        having,
+                    } => {
+                        if !group_by
+                            .iter()
+                            .all(EmbeddedDatabase::expr_is_bounded_without_sleep_or_subquery)
+                            || !aggr_exprs
+                                .iter()
+                                .all(EmbeddedDatabase::expr_is_bounded_without_sleep_or_subquery)
+                            || !having
+                                .as_ref()
+                                .is_none_or(EmbeddedDatabase::expr_is_bounded_without_sleep_or_subquery)
+                        {
+                            return false;
+                        }
+                        stack.push(input);
+                    }
+                    P::Sort { input, exprs, .. } => {
+                        if !exprs
+                            .iter()
+                            .all(EmbeddedDatabase::expr_is_bounded_without_sleep_or_subquery)
+                        {
+                            return false;
+                        }
+                        stack.push(input);
+                    }
+                    P::Limit { input, .. } => stack.push(input),
+                    P::Join { left, right, on, .. } => {
+                        if !on
                             .as_ref()
                             .is_none_or(EmbeddedDatabase::expr_is_bounded_without_sleep_or_subquery)
-                        && walk(db, input, cte_names, row_cap, base_tables)
+                        {
+                            return false;
+                        }
+                        stack.push(right);
+                        stack.push(left);
+                    }
+                    P::Union { left, right, .. } | P::Intersect { left, right, .. } | P::Except { left, right, .. } => {
+                        stack.push(right);
+                        stack.push(left);
+                    }
+                    _ => return false,
                 }
-                P::Sort { input, exprs, .. } => {
-                    exprs
-                        .iter()
-                        .all(EmbeddedDatabase::expr_is_bounded_without_sleep_or_subquery)
-                        && walk(db, input, cte_names, row_cap, base_tables)
-                }
-                P::Limit { input, .. } => walk(db, input, cte_names, row_cap, base_tables),
-                P::Join { left, right, on, .. } => {
-                    on.as_ref()
-                        .is_none_or(EmbeddedDatabase::expr_is_bounded_without_sleep_or_subquery)
-                        && walk(db, left, cte_names, row_cap, base_tables)
-                        && walk(db, right, cte_names, row_cap, base_tables)
-                }
-                P::Union { left, right, .. } | P::Intersect { left, right, .. } | P::Except { left, right, .. } => {
-                    walk(db, left, cte_names, row_cap, base_tables) && walk(db, right, cte_names, row_cap, base_tables)
-                }
-                _ => false,
             }
+            true
         }
 
         for (_, cte_plan, _) in ctes {

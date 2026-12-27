@@ -270,21 +270,26 @@ pub fn scanned_tables(plan: &LogicalPlan) -> Vec<String> {
 }
 
 fn collect_tables(plan: &LogicalPlan, tables: &mut Vec<String>) {
-    if let LogicalPlan::Scan { table_name, alias, .. } | LogicalPlan::FilteredScan { table_name, alias, .. } = plan {
-        let governed = crate::sql::partition_plan::policy_table_of_scan(table_name, alias.as_deref());
-        if !tables.iter().any(|t| t == governed) {
-            tables.push(governed.to_string());
+    let mut stack = vec![plan];
+    while let Some(cur) = stack.pop() {
+        if let LogicalPlan::Scan { table_name, alias, .. } | LogicalPlan::FilteredScan { table_name, alias, .. } =
+            cur
+        {
+            let governed = crate::sql::partition_plan::policy_table_of_scan(table_name, alias.as_deref());
+            if !tables.iter().any(|t| t == governed) {
+                tables.push(governed.to_string());
+            }
         }
-    }
-    let Some((inputs, exprs)) = parts(plan) else { return };
-    for input in inputs {
-        collect_tables(input, tables);
-    }
-    for expr in exprs {
-        let (mut flat, mut subqueries) = (Vec::new(), Vec::new());
-        flatten(expr, &mut flat, &mut subqueries);
-        for subquery in subqueries {
-            collect_tables(subquery, tables);
+        let Some((inputs, exprs)) = parts(cur) else { continue };
+        for input in inputs.into_iter().rev() {
+            stack.push(input);
+        }
+        for expr in exprs {
+            let (mut flat, mut subqueries) = (Vec::new(), Vec::new());
+            flatten(expr, &mut flat, &mut subqueries);
+            for subquery in subqueries.into_iter().rev() {
+                stack.push(subquery);
+            }
         }
     }
 }
@@ -525,30 +530,47 @@ fn walk(plan: &LogicalPlan, table: &str, columns: &[String]) -> Result<bool, Ref
             }
             Ok(true)
         }
-        P::Union { left, right, all } => {
-            let on_left = walk(left, table, columns)?;
-            let on_right = walk(right, table, columns)?;
-            match (on_left, on_right, *all) {
-                (false, false, _) => Ok(false),
-                (_, _, false) => Err(Refusal::SetOperation { operation: "UNION" }),
-                (true, true, true) => {
-                    // A union matches its branches' columns by position, and
-                    // its output takes the names of the left branch. Each
-                    // branch has the column under its own name (the walks
-                    // above); it must also sit where the union's column of
-                    // that name is, or that column holds another column's
-                    // values in the rows of the other branch.
-                    let (left, right) = (left.schema(), right.schema());
-                    if let Some(column) = columns.iter().find(|c| {
-                        let at = left.get_column_index(c);
-                        at.is_none() || at != right.get_column_index(c)
-                    }) {
-                        return Err(Refusal::UnionColumnMoved { column: column.clone() });
-                    }
-                    Ok(true)
-                }
-                _ => Err(Refusal::UnionBranchWithoutTable),
+        P::Union { .. } => {
+            enum UnionTask<'a> {
+                Visit(&'a LogicalPlan),
+                Join(&'a LogicalPlan, &'a LogicalPlan, bool),
             }
+            let mut stack = vec![UnionTask::Visit(plan)];
+            let mut out: Vec<bool> = Vec::new();
+            while let Some(task) = stack.pop() {
+                match task {
+                    UnionTask::Visit(node) => {
+                        if let P::Union { left, right, all } = node {
+                            stack.push(UnionTask::Join(left, right, *all));
+                            stack.push(UnionTask::Visit(right));
+                            stack.push(UnionTask::Visit(left));
+                        } else {
+                            out.push(walk(node, table, columns)?);
+                        }
+                    }
+                    UnionTask::Join(left, right, all) => {
+                        let on_right = out.pop().unwrap_or(false);
+                        let on_left = out.pop().unwrap_or(false);
+                        let res = match (on_left, on_right, all) {
+                            (false, false, _) => false,
+                            (_, _, false) => return Err(Refusal::SetOperation { operation: "UNION" }),
+                            (true, true, true) => {
+                                let (left_s, right_s) = (left.schema(), right.schema());
+                                if let Some(column) = columns.iter().find(|c| {
+                                    let at = left_s.get_column_index(c);
+                                    at.is_none() || at != right_s.get_column_index(c)
+                                }) {
+                                    return Err(Refusal::UnionColumnMoved { column: column.clone() });
+                                }
+                                true
+                            }
+                            _ => return Err(Refusal::UnionBranchWithoutTable),
+                        };
+                        out.push(res);
+                    }
+                }
+            }
+            Ok(out.pop().unwrap_or(false))
         }
         P::Intersect { left, right, .. } => {
             if reads(left, table) || reads(right, table) {
