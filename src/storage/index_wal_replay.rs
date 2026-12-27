@@ -201,7 +201,7 @@ impl BatchInspector {
 
         for prefix in [
             b"meta:table:".as_slice(),
-            b"meta:table_constraints:".as_slice(),
+            b"table_constraints:".as_slice(),
             b"meta:attmissing:".as_slice(),
         ] {
             if let Some(rest) = key.strip_prefix(prefix) {
@@ -267,6 +267,9 @@ pub(crate) struct WalTailPlan {
     pub redo_mode: bool,
     pub wal_gap: bool,
     batches: Vec<BatchOpsSummary>,
+    /// Native RocksDB WAL batches collected when `DirectRedoLgwr` bypassed the
+    /// redo ring for an oversized (`>16 MiB`) `WriteBatch` (`prepare_oversized_redo_wal`).
+    native_batches: Vec<BatchOpsSummary>,
 }
 
 impl WalTailPlan {
@@ -285,6 +288,14 @@ impl WalTailPlan {
         };
         for batch in &self.batches {
             if batch.seq <= floor {
+                continue;
+            }
+            if batch.global_full_rebuild || batch.ddl_tables.contains(table) {
+                return true;
+            }
+        }
+        for batch in &self.native_batches {
+            if batch.seq <= marker.checkpoint_wal_seq {
                 continue;
             }
             if batch.global_full_rebuild || batch.ddl_tables.contains(table) {
@@ -313,6 +324,17 @@ impl WalTailPlan {
                 max_id = Some(max_id.map_or(m, |cur| cur.max(m)));
             }
         }
+        for batch in &self.native_batches {
+            if batch.seq <= marker.checkpoint_wal_seq {
+                continue;
+            }
+            if let Some(table_rows) = batch.touched_rows.get(table) {
+                rows.extend(table_rows.iter().copied());
+            }
+            if let Some(&m) = batch.max_row_id.get(table) {
+                max_id = Some(max_id.map_or(m, |cur| cur.max(m)));
+            }
+        }
         (rows, max_id)
     }
 }
@@ -328,22 +350,6 @@ pub(crate) fn build_wal_tail_plan(
         return WalTailPlan::default();
     }
 
-    if let Some(RedoTailRecovery { batches, wal_gap }) = storage.take_replayed_redo_tail() {
-        let mut plan = WalTailPlan {
-            redo_mode: true,
-            wal_gap,
-            batches: Vec::with_capacity(batches.len()),
-        };
-        if !wal_gap {
-            for (end_seq, raw) in batches {
-                let wb = WriteBatch::from_data(&raw);
-                plan.batches.push(inspect_batch(end_seq, &wb));
-            }
-        }
-        return plan;
-    }
-
-    // DirectRedoLgwr is inactive: inspect RocksDB native WAL.
     let min_wal_seq = art_snapshots
         .values()
         .map(|(_, m)| m.checkpoint_wal_seq)
@@ -351,11 +357,73 @@ pub(crate) fn build_wal_tail_plan(
         .min()
         .unwrap_or(0);
 
+    if let Some(RedoTailRecovery { batches, wal_gap }) = storage.take_replayed_redo_tail() {
+        let mut plan = WalTailPlan {
+            redo_mode: true,
+            wal_gap,
+            batches: Vec::with_capacity(batches.len()),
+            native_batches: Vec::new(),
+        };
+        if !wal_gap {
+            for (end_seq, raw) in batches {
+                let wb = WriteBatch::from_data(&raw);
+                plan.batches.push(inspect_batch(end_seq, &wb));
+            }
+            if let Some(pre_open) = storage.take_pre_open_wal_tail() {
+                plan.native_batches = pre_open.native_batches;
+            } else if storage.db.latest_sequence_number() > min_wal_seq {
+                plan.native_batches = collect_oversized_native_wal_batches(&storage.db, min_wal_seq);
+            }
+        }
+        return plan;
+    }
+
+    // DirectRedoLgwr is inactive: inspect RocksDB native WAL.
     if let Some(pre_open) = storage.take_pre_open_wal_tail() {
         return pre_open;
     }
 
     build_native_wal_tail_plan(&storage.db, min_wal_seq)
+}
+
+/// Collect native RocksDB `.log` WAL batches written after `min_wal_seq` when
+/// `DirectRedoLgwr` is active (used for oversized `>16 MiB` batches that bypass
+/// the redo ring via `prepare_oversized_redo_wal`, tolerating gaps from normal
+/// `disable_wal(true)` redo batches).
+pub(crate) fn collect_oversized_native_wal_tail_plan(db: &DB, min_wal_seq: u64) -> WalTailPlan {
+    WalTailPlan {
+        redo_mode: true,
+        wal_gap: false,
+        batches: Vec::new(),
+        native_batches: collect_oversized_native_wal_batches(db, min_wal_seq),
+    }
+}
+
+fn collect_oversized_native_wal_batches(db: &DB, min_wal_seq: u64) -> Vec<BatchOpsSummary> {
+    let latest = db.latest_sequence_number();
+    if latest <= min_wal_seq {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    if let Ok(mut updates) = db.get_updates_since(min_wal_seq) {
+        for item in updates.by_ref() {
+            let Ok((first, batch)) = item else {
+                break;
+            };
+            if first > latest {
+                break;
+            }
+            if batch.is_empty() {
+                continue;
+            }
+            let len = batch.len() as u64;
+            let end_seq = first.saturating_add(len.saturating_sub(1));
+            if end_seq > min_wal_seq {
+                out.push(inspect_batch(end_seq, &batch));
+            }
+        }
+    }
+    out
 }
 
 /// Inspect RocksDB's native `.log` WAL starting after `min_wal_seq`.
@@ -364,6 +432,7 @@ pub(crate) fn build_native_wal_tail_plan(db: &DB, min_wal_seq: u64) -> WalTailPl
         redo_mode: false,
         wal_gap: false,
         batches: Vec::new(),
+        native_batches: Vec::new(),
     };
 
     let latest = db.latest_sequence_number();

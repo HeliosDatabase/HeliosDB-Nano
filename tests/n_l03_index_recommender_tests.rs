@@ -167,4 +167,78 @@ fn scalar_json_compat_and_gate_privilege_enforcement() {
         !alice_rows.is_empty(),
         "alice with SELECT grant should see orders recommendations"
     );
+
+    // Explicit SQL string on catalog table must enforce Gate SELECT privileges.
+    let bob_sql_err = db
+        .query_params_for_session(
+            bob_sid,
+            "SELECT heliosdb_recommend_indexes('SELECT id FROM orders WHERE status = ''paid''')",
+            &[],
+        )
+        .unwrap_err();
+    assert!(
+        bob_sql_err.to_string().to_ascii_lowercase().contains("permission denied"),
+        "expected permission denied for bob on explicit SQL, got: {bob_sql_err}"
+    );
+    let bob_srf_sql_err = db
+        .query_params_for_session(
+            bob_sid,
+            "SELECT * FROM heliosdb_recommend_indexes('SELECT id FROM orders WHERE status = ''paid''')",
+            &[],
+        )
+        .unwrap_err();
+    assert!(
+        bob_srf_sql_err
+            .to_string()
+            .to_ascii_lowercase()
+            .contains("permission denied"),
+        "expected permission denied for bob on explicit SQL SRF, got: {bob_srf_sql_err}"
+    );
+
+    let alice_sql_ok = db
+        .query_params_for_session(
+            alice_sid,
+            "SELECT heliosdb_recommend_indexes('SELECT id FROM orders WHERE status = ''paid''')",
+            &[],
+        )
+        .expect("alice has SELECT on orders for explicit SQL");
+    assert_eq!(alice_sql_ok.len(), 1);
+
+    // Catalog-less synthetic table fallback continues working for non-existent tables.
+    let bob_synthetic = db
+        .query_params_for_session(
+            bob_sid,
+            "SELECT heliosdb_recommend_indexes('SELECT id FROM virtual_uncreated_tbl WHERE col_x = 1')",
+            &[],
+        )
+        .expect("catalog-less synthetic table fallback remains available");
+    assert_eq!(bob_synthetic.len(), 1);
+}
+
+#[test]
+fn non_tty_repl_recommend_command_executes_cleanly() {
+    use heliosdb_nano::repl::{MetaCommand, MetaCommandResult};
+
+    let db = seed_orders_db();
+    db.storage.index_workload().set_sample_every(1);
+    db.storage.index_workload().set_enabled(true);
+    let _ = db
+        .query("SELECT id FROM orders WHERE customer_id = 7", &[])
+        .expect("seed workload");
+
+    let cmd_all = MetaCommand::parse("\\recommend").expect("parse \\recommend");
+    assert_eq!(cmd_all, MetaCommand::RecommendIndexes(None));
+    assert!(matches!(
+        cmd_all.execute(&db, false, None).expect("execute \\recommend"),
+        MetaCommandResult::Continue
+    ));
+
+    let cmd_tbl = MetaCommand::parse("\\recommend orders").expect("parse \\recommend orders");
+    assert_eq!(cmd_tbl, MetaCommand::RecommendIndexes(Some("orders".to_string())));
+    assert!(matches!(
+        cmd_tbl
+            .execute(&db, false, None)
+            .expect("execute \\recommend orders"),
+        MetaCommandResult::Continue
+    ));
 }

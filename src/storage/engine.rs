@@ -4148,9 +4148,37 @@ impl StorageEngine {
     pub(crate) fn active_tenant_cdc_target(
         &self,
     ) -> Option<(Arc<crate::tenant::TenantManager>, crate::tenant::TenantId)> {
+        if crate::tenant::TenantManager::is_in_migration_apply() {
+            return None;
+        }
         let tm = self.tenant_manager()?;
         let tid = tm.effective_tenant_id()?;
         Some((tm, tid))
+    }
+
+    #[inline]
+    pub(crate) fn active_tenant_cdc_target_for_table(
+        &self,
+        table_name: &str,
+    ) -> Option<(Arc<crate::tenant::TenantManager>, crate::tenant::TenantId)> {
+        if crate::tenant::TenantManager::is_in_migration_apply() {
+            return None;
+        }
+        let tm = self.tenant_manager()?;
+        let tid = tm
+            .effective_tenant_id()
+            .or_else(|| tm.active_migrating_tenant_for_table(table_name))?;
+        Some((tm, tid))
+    }
+
+    #[inline]
+    pub(crate) fn has_active_tenant_cdc(&self) -> bool {
+        if crate::tenant::TenantManager::is_in_migration_apply() {
+            return false;
+        }
+        self.tenant_manager().is_some_and(|tm| {
+            tm.effective_tenant_id().is_some() || tm.has_active_migrating_schema_tenants()
+        })
     }
 
     #[inline]
@@ -4158,7 +4186,55 @@ impl StorageEngine {
         if table_name.starts_with("__mv_") || super::internal_relations::is_internal_relation(table_name).is_some() {
             return false;
         }
-        self.active_tenant_cdc_target().is_some()
+        self.active_tenant_cdc_target_for_table(table_name).is_some()
+    }
+
+    #[inline]
+    pub(crate) fn check_tenant_migration_fence(&self, table_name: &str) -> Result<()> {
+        let Some(tm) = self.tenant_manager() else {
+            return Ok(());
+        };
+        tm.check_write_fence_for_table(table_name)
+            .map_err(Error::storage)
+    }
+
+    pub(crate) fn check_tenant_migration_fence_for_txn<'t>(
+        &self,
+        unattributed: bool,
+        written_tables: impl IntoIterator<Item = &'t str>,
+        insert_log: &[(Vec<u8>, Vec<u8>)],
+        write_set: &dashmap::DashMap<Vec<u8>, Option<Vec<u8>>>,
+    ) -> Result<()> {
+        let Some(tm) = self.tenant_manager() else {
+            return Ok(());
+        };
+        if !tm.has_any_migration_fence() {
+            return Ok(());
+        }
+        if !unattributed {
+            for table in written_tables {
+                tm.check_write_fence_for_table(table).map_err(Error::storage)?;
+            }
+            return Ok(());
+        }
+        let parse_table = |key: &[u8]| -> Option<String> {
+            let rest = key.strip_prefix(b"data:".as_slice())?;
+            let text = std::str::from_utf8(rest).ok()?;
+            let pos = text.rfind(':')?;
+            let table = text.get(..pos)?;
+            (!table.is_empty()).then(|| table.to_string())
+        };
+        for (key, _) in insert_log {
+            if let Some(tbl) = parse_table(key) {
+                tm.check_write_fence_for_table(&tbl).map_err(Error::storage)?;
+            }
+        }
+        for entry in write_set.iter() {
+            if let Some(tbl) = parse_table(entry.key()) {
+                tm.check_write_fence_for_table(&tbl).map_err(Error::storage)?;
+            }
+        }
+        tm.check_write_fence_for_table("").map_err(Error::storage)
     }
 
     /// Rebuild predicate-pushdown bloom filters and zone maps for `table_name`
@@ -4257,7 +4333,7 @@ impl StorageEngine {
         {
             return Ok(None);
         }
-        let Some((tm, tid)) = self.active_tenant_cdc_target() else {
+        let Some((tm, tid)) = self.active_tenant_cdc_target_for_table(table_name) else {
             return Ok(None);
         };
         let now = chrono::Utc::now().to_rfc3339();
@@ -4288,12 +4364,21 @@ impl StorageEngine {
     ) -> Result<
         Option<(
             Arc<crate::tenant::TenantManager>,
-            crate::tenant::TenantId,
-            Vec<crate::tenant::ChangeEvent>,
+            Vec<(crate::tenant::TenantId, Vec<crate::tenant::ChangeEvent>)>,
         )>,
     > {
-        let Some((tm, tid)) = self.active_tenant_cdc_target() else {
+        if crate::tenant::TenantManager::is_in_migration_apply() {
             return Ok(None);
+        }
+        let Some(tm) = self.tenant_manager() else {
+            return Ok(None);
+        };
+        let active_tid = tm.effective_tenant_id();
+        if active_tid.is_none() && !tm.has_active_migrating_schema_tenants() {
+            return Ok(None);
+        }
+        let resolve_tid = |table: &str| -> Option<crate::tenant::TenantId> {
+            active_tid.or_else(|| tm.active_migrating_tenant_for_table(table))
         };
         let parse_data = |key: &[u8]| -> Option<(String, u64)> {
             let rest = key.strip_prefix(b"data:".as_slice())?;
@@ -4313,7 +4398,8 @@ impl StorageEngine {
         };
 
         let now = chrono::Utc::now().to_rfc3339();
-        let mut events = Vec::new();
+        let mut grouped: std::collections::HashMap<crate::tenant::TenantId, Vec<crate::tenant::ChangeEvent>> =
+            std::collections::HashMap::new();
         let has_ws = !write_set.is_empty();
 
         for (key, val) in insert_log {
@@ -4323,10 +4409,13 @@ impl StorageEngine {
             let Some((table, row_id)) = parse_data(key) else {
                 continue;
             };
+            let Some(tid) = resolve_tid(&table) else {
+                continue;
+            };
             let Ok(new_tuple) = bincode::deserialize::<Tuple>(val) else {
                 continue;
             };
-            events.push(self.stage_tcdc_event_into_batch(
+            let ev = self.stage_tcdc_event_into_batch(
                 batch,
                 &tm,
                 tid,
@@ -4336,7 +4425,8 @@ impl StorageEngine {
                 None,
                 Some(&new_tuple),
                 &now,
-            )?);
+            )?;
+            grouped.entry(tid).or_default().push(ev);
         }
 
         if has_ws {
@@ -4350,6 +4440,9 @@ impl StorageEngine {
 
             let mut schema_cache: std::collections::HashMap<String, crate::Schema> = std::collections::HashMap::new();
             for (table, row_id, maybe_bytes) in staged_rows {
+                let Some(tid) = resolve_tid(&table) else {
+                    continue;
+                };
                 let schema = if let Some(s) = schema_cache.get(&table) {
                     s
                 } else {
@@ -4367,7 +4460,7 @@ impl StorageEngine {
                         let Ok(new_tuple) = bincode::deserialize::<Tuple>(&bytes) else {
                             continue;
                         };
-                        events.push(self.stage_tcdc_event_into_batch(
+                        let ev = self.stage_tcdc_event_into_batch(
                             batch,
                             &tm,
                             tid,
@@ -4377,13 +4470,14 @@ impl StorageEngine {
                             None,
                             Some(&new_tuple),
                             &now,
-                        )?);
+                        )?;
+                        grouped.entry(tid).or_default().push(ev);
                     }
                     (Some(old), Some(bytes)) => {
                         let Ok(new_tuple) = bincode::deserialize::<Tuple>(&bytes) else {
                             continue;
                         };
-                        events.push(self.stage_tcdc_event_into_batch(
+                        let ev = self.stage_tcdc_event_into_batch(
                             batch,
                             &tm,
                             tid,
@@ -4393,10 +4487,11 @@ impl StorageEngine {
                             Some(&old),
                             Some(&new_tuple),
                             &now,
-                        )?);
+                        )?;
+                        grouped.entry(tid).or_default().push(ev);
                     }
                     (Some(old), None) => {
-                        events.push(self.stage_tcdc_event_into_batch(
+                        let ev = self.stage_tcdc_event_into_batch(
                             batch,
                             &tm,
                             tid,
@@ -4406,17 +4501,18 @@ impl StorageEngine {
                             Some(&old),
                             None,
                             &now,
-                        )?);
+                        )?;
+                        grouped.entry(tid).or_default().push(ev);
                     }
                     (None, None) => {}
                 }
             }
         }
 
-        if events.is_empty() {
+        if grouped.is_empty() {
             Ok(None)
         } else {
-            Ok(Some((tm, tid, events)))
+            Ok(Some((tm, grouped.into_iter().collect())))
         }
     }
 
@@ -5855,7 +5951,7 @@ impl StorageEngine {
         db_path: &Path,
         opts: &Options,
         key_manager: Option<&KeyManager>,
-        collect_wal_tail: bool,
+        direct_redo_active: bool,
     ) -> Result<Option<super::index_wal_replay::WalTailPlan>> {
         if !Self::is_existing_store(db_path)? {
             return Ok(None);
@@ -5876,9 +5972,14 @@ impl StorageEngine {
             ))
         })?;
         let check = super::tde::verify_key_check_without_install(&probe, key_manager);
-        let wal_tail = if check.is_ok() && collect_wal_tail {
-            super::index_wal_replay::min_checkpoint_wal_seq_from_db(&probe, key_manager)
-                .map(|min_wal_seq| super::index_wal_replay::build_native_wal_tail_plan(&probe, min_wal_seq))
+        let wal_tail = if check.is_ok() {
+            super::index_wal_replay::min_checkpoint_wal_seq_from_db(&probe, key_manager).map(|min_wal_seq| {
+                if direct_redo_active {
+                    super::index_wal_replay::collect_oversized_native_wal_tail_plan(&probe, min_wal_seq)
+                } else {
+                    super::index_wal_replay::build_native_wal_tail_plan(&probe, min_wal_seq)
+                }
+            })
         } else {
             None
         };
@@ -6035,7 +6136,7 @@ impl StorageEngine {
                         &db_path,
                         &opts,
                         key_manager.as_deref(),
-                        !direct_redo_active,
+                        direct_redo_active,
                     )?;
                     let db = match DB::open_cf_descriptors(&opts, path_ref, column_families) {
                         Ok(db) => db,
@@ -14587,7 +14688,23 @@ impl StorageEngine {
         // `schema.columns.len()`-wide tuple themselves, answering a requested
         // column past the row's end from the same missing values.
         let missing = self.missing_values(table_name)?;
-        self.scan_table_with_schema_missing(table_name, schema, decode_hint, missing.as_deref())
+        self.scan_table_with_schema_missing(table_name, schema, decode_hint, missing.as_deref(), None)
+    }
+
+    pub(crate) fn scan_table_with_schema_at_snapshot(
+        &self,
+        table_name: &str,
+        schema: &crate::Schema,
+        snapshot: &rocksdb::Snapshot<'_>,
+    ) -> Result<Vec<Tuple>> {
+        let missing = self.missing_values(table_name)?;
+        self.scan_table_with_schema_missing(
+            table_name,
+            schema,
+            RowDecodeHint::Full,
+            missing.as_deref(),
+            Some(snapshot),
+        )
     }
 
     /// Main's rows of `table_name`, decoded as [`Self::scan_table_with_schema`] decodes
@@ -14601,7 +14718,7 @@ impl StorageEngine {
         schema: &crate::Schema,
         missing: Option<&super::row_shape::MissingValues>,
     ) -> Result<Vec<Tuple>> {
-        self.scan_table_with_schema_missing(table_name, schema, RowDecodeHint::Full, missing)
+        self.scan_table_with_schema_missing(table_name, schema, RowDecodeHint::Full, missing, None)
     }
 
     fn scan_table_with_schema_missing(
@@ -14610,6 +14727,7 @@ impl StorageEngine {
         schema: &crate::Schema,
         decode_hint: RowDecodeHint<'_>,
         missing: Option<&super::row_shape::MissingValues>,
+        snapshot: Option<&rocksdb::Snapshot<'_>>,
     ) -> Result<Vec<Tuple>> {
         self.check_table_readable(table_name)?;
         let scan_start = std::time::Instant::now();
@@ -14677,7 +14795,10 @@ impl StorageEngine {
         } else {
             2 * 1024 * 1024
         };
-        let read_opts = Self::prefix_scan_read_opts(prefix_bytes, fill_cache, readahead_bytes);
+        let mut read_opts = Self::prefix_scan_read_opts(prefix_bytes, fill_cache, readahead_bytes);
+        if let Some(snap) = snapshot {
+            read_opts.set_snapshot(snap);
+        }
         let mut iter = self.db.raw_iterator_opt(read_opts);
         iter.seek(prefix_bytes);
 
@@ -23413,6 +23534,7 @@ impl StorageEngine {
         schema: &crate::Schema,
         fill_identity: bool,
     ) -> Result<u64> {
+        self.check_tenant_migration_fence(table_name)?;
         // R1.1: allocate the row id from the volatile counter — the durable
         // next_row_id() pays a counter put PLUS a synced WAL UpdateCounter
         // append per row (one of the two fsyncs that capped plan-arm INSERT
@@ -23549,7 +23671,7 @@ impl StorageEngine {
                     .stage_insert(&mut batch, table_name, row_id, tuple.clone())?;
             }
             let pending_tcdc = if !bulk_mode && self.should_track_tenant_cdc_for_table(table_name) {
-                if let Some((tm, tid)) = self.active_tenant_cdc_target() {
+                if let Some((tm, tid)) = self.active_tenant_cdc_target_for_table(table_name) {
                     let now = chrono::Utc::now().to_rfc3339();
                     let ev = self.stage_tcdc_event_into_batch(
                         &mut batch,
@@ -23824,7 +23946,7 @@ impl StorageEngine {
                     .stage_insert(&mut batch, table_name, row_id, tuple.clone())?;
             }
             let pending_tcdc = if self.should_track_tenant_cdc_for_table(table_name) {
-                if let Some((tm, tid)) = self.active_tenant_cdc_target() {
+                if let Some((tm, tid)) = self.active_tenant_cdc_target_for_table(table_name) {
                     let now = chrono::Utc::now().to_rfc3339();
                     let ev = self.stage_tcdc_event_into_batch(
                         &mut batch,
@@ -24085,6 +24207,7 @@ impl StorageEngine {
         prepared: Vec<(u64, Tuple)>,
         schema: &crate::Schema,
     ) -> Result<u64> {
+        self.check_tenant_migration_fence(table_name)?;
         let _table_scope = self.lock_main_table_for_write(table_name)?;
         // sprinter 6bc4a4040eb7 (B2): main-only writer — refused on a branch.
         self.refuse_main_only_write_on_branch("the fast batch INSERT path")?;
@@ -25083,6 +25206,7 @@ impl StorageEngine {
         schema: &crate::Schema,
         index_update_needed: Option<bool>,
     ) -> Result<u64> {
+        self.check_tenant_migration_fence(table_name)?;
         let _locks = self.lock_main_table_for_write(table_name)?;
         // sprinter 6bc4a4040eb7 (B2): main-only writer — refused on a branch.
         self.refuse_main_only_write_on_branch("the fast UPDATE path")?;
@@ -25162,6 +25286,7 @@ impl StorageEngine {
         schema: &crate::Schema,
         vector_old_tuple: Option<&Tuple>,
     ) -> Result<u64> {
+        self.check_tenant_migration_fence(table_name)?;
         let _locks = self.lock_main_table_for_write(table_name)?;
         self.update_tuple_fast_no_index_locked_with_raw(table_name, row_id, new_tuple, schema, vector_old_tuple, None)
     }
@@ -25475,7 +25600,7 @@ impl StorageEngine {
                 }
             }
             let pending_tcdc = if track_tcdc {
-                if let Some((tm, tid)) = self.active_tenant_cdc_target() {
+                if let Some((tm, tid)) = self.active_tenant_cdc_target_for_table(table_name) {
                     let now = chrono::Utc::now().to_rfc3339();
                     let change_type = if image.is_some() {
                         crate::tenant::ChangeType::Update
@@ -26237,6 +26362,7 @@ impl StorageEngine {
         old_tuple: &Tuple,
         schema: &crate::Schema,
     ) -> Result<u64> {
+        self.check_tenant_migration_fence(table_name)?;
         let _locks = self.lock_main_table_for_write(table_name)?;
         // sprinter 6bc4a4040eb7 (B2): main-only writer — refused on a branch.
         self.refuse_main_only_write_on_branch("the fast DELETE path")?;
@@ -26301,6 +26427,7 @@ impl StorageEngine {
         pk_key: &[u8],
         pk_value: &crate::Value,
     ) -> Result<u64> {
+        self.check_tenant_migration_fence(table_name)?;
         let _locks = self.lock_main_table_for_write(table_name)?;
         // sprinter 6bc4a4040eb7 (B2): main-only writer — refused on a branch.
         self.refuse_main_only_write_on_branch("the fast DELETE path")?;
@@ -29698,7 +29825,13 @@ mod vector_checkpoint_interleaving_tests {
         let manager = engine.vector_indexes();
         assert!(!manager.snapshot_is_clean());
         let marker_b = super::super::index_snapshot::vec_snapshot_marker_key("idx_cache_b");
-        assert!(engine.db.get(&marker_b).unwrap().is_none());
+        let initial_marker_b_bytes = engine
+            .db
+            .get(&marker_b)
+            .unwrap()
+            .expect("N-L02 retains v2 vecsnapv marker on disk for WAL-tail replay");
+        let initial_marker_b = super::super::index_snapshot::SnapshotMarkerV2::decode(&initial_marker_b_bytes)
+            .expect("valid SnapshotMarkerV2 on idx_cache_b");
         let table_owner = engine.lock_table_for_write("cache_a").unwrap();
         let schema = engine.catalog().get_table_schema("cache_a").unwrap();
         let key = ArtIndexManager::encode_key(&[Value::Int4(1)]);
@@ -29750,7 +29883,11 @@ mod vector_checkpoint_interleaving_tests {
             !manager.snapshot_is_clean(),
             "dirty policy is not reset under an existing owner"
         );
-        assert!(engine.db.get(&marker_b).unwrap().is_none());
+        assert_eq!(
+            engine.db.get(&marker_b).unwrap().as_deref(),
+            Some(initial_marker_b_bytes.as_slice()),
+            "skipped checkpoint must not rewrite or rearm idx_cache_b marker"
+        );
         engine
             .write_direct_batch_with_vector(batch, None, None, Some(&mut publication))
             .unwrap();
@@ -29762,7 +29899,8 @@ mod vector_checkpoint_interleaving_tests {
         drop(table_owner);
         // The low-level KV API leaves index maintenance to its caller. This is
         // a valid caller-owned B write + public graph hook, after A consumed
-        // the global dirty flag. Its old B dump must never regain eligibility.
+        // the global dirty flag. Its old B marker must remain at its original
+        // checkpoint sequence/CRC (not re-armed to cover the post-checkpoint mutation).
         let table_b = engine.lock_table_for_write("cache_b").unwrap();
         let schema_b = engine.catalog().get_table_schema("cache_b").unwrap();
         let row_b = engine.art_indexes().pk_index_lookup("cache_b", &key).unwrap();
@@ -29778,9 +29916,24 @@ mod vector_checkpoint_interleaving_tests {
         manager.on_row_update("cache_b", row_b, &schema_b, Some(&old_b), &new_b);
         drop(row_b_owner);
         drop(table_b);
-        assert!(
-            engine.db.get(&marker_b).unwrap().is_none(),
-            "later raw B mutation cannot trust a stale dump"
+        let after_b_bytes = engine
+            .db
+            .get(&marker_b)
+            .unwrap()
+            .expect("idx_cache_b v2 marker remains on disk");
+        let after_b = super::super::index_snapshot::SnapshotMarkerV2::decode(&after_b_bytes)
+            .expect("valid SnapshotMarkerV2 on idx_cache_b");
+        assert_eq!(
+            after_b.checkpoint_wal_seq, initial_marker_b.checkpoint_wal_seq,
+            "idx_cache_b marker checkpoint_wal_seq must not advance without a checkpoint"
+        );
+        assert_eq!(
+            after_b.checkpoint_redo_seq, initial_marker_b.checkpoint_redo_seq,
+            "idx_cache_b marker checkpoint_redo_seq must not advance without a checkpoint"
+        );
+        assert_eq!(
+            after_b.blob_crc32c, initial_marker_b.blob_crc32c,
+            "idx_cache_b marker blob_crc32c must stay unchanged"
         );
         assert_eq!(
             manager.search("idx_cache_b", &vec![0.0, 0.0], 1).unwrap()[0]
@@ -29792,15 +29945,29 @@ mod vector_checkpoint_interleaving_tests {
         let reopened = database(root.path());
         let report = reopened.storage.last_index_open_report().unwrap();
         assert_eq!(
-            report.vector_reloaded, 0,
-            "both invalid dumps must be rebuilt: {report:?}"
+            report.vector_reloaded, 2,
+            "N-L02 reloads both v2 dumps and replays post-checkpoint WAL tail: {report:?}"
         );
-        assert_eq!(report.vector_rebuilt, 2, "{report:?}");
+        assert_eq!(report.vector_rebuilt, 0, "{report:?}");
+        assert!(
+            report.wal_tail_rows_replayed >= 2,
+            "WAL tail must replay post-checkpoint cache_a and cache_b updates: {report:?}"
+        );
         assert_eq!(
             reopened
                 .storage
                 .vector_indexes()
                 .search("idx_cache_b", &vec![0.0, 0.0], 1)
+                .unwrap()[0]
+                .1
+                .classify(),
+            std::num::FpCategory::Zero
+        );
+        assert_eq!(
+            reopened
+                .storage
+                .vector_indexes()
+                .search("idx_cache_a", &vec![800.0, 0.0], 1)
                 .unwrap()[0]
                 .1
                 .classify(),

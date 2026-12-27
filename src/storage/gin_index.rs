@@ -803,7 +803,10 @@ fn eval_gin_expr(
                 })
                 .collect();
             if keys.is_empty() {
-                return Some(HashSet::new());
+                return match op {
+                    BinaryOperator::JsonExistsAll => None,
+                    _ => Some(HashSet::new()),
+                };
             }
             let gin = names.iter().find_map(|n| match indexes.get(n) {
                 Some(GinEntry::Jsonb(g)) if &g.column_name == col_name => Some(g),

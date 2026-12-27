@@ -1039,6 +1039,176 @@ pub fn srf_schema(name: &str, alias: Option<&str>) -> Option<Schema> {
     ))
 }
 
+fn collect_expr_tables(expr: &LogicalExpr, out: &mut HashSet<String>) {
+    match expr {
+        LogicalExpr::ScalarSubquery { subquery } => collect_plan_tables(subquery, out),
+        LogicalExpr::InSubquery { expr, subquery, .. } => {
+            collect_expr_tables(expr, out);
+            collect_plan_tables(subquery, out);
+        }
+        LogicalExpr::Exists { subquery, .. } => collect_plan_tables(subquery, out),
+        LogicalExpr::BinaryExpr { left, right, .. } => {
+            collect_expr_tables(left, out);
+            collect_expr_tables(right, out);
+        }
+        LogicalExpr::UnaryExpr { expr, .. } | LogicalExpr::Cast { expr, .. } => {
+            collect_expr_tables(expr, out);
+        }
+        LogicalExpr::Between { expr, low, high, .. } => {
+            collect_expr_tables(expr, out);
+            collect_expr_tables(low, out);
+            collect_expr_tables(high, out);
+        }
+        LogicalExpr::InList { expr, list, .. } => {
+            collect_expr_tables(expr, out);
+            for item in list {
+                collect_expr_tables(item, out);
+            }
+        }
+        LogicalExpr::InSet { expr, .. } => collect_expr_tables(expr, out),
+        LogicalExpr::Case {
+            expr,
+            when_then,
+            else_result,
+        } => {
+            if let Some(op) = expr {
+                collect_expr_tables(op, out);
+            }
+            for (w, t) in when_then {
+                collect_expr_tables(w, out);
+                collect_expr_tables(t, out);
+            }
+            if let Some(e) = else_result {
+                collect_expr_tables(e, out);
+            }
+        }
+        LogicalExpr::ScalarFunction { args, .. } | LogicalExpr::AggregateFunction { args, .. } => {
+            for a in args {
+                collect_expr_tables(a, out);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn collect_plan_tables(plan: &LogicalPlan, out: &mut HashSet<String>) {
+    match plan {
+        LogicalPlan::Scan { table_name, .. } => {
+            out.insert(table_name.clone());
+        }
+        LogicalPlan::FilteredScan {
+            table_name, predicate, ..
+        } => {
+            out.insert(table_name.clone());
+            if let Some(pred) = predicate {
+                collect_expr_tables(pred, out);
+            }
+        }
+        LogicalPlan::Filter { input, predicate } => {
+            collect_plan_tables(input, out);
+            collect_expr_tables(predicate, out);
+        }
+        LogicalPlan::Project {
+            input,
+            exprs,
+            distinct_on,
+            ..
+        } => {
+            collect_plan_tables(input, out);
+            for e in exprs {
+                collect_expr_tables(e, out);
+            }
+            if let Some(don) = distinct_on {
+                for e in don {
+                    collect_expr_tables(e, out);
+                }
+            }
+        }
+        LogicalPlan::Aggregate {
+            input,
+            group_by,
+            aggr_exprs,
+            having,
+        } => {
+            collect_plan_tables(input, out);
+            for e in group_by {
+                collect_expr_tables(e, out);
+            }
+            for e in aggr_exprs {
+                collect_expr_tables(e, out);
+            }
+            if let Some(h) = having {
+                collect_expr_tables(h, out);
+            }
+        }
+        LogicalPlan::Join { left, right, on, .. } => {
+            collect_plan_tables(left, out);
+            collect_plan_tables(right, out);
+            if let Some(cond) = on {
+                collect_expr_tables(cond, out);
+            }
+        }
+        LogicalPlan::Sort { input, exprs, .. } => {
+            collect_plan_tables(input, out);
+            for e in exprs {
+                collect_expr_tables(e, out);
+            }
+        }
+        LogicalPlan::Limit { input, .. } => collect_plan_tables(input, out),
+        LogicalPlan::LockRows { input, tables, .. } => {
+            for t in tables {
+                out.insert(t.clone());
+            }
+            collect_plan_tables(input, out);
+        }
+        LogicalPlan::Union { left, right, .. }
+        | LogicalPlan::Intersect { left, right, .. }
+        | LogicalPlan::Except { left, right, .. } => {
+            collect_plan_tables(left, out);
+            collect_plan_tables(right, out);
+        }
+        LogicalPlan::Update {
+            table_name,
+            assignments,
+            selection,
+            ..
+        } => {
+            out.insert(table_name.clone());
+            for (_, e) in assignments {
+                collect_expr_tables(e, out);
+            }
+            if let Some(sel) = selection {
+                collect_expr_tables(sel, out);
+            }
+        }
+        LogicalPlan::Delete {
+            table_name, selection, ..
+        } => {
+            out.insert(table_name.clone());
+            if let Some(sel) = selection {
+                collect_expr_tables(sel, out);
+            }
+        }
+        LogicalPlan::Insert {
+            table_name, values, ..
+        } => {
+            out.insert(table_name.clone());
+            for row in values {
+                for e in row {
+                    collect_expr_tables(e, out);
+                }
+            }
+        }
+        LogicalPlan::InsertSelect {
+            table_name, source, ..
+        } => {
+            out.insert(table_name.clone());
+            collect_plan_tables(source, out);
+        }
+        _ => {}
+    }
+}
+
 fn looks_like_sql_statement(s: &str) -> bool {
     let trimmed = s.trim_start().to_ascii_lowercase();
     trimmed.starts_with("select ")
@@ -1061,6 +1231,7 @@ pub fn recommend_for_sql_or_engine(
             let parser = Parser::new();
             let stmts = parser.parse(text)?;
             let catalog_opt = storage.map(|s| s.catalog());
+            let gate_opt = storage.and_then(|s| Gate::current(s).transpose()).transpose()?;
             let planner = match catalog_opt.as_ref() {
                 Some(cat) => Planner::with_catalog(cat),
                 None => Planner::new(),
@@ -1073,6 +1244,16 @@ pub fn recommend_for_sql_or_engine(
                     }
                     Err(err) => return Err(err),
                 };
+                if let (Some(storage), Some(gate)) = (storage, gate_opt.as_ref()) {
+                    let catalog = storage.catalog();
+                    let mut tables = HashSet::new();
+                    collect_plan_tables(&plan, &mut tables);
+                    for tbl in tables {
+                        if catalog.table_exists(&tbl).unwrap_or(false) {
+                            gate.require_relation(&tbl, "SELECT", &RequiredColumns::AllColumns)?;
+                        }
+                    }
+                }
                 recommender.add_query(plan);
             }
         }

@@ -460,32 +460,30 @@ impl PredicatePushdownManager {
                 high,
                 negated,
             } => {
-                if let LogicalExpr::Column { name, .. } = expr.as_ref() {
-                    if let (Some(low_val), Some(high_val)) = (
-                        Self::resolve_pushdown_value(low, parameters),
-                        Self::resolve_pushdown_value(high, parameters),
-                    ) {
-                        if let Some(col_idx) = schema.get_column_index(name) {
-                            let Some(column) = schema.columns.get(col_idx) else {
-                                return;
-                            };
-                            let low_value = coerce_literal_for_column(low_val, &column.data_type);
-                            let high_value = coerce_literal_for_column(high_val, &column.data_type);
-                            predicates.push(AnalyzedPredicate {
-                                column_name: name.clone(),
-                                column_index: col_idx,
-                                op: if *negated {
-                                    PredicateOp::NotEq
-                                } else {
-                                    PredicateOp::Between
-                                },
-                                value: low_value,
-                                value2: Some(high_value),
-                                value_list: Vec::new(),
-                                selectivity: 0.2, // Estimate
-                                can_use_bloom: false,
-                                can_use_zone_map: true,
-                            });
+                if !*negated {
+                    if let LogicalExpr::Column { name, .. } = expr.as_ref() {
+                        if let (Some(low_val), Some(high_val)) = (
+                            Self::resolve_pushdown_value(low, parameters),
+                            Self::resolve_pushdown_value(high, parameters),
+                        ) {
+                            if let Some(col_idx) = schema.get_column_index(name) {
+                                let Some(column) = schema.columns.get(col_idx) else {
+                                    return;
+                                };
+                                let low_value = coerce_literal_for_column(low_val, &column.data_type);
+                                let high_value = coerce_literal_for_column(high_val, &column.data_type);
+                                predicates.push(AnalyzedPredicate {
+                                    column_name: name.clone(),
+                                    column_index: col_idx,
+                                    op: PredicateOp::Between,
+                                    value: low_value,
+                                    value2: Some(high_value),
+                                    value_list: Vec::new(),
+                                    selectivity: 0.2, // Estimate
+                                    can_use_bloom: false,
+                                    can_use_zone_map: true,
+                                });
+                            }
                         }
                     }
                 }

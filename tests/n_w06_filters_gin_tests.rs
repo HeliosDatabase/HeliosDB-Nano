@@ -183,3 +183,117 @@ fn n_w06_gin_index_accelerates_jsonb_and_fts_across_dml_and_reopen() {
     db.execute("DROP INDEX idx_docs_meta_gin").unwrap();
     assert!(!db.storage.gin_indexes().index_exists("idx_docs_meta_gin"));
 }
+
+#[test]
+fn n_w06_bulk_sst_copy_invalidates_filters_and_preserves_query_accuracy() {
+    let temp = TempDir::new().unwrap();
+    let db = EmbeddedDatabase::new(temp.path()).unwrap();
+    db.execute("CREATE TABLE bulk_t (id INT PRIMARY KEY, bucket INT, tag TEXT)")
+        .unwrap();
+    for i in 1..=100 {
+        db.execute(&format!("INSERT INTO bulk_t VALUES ({i}, {}, 'seed')", i % 10))
+            .unwrap();
+    }
+    db.storage.build_bloom_filters_for_table("bulk_t").unwrap();
+    db.storage.build_zone_maps_for_table("bulk_t", 16).unwrap();
+
+    let schema = db.storage.catalog().get_table_schema("bulk_t").unwrap();
+    let total_bulk: usize = 16_400;
+    let total_bulk_i32 = i32::try_from(total_bulk).unwrap();
+    let mut prepared = Vec::with_capacity(total_bulk);
+    for idx in 1..=total_bulk_i32 {
+        let row_id = db.storage.next_row_id("bulk_t").unwrap();
+        let id = 100 + idx;
+        let bucket = if idx == total_bulk_i32 { 987_654 } else { idx % 10 };
+        let tag = if idx == total_bulk_i32 { "sst_needle" } else { "bulk" };
+        prepared.push((
+            row_id,
+            Tuple::new(vec![
+                Value::Int4(id),
+                Value::Int4(bucket),
+                Value::String(tag.to_string()),
+            ]),
+        ));
+    }
+    let inserted = db
+        .storage
+        .insert_prepared_tuples_fast_batch("bulk_t", prepared, &schema)
+        .unwrap();
+    assert_eq!(inserted, u64::try_from(total_bulk).unwrap());
+
+    let count_rows = db.query("SELECT COUNT(*) FROM bulk_t", &[]).unwrap();
+    assert_eq!(count_rows[0].values[0], Value::Int8(100 + i64::from(total_bulk_i32)));
+
+    let needle = db
+        .query("SELECT id, tag FROM bulk_t WHERE bucket = 987654", &[])
+        .unwrap();
+    assert_eq!(needle.len(), 1);
+    assert_eq!(
+        needle[0].values,
+        vec![Value::Int4(100 + total_bulk_i32), Value::String("sst_needle".into())]
+    );
+}
+
+#[test]
+fn n_w06_pushdown_inverted_not_between_and_gin_json_exists_all_empty_array() {
+    use heliosdb_nano::sql::logical_plan::LogicalExpr;
+
+    // Direct Rust API test for PredicatePushdownManager on inverted NOT BETWEEN (20 AND 10).
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    db.execute("CREATE TABLE nb_t (id INT PRIMARY KEY, v INT)")
+        .unwrap();
+    for i in 1..=25 {
+        db.execute(&format!("INSERT INTO nb_t VALUES ({i}, {i})")).unwrap();
+    }
+    let schema = db.storage.catalog().get_table_schema("nb_t").unwrap();
+    db.storage.build_zone_maps_for_table("nb_t", 5).unwrap();
+    let tuples = db.storage.scan_table_with_schema("nb_t", &schema).unwrap();
+
+    let expr = LogicalExpr::Between {
+        expr: Box::new(LogicalExpr::Column {
+            table: None,
+            name: "v".to_string(),
+        }),
+        low: Box::new(LogicalExpr::Literal(Value::Int4(20))),
+        high: Box::new(LogicalExpr::Literal(Value::Int4(10))),
+        negated: true,
+    };
+    let preds = db
+        .storage
+        .predicate_pushdown()
+        .analyze_predicate(&expr, &schema, &[]);
+    let out = db
+        .storage
+        .predicate_pushdown()
+        .scan_with_pushdown("nb_t", tuples, &preds, &schema, None);
+    assert_eq!(
+        out.len(),
+        25,
+        "NOT BETWEEN 20 AND 10 must retain all 25 rows including v=20"
+    );
+
+    // GIN ?& ARRAY[]::text[] must evaluate true (matching unindexed Evaluator).
+    db.execute("CREATE TABLE gin_docs (id INT PRIMARY KEY, meta JSONB)")
+        .unwrap();
+    db.execute("CREATE TABLE plain_docs (id INT PRIMARY KEY, meta JSONB)")
+        .unwrap();
+    for tbl in ["gin_docs", "plain_docs"] {
+        db.execute(&format!(
+            "INSERT INTO {tbl} VALUES (1, '{{\"a\":1}}'), (2, '{{}}'), (3, NULL)"
+        ))
+        .unwrap();
+    }
+    db.execute("CREATE INDEX idx_gin_docs_meta ON gin_docs USING gin (meta)")
+        .unwrap();
+
+    let gin_rows = db
+        .query("SELECT id FROM gin_docs WHERE meta ?& ARRAY[]::text[] ORDER BY id", &[])
+        .unwrap();
+    let plain_rows = db
+        .query("SELECT id FROM plain_docs WHERE meta ?& ARRAY[]::text[] ORDER BY id", &[])
+        .unwrap();
+    assert_eq!(gin_rows.len(), plain_rows.len());
+    assert_eq!(gin_rows.len(), 2);
+    assert_eq!(gin_rows[0].values[0], Value::Int4(1));
+    assert_eq!(gin_rows[1].values[0], Value::Int4(2));
+}

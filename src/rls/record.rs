@@ -274,6 +274,12 @@ pub struct ReplicationTargetRecord {
     pub resume_table: Option<String>,
     #[serde(default)]
     pub resume_row_id: Option<u64>,
+    #[serde(default)]
+    pub cdc_high_water: Option<u64>,
+    #[serde(default)]
+    pub snapshot_max_row_ids: std::collections::HashMap<String, u64>,
+    #[serde(default)]
+    pub snapshot_complete: bool,
     pub started_at: String,
     #[serde(default)]
     pub completed_at: Option<String>,

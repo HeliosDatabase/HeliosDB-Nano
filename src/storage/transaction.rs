@@ -553,8 +553,7 @@ struct CommitPostGateCtx {
     pending_commit_events: Vec<super::commit_bus::CommittedRowEvent>,
     pending_tcdc_publish: Option<(
         Arc<crate::tenant::TenantManager>,
-        crate::tenant::TenantId,
-        Vec<crate::tenant::ChangeEvent>,
+        Vec<(crate::tenant::TenantId, Vec<crate::tenant::ChangeEvent>)>,
     )>,
     group_fsync: bool,
 }
@@ -4534,7 +4533,7 @@ impl Transaction {
         let mv_or_rt_active = engine_ref.is_some_and(|engine| {
             let check_mv = engine.should_track_mv_deltas();
             let check_rt = engine.commit_bus().has_any_listeners();
-            let check_tcdc = engine.active_tenant_cdc_target().is_some();
+            let check_tcdc = engine.has_active_tenant_cdc();
             if !check_mv && !check_rt && !check_tcdc {
                 return false;
             }
@@ -4804,8 +4803,19 @@ impl Transaction {
         } else {
             (Vec::new(), false)
         };
+        if let Some(engine) = engine_ref {
+            let tables_guard = self.written_tables.read_guard();
+            if let Err(error) = engine.check_tenant_migration_fence_for_txn(
+                unattributed_writes,
+                tables_guard.iter().map(String::as_str),
+                &self.insert_log.read(),
+                self.write_set.as_dashmap(),
+            ) {
+                return Err(self.abort_partial_commit(commit_ts, error));
+            }
+        }
         let mut pending_tcdc_publish = if let Some(engine) = engine_ref {
-            if engine.active_tenant_cdc_target().is_some() {
+            if engine.has_active_tenant_cdc() {
                 let batch = batch_opt.get_or_insert_with(rocksdb::WriteBatch::default);
                 match engine.stage_txn_tcdc_events(
                     &self.insert_log.read(),
@@ -5780,8 +5790,10 @@ impl Transaction {
             }
         }
         if result.is_ok() {
-            if let Some((tm, tid, tcdc_events)) = pending_tcdc_publish {
-                tm.commit_cdc_events(tid, tcdc_events);
+            if let Some((tm, grouped_tcdc)) = pending_tcdc_publish {
+                for (tid, tcdc_events) in grouped_tcdc {
+                    tm.commit_cdc_events(tid, tcdc_events);
+                }
             }
             if let Some(engine) = engine_ref {
                 let tables_guard = self.written_tables.read_guard();

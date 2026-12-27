@@ -13,8 +13,8 @@
 
 pub mod expression;
 
-use std::cell::RefCell;
-use std::collections::HashMap;
+use std::cell::{Cell, RefCell};
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -26,6 +26,57 @@ pub use expression::{evaluate_rls_expression, RLSExpressionEvaluator};
 thread_local! {
     static CURRENT_TENANT_ID: RefCell<Option<Uuid>> = const { RefCell::new(None) };
     static CURRENT_USER_ID: RefCell<Option<String>> = const { RefCell::new(None) };
+    static IN_TENANT_MIGRATION_APPLY: Cell<bool> = const { Cell::new(false) };
+}
+
+struct MigrationApplyGuard {
+    prev: bool,
+}
+
+impl MigrationApplyGuard {
+    fn enter() -> Self {
+        let prev = IN_TENANT_MIGRATION_APPLY.with(|flag| flag.replace(true));
+        Self { prev }
+    }
+}
+
+impl Drop for MigrationApplyGuard {
+    fn drop(&mut self) {
+        IN_TENANT_MIGRATION_APPLY.with(|flag| flag.set(self.prev));
+    }
+}
+
+struct CutoverFenceGuard<'a> {
+    manager: &'a TenantManager,
+    tenant_id: TenantId,
+    tables: Vec<String>,
+}
+
+impl<'a> CutoverFenceGuard<'a> {
+    fn enter(manager: &'a TenantManager, tenant_id: TenantId, tables: Vec<String>) -> Self {
+        manager.migration_fenced_tenants.write().insert(tenant_id);
+        {
+            let mut tbl_fence = manager.migration_fenced_tables.write();
+            for tbl in &tables {
+                tbl_fence.insert(tbl.clone(), tenant_id);
+            }
+        }
+        Self {
+            manager,
+            tenant_id,
+            tables,
+        }
+    }
+}
+
+impl Drop for CutoverFenceGuard<'_> {
+    fn drop(&mut self) {
+        self.manager.migration_fenced_tenants.write().remove(&self.tenant_id);
+        let mut tbl_fence = self.manager.migration_fenced_tables.write();
+        for tbl in &self.tables {
+            tbl_fence.remove(tbl);
+        }
+    }
 }
 
 /// The tenant id `current_tenant()` / `current_tenant_id()` answers — the
@@ -1026,6 +1077,18 @@ pub struct TenantManager {
     replication_targets: Arc<parking_lot::RwLock<HashMap<TenantId, Vec<ReplicationTarget>>>>,
     /// Resume cursors `(source_table, last_row_id)` for paused live migrations (`N-L06`)
     migration_resume_cursors: Arc<parking_lot::RwLock<HashMap<(TenantId, TenantId), (String, u64)>>>,
+    /// Persisted CDC high-water `event_id` per active/paused live migration (`N-L06`)
+    migration_cdc_high_water: Arc<parking_lot::RwLock<HashMap<(TenantId, TenantId), u64>>>,
+    /// Persisted per-table snapshot `max(row_id)` ceiling per live migration (`N-L06`)
+    migration_snapshot_max_row_ids: Arc<parking_lot::RwLock<HashMap<(TenantId, TenantId), HashMap<String, u64>>>>,
+    /// Whether Phase 1 snapshot copy completed before a pause (`N-L06`)
+    migration_snapshot_complete: Arc<parking_lot::RwLock<HashMap<(TenantId, TenantId), bool>>>,
+    /// Source tenants currently write-fenced during cutover (`N-L06`)
+    migration_fenced_tenants: Arc<parking_lot::RwLock<HashSet<TenantId>>>,
+    /// `SchemaPerTenant` source tables currently write-fenced during cutover (`N-L06`)
+    migration_fenced_tables: Arc<parking_lot::RwLock<HashMap<String, TenantId>>>,
+    /// `SchemaPerTenant` schema prefix (`"{name}."`) -> `TenantId` for active/paused migrations (`N-L06`)
+    active_migrating_schema_tenants: Arc<parking_lot::RwLock<HashMap<String, TenantId>>>,
     /// Global event ID counter
     event_id_counter: AtomicU64,
     /// Length of one QPS window, in milliseconds (F3, sprinter c837352dabef).
@@ -1062,6 +1125,12 @@ impl TenantManager {
             cdc_retention: Arc::new(parking_lot::RwLock::new(CdcRetentionPolicy::default())),
             replication_targets: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             migration_resume_cursors: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            migration_cdc_high_water: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            migration_snapshot_max_row_ids: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            migration_snapshot_complete: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            migration_fenced_tenants: Arc::new(parking_lot::RwLock::new(HashSet::new())),
+            migration_fenced_tables: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            active_migrating_schema_tenants: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             event_id_counter: AtomicU64::new(1),
             // A zero-length window would refill the budget on every query and
             // make `max_qps` unenforceable — clamp it the way config validation
@@ -1932,6 +2001,9 @@ impl TenantManager {
         };
         let mut targets = self.replication_targets.write();
         let mut cursors = self.migration_resume_cursors.write();
+        let mut hwms = self.migration_cdc_high_water.write();
+        let mut max_rids = self.migration_snapshot_max_row_ids.write();
+        let mut snap_done = self.migration_snapshot_complete.write();
         for rec in records {
             let (Ok(src), Ok(tgt)) = (
                 Uuid::parse_str(&rec.source_tenant_id),
@@ -1950,6 +2022,15 @@ impl TenantManager {
             };
             if let (Some(tbl), Some(rid)) = (rec.resume_table, rec.resume_row_id) {
                 cursors.insert((src, tgt), (tbl, rid));
+            }
+            if let Some(hwm) = rec.cdc_high_water {
+                hwms.insert((src, tgt), hwm);
+            }
+            if !rec.snapshot_max_row_ids.is_empty() {
+                max_rids.insert((src, tgt), rec.snapshot_max_row_ids);
+            }
+            if rec.snapshot_complete {
+                snap_done.insert((src, tgt), true);
             }
             let target = ReplicationTarget {
                 target_tenant_id: tgt,
@@ -1970,6 +2051,12 @@ impl TenantManager {
                 list.push(target);
             }
         }
+        drop(snap_done);
+        drop(max_rids);
+        drop(hwms);
+        drop(cursors);
+        drop(targets);
+        self.refresh_active_migrating_schema_tenants();
     }
 
     fn persist_migration_target(&self, source_id: TenantId, target_id: TenantId) {
@@ -1989,6 +2076,19 @@ impl TenantManager {
             MigrationState::Failed(reason) => ("Failed", Some(reason.clone())),
         };
         let cursor = self.migration_resume_cursors.read().get(&(source_id, target_id)).cloned();
+        let cdc_high_water = self.migration_cdc_high_water.read().get(&(source_id, target_id)).copied();
+        let snapshot_max_row_ids = self
+            .migration_snapshot_max_row_ids
+            .read()
+            .get(&(source_id, target_id))
+            .cloned()
+            .unwrap_or_default();
+        let snapshot_complete = self
+            .migration_snapshot_complete
+            .read()
+            .get(&(source_id, target_id))
+            .copied()
+            .unwrap_or(false);
         let rec = crate::rls::record::ReplicationTargetRecord {
             source_tenant_id: source_id.to_string(),
             target_tenant_id: target_id.to_string(),
@@ -2001,12 +2101,91 @@ impl TenantManager {
             last_lsn: target.last_lsn,
             resume_table: cursor.as_ref().map(|(t, _)| t.clone()),
             resume_row_id: cursor.map(|(_, r)| r),
+            cdc_high_water,
+            snapshot_max_row_ids,
+            snapshot_complete,
             started_at: target.started_at,
             completed_at: target.completed_at,
         };
         if let Err(e) = self.rls.put_migration(&rec) {
             tracing::error!("failed to persist migration {source_id} -> {target_id}: {e}");
         }
+    }
+
+    fn refresh_active_migrating_schema_tenants(&self) {
+        let tenants = self.tenants.read();
+        let targets = self.replication_targets.read();
+        let mut active = HashMap::new();
+        for (src_id, list) in targets.iter() {
+            let has_non_terminal = list.iter().any(|t| {
+                !matches!(
+                    t.migration_state,
+                    MigrationState::Completed | MigrationState::Failed(_)
+                )
+            });
+            if !has_non_terminal {
+                continue;
+            }
+            if let Some(tenant) = tenants.get(src_id) {
+                if tenant.isolation_mode == IsolationMode::SchemaPerTenant {
+                    active.insert(format!("{}.", tenant.name), *src_id);
+                }
+            }
+        }
+        *self.active_migrating_schema_tenants.write() = active;
+    }
+
+    #[inline]
+    pub(crate) fn is_in_migration_apply() -> bool {
+        IN_TENANT_MIGRATION_APPLY.with(Cell::get)
+    }
+
+    #[inline]
+    pub(crate) fn has_active_migrating_schema_tenants(&self) -> bool {
+        !self.active_migrating_schema_tenants.read().is_empty()
+    }
+
+    pub(crate) fn active_migrating_tenant_for_table(&self, table_name: &str) -> Option<TenantId> {
+        let map = self.active_migrating_schema_tenants.read();
+        if map.is_empty() {
+            return None;
+        }
+        for (prefix, tid) in map.iter() {
+            if table_name.starts_with(prefix.as_str()) {
+                return Some(*tid);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    pub(crate) fn has_any_migration_fence(&self) -> bool {
+        if Self::is_in_migration_apply() {
+            return false;
+        }
+        !self.migration_fenced_tenants.read().is_empty() || !self.migration_fenced_tables.read().is_empty()
+    }
+
+    pub(crate) fn check_write_fence_for_table(&self, table_name: &str) -> Result<(), String> {
+        if Self::is_in_migration_apply() {
+            return Ok(());
+        }
+        let fenced_tenants = self.migration_fenced_tenants.read();
+        if !fenced_tenants.is_empty() {
+            if let Some(tid) = self.effective_tenant_id() {
+                if fenced_tenants.contains(&tid) {
+                    return Err(format!("Tenant {tid} is write-fenced during migration cutover"));
+                }
+            }
+        }
+        drop(fenced_tenants);
+        let fenced_tables = self.migration_fenced_tables.read();
+        if let Some(tid) = fenced_tables.get(table_name) {
+            return Err(format!(
+                "Table '{table_name}' (tenant {tid}) is write-fenced during migration cutover"
+            ));
+        }
+        Ok(())
     }
 
     /// Record a change event for CDC (persists to `meta:tcdc:` when storage is attached).
@@ -2176,6 +2355,16 @@ impl TenantManager {
         self.migration_resume_cursors
             .write()
             .remove(&(source_tenant_id, target_tenant_id));
+        self.migration_cdc_high_water
+            .write()
+            .remove(&(source_tenant_id, target_tenant_id));
+        self.migration_snapshot_max_row_ids
+            .write()
+            .remove(&(source_tenant_id, target_tenant_id));
+        self.migration_snapshot_complete
+            .write()
+            .remove(&(source_tenant_id, target_tenant_id));
+        self.refresh_active_migrating_schema_tenants();
         self.persist_migration_target(source_tenant_id, target_tenant_id);
 
         if let Some(storage) = self.rls.storage() {
@@ -2333,6 +2522,153 @@ impl TenantManager {
         Ok(mappings)
     }
 
+    fn map_migration_row_values(
+        src_schema: &crate::Schema,
+        tgt_schema: &crate::Schema,
+        src_vals: &[crate::Value],
+        src_tcol: Option<usize>,
+        tgt_tcol: Option<usize>,
+        target_id: TenantId,
+    ) -> Vec<crate::Value> {
+        let mut out_vals = Vec::with_capacity(tgt_schema.columns.len());
+        let src_non_tenant_indices: Vec<usize> = (0..src_schema.columns.len())
+            .filter(|i| Some(*i) != src_tcol)
+            .collect();
+        let mut fallback_non_tenant_pos = 0usize;
+
+        for (tgt_idx, tgt_col) in tgt_schema.columns.iter().enumerate() {
+            if Some(tgt_idx) == tgt_tcol {
+                out_vals.push(Self::rewrite_tenant_value(&tgt_col.data_type, target_id));
+                continue;
+            }
+            let by_name = src_schema
+                .columns
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case(&tgt_col.name))
+                .filter(|i| Some(*i) != src_tcol);
+            let src_idx = by_name.or_else(|| src_non_tenant_indices.get(fallback_non_tenant_pos).copied());
+            fallback_non_tenant_pos += 1;
+            out_vals.push(
+                src_idx
+                    .and_then(|i| src_vals.get(i))
+                    .cloned()
+                    .unwrap_or(crate::Value::Null),
+            );
+        }
+        out_vals
+    }
+
+    fn apply_cdc_tail_event(
+        storage: &crate::storage::StorageEngine,
+        mappings: &[(String, String, String, crate::Schema, crate::Schema, Option<usize>, Option<usize>)],
+        source_id: TenantId,
+        target_id: TenantId,
+        ev: &ChangeEvent,
+        copied: &mut u64,
+    ) {
+        let Some((_, tgt_tbl, _, src_schema, tgt_schema, src_tcol, tgt_tcol)) =
+            mappings.iter().find(|m| m.0 == ev.table_name)
+        else {
+            return;
+        };
+        let _guard = MigrationApplyGuard::enter();
+        match ev.change_type {
+            ChangeType::Insert => {
+                if let Some(ref json) = ev.new_values {
+                    if let Ok(vals) = serde_json::from_str::<Vec<crate::Value>>(json) {
+                        if let Some(tcol) = src_tcol {
+                            if !vals
+                                .get(*tcol)
+                                .is_some_and(|v| Self::value_matches_tenant(v, source_id))
+                            {
+                                return;
+                            }
+                        }
+                        let out_vals = Self::map_migration_row_values(
+                            src_schema, tgt_schema, &vals, *src_tcol, *tgt_tcol, target_id,
+                        );
+                        if storage.insert_tuple(tgt_tbl, crate::Tuple::new(out_vals)).is_ok() {
+                            *copied += 1;
+                        }
+                    }
+                }
+            }
+            ChangeType::Update => {
+                if let (Some(ref old_json), Some(ref new_json)) = (&ev.old_values, &ev.new_values) {
+                    if let (Ok(old_vals), Ok(new_vals)) = (
+                        serde_json::from_str::<Vec<crate::Value>>(old_json),
+                        serde_json::from_str::<Vec<crate::Value>>(new_json),
+                    ) {
+                        if let Some(tcol) = src_tcol {
+                            let old_match = old_vals
+                                .get(*tcol)
+                                .is_some_and(|v| Self::value_matches_tenant(v, source_id));
+                            let new_match = new_vals
+                                .get(*tcol)
+                                .is_some_and(|v| Self::value_matches_tenant(v, source_id));
+                            if !old_match && !new_match {
+                                return;
+                            }
+                        }
+                        let expected_old_tgt = Self::map_migration_row_values(
+                            src_schema, tgt_schema, &old_vals, *src_tcol, *tgt_tcol, target_id,
+                        );
+                        let mapped_new_tgt = Self::map_migration_row_values(
+                            src_schema, tgt_schema, &new_vals, *src_tcol, *tgt_tcol, target_id,
+                        );
+                        if let Ok(existing) = storage.scan_table_with_schema(tgt_tbl, tgt_schema) {
+                            if let Some(matched) = existing.into_iter().find(|t| t.values == expected_old_tgt) {
+                                if let Some(rid) = matched.row_id {
+                                    if storage
+                                        .update_tuple_fast(
+                                            tgt_tbl,
+                                            rid,
+                                            crate::Tuple::new(mapped_new_tgt),
+                                            &matched,
+                                            tgt_schema,
+                                        )
+                                        .is_ok()
+                                    {
+                                        *copied += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            ChangeType::Delete => {
+                if let Some(ref old_json) = ev.old_values {
+                    if let Ok(old_vals) = serde_json::from_str::<Vec<crate::Value>>(old_json) {
+                        if let Some(tcol) = src_tcol {
+                            if !old_vals
+                                .get(*tcol)
+                                .is_some_and(|v| Self::value_matches_tenant(v, source_id))
+                            {
+                                return;
+                            }
+                        }
+                        let expected_old_tgt = Self::map_migration_row_values(
+                            src_schema, tgt_schema, &old_vals, *src_tcol, *tgt_tcol, target_id,
+                        );
+                        if let Ok(existing) = storage.scan_table_with_schema(tgt_tbl, tgt_schema) {
+                            if let Some(matched) = existing.into_iter().find(|t| t.values == expected_old_tgt) {
+                                if let Some(rid) = matched.row_id {
+                                    if storage
+                                        .delete_tuple_fast(tgt_tbl, rid, &matched, tgt_schema)
+                                        .is_ok()
+                                    {
+                                        *copied += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
     fn compute_migration_digest(
         storage: &crate::storage::StorageEngine,
         rows_spec: &[(String, String, crate::Schema, Option<usize>)],
@@ -2350,13 +2686,21 @@ impl TenantManager {
                         continue;
                     }
                 }
-                let cols_json: Vec<serde_json::Value> = t
+                let mut named_vals: Vec<(String, serde_json::Value)> = t
                     .values
                     .iter()
                     .enumerate()
                     .filter(|(i, _)| Some(*i) != *tenant_col)
-                    .map(|(_, v)| serde_json::to_value(v).unwrap_or(serde_json::Value::Null))
+                    .map(|(i, v)| {
+                        let col_name = schema
+                            .columns
+                            .get(i)
+                            .map_or_else(|| format!("col_{i}"), |c| c.name.to_ascii_lowercase());
+                        (col_name, serde_json::to_value(v).unwrap_or(serde_json::Value::Null))
+                    })
                     .collect();
+                named_vals.sort_by(|a, b| a.0.cmp(&b.0));
+                let cols_json: Vec<serde_json::Value> = named_vals.into_iter().map(|(_, v)| v).collect();
                 canonical.push(format!("{logical}:{}", serde_json::Value::Array(cols_json)));
             }
         }
@@ -2388,120 +2732,214 @@ impl TenantManager {
             .get_tenant(target_id)
             .ok_or_else(|| format!("Target tenant {target_id} not found"))?;
 
-        let mappings = match self.build_migration_mappings(storage, &src_tenant, &tgt_tenant) {
+        let mut mappings = match self.build_migration_mappings(storage, &src_tenant, &tgt_tenant) {
             Ok(m) => m,
             Err(e) => {
                 let _ = self.update_migration_state(source_id, target_id, MigrationState::Failed(e.clone()));
                 return Err(e);
             }
         };
+        mappings.sort_by(|a, b| a.0.cmp(&b.0));
 
-        let cdc_high_water = self
-            .cdc_logs
-            .read()
-            .get(&source_id)
-            .and_then(|l| l.changes.last().map(|ev| ev.event_id))
-            .unwrap_or(0);
-        let snapshot_lsn = storage.current_wal_lsn();
+        let src_tables: Vec<&str> = mappings.iter().map(|m| m.0.as_str()).collect();
+        let schema_fenced_tables: Vec<String> = if src_tenant.isolation_mode == IsolationMode::SchemaPerTenant {
+            mappings.iter().map(|m| m.0.clone()).collect()
+        } else {
+            Vec::new()
+        };
 
-        let _ = self.update_migration_state(source_id, target_id, MigrationState::Snapshotting);
-
-        let resume_cursor = if resuming {
-            self.migration_resume_cursors
+        let (mut applied_cdc_high_water, snapshot_max_row_ids, snapshot_complete, db_snapshot) = if !resuming {
+            let _snap_locks = if !src_tables.is_empty() {
+                Some(
+                    storage
+                        .lock_tables_exclusive(
+                            crate::storage::table_locks::MAIN_LEVEL,
+                            &src_tables,
+                            "tenant migration snapshot",
+                        )
+                        .map_err(|e| format!("failed to lock source tables for snapshot: {e}"))?,
+                )
+            } else {
+                None
+            };
+            let hwm = self
+                .cdc_logs
+                .read()
+                .get(&source_id)
+                .and_then(|l| l.changes.last().map(|ev| ev.event_id))
+                .unwrap_or(0);
+            let db_snap = storage.db.snapshot();
+            let mut max_rids = HashMap::new();
+            for (src_tbl, _, _, src_schema, _, _, _) in &mappings {
+                let tuples = storage
+                    .scan_table_with_schema_at_snapshot(src_tbl, src_schema, &db_snap)
+                    .map_err(|e| format!("snapshot ceiling scan failed for '{src_tbl}': {e}"))?;
+                let max_rid = tuples.iter().filter_map(|t| t.row_id).max().unwrap_or(0);
+                max_rids.insert(src_tbl.clone(), max_rid);
+            }
+            self.migration_cdc_high_water
+                .write()
+                .insert((source_id, target_id), hwm);
+            self.migration_snapshot_max_row_ids
+                .write()
+                .insert((source_id, target_id), max_rids.clone());
+            self.migration_snapshot_complete
+                .write()
+                .insert((source_id, target_id), false);
+            self.persist_migration_target(source_id, target_id);
+            (hwm, max_rids, false, Some(db_snap))
+        } else {
+            let hwm = self
+                .migration_cdc_high_water
+                .read()
+                .get(&(source_id, target_id))
+                .copied()
+                .unwrap_or(0);
+            let max_rids = self
+                .migration_snapshot_max_row_ids
                 .read()
                 .get(&(source_id, target_id))
                 .cloned()
-        } else {
-            None
+                .unwrap_or_default();
+            let done = self
+                .migration_snapshot_complete
+                .read()
+                .get(&(source_id, target_id))
+                .copied()
+                .unwrap_or(false);
+            (hwm, max_rids, done, None)
         };
-
-        // Phase 1: Collect snapshot rows and copy in bounded batches.
-        let mut pending_rows: Vec<(usize, u64, crate::Tuple)> = Vec::new();
-        let mut past_cursor_table = resume_cursor.is_none();
-        for (idx, (src_tbl, _, _, src_schema, _, src_tcol, _)) in mappings.iter().enumerate() {
-            if let Some((ref cur_tbl, _)) = resume_cursor {
-                if !past_cursor_table {
-                    if src_tbl == cur_tbl {
-                        past_cursor_table = true;
-                    } else {
-                        continue;
-                    }
-                }
-            }
-            let tuples = storage
-                .scan_table_with_schema(src_tbl, src_schema)
-                .map_err(|e| format!("snapshot scan failed for '{src_tbl}': {e}"))?;
-            for t in tuples {
-                if let Some(tcol) = src_tcol {
-                    if !t.values.get(*tcol).is_some_and(|v| Self::value_matches_tenant(v, source_id)) {
-                        continue;
-                    }
-                }
-                let rid = t.row_id.unwrap_or(0);
-                if let Some((ref cur_tbl, cur_rid)) = resume_cursor {
-                    if src_tbl == cur_tbl && rid <= cur_rid {
-                        continue;
-                    }
-                }
-                pending_rows.push((idx, rid, t));
-            }
-        }
+        let snapshot_lsn = storage.current_wal_lsn();
 
         let prior_replicated = self
             .get_migration_status(source_id, target_id)
             .map_or(0, |t| t.changes_replicated);
-        let total_changes = prior_replicated.saturating_add(pending_rows.len() as u64);
-        let _ = self.record_replication_progress(source_id, target_id, prior_replicated, total_changes);
-
         let mut copied = prior_replicated;
-        for (step, (map_idx, rid, tuple)) in pending_rows.into_iter().enumerate() {
-            if let Some(status) = self.get_migration_status(source_id, target_id) {
-                match status.migration_state {
-                    MigrationState::Paused => return Ok(()),
-                    MigrationState::Failed(msg) => return Err(msg),
-                    _ => {}
-                }
-            }
-            let Some((src_tbl, tgt_tbl, _, _, tgt_schema, src_tcol, tgt_tcol)) = mappings.get(map_idx) else {
-                continue;
+        let mut total_changes = self
+            .get_migration_status(source_id, target_id)
+            .map_or(0, |t| t.total_changes);
+
+        // Phase 1: Snapshot copy (bounded by `db_snapshot` on fresh start or
+        // numeric `row_id` ceiling + persisted cursor on resume).
+        if !snapshot_complete {
+            let _ = self.update_migration_state(source_id, target_id, MigrationState::Snapshotting);
+            let resume_cursor = if resuming {
+                self.migration_resume_cursors
+                    .read()
+                    .get(&(source_id, target_id))
+                    .cloned()
+            } else {
+                None
             };
-            let mut out_vals = Vec::with_capacity(tgt_schema.columns.len());
-            for (i, v) in tuple.values.into_iter().enumerate() {
-                if Some(i) == *tgt_tcol {
-                    let rewritten = tgt_schema
-                        .columns
-                        .get(i)
-                        .map_or(v, |col| Self::rewrite_tenant_value(&col.data_type, target_id));
-                    out_vals.push(rewritten);
-                } else {
-                    out_vals.push(v);
-                }
-            }
-            if let Some(tcol) = tgt_tcol {
-                if *tcol >= out_vals.len() {
-                    if let Some(col) = tgt_schema.columns.get(*tcol) {
-                        out_vals.push(Self::rewrite_tenant_value(&col.data_type, target_id));
+
+            let mut pending_rows: Vec<(usize, u64, crate::Tuple)> = Vec::new();
+            let mut past_cursor_table = resume_cursor.is_none();
+            for (idx, (src_tbl, _, _, src_schema, _, src_tcol, _)) in mappings.iter().enumerate() {
+                if let Some((ref cur_tbl, _)) = resume_cursor {
+                    if !past_cursor_table {
+                        if src_tbl == cur_tbl {
+                            past_cursor_table = true;
+                        } else {
+                            continue;
+                        }
                     }
                 }
-            } else if src_tcol.is_some() && out_vals.len() > tgt_schema.columns.len() {
-                out_vals.truncate(tgt_schema.columns.len());
+                let mut tuples = match db_snapshot.as_ref() {
+                    Some(snap) => storage
+                        .scan_table_with_schema_at_snapshot(src_tbl, src_schema, snap)
+                        .map_err(|e| format!("snapshot scan failed for '{src_tbl}': {e}"))?,
+                    None => storage
+                        .scan_table_with_schema(src_tbl, src_schema)
+                        .map_err(|e| format!("snapshot scan failed for '{src_tbl}': {e}"))?,
+                };
+                // Sort numerically by `row_id` so unpadded lexicographic `data:{tbl}:{row_id}`
+                // scan ordering never breaks numeric `rid <= cur_rid` resume skips on >=10-row tables.
+                tuples.sort_by_key(|t| t.row_id.unwrap_or(0));
+                let max_rid_ceiling = if resuming {
+                    snapshot_max_row_ids.get(src_tbl).copied()
+                } else {
+                    None
+                };
+                for t in tuples {
+                    if let Some(tcol) = src_tcol {
+                        if !t.values.get(*tcol).is_some_and(|v| Self::value_matches_tenant(v, source_id)) {
+                            continue;
+                        }
+                    }
+                    let rid = t.row_id.unwrap_or(0);
+                    if let Some(max_rid) = max_rid_ceiling {
+                        if rid > max_rid {
+                            continue;
+                        }
+                    }
+                    if let Some((ref cur_tbl, cur_rid)) = resume_cursor {
+                        if src_tbl == cur_tbl && rid <= cur_rid {
+                            continue;
+                        }
+                    }
+                    pending_rows.push((idx, rid, t));
+                }
             }
-            if let Err(e) = storage.insert_tuple(tgt_tbl, crate::Tuple::new(out_vals)) {
-                let msg = format!("migration insert into '{tgt_tbl}' failed: {e}");
-                let _ = self.update_migration_state(source_id, target_id, MigrationState::Failed(msg.clone()));
-                return Err(msg);
+
+            total_changes = prior_replicated.saturating_add(pending_rows.len() as u64);
+            let _ = self.record_replication_progress(source_id, target_id, prior_replicated, total_changes);
+
+            for (step, (map_idx, rid, tuple)) in pending_rows.into_iter().enumerate() {
+                if let Some(status) = self.get_migration_status(source_id, target_id) {
+                    match status.migration_state {
+                        MigrationState::Paused => {
+                            if let Some(vec) = self.replication_targets.write().get_mut(&source_id) {
+                                if let Some(t) = vec.iter_mut().find(|t| t.target_tenant_id == target_id) {
+                                    t.changes_replicated = copied;
+                                    t.total_changes = total_changes.max(copied);
+                                }
+                            }
+                            self.persist_migration_target(source_id, target_id);
+                            return Ok(());
+                        }
+                        MigrationState::Failed(msg) => return Err(msg),
+                        _ => {}
+                    }
+                }
+                let Some((src_tbl, tgt_tbl, _, src_schema, tgt_schema, src_tcol, tgt_tcol)) =
+                    mappings.get(map_idx)
+                else {
+                    continue;
+                };
+                let out_vals = Self::map_migration_row_values(
+                    src_schema,
+                    tgt_schema,
+                    &tuple.values,
+                    *src_tcol,
+                    *tgt_tcol,
+                    target_id,
+                );
+                {
+                    let _guard = MigrationApplyGuard::enter();
+                    if let Err(e) = storage.insert_tuple(tgt_tbl, crate::Tuple::new(out_vals)) {
+                        let msg = format!("migration insert into '{tgt_tbl}' failed: {e}");
+                        let _ = self.update_migration_state(source_id, target_id, MigrationState::Failed(msg.clone()));
+                        return Err(msg);
+                    }
+                }
+                copied += 1;
+                self.migration_resume_cursors
+                    .write()
+                    .insert((source_id, target_id), (src_tbl.clone(), rid));
+                if step % 64 == 63 {
+                    let _ = self.record_replication_progress(source_id, target_id, copied, total_changes);
+                }
             }
-            copied += 1;
+            self.migration_snapshot_complete
+                .write()
+                .insert((source_id, target_id), true);
             self.migration_resume_cursors
                 .write()
-                .insert((source_id, target_id), (src_tbl.clone(), rid));
-            if step % 64 == 63 {
-                let _ = self.record_replication_progress(source_id, target_id, copied, total_changes);
-            }
+                .remove(&(source_id, target_id));
+            let _ = self.record_replication_progress(source_id, target_id, copied, total_changes);
         }
-        let _ = self.record_replication_progress(source_id, target_id, copied, total_changes);
 
-        // Phase 2: Replicating (apply post-snapshot N-W03 CDC tail events).
+        // Phase 2: Replicating (drain post-snapshot N-W03 CDC tail events).
         let _ = self.update_migration_state(source_id, target_id, MigrationState::Replicating);
         let tail_events: Vec<ChangeEvent> = self
             .cdc_logs
@@ -2510,107 +2948,72 @@ impl TenantManager {
             .map(|l| {
                 l.changes
                     .iter()
-                    .filter(|ev| ev.event_id > cdc_high_water)
+                    .filter(|ev| ev.event_id > applied_cdc_high_water)
                     .cloned()
                     .collect()
             })
             .unwrap_or_default();
         for ev in tail_events {
             if let Some(status) = self.get_migration_status(source_id, target_id) {
-                if status.migration_state == MigrationState::Paused {
-                    return Ok(());
+                match status.migration_state {
+                    MigrationState::Paused => {
+                        if let Some(vec) = self.replication_targets.write().get_mut(&source_id) {
+                            if let Some(t) = vec.iter_mut().find(|t| t.target_tenant_id == target_id) {
+                                t.changes_replicated = copied;
+                                t.total_changes = total_changes.max(copied);
+                            }
+                        }
+                        self.persist_migration_target(source_id, target_id);
+                        return Ok(());
+                    }
+                    MigrationState::Failed(msg) => return Err(msg),
+                    _ => {}
                 }
             }
-            let Some((_, tgt_tbl, _, _, tgt_schema, _, tgt_tcol)) =
-                mappings.iter().find(|m| m.0 == ev.table_name)
-            else {
-                continue;
-            };
-            match ev.change_type {
-                ChangeType::Insert => {
-                    if let Some(ref json) = ev.new_values {
-                        if let Ok(mut vals) = serde_json::from_str::<Vec<crate::Value>>(json) {
-                            if let Some(tcol) = tgt_tcol {
-                                if let Some(col) = tgt_schema.columns.get(*tcol) {
-                                    let val = Self::rewrite_tenant_value(&col.data_type, target_id);
-                                    if let Some(slot) = vals.get_mut(*tcol) {
-                                        *slot = val;
-                                    } else {
-                                        vals.push(val);
-                                    }
-                                }
-                            }
-                            if storage.insert_tuple(tgt_tbl, crate::Tuple::new(vals)).is_ok() {
-                                copied += 1;
-                            }
-                        }
-                    }
-                }
-                ChangeType::Update => {
-                    if let (Some(ref old_json), Some(ref new_json)) = (&ev.old_values, &ev.new_values) {
-                        if let (Ok(old_vals), Ok(mut new_vals)) = (
-                            serde_json::from_str::<Vec<crate::Value>>(old_json),
-                            serde_json::from_str::<Vec<crate::Value>>(new_json),
-                        ) {
-                            if let Some(tcol) = tgt_tcol {
-                                if let (Some(slot), Some(col)) =
-                                    (new_vals.get_mut(*tcol), tgt_schema.columns.get(*tcol))
-                                {
-                                    *slot = Self::rewrite_tenant_value(&col.data_type, target_id);
-                                }
-                            }
-                            if let Ok(existing) = storage.scan_table_with_schema(tgt_tbl, tgt_schema) {
-                                if let Some(matched) = existing.into_iter().find(|t| {
-                                    t.values
-                                        .iter()
-                                        .enumerate()
-                                        .filter(|(i, _)| Some(*i) != *tgt_tcol)
-                                        .zip(old_vals.iter().enumerate().filter(|(i, _)| Some(*i) != *tgt_tcol))
-                                        .all(|((_, a), (_, b))| a == b)
-                                }) {
-                                    if let Some(rid) = matched.row_id {
-                                        if storage
-                                            .update_tuple_fast(
-                                                tgt_tbl,
-                                                rid,
-                                                crate::Tuple::new(new_vals),
-                                                &matched,
-                                                tgt_schema,
-                                            )
-                                            .is_ok()
-                                        {
-                                            copied += 1;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                ChangeType::Delete => {
-                    if let Some(ref old_json) = ev.old_values {
-                        if let Ok(old_vals) = serde_json::from_str::<Vec<crate::Value>>(old_json) {
-                            if let Ok(existing) = storage.scan_table_with_schema(tgt_tbl, tgt_schema) {
-                                if let Some(matched) = existing.into_iter().find(|t| {
-                                    t.values
-                                        .iter()
-                                        .enumerate()
-                                        .filter(|(i, _)| Some(*i) != *tgt_tcol)
-                                        .zip(old_vals.iter().enumerate().filter(|(i, _)| Some(*i) != *tgt_tcol))
-                                        .all(|((_, a), (_, b))| a == b)
-                                }) {
-                                    if let Some(rid) = matched.row_id {
-                                        if storage.delete_tuple_fast(tgt_tbl, rid, &matched, tgt_schema).is_ok() {
-                                            copied += 1;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-            }
+            Self::apply_cdc_tail_event(storage, &mappings, source_id, target_id, &ev, &mut copied);
+            applied_cdc_high_water = applied_cdc_high_water.max(ev.event_id);
+            self.migration_cdc_high_water
+                .write()
+                .insert((source_id, target_id), applied_cdc_high_water);
         }
+
+        // Cutover fence: reject/serialize concurrent writes across final CDC tail drain,
+        // SHA-256 checksum verification, and atomic cutover to `Completed`.
+        let _cutover_fence = CutoverFenceGuard::enter(self, source_id, schema_fenced_tables);
+        let _cutover_locks = if !src_tables.is_empty() {
+            Some(
+                storage
+                    .lock_tables_exclusive(
+                        crate::storage::table_locks::MAIN_LEVEL,
+                        &src_tables,
+                        "tenant migration cutover",
+                    )
+                    .map_err(|e| format!("failed to acquire cutover lock: {e}"))?,
+            )
+        } else {
+            None
+        };
+
+        let final_tail: Vec<ChangeEvent> = self
+            .cdc_logs
+            .read()
+            .get(&source_id)
+            .map(|l| {
+                l.changes
+                    .iter()
+                    .filter(|ev| ev.event_id > applied_cdc_high_water)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        for ev in final_tail {
+            Self::apply_cdc_tail_event(storage, &mappings, source_id, target_id, &ev, &mut copied);
+            applied_cdc_high_water = applied_cdc_high_water.max(ev.event_id);
+            self.migration_cdc_high_water
+                .write()
+                .insert((source_id, target_id), applied_cdc_high_water);
+        }
+
         {
             let mut targets = self.replication_targets.write();
             if let Some(vec) = targets.get_mut(&source_id) {
@@ -2622,7 +3025,7 @@ impl TenantManager {
             }
         }
 
-        // Phase 3: Verifying (deterministic row-content digest).
+        // Phase 3: Verifying (deterministic row-content digest under cutover fence).
         let _ = self.update_migration_state(source_id, target_id, MigrationState::Verifying);
         let src_spec: Vec<(String, String, crate::Schema, Option<usize>)> = mappings
             .iter()
@@ -2645,8 +3048,17 @@ impl TenantManager {
             return Err(msg);
         }
 
-        // Phase 4: Completed.
+        // Phase 4: Atomic cutover to Completed.
         self.migration_resume_cursors
+            .write()
+            .remove(&(source_id, target_id));
+        self.migration_cdc_high_water
+            .write()
+            .remove(&(source_id, target_id));
+        self.migration_snapshot_max_row_ids
+            .write()
+            .remove(&(source_id, target_id));
+        self.migration_snapshot_complete
             .write()
             .remove(&(source_id, target_id));
         self.update_migration_state(source_id, target_id, MigrationState::Completed)?;
@@ -2683,6 +3095,7 @@ impl TenantManager {
             }
         };
         if res.is_ok() {
+            self.refresh_active_migrating_schema_tenants();
             self.persist_migration_target(source_tenant_id, target_tenant_id);
         }
         res
@@ -2714,6 +3127,7 @@ impl TenantManager {
             }
         };
         if res.is_ok() {
+            self.refresh_active_migrating_schema_tenants();
             self.persist_migration_target(source_tenant_id, target_tenant_id);
         }
         res
@@ -2745,6 +3159,7 @@ impl TenantManager {
             }
         };
         if res.is_ok() {
+            self.refresh_active_migrating_schema_tenants();
             self.persist_migration_target(source_tenant_id, target_tenant_id);
         }
         res
@@ -2812,6 +3227,15 @@ impl TenantManager {
         self.migration_resume_cursors
             .write()
             .remove(&(source_tenant_id, target_tenant_id));
+        self.migration_cdc_high_water
+            .write()
+            .remove(&(source_tenant_id, target_tenant_id));
+        self.migration_snapshot_max_row_ids
+            .write()
+            .remove(&(source_tenant_id, target_tenant_id));
+        self.migration_snapshot_complete
+            .write()
+            .remove(&(source_tenant_id, target_tenant_id));
         self.update_migration_state(
             source_tenant_id,
             target_tenant_id,
@@ -2843,6 +3267,16 @@ impl TenantManager {
         self.migration_resume_cursors
             .write()
             .retain(|(src, tgt), _| *src != tenant_id && *tgt != tenant_id);
+        self.migration_cdc_high_water
+            .write()
+            .retain(|(src, tgt), _| *src != tenant_id && *tgt != tenant_id);
+        self.migration_snapshot_max_row_ids
+            .write()
+            .retain(|(src, tgt), _| *src != tenant_id && *tgt != tenant_id);
+        self.migration_snapshot_complete
+            .write()
+            .retain(|(src, tgt), _| *src != tenant_id && *tgt != tenant_id);
+        self.refresh_active_migrating_schema_tenants();
 
         // Clean up RLS policies for this tenant (if they're tenant-specific)
         // Note: RLS policies are per-table, not per-tenant, so we keep them
@@ -3646,5 +4080,49 @@ mod tests {
         assert_eq!(limits.max_storage_bytes, 100 * 1024 * 1024 * 1024); // 100 GB
         assert_eq!(limits.max_connections, 50);
         assert_eq!(limits.max_qps, 1000);
+    }
+
+    #[test]
+    fn test_cutover_fence_guard_blocks_source_writes_and_allows_migration_apply() {
+        let manager = TenantManager::new();
+        let src = manager.register_tenant("fenced_src".to_string(), IsolationMode::SchemaPerTenant);
+        let other = manager.register_tenant("other_tenant".to_string(), IsolationMode::SharedSchema);
+
+        assert!(manager.check_write_fence_for_table("fenced_src.items").is_ok());
+        {
+            let _fence = CutoverFenceGuard::enter(&manager, src.id, vec!["fenced_src.items".to_string()]);
+            assert!(manager.has_any_migration_fence());
+            let table_err = manager.check_write_fence_for_table("fenced_src.items").unwrap_err();
+            assert!(table_err.contains("write-fenced"), "{table_err}");
+
+            // Active tenant context matching fenced tenant also rejects shared tables.
+            manager.set_current_context(TenantContext {
+                tenant_id: src.id,
+                user_id: "u".to_string(),
+                roles: Vec::new(),
+                isolation_mode: IsolationMode::SharedSchema,
+            });
+            let tenant_err = manager.check_write_fence_for_table("shared_tbl").unwrap_err();
+            assert!(tenant_err.contains("write-fenced"), "{tenant_err}");
+
+            // MigrationApplyGuard allows internal migration writes to target tables.
+            {
+                let _apply = MigrationApplyGuard::enter();
+                assert!(manager.check_write_fence_for_table("shared_tbl").is_ok());
+                assert!(manager.check_write_fence_for_table("fenced_src.items").is_ok());
+            }
+
+            // Other tenants remain unfenced on shared tables.
+            manager.set_current_context(TenantContext {
+                tenant_id: other.id,
+                user_id: "u2".to_string(),
+                roles: Vec::new(),
+                isolation_mode: IsolationMode::SharedSchema,
+            });
+            assert!(manager.check_write_fence_for_table("shared_tbl").is_ok());
+            manager.clear_current_context();
+        }
+        assert!(!manager.has_any_migration_fence());
+        assert!(manager.check_write_fence_for_table("fenced_src.items").is_ok());
     }
 }
