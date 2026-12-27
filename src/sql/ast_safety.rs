@@ -306,6 +306,7 @@ impl DrainQueues {
                     }
                 }
             }
+            _ => {}
         }
     }
 
@@ -330,6 +331,19 @@ impl DrainQueues {
             ast::Partition::Identifier(_) => {}
             ast::Partition::Expr(e) | ast::Partition::Part(e) => self.exprs.push(e),
             ast::Partition::Partitions(v) => self.exprs.extend(v),
+        }
+    }
+
+    fn push_seq_option(&mut self, so: ast::SequenceOptions) {
+        match so {
+            ast::SequenceOptions::IncrementBy(e, _)
+            | ast::SequenceOptions::StartWith(e, _)
+            | ast::SequenceOptions::Cache(e)
+            | ast::SequenceOptions::MinValue(Some(e))
+            | ast::SequenceOptions::MaxValue(Some(e)) => self.exprs.push(e),
+            ast::SequenceOptions::MinValue(None)
+            | ast::SequenceOptions::MaxValue(None)
+            | ast::SequenceOptions::Cycle(_) => {}
         }
     }
 
@@ -553,7 +567,12 @@ impl DrainQueues {
                             if let Some(a) = d.assignment {
                                 match a {
                                     ast::DeclareAssignment::Expr(e)
-                                    | ast::DeclareAssignment::Default(e) => self.exprs.push(*e),
+                                    | ast::DeclareAssignment::Default(e)
+                                    | ast::DeclareAssignment::DuckAssignment(e)
+                                    | ast::DeclareAssignment::For(e)
+                                    | ast::DeclareAssignment::MsSqlAssignment(e) => {
+                                        self.exprs.push(*e)
+                                    }
                                 }
                             }
                         }
@@ -658,6 +677,33 @@ impl DrainQueues {
                                 ast::AlterTableOperation::ClusterBy { exprs } => {
                                     self.exprs.extend(exprs);
                                 }
+                                ast::AlterTableOperation::AlterColumn { op, .. } => match op {
+                                    ast::AlterColumnOperation::SetDefault { value } => {
+                                        self.exprs.push(value);
+                                    }
+                                    ast::AlterColumnOperation::SetDataType {
+                                        using: Some(e),
+                                        ..
+                                    } => {
+                                        self.exprs.push(e);
+                                    }
+                                    ast::AlterColumnOperation::AddGenerated {
+                                        sequence_options: Some(opts),
+                                        ..
+                                    } => {
+                                        for so in opts {
+                                            self.push_seq_option(so);
+                                        }
+                                    }
+                                    ast::AlterColumnOperation::SetNotNull
+                                    | ast::AlterColumnOperation::DropNotNull
+                                    | ast::AlterColumnOperation::DropDefault
+                                    | ast::AlterColumnOperation::SetDataType { using: None, .. }
+                                    | ast::AlterColumnOperation::AddGenerated {
+                                        sequence_options: None,
+                                        ..
+                                    } => {}
+                                },
                                 _ => {}
                             }
                         }
@@ -1284,6 +1330,7 @@ impl<'a> DepthValidator<'a> {
                     }
                 }
             }
+            _ => {}
         }
     }
 
@@ -1312,6 +1359,19 @@ impl<'a> DepthValidator<'a> {
                     self.exprs.push(e);
                 }
             }
+        }
+    }
+
+    fn push_seq_option(&mut self, so: &'a ast::SequenceOptions) {
+        match so {
+            ast::SequenceOptions::IncrementBy(e, _)
+            | ast::SequenceOptions::StartWith(e, _)
+            | ast::SequenceOptions::Cache(e)
+            | ast::SequenceOptions::MinValue(Some(e))
+            | ast::SequenceOptions::MaxValue(Some(e)) => self.exprs.push(e),
+            ast::SequenceOptions::MinValue(None)
+            | ast::SequenceOptions::MaxValue(None)
+            | ast::SequenceOptions::Cycle(_) => {}
         }
     }
 
@@ -1548,7 +1608,12 @@ impl<'a> DepthValidator<'a> {
                             if let Some(a) = &d.assignment {
                                 match a {
                                     ast::DeclareAssignment::Expr(e)
-                                    | ast::DeclareAssignment::Default(e) => self.exprs.push(e),
+                                    | ast::DeclareAssignment::Default(e)
+                                    | ast::DeclareAssignment::DuckAssignment(e)
+                                    | ast::DeclareAssignment::For(e)
+                                    | ast::DeclareAssignment::MsSqlAssignment(e) => {
+                                        self.exprs.push(e)
+                                    }
                                 }
                             }
                         }
@@ -1675,6 +1740,33 @@ impl<'a> DepthValidator<'a> {
                                         self.exprs.push(e);
                                     }
                                 }
+                                ast::AlterTableOperation::AlterColumn { op, .. } => match op {
+                                    ast::AlterColumnOperation::SetDefault { value } => {
+                                        self.exprs.push(value);
+                                    }
+                                    ast::AlterColumnOperation::SetDataType {
+                                        using: Some(e),
+                                        ..
+                                    } => {
+                                        self.exprs.push(e);
+                                    }
+                                    ast::AlterColumnOperation::AddGenerated {
+                                        sequence_options: Some(opts),
+                                        ..
+                                    } => {
+                                        for so in opts {
+                                            self.push_seq_option(so);
+                                        }
+                                    }
+                                    ast::AlterColumnOperation::SetNotNull
+                                    | ast::AlterColumnOperation::DropNotNull
+                                    | ast::AlterColumnOperation::DropDefault
+                                    | ast::AlterColumnOperation::SetDataType { using: None, .. }
+                                    | ast::AlterColumnOperation::AddGenerated {
+                                        sequence_options: None,
+                                        ..
+                                    } => {}
+                                },
                                 _ => {}
                             }
                         }
@@ -2672,6 +2764,7 @@ impl<'a> CloneEngine<'a> {
                     }
                 }
             }
+            _ => {}
         }
     }
 
@@ -2705,6 +2798,7 @@ impl<'a> CloneEngine<'a> {
                     }
                 },
             }),
+            other => other.clone(),
         }
     }
 
@@ -2762,6 +2856,42 @@ impl<'a> CloneEngine<'a> {
                     self.tasks.push(CloneTask::Expr(e));
                 }
             }
+        }
+    }
+
+    fn push_seq_option(&mut self, so: &'a ast::SequenceOptions) {
+        match so {
+            ast::SequenceOptions::IncrementBy(e, _)
+            | ast::SequenceOptions::StartWith(e, _)
+            | ast::SequenceOptions::Cache(e)
+            | ast::SequenceOptions::MinValue(Some(e))
+            | ast::SequenceOptions::MaxValue(Some(e)) => {
+                self.tasks.push(CloneTask::Expr(e));
+            }
+            ast::SequenceOptions::MinValue(None)
+            | ast::SequenceOptions::MaxValue(None)
+            | ast::SequenceOptions::Cycle(_) => {}
+        }
+    }
+
+    fn pop_seq_option(&mut self, so: &ast::SequenceOptions) -> ast::SequenceOptions {
+        match so {
+            ast::SequenceOptions::IncrementBy(_, by) => {
+                ast::SequenceOptions::IncrementBy(self.pop_expr(), *by)
+            }
+            ast::SequenceOptions::MinValue(Some(_)) => {
+                ast::SequenceOptions::MinValue(Some(self.pop_expr()))
+            }
+            ast::SequenceOptions::MinValue(None) => ast::SequenceOptions::MinValue(None),
+            ast::SequenceOptions::MaxValue(Some(_)) => {
+                ast::SequenceOptions::MaxValue(Some(self.pop_expr()))
+            }
+            ast::SequenceOptions::MaxValue(None) => ast::SequenceOptions::MaxValue(None),
+            ast::SequenceOptions::StartWith(_, with) => {
+                ast::SequenceOptions::StartWith(self.pop_expr(), *with)
+            }
+            ast::SequenceOptions::Cache(_) => ast::SequenceOptions::Cache(self.pop_expr()),
+            ast::SequenceOptions::Cycle(c) => ast::SequenceOptions::Cycle(*c),
         }
     }
 
@@ -4103,7 +4233,10 @@ impl<'a> CloneEngine<'a> {
                     if let Some(a) = &d.assignment {
                         match a {
                             ast::DeclareAssignment::Expr(e)
-                            | ast::DeclareAssignment::Default(e) => {
+                            | ast::DeclareAssignment::Default(e)
+                            | ast::DeclareAssignment::DuckAssignment(e)
+                            | ast::DeclareAssignment::For(e)
+                            | ast::DeclareAssignment::MsSqlAssignment(e) => {
                                 self.tasks.push(CloneTask::Expr(e));
                             }
                         }
@@ -4249,6 +4382,32 @@ impl<'a> CloneEngine<'a> {
                                 self.tasks.push(CloneTask::Expr(e));
                             }
                         }
+                        ast::AlterTableOperation::AlterColumn { op, .. } => match op {
+                            ast::AlterColumnOperation::SetDefault { value } => {
+                                self.tasks.push(CloneTask::Expr(value));
+                            }
+                            ast::AlterColumnOperation::SetDataType {
+                                using: Some(e), ..
+                            } => {
+                                self.tasks.push(CloneTask::Expr(e));
+                            }
+                            ast::AlterColumnOperation::AddGenerated {
+                                sequence_options: Some(opts),
+                                ..
+                            } => {
+                                for so in opts {
+                                    self.push_seq_option(so);
+                                }
+                            }
+                            ast::AlterColumnOperation::SetNotNull
+                            | ast::AlterColumnOperation::DropNotNull
+                            | ast::AlterColumnOperation::DropDefault
+                            | ast::AlterColumnOperation::SetDataType { using: None, .. }
+                            | ast::AlterColumnOperation::AddGenerated {
+                                sequence_options: None,
+                                ..
+                            } => {}
+                        },
                         _ => {}
                     }
                 }
@@ -4721,6 +4880,15 @@ impl<'a> CloneEngine<'a> {
                             ast::DeclareAssignment::Default(_) => {
                                 ast::DeclareAssignment::Default(Box::new(self.pop_expr()))
                             }
+                            ast::DeclareAssignment::DuckAssignment(_) => {
+                                ast::DeclareAssignment::DuckAssignment(Box::new(self.pop_expr()))
+                            }
+                            ast::DeclareAssignment::For(_) => {
+                                ast::DeclareAssignment::For(Box::new(self.pop_expr()))
+                            }
+                            ast::DeclareAssignment::MsSqlAssignment(_) => {
+                                ast::DeclareAssignment::MsSqlAssignment(Box::new(self.pop_expr()))
+                            }
                         }),
                         declare_type: d.declare_type.clone(),
                         binary: d.binary,
@@ -5006,6 +5174,42 @@ impl<'a> CloneEngine<'a> {
                         ast::AlterTableOperation::ClusterBy { exprs } => {
                             ast::AlterTableOperation::ClusterBy {
                                 exprs: (0..exprs.len()).map(|_| self.pop_expr()).collect(),
+                            }
+                        }
+                        ast::AlterTableOperation::AlterColumn { column_name, op } => {
+                            ast::AlterTableOperation::AlterColumn {
+                                column_name: column_name.clone(),
+                                op: match op {
+                                    ast::AlterColumnOperation::SetNotNull => {
+                                        ast::AlterColumnOperation::SetNotNull
+                                    }
+                                    ast::AlterColumnOperation::DropNotNull => {
+                                        ast::AlterColumnOperation::DropNotNull
+                                    }
+                                    ast::AlterColumnOperation::SetDefault { .. } => {
+                                        ast::AlterColumnOperation::SetDefault {
+                                            value: self.pop_expr(),
+                                        }
+                                    }
+                                    ast::AlterColumnOperation::DropDefault => {
+                                        ast::AlterColumnOperation::DropDefault
+                                    }
+                                    ast::AlterColumnOperation::SetDataType { data_type, using } => {
+                                        ast::AlterColumnOperation::SetDataType {
+                                            data_type: data_type.clone(),
+                                            using: using.as_ref().map(|_| self.pop_expr()),
+                                        }
+                                    }
+                                    ast::AlterColumnOperation::AddGenerated {
+                                        generated_as,
+                                        sequence_options,
+                                    } => ast::AlterColumnOperation::AddGenerated {
+                                        generated_as: generated_as.clone(),
+                                        sequence_options: sequence_options.as_ref().map(|opts| {
+                                            opts.iter().map(|so| self.pop_seq_option(so)).collect()
+                                        }),
+                                    },
+                                },
                             }
                         }
                         other => other.clone(),
