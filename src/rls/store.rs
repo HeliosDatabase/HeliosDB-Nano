@@ -482,6 +482,81 @@ impl PolicyStore {
             .map(|(_, bytes)| record::decode_tenant(bytes))
             .collect()
     }
+
+    // ---- persistent tenant CDC logs (N-W03) -------------------------------
+
+    pub fn put_tcdc_bytes(&self, tenant_id: &str, seq: u64, payload: &[u8]) -> Result<()> {
+        if let Some(storage) = self.storage.get() {
+            storage.put(&record::tcdc_key(tenant_id, seq), payload)?;
+        }
+        Ok(())
+    }
+
+    pub fn delete_tcdc_key(&self, tenant_id: &str, seq: u64) -> Result<()> {
+        if let Some(storage) = self.storage.get() {
+            storage.delete(&record::tcdc_key(tenant_id, seq))?;
+        }
+        Ok(())
+    }
+
+    pub fn delete_tcdc_tenant(&self, tenant_id: &str) -> Result<usize> {
+        let Some(storage) = self.storage.get() else {
+            return Ok(0);
+        };
+        let prefix = record::tcdc_tenant_prefix(tenant_id);
+        let keys = storage.meta_blobs_with_prefix(&prefix)?;
+        let count = keys.len();
+        for (seq_str, _) in keys {
+            if let Ok(seq) = seq_str.parse::<u64>() {
+                storage.delete(&record::tcdc_key(tenant_id, seq))?;
+            }
+        }
+        Ok(count)
+    }
+
+    pub fn load_tcdc_blobs(&self) -> Result<Vec<(String, Vec<u8>)>> {
+        let Some(storage) = self.storage.get() else {
+            return Ok(Vec::new());
+        };
+        storage.meta_blobs_with_prefix(record::TCDC_PREFIX)
+    }
+
+    // ---- persistent tenant migrations (N-L06) -----------------------------
+
+    pub fn put_migration(&self, rec: &record::ReplicationTargetRecord) -> Result<()> {
+        if let Some(storage) = self.storage.get() {
+            storage.put(
+                &record::tmig_key(&rec.source_tenant_id, &rec.target_tenant_id),
+                &record::encode_tmig(rec)?,
+            )?;
+        }
+        Ok(())
+    }
+
+    pub fn load_migrations(&self) -> Result<Vec<record::ReplicationTargetRecord>> {
+        let Some(storage) = self.storage.get() else {
+            return Ok(Vec::new());
+        };
+        storage
+            .meta_blobs_with_prefix(record::TMIG_PREFIX)?
+            .iter()
+            .map(|(_, bytes)| record::decode_tmig(bytes))
+            .collect()
+    }
+
+    pub fn delete_migrations_for_tenant(&self, tenant_id: &str) -> Result<()> {
+        let Some(storage) = self.storage.get() else {
+            return Ok(());
+        };
+        for (suffix, _) in storage.meta_blobs_with_prefix(record::TMIG_PREFIX)? {
+            if let Some((src, tgt)) = suffix.split_once(':') {
+                if src == tenant_id || tgt == tenant_id {
+                    storage.delete(&record::tmig_key(src, tgt))?;
+                }
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Store the tenant plans: every plan in `plans`, and nothing else.

@@ -1669,6 +1669,84 @@ pub(super) fn try_index_range_scan_for_scan_with_output_cols(
 ///   invalid casts (`int_col = 'abc'`) and missing `$n` parameters always reach `Evaluator`.
 /// - Re-verifies `(schema_generation, table_epoch)` after fetching candidate
 ///   `RowId`s and re-runs `filter_scan_candidates` unless SMFI proved all predicates exact.
+/// Accelerate JSONB (`@>`, `?`, `?|`, `?&`) and FTS (`@@`) scans via
+/// `GinIndexManager` when a clean GIN index covers the predicate.
+pub(super) fn try_gin_index_for_scan(
+    executor: &Executor,
+    input: &LogicalPlan,
+    predicate: &LogicalExpr,
+) -> Result<Option<Box<dyn PhysicalOperator>>> {
+    let Some(storage) = executor.storage() else {
+        return Ok(None);
+    };
+    let LogicalPlan::Scan {
+        table_name,
+        alias,
+        schema,
+        projection,
+        as_of,
+    } = input
+    else {
+        return Ok(None);
+    };
+    if as_of.is_some()
+        || storage.is_branch_active()
+        || executor.transaction().is_some()
+        || storage.has_uncommitted_writes_for_table(table_name)
+        || executor.get_cte(table_name).is_some()
+        || !storage.gin_indexes().has_table_indexes(table_name)
+        || storage.cached_table_kind(table_name)? != crate::storage::TableKind::Table
+    {
+        return Ok(None);
+    }
+
+    let live_schema = storage.catalog().get_table_schema(table_name)?;
+    refuse_plan_of_another_layout(storage, table_name, table_name, schema.as_ref(), &live_schema)?;
+
+    let source_name = alias.as_ref().unwrap_or(table_name);
+    let (materialized_predicate, actual_schema) =
+        materialize_scan_predicate(executor, predicate, &live_schema, source_name, table_name)?;
+    if Executor::expr_contains_subquery(&materialized_predicate) {
+        return Ok(None);
+    }
+
+    let Some(cands) = storage.gin_indexes().candidate_row_ids_for_predicate(
+        table_name,
+        &materialized_predicate,
+        &live_schema,
+        executor.parameters(),
+    ) else {
+        return Ok(None);
+    };
+
+    let decode_hint = executor.scan_decode_hint_for(table_name);
+    let mut rows = Vec::with_capacity(cands.len());
+    for rid in cands {
+        if let Some(tuple) = fetch_row_with_decode_hint(storage, table_name, rid, &live_schema, decode_hint)? {
+            rows.push(tuple);
+        }
+    }
+
+    let actual_schema =
+        actual_schema.unwrap_or_else(|| Arc::new(schema_with_source(&live_schema, source_name, table_name)));
+    let tuples = if rows.is_empty() {
+        rows
+    } else {
+        filter_scan_candidates(executor, rows, actual_schema.clone(), &materialized_predicate)?
+    };
+
+    Ok(Some(Box::new(
+        ScanOperator::new(
+            table_name.clone(),
+            actual_schema,
+            projection.clone(),
+            tuples,
+            executor.parameters().to_vec(),
+        )
+        .with_timeout(executor.timeout_ctx()),
+    )))
+}
+
 pub(super) fn try_smfi_for_filter_scan(
     executor: &Executor,
     input: &LogicalPlan,
@@ -4024,6 +4102,34 @@ pub(super) fn handle_filtered_scan(executor: &Executor, plan: &LogicalPlan) -> R
 
                         if let Some(smfi_tuples) = smfi_accelerated {
                             smfi_tuples
+                        } else if let Some(gin_cands) = (!storage.is_branch_active()
+                            && executor.transaction().is_none()
+                            && !storage.has_uncommitted_writes_for_table(&actual_table_name))
+                        .then(|| {
+                            materialized_predicate.as_ref().and_then(|pred| {
+                                storage.gin_indexes().candidate_row_ids_for_predicate(
+                                    &actual_table_name,
+                                    pred,
+                                    &schema,
+                                    executor.parameters(),
+                                )
+                            })
+                        })
+                        .flatten()
+                        {
+                            let mut rows = Vec::with_capacity(gin_cands.len());
+                            for rid in gin_cands {
+                                if let Some(t) = fetch_row_with_decode_hint(
+                                    storage,
+                                    &actual_table_name,
+                                    rid,
+                                    &schema,
+                                    decode_hint,
+                                )? {
+                                    rows.push(t);
+                                }
+                            }
+                            rows
                         } else {
                             let selected_columns: Option<Vec<usize>> = match decode_hint {
                                 Some(ScanDecodeHint::Prefix(prefix_len)) => Some((0..*prefix_len).collect()),
@@ -4070,6 +4176,30 @@ pub(super) fn handle_filtered_scan(executor: &Executor, plan: &LogicalPlan) -> R
                                 }
                             }
                         }
+                    } else if let Some(gin_cands) = (!storage.is_branch_active()
+                        && executor.transaction().is_none()
+                        && !storage.has_uncommitted_writes_for_table(&actual_table_name))
+                    .then(|| {
+                        materialized_predicate.as_ref().and_then(|pred| {
+                            storage.gin_indexes().candidate_row_ids_for_predicate(
+                                &actual_table_name,
+                                pred,
+                                &schema,
+                                executor.parameters(),
+                            )
+                        })
+                    })
+                    .flatten()
+                    {
+                        let mut rows = Vec::with_capacity(gin_cands.len());
+                        for rid in gin_cands {
+                            if let Some(t) =
+                                fetch_row_with_decode_hint(storage, &actual_table_name, rid, &schema, decode_hint)?
+                            {
+                                rows.push(t);
+                            }
+                        }
+                        rows
                     } else {
                         match decode_hint {
                             Some(ScanDecodeHint::Prefix(prefix_len)) => storage
@@ -4702,6 +4832,16 @@ pub(super) fn handle_table_function(executor: &Executor, plan: &LogicalPlan) -> 
             name if crate::sql::graph_functions::is_graph_table_function(name) => {
                 let rows = crate::sql::graph_functions::execute(executor.storage(), name, args, executor.parameters())?;
                 let schema = crate::sql::graph_functions::schema(name, alias.as_deref())
+                    .ok_or_else(|| Error::query_execution(format!("Unknown table function: {name}")))?;
+                Box::new(MaterializedOperator::new(rows, Arc::new(schema)))
+            }
+            name if crate::sql::index_recommender::is_recommender_table_function(name) => {
+                let rows = crate::sql::index_recommender::execute_srf(
+                    executor.storage(),
+                    args,
+                    executor.parameters(),
+                )?;
+                let schema = crate::sql::index_recommender::srf_schema(name, alias.as_deref())
                     .ok_or_else(|| Error::query_execution(format!("Unknown table function: {name}")))?;
                 Box::new(MaterializedOperator::new(rows, Arc::new(schema)))
             }

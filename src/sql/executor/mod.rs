@@ -1603,6 +1603,9 @@ impl<'a> Executor<'a> {
         let plan = guarded.as_deref().unwrap_or(plan);
         let ai_folded = crate::sql::ai_fold::fold_const_ai_in_plan(plan, &self.parameters)?;
         let plan = ai_folded.as_ref().unwrap_or(plan);
+        if let Some(storage) = self.storage {
+            storage.index_workload().maybe_record_plan(plan);
+        }
         self.scan_decode_hints = scan::compute_scan_decode_hints(plan);
         let mut operator = self.plan_to_operator(plan)?;
         let build_elapsed = build_start.elapsed();
@@ -1672,6 +1675,9 @@ impl<'a> Executor<'a> {
         let plan = guarded.as_deref().unwrap_or(plan);
         let ai_folded = crate::sql::ai_fold::fold_const_ai_in_plan(plan, &self.parameters)?;
         let plan = ai_folded.as_ref().unwrap_or(plan);
+        if let Some(storage) = self.storage {
+            storage.index_workload().maybe_record_plan(plan);
+        }
         self.scan_decode_hints = scan::compute_scan_decode_hints(plan);
         let mut operator = self.plan_to_operator(plan)?;
         let schema = operator.schema();
@@ -3939,25 +3945,34 @@ impl<'a> Executor<'a> {
                 Ok(LogicalExpr::Literal(value))
             }
             LogicalExpr::Exists { subquery, negated } => {
+                // In JOIN ... ON, the condition is materialized once before
+                // either join input is scanned. A correlated EXISTS / NOT EXISTS
+                // cannot be evaluated accurately once without an outer row;
+                // refuse it with 0A000 (just like correlated scalar subqueries
+                // in JOIN ... ON) instead of silently swallowing the error to
+                // false/true and returning wrong join rows.
+                if refuse_correlated_scalar
+                    && (scalar_subquery_reads_outer_by_real_name(subquery)
+                        || scalar_subquery_is_correlated(subquery))
+                {
+                    return Err(crate::sql::scope::correlated_join_subquery_unsupported());
+                }
+
                 // Execute the subquery to check if any rows exist
                 let mut subquery_executor = self.once_subquery_executor();
 
-                // KanttBan #23 phase 2.5: correlated EXISTS
-                // (inner WHERE references outer columns) fails here
-                // with "Column 'a.attrelid' not found in schema"
-                // because we materialise the subquery once with no
-                // outer-row context. drizzle's getColumnsInfoQuery
-                // uses correlated EXISTS for SERIAL detection — true
-                // correlated-subquery support needs nested-loop join
-                // or dependent-rewrite (significant planner work,
-                // deferred). For now: swallow the error and treat
-                // EXISTS as false. drizzle's CASE then falls through
-                // to format_type, which is what we want. Other paths
-                // that need accurate correlated EXISTS will need to
-                // wait for the full implementation.
+                // Non-JOIN paths (e.g. SELECT-list introspection CASE WHEN EXISTS ...)
+                // retain the legacy fallback when an outer column cannot be resolved.
                 let results = match subquery_executor.execute(subquery) {
                     Ok(r) => r,
                     Err(error) if Self::is_subquery_control_error(&error) => return Err(error),
+                    Err(e) if refuse_correlated_scalar => {
+                        if scalar_subquery_is_correlated(subquery) {
+                            tracing::debug!("Correlated EXISTS subquery in a JOIN ... ON condition failed ({e})");
+                            return Err(crate::sql::scope::correlated_join_subquery_unsupported());
+                        }
+                        return Err(e);
+                    }
                     Err(e) => {
                         tracing::debug!(
                             "Correlated EXISTS subquery failed ({e}); falling back to false. \
@@ -6388,6 +6403,10 @@ impl<'a> Executor<'a> {
                 }
                 // Multi-column, partial and expression indexes.
                 if let Some(result) = index_form_scan::try_form_index_for_scan(self, input, predicate)? {
+                    return Ok(result);
+                }
+                // GIN index (JSONB @>, ?, ?|, ?& and FTS @@) for Filter(Scan).
+                if let Some(result) = scan::try_gin_index_for_scan(self, input, predicate)? {
                     return Ok(result);
                 }
                 // Implicit SMFI 2.0 (Bloom / Point Micro-Index / ZoneMap) for unindexed Filter(Scan).

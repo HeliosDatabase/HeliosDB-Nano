@@ -960,6 +960,27 @@ pub struct ReplicationTarget {
     pub completed_at: Option<String>,
 }
 
+/// Retention policy for persistent tenant CDC logs (`N-W03`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct CdcRetentionPolicy {
+    /// Maximum events retained per tenant before oldest events are pruned.
+    pub max_events_per_tenant: usize,
+    /// Maximum estimated byte footprint retained per tenant.
+    pub max_bytes_per_tenant: u64,
+    /// Optional time-to-live in seconds; events older than `now - ttl_secs` are pruned.
+    pub ttl_secs: Option<u64>,
+}
+
+impl Default for CdcRetentionPolicy {
+    fn default() -> Self {
+        Self {
+            max_events_per_tenant: 10_000,
+            max_bytes_per_tenant: 16 * 1024 * 1024,
+            ttl_secs: None,
+        }
+    }
+}
+
 /// CDC log entry for change tracking
 #[derive(Debug, Clone)]
 pub struct CDCLog {
@@ -999,8 +1020,12 @@ pub struct TenantManager {
     quota_tracking: Arc<parking_lot::RwLock<HashMap<TenantId, QuotaTracking>>>,
     /// CDC logs per tenant
     cdc_logs: Arc<parking_lot::RwLock<HashMap<TenantId, CDCLog>>>,
+    /// Retention policy for CDC logs (`N-W03`)
+    cdc_retention: Arc<parking_lot::RwLock<CdcRetentionPolicy>>,
     /// Replication targets per source tenant
     replication_targets: Arc<parking_lot::RwLock<HashMap<TenantId, Vec<ReplicationTarget>>>>,
+    /// Resume cursors `(source_table, last_row_id)` for paused live migrations (`N-L06`)
+    migration_resume_cursors: Arc<parking_lot::RwLock<HashMap<(TenantId, TenantId), (String, u64)>>>,
     /// Global event ID counter
     event_id_counter: AtomicU64,
     /// Length of one QPS window, in milliseconds (F3, sprinter c837352dabef).
@@ -1034,7 +1059,9 @@ impl TenantManager {
             current_context: Arc::new(parking_lot::RwLock::new(None)),
             quota_tracking: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             cdc_logs: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            cdc_retention: Arc::new(parking_lot::RwLock::new(CdcRetentionPolicy::default())),
             replication_targets: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            migration_resume_cursors: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             event_id_counter: AtomicU64::new(1),
             // A zero-length window would refill the budget on every query and
             // make `max_qps` unenforceable — clamp it the way config validation
@@ -1283,6 +1310,11 @@ impl TenantManager {
         crate::session_tenant_binding_tls().or_else(|| self.get_current_context())
     }
 
+    /// Effective tenant ID in force for the calling thread without cloning `TenantContext`.
+    pub(crate) fn effective_tenant_id(&self) -> Option<TenantId> {
+        crate::session_tenant_id_tls().or_else(|| self.active_tenant_id())
+    }
+
     /// Clear current tenant context
     pub fn clear_current_context(&self) {
         set_current_tenant_id(None);
@@ -1397,6 +1429,8 @@ impl TenantManager {
             }
             Err(e) => tracing::error!("stored tenants could not be loaded: {e}"),
         }
+        self.reload_cdc_logs_from_storage();
+        self.reload_migrations_from_storage();
     }
 
     /// On a physical standby the registry arrives as replicated records:
@@ -1783,7 +1817,199 @@ impl TenantManager {
     // CDC (Change Data Capture) and Tenant Migration Methods
     // ============================================================================
 
-    /// Record a change event for CDC
+    /// Configure the tenant CDC retention policy (`N-W03`).
+    pub fn set_cdc_retention_policy(&self, policy: CdcRetentionPolicy) {
+        *self.cdc_retention.write() = policy;
+    }
+
+    /// Current tenant CDC retention policy.
+    pub fn cdc_retention_policy(&self) -> CdcRetentionPolicy {
+        *self.cdc_retention.read()
+    }
+
+    /// Allocate the next monotonic CDC event ID (used when staging commit-batch CDC).
+    pub fn next_event_id(&self) -> u64 {
+        self.event_id_counter.fetch_add(1, Ordering::SeqCst)
+    }
+
+    fn estimate_event_bytes(event: &ChangeEvent) -> u64 {
+        128 + event.table_name.len() as u64
+            + event.row_key.len() as u64
+            + event.old_values.as_ref().map_or(0, |s| s.len() as u64)
+            + event.new_values.as_ref().map_or(0, |s| s.len() as u64)
+    }
+
+    fn prune_cdc_log(
+        log: &mut CDCLog,
+        policy: CdcRetentionPolicy,
+        now: chrono::DateTime<chrono::Utc>,
+    ) -> Vec<u64> {
+        let mut deleted = Vec::new();
+        if let Some(ttl) = policy.ttl_secs {
+            let cutoff = now - chrono::Duration::seconds(ttl.min(i64::MAX as u64) as i64);
+            while let Some(front) = log.changes.first() {
+                let expired = chrono::DateTime::parse_from_rfc3339(&front.timestamp)
+                    .map(|dt| dt.with_timezone(&chrono::Utc) < cutoff)
+                    .unwrap_or(false);
+                if !expired {
+                    break;
+                }
+                let removed = log.changes.remove(0);
+                log.size_bytes = log.size_bytes.saturating_sub(Self::estimate_event_bytes(&removed));
+                deleted.push(removed.event_id);
+            }
+        }
+        while !log.changes.is_empty()
+            && (log.changes.len() > policy.max_events_per_tenant
+                || (log.size_bytes > policy.max_bytes_per_tenant && log.changes.len() > 1))
+        {
+            let removed = log.changes.remove(0);
+            log.size_bytes = log.size_bytes.saturating_sub(Self::estimate_event_bytes(&removed));
+            deleted.push(removed.event_id);
+        }
+        deleted
+    }
+
+    fn reload_cdc_logs_from_storage(&self) {
+        let blobs = match self.rls.load_tcdc_blobs() {
+            Ok(b) => b,
+            Err(e) => {
+                tracing::error!("persisted tenant CDC logs could not be loaded: {e}");
+                return;
+            }
+        };
+        let mut grouped: HashMap<TenantId, Vec<ChangeEvent>> = HashMap::new();
+        let mut max_event_id = 0u64;
+        for (suffix, bytes) in blobs {
+            let Some((tid_str, seq)) = crate::rls::record::split_tcdc_suffix(&suffix) else {
+                continue;
+            };
+            let Ok(tid) = Uuid::parse_str(tid_str) else {
+                continue;
+            };
+            match crate::rls::record::decode_tcdc::<ChangeEvent>(&bytes) {
+                Ok(ev) => {
+                    max_event_id = max_event_id.max(ev.event_id).max(seq);
+                    grouped.entry(tid).or_default().push(ev);
+                }
+                Err(e) => {
+                    tracing::warn!("ignoring unreadable CDC record '{suffix}': {e}");
+                }
+            }
+        }
+        if max_event_id > 0 {
+            self.event_id_counter.fetch_max(max_event_id + 1, Ordering::AcqRel);
+        }
+        let policy = *self.cdc_retention.read();
+        let now = chrono::Utc::now();
+        let mut to_delete: Vec<(String, u64)> = Vec::new();
+        let mut cdc_logs = self.cdc_logs.write();
+        for (tid, mut events) in grouped {
+            events.sort_by_key(|e| e.event_id);
+            let mut log = CDCLog {
+                log_id: 1,
+                size_bytes: events.iter().map(Self::estimate_event_bytes).sum(),
+                changes: events,
+            };
+            for seq in Self::prune_cdc_log(&mut log, policy, now) {
+                to_delete.push((tid.to_string(), seq));
+            }
+            cdc_logs.insert(tid, log);
+        }
+        drop(cdc_logs);
+        for (tid_str, seq) in to_delete {
+            let _ = self.rls.delete_tcdc_key(&tid_str, seq);
+        }
+    }
+
+    fn reload_migrations_from_storage(&self) {
+        let records = match self.rls.load_migrations() {
+            Ok(r) => r,
+            Err(e) => {
+                tracing::error!("persisted tenant migrations could not be loaded: {e}");
+                return;
+            }
+        };
+        let mut targets = self.replication_targets.write();
+        let mut cursors = self.migration_resume_cursors.write();
+        for rec in records {
+            let (Ok(src), Ok(tgt)) = (
+                Uuid::parse_str(&rec.source_tenant_id),
+                Uuid::parse_str(&rec.target_tenant_id),
+            ) else {
+                continue;
+            };
+            let state = match rec.migration_state.as_str() {
+                "Pending" => MigrationState::Pending,
+                "Snapshotting" => MigrationState::Snapshotting,
+                "Replicating" => MigrationState::Replicating,
+                "Verifying" => MigrationState::Verifying,
+                "Completed" => MigrationState::Completed,
+                "Paused" => MigrationState::Paused,
+                _ => MigrationState::Failed(rec.failure_reason.clone().unwrap_or_else(|| "Failed".to_string())),
+            };
+            if let (Some(tbl), Some(rid)) = (rec.resume_table, rec.resume_row_id) {
+                cursors.insert((src, tgt), (tbl, rid));
+            }
+            let target = ReplicationTarget {
+                target_tenant_id: tgt,
+                source_tenant_id: src,
+                migration_state: state,
+                changes_replicated: rec.changes_replicated,
+                total_changes: rec.total_changes,
+                source_checksum: rec.source_checksum,
+                target_checksum: rec.target_checksum,
+                last_lsn: rec.last_lsn,
+                started_at: rec.started_at,
+                completed_at: rec.completed_at,
+            };
+            let list = targets.entry(src).or_default();
+            if let Some(existing) = list.iter_mut().find(|t| t.target_tenant_id == tgt) {
+                *existing = target;
+            } else {
+                list.push(target);
+            }
+        }
+    }
+
+    fn persist_migration_target(&self, source_id: TenantId, target_id: TenantId) {
+        if self.rls.storage().is_none() {
+            return;
+        }
+        let Some(target) = self.get_migration_status(source_id, target_id) else {
+            return;
+        };
+        let (state_str, failure_reason) = match &target.migration_state {
+            MigrationState::Pending => ("Pending", None),
+            MigrationState::Snapshotting => ("Snapshotting", None),
+            MigrationState::Replicating => ("Replicating", None),
+            MigrationState::Verifying => ("Verifying", None),
+            MigrationState::Completed => ("Completed", None),
+            MigrationState::Paused => ("Paused", None),
+            MigrationState::Failed(reason) => ("Failed", Some(reason.clone())),
+        };
+        let cursor = self.migration_resume_cursors.read().get(&(source_id, target_id)).cloned();
+        let rec = crate::rls::record::ReplicationTargetRecord {
+            source_tenant_id: source_id.to_string(),
+            target_tenant_id: target_id.to_string(),
+            migration_state: state_str.to_string(),
+            failure_reason,
+            changes_replicated: target.changes_replicated,
+            total_changes: target.total_changes,
+            source_checksum: target.source_checksum,
+            target_checksum: target.target_checksum,
+            last_lsn: target.last_lsn,
+            resume_table: cursor.as_ref().map(|(t, _)| t.clone()),
+            resume_row_id: cursor.map(|(_, r)| r),
+            started_at: target.started_at,
+            completed_at: target.completed_at,
+        };
+        if let Err(e) = self.rls.put_migration(&rec) {
+            tracing::error!("failed to persist migration {source_id} -> {target_id}: {e}");
+        }
+    }
+
+    /// Record a change event for CDC (persists to `meta:tcdc:` when storage is attached).
     pub fn record_change_event(
         &self,
         change_type: ChangeType,
@@ -1794,7 +2020,7 @@ impl TenantManager {
         tenant_id: TenantId,
         transaction_id: Option<u64>,
     ) -> u64 {
-        let event_id = self.event_id_counter.fetch_add(1, Ordering::SeqCst);
+        let event_id = self.next_event_id();
 
         let event = ChangeEvent {
             event_id,
@@ -1808,19 +2034,73 @@ impl TenantManager {
             transaction_id,
         };
 
-        let mut cdc_logs = self.cdc_logs.write();
-        if let Some(log) = cdc_logs.get_mut(&tenant_id) {
-            log.changes.push(event);
-            log.size_bytes += 256; // Rough estimate
+        let encoded = if self.rls.storage().is_some() {
+            crate::rls::record::encode_tcdc(&event).ok()
         } else {
-            let mut log = CDCLog::default();
-            log.log_id = 1;
+            None
+        };
+        let policy = *self.cdc_retention.read();
+        let now = chrono::Utc::now();
+        let ev_bytes = Self::estimate_event_bytes(&event);
+
+        let deleted = {
+            let mut cdc_logs = self.cdc_logs.write();
+            let log = cdc_logs.entry(tenant_id).or_insert_with(|| CDCLog {
+                log_id: 1,
+                changes: Vec::new(),
+                size_bytes: 0,
+            });
+            if log.log_id == 0 {
+                log.log_id = 1;
+            }
             log.changes.push(event);
-            log.size_bytes = 256;
-            cdc_logs.insert(tenant_id, log);
+            log.size_bytes = log.size_bytes.saturating_add(ev_bytes);
+            Self::prune_cdc_log(log, policy, now)
+        };
+
+        if let Some(payload) = encoded {
+            if let Err(e) = self.rls.put_tcdc_bytes(&tenant_id.to_string(), event_id, &payload) {
+                tracing::error!("failed to persist CDC event {event_id} for tenant {tenant_id}: {e}");
+            }
+            let tid_str = tenant_id.to_string();
+            for seq in deleted {
+                let _ = self.rls.delete_tcdc_key(&tid_str, seq);
+            }
         }
 
         event_id
+    }
+
+    /// Publish committed CDC events whose `meta:tcdc:` records were already
+    /// staged atomically into the transaction commit `WriteBatch`.
+    pub fn commit_cdc_events(&self, tenant_id: TenantId, events: Vec<ChangeEvent>) {
+        if events.is_empty() {
+            return;
+        }
+        let policy = *self.cdc_retention.read();
+        let now = chrono::Utc::now();
+        let deleted = {
+            let mut cdc_logs = self.cdc_logs.write();
+            let log = cdc_logs.entry(tenant_id).or_insert_with(|| CDCLog {
+                log_id: 1,
+                changes: Vec::new(),
+                size_bytes: 0,
+            });
+            if log.log_id == 0 {
+                log.log_id = 1;
+            }
+            for ev in events {
+                log.size_bytes = log.size_bytes.saturating_add(Self::estimate_event_bytes(&ev));
+                log.changes.push(ev);
+            }
+            Self::prune_cdc_log(log, policy, now)
+        };
+        if self.rls.storage().is_some() {
+            let tid_str = tenant_id.to_string();
+            for seq in deleted {
+                let _ = self.rls.delete_tcdc_key(&tid_str, seq);
+            }
+        }
     }
 
     /// Get CDC log for tenant
@@ -1839,17 +2119,29 @@ impl TenantManager {
 
     /// Clear CDC log for tenant (after successful replication)
     pub fn clear_cdc_log(&self, tenant_id: TenantId) -> Result<(), String> {
-        if self.cdc_logs.write().contains_key(&tenant_id) {
+        let storage_deleted = self.rls.delete_tcdc_tenant(&tenant_id.to_string()).unwrap_or(0);
+        let mut logs = self.cdc_logs.write();
+        if let Some(prev) = logs.get(&tenant_id) {
+            let next_id = prev.log_id + 1;
             let mut log = CDCLog::default();
-            log.log_id = self.cdc_logs.read().get(&tenant_id).map(|l| l.log_id + 1).unwrap_or(1);
-            self.cdc_logs.write().insert(tenant_id, log);
+            log.log_id = next_id;
+            logs.insert(tenant_id, log);
+            Ok(())
+        } else if storage_deleted > 0 {
+            let mut log = CDCLog::default();
+            log.log_id = 1;
+            logs.insert(tenant_id, log);
             Ok(())
         } else {
             Err(format!("CDC log not found for tenant {}", tenant_id))
         }
     }
 
-    /// Start tenant migration (replication to target tenant)
+    /// Start tenant migration (replication to target tenant).
+    ///
+    /// When `storage` is unattached (unit tests), records `MigrationState::Pending`
+    /// in memory; when attached to a live `StorageEngine`, runs the 4-phase
+    /// persistent migration (`Snapshotting` -> `Replicating` -> `Verifying` -> `Completed`).
     pub fn start_migration(&self, source_tenant_id: TenantId, target_tenant_id: TenantId) -> Result<(), String> {
         // Verify both tenants exist
         if !self.tenants.read().contains_key(&source_tenant_id) {
@@ -1872,12 +2164,492 @@ impl TenantManager {
             completed_at: None,
         };
 
-        self.replication_targets
+        {
+            let mut targets = self.replication_targets.write();
+            let list = targets.entry(source_tenant_id).or_default();
+            if let Some(existing) = list.iter_mut().find(|t| t.target_tenant_id == target_tenant_id) {
+                *existing = target;
+            } else {
+                list.push(target);
+            }
+        }
+        self.migration_resume_cursors
             .write()
-            .entry(source_tenant_id)
-            .or_insert_with(Vec::new)
-            .push(target);
+            .remove(&(source_tenant_id, target_tenant_id));
+        self.persist_migration_target(source_tenant_id, target_tenant_id);
 
+        if let Some(storage) = self.rls.storage() {
+            if source_tenant_id == target_tenant_id {
+                let msg = "Source and target tenant must be distinct".to_string();
+                let _ = self.update_migration_state(
+                    source_tenant_id,
+                    target_tenant_id,
+                    MigrationState::Failed(msg.clone()),
+                );
+                return Err(msg);
+            }
+            self.execute_migration_internal(&storage, source_tenant_id, target_tenant_id, false)?;
+        }
+
+        Ok(())
+    }
+
+    fn value_matches_tenant(val: &crate::Value, tenant_id: TenantId) -> bool {
+        match val {
+            crate::Value::Uuid(u) => *u == tenant_id,
+            crate::Value::String(s) => *s == tenant_id.to_string(),
+            _ => false,
+        }
+    }
+
+    fn rewrite_tenant_value(col_type: &crate::DataType, target_id: TenantId) -> crate::Value {
+        if matches!(col_type, crate::DataType::Uuid) {
+            crate::Value::Uuid(target_id)
+        } else {
+            crate::Value::String(target_id.to_string())
+        }
+    }
+
+    fn build_migration_mappings(
+        &self,
+        storage: &crate::storage::StorageEngine,
+        src: &Tenant,
+        tgt: &Tenant,
+    ) -> Result<Vec<(String, String, String, crate::Schema, crate::Schema, Option<usize>, Option<usize>)>, String> {
+        let catalog = storage.catalog();
+        let all_tables = catalog
+            .list_tables()
+            .map_err(|e| format!("failed to list tables for migration: {e}"))?;
+        let mut mappings = Vec::new();
+        let src_prefix = format!("{}.", src.name);
+
+        for table_name in all_tables {
+            if crate::storage::internal_relations::is_internal_relation(&table_name).is_some()
+                || table_name.starts_with("__")
+                || table_name.starts_with("_hdb_")
+            {
+                continue;
+            }
+            let Ok(src_schema) = catalog.get_table_schema(&table_name) else {
+                continue;
+            };
+            let src_tenant_col = src_schema
+                .columns
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case("tenant_id"));
+
+            let (included, logical_name, target_table) = match src.isolation_mode {
+                IsolationMode::SchemaPerTenant => {
+                    if let Some(base) = table_name.strip_prefix(&src_prefix) {
+                        let tgt_name = match tgt.isolation_mode {
+                            IsolationMode::SchemaPerTenant => format!("{}.{}", tgt.name, base),
+                            _ => base.to_string(),
+                        };
+                        (true, base.to_string(), tgt_name)
+                    } else {
+                        (false, String::new(), String::new())
+                    }
+                }
+                IsolationMode::SharedSchema => {
+                    if src_tenant_col.is_some() {
+                        let base = table_name.rsplit('.').next().unwrap_or(&table_name).to_string();
+                        let tgt_name = match tgt.isolation_mode {
+                            IsolationMode::SchemaPerTenant => format!("{}.{}", tgt.name, base),
+                            _ => table_name.clone(),
+                        };
+                        (true, base, tgt_name)
+                    } else {
+                        (false, String::new(), String::new())
+                    }
+                }
+                IsolationMode::DatabasePerTenant => {
+                    if let Some(base) = table_name.strip_prefix(&src_prefix) {
+                        let tgt_name = match tgt.isolation_mode {
+                            IsolationMode::SchemaPerTenant => format!("{}.{}", tgt.name, base),
+                            _ => base.to_string(),
+                        };
+                        (true, base.to_string(), tgt_name)
+                    } else if src_tenant_col.is_some() {
+                        let base = table_name.rsplit('.').next().unwrap_or(&table_name).to_string();
+                        let tgt_name = match tgt.isolation_mode {
+                            IsolationMode::SchemaPerTenant => format!("{}.{}", tgt.name, base),
+                            _ => table_name.clone(),
+                        };
+                        (true, base, tgt_name)
+                    } else {
+                        (false, String::new(), String::new())
+                    }
+                }
+            };
+
+            if !included {
+                continue;
+            }
+
+            let mut target_schema = src_schema.clone();
+            if tgt.isolation_mode == IsolationMode::SharedSchema
+                && !target_schema
+                    .columns
+                    .iter()
+                    .any(|c| c.name.eq_ignore_ascii_case("tenant_id"))
+            {
+                target_schema
+                    .columns
+                    .push(crate::Column::new("tenant_id", crate::DataType::Text));
+            }
+
+            if !catalog.table_exists(&target_table).unwrap_or(false) {
+                catalog
+                    .create_table(&target_table, target_schema.clone())
+                    .map_err(|e| format!("failed to create target table '{target_table}': {e}"))?;
+            } else {
+                target_schema = catalog
+                    .get_table_schema(&target_table)
+                    .map_err(|e| format!("failed to read target schema '{target_table}': {e}"))?;
+            }
+
+            let tgt_tenant_col = target_schema
+                .columns
+                .iter()
+                .position(|c| c.name.eq_ignore_ascii_case("tenant_id"));
+            mappings.push((
+                table_name,
+                target_table,
+                logical_name,
+                src_schema,
+                target_schema,
+                src_tenant_col,
+                tgt_tenant_col,
+            ));
+        }
+
+        if mappings.is_empty() && src.isolation_mode == IsolationMode::DatabasePerTenant {
+            return Err(
+                "DatabasePerTenant shares a single catalog without tenant_id columns or SchemaPerTenant table prefixes"
+                    .to_string(),
+            );
+        }
+
+        Ok(mappings)
+    }
+
+    fn compute_migration_digest(
+        storage: &crate::storage::StorageEngine,
+        rows_spec: &[(String, String, crate::Schema, Option<usize>)],
+        filter_tenant: Option<TenantId>,
+    ) -> Result<String, String> {
+        use sha2::{Digest, Sha256};
+        let mut canonical: Vec<String> = Vec::new();
+        for (logical, table_name, schema, tenant_col) in rows_spec {
+            let tuples = storage
+                .scan_table_with_schema(table_name, schema)
+                .map_err(|e| format!("checksum scan failed for '{table_name}': {e}"))?;
+            for t in tuples {
+                if let (Some(tid), Some(idx)) = (filter_tenant, tenant_col) {
+                    if !t.values.get(*idx).is_some_and(|v| Self::value_matches_tenant(v, tid)) {
+                        continue;
+                    }
+                }
+                let cols_json: Vec<serde_json::Value> = t
+                    .values
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| Some(*i) != *tenant_col)
+                    .map(|(_, v)| serde_json::to_value(v).unwrap_or(serde_json::Value::Null))
+                    .collect();
+                canonical.push(format!("{logical}:{}", serde_json::Value::Array(cols_json)));
+            }
+        }
+        canonical.sort();
+        let mut hasher = Sha256::new();
+        for item in &canonical {
+            hasher.update(item.as_bytes());
+            hasher.update(b"\n");
+        }
+        let mut hex = String::with_capacity(64);
+        for byte in hasher.finalize() {
+            use std::fmt::Write;
+            let _ = write!(hex, "{byte:02x}");
+        }
+        Ok(hex)
+    }
+
+    fn execute_migration_internal(
+        &self,
+        storage: &crate::storage::StorageEngine,
+        source_id: TenantId,
+        target_id: TenantId,
+        resuming: bool,
+    ) -> Result<(), String> {
+        let src_tenant = self
+            .get_tenant(source_id)
+            .ok_or_else(|| format!("Source tenant {source_id} not found"))?;
+        let tgt_tenant = self
+            .get_tenant(target_id)
+            .ok_or_else(|| format!("Target tenant {target_id} not found"))?;
+
+        let mappings = match self.build_migration_mappings(storage, &src_tenant, &tgt_tenant) {
+            Ok(m) => m,
+            Err(e) => {
+                let _ = self.update_migration_state(source_id, target_id, MigrationState::Failed(e.clone()));
+                return Err(e);
+            }
+        };
+
+        let cdc_high_water = self
+            .cdc_logs
+            .read()
+            .get(&source_id)
+            .and_then(|l| l.changes.last().map(|ev| ev.event_id))
+            .unwrap_or(0);
+        let snapshot_lsn = storage.current_wal_lsn();
+
+        let _ = self.update_migration_state(source_id, target_id, MigrationState::Snapshotting);
+
+        let resume_cursor = if resuming {
+            self.migration_resume_cursors
+                .read()
+                .get(&(source_id, target_id))
+                .cloned()
+        } else {
+            None
+        };
+
+        // Phase 1: Collect snapshot rows and copy in bounded batches.
+        let mut pending_rows: Vec<(usize, u64, crate::Tuple)> = Vec::new();
+        let mut past_cursor_table = resume_cursor.is_none();
+        for (idx, (src_tbl, _, _, src_schema, _, src_tcol, _)) in mappings.iter().enumerate() {
+            if let Some((ref cur_tbl, _)) = resume_cursor {
+                if !past_cursor_table {
+                    if src_tbl == cur_tbl {
+                        past_cursor_table = true;
+                    } else {
+                        continue;
+                    }
+                }
+            }
+            let tuples = storage
+                .scan_table_with_schema(src_tbl, src_schema)
+                .map_err(|e| format!("snapshot scan failed for '{src_tbl}': {e}"))?;
+            for t in tuples {
+                if let Some(tcol) = src_tcol {
+                    if !t.values.get(*tcol).is_some_and(|v| Self::value_matches_tenant(v, source_id)) {
+                        continue;
+                    }
+                }
+                let rid = t.row_id.unwrap_or(0);
+                if let Some((ref cur_tbl, cur_rid)) = resume_cursor {
+                    if src_tbl == cur_tbl && rid <= cur_rid {
+                        continue;
+                    }
+                }
+                pending_rows.push((idx, rid, t));
+            }
+        }
+
+        let prior_replicated = self
+            .get_migration_status(source_id, target_id)
+            .map_or(0, |t| t.changes_replicated);
+        let total_changes = prior_replicated.saturating_add(pending_rows.len() as u64);
+        let _ = self.record_replication_progress(source_id, target_id, prior_replicated, total_changes);
+
+        let mut copied = prior_replicated;
+        for (step, (map_idx, rid, tuple)) in pending_rows.into_iter().enumerate() {
+            if let Some(status) = self.get_migration_status(source_id, target_id) {
+                match status.migration_state {
+                    MigrationState::Paused => return Ok(()),
+                    MigrationState::Failed(msg) => return Err(msg),
+                    _ => {}
+                }
+            }
+            let Some((src_tbl, tgt_tbl, _, _, tgt_schema, src_tcol, tgt_tcol)) = mappings.get(map_idx) else {
+                continue;
+            };
+            let mut out_vals = Vec::with_capacity(tgt_schema.columns.len());
+            for (i, v) in tuple.values.into_iter().enumerate() {
+                if Some(i) == *tgt_tcol {
+                    let rewritten = tgt_schema
+                        .columns
+                        .get(i)
+                        .map_or(v, |col| Self::rewrite_tenant_value(&col.data_type, target_id));
+                    out_vals.push(rewritten);
+                } else {
+                    out_vals.push(v);
+                }
+            }
+            if let Some(tcol) = tgt_tcol {
+                if *tcol >= out_vals.len() {
+                    if let Some(col) = tgt_schema.columns.get(*tcol) {
+                        out_vals.push(Self::rewrite_tenant_value(&col.data_type, target_id));
+                    }
+                }
+            } else if src_tcol.is_some() && out_vals.len() > tgt_schema.columns.len() {
+                out_vals.truncate(tgt_schema.columns.len());
+            }
+            if let Err(e) = storage.insert_tuple(tgt_tbl, crate::Tuple::new(out_vals)) {
+                let msg = format!("migration insert into '{tgt_tbl}' failed: {e}");
+                let _ = self.update_migration_state(source_id, target_id, MigrationState::Failed(msg.clone()));
+                return Err(msg);
+            }
+            copied += 1;
+            self.migration_resume_cursors
+                .write()
+                .insert((source_id, target_id), (src_tbl.clone(), rid));
+            if step % 64 == 63 {
+                let _ = self.record_replication_progress(source_id, target_id, copied, total_changes);
+            }
+        }
+        let _ = self.record_replication_progress(source_id, target_id, copied, total_changes);
+
+        // Phase 2: Replicating (apply post-snapshot N-W03 CDC tail events).
+        let _ = self.update_migration_state(source_id, target_id, MigrationState::Replicating);
+        let tail_events: Vec<ChangeEvent> = self
+            .cdc_logs
+            .read()
+            .get(&source_id)
+            .map(|l| {
+                l.changes
+                    .iter()
+                    .filter(|ev| ev.event_id > cdc_high_water)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default();
+        for ev in tail_events {
+            if let Some(status) = self.get_migration_status(source_id, target_id) {
+                if status.migration_state == MigrationState::Paused {
+                    return Ok(());
+                }
+            }
+            let Some((_, tgt_tbl, _, _, tgt_schema, _, tgt_tcol)) =
+                mappings.iter().find(|m| m.0 == ev.table_name)
+            else {
+                continue;
+            };
+            match ev.change_type {
+                ChangeType::Insert => {
+                    if let Some(ref json) = ev.new_values {
+                        if let Ok(mut vals) = serde_json::from_str::<Vec<crate::Value>>(json) {
+                            if let Some(tcol) = tgt_tcol {
+                                if let Some(col) = tgt_schema.columns.get(*tcol) {
+                                    let val = Self::rewrite_tenant_value(&col.data_type, target_id);
+                                    if let Some(slot) = vals.get_mut(*tcol) {
+                                        *slot = val;
+                                    } else {
+                                        vals.push(val);
+                                    }
+                                }
+                            }
+                            if storage.insert_tuple(tgt_tbl, crate::Tuple::new(vals)).is_ok() {
+                                copied += 1;
+                            }
+                        }
+                    }
+                }
+                ChangeType::Update => {
+                    if let (Some(ref old_json), Some(ref new_json)) = (&ev.old_values, &ev.new_values) {
+                        if let (Ok(old_vals), Ok(mut new_vals)) = (
+                            serde_json::from_str::<Vec<crate::Value>>(old_json),
+                            serde_json::from_str::<Vec<crate::Value>>(new_json),
+                        ) {
+                            if let Some(tcol) = tgt_tcol {
+                                if let (Some(slot), Some(col)) =
+                                    (new_vals.get_mut(*tcol), tgt_schema.columns.get(*tcol))
+                                {
+                                    *slot = Self::rewrite_tenant_value(&col.data_type, target_id);
+                                }
+                            }
+                            if let Ok(existing) = storage.scan_table_with_schema(tgt_tbl, tgt_schema) {
+                                if let Some(matched) = existing.into_iter().find(|t| {
+                                    t.values
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(i, _)| Some(*i) != *tgt_tcol)
+                                        .zip(old_vals.iter().enumerate().filter(|(i, _)| Some(*i) != *tgt_tcol))
+                                        .all(|((_, a), (_, b))| a == b)
+                                }) {
+                                    if let Some(rid) = matched.row_id {
+                                        if storage
+                                            .update_tuple_fast(
+                                                tgt_tbl,
+                                                rid,
+                                                crate::Tuple::new(new_vals),
+                                                &matched,
+                                                tgt_schema,
+                                            )
+                                            .is_ok()
+                                        {
+                                            copied += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                ChangeType::Delete => {
+                    if let Some(ref old_json) = ev.old_values {
+                        if let Ok(old_vals) = serde_json::from_str::<Vec<crate::Value>>(old_json) {
+                            if let Ok(existing) = storage.scan_table_with_schema(tgt_tbl, tgt_schema) {
+                                if let Some(matched) = existing.into_iter().find(|t| {
+                                    t.values
+                                        .iter()
+                                        .enumerate()
+                                        .filter(|(i, _)| Some(*i) != *tgt_tcol)
+                                        .zip(old_vals.iter().enumerate().filter(|(i, _)| Some(*i) != *tgt_tcol))
+                                        .all(|((_, a), (_, b))| a == b)
+                                }) {
+                                    if let Some(rid) = matched.row_id {
+                                        if storage.delete_tuple_fast(tgt_tbl, rid, &matched, tgt_schema).is_ok() {
+                                            copied += 1;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        {
+            let mut targets = self.replication_targets.write();
+            if let Some(vec) = targets.get_mut(&source_id) {
+                if let Some(t) = vec.iter_mut().find(|t| t.target_tenant_id == target_id) {
+                    t.changes_replicated = copied;
+                    t.total_changes = total_changes.max(copied);
+                    t.last_lsn = Some(snapshot_lsn.max(storage.current_wal_lsn()));
+                }
+            }
+        }
+
+        // Phase 3: Verifying (deterministic row-content digest).
+        let _ = self.update_migration_state(source_id, target_id, MigrationState::Verifying);
+        let src_spec: Vec<(String, String, crate::Schema, Option<usize>)> = mappings
+            .iter()
+            .map(|(src_tbl, _, logical, src_schema, _, src_tcol, _)| {
+                (logical.clone(), src_tbl.clone(), src_schema.clone(), *src_tcol)
+            })
+            .collect();
+        let tgt_spec: Vec<(String, String, crate::Schema, Option<usize>)> = mappings
+            .iter()
+            .map(|(_, tgt_tbl, logical, _, tgt_schema, _, tgt_tcol)| {
+                (logical.clone(), tgt_tbl.clone(), tgt_schema.clone(), *tgt_tcol)
+            })
+            .collect();
+        let src_digest = Self::compute_migration_digest(storage, &src_spec, Some(source_id))?;
+        let tgt_digest = Self::compute_migration_digest(storage, &tgt_spec, Some(target_id))?;
+        self.set_migration_checksums(source_id, target_id, src_digest.clone(), tgt_digest.clone())?;
+        if src_digest != tgt_digest {
+            let msg = format!("Verification checksum mismatch ({src_digest} != {tgt_digest})");
+            let _ = self.update_migration_state(source_id, target_id, MigrationState::Failed(msg.clone()));
+            return Err(msg);
+        }
+
+        // Phase 4: Completed.
+        self.migration_resume_cursors
+            .write()
+            .remove(&(source_id, target_id));
+        self.update_migration_state(source_id, target_id, MigrationState::Completed)?;
         Ok(())
     }
 
@@ -1888,26 +2660,32 @@ impl TenantManager {
         target_tenant_id: TenantId,
         state: MigrationState,
     ) -> Result<(), String> {
-        let mut targets = self.replication_targets.write();
-        if let Some(replication_vec) = targets.get_mut(&source_tenant_id) {
-            if let Some(target) = replication_vec
-                .iter_mut()
-                .find(|t| t.target_tenant_id == target_tenant_id)
-            {
-                target.migration_state = state;
-                if matches!(
-                    target.migration_state,
-                    MigrationState::Completed | MigrationState::Failed(_)
-                ) {
-                    target.completed_at = Some(chrono::Utc::now().to_rfc3339());
+        let res = {
+            let mut targets = self.replication_targets.write();
+            if let Some(replication_vec) = targets.get_mut(&source_tenant_id) {
+                if let Some(target) = replication_vec
+                    .iter_mut()
+                    .find(|t| t.target_tenant_id == target_tenant_id)
+                {
+                    target.migration_state = state;
+                    if matches!(
+                        target.migration_state,
+                        MigrationState::Completed | MigrationState::Failed(_)
+                    ) {
+                        target.completed_at = Some(chrono::Utc::now().to_rfc3339());
+                    }
+                    Ok(())
+                } else {
+                    Err(format!("Migration target {} not found", target_tenant_id))
                 }
-                Ok(())
             } else {
-                Err(format!("Migration target {} not found", target_tenant_id))
+                Err(format!("No migrations found for source tenant {}", source_tenant_id))
             }
-        } else {
-            Err(format!("No migrations found for source tenant {}", source_tenant_id))
+        };
+        if res.is_ok() {
+            self.persist_migration_target(source_tenant_id, target_tenant_id);
         }
+        res
     }
 
     /// Record progress on migration
@@ -1918,21 +2696,27 @@ impl TenantManager {
         changes_replicated: u64,
         total_changes: u64,
     ) -> Result<(), String> {
-        let mut targets = self.replication_targets.write();
-        if let Some(replication_vec) = targets.get_mut(&source_tenant_id) {
-            if let Some(target) = replication_vec
-                .iter_mut()
-                .find(|t| t.target_tenant_id == target_tenant_id)
-            {
-                target.changes_replicated = changes_replicated;
-                target.total_changes = total_changes;
-                Ok(())
+        let res = {
+            let mut targets = self.replication_targets.write();
+            if let Some(replication_vec) = targets.get_mut(&source_tenant_id) {
+                if let Some(target) = replication_vec
+                    .iter_mut()
+                    .find(|t| t.target_tenant_id == target_tenant_id)
+                {
+                    target.changes_replicated = changes_replicated;
+                    target.total_changes = total_changes;
+                    Ok(())
+                } else {
+                    Err(format!("Migration target {} not found", target_tenant_id))
+                }
             } else {
-                Err(format!("Migration target {} not found", target_tenant_id))
+                Err(format!("No migrations found for source tenant {}", source_tenant_id))
             }
-        } else {
-            Err(format!("No migrations found for source tenant {}", source_tenant_id))
+        };
+        if res.is_ok() {
+            self.persist_migration_target(source_tenant_id, target_tenant_id);
         }
+        res
     }
 
     /// Set consistency checksums for migration verification
@@ -1943,21 +2727,27 @@ impl TenantManager {
         source_checksum: String,
         target_checksum: String,
     ) -> Result<(), String> {
-        let mut targets = self.replication_targets.write();
-        if let Some(replication_vec) = targets.get_mut(&source_tenant_id) {
-            if let Some(target) = replication_vec
-                .iter_mut()
-                .find(|t| t.target_tenant_id == target_tenant_id)
-            {
-                target.source_checksum = Some(source_checksum);
-                target.target_checksum = Some(target_checksum);
-                Ok(())
+        let res = {
+            let mut targets = self.replication_targets.write();
+            if let Some(replication_vec) = targets.get_mut(&source_tenant_id) {
+                if let Some(target) = replication_vec
+                    .iter_mut()
+                    .find(|t| t.target_tenant_id == target_tenant_id)
+                {
+                    target.source_checksum = Some(source_checksum);
+                    target.target_checksum = Some(target_checksum);
+                    Ok(())
+                } else {
+                    Err(format!("Migration target {} not found", target_tenant_id))
+                }
             } else {
-                Err(format!("Migration target {} not found", target_tenant_id))
+                Err(format!("No migrations found for source tenant {}", source_tenant_id))
             }
-        } else {
-            Err(format!("No migrations found for source tenant {}", source_tenant_id))
+        };
+        if res.is_ok() {
+            self.persist_migration_target(source_tenant_id, target_tenant_id);
         }
+        res
     }
 
     /// Get migration status for a replication target
@@ -1992,9 +2782,13 @@ impl TenantManager {
         self.update_migration_state(source_tenant_id, target_tenant_id, MigrationState::Paused)
     }
 
-    /// Resume migration
+    /// Resume migration (when storage is attached, resumes from persisted cursor)
     pub fn resume_migration(&self, source_tenant_id: TenantId, target_tenant_id: TenantId) -> Result<(), String> {
-        self.update_migration_state(source_tenant_id, target_tenant_id, MigrationState::Replicating)
+        self.update_migration_state(source_tenant_id, target_tenant_id, MigrationState::Replicating)?;
+        if let Some(storage) = self.rls.storage() {
+            self.execute_migration_internal(&storage, source_tenant_id, target_tenant_id, true)?;
+        }
+        Ok(())
     }
 
     /// Verify migration consistency (checksums match)
@@ -2015,6 +2809,9 @@ impl TenantManager {
 
     /// Rollback migration (undo replication)
     pub fn rollback_migration(&self, source_tenant_id: TenantId, target_tenant_id: TenantId) -> Result<(), String> {
+        self.migration_resume_cursors
+            .write()
+            .remove(&(source_tenant_id, target_tenant_id));
         self.update_migration_state(
             source_tenant_id,
             target_tenant_id,
@@ -2032,6 +2829,8 @@ impl TenantManager {
         if let Err(e) = self.rls.delete_tenant(&tenant_id.to_string()) {
             tracing::error!("tenant {tenant_id} was removed but its stored record was not: {e}");
         }
+        let _ = self.rls.delete_tcdc_tenant(&tenant_id.to_string());
+        let _ = self.rls.delete_migrations_for_tenant(&tenant_id.to_string());
 
         // Clean up quota tracking
         self.quota_tracking.write().remove(&tenant_id);
@@ -2041,6 +2840,9 @@ impl TenantManager {
 
         // Clean up replication targets
         self.replication_targets.write().remove(&tenant_id);
+        self.migration_resume_cursors
+            .write()
+            .retain(|(src, tgt), _| *src != tenant_id && *tgt != tenant_id);
 
         // Clean up RLS policies for this tenant (if they're tenant-specific)
         // Note: RLS policies are per-table, not per-tenant, so we keep them

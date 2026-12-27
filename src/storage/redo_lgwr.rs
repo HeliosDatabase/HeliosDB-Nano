@@ -1197,6 +1197,17 @@ impl std::fmt::Debug for DirectRedoLgwr {
     }
 }
 
+/// Raw `WriteBatch` payloads collected from `DirectRedoLgwr` sectors after a
+/// snapshot's `checkpoint_redo_seq`, used for crash-incremental index recovery.
+#[derive(Debug, Clone, Default)]
+pub struct RedoTailRecovery {
+    /// `(end_seq, raw_write_batch_bytes)` in ascending sequence order.
+    pub batches: Vec<(u64, Vec<u8>)>,
+    /// True when the circular redo log wrapped or lacked contiguous sealed
+    /// sectors back to `tail_floor_seq`, requiring a full-scan index rebuild.
+    pub wal_gap: bool,
+}
+
 impl DirectRedoLgwr {
     /// Open or recover `<db_path>/redo` and spawn `"nano-lgwr"`.
     pub fn open_and_recover(db_path: &Path, db: &Arc<DB>, segment_bytes: Option<u64>) -> Result<Arc<Self>> {
@@ -1212,6 +1223,28 @@ impl DirectRedoLgwr {
         group_commit_window: Duration,
         durable_commit: bool,
     ) -> Result<Arc<Self>> {
+        let (engine, _) = Self::open_and_recover_with_tail_since(
+            db_path,
+            db,
+            segment_bytes,
+            group_commit_window,
+            durable_commit,
+            None,
+        )?;
+        Ok(engine)
+    }
+
+    /// Open or recover `<db_path>/redo` while also collecting any raw
+    /// `WriteBatch` payloads with `end_seq > tail_floor_seq` for incremental
+    /// index snapshot recovery.
+    pub fn open_and_recover_with_tail_since(
+        db_path: &Path,
+        db: &Arc<DB>,
+        segment_bytes: Option<u64>,
+        group_commit_window: Duration,
+        durable_commit: bool,
+        tail_floor_seq: Option<u64>,
+    ) -> Result<(Arc<Self>, RedoTailRecovery)> {
         let redo_dir = db_path.join(REDO_DIR_NAME);
         let existing_meta = read_meta_superblock(&redo_dir)?;
         let seg_bytes = segment_bytes
@@ -1234,7 +1267,8 @@ impl DirectRedoLgwr {
         });
 
         let mut next_block = meta.start_logical_block;
-        let (replayed, max_end_seq) = Self::recover_sectors_into_db_with_seq(&pool, db, &meta, &mut next_block)?;
+        let (replayed, max_end_seq, tail_recovery) =
+            Self::recover_sectors_into_db_with_seq_and_tail(&pool, db, &meta, &mut next_block, tail_floor_seq)?;
         let fresh_stream_seq = max_end_seq
             .max(meta.checkpoint_lsn)
             .max(INITIAL_STREAM_SEQ)
@@ -1310,7 +1344,7 @@ impl DirectRedoLgwr {
             start_block = next_block,
             "nano-lgwr DirectRedoLgwr initialized"
         );
-        Ok(engine)
+        Ok((engine, tail_recovery))
     }
 
     #[cfg_attr(not(test), allow(dead_code))]
@@ -1320,16 +1354,30 @@ impl DirectRedoLgwr {
         meta: &MetaSuperblock,
         next_block_out: &mut u64,
     ) -> Result<usize> {
-        let (replayed, _) = Self::recover_sectors_into_db_with_seq(pool, db, meta, next_block_out)?;
+        let (replayed, _, _) =
+            Self::recover_sectors_into_db_with_seq_and_tail(pool, db, meta, next_block_out, None)?;
         Ok(replayed)
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     fn recover_sectors_into_db_with_seq(
         pool: &SegmentPool,
         db: &DB,
         meta: &MetaSuperblock,
         next_block_out: &mut u64,
     ) -> Result<(usize, u64)> {
+        let (replayed, max_seq, _) =
+            Self::recover_sectors_into_db_with_seq_and_tail(pool, db, meta, next_block_out, None)?;
+        Ok((replayed, max_seq))
+    }
+
+    fn recover_sectors_into_db_with_seq_and_tail(
+        pool: &SegmentPool,
+        db: &DB,
+        meta: &MetaSuperblock,
+        next_block_out: &mut u64,
+        tail_floor_seq: Option<u64>,
+    ) -> Result<(usize, u64, RedoTailRecovery)> {
         let mut cur_l = meta.start_logical_block;
         let mut byte_stream: Vec<u8> = Vec::new();
         let mut sec_a = AlignedRedoBuf::new_zeroed(SECTOR_BYTES)?;
@@ -1381,9 +1429,17 @@ impl DirectRedoLgwr {
         }
 
         *next_block_out = cur_l;
+
+        let tail_recovery = match tail_floor_seq {
+            Some(floor) if floor > 0 => {
+                Self::collect_redo_tail_since(pool, meta, &byte_stream, floor, &mut sec_a)?
+            }
+            _ => RedoTailRecovery::default(),
+        };
+
         let skip = meta.checkpoint_lsn.saturating_sub(meta.start_block_stream_base) as usize;
         let Some(mut scan) = byte_stream.get(skip..) else {
-            return Ok((0, meta.checkpoint_lsn));
+            return Ok((0, meta.checkpoint_lsn, tail_recovery));
         };
 
         let mut opts = WriteOptions::default();
@@ -1439,7 +1495,129 @@ impl DirectRedoLgwr {
             scan = next_scan;
         }
 
-        Ok((replayed, max_end_seq))
+        Ok((replayed, max_end_seq, tail_recovery))
+    }
+
+    fn collect_redo_tail_since(
+        pool: &SegmentPool,
+        meta: &MetaSuperblock,
+        forward_stream: &[u8],
+        floor: u64,
+        sec_buf: &mut AlignedRedoBuf,
+    ) -> Result<RedoTailRecovery> {
+        let mut recovery = RedoTailRecovery::default();
+
+        // Collect bytes starting at `stream_start_seq` (`floor` when walking back,
+        // or `meta.start_block_stream_base` when `floor >= start_block_stream_base`).
+        let (combined_stream, stream_base): (Vec<u8>, u64) = if floor >= meta.start_block_stream_base {
+            let skip = (floor - meta.start_block_stream_base) as usize;
+            let Some(slice) = forward_stream.get(skip..) else {
+                // No records past `floor` if checkpoint_lsn <= floor and stream hasn't reached floor;
+                // if checkpoint_lsn > floor, forward_stream cannot be shorter unless ring wrapped.
+                if meta.checkpoint_lsn > floor {
+                    recovery.wal_gap = true;
+                }
+                return Ok(recovery);
+            };
+            (slice.to_vec(), floor)
+        } else {
+            let needed = usize::try_from(meta.start_block_stream_base - floor).unwrap_or(usize::MAX);
+            let mut rev_chunks: Vec<Vec<u8>> = Vec::new();
+            let mut collected = 0usize;
+            let mut cur = meta.start_logical_block;
+            let mut steps = 0u64;
+            while collected < needed && cur > 0 && steps < pool.total_blocks {
+                cur -= 1;
+                steps += 1;
+                let phys = cur % pool.total_blocks;
+                let Ok(()) = pool.read_sector(phys, sec_buf) else {
+                    recovery.wal_gap = true;
+                    return Ok(recovery);
+                };
+                let Some(decoded) = decode_sector(sec_buf.as_slice())
+                    .filter(|d| d.logical_block == cur && (d.flags & SECTOR_FLAG_SEALED) != 0)
+                else {
+                    recovery.wal_gap = true;
+                    return Ok(recovery);
+                };
+                let end = SECTOR_HDR_BYTES + decoded.valid_len;
+                let Some(payload) = sec_buf.as_slice().get(SECTOR_HDR_BYTES..end) else {
+                    recovery.wal_gap = true;
+                    return Ok(recovery);
+                };
+                collected = collected.saturating_add(payload.len());
+                rev_chunks.push(payload.to_vec());
+            }
+            if collected < needed {
+                recovery.wal_gap = true;
+                return Ok(recovery);
+            }
+            let mut pre_stream = Vec::with_capacity(collected + forward_stream.len());
+            for chunk in rev_chunks.into_iter().rev() {
+                pre_stream.extend_from_slice(&chunk);
+            }
+            let drop_prefix = collected - needed;
+            let mut combined = pre_stream.get(drop_prefix..).unwrap_or(&[]).to_vec();
+            combined.extend_from_slice(forward_stream);
+            (combined, floor)
+        };
+
+        let mut scan = combined_stream.as_slice();
+        let mut expected_pos = stream_base;
+        while scan.len() >= REC_HDR_BYTES {
+            let magic = u32::from_le_bytes(
+                scan.get(0..4)
+                    .and_then(|s| s.try_into().ok())
+                    .ok_or_else(|| Error::internal("redo tail magic slice failed"))?,
+            );
+            if magic != REC_MAGIC {
+                break;
+            }
+            let payload_len = u32::from_le_bytes(
+                scan.get(4..8)
+                    .and_then(|s| s.try_into().ok())
+                    .ok_or_else(|| Error::internal("redo tail len slice failed"))?,
+            ) as usize;
+            let end_seq = u64::from_le_bytes(
+                scan.get(8..16)
+                    .and_then(|s| s.try_into().ok())
+                    .ok_or_else(|| Error::internal("redo tail seq slice failed"))?,
+            );
+            let stored_crc = u32::from_le_bytes(
+                scan.get(16..20)
+                    .and_then(|s| s.try_into().ok())
+                    .ok_or_else(|| Error::internal("redo tail crc slice failed"))?,
+            );
+            let total_raw = REC_HDR_BYTES.saturating_add(payload_len);
+            let padded_len = total_raw.next_multiple_of(SLOT_BYTES);
+            if scan.len() < padded_len {
+                break;
+            }
+            let Some(payload) = scan.get(REC_HDR_BYTES..total_raw) else {
+                break;
+            };
+            if crc32fast::hash(payload) != stored_crc {
+                recovery.wal_gap = true;
+                recovery.batches.clear();
+                return Ok(recovery);
+            }
+            let start_seq = end_seq.saturating_sub(padded_len as u64);
+            if start_seq > expected_pos {
+                recovery.wal_gap = true;
+                recovery.batches.clear();
+                return Ok(recovery);
+            }
+            expected_pos = expected_pos.max(end_seq);
+            if end_seq > floor && !payload.is_empty() {
+                recovery.batches.push((end_seq, payload.to_vec()));
+            }
+            let Some(next_scan) = scan.get(padded_len..) else {
+                break;
+            };
+            scan = next_scan;
+        }
+
+        Ok(recovery)
     }
 
     pub fn direct_io_active(&self) -> bool {

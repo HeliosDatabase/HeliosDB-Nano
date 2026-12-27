@@ -371,6 +371,8 @@ pub enum MetaCommand {
     ConfigReload,
     /// \indexes `<table>` - Show index recommendations
     ShowIndexes(String),
+    /// \recommend [table] - Show workload-driven index recommendations
+    RecommendIndexes(Option<String>),
     /// \stats - Show database statistics
     ShowStats,
 
@@ -934,6 +936,9 @@ impl MetaCommand {
                     None
                 }
             }
+            Some("recommend") => Some(MetaCommand::RecommendIndexes(
+                parts.get(1).map(|s| (*s).to_string()).filter(|s| !s.is_empty()),
+            )),
             Some("stats") => Some(MetaCommand::ShowStats),
 
             // AI Feature commands
@@ -2386,6 +2391,19 @@ impl MetaCommand {
                     "{}",
                     format!("Recommendations: SELECT * FROM recommend_indexes('{table_name}');").dimmed()
                 );
+                println!();
+                Ok(MetaCommandResult::Continue)
+            }
+
+            MetaCommand::RecommendIndexes(table_opt) => {
+                let sql = match table_opt {
+                    Some(t) => format!(
+                        "SELECT table_name, columns, index_type, roi_score, create_statement, reason FROM heliosdb_recommend_indexes('{}') ORDER BY roi_score DESC",
+                        t.replace('\'', "''")
+                    ),
+                    None => "SELECT table_name, columns, index_type, roi_score, create_statement, reason FROM heliosdb_recommend_indexes() ORDER BY roi_score DESC".to_string(),
+                };
+                print_query_table(db, "Index Recommendations:", &sql, "(no index recommendations)")?;
                 println!();
                 Ok(MetaCommandResult::Continue)
             }
@@ -4462,11 +4480,29 @@ impl MetaCommand {
 
                             match db.tenant_manager.start_migration(tenant_id, target_t.id) {
                                 Ok(()) => {
-                                    println!("{}: Migration initiated", "Success".green());
+                                    let status = db.tenant_manager.get_migration_status(tenant_id, target_t.id);
+                                    let state_display = match status.as_ref().map(|s| &s.migration_state) {
+                                        Some(crate::tenant::MigrationState::Completed) => "Completed".green(),
+                                        Some(crate::tenant::MigrationState::Snapshotting) => "Snapshotting".cyan(),
+                                        Some(crate::tenant::MigrationState::Replicating) => "Replicating".cyan(),
+                                        Some(crate::tenant::MigrationState::Verifying) => "Verifying".cyan(),
+                                        Some(crate::tenant::MigrationState::Paused) => "Paused".yellow(),
+                                        Some(crate::tenant::MigrationState::Failed(msg)) => {
+                                            format!("Failed: {msg}").red()
+                                        }
+                                        _ => "Pending".yellow(),
+                                    };
+                                    println!("{}: Migration executed", "Success".green());
                                     println!();
                                     println!("{}", "Migration Status:".bold());
-                                    println!("  State: {}", "Pending".yellow());
+                                    println!("  State: {}", state_display);
                                     println!("  Target: {}", target_t.name.cyan());
+                                    if let Some(st) = status {
+                                        println!("  Rows: {} / {}", st.changes_replicated, st.total_changes);
+                                        if let (Some(src), Some(tgt)) = (st.source_checksum, st.target_checksum) {
+                                            println!("  Checksum: {} (target: {})", src.dimmed(), tgt.dimmed());
+                                        }
+                                    }
                                     println!();
                                     println!("{}", "Check status: \\tenant migrate status".dimmed());
                                 }

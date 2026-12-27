@@ -2265,31 +2265,12 @@ impl Drop for EmbeddedDatabase {
             }
         }
 
-        // R4.2: checkpoint ART/HNSW index snapshots at clean shutdown so the
-        // next open loads them instead of re-scanning every table. Skipped
-        // when any transaction is still open — its eagerly-applied index
-        // entries are not committed data and must not be snapshotted (the
-        // next open rebuilds from rows instead, which is always correct).
-        // Runs LAST of the two durable close-time writes — see the ordering
-        // requirement documented on the counter flush above.
+        // GH#35 (A2): advance the durable logical-WAL checkpoint at a CLEAN
+        // close, after the row counters above are durable and BEFORE the index
+        // snapshot checkpoint so the snapshot markers record the final clean
+        // RocksDB sequence number prior to memtable flush.
         let txn_open = self.global_txn_active.load(std::sync::atomic::Ordering::Acquire)
             || self.session_txn_count.load(std::sync::atomic::Ordering::Acquire) > 0;
-        if writes_at_close && last_owner && !txn_open && self.storage.index_snapshots_on_close() {
-            if let Err(e) = self.storage.persist_index_snapshots() {
-                tracing::warn!("index snapshot checkpoint at close failed: {}", e);
-            }
-        } else if last_owner && txn_open {
-            tracing::debug!("skipping index snapshot checkpoint: transaction still open at drop");
-        }
-
-        // GH#35 (A2): advance the durable logical-WAL checkpoint at a CLEAN
-        // close, after the row counters and index snapshots above are durable.
-        // Every entry a session wrote is already applied by the time this runs,
-        // so leaving it above the checkpoint only gives the next open history
-        // it cannot tell apart from redo — the GH#35 data-loss shape. Skipped
-        // with a transaction still open (its write set is not committed data)
-        // and on `clone_for_trigger()` clones (the last-owner gate below), so a
-        // trigger firing mid-statement can never checkpoint.
         if writes_at_close
             && !txn_open
             && self.storage.wal_checkpoint_on_close()
@@ -2298,6 +2279,21 @@ impl Drop for EmbeddedDatabase {
             if let Err(e) = self.storage.checkpoint_logical_wal() {
                 tracing::warn!("logical WAL checkpoint at close failed: {}", e);
             }
+        }
+
+        // R4.2: checkpoint ART/HNSW index snapshots at clean shutdown so the
+        // next open loads them instead of re-scanning every table. Skipped
+        // when any transaction is still open — its eagerly-applied index
+        // entries are not committed data and must not be snapshotted (the
+        // next open rebuilds from rows instead, which is always correct).
+        // Runs LAST of the durable close-time writes — see the ordering
+        // requirement documented on the counter flush above.
+        if writes_at_close && last_owner && !txn_open && self.storage.index_snapshots_on_close() {
+            if let Err(e) = self.storage.persist_index_snapshots() {
+                tracing::warn!("index snapshot checkpoint at close failed: {}", e);
+            }
+        } else if last_owner && txn_open {
+            tracing::debug!("skipping index snapshot checkpoint: transaction still open at drop");
         }
 
         // Flush RocksDB's memtables after every close-time write above, so the
@@ -14478,19 +14474,6 @@ impl EmbeddedDatabase {
                                     return Err(Error::query_execution(format!("Storage quota exceeded: {}", e)));
                                 }
                             }
-
-                            // Record CDC event for INSERT
-                            let new_values = serde_json::to_string(&tuple.values).unwrap_or_else(|_| "[]".to_string());
-
-                            self.tenant_manager.record_change_event(
-                                crate::tenant::ChangeType::Insert,
-                                table_name.to_string(),
-                                row_id.to_string(),
-                                None, // no old values for INSERT
-                                Some(new_values),
-                                context.tenant_id,
-                                None, // transaction_id could be added if tracked
-                            );
                         }
 
                         self.trigger_after_insert(trg.as_ref(), table_name, &schema, &tuple, row_id)?;
@@ -15101,24 +15084,6 @@ impl EmbeddedDatabase {
                         let row_id = new_tuple.row_id.unwrap_or(0);
                         updates.push((row_id, old_tuple.clone(), new_tuple.clone()));
 
-                        // Record CDC event for UPDATE
-                        if let Some(context) = self.effective_tenant_context() {
-                            let old_values =
-                                serde_json::to_string(&old_tuple.values).unwrap_or_else(|_| "[]".to_string());
-                            let new_values =
-                                serde_json::to_string(&new_tuple.values).unwrap_or_else(|_| "[]".to_string());
-
-                            self.tenant_manager.record_change_event(
-                                crate::tenant::ChangeType::Update,
-                                table_name.to_string(),
-                                row_id.to_string(),
-                                Some(old_values),
-                                Some(new_values),
-                                context.tenant_id,
-                                None,
-                            );
-                        }
-
                         if let Some(trg) = &trg {
                             trg.after_row(Some(&old_tuple), Some(&new_tuple));
                         }
@@ -15459,22 +15424,6 @@ impl EmbeddedDatabase {
                             // Collect tuple for RETURNING clause before deletion
                             if let Some(p) = &returning_projection {
                                 returned_tuples.push(p.project(&tuple)?);
-                            }
-
-                            // Record CDC event for DELETE
-                            if let Some(context) = self.effective_tenant_context() {
-                                let old_values =
-                                    serde_json::to_string(&tuple.values).unwrap_or_else(|_| "[]".to_string());
-
-                                self.tenant_manager.record_change_event(
-                                    crate::tenant::ChangeType::Delete,
-                                    table_name.to_string(),
-                                    row_id.to_string(),
-                                    Some(old_values),
-                                    None, // no new values for DELETE
-                                    context.tenant_id,
-                                    None,
-                                );
                             }
                         }
 
@@ -25021,7 +24970,10 @@ impl EmbeddedDatabase {
             projection,
             &analyzed_predicates,
         ) {
-            Ok(Some(rows)) => Some(Ok(rows)),
+            Ok(Some(rows)) => {
+                self.storage.index_workload().maybe_record_plan(plan);
+                Some(Ok(rows))
+            }
             Ok(None) => None,
             Err(e) => Some(Err(e)),
         }

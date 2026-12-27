@@ -5163,6 +5163,7 @@ impl<'a> Planner<'a> {
         ) || crate::sql::branch_diff_functions::is_branch_diff_function(&lower)
             || crate::sql::hybrid_search_fn::is_hybrid_search_function(&lower)
             || crate::sql::graph_functions::is_graph_table_function(&lower)
+            || crate::sql::index_recommender::is_recommender_table_function(&lower)
             || super::procedural::srf::is_show_routine_table_function(&lower)
             || super::procedural::srf::lookup_user_function(&lower).is_some_and(|(_, meta)| {
                 meta.return_shape.is_set_returning()
