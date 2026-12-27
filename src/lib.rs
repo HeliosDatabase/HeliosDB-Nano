@@ -27453,7 +27453,7 @@ impl EmbeddedDatabase {
                         if db.tenant_manager.should_apply_rls(table_name, "SELECT")
                             || db.storage.has_uncommitted_writes_for_table(table_name)
                             || !matches!(db.storage.cached_table_kind(table_name), Ok(storage::TableKind::Table))
-                            || !db.storage.agg_row_count_hint(table_name).is_some_and(|n| n <= row_cap)
+                            || db.storage.agg_row_count_hint(table_name).is_none_or(|n| n > row_cap)
                         {
                             return false;
                         }
@@ -27477,7 +27477,7 @@ impl EmbeddedDatabase {
                         if db.tenant_manager.should_apply_rls(table_name, "SELECT")
                             || db.storage.has_uncommitted_writes_for_table(table_name)
                             || !matches!(db.storage.cached_table_kind(table_name), Ok(storage::TableKind::Table))
-                            || !db.storage.agg_row_count_hint(table_name).is_some_and(|n| n <= row_cap)
+                            || db.storage.agg_row_count_hint(table_name).is_none_or(|n| n > row_cap)
                         {
                             return false;
                         }
