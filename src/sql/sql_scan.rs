@@ -886,39 +886,82 @@ fn next_starts_returning_expr(toks: &[Tok], at: usize, sql: &str) -> bool {
             _ => false,
         },
         TokKind::Word => {
+            let is_safe_kw_col_continuation = |a: &Tok| -> bool {
+                let after_op = toks.get(at + 3);
+                let after_adj = sql.as_bytes().get(a.end).copied();
+                a.is_word(sql, "AS")
+                    || a.is_word(sql, "LIMIT")
+                    || (a.is_word(sql, "ORDER") && after_op.is_some_and(|w| w.is_word(sql, "BY")))
+                    || a.is_word(sql, "OFFSET")
+                    || a.is_word(sql, "FETCH")
+                    || a.is_word(sql, "FOR")
+                    || a.is_word(sql, "UNION")
+                    || a.is_word(sql, "INTERSECT")
+                    || a.is_word(sql, "EXCEPT")
+                    || a.is_word(sql, "IS")
+                    || a.is_word(sql, "ISNULL")
+                    || a.is_word(sql, "NOTNULL")
+                    || a.is_word(sql, "AND")
+                    || a.is_word(sql, "OR")
+                    || a.is_word(sql, "XOR")
+                    || a.is_word(sql, "IN")
+                    || a.is_word(sql, "BETWEEN")
+                    || a.is_word(sql, "LIKE")
+                    || a.is_word(sql, "ILIKE")
+                    || a.is_word(sql, "SIMILAR")
+                    || a.is_word(sql, "GLOB")
+                    || a.is_word(sql, "MATCH")
+                    || a.is_word(sql, "REGEXP")
+                    || a.is_word(sql, "RLIKE")
+                    || a.is_word(sql, "COLLATE")
+                    || a.is_word(sql, "OVERLAPS")
+                    || (a.is_word(sql, "SOUNDS") && after_op.is_some_and(|w| w.is_word(sql, "LIKE")))
+                    || (a.is_word(sql, "MEMBER") && after_op.is_some_and(|w| w.is_word(sql, "OF")))
+                    || (a.is_word(sql, "AT")
+                        && after_op.is_some_and(|w| w.is_word(sql, "TIME"))
+                        && toks.get(at + 4).is_some_and(|w| w.is_word(sql, "ZONE")))
+                    || (a.is_word(sql, "OPERATOR") && after_op.is_some_and(|w| w.is_punct(sql, '(')))
+                    || (a.is_word(sql, "NOT")
+                        && after_op.is_some_and(|op| {
+                            op.is_word(sql, "IN")
+                                || op.is_word(sql, "BETWEEN")
+                                || op.is_word(sql, "LIKE")
+                                || op.is_word(sql, "ILIKE")
+                                || op.is_word(sql, "SIMILAR")
+                                || op.is_word(sql, "GLOB")
+                                || op.is_word(sql, "MATCH")
+                                || op.is_word(sql, "REGEXP")
+                                || op.is_word(sql, "RLIKE")
+                                || op.is_word(sql, "MEMBER")
+                                || op.is_word(sql, "SOUNDS")
+                        }))
+                    || (a.kind == TokKind::Punct
+                        && match a.text(sql).as_bytes().first().copied() {
+                            Some(
+                                b',' | b';' | b')' | b'+' | b'-' | b'*' | b'/' | b'%' | b':' | b'|' | b'[' | b'='
+                                | b'<' | b'>' | b'!' | b'&' | b'^' | b'~' | b'#',
+                            ) => true,
+                            Some(b'.') => !after_adj.is_some_and(|b| b.is_ascii_digit()),
+                            Some(b'@') => matches!(after_adj, Some(b'>' | b'?' | b'@')),
+                            Some(b'?') => {
+                                matches!(after_adj, Some(b'|' | b'&'))
+                                    || after_op.is_some_and(|rhs| {
+                                        matches!(rhs.kind, TokKind::Str | TokKind::Quoted)
+                                            || rhs.is_punct(sql, '$')
+                                            || rhs.is_punct(sql, '(')
+                                            || (rhs.kind == TokKind::Word
+                                                && !rhs.is_word(sql, "NOT")
+                                                && !AFTER_IDENT_NOT_RETURNING_WORD.iter().any(|w| rhs.is_word(sql, w)))
+                                    })
+                            }
+                            _ => false,
+                        })
+            };
             if next.is_word(sql, "LEFT") || next.is_word(sql, "RIGHT") {
-                return after_next.is_some_and(|a| a.is_punct(sql, '('));
+                return after_next.is_none_or(|a| a.is_punct(sql, '(') || is_safe_kw_col_continuation(a));
             }
             if next.is_word(sql, "QUALIFY") || next.is_word(sql, "PREWHERE") {
-                return after_next.is_none_or(|a| {
-                    a.is_word(sql, "AS")
-                        || a.is_word(sql, "LIMIT")
-                        || a.is_word(sql, "ORDER")
-                        || (a.kind == TokKind::Punct
-                            && matches!(
-                                a.text(sql).as_bytes().first().copied(),
-                                Some(
-                                    b',' | b';'
-                                        | b')'
-                                        | b'+'
-                                        | b'-'
-                                        | b'*'
-                                        | b'/'
-                                        | b'%'
-                                        | b':'
-                                        | b'|'
-                                        | b'.'
-                                        | b'['
-                                        | b'='
-                                        | b'<'
-                                        | b'>'
-                                        | b'!'
-                                        | b'&'
-                                        | b'^'
-                                        | b'~'
-                                )
-                            ))
-                });
+                return after_next.is_none_or(is_safe_kw_col_continuation);
             }
             if (next.is_word(sql, "START") && after_next.is_some_and(|a| a.is_word(sql, "WITH")))
                 || (next.is_word(sql, "CONNECT") && after_next.is_some_and(|a| a.is_word(sql, "BY")))
@@ -1097,9 +1140,26 @@ mod tests {
             "DELETE FROM t returning LEFT JOIN u ON u.id = t.id",
             "DELETE FROM t returning RIGHT JOIN u ON u.id = t.id",
             "DELETE FROM t returning LEFT OUTER JOIN u ON u.id = t.id",
+            "DELETE FROM t returning RIGHT SEMI JOIN u ON u.id = t.id",
+            "DELETE FROM t returning RIGHT ANTI JOIN u ON u.id = t.id",
             "INSERT INTO t (v) SELECT id FROM u returning WINDOW w AS (ORDER BY id)",
             "INSERT INTO t (v) SELECT id FROM u returning QUALIFY row_number() OVER () = 1",
+            "INSERT INTO t (v) SELECT id FROM u returning QUALIFY qualify IS NOT NULL",
+            "INSERT INTO t (v) SELECT id FROM u returning QUALIFY a = 1",
+            "INSERT INTO t (v) SELECT id FROM u returning QUALIFY NOT flag",
+            "INSERT INTO t (v) SELECT id FROM u returning QUALIFY NOT (a = 1)",
+            "INSERT INTO t (v) SELECT id FROM u returning QUALIFY NOT EXISTS (SELECT 1)",
+            "INSERT INTO t (v) SELECT id FROM u returning QUALIFY order = 1",
+            "INSERT INTO t (v) SELECT id FROM u returning QUALIFY at = 1",
+            "INSERT INTO t (v) SELECT id FROM u returning QUALIFY .5 > 0",
+            "INSERT INTO t (v) SELECT id FROM u returning QUALIFY @ -5 < 0",
+            "INSERT INTO t (v) SELECT id FROM u returning QUALIFY ? = 1",
+            "INSERT INTO t (v) SELECT id FROM u returning QUALIFY ? AND id = 1",
+            "INSERT INTO t (v) SELECT id FROM u returning QUALIFY ? NOT IN (1, 2)",
             "INSERT INTO t (v) SELECT id FROM u returning PREWHERE id > 0",
+            "INSERT INTO t (v) SELECT id FROM u returning PREWHERE prewhere IS NOT NULL",
+            "INSERT INTO t (v) SELECT id FROM u returning PREWHERE NOT active",
+            "INSERT INTO t (v) SELECT id FROM u returning PREWHERE ? = 1",
             "INSERT INTO t (v) SELECT id FROM u returning START WITH id = 1 CONNECT BY PRIOR id = parent",
             "INSERT INTO t (v) SELECT id FROM u returning SORT BY id",
             "INSERT INTO t (v) SELECT id FROM u returning PIVOT (SUM(v) FOR k IN ('a'))",
@@ -1229,6 +1289,147 @@ mod tests {
             ("UPDATE t SET v = 1 RETURNING qualify", "RETURNING qualify"),
             ("UPDATE t SET v = 1 RETURNING qualify + 1", "RETURNING qualify + 1"),
             (
+                "UPDATE ret_kw_t SET sort = sort + 1 WHERE id = 1 RETURNING qualify IS NOT NULL",
+                "RETURNING qualify IS NOT NULL",
+            ),
+            (
+                "UPDATE ret_kw_t SET sort = sort + 1 WHERE id = 1 RETURNING qualify IS NULL",
+                "RETURNING qualify IS NULL",
+            ),
+            (
+                "UPDATE ret_kw_t SET sort = sort + 1 WHERE id = 1 RETURNING qualify IS DISTINCT FROM 0",
+                "RETURNING qualify IS DISTINCT FROM 0",
+            ),
+            (
+                "UPDATE ret_kw_t SET sort = sort + 1 WHERE id = 1 RETURNING qualify ISNULL",
+                "RETURNING qualify ISNULL",
+            ),
+            (
+                "UPDATE ret_kw_t SET sort = sort + 1 WHERE id = 1 RETURNING qualify NOTNULL",
+                "RETURNING qualify NOTNULL",
+            ),
+            (
+                "UPDATE ret_kw_t SET sort = sort + 1 WHERE id = 1 RETURNING qualify AND flag",
+                "RETURNING qualify AND flag",
+            ),
+            (
+                "UPDATE ret_kw_t SET sort = sort + 1 WHERE id = 1 RETURNING qualify OR flag",
+                "RETURNING qualify OR flag",
+            ),
+            (
+                "UPDATE ret_kw_t SET sort = sort + 1 WHERE id = 1 RETURNING qualify XOR flag",
+                "RETURNING qualify XOR flag",
+            ),
+            (
+                "UPDATE ret_kw_t SET sort = sort + 1 WHERE id = 1 RETURNING qualify IN (1, 4)",
+                "RETURNING qualify IN (1, 4)",
+            ),
+            (
+                "UPDATE ret_kw_t SET sort = sort + 1 WHERE id = 1 RETURNING qualify NOT IN (0, 2)",
+                "RETURNING qualify NOT IN (0, 2)",
+            ),
+            (
+                "UPDATE ret_kw_t SET sort = sort + 1 WHERE id = 1 RETURNING qualify BETWEEN 1 AND 10",
+                "RETURNING qualify BETWEEN 1 AND 10",
+            ),
+            (
+                "UPDATE ret_kw_t SET sort = sort + 1 WHERE id = 1 RETURNING qualify NOT BETWEEN 1 AND 10",
+                "RETURNING qualify NOT BETWEEN 1 AND 10",
+            ),
+            (
+                "UPDATE ret_kw_t SET sort = sort + 1 WHERE id = 1 RETURNING qualify LIKE 'a%'",
+                "RETURNING qualify LIKE 'a%'",
+            ),
+            (
+                "UPDATE ret_kw_t SET sort = sort + 1 WHERE id = 1 RETURNING qualify NOT LIKE 'a%'",
+                "RETURNING qualify NOT LIKE 'a%'",
+            ),
+            (
+                "UPDATE ret_kw_t SET sort = sort + 1 WHERE id = 1 RETURNING qualify ILIKE 'a%'",
+                "RETURNING qualify ILIKE 'a%'",
+            ),
+            (
+                "UPDATE ret_kw_t SET sort = sort + 1 WHERE id = 1 RETURNING qualify SIMILAR TO 'a%'",
+                "RETURNING qualify SIMILAR TO 'a%'",
+            ),
+            (
+                "UPDATE ret_kw_t SET sort = sort + 1 WHERE id = 1 RETURNING qualify COLLATE \"C\"",
+                "RETURNING qualify COLLATE \"C\"",
+            ),
+            (
+                "UPDATE ret_kw_t SET sort = sort + 1 WHERE id = 1 RETURNING qualify AT TIME ZONE 'UTC'",
+                "RETURNING qualify AT TIME ZONE 'UTC'",
+            ),
+            (
+                "UPDATE ret_kw_t SET sort = sort + 1 WHERE id = 1 RETURNING qualify OPERATOR(+) 1",
+                "RETURNING qualify OPERATOR(+) 1",
+            ),
+            (
+                "UPDATE ret_kw_t SET sort = sort + 1 WHERE id = 1 RETURNING qualify::text",
+                "RETURNING qualify::text",
+            ),
+            (
+                "UPDATE ret_kw_t SET sort = sort + 1 WHERE id = 1 RETURNING qualify @> '{\"a\":1}'",
+                "RETURNING qualify @> '{\"a\":1}'",
+            ),
+            (
+                "UPDATE ret_kw_t SET sort = sort + 1 WHERE id = 1 RETURNING qualify @? '$.a'",
+                "RETURNING qualify @? '$.a'",
+            ),
+            (
+                "UPDATE ret_kw_t SET sort = sort + 1 WHERE id = 1 RETURNING qualify @@ to_tsquery('a')",
+                "RETURNING qualify @@ to_tsquery('a')",
+            ),
+            (
+                "UPDATE ret_kw_t SET sort = sort + 1 WHERE id = 1 RETURNING qualify ? 'k'",
+                "RETURNING qualify ? 'k'",
+            ),
+            (
+                "UPDATE ret_kw_t SET sort = sort + 1 WHERE id = 1 RETURNING qualify ?| array['a']",
+                "RETURNING qualify ?| array['a']",
+            ),
+            (
+                "UPDATE ret_kw_t SET sort = sort + 1 WHERE id = 1 RETURNING qualify ?& array['a']",
+                "RETURNING qualify ?& array['a']",
+            ),
+            (
+                "UPDATE ret_kw_t SET sort = sort + 1 WHERE id = 1 RETURNING qualify #> '{a}'",
+                "RETURNING qualify #> '{a}'",
+            ),
+            (
+                "UPDATE ret_kw_t SET sort = sort + 1 WHERE id = 1 RETURNING qualify ORDER BY id LIMIT 1",
+                "RETURNING qualify ORDER BY id LIMIT 1",
+            ),
+            (
+                "UPDATE ret_kw_t SET sort = sort + 1 WHERE id = 1 RETURNING prewhere IS NOT NULL",
+                "RETURNING prewhere IS NOT NULL",
+            ),
+            (
+                "UPDATE ret_kw_t SET sort = sort + 1 WHERE id = 1 RETURNING prewhere NOT IN (0)",
+                "RETURNING prewhere NOT IN (0)",
+            ),
+            (
+                "UPDATE ret_kw_t SET sort = sort + 1 WHERE id = 1 RETURNING prewhere ? 'k'",
+                "RETURNING prewhere ? 'k'",
+            ),
+            ("UPDATE t SET v = 1 RETURNING left, right", "RETURNING left, right"),
+            ("UPDATE t SET v = 1 RETURNING left", "RETURNING left"),
+            ("UPDATE t SET v = 1 RETURNING right + 1", "RETURNING right + 1"),
+            (
+                "UPDATE t SET v = 1 RETURNING left IS NOT NULL",
+                "RETURNING left IS NOT NULL",
+            ),
+            ("DELETE FROM t RETURNING returning - 1", "RETURNING returning - 1"),
+            ("DELETE FROM t RETURNING (returning)", "RETURNING (returning)"),
+            ("DELETE FROM t RETURNING (id)", "RETURNING (id)"),
+            ("DELETE FROM t RETURNING returning AS r", "RETURNING returning AS r"),
+            (
+                "DELETE FROM schema.t RETURNING returning + 1",
+                "RETURNING returning + 1",
+            ),
+            ("DELETE FROM ONLY t RETURNING returning + 1", "RETURNING returning + 1"),
+            ("/* c */ UPDATE t SET v = 1 RETURNING id", "RETURNING id"),
+            (
                 "UPDATE t SET v = 1 RETURNING sort, start, model, qualify, format",
                 "RETURNING sort, start, model, qualify, format",
             ),
@@ -1237,5 +1438,6 @@ mod tests {
             let at = top_level_returning_start(sql).unwrap_or_else(|| panic!("expected Some for: {sql}"));
             assert_eq!(&sql[at..], expected_suffix, "{sql}");
         }
+        assert!(top_level_returning_start("DELETE FROM t returning RETURNING (id)").is_some());
     }
 }

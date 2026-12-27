@@ -5640,16 +5640,17 @@ where
 
         // Execute query through database — unified row-returning classifier shared
         // with Extended Describe and Execute (`is_row_returning_sql`).
-        let is_show_branches = crate::sql::Parser::is_show_branches(trimmed);
+        let comment_stripped = pg_skip_leading_comments(trimmed).trim();
+        let is_show_branches = crate::sql::Parser::is_show_branches(comment_stripped);
         let plain_explain = is_plain_explain(trimmed);
-        let cte = starts_with_cte(trimmed);
+        let cte = starts_with_cte(comment_stripped);
         let row_returning = is_row_returning_sql(trimmed);
         let is_shard_row_returning = !row_returning && crate::shard::statements::is_row_returning_shard_sql(trimmed);
         let is_dml_returning = !row_returning
-            && (starts_with_icase(trimmed, "INSERT")
-                || starts_with_icase(trimmed, "REPLACE")
-                || starts_with_icase(trimmed, "UPDATE")
-                || starts_with_icase(trimmed, "DELETE"))
+            && (starts_with_icase(comment_stripped, "INSERT")
+                || starts_with_icase(comment_stripped, "REPLACE")
+                || starts_with_icase(comment_stripped, "UPDATE")
+                || starts_with_icase(comment_stripped, "DELETE"))
             && has_top_level_returning_clause(trimmed);
 
         if row_returning && !cte && !plain_explain {
@@ -7953,7 +7954,7 @@ where
 
     /// Get command tag for a query
     pub(super) fn get_command_tag(&self, query: &str, affected: u64) -> String {
-        let trimmed = query.trim();
+        let trimmed = pg_skip_leading_comments(query.trim()).trim();
         if starts_with_icase(trimmed, "INSERT") || starts_with_icase(trimmed, "REPLACE") {
             format!("INSERT 0 {}", affected)
         } else if starts_with_icase(trimmed, "UPDATE") {
@@ -13524,7 +13525,16 @@ mod returning_clause_tests {
             "UPDATE t SET v = 2 OPERATOR(+) returning + 1 WHERE id = 1",
             "INSERT INTO t (v) SELECT id FROM u returning WINDOW w AS (ORDER BY id)",
             "INSERT INTO t (v) SELECT id FROM u returning QUALIFY row_number() OVER () = 1",
+            "INSERT INTO t (v) SELECT id FROM u returning QUALIFY NOT flag",
+            "INSERT INTO t (v) SELECT id FROM u returning QUALIFY ? = 1",
+            "INSERT INTO t (v) SELECT id FROM u returning QUALIFY @ -5 < 0",
+            "INSERT INTO t (v) SELECT id FROM u returning QUALIFY .5 > 0",
+            "INSERT INTO t (v) SELECT id FROM u returning QUALIFY order = 1",
+            "INSERT INTO t (v) SELECT id FROM u returning QUALIFY at = 1",
             "DELETE FROM t returning LEFT JOIN u ON u.id = t.id",
+            "DELETE FROM t returning LEFT OUTER JOIN u ON u.id = t.id",
+            "DELETE FROM t returning RIGHT SEMI JOIN u ON u.id = t.id",
+            "DELETE FROM t returning RIGHT ANTI JOIN u ON u.id = t.id",
             "UPDATE t SET v = 1 WHERE returning.col = 1",
         ] {
             assert!(!has_top_level_returning_clause(sql), "false positive for: {sql}");
@@ -13552,6 +13562,18 @@ mod returning_clause_tests {
             "DELETE FROM t returning RETURNING *",
             "UPDATE t SET v = 1 RETURNING qualify",
             "UPDATE t SET v = 1 RETURNING qualify + 1",
+            "UPDATE t SET v = 1 RETURNING qualify IS NOT NULL",
+            "UPDATE t SET v = 1 RETURNING qualify NOT IN (0)",
+            "UPDATE t SET v = 1 RETURNING qualify::text",
+            "UPDATE t SET v = 1 RETURNING prewhere IS NOT NULL",
+            "UPDATE t SET v = 1 RETURNING left, right",
+            "UPDATE t SET v = 1 RETURNING left",
+            "UPDATE t SET v = 1 RETURNING right + 1",
+            "UPDATE t SET v = 1 RETURNING left IS NOT NULL",
+            "DELETE FROM t RETURNING returning - 1",
+            "DELETE FROM t RETURNING (returning)",
+            "DELETE FROM t RETURNING (id)",
+            "/* c */ UPDATE t SET v = 1 RETURNING id",
         ] {
             assert!(has_top_level_returning_clause(sql), "missed RETURNING in: {sql}");
         }

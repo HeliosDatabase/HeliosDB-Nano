@@ -112,8 +112,12 @@ fn clauses_start(sql: &str, is_count: impl Fn(&Tok) -> bool) -> Option<usize> {
         } else {
             tok.is_word(sql, "LIMIT") && next.is_some_and(&is_count)
         };
-        let previous = at.checked_sub(1).and_then(|before| toks.get(before));
-        if is_clause && previous.is_some_and(|previous| ends_operand(previous, sql)) {
+        if is_clause
+            && at
+                .checked_sub(1)
+                .and_then(|before| toks.get(before).map(|previous| (before, previous)))
+                .is_some_and(|(before, previous)| ends_operand(&toks, before, previous, sql))
+        {
             return Some(tok.start);
         }
     }
@@ -132,8 +136,16 @@ fn starts_count(tok: &Tok, sql: &str) -> bool {
 
 /// Can the statement be complete at `tok`? A clause does not follow a word
 /// that wants something after it.
-fn ends_operand(tok: &Tok, sql: &str) -> bool {
+///
+/// `RETURNING` is treated as a normal identifier (column, expression operand, or
+/// table alias) when preceded by an operator/delimiter, a clause keyword that
+/// expects an expression/alias, or a table reference after `FROM`/`ONLY`/`.`.
+fn ends_operand(toks: &[Tok], tok_idx: usize, tok: &Tok, sql: &str) -> bool {
     const WANTS_MORE: &[&str] = &[
+        "UPDATE", "DELETE", "FROM", "SET", "WHERE", "AND", "OR", "NOT", "IS", "IN", "AS", "LIKE", "BETWEEN", "CASE",
+        "WHEN", "THEN", "ELSE",
+    ];
+    const BEFORE_RETURNING_IDENT: &[&str] = &[
         "UPDATE",
         "DELETE",
         "FROM",
@@ -151,12 +163,34 @@ fn ends_operand(tok: &Tok, sql: &str) -> bool {
         "WHEN",
         "THEN",
         "ELSE",
+        "BY",
+        "ON",
+        "USING",
+        "JOIN",
+        "ONLY",
         "RETURNING",
     ];
     match tok.kind {
         TokKind::Quoted | TokKind::Str | TokKind::Number => true,
         TokKind::Punct => tok.text(sql).starts_with([')', ']', '?', '*']),
-        TokKind::Word => !WANTS_MORE.iter().any(|word| tok.is_word(sql, word)),
+        TokKind::Word => {
+            if tok.is_word(sql, "RETURNING") {
+                let Some(prev2) = tok_idx.checked_sub(1).and_then(|i| toks.get(i)) else {
+                    return false;
+                };
+                return match prev2.kind {
+                    TokKind::Punct => !prev2.text(sql).starts_with([')', ']']),
+                    TokKind::Word if BEFORE_RETURNING_IDENT.iter().any(|w| prev2.is_word(sql, w)) => true,
+                    TokKind::Word | TokKind::Quoted => {
+                        tok_idx.checked_sub(2).and_then(|i| toks.get(i)).is_some_and(|prev3| {
+                            prev3.is_word(sql, "FROM") || prev3.is_word(sql, "ONLY") || prev3.is_punct(sql, '.')
+                        })
+                    }
+                    _ => false,
+                };
+            }
+            !WANTS_MORE.iter().any(|word| tok.is_word(sql, word))
+        }
     }
 }
 
@@ -521,6 +555,17 @@ mod tests {
             ("UPDATE t SET a = f(1) LIMIT $1", Some("LIMIT $1")),
             ("DELETE FROM t WHERE a IS NULL ORDER BY a", Some("ORDER BY a")),
             ("DELETE FROM t RETURNING * LIMIT -1", Some("LIMIT -1")),
+            ("UPDATE t SET v = returning LIMIT 1", Some("LIMIT 1")),
+            (
+                "UPDATE t SET v = returning ORDER BY id LIMIT 1",
+                Some("ORDER BY id LIMIT 1"),
+            ),
+            ("DELETE FROM t AS returning LIMIT 1", Some("LIMIT 1")),
+            ("DELETE FROM t returning LIMIT 1", Some("LIMIT 1")),
+            ("DELETE FROM t WHERE id = returning LIMIT 1", Some("LIMIT 1")),
+            ("UPDATE t SET v = 1 RETURNING order", None),
+            ("UPDATE t SET v = 1 RETURNING limit", None),
+            ("UPDATE t SET v = 1 RETURNING order by", None),
             // `limit` and `order` as names, and the clauses of a query inside.
             ("UPDATE t SET limit = 1 WHERE limit > 2", None),
             ("UPDATE t SET a = limit, b = 2 WHERE \"order\" = 1", None),
@@ -633,6 +678,55 @@ mod tests {
             Some((
                 "DELETE FROM t".to_string(),
                 "ORDER BY 5 BETWEEN SYMMETRIC returning + 1 AND 10 LIMIT 1".to_string()
+            ))
+        );
+        assert_eq!(
+            split_dml_and_tail_for_parse(
+                "UPDATE ret_kw_t SET sort = sort + 1 ORDER BY id LIMIT 1 RETURNING qualify IS NOT NULL"
+            )
+            .unwrap(),
+            Some((
+                "UPDATE ret_kw_t SET sort = sort + 1 RETURNING qualify IS NOT NULL".to_string(),
+                "ORDER BY id LIMIT 1".to_string()
+            ))
+        );
+        assert_eq!(
+            split_dml_and_tail_for_parse("DELETE FROM ret_kw_t ORDER BY id LIMIT 1 RETURNING prewhere NOT IN (0, 2)")
+                .unwrap(),
+            Some((
+                "DELETE FROM ret_kw_t RETURNING prewhere NOT IN (0, 2)".to_string(),
+                "ORDER BY id LIMIT 1".to_string()
+            ))
+        );
+        assert_eq!(
+            split_dml_and_tail_for_parse(
+                "UPDATE ret_kw_t SET sort = sort + 1 ORDER BY id LIMIT 1 RETURNING qualify::text"
+            )
+            .unwrap(),
+            Some((
+                "UPDATE ret_kw_t SET sort = sort + 1 RETURNING qualify::text".to_string(),
+                "ORDER BY id LIMIT 1".to_string()
+            ))
+        );
+        assert_eq!(
+            split_dml_and_tail_for_parse("UPDATE t SET v = 1 ORDER BY id LIMIT 1 RETURNING left, right").unwrap(),
+            Some((
+                "UPDATE t SET v = 1 RETURNING left, right".to_string(),
+                "ORDER BY id LIMIT 1".to_string()
+            ))
+        );
+        assert_eq!(
+            split_dml_and_tail_for_parse("DELETE FROM t ORDER BY id LIMIT 1 RETURNING returning + 1").unwrap(),
+            Some((
+                "DELETE FROM t RETURNING returning + 1".to_string(),
+                "ORDER BY id LIMIT 1".to_string()
+            ))
+        );
+        assert_eq!(
+            split_dml_and_tail_for_parse("UPDATE t SET v = returning ORDER BY id LIMIT 1 RETURNING returning").unwrap(),
+            Some((
+                "UPDATE t SET v = returning RETURNING returning".to_string(),
+                "ORDER BY id LIMIT 1".to_string()
             ))
         );
     }

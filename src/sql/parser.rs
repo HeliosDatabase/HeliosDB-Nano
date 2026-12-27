@@ -688,7 +688,16 @@ impl Parser {
             };
 
         let mut statements = match super::stmt_depth::parse_sql(&self.dialect, &processed_sql) {
-            Ok(statements) => statements,
+            Ok(statements) => {
+                if let Some(rewritten) = Self::rewrite_misbound_delete_returning(&processed_sql, &statements) {
+                    match super::stmt_depth::parse_sql(&self.dialect, &rewritten) {
+                        Ok(rewritten_stmts) => rewritten_stmts,
+                        Err(_) => statements,
+                    }
+                } else {
+                    statements
+                }
+            }
             // Deeper than it can be read: no other spelling of it is less deep.
             Err(sqlparser::parser::ParserError::RecursionLimitExceeded) => return Err(crate::stack_guard::too_deep()),
             Err(orig_err) => {
@@ -3826,7 +3835,7 @@ impl Parser {
     /// statement string whose SECOND statement carries the bare
     /// `DELETE … RETURNING` still fails, and still reports its original
     /// diagnostic.
-    fn rewrite_delete_returning(sql: &str) -> Option<String> {
+    fn split_bare_delete_returning(sql: &str) -> Option<(String, &str)> {
         let after_delete = Self::strip_kw(sql, "DELETE")?;
         let after_from = Self::strip_kw(after_delete, "FROM")?;
         let (table, rest) = Self::read_object_name(after_from)?;
@@ -3836,9 +3845,88 @@ impl Parser {
         if !Self::starts_kw(rest, "RETURNING") {
             return None;
         }
+        Some((table, rest.trim_start()))
+    }
+
+    fn rewrite_delete_returning(sql: &str) -> Option<String> {
+        let (table, rest) = Self::split_bare_delete_returning(sql)?;
         // Everything from `RETURNING` onward is carried through VERBATIM —
         // including the projection list, a trailing `;` and anything after it.
-        Some(format!("DELETE FROM {table} WHERE TRUE {}", rest.trim_start()))
+        Some(format!("DELETE FROM {table} WHERE TRUE {rest}"))
+    }
+
+    /// Detects when `sqlparser 0.53` succeeded on `DELETE FROM <table> RETURNING ...`
+    /// only by binding `RETURNING` as a bare table alias (`alias = returning`).
+    ///
+    /// Rewrites two misbound shapes via [`Self::split_bare_delete_returning`]:
+    /// 1. `DELETE FROM t RETURNING (id)` / `RETURNING (returning)` / `RETURNING (a, b)`:
+    ///    `alias.columns` is non-empty and `delete.returning` is `None`.
+    /// 2. `DELETE FROM t RETURNING returning + 1` / `returning - 1` / unary prefix op:
+    ///    `alias.columns` is empty, `delete.returning` is `Some(...)`, and the
+    ///    token immediately following the second `returning` is a unary prefix
+    ///    punctuation operator (`+`, `-`, `~`, `@`, `|/`, `||/`, `!!`).
+    ///
+    /// Preserves `DELETE FROM t returning RETURNING *`, `AS returning`,
+    /// `returning RETURNING returning`, `returning RETURNING returning + 1`,
+    /// `returning RETURNING (id)`, `returning WHERE ...`, and bare `returning`.
+    fn rewrite_misbound_delete_returning(processed_sql: &str, statements: &[Statement]) -> Option<String> {
+        let Some(Statement::Delete(delete)) = statements.first() else {
+            return None;
+        };
+        if !delete.tables.is_empty() || delete.using.is_some() || delete.selection.is_some() {
+            return None;
+        }
+        let from_tables = match &delete.from {
+            sqlparser::ast::FromTable::WithFromKeyword(t) | sqlparser::ast::FromTable::WithoutKeyword(t) => t,
+        };
+        let [table_with_joins] = from_tables.as_slice() else {
+            return None;
+        };
+        if !table_with_joins.joins.is_empty() {
+            return None;
+        }
+        let sqlparser::ast::TableFactor::Table { alias: Some(alias), .. } = &table_with_joins.relation else {
+            return None;
+        };
+        if alias.name.quote_style.is_some() || !alias.name.value.eq_ignore_ascii_case("returning") {
+            return None;
+        }
+
+        // Must match `DELETE FROM <plain_object_name> RETURNING ...` (rejects `AS returning`).
+        let (table, rest) = Self::split_bare_delete_returning(processed_sql)?;
+
+        let is_misbound_paren_returning = !alias.columns.is_empty() && delete.returning.is_none();
+        let is_misbound_col_returning = alias.columns.is_empty() && delete.returning.is_some() && {
+            let toks = sql_scan::tokens(rest);
+            let second_is_returning = toks.get(1).is_some_and(|t| t.is_word(rest, "RETURNING"));
+            let third_is_unary_op_or_as = toks.get(2).is_some_and(|t| {
+                if t.is_word(rest, "AS") {
+                    return true;
+                }
+                if t.kind != sql_scan::TokKind::Punct {
+                    return false;
+                }
+                let adj = rest.as_bytes().get(t.end).copied();
+                match t.text(rest).as_bytes().first().copied() {
+                    Some(b'+') => true,
+                    Some(b'-') => adj != Some(b'>'),
+                    Some(b'~') => !matches!(adj, Some(b'*' | b'=')),
+                    Some(b'@') => !matches!(adj, Some(b'>' | b'?' | b'@')),
+                    Some(b'!') => adj == Some(b'!'),
+                    Some(b'|') => {
+                        adj == Some(b'/') || rest.as_bytes().get(t.end..).is_some_and(|r| r.starts_with(b"|/"))
+                    }
+                    _ => false,
+                }
+            });
+            second_is_returning && third_is_unary_op_or_as
+        };
+
+        if is_misbound_paren_returning || is_misbound_col_returning {
+            Some(format!("DELETE FROM {table} WHERE TRUE {rest}"))
+        } else {
+            None
+        }
     }
 
     /// `REPLACE [INTO] t ...` -> `INSERT OR REPLACE INTO t ...`.
@@ -6945,6 +7033,105 @@ mod tests {
                     "diagnostic was masked for {sql:?}: got {err:?}, want it to contain {direct:?}"
                 );
                 assert!(!err.contains("TRUE"), "the injected predicate leaked into {err:?}");
+            }
+        }
+
+        #[test]
+        fn parse_fixes_bare_delete_returning_column_named_returning_and_parens() {
+            let parser = Parser::new();
+            for (sql, expect_where_true, expect_only) in [
+                ("DELETE FROM t RETURNING returning + 1", true, false),
+                ("DELETE FROM t RETURNING returning - 1", true, false),
+                ("DELETE FROM t RETURNING returning + 1 * 2", true, false),
+                ("DELETE FROM t RETURNING returning + 1 AS r", true, false),
+                ("DELETE FROM t RETURNING (returning)", true, false),
+                ("DELETE FROM t RETURNING (id)", true, false),
+                ("DELETE FROM t RETURNING (a, b)", true, false),
+                ("DELETE FROM t RETURNING returning", true, false),
+                ("DELETE FROM t RETURNING returning AS r", true, false),
+                ("DELETE FROM public.t RETURNING returning + 1", true, false),
+                ("DELETE FROM ONLY t RETURNING returning + 1", true, true),
+                ("DELETE FROM t WHERE id = 1 RETURNING returning + 1", false, false),
+            ] {
+                if expect_only {
+                    assert!(Parser::has_dml_only(sql), "expected ONLY flag on {sql:?}");
+                }
+                let stmt = parser
+                    .parse_one(sql)
+                    .unwrap_or_else(|e| panic!("{sql:?} failed to parse: {e}"));
+                let Statement::Delete(delete) = stmt else {
+                    panic!("{sql:?} did not parse as DELETE");
+                };
+                let table = match &delete.from {
+                    sqlparser::ast::FromTable::WithFromKeyword(t) | sqlparser::ast::FromTable::WithoutKeyword(t) => {
+                        t.first().unwrap()
+                    }
+                };
+                match &table.relation {
+                    sqlparser::ast::TableFactor::Table { alias, .. } => {
+                        assert!(alias.is_none(), "misbound alias for {sql:?}: {alias:?}");
+                    }
+                    other => panic!("unexpected relation for {sql:?}: {other:?}"),
+                }
+                if expect_where_true {
+                    assert_eq!(
+                        delete.selection,
+                        Some(sqlparser::ast::Expr::Value(sqlparser::ast::Value::Boolean(true))),
+                        "missing WHERE TRUE for {sql:?}"
+                    );
+                }
+                let ret = delete.returning.expect("missing RETURNING items");
+                assert!(!ret.is_empty(), "{sql:?}");
+                if sql.ends_with("RETURNING returning + 1") {
+                    match &ret[0] {
+                        sqlparser::ast::SelectItem::UnnamedExpr(sqlparser::ast::Expr::BinaryOp {
+                            left,
+                            op: sqlparser::ast::BinaryOperator::Plus,
+                            ..
+                        }) => match left.as_ref() {
+                            sqlparser::ast::Expr::Identifier(ident) => {
+                                assert_eq!(ident.value, "returning", "{sql:?}");
+                            }
+                            other => panic!("expected Identifier(returning) on LHS for {sql:?}, got {other:?}"),
+                        },
+                        other => panic!("expected BinaryOp(returning + 1) for {sql:?}, got {other:?}"),
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn parse_preserves_bare_table_alias_returning() {
+            let parser = Parser::new();
+            for (sql, expect_returning, expect_selection) in [
+                ("DELETE FROM t returning RETURNING *", true, false),
+                ("DELETE FROM t AS returning RETURNING *", true, false),
+                ("DELETE FROM t returning RETURNING returning", true, false),
+                ("DELETE FROM t returning RETURNING returning + 1", true, false),
+                ("DELETE FROM t returning RETURNING (id)", true, false),
+                ("DELETE FROM t returning WHERE id = 1", false, true),
+                ("DELETE FROM t returning", false, false),
+            ] {
+                let stmt = parser
+                    .parse_one(sql)
+                    .unwrap_or_else(|e| panic!("{sql:?} failed to parse: {e}"));
+                let Statement::Delete(delete) = stmt else {
+                    panic!("{sql:?} did not parse as DELETE");
+                };
+                let table = match &delete.from {
+                    sqlparser::ast::FromTable::WithFromKeyword(t) | sqlparser::ast::FromTable::WithoutKeyword(t) => {
+                        t.first().unwrap()
+                    }
+                };
+                match &table.relation {
+                    sqlparser::ast::TableFactor::Table { alias: Some(alias), .. } => {
+                        assert_eq!(alias.name.value, "returning", "{sql:?}");
+                        assert!(alias.columns.is_empty(), "{sql:?}");
+                    }
+                    other => panic!("expected alias `returning` for {sql:?}, got {other:?}"),
+                }
+                assert_eq!(delete.returning.is_some(), expect_returning, "{sql:?}");
+                assert_eq!(delete.selection.is_some(), expect_selection, "{sql:?}");
             }
         }
     }

@@ -689,4 +689,87 @@ mod limited_dml_returning_wire {
             .expect("real RETURNING clause must emit DataRow");
         assert_eq!(row_val, "99");
     }
+
+    #[tokio::test]
+    async fn wire_sqlite_limited_dml_returning_i6_regressions() {
+        let client = pg_connect().await;
+        client
+            .batch_execute(
+                "CREATE TABLE ret_h4_lim (id INT PRIMARY KEY, name TEXT, returning INT); \
+                 INSERT INTO ret_h4_lim VALUES (1, 'alpha', 10), (2, 'beta', 20); \
+                 CREATE TABLE ret_kw_lim (id INT PRIMARY KEY, sort INT, qualify INT, prewhere INT); \
+                 INSERT INTO ret_kw_lim VALUES (1, 1, 4, 7); \
+                 CREATE TABLE ret_op_lim (id INT PRIMARY KEY, v INT, returning INT); \
+                 INSERT INTO ret_op_lim VALUES (1, 0, 42), (2, 0, 99), (3, 0, 77); \
+                 CREATE TABLE ret_lr_lim (id INT PRIMARY KEY, \"left\" INT, \"right\" INT); \
+                 INSERT INTO ret_lr_lim VALUES (1, 5, 6); \
+                 SET sql_dialect = 'sqlite';",
+            )
+            .await
+            .unwrap();
+
+        let del_msgs = client
+            .simple_query("DELETE FROM ret_h4_lim ORDER BY id LIMIT 1 RETURNING returning + 1")
+            .await
+            .unwrap();
+        let del_val = del_msgs
+            .iter()
+            .find_map(|m| match m {
+                SimpleQueryMessage::Row(row) => row.get(0).map(str::to_string),
+                _ => None,
+            })
+            .expect("DELETE ... ORDER BY id LIMIT 1 RETURNING returning + 1 must emit DataRow");
+        assert_eq!(del_val, "11");
+
+        let kw_msgs = client
+            .simple_query("UPDATE ret_kw_lim SET sort = sort + 1 ORDER BY id LIMIT 1 RETURNING qualify IS NOT NULL")
+            .await
+            .unwrap();
+        let kw_val = kw_msgs
+            .iter()
+            .find_map(|m| match m {
+                SimpleQueryMessage::Row(row) => row.get(0).map(str::to_string),
+                _ => None,
+            })
+            .expect("UPDATE ... ORDER BY id LIMIT 1 RETURNING qualify IS NOT NULL must emit DataRow");
+        assert_eq!(kw_val, "t");
+
+        let pre_stmt = client
+            .prepare("UPDATE ret_kw_lim SET sort = sort + 1 ORDER BY id LIMIT ? RETURNING prewhere NOT IN (0)")
+            .await
+            .unwrap();
+        let pre_rows = client.query(&pre_stmt, &[&1_i64]).await.unwrap();
+        assert_eq!(pre_rows.len(), 1);
+        assert!(pre_rows[0].get::<_, bool>(0));
+
+        let lr_msgs = client
+            .simple_query("UPDATE ret_lr_lim SET \"left\" = 8 ORDER BY id LIMIT 1 RETURNING left, right")
+            .await
+            .unwrap();
+        let lr_row = lr_msgs
+            .iter()
+            .find_map(|m| match m {
+                SimpleQueryMessage::Row(row) => Some((row.get(0).map(str::to_string), row.get(1).map(str::to_string))),
+                _ => None,
+            })
+            .expect("RETURNING left, right must emit DataRow");
+        assert_eq!(lr_row, (Some("8".to_string()), Some("6".to_string())));
+
+        for sql in [
+            "UPDATE ret_op_lim SET v = returning LIMIT 1",
+            "UPDATE ret_op_lim SET v = returning ORDER BY id LIMIT 1",
+            "DELETE FROM ret_op_lim AS returning LIMIT 1",
+            "DELETE FROM ret_op_lim returning LIMIT 1",
+        ] {
+            let msgs = client.simple_query(sql).await.unwrap();
+            assert!(
+                !msgs.iter().any(|m| matches!(m, SimpleQueryMessage::RowDescription(_))),
+                "{sql} must not emit RowDescription: {msgs:?}"
+            );
+            assert!(
+                msgs.iter().any(|m| matches!(m, SimpleQueryMessage::CommandComplete(1))),
+                "{sql} must report CommandComplete(1): {msgs:?}"
+            );
+        }
+    }
 }
