@@ -6556,7 +6556,7 @@ impl<'a> Executor<'a> {
                     ctx.check_timeout()?;
                 }
                 let bound = self.materialize_subqueries_with_outer(predicate, &input_schema, &row)?;
-                if let crate::Value::Boolean(true) = evaluator.evaluate(&bound, &row)? {
+                if evaluator.evaluate(&bound, &row)? == crate::Value::Boolean(true) {
                     matched.push(row);
                 }
             }
@@ -7195,7 +7195,7 @@ impl<'a> Executor<'a> {
         )?))
     }
 
-    fn collect_union_branches<'p>(root: &'p LogicalPlan, flatten_all_modes: bool) -> Vec<&'p LogicalPlan> {
+    fn collect_union_branches(root: &LogicalPlan, flatten_all_modes: bool) -> Vec<&LogicalPlan> {
         let mut branches = Vec::new();
         let mut work = vec![root];
         while let Some(node) = work.pop() {
@@ -9029,9 +9029,8 @@ mod union_stack_and_equivalence_tests {
     }
 
     fn balanced_union(mut plans: Vec<LogicalPlan>, all: bool) -> LogicalPlan {
-        assert!(!plans.is_empty());
-        if plans.len() == 1 {
-            return plans.pop().unwrap();
+        if plans.len() <= 1 {
+            return plans.pop().unwrap_or(LogicalPlan::DualScan);
         }
         let right = plans.split_off(plans.len() / 2);
         LogicalPlan::Union {
@@ -9064,14 +9063,14 @@ mod union_stack_and_equivalence_tests {
                 let mut exec = Executor::with_storage(&db.storage);
                 let count_rows = exec.execute(&count_plan).unwrap();
                 assert_eq!(count_rows.len(), 1);
-                assert_eq!(count_rows[0].values, vec![Value::Int8(4096)]);
+                assert_eq!(count_rows.first().map(|t| t.values.as_slice()), Some([Value::Int8(4096)].as_slice()));
 
                 // 2. SELECT * over 4096-leaf Union
                 let mut exec = Executor::with_storage(&db.storage);
                 let all_rows = exec.execute(&tree).unwrap();
                 assert_eq!(all_rows.len(), 4096);
-                assert_eq!(all_rows[0].values, vec![Value::Int4(0)]);
-                assert_eq!(all_rows[4095].values, vec![Value::Int4(4095)]);
+                assert_eq!(all_rows.first().map(|t| t.values.as_slice()), Some([Value::Int4(0)].as_slice()));
+                assert_eq!(all_rows.last().map(|t| t.values.as_slice()), Some([Value::Int4(4095)].as_slice()));
 
                 // 3. SELECT * LIMIT 5 over 4096-leaf Union (lazy streaming)
                 let limit_plan = LogicalPlan::Limit {
@@ -9083,7 +9082,8 @@ mod union_stack_and_equivalence_tests {
                 };
                 let mut exec = Executor::with_storage(&db.storage);
                 let limit_rows = exec.execute(&limit_plan).unwrap();
-                let got_limit: Vec<Value> = limit_rows.into_iter().map(|t| t.values[0].clone()).collect();
+                let got_limit: Vec<Value> =
+                    limit_rows.into_iter().map(|t| t.values.first().cloned().unwrap_or(Value::Null)).collect();
                 assert_eq!(
                     got_limit,
                     (0..5_i32).map(Value::Int4).collect::<Vec<_>>()
@@ -9139,7 +9139,8 @@ mod union_stack_and_equivalence_tests {
                 };
                 let mut exec = Executor::with_storage(&db.storage);
                 let rows = exec.execute(&outer_distinct).unwrap();
-                let vals: Vec<Value> = rows.into_iter().map(|t| t.values[0].clone()).collect();
+                let vals: Vec<Value> =
+                    rows.into_iter().map(|t| t.values.first().cloned().unwrap_or(Value::Null)).collect();
                 assert_eq!(vals, vec![Value::Int4(1), Value::Int4(2), Value::Int4(3)]);
 
                 // (1 UNION 2 UNION 1) UNION ALL (2 UNION ALL 2) -> [1, 2, 2, 2]
@@ -9164,7 +9165,8 @@ mod union_stack_and_equivalence_tests {
                 };
                 let mut exec = Executor::with_storage(&db.storage);
                 let rows = exec.execute(&outer_all).unwrap();
-                let vals: Vec<Value> = rows.into_iter().map(|t| t.values[0].clone()).collect();
+                let vals: Vec<Value> =
+                    rows.into_iter().map(|t| t.values.first().cloned().unwrap_or(Value::Null)).collect();
                 assert_eq!(
                     vals,
                     vec![Value::Int4(1), Value::Int4(2), Value::Int4(2), Value::Int4(2)]
