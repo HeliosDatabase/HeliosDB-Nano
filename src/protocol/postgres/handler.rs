@@ -12845,7 +12845,7 @@ mod md5_auth_wire_tests {
 /// function of the text alone: the same text is always admitted or refused.
 #[cfg(any(feature = "ha-tier1", test))]
 pub(crate) fn guarded_standby_statement_allowed(sql: &str) -> bool {
-    use sqlparser::ast::{Expr, Query, SetExpr, Statement, Visit, Visitor};
+    use sqlparser::ast::{Expr, Query, SetExpr, Statement, Visitor};
     use std::ops::ControlFlow;
 
     // A standby keeps its own heliosdb.auto.conf: ALTER SYSTEM and RELOAD
@@ -12945,15 +12945,21 @@ pub(crate) fn guarded_standby_statement_allowed(sql: &str) -> bool {
         return false;
     };
     if statements.len() != 1 {
+        for stmt in statements {
+            crate::sql::ast_safety::drop_statement_iterative(stmt);
+        }
         return false;
     }
-    let statement = statements.remove(0);
-    match &statement {
-        Statement::Query(_) => statement.visit(&mut ReadQuery).is_continue(),
+    let statement = crate::sql::ast_safety::SafeStatement::new(statements.remove(0));
+    match &*statement {
+        Statement::Query(_) => {
+            crate::sql::ast_safety::visit_statement_iterative(&statement, &mut ReadQuery).is_continue()
+        }
         // EXPLAIN of an admitted query is allowed; all utility/DML plans are
         // conservatively denied even without ANALYZE. ANALYZE cannot hide writes.
         Statement::Explain { statement, .. } => {
-            matches!(statement.as_ref(), Statement::Query(_)) && statement.visit(&mut ReadQuery).is_continue()
+            matches!(statement.as_ref(), Statement::Query(_))
+                && crate::sql::ast_safety::visit_statement_iterative(statement, &mut ReadQuery).is_continue()
         }
         Statement::SetVariable { .. }
         | Statement::SetTimeZone { .. }
@@ -12993,7 +12999,7 @@ fn is_use_branch_statement(sql: &str) -> bool {
 /// whatever it likes.
 #[cfg(any(feature = "ha-tier1", test))]
 pub(crate) fn standby_statement_reads_data(sql: &str, is_user_function: impl Fn(&str) -> bool) -> bool {
-    use sqlparser::ast::{Expr, ObjectName, Statement, Visit, Visitor};
+    use sqlparser::ast::{Expr, ObjectName, Statement, Visitor};
     use std::ops::ControlFlow;
 
     /// Catalog relations the wire layer emulates beside the registry's.
@@ -13078,8 +13084,12 @@ pub(crate) fn standby_statement_reads_data(sql: &str, is_user_function: impl Fn(
     let Ok(statements) = crate::sql::Parser::new().parse(&rewritten) else {
         return true;
     };
+    let statements: Vec<crate::sql::ast_safety::SafeStatement> = statements
+        .into_iter()
+        .map(crate::sql::ast_safety::SafeStatement::new)
+        .collect();
     let mut visitor = DataReads { is_user_function };
-    statements.iter().any(|statement| match statement {
+    statements.iter().any(|statement| match &**statement {
         Statement::SetVariable { .. }
         | Statement::SetTimeZone { .. }
         | Statement::SetRole { .. }
@@ -13089,7 +13099,7 @@ pub(crate) fn standby_statement_reads_data(sql: &str, is_user_function: impl Fn(
         | Statement::Savepoint { .. }
         | Statement::ReleaseSavepoint { .. }
         | Statement::Deallocate { .. } => false,
-        _ => statement.visit(&mut visitor).is_break(),
+        _ => crate::sql::ast_safety::visit_statement_iterative(statement, &mut visitor).is_break(),
     })
 }
 

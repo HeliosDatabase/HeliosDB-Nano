@@ -195,10 +195,10 @@ fn test_constant_folding_arithmetic() {
     let optimized = optimizer.optimize(filter).expect("Optimization failed");
 
     // The constant expression (10 + 20) should be folded to 30
-    if let LogicalPlan::Filter { predicate, .. } = optimized {
+    if let LogicalPlan::Filter { predicate, .. } = &optimized {
         if let LogicalExpr::BinaryExpr { right, .. } = predicate {
             assert!(
-                matches!(*right, LogicalExpr::Literal(Value::Int4(30))),
+                matches!(&**right, LogicalExpr::Literal(Value::Int4(30))),
                 "Constant expression should be folded to 30"
             );
         }
@@ -243,10 +243,10 @@ fn test_constant_folding_boolean() {
     let optimized = optimizer.optimize(filter).expect("Optimization failed");
 
     // TRUE AND FALSE should be folded to FALSE
-    if let LogicalPlan::Filter { predicate, .. } = optimized {
+    if let LogicalPlan::Filter { predicate, .. } = &optimized {
         if let LogicalExpr::BinaryExpr { left, .. } = predicate {
             assert!(
-                matches!(*left, LogicalExpr::Literal(Value::Boolean(false))),
+                matches!(&**left, LogicalExpr::Literal(Value::Boolean(false))),
                 "TRUE AND FALSE should be folded to FALSE"
             );
         }
@@ -314,9 +314,9 @@ fn test_selection_pushdown_through_projection() {
 
     // Filter should be pushed below projection
     // Expected: Project -> Filter -> Scan
-    if let LogicalPlan::Project { input, .. } = optimized {
+    if let LogicalPlan::Project { input, .. } = &optimized {
         assert!(
-            matches!(*input, LogicalPlan::Filter { .. }),
+            matches!(&**input, LogicalPlan::Filter { .. }),
             "Filter should be pushed below projection"
         );
     }
@@ -465,15 +465,15 @@ fn test_recursive_pushdown_revisits_join_input_filters() {
     };
 
     let optimized = optimizer.optimize_recursive(filter).expect("Optimization failed");
-    let LogicalPlan::Join { left, right, .. } = optimized else {
+    let LogicalPlan::Join { left, right, .. } = &optimized else {
         panic!("expected pushed-down Join, got {:?}", optimized);
     };
     assert!(
-        matches!(*left, LogicalPlan::FilteredScan { .. }),
+        matches!(&**left, LogicalPlan::FilteredScan { .. }),
         "left-side filter should reach storage-level scan"
     );
     assert!(
-        matches!(*right, LogicalPlan::FilteredScan { .. }),
+        matches!(&**right, LogicalPlan::FilteredScan { .. }),
         "right-side filter should reach storage-level scan"
     );
 }
@@ -513,8 +513,8 @@ fn test_projection_pruning_removes_unused_columns() {
     let optimized = optimizer.optimize(project).expect("Optimization failed");
 
     // Should have scan with projection
-    if let LogicalPlan::Project { input, .. } = optimized {
-        if let LogicalPlan::Scan { projection, .. } = &*input {
+    if let LogicalPlan::Project { input, .. } = &optimized {
+        if let LogicalPlan::Scan { projection, .. } = &**input {
             assert!(projection.is_some(), "Scan should have projection to prune columns");
             // Should only project the 'name' column (index 1)
             assert!(
@@ -578,8 +578,8 @@ fn test_join_reordering_puts_small_table_first() {
     let optimized = optimizer.optimize(join).expect("Optimization failed");
 
     // Should swap to put smaller table (users) on left
-    if let LogicalPlan::Join { left, .. } = optimized {
-        if let LogicalPlan::Scan { table_name, .. } = &*left {
+    if let LogicalPlan::Join { left, .. } = &optimized {
+        if let LogicalPlan::Scan { table_name, .. } = &**left {
             assert_eq!(
                 table_name, "users",
                 "Smaller table (users) should be on left side of join"
@@ -623,8 +623,8 @@ fn test_join_reordering_preserves_outer_join() {
     let optimized = optimizer.optimize(left_join.clone()).expect("Optimization failed");
 
     // Order should NOT change for outer join
-    if let LogicalPlan::Join { left, .. } = optimized {
-        if let LogicalPlan::Scan { table_name, .. } = &*left {
+    if let LogicalPlan::Join { left, .. } = &optimized {
+        if let LogicalPlan::Scan { table_name, .. } = &**left {
             assert_eq!(table_name, "orders", "LEFT OUTER JOIN order should be preserved");
         }
     }

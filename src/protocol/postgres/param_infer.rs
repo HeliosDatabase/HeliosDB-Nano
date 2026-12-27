@@ -59,7 +59,7 @@
 use crate::Schema;
 use sqlparser::ast::{
     Assignment, AssignmentTarget, BinaryOperator, DataType as SqlDataType, Expr, Ident, ObjectName, SetExpr, Statement,
-    TableFactor, TableWithJoins, TimezoneInfo, Value as SqlValue, Visit, Visitor,
+    TableFactor, TableWithJoins, TimezoneInfo, Value as SqlValue, Visitor,
 };
 use std::ops::ControlFlow;
 
@@ -138,7 +138,7 @@ impl ParamScope {
                 lookup,
                 scope: &mut scope,
             };
-            let _ = statement.visit(&mut collector);
+            let _ = crate::sql::ast_safety::visit_statement_iterative(statement, &mut collector);
         }
         // An INSERT target is an `ObjectName` carrying `visit(with =
         // "visit_relation")`, NOT a `TableFactor`, so the collector above never
@@ -555,7 +555,7 @@ where
             scope: &scope,
             oids: &mut oids,
         };
-        let _ = statement.visit(&mut scan);
+        let _ = crate::sql::ast_safety::visit_statement_iterative(statement, &mut scan);
     }
     oids.into_iter().map(|oid| oid.unwrap_or(UNKNOWN_OID)).collect()
 }

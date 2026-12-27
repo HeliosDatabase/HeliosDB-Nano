@@ -421,8 +421,8 @@ fn leaf_over(template: &LogicalPlan, source: &str) -> Option<LogicalPlan> {
 
 /// `plan`, a leaf of the scan of a partitioned table, without its mark: the
 /// form in which it is executed.
-fn unmarked(plan: LogicalPlan) -> LogicalPlan {
-    match plan {
+fn unmarked(mut plan: LogicalPlan) -> LogicalPlan {
+    match &mut plan {
         LogicalPlan::Scan {
             table_name,
             schema,
@@ -430,11 +430,11 @@ fn unmarked(plan: LogicalPlan) -> LogicalPlan {
             as_of,
             ..
         } => LogicalPlan::Scan {
-            table_name,
+            table_name: std::mem::take(table_name),
             alias: None,
-            schema,
-            projection,
-            as_of,
+            schema: Arc::clone(schema),
+            projection: projection.take(),
+            as_of: as_of.take(),
         },
         LogicalPlan::FilteredScan {
             table_name,
@@ -444,18 +444,18 @@ fn unmarked(plan: LogicalPlan) -> LogicalPlan {
             as_of,
             ..
         } => LogicalPlan::FilteredScan {
-            table_name,
+            table_name: std::mem::take(table_name),
             alias: None,
-            schema,
-            projection,
-            predicate,
-            as_of,
+            schema: Arc::clone(schema),
+            projection: projection.take(),
+            predicate: predicate.take(),
+            as_of: as_of.take(),
         },
         LogicalPlan::Filter { input, predicate } => LogicalPlan::Filter {
-            input: Box::new(unmarked(*input)),
-            predicate,
+            input: Box::new(unmarked(input.take())),
+            predicate: std::mem::replace(predicate, LogicalExpr::DefaultValue),
         },
-        other => other,
+        _ => plan,
     }
 }
 
@@ -597,21 +597,26 @@ fn relation_names<'p>(plan: &'p LogicalPlan, out: &mut Vec<&'p str>) {
 
 /// `leaf`, the scan of one partition, with `more` checked after its own
 /// conditions.
-fn narrowed(leaf: LogicalPlan, more: Option<&LogicalExpr>) -> LogicalPlan {
-    match (leaf, more) {
-        (leaf, None) => leaf,
-        (LogicalPlan::Filter { input, predicate }, Some(more)) => LogicalPlan::Filter {
-            input,
+fn narrowed(mut leaf: LogicalPlan, more: Option<&LogicalExpr>) -> LogicalPlan {
+    let Some(more) = more else {
+        return leaf;
+    };
+    if let LogicalPlan::Filter { input, predicate } = &mut leaf {
+        let inner_input = Box::new(input.take());
+        let inner_pred = std::mem::replace(predicate, LogicalExpr::DefaultValue);
+        LogicalPlan::Filter {
+            input: inner_input,
             predicate: LogicalExpr::BinaryExpr {
-                left: Box::new(predicate),
+                left: Box::new(inner_pred),
                 op: super::logical_plan::BinaryOperator::And,
                 right: Box::new(more.clone()),
             },
-        },
-        (scan, Some(more)) => LogicalPlan::Filter {
-            input: Box::new(scan),
+        }
+    } else {
+        LogicalPlan::Filter {
+            input: Box::new(leaf),
             predicate: more.clone(),
-        },
+        }
     }
 }
 

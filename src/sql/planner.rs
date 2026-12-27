@@ -655,7 +655,8 @@ impl<'a> Planner<'a> {
             .cloned()
             .chain(inner_names.iter().skip(column_list.len()).cloned())
             .collect();
-        match plan {
+        let mut plan = plan;
+        match &mut plan {
             LogicalPlan::Project {
                 input,
                 exprs,
@@ -664,15 +665,15 @@ impl<'a> Planner<'a> {
                 distinct_on,
                 source_alias: None,
             } if aliases.len() == output_names.len() => Ok(LogicalPlan::Project {
-                input,
-                exprs,
+                input: Box::new(input.take()),
+                exprs: std::mem::take(exprs),
                 aliases: output_names,
-                distinct,
-                distinct_on,
+                distinct: *distinct,
+                distinct_on: distinct_on.take(),
                 source_alias: Some(alias.to_string()),
             }),
-            other => Ok(LogicalPlan::Project {
-                input: Box::new(other),
+            _ => Ok(LogicalPlan::Project {
+                input: Box::new(plan),
                 exprs: inner_names
                     .iter()
                     .enumerate()
@@ -2070,40 +2071,33 @@ impl<'a> Planner<'a> {
     /// that is planned to learn its shape and is not run (the body of a view
     /// being created, which is checked each time the view is read).
     pub(crate) fn statement_to_plan_unchecked(&self, statement: Statement) -> Result<LogicalPlan> {
+        if let Err(err) = super::ast_safety::validate_set_op_depth(
+            &statement,
+            super::ast_safety::MAX_UNBALANCED_SET_OP_DEPTH,
+        ) {
+            super::ast_safety::drop_statement_iterative(statement);
+            return Err(err);
+        }
         match statement {
             Statement::Query(query) => self.top_level_query_to_plan(*query),
-            Statement::Insert(insert) => {
+            Statement::Insert(mut insert) => {
                 // Extract fields from Insert struct for v0.53 API
                 let table_name = self.resolve_table_ref(&insert.table_name);
-                let columns = insert.columns;
-                // `INSERT INTO t DEFAULT VALUES` — sqlparser leaves
-                // `source = None`. Emit an Insert with an empty
-                // VALUES row; the executor's default-fill pass
-                // provides every column's default (or NULL, or
-                // NOT NULL error). No columns are provided, so every
-                // slot goes through the "omitted" path.
-                let source_opt = insert.source;
-                // Extract RETURNING clause if present. GH#29: the RETURNING list
-                // may qualify columns by the target's name only (no alias on
-                // INSERT).
+                let columns = std::mem::take(&mut insert.columns);
+                let mut source_guard = super::ast_safety::QueryDropGuard(insert.source.take());
                 let insert_target: Vec<String> = Self::table_reference_names(&insert.table_name, &table_name);
                 let returning = insert
                     .returning
                     .as_ref()
                     .map(|ret_items| self.convert_returning(ret_items, Some(insert_target.as_slice())))
                     .transpose()?;
-                // Extract ON CONFLICT clause if present. GH#29 (c4, F2): the
-                // DO UPDATE assignments and WHERE resolve against the target
-                // (by alias or name) at plan time, like UPDATE's own SET /
-                // WHERE, so `SET v = t.nosuch` is 42703 whether or not a row
-                // ever conflicts. The scope is popped before the source query
-                // is planned: an INSERT source cannot see its target.
                 let on_clause = self.sqlite_conflict_clause(insert.or, &insert.on, &columns, &table_name)?;
                 let on_conflict = {
                     let _scope = self.push_scope();
                     self.record_insert_target(&insert.table_name, insert.table_alias.as_ref(), &table_name);
                     self.convert_on_conflict(&on_clause, &table_name)?
                 };
+                let source_opt = source_guard.0.take();
                 let planned = match source_opt {
                     Some(source) => self.insert_to_plan(table_name, columns, source, returning, on_conflict),
                     None => Ok(LogicalPlan::Insert {
@@ -2123,26 +2117,11 @@ impl<'a> Planner<'a> {
                 // The target's generated columns, computed.
                 crate::generated_columns::finish_insert_plan(self.catalog, planned)
             }
-            Statement::CreateTable(create_table) => {
-                // Extract fields from CreateTable struct for v0.53 API
-                // A bare CREATE under a non-`public` `search_path` targets the
-                // current schema (`cs.<table>`); a qualified name is exact.
-                //
-                // sprinter 1703dba8e82d: `create_table.temporary` is READ here
-                // now. It used to be the one field of this struct the arm never
-                // looked at, which is why `CREATE TEMPORARY TABLE t (…)` took
-                // the byte-identical path a plain `CREATE TABLE t (…)` takes
-                // and produced a durable, globally-visible table — a statement
-                // returning success for a promise it did not keep.
+            Statement::CreateTable(mut create_table) => {
+                let mut ct_query = super::ast_safety::QueryDropGuard(create_table.query.take());
                 let name =
                     self.resolve_create_target(&create_table.name, create_table.temporary, create_table.if_not_exists)?;
-                // CTAS branches FIRST. `create_table.columns` is EMPTY for
-                // `CREATE TABLE t AS SELECT …`, so the ordinary path below
-                // would build a zero-column table and drop `create_table.query`
-                // on the floor. The Stage-0 `PARTITION OF` empty-column path
-                // inside `create_table_to_plan` is unaffected — a partition
-                // child never carries a query.
-                if let Some(query) = create_table.query {
+                if let Some(query) = ct_query.0.take() {
                     return self.create_table_as_to_plan(
                         name,
                         &create_table.columns,
@@ -2610,11 +2589,14 @@ impl<'a> Planner<'a> {
                 ..
             } => {
                 // A view cannot take a name the system dictionary keeps (42939).
-                super::dict::reserved::refuse_reserved_name(&Self::normalize_nontable_name(&name))?;
+                if let Err(err) = super::dict::reserved::refuse_reserved_name(&Self::normalize_nontable_name(&name)) {
+                    super::ast_safety::drop_query_iterative(*query);
+                    return Err(err);
+                }
                 // Check if this is a materialized view
                 if materialized {
                     // Convert the query to a logical plan
-                    let query_plan = self.query_to_plan(*query.clone())?;
+                    let query_plan = self.query_to_plan(*query)?;
 
                     // Extract WITH options as string for parsing
                     let options_str = match options {
@@ -2655,7 +2637,8 @@ impl<'a> Planner<'a> {
                     // (matching `DropView`, which uses `normalize_nontable_name`)
                     // — views stay FLAT on BOTH create and reference so a bare or
                     // schema-qualified read resolves to the same stored view.
-                    let query_sql = query.to_string();
+                    let query_sql = super::ast_safety::format_query_iterative(&query);
+                    super::ast_safety::drop_query_iterative(*query);
                     // 5.0: `WITH (security_invoker = …)`.
                     let security_invoker = crate::rls::view::security_invoker_option(&options)?;
 
@@ -2736,8 +2719,8 @@ impl<'a> Planner<'a> {
                     .iter()
                     .filter_map(|dt| self.sql_data_type_to_data_type(dt).ok())
                     .collect();
-                let source_sql = statement.to_string();
-                let inner_plan = self.statement_to_plan(*statement.clone())?;
+                let source_sql = super::ast_safety::format_statement_iterative(&statement);
+                let inner_plan = self.statement_to_plan(*statement)?;
                 Ok(LogicalPlan::Prepare {
                     name: name.to_string(),
                     param_types,
@@ -3697,7 +3680,7 @@ impl<'a> Planner<'a> {
         // own throwaway range-table level instead of letting `select_to_plan`
         // reset the enclosing query's.
         let _scope = self.push_scope();
-        let anchor_plan = self.set_expr_to_plan((**left).clone())?;
+        let anchor_plan = self.set_expr_to_plan(super::ast_safety::clone_set_expr_iterative(left))?;
         Ok(Some(anchor_plan.schema()))
     }
 
@@ -3733,8 +3716,12 @@ impl<'a> Planner<'a> {
             return self.query_to_plan(query);
         };
 
+        let mut query_guard = super::ast_safety::QueryDropGuard(Some(Box::new(query)));
         let name = self.resolve_create_target(&into.name, into.temporary, false)?;
-        let query_plan = self.query_to_plan(query)?;
+        let Some(query) = query_guard.0.take() else {
+            unreachable!("query guard missing")
+        };
+        let query_plan = self.query_to_plan(*query)?;
         Ok(LogicalPlan::CreateTableAs {
             name,
             column_names: Vec::new(),
@@ -3745,13 +3732,14 @@ impl<'a> Planner<'a> {
     }
 
     /// Convert a Query to a logical plan
-    pub(crate) fn query_to_plan(&self, query: Query) -> Result<LogicalPlan> {
+    pub(crate) fn query_to_plan(&self, mut query: Query) -> Result<LogicalPlan> {
         // GH#29: one range-table level per query level. Pushed HERE rather
         // than in `select_to_plan` because ORDER BY is planned below, after
         // the set expression, and must see the same FROM scope.
         let _scope = self.push_scope();
+        let mut body_guard = super::ast_safety::SetExprDropGuard(Some(query.body));
         // Handle WITH clause (CTEs)
-        let (cte_plans, is_recursive) = if let Some(with_clause) = query.with {
+        let (cte_plans, is_recursive) = if let Some(with_clause) = query.with.take() {
             // Oracle infers recursion and omits the RECURSIVE keyword; Postgres/
             // sqlparser require it. If any CTE references its own name as a table
             // in its body, treat the whole WITH as recursive so the CTE name is
@@ -3776,20 +3764,14 @@ impl<'a> Planner<'a> {
                             .unwrap_or(false)
                 });
             let mut ctes = Vec::new();
-            for cte in with_clause.cte_tables {
+            let mut cte_iter = with_clause.cte_tables.into_iter();
+            while let Some(cte) = cte_iter.next() {
                 let cte_name = cte.alias.name.to_string();
-
-                // For recursive CTEs, pre-register a placeholder schema
-                // so that the recursive reference can resolve
                 let column_aliases: Vec<String> = cte.alias.columns.iter().map(|col| col.name.value.clone()).collect();
-
-                // GH#29 (c12, M1/M3): the CTE body's select-list shape, read
-                // before the query is consumed by the planner below.
                 let cte_writes_out_its_select_list = Self::query_writes_out_its_select_list(&cte.query);
 
+                let mut cte_query_guard = super::ast_safety::QueryDropGuard(Some(cte.query));
                 if is_recursive && !column_aliases.is_empty() {
-                    // Use the explicit column aliases with Int8 as placeholder type
-                    // (works for numeric recursion like n+1)
                     let schema = Arc::new(Schema::new(
                         column_aliases
                             .iter()
@@ -3798,13 +3780,37 @@ impl<'a> Planner<'a> {
                     ));
                     self.add_cte(cte_name.clone(), schema, cte_writes_out_its_select_list);
                 } else if is_recursive {
-                    if let Some(schema) = self.infer_recursive_cte_anchor_schema(&cte.query)? {
-                        self.add_cte(cte_name.clone(), schema, cte_writes_out_its_select_list);
+                    let anchor_res = match cte_query_guard.0.as_deref() {
+                        Some(q) => self.infer_recursive_cte_anchor_schema(q),
+                        None => Ok(None),
+                    };
+                    match anchor_res {
+                        Ok(Some(schema)) => {
+                            self.add_cte(cte_name.clone(), schema, cte_writes_out_its_select_list);
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            for rem in cte_iter {
+                                super::ast_safety::drop_query_iterative(*rem.query);
+                            }
+                            return Err(err);
+                        }
                     }
                 }
 
                 // Convert CTE query to logical plan
-                let cte_plan = self.query_to_plan(*cte.query)?;
+                let Some(cte_q) = cte_query_guard.0.take() else {
+                    unreachable!("cte query guard missing")
+                };
+                let cte_plan = match self.query_to_plan(*cte_q) {
+                    Ok(p) => p,
+                    Err(err) => {
+                        for rem in cte_iter {
+                            super::ast_safety::drop_query_iterative(*rem.query);
+                        }
+                        return Err(err);
+                    }
+                };
 
                 // Apply column aliases if specified (rename CTE columns)
                 let cte_schema = if !column_aliases.is_empty() {
@@ -3847,7 +3853,10 @@ impl<'a> Planner<'a> {
         };
 
         // Convert the body (CTEs are now in scope for table name resolution)
-        let mut plan = self.set_expr_to_plan(*query.body)?;
+        let Some(body) = body_guard.0.take() else {
+            unreachable!("query body guard missing")
+        };
+        let mut plan = self.set_expr_to_plan(*body)?;
 
         // Handle ORDER BY
         if let Some(order_by) = &query.order_by {
@@ -4185,9 +4194,8 @@ impl<'a> Planner<'a> {
     /// runs of `UNION` with identical `all` flags and enforcing a depth cap
     /// on unbalanced chains (`INTERSECT`/`EXCEPT`/alternating `UNION`).
     fn set_expr_to_plan(&self, set_expr: SetExpr) -> Result<LogicalPlan> {
+        use super::ast_safety::MAX_UNBALANCED_SET_OP_DEPTH;
         use sqlparser::ast::{SetOperator, SetQuantifier};
-
-        const MAX_UNBALANCED_SET_OP_DEPTH: usize = 4096;
 
         enum SetExprTask {
             Visit { expr: SetExpr, depth: usize },
@@ -5852,7 +5860,7 @@ impl<'a> Planner<'a> {
                 // Handle subqueries in FROM clause: SELECT * FROM (SELECT ...) AS sub
                 // Also handles LATERAL: SELECT * FROM t, LATERAL (SELECT ... WHERE t.id = ...)
                 let subquery_writes_out_its_select_list = Self::query_writes_out_its_select_list(subquery);
-                let subquery_plan = self.query_to_plan(*subquery.clone())?;
+                let subquery_plan = self.query_to_plan(super::ast_safety::clone_query_iterative(subquery))?;
                 let _ = lateral; // LATERAL is tracked at the join level
 
                 // GH#29 (c2): the sub-select's output is known by its alias at
@@ -6412,7 +6420,8 @@ impl<'a> Planner<'a> {
             }
             _ => exprs,
         };
-        match plan {
+        let mut plan = plan;
+        match &mut plan {
             LogicalPlan::Project {
                 input,
                 exprs: project_exprs,
@@ -6420,61 +6429,58 @@ impl<'a> Planner<'a> {
                 distinct,
                 distinct_on,
                 source_alias,
-            } if !distinct || distinct_on.is_some() => {
-                let input_schema = Self::runtime_stamped_schema(&input);
+            } if !*distinct || distinct_on.is_some() => {
+                let input_schema = Self::runtime_stamped_schema(input);
                 if Self::order_by_resolves_against_schema(&exprs, &input_schema) {
                     return LogicalPlan::Project {
-                        input: Box::new(LogicalPlan::Sort { input, exprs, asc }),
-                        exprs: project_exprs,
-                        aliases,
-                        distinct,
-                        distinct_on,
-                        source_alias,
+                        input: Box::new(LogicalPlan::Sort {
+                            input: Box::new(input.take()),
+                            exprs,
+                            asc,
+                        }),
+                        exprs: std::mem::take(project_exprs),
+                        aliases: std::mem::take(aliases),
+                        distinct: *distinct,
+                        distinct_on: distinct_on.take(),
+                        source_alias: source_alias.take(),
                     };
                 }
-                // GH#44: `GROUP BY s.id, s.name ORDER BY app_count DESC, s.name`.
-                // The group key was rewritten to the aggregate's `group_1`,
-                // which exists only below the Project; the alias `app_count`
-                // exists only above it. Neither side had every key, and the
-                // Sort went above with a key that is not there. Over an
-                // aggregate an output alias is the Project's own expression
-                // (`agg_0`), so name it by that and sort below.
-                if matches!(*input, LogicalPlan::Aggregate { .. }) || distinct_on.is_some() {
+                if matches!(**input, LogicalPlan::Aggregate { .. }) || distinct_on.is_some() {
                     let below: Vec<LogicalExpr> = exprs
                         .iter()
-                        .map(|key| Self::sort_key_below_projection(key, &project_exprs, &aliases, &input_schema))
+                        .map(|key| Self::sort_key_below_projection(key, project_exprs, aliases, &input_schema))
                         .collect();
                     if Self::order_by_resolves_against_schema(&below, &input_schema) {
                         return LogicalPlan::Project {
                             input: Box::new(LogicalPlan::Sort {
-                                input,
+                                input: Box::new(input.take()),
                                 exprs: below,
                                 asc,
                             }),
-                            exprs: project_exprs,
-                            aliases,
-                            distinct,
-                            distinct_on,
-                            source_alias,
+                            exprs: std::mem::take(project_exprs),
+                            aliases: std::mem::take(aliases),
+                            distinct: *distinct,
+                            distinct_on: distinct_on.take(),
+                            source_alias: source_alias.take(),
                         };
                     }
                 }
 
                 LogicalPlan::Sort {
                     input: Box::new(LogicalPlan::Project {
-                        input,
-                        exprs: project_exprs,
-                        aliases,
-                        distinct,
-                        distinct_on,
-                        source_alias,
+                        input: Box::new(input.take()),
+                        exprs: std::mem::take(project_exprs),
+                        aliases: std::mem::take(aliases),
+                        distinct: *distinct,
+                        distinct_on: distinct_on.take(),
+                        source_alias: source_alias.take(),
                     }),
                     exprs,
                     asc,
                 }
             }
-            other => LogicalPlan::Sort {
-                input: Box::new(other),
+            _ => LogicalPlan::Sort {
+                input: Box::new(plan),
                 exprs,
                 asc,
             },
@@ -7485,7 +7491,7 @@ impl<'a> Planner<'a> {
             _ => None,
         };
         if let Some(query) = subquery {
-            let subquery_plan = self.query_to_plan((**query).clone())?;
+            let subquery_plan = self.query_to_plan(super::ast_safety::clone_query_iterative(query))?;
             if !all && op_symbol == "=" && !matches!(logical_left, LogicalExpr::Tuple { .. }) {
                 return Ok(LogicalExpr::InSubquery {
                     expr: Box::new(logical_left),
@@ -7610,7 +7616,7 @@ impl<'a> Planner<'a> {
             _ => None,
         };
         if let Some(query) = subquery {
-            let subquery_plan = self.query_to_plan((**query).clone())?;
+            let subquery_plan = self.query_to_plan(super::ast_safety::clone_query_iterative(query))?;
             return Ok(super::quantified::wrap_subquery_quantified(
                 op_symbol,
                 all,
@@ -8433,7 +8439,7 @@ impl<'a> Planner<'a> {
             // evaluator materialises uncorrelated cases via
             // `materialize_subqueries`.
             Expr::Subquery(subquery) => {
-                let plan = self.query_to_plan((**subquery).clone())?;
+                let plan = self.query_to_plan(super::ast_safety::clone_query_iterative(subquery))?;
                 Ok(LogicalExpr::ScalarSubquery {
                     subquery: Box::new(plan),
                 })
@@ -8445,8 +8451,8 @@ impl<'a> Planner<'a> {
                 subquery,
                 negated,
             } => {
-                // Convert subquery to a logical plan (dereference Box and clone Query)
-                let subquery_plan = self.query_to_plan((**subquery).clone())?;
+                // Convert subquery to a logical plan (iteratively cloned)
+                let subquery_plan = self.query_to_plan(super::ast_safety::clone_query_iterative(subquery))?;
                 let logical_expr = self.expr_to_logical(expr)?;
                 if matches!(logical_expr, LogicalExpr::Tuple { .. }) {
                     return Ok(super::quantified::wrap_subquery_quantified(
@@ -8465,7 +8471,7 @@ impl<'a> Planner<'a> {
 
             // EXISTS subquery: EXISTS (SELECT ...)
             Expr::Exists { subquery, negated } => {
-                let subquery_plan = self.query_to_plan((**subquery).clone())?;
+                let subquery_plan = self.query_to_plan(super::ast_safety::clone_query_iterative(subquery))?;
                 Ok(LogicalExpr::Exists {
                     subquery: Box::new(subquery_plan),
                     negated: *negated,
@@ -9840,9 +9846,10 @@ impl<'a> Planner<'a> {
         // ADD COLUMN d INT`.
         let mut plans = Vec::with_capacity(operations.len());
         for operation in operations {
-            match self.alter_table_single_op_to_plan(table_name.clone(), source_name, operation)? {
-                LogicalPlan::AlterTableMulti { operations } => plans.extend(operations),
-                other => plans.push(other),
+            let mut single = self.alter_table_single_op_to_plan(table_name.clone(), source_name, operation)?;
+            match &mut single {
+                LogicalPlan::AlterTableMulti { operations } => plans.extend(std::mem::take(operations)),
+                _ => plans.push(single),
             }
         }
         Ok(LogicalPlan::AlterTableMulti { operations: plans })
@@ -11978,10 +11985,10 @@ impl Planner<'_> {
                 if let Pg::AlterTablePg { standard_alter_sql, .. } = &mut pg_plan {
                     if let Some(std_sql) = standard_alter_sql.take() {
                         let stmt = super::Parser::new().parse_one(&std_sql)?;
-                        let std_plan = self.statement_to_plan(stmt)?;
-                        let mut combined = match std_plan {
-                            LogicalPlan::AlterTableMulti { operations } => operations,
-                            other => vec![other],
+                        let mut std_plan = self.statement_to_plan(stmt)?;
+                        let mut combined = match &mut std_plan {
+                            LogicalPlan::AlterTableMulti { operations } => std::mem::take(operations),
+                            _ => vec![std_plan],
                         };
                         combined.push(LogicalPlan::PgUtilityDdl(pg_plan));
                         return Ok(LogicalPlan::AlterTableMulti { operations: combined });

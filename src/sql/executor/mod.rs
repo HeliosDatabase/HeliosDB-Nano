@@ -9455,4 +9455,148 @@ mod union_stack_and_equivalence_tests {
             .unwrap();
         handle.join().unwrap();
     }
+
+    #[test]
+    fn logical_plan_and_safe_statement_iterative_drop_clone_2mib() {
+        use crate::sql::ast_safety::{
+            MAX_UNBALANCED_SET_OP_DEPTH, SafeStatement, validate_set_op_depth,
+        };
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                // 1. 4096-deep left-skewed LogicalPlan::Except drop
+                let mut except_plan = project_int_leaf(0);
+                for i in 1..4096_i32 {
+                    except_plan = LogicalPlan::Except {
+                        left: Box::new(except_plan),
+                        right: Box::new(project_int_leaf(i)),
+                        all: false,
+                    };
+                }
+                drop(except_plan);
+
+                // 2. 4096-deep left-skewed LogicalPlan::Union drop
+                let mut union_plan = project_int_leaf(0);
+                for i in 1..4096_i32 {
+                    union_plan = LogicalPlan::Union {
+                        left: Box::new(union_plan),
+                        right: Box::new(project_int_leaf(i)),
+                        all: true,
+                    };
+                }
+                drop(union_plan);
+
+                // 3. Nested LogicalExpr::Exists wrapping deep EXCEPT drop
+                let mut sub = project_int_leaf(0);
+                for i in 1..2500_i32 {
+                    sub = LogicalPlan::Except {
+                        left: Box::new(sub),
+                        right: Box::new(project_int_leaf(i)),
+                        all: false,
+                    };
+                }
+                let exists_plan = LogicalPlan::Filter {
+                    input: Box::new(LogicalPlan::DualScan),
+                    predicate: LogicalExpr::Exists {
+                        subquery: Box::new(sub),
+                        negated: false,
+                    },
+                };
+                drop(exists_plan);
+
+                // 4. 4098-deep SafeStatement validate (54001) + drop
+                let sql_4098_except = (0..4098_i32)
+                    .map(|i| format!("SELECT {i} AS v"))
+                    .collect::<Vec<_>>()
+                    .join(" EXCEPT ");
+                let stmt_4098 = crate::sql::Parser::new()
+                    .parse_one(&sql_4098_except)
+                    .unwrap();
+                let safe_4098 = SafeStatement::new(stmt_4098);
+                let err = validate_set_op_depth(&safe_4098, MAX_UNBALANCED_SET_OP_DEPTH)
+                    .unwrap_err();
+                assert_eq!(err.raised_sqlstate(), Some("54001"), "got {err}");
+                drop(safe_4098);
+
+                // 5. 4098-way UNION ALL passes validate_set_op_depth + SafeStatement::drop
+                let sql_4098_union = (0..4098_i32)
+                    .map(|i| format!("SELECT {i} AS v"))
+                    .collect::<Vec<_>>()
+                    .join(" UNION ALL ");
+                let stmt_union = crate::sql::Parser::new()
+                    .parse_one(&sql_4098_union)
+                    .unwrap();
+                let safe_union = SafeStatement::new(stmt_union);
+                validate_set_op_depth(&safe_union, MAX_UNBALANCED_SET_OP_DEPTH).unwrap();
+                drop(safe_union);
+
+                // 6. 3000-way EXCEPT SafeStatement::clone + drop
+                let sql_3000_except = (0..3000_i32)
+                    .map(|i| format!("SELECT {i} AS v"))
+                    .collect::<Vec<_>>()
+                    .join(" EXCEPT ");
+                let stmt_3000 = crate::sql::Parser::new()
+                    .parse_one(&sql_3000_except)
+                    .unwrap();
+                let safe_3000 = SafeStatement::new(stmt_3000);
+                validate_set_op_depth(&safe_3000, MAX_UNBALANCED_SET_OP_DEPTH).unwrap();
+                let cloned = safe_3000.clone();
+                drop(safe_3000);
+                drop(cloned);
+            })
+            .unwrap();
+        handle.join().unwrap();
+    }
+
+    #[test]
+    fn sql_4096_except_and_4098_union_all_and_subquery_on_2mib_stack() {
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let db = EmbeddedDatabase::new_in_memory().unwrap();
+
+                // 1. 4096-way EXCEPT succeeds
+                let sql_4096 = (0..4096_i32)
+                    .map(|i| format!("SELECT {i} AS v"))
+                    .collect::<Vec<_>>()
+                    .join(" EXCEPT ");
+                let (rows, _) = db.query_with_columns(&sql_4096).unwrap();
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0].values, vec![Value::Int4(0)]);
+
+                // 2. 4098-way UNION ALL succeeds (contiguous flattening)
+                let sql_4098_union = (0..4098_i32)
+                    .map(|i| format!("SELECT {i} AS v"))
+                    .collect::<Vec<_>>()
+                    .join(" UNION ALL ");
+                let (rows, _) = db.query_with_columns(&sql_4098_union).unwrap();
+                assert_eq!(rows.len(), 4098);
+                assert_eq!(rows[0].values, vec![Value::Int4(0)]);
+                assert_eq!(rows[4097].values, vec![Value::Int4(4097)]);
+
+                // 3. 3000-way EXCEPT in FROM subquery and EXPLAIN
+                let sql_3000 = (0..3000_i32)
+                    .map(|i| format!("SELECT {i} AS v"))
+                    .collect::<Vec<_>>()
+                    .join(" EXCEPT ");
+                let sub_sql = format!("SELECT * FROM ({sql_3000}) AS sub");
+                let (sub_rows, _) = db.query_with_columns(&sub_sql).unwrap();
+                assert_eq!(sub_rows.len(), 1);
+                assert_eq!(sub_rows[0].values, vec![Value::Int4(0)]);
+
+                let explain_sql = format!("EXPLAIN {sql_3000}");
+                let (explain_rows, _) = db.query_with_columns(&explain_sql).unwrap();
+                assert!(!explain_rows.is_empty());
+
+                // 4. 4098-way EXCEPT returns clean 54001
+                let sql_4098_except = (0..4098_i32)
+                    .map(|i| format!("SELECT {i} AS v"))
+                    .collect::<Vec<_>>()
+                    .join(" EXCEPT ");
+                let err = db.query_with_columns(&sql_4098_except).unwrap_err();
+                assert_eq!(err.raised_sqlstate(), Some("54001"), "got {err}");
+            })
+            .unwrap();
+        handle.join().unwrap();
+    }
 }

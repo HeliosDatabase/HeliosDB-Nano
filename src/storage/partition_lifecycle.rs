@@ -8,8 +8,6 @@
 //!   `HOT`/`WARM` rebuilds cleanly.
 //! - `EXPIRE`: O(1) `DROP TABLE` of the expired partition child (zero HNSW tombstone bloat).
 
-use std::sync::Arc;
-
 use crate::sql::partition::{PartitionLifecyclePolicy, PartitionTier, PartitionTierState, TierPrecision};
 use crate::storage::catalog::{index_family, IndexFamily};
 use crate::storage::partition_catalog as pcat;
@@ -176,7 +174,7 @@ impl EmbeddedDatabase {
                         Some(rerank_prec),
                         &training,
                         self.storage.db(),
-                        Arc::clone(self.storage.write_gate()),
+                        std::sync::Arc::clone(self.storage.write_gate()),
                     )?;
                 }
                 #[cfg(not(feature = "vector-persist"))]

@@ -72,7 +72,7 @@ fn test_p1_6_create_index_with_options() -> Result<()> {
     let statement = parser.parse_one(sql)?;
     let plan = planner.statement_to_plan(statement)?;
 
-    match plan {
+    match &plan {
         LogicalPlan::CreateIndex { options, .. } => {
             assert!(!options.is_empty(), "Options should be parsed");
 
@@ -94,7 +94,7 @@ fn test_p1_6_create_index_with_options() -> Result<()> {
     let statement = parser.parse_one(sql_hnsw)?;
     let plan = planner.statement_to_plan(statement)?;
 
-    match plan {
+    match &plan {
         LogicalPlan::CreateIndex { options, .. } => {
             assert_eq!(options.len(), 2, "Should parse 2 options");
 
@@ -122,7 +122,7 @@ fn test_p1_6_create_index_with_options() -> Result<()> {
     let statement = parser.parse_one(sql_sharding)?;
     let plan = planner.statement_to_plan(statement)?;
 
-    match plan {
+    match &plan {
         LogicalPlan::CreateIndex { options, .. } => {
             assert_eq!(options.len(), 2, "Should parse 2 sharding options");
 
@@ -150,7 +150,7 @@ fn test_p1_6_create_index_with_options() -> Result<()> {
     let statement = parser.parse_one(sql_pq)?;
     let plan = planner.statement_to_plan(statement)?;
 
-    match plan {
+    match &plan {
         LogicalPlan::CreateIndex { options, .. } => {
             assert_eq!(options.len(), 3, "Should parse 3 PQ options");
 
@@ -177,7 +177,7 @@ fn test_p1_6_create_index_with_options() -> Result<()> {
     let statement = parser.parse_one(sql_metric)?;
     let plan = planner.statement_to_plan(statement)?;
 
-    match plan {
+    match &plan {
         LogicalPlan::CreateIndex { options, .. } => {
             let has_metric = options.iter().any(
                 |opt| matches!(opt, heliosdb_nano::sql::logical_plan::IndexOption::DistanceMetric(s) if s == "cosine"),
@@ -332,7 +332,7 @@ fn test_p1_integration_all_fixes() -> Result<()> {
     let statement = parser.parse_one(sql_index)?;
     let plan = planner.statement_to_plan(statement)?;
 
-    if let LogicalPlan::CreateIndex { options, .. } = plan {
+    if let LogicalPlan::CreateIndex { options, .. } = &plan {
         assert_eq!(options.len(), 3, "All three options should be parsed");
     } else {
         panic!("Expected CreateIndex plan");

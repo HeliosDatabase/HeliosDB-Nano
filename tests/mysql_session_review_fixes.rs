@@ -197,3 +197,180 @@ async fn fk_off_drop_of_a_referenced_parent_works_for_this_session_only() {
     let (code, _) = c.err("INSERT INTO fx_child VALUES (2, 6)").await;
     assert_eq!(code, 1452, "the recreated child is checked again");
 }
+
+enum PreparedOutcome {
+    Err { code: u16, state: String },
+    Rows(Vec<Vec<Option<i64>>>),
+}
+
+async fn prepare_and_execute_int_rows(c: &mut Conn, sql: &str, params: &[i32]) -> PreparedOutcome {
+    const MYSQL_TYPE_LONG: u8 = 0x03;
+    let mut prepare = vec![COM_STMT_PREPARE];
+    prepare.extend_from_slice(sql.as_bytes());
+    c.write_packet(0, &prepare).await;
+    let prepared = c.read_packet().await;
+    if prepared[0] == 0xFF {
+        let Answer::Err { code, state, .. } = decode_err(&prepared) else {
+            unreachable!()
+        };
+        return PreparedOutcome::Err { code, state };
+    }
+    assert_eq!(prepared[0], 0x00, "COM_STMT_PREPARE of `{sql}`: {prepared:?}");
+    let statement_id = [prepared[1], prepared[2], prepared[3], prepared[4]];
+    let num_columns = u16::from_le_bytes([prepared[5], prepared[6]]);
+    let num_params = u16::from_le_bytes([prepared[7], prepared[8]]);
+    assert_eq!(usize::from(num_params), params.len(), "parameters of `{sql}`");
+    if num_params > 0 {
+        for _ in 0..num_params {
+            let _ = c.read_packet().await;
+        }
+        assert_eq!(c.read_packet().await[0], 0xFE);
+    }
+    if num_columns > 0 {
+        for _ in 0..num_columns {
+            let _ = c.read_packet().await;
+        }
+        assert_eq!(c.read_packet().await[0], 0xFE);
+    }
+
+    let mut execute = vec![COM_STMT_EXECUTE];
+    execute.extend_from_slice(&statement_id);
+    execute.push(0);
+    execute.extend_from_slice(&1u32.to_le_bytes());
+    if !params.is_empty() {
+        execute.extend_from_slice(&vec![0u8; params.len().div_ceil(8)]);
+        execute.push(1);
+        for _ in params {
+            execute.push(MYSQL_TYPE_LONG);
+            execute.push(0);
+        }
+        for value in params {
+            execute.extend_from_slice(&value.to_le_bytes());
+        }
+    }
+    c.write_packet(0, &execute).await;
+
+    let first = c.read_packet().await;
+    if first[0] == 0xFF {
+        let Answer::Err { code, state, .. } = decode_err(&first) else {
+            unreachable!()
+        };
+        return PreparedOutcome::Err { code, state };
+    }
+    let mut pos = 0usize;
+    let ncols = read_lenenc_u64(&first, &mut pos) as usize;
+    let mut col_types = Vec::with_capacity(ncols);
+    for _ in 0..ncols {
+        let def = c.read_packet().await;
+        let mut dp = 0usize;
+        for _ in 0..6 {
+            let _ = read_lenenc_str(&def, &mut dp);
+        }
+        let _fixed_len = read_lenenc_u64(&def, &mut dp);
+        dp += 2 + 4;
+        col_types.push(def[dp]);
+    }
+    let eof = c.read_packet().await;
+    assert_eq!(eof[0], 0xFE, "expected EOF after column definitions");
+
+    let mut rows = Vec::new();
+    loop {
+        let pkt = c.read_packet().await;
+        if pkt[0] == 0xFF {
+            let Answer::Err { code, state, .. } = decode_err(&pkt) else {
+                unreachable!()
+            };
+            return PreparedOutcome::Err { code, state };
+        }
+        if pkt[0] == 0xFE && pkt.len() < 9 {
+            break;
+        }
+        assert_eq!(pkt[0], 0x00, "binary row must start with 0x00");
+        let bitmap_len = (ncols + 7 + 2) / 8;
+        let bitmap = &pkt[1..1 + bitmap_len];
+        let mut vp = 1 + bitmap_len;
+        let mut row = Vec::with_capacity(ncols);
+        for (i, &ty) in col_types.iter().enumerate() {
+            let bit = i + 2;
+            if bitmap[bit / 8] & (1 << (bit % 8)) != 0 {
+                row.push(None);
+                continue;
+            }
+            let val = match ty {
+                0x03 => {
+                    let v = i32::from_le_bytes([pkt[vp], pkt[vp + 1], pkt[vp + 2], pkt[vp + 3]]);
+                    vp += 4;
+                    i64::from(v)
+                }
+                0x08 => {
+                    let mut b = [0u8; 8];
+                    b.copy_from_slice(&pkt[vp..vp + 8]);
+                    vp += 8;
+                    i64::from_le_bytes(b)
+                }
+                other => panic!("unexpected MySQL binary column type 0x{other:02x}"),
+            };
+            row.push(Some(val));
+        }
+        rows.push(row);
+    }
+    PreparedOutcome::Rows(rows)
+}
+
+#[tokio::test]
+async fn mysql_prepared_deep_set_ops_and_54001_recovery() {
+    let db = test_db();
+    let mut c = trust_session(&db, CAPS).await;
+
+    // 1. 3000-way EXCEPT (literal)
+    let sql_3000_except = (0..3000_i32)
+        .map(|i| format!("SELECT {i} AS v"))
+        .collect::<Vec<_>>()
+        .join(" EXCEPT ");
+    let PreparedOutcome::Rows(rows) = prepare_and_execute_int_rows(&mut c, &sql_3000_except, &[]).await else {
+        panic!("3000-way EXCEPT must succeed");
+    };
+    assert_eq!(rows, vec![vec![Some(0)]]);
+
+    // 2. 3000-way EXCEPT with ? parameter
+    let mut parts = Vec::with_capacity(3000);
+    parts.push("SELECT ? AS v".to_string());
+    for i in 1..3000_i32 {
+        parts.push(format!("SELECT {i} AS v"));
+    }
+    let sql_3000_param = parts.join(" EXCEPT ");
+    let PreparedOutcome::Rows(rows0) = prepare_and_execute_int_rows(&mut c, &sql_3000_param, &[0]).await else {
+        panic!("3000-way parameterized EXCEPT (0) must succeed");
+    };
+    assert_eq!(rows0, vec![vec![Some(0)]]);
+    let PreparedOutcome::Rows(rows1) = prepare_and_execute_int_rows(&mut c, &sql_3000_param, &[1]).await else {
+        panic!("3000-way parameterized EXCEPT (1) must succeed");
+    };
+    assert!(rows1.is_empty());
+
+    // 3. 4098-way UNION ALL
+    let sql_4098_union = (0..4098_i32)
+        .map(|i| format!("SELECT {i} AS v"))
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ");
+    let PreparedOutcome::Rows(urows) = prepare_and_execute_int_rows(&mut c, &sql_4098_union, &[]).await else {
+        panic!("4098-way UNION ALL must succeed");
+    };
+    assert_eq!(urows.len(), 4098);
+    assert_eq!(urows[0], vec![Some(0)]);
+    assert_eq!(urows[4097], vec![Some(4097)]);
+
+    // 4. 4098-way EXCEPT maps SQLSTATE 54001 explicitly (non-1105) & keeps session alive
+    let sql_4098_except = (0..4098_i32)
+        .map(|i| format!("SELECT {i} AS v"))
+        .collect::<Vec<_>>()
+        .join(" EXCEPT ");
+    let PreparedOutcome::Err { code, state } = prepare_and_execute_int_rows(&mut c, &sql_4098_except, &[]).await
+    else {
+        panic!("4098-way EXCEPT must error cleanly");
+    };
+    assert_eq!(code, 1436, "54001 must not degrade to generic 1105");
+    assert_eq!(state, "HY000");
+
+    assert_eq!(c.scalar("SELECT 1").await, "1");
+}

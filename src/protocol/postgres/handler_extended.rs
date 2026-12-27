@@ -407,6 +407,11 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
 
         // Parse and validate query syntax (sharing engine parse cache)
         let (statement, _) = self.database.parse_cached(&query)?;
+        let statement = crate::sql::ast_safety::SafeStatement::new(statement);
+        crate::sql::ast_safety::validate_set_op_depth(
+            &statement,
+            crate::sql::ast_safety::MAX_UNBALANCED_SET_OP_DEPTH,
+        )?;
 
         // Parameter types for `Describe(Statement)` → ParameterDescription.
         //
@@ -528,10 +533,19 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
             synthesised: false,
             described_verified: false,
         };
+        let ast_fallback_schema = Self::synthesise_schema_from_ast(&statement);
+        let can_shared = self.can_use_shared_query_schema(&statement);
         let (result_schema, cached_plan, cached_plan_epoch, cached_plan_layout) = if let Some(s) = catalog_schema {
+            drop(statement);
             (Some(s), None, 0, crate::storage::LayoutStamp::empty())
-        } else if let Some((schema, pinned, epoch)) = self.shared_query_schema(&statement, &query) {
-            (Some(schema), Some(pinned.plan), epoch, pinned.layout)
+        } else if can_shared {
+            match self.shared_query_schema(statement.into_inner(), &query)? {
+                Some((schema, pinned, epoch)) => (Some(schema), Some(pinned.plan), epoch, pinned.layout),
+                None => {
+                    result_shape.synthesised = ast_fallback_schema.is_some();
+                    (ast_fallback_schema, None, 0, crate::storage::LayoutStamp::empty())
+                }
+            }
         } else {
             // KNOWN DIVERGENCE, deliberately left here (sprinter 84ac05bd69c4).
             //
@@ -557,12 +571,13 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
             // to move ALL THREE together (and rework `gh23_c2_extended`, which
             // asserts "Parse/Bind/Describe must not fail"). Filed separately
             // rather than smuggled in here.
-            let schema = match self.derive_result_schema(&statement) {
+            let schema = match self.derive_result_schema(statement.into_inner()) {
                 Ok(schema) => schema,
+                Err(e) if Self::is_fatal_parse_plan_error(&e) => return Err(e),
                 Err(e) => {
                     tracing::debug!("Schema derivation failed (falling back to AST): {}", e);
                     result_shape.synthesised = true;
-                    Self::synthesise_schema_from_ast(&statement)
+                    ast_fallback_schema
                 }
             };
             (schema, None, 0, crate::storage::LayoutStamp::empty())
@@ -2520,43 +2535,56 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
     /// `LogicalPlan::schema()`. The only extra input on the shared path,
     /// `with_sql`, feeds AS-OF / column-storage parsing only — never result
     /// column types — so `datatype_to_oid` sees identical `DataType`s.
-    fn shared_query_schema(
-        &self,
-        statement: &sqlparser::ast::Statement,
-        query: &str,
-    ) -> Option<(crate::Schema, crate::PinnedPlan, u64)> {
+    fn is_fatal_parse_plan_error(err: &crate::Error) -> bool {
+        super::handler::sqlstate_for_error(err) == crate::network::protocol::sqlstate::STATEMENT_TOO_COMPLEX
+    }
+
+    fn can_use_shared_query_schema(&self, statement: &sqlparser::ast::Statement) -> bool {
         if !matches!(statement, sqlparser::ast::Statement::Query(_)) {
-            return None;
+            return false;
         }
         // Under a non-`public` session, the shared (public) plan would derive
         // the wrong table's columns; defer to the private schema path.
         if self.database.session_schema_active(self.session_id) {
-            return None;
+            return false;
         }
         // sprinter 6bc4a4040eb7 (phase B3): likewise on a branch — the private
         // path derives the columns from the session's BRANCH catalog.
         if self.database.session_on_branch(self.session_id) {
-            return None;
+            return false;
         }
         // Spec R5.4 (P11): likewise for a session holding temp tables, or when
         // session `null_ordering = 'legacy'` diverges from shared cache default.
         if self.database.session_holds_temp_tables(self.session_id)
             || self.database.session_null_ordering_is_legacy(self.session_id)
         {
-            return None;
+            return false;
         }
-        let (pinned, epoch) = self
-            .database
-            .wire_parameterized_plan_with_stmt(query, Some(statement))
-            .ok()?;
+        true
+    }
+
+    fn shared_query_schema(
+        &self,
+        statement: sqlparser::ast::Statement,
+        query: &str,
+    ) -> Result<Option<(crate::Schema, crate::PinnedPlan, u64)>> {
+        if !self.can_use_shared_query_schema(&statement) {
+            crate::sql::ast_safety::drop_statement_iterative(statement);
+            return Ok(None);
+        }
+        let (pinned, epoch) = match self.database.wire_parameterized_plan_with_stmt(query, Some(statement)) {
+            Ok(res) => res,
+            Err(err) if Self::is_fatal_parse_plan_error(&err) => return Err(err),
+            Err(_) => return Ok(None),
+        };
         let schema = {
             let _engine_scope = crate::sql::sequences::EngineScope::enter(&self.database.storage);
             (*pinned.plan.schema()).clone()
         };
         if schema.columns.is_empty() {
-            return None;
+            return Ok(None);
         }
-        Some((schema, pinned, epoch))
+        Ok(Some((schema, pinned, epoch)))
     }
 
     /// Handle Describe message (extended protocol) with full implementation
@@ -2725,9 +2753,21 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
             return None;
         }
         let parsed = crate::sql::Parser::new().parse_one(&statement.query).ok()?;
-        let fresh = super::handler::run_guarded(|| match self.shared_query_schema(&parsed, &statement.query) {
-            Some((schema, _, _)) => Ok(Some(schema)),
-            None => self.derive_result_schema(&parsed),
+        let parsed = crate::sql::ast_safety::SafeStatement::new(parsed);
+        crate::sql::ast_safety::validate_set_op_depth(
+            &parsed,
+            crate::sql::ast_safety::MAX_UNBALANCED_SET_OP_DEPTH,
+        )
+        .ok()?;
+        let fresh = super::handler::run_guarded(|| {
+            if self.can_use_shared_query_schema(&parsed) {
+                match self.shared_query_schema(parsed.into_inner(), &statement.query)? {
+                    Some((schema, _, _)) => Ok(Some(schema)),
+                    None => Ok(None),
+                }
+            } else {
+                self.derive_result_schema(parsed.into_inner())
+            }
         })
         .ok()??;
         Some((fresh, stamp, scope))
@@ -2938,7 +2978,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
     ///
     /// - `Some(Schema)` for queries that return results (SELECT, RETURNING)
     /// - `None` for queries that don't return results (INSERT, UPDATE, DELETE, DDL)
-    fn derive_result_schema(&self, statement: &sqlparser::ast::Statement) -> Result<Option<crate::Schema>> {
+    fn derive_result_schema(&self, statement: sqlparser::ast::Statement) -> Result<Option<crate::Schema>> {
         use sqlparser::ast::Statement;
 
         // sprinter 6bc4a4040eb7 (phase B3): describe the relation the session
@@ -2957,15 +2997,15 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
 
         // Only derive schema for queries that return results
         match statement {
-            Statement::Query(_) => {
+            stmt @ Statement::Query(_) => {
                 // SELECT and other queries - derive schema from logical plan
                 let catalog = self.database.storage.catalog();
                 let planner = crate::sql::planner::Planner::with_catalog(&catalog)
-                    .with_current_schema(current_schema.clone())
-                    .with_search_path(current_search_path.clone());
+                    .with_current_schema(current_schema)
+                    .with_search_path(current_search_path);
 
                 // Convert statement to logical plan
-                let logical_plan = planner.statement_to_plan_unchecked(statement.clone())?;
+                let logical_plan = planner.statement_to_plan_unchecked(stmt)?;
 
                 // Extract schema from the logical plan
                 let schema_arc = logical_plan.schema();
@@ -2979,82 +3019,89 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
                 }
             }
             // INSERT, UPDATE, DELETE - check for RETURNING clause
-            Statement::Insert(ref insert) => {
+            Statement::Insert(insert) => {
                 if insert.returning.is_some() {
                     // Has RETURNING clause - derive schema
                     let catalog = self.database.storage.catalog();
                     let planner = crate::sql::planner::Planner::with_catalog(&catalog)
-                        .with_current_schema(current_schema.clone())
-                        .with_search_path(current_search_path.clone());
-                    let plan = planner.statement_to_plan_unchecked(statement.clone())?;
+                        .with_current_schema(current_schema)
+                        .with_search_path(current_search_path);
+                    let plan = planner.statement_to_plan_unchecked(Statement::Insert(insert))?;
                     if let crate::sql::LogicalPlan::Insert {
-                        table_name,
+                        ref table_name,
                         returning: Some(ref items),
                         ..
                     }
                     | crate::sql::LogicalPlan::InsertSelect {
-                        table_name,
+                        ref table_name,
                         returning: Some(ref items),
                         ..
                     } = plan
                     {
-                        let (_, table_schema, _) = self.database.resolve_table_or_view_schema(&table_name)?;
+                        let (_, table_schema, _) = self.database.resolve_table_or_view_schema(table_name)?;
                         Ok(Some(crate::EmbeddedDatabase::returning_schema(&table_schema, items)?))
                     } else {
                         Ok(None)
                     }
                 } else {
+                    crate::sql::ast_safety::drop_statement_iterative(Statement::Insert(insert));
                     Ok(None)
                 }
             }
-            Statement::Update { ref returning, .. } => {
-                if returning.is_some() {
+            stmt @ Statement::Update { .. } => {
+                let has_returning = matches!(&stmt, Statement::Update { returning: Some(_), .. });
+                if has_returning {
                     let catalog = self.database.storage.catalog();
                     let planner = crate::sql::planner::Planner::with_catalog(&catalog)
-                        .with_current_schema(current_schema.clone())
-                        .with_search_path(current_search_path.clone());
-                    let plan = planner.statement_to_plan_unchecked(statement.clone())?;
+                        .with_current_schema(current_schema)
+                        .with_search_path(current_search_path);
+                    let plan = planner.statement_to_plan_unchecked(stmt)?;
                     if let crate::sql::LogicalPlan::Update {
-                        table_name,
+                        ref table_name,
                         returning: Some(ref items),
                         ..
                     } = plan
                     {
-                        let (_, table_schema, _) = self.database.resolve_table_or_view_schema(&table_name)?;
+                        let (_, table_schema, _) = self.database.resolve_table_or_view_schema(table_name)?;
                         Ok(Some(crate::EmbeddedDatabase::returning_schema(&table_schema, items)?))
                     } else {
                         Ok(None)
                     }
                 } else {
+                    crate::sql::ast_safety::drop_statement_iterative(stmt);
                     Ok(None)
                 }
             }
-            Statement::Delete(ref del) => {
+            Statement::Delete(del) => {
                 if del.returning.is_some() {
                     let catalog = self.database.storage.catalog();
                     let planner = crate::sql::planner::Planner::with_catalog(&catalog)
-                        .with_current_schema(current_schema.clone())
-                        .with_search_path(current_search_path.clone());
-                    let plan = planner.statement_to_plan_unchecked(statement.clone())?;
+                        .with_current_schema(current_schema)
+                        .with_search_path(current_search_path);
+                    let plan = planner.statement_to_plan_unchecked(Statement::Delete(del))?;
                     if let crate::sql::LogicalPlan::Delete {
-                        table_name,
+                        ref table_name,
                         returning: Some(ref items),
                         ..
                     } = plan
                     {
-                        let (_, table_schema, _) = self.database.resolve_table_or_view_schema(&table_name)?;
+                        let (_, table_schema, _) = self.database.resolve_table_or_view_schema(table_name)?;
                         Ok(Some(crate::EmbeddedDatabase::returning_schema(&table_schema, items)?))
                     } else {
                         Ok(None)
                     }
                 } else {
+                    crate::sql::ast_safety::drop_statement_iterative(Statement::Delete(del));
                     Ok(None)
                 }
             }
-            Statement::Explain { analyze: false, .. } => Ok(Some(crate::Schema::new(vec![crate::Column::new(
-                "QUERY PLAN",
-                crate::DataType::Text,
-            )]))),
+            stmt @ Statement::Explain { analyze: false, .. } => {
+                crate::sql::ast_safety::drop_statement_iterative(stmt);
+                Ok(Some(crate::Schema::new(vec![crate::Column::new(
+                    "QUERY PLAN",
+                    crate::DataType::Text,
+                )])))
+            }
             Statement::ShowVariable { variable } => {
                 let name = variable
                     .iter()
@@ -3072,7 +3119,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
                 if name == "branches" {
                     let catalog = self.database.storage.catalog();
                     let planner = crate::sql::planner::Planner::with_catalog(&catalog);
-                    if let Ok(plan) = planner.statement_to_plan(statement.clone()) {
+                    if let Ok(plan) = planner.statement_to_plan(Statement::ShowVariable { variable }) {
                         let s = (*plan.schema()).clone();
                         if !s.columns.is_empty() {
                             return Ok(Some(s));
@@ -3091,13 +3138,19 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
                 }
             }
             // DDL statements (CREATE, DROP, ALTER) don't return results
-            Statement::CreateTable(_)
+            stmt @ (Statement::CreateTable(_)
             | Statement::Drop { .. }
             | Statement::CreateIndex(_)
             | Statement::AlterTable { .. }
-            | Statement::Truncate { .. } => Ok(None),
+            | Statement::Truncate { .. }) => {
+                crate::sql::ast_safety::drop_statement_iterative(stmt);
+                Ok(None)
+            }
             // For any other statement types, assume no result schema
-            _ => Ok(None),
+            other => {
+                crate::sql::ast_safety::drop_statement_iterative(other);
+                Ok(None)
+            }
         }
     }
 

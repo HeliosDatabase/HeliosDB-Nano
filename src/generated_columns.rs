@@ -832,7 +832,8 @@ pub(crate) fn finish_insert_plan(
         })),
         other => Ok(other),
     };
-    match plan {
+    let mut plan = plan;
+    match &mut plan {
         LogicalPlan::Insert {
             table_name,
             columns,
@@ -840,13 +841,18 @@ pub(crate) fn finish_insert_plan(
             returning,
             on_conflict,
         } => {
-            let (columns, values) = rewrite_insert(&schema, &table, columns, values)?;
+            let (columns, values) = rewrite_insert(
+                &schema,
+                &table,
+                std::mem::take(columns),
+                std::mem::take(values),
+            )?;
             Ok(LogicalPlan::Insert {
-                table_name,
+                table_name: std::mem::take(table_name),
                 columns,
                 values,
-                returning,
-                on_conflict: finish_conflict(on_conflict)?,
+                returning: returning.take(),
+                on_conflict: finish_conflict(on_conflict.take())?,
             })
         }
         LogicalPlan::InsertSelect {
@@ -856,16 +862,21 @@ pub(crate) fn finish_insert_plan(
             returning,
             on_conflict,
         } => {
-            let (columns, source) = rewrite_insert_select(&schema, &table, columns, *source)?;
+            let (columns, source) = rewrite_insert_select(
+                &schema,
+                &table,
+                std::mem::take(columns),
+                source.take(),
+            )?;
             Ok(LogicalPlan::InsertSelect {
-                table_name,
+                table_name: std::mem::take(table_name),
                 columns,
                 source: Box::new(source),
-                returning,
-                on_conflict: finish_conflict(on_conflict)?,
+                returning: returning.take(),
+                on_conflict: finish_conflict(on_conflict.take())?,
             })
         }
-        other => Ok(other),
+        _ => Ok(plan),
     }
 }
 

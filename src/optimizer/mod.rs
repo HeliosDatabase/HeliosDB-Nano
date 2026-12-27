@@ -364,18 +364,20 @@ impl Optimizer {
 
     #[inline(never)]
     fn decompose_for_visit(
-        plan: LogicalPlan,
+        mut plan: LogicalPlan,
         rewrite_pass: usize,
         work: &mut Vec<OptTask>,
     ) -> Option<LogicalPlan> {
-        match plan {
+        match &mut plan {
             LogicalPlan::Filter { input, predicate } => {
                 work.push(OptTask::Rebuild {
-                    shell: PlanShell::Filter { predicate },
+                    shell: PlanShell::Filter {
+                        predicate: std::mem::replace(predicate, LogicalExpr::DefaultValue),
+                    },
                     rewrite_pass,
                 });
                 work.push(OptTask::Visit {
-                    plan: *input,
+                    plan: input.take(),
                     rewrite_pass: 0,
                 });
                 None
@@ -390,16 +392,16 @@ impl Optimizer {
             } => {
                 work.push(OptTask::Rebuild {
                     shell: PlanShell::Project {
-                        exprs,
-                        aliases,
-                        distinct,
-                        distinct_on,
-                        source_alias,
+                        exprs: std::mem::take(exprs),
+                        aliases: std::mem::take(aliases),
+                        distinct: *distinct,
+                        distinct_on: distinct_on.take(),
+                        source_alias: source_alias.take(),
                     },
                     rewrite_pass,
                 });
                 work.push(OptTask::Visit {
-                    plan: *input,
+                    plan: input.take(),
                     rewrite_pass: 0,
                 });
                 None
@@ -413,18 +415,18 @@ impl Optimizer {
             } => {
                 work.push(OptTask::Rebuild {
                     shell: PlanShell::Join {
-                        join_type,
-                        on,
-                        lateral,
+                        join_type: *join_type,
+                        on: on.take(),
+                        lateral: *lateral,
                     },
                     rewrite_pass,
                 });
                 work.push(OptTask::Visit {
-                    plan: *right,
+                    plan: right.take(),
                     rewrite_pass: 0,
                 });
                 work.push(OptTask::Visit {
-                    plan: *left,
+                    plan: left.take(),
                     rewrite_pass: 0,
                 });
                 None
@@ -437,25 +439,28 @@ impl Optimizer {
             } => {
                 work.push(OptTask::Rebuild {
                     shell: PlanShell::Aggregate {
-                        group_by,
-                        aggr_exprs,
-                        having,
+                        group_by: std::mem::take(group_by),
+                        aggr_exprs: std::mem::take(aggr_exprs),
+                        having: having.take(),
                     },
                     rewrite_pass,
                 });
                 work.push(OptTask::Visit {
-                    plan: *input,
+                    plan: input.take(),
                     rewrite_pass: 0,
                 });
                 None
             }
             LogicalPlan::Sort { input, exprs, asc } => {
                 work.push(OptTask::Rebuild {
-                    shell: PlanShell::Sort { exprs, asc },
+                    shell: PlanShell::Sort {
+                        exprs: std::mem::take(exprs),
+                        asc: std::mem::take(asc),
+                    },
                     rewrite_pass,
                 });
                 work.push(OptTask::Visit {
-                    plan: *input,
+                    plan: input.take(),
                     rewrite_pass: 0,
                 });
                 None
@@ -469,15 +474,15 @@ impl Optimizer {
             } => {
                 work.push(OptTask::Rebuild {
                     shell: PlanShell::Limit {
-                        limit,
-                        offset,
-                        limit_param,
-                        offset_param,
+                        limit: *limit,
+                        offset: *offset,
+                        limit_param: *limit_param,
+                        offset_param: *offset_param,
                     },
                     rewrite_pass,
                 });
                 work.push(OptTask::Visit {
-                    plan: *input,
+                    plan: input.take(),
                     rewrite_pass: 0,
                 });
                 None
@@ -490,14 +495,14 @@ impl Optimizer {
             } => {
                 work.push(OptTask::Rebuild {
                     shell: PlanShell::LockRows {
-                        tables,
-                        mode,
-                        wait_policy,
+                        tables: std::mem::take(tables),
+                        mode: *mode,
+                        wait_policy: *wait_policy,
                     },
                     rewrite_pass,
                 });
                 work.push(OptTask::Visit {
-                    plan: *input,
+                    plan: input.take(),
                     rewrite_pass: 0,
                 });
                 None
@@ -511,15 +516,15 @@ impl Optimizer {
             } => {
                 work.push(OptTask::Rebuild {
                     shell: PlanShell::InsertSelect {
-                        table_name,
-                        columns,
-                        returning,
-                        on_conflict,
+                        table_name: std::mem::take(table_name),
+                        columns: columns.take(),
+                        returning: returning.take(),
+                        on_conflict: on_conflict.take(),
                     },
                     rewrite_pass,
                 });
                 work.push(OptTask::Visit {
-                    plan: *source,
+                    plan: source.take(),
                     rewrite_pass: 0,
                 });
                 None
@@ -533,86 +538,88 @@ impl Optimizer {
             } => {
                 work.push(OptTask::Rebuild {
                     shell: PlanShell::CreateTableAs {
-                        name,
-                        column_names,
-                        if_not_exists,
-                        with_data,
+                        name: std::mem::take(name),
+                        column_names: std::mem::take(column_names),
+                        if_not_exists: *if_not_exists,
+                        with_data: *with_data,
                     },
                     rewrite_pass,
                 });
                 work.push(OptTask::Visit {
-                    plan: *query,
+                    plan: query.take(),
                     rewrite_pass: 0,
                 });
                 None
             }
             LogicalPlan::Union { left, right, all } => {
                 work.push(OptTask::Rebuild {
-                    shell: PlanShell::Union { all },
+                    shell: PlanShell::Union { all: *all },
                     rewrite_pass,
                 });
                 work.push(OptTask::Visit {
-                    plan: *right,
+                    plan: right.take(),
                     rewrite_pass: 0,
                 });
                 work.push(OptTask::Visit {
-                    plan: *left,
+                    plan: left.take(),
                     rewrite_pass: 0,
                 });
                 None
             }
             LogicalPlan::Intersect { left, right, all } => {
                 work.push(OptTask::Rebuild {
-                    shell: PlanShell::Intersect { all },
+                    shell: PlanShell::Intersect { all: *all },
                     rewrite_pass,
                 });
                 work.push(OptTask::Visit {
-                    plan: *right,
+                    plan: right.take(),
                     rewrite_pass: 0,
                 });
                 work.push(OptTask::Visit {
-                    plan: *left,
+                    plan: left.take(),
                     rewrite_pass: 0,
                 });
                 None
             }
             LogicalPlan::Except { left, right, all } => {
                 work.push(OptTask::Rebuild {
-                    shell: PlanShell::Except { all },
+                    shell: PlanShell::Except { all: *all },
                     rewrite_pass,
                 });
                 work.push(OptTask::Visit {
-                    plan: *right,
+                    plan: right.take(),
                     rewrite_pass: 0,
                 });
                 work.push(OptTask::Visit {
-                    plan: *left,
+                    plan: left.take(),
                     rewrite_pass: 0,
                 });
                 None
             }
-            LogicalPlan::With { ctes, query, recursive } => {
+            LogicalPlan::With {
+                ctes,
+                query,
+                recursive,
+            } => {
                 let mut slots = Vec::with_capacity(ctes.len());
                 let mut child_ctes = Vec::new();
-                for (name, cte_plan, col_aliases) in ctes {
-                    if recursive {
-                        // Recursive CTEs carry self-references that must not be rewritten
-                        // around a dummy scan.
+                for (name, mut cte_plan, col_aliases) in std::mem::take(ctes) {
+                    if *recursive {
                         slots.push((name, Some(cte_plan), col_aliases));
                     } else {
                         slots.push((name, None, col_aliases));
-                        child_ctes.push(*cte_plan);
+                        child_ctes.push(cte_plan.take());
                     }
                 }
                 work.push(OptTask::Rebuild {
                     shell: PlanShell::With {
                         ctes: slots,
-                        recursive,
+                        recursive: *recursive,
                     },
                     rewrite_pass,
                 });
                 work.push(OptTask::Visit {
-                    plan: *query,
+                    plan: query.take(),
                     rewrite_pass: 0,
                 });
                 for cte_plan in child_ctes.into_iter().rev() {
@@ -625,16 +632,18 @@ impl Optimizer {
             }
             LogicalPlan::Explain { input, options } => {
                 work.push(OptTask::Rebuild {
-                    shell: PlanShell::Explain { options },
+                    shell: PlanShell::Explain {
+                        options: options.clone(),
+                    },
                     rewrite_pass,
                 });
                 work.push(OptTask::Visit {
-                    plan: *input,
+                    plan: input.take(),
                     rewrite_pass: 0,
                 });
                 None
             }
-            other => Some(other),
+            _ => Some(plan),
         }
     }
 
@@ -1192,7 +1201,7 @@ mod tests {
 
         // Check that constant was folded completely
         // The expression (1 + 2) = 3 should fold to true
-        if let LogicalPlan::Filter { predicate, .. } = optimized {
+        if let LogicalPlan::Filter { predicate, .. } = &optimized {
             assert!(matches!(predicate, LogicalExpr::Literal(Value::Boolean(true))));
         } else {
             panic!("Expected Filter plan");

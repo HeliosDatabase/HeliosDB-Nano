@@ -47,7 +47,7 @@ impl SelectionPushdownRule {
     /// Push filter through projection
     fn push_through_projection(
         &self,
-        project: Box<LogicalPlan>,
+        mut project: Box<LogicalPlan>,
         filter_pred: LogicalExpr,
     ) -> Result<Option<LogicalPlan>> {
         if let LogicalPlan::Project {
@@ -57,17 +57,8 @@ impl SelectionPushdownRule {
             distinct,
             distinct_on,
             source_alias,
-        } = *project
+        } = project.as_mut()
         {
-            // GH#29: a derived table / view is known by `source_alias` ABOVE
-            // this projection (`s.x` resolves at runtime through the stamp),
-            // but below it the qualifier names nothing. Drop exactly that
-            // qualifier before the alias rewrite so `s.x = 1` is pushed as
-            // `x = 1` and then mapped to the underlying expression like an
-            // unqualified reference; any other qualifier is left alone.
-            // A predicate that holds a subquery stays above a derived table:
-            // the walker below does not reach the tested expression of
-            // `x IN (SELECT ...)`, so `s.x` would be left naming nothing.
             if source_alias.is_some() && Self::contains_subquery(&filter_pred) {
                 return Ok(None);
             }
@@ -75,51 +66,28 @@ impl SelectionPushdownRule {
                 Some(alias) => Self::strip_source_alias_qualifier(filter_pred, alias),
                 None => filter_pred,
             };
-            // GH#29 (c3, m5): a projection that computes a WINDOW function
-            // (`… row_number() OVER (…) AS rn …`) is a barrier: pushing ANY
-            // predicate below it changes the window's input — a predicate on
-            // the alias would substitute the window call into a per-row
-            // filter where it has no meaning, and a predicate on a plain
-            // column would renumber the rows PostgreSQL numbers over the whole
-            // sub-select. A predicate naming an alias whose expression is an
-            // aggregate call, and a DISTINCT / DISTINCT ON projection, are
-            // left alone as well. The filter then runs above the projection,
-            // on its output.
-            // A subquery in the predicate of a derived table (a partitioned
-            // table is read as one) stays above it too: a correlated
-            // reference inside it (`EXISTS (… WHERE s.id = q.id)`) names the
-            // alias, which the qualifier strip above does not reach and which
-            // names nothing below; the subquery would then find no outer row
-            // and answer false for every row.
-            if distinct
+            if *distinct
                 || distinct_on.is_some()
                 || exprs.iter().any(Self::contains_window_call)
-                || Self::predicate_names_aggregate_alias(&filter_pred, &exprs, &aliases)
+                || Self::predicate_names_aggregate_alias(&filter_pred, exprs, aliases)
                 || (source_alias.is_some() && Self::contains_subquery(&filter_pred))
             {
                 return Ok(None);
             }
-            // Rewrite the filter predicate: replace column references that use
-            // projection aliases with the underlying projection expressions.
-            // This ensures the predicate is valid against the input schema
-            // (e.g., turning `total > 200` into `agg_0 > 200` when pushed
-            // below a projection that aliases agg_0 AS total).
-            let rewritten_pred = Self::rewrite_predicate_for_pushdown(&filter_pred, &exprs, &aliases);
+            let rewritten_pred = Self::rewrite_predicate_for_pushdown(&filter_pred, exprs, aliases);
 
-            // Create filter below projection with rewritten predicate
             let new_filter = LogicalPlan::Filter {
-                input,
+                input: Box::new(input.take()),
                 predicate: rewritten_pred,
             };
 
-            // Recreate projection on top
             Ok(Some(LogicalPlan::Project {
                 input: Box::new(new_filter),
-                exprs,
-                aliases,
-                distinct,
-                distinct_on,
-                source_alias,
+                exprs: std::mem::take(exprs),
+                aliases: std::mem::take(aliases),
+                distinct: *distinct,
+                distinct_on: distinct_on.take(),
+                source_alias: source_alias.take(),
             }))
         } else {
             Ok(None)
@@ -335,21 +303,25 @@ impl SelectionPushdownRule {
     }
 
     /// Merge consecutive filters using AND
-    fn merge_filters(&self, inner_filter: Box<LogicalPlan>, outer_pred: LogicalExpr) -> Result<Option<LogicalPlan>> {
+    fn merge_filters(
+        &self,
+        mut inner_filter: Box<LogicalPlan>,
+        outer_pred: LogicalExpr,
+    ) -> Result<Option<LogicalPlan>> {
         if let LogicalPlan::Filter {
             input,
             predicate: inner_pred,
-        } = *inner_filter
+        } = inner_filter.as_mut()
         {
             // Combine predicates with AND
             let combined = LogicalExpr::BinaryExpr {
                 left: Box::new(outer_pred),
                 op: BinaryOperator::And,
-                right: Box::new(inner_pred),
+                right: Box::new(std::mem::replace(inner_pred, LogicalExpr::DefaultValue)),
             };
 
             Ok(Some(LogicalPlan::Filter {
-                input,
+                input: Box::new(input.take()),
                 predicate: combined,
             }))
         } else {
@@ -358,7 +330,11 @@ impl SelectionPushdownRule {
     }
 
     /// Split AND predicates and push each part down separately
-    fn split_and_push_conjuncts(&self, input: Box<LogicalPlan>, predicate: LogicalExpr) -> Result<Option<LogicalPlan>> {
+    fn split_and_push_conjuncts(
+        &self,
+        mut input: Box<LogicalPlan>,
+        predicate: LogicalExpr,
+    ) -> Result<Option<LogicalPlan>> {
         let conjuncts = Self::extract_conjuncts(&predicate);
 
         if conjuncts.len() <= 1 {
@@ -366,7 +342,7 @@ impl SelectionPushdownRule {
         }
 
         // Create nested filters for each conjunct
-        let mut current = *input;
+        let mut current = input.take();
         for conjunct in conjuncts {
             current = LogicalPlan::Filter {
                 input: Box::new(current),
@@ -383,18 +359,22 @@ impl SelectionPushdownRule {
     /// references. Predicates that only touch the left side push below as
     /// Filter(left), those touching only the right side push below as
     /// Filter(right), and cross-table predicates remain above the join.
-    fn push_through_join(&self, join_node: Box<LogicalPlan>, predicate: LogicalExpr) -> Result<Option<LogicalPlan>> {
+    fn push_through_join(
+        &self,
+        mut join_node: Box<LogicalPlan>,
+        predicate: LogicalExpr,
+    ) -> Result<Option<LogicalPlan>> {
         if let LogicalPlan::Join {
             left,
             right,
             join_type,
             on,
             lateral,
-        } = *join_node
+        } = join_node.as_mut()
         {
             // Collect table names/aliases reachable from each side
-            let left_tables = Self::collect_table_refs(&left);
-            let right_tables = Self::collect_table_refs(&right);
+            let left_tables = Self::collect_table_refs(left);
+            let right_tables = Self::collect_table_refs(right);
 
             // Split predicate into AND conjuncts
             let conjuncts = Self::extract_conjuncts(&predicate);
@@ -413,13 +393,6 @@ impl SelectionPushdownRule {
                     continue;
                 }
 
-                // GH#29 (c7, M2b): the same guard as in
-                // `JoinPredicatePushdownRule` — a conjunct that MIXES a bare
-                // column reference with a qualified one cannot be attributed
-                // to one side either, and pushing it changes what the bare
-                // name resolves to (`WHERE name = b.other` pushed into `b`
-                // reads b's own `name`). Conservative: it stays above the
-                // join, where it always meant what it says.
                 if Self::has_unqualified_column_ref(&conjunct) {
                     remaining_preds.push(conjunct);
                     continue;
@@ -428,19 +401,15 @@ impl SelectionPushdownRule {
                 let touches_left = refs.iter().any(|r| left_tables.contains(r));
                 let touches_right = refs.iter().any(|r| right_tables.contains(r));
 
-                // Above the join a correlated subquery runs for each joined
-                // row. Below it, or in ON, the row it names is not there.
-                if Self::subquery_needs_joined_row(&conjunct, &left, &right, touches_left, touches_right) {
+                if Self::subquery_needs_joined_row(&conjunct, left, right, touches_left, touches_right) {
                     remaining_preds.push(conjunct);
                     continue;
                 }
 
                 match (touches_left, touches_right) {
                     (true, false) => {
-                        // For RIGHT/FULL joins, filtering the left input before matching alters
-                        // outer-join NULL-extended rows; push left predicates only for INNER/LEFT/CROSS.
                         if matches!(
-                            join_type,
+                            *join_type,
                             crate::sql::JoinType::Inner | crate::sql::JoinType::Left | crate::sql::JoinType::Cross
                         ) {
                             left_preds.push(conjunct);
@@ -449,9 +418,8 @@ impl SelectionPushdownRule {
                         }
                     }
                     (false, true) => {
-                        // For LEFT/FULL joins, pushing filters to the right side changes semantics
                         if matches!(
-                            join_type,
+                            *join_type,
                             crate::sql::JoinType::Inner | crate::sql::JoinType::Right | crate::sql::JoinType::Cross
                         ) {
                             right_preds.push(conjunct);
@@ -460,15 +428,13 @@ impl SelectionPushdownRule {
                         }
                     }
                     (true, true)
-                        if !lateral
-                            && matches!(join_type, crate::sql::JoinType::Cross | crate::sql::JoinType::Inner)
+                        if !*lateral
+                            && matches!(*join_type, crate::sql::JoinType::Cross | crate::sql::JoinType::Inner)
                             && refs.iter().all(|r| left_tables.contains(r) || right_tables.contains(r)) =>
                     {
-                        // Comma-join (`CROSS` + `WHERE a.k = b.k`) or extra inner-join predicate:
-                        // promote into join `ON` so PhysicalPlanner selects HashJoin instead of O(N*M) NLJ.
                         on_preds.push(conjunct);
                     }
-                    _ => remaining_preds.push(conjunct), // Outer join or unresolved table ref
+                    _ => remaining_preds.push(conjunct),
                 }
             }
 
@@ -479,39 +445,40 @@ impl SelectionPushdownRule {
 
             // Wrap left input with pushed-down filters
             let new_left = if left_preds.is_empty() {
-                left
+                Box::new(left.take())
             } else {
                 let combined = Self::combine_conjuncts(left_preds);
                 Box::new(LogicalPlan::Filter {
-                    input: left,
+                    input: Box::new(left.take()),
                     predicate: combined,
                 })
             };
 
             // Wrap right input with pushed-down filters
             let new_right = if right_preds.is_empty() {
-                right
+                Box::new(right.take())
             } else {
                 let combined = Self::combine_conjuncts(right_preds);
                 Box::new(LogicalPlan::Filter {
-                    input: right,
+                    input: Box::new(right.take()),
                     predicate: combined,
                 })
             };
 
+            let join_type_val = *join_type;
             let (new_join_type, new_on) = if on_preds.is_empty() {
-                (join_type, on)
+                (join_type_val, on.take())
             } else {
                 let mut all_on = Vec::new();
-                if let Some(existing) = on {
+                if let Some(existing) = on.take() {
                     all_on.push(existing);
                 }
                 all_on.extend(on_preds);
                 let combined_on = Self::combine_conjuncts(all_on);
-                let upgraded = if matches!(join_type, crate::sql::JoinType::Cross) {
+                let upgraded = if matches!(join_type_val, crate::sql::JoinType::Cross) {
                     crate::sql::JoinType::Inner
                 } else {
-                    join_type
+                    join_type_val
                 };
                 (upgraded, Some(combined_on))
             };
@@ -522,7 +489,7 @@ impl SelectionPushdownRule {
                 right: new_right,
                 join_type: new_join_type,
                 on: new_on,
-                lateral,
+                lateral: *lateral,
             };
 
             // If remaining predicates exist, wrap with Filter
@@ -781,26 +748,38 @@ impl OptimizationRule for SelectionPushdownRule {
         matches!(plan, LogicalPlan::Filter { .. })
     }
 
-    fn apply(&self, plan: LogicalPlan, _cost_estimator: &CostEstimator) -> Result<Option<LogicalPlan>> {
-        match plan {
+    fn apply(&self, mut plan: LogicalPlan, _cost_estimator: &CostEstimator) -> Result<Option<LogicalPlan>> {
+        match &mut plan {
             LogicalPlan::Filter { input, predicate } => {
                 // Try to push filter through projection
-                if matches!(&*input, LogicalPlan::Project { .. }) {
-                    return self.push_through_projection(input, predicate);
+                if matches!(**input, LogicalPlan::Project { .. }) {
+                    return self.push_through_projection(
+                        Box::new(input.take()),
+                        std::mem::replace(predicate, LogicalExpr::DefaultValue),
+                    );
                 }
 
                 // Try to merge with inner filter
-                if matches!(&*input, LogicalPlan::Filter { .. }) {
-                    return self.merge_filters(input, predicate);
+                if matches!(**input, LogicalPlan::Filter { .. }) {
+                    return self.merge_filters(
+                        Box::new(input.take()),
+                        std::mem::replace(predicate, LogicalExpr::DefaultValue),
+                    );
                 }
 
                 // Try to push filter through join
-                if matches!(&*input, LogicalPlan::Join { .. }) {
-                    return self.push_through_join(input, predicate);
+                if matches!(**input, LogicalPlan::Join { .. }) {
+                    return self.push_through_join(
+                        Box::new(input.take()),
+                        std::mem::replace(predicate, LogicalExpr::DefaultValue),
+                    );
                 }
 
                 // Try to split AND conjuncts
-                self.split_and_push_conjuncts(input, predicate)
+                self.split_and_push_conjuncts(
+                    Box::new(input.take()),
+                    std::mem::replace(predicate, LogicalExpr::DefaultValue),
+                )
             }
             _ => Ok(None),
         }
@@ -968,13 +947,14 @@ impl ProjectionPruningRule {
         }
 
         // If input is a scan, add projection to it
+        let mut input = input;
         if let LogicalPlan::Scan {
             table_name,
             alias,
             schema,
             projection,
             as_of,
-        } = *input
+        } = input.as_mut()
         {
             if projection.is_some() {
                 // Already has projection, can't optimize further
@@ -992,11 +972,11 @@ impl ProjectionPruningRule {
             if new_projection.len() < schema.columns.len() {
                 // We can prune some columns
                 let new_scan = LogicalPlan::Scan {
-                    table_name,
-                    alias,
-                    schema,
+                    table_name: std::mem::take(table_name),
+                    alias: alias.take(),
+                    schema: std::sync::Arc::clone(schema),
                     projection: Some(new_projection),
-                    as_of,
+                    as_of: as_of.take(),
                 };
 
                 return Ok(Some(LogicalPlan::Project {
@@ -1023,8 +1003,8 @@ impl OptimizationRule for ProjectionPruningRule {
         matches!(plan, LogicalPlan::Project { .. })
     }
 
-    fn apply(&self, plan: LogicalPlan, _cost_estimator: &CostEstimator) -> Result<Option<LogicalPlan>> {
-        match plan {
+    fn apply(&self, mut plan: LogicalPlan, _cost_estimator: &CostEstimator) -> Result<Option<LogicalPlan>> {
+        match &mut plan {
             LogicalPlan::Project {
                 input,
                 exprs,
@@ -1032,7 +1012,12 @@ impl OptimizationRule for ProjectionPruningRule {
                 distinct: false,
                 distinct_on: None,
                 source_alias,
-            } => self.prune_projection(input, exprs, aliases, source_alias),
+            } => self.prune_projection(
+                Box::new(input.take()),
+                std::mem::take(exprs),
+                std::mem::take(aliases),
+                source_alias.take(),
+            ),
             _ => Ok(None),
         }
     }
@@ -1074,8 +1059,8 @@ impl OptimizationRule for JoinReorderingRule {
         matches!(plan, LogicalPlan::Join { .. })
     }
 
-    fn apply(&self, plan: LogicalPlan, cost_estimator: &CostEstimator) -> Result<Option<LogicalPlan>> {
-        match plan {
+    fn apply(&self, mut plan: LogicalPlan, cost_estimator: &CostEstimator) -> Result<Option<LogicalPlan>> {
+        match &mut plan {
             LogicalPlan::Join {
                 left,
                 right,
@@ -1085,21 +1070,21 @@ impl OptimizationRule for JoinReorderingRule {
             } => {
                 // Only reorder inner joins (outer joins are order-dependent)
                 // Also don't reorder LATERAL joins (right depends on left)
-                if !matches!(join_type, crate::sql::logical_plan::JoinType::Inner) || lateral {
+                if !matches!(*join_type, crate::sql::logical_plan::JoinType::Inner) || *lateral {
                     return Ok(None);
                 }
 
-                let left_size = Self::estimate_size(&left, cost_estimator)?;
-                let right_size = Self::estimate_size(&right, cost_estimator)?;
+                let left_size = Self::estimate_size(left, cost_estimator)?;
+                let right_size = Self::estimate_size(right, cost_estimator)?;
 
                 // If right is smaller, swap
                 if right_size < left_size {
                     // Swap left and right
                     Ok(Some(LogicalPlan::Join {
-                        left: right,
-                        right: left,
-                        join_type,
-                        on,
+                        left: Box::new(right.take()),
+                        right: Box::new(left.take()),
+                        join_type: *join_type,
+                        on: on.take(),
                         lateral: false,
                     }))
                 } else {
@@ -1205,7 +1190,7 @@ impl OptimizationRule for IndexSelectionRule {
     }
 
     fn apply(&self, plan: LogicalPlan, cost_estimator: &CostEstimator) -> Result<Option<LogicalPlan>> {
-        match plan {
+        match &plan {
             LogicalPlan::Filter { input, predicate } => {
                 if let LogicalPlan::Scan {
                     table_name,
@@ -1213,10 +1198,10 @@ impl OptimizationRule for IndexSelectionRule {
                     schema,
                     projection,
                     as_of,
-                } = *input
+                } = input.as_ref()
                 {
                     // Get table statistics
-                    let stats = match cost_estimator.stats().get_table_stats(&table_name) {
+                    let stats = match cost_estimator.stats().get_table_stats(table_name) {
                         Some(s) => s,
                         None => return Ok(None), // No stats available
                     };
@@ -1225,10 +1210,10 @@ impl OptimizationRule for IndexSelectionRule {
                     let mut best_index: Option<(String, f64)> = None;
 
                     for (col_name, col_stats) in &stats.column_stats {
-                        if col_stats.has_index && Self::can_use_index(&predicate, col_name) {
+                        if col_stats.has_index && Self::can_use_index(predicate, col_name) {
                             let score = Self::score_index(
                                 col_stats.index_type.as_ref().map(|s| s.as_str()).unwrap_or(""),
-                                &predicate,
+                                predicate,
                                 col_stats,
                             );
 
@@ -1242,14 +1227,8 @@ impl OptimizationRule for IndexSelectionRule {
                         }
                     }
 
-                    // If we found a good index, annotate the plan
-                    // Note: In a real implementation, we'd add index hints to the scan
-                    // For now, we just return None as the plan structure doesn't change
-                    // The executor would use the statistics to choose index scans
-
                     if best_index.is_some() {
-                        // Index would be beneficial - in production, we'd add metadata here
-                        // For this implementation, the presence in stats is sufficient
+                        // Index would be beneficial
                     }
 
                     let _ = (alias, schema, projection, as_of);
@@ -1451,13 +1430,15 @@ impl ConstantFoldingRule {
     }
 
     /// Fold expressions in a plan, returning `(plan, changed)`.
-    fn fold_plan_tracked(&self, plan: LogicalPlan) -> Result<(LogicalPlan, bool)> {
-        match plan {
+    fn fold_plan_tracked(&self, mut plan: LogicalPlan) -> Result<(LogicalPlan, bool)> {
+        match &mut plan {
             LogicalPlan::Filter { input, predicate } => {
-                let (folded_predicate, changed) = Self::fold_expr_tracked(predicate)?;
+                let (folded_predicate, changed) = Self::fold_expr_tracked(
+                    std::mem::replace(predicate, LogicalExpr::DefaultValue),
+                )?;
                 Ok((
                     LogicalPlan::Filter {
-                        input,
+                        input: Box::new(input.take()),
                         predicate: folded_predicate,
                     },
                     changed,
@@ -1472,25 +1453,26 @@ impl ConstantFoldingRule {
                 source_alias,
             } => {
                 let mut any_changed = false;
-                let mut folded_exprs = Vec::with_capacity(exprs.len());
-                for e in exprs {
+                let exprs_taken = std::mem::take(exprs);
+                let mut folded_exprs = Vec::with_capacity(exprs_taken.len());
+                for e in exprs_taken {
                     let (folded, changed) = Self::fold_expr_tracked(e)?;
                     any_changed |= changed;
                     folded_exprs.push(folded);
                 }
                 Ok((
                     LogicalPlan::Project {
-                        input,
+                        input: Box::new(input.take()),
                         exprs: folded_exprs,
-                        aliases,
-                        distinct,
-                        distinct_on,
-                        source_alias,
+                        aliases: std::mem::take(aliases),
+                        distinct: *distinct,
+                        distinct_on: distinct_on.take(),
+                        source_alias: source_alias.take(),
                     },
                     any_changed,
                 ))
             }
-            other => Ok((other, false)),
+            _ => Ok((plan, false)),
         }
     }
 }
@@ -1746,40 +1728,37 @@ impl OptimizationRule for StorageFilterPushdownRule {
         false
     }
 
-    fn apply(&self, plan: LogicalPlan, cost_estimator: &CostEstimator) -> Result<Option<LogicalPlan>> {
-        if let LogicalPlan::Filter { input, predicate } = plan {
+    fn apply(&self, mut plan: LogicalPlan, cost_estimator: &CostEstimator) -> Result<Option<LogicalPlan>> {
+        if let LogicalPlan::Filter { input, predicate } = &mut plan {
             if let LogicalPlan::Scan {
                 table_name,
                 alias,
                 schema,
                 projection,
                 as_of,
-            } = *input
+            } = input.as_mut()
             {
                 // Check if predicate can be pushed down
-                if !Self::can_push_predicate(&predicate) {
+                if !Self::can_push_predicate(predicate) {
                     // Cannot push - leave the original plan unchanged.
                     return Ok(None);
                 }
 
                 // Estimate selectivity
-                let selectivity = self.estimate_selectivity(&predicate, cost_estimator);
+                let selectivity = self.estimate_selectivity(predicate, cost_estimator);
 
                 // Only push if selectivity is below threshold
                 if selectivity <= self.selectivity_threshold {
                     // Split into pushable and remaining predicates
-                    let (pushable, remaining) = self.split_predicates(&predicate);
+                    let (pushable, remaining) = self.split_predicates(predicate);
 
-                    // Create FilteredScan with pushable predicates
-                    // For now, we annotate the Scan with the predicate for the executor to use
-                    // The executor will pass this to the storage layer's filtered scan
                     let filtered_scan = LogicalPlan::FilteredScan {
-                        table_name,
-                        alias,
-                        schema,
-                        projection,
+                        table_name: std::mem::take(table_name),
+                        alias: alias.take(),
+                        schema: std::sync::Arc::clone(schema),
+                        projection: projection.take(),
                         predicate: Self::combine_predicates(pushable),
-                        as_of,
+                        as_of: as_of.take(),
                     };
 
                     // If there are remaining predicates, wrap in Filter
@@ -1846,16 +1825,22 @@ impl JoinPredicatePushdownRule {
 
     /// Push pushable ON conjuncts on a single `Join` node without re-descending
     /// into its children (for bottom-up callers).
-    pub(crate) fn rewrite_top_join(plan: LogicalPlan) -> Option<LogicalPlan> {
+    pub(crate) fn rewrite_top_join(mut plan: LogicalPlan) -> Option<LogicalPlan> {
         if let LogicalPlan::Join {
             left,
             right,
             join_type,
             on,
             lateral,
-        } = plan
+        } = &mut plan
         {
-            let (rewritten, changed) = Self::rewrite_single_join(left, right, join_type, on, lateral);
+            let (rewritten, changed) = Self::rewrite_single_join(
+                Box::new(left.take()),
+                Box::new(right.take()),
+                *join_type,
+                on.take(),
+                *lateral,
+            );
             if changed {
                 Some(rewritten)
             } else {
@@ -2078,7 +2063,7 @@ impl JoinPredicatePushdownRule {
 
         while let Some(task) = stack.pop() {
             match task {
-                JppTask::Visit(node) => match node {
+                JppTask::Visit(mut node) => match &mut node {
                     LogicalPlan::Join {
                         left,
                         right,
@@ -2087,16 +2072,18 @@ impl JoinPredicatePushdownRule {
                         lateral,
                     } => {
                         stack.push(JppTask::Rebuild(JppShell::Join {
-                            join_type,
-                            on,
-                            lateral,
+                            join_type: *join_type,
+                            on: on.take(),
+                            lateral: *lateral,
                         }));
-                        stack.push(JppTask::Visit(*right));
-                        stack.push(JppTask::Visit(*left));
+                        stack.push(JppTask::Visit(right.take()));
+                        stack.push(JppTask::Visit(left.take()));
                     }
                     LogicalPlan::Filter { input, predicate } => {
-                        stack.push(JppTask::Rebuild(JppShell::Filter { predicate }));
-                        stack.push(JppTask::Visit(*input));
+                        stack.push(JppTask::Rebuild(JppShell::Filter {
+                            predicate: std::mem::replace(predicate, LogicalExpr::DefaultValue),
+                        }));
+                        stack.push(JppTask::Visit(input.take()));
                     }
                     LogicalPlan::Project {
                         input,
@@ -2107,17 +2094,20 @@ impl JoinPredicatePushdownRule {
                         source_alias,
                     } => {
                         stack.push(JppTask::Rebuild(JppShell::Project {
-                            exprs,
-                            aliases,
-                            distinct,
-                            distinct_on,
-                            source_alias,
+                            exprs: std::mem::take(exprs),
+                            aliases: std::mem::take(aliases),
+                            distinct: *distinct,
+                            distinct_on: distinct_on.take(),
+                            source_alias: source_alias.take(),
                         }));
-                        stack.push(JppTask::Visit(*input));
+                        stack.push(JppTask::Visit(input.take()));
                     }
                     LogicalPlan::Sort { input, exprs, asc } => {
-                        stack.push(JppTask::Rebuild(JppShell::Sort { exprs, asc }));
-                        stack.push(JppTask::Visit(*input));
+                        stack.push(JppTask::Rebuild(JppShell::Sort {
+                            exprs: std::mem::take(exprs),
+                            asc: std::mem::take(asc),
+                        }));
+                        stack.push(JppTask::Visit(input.take()));
                     }
                     LogicalPlan::Limit {
                         input,
@@ -2127,12 +2117,12 @@ impl JoinPredicatePushdownRule {
                         offset_param,
                     } => {
                         stack.push(JppTask::Rebuild(JppShell::Limit {
-                            limit,
-                            offset,
-                            limit_param,
-                            offset_param,
+                            limit: *limit,
+                            offset: *offset,
+                            limit_param: *limit_param,
+                            offset_param: *offset_param,
                         }));
-                        stack.push(JppTask::Visit(*input));
+                        stack.push(JppTask::Visit(input.take()));
                     }
                     LogicalPlan::LockRows {
                         input,
@@ -2141,11 +2131,11 @@ impl JoinPredicatePushdownRule {
                         wait_policy,
                     } => {
                         stack.push(JppTask::Rebuild(JppShell::LockRows {
-                            tables,
-                            mode,
-                            wait_policy,
+                            tables: std::mem::take(tables),
+                            mode: *mode,
+                            wait_policy: *wait_policy,
                         }));
-                        stack.push(JppTask::Visit(*input));
+                        stack.push(JppTask::Visit(input.take()));
                     }
                     LogicalPlan::Aggregate {
                         input,
@@ -2154,36 +2144,44 @@ impl JoinPredicatePushdownRule {
                         having,
                     } => {
                         stack.push(JppTask::Rebuild(JppShell::Aggregate {
-                            group_by,
-                            aggr_exprs,
-                            having,
+                            group_by: std::mem::take(group_by),
+                            aggr_exprs: std::mem::take(aggr_exprs),
+                            having: having.take(),
                         }));
-                        stack.push(JppTask::Visit(*input));
+                        stack.push(JppTask::Visit(input.take()));
                     }
                     LogicalPlan::Union { left, right, all } => {
-                        stack.push(JppTask::Rebuild(JppShell::Union { all }));
-                        stack.push(JppTask::Visit(*right));
-                        stack.push(JppTask::Visit(*left));
+                        stack.push(JppTask::Rebuild(JppShell::Union { all: *all }));
+                        stack.push(JppTask::Visit(right.take()));
+                        stack.push(JppTask::Visit(left.take()));
                     }
                     LogicalPlan::Intersect { left, right, all } => {
-                        stack.push(JppTask::Rebuild(JppShell::Intersect { all }));
-                        stack.push(JppTask::Visit(*right));
-                        stack.push(JppTask::Visit(*left));
+                        stack.push(JppTask::Rebuild(JppShell::Intersect { all: *all }));
+                        stack.push(JppTask::Visit(right.take()));
+                        stack.push(JppTask::Visit(left.take()));
                     }
                     LogicalPlan::Except { left, right, all } => {
-                        stack.push(JppTask::Rebuild(JppShell::Except { all }));
-                        stack.push(JppTask::Visit(*right));
-                        stack.push(JppTask::Visit(*left));
+                        stack.push(JppTask::Rebuild(JppShell::Except { all: *all }));
+                        stack.push(JppTask::Visit(right.take()));
+                        stack.push(JppTask::Visit(left.take()));
                     }
-                    LogicalPlan::With { ctes, query, recursive } => {
-                        let mut cte_meta = Vec::with_capacity(ctes.len());
-                        let mut cte_plans = Vec::with_capacity(ctes.len());
-                        for (name, p, aliases) in ctes {
+                    LogicalPlan::With {
+                        ctes,
+                        query,
+                        recursive,
+                    } => {
+                        let ctes_taken = std::mem::take(ctes);
+                        let mut cte_meta = Vec::with_capacity(ctes_taken.len());
+                        let mut cte_plans = Vec::with_capacity(ctes_taken.len());
+                        for (name, mut p, aliases) in ctes_taken {
                             cte_meta.push((name, aliases));
-                            cte_plans.push(*p);
+                            cte_plans.push(p.take());
                         }
-                        stack.push(JppTask::Rebuild(JppShell::With { cte_meta, recursive }));
-                        stack.push(JppTask::Visit(*query));
+                        stack.push(JppTask::Rebuild(JppShell::With {
+                            cte_meta,
+                            recursive: *recursive,
+                        }));
+                        stack.push(JppTask::Visit(query.take()));
                         for p in cte_plans.into_iter().rev() {
                             stack.push(JppTask::Visit(p));
                         }
@@ -2196,14 +2194,14 @@ impl JoinPredicatePushdownRule {
                         on_conflict,
                     } => {
                         stack.push(JppTask::Rebuild(JppShell::InsertSelect {
-                            table_name,
-                            columns,
-                            returning,
-                            on_conflict,
+                            table_name: std::mem::take(table_name),
+                            columns: columns.take(),
+                            returning: returning.take(),
+                            on_conflict: on_conflict.take(),
                         }));
-                        stack.push(JppTask::Visit(*source));
+                        stack.push(JppTask::Visit(source.take()));
                     }
-                    other => out.push(other),
+                    _ => out.push(node),
                 },
                 JppTask::Rebuild(shell) => match shell {
                     JppShell::Join {
@@ -2770,8 +2768,8 @@ mod tests {
         // Should swap to put small table first
         assert!(result.is_some());
 
-        if let Some(LogicalPlan::Join { left, .. }) = result {
-            if let LogicalPlan::Scan { table_name, .. } = &*left {
+        if let Some(LogicalPlan::Join { left, .. }) = &result {
+            if let LogicalPlan::Scan { table_name, .. } = &**left {
                 assert_eq!(table_name, "small");
             }
         }
@@ -2847,9 +2845,9 @@ mod tests {
             JoinType::Inner,
         );
         let result = rule.apply(plan, &estimator).unwrap().expect("should rewrite");
-        if let LogicalPlan::Join { left, right, on, .. } = result {
-            assert!(matches!(*left, LogicalPlan::Scan { .. }), "left untouched");
-            assert!(matches!(*right, LogicalPlan::Filter { .. }), "right wrapped in Filter");
+        if let LogicalPlan::Join { left, right, on, .. } = &result {
+            assert!(matches!(&**left, LogicalPlan::Scan { .. }), "left untouched");
+            assert!(matches!(&**right, LogicalPlan::Filter { .. }), "right wrapped in Filter");
             assert!(on.is_none(), "ON cleared after pushdown");
         } else {
             panic!("expected Join at top level");
@@ -2868,9 +2866,9 @@ mod tests {
             JoinType::Inner,
         );
         let result = rule.apply(plan, &estimator).unwrap().expect("should rewrite");
-        if let LogicalPlan::Join { left, right, on, .. } = result {
-            assert!(matches!(*left, LogicalPlan::Filter { .. }));
-            assert!(matches!(*right, LogicalPlan::Scan { .. }));
+        if let LogicalPlan::Join { left, right, on, .. } = &result {
+            assert!(matches!(&**left, LogicalPlan::Filter { .. }));
+            assert!(matches!(&**right, LogicalPlan::Scan { .. }));
             assert!(on.is_none());
         } else {
             panic!("expected Join");
@@ -2948,11 +2946,11 @@ mod tests {
             .apply(plan, &estimator)
             .unwrap()
             .expect("the literal term is pushable");
-        if let LogicalPlan::Join { right, on, .. } = result {
-            assert!(matches!(*right, LogicalPlan::Filter { .. }), "the literal term moved");
-            let kept = on.expect("the join must KEEP the half-qualified equality");
+        if let LogicalPlan::Join { right, on, .. } = &result {
+            assert!(matches!(&**right, LogicalPlan::Filter { .. }), "the literal term moved");
+            let kept = on.as_ref().expect("the join must KEEP the half-qualified equality");
             assert!(
-                SelectionPushdownRule::has_unqualified_column_ref(&kept),
+                SelectionPushdownRule::has_unqualified_column_ref(kept),
                 "the kept conjunct is the half-qualified one: {kept:?}"
             );
         } else {
@@ -2972,9 +2970,9 @@ mod tests {
         );
         let plan = make_join(make_scan("l"), make_scan("r"), Some(on), JoinType::Inner);
         let result = rule.apply(plan, &estimator).unwrap().expect("should rewrite");
-        if let LogicalPlan::Join { left, right, on, .. } = result {
-            assert!(matches!(*left, LogicalPlan::Scan { .. }), "left untouched");
-            assert!(matches!(*right, LogicalPlan::Filter { .. }), "right gets Filter");
+        if let LogicalPlan::Join { left, right, on, .. } = &result {
+            assert!(matches!(&**left, LogicalPlan::Scan { .. }), "left untouched");
+            assert!(matches!(&**right, LogicalPlan::Filter { .. }), "right gets Filter");
             assert!(on.is_some(), "equi-join key stays on the join");
         } else {
             panic!("expected Join");
@@ -3001,8 +2999,8 @@ mod tests {
         let on = binary(col("r", "id"), BinaryOperator::Gt, lit_int(10));
         let plan = make_join(make_scan("l"), make_scan("r"), Some(on), JoinType::Left);
         let result = rule.apply(plan, &estimator).unwrap().expect("should rewrite");
-        if let LogicalPlan::Join { right, .. } = result {
-            assert!(matches!(*right, LogicalPlan::Filter { .. }));
+        if let LogicalPlan::Join { right, .. } = &result {
+            assert!(matches!(&**right, LogicalPlan::Filter { .. }));
         } else {
             panic!("expected Join");
         }
@@ -3084,9 +3082,9 @@ mod tests {
         };
 
         let result = rule.apply(project, &estimator).unwrap().expect("should rewrite");
-        if let LogicalPlan::Project { input, .. } = result {
-            if let LogicalPlan::Join { right, on, .. } = *input {
-                assert!(matches!(*right, LogicalPlan::Filter { .. }));
+        if let LogicalPlan::Project { input, .. } = &result {
+            if let LogicalPlan::Join { right, on, .. } = input.as_ref() {
+                assert!(matches!(&**right, LogicalPlan::Filter { .. }));
                 assert!(on.is_none());
             } else {
                 panic!("expected Join under Project");
@@ -3199,22 +3197,22 @@ mod tests {
             join_type: outer_type,
             on: outer_on,
             ..
-        } = optimized
+        } = &optimized
         else {
             return Err(crate::Error::query_execution("expected outer Join"));
         };
-        assert_eq!(outer_type, JoinType::Inner);
+        assert_eq!(*outer_type, JoinType::Inner);
         assert!(outer_on.is_some());
 
         let LogicalPlan::Join {
             join_type: inner_type,
             on: inner_on,
             ..
-        } = *left
+        } = left.as_ref()
         else {
             return Err(crate::Error::query_execution("expected inner Join under outer Join"));
         };
-        assert_eq!(inner_type, JoinType::Inner);
+        assert_eq!(*inner_type, JoinType::Inner);
         assert!(inner_on.is_some());
         Ok(())
     }

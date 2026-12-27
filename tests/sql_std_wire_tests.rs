@@ -566,3 +566,70 @@ async fn raise_reaches_the_client_with_its_sqlstate_and_a_notice_is_delivered() 
     assert_eq!(fields[&'C'], "AB123");
     assert_eq!(fields[&'D'], "about pat");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pg_wire_extended_deep_set_ops_and_54001_recovery() {
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+    let (addr, _server) = serve(Arc::clone(&db)).await;
+    let mut c = Raw::connect(addr).await;
+
+    // 1. 3000-way EXCEPT (literal) via Extended Query
+    let sql_3000_except = (0..3000_i32)
+        .map(|i| format!("SELECT {i} AS v"))
+        .collect::<Vec<_>>()
+        .join(" EXCEPT ");
+    let frames = c.extended(&sql_3000_except, &[]).await;
+    assert_eq!(code(&frames), "-", "{:?}", error(&frames));
+    assert_eq!(first_column(&frames), ["0"]);
+
+    // 2. 3000-way EXCEPT with $1 parameter
+    let mut parts = Vec::with_capacity(3000);
+    parts.push("SELECT $1::int AS v".to_string());
+    for i in 1..3000_i32 {
+        parts.push(format!("SELECT {i} AS v"));
+    }
+    let sql_3000_param = parts.join(" EXCEPT ");
+    let frames0 = c.extended(&sql_3000_param, &["0"]).await;
+    assert_eq!(code(&frames0), "-", "{:?}", error(&frames0));
+    assert_eq!(first_column(&frames0), ["0"]);
+    let frames1 = c.extended(&sql_3000_param, &["1"]).await;
+    assert_eq!(code(&frames1), "-", "{:?}", error(&frames1));
+    assert!(data(&frames1).is_empty());
+
+    // 3. 4098-way UNION ALL via Extended Query
+    let sql_4098_union = (0..4098_i32)
+        .map(|i| format!("SELECT {i} AS v"))
+        .collect::<Vec<_>>()
+        .join(" UNION ALL ");
+    let frames_u = c.extended(&sql_4098_union, &[]).await;
+    assert_eq!(code(&frames_u), "-", "{:?}", error(&frames_u));
+    assert_eq!(data(&frames_u).len(), 4098);
+
+    // 4. EXPLAIN & FROM-subquery over 3000-way EXCEPT
+    let frames_exp = c.extended(&format!("EXPLAIN {sql_3000_except}"), &[]).await;
+    assert_eq!(code(&frames_exp), "-", "{:?}", error(&frames_exp));
+    assert!(!data(&frames_exp).is_empty());
+    let frames_sub = c.extended(&format!("SELECT * FROM ({sql_3000_except}) AS sub"), &[]).await;
+    assert_eq!(code(&frames_sub), "-", "{:?}", error(&frames_sub));
+    assert_eq!(first_column(&frames_sub), ["0"]);
+
+    // 5. Non-public search_path
+    assert_eq!(code(&c.extended("CREATE SCHEMA custom_ns", &[]).await), "-");
+    assert_eq!(code(&c.extended("SET search_path = custom_ns", &[]).await), "-");
+    let frames_ns = c.extended(&sql_3000_except, &[]).await;
+    assert_eq!(code(&frames_ns), "-", "{:?}", error(&frames_ns));
+    assert_eq!(first_column(&frames_ns), ["0"]);
+
+    // 6. 4098-way EXCEPT returns clean SQLSTATE 54001 and session recovers
+    let sql_4098_except = (0..4098_i32)
+        .map(|i| format!("SELECT {i} AS v"))
+        .collect::<Vec<_>>()
+        .join(" EXCEPT ");
+    let frames_err = c.extended(&sql_4098_except, &[]).await;
+    assert_eq!(code(&frames_err), "54001", "{:?}", error(&frames_err));
+    assert_eq!(status(&frames_err), 'I');
+
+    let frames_ok = c.extended("SELECT 42 AS v", &[]).await;
+    assert_eq!(code(&frames_ok), "-", "{:?}", error(&frames_ok));
+    assert_eq!(first_column(&frames_ok), ["42"]);
+}

@@ -9,6 +9,7 @@
 pub mod acl_views;
 pub(crate) mod ai_fold;
 pub(crate) mod alter_column_plan; // ALTER TABLE … ALTER COLUMN forms and the 0A000 of forms with no plan
+pub mod ast_safety;
 pub mod branch_diff_functions; // hdb_branch_diff / _summary and MERGE BRANCH strategies
 pub mod classifier; // Single-pass zero-alloc SQL head keyword classifier
 pub mod collation; // Pure-Rust PG 18 / icu4x multi-level collations

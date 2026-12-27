@@ -32,8 +32,8 @@ use std::sync::Arc;
 
 use lru::LruCache;
 use parking_lot::Mutex;
-use sqlparser::ast::Statement;
 
+use crate::sql::ast_safety::SafeStatement;
 use crate::sql::Parser;
 use crate::{Error, Result};
 
@@ -45,7 +45,7 @@ pub struct CompiledPlan {
     /// Original SQL text -- kept for diagnostics / EXPLAIN output.
     pub sql: String,
     /// Parsed AST, ready for the planner / executor.
-    pub statement: Arc<Statement>,
+    pub statement: Arc<SafeStatement>,
     /// Number of times this plan has been executed.
     pub execution_count: u64,
 }
@@ -88,7 +88,7 @@ impl CompiledPlanCache {
         let plan = CompiledPlan {
             name: name.clone(),
             sql,
-            statement: Arc::new(statement),
+            statement: Arc::new(SafeStatement::new(statement)),
             execution_count: 0,
         };
         self.inner.lock().put(name, plan.clone());

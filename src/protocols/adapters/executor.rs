@@ -166,8 +166,12 @@ impl QueryExecutorAdapter for LiteQueryExecutorAdapter {
         // Create planner and convert to logical plan
         let catalog = self.storage.catalog();
         let planner = Planner::with_catalog(&catalog);
-        let first_stmt = statements.first().ok_or_else(|| Error::sql_parse("Empty query"))?;
-        let plan = planner.statement_to_plan(first_stmt.clone())?;
+        let mut stmt_iter = statements.into_iter();
+        let first_stmt = stmt_iter.next().ok_or_else(|| Error::sql_parse("Empty query"))?;
+        for extra in stmt_iter {
+            crate::sql::ast_safety::drop_statement_iterative(extra);
+        }
+        let plan = planner.statement_to_plan(first_stmt)?;
 
         // Check if this is a DDL/DML statement that needs special handling
         let rows = match &plan {
@@ -288,8 +292,12 @@ impl QueryExecutorAdapter for LiteQueryExecutorAdapter {
         // Create planner and convert to logical plan
         let catalog = self.storage.catalog();
         let planner = Planner::with_catalog(&catalog);
-        let first_stmt = statements.first().ok_or_else(|| Error::sql_parse("Empty query"))?;
-        let plan = planner.statement_to_plan(first_stmt.clone())?;
+        let mut stmt_iter = statements.into_iter();
+        let first_stmt = stmt_iter.next().ok_or_else(|| Error::sql_parse("Empty query"))?;
+        for extra in stmt_iter {
+            crate::sql::ast_safety::drop_statement_iterative(extra);
+        }
+        let plan = planner.statement_to_plan(first_stmt)?;
 
         // Count parameters (simple implementation - could be enhanced)
         let param_count = sql.matches('$').count();

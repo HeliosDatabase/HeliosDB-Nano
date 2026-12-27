@@ -336,9 +336,9 @@ fn rewrite_expr(expr: LogicalExpr, stack: &[Ctx]) -> Result<LogicalExpr> {
 /// still visible), then the input is rewritten with that context pushed —
 /// a stamped projection is rebuilt without its stamp. Every other node
 /// (DDL, DML, …) cannot appear in a view query and is returned unchanged.
-fn destamp_plan(plan: LogicalPlan, stack: &[Ctx]) -> Result<LogicalPlan> {
+fn destamp_plan(mut plan: LogicalPlan, stack: &[Ctx]) -> Result<LogicalPlan> {
     let leaf_ctx = matches!(plan, LogicalPlan::FilteredScan { .. }).then(|| Ctx::for_input(&plan));
-    match plan {
+    match &mut plan {
         LogicalPlan::FilteredScan {
             table_name,
             alias,
@@ -356,19 +356,22 @@ fn destamp_plan(plan: LogicalPlan, stack: &[Ctx]) -> Result<LogicalPlan> {
                 }),
             );
             Ok(LogicalPlan::FilteredScan {
-                table_name,
-                alias,
-                schema,
-                projection,
-                predicate: rewrite_opt(predicate, &stack)?,
-                as_of,
+                table_name: std::mem::take(table_name),
+                alias: alias.take(),
+                schema: Arc::clone(schema),
+                projection: projection.take(),
+                predicate: rewrite_opt(predicate.take(), &stack)?,
+                as_of: as_of.take(),
             })
         }
         LogicalPlan::Filter { input, predicate } => {
-            let stack = with_ctx(stack, Ctx::for_input(&input));
+            let stack = with_ctx(stack, Ctx::for_input(input));
             Ok(LogicalPlan::Filter {
-                predicate: rewrite_expr(predicate, &stack)?,
-                input: Box::new(destamp_plan(*input, &stack)?),
+                predicate: rewrite_expr(
+                    std::mem::replace(predicate, LogicalExpr::DefaultValue),
+                    &stack,
+                )?,
+                input: Box::new(destamp_plan(input.take(), &stack)?),
             })
         }
         LogicalPlan::Project {
@@ -377,15 +380,15 @@ fn destamp_plan(plan: LogicalPlan, stack: &[Ctx]) -> Result<LogicalPlan> {
             aliases,
             distinct,
             distinct_on,
-            source_alias: _,
+            ..
         } => {
-            let stack = with_ctx(stack, Ctx::for_input(&input));
+            let stack = with_ctx(stack, Ctx::for_input(input));
             Ok(LogicalPlan::Project {
-                exprs: rewrite_vec(exprs, &stack)?,
-                aliases,
-                distinct,
-                distinct_on: rewrite_opt_vec(distinct_on, &stack)?,
-                input: Box::new(destamp_plan(*input, &stack)?),
+                exprs: rewrite_vec(std::mem::take(exprs), &stack)?,
+                aliases: std::mem::take(aliases),
+                distinct: *distinct,
+                distinct_on: rewrite_opt_vec(distinct_on.take(), &stack)?,
+                input: Box::new(destamp_plan(input.take(), &stack)?),
                 source_alias: None,
             })
         }
@@ -395,20 +398,20 @@ fn destamp_plan(plan: LogicalPlan, stack: &[Ctx]) -> Result<LogicalPlan> {
             aggr_exprs,
             having,
         } => {
-            let stack = with_ctx(stack, Ctx::for_input(&input));
+            let stack = with_ctx(stack, Ctx::for_input(input));
             Ok(LogicalPlan::Aggregate {
-                group_by: rewrite_vec(group_by, &stack)?,
-                aggr_exprs: rewrite_vec(aggr_exprs, &stack)?,
-                having: rewrite_opt(having, &stack)?,
-                input: Box::new(destamp_plan(*input, &stack)?),
+                group_by: rewrite_vec(std::mem::take(group_by), &stack)?,
+                aggr_exprs: rewrite_vec(std::mem::take(aggr_exprs), &stack)?,
+                having: rewrite_opt(having.take(), &stack)?,
+                input: Box::new(destamp_plan(input.take(), &stack)?),
             })
         }
         LogicalPlan::Sort { input, exprs, asc } => {
-            let stack = with_ctx(stack, Ctx::for_input(&input));
+            let stack = with_ctx(stack, Ctx::for_input(input));
             Ok(LogicalPlan::Sort {
-                exprs: rewrite_vec(exprs, &stack)?,
-                asc,
-                input: Box::new(destamp_plan(*input, &stack)?),
+                exprs: rewrite_vec(std::mem::take(exprs), &stack)?,
+                asc: std::mem::take(asc),
+                input: Box::new(destamp_plan(input.take(), &stack)?),
             })
         }
         LogicalPlan::Limit {
@@ -418,11 +421,11 @@ fn destamp_plan(plan: LogicalPlan, stack: &[Ctx]) -> Result<LogicalPlan> {
             limit_param,
             offset_param,
         } => Ok(LogicalPlan::Limit {
-            input: Box::new(destamp_plan(*input, stack)?),
-            limit,
-            offset,
-            limit_param,
-            offset_param,
+            input: Box::new(destamp_plan(input.take(), stack)?),
+            limit: *limit,
+            offset: *offset,
+            limit_param: *limit_param,
+            offset_param: *offset_param,
         }),
         LogicalPlan::LockRows {
             input,
@@ -430,10 +433,10 @@ fn destamp_plan(plan: LogicalPlan, stack: &[Ctx]) -> Result<LogicalPlan> {
             mode,
             wait_policy,
         } => Ok(LogicalPlan::LockRows {
-            input: Box::new(destamp_plan(*input, stack)?),
-            tables,
-            mode,
-            wait_policy,
+            input: Box::new(destamp_plan(input.take(), stack)?),
+            tables: std::mem::take(tables),
+            mode: *mode,
+            wait_policy: *wait_policy,
         }),
         LogicalPlan::Join {
             left,
@@ -442,13 +445,13 @@ fn destamp_plan(plan: LogicalPlan, stack: &[Ctx]) -> Result<LogicalPlan> {
             on,
             lateral,
         } => {
-            let stack = with_ctx(stack, Ctx::for_join(&left, &right));
+            let stack = with_ctx(stack, Ctx::for_join(left, right));
             Ok(LogicalPlan::Join {
-                on: rewrite_opt(on, &stack)?,
-                left: Box::new(destamp_plan(*left, &stack)?),
-                right: Box::new(destamp_plan(*right, &stack)?),
-                join_type,
-                lateral,
+                on: rewrite_opt(on.take(), &stack)?,
+                left: Box::new(destamp_plan(left.take(), &stack)?),
+                right: Box::new(destamp_plan(right.take(), &stack)?),
+                join_type: *join_type,
+                lateral: *lateral,
             })
         }
         LogicalPlan::Union { .. } | LogicalPlan::Intersect { .. } | LogicalPlan::Except { .. } => {
@@ -458,27 +461,27 @@ fn destamp_plan(plan: LogicalPlan, stack: &[Ctx]) -> Result<LogicalPlan> {
                 BuildIntersect(bool),
                 BuildExcept(bool),
             }
-            let mut work = vec![DestampTask::Visit(plan)];
+            let mut work = vec![DestampTask::Visit(plan.take())];
             let mut out: Vec<LogicalPlan> = Vec::new();
             while let Some(task) = work.pop() {
                 match task {
-                    DestampTask::Visit(node) => match node {
+                    DestampTask::Visit(mut node) => match &mut node {
                         LogicalPlan::Union { left, right, all } => {
-                            work.push(DestampTask::BuildUnion(all));
-                            work.push(DestampTask::Visit(*right));
-                            work.push(DestampTask::Visit(*left));
+                            work.push(DestampTask::BuildUnion(*all));
+                            work.push(DestampTask::Visit(right.take()));
+                            work.push(DestampTask::Visit(left.take()));
                         }
                         LogicalPlan::Intersect { left, right, all } => {
-                            work.push(DestampTask::BuildIntersect(all));
-                            work.push(DestampTask::Visit(*right));
-                            work.push(DestampTask::Visit(*left));
+                            work.push(DestampTask::BuildIntersect(*all));
+                            work.push(DestampTask::Visit(right.take()));
+                            work.push(DestampTask::Visit(left.take()));
                         }
                         LogicalPlan::Except { left, right, all } => {
-                            work.push(DestampTask::BuildExcept(all));
-                            work.push(DestampTask::Visit(*right));
-                            work.push(DestampTask::Visit(*left));
+                            work.push(DestampTask::BuildExcept(*all));
+                            work.push(DestampTask::Visit(right.take()));
+                            work.push(DestampTask::Visit(left.take()));
                         }
-                        other => out.push(destamp_plan(other, stack)?),
+                        _ => out.push(destamp_plan(node, stack)?),
                     },
                     DestampTask::BuildUnion(all) => {
                         let right = Box::new(out.pop().unwrap_or(LogicalPlan::DualScan));
@@ -505,20 +508,26 @@ fn destamp_plan(plan: LogicalPlan, stack: &[Ctx]) -> Result<LogicalPlan> {
             alias,
             column_alias,
         } => Ok(LogicalPlan::TableFunction {
-            function_name,
-            args: rewrite_vec(args, stack)?,
-            alias,
-            column_alias,
+            function_name: std::mem::take(function_name),
+            args: rewrite_vec(std::mem::take(args), stack)?,
+            alias: alias.take(),
+            column_alias: column_alias.take(),
         }),
-        LogicalPlan::With { ctes, query, recursive } => Ok(LogicalPlan::With {
-            ctes: ctes
-                .into_iter()
-                .map(|(name, cte_plan, columns)| Ok((name, Box::new(destamp_plan(*cte_plan, stack)?), columns)))
-                .collect::<Result<Vec<_>>>()?,
-            query: Box::new(destamp_plan(*query, stack)?),
+        LogicalPlan::With {
+            ctes,
+            query,
             recursive,
+        } => Ok(LogicalPlan::With {
+            ctes: std::mem::take(ctes)
+                .into_iter()
+                .map(|(name, mut cte_plan, columns)| {
+                    Ok((name, Box::new(destamp_plan(cte_plan.take(), stack)?), columns))
+                })
+                .collect::<Result<Vec<_>>>()?,
+            query: Box::new(destamp_plan(query.take(), stack)?),
+            recursive: *recursive,
         }),
-        other => Ok(other),
+        _ => Ok(plan),
     }
 }
 

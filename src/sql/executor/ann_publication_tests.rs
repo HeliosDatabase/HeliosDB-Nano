@@ -295,16 +295,16 @@ fn pinned_ann_plans_refuse_completed_drop_and_storage_changes_on_both_scan_shape
                     schema,
                     projection,
                     as_of,
-                } = plan.clone()
+                } = plan
                 else {
                     unreachable!()
                 };
                 *plan = LogicalPlan::FilteredScan {
-                    table_name,
-                    alias,
-                    schema,
-                    projection,
-                    as_of,
+                    table_name: std::mem::take(table_name),
+                    alias: alias.take(),
+                    schema: Arc::clone(schema),
+                    projection: projection.take(),
+                    as_of: as_of.take(),
                     predicate: Some(LogicalExpr::BinaryExpr {
                         left: Box::new(LogicalExpr::Column {
                             table: Some("a".into()),

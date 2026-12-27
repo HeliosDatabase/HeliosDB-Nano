@@ -103,6 +103,21 @@ pub struct PlanNode {
     pub children: Vec<PlanNode>,
 }
 
+impl Drop for PlanNode {
+    fn drop(&mut self) {
+        if self.children.is_empty() {
+            return;
+        }
+        let mut stack: Vec<PlanNode> = Vec::new();
+        stack.extend(self.children.drain(..));
+        while let Some(mut node) = stack.pop() {
+            if !node.children.is_empty() {
+                stack.extend(node.children.drain(..));
+            }
+        }
+    }
+}
+
 /// Configuration snapshot
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfigSnapshot {
@@ -1201,7 +1216,7 @@ impl ExplainPlanner {
         result.push_str("───────────────────────────────────────────────────────────────\n");
         result.push_str("  QUERY EXECUTION PLAN\n");
         result.push_str("───────────────────────────────────────────────────────────────\n\n");
-        result.push_str(&self.format_plan_node(&output.plan, 0));
+        result.push_str(&Self::format_plan_node(&output.plan, 0));
 
         // Why-Not Analysis
         if let Some(why_not) = &output.why_not {
@@ -1263,26 +1278,24 @@ impl ExplainPlanner {
         result
     }
 
-    #[allow(clippy::self_only_used_in_recursion)]
-    fn format_plan_node(&self, node: &PlanNode, depth: usize) -> String {
-        let indent = "  ".repeat(depth);
+    fn format_plan_node(root: &PlanNode, initial_depth: usize) -> String {
         let mut result = String::new();
-
-        result.push_str(&format!(
-            "{}→ {} [cost={:.2}, rows={}]\n",
-            indent, node.operation, node.cost, node.rows
-        ));
-
-        if !node.details.is_empty() {
-            for (key, value) in &node.details {
-                result.push_str(&format!("{}  {}: {}\n", indent, key, value));
+        let mut stack = vec![(root, initial_depth)];
+        while let Some((node, depth)) = stack.pop() {
+            let indent = "  ".repeat(depth);
+            result.push_str(&format!(
+                "{}→ {} [cost={:.2}, rows={}]\n",
+                indent, node.operation, node.cost, node.rows
+            ));
+            if !node.details.is_empty() {
+                for (key, value) in &node.details {
+                    result.push_str(&format!("{}  {}: {}\n", indent, key, value));
+                }
+            }
+            for child in node.children.iter().rev() {
+                stack.push((child, depth + 1));
             }
         }
-
-        for child in &node.children {
-            result.push_str(&self.format_plan_node(child, depth + 1));
-        }
-
         result
     }
 

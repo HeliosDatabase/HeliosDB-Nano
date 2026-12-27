@@ -165,12 +165,12 @@ impl Planner {
     }
 
     /// Recursively convert logical plan nodes to physical plan nodes
-    fn plan_recursive(&self, logical: LogicalPlan) -> Result<PhysicalPlan> {
-        let physical = match logical {
+    fn plan_recursive(&self, mut logical: LogicalPlan) -> Result<PhysicalPlan> {
+        let physical = match &mut logical {
             // Table scan - direct conversion
             LogicalPlan::Scan {
                 table_name,
-                alias,
+                alias: _,
                 schema,
                 projection,
                 as_of,
@@ -179,10 +179,10 @@ impl Planner {
                     debug!("Planning: TableScan({})", table_name);
                 }
                 PhysicalPlan::TableScan {
-                    table_name,
-                    schema,
-                    projection,
-                    as_of,
+                    table_name: std::mem::take(table_name),
+                    schema: Arc::clone(schema),
+                    projection: projection.take(),
+                    as_of: as_of.take(),
                 }
             }
 
@@ -199,13 +199,13 @@ impl Planner {
                     debug!("Planning: FilteredScan({})", table_name);
                 }
                 let scan = PhysicalPlan::TableScan {
-                    table_name,
-                    schema,
-                    projection,
-                    as_of,
+                    table_name: std::mem::take(table_name),
+                    schema: Arc::clone(schema),
+                    projection: projection.take(),
+                    as_of: as_of.take(),
                 };
                 // If there's a predicate, wrap in a filter
-                if let Some(pred) = predicate {
+                if let Some(pred) = predicate.take() {
                     PhysicalPlan::Filter {
                         input: Box::new(scan),
                         predicate: pred,
@@ -220,10 +220,10 @@ impl Planner {
                 if self.verbose {
                     debug!("Planning: Filter");
                 }
-                let physical_input = self.plan_recursive(*input)?;
+                let physical_input = self.plan_recursive(input.take())?;
                 PhysicalPlan::Filter {
                     input: Box::new(physical_input),
-                    predicate,
+                    predicate: std::mem::replace(predicate, LogicalExpr::DefaultValue),
                 }
             }
 
@@ -239,11 +239,11 @@ impl Planner {
                 if self.verbose {
                     debug!("Planning: Projection ({} columns)", exprs.len());
                 }
-                let physical_input = self.plan_recursive(*input)?;
+                let physical_input = self.plan_recursive(input.take())?;
                 PhysicalPlan::Projection {
                     input: Box::new(physical_input),
-                    exprs,
-                    aliases,
+                    exprs: std::mem::take(exprs),
+                    aliases: std::mem::take(aliases),
                 }
             }
 
@@ -256,10 +256,10 @@ impl Planner {
                 ..
             } => {
                 // Choose join algorithm based on cost estimation (before consuming left/right)
-                let use_hash_join = self.should_use_hash_join(&left, &right, &on)?;
+                let use_hash_join = self.should_use_hash_join(left, right, on)?;
 
-                let physical_left = self.plan_recursive(*left)?;
-                let physical_right = self.plan_recursive(*right)?;
+                let physical_left = self.plan_recursive(left.take())?;
+                let physical_right = self.plan_recursive(right.take())?;
 
                 if use_hash_join {
                     if self.verbose {
@@ -268,8 +268,8 @@ impl Planner {
                     PhysicalPlan::HashJoin {
                         left: Box::new(physical_left),
                         right: Box::new(physical_right),
-                        join_type,
-                        on,
+                        join_type: *join_type,
+                        on: on.take(),
                     }
                 } else {
                     if self.verbose {
@@ -278,8 +278,8 @@ impl Planner {
                     PhysicalPlan::NestedLoopJoin {
                         left: Box::new(physical_left),
                         right: Box::new(physical_right),
-                        join_type,
-                        on,
+                        join_type: *join_type,
+                        on: on.take(),
                     }
                 }
             }
@@ -294,12 +294,12 @@ impl Planner {
                 if self.verbose {
                     debug!("Planning: HashAggregate");
                 }
-                let physical_input = self.plan_recursive(*input)?;
+                let physical_input = self.plan_recursive(input.take())?;
                 PhysicalPlan::HashAggregate {
                     input: Box::new(physical_input),
-                    group_by,
-                    aggr_exprs,
-                    having,
+                    group_by: std::mem::take(group_by),
+                    aggr_exprs: std::mem::take(aggr_exprs),
+                    having: having.take(),
                 }
             }
 
@@ -308,11 +308,11 @@ impl Planner {
                 if self.verbose {
                     debug!("Planning: Sort");
                 }
-                let physical_input = self.plan_recursive(*input)?;
+                let physical_input = self.plan_recursive(input.take())?;
                 PhysicalPlan::Sort {
                     input: Box::new(physical_input),
-                    exprs,
-                    asc,
+                    exprs: std::mem::take(exprs),
+                    asc: std::mem::take(asc),
                 }
             }
 
@@ -326,11 +326,11 @@ impl Planner {
                 if self.verbose {
                     debug!("Planning: Limit({}, offset={})", limit, offset);
                 }
-                let physical_input = self.plan_recursive(*input)?;
+                let physical_input = self.plan_recursive(input.take())?;
                 PhysicalPlan::Limit {
                     input: Box::new(physical_input),
-                    limit,
-                    offset,
+                    limit: *limit,
+                    offset: *offset,
                 }
             }
 

@@ -388,12 +388,13 @@ pub fn parse_dry_run(sql: &str) -> Option<(String, String)> {
         return None;
     }
     let (source, target, options) = crate::sql::Parser::parse_merge_branch_sql(sql).ok()?;
-    match crate::sql::phase3::BranchingParser::parse_merge_branch(source, target, options.as_deref()).ok()? {
+    let mut plan = crate::sql::phase3::BranchingParser::parse_merge_branch(source, target, options.as_deref()).ok()?;
+    match &mut plan {
         crate::sql::LogicalPlan::MergeBranch {
             source,
             target,
             options,
-        } if is_dry_run(&options) => Some((source, target)),
+        } if is_dry_run(options) => Some((std::mem::take(source), std::mem::take(target))),
         _ => None,
     }
 }

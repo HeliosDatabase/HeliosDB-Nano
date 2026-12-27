@@ -4704,6 +4704,7 @@ pub(super) fn map_error_code_with_sqlstate(err_msg: &str, sqlstate: Option<&str>
         Some("55006") => (1205, "55006"),
         Some("42703") => (1054, "42S22"),
         Some("53200" | "54000") => (1041, "HY000"),
+        Some("54001") => (1436, "HY000"),
         Some("22023") => (1210, "HY000"),
         Some("42601" | "42804") => (1064, "42000"),
         Some("42809") => (1505, "HY000"),

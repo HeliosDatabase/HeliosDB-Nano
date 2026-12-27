@@ -928,9 +928,11 @@ fn parse_routine_data_type(raw_type: &str) -> Result<DataType> {
 fn parse_default_logical_expr(expr_sql: &str) -> Result<LogicalExpr> {
     let select_sql = format!("SELECT {expr_sql}");
     if let Ok(stmt) = crate::sql::Parser::new().parse_one(&select_sql) {
-        if let Ok(LogicalPlan::Project { exprs, .. }) = crate::sql::Planner::new().statement_to_plan(stmt) {
-            if let Some(first) = exprs.into_iter().next() {
-                return Ok(first);
+        if let Ok(mut plan) = crate::sql::Planner::new().statement_to_plan(stmt) {
+            if let LogicalPlan::Project { ref mut exprs, .. } = plan {
+                if let Some(first) = std::mem::take(exprs).into_iter().next() {
+                    return Ok(first);
+                }
             }
         }
     }

@@ -1989,7 +1989,7 @@ pub struct EmbeddedDatabase {
     /// Spec R5.6: each plan with the layout epochs it was built under ([`PlanCache`]).
     plan_cache: std::sync::Arc<PlanCache>,
     /// Parse cache: SQL string → AST Statement (sharded LRU, skips SQL parsing for repeated queries)
-    parse_cache: std::sync::Arc<sharded_lru::ShardedLruCache<String, sqlparser::ast::Statement>>,
+    parse_cache: std::sync::Arc<sharded_lru::ShardedLruCache<String, sql::ast_safety::SafeStatement>>,
     /// Query result cache: SQL text → cached results (invalidated on DML
     /// per-table). Each entry carries the principal it was computed for and a
     /// probe under a different identity misses (HDB-009, see [`CachedRows`]),
@@ -25813,14 +25813,15 @@ impl EmbeddedDatabase {
         };
         // Check parse cache first
         if let Some(stmt) = self.parse_cache.get(cache_key.as_ref()) {
-            return Ok((stmt, true));
+            return Ok((stmt.into_inner(), true));
         }
         // Cache miss — parse, and cache unless the text is too large to be a
         // reusable statement (B3: stops COPY/bulk-INSERT parse-cache pollution).
         let parser = sql::Parser::new();
         let statement = parser.parse_one(sql)?;
         if sql.len() <= Self::PARSE_CACHE_MAX_SQL_LEN {
-            self.parse_cache.put(cache_key.into_owned(), statement.clone());
+            let safe = sql::ast_safety::SafeStatement::new(sql::ast_safety::clone_statement_iterative(&statement));
+            self.parse_cache.put(cache_key.into_owned(), safe);
         }
         Ok((statement, false))
     }
@@ -26054,8 +26055,10 @@ impl EmbeddedDatabase {
     fn parameterized_plan_stamped_with_stmt(
         &self,
         sql: &str,
-        pre_parsed: Option<&sqlparser::ast::Statement>,
+        pre_parsed: Option<sqlparser::ast::Statement>,
     ) -> Result<StampedPlan> {
+        // Wrap pre_parsed so any early return or error drops it iteratively.
+        let mut pre_parsed = pre_parsed.map(sql::ast_safety::SafeStatement::new);
         // Under a non-`public` `search_path`, bare names resolve against a
         // per-session schema. The plan cache is keyed by SQL text only and
         // shared across every session, so a plan built for one schema must
@@ -26119,8 +26122,8 @@ impl EmbeddedDatabase {
             });
         }
         let plan_generation = self.storage.schema_generation();
-        let statement = match pre_parsed {
-            Some(stmt) => stmt.clone(),
+        let statement = match pre_parsed.take() {
+            Some(stmt) => stmt.into_inner(),
             None => self.parse_cached(sql)?.0,
         };
         let catalog = self.storage.catalog();
@@ -27606,7 +27609,7 @@ impl EmbeddedDatabase {
     pub(crate) fn wire_parameterized_plan_with_stmt(
         &self,
         sql: &str,
-        pre_parsed: Option<&sqlparser::ast::Statement>,
+        pre_parsed: Option<sqlparser::ast::Statement>,
     ) -> Result<(PinnedPlan, u64)> {
         let epoch = self.plan_cache.epoch();
         let stamped = self.parameterized_plan_stamped_with_stmt(sql, pre_parsed)?;
@@ -32570,7 +32573,8 @@ impl EmbeddedDatabase {
         let Ok((statement, _)) = self.parse_cached(sql) else {
             return false;
         };
-        match statement {
+        let statement = sql::ast_safety::SafeStatement::new(statement);
+        match &*statement {
             sqlparser::ast::Statement::Insert(insert) => insert.returning.is_some(),
             sqlparser::ast::Statement::Update { returning, .. } => returning.is_some(),
             sqlparser::ast::Statement::Delete(delete) => delete.returning.is_some(),

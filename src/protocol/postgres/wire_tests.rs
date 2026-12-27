@@ -15375,3 +15375,90 @@ async fn normalized_select_bind_rejects_unexpected_parameters() {
         "unexpected error message: {err}"
     );
 }
+
+#[test]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+fn extended_query_deep_set_ops_and_54001_on_2mib_stack() {
+    let handle = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio current_thread runtime");
+            rt.block_on(async {
+                let db = Arc::new(EmbeddedDatabase::new_in_memory().expect("db"));
+                let (mut handler, mut client) = test_handler(db);
+
+                // 1. 3000-way EXCEPT (literal) via Extended Query
+                let sql_3000_except = (0..3000_i32)
+                    .map(|i| format!("SELECT {i} AS v"))
+                    .collect::<Vec<_>>()
+                    .join(" EXCEPT ");
+                let out = extended_run(&mut handler, &mut client, &sql_3000_except, &[]).await;
+                assert!(sqlstates(&out).is_empty(), "sqlstates={:?}", sqlstates(&out));
+                let rows = data_rows(&out);
+                assert_eq!(rows.len(), 1);
+                assert_eq!(rows[0][0].as_deref(), Some(b"0".as_slice()));
+
+                // 2. 3000-way EXCEPT with $1 parameter
+                let mut parts = Vec::with_capacity(3000);
+                parts.push("SELECT $1::int AS v".to_string());
+                for i in 1..3000_i32 {
+                    parts.push(format!("SELECT {i} AS v"));
+                }
+                let sql_3000_param = parts.join(" EXCEPT ");
+                let out0 = extended_run(&mut handler, &mut client, &sql_3000_param, &["0"]).await;
+                assert!(sqlstates(&out0).is_empty(), "sqlstates={:?}", sqlstates(&out0));
+                assert_eq!(data_rows(&out0).len(), 1);
+                assert_eq!(data_rows(&out0)[0][0].as_deref(), Some(b"0".as_slice()));
+                let out1 = extended_run(&mut handler, &mut client, &sql_3000_param, &["1"]).await;
+                assert!(sqlstates(&out1).is_empty(), "sqlstates={:?}", sqlstates(&out1));
+                assert!(data_rows(&out1).is_empty());
+
+                // 3. 4098-way UNION ALL via Extended Query
+                let sql_4098_union = (0..4098_i32)
+                    .map(|i| format!("SELECT {i} AS v"))
+                    .collect::<Vec<_>>()
+                    .join(" UNION ALL ");
+                let out_u = extended_run(&mut handler, &mut client, &sql_4098_union, &[]).await;
+                assert!(sqlstates(&out_u).is_empty(), "sqlstates={:?}", sqlstates(&out_u));
+                assert_eq!(data_rows(&out_u).len(), 4098);
+
+                // 4. EXPLAIN & FROM-subquery over 3000-way EXCEPT
+                let explain_sql = format!("EXPLAIN {sql_3000_except}");
+                let out_exp = extended_run(&mut handler, &mut client, &explain_sql, &[]).await;
+                assert!(sqlstates(&out_exp).is_empty(), "sqlstates={:?}", sqlstates(&out_exp));
+                assert!(!data_rows(&out_exp).is_empty());
+
+                let sub_sql = format!("SELECT * FROM ({sql_3000_except}) AS sub");
+                let out_sub = extended_run(&mut handler, &mut client, &sub_sql, &[]).await;
+                assert!(sqlstates(&out_sub).is_empty(), "sqlstates={:?}", sqlstates(&out_sub));
+                assert_eq!(data_rows(&out_sub).len(), 1);
+                assert_eq!(data_rows(&out_sub)[0][0].as_deref(), Some(b"0".as_slice()));
+
+                // 5. Non-public search_path
+                let _ = extended_run(&mut handler, &mut client, "CREATE SCHEMA custom_ns", &[]).await;
+                let _ = extended_run(&mut handler, &mut client, "SET search_path = custom_ns", &[]).await;
+                let out_ns = extended_run(&mut handler, &mut client, &sql_3000_except, &[]).await;
+                assert!(sqlstates(&out_ns).is_empty(), "sqlstates={:?}", sqlstates(&out_ns));
+                assert_eq!(data_rows(&out_ns).len(), 1);
+
+                // 6. 4098-way EXCEPT rejects cleanly with SQLSTATE 54001 & keeps session healthy
+                let sql_4098_except = (0..4098_i32)
+                    .map(|i| format!("SELECT {i} AS v"))
+                    .collect::<Vec<_>>()
+                    .join(" EXCEPT ");
+                let err = handler
+                    .handle_parse_extended("too_deep".into(), sql_4098_except, vec![])
+                    .await
+                    .expect_err("4098-way EXCEPT must return 54001");
+                assert_eq!(super::handler::sqlstate_for_error(&err), "54001", "got {err}");
+                let ok_after = extended_run(&mut handler, &mut client, "SELECT 42 AS v", &[]).await;
+                assert!(sqlstates(&ok_after).is_empty());
+                assert_eq!(data_rows(&ok_after)[0][0].as_deref(), Some(b"42".as_slice()));
+            });
+        })
+        .expect("spawn 2 MiB thread");
+    handle.join().expect("2 MiB thread finished without overflow");
+}

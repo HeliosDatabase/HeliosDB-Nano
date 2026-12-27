@@ -885,23 +885,23 @@ impl<'a> Rewriter<'a> {
 
         while let Some(task) = stack.pop() {
             match task {
-                RlsTask::Visit(node) => match node {
+                RlsTask::Visit(mut node) => match &mut node {
                     sql::LogicalPlan::Union { left, right, all } => {
-                        stack.push(RlsTask::BuildUnion(all));
-                        stack.push(RlsTask::Visit(*right));
-                        stack.push(RlsTask::Visit(*left));
+                        stack.push(RlsTask::BuildUnion(*all));
+                        stack.push(RlsTask::Visit(right.take()));
+                        stack.push(RlsTask::Visit(left.take()));
                     }
                     sql::LogicalPlan::Intersect { left, right, all } => {
-                        stack.push(RlsTask::BuildIntersect(all));
-                        stack.push(RlsTask::Visit(*right));
-                        stack.push(RlsTask::Visit(*left));
+                        stack.push(RlsTask::BuildIntersect(*all));
+                        stack.push(RlsTask::Visit(right.take()));
+                        stack.push(RlsTask::Visit(left.take()));
                     }
                     sql::LogicalPlan::Except { left, right, all } => {
-                        stack.push(RlsTask::BuildExcept(all));
-                        stack.push(RlsTask::Visit(*right));
-                        stack.push(RlsTask::Visit(*left));
+                        stack.push(RlsTask::BuildExcept(*all));
+                        stack.push(RlsTask::Visit(right.take()));
+                        stack.push(RlsTask::Visit(left.take()));
                     }
-                    other => out.push(self.apply_rls_to_non_set_op(other)?),
+                    _ => out.push(self.apply_rls_to_non_set_op(node)?),
                 },
                 RlsTask::BuildUnion(all) => {
                     let right = Box::new(out.pop().unwrap_or(sql::LogicalPlan::DualScan));
@@ -937,8 +937,8 @@ impl<'a> Rewriter<'a> {
     }
 
     #[inline(never)]
-    fn apply_rls_to_non_set_op(&self, plan: sql::LogicalPlan) -> Result<sql::LogicalPlan> {
-        match plan {
+    fn apply_rls_to_non_set_op(&self, mut plan: sql::LogicalPlan) -> Result<sql::LogicalPlan> {
+        match &mut plan {
             sql::LogicalPlan::Scan {
                 table_name,
                 alias,
@@ -946,40 +946,33 @@ impl<'a> Rewriter<'a> {
                 projection,
                 as_of,
             } => {
-                // Emit a FilteredScan carrying the policy as the scan's own
-                // predicate rather than a Filter wrapped ABOVE the scan. The
-                // projection is PRESERVED: `FilteredScan` evaluates its
-                // predicate against the full base-table schema before rows are
-                // projected (`handle_filtered_scan`, and the index fast paths
-                // that re-filter with the full-width schema), so a policy on a
-                // column outside the projection resolves. `Scan::schema()` and
-                // `FilteredScan::schema()` are the same function, so nothing
-                // above the leaf sees a different arity or column set.
-                let policy_table = crate::sql::partition_plan::policy_table_of_scan(&table_name, alias.as_deref());
+                let policy_table = crate::sql::partition_plan::policy_table_of_scan(table_name, alias.as_deref());
                 if let Some(rls_predicate) = self.rls_read_predicate(policy_table)? {
                     return Ok(sql::LogicalPlan::FilteredScan {
-                        table_name,
-                        alias,
-                        schema,
-                        projection,
+                        table_name: std::mem::take(table_name),
+                        alias: alias.take(),
+                        schema: std::sync::Arc::clone(schema),
+                        projection: projection.take(),
                         predicate: Some(rls_predicate),
-                        as_of,
+                        as_of: as_of.take(),
                     });
                 }
 
                 // No RLS, return as-is
                 Ok(sql::LogicalPlan::Scan {
-                    table_name,
-                    alias,
-                    schema,
-                    projection,
-                    as_of,
+                    table_name: std::mem::take(table_name),
+                    alias: alias.take(),
+                    schema: std::sync::Arc::clone(schema),
+                    projection: projection.take(),
+                    as_of: as_of.take(),
                 })
             }
 
             sql::LogicalPlan::Filter { input, predicate } => Ok(sql::LogicalPlan::Filter {
-                input: self.apply_rls_to_boxed_plan(input)?,
-                predicate: self.apply_rls_to_expr(predicate)?,
+                input: Box::new(self.apply_rls_to_plan_recursive(input.take())?),
+                predicate: self.apply_rls_to_expr(
+                    std::mem::replace(predicate, sql::LogicalExpr::DefaultValue),
+                )?,
             }),
 
             sql::LogicalPlan::Project {
@@ -990,12 +983,12 @@ impl<'a> Rewriter<'a> {
                 distinct_on,
                 source_alias,
             } => Ok(sql::LogicalPlan::Project {
-                input: self.apply_rls_to_boxed_plan(input)?,
-                exprs: self.apply_rls_to_exprs(exprs)?,
-                aliases,
-                distinct,
-                distinct_on: distinct_on.map(|d| self.apply_rls_to_exprs(d)).transpose()?,
-                source_alias,
+                input: Box::new(self.apply_rls_to_plan_recursive(input.take())?),
+                exprs: self.apply_rls_to_exprs(std::mem::take(exprs))?,
+                aliases: std::mem::take(aliases),
+                distinct: *distinct,
+                distinct_on: distinct_on.take().map(|d| self.apply_rls_to_exprs(d)).transpose()?,
+                source_alias: source_alias.take(),
             }),
 
             sql::LogicalPlan::Aggregate {
@@ -1004,10 +997,10 @@ impl<'a> Rewriter<'a> {
                 aggr_exprs,
                 having,
             } => Ok(sql::LogicalPlan::Aggregate {
-                input: self.apply_rls_to_boxed_plan(input)?,
-                group_by: self.apply_rls_to_exprs(group_by)?,
-                aggr_exprs: self.apply_rls_to_exprs(aggr_exprs)?,
-                having: self.apply_rls_to_opt_expr(having)?,
+                input: Box::new(self.apply_rls_to_plan_recursive(input.take())?),
+                group_by: self.apply_rls_to_exprs(std::mem::take(group_by))?,
+                aggr_exprs: self.apply_rls_to_exprs(std::mem::take(aggr_exprs))?,
+                having: self.apply_rls_to_opt_expr(having.take())?,
             }),
 
             sql::LogicalPlan::Join {
@@ -1017,17 +1010,17 @@ impl<'a> Rewriter<'a> {
                 on,
                 lateral,
             } => Ok(sql::LogicalPlan::Join {
-                left: self.apply_rls_to_boxed_plan(left)?,
-                right: self.apply_rls_to_boxed_plan(right)?,
-                join_type,
-                on: self.apply_rls_to_opt_expr(on)?,
-                lateral,
+                left: Box::new(self.apply_rls_to_plan_recursive(left.take())?),
+                right: Box::new(self.apply_rls_to_plan_recursive(right.take())?),
+                join_type: *join_type,
+                on: self.apply_rls_to_opt_expr(on.take())?,
+                lateral: *lateral,
             }),
 
             sql::LogicalPlan::Sort { input, exprs, asc } => Ok(sql::LogicalPlan::Sort {
-                input: self.apply_rls_to_boxed_plan(input)?,
-                exprs: self.apply_rls_to_exprs(exprs)?,
-                asc,
+                input: Box::new(self.apply_rls_to_plan_recursive(input.take())?),
+                exprs: self.apply_rls_to_exprs(std::mem::take(exprs))?,
+                asc: std::mem::take(asc),
             }),
 
             sql::LogicalPlan::Limit {
@@ -1037,11 +1030,11 @@ impl<'a> Rewriter<'a> {
                 limit_param,
                 offset_param,
             } => Ok(sql::LogicalPlan::Limit {
-                input: self.apply_rls_to_boxed_plan(input)?,
-                limit,
-                offset,
-                limit_param,
-                offset_param,
+                input: Box::new(self.apply_rls_to_plan_recursive(input.take())?),
+                limit: *limit,
+                offset: *offset,
+                limit_param: *limit_param,
+                offset_param: *offset_param,
             }),
 
             sql::LogicalPlan::LockRows {
@@ -1050,10 +1043,10 @@ impl<'a> Rewriter<'a> {
                 mode,
                 wait_policy,
             } => Ok(sql::LogicalPlan::LockRows {
-                input: self.apply_rls_to_boxed_plan(input)?,
-                tables,
-                mode,
-                wait_policy,
+                input: Box::new(self.apply_rls_to_plan_recursive(input.take())?),
+                tables: std::mem::take(tables),
+                mode: *mode,
+                wait_policy: *wait_policy,
             }),
 
             // Handle FilteredScan - inject RLS filter into the existing predicate
@@ -1067,13 +1060,9 @@ impl<'a> Rewriter<'a> {
             } => {
                 // A pushed-down predicate may itself hold a subquery over a
                 // protected table (`WHERE id IN (SELECT … FROM docs)`).
-                let predicate = self.apply_rls_to_opt_expr(predicate)?;
-                // Same rule, same parse (see `rls_read_predicate`): the policy
-                // becomes part of this scan's own predicate. AND-merged with
-                // any predicate already pushed here by the optimizer.
-                let policy_table = crate::sql::partition_plan::policy_table_of_scan(&table_name, alias.as_deref());
+                let predicate = self.apply_rls_to_opt_expr(predicate.take())?;
+                let policy_table = crate::sql::partition_plan::policy_table_of_scan(table_name, alias.as_deref());
                 if let Some(rls_predicate) = self.rls_read_predicate(policy_table)? {
-                    // Combine existing predicate with RLS predicate using AND
                     let combined_predicate = if let Some(existing) = predicate {
                         Some(sql::LogicalExpr::BinaryExpr {
                             left: Box::new(existing),
@@ -1085,59 +1074,69 @@ impl<'a> Rewriter<'a> {
                     };
 
                     return Ok(sql::LogicalPlan::FilteredScan {
-                        table_name,
-                        alias,
-                        schema,
-                        projection,
+                        table_name: std::mem::take(table_name),
+                        alias: alias.take(),
+                        schema: std::sync::Arc::clone(schema),
+                        projection: projection.take(),
                         predicate: combined_predicate,
-                        as_of,
+                        as_of: as_of.take(),
                     });
                 }
 
                 // No RLS, return as-is
                 Ok(sql::LogicalPlan::FilteredScan {
-                    table_name,
-                    alias,
-                    schema,
-                    projection,
+                    table_name: std::mem::take(table_name),
+                    alias: alias.take(),
+                    schema: std::sync::Arc::clone(schema),
+                    projection: projection.take(),
                     predicate,
-                    as_of,
+                    as_of: as_of.take(),
                 })
             }
 
             // Set operations: a policy applies to the relation on either side
             // (v05.6; before, both inputs were returned unfiltered).
             sql::LogicalPlan::Union { left, right, all } => Ok(sql::LogicalPlan::Union {
-                left: self.apply_rls_to_boxed_plan(left)?,
-                right: self.apply_rls_to_boxed_plan(right)?,
-                all,
+                left: Box::new(self.apply_rls_to_plan_recursive(left.take())?),
+                right: Box::new(self.apply_rls_to_plan_recursive(right.take())?),
+                all: *all,
             }),
             sql::LogicalPlan::Intersect { left, right, all } => Ok(sql::LogicalPlan::Intersect {
-                left: self.apply_rls_to_boxed_plan(left)?,
-                right: self.apply_rls_to_boxed_plan(right)?,
-                all,
+                left: Box::new(self.apply_rls_to_plan_recursive(left.take())?),
+                right: Box::new(self.apply_rls_to_plan_recursive(right.take())?),
+                all: *all,
             }),
             sql::LogicalPlan::Except { left, right, all } => Ok(sql::LogicalPlan::Except {
-                left: self.apply_rls_to_boxed_plan(left)?,
-                right: self.apply_rls_to_boxed_plan(right)?,
-                all,
+                left: Box::new(self.apply_rls_to_plan_recursive(left.take())?),
+                right: Box::new(self.apply_rls_to_plan_recursive(right.take())?),
+                all: *all,
             }),
 
             // Every CTE body and the main query.
-            sql::LogicalPlan::With { ctes, query, recursive } => Ok(sql::LogicalPlan::With {
-                ctes: ctes
-                    .into_iter()
-                    .map(|(name, plan, columns)| Ok((name, self.apply_rls_to_boxed_plan(plan)?, columns)))
-                    .collect::<Result<Vec<_>>>()?,
-                query: self.apply_rls_to_boxed_plan(query)?,
+            sql::LogicalPlan::With {
+                ctes,
+                query,
                 recursive,
+            } => Ok(sql::LogicalPlan::With {
+                ctes: std::mem::take(ctes)
+                    .into_iter()
+                    .map(|(name, mut plan, columns)| {
+                        Ok((
+                            name,
+                            Box::new(self.apply_rls_to_plan_recursive(plan.take())?),
+                            columns,
+                        ))
+                    })
+                    .collect::<Result<Vec<_>>>()?,
+                query: Box::new(self.apply_rls_to_plan_recursive(query.take())?),
+                recursive: *recursive,
             }),
 
             // EXPLAIN ANALYZE runs its input; plain EXPLAIN shows the plan that
             // would run, which is the filtered one.
             sql::LogicalPlan::Explain { input, options } => Ok(sql::LogicalPlan::Explain {
-                input: self.apply_rls_to_boxed_plan(input)?,
-                options,
+                input: Box::new(self.apply_rls_to_plan_recursive(input.take())?),
+                options: options.clone(),
             }),
 
             sql::LogicalPlan::TableFunction {
@@ -1146,17 +1145,19 @@ impl<'a> Rewriter<'a> {
                 alias,
                 column_alias,
             } => Ok(sql::LogicalPlan::TableFunction {
-                function_name,
-                args: self.apply_rls_to_exprs(args)?,
-                alias,
-                column_alias,
+                function_name: std::mem::take(function_name),
+                args: self.apply_rls_to_exprs(std::mem::take(args))?,
+                alias: alias.take(),
+                column_alias: column_alias.take(),
             }),
 
             // The body of a view created `WITH (security_invoker = false)`:
             // which policies apply under it is decided for the view's owner.
             // The node is replaced by its body.
             sql::LogicalPlan::ViewAsOwner { input, owner, .. } => {
-                self.as_view_owner(owner.as_deref()).apply_rls_to_plan_recursive(*input)
+                let owner_ref = owner.take();
+                self.as_view_owner(owner_ref.as_deref())
+                    .apply_rls_to_plan_recursive(input.take())
             }
 
             // Not reached nested (their sources are rewritten at the call sites),
@@ -1169,11 +1170,11 @@ impl<'a> Rewriter<'a> {
                 returning,
                 on_conflict,
             } => Ok(sql::LogicalPlan::InsertSelect {
-                table_name,
-                columns,
-                source: self.apply_rls_to_boxed_plan(source)?,
-                returning,
-                on_conflict,
+                table_name: std::mem::take(table_name),
+                columns: columns.take(),
+                source: Box::new(self.apply_rls_to_plan_recursive(source.take())?),
+                returning: returning.take(),
+                on_conflict: on_conflict.take(),
             }),
             sql::LogicalPlan::CreateTableAs {
                 name,
@@ -1182,26 +1183,14 @@ impl<'a> Rewriter<'a> {
                 query,
                 with_data,
             } => Ok(sql::LogicalPlan::CreateTableAs {
-                name,
-                column_names,
-                if_not_exists,
-                query: self.apply_rls_to_boxed_plan(query)?,
-                with_data,
+                name: std::mem::take(name),
+                column_names: std::mem::take(column_names),
+                if_not_exists: *if_not_exists,
+                query: Box::new(self.apply_rls_to_plan_recursive(query.take())?),
+                with_data: *with_data,
             }),
 
-            // Nodes that read no table through this rewrite. Listed by name, with
-            // no wildcard, so a new plan-bearing variant fails to compile until
-            // it is classified. Notes on the less obvious members:
-            //   * Update / Delete / Insert: read policies on their own target
-            //     are write guards (`build_rls_write_guard`); the subqueries in
-            //     UPDATE … SET are rewritten in the Update executor arms.
-            //   * Prepare: the stored statement is rewritten when EXECUTE runs it
-            //     under the executing session's context, never baked in here.
-            //   * CreateView / CreateMaterializedView / CreateTrigger: stored
-            //     definitions; a view is filtered when it is expanded in a read,
-            //     a materialized view's stored rows are filtered when read
-            //     (`materialized_view_predicate`).
-            plan @ (sql::LogicalPlan::Insert { .. }
+            sql::LogicalPlan::Insert { .. }
             | sql::LogicalPlan::CreateTable { .. }
             | sql::LogicalPlan::DropTable { .. }
             | sql::LogicalPlan::DropMulti { .. }
@@ -1282,14 +1271,14 @@ impl<'a> Rewriter<'a> {
             | sql::LogicalPlan::DropTableCascade { .. }
             | sql::LogicalPlan::Notification(_)
             | sql::LogicalPlan::RowSecurity(_)
-            | sql::LogicalPlan::MergeInto { .. }) => Ok(plan),
+            | sql::LogicalPlan::MergeInto { .. } => Ok(plan),
 
             #[cfg(feature = "ha-tier1")]
-            plan @ (sql::LogicalPlan::Switchover { .. }
+            sql::LogicalPlan::Switchover { .. }
             | sql::LogicalPlan::SwitchoverCheck { .. }
             | sql::LogicalPlan::ClusterStatus
             | sql::LogicalPlan::SetNodeAlias { .. }
-            | sql::LogicalPlan::ShowTopology) => Ok(plan),
+            | sql::LogicalPlan::ShowTopology => Ok(plan),
         }
     }
 
@@ -1439,10 +1428,6 @@ impl<'a> Rewriter<'a> {
 
     fn apply_rls_to_opt_expr(&self, expr: Option<sql::LogicalExpr>) -> Result<Option<sql::LogicalExpr>> {
         expr.map(|e| self.apply_rls_to_expr(e)).transpose()
-    }
-
-    fn apply_rls_to_boxed_plan(&self, plan: Box<sql::LogicalPlan>) -> Result<Box<sql::LogicalPlan>> {
-        Ok(Box::new(self.apply_rls_to_plan_recursive(*plan)?))
     }
 }
 
