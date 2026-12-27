@@ -20,7 +20,7 @@
 )]
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::Arc;
 use std::time::Duration;
 
 use heliosdb_nano::protocol::postgres::handler::sqlstate_for_error;
@@ -28,17 +28,15 @@ use heliosdb_nano::session::IsolationLevel;
 use heliosdb_nano::sql::partition::{partition_hash, KeyDatum, PartitionBound};
 use heliosdb_nano::sql::partition_plan::{last_pruning, reset_last_pruning};
 use heliosdb_nano::storage::partition_catalog::{community_head_uncached, partitioned_table};
-use heliosdb_nano::storage::partition_community::{community_drop_orphans, set_test_failpoint};
+use heliosdb_nano::storage::partition_community::{community_drop_orphans, set_test_failpoint_for};
 use heliosdb_nano::storage::{DumpCompressionType, DumpManager, DumpSqlDialect, SqlDumpOptions};
 use heliosdb_nano::{DataType, EmbeddedDatabase, Error, Value};
 
-static FAILPOINT_GUARD: Mutex<()> = Mutex::new(());
-
-struct FailpointReset;
+struct FailpointReset(u64);
 
 impl Drop for FailpointReset {
     fn drop(&mut self) {
-        set_test_failpoint(None);
+        set_test_failpoint_for(self.0, None);
     }
 }
 
@@ -706,10 +704,8 @@ fn matches_a_plain_table() {
 
 #[test]
 fn pruning_is_sound_while_partitions_are_unsettled() {
-    let _lock = FAILPOINT_GUARD.lock().unwrap();
-    let _reset = FailpointReset;
-
     let db = EmbeddedDatabase::new_in_memory().unwrap();
+    let _reset = FailpointReset(db.instance_id());
     seed_planted_graph(&db, 4, 8);
     db.execute(
         "CREATE TABLE nodes (id INT PRIMARY KEY, grp INT, v TEXT) \
@@ -737,20 +733,23 @@ fn pruning_is_sound_while_partitions_are_unsettled() {
     // Stop after publish, then after each settle batch (`S-3`), verifying every entity.
     let stage_hits = Arc::new(AtomicUsize::new(0));
     let stage_hits_clone = Arc::clone(&stage_hits);
-    set_test_failpoint(Some(Arc::new(move |stage| {
-        if (stage == "phase5_published" || stage == "settle_batch")
-            && stage_hits_clone.fetch_add(1, Ordering::AcqRel) == 0
-        {
-            return Err(Error::sql_state("XX001", format!("stop_at:{stage}")));
-        }
-        Ok(())
-    })));
+    set_test_failpoint_for(
+        db.instance_id(),
+        Some(Arc::new(move |stage| {
+            if (stage == "phase5_published" || stage == "settle_batch")
+                && stage_hits_clone.fetch_add(1, Ordering::AcqRel) == 0
+            {
+                return Err(Error::sql_state("XX001", format!("stop_at:{stage}")));
+            }
+            Ok(())
+        })),
+    );
 
     let err = db
         .execute("ALTER TABLE nodes REBALANCE PARTITIONS USING LEIDEN")
         .unwrap_err();
     assert!(err.to_string().contains("stop_at:phase5_published"));
-    set_test_failpoint(None);
+    set_test_failpoint_for(db.instance_id(), None);
 
     // Every partition is unsettled (`phase5_published` stopped right before Phase 6).
     check_invariant_i(&db, "nodes", "id", &DataType::Int4);
@@ -812,10 +811,8 @@ fn readers_and_writers_during_rebalance() {
         }
     }
 
-    let _lock = FAILPOINT_GUARD.lock().unwrap();
-    let _reset = FailpointReset;
-
     let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+    let _reset = FailpointReset(db.instance_id());
     seed_planted_graph(&db, 8, 8);
     db.execute(
         "CREATE TABLE items (id INT PRIMARY KEY, eid INT NOT NULL, note TEXT) \
@@ -832,20 +829,23 @@ fn readers_and_writers_during_rebalance() {
     let entered_fp = Arc::clone(&entered_p4);
     let release_fp = Arc::clone(&release_p4);
     // Pause inside phase4_writing/settle_batch so concurrent writers/readers and 55006 overlap deterministically.
-    set_test_failpoint(Some(Arc::new(move |stage| {
-        if stage == "phase4_writing" {
-            {
-                let (lock, cv) = &*entered_fp;
-                *lock.lock().unwrap() = true;
-                cv.notify_all();
+    set_test_failpoint_for(
+        db.instance_id(),
+        Some(Arc::new(move |stage| {
+            if stage == "phase4_writing" {
+                {
+                    let (lock, cv) = &*entered_fp;
+                    *lock.lock().unwrap() = true;
+                    cv.notify_all();
+                }
+                let (lock, cv) = &*release_fp;
+                drop(cv.wait_while(lock.lock().unwrap(), |done| !*done).unwrap());
+            } else if stage == "settle_batch" {
+                std::thread::sleep(Duration::from_millis(8));
             }
-            let (lock, cv) = &*release_fp;
-            drop(cv.wait_while(lock.lock().unwrap(), |done| !*done).unwrap());
-        } else if stage == "settle_batch" {
-            std::thread::sleep(Duration::from_millis(8));
-        }
-        Ok(())
-    })));
+            Ok(())
+        })),
+    );
 
     let stop = Arc::new(AtomicBool::new(false));
     let acknowledged = Arc::new(AtomicUsize::new(64));
@@ -936,7 +936,7 @@ fn readers_and_writers_during_rebalance() {
         reader.join().unwrap();
     });
 
-    set_test_failpoint(None);
+    set_test_failpoint_for(db.instance_id(), None);
     let total_rows = ints(&db, "SELECT count(*) FROM items")[0] as usize;
     assert_eq!(total_rows, acknowledged.load(Ordering::Acquire));
     check_invariant_i(&db, "items", "eid", &DataType::Int4);
@@ -944,10 +944,8 @@ fn readers_and_writers_during_rebalance() {
 
 #[test]
 fn a_key_is_unique_across_the_maps() {
-    let _lock = FAILPOINT_GUARD.lock().unwrap();
-    let _reset = FailpointReset;
-
     let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+    let _reset = FailpointReset(db.instance_id());
     seed_planted_graph(&db, 4, 8);
     db.execute(
         "CREATE TABLE kitems (id INT PRIMARY KEY, eid INT NOT NULL, code INT UNIQUE, note TEXT) \
@@ -962,16 +960,19 @@ fn a_key_is_unique_across_the_maps() {
     // Freeze REBALANCE after publish while pre-existing rows sit in old hash partitions (`RS-14`).
     let hit = Arc::new(AtomicBool::new(false));
     let hit_c = Arc::clone(&hit);
-    set_test_failpoint(Some(Arc::new(move |stage| {
-        if stage == "phase5_published" && !hit_c.swap(true, Ordering::AcqRel) {
-            return Err(Error::sql_state("XX001", "pause_after_publish"));
-        }
-        Ok(())
-    })));
+    set_test_failpoint_for(
+        db.instance_id(),
+        Some(Arc::new(move |stage| {
+            if stage == "phase5_published" && !hit_c.swap(true, Ordering::AcqRel) {
+                return Err(Error::sql_state("XX001", "pause_after_publish"));
+            }
+            Ok(())
+        })),
+    );
     assert!(db
         .execute("ALTER TABLE kitems REBALANCE PARTITIONS USING LEIDEN")
         .is_err());
-    set_test_failpoint(None);
+    set_test_failpoint_for(db.instance_id(), None);
 
     // Duplicate PK (id=1) routed to new home MUST collide with id=1 still sitting in old unsettled partition!
     let err_pk = db
@@ -1306,24 +1307,26 @@ fn system_views_resize_self_edges_cancel_oom_and_dumps() {
         db.execute(&format!("INSERT INTO cancel_nodes VALUES {}", cn.join(", ")))
             .unwrap();
 
-        let _lock = FAILPOINT_GUARD.lock().unwrap();
-        let _reset = FailpointReset;
+        let _reset = FailpointReset(db.instance_id());
         let entered = Arc::new(AtomicBool::new(false));
         let cancel_sent = Arc::new(AtomicBool::new(false));
         let entered_c = Arc::clone(&entered);
         let cancel_sent_c = Arc::clone(&cancel_sent);
-        set_test_failpoint(Some(Arc::new(move |stage| {
-            if stage == "phase4_writing" {
-                entered_c.store(true, Ordering::Release);
-                for _ in 0..400 {
-                    if cancel_sent_c.load(Ordering::Acquire) {
-                        break;
+        set_test_failpoint_for(
+            db.instance_id(),
+            Some(Arc::new(move |stage| {
+                if stage == "phase4_writing" {
+                    entered_c.store(true, Ordering::Release);
+                    for _ in 0..2000 {
+                        if cancel_sent_c.load(Ordering::Acquire) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(5));
                     }
-                    std::thread::sleep(Duration::from_millis(5));
                 }
-            }
-            Ok(())
-        })));
+                Ok(())
+            })),
+        );
         let cancel_sid = db
             .create_session("canceller", IsolationLevel::ReadCommitted)
             .unwrap();
@@ -1338,7 +1341,7 @@ fn system_views_resize_self_edges_cancel_oom_and_dumps() {
                     )
                 })
                 .unwrap();
-            for _ in 0..400 {
+            for _ in 0..2000 {
                 if entered.load(Ordering::Acquire) {
                     break;
                 }
@@ -1350,6 +1353,7 @@ fn system_views_resize_self_edges_cancel_oom_and_dumps() {
             cancel_sent.store(true, Ordering::Release);
             h.join().unwrap()
         });
+        set_test_failpoint_for(db.instance_id(), None);
         assert_eq!(sqlstate(&cancel_res.unwrap_err()), "57014");
         assert!(community_drop_orphans(&db.storage).unwrap() > 0);
     }

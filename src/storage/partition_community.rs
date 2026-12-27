@@ -26,24 +26,8 @@ const TICK_MASK: usize = 1023;
 
 type FailpointFn = Arc<dyn Fn(&str) -> Result<()> + Send + Sync>;
 
-struct FailpointRegistry {
-    global: Option<FailpointFn>,
-    scoped: Vec<(u64, FailpointFn)>,
-}
-
 static FAILPOINT_ACTIVE: AtomicBool = AtomicBool::new(false);
-static FAILPOINT_REGISTRY: Mutex<FailpointRegistry> = Mutex::new(FailpointRegistry {
-    global: None,
-    scoped: Vec::new(),
-});
-
-/// Install or clear an in-process diagnostic hook invoked at `REBALANCE` / `settle_placement` stages.
-#[doc(hidden)]
-pub fn set_test_failpoint(hook: Option<Arc<dyn Fn(&str) -> Result<()> + Send + Sync>>) {
-    let mut reg = FAILPOINT_REGISTRY.lock();
-    reg.global = hook;
-    FAILPOINT_ACTIVE.store(reg.global.is_some() || !reg.scoped.is_empty(), Ordering::Release);
-}
+static FAILPOINT_REGISTRY: Mutex<Vec<(u64, FailpointFn)>> = Mutex::new(Vec::new());
 
 /// Install or clear a diagnostic hook scoped to one [`StorageEngine::instance_id`].
 #[doc(hidden)]
@@ -52,11 +36,11 @@ pub fn set_test_failpoint_for(
     hook: Option<Arc<dyn Fn(&str) -> Result<()> + Send + Sync>>,
 ) {
     let mut reg = FAILPOINT_REGISTRY.lock();
-    reg.scoped.retain(|(id, _)| *id != instance_id);
+    reg.retain(|(id, _)| *id != instance_id);
     if let Some(f) = hook {
-        reg.scoped.push((instance_id, f));
+        reg.push((instance_id, f));
     }
-    FAILPOINT_ACTIVE.store(reg.global.is_some() || !reg.scoped.is_empty(), Ordering::Release);
+    FAILPOINT_ACTIVE.store(!reg.is_empty(), Ordering::Release);
 }
 
 /// Invoke any active diagnostic failpoint for `instance_id` (`1` atomic load on the hot path).
@@ -65,23 +49,16 @@ pub(crate) fn hit_failpoint_for(instance_id: u64, stage: &str) -> Result<()> {
     if !FAILPOINT_ACTIVE.load(Ordering::Acquire) {
         return Ok(());
     }
-    let (scoped, global) = {
+    let hook = {
         let reg = FAILPOINT_REGISTRY.lock();
-        let scoped = reg
-            .scoped
-            .iter()
+        reg.iter()
             .find(|(id, _)| *id == instance_id)
-            .map(|(_, f)| Arc::clone(f));
-        let global = reg.global.clone();
-        (scoped, global)
+            .map(|(_, f)| Arc::clone(f))
     };
-    if let Some(f) = scoped {
-        f(stage)?;
+    match hook {
+        Some(f) => f(stage),
+        None => Ok(()),
     }
-    if let Some(f) = global {
-        f(stage)?;
-    }
-    Ok(())
 }
 
 /// Summary statistics of the last completed (or no-op) `REBALANCE PARTITIONS` run.

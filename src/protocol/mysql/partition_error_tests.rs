@@ -66,4 +66,54 @@ fn rows_without_a_partition_and_outside_a_bound_have_mysql_numbers() {
     );
     // ER_NOT_SUPPORTED_YET
     assert_eq!(code(&db, "CREATE UNIQUE INDEX m_v ON m (v)"), (1235, "0A000"));
+    // Overlapping partition bounds (42P17) -> ER_PARTITION_WRONG_VALUES_ERROR
+    assert_eq!(
+        code(&db, "CREATE TABLE m_ov PARTITION OF m FOR VALUES FROM (5) TO (15)"),
+        (1480, "HY000")
+    );
+}
+
+#[test]
+fn partition_and_community_errors_do_not_degrade_to_unknown() {
+    use super::handler::{map_error_code, map_error_code_with_sqlstate};
+
+    assert_eq!(
+        map_error_code("another placement command is already running on \"t\""),
+        (1205, "55006")
+    );
+    assert_eq!(
+        map_error_code("REBALANCE PARTITIONS is already running on \"t\""),
+        (1205, "55006")
+    );
+    assert_eq!(
+        map_error_code("column \"missing_col\" of relation \"nodes\" does not exist"),
+        (1054, "42S22")
+    );
+    assert_eq!(
+        map_error_code("PARTITIONS must be between 2 and 1024"),
+        (1210, "HY000")
+    );
+    assert_eq!(
+        map_error_code(
+            "edge weight column \"w\" of \"edges\" must be numeric, got Text"
+        ),
+        (1064, "42000")
+    );
+    assert_eq!(
+        map_error_code(
+            "graph clustering memory estimate (100 bytes) exceeds helios.rebalance_memory_mb (16 MB)"
+        ),
+        (1041, "HY000")
+    );
+    assert_eq!(
+        map_error_code_with_sqlstate("custom budget error", Some("53200")),
+        (1041, "HY000")
+    );
+    assert_eq!(
+        map_error_code_with_sqlstate(
+            &crate::sql::partition::object_not_in_prerequisite_state("unsettled").to_string(),
+            Some("55000")
+        ),
+        (1105, "55000")
+    );
 }

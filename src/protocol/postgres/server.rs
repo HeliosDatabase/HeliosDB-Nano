@@ -529,6 +529,7 @@ impl PgIoShards {
                 builder
                     .worker_threads(1)
                     .max_blocking_threads(32)
+                    .thread_stack_size(16 * 1024 * 1024)
                     .thread_name(format!("pgwire-io-{idx}"))
                     .enable_all();
                 if pin_on_start {

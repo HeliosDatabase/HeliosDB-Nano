@@ -2,7 +2,7 @@
 //!
 //! This module implements SQL set operations that combine results from two queries.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use super::PhysicalOperator;
@@ -34,72 +34,102 @@ fn tuples_equal(a: &Tuple, b: &Tuple) -> bool {
     true
 }
 
+enum UnionMode {
+    /// `remaining` holds unconsumed child operators in reverse order (pop yields next).
+    All {
+        active: Option<Box<dyn PhysicalOperator>>,
+        remaining: Vec<Box<dyn PhysicalOperator>>,
+    },
+    /// Materialized deduplicated tuples for `UNION` (`all == false`).
+    Distinct {
+        results: Vec<Tuple>,
+        position: usize,
+    },
+}
+
 /// UNION operator
 ///
-/// Combines results from two queries. If `all` is false (UNION),
-/// removes duplicates. If `all` is true (UNION ALL), keeps all rows.
+/// Combines results from multiple queries. If `all` is false (UNION),
+/// removes duplicates. If `all` is true (UNION ALL), lazily streams all rows.
 pub struct UnionOperator {
-    /// All results materialized
-    results: Vec<Tuple>,
-    /// Current position in results
-    position: usize,
+    mode: UnionMode,
     /// Output schema
     schema: Arc<Schema>,
 }
 
 impl UnionOperator {
-    pub fn new(mut left: Box<dyn PhysicalOperator>, mut right: Box<dyn PhysicalOperator>, all: bool) -> Result<Self> {
-        let schema = left.schema();
-        let mut results = Vec::new();
+    pub fn from_operators(mut inputs: Vec<Box<dyn PhysicalOperator>>, all: bool) -> Result<Self> {
+        let schema = inputs
+            .first()
+            .map_or_else(|| Arc::new(Schema { columns: vec![] }), |op| op.schema());
 
-        // Collect all tuples from left
-        while let Some(tuple) = left.next()? {
-            results.push(tuple);
+        if all {
+            inputs.reverse();
+            let active = inputs.pop();
+            return Ok(Self {
+                mode: UnionMode::All {
+                    active,
+                    remaining: inputs,
+                },
+                schema,
+            });
         }
 
-        // Collect all tuples from right
-        while let Some(tuple) = right.next()? {
-            results.push(tuple);
-        }
+        let mut seen: HashMap<u64, Vec<usize>> = HashMap::new();
+        let mut unique_results = Vec::new();
 
-        // If not UNION ALL, remove duplicates
-        if !all {
-            let mut seen: HashSet<u64> = HashSet::new();
-            let mut unique_results = Vec::new();
-
-            for tuple in results {
+        for mut input in inputs {
+            while let Some(tuple) = input.next()? {
                 let hash = hash_tuple(&tuple);
-                // Check for actual equality in case of hash collision
-                let is_duplicate = seen.contains(&hash) && unique_results.iter().any(|t| tuples_equal(t, &tuple));
-
+                let is_duplicate = seen.get(&hash).is_some_and(|indices| {
+                    indices
+                        .iter()
+                        .any(|&idx| unique_results.get(idx).is_some_and(|t| tuples_equal(t, &tuple)))
+                });
                 if !is_duplicate {
-                    seen.insert(hash);
+                    let idx = unique_results.len();
                     unique_results.push(tuple);
+                    seen.entry(hash).or_default().push(idx);
                 }
             }
-            results = unique_results;
         }
 
         Ok(Self {
-            results,
-            position: 0,
+            mode: UnionMode::Distinct {
+                results: unique_results,
+                position: 0,
+            },
             schema,
         })
+    }
+
+    pub fn new(left: Box<dyn PhysicalOperator>, right: Box<dyn PhysicalOperator>, all: bool) -> Result<Self> {
+        Self::from_operators(vec![left, right], all)
     }
 }
 
 impl PhysicalOperator for UnionOperator {
     fn next(&mut self) -> Result<Option<Tuple>> {
-        if self.position < self.results.len() {
-            let tuple = self
-                .results
-                .get(self.position)
-                .cloned()
-                .ok_or_else(|| crate::Error::query_execution("Union index out of bounds"))?;
-            self.position += 1;
-            Ok(Some(tuple))
-        } else {
-            Ok(None)
+        match &mut self.mode {
+            UnionMode::All { active, remaining } => loop {
+                if let Some(op) = active.as_mut() {
+                    if let Some(tuple) = op.next()? {
+                        return Ok(Some(tuple));
+                    }
+                    *active = None;
+                }
+                match remaining.pop() {
+                    Some(next_op) => *active = Some(next_op),
+                    None => return Ok(None),
+                }
+            },
+            UnionMode::Distinct { results, position } => {
+                let tuple = results.get(*position).cloned();
+                if tuple.is_some() {
+                    *position += 1;
+                }
+                Ok(tuple)
+            }
         }
     }
 

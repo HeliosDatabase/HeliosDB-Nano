@@ -2355,7 +2355,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         {
             return match self.database.try_handle_session_guc(self.session_id, trimmed) {
                 Ok(_) => self.send_ok(0, 0).await,
-                Err(e) => self.send_statement_error(&e.to_string()).await,
+                Err(e) => self.send_statement_error_for(&e).await,
             };
         }
 
@@ -2580,6 +2580,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
     /// a multi-row `INSERT` that violates a constraint on its third row left
     /// rows one and two in the write set, and the next `COMMIT` persisted them.
     async fn send_statement_error(&mut self, msg: &str) -> Result<()> {
+        self.send_statement_error_with_sqlstate(msg, None).await
+    }
+
+    async fn send_statement_error_for(&mut self, err: &crate::Error) -> Result<()> {
+        let msg = err.to_string();
+        self.send_statement_error_with_sqlstate(&msg, err.raised_sqlstate())
+            .await
+    }
+
+    async fn send_statement_error_with_sqlstate(&mut self, msg: &str, sqlstate: Option<&str>) -> Result<()> {
         if self.in_transaction {
             let _ = self.database.clear_session_transaction_failure(self.session_id);
             // The engine may have ended the transaction with the error (a
@@ -2601,7 +2611,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         {
             return self.send_error(code, state, &text).await;
         }
-        let (code, state) = map_error_code(msg);
+        let (code, state) = map_error_code_with_sqlstate(msg, sqlstate);
         self.send_error(code, state, msg).await
     }
 
@@ -2649,7 +2659,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
                 self.last_row_count = rows.len() as u64;
                 self.send_result_set(&columns, &rows).await
             }
-            Err(e) => self.send_statement_error(&e.to_string()).await,
+            Err(e) => self.send_statement_error_for(&e).await,
         }
     }
 
@@ -2701,7 +2711,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
                     // order is the fix: un-aborting first would leave them
                     // committable.
                     self.rollback_failed_statement(savepoint);
-                    return self.send_statement_error(&e).await;
+                    return self.send_statement_error_for(&e).await;
                 }
             }
         }
@@ -2731,7 +2741,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             Ok(affected) => affected,
             Err(e) => {
                 self.rollback_failed_statement(savepoint);
-                return self.send_statement_error(&e).await;
+                return self.send_statement_error_for(&e).await;
             }
         };
 
@@ -2782,13 +2792,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
 
     /// Run one statement of `execute_dml`: a multi-table `DELETE` is answered
     /// here, everything else goes to the engine as written.
-    fn execute_statement(&self, stmt: &str) -> std::result::Result<u64, String> {
+    fn execute_statement(&self, stmt: &str) -> std::result::Result<u64, crate::Error> {
         match self.try_multi_table_delete(stmt, &[]) {
-            Some(result) => result,
-            None => self
-                .database
-                .execute_for_session(self.session_id, stmt)
-                .map_err(|e| e.to_string()),
+            Some(result) => result.map_err(crate::Error::query_execution),
+            None => self.database.execute_for_session(self.session_id, stmt),
         }
     }
 
@@ -4068,7 +4075,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         if causes_implicit_commit(trimmed) {
             self.implicit_commit()?;
         } else if let Err(e) = self.ensure_implicit_transaction() {
-            return self.send_statement_error(&e.to_string()).await;
+            return self.send_statement_error_for(&e).await;
         }
         if !self.in_transaction {
             self.next_txn_isolation = None;
@@ -4091,7 +4098,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
                     self.last_row_count = rows.len() as u64;
                     self.send_binary_result_set(&columns, &rows).await
                 }
-                Err(e) => self.send_statement_error(&e.to_string()).await,
+                Err(e) => self.send_statement_error_for(&e).await,
             }
         } else {
             // DML / DDL with bound parameters
@@ -4107,11 +4114,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             // cover it too or the hole simply moves here.
             let savepoint = self.statement_savepoint();
             let outcome = match self.try_multi_table_delete(trimmed, &params) {
-                Some(result) => result,
+                Some(result) => result.map_err(crate::Error::query_execution),
                 None => self
                     .database
-                    .execute_params_for_session(self.session_id, trimmed, &params)
-                    .map_err(|e| e.to_string()),
+                    .execute_params_for_session(self.session_id, trimmed, &params),
             };
             match outcome {
                 Ok(affected) => {
@@ -4130,7 +4136,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
                 }
                 Err(e) => {
                     self.rollback_failed_statement(savepoint);
-                    self.send_statement_error(&e.to_string()).await
+                    self.send_statement_error_for(&e).await
                 }
             }
         }
@@ -4685,6 +4691,23 @@ pub(crate) fn value_to_mysql_string(v: &Value) -> String {
 // MySQL error code mapping
 // ============================================================================
 
+pub(super) fn map_error_code_with_sqlstate(err_msg: &str, sqlstate: Option<&str>) -> (u16, &'static str) {
+    let mapped = map_error_code(err_msg);
+    if mapped != (1105, "HY000") {
+        return mapped;
+    }
+    match sqlstate {
+        Some("55006") => (1205, "55006"),
+        Some("42703") => (1054, "42S22"),
+        Some("53200" | "54000") => (1041, "HY000"),
+        Some("22023") => (1210, "HY000"),
+        Some("42804") => (1064, "42000"),
+        Some("55000") => (1105, "55000"),
+        Some("42P17") => (1480, "HY000"),
+        _ => mapped,
+    }
+}
+
 /// Map an error message to the appropriate MySQL error code and SQL state.
 pub(super) fn map_error_code(err_msg: &str) -> (u16, &'static str) {
     // A trigger's SIGNAL / RAISE (ER_SIGNAL_EXCEPTION with its SQLSTATE), and
@@ -4818,6 +4841,23 @@ pub(super) fn map_error_code(err_msg: &str) -> (u16, &'static str) {
     if err_msg.contains(crate::error::READ_ONLY_SQL_TRANSACTION_MARKER) {
         return (1792, "25006");
     }
+    if lower.contains("another placement command is already running")
+        || lower.contains("rebalance partitions is already running")
+    {
+        return (1205, "55006");
+    }
+    if lower.contains(crate::graph::community::REBALANCE_MEMORY_LIMIT_MARKER) {
+        return (1041, "HY000"); // ER_OUT_OF_RESOURCES
+    }
+    if lower.contains("partitions must be between 2 and 1024")
+        || lower.contains("unknown partition tier")
+        || lower.contains("unknown precision")
+    {
+        return (1210, "HY000"); // ER_WRONG_ARGUMENTS
+    }
+    if lower.contains("edge weight column") || lower.contains("must match entity column") {
+        return (1064, "42000");
+    }
     if lower.contains("could not serialize access")
         || lower.contains("serialization failure")
         || lower.contains("deadlock")
@@ -4837,10 +4877,13 @@ pub(super) fn map_error_code(err_msg: &str) -> (u16, &'static str) {
         (1215, "HY000") // ER_CANNOT_ADD_FOREIGN
     } else if lower.contains("duplicate") || lower.contains("unique") || lower.contains("already exists") {
         (1062, "23000") // ER_DUP_ENTRY
+    } else if lower.contains("unknown column")
+        || (lower.contains("column ") && (lower.contains("not found") || lower.contains("does not exist")))
+        || lower.contains("cannot determine edge columns")
+    {
+        (1054, "42S22") // ER_BAD_FIELD_ERROR
     } else if lower.contains("does not exist") || lower.contains("not found") || lower.contains("doesn't exist") {
         (1146, "42S02") // ER_NO_SUCH_TABLE
-    } else if lower.contains("unknown column") || (lower.contains("column") && lower.contains("not found")) {
-        (1054, "42S22") // ER_BAD_FIELD_ERROR
     } else if lower.contains("syntax") || lower.contains("parse") {
         (1064, "42000") // ER_PARSE_ERROR
     } else if lower.contains("access denied") {

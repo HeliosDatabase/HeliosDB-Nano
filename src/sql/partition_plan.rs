@@ -81,6 +81,21 @@ pub(crate) fn is_partition_scan_alias(alias: &str) -> bool {
     alias.starts_with(PARTITIONS_OF)
 }
 
+/// True when `plan` is a leaf scan (possibly under `Filter`) still carrying a
+/// partition expansion alias (`PARTITIONS_OF`).
+pub(crate) fn is_marked_leaf(plan: &LogicalPlan) -> bool {
+    let mut cur = plan;
+    while let LogicalPlan::Filter { input, .. } = cur {
+        cur = input;
+    }
+    match cur {
+        LogicalPlan::Scan { alias, .. } | LogicalPlan::FilteredScan { alias, .. } => {
+            alias.as_deref().is_some_and(is_partition_scan_alias)
+        }
+        _ => false,
+    }
+}
+
 /// `UNION ALL` of `plans` in order, as a balanced tree: a table with a
 /// thousand partitions is ten levels deep, not a thousand.
 fn append(mut plans: Vec<LogicalPlan>) -> Option<LogicalPlan> {

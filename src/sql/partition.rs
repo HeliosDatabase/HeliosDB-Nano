@@ -96,6 +96,8 @@ pub fn mysql_error_for_message(message: &str) -> Option<(u16, &'static str)> {
         "23514" if message.contains(NO_PARTITION_FOUND) => Some((1526, "HY000")),
         "23514" => Some((3819, "HY000")),
         "42809" => Some((1505, "HY000")),
+        "42P17" => Some((1480, "HY000")),
+        "55000" => Some((1105, "55000")),
         _ => None,
     }
 }
