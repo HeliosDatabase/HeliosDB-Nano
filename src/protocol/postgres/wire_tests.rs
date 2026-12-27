@@ -15748,6 +15748,9 @@ fn wire_delete_returning_alias_and_qualify_comments_regressions() {
                     db.execute("INSERT INTO ret_kw_t VALUES (1, 1, 4, 7)")
                         .expect("seed kw");
                     db.execute("CREATE TABLE ret_nopk_t (v INT)").expect("create nopk");
+                    db.execute("CREATE TABLE no_ret_t (id INT PRIMARY KEY)")
+                        .expect("create no_ret_t");
+                    db.execute("INSERT INTO no_ret_t VALUES (1)").expect("seed no_ret_t");
 
                     let (mut handler, mut client) = test_handler(Arc::clone(&db));
 
@@ -15857,7 +15860,7 @@ fn wire_delete_returning_alias_and_qualify_comments_regressions() {
                     assert_eq!(data_rows(&exec_out), vec![vec![Some(b"11".to_vec())]]);
 
                     // Preserved bare table alias `returning` forms
-                    for (sql, expected_cols, expected_row) in [
+                    for (idx, (sql, expected_cols, expected_row)) in [
                         (
                             "DELETE FROM ret_h4_t returning RETURNING *",
                             vec!["id", "name", "returning"],
@@ -15883,9 +15886,37 @@ fn wire_delete_returning_alias_and_qualify_comments_regressions() {
                             vec!["id"],
                             vec![Some(b"8".to_vec())],
                         ),
-                    ] {
+                        (
+                            "DELETE FROM ret_h4_t AS returning RETURNING -1",
+                            vec!["-1"],
+                            vec![Some(b"-1".to_vec())],
+                        ),
+                        (
+                            "DELETE FROM ret_h4_t \"returning\" RETURNING -1",
+                            vec!["-1"],
+                            vec![Some(b"-1".to_vec())],
+                        ),
+                        (
+                            "DELETE FROM ret_h4_t returning RETURNING |/ 9",
+                            vec!["+"],
+                            vec![Some(b"3.0".to_vec())],
+                        ),
+                        (
+                            "DELETE FROM ret_h4_t returning RETURNING returning - 1",
+                            vec!["returning - 1"],
+                            vec![Some(b"9".to_vec())],
+                        ),
+                        (
+                            "DELETE FROM ret_h4_t returning RETURNING returning AS r",
+                            vec!["r"],
+                            vec![Some(b"10".to_vec())],
+                        ),
+                    ]
+                    .into_iter()
+                    .enumerate()
+                    {
                         db.execute("INSERT INTO ret_h4_t VALUES (8, 'h', 10)")
-                            .expect("seed alias");
+                            .expect("reseed alias");
                         handler
                             .dispatch_message(FrontendMessage::Query { query: sql.into() })
                             .await
@@ -15895,9 +15926,58 @@ fn wire_delete_returning_alias_and_qualify_comments_regressions() {
                         if expected_cols[0] != "+" {
                             assert_eq!(row_description_names(&out), expected_cols, "{sql}");
                         }
-                        assert_eq!(data_rows(&out), vec![expected_row], "{sql}");
+                        assert_eq!(data_rows(&out), vec![expected_row.clone()], "{sql}");
                         assert_eq!(command_tags(&out), vec!["DELETE 1".to_string()], "{sql}");
+
+                        // Extended protocol (`Parse`/`Bind`/`Describe`/`Execute`/`Sync`) parity check
+                        db.execute("INSERT INTO ret_h4_t VALUES (8, 'h', 10)")
+                            .expect("reseed ext alias");
+                        let stmt_name = format!("ext_alias_{idx}");
+                        let (fields, ext_out) = gh23_c2_extended(
+                            &mut handler,
+                            &mut client,
+                            &stmt_name,
+                            sql,
+                            vec![],
+                            vec![],
+                            vec![],
+                            vec![0],
+                        )
+                        .await;
+                        assert!(sqlstates(&ext_out).is_empty(), "ext {sql}: {:?}", sqlstates(&ext_out));
+                        if expected_cols[0] != "+" {
+                            assert_eq!(
+                                fields.iter().map(|(n, _, _)| n.as_str()).collect::<Vec<_>>(),
+                                expected_cols,
+                                "ext {sql}"
+                            );
+                        }
+                        assert_eq!(data_rows(&ext_out), vec![expected_row], "ext {sql}");
+                        assert_eq!(command_tags(&ext_out), vec!["DELETE 1".to_string()], "ext {sql}");
                     }
+
+                    // Fail-closed 42703 on a table without column `returning` (SimpleQuery + Extended)
+                    let fail_sql = "DELETE FROM no_ret_t RETURNING returning - 1";
+                    handler
+                        .dispatch_message(FrontendMessage::Query { query: fail_sql.into() })
+                        .await
+                        .expect("simple query no_ret_t");
+                    let fail_simple = drain(&mut client).await;
+                    assert_eq!(sqlstates(&fail_simple), vec!["42703".to_string()], "simple {fail_sql}");
+                    assert!(command_tags(&fail_simple).is_empty(), "simple {fail_sql}");
+                    let (_fields, fail_ext) = gh23_c2_extended(
+                        &mut handler,
+                        &mut client,
+                        "ext_fail_no_ret",
+                        fail_sql,
+                        vec![],
+                        vec![],
+                        vec![],
+                        vec![0],
+                    )
+                    .await;
+                    assert_eq!(sqlstates(&fail_ext), vec!["42703".to_string()], "ext {fail_sql}");
+                    assert!(command_tags(&fail_ext).is_empty(), "ext {fail_sql}");
 
                     for sql in [
                         "DELETE FROM ret_h4_t returning WHERE id = 9",

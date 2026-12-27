@@ -729,5 +729,41 @@ mod tests {
                 "ORDER BY id LIMIT 1".to_string()
             ))
         );
+        assert_eq!(
+            split_dml_and_tail_for_parse("DELETE FROM t AS returning LIMIT 1 RETURNING -1").unwrap(),
+            Some((
+                "DELETE FROM t AS returning RETURNING -1".to_string(),
+                "LIMIT 1".to_string()
+            ))
+        );
+        assert_eq!(
+            split_dml_and_tail_for_parse("DELETE FROM t AS returning ORDER BY id LIMIT 1 RETURNING -1").unwrap(),
+            Some((
+                "DELETE FROM t AS returning RETURNING -1".to_string(),
+                "ORDER BY id LIMIT 1".to_string()
+            ))
+        );
+        assert_eq!(
+            split_dml_and_tail_for_parse("DELETE FROM t LIMIT 1 RETURNING returning - 1").unwrap(),
+            Some((
+                "DELETE FROM t RETURNING returning - 1".to_string(),
+                "LIMIT 1".to_string()
+            ))
+        );
+        assert_eq!(
+            split_dml_and_tail_for_parse("DELETE FROM t returning ORDER BY id LIMIT 1 RETURNING returning - 1")
+                .unwrap(),
+            Some((
+                "DELETE FROM t returning RETURNING returning - 1".to_string(),
+                "ORDER BY id LIMIT 1".to_string()
+            ))
+        );
+        assert_eq!(
+            split_dml_and_tail_for_parse("DELETE FROM t RETURNING returning ORDER BY id LIMIT 1").unwrap(),
+            Some((
+                "DELETE FROM t RETURNING returning".to_string(),
+                "ORDER BY id LIMIT 1".to_string()
+            ))
+        );
     }
 }

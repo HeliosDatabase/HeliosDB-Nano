@@ -3861,14 +3861,25 @@ impl Parser {
     /// Rewrites two misbound shapes via [`Self::split_bare_delete_returning`]:
     /// 1. `DELETE FROM t RETURNING (id)` / `RETURNING (returning)` / `RETURNING (a, b)`:
     ///    `alias.columns` is non-empty and `delete.returning` is `None`.
-    /// 2. `DELETE FROM t RETURNING returning + 1` / `returning - 1` / unary prefix op:
+    /// 2. `DELETE FROM t RETURNING returning + 1` / `returning - 1` / `returning ~ ...` / `returning AS r`:
     ///    `alias.columns` is empty, `delete.returning` is `Some(...)`, and the
-    ///    token immediately following the second `returning` is a unary prefix
-    ///    punctuation operator (`+`, `-`, `~`, `@`, `|/`, `||/`, `!!`).
+    ///    token immediately following the second `returning` is `AS` or a unary/infix
+    ///    punctuation operator (`+`, `-` excluding `->`, `~` excluding `~*`/`~=`).
     ///
-    /// Preserves `DELETE FROM t returning RETURNING *`, `AS returning`,
+    /// Preserves `DELETE FROM t returning RETURNING *`, `AS returning RETURNING ...`,
+    /// `"returning" RETURNING ...`, `returning RETURNING |/ 9`,
     /// `returning RETURNING returning`, `returning RETURNING returning + 1`,
+    /// `returning RETURNING returning - 1`, `returning RETURNING returning AS r`,
     /// `returning RETURNING (id)`, `returning WHERE ...`, and bare `returning`.
+    ///
+    /// # Precedence
+    ///
+    /// Because `DELETE FROM t RETURNING returning <op> ...` and
+    /// `DELETE FROM t returning RETURNING <op> ...` are lexically identical modulo
+    /// case and whitespace and PostgreSQL reserves `RETURNING`, `RETURNING returning <op> ...`
+    /// (`+`, `-`, `~`, `AS`) takes precedence over an unquoted bare table alias `returning`.
+    /// Callers pairing table alias `returning` with a unary `RETURNING` expression
+    /// (`-1`, `+1`, `~1`) must write `AS returning` or `"returning"`.
     fn rewrite_misbound_delete_returning(processed_sql: &str, statements: &[Statement]) -> Option<String> {
         let Some(Statement::Delete(delete)) = statements.first() else {
             return None;
@@ -3911,11 +3922,6 @@ impl Parser {
                     Some(b'+') => true,
                     Some(b'-') => adj != Some(b'>'),
                     Some(b'~') => !matches!(adj, Some(b'*' | b'=')),
-                    Some(b'@') => !matches!(adj, Some(b'>' | b'?' | b'@')),
-                    Some(b'!') => adj == Some(b'!'),
-                    Some(b'|') => {
-                        adj == Some(b'/') || rest.as_bytes().get(t.end..).is_some_and(|r| r.starts_with(b"|/"))
-                    }
                     _ => false,
                 }
             });
@@ -7106,8 +7112,13 @@ mod tests {
             for (sql, expect_returning, expect_selection) in [
                 ("DELETE FROM t returning RETURNING *", true, false),
                 ("DELETE FROM t AS returning RETURNING *", true, false),
+                ("DELETE FROM t AS returning RETURNING -1", true, false),
+                ("DELETE FROM t \"returning\" RETURNING -1", true, false),
+                ("DELETE FROM t returning RETURNING |/ 9", true, false),
                 ("DELETE FROM t returning RETURNING returning", true, false),
                 ("DELETE FROM t returning RETURNING returning + 1", true, false),
+                ("DELETE FROM t returning RETURNING returning - 1", true, false),
+                ("DELETE FROM t returning RETURNING returning AS r", true, false),
                 ("DELETE FROM t returning RETURNING (id)", true, false),
                 ("DELETE FROM t returning WHERE id = 1", false, true),
                 ("DELETE FROM t returning", false, false),
@@ -7132,7 +7143,103 @@ mod tests {
                 }
                 assert_eq!(delete.returning.is_some(), expect_returning, "{sql:?}");
                 assert_eq!(delete.selection.is_some(), expect_selection, "{sql:?}");
+
+                if let Some(ret) = &delete.returning {
+                    match sql {
+                        "DELETE FROM t AS returning RETURNING -1" | "DELETE FROM t \"returning\" RETURNING -1" => {
+                            assert!(
+                                matches!(
+                                    ret.as_slice(),
+                                    [sqlparser::ast::SelectItem::UnnamedExpr(sqlparser::ast::Expr::UnaryOp {
+                                        op: sqlparser::ast::UnaryOperator::Minus,
+                                        ..
+                                    })]
+                                ),
+                                "expected UnaryOp(-, 1) for {sql:?}, got {ret:?}"
+                            );
+                        }
+                        "DELETE FROM t returning RETURNING |/ 9" => {
+                            assert!(
+                                matches!(
+                                    ret.as_slice(),
+                                    [sqlparser::ast::SelectItem::UnnamedExpr(sqlparser::ast::Expr::UnaryOp {
+                                        op: sqlparser::ast::UnaryOperator::PGSquareRoot,
+                                        ..
+                                    })]
+                                ),
+                                "expected UnaryOp(PGSquareRoot, 9) for {sql:?}, got {ret:?}"
+                            );
+                        }
+                        "DELETE FROM t returning RETURNING returning - 1" => {
+                            assert!(
+                                matches!(
+                                    ret.as_slice(),
+                                    [sqlparser::ast::SelectItem::UnnamedExpr(
+                                        sqlparser::ast::Expr::BinaryOp {
+                                            op: sqlparser::ast::BinaryOperator::Minus,
+                                            ..
+                                        }
+                                    )]
+                                ),
+                                "expected BinaryOp(returning - 1) for {sql:?}, got {ret:?}"
+                            );
+                        }
+                        "DELETE FROM t returning RETURNING returning AS r" => {
+                            assert!(
+                                matches!(
+                                    ret.as_slice(),
+                                    [sqlparser::ast::SelectItem::ExprWithAlias { alias, .. }] if alias.value == "r"
+                                ),
+                                "expected ExprWithAlias(returning AS r) for {sql:?}, got {ret:?}"
+                            );
+                        }
+                        _ => {}
+                    }
+                }
             }
+        }
+
+        #[test]
+        fn parse_pins_delete_returning_precedence_over_bare_alias() {
+            let parser = Parser::new();
+            let stmt = parser
+                .parse_one("DELETE FROM t returning RETURNING -1")
+                .expect("documented precedence form parses");
+            let Statement::Delete(delete) = stmt else {
+                panic!("expected DELETE");
+            };
+            let table = match &delete.from {
+                sqlparser::ast::FromTable::WithFromKeyword(t) | sqlparser::ast::FromTable::WithoutKeyword(t) => {
+                    t.first().unwrap()
+                }
+            };
+            match &table.relation {
+                sqlparser::ast::TableFactor::Table { alias, .. } => {
+                    assert!(alias.is_none(), "expected alias = None, got {alias:?}");
+                }
+                other => panic!("unexpected relation: {other:?}"),
+            }
+            assert_eq!(
+                delete.selection,
+                Some(sqlparser::ast::Expr::Value(sqlparser::ast::Value::Boolean(true)))
+            );
+            let ret = delete.returning.expect("missing RETURNING items");
+            assert!(
+                matches!(
+                    ret.as_slice(),
+                    [sqlparser::ast::SelectItem::UnnamedExpr(
+                        sqlparser::ast::Expr::BinaryOp {
+                            left,
+                            op: sqlparser::ast::BinaryOperator::Minus,
+                            ..
+                        }
+                    )] if matches!(
+                        left.as_ref(),
+                        sqlparser::ast::Expr::Identifier(ident) if ident.value.eq_ignore_ascii_case("returning")
+                    )
+                ),
+                "expected BinaryOp(Ident(RETURNING), Minus, 1), got {ret:?}"
+            );
         }
     }
 

@@ -771,5 +771,62 @@ mod limited_dml_returning_wire {
                 "{sql} must report CommandComplete(1): {msgs:?}"
             );
         }
+
+        // Option 2A limited DML DELETE ... RETURNING regressions under sqlite dialect
+        for (sql, expected_cell) in [
+            ("DELETE FROM ret_h4_lim AS returning LIMIT 1 RETURNING -1", "-1"),
+            (
+                "DELETE FROM ret_h4_lim AS returning ORDER BY id LIMIT 1 RETURNING -1",
+                "-1",
+            ),
+            ("DELETE FROM ret_h4_lim LIMIT 1 RETURNING returning - 1", "9"),
+            (
+                "DELETE FROM ret_h4_lim returning ORDER BY id LIMIT 1 RETURNING returning - 1",
+                "19",
+            ),
+        ] {
+            client
+                .batch_execute(
+                    "DELETE FROM ret_h4_lim; \
+                     INSERT INTO ret_h4_lim VALUES (1, 'alpha', 10), (2, 'beta', 20);",
+                )
+                .await
+                .unwrap();
+            let seed_sql =
+                if sql.contains("ORDER BY id LIMIT 1 RETURNING returning - 1") && sql.contains("returning ORDER BY") {
+                    // Exercise deleting the second row (`returning = 20`) via ORDER BY id LIMIT 1
+                    client
+                        .batch_execute("DELETE FROM ret_h4_lim WHERE id = 1;")
+                        .await
+                        .unwrap();
+                    sql
+                } else {
+                    sql
+                };
+            let msgs = client.simple_query(seed_sql).await.unwrap();
+            let val = msgs
+                .iter()
+                .find_map(|m| match m {
+                    SimpleQueryMessage::Row(row) => row.get(0).map(str::to_string),
+                    _ => None,
+                })
+                .unwrap_or_else(|| panic!("{seed_sql} missing DataRow: {msgs:?}"));
+            assert_eq!(val, expected_cell, "{seed_sql}");
+            assert!(
+                msgs.iter().any(|m| matches!(m, SimpleQueryMessage::CommandComplete(1))),
+                "{seed_sql} must report CommandComplete(1): {msgs:?}"
+            );
+        }
+
+        client.batch_execute("SET sql_dialect = 'postgres';").await.unwrap();
+        let pg_err = client
+            .simple_query("DELETE FROM ret_h4_lim AS returning LIMIT 1 RETURNING -1")
+            .await
+            .unwrap_err();
+        assert_eq!(
+            pg_err.code().map(tokio_postgres::error::SqlState::code),
+            Some("42601"),
+            "postgres dialect must reject LIMIT in DELETE: {pg_err}"
+        );
     }
 }
