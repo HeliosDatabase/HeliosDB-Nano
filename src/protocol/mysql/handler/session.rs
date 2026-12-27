@@ -161,7 +161,7 @@ fn isolation_level(name: &str) -> IsolationLevel {
 
 fn db_error(error: &crate::Error) -> VarError {
     let text = error.to_string();
-    let (code, state) = map_error_code(&text);
+    let (code, state) = map_error_code_with_sqlstate(&text, error.raised_sqlstate());
     VarError {
         code,
         state,
@@ -932,5 +932,13 @@ mod tests {
         assert!(!allowed("WITH c AS (SELECT 1) DELETE FROM t"));
         assert!(!allowed("CREATE TABLE t (a int)"));
         assert!(!allowed("SELECT * INTO OUTFILE 'x' FROM t"));
+    }
+
+    #[test]
+    fn db_error_preserves_raised_sqlstate() {
+        let syntax = db_error(&crate::Error::sql_state("42601", "missing USING clause"));
+        assert_eq!((syntax.code, syntax.state), (1064, "42000"));
+        let unsup = db_error(&crate::Error::sql_state("0A000", "not supported here"));
+        assert_eq!((unsup.code, unsup.state), (1235, "0A000"));
     }
 }

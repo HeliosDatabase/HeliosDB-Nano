@@ -1981,6 +1981,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
                                 info!("MySQL connection {} closed", connection_id);
                                 break;
                             }
+                            MySqlError::Db(ref db_err) => {
+                                error!("Command error: {}", e);
+                                let _ = self.send_statement_error_for(db_err).await;
+                            }
                             _ => {
                                 error!("Command error: {}", e);
                                 let _ = self.send_statement_error(&e.to_string()).await;
@@ -2517,7 +2521,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         // unless it is one MySQL runs by itself.
         if !defines_data {
             if let Err(e) = self.ensure_implicit_transaction() {
-                return self.send_statement_error(&e.to_string()).await;
+                return self.send_statement_error_for(&e).await;
             }
         }
         if !self.in_transaction {
@@ -4160,7 +4164,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         let ncols = columns.len();
         // Spec R5.2: before the first byte of the result set.
         if let Some(refused) = Self::refuse_mismatched_rows(ncols, rows) {
-            return self.send_statement_error(&refused.to_string()).await;
+            return self.send_statement_error_for(&refused).await;
         }
 
         // 1. Column count
@@ -4255,7 +4259,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         let ncols = columns.len();
         // Spec R5.2: before the first byte of the result set.
         if let Some(refused) = Self::refuse_mismatched_rows(ncols, rows) {
-            return self.send_statement_error(&refused.to_string()).await;
+            return self.send_statement_error_for(&refused).await;
         }
 
         // 1. Column count
@@ -4701,7 +4705,12 @@ pub(super) fn map_error_code_with_sqlstate(err_msg: &str, sqlstate: Option<&str>
         Some("42703") => (1054, "42S22"),
         Some("53200" | "54000") => (1041, "HY000"),
         Some("22023") => (1210, "HY000"),
-        Some("42804") => (1064, "42000"),
+        Some("42601" | "42804") => (1064, "42000"),
+        Some("42809") => (1505, "HY000"),
+        Some("0A000") => (1235, "0A000"),
+        Some("40001") => (1213, "40001"),
+        Some("57014") => (1317, "70100"),
+        Some("2BP01") => (3730, "HY000"),
         Some("55000") => (1105, "55000"),
         Some("42P17") => (1480, "HY000"),
         _ => mapped,
@@ -4826,10 +4835,10 @@ pub(super) fn map_error_code(err_msg: &str) -> (u16, &'static str) {
     if lower.contains("canceling statement due to statement timeout") {
         return (3024, "HY000"); // ER_QUERY_TIMEOUT
     }
-    // A table that a foreign key of another table references cannot be dropped
-    // (PostgreSQL 2BP01): MySQL's own error is ER_FK_CANNOT_DROP_PARENT, not the
-    // row-level 1452 the `constraint` arm below would give it.
-    if lower.contains("cannot be dropped because some objects depend on it: constraint") {
+    // A table, role, or function that another object depends on cannot be
+    // dropped (PostgreSQL 2BP01): MySQL's error is ER_FK_CANNOT_DROP_PARENT,
+    // not the row-level 1452 (`constraint` arm) or 1105/HY000.
+    if lower.contains("cannot be dropped because some objects depend") {
         return (3730, "HY000"); // ER_FK_CANNOT_DROP_PARENT
     }
     if lower.contains("current transaction is aborted") {
@@ -4857,6 +4866,9 @@ pub(super) fn map_error_code(err_msg: &str) -> (u16, &'static str) {
     }
     if lower.contains("edge weight column") || lower.contains("must match entity column") {
         return (1064, "42000");
+    }
+    if lower.starts_with("sql parse error:") {
+        return (1064, "42000"); // ER_PARSE_ERROR
     }
     if lower.contains("could not serialize access")
         || lower.contains("serialization failure")

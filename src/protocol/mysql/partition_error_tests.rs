@@ -117,3 +117,110 @@ fn partition_and_community_errors_do_not_degrade_to_unknown() {
         (1105, "55000")
     );
 }
+
+fn code_with_sqlstate(db: &EmbeddedDatabase, sql: &str) -> (u16, &'static str) {
+    let err = db.execute(&translate(sql)).expect_err(sql);
+    let message = err.to_string();
+    super::handler::map_error_code_with_sqlstate(&message, err.raised_sqlstate())
+}
+
+#[test]
+fn rebalance_syntax_and_community_drop_dependents_map_without_unknown() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    db.execute("CREATE TABLE edges_err (from_node INT NOT NULL, to_node INT NOT NULL)")
+        .unwrap();
+    db.execute(
+        "CREATE TABLE comm_err (id INT NOT NULL, v INT) \
+         PARTITION BY COMMUNITY (id USING edges_err PARTITIONS 4)",
+    )
+    .unwrap();
+    db.execute("CREATE TABLE hil_err (a INT NOT NULL, b INT NOT NULL) PARTITION BY HILBERT (a, b)")
+        .unwrap();
+    db.execute("CREATE TABLE zor_err (a INT NOT NULL, b INT NOT NULL) PARTITION BY ZORDER (a, b)")
+        .unwrap();
+
+    // 42601 REBALANCE PARTITIONS / PARTITIONS syntax & option refusals -> (1064, "42000")
+    for sql in [
+        "ALTER TABLE comm_err REBALANCE PARTITIONS",
+        "ALTER TABLE comm_err REBALANCE PARTITIONS USING BOGUS",
+        "ALTER TABLE comm_err REBALANCE PARTITIONS PARTITIONS 4 PARTITIONS 8",
+        "ALTER TABLE comm_err REBALANCE PARTITIONS PARTITIONS",
+        "ALTER TABLE hil_err REBALANCE PARTITIONS USING LEIDEN",
+        "ALTER TABLE zor_err REBALANCE PARTITIONS PARTITIONS 4",
+    ] {
+        assert_eq!(code_with_sqlstate(&db, sql), (1064, "42000"), "{sql}");
+    }
+    // 22023 out-of-range PARTITIONS count -> (1210, "HY000")
+    assert_eq!(
+        code_with_sqlstate(
+            &db,
+            "ALTER TABLE comm_err REBALANCE PARTITIONS PARTITIONS 1 USING LEIDEN",
+        ),
+        (1210, "HY000")
+    );
+
+    // 2BP01 DROP TABLE <edges> referenced by PARTITION BY COMMUNITY -> (3730, "HY000")
+    assert_eq!(code_with_sqlstate(&db, "DROP TABLE edges_err"), (3730, "HY000"));
+    assert_eq!(code(&db, "DROP TABLE edges_err"), (3730, "HY000"));
+}
+
+#[test]
+fn non_marker_sqlstates_and_dependents_have_mysql_mappings() {
+    use super::handler::{map_error_code, map_error_code_with_sqlstate};
+
+    // 2BP01 non-FK dependent objects (PARTITION BY REFERENCE, role, function, SHARD KEY)
+    assert_eq!(
+        map_error_code(
+            "Query execution error: table \"p\" cannot be dropped because some objects depend on it: \
+             table \"c\" is partitioned by reference to it; drop that table first"
+        ),
+        (3730, "HY000")
+    );
+    assert_eq!(
+        map_error_code(
+            "Query execution error: role \"app\" cannot be dropped because some objects depend on it \
+             (revoke its privileges first): table t"
+        ),
+        (3730, "HY000")
+    );
+    assert_eq!(
+        map_error_code_with_sqlstate(
+            "cannot drop column \"id\" of table \"t\" because it is part of the SHARD KEY",
+            Some("2BP01")
+        ),
+        (3730, "HY000")
+    );
+
+    // Non-marker 42601, 42809, 0A000, 40001, 57014
+    assert_eq!(
+        map_error_code_with_sqlstate("custom syntax error", Some("42601")),
+        (1064, "42000")
+    );
+    assert_eq!(
+        map_error_code_with_sqlstate(
+            "cannot attach \"c\" because it declares its own SHARD KEY; drop its SHARD KEY first",
+            Some("42809")
+        ),
+        (1505, "HY000")
+    );
+    assert_eq!(
+        map_error_code_with_sqlstate(
+            "moving row to another partition during a BEFORE FOR EACH ROW trigger is not supported",
+            Some("0A000")
+        ),
+        (1235, "0A000")
+    );
+    assert_eq!(
+        map_error_code_with_sqlstate("custom serialization conflict", Some("40001")),
+        (1213, "40001")
+    );
+    assert_eq!(
+        map_error_code_with_sqlstate("custom user cancellation", Some("57014")),
+        (1317, "70100")
+    );
+    // Statement timeout wording still takes precedence over generic 57014 interrupt fallback.
+    assert_eq!(
+        map_error_code_with_sqlstate("canceling statement due to statement timeout", Some("57014")),
+        (3024, "HY000")
+    );
+}

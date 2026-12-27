@@ -111,7 +111,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             .query_with_columns_for_session(self.session_id, "SELECT datname FROM pg_database ORDER BY datname");
         let rows = match listed {
             Ok((rows, _)) => rows,
-            Err(e) => return self.send_statement_error(&e.to_string()).await,
+            Err(e) => return self.send_statement_error_for(&e).await,
         };
         let pattern = extract_like_pattern(sql);
         let names: Vec<String> = rows
@@ -136,7 +136,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             .query_with_columns_for_session(self.session_id, "SELECT * FROM pg_stat_activity ORDER BY pid");
         let (activity, names) = match listed {
             Ok(result) => result,
-            Err(e) => return self.send_statement_error(&e.to_string()).await,
+            Err(e) => return self.send_statement_error_for(&e).await,
         };
         let column = |name: &str| names.iter().position(|n| n.eq_ignore_ascii_case(name));
         let (pid_at, user_at, addr_at, port_at, db_at, state_at, query_at, state_change_at) = (
