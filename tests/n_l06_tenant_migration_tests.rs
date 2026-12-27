@@ -459,3 +459,395 @@ fn n_l06_concurrent_writes_on_non_pk_table_and_fenced_cutover_consistency() {
         src_agg[0].values
     );
 }
+
+fn seed_paused_uncontextualized_events(
+    db: &EmbeddedDatabase,
+    src_id: heliosdb_nano::tenant::TenantId,
+    other_id: heliosdb_nano::tenant::TenantId,
+) {
+    db.execute("CREATE TABLE events (id INT PRIMARY KEY, tenant_id TEXT, payload TEXT, amount INT)")
+        .unwrap();
+    for chunk_start in (1..=1500).step_by(500) {
+        let values: String = (chunk_start..(chunk_start + 500))
+            .map(|i| format!("({i}, '{src_id}', 'init_{i}', {})", i * 10))
+            .collect::<Vec<_>>()
+            .join(", ");
+        db.execute(&format!("INSERT INTO events VALUES {values}"))
+            .unwrap();
+    }
+    let other_values: String = (2001..=2050)
+        .map(|i| format!("({i}, '{other_id}', 'other_{i}', {})", i * 10))
+        .collect::<Vec<_>>()
+        .join(", ");
+    db.execute(&format!("INSERT INTO events VALUES {other_values}"))
+        .unwrap();
+}
+
+fn run_paused_uncontextualized_phase2_dml(
+    db: &EmbeddedDatabase,
+    src_id: heliosdb_nano::tenant::TenantId,
+    other_id: heliosdb_nano::tenant::TenantId,
+) {
+    // Uncontextualized Phase 2 DML across fast, parameterized, escrow, and rollback paths.
+    db.execute("UPDATE events SET payload = 'upd_1' WHERE id = 1")
+        .unwrap();
+    db.execute("UPDATE events SET payload = 'upd_1499' WHERE id = 1499")
+        .unwrap();
+    db.execute(&format!(
+        "INSERT INTO events VALUES (1501, '{src_id}', 'new_1501', 15010)"
+    ))
+    .unwrap();
+    db.execute("DELETE FROM events WHERE id = 2").unwrap();
+    db.execute_params("DELETE FROM events WHERE id = $1", &[Value::Int4(3)])
+        .unwrap();
+    db.execute("BEGIN").unwrap();
+    db.execute_params(
+        "UPDATE events SET amount = amount + $1 WHERE id = $2",
+        &[Value::Int4(50), Value::Int4(4)],
+    )
+    .unwrap();
+    db.execute("COMMIT").unwrap();
+
+    db.execute("BEGIN").unwrap();
+    db.execute(&format!(
+        "INSERT INTO events VALUES (1502, '{src_id}', 'rolled_back', 0)"
+    ))
+    .unwrap();
+    db.execute("ROLLBACK").unwrap();
+
+    // Non-migrating `other` tenant DML must produce zero CDC events.
+    db.execute(&format!(
+        "INSERT INTO events VALUES (2051, '{other_id}', 'other_new', 20510)"
+    ))
+    .unwrap();
+    db.execute("UPDATE events SET payload = 'other_upd' WHERE id = 2001")
+        .unwrap();
+    db.execute("DELETE FROM events WHERE id = 2002").unwrap();
+    assert!(
+        db.tenant_manager
+            .get_cdc_log(other_id)
+            .is_none_or(|l| l.changes.is_empty()),
+        "non-migrating shared tenant must not emit CDC events"
+    );
+
+    // Cross-tenant moves while Paused: src -> other (disappears) and other -> src (appears).
+    db.execute(&format!("UPDATE events SET tenant_id = '{other_id}' WHERE id = 5"))
+        .unwrap();
+    db.execute(&format!("UPDATE events SET tenant_id = '{src_id}' WHERE id = 2003"))
+        .unwrap();
+}
+
+#[test]
+fn n_l06_shared_schema_to_schema_per_tenant_paused_uncontextualized_dml_and_cutover_fence() {
+    let temp = TempDir::new().unwrap();
+    let src_id;
+    let other_id;
+    let tgt_id;
+
+    {
+        let db = std::sync::Arc::new(EmbeddedDatabase::new(temp.path()).unwrap());
+        let src = db
+            .tenant_manager
+            .register_tenant("shared_2b_src".to_string(), IsolationMode::SharedSchema);
+        let other = db
+            .tenant_manager
+            .register_tenant("shared_2b_other".to_string(), IsolationMode::SharedSchema);
+        let tgt = db
+            .tenant_manager
+            .register_tenant("iso_tgt_2b".to_string(), IsolationMode::SchemaPerTenant);
+        src_id = src.id;
+        other_id = other.id;
+        tgt_id = tgt.id;
+
+        seed_paused_uncontextualized_events(&db, src_id, other_id);
+        // Clear any TenantContext so all Phase 2 DML runs uncontextualized.
+        db.tenant_manager.clear_current_context();
+
+        let tm = std::sync::Arc::clone(&db.tenant_manager);
+        let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let ready_pauser = std::sync::Arc::clone(&ready);
+        let pauser = std::thread::spawn(move || {
+            ready_pauser.wait();
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+            while std::time::Instant::now() < deadline {
+                if let Some(st) = tm.get_migration_status(src_id, tgt_id) {
+                    if st.changes_replicated >= 10 && st.migration_state == MigrationState::Snapshotting {
+                        let _ = tm.pause_migration(src_id, tgt_id);
+                        return true;
+                    }
+                    if matches!(st.migration_state, MigrationState::Completed | MigrationState::Failed(_)) {
+                        return false;
+                    }
+                }
+                std::thread::yield_now();
+            }
+            false
+        });
+
+        ready.wait();
+        db.tenant_manager
+            .start_migration(src_id, tgt_id)
+            .expect("paused SharedSchema -> SchemaPerTenant migration must return Ok(())");
+        let paused_in_time = pauser.join().unwrap();
+        assert!(paused_in_time, "pauser must interrupt Snapshotting before completion");
+        let paused_st = db.tenant_manager.get_migration_status(src_id, tgt_id).unwrap();
+        assert_eq!(paused_st.migration_state, MigrationState::Paused);
+        assert!(paused_st.changes_replicated >= 10 && paused_st.changes_replicated < 1500);
+
+        run_paused_uncontextualized_phase2_dml(&db, src_id, other_id);
+    }
+
+    let db = EmbeddedDatabase::new(temp.path()).unwrap();
+    let before_resume = db.tenant_manager.get_migration_status(src_id, tgt_id).unwrap();
+    assert_eq!(before_resume.migration_state, MigrationState::Paused);
+
+    db.tenant_manager
+        .resume_migration(src_id, tgt_id)
+        .expect("resumed SharedSchema -> SchemaPerTenant migration must succeed");
+    let status = db.tenant_manager.get_migration_status(src_id, tgt_id).unwrap();
+    assert_eq!(status.migration_state, MigrationState::Completed);
+    assert!(db
+        .tenant_manager
+        .verify_migration_consistency(src_id, tgt_id)
+        .unwrap());
+
+    let src_rows = db
+        .query(
+            &format!(
+                "SELECT id, payload, amount FROM events WHERE tenant_id = '{src_id}' ORDER BY id"
+            ),
+            &[],
+        )
+        .unwrap();
+    let tgt_rows = db
+        .query("SELECT id, payload, amount FROM iso_tgt_2b.events ORDER BY id", &[])
+        .unwrap();
+    assert_eq!(src_rows.len(), tgt_rows.len());
+    for (s, t) in src_rows.iter().zip(tgt_rows.iter()) {
+        assert_eq!(s.values, t.values);
+    }
+    let moved_out = db
+        .query("SELECT id FROM iso_tgt_2b.events WHERE id = 5", &[])
+        .unwrap();
+    assert!(moved_out.is_empty(), "row moved out of src must disappear from target");
+    let moved_in = db
+        .query("SELECT id FROM iso_tgt_2b.events WHERE id = 2003", &[])
+        .unwrap();
+    assert_eq!(moved_in.len(), 1, "row moved into src must appear in target");
+    assert!(
+        db.tenant_manager
+            .get_cdc_log(other_id)
+            .is_none_or(|l| l.changes.is_empty()),
+        "non-migrating shared tenant must remain free of CDC events"
+    );
+}
+
+#[test]
+fn n_l06_shared_schema_concurrent_uncontextualized_writes_and_fenced_cutover() {
+    let temp = TempDir::new().unwrap();
+    let db = std::sync::Arc::new(EmbeddedDatabase::new(temp.path()).unwrap());
+    let src = db
+        .tenant_manager
+        .register_tenant("shared_conc_src".to_string(), IsolationMode::SharedSchema);
+    let tgt = db
+        .tenant_manager
+        .register_tenant("iso_tgt_conc".to_string(), IsolationMode::SchemaPerTenant);
+    let src_id = src.id;
+    let tgt_id = tgt.id;
+
+    db.execute("CREATE TABLE events (id INT PRIMARY KEY, tenant_id TEXT, note TEXT)")
+        .unwrap();
+    for chunk_start in (1..=1500).step_by(500) {
+        let values: String = (chunk_start..(chunk_start + 500))
+            .map(|i| format!("({i}, '{src_id}', 'r_{i}')"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        db.execute(&format!("INSERT INTO events VALUES {values}"))
+            .unwrap();
+    }
+    db.tenant_manager.clear_current_context();
+
+    let writer_db = std::sync::Arc::clone(&db);
+    let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let ready_writer = std::sync::Arc::clone(&ready);
+    let writer = std::thread::spawn(move || {
+        ready_writer.wait();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if let Some(st) = writer_db.tenant_manager.get_migration_status(src_id, tgt_id) {
+                if st.migration_state == MigrationState::Snapshotting && st.changes_replicated >= 10 {
+                    break;
+                }
+                if matches!(
+                    st.migration_state,
+                    MigrationState::Verifying | MigrationState::Completed | MigrationState::Failed(_)
+                ) {
+                    return;
+                }
+            }
+            std::thread::yield_now();
+        }
+        for i in 1501..=1525 {
+            if let Some(st) = writer_db.tenant_manager.get_migration_status(src_id, tgt_id) {
+                if matches!(
+                    st.migration_state,
+                    MigrationState::Verifying | MigrationState::Completed | MigrationState::Failed(_)
+                ) {
+                    break;
+                }
+            }
+            if let Err(err) = writer_db.execute(&format!(
+                "INSERT INTO events VALUES ({i}, '{src_id}', 'c_{i}')"
+            )) {
+                assert!(
+                    err.to_string().contains("write-fenced"),
+                    "unexpected concurrent insert error: {err}"
+                );
+            }
+            let upd_id = i - 1500;
+            if let Err(err) = writer_db.execute(&format!(
+                "UPDATE events SET note = 'u_{upd_id}' WHERE id = {upd_id}"
+            )) {
+                assert!(
+                    err.to_string().contains("write-fenced"),
+                    "unexpected concurrent update error: {err}"
+                );
+            }
+        }
+    });
+
+    ready.wait();
+    db.tenant_manager
+        .start_migration(src_id, tgt_id)
+        .expect("concurrent SharedSchema migration with fenced cutover must pass verification");
+    writer.join().unwrap();
+
+    let status = db.tenant_manager.get_migration_status(src_id, tgt_id).unwrap();
+    assert_eq!(status.migration_state, MigrationState::Completed);
+    assert!(db
+        .tenant_manager
+        .verify_migration_consistency(src_id, tgt_id)
+        .unwrap());
+
+    let src_agg = db
+        .query(
+            &format!("SELECT COUNT(*), SUM(id) FROM events WHERE tenant_id = '{src_id}'"),
+            &[],
+        )
+        .unwrap();
+    let tgt_agg = db
+        .query("SELECT COUNT(*), SUM(id) FROM iso_tgt_conc.events", &[])
+        .unwrap();
+    assert_eq!(src_agg[0].values, tgt_agg[0].values);
+}
+
+#[test]
+fn n_l06_schema_per_tenant_to_shared_schema_reordered_tenant_id_first_concurrent_dml() {
+    let temp = TempDir::new().unwrap();
+    let db = std::sync::Arc::new(EmbeddedDatabase::new(temp.path()).unwrap());
+    let src = db
+        .tenant_manager
+        .register_tenant("iso_src_2c".to_string(), IsolationMode::SchemaPerTenant);
+    let tgt = db
+        .tenant_manager
+        .register_tenant("shared_tgt_2c".to_string(), IsolationMode::SharedSchema);
+    let src_id = src.id;
+    let tgt_id = tgt.id;
+
+    db.execute("CREATE SCHEMA IF NOT EXISTS iso_src_2c").unwrap();
+    db.execute("CREATE TABLE iso_src_2c.accounts (id INT PRIMARY KEY, label TEXT, balance INT)")
+        .unwrap();
+    // Pre-create SharedSchema target with `tenant_id` at index 0 and reordered columns.
+    db.execute("CREATE TABLE accounts (tenant_id TEXT, balance INT, id INT PRIMARY KEY, label TEXT)")
+        .unwrap();
+
+    for chunk_start in (1..=1500).step_by(500) {
+        let values: String = (chunk_start..(chunk_start + 500))
+            .map(|i| format!("({i}, 'init_{i}', {})", i * 10))
+            .collect::<Vec<_>>()
+            .join(", ");
+        db.execute(&format!("INSERT INTO iso_src_2c.accounts VALUES {values}"))
+            .unwrap();
+    }
+
+    let writer_db = std::sync::Arc::clone(&db);
+    let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let ready_writer = std::sync::Arc::clone(&ready);
+    let writer = std::thread::spawn(move || {
+        ready_writer.wait();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while std::time::Instant::now() < deadline {
+            if let Some(st) = writer_db.tenant_manager.get_migration_status(src_id, tgt_id) {
+                if st.migration_state == MigrationState::Snapshotting && st.changes_replicated >= 10 {
+                    break;
+                }
+                if matches!(
+                    st.migration_state,
+                    MigrationState::Verifying | MigrationState::Completed | MigrationState::Failed(_)
+                ) {
+                    return;
+                }
+            }
+            std::thread::yield_now();
+        }
+        for i in 1501..=1520 {
+            if let Err(err) = writer_db.execute(&format!(
+                "INSERT INTO iso_src_2c.accounts VALUES ({i}, 'conc_{i}', {})",
+                i * 10
+            )) {
+                assert!(
+                    err.to_string().contains("write-fenced"),
+                    "unexpected concurrent insert error: {err}"
+                );
+            }
+        }
+        for i in 1..=10 {
+            if let Err(err) = writer_db.execute(&format!(
+                "UPDATE iso_src_2c.accounts SET label = 'upd_{i}', balance = {} WHERE id = {i}",
+                i * 100
+            )) {
+                assert!(
+                    err.to_string().contains("write-fenced"),
+                    "unexpected concurrent update error: {err}"
+                );
+            }
+        }
+        for i in 20..=25 {
+            if let Err(err) = writer_db.execute(&format!("DELETE FROM iso_src_2c.accounts WHERE id = {i}")) {
+                assert!(
+                    err.to_string().contains("write-fenced"),
+                    "unexpected concurrent delete error: {err}"
+                );
+            }
+        }
+    });
+
+    ready.wait();
+    db.tenant_manager
+        .start_migration(src_id, tgt_id)
+        .expect("SchemaPerTenant -> pre-existing reordered SharedSchema must complete cleanly");
+    writer.join().unwrap();
+
+    let status = db.tenant_manager.get_migration_status(src_id, tgt_id).unwrap();
+    assert_eq!(status.migration_state, MigrationState::Completed);
+    assert!(db
+        .tenant_manager
+        .verify_migration_consistency(src_id, tgt_id)
+        .unwrap());
+
+    let src_rows = db
+        .query("SELECT id, label, balance FROM iso_src_2c.accounts ORDER BY id", &[])
+        .unwrap();
+    let tgt_rows = db
+        .query(
+            &format!(
+                "SELECT id, label, balance FROM accounts WHERE tenant_id = '{tgt_id}' ORDER BY id"
+            ),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(src_rows.len(), tgt_rows.len());
+    for (s, t) in src_rows.iter().zip(tgt_rows.iter()) {
+        assert_eq!(s.values, t.values);
+    }
+}

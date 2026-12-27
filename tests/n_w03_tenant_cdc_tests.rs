@@ -182,3 +182,81 @@ fn n_w03_cdc_retention_enforces_max_bytes_across_restart_and_ttl_secs() {
         assert_eq!(after_ttl.changes[0].row_key, "k_ttl_fresh");
     }
 }
+
+#[cfg(feature = "encryption")]
+#[test]
+fn n_w03_encrypted_tcdc_records_are_sealed_ciphertext_on_disk() {
+    const KEY_ENV: &str = "HELIOS_N_W03_TDE_TEST_KEY";
+    const KEY_HEX: &str = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+    const SECRET_MARKER: &str = "SUPER_SECRET_TCDC_PLAINTEXT_MARKER_98765";
+
+    std::env::set_var(KEY_ENV, KEY_HEX);
+    let temp = TempDir::new().unwrap();
+    let mut cfg = heliosdb_nano::Config::default();
+    cfg.storage.memory_only = false;
+    cfg.storage.path = Some(temp.path().to_path_buf());
+    cfg.storage.compression = heliosdb_nano::config::CompressionType::None;
+    cfg.storage.direct_redo_lgwr = Some(false);
+    cfg.encryption.enabled = true;
+    cfg.encryption.key_source = heliosdb_nano::KeySource::Environment(KEY_ENV.to_string());
+
+    let tenant_id;
+    {
+        let db = EmbeddedDatabase::with_config(cfg.clone()).unwrap();
+        let tenant = db
+            .tenant_manager
+            .register_tenant("tde_cdc_tenant".to_string(), IsolationMode::SharedSchema);
+        tenant_id = tenant.id;
+        db.tenant_manager.set_current_context(TenantContext {
+            tenant_id,
+            user_id: "alice".to_string(),
+            roles: Vec::new(),
+            isolation_mode: IsolationMode::SharedSchema,
+        });
+        db.execute("CREATE TABLE secrets (id INT PRIMARY KEY, tenant_id TEXT, secret_note TEXT)")
+            .unwrap();
+        db.execute(&format!(
+            "INSERT INTO secrets VALUES (1, '{tenant_id}', '{SECRET_MARKER}')"
+        ))
+        .unwrap();
+        db.execute(&format!(
+            "UPDATE secrets SET secret_note = '{SECRET_MARKER}_UPD' WHERE id = 1"
+        ))
+        .unwrap();
+        let log = db.tenant_manager.get_cdc_log(tenant_id).unwrap();
+        assert!(log.changes.len() >= 2);
+        db.storage.flush().unwrap();
+    }
+
+    {
+        let mut opts = rocksdb::Options::default();
+        opts.create_if_missing(false);
+        let raw = rocksdb::DB::open_for_read_only(&opts, temp.path(), false).unwrap();
+        let needle = SECRET_MARKER.as_bytes();
+        let mut tcdc_count = 0usize;
+        for item in raw.iterator(rocksdb::IteratorMode::Start) {
+            let (key, value) = item.unwrap();
+            if key.starts_with(b"meta:tcdc:") {
+                tcdc_count += 1;
+                assert!(
+                    !value.windows(needle.len()).any(|w| w == needle),
+                    "meta:tcdc: record contained plaintext marker on disk"
+                );
+            }
+        }
+        assert!(tcdc_count >= 2, "expected >=2 meta:tcdc: records on disk, found {tcdc_count}");
+    }
+
+    let reopened = EmbeddedDatabase::with_config(cfg).unwrap();
+    let reloaded = reopened.tenant_manager.get_cdc_log(tenant_id).unwrap();
+    assert!(reloaded.changes.len() >= 2);
+    assert!(
+        reloaded
+            .changes
+            .iter()
+            .any(|ev| ev.new_values.as_deref().is_some_and(|v| v.contains(SECRET_MARKER))),
+        "reopened encrypted DB must decrypt meta:tcdc: records cleanly"
+    );
+
+    std::env::remove_var(KEY_ENV);
+}

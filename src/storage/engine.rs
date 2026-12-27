@@ -4177,16 +4177,28 @@ impl StorageEngine {
             return false;
         }
         self.tenant_manager().is_some_and(|tm| {
-            tm.effective_tenant_id().is_some() || tm.has_active_migrating_schema_tenants()
+            tm.effective_tenant_id().is_some()
+                || tm.has_active_migrating_schema_tenants()
+                || tm.has_active_migrating_shared_tenants()
         })
     }
 
     #[inline]
     pub(crate) fn should_track_tenant_cdc_for_table(&self, table_name: &str) -> bool {
-        if table_name.starts_with("__mv_") || super::internal_relations::is_internal_relation(table_name).is_some() {
+        if table_name.starts_with("__mv_")
+            || table_name.starts_with("__")
+            || table_name.starts_with("_hdb_")
+            || super::internal_relations::is_internal_relation(table_name).is_some()
+            || crate::tenant::TenantManager::is_in_migration_apply()
+        {
             return false;
         }
-        self.active_tenant_cdc_target_for_table(table_name).is_some()
+        let Some(tm) = self.tenant_manager() else {
+            return false;
+        };
+        tm.effective_tenant_id().is_some()
+            || tm.active_migrating_tenant_for_table(table_name).is_some()
+            || tm.shared_migrating_table_tenant_col(table_name).is_some()
     }
 
     #[inline]
@@ -4315,6 +4327,43 @@ impl StorageEngine {
         Ok(ev)
     }
 
+    #[allow(clippy::too_many_arguments)]
+    fn stage_tcdc_actions_for_row(
+        &self,
+        batch: &mut WriteBatch,
+        tm: &crate::tenant::TenantManager,
+        table_name: &str,
+        row_id: u64,
+        old_tuple: Option<&Tuple>,
+        new_tuple: Option<&Tuple>,
+        is_update: bool,
+        timestamp: &str,
+    ) -> Result<Vec<(crate::tenant::TenantId, crate::tenant::ChangeEvent)>> {
+        let actions = tm.resolve_tcdc_actions_for_row(table_name, old_tuple, new_tuple, is_update);
+        if actions.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut staged = Vec::with_capacity(actions.len());
+        for (tid, ct, old_opt, new_opt) in actions {
+            if matches!(ct, crate::tenant::ChangeType::Delete) && old_opt.is_none() {
+                continue;
+            }
+            let ev = self.stage_tcdc_event_into_batch(
+                batch,
+                tm,
+                tid,
+                ct,
+                table_name,
+                row_id,
+                old_opt,
+                new_opt,
+                timestamp,
+            )?;
+            staged.push((tid, ev));
+        }
+        Ok(staged)
+    }
+
     fn stage_tcdc_batch_inserts(
         &self,
         batch: &mut WriteBatch,
@@ -4323,35 +4372,38 @@ impl StorageEngine {
     ) -> Result<
         Option<(
             Arc<crate::tenant::TenantManager>,
-            crate::tenant::TenantId,
-            Vec<crate::tenant::ChangeEvent>,
+            Vec<(crate::tenant::TenantId, Vec<crate::tenant::ChangeEvent>)>,
         )>,
     > {
-        if rows.is_empty()
-            || table_name.starts_with("__mv_")
-            || super::internal_relations::is_internal_relation(table_name).is_some()
-        {
+        if rows.is_empty() || !self.should_track_tenant_cdc_for_table(table_name) {
             return Ok(None);
         }
-        let Some((tm, tid)) = self.active_tenant_cdc_target_for_table(table_name) else {
+        let Some(tm) = self.tenant_manager() else {
             return Ok(None);
         };
         let now = chrono::Utc::now().to_rfc3339();
-        let mut events = Vec::with_capacity(rows.len());
+        let mut grouped: std::collections::HashMap<crate::tenant::TenantId, Vec<crate::tenant::ChangeEvent>> =
+            std::collections::HashMap::new();
         for (row_id, tuple) in rows {
-            events.push(self.stage_tcdc_event_into_batch(
+            let staged = self.stage_tcdc_actions_for_row(
                 batch,
                 &tm,
-                tid,
-                crate::tenant::ChangeType::Insert,
                 table_name,
                 *row_id,
                 None,
                 Some(tuple),
+                false,
                 &now,
-            )?);
+            )?;
+            for (tid, ev) in staged {
+                grouped.entry(tid).or_default().push(ev);
+            }
         }
-        Ok(Some((tm, tid, events)))
+        if grouped.is_empty() {
+            Ok(None)
+        } else {
+            Ok(Some((tm, grouped.into_iter().collect())))
+        }
     }
 
     /// Stage TDE-sealed `meta:tcdc:` records into a transaction's commit `WriteBatch`
@@ -4373,13 +4425,12 @@ impl StorageEngine {
         let Some(tm) = self.tenant_manager() else {
             return Ok(None);
         };
-        let active_tid = tm.effective_tenant_id();
-        if active_tid.is_none() && !tm.has_active_migrating_schema_tenants() {
+        if tm.effective_tenant_id().is_none()
+            && !tm.has_active_migrating_schema_tenants()
+            && !tm.has_active_migrating_shared_tenants()
+        {
             return Ok(None);
         }
-        let resolve_tid = |table: &str| -> Option<crate::tenant::TenantId> {
-            active_tid.or_else(|| tm.active_migrating_tenant_for_table(table))
-        };
         let parse_data = |key: &[u8]| -> Option<(String, u64)> {
             let rest = key.strip_prefix(b"data:".as_slice())?;
             let text = std::str::from_utf8(rest).ok()?;
@@ -4409,24 +4460,25 @@ impl StorageEngine {
             let Some((table, row_id)) = parse_data(key) else {
                 continue;
             };
-            let Some(tid) = resolve_tid(&table) else {
+            if !self.should_track_tenant_cdc_for_table(&table) {
                 continue;
-            };
+            }
             let Ok(new_tuple) = bincode::deserialize::<Tuple>(val) else {
                 continue;
             };
-            let ev = self.stage_tcdc_event_into_batch(
+            let staged = self.stage_tcdc_actions_for_row(
                 batch,
                 &tm,
-                tid,
-                crate::tenant::ChangeType::Insert,
                 &table,
                 row_id,
                 None,
                 Some(&new_tuple),
+                false,
                 &now,
             )?;
-            grouped.entry(tid).or_default().push(ev);
+            for (tid, ev) in staged {
+                grouped.entry(tid).or_default().push(ev);
+            }
         }
 
         if has_ws {
@@ -4440,9 +4492,9 @@ impl StorageEngine {
 
             let mut schema_cache: std::collections::HashMap<String, crate::Schema> = std::collections::HashMap::new();
             for (table, row_id, maybe_bytes) in staged_rows {
-                let Some(tid) = resolve_tid(&table) else {
+                if !self.should_track_tenant_cdc_for_table(&table) {
                     continue;
-                };
+                }
                 let schema = if let Some(s) = schema_cache.get(&table) {
                     s
                 } else {
@@ -4460,49 +4512,52 @@ impl StorageEngine {
                         let Ok(new_tuple) = bincode::deserialize::<Tuple>(&bytes) else {
                             continue;
                         };
-                        let ev = self.stage_tcdc_event_into_batch(
+                        let staged = self.stage_tcdc_actions_for_row(
                             batch,
                             &tm,
-                            tid,
-                            crate::tenant::ChangeType::Insert,
                             &table,
                             row_id,
                             None,
                             Some(&new_tuple),
+                            false,
                             &now,
                         )?;
-                        grouped.entry(tid).or_default().push(ev);
+                        for (tid, ev) in staged {
+                            grouped.entry(tid).or_default().push(ev);
+                        }
                     }
                     (Some(old), Some(bytes)) => {
                         let Ok(new_tuple) = bincode::deserialize::<Tuple>(&bytes) else {
                             continue;
                         };
-                        let ev = self.stage_tcdc_event_into_batch(
+                        let staged = self.stage_tcdc_actions_for_row(
                             batch,
                             &tm,
-                            tid,
-                            crate::tenant::ChangeType::Update,
                             &table,
                             row_id,
                             Some(&old),
                             Some(&new_tuple),
+                            true,
                             &now,
                         )?;
-                        grouped.entry(tid).or_default().push(ev);
+                        for (tid, ev) in staged {
+                            grouped.entry(tid).or_default().push(ev);
+                        }
                     }
                     (Some(old), None) => {
-                        let ev = self.stage_tcdc_event_into_batch(
+                        let staged = self.stage_tcdc_actions_for_row(
                             batch,
                             &tm,
-                            tid,
-                            crate::tenant::ChangeType::Delete,
                             &table,
                             row_id,
                             Some(&old),
                             None,
+                            false,
                             &now,
                         )?;
-                        grouped.entry(tid).or_default().push(ev);
+                        for (tid, ev) in staged {
+                            grouped.entry(tid).or_default().push(ev);
+                        }
                     }
                     (None, None) => {}
                 }
@@ -6220,13 +6275,16 @@ impl StorageEngine {
         // (explicitly overridable via `storage.direct_redo_lgwr`).
         let (direct_redo, replayed_redo_tail) = if direct_redo_active {
             let redo_tail_floor = super::index_wal_replay::min_checkpoint_redo_seq_from_db(&db, key_manager.as_deref());
-            let (redo, recovered_redo_tail) = super::redo_lgwr::DirectRedoLgwr::open_and_recover_with_tail_since(
+            let (redo, recovered_redo_tail) = super::redo_lgwr::DirectRedoLgwr::open_and_recover_with_tail_floor_fn(
                 &db_path,
                 &db,
                 None,
                 std::time::Duration::from_micros(config.storage.group_commit_window_us),
                 config.storage.durable_commit,
                 redo_tail_floor,
+                Some(|recovered_db: &DB| {
+                    super::index_wal_replay::min_checkpoint_redo_seq_from_db(recovered_db, key_manager.as_deref())
+                }),
             )?;
             gate.install_direct_redo(Arc::clone(&redo));
             (Some(redo), parking_lot::Mutex::new(Some(recovered_redo_tail)))
@@ -17505,7 +17563,6 @@ impl StorageEngine {
         self.art_index_manager.mark_snapshot_clean();
         self.vector_indexes.mark_snapshot_clean();
 
-        let checkpoint_redo_seq = self.direct_redo.as_ref().map_or(0, |r| r.durable_lsn());
         let mut pending_art_markers: Vec<(Vec<u8>, u32)> = Vec::new();
         let mut pending_vec_markers: Vec<(Vec<u8>, u32)> = Vec::new();
         let mut old_dumps_to_remove: Vec<String> = Vec::new();
@@ -17620,6 +17677,10 @@ impl StorageEngine {
             markers_to_write.extend(pending_vec_markers);
         }
         if !markers_to_write.is_empty() {
+            let checkpoint_redo_seq = match self.direct_redo.as_ref() {
+                Some(redo) => redo.sync_latest()?,
+                None => 0,
+            };
             self.write_snapshot_markers_batch(&markers_to_write, checkpoint_redo_seq)?;
         }
 
@@ -17635,6 +17696,9 @@ impl StorageEngine {
             || !self.vector_indexes.snapshot_is_clean()
         {
             self.invalidate_vector_snapshot_markers();
+        }
+        if let Some(redo) = self.direct_redo.as_ref() {
+            redo.sync_latest()?;
         }
         for old_basename in old_dumps_to_remove {
             if let Err(e) = snap::remove_graph_dump(&dump_dir, &old_basename) {
@@ -23640,7 +23704,10 @@ impl StorageEngine {
         let written = (|| -> Result<(
             Option<super::time_travel::StagedVersion>,
             Option<u64>,
-            Option<(Arc<crate::tenant::TenantManager>, crate::tenant::TenantId, crate::tenant::ChangeEvent)>,
+            Option<(
+                Arc<crate::tenant::TenantManager>,
+                Vec<(crate::tenant::TenantId, crate::tenant::ChangeEvent)>,
+            )>,
         )> {
             let mut batch = WriteBatch::default();
             let (physical, side_write) = if uses_side_storage {
@@ -23679,20 +23746,23 @@ impl StorageEngine {
                     .stage_insert(&mut batch, table_name, row_id, tuple.clone())?;
             }
             let pending_tcdc = if !bulk_mode && self.should_track_tenant_cdc_for_table(table_name) {
-                if let Some((tm, tid)) = self.active_tenant_cdc_target_for_table(table_name) {
+                if let Some(tm) = self.tenant_manager() {
                     let now = chrono::Utc::now().to_rfc3339();
-                    let ev = self.stage_tcdc_event_into_batch(
+                    let events = self.stage_tcdc_actions_for_row(
                         &mut batch,
                         &tm,
-                        tid,
-                        crate::tenant::ChangeType::Insert,
                         table_name,
                         row_id,
                         None,
                         Some(&tuple),
+                        false,
                         &now,
                     )?;
-                    Some((tm, tid, ev))
+                    if events.is_empty() {
+                        None
+                    } else {
+                        Some((tm, events))
+                    }
                 } else {
                     None
                 }
@@ -23762,8 +23832,10 @@ impl StorageEngine {
         // sprinter 5a78b8288153: durability point — the claimed entries now
         // describe a stored row and must be kept whatever follows.
         claim.row_is_durable();
-        if let Some((tm, tid, ev)) = pending_tcdc {
-            tm.commit_cdc_events(tid, vec![ev]);
+        if let Some((tm, events)) = pending_tcdc {
+            for (tid, ev) in events {
+                tm.commit_cdc_events(tid, vec![ev]);
+            }
         }
         self.record_committed_insert_filters(table_name, row_id, schema, &tuple);
         if let Some(publication) = claim._vector_write.as_ref() {
@@ -23892,7 +23964,10 @@ impl StorageEngine {
         let written = (|| -> Result<(
             Option<super::time_travel::StagedVersion>,
             Option<u64>,
-            Option<(Arc<crate::tenant::TenantManager>, crate::tenant::TenantId, crate::tenant::ChangeEvent)>,
+            Option<(
+                Arc<crate::tenant::TenantManager>,
+                Vec<(crate::tenant::TenantId, crate::tenant::ChangeEvent)>,
+            )>,
         )> {
             let mut batch = WriteBatch::default();
             let (physical, side_write) = if uses_side_storage {
@@ -23956,20 +24031,23 @@ impl StorageEngine {
                     .stage_insert(&mut batch, table_name, row_id, tuple.clone())?;
             }
             let pending_tcdc = if self.should_track_tenant_cdc_for_table(table_name) {
-                if let Some((tm, tid)) = self.active_tenant_cdc_target_for_table(table_name) {
+                if let Some(tm) = self.tenant_manager() {
                     let now = chrono::Utc::now().to_rfc3339();
-                    let ev = self.stage_tcdc_event_into_batch(
+                    let events = self.stage_tcdc_actions_for_row(
                         &mut batch,
                         &tm,
-                        tid,
-                        crate::tenant::ChangeType::Insert,
                         table_name,
                         row_id,
                         None,
                         Some(&tuple),
+                        false,
                         &now,
                     )?;
-                    Some((tm, tid, ev))
+                    if events.is_empty() {
+                        None
+                    } else {
+                        Some((tm, events))
+                    }
                 } else {
                     None
                 }
@@ -24025,8 +24103,10 @@ impl StorageEngine {
         };
         exit_after_ddl_write("row_insert", table_name);
         claim.row_is_durable();
-        if let Some((tm, tid, ev)) = pending_tcdc {
-            tm.commit_cdc_events(tid, vec![ev]);
+        if let Some((tm, events)) = pending_tcdc {
+            for (tid, ev) in events {
+                tm.commit_cdc_events(tid, vec![ev]);
+            }
         }
         self.record_committed_insert_filters(table_name, row_id, schema, &tuple);
         if self
@@ -24326,6 +24406,7 @@ impl StorageEngine {
             drop(_rows_kv);
 
             let mut batch = WriteBatch::default();
+            batch.delete(super::index_snapshot::art_snapshot_marker_key(table_name));
             let wv = crate::write_volume::enabled();
             let vrange = if let Some(ts) = commit_ts {
                 let marker_key = crate::storage::copy_marker::CopyMarkers::marker_key(table_name, vfirst, vlast);
@@ -24349,13 +24430,22 @@ impl StorageEngine {
                 None => None,
             };
 
+            let mut sst_sync_opts = WriteOptions::default();
+            sst_sync_opts.set_sync(true);
+            let sst_write_opts = if self.memory_write_options.is_some() {
+                self.memory_write_options.as_ref()
+            } else if self.direct_redo.is_some() || self.durable_commit_enabled {
+                Some(&sst_sync_opts)
+            } else {
+                None
+            };
             let _cps_cm = crate::copy_phase_stats::time(crate::copy_phase_stats::Phase::Commit, batch_rows);
             let result = {
                 let _declared = commit_ts.map(|_| super::serializable::audit::DeclaredWriteGuard::enter());
                 self.gate.write_observed(
                     &self.db,
                     batch,
-                    self.memory_write_options.as_ref(),
+                    sst_write_opts,
                     &batch_claim.attempt,
                 )
             };
@@ -24685,8 +24775,10 @@ impl StorageEngine {
         // be kept from here on.
         exit_after_ddl_write("row_batch", table_name);
         batch_claim.rows_are_durable();
-        if let Some((tm, tid, tcdc_events)) = pending_tcdc {
-            tm.commit_cdc_events(tid, tcdc_events);
+        if let Some((tm, tcdc_groups)) = pending_tcdc {
+            for (tid, tcdc_events) in tcdc_groups {
+                tm.commit_cdc_events(tid, tcdc_events);
+            }
         }
         if !self.predicate_pushdown.is_dirty(table_name)
             && (self.predicate_pushdown.registered_bloom_columns(table_name).is_some()
@@ -25433,7 +25525,7 @@ impl StorageEngine {
         let want_rt = self.commit_bus.has_table_subscribers(table_name);
         let track_tcdc = self.should_track_tenant_cdc_for_table(table_name);
         let (pre_tuple, post_tuple) = if track_mv || want_rt || track_tcdc {
-            let pre = if track_tcdc && image.is_none() && smfi_old_tuple.is_none() {
+            let pre = if track_tcdc && smfi_old_tuple.is_none() {
                 let schema = self.catalog().get_table_schema(table_name)?;
                 self.current_generic_mutation_row(table_name, row_id, &schema)?
             } else {
@@ -25442,9 +25534,11 @@ impl StorageEngine {
                     .ok()
                     .and_then(|s| self.current_generic_mutation_row(table_name, row_id, &s).ok().flatten())
             };
-            let post = side_storage
-                .map(|(t, _)| t.clone())
-                .or_else(|| image.and_then(|(_, logical)| bincode::deserialize::<Tuple>(logical).ok()));
+            let post = image.and_then(|(_, logical)| {
+                side_storage
+                    .map(|(t, _)| t.clone())
+                    .or_else(|| bincode::deserialize::<Tuple>(logical).ok())
+            });
             (pre, post)
         } else {
             (None, None)
@@ -25456,7 +25550,10 @@ impl StorageEngine {
         let written = (|| -> Result<(
             Option<super::time_travel::SnapshotMetadata>,
             bool,
-            Option<(Arc<crate::tenant::TenantManager>, crate::tenant::TenantId, crate::tenant::ChangeEvent)>,
+            Option<(
+                Arc<crate::tenant::TenantManager>,
+                Vec<(crate::tenant::TenantId, crate::tenant::ChangeEvent)>,
+            )>,
         )> {
             let mut batch = WriteBatch::default();
             let mut side_write = None;
@@ -25618,30 +25715,24 @@ impl StorageEngine {
                 }
             }
             let pending_tcdc = if track_tcdc {
-                if let Some((tm, tid)) = self.active_tenant_cdc_target_for_table(table_name) {
+                if let Some(tm) = self.tenant_manager() {
                     let now = chrono::Utc::now().to_rfc3339();
-                    let change_type = if image.is_some() {
-                        crate::tenant::ChangeType::Update
-                    } else {
-                        crate::tenant::ChangeType::Delete
-                    };
                     let old_ref = pre_tuple.as_ref().or(smfi_old_tuple);
                     let new_ref = post_tuple.as_ref().or(smfi_new_tuple);
-                    if matches!(change_type, crate::tenant::ChangeType::Delete) && old_ref.is_none() {
+                    let events = self.stage_tcdc_actions_for_row(
+                        &mut batch,
+                        &tm,
+                        table_name,
+                        row_id,
+                        old_ref,
+                        new_ref,
+                        image.is_some(),
+                        &now,
+                    )?;
+                    if events.is_empty() {
                         None
                     } else {
-                        let ev = self.stage_tcdc_event_into_batch(
-                            &mut batch,
-                            &tm,
-                            tid,
-                            change_type,
-                            table_name,
-                            row_id,
-                            old_ref,
-                            new_ref,
-                            &now,
-                        )?;
-                        Some((tm, tid, ev))
+                        Some((tm, events))
                     }
                 } else {
                     None
@@ -25840,8 +25931,10 @@ impl StorageEngine {
             }
         };
         self.predicate_pushdown.invalidate_or_mark_dirty(table_name);
-        if let Some((tm, tid, ev)) = pending_tcdc {
-            tm.commit_cdc_events(tid, vec![ev]);
+        if let Some((tm, events)) = pending_tcdc {
+            for (tid, ev) in events {
+                tm.commit_cdc_events(tid, vec![ev]);
+            }
         }
         if self
             .implicit_smfi

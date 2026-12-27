@@ -15,7 +15,7 @@ pub mod expression;
 
 use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 use uuid::Uuid;
@@ -50,21 +50,38 @@ struct CutoverFenceGuard<'a> {
     manager: &'a TenantManager,
     tenant_id: TenantId,
     tables: Vec<String>,
+    shared_tables: Vec<String>,
 }
 
 impl<'a> CutoverFenceGuard<'a> {
     fn enter(manager: &'a TenantManager, tenant_id: TenantId, tables: Vec<String>) -> Self {
+        Self::enter_with_shared(manager, tenant_id, tables, Vec::new())
+    }
+
+    fn enter_with_shared(
+        manager: &'a TenantManager,
+        tenant_id: TenantId,
+        tables: Vec<String>,
+        shared_tables: Vec<String>,
+    ) -> Self {
         manager.migration_fenced_tenants.write().insert(tenant_id);
-        {
+        if !tables.is_empty() {
             let mut tbl_fence = manager.migration_fenced_tables.write();
             for tbl in &tables {
                 tbl_fence.insert(tbl.clone(), tenant_id);
+            }
+        }
+        if !shared_tables.is_empty() {
+            let mut shared_fence = manager.migration_fenced_shared_tables.write();
+            for tbl in &shared_tables {
+                shared_fence.entry(tbl.clone()).or_default().insert(tenant_id);
             }
         }
         Self {
             manager,
             tenant_id,
             tables,
+            shared_tables,
         }
     }
 }
@@ -72,9 +89,22 @@ impl<'a> CutoverFenceGuard<'a> {
 impl Drop for CutoverFenceGuard<'_> {
     fn drop(&mut self) {
         self.manager.migration_fenced_tenants.write().remove(&self.tenant_id);
-        let mut tbl_fence = self.manager.migration_fenced_tables.write();
-        for tbl in &self.tables {
-            tbl_fence.remove(tbl);
+        if !self.tables.is_empty() {
+            let mut tbl_fence = self.manager.migration_fenced_tables.write();
+            for tbl in &self.tables {
+                tbl_fence.remove(tbl);
+            }
+        }
+        if !self.shared_tables.is_empty() {
+            let mut shared_fence = self.manager.migration_fenced_shared_tables.write();
+            for tbl in &self.shared_tables {
+                if let Some(tids) = shared_fence.get_mut(tbl) {
+                    tids.remove(&self.tenant_id);
+                    if tids.is_empty() {
+                        shared_fence.remove(tbl);
+                    }
+                }
+            }
         }
     }
 }
@@ -1087,8 +1117,19 @@ pub struct TenantManager {
     migration_fenced_tenants: Arc<parking_lot::RwLock<HashSet<TenantId>>>,
     /// `SchemaPerTenant` source tables currently write-fenced during cutover (`N-L06`)
     migration_fenced_tables: Arc<parking_lot::RwLock<HashMap<String, TenantId>>>,
+    /// `SharedSchema` source tables currently write-fenced against uncontextualized
+    /// writes during cutover (`N-L06`). Maps `table_name -> active cutover source TenantIds`.
+    migration_fenced_shared_tables: Arc<parking_lot::RwLock<HashMap<String, HashSet<TenantId>>>>,
     /// `SchemaPerTenant` schema prefix (`"{name}."`) -> `TenantId` for active/paused migrations (`N-L06`)
     active_migrating_schema_tenants: Arc<parking_lot::RwLock<HashMap<String, TenantId>>>,
+    /// `SharedSchema` / `DatabasePerTenant` source `TenantId`s with active/paused migrations (`N-L06`).
+    active_migrating_shared_tenants: Arc<parking_lot::RwLock<HashSet<TenantId>>>,
+    /// Lock-free mirror of `!active_migrating_shared_tenants.is_empty()`.
+    has_active_migrating_shared: AtomicBool,
+    /// Cached `table_name -> tenant_id column index` for shared tables while
+    /// `has_active_migrating_shared` is true, synced to `storage.schema_generation()`.
+    active_migrating_shared_tables: Arc<parking_lot::RwLock<HashMap<String, usize>>>,
+    active_migrating_shared_tables_gen: AtomicU64,
     /// Global event ID counter
     event_id_counter: AtomicU64,
     /// Length of one QPS window, in milliseconds (F3, sprinter c837352dabef).
@@ -1130,7 +1171,12 @@ impl TenantManager {
             migration_snapshot_complete: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             migration_fenced_tenants: Arc::new(parking_lot::RwLock::new(HashSet::new())),
             migration_fenced_tables: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            migration_fenced_shared_tables: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             active_migrating_schema_tenants: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            active_migrating_shared_tenants: Arc::new(parking_lot::RwLock::new(HashSet::new())),
+            has_active_migrating_shared: AtomicBool::new(false),
+            active_migrating_shared_tables: Arc::new(parking_lot::RwLock::new(HashMap::new())),
+            active_migrating_shared_tables_gen: AtomicU64::new(u64::MAX),
             event_id_counter: AtomicU64::new(1),
             // A zero-length window would refill the budget on every query and
             // make `max_qps` unenforceable — clamp it the way config validation
@@ -2115,7 +2161,8 @@ impl TenantManager {
     fn refresh_active_migrating_schema_tenants(&self) {
         let tenants = self.tenants.read();
         let targets = self.replication_targets.read();
-        let mut active = HashMap::new();
+        let mut active_schema = HashMap::new();
+        let mut active_shared = HashSet::new();
         for (src_id, list) in targets.iter() {
             let has_non_terminal = list.iter().any(|t| {
                 !matches!(
@@ -2127,12 +2174,31 @@ impl TenantManager {
                 continue;
             }
             if let Some(tenant) = tenants.get(src_id) {
-                if tenant.isolation_mode == IsolationMode::SchemaPerTenant {
-                    active.insert(format!("{}.", tenant.name), *src_id);
+                match tenant.isolation_mode {
+                    IsolationMode::SchemaPerTenant => {
+                        active_schema.insert(format!("{}.", tenant.name), *src_id);
+                    }
+                    IsolationMode::SharedSchema => {
+                        active_shared.insert(*src_id);
+                    }
+                    IsolationMode::DatabasePerTenant => {
+                        active_schema.insert(format!("{}.", tenant.name), *src_id);
+                        active_shared.insert(*src_id);
+                    }
                 }
             }
         }
-        *self.active_migrating_schema_tenants.write() = active;
+        drop(targets);
+        drop(tenants);
+        let has_shared = !active_shared.is_empty();
+        *self.active_migrating_schema_tenants.write() = active_schema;
+        *self.active_migrating_shared_tenants.write() = active_shared;
+        self.has_active_migrating_shared.store(has_shared, Ordering::Release);
+        self.active_migrating_shared_tables_gen
+            .store(u64::MAX, Ordering::Release);
+        if !has_shared {
+            self.active_migrating_shared_tables.write().clear();
+        }
     }
 
     #[inline]
@@ -2143,6 +2209,158 @@ impl TenantManager {
     #[inline]
     pub(crate) fn has_active_migrating_schema_tenants(&self) -> bool {
         !self.active_migrating_schema_tenants.read().is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn has_active_migrating_shared_tenants(&self) -> bool {
+        self.has_active_migrating_shared.load(Ordering::Acquire)
+    }
+
+    fn sync_active_migrating_shared_tables(&self) {
+        if !self.has_active_migrating_shared.load(Ordering::Acquire) {
+            return;
+        }
+        let Some(storage) = self.rls.storage() else {
+            return;
+        };
+        let gen = storage.schema_generation();
+        if self.active_migrating_shared_tables_gen.load(Ordering::Acquire) == gen {
+            return;
+        }
+        let schema_prefixes: Vec<String> = {
+            let tenants = self.tenants.read();
+            tenants
+                .values()
+                .filter(|t| t.isolation_mode == IsolationMode::SchemaPerTenant)
+                .map(|t| format!("{}.", t.name))
+                .collect()
+        };
+        let catalog = storage.catalog();
+        let mut shared_cols = HashMap::new();
+        if let Ok(tables) = catalog.list_tables() {
+            for table_name in tables {
+                if crate::storage::internal_relations::is_internal_relation(&table_name).is_some()
+                    || table_name.starts_with("__")
+                    || table_name.starts_with("_hdb_")
+                    || schema_prefixes.iter().any(|p| table_name.starts_with(p.as_str()))
+                {
+                    continue;
+                }
+                if let Ok(schema) = catalog.get_table_schema(&table_name) {
+                    if let Some(tcol) = schema
+                        .columns
+                        .iter()
+                        .position(|c| c.name.eq_ignore_ascii_case("tenant_id"))
+                    {
+                        shared_cols.insert(table_name, tcol);
+                    }
+                }
+            }
+        }
+        let mut cache = self.active_migrating_shared_tables.write();
+        if self.active_migrating_shared_tables_gen.load(Ordering::Acquire) == gen {
+            return;
+        }
+        *cache = shared_cols;
+        self.active_migrating_shared_tables_gen
+            .store(gen, Ordering::Release);
+    }
+
+    pub(crate) fn shared_migrating_table_tenant_col(&self, table_name: &str) -> Option<usize> {
+        if !self.has_active_migrating_shared_tenants() {
+            return None;
+        }
+        self.sync_active_migrating_shared_tables();
+        self.active_migrating_shared_tables.read().get(table_name).copied()
+    }
+
+    fn extract_matching_migrating_shared_tenant(&self, val: &crate::Value) -> Option<TenantId> {
+        let tid = match val {
+            crate::Value::Uuid(u) => *u,
+            crate::Value::String(s) => {
+                let parsed = Uuid::parse_str(s).ok()?;
+                if *s != parsed.to_string() {
+                    return None;
+                }
+                parsed
+            }
+            _ => return None,
+        };
+        let active = self.active_migrating_shared_tenants.read();
+        active.contains(&tid).then_some(tid)
+    }
+
+    pub(crate) fn resolve_tcdc_actions_for_row<'a>(
+        &self,
+        table_name: &str,
+        old_tuple: Option<&'a crate::Tuple>,
+        new_tuple: Option<&'a crate::Tuple>,
+        is_update: bool,
+    ) -> Vec<(
+        TenantId,
+        ChangeType,
+        Option<&'a crate::Tuple>,
+        Option<&'a crate::Tuple>,
+    )> {
+        if Self::is_in_migration_apply() {
+            return Vec::new();
+        }
+        let mut actions = Vec::new();
+        let primary_tid = self
+            .effective_tenant_id()
+            .or_else(|| self.active_migrating_tenant_for_table(table_name));
+        if let Some(tid) = primary_tid {
+            let ct = if is_update {
+                ChangeType::Update
+            } else if old_tuple.is_some() {
+                ChangeType::Delete
+            } else {
+                ChangeType::Insert
+            };
+            actions.push((tid, ct, old_tuple, new_tuple));
+        }
+
+        if let Some(tcol) = self.shared_migrating_table_tenant_col(table_name) {
+            let old_tid = old_tuple
+                .and_then(|t| t.values.get(tcol))
+                .and_then(|v| self.extract_matching_migrating_shared_tenant(v));
+            let new_tid = new_tuple
+                .and_then(|t| t.values.get(tcol))
+                .and_then(|v| self.extract_matching_migrating_shared_tenant(v));
+            let mut push_if_new = |tid: TenantId,
+                                   ct: ChangeType,
+                                   old_t: Option<&'a crate::Tuple>,
+                                   new_t: Option<&'a crate::Tuple>| {
+                if Some(tid) != primary_tid {
+                    actions.push((tid, ct, old_t, new_t));
+                }
+            };
+            match (old_tid, new_tid) {
+                (Some(ot), Some(nt)) if ot == nt => {
+                    let ct = if is_update {
+                        ChangeType::Update
+                    } else if new_tuple.is_some() {
+                        ChangeType::Insert
+                    } else {
+                        ChangeType::Delete
+                    };
+                    push_if_new(ot, ct, old_tuple, new_tuple);
+                }
+                (Some(ot), Some(nt)) => {
+                    push_if_new(ot, ChangeType::Delete, old_tuple, None);
+                    push_if_new(nt, ChangeType::Insert, None, new_tuple);
+                }
+                (Some(ot), None) => {
+                    push_if_new(ot, ChangeType::Delete, old_tuple, None);
+                }
+                (None, Some(nt)) => {
+                    push_if_new(nt, ChangeType::Insert, None, new_tuple);
+                }
+                (None, None) => {}
+            }
+        }
+
+        actions
     }
 
     pub(crate) fn active_migrating_tenant_for_table(&self, table_name: &str) -> Option<TenantId> {
@@ -2163,27 +2381,41 @@ impl TenantManager {
         if Self::is_in_migration_apply() {
             return false;
         }
-        !self.migration_fenced_tenants.read().is_empty() || !self.migration_fenced_tables.read().is_empty()
+        !self.migration_fenced_tenants.read().is_empty()
+            || !self.migration_fenced_tables.read().is_empty()
+            || !self.migration_fenced_shared_tables.read().is_empty()
     }
 
     pub(crate) fn check_write_fence_for_table(&self, table_name: &str) -> Result<(), String> {
         if Self::is_in_migration_apply() {
             return Ok(());
         }
-        let fenced_tenants = self.migration_fenced_tenants.read();
-        if !fenced_tenants.is_empty() {
-            if let Some(tid) = self.effective_tenant_id() {
-                if fenced_tenants.contains(&tid) {
-                    return Err(format!("Tenant {tid} is write-fenced during migration cutover"));
+        let effective_tid = self.effective_tenant_id();
+        {
+            let fenced_tenants = self.migration_fenced_tenants.read();
+            if !fenced_tenants.is_empty() {
+                if let Some(tid) = effective_tid {
+                    if fenced_tenants.contains(&tid) {
+                        return Err(format!("Tenant {tid} is write-fenced during migration cutover"));
+                    }
                 }
             }
         }
-        drop(fenced_tenants);
-        let fenced_tables = self.migration_fenced_tables.read();
-        if let Some(tid) = fenced_tables.get(table_name) {
-            return Err(format!(
-                "Table '{table_name}' (tenant {tid}) is write-fenced during migration cutover"
-            ));
+        {
+            let fenced_tables = self.migration_fenced_tables.read();
+            if let Some(tid) = fenced_tables.get(table_name) {
+                return Err(format!(
+                    "Table '{table_name}' (tenant {tid}) is write-fenced during migration cutover"
+                ));
+            }
+        }
+        if effective_tid.is_none() {
+            let shared_fenced = self.migration_fenced_shared_tables.read();
+            if let Some(tid) = shared_fenced.get(table_name).and_then(|tids| tids.iter().next().copied()) {
+                return Err(format!(
+                    "Table '{table_name}' (shared tenant {tid}) is write-fenced during migration cutover"
+                ));
+            }
         }
         Ok(())
     }
@@ -2268,9 +2500,16 @@ impl TenantManager {
             if log.log_id == 0 {
                 log.log_id = 1;
             }
+            let mut needs_sort = false;
             for ev in events {
+                if log.changes.last().is_some_and(|last| last.event_id > ev.event_id) {
+                    needs_sort = true;
+                }
                 log.size_bytes = log.size_bytes.saturating_add(Self::estimate_event_bytes(&ev));
                 log.changes.push(ev);
+            }
+            if needs_sort {
+                log.changes.sort_by_key(|e| e.event_id);
             }
             Self::prune_cdc_log(log, policy, now)
         };
@@ -2411,6 +2650,14 @@ impl TenantManager {
             .map_err(|e| format!("failed to list tables for migration: {e}"))?;
         let mut mappings = Vec::new();
         let src_prefix = format!("{}.", src.name);
+        let schema_prefixes: Vec<String> = {
+            let tenants = self.tenants.read();
+            tenants
+                .values()
+                .filter(|t| t.isolation_mode == IsolationMode::SchemaPerTenant)
+                .map(|t| format!("{}.", t.name))
+                .collect()
+        };
 
         for table_name in all_tables {
             if crate::storage::internal_relations::is_internal_relation(&table_name).is_some()
@@ -2440,7 +2687,9 @@ impl TenantManager {
                     }
                 }
                 IsolationMode::SharedSchema => {
-                    if src_tenant_col.is_some() {
+                    if src_tenant_col.is_some()
+                        && !schema_prefixes.iter().any(|p| table_name.starts_with(p.as_str()))
+                    {
                         let base = table_name.rsplit('.').next().unwrap_or(&table_name).to_string();
                         let tgt_name = match tgt.isolation_mode {
                             IsolationMode::SchemaPerTenant => format!("{}.{}", tgt.name, base),
@@ -2458,7 +2707,9 @@ impl TenantManager {
                             _ => base.to_string(),
                         };
                         (true, base.to_string(), tgt_name)
-                    } else if src_tenant_col.is_some() {
+                    } else if src_tenant_col.is_some()
+                        && !schema_prefixes.iter().any(|p| table_name.starts_with(p.as_str()))
+                    {
                         let base = table_name.rsplit('.').next().unwrap_or(&table_name).to_string();
                         let tgt_name = match tgt.isolation_mode {
                             IsolationMode::SchemaPerTenant => format!("{}.{}", tgt.name, base),
@@ -2599,37 +2850,74 @@ impl TenantManager {
                         serde_json::from_str::<Vec<crate::Value>>(old_json),
                         serde_json::from_str::<Vec<crate::Value>>(new_json),
                     ) {
-                        if let Some(tcol) = src_tcol {
-                            let old_match = old_vals
+                        let (old_match, new_match) = if let Some(tcol) = src_tcol {
+                            let om = old_vals
                                 .get(*tcol)
                                 .is_some_and(|v| Self::value_matches_tenant(v, source_id));
-                            let new_match = new_vals
+                            let nm = new_vals
                                 .get(*tcol)
                                 .is_some_and(|v| Self::value_matches_tenant(v, source_id));
-                            if !old_match && !new_match {
-                                return;
-                            }
-                        }
-                        let expected_old_tgt = Self::map_migration_row_values(
-                            src_schema, tgt_schema, &old_vals, *src_tcol, *tgt_tcol, target_id,
-                        );
-                        let mapped_new_tgt = Self::map_migration_row_values(
-                            src_schema, tgt_schema, &new_vals, *src_tcol, *tgt_tcol, target_id,
-                        );
-                        if let Ok(existing) = storage.scan_table_with_schema(tgt_tbl, tgt_schema) {
-                            if let Some(matched) = existing.into_iter().find(|t| t.values == expected_old_tgt) {
-                                if let Some(rid) = matched.row_id {
-                                    if storage
-                                        .update_tuple_fast(
-                                            tgt_tbl,
-                                            rid,
-                                            crate::Tuple::new(mapped_new_tgt),
-                                            &matched,
-                                            tgt_schema,
-                                        )
-                                        .is_ok()
+                            (om, nm)
+                        } else {
+                            (true, true)
+                        };
+                        match (old_match, new_match) {
+                            (false, false) => {}
+                            (true, false) => {
+                                let expected_old_tgt = Self::map_migration_row_values(
+                                    src_schema, tgt_schema, &old_vals, *src_tcol, *tgt_tcol, target_id,
+                                );
+                                if let Ok(existing) = storage.scan_table_with_schema(tgt_tbl, tgt_schema) {
+                                    if let Some(matched) =
+                                        existing.into_iter().find(|t| t.values == expected_old_tgt)
                                     {
-                                        *copied += 1;
+                                        if let Some(rid) = matched.row_id {
+                                            if storage
+                                                .delete_tuple_fast(tgt_tbl, rid, &matched, tgt_schema)
+                                                .is_ok()
+                                            {
+                                                *copied += 1;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                            (false, true) => {
+                                let mapped_new_tgt = Self::map_migration_row_values(
+                                    src_schema, tgt_schema, &new_vals, *src_tcol, *tgt_tcol, target_id,
+                                );
+                                if storage
+                                    .insert_tuple(tgt_tbl, crate::Tuple::new(mapped_new_tgt))
+                                    .is_ok()
+                                {
+                                    *copied += 1;
+                                }
+                            }
+                            (true, true) => {
+                                let expected_old_tgt = Self::map_migration_row_values(
+                                    src_schema, tgt_schema, &old_vals, *src_tcol, *tgt_tcol, target_id,
+                                );
+                                let mapped_new_tgt = Self::map_migration_row_values(
+                                    src_schema, tgt_schema, &new_vals, *src_tcol, *tgt_tcol, target_id,
+                                );
+                                if let Ok(existing) = storage.scan_table_with_schema(tgt_tbl, tgt_schema) {
+                                    if let Some(matched) =
+                                        existing.into_iter().find(|t| t.values == expected_old_tgt)
+                                    {
+                                        if let Some(rid) = matched.row_id {
+                                            if storage
+                                                .update_tuple_fast(
+                                                    tgt_tbl,
+                                                    rid,
+                                                    crate::Tuple::new(mapped_new_tgt),
+                                                    &matched,
+                                                    tgt_schema,
+                                                )
+                                                .is_ok()
+                                            {
+                                                *copied += 1;
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -2761,11 +3049,26 @@ impl TenantManager {
         mappings.sort_by(|a, b| a.0.cmp(&b.0));
 
         let src_tables: Vec<&str> = mappings.iter().map(|m| m.0.as_str()).collect();
-        let schema_fenced_tables: Vec<String> = if src_tenant.isolation_mode == IsolationMode::SchemaPerTenant {
-            mappings.iter().map(|m| m.0.clone()).collect()
-        } else {
-            Vec::new()
-        };
+        let src_prefix = format!("{}.", src_tenant.name);
+        let mut schema_fenced_tables: Vec<String> = Vec::new();
+        let mut shared_fenced_tables: Vec<String> = Vec::new();
+        match src_tenant.isolation_mode {
+            IsolationMode::SchemaPerTenant => {
+                schema_fenced_tables = mappings.iter().map(|m| m.0.clone()).collect();
+            }
+            IsolationMode::SharedSchema => {
+                shared_fenced_tables = mappings.iter().map(|m| m.0.clone()).collect();
+            }
+            IsolationMode::DatabasePerTenant => {
+                for m in &mappings {
+                    if m.0.starts_with(&src_prefix) {
+                        schema_fenced_tables.push(m.0.clone());
+                    } else {
+                        shared_fenced_tables.push(m.0.clone());
+                    }
+                }
+            }
+        }
 
         let (mut applied_cdc_high_water, snapshot_max_row_ids, snapshot_complete, db_snapshot) = if !resuming {
             let _snap_locks = if !src_tables.is_empty() {
@@ -2998,7 +3301,8 @@ impl TenantManager {
 
         // Cutover fence: reject/serialize concurrent writes across final CDC tail drain,
         // SHA-256 checksum verification, and atomic cutover to `Completed`.
-        let _cutover_fence = CutoverFenceGuard::enter(self, source_id, schema_fenced_tables);
+        let _cutover_fence =
+            CutoverFenceGuard::enter_with_shared(self, source_id, schema_fenced_tables, shared_fenced_tables);
         let _cutover_locks = if !src_tables.is_empty() {
             Some(
                 storage
@@ -4228,6 +4532,145 @@ mod tests {
 
         // Fence dropped -> writes succeed again.
         db.execute("INSERT INTO fenced_fast.items VALUES (4, 'four')")
+            .unwrap();
+    }
+
+    #[test]
+    fn test_cutover_fence_guard_shared_schema_uncontextualized_and_fast_paths() {
+        let db = crate::EmbeddedDatabase::new_in_memory().unwrap();
+        let src = db
+            .tenant_manager
+            .register_tenant("shared_fence_src".to_string(), IsolationMode::SharedSchema);
+        let other = db
+            .tenant_manager
+            .register_tenant("shared_fence_other".to_string(), IsolationMode::SharedSchema);
+        db.execute("CREATE TABLE events (id INT PRIMARY KEY, tenant_id TEXT, payload TEXT)")
+            .unwrap();
+        db.execute(&format!(
+            "INSERT INTO events VALUES (1, '{}', 'one'), (2, '{}', 'two')",
+            src.id, other.id
+        ))
+        .unwrap();
+
+        let schema = db.storage.catalog().get_table_schema("events").unwrap();
+        let pk_key = crate::storage::art_manager::ArtIndexManager::encode_key(&[crate::Value::Int4(1)]);
+        let row_id = db
+            .storage
+            .art_indexes()
+            .pk_index_lookup("events", &pk_key)
+            .expect("pk row_id");
+        let old_tuple = crate::Tuple::new(vec![
+            crate::Value::Int4(1),
+            crate::Value::String(src.id.to_string()),
+            crate::Value::String("one".into()),
+        ]);
+
+        db.tenant_manager.clear_current_context();
+        {
+            let _fence = CutoverFenceGuard::enter_with_shared(
+                &db.tenant_manager,
+                src.id,
+                Vec::new(),
+                vec!["events".to_string()],
+            );
+            assert!(db.tenant_manager.has_any_migration_fence());
+            let fence_err = db.tenant_manager.check_write_fence_for_table("events").unwrap_err();
+            assert!(fence_err.contains("write-fenced"), "{fence_err}");
+
+            let e1 = db
+                .storage
+                .insert_tuple_fast(
+                    "events",
+                    crate::Tuple::new(vec![
+                        crate::Value::Int4(3),
+                        crate::Value::String(src.id.to_string()),
+                        crate::Value::String("three".into()),
+                    ]),
+                    &schema,
+                )
+                .unwrap_err();
+            assert!(e1.to_string().contains("write-fenced"), "{e1}");
+
+            let e2 = db
+                .storage
+                .update_tuple_fast_no_index_locked_with_raw(
+                    "events",
+                    row_id,
+                    crate::Tuple::new(vec![
+                        crate::Value::Int4(1),
+                        crate::Value::String(src.id.to_string()),
+                        crate::Value::String("upd".into()),
+                    ]),
+                    &schema,
+                    None,
+                    None,
+                )
+                .unwrap_err();
+            assert!(e2.to_string().contains("write-fenced"), "{e2}");
+
+            let e3 = db
+                .storage
+                .delete_tuple_fast("events", row_id, &old_tuple, &schema)
+                .unwrap_err();
+            assert!(e3.to_string().contains("write-fenced"), "{e3}");
+
+            let e4 = db
+                .storage
+                .delete_tuple_fast_pk_only("events", row_id, &pk_key, &crate::Value::Int4(1))
+                .unwrap_err();
+            assert!(e4.to_string().contains("write-fenced"), "{e4}");
+
+            let e5 = db
+                .execute_params(
+                    "INSERT INTO events VALUES ($1, $2, $3)",
+                    &[
+                        crate::Value::Int4(4),
+                        crate::Value::String(src.id.to_string()),
+                        crate::Value::String("four".into()),
+                    ],
+                )
+                .unwrap_err();
+            assert!(e5.to_string().contains("write-fenced"), "{e5}");
+
+            let e6 = db
+                .execute_params(
+                    "UPDATE events SET payload = $1 WHERE id = $2",
+                    &[crate::Value::String("upd2".into()), crate::Value::Int4(1)],
+                )
+                .unwrap_err();
+            assert!(e6.to_string().contains("write-fenced"), "{e6}");
+
+            let e7 = db
+                .execute_params("DELETE FROM events WHERE id = $1", &[crate::Value::Int4(1)])
+                .unwrap_err();
+            assert!(e7.to_string().contains("write-fenced"), "{e7}");
+
+            {
+                let _apply = MigrationApplyGuard::enter();
+                assert!(db.tenant_manager.check_write_fence_for_table("events").is_ok());
+            }
+
+            db.tenant_manager.set_current_context(TenantContext {
+                tenant_id: other.id,
+                user_id: "u_other".to_string(),
+                roles: Vec::new(),
+                isolation_mode: IsolationMode::SharedSchema,
+            });
+            assert!(db.tenant_manager.check_write_fence_for_table("events").is_ok());
+
+            db.tenant_manager.set_current_context(TenantContext {
+                tenant_id: src.id,
+                user_id: "u_src".to_string(),
+                roles: Vec::new(),
+                isolation_mode: IsolationMode::SharedSchema,
+            });
+            let src_err = db.tenant_manager.check_write_fence_for_table("events").unwrap_err();
+            assert!(src_err.contains("write-fenced"), "{src_err}");
+            db.tenant_manager.clear_current_context();
+        }
+
+        assert!(!db.tenant_manager.has_any_migration_fence());
+        db.execute(&format!("INSERT INTO events VALUES (5, '{}', 'five')", src.id))
             .unwrap();
     }
 

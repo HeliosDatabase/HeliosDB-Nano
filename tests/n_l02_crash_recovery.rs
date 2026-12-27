@@ -382,3 +382,355 @@ fn n_l02_table_constraints_ddl_selectively_rebuilds_touched_table() {
         "UNIQUE constraint on tc_a(v) must reject duplicate after recovery"
     );
 }
+
+const PURE_SQL_CRASH_ENV: &str = "HELIOS_N_L02_PURE_SQL_CRASH_DIR";
+
+#[test]
+fn n_l02_direct_redo_pure_sql_crash_without_flush() {
+    if let Ok(child_dir) = std::env::var(PURE_SQL_CRASH_ENV) {
+        let mut cfg = Config::default();
+        cfg.storage.memory_only = false;
+        cfg.storage.path = Some(std::path::PathBuf::from(&child_dir));
+        cfg.storage.direct_redo_lgwr = Some(true);
+        cfg.storage.durable_commit = true;
+        cfg.storage.flush_on_close = false;
+
+        let db = EmbeddedDatabase::with_config(cfg).unwrap();
+        db.execute("CREATE TABLE t_sql (id INT PRIMARY KEY, tag TEXT)")
+            .unwrap();
+        db.execute("CREATE INDEX idx_t_sql_tag ON t_sql(tag)").unwrap();
+        for i in 0..5_i32 {
+            db.execute(&format!("INSERT INTO t_sql VALUES ({i}, 'seed_{i}')"))
+                .unwrap();
+        }
+        let ckpt = db.storage.persist_index_snapshots().unwrap();
+        assert!(ckpt.persisted);
+
+        db.execute("INSERT INTO t_sql VALUES (10, 'post_new')").unwrap();
+        db.execute("UPDATE t_sql SET tag = 'post_upd' WHERE id = 1")
+            .unwrap();
+        db.execute("DELETE FROM t_sql WHERE id = 2").unwrap();
+        std::process::exit(0);
+    }
+
+    let temp = TempDir::new().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("n_l02_direct_redo_pure_sql_crash_without_flush")
+        .env(PURE_SQL_CRASH_ENV, temp.path())
+        .status()
+        .unwrap();
+    assert!(status.success(), "crash child failed: {status:?}");
+
+    let mut cfg = Config::default();
+    cfg.storage.memory_only = false;
+    cfg.storage.path = Some(temp.path().to_path_buf());
+    cfg.storage.direct_redo_lgwr = Some(true);
+    cfg.storage.durable_commit = true;
+    cfg.storage.flush_on_close = false;
+
+    let db = EmbeddedDatabase::with_config(cfg).unwrap();
+    let report = db.storage.last_index_open_report().unwrap();
+    assert_eq!(report.tables_from_snapshot, 1, "expected snapshot reload: {report:?}");
+    assert_eq!(report.tables_scanned, 0, "expected incremental tail replay: {report:?}");
+    assert_eq!(report.wal_gap_fallbacks, 0, "unexpected WAL gap fallback: {report:?}");
+    assert!(
+        report.wal_tail_rows_replayed >= 2,
+        "expected >=2 live tail rows replayed: {report:?}"
+    );
+    assert_eq!(count_rows(&db, "SELECT COUNT(*) FROM t_sql"), 5);
+    assert_eq!(index_row_count(&db, "idx_t_sql_tag", Value::String("post_new".into())), 1);
+    assert_eq!(index_row_count(&db, "idx_t_sql_tag", Value::String("post_upd".into())), 1);
+    assert_eq!(index_row_count(&db, "idx_t_sql_tag", Value::String("seed_1".into())), 0);
+    assert_eq!(index_row_count(&db, "idx_t_sql_tag", Value::String("seed_2".into())), 0);
+}
+
+const FAST_BATCH_CRASH_ENV: &str = "HELIOS_N_L02_FAST_BATCH_CRASH_DIR";
+
+#[test]
+fn n_l02_direct_redo_fast_batch_without_flush() {
+    if let Ok(child_dir) = std::env::var(FAST_BATCH_CRASH_ENV) {
+        let mut cfg = Config::default();
+        cfg.storage.memory_only = false;
+        cfg.storage.path = Some(std::path::PathBuf::from(&child_dir));
+        cfg.storage.direct_redo_lgwr = Some(true);
+        cfg.storage.durable_commit = true;
+        cfg.storage.flush_on_close = false;
+        cfg.storage.time_travel_enabled = true;
+
+        let db = EmbeddedDatabase::with_config(cfg).unwrap();
+        db.execute("CREATE TABLE t_vm (id INT PRIMARY KEY, tag TEXT)")
+            .unwrap();
+        db.execute("CREATE INDEX idx_t_vm_tag ON t_vm(tag)").unwrap();
+        for i in 0..5_i32 {
+            db.execute(&format!("INSERT INTO t_vm VALUES ({i}, 'seed_{i}')"))
+                .unwrap();
+        }
+        let ckpt = db.storage.persist_index_snapshots().unwrap();
+        assert!(ckpt.persisted);
+
+        let schema = db.storage.catalog().get_table_schema("t_vm").unwrap();
+        let mut prepared = Vec::with_capacity(50);
+        for id in 100..150_i32 {
+            let row_id = db.storage.next_row_id("t_vm").unwrap();
+            prepared.push((
+                row_id,
+                heliosdb_nano::Tuple::new(vec![Value::Int4(id), Value::String(format!("batch_{id}"))]),
+            ));
+        }
+        db.storage
+            .insert_prepared_tuples_fast_batch("t_vm", prepared, &schema)
+            .unwrap();
+        db.execute("INSERT INTO t_vm VALUES (999, 'sync_marker')")
+            .unwrap();
+        std::process::exit(0);
+    }
+
+    let temp = TempDir::new().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("n_l02_direct_redo_fast_batch_without_flush")
+        .env(FAST_BATCH_CRASH_ENV, temp.path())
+        .status()
+        .unwrap();
+    assert!(status.success(), "crash child failed: {status:?}");
+
+    let mut cfg = Config::default();
+    cfg.storage.memory_only = false;
+    cfg.storage.path = Some(temp.path().to_path_buf());
+    cfg.storage.direct_redo_lgwr = Some(true);
+    cfg.storage.durable_commit = true;
+    cfg.storage.flush_on_close = false;
+    cfg.storage.time_travel_enabled = true;
+
+    let db = EmbeddedDatabase::with_config(cfg).unwrap();
+    let report = db.storage.last_index_open_report().unwrap();
+    assert_eq!(report.tables_from_snapshot, 1, "expected snapshot reload: {report:?}");
+    assert_eq!(report.tables_scanned, 0, "expected incremental tail replay: {report:?}");
+    assert_eq!(report.wal_gap_fallbacks, 0, "unexpected WAL gap fallback: {report:?}");
+    assert!(
+        report.wal_tail_rows_replayed >= 51,
+        "expected >=51 tail rows replayed: {report:?}"
+    );
+    assert_eq!(count_rows(&db, "SELECT COUNT(*) FROM t_vm"), 56);
+    assert_eq!(index_row_count(&db, "idx_t_vm_tag", Value::String("batch_125".into())), 1);
+    assert_eq!(
+        index_row_count(&db, "idx_t_vm_tag", Value::String("sync_marker".into())),
+        1
+    );
+}
+
+const VECSNAP_CRASH_ENV: &str = "HELIOS_N_L02_VECSNAP_CRASH_DIR";
+
+#[test]
+fn n_l02_direct_redo_vecsnapv_crash_without_flush() {
+    if let Ok(child_dir) = std::env::var(VECSNAP_CRASH_ENV) {
+        let mut cfg = Config::default();
+        cfg.storage.memory_only = false;
+        cfg.storage.path = Some(std::path::PathBuf::from(&child_dir));
+        cfg.storage.direct_redo_lgwr = Some(true);
+        cfg.storage.durable_commit = true;
+        cfg.storage.flush_on_close = false;
+
+        let db = EmbeddedDatabase::with_config(cfg).unwrap();
+        db.execute("CREATE TABLE t_vec (id INT PRIMARY KEY, tag TEXT, emb VECTOR(4))")
+            .unwrap();
+        db.execute("CREATE INDEX idx_t_vec_tag ON t_vec(tag)").unwrap();
+        db.execute("CREATE INDEX idx_t_vec_emb ON t_vec USING hnsw (emb)")
+            .unwrap();
+        for i in 0..30_i16 {
+            let v = f32::from(i) * 0.5;
+            db.execute(&format!(
+                "INSERT INTO t_vec VALUES ({i}, 'tag_{}', '[{v}, {}, {}, 1.0]')",
+                i % 5,
+                v + 1.0,
+                v * 0.5
+            ))
+            .unwrap();
+        }
+        let ckpt = db.storage.persist_index_snapshots().unwrap();
+        assert!(ckpt.persisted);
+        assert_eq!(ckpt.vector_graphs, 1);
+
+        db.execute("INSERT INTO t_vec VALUES (1000, 'post_new', '[90.0, 91.0, 45.0, 1.0]')")
+            .unwrap();
+        db.execute("UPDATE t_vec SET tag = 'post_upd', emb = '[120.0, 121.0, 60.0, 1.0]' WHERE id = 5")
+            .unwrap();
+        db.execute("DELETE FROM t_vec WHERE id = 6").unwrap();
+        std::process::exit(0);
+    }
+
+    let temp = TempDir::new().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("n_l02_direct_redo_vecsnapv_crash_without_flush")
+        .env(VECSNAP_CRASH_ENV, temp.path())
+        .status()
+        .unwrap();
+    assert!(status.success(), "crash child failed: {status:?}");
+
+    let mut cfg = Config::default();
+    cfg.storage.memory_only = false;
+    cfg.storage.path = Some(temp.path().to_path_buf());
+    cfg.storage.direct_redo_lgwr = Some(true);
+    cfg.storage.durable_commit = true;
+    cfg.storage.flush_on_close = false;
+
+    let db = EmbeddedDatabase::with_config(cfg).unwrap();
+    let report = db.storage.last_index_open_report().unwrap();
+    assert_eq!(report.tables_from_snapshot, 1, "expected ART snapshot reload: {report:?}");
+    assert_eq!(report.tables_scanned, 0, "expected zero ART full scans: {report:?}");
+    assert_eq!(report.vector_reloaded, 1, "expected HNSW sidecar reload: {report:?}");
+    assert_eq!(report.vector_rebuilt, 0, "expected zero HNSW rebuilds: {report:?}");
+    assert_eq!(report.wal_gap_fallbacks, 0, "unexpected WAL gap fallback: {report:?}");
+    assert!(
+        report.wal_tail_rows_replayed >= 2,
+        "expected >=2 live tail rows replayed: {report:?}"
+    );
+    assert_eq!(count_rows(&db, "SELECT COUNT(*) FROM t_vec"), 30);
+
+    let knn_new = db
+        .query("SELECT id FROM t_vec ORDER BY emb <-> '[90.0, 91.0, 45.0, 1.0]' LIMIT 1", &[])
+        .unwrap();
+    assert_eq!(knn_new[0].values[0], Value::Int4(1000));
+
+    let knn_upd = db
+        .query("SELECT id FROM t_vec ORDER BY emb <-> '[120.0, 121.0, 60.0, 1.0]' LIMIT 1", &[])
+        .unwrap();
+    assert_eq!(knn_upd[0].values[0], Value::Int4(5));
+
+    let near_deleted = db
+        .query("SELECT id FROM t_vec ORDER BY emb <-> '[3.0, 4.0, 1.5, 1.0]' LIMIT 5", &[])
+        .unwrap();
+    assert!(
+        !near_deleted.iter().any(|r| r.values[0] == Value::Int4(6)),
+        "deleted id=6 must not appear in HNSW search results"
+    );
+}
+
+const SST_BULK_CRASH_ENV: &str = "HELIOS_N_L02_SST_BULK_CRASH_DIR";
+
+#[test]
+fn n_l02_direct_redo_sst_bulk_copy_crash_recovery() {
+    if let Ok(child_dir) = std::env::var(SST_BULK_CRASH_ENV) {
+        let mut cfg = Config::default();
+        cfg.storage.memory_only = false;
+        cfg.storage.path = Some(std::path::PathBuf::from(&child_dir));
+        cfg.storage.direct_redo_lgwr = Some(true);
+        cfg.storage.durable_commit = true;
+        cfg.storage.flush_on_close = false;
+
+        let db = EmbeddedDatabase::with_config(cfg).unwrap();
+        db.execute("CREATE TABLE t_sst (id INT PRIMARY KEY, tag TEXT)")
+            .unwrap();
+        db.execute("CREATE INDEX idx_t_sst_tag ON t_sst(tag)").unwrap();
+        db.execute("CREATE TABLE t_clean (id INT PRIMARY KEY, tag TEXT)")
+            .unwrap();
+        for i in 0..5_i32 {
+            db.execute(&format!("INSERT INTO t_sst VALUES ({i}, 'seed_{i}')"))
+                .unwrap();
+            db.execute(&format!("INSERT INTO t_clean VALUES ({i}, 'clean_{i}')"))
+                .unwrap();
+        }
+        let ckpt = db.storage.persist_index_snapshots().unwrap();
+        assert!(ckpt.persisted);
+
+        let schema = db.storage.catalog().get_table_schema("t_sst").unwrap();
+        let mut prepared = Vec::with_capacity(16_384);
+        for id in 1000..17_384_i32 {
+            let row_id = db.storage.next_row_id_volatile("t_sst");
+            prepared.push((
+                row_id,
+                heliosdb_nano::Tuple::new(vec![Value::Int4(id), Value::String(format!("sst_{id}"))]),
+            ));
+        }
+        db.storage
+            .insert_prepared_tuples_fast_batch("t_sst", prepared, &schema)
+            .unwrap();
+        std::process::exit(0);
+    }
+
+    let temp = TempDir::new().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("n_l02_direct_redo_sst_bulk_copy_crash_recovery")
+        .env(SST_BULK_CRASH_ENV, temp.path())
+        .status()
+        .unwrap();
+    assert!(status.success(), "crash child failed: {status:?}");
+
+    let mut cfg = Config::default();
+    cfg.storage.memory_only = false;
+    cfg.storage.path = Some(temp.path().to_path_buf());
+    cfg.storage.direct_redo_lgwr = Some(true);
+    cfg.storage.durable_commit = true;
+    cfg.storage.flush_on_close = false;
+
+    let db = EmbeddedDatabase::with_config(cfg).unwrap();
+    let report = db.storage.last_index_open_report().unwrap();
+    assert_eq!(report.wal_gap_fallbacks, 0, "unexpected WAL gap fallback: {report:?}");
+    assert_eq!(report.tables_from_snapshot, 1, "t_clean must stay on snapshot: {report:?}");
+    assert_eq!(report.tables_scanned, 1, "t_sst must selectively rebuild: {report:?}");
+    assert_eq!(count_rows(&db, "SELECT COUNT(*) FROM t_sst"), 16_389);
+    let hit = db.query("SELECT id FROM t_sst WHERE id = 1000", &[]).unwrap();
+    assert_eq!(hit.len(), 1);
+    assert_eq!(hit[0].values[0], Value::Int4(1000));
+    assert_eq!(index_row_count(&db, "idx_t_sst_tag", Value::String("sst_1000".into())), 1);
+    assert_eq!(count_rows(&db, "SELECT COUNT(*) FROM t_clean"), 5);
+}
+
+const ALTER_UNIQUE_CRASH_ENV: &str = "HELIOS_N_L02_ALTER_UNIQUE_CRASH_DIR";
+
+#[test]
+fn n_l02_direct_redo_alter_table_add_unique_crash_recovery() {
+    if let Ok(child_dir) = std::env::var(ALTER_UNIQUE_CRASH_ENV) {
+        let mut cfg = Config::default();
+        cfg.storage.memory_only = false;
+        cfg.storage.path = Some(std::path::PathBuf::from(&child_dir));
+        cfg.storage.direct_redo_lgwr = Some(true);
+        cfg.storage.durable_commit = true;
+        cfg.storage.flush_on_close = false;
+
+        let db = EmbeddedDatabase::with_config(cfg).unwrap();
+        db.execute("CREATE TABLE tc_a (id INT PRIMARY KEY, v INT)").unwrap();
+        db.execute("CREATE TABLE tc_b (id INT PRIMARY KEY, v INT)").unwrap();
+        db.execute("INSERT INTO tc_a VALUES (1, 10), (2, 20)").unwrap();
+        db.execute("INSERT INTO tc_b VALUES (1, 10), (2, 20)").unwrap();
+        let ckpt = db.storage.persist_index_snapshots().unwrap();
+        assert!(ckpt.persisted);
+
+        db.execute("ALTER TABLE tc_a ADD CONSTRAINT uq_tc_a_v UNIQUE (v)")
+            .unwrap();
+        db.execute("INSERT INTO tc_a VALUES (3, 30)").unwrap();
+        db.execute("INSERT INTO tc_b VALUES (3, 30)").unwrap();
+        std::process::exit(0);
+    }
+
+    let temp = TempDir::new().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("n_l02_direct_redo_alter_table_add_unique_crash_recovery")
+        .env(ALTER_UNIQUE_CRASH_ENV, temp.path())
+        .status()
+        .unwrap();
+    assert!(status.success(), "crash child failed: {status:?}");
+
+    let mut cfg = Config::default();
+    cfg.storage.memory_only = false;
+    cfg.storage.path = Some(temp.path().to_path_buf());
+    cfg.storage.direct_redo_lgwr = Some(true);
+    cfg.storage.durable_commit = true;
+    cfg.storage.flush_on_close = false;
+
+    let db = EmbeddedDatabase::with_config(cfg).unwrap();
+    let report = db.storage.last_index_open_report().unwrap();
+    assert_eq!(report.wal_gap_fallbacks, 0, "unexpected WAL gap fallback: {report:?}");
+    assert_eq!(report.tables_from_snapshot, 1, "tc_b should load from snapshot: {report:?}");
+    assert_eq!(report.tables_scanned, 1, "tc_a should selectively rebuild: {report:?}");
+    assert_eq!(count_rows(&db, "SELECT COUNT(*) FROM tc_a"), 3);
+    assert_eq!(count_rows(&db, "SELECT COUNT(*) FROM tc_b"), 3);
+    assert!(
+        db.execute("INSERT INTO tc_a VALUES (4, 30)").is_err(),
+        "UNIQUE constraint on tc_a(v) must reject duplicate after recovery"
+    );
+}

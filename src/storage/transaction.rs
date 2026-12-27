@@ -4169,7 +4169,9 @@ impl Transaction {
                 || self.derive_wal_at_commit.load(Ordering::Acquire)
                 || self.vector_rows.get().is_some()
                 || (self.versioning_enabled && !super::engine::copy_vrange_enabled())
-                || engine_ref.is_some_and(|e| e.should_track_mv_deltas() || e.commit_bus().has_any_listeners()))
+                || engine_ref.is_some_and(|e| {
+                    e.should_track_mv_deltas() || e.commit_bus().has_any_listeners() || e.has_active_tenant_cdc()
+                }))
         {
             self.materialize_all_pending_sst();
         }
@@ -4605,14 +4607,17 @@ impl Transaction {
             && self.serializable_registry.as_ref().is_none_or(|r| !r.should_publish())
             && check_no_non_deferred_smfi();
 
-        if has_pending_sst_commit && self.versioning_enabled {
+        if has_pending_sst_commit {
             let batch = batch_opt.get_or_insert_with(rocksdb::WriteBatch::default);
             for sc in &sst_copies {
-                let marker_key =
-                    super::copy_marker::CopyMarkers::marker_key(&sc.table_name, sc.first_row_id, sc.last_row_id);
-                batch.put(marker_key.as_bytes(), commit_ts_bytes);
-                if crate::write_volume::enabled() {
-                    crate::write_volume::add(crate::write_volume::Category::Version, (marker_key.len() + 8) as u64);
+                batch.delete(super::index_snapshot::art_snapshot_marker_key(&sc.table_name));
+                if self.versioning_enabled {
+                    let marker_key =
+                        super::copy_marker::CopyMarkers::marker_key(&sc.table_name, sc.first_row_id, sc.last_row_id);
+                    batch.put(marker_key.as_bytes(), commit_ts_bytes);
+                    if crate::write_volume::enabled() {
+                        crate::write_volume::add(crate::write_volume::Category::Version, (marker_key.len() + 8) as u64);
+                    }
                 }
             }
         }
@@ -5056,7 +5061,8 @@ impl Transaction {
             plan.write_call_started();
         }
         let wal_last_lsn = staged_wal.as_ref().and_then(|(_, staged)| staged.highest_lsn());
-        let needs_sync_write = (self.sync_commit && (!group_fsync || has_pending_sst_commit)) || wal_force_sync;
+        let needs_sync_write =
+            (self.sync_commit && !group_fsync) || has_pending_sst_commit || wal_force_sync;
         let can_combine = self.gate.has_counter_values()
             && self.rocksdb_wal_enabled
             && !needs_sync_write
