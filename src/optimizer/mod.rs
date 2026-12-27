@@ -1262,6 +1262,7 @@ mod tests {
     }
 
     #[test]
+    #[allow(clippy::unwrap_used)]
     fn optimizer_handles_2000_deep_union_intersect_except_on_2mib_stack() {
         let handle = std::thread::Builder::new()
             .stack_size(2 * 1024 * 1024)
@@ -1311,7 +1312,7 @@ mod tests {
                 let opt_exc = optimizer.optimize_recursive(except_plan).unwrap();
                 let mut exec = crate::sql::executor::Executor::with_storage(&db.storage);
                 let rows_exc = exec.execute(&opt_exc).unwrap();
-                assert!(rows_exc.is_empty());
+                assert_eq!(rows_exc.first().map(|t| t.values.as_slice()), None);
 
                 let mut except_keep = make_dual_project(5000);
                 for i in 1..2000_i32 {
@@ -1325,7 +1326,10 @@ mod tests {
                 let mut exec = crate::sql::executor::Executor::with_storage(&db.storage);
                 let rows_keep = exec.execute(&opt_keep).unwrap();
                 assert_eq!(rows_keep.len(), 1);
-                assert_eq!(rows_keep[0].values, vec![Value::Int4(5000)]);
+                assert_eq!(
+                    rows_keep.first().map(|t| t.values.as_slice()),
+                    Some([Value::Int4(5000)].as_slice())
+                );
 
                 // 4. 2000-deep left-deep INTERSECT
                 let mut intersect_plan = make_dual_project(7);
@@ -1340,7 +1344,10 @@ mod tests {
                 let mut exec = crate::sql::executor::Executor::with_storage(&db.storage);
                 let rows_int = exec.execute(&opt_int).unwrap();
                 assert_eq!(rows_int.len(), 1);
-                assert_eq!(rows_int[0].values, vec![Value::Int4(7)]);
+                assert_eq!(
+                    rows_int.first().map(|t| t.values.as_slice()),
+                    Some([Value::Int4(7)].as_slice())
+                );
             })
             .unwrap();
         handle.join().unwrap();

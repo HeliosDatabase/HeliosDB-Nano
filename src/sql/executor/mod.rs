@@ -9297,8 +9297,14 @@ mod union_stack_and_equivalence_tests {
                     let mut exec = Executor::with_storage(&db.storage);
                     let rows = exec.execute(&opt_all).unwrap();
                     assert_eq!(rows.len(), 2000);
-                    assert_eq!(rows[0].values, vec![Value::Int4(0)]);
-                    assert_eq!(rows[1999].values, vec![Value::Int4(1999)]);
+                    assert_eq!(
+                        rows.first().map(|t| t.values.as_slice()),
+                        Some([Value::Int4(0)].as_slice())
+                    );
+                    assert_eq!(
+                        rows.last().map(|t| t.values.as_slice()),
+                        Some([Value::Int4(1999)].as_slice())
+                    );
 
                     // 2000-deep alternating UNION / UNION ALL
                     let mut deep_alt = project_int_leaf(1);
@@ -9327,7 +9333,10 @@ mod union_stack_and_equivalence_tests {
                     let mut exec = Executor::with_storage(&db.storage);
                     let exc_rows = exec.execute(&opt_exc).unwrap();
                     assert_eq!(exc_rows.len(), 1);
-                    assert_eq!(exc_rows[0].values, vec![Value::Int4(9999)]);
+                    assert_eq!(
+                        exc_rows.first().map(|t| t.values.as_slice()),
+                        Some([Value::Int4(9999)].as_slice())
+                    );
 
                     // 2000-deep left-deep INTERSECT
                     let mut deep_int = project_int_leaf(5);
@@ -9342,7 +9351,10 @@ mod union_stack_and_equivalence_tests {
                     let mut exec = Executor::with_storage(&db.storage);
                     let int_rows = exec.execute(&opt_int).unwrap();
                     assert_eq!(int_rows.len(), 1);
-                    assert_eq!(int_rows[0].values, vec![Value::Int4(5)]);
+                    assert_eq!(
+                        int_rows.first().map(|t| t.values.as_slice()),
+                        Some([Value::Int4(5)].as_slice())
+                    );
                 }
             })
             .unwrap();
@@ -9366,8 +9378,14 @@ mod union_stack_and_equivalence_tests {
                     .join(" UNION ALL ");
                 let (rows_all, _) = db.query_with_columns(&sql_all).unwrap();
                 assert_eq!(rows_all.len(), 2000);
-                assert_eq!(rows_all[0].values, vec![Value::Int4(0)]);
-                assert_eq!(rows_all[1999].values, vec![Value::Int4(1999)]);
+                assert_eq!(
+                    rows_all.first().map(|t| t.values.as_slice()),
+                    Some([Value::Int4(0)].as_slice())
+                );
+                assert_eq!(
+                    rows_all.last().map(|t| t.values.as_slice()),
+                    Some([Value::Int4(1999)].as_slice())
+                );
 
                 // 2. 2000-way UNION (deduplicated)
                 let sql_dist = (0..2000_i32)
@@ -9382,7 +9400,10 @@ mod union_stack_and_equivalence_tests {
                     .query_with_columns("(SELECT 1 AS v UNION SELECT 1 AS v) UNION ALL SELECT 1 AS v")
                     .unwrap();
                 assert_eq!(
-                    rows_mixed.iter().map(|r| r.values[0].clone()).collect::<Vec<_>>(),
+                    rows_mixed
+                        .iter()
+                        .map(|r| r.values.first().cloned().unwrap_or(Value::Null))
+                        .collect::<Vec<_>>(),
                     vec![Value::Int4(1), Value::Int4(1)]
                 );
                 let (rows_ord, _) = db
@@ -9391,7 +9412,10 @@ mod union_stack_and_equivalence_tests {
                     )
                     .unwrap();
                 assert_eq!(
-                    rows_ord.iter().map(|r| r.values[0].clone()).collect::<Vec<_>>(),
+                    rows_ord
+                        .iter()
+                        .map(|r| r.values.first().cloned().unwrap_or(Value::Null))
+                        .collect::<Vec<_>>(),
                     vec![Value::Int4(1), Value::Int4(3)]
                 );
 
@@ -9402,12 +9426,15 @@ mod union_stack_and_equivalence_tests {
                     .join(" EXCEPT ");
                 let (rows_exc, _) = db.query_with_columns(&sql_exc).unwrap();
                 assert_eq!(rows_exc.len(), 1);
-                assert_eq!(rows_exc[0].values, vec![Value::Int4(9999)]);
+                assert_eq!(
+                    rows_exc.first().map(|t| t.values.as_slice()),
+                    Some([Value::Int4(9999)].as_slice())
+                );
 
                 let (rows_exc_assoc, _) = db
                     .query_with_columns("SELECT 1 AS v EXCEPT SELECT 1 AS v EXCEPT SELECT 2 AS v")
                     .unwrap();
-                assert!(rows_exc_assoc.is_empty());
+                assert_eq!(rows_exc_assoc.first().map(|t| t.values.as_slice()), None);
 
                 // 5. 2000-way UNION ALL with PARTITION BY HILBERT branch 0 (no duplicate partition rows)
                 let sql_part = std::iter::once("SELECT a AS v FROM h_u".to_string())
