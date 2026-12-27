@@ -2948,10 +2948,10 @@ mod tests {
             .expect("the literal term is pushable");
         if let LogicalPlan::Join { right, on, .. } = &result {
             assert!(matches!(&**right, LogicalPlan::Filter { .. }), "the literal term moved");
-            let kept = on.as_ref().expect("the join must KEEP the half-qualified equality");
             assert!(
-                SelectionPushdownRule::has_unqualified_column_ref(kept),
-                "the kept conjunct is the half-qualified one: {kept:?}"
+                on.as_ref()
+                    .is_some_and(SelectionPushdownRule::has_unqualified_column_ref),
+                "the join must KEEP the half-qualified equality: {on:?}"
             );
         } else {
             panic!("expected Join");

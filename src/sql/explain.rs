@@ -109,10 +109,10 @@ impl Drop for PlanNode {
             return;
         }
         let mut stack: Vec<PlanNode> = Vec::new();
-        stack.extend(self.children.drain(..));
+        stack.append(&mut self.children);
         while let Some(mut node) = stack.pop() {
             if !node.children.is_empty() {
-                stack.extend(node.children.drain(..));
+                stack.append(&mut node.children);
             }
         }
     }

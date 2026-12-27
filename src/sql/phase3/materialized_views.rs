@@ -169,8 +169,8 @@ mod tests {
                 incremental,
             } => {
                 assert_eq!(name, "user_stats");
-                assert_eq!(*concurrent, true);
-                assert_eq!(*incremental, false);
+                assert!(*concurrent);
+                assert!(!*incremental);
             }
             _ => panic!("Expected RefreshMaterializedView plan"),
         }
@@ -183,7 +183,7 @@ mod tests {
         match &plan {
             LogicalPlan::DropMaterializedView { name, if_exists } => {
                 assert_eq!(name, "user_stats");
-                assert_eq!(*if_exists, true);
+                assert!(*if_exists);
             }
             _ => panic!("Expected DropMaterializedView plan"),
         }

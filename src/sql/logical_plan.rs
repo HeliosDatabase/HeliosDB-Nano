@@ -3614,7 +3614,7 @@ impl Drop for LogicalPlan {
                     ..
                 } => {
                     take_boxed_plan(input, plan_stack);
-                    expr_stack.extend(exprs.drain(..));
+                    expr_stack.append(exprs);
                     if let Some(d) = distinct_on.take() {
                         expr_stack.extend(d);
                     }
@@ -3626,8 +3626,8 @@ impl Drop for LogicalPlan {
                     having,
                 } => {
                     take_boxed_plan(input, plan_stack);
-                    expr_stack.extend(group_by.drain(..));
-                    expr_stack.extend(aggr_exprs.drain(..));
+                    expr_stack.append(group_by);
+                    expr_stack.append(aggr_exprs);
                     if let Some(h) = having.take() {
                         expr_stack.push(h);
                     }
@@ -3643,7 +3643,7 @@ impl Drop for LogicalPlan {
                 }
                 LogicalPlan::Sort { input, exprs, .. } => {
                     take_boxed_plan(input, plan_stack);
-                    expr_stack.extend(exprs.drain(..));
+                    expr_stack.append(exprs);
                 }
                 LogicalPlan::Limit { input, .. }
                 | LogicalPlan::Explain { input, .. }
@@ -3696,7 +3696,7 @@ impl Drop for LogicalPlan {
                     }
                 }
                 LogicalPlan::DropMulti { drops } => {
-                    plan_stack.extend(drops.drain(..));
+                    plan_stack.append(drops);
                 }
                 LogicalPlan::Update {
                     assignments,
@@ -3728,7 +3728,7 @@ impl Drop for LogicalPlan {
                     }
                 }
                 LogicalPlan::AlterTableMulti { operations, .. } => {
-                    plan_stack.extend(operations.drain(..));
+                    plan_stack.append(operations);
                 }
                 LogicalPlan::CreateMaterializedView { query, .. }
                 | LogicalPlan::CreateTableAs { query, .. } => {
@@ -3740,7 +3740,7 @@ impl Drop for LogicalPlan {
                     parameters: args, ..
                 }
                 | LogicalPlan::Call { args, .. } => {
-                    expr_stack.extend(args.drain(..));
+                    expr_stack.append(args);
                 }
                 LogicalPlan::With { ctes, query, .. } => {
                     take_boxed_plan(query, plan_stack);
@@ -3758,7 +3758,7 @@ impl Drop for LogicalPlan {
                     if let Some(w) = when_condition.take() {
                         expr_stack.push(*w);
                     }
-                    plan_stack.extend(body.drain(..));
+                    plan_stack.append(body);
                 }
                 LogicalPlan::Prepare { statement, .. } => {
                     take_boxed_plan(statement, plan_stack);

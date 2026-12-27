@@ -524,7 +524,7 @@ mod tests {
         match &plan {
             LogicalPlan::DropBranch { branch_name, if_exists } => {
                 assert_eq!(branch_name, "test");
-                assert_eq!(*if_exists, true);
+                assert!(*if_exists);
             }
             _ => panic!("Expected DropBranch plan"),
         }

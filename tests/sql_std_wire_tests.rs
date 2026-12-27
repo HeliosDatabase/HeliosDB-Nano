@@ -594,7 +594,7 @@ async fn pg_wire_extended_deep_set_ops_and_54001_recovery() {
     assert_eq!(first_column(&frames0), ["0"]);
     let frames1 = c.extended(&sql_3000_param, &["1"]).await;
     assert_eq!(code(&frames1), "-", "{:?}", error(&frames1));
-    assert!(data(&frames1).is_empty());
+    assert_eq!(data(&frames1), [] as [Vec<Option<String>>; 0]);
 
     // 3. 4098-way UNION ALL via Extended Query
     let sql_4098_union = (0..4098_i32)
@@ -608,7 +608,7 @@ async fn pg_wire_extended_deep_set_ops_and_54001_recovery() {
     // 4. EXPLAIN & FROM-subquery over 3000-way EXCEPT
     let frames_exp = c.extended(&format!("EXPLAIN {sql_3000_except}"), &[]).await;
     assert_eq!(code(&frames_exp), "-", "{:?}", error(&frames_exp));
-    assert!(!data(&frames_exp).is_empty());
+    assert_ne!(data(&frames_exp), [] as [Vec<Option<String>>; 0]);
     let frames_sub = c.extended(&format!("SELECT * FROM ({sql_3000_except}) AS sub"), &[]).await;
     assert_eq!(code(&frames_sub), "-", "{:?}", error(&frames_sub));
     assert_eq!(first_column(&frames_sub), ["0"]);

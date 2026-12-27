@@ -12314,7 +12314,7 @@ mod tests {
     fn rename_target_reads_the_source_schema_from_the_parsed_name() {
         let parser = Parser::new();
         let plan = |sql: &str| Planner::new().statement_to_plan(parser.parse_one(sql).expect("parse"));
-        let renamed = |sql: &str| match &plan(sql).unwrap_or_else(|e| panic!("`{sql}` failed to plan: {e}")) {
+        let renamed = |sql: &str| match &plan(sql).expect("ALTER TABLE ... RENAME TO should plan") {
             LogicalPlan::AlterTableRename {
                 table_name,
                 new_table_name,

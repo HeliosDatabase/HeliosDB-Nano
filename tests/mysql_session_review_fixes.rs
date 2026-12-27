@@ -203,7 +203,11 @@ enum PreparedOutcome {
     Rows(Vec<Vec<Option<i64>>>),
 }
 
-async fn prepare_and_execute_int_rows(c: &mut Conn, sql: &str, params: &[i32]) -> PreparedOutcome {
+async fn send_prepare_and_execute_int(
+    c: &mut Conn,
+    sql: &str,
+    params: &[i32],
+) -> std::result::Result<Vec<u8>, PreparedOutcome> {
     const MYSQL_TYPE_LONG: u8 = 0x03;
     let mut prepare = vec![COM_STMT_PREPARE];
     prepare.extend_from_slice(sql.as_bytes());
@@ -213,7 +217,7 @@ async fn prepare_and_execute_int_rows(c: &mut Conn, sql: &str, params: &[i32]) -
         let Answer::Err { code, state, .. } = decode_err(&prepared) else {
             unreachable!()
         };
-        return PreparedOutcome::Err { code, state };
+        return Err(PreparedOutcome::Err { code, state });
     }
     assert_eq!(prepared[0], 0x00, "COM_STMT_PREPARE of `{sql}`: {prepared:?}");
     let statement_id = [prepared[1], prepared[2], prepared[3], prepared[4]];
@@ -255,10 +259,15 @@ async fn prepare_and_execute_int_rows(c: &mut Conn, sql: &str, params: &[i32]) -
         let Answer::Err { code, state, .. } = decode_err(&first) else {
             unreachable!()
         };
-        return PreparedOutcome::Err { code, state };
+        return Err(PreparedOutcome::Err { code, state });
     }
+    Ok(first)
+}
+
+async fn read_binary_int_rows(c: &mut Conn, first: &[u8]) -> PreparedOutcome {
     let mut pos = 0usize;
-    let ncols = read_lenenc_u64(&first, &mut pos) as usize;
+    let ncols = usize::try_from(read_lenenc_u64(first, &mut pos))
+        .expect("column count fits in usize");
     let mut col_types = Vec::with_capacity(ncols);
     for _ in 0..ncols {
         let def = c.read_packet().await;
@@ -287,7 +296,7 @@ async fn prepare_and_execute_int_rows(c: &mut Conn, sql: &str, params: &[i32]) -
         }
         assert_eq!(pkt[0], 0x00, "binary row must start with 0x00");
         let bitmap_len = (ncols + 7 + 2) / 8;
-        let bitmap = &pkt[1..1 + bitmap_len];
+        let bitmap = &pkt[1..=bitmap_len];
         let mut vp = 1 + bitmap_len;
         let mut row = Vec::with_capacity(ncols);
         for (i, &ty) in col_types.iter().enumerate() {
@@ -315,6 +324,13 @@ async fn prepare_and_execute_int_rows(c: &mut Conn, sql: &str, params: &[i32]) -
         rows.push(row);
     }
     PreparedOutcome::Rows(rows)
+}
+
+async fn prepare_and_execute_int_rows(c: &mut Conn, sql: &str, params: &[i32]) -> PreparedOutcome {
+    match send_prepare_and_execute_int(c, sql, params).await {
+        Ok(first) => read_binary_int_rows(c, &first).await,
+        Err(err) => err,
+    }
 }
 
 #[tokio::test]
@@ -346,7 +362,7 @@ async fn mysql_prepared_deep_set_ops_and_54001_recovery() {
     let PreparedOutcome::Rows(rows1) = prepare_and_execute_int_rows(&mut c, &sql_3000_param, &[1]).await else {
         panic!("3000-way parameterized EXCEPT (1) must succeed");
     };
-    assert!(rows1.is_empty());
+    assert_eq!(rows1, [] as [Vec<Option<i64>>; 0]);
 
     // 3. 4098-way UNION ALL
     let sql_4098_union = (0..4098_i32)

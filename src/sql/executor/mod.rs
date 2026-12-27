@@ -9652,7 +9652,7 @@ mod union_stack_and_equivalence_tests {
 
                 let explain_sql = format!("EXPLAIN {sql_3000}");
                 let (explain_rows, _) = db.query_with_columns(&explain_sql).unwrap();
-                assert!(!explain_rows.is_empty());
+                assert_ne!(explain_rows, [] as [crate::Tuple; 0]);
 
                 // 4. 4098-way EXCEPT returns clean 54001
                 let sql_4098_except = (0..4098_i32)
@@ -9680,7 +9680,7 @@ mod union_stack_and_equivalence_tests {
                 assert_eq!(n_rows.len(), 1);
                 assert_eq!(
                     n_rows.first().map(|t| t.values.as_slice()),
-                    Some([Value::Bool(false)].as_slice())
+                    Some([Value::Boolean(false)].as_slice())
                 );
 
                 // 6. Window OVER (PARTITION BY (4098-way EXCEPT)) -> 54001
