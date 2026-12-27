@@ -281,15 +281,15 @@ fn collect_tables(plan: &LogicalPlan, tables: &mut Vec<String>) {
             }
         }
         let Some((inputs, exprs)) = parts(cur) else { continue };
-        for input in inputs.into_iter().rev() {
-            stack.push(input);
-        }
-        for expr in exprs {
+        for expr in exprs.into_iter().rev() {
             let (mut flat, mut subqueries) = (Vec::new(), Vec::new());
             flatten(expr, &mut flat, &mut subqueries);
             for subquery in subqueries.into_iter().rev() {
                 stack.push(subquery);
             }
+        }
+        for input in inputs.into_iter().rev() {
+            stack.push(input);
         }
     }
 }
@@ -982,6 +982,27 @@ mod tests {
             },
         };
         assert_eq!(scanned_tables(&plan), ["docs", "tags", "members"]);
+
+        let multi_expr = project(
+            docs(),
+            &[
+                (
+                    LogicalExpr::Exists {
+                        subquery: Box::new(scan("first_sub", &["id"])),
+                        negated: false,
+                    },
+                    "has_first",
+                ),
+                (
+                    LogicalExpr::Exists {
+                        subquery: Box::new(scan("second_sub", &["id"])),
+                        negated: false,
+                    },
+                    "has_second",
+                ),
+            ],
+        );
+        assert_eq!(scanned_tables(&multi_expr), ["docs", "first_sub", "second_sub"]);
     }
 
     #[test]
