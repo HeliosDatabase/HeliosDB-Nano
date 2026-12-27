@@ -8219,12 +8219,14 @@ impl Transaction {
         };
         let has_mv = engine.should_track_mv_deltas();
         let has_rt = engine.commit_bus().has_any_listeners();
-        if !has_mv && !has_rt {
+        let has_tcdc = engine.has_active_tenant_cdc();
+        if !has_mv && !has_rt && !has_tcdc {
             return true;
         }
         !self.staged_deltas.lock().iter().any(|d| {
             (has_mv && engine.should_track_mv_deltas_for_table(&d.table_name))
                 || (has_rt && engine.commit_bus().has_table_subscribers(&d.table_name))
+                || (has_tcdc && engine.should_track_tenant_cdc_for_table(&d.table_name))
         })
     }
 

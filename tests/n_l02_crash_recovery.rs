@@ -183,3 +183,202 @@ fn n_l02_wal_gap_falls_back_to_full_scan() {
     assert_eq!(report.tables_scanned, 1);
     assert!(report.wal_gap_fallbacks >= 1, "report must record WAL gap fallback: {report:?}");
 }
+
+const CRASH_CHILD_ENV: &str = "HELIOS_N_L02_OVERSIZED_CRASH_CHILD_DIR";
+
+#[test]
+fn n_l02_direct_redo_oversized_native_wal_recovery() {
+    // Child process simulates a real crash (`std::process::exit(0)` skips Drop/`~DBImpl()`,
+    // so RocksDB does not run `FlushReason::kShutDown` for `disable_wal` redo writes and
+    // leaves both the redo segments and the oversized native `.log` WAL intact on disk).
+    if let Ok(child_dir) = std::env::var(CRASH_CHILD_ENV) {
+        let mut cfg = Config::default();
+        cfg.storage.memory_only = false;
+        cfg.storage.path = Some(std::path::PathBuf::from(&child_dir));
+        cfg.storage.direct_redo_lgwr = Some(true);
+        cfg.storage.durable_commit = true;
+        cfg.storage.flush_on_close = false;
+
+        let db = EmbeddedDatabase::with_config(cfg).unwrap();
+        db.execute("CREATE TABLE t_over (id INT PRIMARY KEY, tag TEXT, payload TEXT)")
+            .unwrap();
+        db.execute("CREATE INDEX idx_t_over_tag ON t_over(tag)").unwrap();
+        for i in 0..5_i32 {
+            db.execute(&format!("INSERT INTO t_over VALUES ({i}, 'seed_{i}', 'small')"))
+                .unwrap();
+        }
+        let ckpt = db.storage.persist_index_snapshots().unwrap();
+        assert!(ckpt.persisted);
+
+        db.execute("INSERT INTO t_over VALUES (100, 'pre_oversized', 'small')")
+            .unwrap();
+
+        let schema = db.storage.catalog().get_table_schema("t_over").unwrap();
+        let big_payload = "x".repeat(100 * 1024);
+        let mut prepared = Vec::with_capacity(200);
+        for id in 1000..1200_i32 {
+            let row_id = db.storage.next_row_id("t_over").unwrap();
+            let tag = if id == 1100 {
+                "oversized_needle".to_string()
+            } else {
+                format!("over_{id}")
+            };
+            prepared.push((
+                row_id,
+                heliosdb_nano::Tuple::new(vec![
+                    Value::Int4(id),
+                    Value::String(tag),
+                    Value::String(big_payload.clone()),
+                ]),
+            ));
+        }
+        db.storage
+            .insert_prepared_tuples_fast_batch("t_over", prepared, &schema)
+            .unwrap();
+
+        db.execute("INSERT INTO t_over VALUES (9999, 'post_oversized', 'small')")
+            .unwrap();
+        std::process::exit(0);
+    }
+
+    let temp = TempDir::new().unwrap();
+    let status = std::process::Command::new(std::env::current_exe().unwrap())
+        .arg("--exact")
+        .arg("n_l02_direct_redo_oversized_native_wal_recovery")
+        .env(CRASH_CHILD_ENV, temp.path())
+        .status()
+        .unwrap();
+    assert!(status.success(), "crash child failed: {status:?}");
+
+    let mut cfg = Config::default();
+    cfg.storage.memory_only = false;
+    cfg.storage.path = Some(temp.path().to_path_buf());
+    cfg.storage.direct_redo_lgwr = Some(true);
+    cfg.storage.durable_commit = true;
+    cfg.storage.flush_on_close = false;
+
+    let db = EmbeddedDatabase::with_config(cfg).unwrap();
+    let report = db.storage.last_index_open_report().unwrap();
+    assert_eq!(report.tables_from_snapshot, 1, "expected snapshot reload: {report:?}");
+    assert_eq!(report.wal_gap_fallbacks, 0, "expected zero WAL gap fallbacks: {report:?}");
+    assert_eq!(count_rows(&db, "SELECT COUNT(*) FROM t_over"), 207);
+
+    let needle = db
+        .query("SELECT id FROM t_over WHERE tag = 'oversized_needle'", &[])
+        .unwrap();
+    assert_eq!(needle.len(), 1);
+    assert_eq!(needle[0].values[0], Value::Int4(1100));
+    assert_eq!(
+        index_row_count(&db, "idx_t_over_tag", Value::String("oversized_needle".into())),
+        1
+    );
+    assert_eq!(
+        index_row_count(&db, "idx_t_over_tag", Value::String("pre_oversized".into())),
+        1
+    );
+    assert_eq!(
+        index_row_count(&db, "idx_t_over_tag", Value::String("post_oversized".into())),
+        1
+    );
+}
+
+#[test]
+fn n_l02_direct_redo_oversized_after_flush_falls_back_safely() {
+    let temp = TempDir::new().unwrap();
+    let mut cfg = Config::default();
+    cfg.storage.memory_only = false;
+    cfg.storage.path = Some(temp.path().to_path_buf());
+    cfg.storage.direct_redo_lgwr = Some(true);
+    cfg.storage.durable_commit = true;
+    cfg.storage.flush_on_close = false;
+
+    {
+        let db = EmbeddedDatabase::with_config(cfg.clone()).unwrap();
+        db.execute("CREATE TABLE t_over (id INT PRIMARY KEY, tag TEXT, payload TEXT)")
+            .unwrap();
+        db.execute("CREATE INDEX idx_t_over_tag ON t_over(tag)").unwrap();
+        for i in 0..5_i32 {
+            db.execute(&format!("INSERT INTO t_over VALUES ({i}, 'seed_{i}', 'small')"))
+                .unwrap();
+        }
+        let ckpt = db.storage.persist_index_snapshots().unwrap();
+        assert!(ckpt.persisted);
+
+        let schema = db.storage.catalog().get_table_schema("t_over").unwrap();
+        let big_payload = "x".repeat(100 * 1024);
+        let mut prepared = Vec::with_capacity(200);
+        for id in 1000..1200_i32 {
+            let row_id = db.storage.next_row_id("t_over").unwrap();
+            let tag = if id == 1100 {
+                "oversized_needle".to_string()
+            } else {
+                format!("over_{id}")
+            };
+            prepared.push((
+                row_id,
+                heliosdb_nano::Tuple::new(vec![
+                    Value::Int4(id),
+                    Value::String(tag),
+                    Value::String(big_payload.clone()),
+                ]),
+            ));
+        }
+        db.storage
+            .insert_prepared_tuples_fast_batch("t_over", prepared, &schema)
+            .unwrap();
+
+        db.storage.flush().unwrap();
+        db.storage.set_index_snapshots_on_close(false);
+    }
+
+    let db = EmbeddedDatabase::with_config(cfg).unwrap();
+    let report = db.storage.last_index_open_report().unwrap();
+    assert!(
+        report.wal_gap_fallbacks >= 1,
+        "flushed oversized native WAL must fall back safely: {report:?}"
+    );
+    assert_eq!(report.tables_scanned, 1);
+    assert_eq!(count_rows(&db, "SELECT COUNT(*) FROM t_over"), 205);
+    assert_eq!(
+        index_row_count(&db, "idx_t_over_tag", Value::String("oversized_needle".into())),
+        1
+    );
+}
+
+#[test]
+fn n_l02_table_constraints_ddl_selectively_rebuilds_touched_table() {
+    let temp = TempDir::new().unwrap();
+    let mut cfg = Config::default();
+    cfg.storage.memory_only = false;
+    cfg.storage.path = Some(temp.path().to_path_buf());
+    cfg.storage.flush_on_close = false;
+    cfg.storage.direct_redo_lgwr = Some(false);
+
+    {
+        let db = EmbeddedDatabase::with_config(cfg.clone()).unwrap();
+        db.execute("CREATE TABLE tc_a (id INT PRIMARY KEY, v INT)").unwrap();
+        db.execute("CREATE TABLE tc_b (id INT PRIMARY KEY, v INT)").unwrap();
+        db.execute("INSERT INTO tc_a VALUES (1, 10), (2, 20)").unwrap();
+        db.execute("INSERT INTO tc_b VALUES (1, 10), (2, 20)").unwrap();
+        let ckpt = db.storage.persist_index_snapshots().unwrap();
+        assert!(ckpt.persisted);
+
+        db.execute("ALTER TABLE tc_a ADD CONSTRAINT uq_tc_a_v UNIQUE (v)")
+            .unwrap();
+        db.execute("INSERT INTO tc_a VALUES (3, 30)").unwrap();
+        db.execute("INSERT INTO tc_b VALUES (3, 30)").unwrap();
+        db.storage.set_index_snapshots_on_close(false);
+    }
+
+    let db = EmbeddedDatabase::with_config(cfg).unwrap();
+    let report = db.storage.last_index_open_report().unwrap();
+    assert_eq!(report.wal_gap_fallbacks, 0, "unexpected WAL gap fallback: {report:?}");
+    assert_eq!(report.tables_from_snapshot, 1, "tc_b should load from snapshot: {report:?}");
+    assert_eq!(report.tables_scanned, 1, "tc_a should selectively rebuild: {report:?}");
+    assert_eq!(count_rows(&db, "SELECT COUNT(*) FROM tc_a"), 3);
+    assert_eq!(count_rows(&db, "SELECT COUNT(*) FROM tc_b"), 3);
+    assert!(
+        db.execute("INSERT INTO tc_a VALUES (4, 30)").is_err(),
+        "UNIQUE constraint on tc_a(v) must reject duplicate after recovery"
+    );
+}

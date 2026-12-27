@@ -999,6 +999,8 @@ fn stamp_sector_header(sector: &mut [u8], logical_block: u64, overwrite_gen: u32
     }
 }
 
+const META_FLAG_OVERSIZED_V2: u32 = 1;
+
 #[derive(Debug, Clone, Copy)]
 struct MetaSuperblock {
     meta_epoch: u64,
@@ -1007,6 +1009,8 @@ struct MetaSuperblock {
     start_block_stream_base: u64,
     segment_bytes: u64,
     num_segments: u32,
+    oversized_wal_seq: u64,
+    oversized_flushed_seq: u64,
 }
 
 impl MetaSuperblock {
@@ -1033,9 +1037,22 @@ impl MetaSuperblock {
         if let Some(s) = buf.get_mut(48..52) {
             s.copy_from_slice(&self.num_segments.to_le_bytes());
         }
+        if let Some(s) = buf.get_mut(52..60) {
+            s.copy_from_slice(&self.oversized_wal_seq.to_le_bytes());
+        }
+        if let Some(s) = buf.get_mut(60..64) {
+            s.copy_from_slice(&META_FLAG_OVERSIZED_V2.to_le_bytes());
+        }
         let crc = buf.get(8..64).map_or(0, crc32fast::hash);
         if let Some(s) = buf.get_mut(4..8) {
             s.copy_from_slice(&crc.to_le_bytes());
+        }
+        if let Some(s) = buf.get_mut(64..72) {
+            s.copy_from_slice(&self.oversized_flushed_seq.to_le_bytes());
+        }
+        let ext_crc = buf.get(64..72).map_or(0, crc32fast::hash);
+        if let Some(s) = buf.get_mut(72..76) {
+            s.copy_from_slice(&ext_crc.to_le_bytes());
         }
         buf
     }
@@ -1058,6 +1075,20 @@ impl MetaSuperblock {
         let start_block_stream_base = u64::from_le_bytes(raw.get(32..40)?.try_into().ok()?);
         let segment_bytes = u64::from_le_bytes(raw.get(40..48)?.try_into().ok()?);
         let num_segments = u32::from_le_bytes(raw.get(48..52)?.try_into().ok()?);
+        let oversized_wal_seq = u64::from_le_bytes(raw.get(52..60)?.try_into().ok()?);
+        let flags = u32::from_le_bytes(raw.get(60..64)?.try_into().ok()?);
+        let oversized_flushed_seq = if (flags & META_FLAG_OVERSIZED_V2) != 0 {
+            if raw.len() < 76 {
+                return None;
+            }
+            let ext_crc = u32::from_le_bytes(raw.get(72..76)?.try_into().ok()?);
+            if crc32fast::hash(raw.get(64..72)?) != ext_crc {
+                return None;
+            }
+            u64::from_le_bytes(raw.get(64..72)?.try_into().ok()?)
+        } else {
+            0
+        };
         Some(Self {
             meta_epoch,
             checkpoint_lsn,
@@ -1065,6 +1096,8 @@ impl MetaSuperblock {
             start_block_stream_base,
             segment_bytes,
             num_segments,
+            oversized_wal_seq,
+            oversized_flushed_seq,
         })
     }
 }
@@ -1098,6 +1131,14 @@ fn read_meta_superblock(redo_dir: &Path) -> Result<Option<MetaSuperblock>> {
         }
     }
     Ok(best)
+}
+
+pub(crate) fn read_oversized_wal_seq(db_path: &Path) -> Option<u64> {
+    let redo_dir = db_path.join(REDO_DIR_NAME);
+    read_meta_superblock(&redo_dir)
+        .ok()
+        .flatten()
+        .map(|m| m.oversized_wal_seq)
 }
 
 fn write_meta_superblock(redo_dir: &Path, sb: &MetaSuperblock) -> Result<()> {
@@ -1180,6 +1221,8 @@ pub struct DirectRedoLgwr {
     db_ref: std::sync::Weak<DB>,
     self_weak: std::sync::OnceLock<std::sync::Weak<DirectRedoLgwr>>,
     meta_epoch: AtomicU64,
+    oversized_wal_seq: AtomicU64,
+    oversized_flushed_seq: AtomicU64,
     checkpoint_in_progress: AtomicBool,
     ckpt_mu: Mutex<()>,
     oversized_mu: Mutex<()>,
@@ -1206,6 +1249,10 @@ pub struct RedoTailRecovery {
     /// True when the circular redo log wrapped or lacked contiguous sealed
     /// sectors back to `tail_floor_seq`, requiring a full-scan index rebuild.
     pub wal_gap: bool,
+    /// First RocksDB sequence reserved for an oversized (`> 16 MiB`) native WAL batch.
+    pub oversized_wal_seq: u64,
+    /// Highest `oversized_wal_seq` already covered by a subsequent `db.flush()`.
+    pub oversized_flushed_seq: u64,
 }
 
 impl DirectRedoLgwr {
@@ -1264,6 +1311,8 @@ impl DirectRedoLgwr {
             start_block_stream_base: INITIAL_STREAM_SEQ,
             segment_bytes: pool.seg_bytes,
             num_segments: NUM_SEGMENTS as u32,
+            oversized_wal_seq: 0,
+            oversized_flushed_seq: 0,
         });
 
         let mut next_block = meta.start_logical_block;
@@ -1278,6 +1327,9 @@ impl DirectRedoLgwr {
             if replayed > 0 {
                 db.flush()
                     .map_err(|e| Error::storage(format!("DirectRedoLgwr recovery memtable flush failed: {e}")))?;
+                if meta.oversized_wal_seq > 0 {
+                    meta.oversized_flushed_seq = meta.oversized_flushed_seq.max(meta.oversized_wal_seq);
+                }
             }
             meta.meta_epoch = meta.meta_epoch.saturating_add(1);
             meta.checkpoint_lsn = fresh_stream_seq;
@@ -1319,6 +1371,8 @@ impl DirectRedoLgwr {
             db_ref: Arc::downgrade(db),
             self_weak: std::sync::OnceLock::new(),
             meta_epoch: AtomicU64::new(meta.meta_epoch),
+            oversized_wal_seq: AtomicU64::new(meta.oversized_wal_seq),
+            oversized_flushed_seq: AtomicU64::new(meta.oversized_flushed_seq),
             checkpoint_in_progress: AtomicBool::new(false),
             ckpt_mu: Mutex::new(()),
             oversized_mu: Mutex::new(()),
@@ -1430,12 +1484,14 @@ impl DirectRedoLgwr {
 
         *next_block_out = cur_l;
 
-        let tail_recovery = match tail_floor_seq {
+        let mut tail_recovery = match tail_floor_seq {
             Some(floor) if floor > 0 => {
                 Self::collect_redo_tail_since(pool, meta, &byte_stream, floor, &mut sec_a)?
             }
             _ => RedoTailRecovery::default(),
         };
+        tail_recovery.oversized_wal_seq = meta.oversized_wal_seq;
+        tail_recovery.oversized_flushed_seq = meta.oversized_flushed_seq;
 
         let skip = meta.checkpoint_lsn.saturating_sub(meta.start_block_stream_base) as usize;
         let Some(mut scan) = byte_stream.get(skip..) else {
@@ -1648,7 +1704,7 @@ impl DirectRedoLgwr {
     /// native write so concurrent OLTP ring writers remain unobstructed.
     pub fn prepare_oversized_native_wal(&self, db: &DB) -> Result<parking_lot::MutexGuard<'_, ()>> {
         let guard = self.oversized_mu.lock();
-        self.checkpoint(db)?;
+        self.checkpoint_inner(db, true)?;
         Ok(guard)
     }
 
@@ -1887,12 +1943,25 @@ impl DirectRedoLgwr {
 
     /// Checkpoint RocksDB memtables and advance `redo.meta` superblock.
     pub fn checkpoint(&self, db: &DB) -> Result<()> {
+        self.checkpoint_inner(db, false)
+    }
+
+    fn checkpoint_inner(&self, db: &DB, mark_oversized: bool) -> Result<()> {
         let _guard = self.ckpt_mu.lock();
         let _ = self.sync_latest()?;
         let (pre_lsn, start_logical_block) = *self.ring.durable_mu.lock();
         db.flush()
             .map_err(|e| Error::storage(format!("DirectRedoLgwr checkpoint db.flush failed: {e}")))?;
         let _ = self.sync_latest()?;
+
+        let prev_oversized = self.oversized_wal_seq.load(Ordering::Acquire);
+        if prev_oversized > 0 {
+            self.oversized_flushed_seq.fetch_max(prev_oversized, Ordering::AcqRel);
+        }
+        if mark_oversized {
+            let seq = db.latest_sequence_number().saturating_add(1);
+            self.oversized_wal_seq.fetch_max(seq, Ordering::AcqRel);
+        }
 
         let next_epoch = self.meta_epoch.fetch_add(1, Ordering::AcqRel).saturating_add(1);
         let sb = MetaSuperblock {
@@ -1902,6 +1971,8 @@ impl DirectRedoLgwr {
             start_block_stream_base: pre_lsn,
             segment_bytes: self.pool.seg_bytes,
             num_segments: NUM_SEGMENTS as u32,
+            oversized_wal_seq: self.oversized_wal_seq.load(Ordering::Acquire),
+            oversized_flushed_seq: self.oversized_flushed_seq.load(Ordering::Acquire),
         };
         write_meta_superblock(&self.redo_dir, &sb)?;
         self.ring
@@ -2297,6 +2368,8 @@ mod tests {
             start_block_stream_base: INITIAL_STREAM_SEQ,
             segment_bytes: pool.seg_bytes,
             num_segments: NUM_SEGMENTS as u32,
+            oversized_wal_seq: 0,
+            oversized_flushed_seq: 0,
         };
         write_meta_superblock(&redo_dir, &meta).unwrap();
 

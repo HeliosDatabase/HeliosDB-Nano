@@ -262,6 +262,17 @@ fn run_meta(
             .map_err(|e| e.to_string())?;
             return Ok(false);
         }
+        super::MetaCommand::RecommendIndexes(_) => {
+            super::dev_commands::try_execute_attached_dictionary_meta(
+                session,
+                &command,
+                *pipe_mode,
+                Some(&col_lookup),
+                out,
+            )
+            .map_err(|e| e.to_string())?;
+            return Ok(false);
+        }
         _ => {}
     }
 

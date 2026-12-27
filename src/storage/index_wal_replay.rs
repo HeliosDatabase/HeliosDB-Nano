@@ -215,16 +215,6 @@ impl BatchInspector {
                 return;
             }
         }
-
-        if let Some(rest) = key.strip_prefix(b"vmeta:") {
-            if let Ok(s) = std::str::from_utf8(rest) {
-                if let Some((table, _)) = s.split_once(':') {
-                    self.ddl_tables.insert(table.to_string());
-                    return;
-                }
-            }
-            self.global_full_rebuild = true;
-        }
     }
 }
 
@@ -357,7 +347,13 @@ pub(crate) fn build_wal_tail_plan(
         .min()
         .unwrap_or(0);
 
-    if let Some(RedoTailRecovery { batches, wal_gap }) = storage.take_replayed_redo_tail() {
+    if let Some(RedoTailRecovery {
+        batches,
+        wal_gap,
+        oversized_wal_seq,
+        oversized_flushed_seq,
+    }) = storage.take_replayed_redo_tail()
+    {
         let mut plan = WalTailPlan {
             redo_mode: true,
             wal_gap,
@@ -365,15 +361,36 @@ pub(crate) fn build_wal_tail_plan(
             native_batches: Vec::new(),
         };
         if !wal_gap {
+            if oversized_flushed_seq > min_wal_seq {
+                let _ = storage.take_pre_open_wal_tail();
+                plan.wal_gap = true;
+                return plan;
+            }
             for (end_seq, raw) in batches {
                 let wb = WriteBatch::from_data(&raw);
                 plan.batches.push(inspect_batch(end_seq, &wb));
             }
-            if let Some(pre_open) = storage.take_pre_open_wal_tail() {
-                plan.native_batches = pre_open.native_batches;
-            } else if storage.db.latest_sequence_number() > min_wal_seq {
-                plan.native_batches = collect_oversized_native_wal_batches(&storage.db, min_wal_seq);
+            if oversized_wal_seq > min_wal_seq {
+                let (native_batches, native_gap) = if let Some(pre_open) = storage.take_pre_open_wal_tail() {
+                    (pre_open.native_batches, pre_open.wal_gap)
+                } else {
+                    collect_oversized_native_wal_batches(
+                        &storage.db,
+                        min_wal_seq,
+                        oversized_wal_seq.saturating_sub(1),
+                    )
+                };
+                if native_gap || !native_batches.iter().any(|b| b.seq >= oversized_wal_seq) {
+                    plan.wal_gap = true;
+                    plan.batches.clear();
+                    return plan;
+                }
+                plan.native_batches = native_batches;
+            } else {
+                let _ = storage.take_pre_open_wal_tail();
             }
+        } else {
+            let _ = storage.take_pre_open_wal_tail();
         }
         return plan;
     }
@@ -390,40 +407,73 @@ pub(crate) fn build_wal_tail_plan(
 /// `DirectRedoLgwr` is active (used for oversized `>16 MiB` batches that bypass
 /// the redo ring via `prepare_oversized_redo_wal`, tolerating gaps from normal
 /// `disable_wal(true)` redo batches).
-pub(crate) fn collect_oversized_native_wal_tail_plan(db: &DB, min_wal_seq: u64) -> WalTailPlan {
+pub(crate) fn collect_oversized_native_wal_tail_plan(
+    db: &DB,
+    min_wal_seq: u64,
+    oversized_wal_seq: u64,
+) -> WalTailPlan {
+    if oversized_wal_seq <= min_wal_seq {
+        return WalTailPlan {
+            redo_mode: true,
+            wal_gap: false,
+            batches: Vec::new(),
+            native_batches: Vec::new(),
+        };
+    }
+    let (native_batches, wal_gap) =
+        collect_oversized_native_wal_batches(db, min_wal_seq, oversized_wal_seq.saturating_sub(1));
     WalTailPlan {
         redo_mode: true,
-        wal_gap: false,
+        wal_gap,
         batches: Vec::new(),
-        native_batches: collect_oversized_native_wal_batches(db, min_wal_seq),
+        native_batches,
     }
 }
 
-fn collect_oversized_native_wal_batches(db: &DB, min_wal_seq: u64) -> Vec<BatchOpsSummary> {
+fn collect_oversized_native_wal_batches(
+    db: &DB,
+    min_wal_seq: u64,
+    since_seq: u64,
+) -> (Vec<BatchOpsSummary>, bool) {
     let latest = db.latest_sequence_number();
-    if latest <= min_wal_seq {
-        return Vec::new();
+    if latest <= min_wal_seq || latest <= since_seq {
+        return (Vec::new(), false);
     }
     let mut out = Vec::new();
-    if let Ok(mut updates) = db.get_updates_since(min_wal_seq) {
-        for item in updates.by_ref() {
-            let Ok((first, batch)) = item else {
-                break;
-            };
-            if first > latest {
-                break;
+    match db.get_updates_since(since_seq) {
+        Ok(mut updates) => {
+            for item in updates.by_ref() {
+                match item {
+                    Ok((first, batch)) => {
+                        if first > latest {
+                            break;
+                        }
+                        if batch.is_empty() {
+                            continue;
+                        }
+                        let len = batch.len() as u64;
+                        let end_seq = first.saturating_add(len.saturating_sub(1));
+                        if end_seq > min_wal_seq {
+                            out.push(inspect_batch(end_seq, &batch));
+                        }
+                    }
+                    Err(e) => {
+                        warn!("RocksDB oversized native WAL iteration failed ({e}) — falling back to scan");
+                        return (Vec::new(), true);
+                    }
+                }
             }
-            if batch.is_empty() {
-                continue;
-            }
-            let len = batch.len() as u64;
-            let end_seq = first.saturating_add(len.saturating_sub(1));
-            if end_seq > min_wal_seq {
-                out.push(inspect_batch(end_seq, &batch));
+            if updates.status().is_err() {
+                warn!("RocksDB oversized native WAL iterator ended with error — falling back to scan");
+                return (Vec::new(), true);
             }
         }
+        Err(e) => {
+            warn!("RocksDB get_updates_since({since_seq}) failed ({e}) — falling back to scan");
+            return (Vec::new(), true);
+        }
     }
-    out
+    (out, false)
 }
 
 /// Inspect RocksDB's native `.log` WAL starting after `min_wal_seq`.

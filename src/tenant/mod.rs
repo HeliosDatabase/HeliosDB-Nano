@@ -2725,6 +2725,25 @@ impl TenantManager {
         target_id: TenantId,
         resuming: bool,
     ) -> Result<(), String> {
+        let res = self.execute_migration_steps(storage, source_id, target_id, resuming);
+        if let Err(ref err) = res {
+            let already_failed = self
+                .get_migration_status(source_id, target_id)
+                .is_some_and(|st| matches!(st.migration_state, MigrationState::Failed(_)));
+            if !already_failed {
+                let _ = self.update_migration_state(source_id, target_id, MigrationState::Failed(err.clone()));
+            }
+        }
+        res
+    }
+
+    fn execute_migration_steps(
+        &self,
+        storage: &crate::storage::StorageEngine,
+        source_id: TenantId,
+        target_id: TenantId,
+        resuming: bool,
+    ) -> Result<(), String> {
         let src_tenant = self
             .get_tenant(source_id)
             .ok_or_else(|| format!("Source tenant {source_id} not found"))?;
@@ -3293,6 +3312,7 @@ impl Default for TenantManager {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 
@@ -4124,5 +4144,136 @@ mod tests {
         }
         assert!(!manager.has_any_migration_fence());
         assert!(manager.check_write_fence_for_table("fenced_src.items").is_ok());
+    }
+
+    #[test]
+    fn test_cutover_fence_guard_blocks_fast_engine_and_sql_paths() {
+        let db = crate::EmbeddedDatabase::new_in_memory().unwrap();
+        let src = db
+            .tenant_manager
+            .register_tenant("fenced_fast".to_string(), IsolationMode::SchemaPerTenant);
+        db.execute("CREATE SCHEMA IF NOT EXISTS fenced_fast").unwrap();
+        db.execute("CREATE TABLE fenced_fast.items (id INT PRIMARY KEY, label TEXT)")
+            .unwrap();
+        db.execute("INSERT INTO fenced_fast.items VALUES (1, 'one')")
+            .unwrap();
+
+        let schema = db.storage.catalog().get_table_schema("fenced_fast.items").unwrap();
+        let pk_key = crate::storage::art_manager::ArtIndexManager::encode_key(&[crate::Value::Int4(1)]);
+        let row_id = db
+            .storage
+            .art_indexes()
+            .pk_index_lookup("fenced_fast.items", &pk_key)
+            .expect("pk row_id");
+        let old_tuple = crate::Tuple::new(vec![crate::Value::Int4(1), crate::Value::String("one".into())]);
+
+        {
+            let _fence = CutoverFenceGuard::enter(
+                &db.tenant_manager,
+                src.id,
+                vec!["fenced_fast.items".to_string()],
+            );
+
+            let e1 = db
+                .storage
+                .insert_tuple_fast(
+                    "fenced_fast.items",
+                    crate::Tuple::new(vec![crate::Value::Int4(2), crate::Value::String("two".into())]),
+                    &schema,
+                )
+                .unwrap_err();
+            assert!(e1.to_string().contains("write-fenced"), "{e1}");
+
+            let e2 = db
+                .storage
+                .update_tuple_fast_no_index_locked_with_raw(
+                    "fenced_fast.items",
+                    row_id,
+                    crate::Tuple::new(vec![crate::Value::Int4(1), crate::Value::String("upd".into())]),
+                    &schema,
+                    None,
+                    None,
+                )
+                .unwrap_err();
+            assert!(e2.to_string().contains("write-fenced"), "{e2}");
+
+            let e3 = db
+                .storage
+                .delete_tuple_fast("fenced_fast.items", row_id, &old_tuple, &schema)
+                .unwrap_err();
+            assert!(e3.to_string().contains("write-fenced"), "{e3}");
+
+            let e4 = db
+                .storage
+                .delete_tuple_fast_pk_only("fenced_fast.items", row_id, &pk_key, &crate::Value::Int4(1))
+                .unwrap_err();
+            assert!(e4.to_string().contains("write-fenced"), "{e4}");
+
+            let e5 = db
+                .execute_params(
+                    "INSERT INTO fenced_fast.items VALUES ($1, $2)",
+                    &[crate::Value::Int4(3), crate::Value::String("three".into())],
+                )
+                .unwrap_err();
+            assert!(e5.to_string().contains("write-fenced"), "{e5}");
+
+            let e6 = db
+                .execute_params(
+                    "UPDATE fenced_fast.items SET label = $1 WHERE id = $2",
+                    &[crate::Value::String("upd2".into()), crate::Value::Int4(1)],
+                )
+                .unwrap_err();
+            assert!(e6.to_string().contains("write-fenced"), "{e6}");
+        }
+
+        // Fence dropped -> writes succeed again.
+        db.execute("INSERT INTO fenced_fast.items VALUES (4, 'four')")
+            .unwrap();
+    }
+
+    #[test]
+    fn test_execute_migration_internal_error_marks_failed_and_clears_active_tenants() {
+        let db = crate::EmbeddedDatabase::new_in_memory().unwrap();
+        let src = db
+            .tenant_manager
+            .register_tenant("err_src".to_string(), IsolationMode::SchemaPerTenant);
+        let missing_tgt_id = Uuid::new_v4();
+        {
+            let mut targets = db.tenant_manager.replication_targets.write();
+            targets.entry(src.id).or_default().push(ReplicationTarget {
+                target_tenant_id: missing_tgt_id,
+                source_tenant_id: src.id,
+                migration_state: MigrationState::Pending,
+                changes_replicated: 0,
+                total_changes: 0,
+                source_checksum: None,
+                target_checksum: None,
+                last_lsn: None,
+                started_at: chrono::Utc::now().to_rfc3339(),
+                completed_at: None,
+            });
+        }
+        db.tenant_manager.refresh_active_migrating_schema_tenants();
+        assert!(db.tenant_manager.has_active_migrating_schema_tenants());
+
+        let err = db
+            .tenant_manager
+            .execute_migration_internal(&db.storage, src.id, missing_tgt_id, false)
+            .unwrap_err();
+        assert!(err.contains("Target tenant"), "{err}");
+
+        let status = db
+            .tenant_manager
+            .get_migration_status(src.id, missing_tgt_id)
+            .unwrap();
+        assert!(
+            matches!(status.migration_state, MigrationState::Failed(ref msg) if msg == &err),
+            "expected Failed({err}), got {:?}",
+            status.migration_state
+        );
+        assert!(
+            !db.tenant_manager.has_active_migrating_schema_tenants(),
+            "failed migration must clear active_migrating_schema_tenants"
+        );
     }
 }

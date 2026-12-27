@@ -242,3 +242,121 @@ fn non_tty_repl_recommend_command_executes_cleanly() {
         MetaCommandResult::Continue
     ));
 }
+
+#[test]
+fn non_tty_repl_run_batch_recommend_writes_to_output_sink() {
+    use heliosdb_nano::repl::runner::{run_batch, BatchOptions};
+    use std::io::Cursor;
+
+    let db = seed_orders_db();
+    db.storage.index_workload().set_sample_every(1);
+    db.storage.index_workload().set_enabled(true);
+    let _ = db
+        .query("SELECT id FROM orders WHERE customer_id = 7", &[])
+        .expect("seed workload");
+
+    let mut stdin = Cursor::new(b"\\recommend\n\\recommend orders\n".as_slice());
+    let mut out = Vec::new();
+    let mut err = Vec::new();
+    let opts = BatchOptions {
+        files: vec!["-".to_string()],
+        ..BatchOptions::default()
+    };
+    let code = run_batch(&db, &opts, &mut stdin, &mut out, &mut err);
+    assert_eq!(code, 0, "stderr: {}", String::from_utf8_lossy(&err));
+    assert!(err.is_empty(), "unexpected stderr: {}", String::from_utf8_lossy(&err));
+    let stdout = String::from_utf8(out).expect("utf8 stdout");
+    assert!(stdout.contains("Index Recommendations:"), "stdout: {stdout}");
+    assert!(stdout.contains("orders"), "stdout: {stdout}");
+    assert!(stdout.contains("customer_id"), "stdout: {stdout}");
+}
+
+#[test]
+fn gate_enforces_cte_views_subqueries_and_multiline_sql() {
+    let db = seed_orders_db();
+    db.execute("CREATE VIEW v_owner WITH (security_invoker = false) AS SELECT id, status FROM orders")
+        .expect("create v_owner");
+    db.execute("CREATE VIEW v_invoker WITH (security_invoker = true) AS SELECT id, status FROM orders")
+        .expect("create v_invoker");
+
+    db.execute("CREATE ROLE app_alice LOGIN").expect("create alice");
+    db.execute("CREATE ROLE app_bob LOGIN").expect("create bob");
+    db.execute("GRANT SELECT ON orders TO app_alice")
+        .expect("grant orders to alice");
+    db.execute("GRANT SELECT ON v_owner TO app_alice")
+        .expect("grant v_owner to alice");
+    db.execute("GRANT SELECT ON v_invoker TO app_alice")
+        .expect("grant v_invoker to alice");
+    // Grant only v_owner to bob (not orders) to ensure ViewAsOwner still checks base-table rights.
+    db.execute("GRANT SELECT ON v_owner TO app_bob")
+        .expect("grant v_owner to bob");
+
+    let bob_sid = db
+        .create_session("app_bob", IsolationLevel::ReadCommitted)
+        .expect("bob session");
+    let alice_sid = db
+        .create_session("app_alice", IsolationLevel::ReadCommitted)
+        .expect("alice session");
+
+    let denied_sqls = [
+        "WITH c AS (SELECT id FROM orders WHERE status = ''paid'') SELECT * FROM c",
+        "SELECT * FROM v_owner WHERE status = ''paid''",
+        "SELECT * FROM v_invoker WHERE status = ''paid''",
+        "SELECT id FROM virtual_uncreated_tbl WHERE (SELECT status FROM orders LIMIT 1) IS NULL",
+        "SELECT id FROM virtual_uncreated_tbl WHERE ((SELECT status FROM orders LIMIT 1), 1) = (''paid'', 1)",
+        "SELECT id FROM virtual_uncreated_tbl WHERE (ARRAY[1, 2])[COALESCE((SELECT customer_id FROM orders LIMIT 1), 1)] = 1",
+        "SELECT SUM(COALESCE((SELECT customer_id FROM orders LIMIT 1), 0)) OVER () FROM virtual_uncreated_tbl",
+        "SELECT * FROM generate_series(1, COALESCE((SELECT customer_id FROM orders LIMIT 1), 1))",
+        "SELECT\nid FROM orders WHERE status = ''paid''",
+        "(SELECT id FROM orders WHERE status = ''paid'')",
+        "/* c */ SELECT id FROM orders WHERE status = ''paid''",
+    ];
+
+    for inner_sql in denied_sqls {
+        let scalar = format!("SELECT heliosdb_recommend_indexes('{inner_sql}')");
+        let err = db.query_params_for_session(bob_sid, &scalar, &[]).unwrap_err();
+        assert!(
+            err.to_string().to_ascii_lowercase().contains("permission denied"),
+            "expected permission denied for scalar `{inner_sql}`, got: {err}"
+        );
+
+        let self_drive = format!("SELECT heliosdb_self_drive_plan('{inner_sql}')");
+        let sd_err = db
+            .query_params_for_session(bob_sid, &self_drive, &[])
+            .unwrap_err();
+        assert!(
+            sd_err.to_string().to_ascii_lowercase().contains("permission denied"),
+            "expected permission denied for self_drive `{inner_sql}`, got: {sd_err}"
+        );
+
+        let srf = format!("SELECT * FROM heliosdb_recommend_indexes('{inner_sql}')");
+        let srf_err = db.query_params_for_session(bob_sid, &srf, &[]).unwrap_err();
+        assert!(
+            srf_err.to_string().to_ascii_lowercase().contains("permission denied"),
+            "expected permission denied for SRF `{inner_sql}`, got: {srf_err}"
+        );
+    }
+
+    // Authorized alice gets recommendations for CTE, multiline, and parenthesized SQL.
+    for inner_sql in [
+        "WITH c AS (SELECT id FROM orders WHERE status = ''paid'') SELECT * FROM c",
+        "SELECT\nid FROM orders WHERE status = ''paid''",
+        "(SELECT id FROM orders WHERE status = ''paid'')",
+    ] {
+        let scalar = format!("SELECT heliosdb_recommend_indexes('{inner_sql}')");
+        let rows = db
+            .query_params_for_session(alice_sid, &scalar, &[])
+            .unwrap_or_else(|e| panic!("alice should succeed for `{inner_sql}`: {e}"));
+        assert_eq!(rows.len(), 1);
+        let json_val: serde_json::Value = match &rows[0].values[0] {
+            Value::Json(s) | Value::String(s) => serde_json::from_str(s).expect("valid json"),
+            other => panic!("expected json value, got {other:?}"),
+        };
+        let recs = json_val.as_array().expect("recommendations array");
+        assert!(
+            recs.iter()
+                .any(|r| r["table"] == "orders" && r["columns"] == serde_json::json!(["status"])),
+            "expected orders.status recommendation for `{inner_sql}`, got {json_val}"
+        );
+    }
+}

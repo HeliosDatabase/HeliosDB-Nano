@@ -5975,7 +5975,12 @@ impl StorageEngine {
         let wal_tail = if check.is_ok() {
             super::index_wal_replay::min_checkpoint_wal_seq_from_db(&probe, key_manager).map(|min_wal_seq| {
                 if direct_redo_active {
-                    super::index_wal_replay::collect_oversized_native_wal_tail_plan(&probe, min_wal_seq)
+                    let oversized_seq = super::redo_lgwr::read_oversized_wal_seq(db_path).unwrap_or(0);
+                    super::index_wal_replay::collect_oversized_native_wal_tail_plan(
+                        &probe,
+                        min_wal_seq,
+                        oversized_seq,
+                    )
                 } else {
                     super::index_wal_replay::build_native_wal_tail_plan(&probe, min_wal_seq)
                 }
@@ -9568,6 +9573,7 @@ impl StorageEngine {
     /// ([`Self::claim_index_entries`]) before anything is written — enforcement
     /// never depends on `storage.time_travel_enabled`.
     pub fn insert_tuple(&self, table_name: &str, tuple: Tuple) -> Result<u64> {
+        self.check_tenant_migration_fence(table_name)?;
         // Spec R5.1: the write funnel of whatever has no statement of its own (REST
         // inserts, restore, the audit log, an MV's rows, the sync applier): a pure
         // insert reads nothing it will rewrite, so the lock can start here.
@@ -23484,6 +23490,7 @@ impl StorageEngine {
     /// This creates a versioned copy of the tuple for time-travel queries
     /// while also writing the current version for fast non-time-travel access.
     pub fn insert_tuple_versioned(&self, table_name: &str, tuple: Tuple) -> Result<u64> {
+        self.check_tenant_migration_fence(table_name)?;
         // Spec R5.1: as `insert_tuple`.
         let _locks = self.lock_table_for_write(table_name)?;
         let catalog = Catalog::new(self);
@@ -23498,6 +23505,7 @@ impl StorageEngine {
         tuple: Tuple,
         schema: &crate::Schema,
     ) -> Result<u64> {
+        self.check_tenant_migration_fence(table_name)?;
         let _locks = self.lock_table_for_write(table_name)?;
         self.insert_tuple_direct_with_schema(table_name, tuple, schema, true)
     }
@@ -23809,7 +23817,9 @@ impl StorageEngine {
     /// Skips delta tracking (MV/SMFI). Used for SQL fast paths where
     /// parser/planner overhead and per-row counter persistence dominate.
     pub fn insert_tuple_fast(&self, table_name: &str, tuple: Tuple, schema: &crate::Schema) -> Result<u64> {
+        self.check_tenant_migration_fence(table_name)?;
         let _locks = self.lock_main_table_for_write(table_name)?;
+        self.check_tenant_migration_fence(table_name)?;
         // sprinter 6bc4a4040eb7 (B2): main-only writer — refused on a branch.
         self.refuse_main_only_write_on_branch("the fast INSERT path")?;
         // W3.2: single-row autocommit INSERT class scope. Version bytes are
@@ -24209,6 +24219,7 @@ impl StorageEngine {
     ) -> Result<u64> {
         self.check_tenant_migration_fence(table_name)?;
         let _table_scope = self.lock_main_table_for_write(table_name)?;
+        self.check_tenant_migration_fence(table_name)?;
         // sprinter 6bc4a4040eb7 (B2): main-only writer — refused on a branch.
         self.refuse_main_only_write_on_branch("the fast batch INSERT path")?;
         if prepared.is_empty() {
@@ -25208,6 +25219,7 @@ impl StorageEngine {
     ) -> Result<u64> {
         self.check_tenant_migration_fence(table_name)?;
         let _locks = self.lock_main_table_for_write(table_name)?;
+        self.check_tenant_migration_fence(table_name)?;
         // sprinter 6bc4a4040eb7 (B2): main-only writer — refused on a branch.
         self.refuse_main_only_write_on_branch("the fast UPDATE path")?;
         // A partial or expression index whose key raises for the new image refuses it.
@@ -25288,6 +25300,7 @@ impl StorageEngine {
     ) -> Result<u64> {
         self.check_tenant_migration_fence(table_name)?;
         let _locks = self.lock_main_table_for_write(table_name)?;
+        self.check_tenant_migration_fence(table_name)?;
         self.update_tuple_fast_no_index_locked_with_raw(table_name, row_id, new_tuple, schema, vector_old_tuple, None)
     }
 
@@ -25301,6 +25314,7 @@ impl StorageEngine {
         vector_old_tuple: Option<&Tuple>,
         raw_pre_image: Option<&[u8]>,
     ) -> Result<u64> {
+        self.check_tenant_migration_fence(table_name)?;
         // sprinter 6bc4a4040eb7 (B2): main-only writer — refused on a branch.
         self.refuse_main_only_write_on_branch("the fast UPDATE path")?;
         let mut _vector_write = self.vector_row_write(table_name, [row_id]);
@@ -25419,11 +25433,15 @@ impl StorageEngine {
         let want_rt = self.commit_bus.has_table_subscribers(table_name);
         let track_tcdc = self.should_track_tenant_cdc_for_table(table_name);
         let (pre_tuple, post_tuple) = if track_mv || want_rt || track_tcdc {
-            let pre = self
-                .catalog()
-                .get_table_schema(table_name)
-                .ok()
-                .and_then(|s| self.current_generic_mutation_row(table_name, row_id, &s).ok().flatten());
+            let pre = if track_tcdc && image.is_none() && smfi_old_tuple.is_none() {
+                let schema = self.catalog().get_table_schema(table_name)?;
+                self.current_generic_mutation_row(table_name, row_id, &schema)?
+            } else {
+                self.catalog()
+                    .get_table_schema(table_name)
+                    .ok()
+                    .and_then(|s| self.current_generic_mutation_row(table_name, row_id, &s).ok().flatten())
+            };
             let post = side_storage
                 .map(|(t, _)| t.clone())
                 .or_else(|| image.and_then(|(_, logical)| bincode::deserialize::<Tuple>(logical).ok()));
@@ -25609,18 +25627,22 @@ impl StorageEngine {
                     };
                     let old_ref = pre_tuple.as_ref().or(smfi_old_tuple);
                     let new_ref = post_tuple.as_ref().or(smfi_new_tuple);
-                    let ev = self.stage_tcdc_event_into_batch(
-                        &mut batch,
-                        &tm,
-                        tid,
-                        change_type,
-                        table_name,
-                        row_id,
-                        old_ref,
-                        new_ref,
-                        &now,
-                    )?;
-                    Some((tm, tid, ev))
+                    if matches!(change_type, crate::tenant::ChangeType::Delete) && old_ref.is_none() {
+                        None
+                    } else {
+                        let ev = self.stage_tcdc_event_into_batch(
+                            &mut batch,
+                            &tm,
+                            tid,
+                            change_type,
+                            table_name,
+                            row_id,
+                            old_ref,
+                            new_ref,
+                            &now,
+                        )?;
+                        Some((tm, tid, ev))
+                    }
                 } else {
                     None
                 }
@@ -25892,6 +25914,7 @@ impl StorageEngine {
         {
             return Ok(None);
         }
+        self.check_tenant_migration_fence(table_name)?;
 
         let _fast_guard = self.gate.enter_fast_autocommit();
         let (row_lock, peeked) = super::row_locks::OwnedRowLockGuard::acquire_and_peek_escrow_cached(
@@ -26364,6 +26387,7 @@ impl StorageEngine {
     ) -> Result<u64> {
         self.check_tenant_migration_fence(table_name)?;
         let _locks = self.lock_main_table_for_write(table_name)?;
+        self.check_tenant_migration_fence(table_name)?;
         // sprinter 6bc4a4040eb7 (B2): main-only writer — refused on a branch.
         self.refuse_main_only_write_on_branch("the fast DELETE path")?;
         let mut _vector_write = self.vector_row_write(table_name, [row_id]);
@@ -26429,6 +26453,7 @@ impl StorageEngine {
     ) -> Result<u64> {
         self.check_tenant_migration_fence(table_name)?;
         let _locks = self.lock_main_table_for_write(table_name)?;
+        self.check_tenant_migration_fence(table_name)?;
         // sprinter 6bc4a4040eb7 (B2): main-only writer — refused on a branch.
         self.refuse_main_only_write_on_branch("the fast DELETE path")?;
         let mut _vector_write = self.vector_row_write(table_name, [row_id]);

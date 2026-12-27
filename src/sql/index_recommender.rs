@@ -11,11 +11,12 @@ use std::sync::Arc;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
 
-use crate::privileges::gate::{Gate, RequiredColumns};
+use crate::privileges::gate::{relation_exists, Gate, RequiredColumns};
+use crate::privileges::views;
 use crate::storage::StorageEngine;
 use crate::{Column, DataType, Error, Result, Schema, Tuple, Value};
 
-use super::logical_plan::{BinaryOperator, LogicalExpr, LogicalPlan};
+use super::logical_plan::{AlterColumnAction, BinaryOperator, LogicalExpr, LogicalPlan, OnConflictAction, ReturningItem};
 use super::{Parser, Planner};
 
 pub const RECOMMEND_INDEXES_FN: &str = "heliosdb_recommend_indexes";
@@ -278,7 +279,22 @@ fn plan_has_index_candidate(plan: &LogicalPlan) -> bool {
         | LogicalPlan::Aggregate { .. } => true,
         LogicalPlan::Project { input, .. }
         | LogicalPlan::Limit { input, .. }
-        | LogicalPlan::LockRows { input, .. } => plan_has_index_candidate(input),
+        | LogicalPlan::LockRows { input, .. }
+        | LogicalPlan::ViewAsOwner { input, .. }
+        | LogicalPlan::Explain { input, .. }
+        | LogicalPlan::CreateTableAs { query: input, .. }
+        | LogicalPlan::CreateMaterializedView { query: input, .. }
+        | LogicalPlan::Prepare { statement: input, .. }
+        | LogicalPlan::InsertSelect { source: input, .. } => plan_has_index_candidate(input),
+        LogicalPlan::Union { left, right, .. }
+        | LogicalPlan::Intersect { left, right, .. }
+        | LogicalPlan::Except { left, right, .. } => {
+            plan_has_index_candidate(left) || plan_has_index_candidate(right)
+        }
+        LogicalPlan::With { ctes, query, .. } => {
+            plan_has_index_candidate(query) || ctes.iter().any(|(_, cte, _)| plan_has_index_candidate(cte))
+        }
+        LogicalPlan::Update { selection, .. } | LogicalPlan::Delete { selection, .. } => selection.is_some(),
         _ => false,
     }
 }
@@ -424,7 +440,8 @@ impl IndexRecommender {
             | LogicalPlan::Project { input, .. }
             | LogicalPlan::Sort { input, .. }
             | LogicalPlan::Limit { input, .. }
-            | LogicalPlan::LockRows { input, .. } => Self::base_table_name(input),
+            | LogicalPlan::LockRows { input, .. }
+            | LogicalPlan::ViewAsOwner { input, .. } => Self::base_table_name(input),
             _ => None,
         }
     }
@@ -445,7 +462,8 @@ impl IndexRecommender {
             | LogicalPlan::Aggregate { input, .. }
             | LogicalPlan::Sort { input, .. }
             | LogicalPlan::Limit { input, .. }
-            | LogicalPlan::LockRows { input, .. } => Self::collect_table_aliases(input, out),
+            | LogicalPlan::LockRows { input, .. }
+            | LogicalPlan::ViewAsOwner { input, .. } => Self::collect_table_aliases(input, out),
             LogicalPlan::Join { left, right, .. } => {
                 Self::collect_table_aliases(left, out);
                 Self::collect_table_aliases(right, out);
@@ -456,6 +474,11 @@ impl IndexRecommender {
 
     /// Analyze a query plan for access patterns
     fn analyze_plan(&mut self, plan: &LogicalPlan) {
+        self.analyze_plan_with_ctes(plan, &mut Vec::new());
+    }
+
+    fn analyze_plan_with_ctes(&mut self, plan: &LogicalPlan, active_ctes: &mut Vec<String>) {
+        let is_active_cte = |ctes: &[String], name: &str| ctes.iter().any(|c| c.eq_ignore_ascii_case(name));
         match plan {
             LogicalPlan::Scan { .. } => {}
 
@@ -464,49 +487,101 @@ impl IndexRecommender {
                 predicate: Some(predicate),
                 ..
             } => {
-                self.analyze_predicate(table_name, predicate);
+                if !is_active_cte(active_ctes, table_name) {
+                    self.analyze_predicate(table_name, predicate);
+                }
             }
             LogicalPlan::FilteredScan { predicate: None, .. } => {}
 
             LogicalPlan::Filter { input, predicate } => {
-                if let Some(table_name) = Self::base_table_name(input).map(str::to_string) {
+                if let Some(table_name) = Self::base_table_name(input)
+                    .filter(|t| !is_active_cte(active_ctes, t))
+                    .map(str::to_string)
+                {
                     self.analyze_predicate(&table_name, predicate);
                 }
-                self.analyze_plan(input);
+                self.analyze_plan_with_ctes(input, active_ctes);
             }
 
             LogicalPlan::Join { left, right, on, .. } => {
                 if let Some(join_cond) = on {
                     self.analyze_join_condition(left, right, join_cond);
                 }
-                self.analyze_plan(left);
-                self.analyze_plan(right);
+                self.analyze_plan_with_ctes(left, active_ctes);
+                self.analyze_plan_with_ctes(right, active_ctes);
             }
 
             LogicalPlan::Sort { input, exprs, .. } => {
-                if let Some(table_name) = Self::base_table_name(input).map(str::to_string) {
+                if let Some(table_name) = Self::base_table_name(input)
+                    .filter(|t| !is_active_cte(active_ctes, t))
+                    .map(str::to_string)
+                {
                     let columns = self.extract_columns(exprs);
                     if !columns.is_empty() {
                         self.record_access(&table_name, columns, AccessOperation::OrderBy, 1.0);
                     }
                 }
-                self.analyze_plan(input);
+                self.analyze_plan_with_ctes(input, active_ctes);
             }
 
             LogicalPlan::Aggregate { input, group_by, .. } => {
-                if let Some(table_name) = Self::base_table_name(input).map(str::to_string) {
+                if let Some(table_name) = Self::base_table_name(input)
+                    .filter(|t| !is_active_cte(active_ctes, t))
+                    .map(str::to_string)
+                {
                     let columns = self.extract_columns(group_by);
                     if !columns.is_empty() {
                         self.record_access(&table_name, columns, AccessOperation::GroupBy, 0.5);
                     }
                 }
-                self.analyze_plan(input);
+                self.analyze_plan_with_ctes(input, active_ctes);
             }
 
             LogicalPlan::Project { input, .. }
             | LogicalPlan::Limit { input, .. }
-            | LogicalPlan::LockRows { input, .. } => {
-                self.analyze_plan(input);
+            | LogicalPlan::LockRows { input, .. }
+            | LogicalPlan::ViewAsOwner { input, .. }
+            | LogicalPlan::Explain { input, .. }
+            | LogicalPlan::CreateTableAs { query: input, .. }
+            | LogicalPlan::CreateMaterializedView { query: input, .. }
+            | LogicalPlan::Prepare { statement: input, .. }
+            | LogicalPlan::InsertSelect { source: input, .. } => {
+                self.analyze_plan_with_ctes(input, active_ctes);
+            }
+
+            LogicalPlan::Union { left, right, .. }
+            | LogicalPlan::Intersect { left, right, .. }
+            | LogicalPlan::Except { left, right, .. } => {
+                self.analyze_plan_with_ctes(left, active_ctes);
+                self.analyze_plan_with_ctes(right, active_ctes);
+            }
+
+            LogicalPlan::With { ctes, query, recursive } => {
+                let before = active_ctes.len();
+                for (name, cte, _) in ctes {
+                    if *recursive {
+                        active_ctes.push(name.clone());
+                        self.analyze_plan_with_ctes(cte, active_ctes);
+                    } else {
+                        self.analyze_plan_with_ctes(cte, active_ctes);
+                        active_ctes.push(name.clone());
+                    }
+                }
+                self.analyze_plan_with_ctes(query, active_ctes);
+                active_ctes.truncate(before);
+            }
+
+            LogicalPlan::Update {
+                table_name,
+                selection: Some(predicate),
+                ..
+            }
+            | LogicalPlan::Delete {
+                table_name,
+                selection: Some(predicate),
+                ..
+            } => {
+                self.analyze_predicate(table_name, predicate);
             }
 
             _ => {}
@@ -1039,74 +1114,162 @@ pub fn srf_schema(name: &str, alias: Option<&str>) -> Option<Schema> {
     ))
 }
 
-fn collect_expr_tables(expr: &LogicalExpr, out: &mut HashSet<String>) {
+fn collect_expr_tables_with_ctes(expr: &LogicalExpr, active_ctes: &mut Vec<String>, out: &mut HashSet<String>) {
     match expr {
-        LogicalExpr::ScalarSubquery { subquery } => collect_plan_tables(subquery, out),
+        LogicalExpr::Column { .. }
+        | LogicalExpr::Literal(_)
+        | LogicalExpr::DefaultValue
+        | LogicalExpr::Wildcard
+        | LogicalExpr::Parameter { .. }
+        | LogicalExpr::NewRow { .. }
+        | LogicalExpr::OldRow { .. }
+        | LogicalExpr::BoundColumn { .. } => {}
+        LogicalExpr::ScalarSubquery { subquery } => collect_plan_tables_with_ctes(subquery, active_ctes, out),
         LogicalExpr::InSubquery { expr, subquery, .. } => {
-            collect_expr_tables(expr, out);
-            collect_plan_tables(subquery, out);
+            collect_expr_tables_with_ctes(expr, active_ctes, out);
+            collect_plan_tables_with_ctes(subquery, active_ctes, out);
         }
-        LogicalExpr::Exists { subquery, .. } => collect_plan_tables(subquery, out),
+        LogicalExpr::Exists { subquery, .. } => collect_plan_tables_with_ctes(subquery, active_ctes, out),
         LogicalExpr::BinaryExpr { left, right, .. } => {
-            collect_expr_tables(left, out);
-            collect_expr_tables(right, out);
+            collect_expr_tables_with_ctes(left, active_ctes, out);
+            collect_expr_tables_with_ctes(right, active_ctes, out);
         }
-        LogicalExpr::UnaryExpr { expr, .. } | LogicalExpr::Cast { expr, .. } => {
-            collect_expr_tables(expr, out);
+        LogicalExpr::UnaryExpr { expr, .. }
+        | LogicalExpr::Cast { expr, .. }
+        | LogicalExpr::IsNull { expr, .. }
+        | LogicalExpr::InSet { expr, .. } => {
+            collect_expr_tables_with_ctes(expr, active_ctes, out);
         }
         LogicalExpr::Between { expr, low, high, .. } => {
-            collect_expr_tables(expr, out);
-            collect_expr_tables(low, out);
-            collect_expr_tables(high, out);
+            collect_expr_tables_with_ctes(expr, active_ctes, out);
+            collect_expr_tables_with_ctes(low, active_ctes, out);
+            collect_expr_tables_with_ctes(high, active_ctes, out);
         }
         LogicalExpr::InList { expr, list, .. } => {
-            collect_expr_tables(expr, out);
+            collect_expr_tables_with_ctes(expr, active_ctes, out);
             for item in list {
-                collect_expr_tables(item, out);
+                collect_expr_tables_with_ctes(item, active_ctes, out);
             }
         }
-        LogicalExpr::InSet { expr, .. } => collect_expr_tables(expr, out),
         LogicalExpr::Case {
             expr,
             when_then,
             else_result,
         } => {
             if let Some(op) = expr {
-                collect_expr_tables(op, out);
+                collect_expr_tables_with_ctes(op, active_ctes, out);
             }
             for (w, t) in when_then {
-                collect_expr_tables(w, out);
-                collect_expr_tables(t, out);
+                collect_expr_tables_with_ctes(w, active_ctes, out);
+                collect_expr_tables_with_ctes(t, active_ctes, out);
             }
             if let Some(e) = else_result {
-                collect_expr_tables(e, out);
+                collect_expr_tables_with_ctes(e, active_ctes, out);
             }
         }
         LogicalExpr::ScalarFunction { args, .. } | LogicalExpr::AggregateFunction { args, .. } => {
             for a in args {
-                collect_expr_tables(a, out);
+                collect_expr_tables_with_ctes(a, active_ctes, out);
             }
         }
-        _ => {}
+        LogicalExpr::ArraySubscript { array, index } => {
+            collect_expr_tables_with_ctes(array, active_ctes, out);
+            collect_expr_tables_with_ctes(index, active_ctes, out);
+        }
+        LogicalExpr::Tuple { items } => {
+            for item in items {
+                collect_expr_tables_with_ctes(item, active_ctes, out);
+            }
+        }
+        LogicalExpr::WindowFunction {
+            args,
+            partition_by,
+            order_by,
+            ..
+        } => {
+            for a in args {
+                collect_expr_tables_with_ctes(a, active_ctes, out);
+            }
+            for p in partition_by {
+                collect_expr_tables_with_ctes(p, active_ctes, out);
+            }
+            for (o, _) in order_by {
+                collect_expr_tables_with_ctes(o, active_ctes, out);
+            }
+        }
+    }
+}
+
+fn collect_returning_tables(
+    returning: &Option<Vec<ReturningItem>>,
+    active_ctes: &mut Vec<String>,
+    out: &mut HashSet<String>,
+) {
+    if let Some(items) = returning {
+        for item in items {
+            match item {
+                ReturningItem::Wildcard | ReturningItem::Column(_) => {}
+                ReturningItem::Expression { expr, .. } => collect_expr_tables_with_ctes(expr, active_ctes, out),
+            }
+        }
+    }
+}
+
+fn collect_on_conflict_tables(
+    on_conflict: &Option<OnConflictAction>,
+    active_ctes: &mut Vec<String>,
+    out: &mut HashSet<String>,
+) {
+    if let Some(action) = on_conflict {
+        match action {
+            OnConflictAction::DoNothing { .. } => {}
+            OnConflictAction::DoUpdate {
+                assignments, selection, ..
+            } => {
+                for (_, expr) in assignments {
+                    collect_expr_tables_with_ctes(expr, active_ctes, out);
+                }
+                if let Some(sel) = selection {
+                    collect_expr_tables_with_ctes(sel, active_ctes, out);
+                }
+            }
+        }
     }
 }
 
 fn collect_plan_tables(plan: &LogicalPlan, out: &mut HashSet<String>) {
+    collect_plan_tables_with_ctes(plan, &mut Vec::new(), out);
+}
+
+fn collect_plan_tables_with_ctes(plan: &LogicalPlan, active_ctes: &mut Vec<String>, out: &mut HashSet<String>) {
     match plan {
-        LogicalPlan::Scan { table_name, .. } => {
-            out.insert(table_name.clone());
+        LogicalPlan::Scan { table_name, schema, .. } => {
+            if !active_ctes.iter().any(|c| c.eq_ignore_ascii_case(table_name)) {
+                out.insert(table_name.clone());
+            }
+            if let Some(chain) = views::chain_of(schema) {
+                out.extend(chain);
+            }
         }
         LogicalPlan::FilteredScan {
-            table_name, predicate, ..
+            table_name,
+            schema,
+            predicate,
+            ..
         } => {
-            out.insert(table_name.clone());
+            if !active_ctes.iter().any(|c| c.eq_ignore_ascii_case(table_name)) {
+                out.insert(table_name.clone());
+            }
+            if let Some(chain) = views::chain_of(schema) {
+                out.extend(chain);
+            }
             if let Some(pred) = predicate {
-                collect_expr_tables(pred, out);
+                collect_expr_tables_with_ctes(pred, active_ctes, out);
             }
         }
         LogicalPlan::Filter { input, predicate } => {
-            collect_plan_tables(input, out);
-            collect_expr_tables(predicate, out);
+            collect_plan_tables_with_ctes(input, active_ctes, out);
+            collect_expr_tables_with_ctes(predicate, active_ctes, out);
         }
         LogicalPlan::Project {
             input,
@@ -1114,13 +1277,13 @@ fn collect_plan_tables(plan: &LogicalPlan, out: &mut HashSet<String>) {
             distinct_on,
             ..
         } => {
-            collect_plan_tables(input, out);
+            collect_plan_tables_with_ctes(input, active_ctes, out);
             for e in exprs {
-                collect_expr_tables(e, out);
+                collect_expr_tables_with_ctes(e, active_ctes, out);
             }
             if let Some(don) = distinct_on {
                 for e in don {
-                    collect_expr_tables(e, out);
+                    collect_expr_tables_with_ctes(e, active_ctes, out);
                 }
             }
         }
@@ -1130,91 +1293,314 @@ fn collect_plan_tables(plan: &LogicalPlan, out: &mut HashSet<String>) {
             aggr_exprs,
             having,
         } => {
-            collect_plan_tables(input, out);
+            collect_plan_tables_with_ctes(input, active_ctes, out);
             for e in group_by {
-                collect_expr_tables(e, out);
+                collect_expr_tables_with_ctes(e, active_ctes, out);
             }
             for e in aggr_exprs {
-                collect_expr_tables(e, out);
+                collect_expr_tables_with_ctes(e, active_ctes, out);
             }
             if let Some(h) = having {
-                collect_expr_tables(h, out);
+                collect_expr_tables_with_ctes(h, active_ctes, out);
             }
         }
         LogicalPlan::Join { left, right, on, .. } => {
-            collect_plan_tables(left, out);
-            collect_plan_tables(right, out);
+            collect_plan_tables_with_ctes(left, active_ctes, out);
+            collect_plan_tables_with_ctes(right, active_ctes, out);
             if let Some(cond) = on {
-                collect_expr_tables(cond, out);
+                collect_expr_tables_with_ctes(cond, active_ctes, out);
             }
         }
         LogicalPlan::Sort { input, exprs, .. } => {
-            collect_plan_tables(input, out);
+            collect_plan_tables_with_ctes(input, active_ctes, out);
             for e in exprs {
-                collect_expr_tables(e, out);
+                collect_expr_tables_with_ctes(e, active_ctes, out);
             }
         }
-        LogicalPlan::Limit { input, .. } => collect_plan_tables(input, out),
+        LogicalPlan::Limit { input, .. } => collect_plan_tables_with_ctes(input, active_ctes, out),
         LogicalPlan::LockRows { input, tables, .. } => {
             for t in tables {
                 out.insert(t.clone());
             }
-            collect_plan_tables(input, out);
+            collect_plan_tables_with_ctes(input, active_ctes, out);
         }
         LogicalPlan::Union { left, right, .. }
         | LogicalPlan::Intersect { left, right, .. }
         | LogicalPlan::Except { left, right, .. } => {
-            collect_plan_tables(left, out);
-            collect_plan_tables(right, out);
+            collect_plan_tables_with_ctes(left, active_ctes, out);
+            collect_plan_tables_with_ctes(right, active_ctes, out);
+        }
+        LogicalPlan::With { ctes, query, recursive } => {
+            let before = active_ctes.len();
+            for (name, cte, _) in ctes {
+                if *recursive {
+                    active_ctes.push(name.clone());
+                    collect_plan_tables_with_ctes(cte, active_ctes, out);
+                } else {
+                    collect_plan_tables_with_ctes(cte, active_ctes, out);
+                    active_ctes.push(name.clone());
+                }
+            }
+            collect_plan_tables_with_ctes(query, active_ctes, out);
+            active_ctes.truncate(before);
+        }
+        LogicalPlan::ViewAsOwner { input, view, .. } => {
+            out.insert(view.clone());
+            collect_plan_tables_with_ctes(input, active_ctes, out);
         }
         LogicalPlan::Update {
             table_name,
             assignments,
             selection,
+            returning,
             ..
         } => {
             out.insert(table_name.clone());
             for (_, e) in assignments {
-                collect_expr_tables(e, out);
+                collect_expr_tables_with_ctes(e, active_ctes, out);
             }
             if let Some(sel) = selection {
-                collect_expr_tables(sel, out);
+                collect_expr_tables_with_ctes(sel, active_ctes, out);
             }
+            collect_returning_tables(returning, active_ctes, out);
         }
         LogicalPlan::Delete {
-            table_name, selection, ..
+            table_name,
+            selection,
+            returning,
+            ..
         } => {
             out.insert(table_name.clone());
             if let Some(sel) = selection {
-                collect_expr_tables(sel, out);
+                collect_expr_tables_with_ctes(sel, active_ctes, out);
             }
+            collect_returning_tables(returning, active_ctes, out);
         }
         LogicalPlan::Insert {
-            table_name, values, ..
+            table_name,
+            values,
+            returning,
+            on_conflict,
+            ..
         } => {
             out.insert(table_name.clone());
             for row in values {
                 for e in row {
-                    collect_expr_tables(e, out);
+                    collect_expr_tables_with_ctes(e, active_ctes, out);
                 }
             }
+            collect_returning_tables(returning, active_ctes, out);
+            collect_on_conflict_tables(on_conflict, active_ctes, out);
         }
         LogicalPlan::InsertSelect {
-            table_name, source, ..
+            table_name,
+            source,
+            returning,
+            on_conflict,
+            ..
         } => {
             out.insert(table_name.clone());
-            collect_plan_tables(source, out);
+            collect_plan_tables_with_ctes(source, active_ctes, out);
+            collect_returning_tables(returning, active_ctes, out);
+            collect_on_conflict_tables(on_conflict, active_ctes, out);
         }
-        _ => {}
+        LogicalPlan::TableFunction { args, .. }
+        | LogicalPlan::SystemView { args, .. }
+        | LogicalPlan::Call { args, .. }
+        | LogicalPlan::Execute { parameters: args, .. } => {
+            for a in args {
+                collect_expr_tables_with_ctes(a, active_ctes, out);
+            }
+        }
+        LogicalPlan::Explain { input, .. }
+        | LogicalPlan::CreateTableAs { query: input, .. }
+        | LogicalPlan::CreateMaterializedView { query: input, .. }
+        | LogicalPlan::Prepare { statement: input, .. } => {
+            collect_plan_tables_with_ctes(input, active_ctes, out);
+        }
+        LogicalPlan::CopyFile { table_name, query, .. } => {
+            if let Some(t) = table_name {
+                out.insert(t.clone());
+            }
+            if let Some(q) = query {
+                collect_plan_tables_with_ctes(q, active_ctes, out);
+            }
+        }
+        LogicalPlan::DropMulti { drops } => {
+            for d in drops {
+                collect_plan_tables_with_ctes(d, active_ctes, out);
+            }
+        }
+        LogicalPlan::AlterTableMulti { operations } => {
+            for op in operations {
+                collect_plan_tables_with_ctes(op, active_ctes, out);
+            }
+        }
+        LogicalPlan::AlterTableAddCheck {
+            table_name, expression, ..
+        } => {
+            out.insert(table_name.clone());
+            collect_expr_tables_with_ctes(expression, active_ctes, out);
+        }
+        LogicalPlan::AlterTableAlterColumn { table_name, action, .. } => {
+            out.insert(table_name.clone());
+            match action {
+                AlterColumnAction::SetDefault(expr) => collect_expr_tables_with_ctes(expr, active_ctes, out),
+                AlterColumnAction::SetDataType { using: Some(expr), .. } => {
+                    collect_expr_tables_with_ctes(expr, active_ctes, out)
+                }
+                AlterColumnAction::SetDataType { using: None, .. }
+                | AlterColumnAction::DropDefault
+                | AlterColumnAction::AddIdentity
+                | AlterColumnAction::DropIdentity { .. }
+                | AlterColumnAction::SetStatistics(_) => {}
+            }
+        }
+        LogicalPlan::CreateTrigger {
+            table_name,
+            when_condition,
+            body,
+            ..
+        } => {
+            out.insert(table_name.clone());
+            if let Some(cond) = when_condition {
+                collect_expr_tables_with_ctes(cond, active_ctes, out);
+            }
+            for b in body {
+                collect_plan_tables_with_ctes(b, active_ctes, out);
+            }
+        }
+        LogicalPlan::Truncate { table_name } => {
+            out.insert(table_name.clone());
+        }
+        LogicalPlan::TruncateTables { table_names, .. } => {
+            for t in table_names {
+                out.insert(t.clone());
+            }
+        }
+        LogicalPlan::CreateTable { .. }
+        | LogicalPlan::DropTable { .. }
+        | LogicalPlan::DropTableCascade { .. }
+        | LogicalPlan::CreateIndex { .. }
+        | LogicalPlan::DropIndex { .. }
+        | LogicalPlan::CreateSequence { .. }
+        | LogicalPlan::AlterSequence(_)
+        | LogicalPlan::DropSequence { .. }
+        | LogicalPlan::CreateEnumType { .. }
+        | LogicalPlan::DropEnumType { .. }
+        | LogicalPlan::PgUtilityDdl(_)
+        | LogicalPlan::CreateSchema { .. }
+        | LogicalPlan::DropSchema { .. }
+        | LogicalPlan::CreateExtension { .. }
+        | LogicalPlan::CreateDatabase { .. }
+        | LogicalPlan::DropDatabase { .. }
+        | LogicalPlan::DropExtension { .. }
+        | LogicalPlan::AlterColumnStorage { .. }
+        | LogicalPlan::AlterTableAddColumn { .. }
+        | LogicalPlan::AlterTableDropColumn { .. }
+        | LogicalPlan::AlterTableRenameColumn { .. }
+        | LogicalPlan::AlterTableAlterColumnNullability { .. }
+        | LogicalPlan::AlterTableRename { .. }
+        | LogicalPlan::AlterTableSetSchema { .. }
+        | LogicalPlan::AlterTableAddForeignKey { .. }
+        | LogicalPlan::AlterTableAlterConstraintEnforcement { .. }
+        | LogicalPlan::AlterTableDropConstraint { .. }
+        | LogicalPlan::AlterTableAddUnique { .. }
+        | LogicalPlan::AlterTableAddPrimaryKey { .. }
+        | LogicalPlan::CreateBranch { .. }
+        | LogicalPlan::DropBranch { .. }
+        | LogicalPlan::AlterBranch { .. }
+        | LogicalPlan::ResetBranch { .. }
+        | LogicalPlan::MergeBranch { .. }
+        | LogicalPlan::UseBranch { .. }
+        | LogicalPlan::ShowBranches
+        | LogicalPlan::RefreshMaterializedView { .. }
+        | LogicalPlan::DropMaterializedView { .. }
+        | LogicalPlan::AlterMaterializedView { .. }
+        | LogicalPlan::CreateView { .. }
+        | LogicalPlan::DropView { .. }
+        | LogicalPlan::DropTrigger { .. }
+        | LogicalPlan::StartTransaction
+        | LogicalPlan::Commit
+        | LogicalPlan::Rollback
+        | LogicalPlan::Savepoint { .. }
+        | LogicalPlan::ReleaseSavepoint { .. }
+        | LogicalPlan::RollbackToSavepoint { .. }
+        | LogicalPlan::Deallocate { .. }
+        | LogicalPlan::SetConstraints { .. }
+        | LogicalPlan::CreateFunction { .. }
+        | LogicalPlan::CreateProcedure { .. }
+        | LogicalPlan::DropFunction { .. }
+        | LogicalPlan::DropProcedure { .. }
+        | LogicalPlan::DualScan
+        | LogicalPlan::Noop
+        | LogicalPlan::DropRole { .. }
+        | LogicalPlan::CreateRole { .. }
+        | LogicalPlan::AlterRole { .. }
+        | LogicalPlan::GrantPrivileges { .. }
+        | LogicalPlan::RevokePrivileges { .. }
+        | LogicalPlan::Notification(_)
+        | LogicalPlan::RowSecurity(_)
+        | LogicalPlan::AccessControl(_)
+        | LogicalPlan::MergeInto { .. }
+        | LogicalPlan::Do { .. } => {}
+        #[cfg(feature = "ha-tier1")]
+        LogicalPlan::Switchover { .. } => {}
+        #[cfg(feature = "ha-tier1")]
+        LogicalPlan::SwitchoverCheck { .. } => {}
+        #[cfg(feature = "ha-tier1")]
+        LogicalPlan::ClusterStatus => {}
+        #[cfg(feature = "ha-tier1")]
+        LogicalPlan::SetNodeAlias { .. } => {}
+        #[cfg(feature = "ha-tier1")]
+        LogicalPlan::ShowTopology => {}
+    }
+}
+
+fn strip_sql_leading_noise(mut s: &str) -> &str {
+    loop {
+        s = s.trim_start();
+        if let Some(rest) = s.strip_prefix("--") {
+            match rest.find('\n') {
+                Some(idx) => {
+                    s = rest.get(idx + 1..).unwrap_or("");
+                    continue;
+                }
+                None => return "",
+            }
+        }
+        if let Some(rest) = s.strip_prefix("/*") {
+            match rest.find("*/") {
+                Some(idx) => {
+                    s = rest.get(idx + 2..).unwrap_or("");
+                    continue;
+                }
+                None => return "",
+            }
+        }
+        if let Some(rest) = s.strip_prefix('(') {
+            s = rest;
+            continue;
+        }
+        return s;
     }
 }
 
 fn looks_like_sql_statement(s: &str) -> bool {
-    let trimmed = s.trim_start().to_ascii_lowercase();
-    trimmed.starts_with("select ")
-        || trimmed.starts_with("with ")
-        || trimmed.starts_with("update ")
-        || trimmed.starts_with("delete ")
+    let head = strip_sql_leading_noise(s);
+    let bytes = head.as_bytes();
+    for kw in [b"select".as_slice(), b"with", b"update", b"delete", b"insert"] {
+        if let Some(prefix) = bytes.get(..kw.len()) {
+            if prefix.eq_ignore_ascii_case(kw) {
+                if let Some(&next) = bytes.get(kw.len()) {
+                    if next.is_ascii_whitespace() || next == b'(' || next == b'*' {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
 }
 
 /// Recommend indexes either from an explicit SQL string or from the engine's
@@ -1245,11 +1631,10 @@ pub fn recommend_for_sql_or_engine(
                     Err(err) => return Err(err),
                 };
                 if let (Some(storage), Some(gate)) = (storage, gate_opt.as_ref()) {
-                    let catalog = storage.catalog();
                     let mut tables = HashSet::new();
                     collect_plan_tables(&plan, &mut tables);
                     for tbl in tables {
-                        if catalog.table_exists(&tbl).unwrap_or(false) {
+                        if relation_exists(storage, &tbl) {
                             gate.require_relation(&tbl, "SELECT", &RequiredColumns::AllColumns)?;
                         }
                     }

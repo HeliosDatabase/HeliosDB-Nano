@@ -126,21 +126,29 @@ fn n_l06_pause_reopen_resume_numeric_cursor_and_paused_window_cdc() {
         db.execute("CREATE SCHEMA IF NOT EXISTS alpha").unwrap();
         db.execute("CREATE TABLE alpha.items (id INT PRIMARY KEY, v INT)")
             .unwrap();
-        let values: String = (1..=150)
-            .map(|i| format!("({i}, {})", i * 10))
-            .collect::<Vec<_>>()
-            .join(", ");
-        db.execute(&format!("INSERT INTO alpha.items VALUES {values}"))
-            .unwrap();
+        for chunk_start in (1..=1500).step_by(500) {
+            let values: String = (chunk_start..(chunk_start + 500))
+                .map(|i| format!("({i}, {})", i * 10))
+                .collect::<Vec<_>>()
+                .join(", ");
+            db.execute(&format!("INSERT INTO alpha.items VALUES {values}"))
+                .unwrap();
+        }
 
         let tm = std::sync::Arc::clone(&db.tenant_manager);
+        let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
+        let ready_pauser = std::sync::Arc::clone(&ready);
         let pauser = std::thread::spawn(move || {
+            ready_pauser.wait();
             let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
             while std::time::Instant::now() < deadline {
                 if let Some(st) = tm.get_migration_status(src_id, tgt_id) {
-                    if st.changes_replicated >= 10 {
+                    if st.changes_replicated >= 10 && st.migration_state == MigrationState::Snapshotting {
                         let _ = tm.pause_migration(src_id, tgt_id);
                         return true;
+                    }
+                    if matches!(st.migration_state, MigrationState::Completed | MigrationState::Failed(_)) {
+                        return false;
                     }
                 }
                 std::thread::yield_now();
@@ -148,23 +156,23 @@ fn n_l06_pause_reopen_resume_numeric_cursor_and_paused_window_cdc() {
             false
         });
 
+        ready.wait();
         db.tenant_manager
             .start_migration(src_id, tgt_id)
             .expect("paused start_migration returns Ok(())");
         let paused_in_time = pauser.join().unwrap();
-        if paused_in_time {
-            let st = db.tenant_manager.get_migration_status(src_id, tgt_id).unwrap();
-            assert_eq!(st.migration_state, MigrationState::Paused);
-            assert!(st.changes_replicated >= 10 && st.changes_replicated < 150);
-        } else {
-            // If all 150 rows finished before pauser woke up, force-pause a fresh 25-row target
-            // isn't needed; re-check completed vs paused below.
-            db.tenant_manager.pause_migration(src_id, tgt_id).unwrap();
-        }
+        assert!(paused_in_time, "pauser must interrupt Snapshotting before completion");
+        let st = db.tenant_manager.get_migration_status(src_id, tgt_id).unwrap();
+        assert_eq!(st.migration_state, MigrationState::Paused);
+        assert!(
+            st.changes_replicated >= 10 && st.changes_replicated < 1500,
+            "expected mid-snapshot pause, got {}",
+            st.changes_replicated
+        );
 
-        // Mutate already-snapshotted row (id=1) AND insert new row (id=151) while Paused.
+        // Mutate already-snapshotted row (id=1) AND insert new row (id=1501) while Paused.
         db.execute("UPDATE alpha.items SET v = 999 WHERE id = 1").unwrap();
-        db.execute("INSERT INTO alpha.items VALUES (151, 1510)").unwrap();
+        db.execute("INSERT INTO alpha.items VALUES (1501, 15010)").unwrap();
     }
 
     // Reopen across restart and resume_migration.
@@ -186,12 +194,12 @@ fn n_l06_pause_reopen_resume_numeric_cursor_and_paused_window_cdc() {
     let cnt = db.query("SELECT COUNT(*), SUM(v) FROM beta.items", &[]).unwrap();
     let expected = db.query("SELECT COUNT(*), SUM(v) FROM alpha.items", &[]).unwrap();
     assert_eq!(cnt[0].values, expected[0].values);
-    assert_eq!(cnt[0].values[0], Value::Int8(151));
+    assert_eq!(cnt[0].values[0], Value::Int8(1501));
 
     let row1 = db.query("SELECT v FROM beta.items WHERE id = 1", &[]).unwrap();
     assert_eq!(row1[0].values[0], Value::Int4(999));
-    let row151 = db.query("SELECT v FROM beta.items WHERE id = 151", &[]).unwrap();
-    assert_eq!(row151[0].values[0], Value::Int4(1510));
+    let row1501 = db.query("SELECT v FROM beta.items WHERE id = 1501", &[]).unwrap();
+    assert_eq!(row1501[0].values[0], Value::Int4(15010));
 }
 
 #[test]
@@ -238,6 +246,29 @@ fn n_l06_shared_schema_to_preexisting_schema_per_tenant_without_tenant_id() {
     assert_eq!(rows[1].values, vec![Value::Int4(3), Value::String("mine_2".into())]);
 }
 
+fn exercise_phase2_account_dml(db: &EmbeddedDatabase) {
+    // Exercise literal UPDATE, INSERT, literal pk_only_delete, param pk_only_delete,
+    // and explicit-txn parameterized arithmetic UPDATE (escrow combiner CDC path).
+    db.execute("UPDATE iso_src.accounts SET label = 'updated_1' WHERE id = 1")
+        .unwrap();
+    db.execute("INSERT INTO iso_src.accounts VALUES (1501, 'new_1501', 15010)")
+        .unwrap();
+    db.execute("DELETE FROM iso_src.accounts WHERE id = 2")
+        .unwrap();
+    db.execute_params(
+        "DELETE FROM iso_src.accounts WHERE id = $1",
+        &[Value::Int4(3)],
+    )
+    .unwrap();
+    db.execute("BEGIN").unwrap();
+    db.execute_params(
+        "UPDATE iso_src.accounts SET balance = balance + $1 WHERE id = $2",
+        &[Value::Int4(50), Value::Int4(4)],
+    )
+    .unwrap();
+    db.execute("COMMIT").unwrap();
+}
+
 #[test]
 fn n_l06_schema_per_tenant_to_shared_schema_phase2_update_and_concurrent_cutover() {
     let temp = TempDir::new().unwrap();
@@ -250,27 +281,57 @@ fn n_l06_schema_per_tenant_to_shared_schema_phase2_update_and_concurrent_cutover
         .register_tenant("shared_tgt".to_string(), IsolationMode::SharedSchema);
 
     db.execute("CREATE SCHEMA IF NOT EXISTS iso_src").unwrap();
-    db.execute("CREATE TABLE iso_src.accounts (id INT PRIMARY KEY, label TEXT)")
+    db.execute("CREATE TABLE iso_src.accounts (id INT PRIMARY KEY, label TEXT, balance INT)")
         .unwrap();
-    let values: String = (1..=120)
-        .map(|i| format!("({i}, 'init_{i}')"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    db.execute(&format!("INSERT INTO iso_src.accounts VALUES {values}"))
-        .unwrap();
+    for chunk_start in (1..=1500).step_by(500) {
+        let values: String = (chunk_start..(chunk_start + 500))
+            .map(|i| format!("({i}, 'init_{i}', {})", i * 10))
+            .collect::<Vec<_>>()
+            .join(", ");
+        db.execute(&format!("INSERT INTO iso_src.accounts VALUES {values}"))
+            .unwrap();
+    }
 
-    // Concurrent DML thread issues UPDATE/INSERT/DELETE while migration runs.
-    let writer_db = std::sync::Arc::clone(&db);
-    let writer = std::thread::spawn(move || {
-        let _ = writer_db.execute("UPDATE iso_src.accounts SET label = 'updated_1' WHERE id = 1");
-        let _ = writer_db.execute("INSERT INTO iso_src.accounts VALUES (121, 'new_121')");
-        let _ = writer_db.execute("DELETE FROM iso_src.accounts WHERE id = 2");
+    // Deterministically pause mid-snapshot, run every fast/in-txn DML shape during Phase 2,
+    // then resume through cutover + SHA-256 verification.
+    let tm = std::sync::Arc::clone(&db.tenant_manager);
+    let src_id = src.id;
+    let tgt_id = tgt.id;
+    let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let ready_pauser = std::sync::Arc::clone(&ready);
+    let pauser = std::thread::spawn(move || {
+        ready_pauser.wait();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while std::time::Instant::now() < deadline {
+            if let Some(st) = tm.get_migration_status(src_id, tgt_id) {
+                if st.changes_replicated >= 10 && st.migration_state == MigrationState::Snapshotting {
+                    let _ = tm.pause_migration(src_id, tgt_id);
+                    return true;
+                }
+                if matches!(st.migration_state, MigrationState::Completed | MigrationState::Failed(_)) {
+                    return false;
+                }
+            }
+            std::thread::yield_now();
+        }
+        false
     });
 
+    ready.wait();
     db.tenant_manager
         .start_migration(src.id, tgt.id)
-        .expect("SchemaPerTenant -> SharedSchema migration must succeed");
-    writer.join().unwrap();
+        .expect("paused SchemaPerTenant -> SharedSchema migration must return Ok(())");
+    let paused_in_time = pauser.join().unwrap();
+    assert!(paused_in_time, "pauser must interrupt Snapshotting before completion");
+    let paused_st = db.tenant_manager.get_migration_status(src.id, tgt.id).unwrap();
+    assert_eq!(paused_st.migration_state, MigrationState::Paused);
+    assert!(paused_st.changes_replicated >= 10 && paused_st.changes_replicated < 1500);
+
+    exercise_phase2_account_dml(&db);
+
+    db.tenant_manager
+        .resume_migration(src.id, tgt.id)
+        .expect("resumed SchemaPerTenant -> SharedSchema migration must succeed");
 
     let status = db.tenant_manager.get_migration_status(src.id, tgt.id).unwrap();
     assert_eq!(status.migration_state, MigrationState::Completed);
@@ -280,21 +341,32 @@ fn n_l06_schema_per_tenant_to_shared_schema_phase2_update_and_concurrent_cutover
         .unwrap());
 
     let src_rows = db
-        .query("SELECT id, label FROM iso_src.accounts ORDER BY id", &[])
+        .query("SELECT id, label, balance FROM iso_src.accounts ORDER BY id", &[])
         .unwrap();
     let tgt_rows = db
         .query(
             &format!(
-                "SELECT id, label FROM accounts WHERE tenant_id = '{}' ORDER BY id",
+                "SELECT id, label, balance FROM accounts WHERE tenant_id = '{}' ORDER BY id",
                 tgt.id
             ),
             &[],
         )
         .unwrap();
+    assert_eq!(src_rows.len(), 1499);
     assert_eq!(src_rows.len(), tgt_rows.len());
     for (s, t) in src_rows.iter().zip(tgt_rows.iter()) {
         assert_eq!(s.values, t.values);
     }
+    let row4 = db
+        .query(
+            &format!(
+                "SELECT balance FROM accounts WHERE tenant_id = '{}' AND id = 4",
+                tgt.id
+            ),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(row4[0].values[0], Value::Int4(90));
 }
 
 #[test]
@@ -311,32 +383,43 @@ fn n_l06_concurrent_writes_on_non_pk_table_and_fenced_cutover_consistency() {
     db.execute("CREATE SCHEMA IF NOT EXISTS src_npk").unwrap();
     db.execute("CREATE TABLE src_npk.ledger (id INT, note TEXT)")
         .unwrap();
-    let values: String = (1..=1000)
-        .map(|i| format!("({i}, 'r_{i}')"))
-        .collect::<Vec<_>>()
-        .join(", ");
-    db.execute(&format!("INSERT INTO src_npk.ledger VALUES {values}"))
-        .unwrap();
+    for chunk_start in (1..=1500).step_by(500) {
+        let values: String = (chunk_start..(chunk_start + 500))
+            .map(|i| format!("({i}, 'r_{i}')"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        db.execute(&format!("INSERT INTO src_npk.ledger VALUES {values}"))
+            .unwrap();
+    }
 
     let writer_db = std::sync::Arc::clone(&db);
     let src_id = src.id;
     let tgt_id = tgt.id;
+    let ready = std::sync::Arc::new(std::sync::Barrier::new(2));
+    let ready_writer = std::sync::Arc::clone(&ready);
     let writer = std::thread::spawn(move || {
+        ready_writer.wait();
         // Wait for migration to enter Snapshotting so concurrent writes overlap Phase 1/2.
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
         while std::time::Instant::now() < deadline {
             if let Some(st) = writer_db.tenant_manager.get_migration_status(src_id, tgt_id) {
-                if st.migration_state != MigrationState::Pending {
+                if st.migration_state == MigrationState::Snapshotting && st.changes_replicated >= 10 {
                     break;
+                }
+                if matches!(
+                    st.migration_state,
+                    MigrationState::Verifying | MigrationState::Completed | MigrationState::Failed(_)
+                ) {
+                    return;
                 }
             }
             std::thread::yield_now();
         }
-        for i in 1001..=1025 {
+        for i in 1501..=1525 {
             if let Some(st) = writer_db.tenant_manager.get_migration_status(src_id, tgt_id) {
                 if matches!(
                     st.migration_state,
-                    MigrationState::Verifying | MigrationState::Completed
+                    MigrationState::Verifying | MigrationState::Completed | MigrationState::Failed(_)
                 ) {
                     break;
                 }
@@ -350,6 +433,7 @@ fn n_l06_concurrent_writes_on_non_pk_table_and_fenced_cutover_consistency() {
         }
     });
 
+    ready.wait();
     db.tenant_manager
         .start_migration(src.id, tgt.id)
         .expect("concurrent non-PK migration with fenced cutover must pass verification");
@@ -370,8 +454,8 @@ fn n_l06_concurrent_writes_on_non_pk_table_and_fenced_cutover_consistency() {
         .unwrap();
     assert_eq!(src_agg[0].values, tgt_agg[0].values);
     assert!(
-        matches!(src_agg[0].values[0], Value::Int8(n) if n >= 1000),
-        "expected >= 1000 rows, got {:?}",
+        matches!(src_agg[0].values[0], Value::Int8(n) if n >= 1500),
+        "expected >= 1500 rows, got {:?}",
         src_agg[0].values
     );
 }
