@@ -934,6 +934,19 @@ async fn leading_comment_prepared_select_returns_rows() {
     assert_eq!(db.query("SELECT id FROM lcp", &[]).unwrap().len(), 3);
 }
 
+fn extract_plan_text(rows: Vec<Vec<WireValue>>) -> String {
+    rows.into_iter()
+        .filter_map(|r| match r.into_iter().next() {
+            Some(WireValue::Text(s)) => Some(s),
+            other => {
+                assert_eq!(format!("{other:?}"), "Some(WireValue::Text(...))");
+                None
+            }
+        })
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 #[tokio::test]
 async fn mysql_com_query_and_prepared_explain_return_query_plan_result_sets() {
     let db = test_db();
@@ -984,19 +997,6 @@ async fn mysql_com_query_and_prepared_explain_return_query_plan_result_sets() {
     );
 
     // 3. COM_STMT_PREPARE + COM_STMT_EXECUTE (parameterless & parameterized).
-    let extract_text = |rows: Vec<Vec<WireValue>>| -> String {
-        rows.into_iter()
-            .filter_map(|r| match r.into_iter().next() {
-                Some(WireValue::Text(s)) => Some(s),
-                other => {
-                    assert_eq!(format!("{other:?}"), "Some(WireValue::Text(...))");
-                    None
-                }
-            })
-            .collect::<Vec<_>>()
-            .join("\n")
-    };
-
     let (stmt_p0, n0) = client.prepare("EXPLAIN SELECT 1").await;
     assert_eq!(n0, 0);
     let (cols, rows) = client.execute_query(stmt_p0, &[]).await;
@@ -1023,7 +1023,7 @@ async fn mysql_com_query_and_prepared_explain_return_query_plan_result_sets() {
     assert_eq!(nea, 1);
     let (cols, rows) = client.execute_query(stmt_ea, &[BinParam::Long(1)]).await;
     assert_eq!(cols, vec!["QUERY PLAN"]);
-    let body = extract_text(rows);
+    let body = extract_plan_text(rows);
     assert!(body.contains("Actual Rows"), "expected Actual Rows in `{body}`");
 
     let (stmt_ins, nins) = client.prepare("EXPLAIN INSERT INTO exp_t VALUES (?, ?)").await;
