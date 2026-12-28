@@ -551,10 +551,15 @@ fn a_backup_restores_into_its_own_database_after_key_encryption_key_rotations() 
         current = next;
     }
     let backup = root.path().join("backups/before.heliodump");
+    // Remove the startup key file before live restore (F6-T1-03): the live server must use its
+    // in-memory keyring without re-reading the unlinked startup key file, for both logical and
+    // physical backups, before and after restart.
+    fs::remove_file(root.path().join("key0")).unwrap();
+    db.execute("BACKUP DATABASE TO 'after_phys' WITH (format = 'physical')")
+        .unwrap();
     for (branch, reopened) in [("running", false), ("restarted", true)] {
         if reopened {
             drop(db);
-            fs::remove_file(root.path().join("key0")).unwrap();
             let mut config = encrypted_config(&root.path().join("db"), &current, 90);
             config.dump.dump_dir = root.path().join("backups").display().to_string();
             db = EmbeddedDatabase::with_config(config).unwrap();
@@ -565,6 +570,19 @@ fn a_backup_restores_into_its_own_database_after_key_encryption_key_rotations() 
         .unwrap();
         assert_eq!(db.with_request_branch_scope(branch, || Ok(rows_of_a(&db))).unwrap(), 2);
         db.execute(&format!("DROP BRANCH {branch}")).unwrap();
+
+        let phys_branch = format!("{branch}_phys");
+        db.execute(&format!(
+            "RESTORE DATABASE FROM 'after_phys' WITH (as_branch = '{phys_branch}')"
+        ))
+        .unwrap();
+        assert_eq!(
+            db.with_request_branch_scope(&phys_branch, || Ok(rows_of_a(&db)))
+                .unwrap(),
+            2
+        );
+        db.execute(&format!("DROP BRANCH {phys_branch}")).unwrap();
+
         db.execute("DROP TABLE a").unwrap();
         db.restore_tables(&backup, vec!["a"]).unwrap();
         assert_eq!(rows_of_a(&db), 2);

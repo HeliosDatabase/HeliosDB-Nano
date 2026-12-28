@@ -457,3 +457,172 @@ async fn sql_refuses_damaged_redo_unchanged() {
     let stdout = String::from_utf8_lossy(&after_accept.stdout);
     assert!(stdout.contains("{\"id\":0}"), "stdout: {stdout}");
 }
+
+#[cfg(feature = "encryption")]
+#[tokio::test]
+async fn encrypted_durable_kek_rotation_sigkill_recovers_with_new_key_and_refuses_old_key() {
+    let root = TempDir::new().unwrap();
+    std::fs::set_permissions(root.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
+    let data_dir = root.path().join("data");
+    let backups_dir = root.path().join("backups");
+    std::fs::create_dir_all(&backups_dir).unwrap();
+    let log_path = root.path().join("server.log");
+    let port = ports::free_port();
+
+    let k1_path = root.path().join("k1.key");
+    let k2_path = root.path().join("k2.key");
+    std::fs::write(&k1_path, [0x41u8; 32]).unwrap();
+    std::fs::set_permissions(&k1_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    std::fs::write(&k2_path, [0x42u8; 32]).unwrap();
+    std::fs::set_permissions(&k2_path, std::fs::Permissions::from_mode(0o600)).unwrap();
+
+    let toml1 = root.path().join("c1.toml");
+    let toml2 = root.path().join("c2.toml");
+    let write_cfg = |cfg_path: &Path, key_path: &Path| {
+        let body = format!(
+            "[encryption]\nenabled = true\n\n[encryption.key_source]\nFile = \"{}\"\n\n[dump]\ndump_dir = \"{}\"\n",
+            key_path.display(),
+            backups_dir.display()
+        );
+        std::fs::write(cfg_path, body).unwrap();
+    };
+    write_cfg(&toml1, &k1_path);
+    write_cfg(&toml2, &k2_path);
+
+    {
+        let mut srv = Server::spawn(
+            &data_dir,
+            port,
+            &log_path,
+            &["-c", toml1.to_str().unwrap(), "--durable"],
+        );
+        let client = srv.connect().await;
+        client
+            .batch_execute(
+                "CREATE TABLE metrics (id INT PRIMARY KEY, f DOUBLE PRECISION, note TEXT);
+                 INSERT INTO metrics SELECT g, g::double precision, 'row' FROM generate_series(1, 200) AS g;",
+            )
+            .await
+            .unwrap();
+
+        let admin_stream = tokio::net::UnixStream::connect(data_dir.join(".s.hdb.admin"))
+            .await
+            .unwrap();
+        let mut admin_cfg = tokio_postgres::Config::new();
+        admin_cfg
+            .user("postgres")
+            .dbname("postgres")
+            .ssl_mode(tokio_postgres::config::SslMode::Disable);
+        let (admin_client, admin_conn) = admin_cfg.connect_raw(admin_stream, NoTls).await.unwrap();
+        tokio::spawn(admin_conn);
+
+        admin_client
+            .batch_execute(&format!(
+                "ALTER SYSTEM ROTATE DATA KEY;
+                 ALTER SYSTEM ROTATE KEY ENCRYPTION KEY TO FILE '{}';",
+                k2_path.display()
+            ))
+            .await
+            .unwrap();
+        drop(admin_client);
+
+        client
+            .execute("UPDATE metrics SET f = 0.0 WHERE id = 150", &[])
+            .await
+            .unwrap();
+        drop(client);
+        srv.kill_crash();
+    }
+
+    // Old key must be refused cleanly without mutating the crashed directory.
+    let before_refusal = dir_snapshot(&data_dir);
+    let refused = Command::new(env!("CARGO_BIN_EXE_heliosdb-nano"))
+        .arg("start")
+        .arg("--data-dir")
+        .arg(&data_dir)
+        .args([
+            "--listen",
+            "127.0.0.1",
+            "--port",
+            &port.to_string(),
+            "--http-port",
+            "0",
+            "--auth",
+            "trust",
+            "-c",
+            toml1.to_str().unwrap(),
+            "--durable",
+        ])
+        .env_remove("HELIOSDB_NANO_READY_FILE")
+        .env_remove("HELIOSDB_PASSWORD")
+        .output()
+        .unwrap();
+    assert!(
+        !refused.status.success(),
+        "restarting with retired k1.key after KEK rotation + SIGKILL must fail"
+    );
+    let stderr = String::from_utf8_lossy(&refused.stderr);
+    assert!(
+        stderr.contains("does not match this database") || stderr.contains("encryption"),
+        "stderr: {stderr}"
+    );
+    assert_eq!(
+        dir_snapshot(&data_dir),
+        before_refusal,
+        "refused retired-key open must leave crashed data directory unchanged"
+    );
+
+    // Unlink retired k1.key, restart with k2.key --durable, verify data + backup + live restore.
+    std::fs::remove_file(&k1_path).unwrap();
+    {
+        let mut srv = Server::spawn(
+            &data_dir,
+            port,
+            &log_path,
+            &["-c", toml2.to_str().unwrap(), "--durable"],
+        );
+        let client = srv.connect().await;
+        let count_row = client.query_one("SELECT COUNT(*) FROM metrics", &[]).await.unwrap();
+        let count: i64 = count_row.get(0);
+        assert_eq!(count, 200);
+        let updated = client
+            .query_one("SELECT f FROM metrics WHERE id = 150", &[])
+            .await
+            .unwrap();
+        let f_val: f64 = updated.get(0);
+        assert_eq!(f_val, 0.0);
+
+        let admin_stream = tokio::net::UnixStream::connect(data_dir.join(".s.hdb.admin"))
+            .await
+            .unwrap();
+        let mut admin_cfg = tokio_postgres::Config::new();
+        admin_cfg
+            .user("postgres")
+            .dbname("postgres")
+            .ssl_mode(tokio_postgres::config::SslMode::Disable);
+        let (admin_client, admin_conn) = admin_cfg.connect_raw(admin_stream, NoTls).await.unwrap();
+        tokio::spawn(admin_conn);
+
+        admin_client
+            .execute("BACKUP DATABASE TO 'after_crash.heliodump'", &[])
+            .await
+            .unwrap();
+        admin_client
+            .execute(
+                "RESTORE DATABASE FROM 'after_crash.heliodump' WITH (as_branch = 'b_after')",
+                &[],
+            )
+            .await
+            .unwrap();
+        admin_client.execute("USE BRANCH b_after", &[]).await.unwrap();
+        let branch_row = admin_client
+            .query_one("SELECT f FROM metrics WHERE id = 150", &[])
+            .await
+            .unwrap();
+        let branch_f: f64 = branch_row.get(0);
+        assert_eq!(branch_f, 0.0);
+        drop(admin_client);
+        drop(client);
+        srv.stop_clean();
+    }
+}

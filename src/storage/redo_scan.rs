@@ -516,6 +516,40 @@ impl RedoScan {
         })
     }
 
+    /// Latest uncheckpointed value for `target_key` across the scanned redo batches, if any.
+    ///
+    /// Returns `Some(Some(bytes))` when the last pending operation on `target_key` is a `Put`,
+    /// `Some(None)` when it is a `Delete`, and `None` when `target_key` does not appear in
+    /// the pending redo batches.
+    pub(super) fn pending_key_value(&self, target_key: &[u8]) -> Option<Option<Vec<u8>>> {
+        struct KeyFinder<'a> {
+            target: &'a [u8],
+            found: Option<Option<Vec<u8>>>,
+        }
+        impl rocksdb::WriteBatchIterator for KeyFinder<'_> {
+            fn put(&mut self, key: Box<[u8]>, value: Box<[u8]>) {
+                if key.as_ref() == self.target {
+                    self.found = Some(Some(value.into_vec()));
+                }
+            }
+            fn delete(&mut self, key: Box<[u8]>) {
+                if key.as_ref() == self.target {
+                    self.found = Some(None);
+                }
+            }
+        }
+        let mut finder = KeyFinder {
+            target: target_key,
+            found: None,
+        };
+        for batch in &self.batches {
+            if let Some(raw) = self.stream.get(batch.clone()) {
+                WriteBatch::from_data(raw).iterate(&mut finder);
+            }
+        }
+        finder.found
+    }
+
     /// Apply the unapplied commits to `db`, make them durable there and move the start of
     /// the log past them, so that nothing replays them again over later writes.
     ///

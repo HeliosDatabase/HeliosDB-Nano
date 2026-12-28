@@ -16186,6 +16186,13 @@ impl EmbeddedDatabase {
         Self::with_config_open_policy(config, false)
     }
 
+    pub(crate) fn with_config_and_key_manager(
+        config: Config,
+        key_manager: Option<std::sync::Arc<crate::crypto::KeyManager>>,
+    ) -> Result<Self> {
+        Self::with_config_open_policy_with_key_manager(config, false, key_manager)
+    }
+
     /// Hydrate an existing sealed physical checkpoint without logical replay,
     /// orphan cleanup, background writers, or close-time persistence.
     ///
@@ -16221,6 +16228,15 @@ impl EmbeddedDatabase {
 
     #[allow(clippy::expect_used)]
     fn with_config_open_policy(config: Config, physical_snapshot: bool) -> Result<Self> {
+        Self::with_config_open_policy_with_key_manager(config, physical_snapshot, None)
+    }
+
+    #[allow(clippy::expect_used)]
+    fn with_config_open_policy_with_key_manager(
+        config: Config,
+        physical_snapshot: bool,
+        key_manager: Option<std::sync::Arc<crate::crypto::KeyManager>>,
+    ) -> Result<Self> {
         // Spec R5.2: what `Config::from_toml_str` refuses at load, refused here
         // for a configuration built in code.
         config.storage.validate()?;
@@ -16236,7 +16252,7 @@ impl EmbeddedDatabase {
             if physical_snapshot {
                 storage::StorageEngine::open_physical_snapshot(path, &config)?
             } else {
-                storage::StorageEngine::open(path, &config)?
+                storage::StorageEngine::open_with_key_manager(path, &config, key_manager)?
             }
         });
         Self::over_storage(config, storage, physical_snapshot)

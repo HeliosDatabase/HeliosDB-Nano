@@ -3865,6 +3865,14 @@ impl StorageEngine {
         Self::open_with_mode(path, config, OpenMode::Primary)
     }
 
+    pub(crate) fn open_with_key_manager(
+        path: impl AsRef<Path>,
+        config: &Config,
+        key_manager: Option<Arc<KeyManager>>,
+    ) -> Result<Self> {
+        Self::open_with_mode_and_key_manager(path, config, OpenMode::Primary, key_manager)
+    }
+
     /// Explicit offline migration: retain the complete local state and WAL
     /// history, changing only its recovery metadata in one synced write group.
     /// Uses an existing-directory raw open so normal startup cannot redo,
@@ -5373,7 +5381,7 @@ impl StorageEngine {
             return Err(Error::storage(format!("{} holds no database", dir.display())));
         }
         let (opts, _) = Self::db_options_inner(config, false, false)?;
-        Self::preflight_existing_store(dir, &opts, Some(km))
+        Self::preflight_existing_store(dir, &opts, Some(km), None)
     }
 
     /// The keys of the backups of the database in `dir`, unlocked with the key `config` names: what opens
@@ -5412,7 +5420,12 @@ impl StorageEngine {
     /// replaces the store between the preflight and the writable open
     /// (TOCTOU); the window is bounded to the two opens, and this process never
     /// writes inside it.
-    fn preflight_existing_store(db_path: &Path, opts: &Options, key_manager: Option<&KeyManager>) -> Result<()> {
+    fn preflight_existing_store(
+        db_path: &Path,
+        opts: &Options,
+        key_manager: Option<&KeyManager>,
+        redo_scan: Option<&super::redo_scan::RedoScan>,
+    ) -> Result<()> {
         if !Self::is_existing_store(db_path)? {
             return Ok(());
         }
@@ -5431,13 +5444,22 @@ impl StorageEngine {
                 "Failed to open RocksDB read-only for the encryption preflight: {e}"
             ))
         })?;
-        let check = super::tde::verify_key_check_without_install(&probe, key_manager);
+        let check = super::tde::verify_key_check_without_install_with_redo(&probe, key_manager, redo_scan);
         drop(probe);
         drop(probe_log_dir);
         check
     }
 
     fn open_with_mode(path: impl AsRef<Path>, config: &Config, mode: OpenMode) -> Result<Self> {
+        Self::open_with_mode_and_key_manager(path, config, mode, None)
+    }
+
+    fn open_with_mode_and_key_manager(
+        path: impl AsRef<Path>,
+        config: &Config,
+        mode: OpenMode,
+        provided_key_manager: Option<Arc<KeyManager>>,
+    ) -> Result<Self> {
         let db_path = path.as_ref().to_path_buf();
         // Decided here, once, and handed to every component below that holds
         // the raw handle: only a primary may write.
@@ -5518,8 +5540,10 @@ impl StorageEngine {
         // `KeyManager::from_source` only proves a key could be LOADED, and the
         // check that it is the key this data was sealed with follows the open.
         let key_manager = if config.encryption.enabled {
-            let km = KeyManager::from_source(&config.encryption.key_source)?;
-            Some(Arc::new(km))
+            match provided_key_manager {
+                Some(km) => Some(km),
+                None => Some(Arc::new(KeyManager::from_source(&config.encryption.key_source)?)),
+            }
         } else {
             None
         };
@@ -5587,7 +5611,7 @@ impl StorageEngine {
                     };
                     (Arc::new(db), Some(log_dir))
                 } else {
-                    Self::preflight_existing_store(&db_path, &opts, key_manager.as_deref())?;
+                    Self::preflight_existing_store(&db_path, &opts, key_manager.as_deref(), redo_scan.as_ref())?;
                     let db = match DB::open_cf_descriptors(&opts, path_ref, column_families) {
                         Ok(db) => db,
                         Err(e) if allow_direct_io && Self::is_direct_io_open_error(&e) => {

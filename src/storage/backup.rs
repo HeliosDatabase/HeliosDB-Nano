@@ -711,12 +711,17 @@ pub fn execute_online_restore(
         cfg.storage.memory_only = false;
         cfg.storage.path = Some(stage_dir.clone());
         // The configuration still names the key this server started with; a rotation since then changed
-        // the key the copy needs.
+        // the active KEK in memory, and the startup key file may already have been removed.
         if let Some(km) = db.storage.key_manager_ref() {
-            let configured = KeyManager::resolve_key_source(&cfg.encryption.key_source)?;
-            tde::rewrap_copy(&stage_dir, &cfg, km, &configured)?;
+            let stage_km = Arc::new(KeyManager::from_key(&km.kek()));
+            match EmbeddedDatabase::with_config_and_key_manager(cfg.clone(), Some(stage_km)) {
+                Ok(staged) => staged,
+                Err(Error::Encryption(_)) => EmbeddedDatabase::with_config(cfg)?,
+                Err(e) => return Err(e),
+            }
+        } else {
+            EmbeddedDatabase::with_config(cfg)?
         }
-        EmbeddedDatabase::with_config(cfg)?
     } else {
         fs::create_dir_all(&stage_dir)
             .map_err(|e| Error::storage(format!("cannot create restore staging dir: {e}")))?;
@@ -724,10 +729,15 @@ pub fn execute_online_restore(
         cfg.storage.memory_only = false;
         cfg.storage.path = Some(stage_dir.clone());
         // If passphrase was supplied for an encrypted dump onto an unencrypted server, open staging unencrypted.
-        if opts.passphrase.is_some() {
+        let stage_km = if opts.passphrase.is_some() {
             cfg.encryption.enabled = false;
-        }
-        let mut staged = EmbeddedDatabase::with_config(cfg)?;
+            None
+        } else {
+            db.storage
+                .key_manager_ref()
+                .map(|km| Arc::new(KeyManager::from_key(&km.kek())))
+        };
+        let mut staged = EmbeddedDatabase::with_config_and_key_manager(cfg, stage_km)?;
         let mgr = DumpManager::new(stage_dir.clone(), CompressionType::Zstd);
         // This server's keys, not those of the staging database.
         let secret = match &opts.passphrase {

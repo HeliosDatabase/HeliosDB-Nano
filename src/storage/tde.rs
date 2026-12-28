@@ -547,10 +547,21 @@ pub(crate) const ENVELOPE_MANIFEST_KEY: &[u8] = b"meta:tde:envelope";
 
 /// Load and unlock `meta:tde:envelope` into `km` if present on disk.
 pub(crate) fn load_envelope_if_present(db: &DB, km: &KeyManager) -> Result<()> {
-    let Some(raw) = db
-        .get(ENVELOPE_MANIFEST_KEY)
-        .map_err(|e| Error::storage(format!("Failed to read encryption envelope manifest: {e}")))?
-    else {
+    load_envelope_if_present_with_redo(db, km, None)
+}
+
+fn load_envelope_if_present_with_redo(
+    db: &DB,
+    km: &KeyManager,
+    redo_scan: Option<&super::redo_scan::RedoScan>,
+) -> Result<()> {
+    let raw = match redo_scan.and_then(|scan| scan.pending_key_value(ENVELOPE_MANIFEST_KEY)) {
+        Some(pending) => pending,
+        None => db
+            .get(ENVELOPE_MANIFEST_KEY)
+            .map_err(|e| Error::storage(format!("Failed to read encryption envelope manifest: {e}")))?,
+    };
+    let Some(raw) = raw else {
         return Ok(());
     };
     let manifest: crypto::EnvelopeManifest = bincode::deserialize(&raw)
@@ -568,31 +579,6 @@ pub(crate) fn load_envelope_if_present(db: &DB, km: &KeyManager) -> Result<()> {
     })
 }
 
-/// Make the copy of a store in `dir`, whose keyring opens with `from`, open with `to` instead. A copy that
-/// needs another key, or that never rotated one, is left as it is.
-pub(crate) fn rewrap_copy(
-    dir: &std::path::Path,
-    config: &crate::Config,
-    from: &KeyManager,
-    to: &crypto::EncryptionKey,
-) -> Result<()> {
-    let current = KeyManager::from_key(&from.kek());
-    if crypto::key_fingerprint(to) == current.kek_fingerprint() {
-        return Ok(());
-    }
-    let (options, families) = super::StorageEngine::build_db_options(config, dir)?;
-    let db = DB::open_cf_descriptors(&options, dir, families)
-        .map_err(|e| Error::storage(format!("cannot open the copy {}: {e}", dir.display())))?;
-    if load_envelope_if_present(&db, &current).is_err() || !current.envelope_enabled() {
-        return Ok(());
-    }
-    let manifest = current.rotate_kek(None, *to, &crypto::KeyRotationStanding::unreplicated())?;
-    let encoded = bincode::serialize(&manifest)
-        .map_err(|e| Error::storage(format!("Failed to serialize encryption envelope manifest: {e}")))?;
-    db.put(ENVELOPE_MANIFEST_KEY, encoded)
-        .map_err(|e| Error::storage(format!("cannot write the copy {}: {e}", dir.display())))
-}
-
 /// Persist `manifest` at `meta:tde:envelope` alongside a refreshed `meta:tde:keycheck` in one atomic batch.
 pub(crate) fn persist_envelope_manifest(
     db: &DB,
@@ -606,7 +592,7 @@ pub(crate) fn persist_envelope_manifest(
     let mut batch = rocksdb::WriteBatch::default();
     batch.put(ENVELOPE_MANIFEST_KEY, &encoded);
     batch.put(KEY_CHECK_KEY, &sealed_check);
-    gate.write(db, batch, None)
+    gate.write_durable_bypassing_redo(db, batch)
 }
 
 /// The sealed constant. Its content is not secret; what matters is that it is
@@ -870,12 +856,23 @@ fn require_probe_evidence(db: &DB, km: &KeyManager) -> Result<()> {
 /// Nothing is ever written: the sentinel is installed later, on the writable
 /// handle, by [`verify_or_install_key_check`].
 pub(super) fn verify_key_check_without_install(db: &DB, key_manager: Option<&KeyManager>) -> Result<()> {
+    verify_key_check_without_install_with_redo(db, key_manager, None)
+}
+
+pub(super) fn verify_key_check_without_install_with_redo(
+    db: &DB,
+    key_manager: Option<&KeyManager>,
+    redo_scan: Option<&super::redo_scan::RedoScan>,
+) -> Result<()> {
     if let Some(km) = key_manager {
-        load_envelope_if_present(db, km)?;
+        load_envelope_if_present_with_redo(db, km, redo_scan)?;
     }
-    let stored = db
-        .get(KEY_CHECK_KEY)
-        .map_err(|e| Error::storage(format!("Failed to read the encryption key-check sentinel: {}", e)))?;
+    let stored = match redo_scan.and_then(|scan| scan.pending_key_value(KEY_CHECK_KEY)) {
+        Some(pending) => pending,
+        None => db
+            .get(KEY_CHECK_KEY)
+            .map_err(|e| Error::storage(format!("Failed to read the encryption key-check sentinel: {}", e)))?,
+    };
 
     match (key_manager, stored) {
         // The default configuration, or a database whose stored values cannot
@@ -941,7 +938,9 @@ fn check_or_install_key_check(db: &DB, key_manager: Option<&KeyManager>, install
             };
             require_probe_evidence(db, km)?;
             let sealed = crypto::encrypt(km.key(), KEY_CHECK_PLAINTEXT)?;
-            gate.put(db, KEY_CHECK_KEY, &sealed, None)
+            let mut batch = rocksdb::WriteBatch::default();
+            batch.put(KEY_CHECK_KEY, &sealed);
+            gate.write_durable_bypassing_redo(db, batch)
                 .map_err(|e| Error::storage(format!("Failed to install the encryption key-check sentinel: {}", e)))?;
             Ok(())
         }
@@ -1427,6 +1426,68 @@ mod tests {
         assert!(
             db.get(KEY_CHECK_KEY).expect("get").is_none(),
             "the preflight must never write a sentinel"
+        );
+    }
+
+    #[test]
+    fn the_preflight_reads_uncheckpointed_rotated_manifest_and_sentinel_from_redo_scan() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut opts = rocksdb::Options::default();
+        opts.create_if_missing(true);
+
+        let k1_raw: crypto::EncryptionKey = rand::random();
+        let k2_raw: crypto::EncryptionKey = rand::random();
+        let k1 = KeyManager::from_key(&k1_raw);
+
+        {
+            let db = std::sync::Arc::new(DB::open(&opts, dir.path()).expect("open db"));
+            verify_or_install_key_check(&db, Some(&k1), &WriteGate::open()).expect("install k1 sentinel");
+            db.flush().expect("flush k1 sentinel");
+
+            let manifest = k1
+                .rotate_kek(None, k2_raw, &crypto::KeyRotationStanding::unreplicated())
+                .expect("rotate kek");
+            let encoded = bincode::serialize(&manifest).expect("serialize manifest");
+            let sealed_check = k1.seal_value(KEY_CHECK_PLAINTEXT).expect("seal check");
+
+            let mut batch = rocksdb::WriteBatch::default();
+            batch.put(ENVELOPE_MANIFEST_KEY, &encoded);
+            batch.put(KEY_CHECK_KEY, &sealed_check);
+
+            let redo = super::super::redo_lgwr::DirectRedoLgwr::open_and_recover(dir.path(), &db, Some(1024 * 1024))
+                .expect("open redo");
+            let mut ticket = redo.admit(batch.data().len()).expect("admit");
+            let _lsn = ticket.stage(batch.data()).expect("stage");
+            drop(ticket);
+            redo.sync_latest().expect("sync redo");
+            redo.stop_checkpoints(&db);
+        }
+
+        let probe = DB::open_for_read_only(&opts, dir.path(), false).expect("open probe");
+        assert!(
+            probe.get(ENVELOPE_MANIFEST_KEY).expect("get manifest").is_none(),
+            "uncheckpointed manifest must reside only in redo log"
+        );
+
+        let k1_fresh = KeyManager::from_key(&k1_raw);
+        let k2_fresh = KeyManager::from_key(&k2_raw);
+        assert!(
+            verify_key_check_without_install(&probe, Some(&k2_fresh)).is_err(),
+            "without redo_scan, k2 is rejected by stale on-disk k1 sentinel"
+        );
+
+        let scan = super::super::redo_scan::RedoScan::for_open(dir.path(), true, false)
+            .expect("scan")
+            .expect("non-empty redo");
+        verify_key_check_without_install_with_redo(&probe, Some(&k2_fresh), Some(&scan))
+            .expect("with redo_scan, rotated k2 must pass preflight");
+        assert!(
+            verify_key_check_without_install_with_redo(&probe, Some(&k1_fresh), Some(&scan)).is_err(),
+            "with redo_scan, retired k1 must be refused without mutating disk"
+        );
+        assert!(
+            probe.get(ENVELOPE_MANIFEST_KEY).expect("get manifest after").is_none(),
+            "preflight with redo_scan must never mutate disk"
         );
     }
 }

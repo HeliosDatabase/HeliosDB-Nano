@@ -1867,6 +1867,32 @@ impl WriteGate {
         }
     }
 
+    /// Persist a small metadata batch durably in RocksDB's synced WAL and flushed SSTs,
+    /// bypassing `DirectRedoLgwr` so preflight read-only opens observe it immediately
+    /// after a crash without waiting for redo replay.
+    #[track_caller]
+    pub(crate) fn write_durable_bypassing_redo(&self, db: &DB, batch: WriteBatch) -> Result<()> {
+        self.check_available_batch(&batch)?;
+        if batch.is_empty() && !self.is_open() {
+            return Ok(());
+        }
+        let _slot = self.admit()?;
+        super::ddl_batch::check_gate_write(self, std::panic::Location::caller());
+        if batch.is_empty() {
+            return Ok(());
+        }
+        super::layout_epochs::at_durable_effect()?;
+        self.refuse_oversized(&batch)?;
+        let _redo_bypass = match self.direct_redo.get().map(Arc::as_ref) {
+            Some(redo) => Some(Self::prepare_oversized_redo_wal(redo, db)?),
+            None => None,
+        };
+        let mut sync_opts = WriteOptions::default();
+        sync_opts.set_sync(true);
+        Self::write_native_wal_batch(db, batch, Some(&sync_opts))?;
+        Self::run_sync_write_opt(|| db.flush())
+    }
+
     fn write_native_wal_batch(db: &DB, batch: WriteBatch, opts: Option<&WriteOptions>) -> Result<()> {
         match opts {
             Some(opts) => Self::run_sync_write_opt(|| db.write_opt(batch, opts)),
