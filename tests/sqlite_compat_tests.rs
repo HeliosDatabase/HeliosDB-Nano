@@ -771,6 +771,19 @@ mod limited_dml_returning_wire {
                 "{sql} must report CommandComplete(1): {msgs:?}"
             );
         }
+    }
+
+    #[tokio::test]
+    async fn wire_sqlite_limited_dml_option2a_regressions() {
+        let client = pg_connect().await;
+        client
+            .batch_execute(
+                "CREATE TABLE ret_h4_lim (id INT PRIMARY KEY, name TEXT, returning INT); \
+                 INSERT INTO ret_h4_lim VALUES (1, 'alpha', 10), (2, 'beta', 20); \
+                 SET sql_dialect = 'sqlite';",
+            )
+            .await
+            .unwrap();
 
         // Option 2A limited DML DELETE ... RETURNING regressions under sqlite dialect
         for (sql, expected_cell) in [
@@ -792,29 +805,25 @@ mod limited_dml_returning_wire {
                 )
                 .await
                 .unwrap();
-            let seed_sql =
-                if sql.contains("ORDER BY id LIMIT 1 RETURNING returning - 1") && sql.contains("returning ORDER BY") {
-                    // Exercise deleting the second row (`returning = 20`) via ORDER BY id LIMIT 1
-                    client
-                        .batch_execute("DELETE FROM ret_h4_lim WHERE id = 1;")
-                        .await
-                        .unwrap();
-                    sql
-                } else {
-                    sql
-                };
-            let msgs = client.simple_query(seed_sql).await.unwrap();
+            if sql.contains("ORDER BY id LIMIT 1 RETURNING returning - 1") && sql.contains("returning ORDER BY") {
+                // Exercise deleting the second row (`returning = 20`) via ORDER BY id LIMIT 1
+                client
+                    .batch_execute("DELETE FROM ret_h4_lim WHERE id = 1;")
+                    .await
+                    .unwrap();
+            }
+            let msgs = client.simple_query(sql).await.unwrap();
             let val = msgs
                 .iter()
                 .find_map(|m| match m {
                     SimpleQueryMessage::Row(row) => row.get(0).map(str::to_string),
                     _ => None,
                 })
-                .unwrap_or_else(|| panic!("{seed_sql} missing DataRow: {msgs:?}"));
-            assert_eq!(val, expected_cell, "{seed_sql}");
+                .unwrap_or_else(|| panic!("{sql} missing DataRow: {msgs:?}"));
+            assert_eq!(val, expected_cell, "{sql}");
             assert!(
                 msgs.iter().any(|m| matches!(m, SimpleQueryMessage::CommandComplete(1))),
-                "{seed_sql} must report CommandComplete(1): {msgs:?}"
+                "{sql} must report CommandComplete(1): {msgs:?}"
             );
         }
 
