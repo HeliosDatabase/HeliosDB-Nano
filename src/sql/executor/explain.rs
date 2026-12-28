@@ -377,35 +377,27 @@ fn format_json_output(
 ) -> String {
     use serde_json::json;
 
-    let mut result = serde_json::to_value(output).unwrap_or(json!({}));
-
-    // Add storage features if present
+    let mut extra = serde_json::Map::new();
     if options.storage && !storage_features.is_empty() {
-        if let serde_json::Value::Object(ref mut map) = result {
-            map.insert(
-                "storage_features".to_string(),
-                serde_json::to_value(storage_features).unwrap_or(json!([])),
-            );
-        }
-    }
-
-    // Add options summary
-    if let serde_json::Value::Object(ref mut map) = result {
-        map.insert(
-            "options".to_string(),
-            json!({
-                "analyze": options.analyze,
-                "verbose": options.verbose,
-                "format": options.format.name(),
-                "costs": options.costs,
-                "storage": options.storage,
-                "ai": options.ai,
-                "why_not": options.why_not,
-            }),
+        extra.insert(
+            "storage_features".to_string(),
+            serde_json::to_value(storage_features).unwrap_or(json!([])),
         );
     }
+    extra.insert(
+        "options".to_string(),
+        json!({
+            "analyze": options.analyze,
+            "verbose": options.verbose,
+            "format": options.format.name(),
+            "costs": options.costs,
+            "storage": options.storage,
+            "ai": options.ai,
+            "why_not": options.why_not,
+        }),
+    );
 
-    serde_json::to_string_pretty(&result).unwrap_or_else(|_| "{}".to_string())
+    output.to_json_pretty_iterative(Some(&extra))
 }
 
 /// Format output as YAML
@@ -414,13 +406,7 @@ fn format_yaml_output(
     storage_features: &[crate::sql::explain_storage::StorageFeatureReport],
     options: &ExplainOptions,
 ) -> String {
-    // Build a combined structure for YAML output
-    let mut yaml_parts = Vec::new();
-
-    // Main explain output
-    if let Ok(yaml) = serde_yaml::to_string(output) {
-        yaml_parts.push(yaml);
-    }
+    let mut yaml_parts = vec![output.to_yaml_iterative()];
 
     // Storage features
     if options.storage && !storage_features.is_empty() {

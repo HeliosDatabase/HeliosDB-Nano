@@ -135,7 +135,7 @@ pub(super) struct PreparedExecMeta {
     pub is_pure_dml_or_query: bool,
     pub is_sql_std: bool,
     pub is_row_returning: bool,
-    pub is_plain_explain: bool,
+    pub is_explain: bool,
     pub can_wire_cache_shape: bool,
     pub is_dml_returning: bool,
     pub is_fast_show_param: bool,
@@ -254,9 +254,9 @@ impl PreparedExecMeta {
 
         let is_sql_std = crate::merge_into::is_merge_into(query) || crate::cursor::is_cursor_statement(query);
         let is_row_returning = super::handler::is_row_returning_sql(trimmed);
-        let is_plain_explain = super::handler::is_plain_explain(query);
+        let is_explain = super::handler::is_explain_statement(query);
         let can_wire_cache_shape = !super::handler::starts_with_cte(trimmed)
-            && !is_plain_explain
+            && !is_explain
             && !crate::sql::Parser::is_show_branches(trimmed);
         let is_dml_returning = dml_kind != 0 && super::handler::has_top_level_returning_clause(trimmed);
         let is_pure_dml_or_query =
@@ -269,7 +269,7 @@ impl PreparedExecMeta {
             is_pure_dml_or_query,
             is_sql_std,
             is_row_returning,
-            is_plain_explain,
+            is_explain,
             can_wire_cache_shape,
             is_dml_returning,
             is_fast_show_param: false,

@@ -3012,7 +3012,7 @@ where
         if (!exec_meta.is_pure_dml_or_query && !exec_meta.is_fast_show_param && !allow_txn)
             || exec_meta.is_sql_std
             || exec_meta.is_dml_returning
-            || exec_meta.is_plain_explain
+            || exec_meta.is_explain
             || statement.is_catalog != Some(false)
         {
             return None;
@@ -5641,7 +5641,7 @@ where
         // Execute query through database — unified row-returning classifier shared
         // with Extended Describe and Execute (`is_row_returning_sql`).
         let is_show_branches = crate::sql::Parser::is_show_branches(trimmed);
-        let plain_explain = is_plain_explain(trimmed);
+        let is_explain = is_explain_statement(trimmed);
         let cte = starts_with_cte(trimmed);
         let row_returning = is_row_returning_sql(trimmed);
         let is_shard_row_returning = !row_returning && crate::shard::statements::is_row_returning_shard_sql(trimmed);
@@ -5652,7 +5652,7 @@ where
                 || starts_with_icase(trimmed, "DELETE"))
             && has_top_level_returning_clause(trimmed);
 
-        if row_returning && !cte && !plain_explain {
+        if row_returning && !cte && !is_explain {
             if !is_show_branches {
                 if let Some((cached_rows, cached_schema)) = super::result_cache::probe_with_local(
                     &mut self.local_wire_cache,
@@ -5716,7 +5716,7 @@ where
             let (results, plan_schema) =
                 run_guarded(|| self.database.query_with_schema_for_session(self.session_id, query))?;
             let schema = Self::result_schema_for_rows(&plan_schema, &results);
-            if plain_explain {
+            if is_explain {
                 self.send_query_result_tagged(&schema, &results, "EXPLAIN").await?;
             } else {
                 self.send_query_result(&schema, &results).await?;
@@ -8945,21 +8945,20 @@ pub(crate) fn pg_rewrite_table_shorthand(sql: &str) -> String {
     format!("SELECT * FROM {target}")
 }
 
-/// True if `sql` is a plain `EXPLAIN` (not `EXPLAIN ANALYZE`) that returns its
-/// plan rows with the PostgreSQL `"EXPLAIN"` command tag.
-pub(super) fn is_plain_explain(sql: &str) -> bool {
+/// True if `sql` is an `EXPLAIN` statement (including `EXPLAIN ANALYZE`) that
+/// returns its plan rows with the PostgreSQL `"EXPLAIN"` command tag.
+pub(super) fn is_explain_statement(sql: &str) -> bool {
     let trimmed = pg_skip_leading_comments(sql).trim();
     starts_with_icase(trimmed, "EXPLAIN")
         && trimmed
             .as_bytes()
             .get(7)
             .is_some_and(|c| c.is_ascii_whitespace() || *c == b'(')
-        && !pg_contains_keyword(&trimmed.to_ascii_uppercase(), "ANALYZE")
 }
 
 /// Single unified row-returning statement classifier shared across Simple Query,
 /// Extended `Describe`, and Extended `Execute` (`SELECT`, `TABLE`, `VALUES`,
-/// parenthesized `(SELECT ...)` / `(VALUES ...)`, `WITH ...`, plain `EXPLAIN`,
+/// parenthesized `(SELECT ...)` / `(VALUES ...)`, `WITH ...`, `EXPLAIN ...`,
 /// and `SHOW BRANCHES`).
 pub(super) fn is_row_returning_sql(sql: &str) -> bool {
     let trimmed = pg_skip_leading_comments(sql).trim();
@@ -8986,7 +8985,7 @@ pub(super) fn is_row_returning_sql(sql: &str) -> bool {
     if starts_with_cte(trimmed) {
         return true;
     }
-    if is_plain_explain(trimmed) {
+    if is_explain_statement(trimmed) {
         return true;
     }
     crate::sql::Parser::is_show_branches(trimmed) || crate::repl::pipe_syntax::looks_like_pipe_query(trimmed)

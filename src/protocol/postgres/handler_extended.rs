@@ -772,7 +772,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
                 if suspended_again {
                     self.send_message(BackendMessage::PortalSuspended).await?;
                 } else {
-                    let tag = if exec_meta.is_plain_explain {
+                    let tag = if exec_meta.is_explain {
                         "EXPLAIN".to_string()
                     } else {
                         format!("SELECT {}", to_send.len())
@@ -1071,7 +1071,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
 
             if portal_suspended {
                 self.send_message(BackendMessage::PortalSuspended).await?;
-            } else if exec_meta.is_plain_explain {
+            } else if exec_meta.is_explain {
                 self.send_command_complete("EXPLAIN").await?;
             } else {
                 match results_to_send.len() {
@@ -1184,7 +1184,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
         (exec_meta.is_pure_dml_or_query || exec_meta.is_fast_show_param || allow_txn)
             && !exec_meta.is_sql_std
             && !exec_meta.is_dml_returning
-            && !exec_meta.is_plain_explain
+            && !exec_meta.is_explain
             && stmt.is_catalog == Some(false)
     }
 
@@ -3092,7 +3092,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
                     Ok(None)
                 }
             }
-            stmt @ Statement::Explain { analyze: false, .. } => {
+            stmt @ Statement::Explain { .. } => {
                 crate::sql::ast_safety::drop_statement_iterative(stmt);
                 Ok(Some(crate::Schema::new(vec![crate::Column::new(
                     "QUERY PLAN",

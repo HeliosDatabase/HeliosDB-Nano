@@ -1090,6 +1090,27 @@ fn starts_with_icase(s: &str, prefix: &str) -> bool {
             .map_or(false, |b| b.eq_ignore_ascii_case(prefix.as_bytes()))
 }
 
+#[inline]
+fn is_explain_statement(sql: &str) -> bool {
+    starts_with_icase(sql, "EXPLAIN")
+        && sql
+            .as_bytes()
+            .get(7)
+            .is_none_or(|b| !(b.is_ascii_alphanumeric() || *b == b'_'))
+}
+
+#[inline]
+fn is_row_returning_statement(sql: &str) -> bool {
+    starts_with_icase(sql, "SELECT")
+        || starts_with_icase(sql, "WITH")
+        || starts_with_icase(sql, "VALUES")
+        || starts_with_icase(sql, "TABLE ")
+        || is_explain_statement(sql)
+        // `(SELECT ...) UNION (SELECT ...)`: a parenthesised query returns rows.
+        || sql.starts_with('(')
+        || crate::repl::pipe_syntax::looks_like_pipe_query(sql)
+}
+
 // ---------------------------------------------------------------------------
 // Session-function interception (FOUND_ROWS() / LAST_INSERT_ID() / VERSION())
 // ---------------------------------------------------------------------------
@@ -2509,13 +2530,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         }
 
         // ---- SELECT / DML / DDL — delegate to EmbeddedDatabase ----
-        let is_select = starts_with_icase(trimmed, "SELECT")
-            || starts_with_icase(trimmed, "WITH")
-            || starts_with_icase(trimmed, "VALUES")
-            || starts_with_icase(trimmed, "TABLE ")
-            // `(SELECT ...) UNION (SELECT ...)`: a parenthesised query returns rows.
-            || trimmed.starts_with('(')
-            || crate::repl::pipe_syntax::looks_like_pipe_query(trimmed);
+        let is_explain = is_explain_statement(trimmed);
+        let is_select = is_row_returning_statement(trimmed);
 
         // `autocommit = 0`: this statement opens the transaction it runs in,
         // unless it is one MySQL runs by itself.
@@ -2532,7 +2548,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         }
 
         if is_select {
-            let limit = self.select_row_limit(&view);
+            let limit = if is_explain {
+                None
+            } else {
+                self.select_row_limit(&view)
+            };
             self.execute_query_limited(trimmed, limit).await
         } else if is_call_keyword(trimmed) {
             self.execute_mysql_call(trimmed, &call_uvar_slots).await
@@ -4019,13 +4039,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         };
 
         let trimmed = super::translator::skip_leading_comments(&stmt.param_sql).trim();
-        let is_row_returning = starts_with_icase(trimmed, "SELECT")
-            || starts_with_icase(trimmed, "WITH")
-            || starts_with_icase(trimmed, "VALUES")
-            || starts_with_icase(trimmed, "TABLE ")
-            // `(SELECT ...) UNION (SELECT ...)`: a parenthesised query returns rows.
-            || trimmed.starts_with('(')
-            || crate::repl::pipe_syntax::looks_like_pipe_query(trimmed);
+        let is_explain = is_explain_statement(trimmed);
+        let is_row_returning = is_row_returning_statement(trimmed);
 
         // Statements the text dispatcher intercepts before reaching the
         // engine (SHOW / SET / BEGIN / @@vars / FOUND_ROWS() / …) keep the
@@ -4096,8 +4111,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
                 .query_params_with_columns_for_session(self.session_id, trimmed, &params)
             {
                 Ok((mut rows, columns)) => {
-                    if let Some(limit) = self.select_row_limit(&bound_view) {
-                        rows.truncate(limit);
+                    if !is_explain {
+                        if let Some(limit) = self.select_row_limit(&bound_view) {
+                            rows.truncate(limit);
+                        }
                     }
                     self.last_row_count = rows.len() as u64;
                     self.send_binary_result_set(&columns, &rows).await

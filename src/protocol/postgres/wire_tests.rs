@@ -15554,3 +15554,212 @@ fn extended_query_deep_set_ops_and_54001_on_2mib_stack() {
         .expect("spawn 2 MiB thread");
     handle.join().expect("2 MiB thread finished without overflow");
 }
+
+#[tokio::test]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+async fn pg_extended_and_simple_explain_analyze_parity() {
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().expect("db"));
+    db.execute("CREATE TABLE ea_t (id INT PRIMARY KEY, v INT)")
+        .expect("create");
+    db.execute("INSERT INTO ea_t VALUES (1, 10), (2, 20), (3, 30)")
+        .expect("seed");
+    let (mut handler, mut client) = test_handler(Arc::clone(&db));
+
+    // Helper: Describe(Statement) + Execute via extended_run, verifying RowDescription + EXPLAIN tag.
+    let join_rows = |out: &[u8]| -> String {
+        data_rows(out)
+            .into_iter()
+            .filter_map(|r| r.into_iter().next().flatten())
+            .map(|b| String::from_utf8_lossy(&b).into_owned())
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    // 1. Extended Describe(Statement) + Execute: EXPLAIN ANALYZE SELECT 1 AS v
+    handler
+        .handle_parse_extended("ea1".into(), "EXPLAIN ANALYZE SELECT 1 AS v".into(), vec![])
+        .await
+        .expect("parse");
+    handler
+        .handle_describe_extended(super::messages::DescribeTarget::Statement, "ea1".into())
+        .await
+        .expect("describe");
+    let desc_bytes = drain(&mut client).await;
+    assert_eq!(row_description(&desc_bytes), vec![("QUERY PLAN".to_string(), 25)]);
+    assert!(!parse_messages(&desc_bytes).iter().any(|(ty, _)| *ty == b'n'));
+
+    let out_ea1 = extended_run(&mut handler, &mut client, "EXPLAIN ANALYZE SELECT 1 AS v", &[]).await;
+    assert!(sqlstates(&out_ea1).is_empty(), "sqlstates={:?}", sqlstates(&out_ea1));
+    assert_eq!(command_tags(&out_ea1), vec!["EXPLAIN"]);
+    let body_ea1 = join_rows(&out_ea1);
+    assert!(body_ea1.contains("Execution Time"), "{body_ea1}");
+    assert!(body_ea1.contains("Actual Rows    : 1"), "{body_ea1}");
+
+    // 2. Extended parameterized EXPLAIN ANALYZE + wire result cache bypass verification
+    let param_sql = "EXPLAIN ANALYZE SELECT id FROM ea_t WHERE id > $1";
+    let out_p1 = extended_run(&mut handler, &mut client, param_sql, &["1"]).await;
+    assert_eq!(command_tags(&out_p1), vec!["EXPLAIN"]);
+    let body_p1 = join_rows(&out_p1);
+    assert!(body_p1.contains("Actual Rows    : 2"), "{body_p1}");
+
+    let out_p2 = extended_run(&mut handler, &mut client, param_sql, &["999"]).await;
+    assert_eq!(command_tags(&out_p2), vec!["EXPLAIN"]);
+    let body_p2 = join_rows(&out_p2);
+    assert!(
+        body_p2.contains("Actual Rows    : 0"),
+        "expected cache bypass with Actual Rows 0, got: {body_p2}"
+    );
+
+    // 3. Variants: (ANALYZE), (ANALYZE, FORMAT JSON), (ANALYZE FALSE), SELECT 1 AS analyze
+    for sql in [
+        "EXPLAIN (ANALYZE) SELECT 1 AS v",
+        "EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1 AS v",
+        "EXPLAIN (ANALYZE FALSE) SELECT 1 AS v",
+        "EXPLAIN SELECT 1 AS analyze",
+    ] {
+        handler
+            .handle_parse_extended("v".into(), sql.into(), vec![])
+            .await
+            .expect("parse variant");
+        handler
+            .handle_describe_extended(super::messages::DescribeTarget::Statement, "v".into())
+            .await
+            .expect("describe variant");
+        let desc = drain(&mut client).await;
+        assert_eq!(row_description(&desc), vec![("QUERY PLAN".to_string(), 25)], "{sql}");
+
+        let out = extended_run(&mut handler, &mut client, sql, &[]).await;
+        assert!(sqlstates(&out).is_empty(), "{sql}: {:?}", sqlstates(&out));
+        assert_eq!(command_tags(&out), vec!["EXPLAIN"], "{sql}");
+        assert!(!data_rows(&out).is_empty(), "{sql} returned 0 DataRows");
+    }
+
+    // 4. Simple Query parity (including DML EXPLAIN ANALYZE INSERT without mutation)
+    for sql in [
+        "EXPLAIN ANALYZE SELECT 1 AS v",
+        "EXPLAIN (ANALYZE, FORMAT JSON) SELECT 1 AS v",
+        "EXPLAIN ANALYZE INSERT INTO ea_t VALUES (99, 99)",
+    ] {
+        handler.handle_single_query(sql).await.expect("simple explain");
+        let out = drain(&mut client).await;
+        assert!(sqlstates(&out).is_empty(), "{sql}: {:?}", sqlstates(&out));
+        assert_eq!(row_description(&out), vec![("QUERY PLAN".to_string(), 25)], "{sql}");
+        assert_eq!(command_tags(&out), vec!["EXPLAIN"], "{sql}");
+        assert!(!data_rows(&out).is_empty(), "{sql} returned 0 DataRows");
+    }
+
+    // 5. Extended EXPLAIN ANALYZE INSERT with bound params
+    let out_dml = extended_run(
+        &mut handler,
+        &mut client,
+        "EXPLAIN ANALYZE INSERT INTO ea_t VALUES ($1, $2)",
+        &["99", "99"],
+    )
+    .await;
+    assert_eq!(command_tags(&out_dml), vec!["EXPLAIN"]);
+    let body_dml = join_rows(&out_dml);
+    assert!(
+        body_dml.contains("Execution Error:") && body_dml.contains("Operator not yet implemented"),
+        "{body_dml}"
+    );
+    assert_eq!(db.query("SELECT id FROM ea_t", &[]).unwrap().len(), 3);
+}
+
+async fn simple_run(
+    handler: &mut PgConnectionHandler<DuplexStream>,
+    client: &mut DuplexStream,
+    sql: &str,
+) -> Vec<u8> {
+    let mut out = Vec::new();
+    let mut buf = vec![0u8; 65536];
+    let mut query_fut = Box::pin(handler.handle_single_query(sql));
+    let mut client_open = true;
+    loop {
+        if client_open {
+            tokio::select! {
+                res = &mut query_fut => {
+                    res.expect("simple query");
+                    break;
+                }
+                read_res = client.read(&mut buf) => {
+                    match read_res {
+                        Ok(0) | Err(_) => client_open = false,
+                        Ok(n) => out.extend_from_slice(&buf[..n]),
+                    }
+                }
+            }
+        } else {
+            query_fut.await.expect("simple query");
+            break;
+        }
+    }
+    out.extend_from_slice(&drain(client).await);
+    out
+}
+
+#[test]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+fn explain_analyze_and_json_yaml_3000_except_on_2mib_stack() {
+    let handle = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("tokio current_thread runtime");
+            rt.block_on(async {
+                let db = Arc::new(EmbeddedDatabase::new_in_memory().expect("db"));
+                let (mut handler, mut client) = test_handler(db);
+                let sql_3000_except = (0..3000_i32)
+                    .map(|i| format!("SELECT {i} AS v"))
+                    .collect::<Vec<_>>()
+                    .join(" EXCEPT ");
+
+                // Extended EXPLAIN ANALYZE 3000-way EXCEPT
+                let ea_sql = format!("EXPLAIN ANALYZE {sql_3000_except}");
+                let out_ext = extended_run(&mut handler, &mut client, &ea_sql, &[]).await;
+                assert!(sqlstates(&out_ext).is_empty(), "{:?}", sqlstates(&out_ext));
+                assert_eq!(command_tags(&out_ext), vec!["EXPLAIN"]);
+                let rows_ext = data_rows(&out_ext);
+                assert!(!rows_ext.is_empty());
+                let body_ext = rows_ext
+                    .into_iter()
+                    .filter_map(|r| r.into_iter().next().flatten())
+                    .map(|b| String::from_utf8_lossy(&b).into_owned())
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(body_ext.contains("Actual Rows    : 1"), "{body_ext}");
+
+                // Simple EXPLAIN ANALYZE 3000-way EXCEPT (drain concurrently to avoid >8 MiB duplex backpressure)
+                let out_simple = simple_run(&mut handler, &mut client, &ea_sql).await;
+                assert!(sqlstates(&out_simple).is_empty(), "{:?}", sqlstates(&out_simple));
+                assert_eq!(command_tags(&out_simple), vec!["EXPLAIN"]);
+                assert!(!data_rows(&out_simple).is_empty());
+
+                // Extended EXPLAIN (FORMAT JSON) & (FORMAT YAML) 3000-way EXCEPT on 2 MiB stack
+                let out_json = extended_run(
+                    &mut handler,
+                    &mut client,
+                    &format!("EXPLAIN (FORMAT JSON) {sql_3000_except}"),
+                    &[],
+                )
+                .await;
+                assert!(sqlstates(&out_json).is_empty(), "{:?}", sqlstates(&out_json));
+                assert_eq!(command_tags(&out_json), vec!["EXPLAIN"]);
+                assert!(!data_rows(&out_json).is_empty());
+
+                let out_yaml = extended_run(
+                    &mut handler,
+                    &mut client,
+                    &format!("EXPLAIN (FORMAT YAML) {sql_3000_except}"),
+                    &[],
+                )
+                .await;
+                assert!(sqlstates(&out_yaml).is_empty(), "{:?}", sqlstates(&out_yaml));
+                assert_eq!(command_tags(&out_yaml), vec!["EXPLAIN"]);
+                assert!(!data_rows(&out_yaml).is_empty());
+            });
+        })
+        .expect("spawn 2 MiB thread");
+    handle.join().expect("2 MiB thread finished without overflow");
+}

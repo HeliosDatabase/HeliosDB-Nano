@@ -118,6 +118,340 @@ impl Drop for PlanNode {
     }
 }
 
+impl ExplainOutput {
+    /// Iterative pretty JSON serialization (safe on 2 MiB stacks for deep plan trees).
+    pub(crate) fn to_json_pretty_iterative(
+        &self,
+        extra_tail: Option<&serde_json::Map<String, serde_json::Value>>,
+    ) -> String {
+        #[derive(Serialize)]
+        struct ExplainOutputTail<'a> {
+            total_cost: f64,
+            total_rows: usize,
+            planning_time_ms: f64,
+            config: &'a ConfigSnapshot,
+            features: &'a [ActiveFeature],
+            decisions: &'a [OptimizerDecision],
+            why_not: &'a Option<WhyNotAnalysis>,
+            ai_explanation: &'a Option<AIExplanation>,
+            warnings: &'a [String],
+            suggestions: &'a [String],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            actual_rows: Option<usize>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            actual_time_ms: Option<f64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            execution_error: &'a Option<String>,
+        }
+
+        let tail = ExplainOutputTail {
+            total_cost: self.total_cost,
+            total_rows: self.total_rows,
+            planning_time_ms: self.planning_time_ms,
+            config: &self.config,
+            features: &self.features,
+            decisions: &self.decisions,
+            why_not: &self.why_not,
+            ai_explanation: &self.ai_explanation,
+            warnings: &self.warnings,
+            suggestions: &self.suggestions,
+            actual_rows: self.actual_rows,
+            actual_time_ms: self.actual_time_ms,
+            execution_error: &self.execution_error,
+        };
+
+        let tail_str = match extra_tail {
+            Some(extra) if !extra.is_empty() => match serde_json::to_value(&tail) {
+                Ok(serde_json::Value::Object(mut map)) => {
+                    for (k, v) in extra {
+                        map.insert(k.clone(), v.clone());
+                    }
+                    serde_json::to_string_pretty(&map).unwrap_or_else(|_| "{}".to_string())
+                }
+                _ => serde_json::to_string_pretty(&tail).unwrap_or_else(|_| "{}".to_string()),
+            },
+            _ => serde_json::to_string_pretty(&tail).unwrap_or_else(|_| "{}".to_string()),
+        };
+
+        let Some(rest) = tail_str.strip_prefix("{\n") else {
+            return "{}".to_string();
+        };
+
+        let mut out = String::with_capacity(tail_str.len() + 256);
+        out.push_str("{\n  \"plan\": ");
+        write_plan_node_json_pretty(&mut out, &self.plan, 2);
+        out.push_str(",\n");
+        out.push_str(rest);
+        out
+    }
+
+    /// Iterative YAML serialization (safe on 2 MiB stacks for deep plan trees).
+    pub(crate) fn to_yaml_iterative(&self) -> String {
+        #[derive(Serialize)]
+        struct ExplainOutputTail<'a> {
+            total_cost: f64,
+            total_rows: usize,
+            planning_time_ms: f64,
+            config: &'a ConfigSnapshot,
+            features: &'a [ActiveFeature],
+            decisions: &'a [OptimizerDecision],
+            why_not: &'a Option<WhyNotAnalysis>,
+            ai_explanation: &'a Option<AIExplanation>,
+            warnings: &'a [String],
+            suggestions: &'a [String],
+            #[serde(skip_serializing_if = "Option::is_none")]
+            actual_rows: Option<usize>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            actual_time_ms: Option<f64>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            execution_error: &'a Option<String>,
+        }
+
+        let tail = ExplainOutputTail {
+            total_cost: self.total_cost,
+            total_rows: self.total_rows,
+            planning_time_ms: self.planning_time_ms,
+            config: &self.config,
+            features: &self.features,
+            decisions: &self.decisions,
+            why_not: &self.why_not,
+            ai_explanation: &self.ai_explanation,
+            warnings: &self.warnings,
+            suggestions: &self.suggestions,
+            actual_rows: self.actual_rows,
+            actual_time_ms: self.actual_time_ms,
+            execution_error: &self.execution_error,
+        };
+
+        let tail_yaml = serde_yaml::to_string(&tail).unwrap_or_default();
+        let tail_body = tail_yaml.strip_prefix("---\n").unwrap_or(&tail_yaml);
+        let mut out = String::with_capacity(tail_body.len() + 256);
+        out.push_str("plan:\n");
+        write_plan_node_yaml(&mut out, &self.plan, 2);
+        out.push_str(tail_body);
+        out
+    }
+}
+
+fn push_spaces(out: &mut String, count: usize) {
+    for _ in 0..count {
+        out.push(' ');
+    }
+}
+
+fn write_plan_node_json_pretty(out: &mut String, root: &PlanNode, base_indent: usize) {
+    use std::fmt::Write as _;
+
+    enum Frame<'a> {
+        Enter {
+            node: &'a PlanNode,
+            indent: usize,
+            leading_spaces: bool,
+            trailing_comma: bool,
+        },
+        CloseChildren {
+            indent: usize,
+            trailing_comma: bool,
+            trailing_newline: bool,
+        },
+    }
+
+    let mut stack = vec![Frame::Enter {
+        node: root,
+        indent: base_indent,
+        leading_spaces: false,
+        trailing_comma: false,
+    }];
+
+    while let Some(frame) = stack.pop() {
+        match frame {
+            Frame::Enter {
+                node,
+                indent,
+                leading_spaces,
+                trailing_comma,
+            } => {
+                if leading_spaces {
+                    push_spaces(out, indent);
+                }
+                out.push_str("{\n");
+
+                let ind2 = indent + 2;
+                let ind4 = indent + 4;
+
+                push_spaces(out, ind2);
+                out.push_str("\"node_type\": ");
+                out.push_str(&serde_json::to_string(&node.node_type).unwrap_or_else(|_| "\"\"".to_string()));
+                out.push_str(",\n");
+
+                push_spaces(out, ind2);
+                out.push_str("\"operation\": ");
+                out.push_str(&serde_json::to_string(&node.operation).unwrap_or_else(|_| "\"\"".to_string()));
+                out.push_str(",\n");
+
+                push_spaces(out, ind2);
+                out.push_str("\"cost\": ");
+                out.push_str(&serde_json::to_string(&node.cost).unwrap_or_else(|_| "null".to_string()));
+                out.push_str(",\n");
+
+                push_spaces(out, ind2);
+                let _ = writeln!(out, "\"rows\": {},", node.rows);
+
+                push_spaces(out, ind2);
+                if node.details.is_empty() {
+                    out.push_str("\"details\": {},\n");
+                } else {
+                    out.push_str("\"details\": {\n");
+                    let mut entries: Vec<(&String, &String)> = node.details.iter().collect();
+                    entries.sort_by(|a, b| a.0.cmp(b.0));
+                    for (idx, (k, v)) in entries.iter().enumerate() {
+                        push_spaces(out, ind4);
+                        out.push_str(&serde_json::to_string(k).unwrap_or_else(|_| "\"\"".to_string()));
+                        out.push_str(": ");
+                        out.push_str(&serde_json::to_string(v).unwrap_or_else(|_| "\"\"".to_string()));
+                        if idx + 1 < entries.len() {
+                            out.push(',');
+                        }
+                        out.push('\n');
+                    }
+                    push_spaces(out, ind2);
+                    out.push_str("},\n");
+                }
+
+                push_spaces(out, ind2);
+                if node.children.is_empty() {
+                    out.push_str("\"children\": []\n");
+                    push_spaces(out, indent);
+                    out.push('}');
+                    if trailing_comma {
+                        out.push(',');
+                    }
+                    if leading_spaces {
+                        out.push('\n');
+                    }
+                } else {
+                    out.push_str("\"children\": [\n");
+                    stack.push(Frame::CloseChildren {
+                        indent,
+                        trailing_comma,
+                        trailing_newline: leading_spaces,
+                    });
+                    for (idx, child) in node.children.iter().enumerate().rev() {
+                        let child_comma = idx + 1 < node.children.len();
+                        stack.push(Frame::Enter {
+                            node: child,
+                            indent: ind4,
+                            leading_spaces: true,
+                            trailing_comma: child_comma,
+                        });
+                    }
+                }
+            }
+            Frame::CloseChildren {
+                indent,
+                trailing_comma,
+                trailing_newline,
+            } => {
+                push_spaces(out, indent + 2);
+                out.push_str("]\n");
+                push_spaces(out, indent);
+                out.push('}');
+                if trailing_comma {
+                    out.push(',');
+                }
+                if trailing_newline {
+                    out.push('\n');
+                }
+            }
+        }
+    }
+}
+
+fn yaml_scalar_str(s: &str) -> String {
+    if !s.contains('\n') && !s.contains('\r') {
+        if let Ok(rendered) = serde_yaml::to_string(s) {
+            let trimmed = rendered.strip_prefix("---\n").unwrap_or(&rendered);
+            let trimmed = trimmed.strip_suffix("\n...\n").unwrap_or(trimmed).trim_end_matches('\n');
+            if !trimmed.contains('\n') {
+                return trimmed.to_string();
+            }
+        }
+    }
+    serde_json::to_string(s).unwrap_or_else(|_| "\"\"".to_string())
+}
+
+fn yaml_f64(val: f64) -> String {
+    if val.is_nan() {
+        return ".nan".to_string();
+    }
+    if val.is_infinite() {
+        return if val.is_sign_positive() {
+            ".inf".to_string()
+        } else {
+            "-.inf".to_string()
+        };
+    }
+    serde_yaml::to_string(&val)
+        .map(|s| s.strip_prefix("---\n").unwrap_or(&s).trim_end_matches('\n').to_string())
+        .unwrap_or_else(|_| "0.0".to_string())
+}
+
+fn write_plan_node_yaml(out: &mut String, root: &PlanNode, base_indent: usize) {
+    use std::fmt::Write as _;
+
+    let mut stack = vec![(root, base_indent, false)];
+    while let Some((node, field_indent, is_seq_item)) = stack.pop() {
+        if is_seq_item {
+            push_spaces(out, field_indent.saturating_sub(2));
+            out.push_str("- node_type: ");
+        } else {
+            push_spaces(out, field_indent);
+            out.push_str("node_type: ");
+        }
+        out.push_str(&yaml_scalar_str(&node.node_type));
+        out.push('\n');
+
+        push_spaces(out, field_indent);
+        out.push_str("operation: ");
+        out.push_str(&yaml_scalar_str(&node.operation));
+        out.push('\n');
+
+        push_spaces(out, field_indent);
+        out.push_str("cost: ");
+        out.push_str(&yaml_f64(node.cost));
+        out.push('\n');
+
+        push_spaces(out, field_indent);
+        let _ = writeln!(out, "rows: {}", node.rows);
+
+        push_spaces(out, field_indent);
+        if node.details.is_empty() {
+            out.push_str("details: {}\n");
+        } else {
+            out.push_str("details:\n");
+            let mut entries: Vec<(&String, &String)> = node.details.iter().collect();
+            entries.sort_by(|a, b| a.0.cmp(b.0));
+            for (k, v) in entries {
+                push_spaces(out, field_indent + 2);
+                out.push_str(&yaml_scalar_str(k));
+                out.push_str(": ");
+                out.push_str(&yaml_scalar_str(v));
+                out.push('\n');
+            }
+        }
+
+        push_spaces(out, field_indent);
+        if node.children.is_empty() {
+            out.push_str("children: []\n");
+        } else {
+            out.push_str("children:\n");
+            for child in node.children.iter().rev() {
+                stack.push((child, field_indent + 2, true));
+            }
+        }
+    }
+}
+
 /// Configuration snapshot
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ConfigSnapshot {
@@ -1300,11 +1634,11 @@ impl ExplainPlanner {
     }
 
     fn format_json(&self, output: &ExplainOutput) -> String {
-        serde_json::to_string_pretty(output).unwrap_or_else(|_| "{}".to_string())
+        output.to_json_pretty_iterative(None)
     }
 
     fn format_yaml(&self, output: &ExplainOutput) -> String {
-        serde_yaml::to_string(output).unwrap_or_else(|_| "---\n".to_string())
+        output.to_yaml_iterative()
     }
 
     fn format_tree(&self, output: &ExplainOutput) -> String {
@@ -1682,5 +2016,58 @@ mod tests {
 
         assert!(json.contains("\"plan\""));
         assert!(json.contains("\"total_cost\""));
+    }
+
+    #[test]
+    fn test_iterative_json_and_yaml_deep_plan_on_2mib_stack() {
+        let mut node = PlanNode {
+            node_type: "SeqScan".to_string(),
+            operation: "Seq Scan on leaf".to_string(),
+            cost: 1.0,
+            rows: 1,
+            details: HashMap::from([("key".to_string(), "val: 1\nline2".to_string())]),
+            children: Vec::new(),
+        };
+        for depth in 0..3000 {
+            node = PlanNode {
+                node_type: "Except".to_string(),
+                operation: format!("Except #{depth}"),
+                cost: depth as f64,
+                rows: 1,
+                details: HashMap::new(),
+                children: vec![node],
+            };
+        }
+        let output = ExplainOutput {
+            plan: node,
+            total_cost: 3000.0,
+            total_rows: 1,
+            planning_time_ms: 1.25,
+            config: ConfigSnapshot::default(),
+            features: Vec::new(),
+            decisions: Vec::new(),
+            why_not: None,
+            ai_explanation: None,
+            warnings: Vec::new(),
+            suggestions: Vec::new(),
+            actual_rows: Some(1),
+            actual_time_ms: Some(0.5),
+            execution_error: None,
+        };
+
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(move || {
+                let json = output.to_json_pretty_iterative(None);
+                assert!(json.contains("\"actual_rows\": 1"));
+                assert!(json.contains("\"SeqScan\""));
+
+                let yaml = output.to_yaml_iterative();
+                assert!(yaml.contains("actual_rows: 1"));
+                assert!(yaml.contains("SeqScan"));
+                drop(output);
+            })
+            .expect("spawn 2 MiB thread");
+        handle.join().expect("2 MiB thread finished without overflow");
     }
 }

@@ -933,3 +933,122 @@ async fn leading_comment_prepared_select_returns_rows() {
     assert_eq!(client.execute_ok(stmt, &[BinParam::Long(7)]).await, 1);
     assert_eq!(db.query("SELECT id FROM lcp", &[]).unwrap().len(), 3);
 }
+
+#[tokio::test]
+async fn mysql_com_query_and_prepared_explain_return_query_plan_result_sets() {
+    let db = test_db();
+    let mut client = MySqlTestClient::connect(Arc::clone(&db)).await;
+    client
+        .query_ok("CREATE TABLE exp_t (id INT PRIMARY KEY, v INT)")
+        .await;
+    client.query_ok("INSERT INTO exp_t VALUES (1, 10), (2, 20)").await;
+
+    let sql_3000_except = (0..3000_i32)
+        .map(|i| format!("SELECT {i} AS v"))
+        .collect::<Vec<_>>()
+        .join(" EXCEPT ");
+
+    // 1. COM_QUERY forms of EXPLAIN must all return a "QUERY PLAN" result set.
+    let com_query_cases = vec![
+        ("EXPLAIN SELECT 1", None),
+        ("/* c */ explain select 1", None),
+        ("EXPLAIN(FORMAT JSON) SELECT 1", Some("\"plan\"")),
+        ("EXPLAIN (FORMAT YAML) SELECT 1", Some("plan:")),
+        ("EXPLAIN ANALYZE SELECT 1", Some("Actual Rows")),
+        ("EXPLAIN INSERT INTO exp_t VALUES (9, 90)", None),
+        ("EXPLAIN ANALYZE UPDATE exp_t SET v = 2 WHERE id = 1", None),
+        (Box::leak(format!("EXPLAIN {sql_3000_except}").into_boxed_str()), None),
+    ];
+    for (sql, expected_substr) in com_query_cases {
+        let (cols, rows) = client.query_text(sql).await;
+        assert_eq!(cols, vec!["QUERY PLAN"], "COM_QUERY `{sql}`");
+        assert!(!rows.is_empty(), "COM_QUERY `{sql}` must return plan rows");
+        if let Some(needle) = expected_substr {
+            let joined = rows
+                .iter()
+                .filter_map(|r| r[0].as_deref())
+                .collect::<Vec<_>>()
+                .join("\n");
+            assert!(joined.contains(needle), "COM_QUERY `{sql}` missing `{needle}`: {joined}");
+        }
+    }
+
+    // 2. SET sql_select_limit = 2 must NOT truncate EXPLAIN output.
+    client.query_ok("SET sql_select_limit = 2").await;
+    let (cols, rows) = client.query_text("EXPLAIN SELECT 1").await;
+    assert_eq!(cols, vec!["QUERY PLAN"]);
+    assert!(
+        rows.len() > 2,
+        "sql_select_limit must not truncate COM_QUERY EXPLAIN (got {} rows)",
+        rows.len()
+    );
+
+    // 3. COM_STMT_PREPARE + COM_STMT_EXECUTE (parameterless & parameterized).
+    let extract_text = |rows: Vec<Vec<WireValue>>| -> String {
+        rows.into_iter()
+            .map(|r| match &r[0] {
+                WireValue::Text(s) => s.clone(),
+                other => panic!("expected WireValue::Text, got {other:?}"),
+            })
+            .collect::<Vec<_>>()
+            .join("\n")
+    };
+
+    let (stmt_p0, n0) = client.prepare("EXPLAIN SELECT 1").await;
+    assert_eq!(n0, 0);
+    let (cols, rows) = client.execute_query(stmt_p0, &[]).await;
+    assert_eq!(cols, vec!["QUERY PLAN"]);
+    assert!(
+        rows.len() > 2,
+        "sql_select_limit must not truncate prepared EXPLAIN (got {} rows)",
+        rows.len()
+    );
+
+    let (stmt_pi32, n1) = client.prepare("EXPLAIN SELECT ?").await;
+    assert_eq!(n1, 1);
+    let (cols, rows) = client.execute_query(stmt_pi32, &[BinParam::Long(42)]).await;
+    assert_eq!(cols, vec!["QUERY PLAN"]);
+    assert!(!rows.is_empty());
+
+    let (stmt_pi64, n2) = client.prepare("EXPLAIN SELECT ?").await;
+    assert_eq!(n2, 1);
+    let (cols, rows) = client.execute_query(stmt_pi64, &[BinParam::LongLong(42)]).await;
+    assert_eq!(cols, vec!["QUERY PLAN"]);
+    assert!(!rows.is_empty());
+
+    let (stmt_ea, nea) = client.prepare("EXPLAIN ANALYZE SELECT id FROM exp_t WHERE id > ?").await;
+    assert_eq!(nea, 1);
+    let (cols, rows) = client.execute_query(stmt_ea, &[BinParam::Long(1)]).await;
+    assert_eq!(cols, vec!["QUERY PLAN"]);
+    let body = extract_text(rows);
+    assert!(body.contains("Actual Rows"), "expected Actual Rows in `{body}`");
+
+    let (stmt_ins, nins) = client.prepare("EXPLAIN INSERT INTO exp_t VALUES (?, ?)").await;
+    assert_eq!(nins, 2);
+    let (cols, rows) = client
+        .execute_query(stmt_ins, &[BinParam::Long(99), BinParam::Long(990)])
+        .await;
+    assert_eq!(cols, vec!["QUERY PLAN"]);
+    assert!(!rows.is_empty());
+    // Ensure EXPLAIN INSERT did not mutate exp_t
+    assert_eq!(db.query("SELECT id FROM exp_t", &[]).unwrap().len(), 2);
+
+    // 4. Prepared EXPLAIN over 3000-way EXCEPT (parameterless & parameterized).
+    let (stmt_deep0, nd0) = client.prepare(&format!("EXPLAIN {sql_3000_except}")).await;
+    assert_eq!(nd0, 0);
+    let (cols, rows) = client.execute_query(stmt_deep0, &[]).await;
+    assert_eq!(cols, vec!["QUERY PLAN"]);
+    assert!(!rows.is_empty());
+
+    let mut parts = Vec::with_capacity(3000);
+    parts.push("SELECT ? AS v".to_string());
+    for i in 1..3000_i32 {
+        parts.push(format!("SELECT {i} AS v"));
+    }
+    let deep_param_sql = format!("EXPLAIN {}", parts.join(" EXCEPT "));
+    let (stmt_deep_p, ndp) = client.prepare(&deep_param_sql).await;
+    assert_eq!(ndp, 1);
+    let (cols, rows) = client.execute_query(stmt_deep_p, &[BinParam::LongLong(0)]).await;
+    assert_eq!(cols, vec!["QUERY PLAN"]);
+    assert!(!rows.is_empty());
+}

@@ -52656,6 +52656,46 @@ mod tests {
         assert_eq!(rows[1].get(0).unwrap(), &Value::Int4(99));
     }
 
+    #[test]
+    fn test_set_op_canonical_numeric_and_param_widths() {
+        let db = EmbeddedDatabase::new_in_memory().unwrap();
+
+        // Parameter widths (Int8 / Int2) match Int4 literals in EXCEPT.
+        assert!(db
+            .query_params("SELECT $1 EXCEPT SELECT 1", &[Value::Int8(1)])
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            db.query_params("SELECT $1 EXCEPT SELECT 1", &[Value::Int8(0)])
+                .unwrap()
+                .len(),
+            1
+        );
+        assert!(db
+            .query_params("SELECT $1 EXCEPT SELECT 1", &[Value::Int2(1)])
+            .unwrap()
+            .is_empty());
+
+        // Cross-type numeric deduplication / set equivalence.
+        assert_eq!(db.query("SELECT 1 UNION SELECT 1.0", &[]).unwrap().len(), 1);
+        assert!(db
+            .query("SELECT 1 EXCEPT SELECT 1.0::numeric", &[])
+            .unwrap()
+            .is_empty());
+        assert_eq!(
+            db.query("SELECT (-0.0)::float8 UNION SELECT (0.0)::float8", &[])
+                .unwrap()
+                .len(),
+            1
+        );
+        assert_eq!(
+            db.query("SELECT 'NaN'::float8 INTERSECT SELECT 'NaN'::numeric", &[])
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
     // ========================================================================
     // Subqueries and EXISTS operator tests
     // ========================================================================

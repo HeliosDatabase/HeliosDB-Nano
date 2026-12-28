@@ -152,6 +152,38 @@ impl Raw {
         self.send(b'S', &[]).await;
         self.until_ready().await
     }
+
+    async fn extended_with_oids(&mut self, sql: &str, param_oids: &[i32], params: &[&str]) -> Vec<Frame> {
+        let mut parse = BytesMut::new();
+        cstr(&mut parse, "");
+        cstr(&mut parse, sql);
+        parse.put_i16(param_oids.len() as i16);
+        for &oid in param_oids {
+            parse.put_i32(oid);
+        }
+        self.send(b'P', &parse).await;
+        let mut bind = BytesMut::new();
+        cstr(&mut bind, "");
+        cstr(&mut bind, "");
+        bind.put_i16(0);
+        bind.put_i16(params.len() as i16);
+        for p in params {
+            bind.put_i32(p.len() as i32);
+            bind.extend_from_slice(p.as_bytes());
+        }
+        bind.put_i16(0);
+        self.send(b'B', &bind).await;
+        let mut describe = BytesMut::new();
+        describe.put_u8(b'P');
+        cstr(&mut describe, "");
+        self.send(b'D', &describe).await;
+        let mut execute = BytesMut::new();
+        cstr(&mut execute, "");
+        execute.put_i32(0);
+        self.send(b'E', &execute).await;
+        self.send(b'S', &[]).await;
+        self.until_ready().await
+    }
 }
 
 fn text(bytes: &[u8]) -> String {
@@ -632,4 +664,54 @@ async fn pg_wire_extended_deep_set_ops_and_54001_recovery() {
     let frames_ok = c.extended("SELECT 42 AS v", &[]).await;
     assert_eq!(code(&frames_ok), "-", "{:?}", error(&frames_ok));
     assert_eq!(first_column(&frames_ok), ["42"]);
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn pg_wire_extended_oid20_int8_set_ops_parity() {
+    const OID_INT8: i32 = 20;
+
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+    let (addr, _server) = serve(Arc::clone(&db)).await;
+    let mut c = Raw::connect(addr).await;
+
+    // 1. Simple EXCEPT with OID 20 (bigint) vs Int4 literal 1
+    let f1 = c
+        .extended_with_oids("SELECT $1 AS v EXCEPT SELECT 1 AS v", &[OID_INT8], &["1"])
+        .await;
+    assert_eq!(code(&f1), "-", "{:?}", error(&f1));
+    assert_eq!(data(&f1), [] as [Vec<Option<String>>; 0]);
+
+    let f0 = c
+        .extended_with_oids("SELECT $1 AS v EXCEPT SELECT 1 AS v", &[OID_INT8], &["0"])
+        .await;
+    assert_eq!(code(&f0), "-", "{:?}", error(&f0));
+    assert_eq!(first_column(&f0), ["0"]);
+
+    // 2. UNION and INTERSECT with OID 20
+    let fu = c
+        .extended_with_oids("SELECT $1 AS v UNION SELECT 1 AS v", &[OID_INT8], &["1"])
+        .await;
+    assert_eq!(code(&fu), "-", "{:?}", error(&fu));
+    assert_eq!(first_column(&fu), ["1"]);
+
+    let fi = c
+        .extended_with_oids("SELECT $1 AS v INTERSECT SELECT 1 AS v", &[OID_INT8], &["1"])
+        .await;
+    assert_eq!(code(&fi), "-", "{:?}", error(&fi));
+    assert_eq!(first_column(&fi), ["1"]);
+
+    // 3. 3000-way EXCEPT with untyped $1 bound as OID 20
+    let mut parts = Vec::with_capacity(3000);
+    parts.push("SELECT $1 AS v".to_string());
+    for i in 1..3000_i32 {
+        parts.push(format!("SELECT {i} AS v"));
+    }
+    let sql_3000_oid20 = parts.join(" EXCEPT ");
+    let f3000_1 = c.extended_with_oids(&sql_3000_oid20, &[OID_INT8], &["1"]).await;
+    assert_eq!(code(&f3000_1), "-", "{:?}", error(&f3000_1));
+    assert_eq!(data(&f3000_1), [] as [Vec<Option<String>>; 0]);
+
+    let f3000_0 = c.extended_with_oids(&sql_3000_oid20, &[OID_INT8], &["0"]).await;
+    assert_eq!(code(&f3000_0), "-", "{:?}", error(&f3000_0));
+    assert_eq!(first_column(&f3000_0), ["0"]);
 }

@@ -390,3 +390,156 @@ async fn mysql_prepared_deep_set_ops_and_54001_recovery() {
 
     assert_eq!(c.scalar("SELECT 1").await, "1");
 }
+
+async fn prepare_and_execute_typed(
+    c: &mut Conn,
+    sql: &str,
+    type_code: u8,
+    value_bytes: &[u8],
+) -> PreparedOutcome {
+    let mut prepare = vec![COM_STMT_PREPARE];
+    prepare.extend_from_slice(sql.as_bytes());
+    c.write_packet(0, &prepare).await;
+    let prepared = c.read_packet().await;
+    if prepared[0] == 0xFF {
+        let Answer::Err { code, state, .. } = decode_err(&prepared) else {
+            unreachable!()
+        };
+        return PreparedOutcome::Err { code, state };
+    }
+    assert_eq!(prepared[0], 0x00, "COM_STMT_PREPARE of `{sql}`: {prepared:?}");
+    let statement_id = [prepared[1], prepared[2], prepared[3], prepared[4]];
+    let num_columns = u16::from_le_bytes([prepared[5], prepared[6]]);
+    let num_params = u16::from_le_bytes([prepared[7], prepared[8]]);
+    assert_eq!(num_params, 1);
+    for _ in 0..num_params {
+        let _ = c.read_packet().await;
+    }
+    assert_eq!(c.read_packet().await[0], 0xFE);
+    if num_columns > 0 {
+        for _ in 0..num_columns {
+            let _ = c.read_packet().await;
+        }
+        assert_eq!(c.read_packet().await[0], 0xFE);
+    }
+
+    let mut execute = vec![COM_STMT_EXECUTE];
+    execute.extend_from_slice(&statement_id);
+    execute.push(0);
+    execute.extend_from_slice(&1u32.to_le_bytes());
+    execute.push(0); // null bitmap
+    execute.push(1); // new_params_bound
+    execute.push(type_code);
+    execute.push(0);
+    execute.extend_from_slice(value_bytes);
+    c.write_packet(0, &execute).await;
+
+    let first = c.read_packet().await;
+    if first[0] == 0xFF {
+        let Answer::Err { code, state, .. } = decode_err(&first) else {
+            unreachable!()
+        };
+        return PreparedOutcome::Err { code, state };
+    }
+    read_binary_int_rows(c, &first).await
+}
+
+#[tokio::test]
+async fn mysql_prepared_numeric_width_set_ops_parity() {
+    const MYSQL_TYPE_SHORT: u8 = 0x02;
+    const MYSQL_TYPE_DOUBLE: u8 = 0x05;
+
+    let db = test_db();
+    let mut c = trust_session(&db, CAPS).await;
+
+    // 1. MYSQL_TYPE_LONGLONG (0x08) EXCEPT / UNION / INTERSECT vs Int4 literal 1
+    let PreparedOutcome::Rows(exc1) = prepare_and_execute_typed(
+        &mut c,
+        "SELECT ? AS v EXCEPT SELECT 1 AS v",
+        MYSQL_TYPE_LONGLONG,
+        &1_i64.to_le_bytes(),
+    )
+    .await
+    else {
+        panic!("LONGLONG EXCEPT (1) must succeed");
+    };
+    assert_eq!(exc1, [] as [Vec<Option<i64>>; 0]);
+
+    let PreparedOutcome::Rows(exc0) = prepare_and_execute_typed(
+        &mut c,
+        "SELECT ? AS v EXCEPT SELECT 1 AS v",
+        MYSQL_TYPE_LONGLONG,
+        &0_i64.to_le_bytes(),
+    )
+    .await
+    else {
+        panic!("LONGLONG EXCEPT (0) must succeed");
+    };
+    assert_eq!(exc0, vec![vec![Some(0)]]);
+
+    let PreparedOutcome::Rows(uni1) = prepare_and_execute_typed(
+        &mut c,
+        "SELECT ? AS v UNION SELECT 1 AS v",
+        MYSQL_TYPE_LONGLONG,
+        &1_i64.to_le_bytes(),
+    )
+    .await
+    else {
+        panic!("LONGLONG UNION (1) must succeed");
+    };
+    assert_eq!(uni1, vec![vec![Some(1)]]);
+
+    let PreparedOutcome::Rows(int1) = prepare_and_execute_typed(
+        &mut c,
+        "SELECT ? AS v INTERSECT SELECT 1 AS v",
+        MYSQL_TYPE_LONGLONG,
+        &1_i64.to_le_bytes(),
+    )
+    .await
+    else {
+        panic!("LONGLONG INTERSECT (1) must succeed");
+    };
+    assert_eq!(int1, vec![vec![Some(1)]]);
+
+    // 2. 3000-way EXCEPT with MYSQL_TYPE_LONGLONG (0x08)
+    let mut parts = Vec::with_capacity(3000);
+    parts.push("SELECT ? AS v".to_string());
+    for i in 1..3000_i32 {
+        parts.push(format!("SELECT {i} AS v"));
+    }
+    let sql_3000_param = parts.join(" EXCEPT ");
+    let PreparedOutcome::Rows(deep1) =
+        prepare_and_execute_typed(&mut c, &sql_3000_param, MYSQL_TYPE_LONGLONG, &1_i64.to_le_bytes()).await
+    else {
+        panic!("3000-way LONGLONG EXCEPT (1) must succeed");
+    };
+    assert_eq!(deep1, [] as [Vec<Option<i64>>; 0]);
+
+    let PreparedOutcome::Rows(deep0) =
+        prepare_and_execute_typed(&mut c, &sql_3000_param, MYSQL_TYPE_LONGLONG, &0_i64.to_le_bytes()).await
+    else {
+        panic!("3000-way LONGLONG EXCEPT (0) must succeed");
+    };
+    assert_eq!(deep0, vec![vec![Some(0)]]);
+
+    // 3. MYSQL_TYPE_SHORT (0x02) & MYSQL_TYPE_DOUBLE (0x05)
+    let PreparedOutcome::Rows(short1) =
+        prepare_and_execute_typed(&mut c, "SELECT ? AS v EXCEPT SELECT 1 AS v", MYSQL_TYPE_SHORT, &1_i16.to_le_bytes())
+            .await
+    else {
+        panic!("SHORT EXCEPT (1) must succeed");
+    };
+    assert_eq!(short1, [] as [Vec<Option<i64>>; 0]);
+
+    let PreparedOutcome::Rows(dbl1) = prepare_and_execute_typed(
+        &mut c,
+        "SELECT ? AS v EXCEPT SELECT 1 AS v",
+        MYSQL_TYPE_DOUBLE,
+        &1.0_f64.to_le_bytes(),
+    )
+    .await
+    else {
+        panic!("DOUBLE EXCEPT (1.0) must succeed");
+    };
+    assert_eq!(dbl1, [] as [Vec<Option<i64>>; 0]);
+}
