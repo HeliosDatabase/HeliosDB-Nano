@@ -301,18 +301,17 @@ fn valid_body(route: &Route) -> &'static str {
         ("schema", "POST", "/validate") => r#"{"ddl":"CREATE TABLE a (x INT)"}"#,
         ("schema", "POST", "/generate") => r#"{"description":"a table of users"}"#,
         ("schema", "POST", "/templates/instantiate") => r#"{"template_id":"users","parameters":{}}"#,
-        ("chat", "POST", "/completions") => r#"{"messages":[{"role":"user","content":"hello"}]}"#,
+        ("chat", "POST", "/completions")
+        | ("agents", "POST", "/memory/:session_id/messages/batch") => {
+            r#"{"messages":[{"role":"user","content":"hello"}]}"#
+        }
         ("chat", "POST", "/embeddings") => r#"{"input":"hello"}"#,
         ("documents", "POST", "/") => r#"{"content":"hello","embed":false}"#,
         ("documents", "POST", "/batch") => r#"{"documents":[{"content":"hello","embed":false}]}"#,
         ("documents", "PUT", _) => r#"{"content":"hello"}"#,
-        ("documents", "POST", "/search") => r#"{"query":"hello"}"#,
+        ("documents", "POST", "/search") | ("agents", "POST", "/memory/:session_id/search") => r#"{"query":"hello"}"#,
         ("documents", "POST", "/:doc_id/chunk") => r#"{"config":{},"embed":false}"#,
         ("agents", "POST", "/memory/:session_id/add") => r#"{"role":"user","content":"hello"}"#,
-        ("agents", "POST", "/memory/:session_id/messages/batch") => {
-            r#"{"messages":[{"role":"user","content":"hello"}]}"#
-        }
-        ("agents", "POST", "/memory/:session_id/search") => r#"{"query":"hello"}"#,
         ("agents", "POST", "/memory/:session_id/context") => r#"{"max_tokens":100}"#,
         ("vectors", "POST", "/stores") => r#"{"name":"ft_store","dimensions":3}"#,
         ("vectors", "POST", "/stores/:store_name/vectors") => r#"{"vectors":[[1.0,2.0,3.0]]}"#,

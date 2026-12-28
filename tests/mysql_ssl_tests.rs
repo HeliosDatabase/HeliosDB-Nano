@@ -573,12 +573,12 @@ async fn mtls_login(addr: SocketAddr, client_cert: &std::path::Path, client_key:
     use std::fs::File;
 
     let cert_chain: Vec<_> = CertificateDer::pem_reader_iter(
-        File::open(client_cert).map_err(|e| heliosdb_nano::Error::io(format!("open client cert: {}", e)))?,
+        File::open(client_cert).map_err(|e| heliosdb_nano::Error::io(format!("open client cert: {e}")))?,
     )
     .collect::<std::result::Result<Vec<_>, _>>()
-    .map_err(|e| heliosdb_nano::Error::io(format!("parse client cert: {}", e)))?;
+    .map_err(|e| heliosdb_nano::Error::io(format!("parse client cert: {e}")))?;
     let key = PrivateKeyDer::from_pem_reader(
-        File::open(client_key).map_err(|e| heliosdb_nano::Error::io(format!("open client key: {}", e)))?,
+        File::open(client_key).map_err(|e| heliosdb_nano::Error::io(format!("open client key: {e}")))?,
     )
     .map_err(|e| heliosdb_nano::Error::io(format!("parse client key: {}", e)))?;
 

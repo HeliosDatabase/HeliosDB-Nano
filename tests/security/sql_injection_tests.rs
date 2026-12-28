@@ -230,25 +230,36 @@ fn test_sql_injection_hex_encoding() {
 
 #[test]
 fn test_sql_injection_null_byte() {
-    // Null byte injection
+    // Null byte injection against a populated table (including 'admin' to catch C-string truncation)
     let db = EmbeddedDatabase::new_in_memory()
         .expect("Failed to create in-memory database");
 
     db.execute("CREATE TABLE users (id INT, username TEXT)")
         .expect("Failed to create table");
+    db.execute("INSERT INTO users (id, username) VALUES (1, 'alice'), (2, 'admin')")
+        .expect("Failed to insert data");
 
-    // Attempt null byte injection
-    let malicious_input = "admin\0' OR '1'='1";
-    let result = db.query(
-        &format!("SELECT * FROM users WHERE username = '{}'", malicious_input),
-        &[],
-    );
-
-    // Should fail or return empty
-    match result {
-        Ok(results) => assert!(results.is_empty(), "Null byte injection succeeded"),
-        Err(e) => println!("Null byte injection rejected: {}", e),
+    // 1. Parameterized null-byte injection must not interpret OR '1'='1' or truncate at '\0'
+    for payload in ["admin\0' OR '1'='1", "admin\0"] {
+        let param_results = db
+            .query_params(
+                "SELECT * FROM users WHERE username = $1",
+                &[Value::String(payload.to_string())],
+            )
+            .expect("Parameterized query should execute cleanly");
+        assert!(
+            param_results.is_empty(),
+            "Parameterized null byte injection matched {} rows for payload {:?}",
+            param_results.len(),
+            payload
+        );
     }
+
+    // 2. Stacked query containing a null byte must be rejected without dropping the table
+    let stacked = db.query("SELECT * FROM users WHERE username = 'admin\0'; DROP TABLE users; --", &[]);
+    assert!(stacked.is_err(), "Stacked query with null byte must be rejected");
+    let intact = db.query("SELECT * FROM users", &[]).expect("users table should still exist");
+    assert_eq!(intact.len(), 2);
 }
 
 #[test]
@@ -278,8 +289,7 @@ fn test_sql_injection_unicode_bypass() {
 
         assert!(
             results.is_empty(),
-            "Unicode bypass injection succeeded with: {}",
-            malicious_input
+            "Unicode bypass injection succeeded with: {malicious_input}"
         );
     }
 }
@@ -333,8 +343,7 @@ fn test_sql_injection_case_manipulation() {
 
         assert!(
             results.is_empty(),
-            "Case manipulation injection succeeded: {}",
-            malicious_input
+            "Case manipulation injection succeeded: {malicious_input}"
         );
     }
 }

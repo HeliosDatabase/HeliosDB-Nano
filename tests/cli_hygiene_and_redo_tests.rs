@@ -33,8 +33,9 @@ fn pg_exec_tcp(port: u16, sql: &str) {
 
     // StartupMessage
     let params = b"user\0postgres\0database\0postgres\0\0";
-    let mut startup = ((params.len() + 8) as u32).to_be_bytes().to_vec();
-    startup.extend_from_slice(&196608u32.to_be_bytes());
+    let startup_len = u32::try_from(params.len() + 8).unwrap();
+    let mut startup = startup_len.to_be_bytes().to_vec();
+    startup.extend_from_slice(&196_608u32.to_be_bytes());
     startup.extend_from_slice(params);
     stream.write_all(&startup).unwrap();
 
@@ -54,7 +55,8 @@ fn pg_exec_tcp(port: u16, sql: &str) {
     // Simple Query ('Q')
     let mut q = Vec::with_capacity(6 + sql.len());
     q.push(b'Q');
-    q.extend_from_slice(&((5 + sql.len()) as u32).to_be_bytes());
+    let q_len = u32::try_from(5 + sql.len()).unwrap();
+    q.extend_from_slice(&q_len.to_be_bytes());
     q.extend_from_slice(sql.as_bytes());
     q.push(0);
     stream.write_all(&q).unwrap();
@@ -351,6 +353,25 @@ fn cli_dump_append_captures_only_modified_tables_across_invocations() {
     );
 }
 
+fn run_cli_checked(bin: &str, args: &[&str], label: &str) -> std::process::Output {
+    let out = Command::new(bin).args(args).output().unwrap();
+    assert!(
+        out.status.success(),
+        "{label} failed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+fn run_sql_csv(bin: &str, db_dir: &std::path::Path, sql: &str) -> String {
+    let out = run_cli_checked(
+        bin,
+        &["sql", "-d", db_dir.to_str().unwrap(), "-c", sql, "--format", "csv"],
+        "sql csv",
+    );
+    String::from_utf8_lossy(&out.stdout).into_owned()
+}
+
 #[test]
 fn cli_dump_append_rejects_existing_full_dump_and_preserves_dirty_state() {
     let bin = env!("CARGO_BIN_EXE_heliosdb-nano");
@@ -359,66 +380,30 @@ fn cli_dump_append_rejects_existing_full_dump_and_preserves_dirty_state() {
     let full_dump = dir.path().join("full.heliodump");
     let inc_dump = dir.path().join("inc.heliodump");
     let restored_dir = dir.path().join("restored");
+    let db_s = db_dir.to_str().unwrap();
+    let full_s = full_dump.to_str().unwrap();
+    let inc_s = inc_dump.to_str().unwrap();
+    let rest_s = restored_dir.to_str().unwrap();
 
-    let init_sql = Command::new(bin)
-        .args([
+    run_cli_checked(
+        bin,
+        &[
             "sql",
             "-d",
-            db_dir.to_str().unwrap(),
+            db_s,
             "-c",
             "CREATE TABLE t1 (id INT PRIMARY KEY, v TEXT); INSERT INTO t1 VALUES (1, 'keep'); CREATE TABLE t2 (id INT PRIMARY KEY, v TEXT); INSERT INTO t2 VALUES (1, 'v1'), (2, 'v2');",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        init_sql.status.success(),
-        "init sql failed: {}",
-        String::from_utf8_lossy(&init_sql.stderr)
+        ],
+        "init sql",
     );
-
-    let full = Command::new(bin)
-        .args([
-            "dump",
-            "-d",
-            db_dir.to_str().unwrap(),
-            "-o",
-            full_dump.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        full.status.success(),
-        "full dump failed: {}",
-        String::from_utf8_lossy(&full.stderr)
-    );
+    run_cli_checked(bin, &["dump", "-d", db_s, "-o", full_s], "full dump");
     let full_bytes_before = fs::read(&full_dump).unwrap();
 
-    let insert_row3 = Command::new(bin)
-        .args([
-            "sql",
-            "-d",
-            db_dir.to_str().unwrap(),
-            "-c",
-            "INSERT INTO t2 VALUES (3, 'v3');",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        insert_row3.status.success(),
-        "insert row 3 failed: {}",
-        String::from_utf8_lossy(&insert_row3.stderr)
-    );
+    run_cli_checked(bin, &["sql", "-d", db_s, "-c", "INSERT INTO t2 VALUES (3, 'v3');"], "insert row 3");
 
     // Appending to an existing full dump must fail closed without mutating the full dump or baseline.
     let bad_append = Command::new(bin)
-        .args([
-            "dump",
-            "-d",
-            db_dir.to_str().unwrap(),
-            "-o",
-            full_dump.to_str().unwrap(),
-            "--append",
-        ])
+        .args(["dump", "-d", db_s, "-o", full_s, "--append"])
         .output()
         .unwrap();
     assert!(
@@ -441,57 +426,92 @@ fn cli_dump_append_rejects_existing_full_dump_and_preserves_dirty_state() {
     );
 
     // Dirty state must be preserved so a subsequent --append to an incremental path succeeds.
-    let inc = Command::new(bin)
-        .args([
-            "dump",
-            "-d",
-            db_dir.to_str().unwrap(),
-            "-o",
-            inc_dump.to_str().unwrap(),
-            "--append",
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        inc.status.success(),
-        "dump --append to separate incremental path failed: {}",
-        String::from_utf8_lossy(&inc.stderr)
-    );
+    run_cli_checked(bin, &["dump", "-d", db_s, "-o", inc_s, "--append"], "incremental append");
     let layout = heliosdb_nano::storage::dump::verify_dump_file(&inc_dump).unwrap();
     assert_eq!(layout.tables, vec!["t2"]);
 
-    let restore = Command::new(bin)
-        .args([
-            "restore",
-            "-i",
-            inc_dump.to_str().unwrap(),
-            "-t",
-            restored_dir.to_str().unwrap(),
-        ])
-        .output()
-        .unwrap();
-    assert!(
-        restore.status.success(),
-        "restore incremental dump failed: {}",
-        String::from_utf8_lossy(&restore.stderr)
-    );
-
-    let check = Command::new(bin)
-        .args([
-            "sql",
-            "-d",
-            restored_dir.to_str().unwrap(),
-            "-c",
-            "SELECT id, v FROM t2 ORDER BY id",
-            "--format",
-            "csv",
-        ])
-        .output()
-        .unwrap();
-    assert!(check.status.success());
-    let csv = String::from_utf8_lossy(&check.stdout);
+    run_cli_checked(bin, &["restore", "-i", inc_s, "-t", rest_s], "restore incremental");
+    let csv = run_sql_csv(bin, &restored_dir, "SELECT id, v FROM t2 ORDER BY id");
     assert!(
         csv.contains("3,v3"),
         "restored incremental dump must contain (3, 'v3'); got:\n{csv}"
     );
+}
+
+#[test]
+fn cli_dump_multi_append_same_table_restores_across_modes() {
+    let bin = env!("CARGO_BIN_EXE_heliosdb-nano");
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let full_dump = dir.path().join("full.heliodump");
+    let inc_dump = dir.path().join("inc.heliodump");
+    let db_s = db_dir.to_str().unwrap();
+    let inc_s = inc_dump.to_str().unwrap();
+
+    run_cli_checked(
+        bin,
+        &[
+            "sql",
+            "-d",
+            db_s,
+            "-c",
+            "CREATE TABLE m (id INT PRIMARY KEY, v TEXT); INSERT INTO m VALUES (1, 'a'); CREATE TABLE other (id INT PRIMARY KEY, v TEXT); INSERT INTO other VALUES (10, 'x');",
+        ],
+        "init db",
+    );
+    run_cli_checked(bin, &["dump", "-d", db_s, "-o", full_dump.to_str().unwrap()], "full dump");
+
+    // Append 1 (zstd): modify `m`
+    run_cli_checked(bin, &["sql", "-d", db_s, "-c", "INSERT INTO m VALUES (2, 'b');"], "append 1 write");
+    run_cli_checked(
+        bin,
+        &["dump", "-d", db_s, "-o", inc_s, "--append", "--compression", "zstd"],
+        "append 1",
+    );
+
+    // Append 2 (none): modify `m` again
+    run_cli_checked(
+        bin,
+        &["sql", "-d", db_s, "-c", "UPDATE m SET v = 'a_updated' WHERE id = 1; INSERT INTO m VALUES (3, 'c');"],
+        "append 2 write",
+    );
+    run_cli_checked(
+        bin,
+        &["dump", "-d", db_s, "-o", inc_s, "--append", "--compression", "none"],
+        "append 2",
+    );
+
+    run_cli_checked(bin, &["dump", "verify", inc_s], "dump verify");
+
+    // Default restore, --clean (over stale table), and --if-not-exists must all succeed cleanly.
+    let clean_dir = dir.path().join("rest_clean");
+    run_cli_checked(
+        bin,
+        &[
+            "sql",
+            "-d",
+            clean_dir.to_str().unwrap(),
+            "-c",
+            "CREATE TABLE m (id INT PRIMARY KEY, v TEXT); INSERT INTO m VALUES (99, 'stale');",
+        ],
+        "seed stale clean target",
+    );
+
+    for (name, extra_flag) in [
+        ("rest_default", None),
+        ("rest_clean", Some("--clean")),
+        ("rest_if_not_exists", Some("--if-not-exists")),
+    ] {
+        let target = dir.path().join(name);
+        let mut args = vec!["restore", "-i", inc_s, "-t", target.to_str().unwrap()];
+        if let Some(flag) = extra_flag {
+            args.push(flag);
+        }
+        run_cli_checked(bin, &args, name);
+        let csv = run_sql_csv(bin, &target, "SELECT id, v FROM m ORDER BY id");
+        assert!(
+            csv.contains("1,a_updated") && csv.contains("2,b") && csv.contains("3,c") && !csv.contains("99,stale"),
+            "{name} must recover complete final row set; got:\n{csv}"
+        );
+    }
 }

@@ -116,20 +116,16 @@ fn test_explain_all_options() {
 }
 
 #[test]
-fn test_explain_storage_format_yaml_single_document() {
-    let db = EmbeddedDatabase::new_in_memory().expect("Failed to create database");
+fn test_explain_storage_format_yaml_single_document() -> heliosdb_nano::Result<()> {
+    let db = EmbeddedDatabase::new_in_memory()?;
 
-    db.execute("CREATE TABLE test_products (id INT PRIMARY KEY, name TEXT, price DECIMAL)")
-        .expect("Failed to create table");
-    db.execute("INSERT INTO test_products VALUES (1, 'Widget', 9.99)")
-        .expect("Failed to insert row");
+    db.execute("CREATE TABLE test_products (id INT PRIMARY KEY, name TEXT, price DECIMAL)")?;
+    db.execute("INSERT INTO test_products VALUES (1, 'Widget', 9.99)")?;
 
-    let results = db
-        .query(
-            "EXPLAIN (FORMAT YAML, STORAGE) SELECT * FROM test_products WHERE price > 5",
-            &[],
-        )
-        .expect("EXPLAIN (FORMAT YAML, STORAGE) should work");
+    let results = db.query(
+        "EXPLAIN (FORMAT YAML, STORAGE) SELECT * FROM test_products WHERE price > 5",
+        &[],
+    )?;
 
     let yaml: String = results
         .iter()
@@ -154,4 +150,5 @@ fn test_explain_storage_format_yaml_single_document() {
         !yaml.contains("# Storage Features"),
         "Must not emit multi-document comment separator, got:\n{yaml}"
     );
+    Ok(())
 }

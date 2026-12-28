@@ -2796,7 +2796,7 @@ impl DumpManager {
         };
         let input_path: &Path = temp_decrypted.as_ref().map(|t| t.path.as_path()).unwrap_or(outer_path);
 
-        let layout = super::verify::verify_dump_file(input_path)?;
+        let (layout, latest_table_ordinal) = super::verify::verify_unsealed_dump_file_with_ordinals(input_path)?;
         if selection.schema_only && selection.data_only {
             return Err(Error::query_execution(
                 "--schema-only and --data-only cannot be used together",
@@ -2932,6 +2932,7 @@ impl DumpManager {
         let mut partition_records: Vec<PartitionRecordsDump> = Vec::new();
         let mut shard_tables: Vec<ShardTableDump> = Vec::new();
         let mut extended_objects: Option<ExtendedDumpObjects> = None;
+        let mut next_tabl_ordinal: usize = 0;
 
         // Read tables until end marker
         loop {
@@ -3062,6 +3063,9 @@ impl DumpManager {
                 }
             }
 
+            let tabl_ordinal = next_tabl_ordinal;
+            next_tabl_ordinal += 1;
+
             // Read table name
             let mut len_bytes = [0u8; 4];
             reader
@@ -3125,7 +3129,9 @@ impl DumpManager {
                 crate::sql::TableConstraints::default()
             };
 
-            let restore_this = wanted(table.as_str());
+            // In multi-append incremental dumps, only the latest `TABL` snapshot per table is restored.
+            let is_latest = latest_table_ordinal.get(&table).copied() == Some(tabl_ordinal);
+            let restore_this = is_latest && wanted(table.as_str());
             // `--schema-only` reads past the rows; `--data-only` creates nothing.
             let load_rows = restore_this && !selection.schema_only;
             if restore_this && !selection.data_only {
@@ -4403,6 +4409,103 @@ mod tests {
         assert_eq!(meta.table_count, 1);
         let layout = super::super::verify::verify_dump_file(&dump_path)?;
         assert_eq!(layout.tables, vec!["real_tbl"]);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_multi_append_same_table_restore_modes() -> Result<()> {
+        let db_dir = tempfile::tempdir().map_err(|e| Error::io(e.to_string()))?;
+        let dump_dir = tempfile::tempdir().map_err(|e| Error::io(e.to_string()))?;
+        let full_path = dump_dir.path().join("full.heliodump");
+        let inc_path = dump_dir.path().join("inc.heliodump");
+
+        let db = crate::EmbeddedDatabase::new(db_dir.path())?;
+        db.execute("CREATE TABLE m (id INT PRIMARY KEY, v TEXT)")?;
+        db.execute("INSERT INTO m VALUES (1, 'a')")?;
+        db.execute("CREATE TABLE other (id INT PRIMARY KEY, v TEXT)")?;
+        db.execute("INSERT INTO other VALUES (10, 'x')")?;
+
+        let mgr_zstd = DumpManager::new(db_dir.path().to_path_buf(), CompressionType::Zstd);
+        mgr_zstd.create_full_dump(&full_path, &db)?;
+
+        // Append 1 (zstd): modify `m`
+        db.execute("INSERT INTO m VALUES (2, 'b')")?;
+        mgr_zstd.create_incremental_dump(&inc_path, &db, true)?;
+
+        // Append 2 (uncompressed): modify `m` again AND `other`
+        db.execute("UPDATE m SET v = 'a2' WHERE id = 1")?;
+        db.execute("INSERT INTO m VALUES (3, 'c')")?;
+        db.execute("INSERT INTO other VALUES (20, 'y')")?;
+        let mgr_none = DumpManager::new(db_dir.path().to_path_buf(), CompressionType::None);
+        mgr_none.create_incremental_dump(&inc_path, &db, true)?;
+
+        let verified = mgr_zstd.verify_dump(&inc_path)?;
+        assert_eq!(verified, vec!["m".to_string(), "other".to_string()]);
+
+        // 1. Default restore (Refuse) into empty DB
+        let r_default = tempfile::tempdir().map_err(|e| Error::io(e.to_string()))?;
+        let mut db_default = crate::EmbeddedDatabase::new(r_default.path())?;
+        let stats = mgr_zstd.restore_from_dump_stats(
+            &inc_path,
+            &mut db_default,
+            RestoreValidation::Strict,
+            &RestoreSelection::default(),
+        )?;
+        assert_eq!(stats.tables, 2);
+        assert_eq!(stats.rows, 5);
+        let rows = db_default.query("SELECT id, v FROM m ORDER BY id", &[])?;
+        assert_eq!(rows.len(), 3);
+        assert_eq!(
+            rows.first().and_then(|r| r.values.get(1)),
+            Some(&Value::String("a2".to_string()))
+        );
+        assert_eq!(
+            rows.get(2).and_then(|r| r.values.get(1)),
+            Some(&Value::String("c".to_string()))
+        );
+
+        // 2. --clean restore over pre-existing stale tables
+        let r_clean = tempfile::tempdir().map_err(|e| Error::io(e.to_string()))?;
+        let mut db_clean = crate::EmbeddedDatabase::new(r_clean.path())?;
+        db_clean.execute("CREATE TABLE m (id INT PRIMARY KEY, v TEXT)")?;
+        db_clean.execute("INSERT INTO m VALUES (99, 'stale')")?;
+        let clean_sel = RestoreSelection {
+            existing: RestoreExisting::Clean,
+            ..RestoreSelection::default()
+        };
+        let clean_stats =
+            mgr_zstd.restore_from_dump_stats(&inc_path, &mut db_clean, RestoreValidation::Strict, &clean_sel)?;
+        assert_eq!(clean_stats.tables, 2);
+        assert_eq!(clean_stats.rows, 5);
+        assert_eq!(db_clean.query("SELECT id, v FROM m ORDER BY id", &[])?.len(), 3);
+
+        // 3. --if-not-exists restore into empty DB (no collision, still must skip superseded `m`)
+        let r_ine = tempfile::tempdir().map_err(|e| Error::io(e.to_string()))?;
+        let mut db_ine = crate::EmbeddedDatabase::new(r_ine.path())?;
+        let ine_sel = RestoreSelection {
+            existing: RestoreExisting::IfNotExists,
+            ..RestoreSelection::default()
+        };
+        let ine_stats =
+            mgr_zstd.restore_from_dump_stats(&inc_path, &mut db_ine, RestoreValidation::Strict, &ine_sel)?;
+        assert_eq!(ine_stats.tables, 2);
+        assert_eq!(ine_stats.rows, 5);
+
+        // 4. --data-only restore into pre-created empty tables (must load only latest snapshot rows)
+        let r_data = tempfile::tempdir().map_err(|e| Error::io(e.to_string()))?;
+        let mut db_data = crate::EmbeddedDatabase::new(r_data.path())?;
+        db_data.execute("CREATE TABLE m (id INT PRIMARY KEY, v TEXT)")?;
+        db_data.execute("CREATE TABLE other (id INT PRIMARY KEY, v TEXT)")?;
+        let data_sel = RestoreSelection {
+            data_only: true,
+            ..RestoreSelection::default()
+        };
+        let data_stats =
+            mgr_zstd.restore_from_dump_stats(&inc_path, &mut db_data, RestoreValidation::Strict, &data_sel)?;
+        assert_eq!(data_stats.tables, 2);
+        assert_eq!(data_stats.rows, 5);
+        assert_eq!(db_data.query("SELECT id, v FROM m ORDER BY id", &[])?.len(), 3);
 
         Ok(())
     }
