@@ -149,6 +149,9 @@ const fn v(name: &'static str, default: &'static str, rule: Rule, effect: &'stat
 
 const INT_ANY: Rule = Rule::Int { min: 0, max: i64::MAX };
 
+/// Default wire `max_allowed_packet` (64 MiB), matching `VARS` (`max_allowed_packet`).
+pub const MAX_ALLOWED_PACKET: usize = 67_108_864;
+
 /// The SQL modes a fresh session reports: the ones this server behaves as.
 pub const DEFAULT_SQL_MODE: &str =
     "ONLY_FULL_GROUP_BY,STRICT_TRANS_TABLES,NO_ZERO_IN_DATE,NO_ZERO_DATE,ERROR_FOR_DIVISION_BY_ZERO,NO_ENGINE_SUBSTITUTION";
@@ -522,6 +525,12 @@ impl SessionVars {
         self.values.contains_key(canonical_name(name))
     }
 
+    /// Whether the active `sql_mode` contains `mode` (case-insensitive).
+    pub(crate) fn sql_mode_has(&self, mode: &str) -> bool {
+        self.get_named("sql_mode")
+            .is_some_and(|modes| modes.split(',').any(|m| m.trim().eq_ignore_ascii_case(mode)))
+    }
+
     /// A user variable (`@name`); one never assigned is NULL.
     pub(crate) fn user(&self, name: &str) -> Value {
         self.user
@@ -593,6 +602,7 @@ pub fn sql_literal(value: &Value) -> String {
         Value::Float8(n) if n.is_finite() => format!("{n:?}"),
         Value::Numeric(n) => n.to_string(),
         Value::String(s) => quote_literal(s),
+        Value::Bytes(b) => format!("decode('{}', 'hex')", hex::encode(b)),
         other => quote_literal(&super::handler::value_to_mysql_string(other)),
     }
 }
@@ -1554,5 +1564,18 @@ mod tests {
         assert_eq!(unquote_word("'a\\'b''c'"), "a'b'c");
         assert!(is_single_literal("'a''b'"));
         assert!(!is_single_literal("'a' || 'b'"));
+        assert_eq!(sql_literal(&Value::Bytes(vec![0xde, 0xad, 0x00])), "decode('dead00', 'hex')");
+    }
+
+    #[test]
+    fn sql_mode_has_checks_comma_separated_modes() {
+        let mut vars = SessionVars::default();
+        assert!(vars.sql_mode_has("ONLY_FULL_GROUP_BY"));
+        vars.store(
+            find("sql_mode").unwrap(),
+            "STRICT_TRANS_TABLES,NO_ZERO_DATE".to_string(),
+        );
+        assert!(!vars.sql_mode_has("only_full_group_by"));
+        assert!(vars.sql_mode_has("strict_trans_tables"));
     }
 }

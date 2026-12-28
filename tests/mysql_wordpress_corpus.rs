@@ -124,6 +124,9 @@ async fn wordpress_core_corpus_replays() {
     admin
         .ok("CREATE USER 'wordpress'@'%' IDENTIFIED BY 'wp-db-password'")
         .await;
+    admin
+        .ok("GRANT CREATE, USAGE ON SCHEMA public TO wordpress")
+        .await;
 
     let mut wp = open(&db, Some(auth), false).await;
     wp.send_handshake_response(
@@ -217,22 +220,16 @@ async fn wordpress_core_corpus_replays() {
     assert!(entries.len() >= 100, "the corpus was cut down to {}", entries.len());
 }
 
-/// What stops the pages of the run from rendering, and what the row counts of
-/// the corpus cannot show: `SELECT *` names a column in lower case, whatever
-/// case the table was created with, and WordPress reads `$post->ID` and
-/// `$comment->comment_ID`. MySQL sends the name as it was declared.
-///
-/// This pins the gap. When the declared case is sent, this assertion fails:
-/// assert `["ID", "comment_ID"]` then, and correct the sentence about
-/// WordPress in the README.
+/// `WordPress` reads `$post->ID` and `$comment->comment_ID` with the declared
+/// column casing rather than lower-case identifiers.
 #[tokio::test]
-async fn select_star_sends_lower_case_column_names_known_gap() {
+async fn select_star_sends_declared_case_column_names() {
     let db = test_db();
     let mut c = trust_session(&db, CAPS).await;
     c.ok("CREATE TABLE wp_case (ID bigint(20) unsigned NOT NULL auto_increment, comment_ID bigint(20) NOT NULL default '0', PRIMARY KEY (ID))")
         .await;
     c.ok("INSERT INTO wp_case (comment_ID) VALUES (7)").await;
     let answer = c.query("SELECT * FROM wp_case").await;
-    assert_eq!(answer.columns(), ["id", "comment_id"]);
+    assert_eq!(answer.columns(), ["ID", "comment_ID"]);
     assert_eq!(answer.rows(), [["1", "7"]]);
 }

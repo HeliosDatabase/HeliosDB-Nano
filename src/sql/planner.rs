@@ -1773,6 +1773,11 @@ impl<'a> Planner<'a> {
                     }
                 }
             }
+            if crate::sql::params::sql_dialect_name() == "mysql" && !self.search_path.iter().any(|s| s == "public") {
+                if let Some(first_schema) = self.search_path.first() {
+                    return format!("{first_schema}.{base}");
+                }
+            }
             return base;
         }
         // Legacy single-schema two-probe (unchanged): used when only
@@ -7627,6 +7632,12 @@ impl<'a> Planner<'a> {
                             self.expr_to_logical(left)?,
                             self.expr_to_logical(right)?,
                         ],
+                    });
+                }
+                if matches!(op, SqlBinaryOp::Divide) && crate::sql::params::sql_dialect_name() == "mysql" {
+                    return Ok(LogicalExpr::ScalarFunction {
+                        fun: "__mysql_div".to_string(),
+                        args: vec![self.expr_to_logical(left)?, self.expr_to_logical(right)?],
                     });
                 }
                 let logical_op = self.sql_binary_op_to_logical(op)?;

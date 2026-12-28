@@ -105,7 +105,7 @@ pub(super) fn classify_show(sql: &str) -> ShowKind {
 
 impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
     /// `SHOW DATABASES [LIKE 'pattern']`: the databases that exist.
-    pub(super) async fn show_databases(&mut self, sql: &str) -> Result<()> {
+    pub(super) async fn show_databases(&mut self, sql: &str, binary: bool) -> Result<()> {
         let listed = self
             .database
             .query_with_columns_for_session(self.session_id, "SELECT datname FROM pg_database ORDER BY datname");
@@ -121,12 +121,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             .filter(|name| pattern.as_deref().is_none_or(|p| vars::like_match(name, p)))
             .collect();
         let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-        self.show_single_column("Database", &refs).await
+        self.show_single_column("Database", &refs, binary).await
     }
 
     /// `SHOW [FULL] PROCESSLIST`: the live sessions of this server, across all
     /// surfaces, as `pg_stat_activity` lists them. `Id` is the number `KILL` takes.
-    pub(super) async fn show_processlist(&mut self, full: bool) -> Result<()> {
+    pub(super) async fn show_processlist(&mut self, full: bool, binary: bool) -> Result<()> {
         let cols: Vec<String> = ["Id", "User", "Host", "db", "Command", "Time", "State", "Info"]
             .iter()
             .map(|c| (*c).to_string())
@@ -207,7 +207,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
                 info,
             ]));
         }
-        self.send_result_set(&cols, &rows).await
+        self.send_result_set_with_mode(None, &cols, &rows, binary).await
     }
 
     /// May this session end or interrupt the session of `owner`?

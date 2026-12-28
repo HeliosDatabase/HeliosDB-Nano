@@ -290,6 +290,17 @@ impl TypeInference for LogicalExpr {
                     "strftime" => Ok(DataType::Text),
                     "cbrt" => Ok(DataType::Float8),
                     "__pg_is_json" => Ok(DataType::Boolean),
+                    "__mysql_div" => {
+                        let left_ty = args.first().and_then(|a| a.infer_type(schema).ok());
+                        let right_ty = args.get(1).and_then(|a| a.infer_type(schema).ok());
+                        match (left_ty, right_ty) {
+                            (Some(DataType::Interval), _) => Ok(DataType::Interval),
+                            (Some(DataType::Float4 | DataType::Float8), _)
+                            | (_, Some(DataType::Float4 | DataType::Float8)) => Ok(DataType::Float8),
+                            _ => Ok(DataType::Numeric),
+                        }
+                    }
+                    "__mysql_int_div" => Ok(DataType::Int8),
                     "__pg_overlay" => Ok(DataType::Text),
                     "__pg_collate" | "__pg_domain_enforce" => {
                         args.first().map_or(Ok(DataType::Text), |a| a.infer_type(schema))

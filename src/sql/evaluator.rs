@@ -1144,6 +1144,8 @@ impl Evaluator {
             "__pg_is_json" => crate::sql::pg_eval_helpers::eval_pg_is_json(&arg_values),
             "__pg_overlay" => crate::sql::pg_eval_helpers::eval_pg_overlay(&arg_values),
             "__pg_op" => crate::sql::pg_eval_helpers::eval_pg_custom_op(&arg_values),
+            "__mysql_div" => self.eval_mysql_div(&arg_values),
+            "__mysql_int_div" => self.eval_mysql_int_div(&arg_values),
             "__hdb_array" => Ok(Value::Array(arg_values)),
             "__pg_unary_op" => crate::sql::pg_eval_helpers::eval_pg_unary_op(&arg_values),
             "__pg_at_time_zone" => {
@@ -5530,6 +5532,115 @@ impl Evaluator {
         }
     }
 
+    /// MySQL `/` operator: exact decimal division with `div_precision_increment = 4`
+    /// for integer and numeric operands, preserving `Float4`/`Float8`, `Interval`,
+    /// `PgScalar`, `Null`, and division-by-zero behavior.
+    fn eval_mysql_div(&self, arg_values: &[Value]) -> Result<Value> {
+        let [left, right] = arg_values else {
+            return Err(Error::query_execution("__mysql_div requires exactly 2 arguments"));
+        };
+        if matches!(left, Value::Null) || matches!(right, Value::Null) {
+            return Ok(Value::Null);
+        }
+        if matches!(left, Value::PgScalar(_)) || matches!(right, Value::PgScalar(_)) {
+            if let Some(v) = crate::pg_scalar::eval_arith('/', left, right)? {
+                return Ok(v);
+            }
+        }
+        if matches!(left, Value::Interval(_)) {
+            return self.arithmetic_divide(left, right);
+        }
+        if let Some(v) =
+            crate::sql::numeric_special::special_arith(crate::sql::numeric_special::ArithOp::Div, left, right)?
+        {
+            return Ok(v);
+        }
+        if self.is_zero(right) {
+            return Err(Error::sql_state("22012", "Division by zero"));
+        }
+        if matches!(left, Value::Float4(_) | Value::Float8(_))
+            || matches!(right, Value::Float4(_) | Value::Float8(_))
+        {
+            return self.arithmetic_divide(left, right);
+        }
+        fn to_decimal(v: &Value) -> Option<Result<Decimal>> {
+            match v {
+                Value::Boolean(b) => Some(Ok(Decimal::from(i64::from(*b)))),
+                Value::Int2(n) => Some(Ok(Decimal::from(*n))),
+                Value::Int4(n) => Some(Ok(Decimal::from(*n))),
+                Value::Int8(n) => Some(Ok(Decimal::from(*n))),
+                Value::Numeric(s) => Some(
+                    s.parse::<Decimal>()
+                        .map_err(|e| Error::query_execution(format!("Invalid numeric value '{}': {}", s, e))),
+                ),
+                _ => None,
+            }
+        }
+        if let (Some(l_res), Some(r_res)) = (to_decimal(left), to_decimal(right)) {
+            let l_dec = l_res?;
+            let r_dec = r_res?;
+            if r_dec.is_zero() {
+                return Err(Error::sql_state("22012", "Division by zero"));
+            }
+            let q = l_dec
+                .checked_div(r_dec)
+                .ok_or_else(|| Error::query_execution("Numeric division overflow"))?;
+            let target_scale = (l_dec.scale().saturating_add(4)).min(28) as i32;
+            let scaled = scale_numeric_decimal(q, target_scale, true);
+            return Ok(Value::Numeric(scaled.to_string()));
+        }
+        self.arithmetic_divide(left, right)
+    }
+
+    /// MySQL `DIV` operator: truncated integer quotient toward zero.
+    fn eval_mysql_int_div(&self, arg_values: &[Value]) -> Result<Value> {
+        let [left, right] = arg_values else {
+            return Err(Error::query_execution("DIV requires exactly 2 arguments"));
+        };
+        if matches!(left, Value::Null) || matches!(right, Value::Null) {
+            return Ok(Value::Null);
+        }
+        if self.is_zero(right) {
+            return Err(Error::sql_state("22012", "Division by zero"));
+        }
+        fn to_decimal(v: &Value) -> Result<Decimal> {
+            match v {
+                Value::Boolean(b) => Ok(Decimal::from(i64::from(*b))),
+                Value::Int2(n) => Ok(Decimal::from(*n)),
+                Value::Int4(n) => Ok(Decimal::from(*n)),
+                Value::Int8(n) => Ok(Decimal::from(*n)),
+                Value::Float4(f) => Decimal::try_from(*f)
+                    .map_err(|e| Error::query_execution(format!("Invalid float for DIV: {e}"))),
+                Value::Float8(f) => Decimal::try_from(*f)
+                    .map_err(|e| Error::query_execution(format!("Invalid float for DIV: {e}"))),
+                Value::Numeric(s) | Value::String(s) => s
+                    .trim()
+                    .parse::<Decimal>()
+                    .map_err(|e| Error::query_execution(format!("Invalid numeric value '{}': {}", s, e))),
+                other => Err(Error::query_execution(format!("Cannot apply DIV to {:?}", other))),
+            }
+        }
+        let l = to_decimal(left)?;
+        let r = to_decimal(right)?;
+        if r.is_zero() {
+            return Err(Error::sql_state("22012", "Division by zero"));
+        }
+        let q = l
+            .checked_div(r)
+            .ok_or_else(|| Error::query_execution("Numeric division overflow"))?
+            .trunc();
+        if let Some(i) = q.to_i64() {
+            Ok(Value::Int8(i))
+        } else {
+            let text = if q.is_zero() {
+                "0".to_string()
+            } else {
+                q.normalize().to_string()
+            };
+            Ok(Value::Numeric(text))
+        }
+    }
+
     /// Convert a value to boolean
     fn to_boolean(&self, value: &Value) -> Result<bool> {
         match value {
@@ -6289,6 +6400,9 @@ impl Evaluator {
         // itself; timestamps retain the existing UTC microsecond text format.
         match value {
             Value::String(s) | Value::Json(s) => s,
+            Value::Bytes(b) if crate::sql::params::sql_dialect_name() == "mysql" => {
+                String::from_utf8_lossy(&b).into_owned()
+            }
             Value::Uuid(u) => u.to_string(),
             Value::Timestamp(ts) => ts.format("%Y-%m-%d %H:%M:%S%.6f+00").to_string(),
             Value::Date(date) => date.format("%Y-%m-%d").to_string(),

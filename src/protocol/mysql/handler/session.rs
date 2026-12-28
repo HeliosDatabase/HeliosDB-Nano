@@ -174,7 +174,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         self.send_error(error.code, error.state, &error.message).await
     }
 
-    fn scoped_state(&self) -> Option<Arc<crate::session::scoped::SessionScopedState>> {
+    pub(super) fn scoped_state(&self) -> Option<Arc<crate::session::scoped::SessionScopedState>> {
         self.database
             .session_manager
             .get_session(self.session_id)
@@ -682,6 +682,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         self.prepared_statements.clear();
         self.last_insert_id = 0;
         self.last_row_count = 0;
+        self.found_rows = 0;
         self.status_flags = StatusFlags::default_flags();
     }
 
@@ -697,6 +698,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
     pub(super) async fn resolve_variables(
         &mut self,
         sql: &str,
+        binary: bool,
     ) -> Result<std::result::Result<Option<String>, VarError>> {
         let mut text = sql.to_string();
         // `SELECT @a := expr`: assignments are carried out left to right, each
@@ -775,7 +777,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
                 columns.push(name);
                 cells.push(values.get(index).cloned().unwrap_or(Value::Null));
             }
-            self.send_result_set(&columns, &[Tuple::new(cells)]).await?;
+            self.send_result_set_with_mode(None, &columns, &[Tuple::new(cells)], binary)
+                .await?;
             return Ok(Ok(None));
         }
         let mut out = String::with_capacity(text.len());
@@ -797,7 +800,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
     // SHOW VARIABLES / SHOW STATUS
     // ------------------------------------------------------------------
 
-    pub(super) async fn show_variables(&mut self, global: bool, filter_text: &str) -> Result<()> {
+    pub(super) async fn show_variables(&mut self, global: bool, filter_text: &str, binary: bool) -> Result<()> {
         let filter = match parse_show_filter(filter_text) {
             Ok(filter) => filter,
             Err(e) => return self.send_var_error(&e).await,
@@ -835,10 +838,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         }
         rows.sort();
         rows.dedup_by(|a, b| a.0 == b.0);
-        self.send_name_value_rows(rows).await
+        self.send_name_value_rows(rows, binary).await
     }
 
-    pub(super) async fn show_status(&mut self, filter_text: &str) -> Result<()> {
+    pub(super) async fn show_status(&mut self, filter_text: &str, binary: bool) -> Result<()> {
         let filter = match parse_show_filter(filter_text) {
             Ok(filter) => filter,
             Err(e) => return self.send_var_error(&e).await,
@@ -859,16 +862,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             .filter(|(name, _)| matches!(&filter, ShowFilter::All) || filter.matches(name))
             .map(|(name, value)| (name.to_string(), value))
             .collect();
-        self.send_name_value_rows(rows).await
+        self.send_name_value_rows(rows, binary).await
     }
 
-    async fn send_name_value_rows(&mut self, rows: Vec<(String, String)>) -> Result<()> {
+    async fn send_name_value_rows(&mut self, rows: Vec<(String, String)>, binary: bool) -> Result<()> {
         let cols = vec!["Variable_name".to_string(), "Value".to_string()];
         let tuples: Vec<Tuple> = rows
             .into_iter()
             .map(|(name, value)| Tuple::new(vec![Value::String(name), Value::String(value)]))
             .collect();
-        self.send_result_set(&cols, &tuples).await
+        self.send_result_set_with_mode(None, &cols, &tuples, binary).await
     }
 }
 
