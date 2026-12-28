@@ -3440,9 +3440,9 @@ impl EmbeddedDatabase {
                     operations: operations
                         .iter()
                         .map(|op| plan_with_table_name(op, &partition_name))
-                        .collect::<Result<Vec<_>>>()?,
+                        .collect(),
                 },
-                other => plan_with_table_name(other, &partition_name)?,
+                other => plan_with_table_name(other, &partition_name),
             };
             self.partition_run(&on_partition, params, txn)?;
         }
