@@ -1845,11 +1845,25 @@ impl WriteGate {
     fn prepare_oversized_redo_wal<'a>(
         redo: &'a super::redo_lgwr::DirectRedoLgwr,
         db: &DB,
-    ) -> Result<parking_lot::MutexGuard<'a, ()>> {
+    ) -> Result<super::redo_lgwr::BypassGuard<'a>> {
         if crate::runtime_offload::in_worker_write() {
-            crate::runtime_offload::off_worker(|| redo.prepare_oversized_native_wal(db))
+            crate::runtime_offload::off_worker(|| redo.bypass(db))
         } else {
-            redo.prepare_oversized_native_wal(db)
+            redo.bypass(db)
+        }
+    }
+
+    /// Make sure that no record of the direct redo log from before this call is replayed
+    /// after a crash. An ingested file is not in that log, so an older delete or put of
+    /// one of its keys would otherwise be applied over it.
+    pub(crate) fn checkpoint_redo_before_ingest(&self, db: &DB) -> Result<()> {
+        let Some(redo) = self.direct_redo.get() else {
+            return Ok(());
+        };
+        if crate::runtime_offload::in_worker_write() {
+            crate::runtime_offload::off_worker(|| redo.checkpoint(db))
+        } else {
+            redo.checkpoint(db)
         }
     }
 
@@ -2118,9 +2132,14 @@ impl WriteGate {
                 bincode::serialize_into(val_buf.as_mut_slice(), &target)
                     .map_err(|e| Error::storage(format!("Failed to serialize row counter: {e}")))?;
                 let redo = self.direct_redo.get().map(Arc::as_ref);
-                if let Some(r) = redo {
-                    r.stage_point_op(true, key_ref, Some(&val_buf))?;
-                }
+                let _ticket = match redo {
+                    Some(r) => {
+                        let mut ticket = r.admit_follow_up(key_ref, &val_buf)?;
+                        ticket.stage_point_op(true, key_ref, Some(&val_buf))?;
+                        Some(ticket)
+                    }
+                    None => None,
+                };
                 if worker_write::applies(None) {
                     worker_write::put(db, key_ref, &val_buf, redo).map_err(Error::from)?;
                 } else {
@@ -2632,13 +2651,22 @@ impl WriteGate {
         self.refuse_oversized(&batch)?;
         let batch = Self::sort_default_cf_batch_for_memtable_hint(batch);
         let redo_engine = self.direct_redo.get().map(Arc::as_ref);
-        // Checkpoint and serialize oversized batches BEFORE marking `attempt`
-        // started so any pre-write failure stays `NotWritten` instead of
+        // Find room in the redo log, or checkpoint for an oversized batch, BEFORE
+        // marking `attempt` started, so that a refusal stays `NotWritten` instead of
         // quarantining the table as `Unknown`.
-        let oversized_redo_guard = match redo_engine {
-            Some(redo) if !batch.is_empty() && !redo.fits_in_ring(batch.data().len()) => {
+        let batch_is_empty = batch.is_empty();
+        let redo_batch_bytes = match redo_engine {
+            Some(_) if !batch_is_empty => Some(batch.data()),
+            _ => None,
+        };
+        let oversized_redo_guard = match (redo_engine, redo_batch_bytes) {
+            (Some(redo), Some(bytes)) if !redo.fits_in_ring(bytes.len()) => {
                 Some(Self::prepare_oversized_redo_wal(redo, db)?)
             }
+            _ => None,
+        };
+        let mut redo_ticket = match (redo_engine, redo_batch_bytes) {
+            (Some(redo), Some(bytes)) if oversized_redo_guard.is_none() => Some(redo.admit(bytes.len())?),
             _ => None,
         };
         if let Some(attempt) = attempt {
@@ -2651,19 +2679,26 @@ impl WriteGate {
             ));
         }
         let applied = if let Some(redo) = redo_engine.filter(|_| oversized_redo_guard.is_none()) {
-            let redo_lsn = if batch.is_empty() {
-                None
-            } else {
-                Some(redo.stage_batch(batch.data())?)
+            let redo_lsn = match (redo_ticket.as_mut(), redo_batch_bytes) {
+                (Some(ticket), Some(bytes)) => Some(ticket.stage(bytes)?),
+                _ => None,
             };
+            #[cfg(any(test, feature = "internal-tests"))]
+            redo.test_hooks().run_after_stage()?;
             let mem_applied = if crate::runtime_offload::in_worker_write() {
                 worker_write::write(db, batch, Some(redo))
             } else {
                 db.write_opt(batch, memtable_only_batch_write_opts())
             }
             .map_err(Error::from);
+            // The rows are in the memtable: a checkpoint may pass this commit now.
+            drop(redo_ticket);
             Self::finish_redo_sync_wait(redo, redo_lsn, opts.is_some(), mem_applied)
         } else {
+            #[cfg(any(test, feature = "internal-tests"))]
+            if let Some(redo) = redo_engine {
+                redo.test_hooks().run_before_native_write()?;
+            }
             Self::write_native_wal_batch(db, batch, opts)
         };
         drop(oversized_redo_guard);
@@ -6881,6 +6916,7 @@ impl WriteGate {
                 }
                 let applied = if let Some(redo) = self.direct_redo.get().map(Arc::as_ref) {
                     if !redo.fits_in_ring(24usize.saturating_add(key.len()).saturating_add(value.len())) {
+                        // (24 bytes cover the header, the tag and both lengths.)
                         let _oversized_guard = Self::prepare_oversized_redo_wal(redo, db)?;
                         match opts {
                             Some(opts) => Self::run_sync_write_opt(|| db.put_opt(key, value, opts)),
@@ -6890,13 +6926,15 @@ impl WriteGate {
                             None => db.put(key, value).map_err(Error::from),
                         }
                     } else {
-                        let redo_lsn = redo.stage_point_op(true, key, Some(value))?;
+                        let mut ticket = redo.admit_point_op(true, key, Some(value))?;
+                        let redo_lsn = ticket.stage_point_op(true, key, Some(value))?;
                         let mem_applied = if crate::runtime_offload::in_worker_write() {
                             worker_write::put(db, key, value, Some(redo))
                         } else {
                             db.put_opt(key, value, memtable_only_batch_write_opts())
                         }
                         .map_err(Error::from);
+                        drop(ticket);
                         Self::finish_redo_sync_wait(redo, Some(redo_lsn), opts.is_some(), mem_applied)
                     }
                 } else {
@@ -6988,14 +7026,28 @@ impl WriteGate {
         } else {
             let applied = self.refuse_point_group(key.len(), None).and_then(|()| {
                 if let Some(redo) = self.direct_redo.get().map(Arc::as_ref) {
-                    let redo_lsn = redo.stage_point_op(false, key, None)?;
-                    let mem_applied = if crate::runtime_offload::in_worker_write() {
-                        worker_write::delete(db, key, Some(redo))
+                    if !redo.fits_in_ring(18usize.saturating_add(key.len())) {
+                        // (18 bytes cover the header, the tag and the key length.)
+                        let _oversized_guard = Self::prepare_oversized_redo_wal(redo, db)?;
+                        match opts {
+                            Some(opts) => Self::run_sync_write_opt(|| db.delete_opt(key, opts)),
+                            None if worker_write::applies(opts) => {
+                                worker_write::delete(db, key, None).map_err(Error::from)
+                            }
+                            None => db.delete(key).map_err(Error::from),
+                        }
                     } else {
-                        db.delete_opt(key, memtable_only_batch_write_opts())
+                        let mut ticket = redo.admit_point_op(false, key, None)?;
+                        let redo_lsn = ticket.stage_point_op(false, key, None)?;
+                        let mem_applied = if crate::runtime_offload::in_worker_write() {
+                            worker_write::delete(db, key, Some(redo))
+                        } else {
+                            db.delete_opt(key, memtable_only_batch_write_opts())
+                        }
+                        .map_err(Error::from);
+                        drop(ticket);
+                        Self::finish_redo_sync_wait(redo, Some(redo_lsn), opts.is_some(), mem_applied)
                     }
-                    .map_err(Error::from);
-                    Self::finish_redo_sync_wait(redo, Some(redo_lsn), opts.is_some(), mem_applied)
                 } else {
                     match opts {
                         Some(opts) => Self::run_sync_write_opt(|| db.delete_opt(key, opts)),

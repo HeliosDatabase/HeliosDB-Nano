@@ -131,6 +131,7 @@ pub mod dictionary;
 // R3.4 typed columnar batch format v2 + vectorized kernels
 pub mod group_commit;
 pub mod redo_lgwr;
+mod redo_scan;
 pub mod typed_batch;
 pub mod typed_kernels;
 

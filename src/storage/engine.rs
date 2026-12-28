@@ -5484,6 +5484,19 @@ impl StorageEngine {
             None
         };
 
+        // The direct redo log of an earlier run, whatever this run writes through: read
+        // before RocksDB opens anything, so that a refusal leaves the directory as it is.
+        // A standby's store is a copy of its primary's and has no log of its own.
+        // Uses `mode.engine_may_write()` rather than `writes` so a fenced primary with
+        // uncheckpointed standalone redo commits replays them before serving reads (while
+        // `writes` still blocks new redo/WAL/bookkeeping mutations afterward). HA physical
+        // primaries disable `DirectRedoLgwr` and have no `<data-dir>/redo` directory.
+        let redo_scan = if config.storage.memory_only || matches!(mode, OpenMode::PhysicalStandby { .. }) {
+            None
+        } else {
+            super::redo_scan::RedoScan::for_open(&db_path, mode.engine_may_write(), config.storage.accept_redo_loss)?
+        };
+
         let (db, read_only_log_dir) = match &mode {
             // The applier opened (and owns) the handle; the engine shares it.
             OpenMode::PhysicalStandby { db, .. } => {
@@ -5548,6 +5561,13 @@ impl StorageEngine {
                     (Arc::new(db), None)
                 }
             }
+        };
+
+        // Bring the tables up to date before anything reads or changes them. After this
+        // the log is empty, so nothing replays it again over what this run writes.
+        let redo_resume = match redo_scan.filter(|_| mode.engine_may_write()) {
+            Some(scan) => Some(scan.recover(&db, config.replication.physical.enabled)?),
+            None => None,
         };
 
         // Spec P5.1: the replication epoch is the STORE's (`repl:epoch`,
@@ -5616,9 +5636,10 @@ impl StorageEngine {
             && !config.replication.physical.enabled
             && config.storage.direct_redo_lgwr.unwrap_or(config.storage.durable_commit);
         let direct_redo = if direct_redo_active {
-            let redo = super::redo_lgwr::DirectRedoLgwr::open_and_recover_with_options(
+            let redo = super::redo_lgwr::DirectRedoLgwr::start(
                 &db_path,
                 &db,
+                redo_resume,
                 None,
                 std::time::Duration::from_micros(config.storage.group_commit_window_us),
                 config.storage.durable_commit,
@@ -16450,6 +16471,12 @@ impl StorageEngine {
         Ok(())
     }
 
+    /// The direct redo log, while this engine writes through one.
+    #[cfg(any(test, feature = "internal-tests"))]
+    pub(crate) fn direct_redo(&self) -> Option<&Arc<super::redo_lgwr::DirectRedoLgwr>> {
+        self.direct_redo.as_ref()
+    }
+
     /// Flush to disk
     pub fn flush(&self) -> Result<()> {
         if let Some(ref redo) = self.direct_redo {
@@ -23040,6 +23067,10 @@ impl StorageEngine {
             } else {
                 None
             };
+
+            // Earlier rows of the table may have had the same row ids. The batch below
+            // touches none of the file's keys, so it may stay in the log.
+            self.gate.checkpoint_redo_before_ingest(&self.db)?;
 
             let counter_lock = self.gate.counter_lock(table_name);
             let counter_guard = counter_lock.lock();

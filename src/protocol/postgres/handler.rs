@@ -10173,6 +10173,12 @@ pub fn sqlstate_for_error(error: &Error) -> &'static str {
         // storage/lock_manager.rs): a retriable serialization failure, like the
         // string-sniffed first-committer-wins path below.
         Error::WriteConflict { .. } | Error::SerializationFailure { .. } => sqlstate::SERIALIZATION_FAILURE, // 40001
+        // A commit the direct redo log has no room for, wrapped by the statement.
+        Error::Transaction(message) | Error::Storage(message) | Error::QueryExecution(message)
+            if message.contains(crate::error::REDO_LOG_FULL_MARKER) =>
+        {
+            sqlstate::INSUFFICIENT_RESOURCES // 53000
+        }
         // Spec R5 decision 6: the write gate's ceiling (`Error::write_group_too_large`),
         // wrapped by a commit ("Commit failed: …") or a storage site on its way out.
         // Anchored on the emitter's const.
@@ -13486,6 +13492,22 @@ mod guarded_standby_admission_tests {
                 matches!(super::parse_pg_promote(sql), Some(Ok(_))),
                 "pg_promote not answered by the session: {sql}"
             );
+        }
+    }
+
+    #[test]
+    fn sqlstate_53000_maps_redo_log_full_errors() {
+        use super::sqlstate_for_error;
+        use crate::error::{Error, REDO_LOG_FULL_MARKER};
+
+        let direct = Error::sql_state("53000", format!("the {REDO_LOG_FULL_MARKER}: timeout"));
+        assert_eq!(sqlstate_for_error(&direct), "53000");
+
+        let wrapped_txn = Error::Transaction(format!("Commit failed: the {REDO_LOG_FULL_MARKER}: timeout"));
+        let wrapped_storage = Error::Storage(format!("the {REDO_LOG_FULL_MARKER}: checkpoint failed"));
+        let wrapped_query = Error::QueryExecution(format!("statement refused: the {REDO_LOG_FULL_MARKER}"));
+        for err in [wrapped_txn, wrapped_storage, wrapped_query] {
+            assert_eq!(sqlstate_for_error(&err), "53000", "{err}");
         }
     }
 }

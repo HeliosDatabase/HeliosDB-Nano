@@ -1689,6 +1689,12 @@ pub struct StorageConfig {
     /// - `Some(false)`: keep Option 1 `"nano-lgwr"` WAL flusher only.
     #[serde(default)]
     pub direct_redo_lgwr: Option<bool>,
+    /// Open a database whose redo log lost acknowledged commits (it is damaged, or part
+    /// of it is gone) without them. By default such an open is refused and changes
+    /// nothing. Cannot be set in a configuration file, since it is a decision about one
+    /// open: `heliosdb-nano start --accept-redo-loss`, or this field when embedding.
+    #[serde(skip)]
+    pub accept_redo_loss: bool,
     /// R1.3: fsync the RocksDB WriteBatch at transaction COMMIT, making
     /// commits power-loss durable. RocksDB's leader/follower write groups
     /// amortize one fsync across concurrent committers, so durable-commit
@@ -2225,6 +2231,7 @@ impl Default for StorageConfig {
             wal_checkpoint_interval_secs: 120,
             wal_replay_destructive_ddl: DestructiveDdlReplay::Refuse,
             direct_redo_lgwr: None,
+            accept_redo_loss: false,
             durable_commit: false,
             snapshot_schema_evolution: SnapshotSchemaEvolution::Versioned,
             max_atomic_rewrite_bytes: default_max_atomic_rewrite_bytes(),
@@ -4018,6 +4025,19 @@ mod tests {
         assert!(error.contains("authentication.passwrod"), "{error}");
         // warn-only by default
         assert!(Config::from_toml_str("[authentication]\npasswrod = \"x\"\n").is_ok());
+    }
+
+    #[test]
+    fn accept_redo_loss_cannot_be_set_in_toml_config() {
+        let toml = "[storage]\naccept_redo_loss = true\n";
+        let (config, warnings) = Config::load_report(toml).unwrap();
+        assert!(!config.storage.accept_redo_loss);
+        assert_eq!(warnings.len(), 1, "{warnings:#?}");
+        assert_eq!(warnings[0].kind, ConfigWarningKind::UnknownKey);
+        assert_eq!(warnings[0].path, "storage.accept_redo_loss");
+
+        let error = Config::from_toml_str_with(toml, true).unwrap_err().to_string();
+        assert!(error.contains("storage.accept_redo_loss"), "{error}");
     }
 
     #[test]

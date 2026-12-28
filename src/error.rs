@@ -317,6 +317,10 @@ pub const BRANCH_MERGE_KEY_CLAIMED_MARKER: &str = "another transaction holds the
 /// ([`Error::branch_materialize_too_large`]). SQLSTATE 54000.
 pub const BRANCH_MATERIALIZE_TOO_LARGE_MARKER: &str = "too large for one atomic write";
 
+/// In the refusal of a commit that finds no room in the direct redo log (53000), also
+/// where a statement wraps it. Nothing was written.
+pub const REDO_LOG_FULL_MARKER: &str = "redo log is full";
+
 /// An owning row group succeeded, but its derived vector publication failed.
 /// This is a system/storage error, never a pre-write refusal or retryable
 /// serialization error, even when its original derived cause carries one.

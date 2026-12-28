@@ -5352,6 +5352,10 @@ impl Transaction {
         };
         let mut result = result;
         if result.is_ok() && has_pending_sst_commit {
+            // After the batch: it may delete the rows a TRUNCATE before the COPY removed.
+            result = self.gate.checkpoint_redo_before_ingest(&self.db);
+        }
+        if result.is_ok() && has_pending_sst_commit {
             for mut sc in sst_copies {
                 if let Err(err) = super::sst_bulk_copy::ingest_sst_file(&self.db, &mut sc.sst_file) {
                     result = Err(err);

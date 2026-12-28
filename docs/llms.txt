@@ -441,7 +441,7 @@ Verb lookup (every CLI flag / REPL command / Rust API / MCP tool):
 - examples/starters/ — zero-friction AI-builder & Docker starters (Next.js/Drizzle, BaaS REST/Auth, AI Agent Branch Sandbox, FastAPI Hybrid Vector+BM25).
 - server.json, smithery.yaml, glama.json — MCP server discovery manifests.
 - config.example.toml — every config key, annotated.
-- docs/guides/ — auth, upgrades, HA tutorial, SQLite drop-in, audit, branching modes, BaaS.
+- docs/guides/ — auth, upgrades, HA tutorial, crash recovery & redo log (crash-recovery.md), SQLite drop-in, audit, branching modes, BaaS.
 - docs/release-notes/v5.2.1.md — latest release (`v5.2.1`): `15/15` durable
   `de_bench_1m` wins vs. PostgreSQL 18.4, `13/14` durable `pgbench -s 10`
   matrix wins (`13/13` live queries, up to `8.25x` tuned PG 18.4 / `14.93x`

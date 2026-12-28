@@ -15589,6 +15589,8 @@ impl EmbeddedDatabase {
     /// WAL, no background GC/consolidation workers. Writes through this handle
     /// error. The handle sees on-disk state as of open; reopen to observe a
     /// writer's later commits.
+    /// Refused while the directory's redo log holds commits that are not in the
+    /// tables yet (a writer with `durable_commit` is running, or it crashed).
     pub fn open_read_only(path: impl AsRef<std::path::Path>) -> Result<Self> {
         Self::open_db(path, true)
     }
@@ -58121,6 +58123,9 @@ mod layout_epoch_tests {
 
 #[cfg(test)]
 mod direct_executor_truncate_tests;
+
+#[cfg(all(test, unix))]
+mod redo_recovery_tests;
 
 #[cfg(all(test, feature = "internal-tests"))]
 mod direct_copy_native_outcome_tests;

@@ -795,6 +795,7 @@ struct PerformanceArgs {
     profile: Option<heliosdb_nano::config::ProfileConfig>,
     durable: Option<bool>,
     result_cache: Option<bool>,
+    accept_redo_loss: bool,
 }
 
 impl PerformanceArgs {
@@ -816,6 +817,7 @@ impl PerformanceArgs {
         if let Some(v) = self.join_memory_limit_mb {
             config.performance.join_memory_limit_mb = v;
         }
+        config.storage.accept_redo_loss = self.accept_redo_loss;
         if !memory_mode {
             if !config.storage.durable_commit_explicit {
                 config.storage.durable_commit = true;
@@ -856,6 +858,9 @@ impl PerformanceArgs {
             Some(true) => args.push("--durable".to_string()),
             Some(false) => args.push("--no-durable".to_string()),
             None => {}
+        }
+        if self.accept_redo_loss {
+            args.push("--accept-redo-loss".to_string());
         }
         match self.result_cache {
             Some(true) => args.push("--result-cache".to_string()),
@@ -1770,6 +1775,12 @@ enum Commands {
         #[arg(long, conflicts_with = "durable")]
         no_durable: bool,
 
+        /// Open a data directory whose redo log lost acknowledged commits, without them.
+        /// Such a directory is refused otherwise. For one start: restore a backup or a
+        /// standby instead if there is one.
+        #[arg(long)]
+        accept_redo_loss: bool,
+
         /// Enable the server-wide wire/query result cache by default (`16 MiB` unless configured).
         #[arg(long, conflicts_with = "no_result_cache")]
         result_cache: bool,
@@ -2399,6 +2410,7 @@ async fn run(cli: Cli) -> Result<()> {
             profile,
             durable,
             no_durable,
+            accept_redo_loss,
             result_cache,
             no_result_cache,
             authentication_timeout,
@@ -2727,6 +2739,7 @@ async fn run(cli: Cli) -> Result<()> {
             // GH#29 (c7, M3): `[performance]` overrides, same precedence (--profile > HELIOSDB_PROFILE).
             let resolved_profile = resolve_profile_arg(profile, std::env::var_os("HELIOSDB_PROFILE").as_deref())?;
             let performance_args = PerformanceArgs {
+                accept_redo_loss,
                 join_memory_limit_mb,
                 profile: resolved_profile,
                 durable: if durable {
@@ -6355,6 +6368,7 @@ fn run_config_check(path: Option<&std::path::Path>, strict: bool, json: bool) ->
 fn effective_persistent_profile_config(profile: heliosdb_nano::config::ProfileConfig) -> Config {
     let mut cfg = Config::with_profile(profile);
     let no_flags = PerformanceArgs {
+        accept_redo_loss: false,
         join_memory_limit_mb: None,
         profile: None,
         durable: None,
@@ -15888,10 +15902,37 @@ mod listen_resolution_tests {
     }
 
     #[test]
+    fn accept_redo_loss_cli_flag_applies_and_forwards() {
+        let parsed = Cli::try_parse_from(["nano", "start", "--data-dir", "/tmp/d", "--accept-redo-loss"]).unwrap();
+        let Commands::Start {
+            accept_redo_loss,
+            ..
+        } = parsed.command
+        else {
+            panic!("expected start");
+        };
+        assert!(accept_redo_loss);
+        let perf_args = PerformanceArgs {
+            join_memory_limit_mb: None,
+            profile: None,
+            durable: None,
+            result_cache: None,
+            accept_redo_loss,
+        };
+        let mut config = Config::default();
+        perf_args.apply_to_config(&mut config, false);
+        assert!(config.storage.accept_redo_loss);
+        let mut forwarded = Vec::new();
+        perf_args.push_cli_args(&mut forwarded);
+        assert!(forwarded.contains(&"--accept-redo-loss".to_string()), "{forwarded:?}");
+    }
+
+    #[test]
     fn v520_start_defaults_and_cli_overrides() {
         // Bare persistent server gets durable_commit=on, result_cache=off
         let mut persistent = Config::default();
         let no_flags = PerformanceArgs {
+            accept_redo_loss: false,
             join_memory_limit_mb: None,
             profile: None,
             durable: None,
@@ -15906,6 +15947,7 @@ mod listen_resolution_tests {
         // Explicit --profile fast sets durable_commit=off; --durable flips it back on
         let mut profiled = Config::default();
         let fast_profile = PerformanceArgs {
+            accept_redo_loss: false,
             join_memory_limit_mb: None,
             profile: Some(heliosdb_nano::config::ProfileConfig::Fast),
             durable: None,
@@ -15940,6 +15982,7 @@ mod listen_resolution_tests {
         assert_eq!(profile, Some(CliProfileArg::FastIngest));
         assert!(durable && !no_durable && result_cache && !no_result_cache);
         let perf_args = PerformanceArgs {
+            accept_redo_loss: false,
             join_memory_limit_mb: None,
             profile: profile.map(Into::into),
             durable: Some(durable),
@@ -15956,6 +15999,7 @@ mod listen_resolution_tests {
         // Workload deployment profiles + precedence over profile defaults
         let mut oltp_cfg = Config::default();
         let oltp_args = PerformanceArgs {
+            accept_redo_loss: false,
             join_memory_limit_mb: None,
             profile: Some(heliosdb_nano::config::ProfileConfig::Oltp),
             durable: None,
@@ -15988,6 +16032,7 @@ mod listen_resolution_tests {
         // and --no-result-cache overrides it cleanly
         let mut read_heavy_cfg = Config::default();
         PerformanceArgs {
+            accept_redo_loss: false,
             join_memory_limit_mb: None,
             profile: Some(heliosdb_nano::config::ProfileConfig::ReadHeavy),
             durable: None,
@@ -15998,6 +16043,7 @@ mod listen_resolution_tests {
         assert_eq!(read_heavy_cfg.server.max_connections, 256);
         let mut read_heavy_no_rc = Config::default();
         PerformanceArgs {
+            accept_redo_loss: false,
             join_memory_limit_mb: None,
             profile: Some(heliosdb_nano::config::ProfileConfig::ReadHeavy),
             durable: None,
@@ -16009,6 +16055,7 @@ mod listen_resolution_tests {
         // --profile analytics sets join_memory_limit_mb = 4096; CLI flag beats it
         let mut analytics_cfg = Config::default();
         PerformanceArgs {
+            accept_redo_loss: false,
             join_memory_limit_mb: None,
             profile: Some(heliosdb_nano::config::ProfileConfig::Analytics),
             durable: None,
@@ -16018,6 +16065,7 @@ mod listen_resolution_tests {
         assert_eq!(analytics_cfg.performance.join_memory_limit_mb, 4096);
         let mut analytics_cli_override = Config::default();
         PerformanceArgs {
+            accept_redo_loss: false,
             join_memory_limit_mb: Some(2048),
             profile: Some(heliosdb_nano::config::ProfileConfig::Analytics),
             durable: None,
@@ -16029,6 +16077,7 @@ mod listen_resolution_tests {
         // --profile edge & --profile vector
         let mut edge_cfg = Config::default();
         PerformanceArgs {
+            accept_redo_loss: false,
             join_memory_limit_mb: None,
             profile: Some(heliosdb_nano::config::ProfileConfig::Edge),
             durable: None,
@@ -16041,6 +16090,7 @@ mod listen_resolution_tests {
 
         let mut vec_cfg = Config::default();
         PerformanceArgs {
+            accept_redo_loss: false,
             join_memory_limit_mb: None,
             profile: Some(heliosdb_nano::config::ProfileConfig::Vector),
             durable: None,
