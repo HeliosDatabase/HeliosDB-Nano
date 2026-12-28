@@ -221,7 +221,6 @@
     clippy::maybe_infinite_iter,
     clippy::needless_option_as_deref,
     clippy::suspicious_else_formatting,
-    clippy::useless_transmute,
     // Casting lints - intentional in numeric code
     clippy::cast_precision_loss,
     clippy::cast_possible_truncation,
@@ -339,6 +338,7 @@ mod sql_prepared; // SQL PREPARE / EXECUTE as a client sees them, and pg_prepare
 mod types;
 mod utility_ddl; // REINDEX, CREATE DOMAIN, CREATE TABLESPACE
 mod write_volume;
+pub(crate) mod yaml_util;
 // `config` was originally private but the encryption / sync
 // benchmarks reference its `KeySource` enum directly.  Promoted
 // to `pub` so the benches compile.  External consumers should
@@ -16130,10 +16130,9 @@ impl EmbeddedDatabase {
             std::sync::Arc::clone(&storage),
         ));
 
-        // Use temporary directory for in-memory DB dumps if not specified
-        let dump_path = std::env::temp_dir().join("heliosdb_dumps");
-        let dump_manager =
-            std::sync::Arc::new(storage::DumpManager::new(dump_path, storage::DumpCompressionType::Zstd));
+        let dump_manager = std::sync::Arc::new(storage::DumpManager::new_in_memory(
+            storage::DumpCompressionType::Zstd,
+        ));
 
         let engine_instance = storage.instance_id();
         let session_manager = std::sync::Arc::new(crate::session::SessionManager::new_for_engine(engine_instance));
@@ -16443,14 +16442,15 @@ impl EmbeddedDatabase {
             std::sync::Arc::clone(&storage),
         ));
 
-        let dump_path = if let Some(ref p) = config.storage.path {
-            p.clone()
-        } else {
-            std::env::temp_dir().join("heliosdb_dumps")
+        let dump_manager = match config.storage.path {
+            Some(ref p) => std::sync::Arc::new(storage::DumpManager::new(
+                p.clone(),
+                storage::DumpCompressionType::Zstd,
+            )),
+            None => std::sync::Arc::new(storage::DumpManager::new_in_memory(
+                storage::DumpCompressionType::Zstd,
+            )),
         };
-
-        let dump_manager =
-            std::sync::Arc::new(storage::DumpManager::new(dump_path, storage::DumpCompressionType::Zstd));
 
         let engine_instance = storage.instance_id();
         let session_manager = std::sync::Arc::new(crate::session::SessionManager::new_for_engine(engine_instance));
@@ -32693,12 +32693,13 @@ impl EmbeddedDatabase {
         path: &std::path::Path,
         compression: storage::DumpCompressionType,
     ) -> Result<storage::DumpMetadata> {
-        // Create a temporary manager with the requested compression
-        let manager = storage::DumpManager::new(
-            path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf(),
-            compression,
-        );
-        manager.create_full_dump(path, self)
+        let manager = match self.storage.data_dir() {
+            Some(dir) => storage::DumpManager::new(dir.to_path_buf(), compression),
+            None => storage::DumpManager::new_in_memory(compression),
+        };
+        let metadata = manager.create_full_dump(path, self)?;
+        self.dump_manager.sync_baseline_from(&manager);
+        Ok(metadata)
     }
 
     /// Create a full dump without compression
@@ -38874,6 +38875,7 @@ impl EmbeddedDatabase {
     pub fn mark_table_dirty(&self, table: &str) {
         // Use a dummy key for tracking
         let _ = self.dirty_tracker.track_insert(table, "dummy_key", &[]);
+        self.dump_manager.dirty_tracker().mark_table_dirty(table);
     }
 
     /// Query data with parameters (SAFE - prevents SQL injection)

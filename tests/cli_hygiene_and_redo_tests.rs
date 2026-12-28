@@ -1,0 +1,352 @@
+#![allow(
+    clippy::unwrap_used,
+    clippy::expect_used,
+    clippy::panic,
+    clippy::indexing_slicing
+)]
+#![cfg(unix)]
+
+#[path = "support/ports.rs"]
+mod ports;
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpStream};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+
+struct ChildGuard(Option<Child>);
+
+impl Drop for ChildGuard {
+    fn drop(&mut self) {
+        if let Some(mut c) = self.0.take() {
+            let _ = c.kill();
+            let _ = c.wait();
+        }
+    }
+}
+
+fn pg_exec_tcp(port: u16, sql: &str) {
+    let addr: SocketAddr = format!("127.0.0.1:{port}").parse().unwrap();
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(5)).unwrap();
+    stream.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+
+    // StartupMessage
+    let params = b"user\0postgres\0database\0postgres\0\0";
+    let mut startup = ((params.len() + 8) as u32).to_be_bytes().to_vec();
+    startup.extend_from_slice(&196608u32.to_be_bytes());
+    startup.extend_from_slice(params);
+    stream.write_all(&startup).unwrap();
+
+    let read_until_ready = |s: &mut TcpStream| loop {
+        let mut hdr = [0u8; 5];
+        s.read_exact(&mut hdr).unwrap();
+        let len = u32::from_be_bytes(hdr[1..5].try_into().unwrap()) as usize;
+        let mut body = vec![0u8; len - 4];
+        s.read_exact(&mut body).unwrap();
+        assert_ne!(hdr[0], b'E', "PG error: {}", String::from_utf8_lossy(&body));
+        if hdr[0] == b'Z' {
+            break;
+        }
+    };
+    read_until_ready(&mut stream);
+
+    // Simple Query ('Q')
+    let mut q = Vec::with_capacity(6 + sql.len());
+    q.push(b'Q');
+    q.extend_from_slice(&((5 + sql.len()) as u32).to_be_bytes());
+    q.extend_from_slice(sql.as_bytes());
+    q.push(0);
+    stream.write_all(&q).unwrap();
+    read_until_ready(&mut stream);
+
+    // Terminate ('X')
+    stream.write_all(&[b'X', 0, 0, 0, 4]).unwrap();
+}
+
+#[test]
+fn memory_dump_on_shutdown_creates_fresh_dir_and_validates_writability() {
+    let bin = env!("CARGO_BIN_EXE_heliosdb-nano");
+    let dir = tempfile::tempdir().unwrap();
+
+    // 1. Unwritable/invalid data_dir (parent is a regular file) must fail upfront.
+    let blocker = dir.path().join("not_a_dir");
+    fs::write(&blocker, b"file").unwrap();
+    let bad_dir = blocker.join("child");
+    let bad = Command::new(bin)
+        .args([
+            "start",
+            "--memory",
+            "--dump-on-shutdown",
+            "--data-dir",
+            bad_dir.to_str().unwrap(),
+            "--port",
+            "0",
+            "--http-port",
+            "0",
+        ])
+        .output()
+        .unwrap();
+    assert!(!bad.status.success(), "must fail upfront when dump dir cannot be created");
+
+    // 2. Non-existent fresh directory under --memory --dump-on-shutdown is created
+    //    and receives a valid shutdown_dump.heliodump on SIGTERM.
+    let fresh_dir = dir.path().join("fresh_mem_dump");
+    assert!(!fresh_dir.exists());
+    let port = ports::free_port();
+    let ready_file = dir.path().join("mem.ready");
+    let child = Command::new(bin)
+        .args([
+            "start",
+            "--memory",
+            "--dump-on-shutdown",
+            "--data-dir",
+            fresh_dir.to_str().unwrap(),
+            "--port",
+            &port.to_string(),
+            "--http-port",
+            "0",
+        ])
+        .env("HELIOSDB_NANO_READY_FILE", &ready_file)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut guard = ChildGuard(Some(child));
+
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while !ready_file.exists() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(ready_file.exists(), "memory server did not become ready");
+    assert!(fresh_dir.is_dir(), "fresh dump directory must be created upfront");
+
+    pg_exec_tcp(port, "CREATE TABLE mem_t (id INT PRIMARY KEY, v TEXT); INSERT INTO mem_t VALUES (7, 'ok');");
+
+    let pid = guard.0.as_ref().unwrap().id();
+    let kill_res = Command::new("kill")
+        .args(["-TERM", &pid.to_string()])
+        .status()
+        .unwrap();
+    assert!(kill_res.success());
+
+    let status = guard.0.take().unwrap().wait().unwrap();
+    assert!(status.success(), "clean shutdown with dump must exit 0, got {status:?}");
+
+    let dump_path = fresh_dir.join("shutdown_dump.heliodump");
+    assert!(dump_path.is_file(), "shutdown_dump.heliodump must exist");
+    heliosdb_nano::cli::verify_dump_file(&dump_path).expect("shutdown dump must verify cleanly");
+}
+
+#[test]
+fn sql_d_recovers_pending_redo_after_sigkill_of_durable_server() {
+    let bin = env!("CARGO_BIN_EXE_heliosdb-nano");
+    let dir = tempfile::tempdir().unwrap();
+    let srv_dir = dir.path().join("durable_srv");
+    let ready_file = dir.path().join("srv.ready");
+
+    let child = Command::new(bin)
+        .args([
+            "start",
+            "--data-dir",
+            srv_dir.to_str().unwrap(),
+            "--durable",
+            "--port",
+            "0",
+            "--http-port",
+            "0",
+        ])
+        .env("HELIOSDB_NANO_READY_FILE", &ready_file)
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .unwrap();
+    let mut guard = ChildGuard(Some(child));
+
+    let sock = heliosdb_nano::admin::socket::default_socket_path(&srv_dir);
+    let deadline = Instant::now() + Duration::from_secs(15);
+    while (!ready_file.exists() || !heliosdb_nano::admin::client::is_listening(&sock)) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    assert!(
+        heliosdb_nano::admin::client::is_listening(&sock),
+        "admin socket did not become ready"
+    );
+
+    {
+        let mut client =
+            heliosdb_nano::admin::client::AdminClient::connect(&sock, heliosdb_nano::admin::BOOTSTRAP_SUPERUSER)
+                .unwrap();
+        client
+            .simple_query("CREATE TABLE crash_t (id INT PRIMARY KEY, note TEXT)")
+            .unwrap();
+        client
+            .simple_query("INSERT INTO crash_t VALUES (1, 'before_sigkill')")
+            .unwrap();
+    }
+
+    // Abruptly SIGKILL the durable server so committed data may reside only in <data_dir>/redo/.
+    let mut child = guard.0.take().unwrap();
+    let _ = child.kill();
+    let _ = child.wait();
+    assert!(srv_dir.join("redo").is_dir(), "durable server should create redo directory");
+
+    let sql_out = Command::new(bin)
+        .args([
+            "sql",
+            "-d",
+            srv_dir.to_str().unwrap(),
+            "-c",
+            "SELECT id, note FROM crash_t",
+            "--format",
+            "csv",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        sql_out.status.success(),
+        "sql -d failed: {}",
+        String::from_utf8_lossy(&sql_out.stderr)
+    );
+    let stdout = String::from_utf8_lossy(&sql_out.stdout);
+    assert!(
+        stdout.contains("1,before_sigkill"),
+        "sql -d must replay redo and see committed row after SIGKILL; got:\n{stdout}"
+    );
+}
+
+#[test]
+fn start_fails_closed_on_unsupported_auth_or_incomplete_tls_config() {
+    let bin = env!("CARGO_BIN_EXE_heliosdb-nano");
+    let dir = tempfile::tempdir().unwrap();
+    for (idx, toml_body) in [
+        "[authentication]\nenabled = true\nmethod = \"jwt\"\n",
+        "[authentication]\nusers_file = \"/etc/helios/users.json\"\n",
+        "[authentication]\nenabled = true\nmethod = \"trust\"\n",
+        "[server]\ntls_enabled = true\n",
+    ]
+    .iter()
+    .enumerate()
+    {
+        let cfg_path = dir.path().join(format!("bad_{idx}.toml"));
+        fs::write(&cfg_path, toml_body).unwrap();
+        let out = Command::new(bin)
+            .args([
+                "start",
+                "--memory",
+                "--config",
+                cfg_path.to_str().unwrap(),
+                "--port",
+                "0",
+                "--http-port",
+                "0",
+            ])
+            .output()
+            .unwrap();
+        assert!(
+            !out.status.success(),
+            "start must fail closed for config:\n{toml_body}"
+        );
+    }
+}
+
+#[test]
+fn cli_dump_append_captures_only_modified_tables_across_invocations() {
+    let bin = env!("CARGO_BIN_EXE_heliosdb-nano");
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let full_dump = dir.path().join("full.heliodump");
+    let inc_dump = dir.path().join("inc.heliodump");
+
+    let init_sql = Command::new(bin)
+        .args([
+            "sql",
+            "-d",
+            db_dir.to_str().unwrap(),
+            "-c",
+            "CREATE TABLE t1 (id INT PRIMARY KEY, v TEXT); INSERT INTO t1 VALUES (1, 'keep'); CREATE TABLE t2 (id INT PRIMARY KEY, v TEXT); INSERT INTO t2 VALUES (1, 'v1');",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        init_sql.status.success(),
+        "init sql failed: {}",
+        String::from_utf8_lossy(&init_sql.stderr)
+    );
+
+    let full = Command::new(bin)
+        .args([
+            "dump",
+            "-d",
+            db_dir.to_str().unwrap(),
+            "-o",
+            full_dump.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        full.status.success(),
+        "full dump failed: {}",
+        String::from_utf8_lossy(&full.stderr)
+    );
+
+    let write_t2 = Command::new(bin)
+        .args([
+            "sql",
+            "-d",
+            db_dir.to_str().unwrap(),
+            "-c",
+            "INSERT INTO t2 VALUES (2, 'v2');",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        write_t2.status.success(),
+        "write t2 failed: {}",
+        String::from_utf8_lossy(&write_t2.stderr)
+    );
+
+    let inc = Command::new(bin)
+        .args([
+            "dump",
+            "-d",
+            db_dir.to_str().unwrap(),
+            "-o",
+            inc_dump.to_str().unwrap(),
+            "--append",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        inc.status.success(),
+        "dump --append failed: {}",
+        String::from_utf8_lossy(&inc.stderr)
+    );
+    let layout = heliosdb_nano::storage::dump::verify_dump_file(&inc_dump).unwrap();
+    assert_eq!(layout.tables, vec!["t2"]);
+
+    let inc_again = Command::new(bin)
+        .args([
+            "dump",
+            "-d",
+            db_dir.to_str().unwrap(),
+            "-o",
+            inc_dump.to_str().unwrap(),
+            "--append",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !inc_again.status.success(),
+        "second dump --append with no new writes should fail"
+    );
+    let err = format!(
+        "{}{}",
+        String::from_utf8_lossy(&inc_again.stdout),
+        String::from_utf8_lossy(&inc_again.stderr)
+    );
+    assert!(
+        err.contains("No dirty tables to dump"),
+        "expected 'No dirty tables to dump', got: {err}"
+    );
+}

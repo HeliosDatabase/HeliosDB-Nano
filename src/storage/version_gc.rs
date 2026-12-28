@@ -1192,21 +1192,13 @@ fn volume_percent_bytes(path: Option<&std::path::Path>, pct: f64) -> Option<u64>
     }
     #[cfg(unix)]
     {
-        use std::ffi::CString;
-        use std::os::unix::ffi::OsStrExt;
         let check_path = path.unwrap_or_else(|| std::path::Path::new("."));
         let probe = if check_path.exists() {
             check_path
         } else {
             check_path.parent().unwrap_or_else(|| std::path::Path::new("."))
         };
-        let c_path = CString::new(probe.as_os_str().as_bytes()).ok()?;
-        let mut stat: libc::statvfs = unsafe { std::mem::zeroed() };
-        let rc = unsafe { libc::statvfs(c_path.as_ptr(), &mut stat) };
-        if rc != 0 {
-            return None;
-        }
-        let total = (stat.f_blocks as u128).saturating_mul(stat.f_frsize as u128);
+        let total = crate::storage::disk::total_bytes(probe).ok()?;
         let budget = ((total as f64) * (pct / 100.0)) as u64;
         Some(budget)
     }

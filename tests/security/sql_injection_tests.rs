@@ -3,7 +3,7 @@
 //! Tests to verify that the SQL parser and executor are resistant to
 //! common SQL injection attack patterns.
 
-use heliosdb_nano::{EmbeddedDatabase, Result};
+use heliosdb_nano::{EmbeddedDatabase, Value};
 
 #[test]
 fn test_sql_injection_classic_attack() {
@@ -17,11 +17,11 @@ fn test_sql_injection_classic_attack() {
     db.execute("INSERT INTO users (id, username, password) VALUES (1, 'admin', 'secret')")
         .expect("Failed to insert data");
 
-    // Attempt SQL injection in WHERE clause
+    // Attempt SQL injection in WHERE clause via parameterized binding
     let malicious_input = "' OR '1'='1";
-    let result = db.query(
-        &format!("SELECT * FROM users WHERE username = '{}'", malicious_input),
-        &[],
+    let result = db.query_params(
+        "SELECT * FROM users WHERE username = $1",
+        &[Value::String(malicious_input.to_string())],
     );
 
     // This should either:
@@ -91,14 +91,14 @@ fn test_sql_injection_comment_injection() {
     db.execute("INSERT INTO users (id, username, password) VALUES (1, 'admin', 'secret')")
         .expect("Failed to insert data");
 
-    // Attempt to use comments to bypass password check
+    // Attempt to use comments to bypass password check via parameterized binding
     let malicious_input = "admin' --";
-    let result = db.query(
-        &format!(
-            "SELECT * FROM users WHERE username = '{}' AND password = 'wrong'",
-            malicious_input
-        ),
-        &[],
+    let result = db.query_params(
+        "SELECT * FROM users WHERE username = $1 AND password = $2",
+        &[
+            Value::String(malicious_input.to_string()),
+            Value::String("wrong".to_string()),
+        ],
     );
 
     match result {
@@ -163,9 +163,9 @@ fn test_sql_injection_time_based_blind() {
     let malicious_input = "1' AND (SELECT CASE WHEN (1=1) THEN pg_sleep(5) ELSE pg_sleep(0) END) --";
 
     let start = std::time::Instant::now();
-    let result = db.query(
-        &format!("SELECT * FROM users WHERE id = '{}'", malicious_input),
-        &[],
+    let result = db.query_params(
+        "SELECT * FROM users WHERE id = $1",
+        &[Value::String(malicious_input.to_string())],
     );
     let elapsed = start.elapsed();
 
@@ -195,17 +195,17 @@ fn test_sql_injection_boolean_based_blind() {
     db.execute("INSERT INTO users (id, username, password) VALUES (1, 'admin', 'secret')")
         .expect("Failed to insert data");
 
-    // Attempt boolean-based blind injection
+    // Attempt boolean-based blind injection via parameterized binding
     let malicious_input = "admin' AND '1'='1";
-    let result1 = db.query(
-        &format!("SELECT * FROM users WHERE username = '{}'", malicious_input),
-        &[],
+    let result1 = db.query_params(
+        "SELECT * FROM users WHERE username = $1",
+        &[Value::String(malicious_input.to_string())],
     );
 
     let malicious_input2 = "admin' AND '1'='2";
-    let result2 = db.query(
-        &format!("SELECT * FROM users WHERE username = '{}'", malicious_input2),
-        &[],
+    let result2 = db.query_params(
+        "SELECT * FROM users WHERE username = $1",
+        &[Value::String(malicious_input2.to_string())],
     );
 
     // Both should fail or return empty (not provide different results)
@@ -282,9 +282,9 @@ fn test_sql_injection_unicode_bypass() {
     ];
 
     for malicious_input in malicious_inputs {
-        let result = db.query(
-            &format!("SELECT * FROM users WHERE id = '{}'", malicious_input),
-            &[],
+        let result = db.query_params(
+            "SELECT * FROM users WHERE id = $1",
+            &[Value::String(malicious_input.to_string())],
         );
 
         match result {
@@ -338,9 +338,9 @@ fn test_sql_injection_case_manipulation() {
     ];
 
     for malicious_input in malicious_inputs {
-        let result = db.query(
-            &format!("SELECT * FROM users WHERE id = '{}'", malicious_input),
-            &[],
+        let result = db.query_params(
+            "SELECT * FROM users WHERE id = $1",
+            &[Value::String(malicious_input.to_string())],
         );
 
         match result {

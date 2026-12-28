@@ -15,39 +15,15 @@
 # gains a test.
 
 [known_inert]
-# Nothing outside src/config.rs names these keys, so nothing can be reading them.
-compression.default_type | runtime-config | no reader in the source
-compression.enable_alp | runtime-config | no reader in the source
-compression.enable_fsst | runtime-config | no reader in the source
-compression.min_size_bytes | runtime-config | no reader in the source
-session.cleanup_interval_secs | sessions-audit | no reader in the source
-locks.deadlock_check_interval_ms | sessions-audit | no reader in the source
-locks.max_lock_holders | sessions-audit | no reader in the source
-resource_quotas.max_concurrent_queries | mcp-governed | no reader in the source
-resource_quotas.query_timeout_secs | mcp-governed | no reader in the source
-# Named in the 5.0 research as accepted and never acted on: the whole of [audit],
-# [compression] and [dump], and encryption.rotation_interval_days. The source does name
-# these (the modules exist; nothing wires them to the configuration that is loaded).
-audit.enabled | sessions-audit | module not wired to the loaded configuration
-audit.log_ddl | sessions-audit | module not wired to the loaded configuration
-audit.log_dml | sessions-audit | module not wired to the loaded configuration
-audit.log_select | sessions-audit | module not wired to the loaded configuration
-audit.log_transactions | sessions-audit | module not wired to the loaded configuration
-audit.log_auth | sessions-audit | module not wired to the loaded configuration
-audit.retention_days | sessions-audit | module not wired to the loaded configuration
-audit.async_buffer_size | sessions-audit | module not wired to the loaded configuration
-audit.enable_checksums | sessions-audit | module not wired to the loaded configuration
-audit.max_query_length | sessions-audit | module not wired to the loaded configuration
-audit.capture_metadata.capture_client_ip | sessions-audit | module not wired to the loaded configuration
-audit.capture_metadata.capture_application_name | sessions-audit | module not wired to the loaded configuration
-audit.capture_metadata.capture_database_name | sessions-audit | module not wired to the loaded configuration
-audit.capture_metadata.capture_execution_time | sessions-audit | module not wired to the loaded configuration
-audit.capture_metadata.capture_custom_fields | sessions-audit | module not wired to the loaded configuration
-compression.level | runtime-config | module not wired to the loaded configuration
+# All formerly unactioned keys have either been wired (`audit.enabled`) or moved into
+# `INERT_KEYS` in `src/config.rs` so the config loader warns / strict-rejects them.
 
 [no_test_sets_it]
 storage.version_gc_max_per_cycle | runtime-config
 storage.rocksdb_min_write_buffer_number_to_merge | runtime-config
+storage.direct_redo_lgwr | runtime-config
+storage.rocksdb_compaction_rate_limit_mb_sec | runtime-config
+storage.rocksdb_max_subcompactions | runtime-config
 encryption.zke.enabled | backup
 encryption.zke.mode | backup
 encryption.zke.require_key_hash | backup
@@ -55,10 +31,6 @@ encryption.zke.replay_protection | backup
 encryption.zke.nonce_window_secs | backup
 encryption.zke.max_cached_nonces | backup
 server.idle_timeout_secs | sessions-audit
-server.tcp_keepalives_idle | sessions-audit
-server.tcp_keepalives_interval | sessions-audit
-server.tcp_keepalives_count | sessions-audit
-server.max_connections_warn_percent | sessions-audit
 server.copy_max_buffered_rows | pgwire-rest
 server.copy_max_record_bytes | pgwire-rest
 replication.startup_timeout_secs | ha-online
@@ -66,11 +38,7 @@ replication.standby_hosts | ha-online
 replication.archive.segment_max_bytes | ha-online
 replication.archive.segment_max_secs | ha-online
 replication.archive.poll_ms | ha-online
-replication.tls_enabled | ha-online
-replication.tls_cert_path | ha-online
-replication.tls_key_path | ha-online
 replication.tls_ca_path | ha-online
-replication.tls_post_quantum | ha-online
 replication.primary_tls_client_cert_path | ha-online
 replication.primary_tls_client_key_path | ha-online
 replication.snapshot_export_lease_secs | ha-online

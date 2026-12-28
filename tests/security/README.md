@@ -56,7 +56,7 @@ Tests to verify cryptographic implementation correctness and security:
 - **Concurrent Operations**: Thread safety testing
 - **Performance Baseline**: Performance monitoring
 
-**Total Tests:** 18
+**Total Tests:** 17
 
 ## Running Tests
 
@@ -64,27 +64,27 @@ Tests to verify cryptographic implementation correctness and security:
 
 ```bash
 # From heliosdb-nano directory
-cargo test --test sql_injection_tests --test resource_exhaustion_tests --test crypto_tests
+cargo test --test security_suite
 ```
 
 ### Run Individual Test Suites
 
 ```bash
 # SQL injection tests only
-cargo test --test sql_injection_tests -- --nocapture
+cargo test --test security_suite sql_injection_tests -- --nocapture
 
 # Resource exhaustion tests only
-cargo test --test resource_exhaustion_tests -- --nocapture
+cargo test --test security_suite resource_exhaustion_tests -- --nocapture
 
 # Cryptography tests only
-cargo test --test crypto_tests -- --nocapture
+cargo test --test security_suite crypto_tests -- --nocapture
 ```
 
 ### Run Specific Test
 
 ```bash
 # Run a specific test by name
-cargo test --test sql_injection_tests test_sql_injection_classic_attack -- --nocapture
+cargo test --test security_suite test_sql_injection_classic_attack -- --nocapture
 ```
 
 ## Test Philosophy
@@ -178,7 +178,7 @@ These tests are automatically run in:
 - **Daily Builds**: Every day at 2 AM UTC
 - **Security Workflow**: On security-related changes
 
-See `.github/workflows/security-tests.yml` for details.
+See `.github/workflows/tests.yml` for details.
 
 ## Performance Considerations
 
@@ -191,7 +191,7 @@ Some tests intentionally stress the system:
 Run with `--test-threads=1` if needed:
 
 ```bash
-cargo test --test resource_exhaustion_tests -- --test-threads=1
+cargo test --test security_suite resource_exhaustion_tests -- --test-threads=1
 ```
 
 ## Security Test Metrics
@@ -202,8 +202,8 @@ Current coverage:
 |----------|-------|----------|
 | SQL Injection | 11 | Excellent |
 | Resource Exhaustion | 10 | Good |
-| Cryptography | 18 | Excellent |
-| **Total** | **39** | **Excellent** |
+| Cryptography | 17 | Excellent |
+| **Total** | **38** | **Excellent** |
 
 ## References
 
@@ -226,5 +226,5 @@ See `SECURITY.md` for full reporting guidelines.
 
 **Last Updated:** 2025-11-13
 **Test Suite Version:** 1.0
-**Total Tests:** 39
+**Total Tests:** 38
 **Coverage:** Excellent

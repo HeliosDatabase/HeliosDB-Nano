@@ -347,7 +347,7 @@ fn check_owned_directory(metadata: &Metadata) -> Result<()> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::MetadataExt;
-        if metadata.uid() != unsafe { libc::geteuid() } || metadata.mode() & 0o022 != 0 {
+        if metadata.uid() != crate::admin::peer::server_uid() || metadata.mode() & 0o022 != 0 {
             return Err(invalid("directory must be owned and not group/world writable"));
         }
         Ok(())
@@ -2051,6 +2051,8 @@ fn rename_noreplace(source: &Path, target: &Path) -> Result<()> {
         use std::{ffi::CString, os::unix::ffi::OsStrExt};
         let source = CString::new(source.as_os_str().as_bytes()).map_err(|_| invalid("NUL source path"))?;
         let target = CString::new(target.as_os_str().as_bytes()).map_err(|_| invalid("NUL target path"))?;
+        // SAFETY: `source` and `target` are NUL-terminated `CString`s owned for the duration of
+        // the `renameat2(2)` syscall, and `AT_FDCWD` is valid for both directory descriptors.
         if unsafe {
             libc::renameat2(
                 libc::AT_FDCWD,

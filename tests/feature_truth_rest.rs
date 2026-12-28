@@ -323,6 +323,96 @@ fn valid_body(route: &Route) -> &'static str {
         ("cancellation", "POST", "/cancel-session") => r#"{"session_id":1}"#,
         ("data", "POST", _) => r#"{"rows":[{"id":2,"name":"two"}]}"#,
         ("data", "PUT", _) => r#"{"values":{"name":"uno"},"filter":"id = 1"}"#,
+        // OADS-002 BranchGym (/v1/gym/*) — 11 POST routes
+        ("gym", "POST", "/capture" | "/snapshots" | "/snapshots/capture") => {
+            r#"{"name":"x1","branch":"main"}"#
+        }
+        ("gym", "POST", "/fork" | "/fork_batch") => {
+            r#"{"batch_id":"x1","parent":"main","count":1}"#
+        }
+        ("gym", "POST", "/destroy") => r#"{"batch_id":"x1"}"#,
+        ("gym", "POST", "/reset") => r#"{"branch":"main"}"#,
+        ("gym", "POST", "/step" | "/step_batch") => {
+            r#"{"steps":[{"branch":"main","sql":"SELECT 1"}]}"#
+        }
+        ("gym", "POST", "/reward" | "/verify_batch") => {
+            r#"{"branches":["main"],"verifier_sql":"SELECT 1"}"#
+        }
+        // OADS-001 SpecTX (/v1/proposals/*, /v1/spectx/*)
+        ("proposals", "POST", "/") => r#"{"name":"ft_prop"}"#,
+        ("proposals", "POST", "/race") => r#"{"proposals":["x1"],"score_expr":"SELECT 1"}"#,
+        ("proposals", "POST", "/:id/execute") => r#"{"sql":"SELECT 1"}"#,
+        ("proposals", "POST", "/:id/query") => r#"{"sql":"SELECT 1"}"#,
+        ("proposals", "POST", "/guards") => {
+            r#"{"name":"ft_guard","kind":{"kind":"no_ddl_drop"},"severity":"block"}"#
+        }
+        ("proposals", "POST", "/verify") => {
+            r#"{"spec_version":"0.1","proposal_id":"x1","proposal_name":"x1","branch_name":"main","parent_branch":"main","base_scn":0,"head_scn":0,"author":"test","rows_inserted":0,"rows_updated":0,"rows_deleted":0,"schema_changes":0,"affected_tables":[],"pk_merkle_root":"","guard_verdicts":[],"all_block_guards_passed":true,"created_at_rfc3339":"2026-01-01T00:00:00Z","signature_alg":"none"}"#
+        }
+        // OADS Wave 1–3 (/v1/*)
+        ("oads", "POST", "/tags") => r#"{"name":"x1","branch":"main"}"#,
+        ("oads", "POST", "/trusttags/policies") => {
+            r#"{"name":"ft_pol","mask":1,"protected_tables":["ft_items"]}"#
+        }
+        ("oads", "POST", "/trusttags/check") => r#"{"session_mask":0,"table":"ft_items"}"#,
+        ("oads", "POST", "/trusttags/tag") => r#"{"table":"ft_items","pk":"1","mask":1}"#,
+        ("oads", "POST", "/trusttags/envelope") => r#"{"action":"sign","session_id":"s1","mask":1}"#,
+        ("oads", "POST", "/context/compile") => {
+            r#"{"query":"SELECT * FROM ft_items","budget_tokens":100}"#
+        }
+        ("oads", "POST", "/mind/export") => r#"{"name":"x1","branch":"main"}"#,
+        ("oads", "POST", "/mind/hibernate" | "/mind/wake" | "/mind/archive") => r#"{"name":"x1"}"#,
+        ("oads", "POST", "/mind/import") => r#"{"bundle_b64":""}"#,
+        ("oads", "POST", "/polyspec/validate") => r#"{"name":"ft_stack","bindings":[]}"#,
+        ("oads", "POST", "/polyspec/validate-yaml") => r#"{"yaml":"name: ft_stack\n"}"#,
+        ("oads", "POST", "/toolddl/tools") => r#"{"name":"ft_tool","source_object":"ft_items"}"#,
+        ("oads", "POST", "/livebind/bindings") => {
+            r#"{"name":"ft_bind","query_sql":"SELECT 1","target_channel":"ch1"}"#
+        }
+        ("oads", "POST", "/ghostbranch/branches") => r#"{"name":"ft_ghost"}"#,
+        ("oads", "POST", "/ghostbranch/branches/:name/query") => r#"{"sql":"SELECT 1"}"#,
+        ("oads", "POST", "/ghostbranch/branches/:name/export") => r#"{"table":"ft_items"}"#,
+        ("oads", "POST", "/agentwasm/functions") => r#"{"name":"ft_wasm","wasm_hex":"0061736d01000000"}"#,
+        ("oads", "POST", "/semcache/put") => {
+            r#"{"role":"user","tenant_id":"t1","query":"q1","response":"r1"}"#
+        }
+        ("oads", "POST", "/semcache/get") => r#"{"role":"user","tenant_id":"t1","query":"q1"}"#,
+        ("oads", "POST", "/contractsql/contracts") => {
+            r#"{"name":"ft_c","version":1,"table":"ft_items","required_columns":["id"]}"#
+        }
+        ("oads", "POST", "/contractsql/validate") => {
+            r#"{"table":"ft_items","ddl_sql":"ALTER TABLE ft_items ADD COLUMN c INT"}"#
+        }
+        ("oads", "POST", "/datalease/leases") => {
+            r#"{"lease_id":"x1","principal":"u1","tables":["ft_items"],"max_rows":10,"ttl_secs":60}"#
+        }
+        ("oads", "POST", "/datalease/check") => r#"{"lease_id":"x1","table":"ft_items","requested_rows":1}"#,
+        ("oads", "POST", "/datalease/leases/:id/execute") => r#"{"table":"ft_items","sql":"SELECT 1"}"#,
+        ("oads", "POST", "/awp/worlds") => r#"{"world_id":"x1"}"#,
+        ("oads", "POST", "/awp/worlds/:id/join") => r#"{"agent_id":"a1"}"#,
+        ("oads", "POST", "/awp/worlds/:id/blackboard") => {
+            r#"{"kind":"BELIEF","key":"k1","value":1}"#
+        }
+        ("oads", "POST", "/kvsql/blocks") => {
+            r#"{"namespace":"ns1","prefix_hash":"h1","layer_index":0,"payload_b64":"AA=="}"#
+        }
+        ("oads", "POST", "/causaltrace/record") => r#"{"trace_id":"x1","sql":"SELECT 1"}"#,
+        ("oads", "POST", "/budgetsql/evaluate") => r#"{"max_latency_ms":100,"max_rows_scanned":100}"#,
+        ("oads", "POST", "/semanticsql/constraints") => {
+            r#"{"name":"ft_sc","table":"ft_items","column":"name","min_similarity":0.5}"#
+        }
+        ("oads", "POST", "/semanticsql/check") => r#"{"name":"ft_sc","vector":[1.0,0.0]}"#,
+        ("oads", "POST", "/semanticsql/validate-row") => {
+            r#"{"table":"ft_items","column":"name","vector":[1.0,0.0]}"#
+        }
+        ("oads", "POST", "/meshsync/deltas") => {
+            r#"{"peer_id":"p1","clock_seq":1,"ciphertext_digest":"d1","ciphertext_bytes":16,"key_id":"k1"}"#
+        }
+        ("oads", "POST", "/meshsync/export-branch") => {
+            r#"{"source_branch":"main","peer_id":"p1","key_id":"k1"}"#
+        }
+        ("oads", "POST", "/shadowcut/cuts") => r#"{"cut_id":"x1"}"#,
+        ("oads", "POST", "/shadowcut/cuts/:id/compare") => r#"{"sql":"SELECT 1"}"#,
         _ => "{}",
     }
 }

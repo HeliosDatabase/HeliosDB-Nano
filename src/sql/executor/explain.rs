@@ -418,14 +418,14 @@ fn format_yaml_output(
     let mut yaml_parts = Vec::new();
 
     // Main explain output
-    if let Ok(yaml) = serde_yaml::to_string(output) {
+    if let Ok(yaml) = crate::yaml_util::to_yaml_string(output) {
         yaml_parts.push(yaml);
     }
 
     // Storage features
     if options.storage && !storage_features.is_empty() {
         yaml_parts.push("\n# Storage Features".to_string());
-        if let Ok(yaml) = serde_yaml::to_string(storage_features) {
+        if let Ok(yaml) = crate::yaml_util::to_yaml_string(storage_features) {
             yaml_parts.push(yaml);
         }
     }

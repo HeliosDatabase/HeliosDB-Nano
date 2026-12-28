@@ -35,8 +35,9 @@ pub fn l2_distance_squared(a: &[f32], b: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     {
         let features = cpu_features();
-        if features.avx2 && a.len() >= 8 {
-            // AVX2 path - process 8 floats at a time
+        if features.avx2 && features.fma && a.len() >= 8 {
+            // SAFETY: runtime detection verified both AVX2 and FMA required by `l2_distance_squared_avx2`,
+            // and `a.len() == b.len()` was asserted above.
             return unsafe { l2_distance_squared_avx2(a, b) };
         }
     }
@@ -58,7 +59,9 @@ pub fn cosine_distance(a: &[f32], b: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     {
         let features = cpu_features();
-        if features.avx2 && a.len() >= 8 {
+        if features.avx2 && features.fma && a.len() >= 8 {
+            // SAFETY: runtime detection verified both AVX2 and FMA required by `cosine_distance_avx2`,
+            // and `a.len() == b.len()` was asserted above.
             return unsafe { cosine_distance_avx2(a, b) };
         }
     }
@@ -80,7 +83,9 @@ pub fn dot_product(a: &[f32], b: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     {
         let features = cpu_features();
-        if features.avx2 && a.len() >= 8 {
+        if features.avx2 && features.fma && a.len() >= 8 {
+            // SAFETY: runtime detection verified both AVX2 and FMA required by `dot_product_avx2`,
+            // and `a.len() == b.len()` was asserted above.
             return unsafe { dot_product_avx2(a, b) };
         }
     }
@@ -478,5 +483,33 @@ mod tests {
         let b = vec![1.0, 2.0];
 
         let _ = l2_distance(&a, &b);
+    }
+
+    #[test]
+    fn test_fma_gate_and_remainder_lengths() {
+        let features = cpu_features();
+        if !features.fma {
+            assert!(!features.description().contains("FMA"));
+        }
+        // Exercise lengths both below 8 (always scalar) and non-multiples of 8 (SIMD + remainder).
+        for len in [1usize, 7, 9, 15, 33] {
+            let a: Vec<f32> = (0..len).map(|i| (i as f32) * 0.25 + 1.0).collect();
+            let b: Vec<f32> = (0..len).map(|i| (i as f32) * 0.5 + 0.5).collect();
+            assert_approx_eq(
+                l2_distance_squared(&a, &b),
+                l2_distance_squared_scalar(&a, &b),
+                &format!("L2 squared len {len}"),
+            );
+            assert_approx_eq(
+                cosine_distance(&a, &b),
+                cosine_distance_scalar(&a, &b),
+                &format!("Cosine len {len}"),
+            );
+            assert_approx_eq(
+                dot_product(&a, &b),
+                dot_product_scalar(&a, &b),
+                &format!("Dot product len {len}"),
+            );
+        }
     }
 }

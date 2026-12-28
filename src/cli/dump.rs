@@ -96,6 +96,40 @@ impl DumpCommand {
             },
         ))
     }
+
+    fn validate_remote_options(&self, format: DumpOutputFormat) -> Result<()> {
+        if self.append {
+            return Err(Error::config(
+                "--append is not supported with --connection; run `dump --data-dir ... --append` offline or omit --append for a full online logical dump",
+            ));
+        }
+        if format == DumpOutputFormat::Sql {
+            return Err(Error::config(
+                "--format sql is not supported with --connection; run `dump --data-dir ... --format sql` offline",
+            ));
+        }
+        if self.tables.is_some() {
+            return Err(Error::config(
+                "--tables is not supported with --connection; run `dump --data-dir ... --tables ...` offline",
+            ));
+        }
+        if !self.exclude_tables.is_empty() {
+            return Err(Error::config(
+                "--exclude-table is not supported with --connection; run `dump --data-dir ... --exclude-table ...` offline",
+            ));
+        }
+        if self.schema_only {
+            return Err(Error::config(
+                "--schema-only is not supported with --connection; run `dump --data-dir ... --schema-only` offline",
+            ));
+        }
+        if self.data_only {
+            return Err(Error::config(
+                "--data-only is not supported with --connection; run `dump --data-dir ... --format sql --data-only` offline",
+            ));
+        }
+        Ok(())
+    }
 }
 
 impl DumpCommand {
@@ -121,6 +155,7 @@ impl DumpCommand {
             }
             data_dir.clone()
         } else if let Some(ref conn) = self.connection {
+            self.validate_remote_options(format)?;
             return self.execute_remote(conn);
         } else {
             return Err(Error::config(
@@ -394,4 +429,111 @@ pub fn verify_dump_file(path: &std::path::Path) -> Result<()> {
         tables.join(", ")
     );
     Ok(())
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    fn remote_cmd() -> DumpCommand {
+        DumpCommand {
+            output: PathBuf::from("out.heliodump"),
+            append: false,
+            compression: "zstd".to_string(),
+            connection: Some("/tmp/nonexistent.sock".to_string()),
+            verbose: false,
+            data_dir: None,
+            memory: false,
+            config: None,
+            format: "binary".to_string(),
+            dialect: "nano".to_string(),
+            tables: None,
+            schema_only: false,
+            data_only: false,
+            exclude_tables: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn remote_dump_rejects_unsupported_flags_explicitly() {
+        let mut c = remote_cmd();
+        c.append = true;
+        assert!(c.execute().unwrap_err().to_string().contains("--append"));
+
+        let mut c = remote_cmd();
+        c.format = "sql".to_string();
+        assert!(c.execute().unwrap_err().to_string().contains("--format sql"));
+
+        let mut c = remote_cmd();
+        c.format = "sql".to_string();
+        c.dialect = "postgres".to_string();
+        assert!(c.execute().unwrap_err().to_string().contains("--format sql"));
+
+        let mut c = remote_cmd();
+        c.tables = Some(vec!["t1".to_string()]);
+        assert!(c.execute().unwrap_err().to_string().contains("--tables"));
+
+        let mut c = remote_cmd();
+        c.exclude_tables = vec!["t1".to_string()];
+        assert!(c.execute().unwrap_err().to_string().contains("--exclude-table"));
+
+        let mut c = remote_cmd();
+        c.schema_only = true;
+        assert!(c.execute().unwrap_err().to_string().contains("--schema-only"));
+
+        let mut c = remote_cmd();
+        c.data_only = true;
+        assert!(c.execute().unwrap_err().to_string().contains("--data-only"));
+    }
+
+    #[test]
+    fn dump_command_append_persists_dirty_tables_across_invocations() {
+        let db_dir = tempfile::tempdir().unwrap();
+        let dump_dir = tempfile::tempdir().unwrap();
+        let full_path = dump_dir.path().join("full.heliodump");
+        let inc_path = dump_dir.path().join("inc.heliodump");
+
+        {
+            let db = EmbeddedDatabase::new(db_dir.path()).unwrap();
+            db.execute("CREATE TABLE keep_tbl (id INT PRIMARY KEY)").unwrap();
+            db.execute("INSERT INTO keep_tbl VALUES (1)").unwrap();
+            db.execute("CREATE TABLE mod_tbl (id INT PRIMARY KEY, v TEXT)").unwrap();
+            db.execute("INSERT INTO mod_tbl VALUES (1, 'a')").unwrap();
+        }
+
+        let base_cmd = |output: PathBuf, append: bool| DumpCommand {
+            output,
+            append,
+            compression: "zstd".to_string(),
+            connection: None,
+            verbose: false,
+            data_dir: Some(db_dir.path().to_path_buf()),
+            memory: false,
+            config: None,
+            format: "binary".to_string(),
+            dialect: "nano".to_string(),
+            tables: None,
+            schema_only: false,
+            data_only: false,
+            exclude_tables: Vec::new(),
+        };
+
+        base_cmd(full_path.clone(), false).execute().unwrap();
+
+        {
+            let db = EmbeddedDatabase::new(db_dir.path()).unwrap();
+            db.execute("INSERT INTO mod_tbl VALUES (2, 'b')").unwrap();
+        }
+
+        base_cmd(inc_path.clone(), true).execute().unwrap();
+        let layout = crate::storage::dump::verify_dump_file(&inc_path).unwrap();
+        assert_eq!(layout.tables, vec!["mod_tbl"]);
+
+        let err = base_cmd(inc_path, true).execute().unwrap_err().to_string();
+        assert!(
+            err.contains("No dirty tables to dump"),
+            "second append with no writes should report no dirty tables: {err}"
+        );
+    }
 }

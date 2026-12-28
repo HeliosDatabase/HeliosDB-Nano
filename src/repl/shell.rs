@@ -1,5 +1,6 @@
 //! REPL shell implementation
 
+use std::collections::BTreeMap;
 use std::io::IsTerminal;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
@@ -29,6 +30,8 @@ pub struct ReplShell {
     quiet: bool,
     /// `\x`, `\pset`, `\t`, `\a`: how rows are drawn.
     display: DisplaySettings,
+    /// Client-side variables set via `\set` and expanded via `:name`.
+    vars: BTreeMap<String, String>,
 }
 
 impl ReplShell {
@@ -64,6 +67,7 @@ impl ReplShell {
             show_lsn: false,
             quiet: false,
             display,
+            vars: BTreeMap::new(),
         })
     }
 
@@ -226,6 +230,15 @@ impl ReplShell {
         if self.apply_display_command(&meta_cmd) {
             return false;
         }
+        let mut stdout = std::io::stdout();
+        match super::commands::apply_variable_command(&mut self.vars, &meta_cmd, &mut stdout) {
+            Ok(true) => return false,
+            Ok(false) => {}
+            Err(msg) => {
+                eprintln!("{}", formatter::format_error(&msg));
+                return false;
+            }
+        }
         match meta_cmd.execute(&self.db, self.show_timing, Some(&self.config)) {
             Ok(MetaCommandResult::Quit) => {
                 if !self.quiet {
@@ -284,6 +297,8 @@ impl ReplShell {
     }
 
     fn execute_sql(&mut self, sql: &str) {
+        let expanded = super::commands::expand_variables(sql, &self.vars);
+        let sql = expanded.as_str();
         if sql.trim().is_empty() {
             return;
         }
