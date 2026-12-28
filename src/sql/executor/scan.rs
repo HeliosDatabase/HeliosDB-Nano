@@ -4030,13 +4030,17 @@ pub(super) fn handle_filtered_scan(executor: &Executor, plan: &LogicalPlan) -> R
                                 Some(ScanDecodeHint::Columns(columns)) => Some(columns.clone()),
                                 None => None,
                             };
-                            let projected_filtered = if let Some(projection) = projection.as_deref() {
-                                storage.scan_table_with_schema_projected_filtered(
-                                    &actual_table_name,
-                                    &schema,
-                                    projection,
-                                    pushed_predicates,
-                                )?
+                            let projected_filtered = if storage_predicates_safe || materialized_predicate.is_none() {
+                                if let Some(projection) = projection.as_deref() {
+                                    storage.scan_table_with_schema_projected_filtered(
+                                        &actual_table_name,
+                                        &schema,
+                                        projection,
+                                        pushed_predicates,
+                                    )?
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             };

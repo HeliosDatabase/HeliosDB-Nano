@@ -7628,6 +7628,12 @@ impl<'a> Planner<'a> {
                         ],
                     });
                 }
+                if matches!(op, SqlBinaryOp::Divide) && crate::sql::params::sql_dialect_name() == "mysql" {
+                    return Ok(LogicalExpr::ScalarFunction {
+                        fun: "__mysql_div".to_string(),
+                        args: vec![self.expr_to_logical(left)?, self.expr_to_logical(right)?],
+                    });
+                }
                 let logical_op = self.sql_binary_op_to_logical(op)?;
                 let is_cmp = matches!(
                     logical_op,

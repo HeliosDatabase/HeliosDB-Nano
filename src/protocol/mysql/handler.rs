@@ -14,14 +14,12 @@ use bytes::{Buf, BufMut, Bytes, BytesMut};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::io::ErrorKind;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::TcpStream;
 #[cfg(unix)]
 use tokio::net::UnixStream;
 use tracing::{debug, error, info, warn};
-
-use regex::Regex;
 
 use crate::protocol::postgres::timeouts::{ConnectionTimeouts, SessionActivity};
 // The one identifier quoter in this crate (`"x"`, doubling an embedded `"`).
@@ -31,6 +29,7 @@ use crate::storage::dump::sql_text::quote_ident as quote_sql_ident;
 use crate::{EmbeddedDatabase, Tuple, Value};
 
 mod admin;
+mod compat_rewrite;
 mod login;
 mod session;
 
@@ -43,6 +42,12 @@ const SERVER_VERSION: &str = concat!("8.0.35-HeliosDB-Nano-", env!("CARGO_PKG_VE
 
 /// Default character set: utf8mb4_general_ci.
 pub(crate) const UTF8MB4_GENERAL_CI: u8 = 45;
+/// Binary character set (used for BLOB/BINARY wire columns).
+pub(crate) const BINARY_CHARSET: u8 = 63;
+/// Default `max_allowed_packet` (64 MiB), matching `vars::MAX_ALLOWED_PACKET`.
+pub(crate) const MAX_ALLOWED_PACKET: usize = super::vars::MAX_ALLOWED_PACKET;
+/// Maximum payload bytes of a single physical MySQL packet (`2^24 - 1`).
+const MAX_PACKET_PAYLOAD: usize = 0x00FF_FFFF;
 
 // ============================================================================
 // Capability Flags
@@ -93,6 +98,10 @@ impl CapabilityFlags {
         self.0 |= flag;
     }
 
+    pub fn clear(&mut self, flag: u32) {
+        self.0 &= !flag;
+    }
+
     pub fn as_u32(&self) -> u32 {
         self.0
     }
@@ -137,6 +146,7 @@ impl StatusFlags {
     pub const SERVER_STATUS_IN_TRANS: u16 = 0x0001;
     pub const SERVER_STATUS_AUTOCOMMIT: u16 = 0x0002;
     pub const SERVER_MORE_RESULTS_EXISTS: u16 = 0x0008;
+    pub const SERVER_PS_OUT_PARAMS: u16 = 0x1000;
 
     pub fn new(flags: u16) -> Self {
         Self(flags)
@@ -221,6 +231,98 @@ impl ColumnType {
             Value::PgScalar(_) => ColumnType::VarString,
         }
     }
+
+    /// Map a Nano schema `DataType` to the MySQL column type (used when a
+    /// result set is empty or a column contains only NULL values).
+    fn from_data_type(dt: &crate::DataType) -> Self {
+        match dt {
+            crate::DataType::Boolean => ColumnType::Tiny,
+            crate::DataType::Int2 => ColumnType::Short,
+            crate::DataType::Int4 => ColumnType::Long,
+            crate::DataType::Int8 => ColumnType::LongLong,
+            crate::DataType::Float4 => ColumnType::Float,
+            crate::DataType::Float8 => ColumnType::Double,
+            crate::DataType::Numeric => ColumnType::NewDecimal,
+            crate::DataType::Bytea => ColumnType::Blob,
+            crate::DataType::Date => ColumnType::Date,
+            crate::DataType::Time => ColumnType::Time,
+            crate::DataType::Timestamp | crate::DataType::Timestamptz => ColumnType::Timestamp,
+            crate::DataType::Json
+            | crate::DataType::Jsonb
+            | crate::DataType::Array(_)
+            | crate::DataType::Vector(_) => ColumnType::Json,
+            _ => ColumnType::VarString,
+        }
+    }
+
+    /// Widen two observed `ColumnType`s across rows of the same column so that
+    /// binary result-set encoding never truncates or mis-decodes later rows.
+    fn widen(acc: Self, next: Self) -> Self {
+        if acc == ColumnType::Null {
+            return next;
+        }
+        if next == ColumnType::Null || acc == next {
+            return acc;
+        }
+        let int_rank = |t: ColumnType| -> Option<u8> {
+            match t {
+                ColumnType::Tiny => Some(0),
+                ColumnType::Short => Some(1),
+                ColumnType::Long | ColumnType::Int24 => Some(2),
+                ColumnType::LongLong => Some(3),
+                _ => None,
+            }
+        };
+        if let (Some(a), Some(b)) = (int_rank(acc), int_rank(next)) {
+            return match a.max(b) {
+                0 => ColumnType::Tiny,
+                1 => ColumnType::Short,
+                2 => ColumnType::Long,
+                _ => ColumnType::LongLong,
+            };
+        }
+        let is_float = |t: ColumnType| matches!(t, ColumnType::Float | ColumnType::Double);
+        if (is_float(acc) || int_rank(acc).is_some()) && (is_float(next) || int_rank(next).is_some()) {
+            return ColumnType::Double;
+        }
+        let is_numeric_compat = |t: ColumnType| {
+            int_rank(t).is_some() || is_float(t) || matches!(t, ColumnType::NewDecimal | ColumnType::Decimal)
+        };
+        if is_numeric_compat(acc) && is_numeric_compat(next) {
+            return ColumnType::NewDecimal;
+        }
+        let is_date_time = |t: ColumnType| matches!(t, ColumnType::Date | ColumnType::Timestamp | ColumnType::DateTime);
+        if is_date_time(acc) && is_date_time(next) {
+            return ColumnType::Timestamp;
+        }
+        ColumnType::VarString
+    }
+}
+
+/// Infer lossless MySQL column types across all rows, falling back to `Schema`
+/// metadata when a column is empty or all-NULL.
+fn infer_column_types(schema: Option<&crate::Schema>, rows: &[Tuple], num_cols: usize) -> Vec<ColumnType> {
+    (0..num_cols)
+        .map(|i| {
+            let mut acc = ColumnType::Null;
+            for row in rows {
+                if let Some(val) = row.values.get(i) {
+                    if !matches!(val, Value::Null) {
+                        acc = ColumnType::widen(acc, ColumnType::from_value(val));
+                    }
+                }
+            }
+            if acc == ColumnType::Null {
+                schema
+                    .and_then(|s| s.columns.get(i))
+                    .map(|c| ColumnType::from_data_type(&c.data_type))
+                    .filter(|t| *t != ColumnType::Null)
+                    .unwrap_or(ColumnType::VarString)
+            } else {
+                acc
+            }
+        })
+        .collect()
 }
 
 // ============================================================================
@@ -239,6 +341,7 @@ pub enum Command {
     ComChangeUser = 0x11,
     ComStmtPrepare = 0x16,
     ComStmtExecute = 0x17,
+    ComStmtSendLongData = 0x18,
     ComStmtClose = 0x19,
     ComStmtReset = 0x1a,
     ComSetOption = 0x1b,
@@ -257,6 +360,7 @@ impl Command {
             0x11 => Some(Self::ComChangeUser),
             0x16 => Some(Self::ComStmtPrepare),
             0x17 => Some(Self::ComStmtExecute),
+            0x18 => Some(Self::ComStmtSendLongData),
             0x19 => Some(Self::ComStmtClose),
             0x1a => Some(Self::ComStmtReset),
             0x1b => Some(Self::ComSetOption),
@@ -274,6 +378,7 @@ impl Command {
 pub enum MySqlError {
     Io(std::io::Error),
     Protocol(String),
+    PacketTooLarge(u8),
     ConnectionClosed,
     Unsupported(u8),
     StatementNotFound(u32),
@@ -297,6 +402,7 @@ impl std::fmt::Display for MySqlError {
         match self {
             Self::Io(e) => write!(f, "IO: {}", e),
             Self::Protocol(msg) => write!(f, "Protocol: {}", msg),
+            Self::PacketTooLarge(_) => write!(f, "Got a packet bigger than 'max_allowed_packet' bytes"),
             Self::ConnectionClosed => write!(f, "Connection closed"),
             Self::Unsupported(c) => write!(f, "Unsupported command: 0x{:02x}", c),
             Self::StatementNotFound(id) => write!(f, "Statement {} not found", id),
@@ -311,37 +417,15 @@ pub type Result<T> = std::result::Result<T, MySqlError>;
 // Low-level packet I/O
 // ============================================================================
 
-/// Read one MySQL packet (3-byte length + 1-byte seq + payload).
-pub(crate) async fn read_packet<S: AsyncRead + Unpin>(stream: &mut S) -> Result<(u8, Bytes)> {
-    let mut hdr = [0u8; 4];
-    stream.read_exact(&mut hdr).await.map_err(|e| {
-        if e.kind() == ErrorKind::UnexpectedEof {
-            MySqlError::ConnectionClosed
-        } else {
-            MySqlError::Io(e)
-        }
-    })?;
-    let len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], 0]) as usize;
-    let seq = hdr[3];
-    let mut payload = vec![0u8; len];
-    stream.read_exact(&mut payload).await?;
-    Ok((seq, Bytes::from(payload)))
-}
-
-/// GH#28 (candidate 2): [`read_packet`] with the idle deadline armed ONLY
-/// around the wait for the packet's FIRST byte — the same first-byte-disarms
-/// rule as the PostgreSQL handler's `read_message_deadlined`. Once a byte has
-/// arrived the client is talking, not idle: the rest of the header and the
-/// whole payload are read without a deadline, so a large `COM_QUERY` arriving
-/// slowly is never killed mid-message by an idle timeout.
-///
-/// `Ok(None)` = the deadline expired before any byte arrived; the caller must
-/// close the connection (nothing was consumed — `AsyncReadExt::read` is
-/// cancel-safe). `deadline == None` = wait forever (byte-identical to
-/// [`read_packet`] apart from the split first read).
-async fn read_packet_deadlined<S: AsyncRead + Unpin>(
+/// Read one logical MySQL packet (reassembling `0xFFFFFF` continuation
+/// fragments, validating sequence IDs, and enforcing `max_packet_size` before
+/// allocating). The idle `deadline` applies ONLY to the first byte of the first
+/// physical packet.
+async fn read_logical_packet_deadlined<S: AsyncRead + Unpin>(
     stream: &mut S,
     deadline: Option<std::time::Duration>,
+    expected_first_seq: Option<u8>,
+    max_packet_size: usize,
 ) -> Result<Option<(u8, Bytes)>> {
     let mut hdr = [0u8; 4];
     let (first, rest) = hdr.split_at_mut(1);
@@ -358,7 +442,7 @@ async fn read_packet_deadlined<S: AsyncRead + Unpin>(
         Err(e) if e.kind() == ErrorKind::UnexpectedEof => return Err(MySqlError::ConnectionClosed),
         Err(e) => return Err(MySqlError::Io(e)),
     }
-    // FIRST BYTE DISARMS: the remainder of this packet is read untimed.
+    // FIRST BYTE DISARMS: the remainder of this logical packet is read untimed.
     stream.read_exact(rest).await.map_err(|e| {
         if e.kind() == ErrorKind::UnexpectedEof {
             MySqlError::ConnectionClosed
@@ -366,24 +450,127 @@ async fn read_packet_deadlined<S: AsyncRead + Unpin>(
             MySqlError::Io(e)
         }
     })?;
-    let len = u32::from_le_bytes([hdr[0], hdr[1], hdr[2], 0]) as usize;
-    let seq = hdr[3];
-    let mut payload = vec![0u8; len];
-    stream.read_exact(&mut payload).await?;
-    Ok(Some((seq, Bytes::from(payload))))
+    let [h0, h1, h2, mut seq] = hdr;
+    let first_len = u32::from_le_bytes([h0, h1, h2, 0]) as usize;
+    if let Some(expected) = expected_first_seq {
+        if seq != expected {
+            return Err(MySqlError::Protocol(format!(
+                "packets out of order: expected {expected}, got {seq}"
+            )));
+        }
+    }
+    if first_len > max_packet_size {
+        return Err(MySqlError::PacketTooLarge(seq));
+    }
+
+    let mut buf = BytesMut::with_capacity(first_len);
+    if first_len > 0 {
+        buf.resize(first_len, 0);
+        stream.read_exact(&mut buf).await.map_err(|e| {
+            if e.kind() == ErrorKind::UnexpectedEof {
+                MySqlError::ConnectionClosed
+            } else {
+                MySqlError::Io(e)
+            }
+        })?;
+    }
+
+    let mut last_len = first_len;
+    while last_len == MAX_PACKET_PAYLOAD {
+        let mut next_hdr = [0u8; 4];
+        stream.read_exact(&mut next_hdr).await.map_err(|e| {
+            if e.kind() == ErrorKind::UnexpectedEof {
+                MySqlError::ConnectionClosed
+            } else {
+                MySqlError::Io(e)
+            }
+        })?;
+        let [n0, n1, n2, next_seq] = next_hdr;
+        let next_len = u32::from_le_bytes([n0, n1, n2, 0]) as usize;
+        let expected_next = seq.wrapping_add(1);
+        if next_seq != expected_next {
+            return Err(MySqlError::Protocol(format!(
+                "packets out of order: expected {expected_next}, got {next_seq}"
+            )));
+        }
+        seq = next_seq;
+        if buf.len().saturating_add(next_len) > max_packet_size {
+            return Err(MySqlError::PacketTooLarge(seq));
+        }
+        if next_len > 0 {
+            let old_len = buf.len();
+            buf.resize(old_len + next_len, 0);
+            if let Some(dst) = buf.get_mut(old_len..) {
+                stream.read_exact(dst).await.map_err(|e| {
+                    if e.kind() == ErrorKind::UnexpectedEof {
+                        MySqlError::ConnectionClosed
+                    } else {
+                        MySqlError::Io(e)
+                    }
+                })?;
+            }
+        }
+        last_len = next_len;
+    }
+
+    Ok(Some((seq, buf.freeze())))
 }
 
-/// Write one MySQL packet.
-pub(crate) async fn write_packet<S: AsyncWrite + Unpin>(stream: &mut S, seq: u8, payload: &[u8]) -> Result<()> {
-    let len = payload.len() as u32;
-    let mut buf = BytesMut::with_capacity(4 + payload.len());
-    buf.put_u8((len & 0xFF) as u8);
-    buf.put_u8(((len >> 8) & 0xFF) as u8);
-    buf.put_u8(((len >> 16) & 0xFF) as u8);
-    buf.put_u8(seq);
-    buf.put_slice(payload);
-    stream.write_all(&buf).await?;
+/// Read one logical MySQL packet (including `>= 0xFFFFFF` multi-packet reassembly).
+pub(crate) async fn read_packet<S: AsyncRead + Unpin>(stream: &mut S) -> Result<(u8, Bytes)> {
+    match read_logical_packet_deadlined(stream, None, None, MAX_ALLOWED_PACKET).await? {
+        Some(pkt) => Ok(pkt),
+        None => Err(MySqlError::ConnectionClosed),
+    }
+}
+
+/// GH#28 (candidate 2): [`read_packet`] with the idle deadline armed ONLY
+/// around the wait for the packet's FIRST byte.
+async fn read_packet_deadlined<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    deadline: Option<std::time::Duration>,
+) -> Result<Option<(u8, Bytes)>> {
+    read_logical_packet_deadlined(stream, deadline, None, MAX_ALLOWED_PACKET).await
+}
+
+/// Write one logical MySQL packet, splitting payloads `>= 0xFFFFFF` across
+/// `0xFFFFFF` frames (plus a trailing 0-byte packet when an exact multiple),
+/// and return the next sequence number.
+async fn write_packet_seq<S: AsyncWrite + Unpin>(stream: &mut S, mut seq: u8, payload: &[u8]) -> Result<u8> {
+    if payload.is_empty() {
+        stream.write_all(&[0, 0, 0, seq]).await?;
+        stream.flush().await?;
+        return Ok(seq.wrapping_add(1));
+    }
+    let mut offset = 0usize;
+    while offset < payload.len() {
+        let remaining = payload.len() - offset;
+        let chunk_len = remaining.min(MAX_PACKET_PAYLOAD);
+        let len_u32 = chunk_len as u32;
+        let hdr = [
+            (len_u32 & 0xFF) as u8,
+            ((len_u32 >> 8) & 0xFF) as u8,
+            ((len_u32 >> 16) & 0xFF) as u8,
+            seq,
+        ];
+        stream.write_all(&hdr).await?;
+        if let Some(chunk) = payload.get(offset..offset + chunk_len) {
+            stream.write_all(chunk).await?;
+        }
+        seq = seq.wrapping_add(1);
+        offset += chunk_len;
+        if chunk_len == MAX_PACKET_PAYLOAD && offset == payload.len() {
+            stream.write_all(&[0, 0, 0, seq]).await?;
+            seq = seq.wrapping_add(1);
+        }
+    }
     stream.flush().await?;
+    Ok(seq)
+}
+
+/// Write one MySQL packet (splitting `>= 0xFFFFFF` payloads automatically).
+pub(crate) async fn write_packet<S: AsyncWrite + Unpin>(stream: &mut S, seq: u8, payload: &[u8]) -> Result<()> {
+    let _ = write_packet_seq(stream, seq, payload).await?;
     Ok(())
 }
 
@@ -476,6 +663,11 @@ fn write_lenenc_int(buf: &mut BytesMut, value: u64) {
 fn write_lenenc_str(buf: &mut BytesMut, s: &str) {
     write_lenenc_int(buf, s.len() as u64);
     buf.put_slice(s.as_bytes());
+}
+
+fn write_lenenc_bytes(buf: &mut BytesMut, bytes: &[u8]) {
+    write_lenenc_int(buf, bytes.len() as u64);
+    buf.put_slice(bytes);
 }
 
 fn read_lenenc_int(buf: &mut Bytes) -> Result<u64> {
@@ -656,6 +848,10 @@ struct PreparedStatement {
     /// new-params-bound flag set: `(mysql_type, is_unsigned)`. Reused on
     /// subsequent executes where the client sends new-params-bound = 0.
     param_types: Vec<(u8, bool)>,
+    /// Accumulated `COM_STMT_SEND_LONG_DATA` chunks keyed by 0-based param index.
+    long_data: HashMap<u16, Vec<u8>>,
+    /// True when the prepared SELECT carried `SQL_CALC_FOUND_ROWS`.
+    calc_found_rows: bool,
 }
 
 /// Rewrite `?` placeholders to PostgreSQL-style `$1..$N` (the form the
@@ -1006,7 +1202,9 @@ fn split_sql_respecting_quotes(sql: &str) -> Vec<String> {
             '-' if !in_single_quote
                 && !in_double_quote
                 && current.ends_with('-')
-                && chars.peek().is_none_or(|next| next.is_whitespace()) =>
+                && chars
+                    .peek()
+                    .is_none_or(|next| next.is_ascii_whitespace() || next.is_ascii_control()) =>
             {
                 current.push(ch);
                 while let Some(inner) = chars.next_if(|inner| *inner != '\n') {
@@ -1274,8 +1472,12 @@ pub struct MySqlHandler<S: AsyncRead + AsyncWrite + Unpin + Send> {
     prepared_statements: HashMap<u32, PreparedStatement>,
     next_stmt_id: u32,
     last_row_count: u64,
+    /// Persistent `FOUND_ROWS()` value across non-SELECT statements (`SQL_CALC_FOUND_ROWS`).
+    found_rows: u64,
     /// Last auto-generated ID from INSERT (for `SELECT LAST_INSERT_ID()`)
     last_insert_id: u64,
+    /// Set while sending a `COM_STMT_EXECUTE` `OUT`/`INOUT` parameter result set.
+    ps_out_params: bool,
     /// Per-connection database session (R0.1): transactions opened by this
     /// connection live in the session, not in the process-global slot.
     session_id: crate::session::SessionId,
@@ -1500,7 +1702,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             prepared_statements: HashMap::new(),
             next_stmt_id: 1,
             last_row_count: 0,
+            found_rows: 0,
             last_insert_id: 0,
+            ps_out_params: false,
             session_id,
             timeouts: ConnectionTimeouts::disabled(),
             tls_enabled,
@@ -1834,14 +2038,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         self.seq = 0;
     }
 
-    /// Write a MySQL packet, automatically consuming the next sequence id.
-    ///
-    /// This helper avoids borrow-checker issues that arise when calling
-    /// `write_packet(&mut self.stream, self.next_seq(), ...)` — the two
-    /// `&mut self` borrows would overlap.
+    /// Write a MySQL packet, automatically consuming and advancing sequence ids
+    /// (including `>= 0xFFFFFF` multi-packet splitting).
     async fn write_pkt(&mut self, payload: &[u8]) -> Result<()> {
-        let seq = self.next_seq();
-        write_packet(&mut self.stream, seq, payload).await
+        let seq = self.seq;
+        self.seq = write_packet_seq(&mut self.stream, seq, payload).await?;
+        Ok(())
     }
 
     // ------------------------------------------------------------------
@@ -1996,6 +2198,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
                     info!("MySQL connection {} disconnected", connection_id);
                     break;
                 }
+                Err(MySqlError::PacketTooLarge(last_seq)) => {
+                    self.seq = last_seq.wrapping_add(1);
+                    let _ = self
+                        .send_error(1153, "08S01", "Got a packet bigger than 'max_allowed_packet' bytes")
+                        .await;
+                    info!(
+                        "MySQL connection {} closed: packet exceeded max_allowed_packet ({} bytes)",
+                        connection_id, MAX_ALLOWED_PACKET
+                    );
+                    break;
+                }
                 Err(e) => {
                     error!("Receive error: {}", e);
                     break;
@@ -2065,7 +2278,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         &mut self,
         deadline: Option<std::time::Duration>,
     ) -> Result<Option<(Command, Bytes)>> {
-        let Some((seq, mut payload)) = read_packet_deadlined(&mut self.stream, deadline).await? else {
+        let Some((seq, mut payload)) =
+            read_logical_packet_deadlined(&mut self.stream, deadline, Some(self.seq), MAX_ALLOWED_PACKET).await?
+        else {
             return Ok(None);
         };
         self.seq = seq.wrapping_add(1);
@@ -2101,11 +2316,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             Command::ComStmtExecute => {
                 self.handle_stmt_execute(payload).await?;
             }
+            Command::ComStmtSendLongData => {
+                self.handle_stmt_send_long_data(payload)?;
+            }
             Command::ComStmtClose => {
                 self.handle_stmt_close(payload);
             }
             Command::ComStmtReset => {
-                self.send_ok(0, 0).await?;
+                self.handle_stmt_reset(payload).await?;
+            }
+            Command::ComSetOption => {
+                self.handle_set_option(payload).await?;
             }
             Command::ComResetConnection => {
                 // HDB-008: COM_RESET_CONNECTION must also end the ENGINE
@@ -2145,19 +2366,62 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
     async fn handle_init_db(&mut self, payload: Bytes) -> Result<()> {
         let db_name = String::from_utf8_lossy(&payload).to_string();
         debug!("COM_INIT_DB: {}", db_name);
-        let _ = self.database.set_session_database_name(self.session_id, &db_name);
-        self.current_database = Some(db_name);
-        // sprinter d03de7fc3b22: `COM_INIT_DB` is the MySQL wire's "switch
-        // database", so it re-resolves this connection's tenant. `bind_tenant`
-        // reports the tenant it displaced and `bind_session_tenant` returns that
-        // one's connection slot, so a client that switches databases repeatedly
-        // cannot ratchet a tenant's connection count upward.
-        //
-        // The SQL-level `USE <db>` is NOT routed here, deliberately: it is a
-        // bare `send_ok` today and switches nothing at all, so making it move
-        // the tenant binding while it still moves nothing else would be the only
-        // half-applied switch in the server. Recorded as a pre-existing gap.
+        self.switch_database(&db_name).await
+    }
+
+    fn active_schema_name(&self) -> Option<String> {
+        self.database.session_current_schema(self.session_id).ok().flatten()
+    }
+
+    fn resolve_catalog_table_key(&self, table_name: &str) -> String {
+        if !table_name.contains('.') {
+            if let Some(schema) = self.active_schema_name() {
+                let qualified = format!("{}.{}", schema.to_ascii_lowercase(), table_name.to_ascii_lowercase());
+                if self.database.storage.catalog().get_table_schema(&qualified).is_ok() {
+                    return qualified;
+                }
+            }
+        }
+        table_name.to_string()
+    }
+
+    /// Switch the active database / schema for both `COM_INIT_DB` and SQL `USE <db>`.
+    async fn switch_database(&mut self, db_name: &str) -> Result<()> {
+        let db_name = db_name.trim();
+        let _ = self.database.set_session_database_name(self.session_id, db_name);
+        self.current_database = Some(db_name.to_string());
         self.bind_current_database_tenant().await?;
+
+        if db_name.eq_ignore_ascii_case("heliosdb") || db_name.eq_ignore_ascii_case("public") {
+            let _ = self
+                .database
+                .set_session_search_path(self.session_id, vec!["public".to_string()]);
+        } else {
+            let (schema_exists, db_exists) = {
+                let catalog = self.database.storage.catalog();
+                let se = catalog.schema_exists(db_name).unwrap_or(false);
+                let de = !se && catalog.database_exists(db_name).unwrap_or(false);
+                (se, de)
+            };
+            let schema_ident = if db_exists {
+                db_name.to_ascii_lowercase()
+            } else {
+                db_name.to_string()
+            };
+            if db_exists {
+                let create_schema = format!("CREATE SCHEMA IF NOT EXISTS {}", quote_sql_ident(&schema_ident));
+                let _ = self.database.execute_for_session(self.session_id, &create_schema);
+            }
+            if schema_exists || db_exists {
+                let _ = self
+                    .database
+                    .set_session_search_path(self.session_id, vec![schema_ident, "public".to_string()]);
+            } else {
+                let _ = self
+                    .database
+                    .set_session_search_path(self.session_id, vec!["public".to_string()]);
+            }
+        }
         self.send_ok(0, 0).await
     }
 
@@ -2168,7 +2432,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
     /// The session value a function stands for.
     fn session_fn_value(&self, kind: SessionFn) -> Value {
         match kind {
-            SessionFn::FoundRows => Value::Int8(self.last_row_count as i64),
+            SessionFn::FoundRows => Value::Int8(self.found_rows as i64),
             SessionFn::LastInsertId => Value::Int8(self.last_insert_id as i64),
             SessionFn::Version => Value::String(SERVER_VERSION.to_string()),
             SessionFn::ConnectionId => Value::Int8(i64::from(self.connection_id)),
@@ -2186,7 +2450,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             };
             out.push_str(before);
             match kind {
-                SessionFn::FoundRows => out.push_str(&self.last_row_count.to_string()),
+                SessionFn::FoundRows => out.push_str(&self.found_rows.to_string()),
                 SessionFn::LastInsertId => out.push_str(&self.last_insert_id.to_string()),
                 SessionFn::ConnectionId => out.push_str(&self.connection_id.to_string()),
                 SessionFn::Version => {
@@ -2205,7 +2469,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         // Strip trailing null bytes (some MySQL clients send NUL-terminated strings)
         let raw_bytes = payload.as_ref();
         let trimmed_bytes = raw_bytes.strip_suffix(&[0]).unwrap_or(raw_bytes);
-        let raw_sql = String::from_utf8_lossy(trimmed_bytes).to_string();
+        let raw_sql = super::translator::decode_wire_sql_bytes(trimmed_bytes);
 
         // A packet may hold several statements: each one is run and answered
         // by itself, every answer but the last flagged
@@ -2305,6 +2569,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         // `/*!40101 SET ... */`: MySQL runs it, and so does this listener.
         let raw_sql = super::batch::versioned_set(raw_statement).unwrap_or(raw_statement);
         let raw_trimmed = super::translator::skip_leading_comments(raw_sql).trim();
+        let calc_found_rows = compat_rewrite::has_sql_calc_found_rows(raw_trimmed);
 
         // Apply MySQL-to-PostgreSQL SQL translation
         let translated = super::translator::translate(raw_sql);
@@ -2444,12 +2709,43 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         } else {
             if let Some((kind, column)) = exact_session_select(trimmed, &view, &calls) {
                 let value = self.session_fn_value(kind);
+                self.found_rows = 1;
+                self.last_row_count = 1;
                 return self.send_result_set(&[column], &[Tuple::new(vec![value])]).await;
             }
             substituted = self.substitute_session_calls(trimmed, &calls);
             let t = substituted.trim();
             (t, super::translator::code_view(t))
         };
+
+        // `SELECT LAST_INSERT_ID(expr)` evaluates `<expr>`, stores it as the
+        // session's `last_insert_id`, and returns it as a 1-row result set.
+        if let Some((inner_sql, alias)) = compat_rewrite::try_extract_last_insert_id_arg(trimmed, &view) {
+            let eval_sql = format!("SELECT ({inner_sql}) AS {}", quote_sql_ident(&alias));
+            match self.database.query_with_schema_for_session(self.session_id, &eval_sql) {
+                Ok((rows, schema)) => {
+                    let val = rows
+                        .first()
+                        .and_then(|r| r.values.first())
+                        .cloned()
+                        .unwrap_or(Value::Int8(0));
+                    let new_id = match &val {
+                        Value::Int2(n) => (*n).max(0) as u64,
+                        Value::Int4(n) => (*n).max(0) as u64,
+                        Value::Int8(n) => (*n).max(0) as u64,
+                        Value::Numeric(s) | Value::String(s) => s.trim().parse::<u64>().unwrap_or(0),
+                        _ => 0,
+                    };
+                    self.last_insert_id = new_id;
+                    self.found_rows = 1;
+                    self.last_row_count = 1;
+                    return self
+                        .send_result_set_with_schema(Some(&schema), &[alias], &[Tuple::new(vec![val])])
+                        .await;
+                }
+                Err(e) => return self.send_statement_error(&e.to_string()).await,
+            }
+        }
 
         // Extract `@var` output slots before `resolve_variables` substitutes literals into `CALL`.
         let call_uvar_slots = if is_call_keyword(trimmed) {
@@ -2479,7 +2775,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
 
         // ---- USE database — SQL-level database switch ----
         if starts_with_icase(trimmed, "USE ") {
-            return self.send_ok(0, 0).await;
+            let db_arg = trimmed
+                .get(4..)
+                .unwrap_or("")
+                .trim()
+                .trim_end_matches(';')
+                .trim()
+                .trim_matches(|c| c == '"' || c == '`');
+            if db_arg.is_empty() {
+                return self.send_error(1049, "42000", "Unknown database ''").await;
+            }
+            return self.switch_database(db_arg).await;
         }
 
         // A write in a READ ONLY transaction, an unkeyed UPDATE or DELETE
@@ -2529,7 +2835,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
 
         if is_select {
             let limit = self.select_row_limit(&view);
-            self.execute_query_limited(trimmed, limit).await
+            self.execute_query_limited_with_calc(trimmed, limit, calc_found_rows).await
         } else if is_call_keyword(trimmed) {
             self.execute_mysql_call(trimmed, &call_uvar_slots).await
         } else {
@@ -2636,20 +2942,181 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
     // ------------------------------------------------------------------
 
     async fn execute_query(&mut self, sql: &str) -> Result<()> {
-        self.execute_query_limited(sql, None).await
+        self.execute_query_limited_with_calc(sql, None, false).await
     }
 
     /// Run a query and send at most `limit` of its rows (`sql_select_limit`).
     async fn execute_query_limited(&mut self, sql: &str, limit: Option<usize>) -> Result<()> {
-        match self.database.query_with_columns_for_session(self.session_id, sql) {
-            Ok((mut rows, columns)) => {
-                if let Some(limit) = limit {
-                    rows.truncate(limit);
-                }
-                self.last_row_count = rows.len() as u64;
-                self.send_result_set(&columns, &rows).await
+        self.execute_query_limited_with_calc(sql, limit, false).await
+    }
+
+    async fn execute_query_limited_with_calc(
+        &mut self,
+        sql: &str,
+        limit: Option<usize>,
+        calc_found_rows: bool,
+    ) -> Result<()> {
+        self.run_mysql_select(sql, &[], limit, calc_found_rows, false).await
+    }
+
+    /// Shared SELECT execution path for both text (`COM_QUERY`) and binary
+    /// (`COM_STMT_EXECUTE`) queries:
+    /// - enforces/rewrites `ONLY_FULL_GROUP_BY`
+    /// - rewrites `SELECT DISTINCT ... ORDER BY` non-selected columns
+    /// - computes `SQL_CALC_FOUND_ROWS` and updates `self.found_rows`
+    /// - preserves client-declared `SELECT *` column casing
+    /// - uses `Schema` + row-wide type widening (`infer_column_types`)
+    async fn run_mysql_select(
+        &mut self,
+        sql: &str,
+        params: &[Value],
+        limit: Option<usize>,
+        calc_found_rows: bool,
+        binary: bool,
+    ) -> Result<()> {
+        let active_schema = self.active_schema_name();
+        let plan = {
+            let catalog = self.database.storage.catalog();
+            match compat_rewrite::prepare_select_for_mysql(
+                sql,
+                self.vars.sql_mode_has("ONLY_FULL_GROUP_BY"),
+                calc_found_rows,
+                limit.is_some(),
+                Some(&catalog),
+                active_schema.as_deref(),
+            ) {
+                Ok(p) => p,
+                Err((code, state, msg)) => return self.send_error(code, state, &msg).await,
             }
-            Err(e) => self.send_statement_error(&e.to_string()).await,
+        };
+
+        let query_res = if params.is_empty() {
+            self.database.query_with_schema_for_session(self.session_id, &plan.sql)
+        } else {
+            self.database
+                .query_params_with_schema_for_session(self.session_id, &plan.sql, params)
+        };
+        let (mut rows, schema) = match query_res {
+            Ok(pair) => pair,
+            Err(e) => return self.send_statement_error(&e.to_string()).await,
+        };
+
+        if let Some(dedupe_len) = plan.distinct_dedupe_len {
+            let mut seen = std::collections::HashSet::new();
+            rows.retain(|row| seen.insert(dedupe_key_for_row(row, dedupe_len)));
+            let total_distinct = rows.len() as u64;
+            if let Some(off) = plan
+                .saved_offset
+                .as_ref()
+                .and_then(|e| eval_limit_offset_expr(e, params))
+            {
+                if off < rows.len() {
+                    rows.drain(..off);
+                } else {
+                    rows.clear();
+                }
+            }
+            if let Some(lim) = plan
+                .saved_limit
+                .as_ref()
+                .and_then(|e| eval_limit_offset_expr(e, params))
+            {
+                rows.truncate(lim);
+            }
+            if let Some(session_lim) = limit {
+                rows.truncate(session_lim);
+            }
+            self.found_rows = if calc_found_rows {
+                total_distinct
+            } else {
+                rows.len() as u64
+            };
+        } else {
+            if let Some(session_lim) = limit {
+                rows.truncate(session_lim);
+            }
+            if calc_found_rows {
+                if let Some(ref count_sql) = plan.count_sql {
+                    let count_res = if params.is_empty() {
+                        self.database.query_with_schema_for_session(self.session_id, count_sql)
+                    } else {
+                        self.database
+                            .query_params_with_schema_for_session(self.session_id, count_sql, params)
+                    };
+                    match count_res {
+                        Ok((crows, _)) => {
+                            let total = crows
+                                .first()
+                                .and_then(|r| r.values.first())
+                                .map(value_as_i64)
+                                .unwrap_or(rows.len() as i64)
+                                .max(0) as u64;
+                            self.found_rows = total;
+                        }
+                        Err(_) => {
+                            if self.in_transaction {
+                                let _ = self.database.clear_session_transaction_failure(self.session_id);
+                            }
+                            self.found_rows = rows.len() as u64;
+                        }
+                    }
+                } else {
+                    self.found_rows = rows.len() as u64;
+                }
+            } else {
+                self.found_rows = rows.len() as u64;
+            }
+        }
+
+        // Strip trailing hidden `__hdb_ob_*` columns added for GROUP BY / DISTINCT ORDER BY.
+        let mut visible_len = schema.columns.len().saturating_sub(plan.strip_ob_cols);
+        while visible_len > 0
+            && schema
+                .columns
+                .get(visible_len - 1)
+                .is_some_and(|c| c.name.starts_with(compat_rewrite::HIDDEN_ORDER_PREFIX))
+        {
+            visible_len -= 1;
+        }
+        let trimmed_schema = if visible_len < schema.columns.len() {
+            for row in &mut rows {
+                row.values.truncate(visible_len);
+            }
+            crate::Schema {
+                columns: schema.columns.get(..visible_len).unwrap_or(&[]).to_vec(),
+            }
+        } else {
+            (*schema).clone()
+        };
+
+        let instance_id = self.database.storage.instance_id();
+        let columns: Vec<String> = trimmed_schema
+            .columns
+            .iter()
+            .map(|c| {
+                if plan.has_wildcards {
+                    if let Some(tbl) = c.source_table_name.as_deref().or(c.source_table.as_deref()) {
+                        if let Some(declared) = compat_rewrite::declared_column_name(instance_id, tbl, &c.name) {
+                            return declared;
+                        }
+                    }
+                    for tbl in &plan.from_tables {
+                        if let Some(declared) = compat_rewrite::declared_column_name(instance_id, tbl, &c.name) {
+                            return declared;
+                        }
+                    }
+                }
+                c.name.clone()
+            })
+            .collect();
+
+        self.last_row_count = rows.len() as u64;
+        if binary {
+            self.send_binary_result_set_with_schema(Some(&trimmed_schema), &columns, &rows)
+                .await
+        } else {
+            self.send_result_set_with_schema(Some(&trimmed_schema), &columns, &rows)
+                .await
         }
     }
 
@@ -2667,13 +3134,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         let mut last_insert_id: u64 = 0;
 
         for stmt in &statements {
-            // Track whether this is an INSERT to capture last_insert_id
-            let is_insert = starts_with_icase(stmt.trim(), "INSERT");
-            let table_name = if is_insert {
-                Self::extract_insert_table(stmt)
-            } else {
-                None
-            };
+            if let Some(scoped) = self.scoped_state() {
+                scoped.reset_statement_first_lastval();
+            }
 
             // sprinter 5b70b7ac5513: one implicit savepoint per STATEMENT — the
             // loop matters, because `split_sql_respecting_quotes` above can hand
@@ -2684,18 +3147,32 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             let savepoint = self.statement_savepoint();
             match self.execute_statement(stmt) {
                 Ok(affected) => {
+                    let trimmed = stmt.trim_start();
+                    if starts_with_icase(trimmed, "CREATE")
+                        || starts_with_icase(trimmed, "ALTER")
+                        || starts_with_icase(trimmed, "DROP")
+                    {
+                        let instance_id = self.database.storage.instance_id();
+                        let schema_prefix = self.active_schema_name();
+                        compat_rewrite::record_table_column_case_from_ddl(
+                            instance_id,
+                            schema_prefix.as_deref(),
+                            stmt,
+                        );
+                    }
                     total_affected += if defines_data_without_rows(stmt) { 0 } else { affected };
-                    // After INSERT, try to capture the auto-generated ID
-                    if is_insert && affected > 0 {
-                        if let Some(ref tbl) = table_name {
-                            let id = self.query_last_serial_id(tbl);
-                            if id > 0 {
-                                last_insert_id = id;
+                    if let Some(scoped) = self.scoped_state() {
+                        if let Some(id) = scoped.take_statement_first_lastval() {
+                            if affected > 0 && id > 0 {
+                                last_insert_id = id as u64;
                             }
                         }
                     }
                 }
                 Err(e) => {
+                    if let Some(scoped) = self.scoped_state() {
+                        scoped.reset_statement_first_lastval();
+                    }
                     // Discard the rows this statement staged BEFORE
                     // `send_statement_error` un-aborts the transaction — the
                     // order is the fix: un-aborting first would leave them
@@ -2709,6 +3186,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         if last_insert_id > 0 {
             self.last_insert_id = last_insert_id;
         }
+        self.last_row_count = total_affected;
         self.send_ok(total_affected, last_insert_id).await
     }
 
@@ -2780,16 +3258,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
     // Multi-table DELETE
     // ------------------------------------------------------------------
 
-    /// Run one statement of `execute_dml`: a multi-table `DELETE` is answered
-    /// here, everything else goes to the engine as written.
+    /// Run one statement of `execute_dml`: multi-table `DELETE`, `REPLACE INTO`,
+    /// or single-table `UPDATE` (changed-rows when `CLIENT_FOUND_ROWS` is unset)
+    /// may be handled/rewritten here; everything else goes straight to the engine.
     fn execute_statement(&self, stmt: &str) -> std::result::Result<u64, String> {
-        match self.try_multi_table_delete(stmt, &[]) {
-            Some(result) => result,
-            None => self
-                .database
-                .execute_for_session(self.session_id, stmt)
-                .map_err(|e| e.to_string()),
+        if let Some(result) = self.try_multi_table_delete(stmt, &[]) {
+            return result;
         }
+        if let Some(result) = self.try_replace_into(stmt, &[]) {
+            return result;
+        }
+        if let Some(result) = self.try_update_changed_rows(stmt, &[]) {
+            return result;
+        }
+        self.database
+            .execute_for_session(self.session_id, stmt)
+            .map_err(|e| e.to_string())
     }
 
     /// MySQL's multi-table `DELETE`, in both spellings:
@@ -2989,88 +3473,462 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         Ok(affected)
     }
 
-    /// Extract the table name from an INSERT statement.
-    fn extract_insert_table(sql: &str) -> Option<String> {
-        static INSERT_TABLE_RE: OnceLock<Regex> = OnceLock::new();
-        let re = INSERT_TABLE_RE.get_or_init(|| {
-            Regex::new(r#"(?i)\bINSERT\s+(?:OR\s+\w+\s+)?INTO\s+[`"]*(\w+)[`"]*"#)
-                .unwrap_or_else(|_| Regex::new("^$").expect("static regex"))
-        });
-        re.captures(sql).and_then(|c| c.get(1).map(|m| m.as_str().to_string()))
-    }
+    /// Atomic MySQL `REPLACE [LOW_PRIORITY|DELAYED] [INTO] ...` (translated to
+    /// `INSERT OR REPLACE INTO ...`):
+    /// deletes every existing row conflicting on PRIMARY KEY or any non-NULL
+    /// UNIQUE constraint / unique index, then inserts the new row(s) with
+    /// omitted columns reset to defaults/`NULL`, returning `deleted + inserted`.
+    fn try_replace_into(&self, stmt: &str, params: &[Value]) -> Option<std::result::Result<u64, String>> {
+        use sqlparser::ast::{Expr, SetExpr, Statement};
 
-    /// Query the current max primary-key (SERIAL) value for a table.
-    ///
-    /// After an INSERT into a table with a SERIAL/BIGSERIAL column, the
-    /// auto-generated sequence value is the maximum PK value. This matches
-    /// MySQL's `LAST_INSERT_ID()` semantics for single-row inserts.
-    fn query_last_serial_id(&self, table_name: &str) -> u64 {
-        // Find the PK column name from the catalog
-        let pk_col = match self.database.storage.catalog().get_table_schema(table_name) {
-            Ok(schema) => schema.columns.iter().find(|c| c.primary_key).map(|c| c.name.clone()),
-            Err(_) => None,
+        let trimmed = stmt.trim_start();
+        if !starts_with_icase(trimmed, "INSERT") {
+            return None;
+        }
+        let view = super::translator::code_view(trimmed);
+        if !view.contains("REPLACE") {
+            return None;
+        }
+        let mut parsed =
+            sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, stmt).ok()?;
+        let [Statement::Insert(ref mut insert)] = parsed.as_mut_slice() else {
+            return None;
+        };
+        if !matches!(insert.or, Some(sqlparser::ast::SqliteOnConflict::Replace)) {
+            return None;
+        }
+
+        let raw_table_name = insert
+            .table_name
+            .0
+            .iter()
+            .map(|i| {
+                if i.quote_style.is_some() {
+                    i.value.clone()
+                } else {
+                    i.value.to_ascii_lowercase()
+                }
+            })
+            .collect::<Vec<_>>()
+            .join(".");
+        let table_name = self.resolve_catalog_table_key(&raw_table_name);
+        let bare_table_lower = insert
+            .table_name
+            .0
+            .last()
+            .map(|i| i.value.to_ascii_lowercase())
+            .unwrap_or_else(|| table_name.to_ascii_lowercase());
+
+        let (schema, unique_key_sets) = {
+            let catalog = self.database.storage.catalog();
+            let schema = match catalog.get_table_schema(&table_name) {
+                Ok(s) => s,
+                Err(e) => return Some(Err(e.to_string())),
+            };
+            let mut key_sets: Vec<Vec<String>> = Vec::new();
+            let mut push_unique_set = |cols: Vec<String>| {
+                if cols.is_empty() {
+                    return;
+                }
+                let norm: Vec<String> = cols.iter().map(|c| c.to_ascii_lowercase()).collect();
+                if !key_sets
+                    .iter()
+                    .any(|existing| existing.iter().map(|c| c.to_ascii_lowercase()).collect::<Vec<_>>() == norm)
+                {
+                    key_sets.push(cols);
+                }
+            };
+
+            let pk_cols: Vec<String> = schema
+                .columns
+                .iter()
+                .filter(|c| c.primary_key)
+                .map(|c| c.name.clone())
+                .collect();
+            push_unique_set(pk_cols);
+
+            for col in &schema.columns {
+                if col.unique && !col.primary_key {
+                    push_unique_set(vec![col.name.clone()]);
+                }
+            }
+
+            if let Ok(constraints) = catalog.load_table_constraints(&table_name) {
+                for uc in constraints.unique_constraints {
+                    push_unique_set(uc.columns);
+                }
+            }
+
+            if let Ok(defs) = catalog.list_index_definitions() {
+                for (_idx_name, def) in defs {
+                    let def_bare = def.table_name.rsplit('.').next().unwrap_or(&def.table_name);
+                    if !(def.table_name.eq_ignore_ascii_case(&table_name)
+                        || (!table_name.contains('.') && def_bare.eq_ignore_ascii_case(&bare_table_lower)))
+                    {
+                        continue;
+                    }
+                    let shape =
+                        crate::storage::index_form::IndexShape::of(&def.column_name, def.index_type.as_deref(), &def.options);
+                    if shape.unique && !shape.expression && shape.predicate.is_none() {
+                        push_unique_set(shape.parts);
+                    }
+                }
+            }
+
+            (schema, key_sets)
         };
 
-        let pk_col = match pk_col {
-            Some(c) => c,
-            None => return 0,
+        // No PK / UNIQUE constraints: rewrite to plain INSERT without OR REPLACE.
+        if unique_key_sets.is_empty() {
+            insert.or = None;
+            let plain_sql = insert.to_string();
+            return Some(
+                if params.is_empty() {
+                    self.database.execute_for_session(self.session_id, &plain_sql)
+                } else {
+                    self.database
+                        .execute_params_for_session(self.session_id, &plain_sql, params)
+                }
+                .map_err(|e| e.to_string()),
+            );
+        }
+
+        let target_cols: Vec<String> = if insert.columns.is_empty() {
+            schema.columns.iter().map(|c| c.name.clone()).collect()
+        } else {
+            insert.columns.iter().map(|c| c.value.clone()).collect()
         };
 
-        // sprinter 57416d9c: both identifiers are QUOTED. Splicing them raw
-        // made the probe a parse error for every table or PK whose name is a
-        // reserved word (`CREATE TABLE "select" …` → `… FROM select`) or
-        // carries a space / an embedded quote — and the error is swallowed
-        // below, so the client silently saw `LAST_INSERT_ID() = 0` after
-        // EVERY insert into such a table.
-        //
-        // Quoting is also the only spelling that is right for case: both
-        // names come from the CATALOG (`table_name` is the key
-        // `get_table_schema` just resolved, `pk_col` the column name it
-        // returned), and a stored name is already in its final form —
-        // lower-cased if it was written unquoted, preserved if it was not.
-        // `Planner::normalize_ident` takes a quoted identifier verbatim, so
-        // re-emitting it quoted round-trips both. The old comment claimed
-        // double quotes "cause case-sensitive mismatch"; that is true only of
-        // a name lifted from the client's SQL text, which this is not.
-        let query = format!(
-            "SELECT MAX({}) FROM {}",
-            quote_sql_ident(&pk_col),
-            quote_sql_ident(table_name)
-        );
-        match self.database.query_with_columns_for_session(self.session_id, &query) {
-            Ok((rows, _)) => {
-                let result = rows
-                    .first()
-                    .and_then(|r| r.values.first())
-                    .and_then(|v| match v {
-                        Value::Int4(n) => Some(*n as u64),
-                        Value::Int8(n) => Some(*n as u64),
-                        Value::Int2(n) => Some(*n as u64),
-                        _ => None,
-                    })
-                    .unwrap_or(0);
-                tracing::debug!(
-                    "query_last_serial_id({}): pk_col={}, result={}",
-                    table_name,
-                    pk_col,
-                    result
-                );
-                result
+        // Materialize candidate rows (cols_for_row, values_for_row) inside the
+        // session before modifying the table.
+        let candidate_rows: Vec<(Vec<String>, Vec<Value>)> = match insert.source.as_deref() {
+            None => vec![(Vec::new(), Vec::new())],
+            Some(query) => {
+                let is_plain_values = matches!(&*query.body, SetExpr::Values(_))
+                    && query.with.is_none()
+                    && query.order_by.is_none()
+                    && query.limit.is_none()
+                    && query.offset.is_none();
+                if is_plain_values {
+                    let SetExpr::Values(ref values) = *query.body else {
+                        unreachable!();
+                    };
+                    let mut out = Vec::with_capacity(values.rows.len());
+                    for exprs in &values.rows {
+                        if exprs.len() != target_cols.len() {
+                            return Some(Err(format!(
+                                "Column count doesn't match value count ({} vs {})",
+                                target_cols.len(),
+                                exprs.len()
+                            )));
+                        }
+                        let mut row_cols = Vec::new();
+                        let mut select_exprs = Vec::new();
+                        for (col, expr) in target_cols.iter().zip(exprs.iter()) {
+                            if matches!(expr, Expr::Identifier(id) if id.value.eq_ignore_ascii_case("DEFAULT")) {
+                                continue;
+                            }
+                            row_cols.push(col.clone());
+                            select_exprs.push(expr.to_string());
+                        }
+                        if select_exprs.is_empty() {
+                            out.push((Vec::new(), Vec::new()));
+                        } else {
+                            let eval_sql = format!("SELECT {}", select_exprs.join(", "));
+                            let res = if params.is_empty() {
+                                self.database.query_with_schema_for_session(self.session_id, &eval_sql)
+                            } else {
+                                self.database
+                                    .query_params_with_schema_for_session(self.session_id, &eval_sql, params)
+                            };
+                            let (rows, _) = match res {
+                                Ok(r) => r,
+                                Err(e) => return Some(Err(e.to_string())),
+                            };
+                            let Some(first_row) = rows.into_iter().next() else {
+                                return Some(Err("Failed to evaluate REPLACE INTO VALUES expression".to_string()));
+                            };
+                            out.push((row_cols, first_row.values));
+                        }
+                    }
+                    out
+                } else {
+                    let q_sql = query.to_string();
+                    let res = if params.is_empty() {
+                        self.database.query_with_schema_for_session(self.session_id, &q_sql)
+                    } else {
+                        self.database
+                            .query_params_with_schema_for_session(self.session_id, &q_sql, params)
+                    };
+                    let (rows, _) = match res {
+                        Ok(r) => r,
+                        Err(e) => return Some(Err(e.to_string())),
+                    };
+                    let mut out = Vec::with_capacity(rows.len());
+                    for row in rows {
+                        if row.values.len() != target_cols.len() {
+                            return Some(Err(format!(
+                                "Column count doesn't match value count ({} vs {})",
+                                target_cols.len(),
+                                row.values.len()
+                            )));
+                        }
+                        out.push((target_cols.clone(), row.values));
+                    }
+                    out
+                }
+            }
+        };
+
+        let started_txn = if !self.in_transaction {
+            if let Err(e) = self.database.begin_transaction_for_session(self.session_id) {
+                return Some(Err(e.to_string()));
+            }
+            true
+        } else {
+            false
+        };
+
+        let quoted_table = quote_table_ref(&table_name);
+        let outcome = (|| -> std::result::Result<u64, String> {
+            let mut total_affected = 0u64;
+            for (row_cols, row_vals) in candidate_rows {
+                let mut disjuncts = Vec::new();
+                let mut del_params: Vec<Value> = Vec::new();
+
+                for key_cols in &unique_key_sets {
+                    let mut conjuncts = Vec::new();
+                    let mut key_vals = Vec::new();
+                    let mut complete_non_null = true;
+                    for kc in key_cols {
+                        let found = row_cols
+                            .iter()
+                            .zip(row_vals.iter())
+                            .find(|(c, _)| c.eq_ignore_ascii_case(kc));
+                        match found {
+                            Some((_, val)) if !matches!(val, Value::Null) => {
+                                key_vals.push((kc.as_str(), val.clone()));
+                            }
+                            _ => {
+                                complete_non_null = false;
+                                break;
+                            }
+                        }
+                    }
+                    if complete_non_null && !key_vals.is_empty() {
+                        for (col, val) in key_vals {
+                            del_params.push(val);
+                            conjuncts.push(format!("{} = ${}", quote_sql_ident(col), del_params.len()));
+                        }
+                        if conjuncts.len() == 1 {
+                            if let Some(only) = conjuncts.into_iter().next() {
+                                disjuncts.push(only);
+                            }
+                        } else {
+                            disjuncts.push(format!("({})", conjuncts.join(" AND ")));
+                        }
+                    }
+                }
+
+                if !disjuncts.is_empty() {
+                    let del_sql = format!("DELETE FROM {quoted_table} WHERE {}", disjuncts.join(" OR "));
+                    total_affected += self
+                        .database
+                        .execute_params_for_session(self.session_id, &del_sql, &del_params)
+                        .map_err(|e| e.to_string())?;
+                }
+
+                let ins_sql = if row_cols.is_empty() {
+                    format!("INSERT INTO {quoted_table} DEFAULT VALUES")
+                } else {
+                    let cols_sql = row_cols.iter().map(|c| quote_sql_ident(c)).collect::<Vec<_>>().join(", ");
+                    let placeholders = (1..=row_vals.len())
+                        .map(|i| format!("${i}"))
+                        .collect::<Vec<_>>()
+                        .join(", ");
+                    format!("INSERT INTO {quoted_table} ({cols_sql}) VALUES ({placeholders})")
+                };
+                total_affected += self
+                    .database
+                    .execute_params_for_session(self.session_id, &ins_sql, &row_vals)
+                    .map_err(|e| e.to_string())?;
+            }
+            Ok(total_affected)
+        })();
+
+        match outcome {
+            Ok(affected) => {
+                if started_txn {
+                    if let Err(e) = self.database.commit_transaction_for_session(self.session_id) {
+                        return Some(Err(e.to_string()));
+                    }
+                }
+                Some(Ok(affected))
             }
             Err(e) => {
-                tracing::debug!("query_last_serial_id({}) error: {}", table_name, e);
-                // HDB-008: this probe runs after every INSERT and its error is
-                // swallowed (the client gets LAST_INSERT_ID 0, not a failure).
-                // Inside an open transaction the engine has still marked the
-                // block aborted, so the client would eat a spurious 25P02 on
-                // its next statement for a query it never issued. Undo the
-                // mark, exactly as `send_statement_error` does for errors we
-                // DO report. Same caveat: rows already staged by a failed
-                // statement are not discarded.
-                if self.in_transaction {
-                    let _ = self.database.clear_session_transaction_failure(self.session_id);
+                if started_txn {
+                    let _ = self.database.rollback_transaction_for_session(self.session_id);
                 }
-                0
+                Some(Err(e))
+            }
+        }
+    }
+
+    /// When `CLIENT_FOUND_ROWS` is unset, MySQL reports **changed** rows rather
+    /// than matched rows on `UPDATE`. Rewrites triggerless single-table `UPDATE`
+    /// with `IS DISTINCT FROM`, or falls back to a before/after PK snapshot when
+    /// triggers or multi-table/self-dependent assignments are present.
+    fn try_update_changed_rows(&self, stmt: &str, params: &[Value]) -> Option<std::result::Result<u64, String>> {
+        if self.capabilities.has(CapabilityFlags::CLIENT_FOUND_ROWS) || !starts_with_icase(stmt.trim_start(), "UPDATE") {
+            return None;
+        }
+        let active_schema = self.active_schema_name();
+        let has_triggers = self
+            .database
+            .storage
+            .catalog()
+            .load_all_triggers()
+            .is_ok_and(|ts| {
+                ts.iter().any(|t| {
+                    t.events
+                        .iter()
+                        .any(|ev| matches!(ev, crate::sql::logical_plan::TriggerEvent::Update(_)))
+                })
+            });
+
+        let plan = compat_rewrite::plan_update_changed_rows(stmt, has_triggers, active_schema.as_deref())?;
+        match plan {
+            compat_rewrite::UpdateChangedPlan::ZeroRows => Some(Ok(0)),
+            compat_rewrite::UpdateChangedPlan::RewrittenSql(rewritten) => Some(
+                if params.is_empty() {
+                    self.database.execute_for_session(self.session_id, &rewritten)
+                } else {
+                    self.database
+                        .execute_params_for_session(self.session_id, &rewritten, params)
+                }
+                .map_err(|e| e.to_string()),
+            ),
+            compat_rewrite::UpdateChangedPlan::SnapshotByPk { table_name, selection } => {
+                let resolved_table = self.resolve_catalog_table_key(&table_name);
+                let (all_cols, pk_cols) = {
+                    let catalog = self.database.storage.catalog();
+                    let schema = catalog.get_table_schema(&resolved_table).ok()?;
+                    let pk = catalog.primary_key_columns(&resolved_table).ok()?;
+                    if pk.is_empty() {
+                        return None;
+                    }
+                    let cols: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
+                    (cols, pk)
+                };
+                let pk_indices: Vec<usize> = pk_cols
+                    .iter()
+                    .filter_map(|pk| all_cols.iter().position(|c| c.eq_ignore_ascii_case(pk)))
+                    .collect();
+                if pk_indices.len() != pk_cols.len() {
+                    return None;
+                }
+
+                let started_txn = if !self.in_transaction {
+                    if let Err(e) = self.database.begin_transaction_for_session(self.session_id) {
+                        return Some(Err(e.to_string()));
+                    }
+                    true
+                } else {
+                    false
+                };
+
+                let quoted_table = quote_table_ref(&resolved_table);
+                let col_list = all_cols.iter().map(|c| quote_sql_ident(c)).collect::<Vec<_>>().join(", ");
+                let outcome = (|| -> std::result::Result<u64, String> {
+                    let snap_sql = match selection {
+                        Some(ref pred) => format!("SELECT {col_list} FROM {quoted_table} WHERE {pred}"),
+                        None => format!("SELECT {col_list} FROM {quoted_table}"),
+                    };
+                    let (before_rows, _) = if params.is_empty() {
+                        self.database.query_with_schema_for_session(self.session_id, &snap_sql)
+                    } else {
+                        self.database
+                            .query_params_with_schema_for_session(self.session_id, &snap_sql, params)
+                    }
+                    .map_err(|e| e.to_string())?;
+
+                    if params.is_empty() {
+                        self.database.execute_for_session(self.session_id, stmt)
+                    } else {
+                        self.database.execute_params_for_session(self.session_id, stmt, params)
+                    }
+                    .map_err(|e| e.to_string())?;
+
+                    if before_rows.is_empty() {
+                        return Ok(0);
+                    }
+
+                    let mut pk_disjuncts = Vec::with_capacity(before_rows.len());
+                    let mut pk_params: Vec<Value> = Vec::with_capacity(before_rows.len() * pk_indices.len());
+                    for row in &before_rows {
+                        let mut parts = Vec::with_capacity(pk_indices.len());
+                        for (col_name, &idx) in pk_cols.iter().zip(pk_indices.iter()) {
+                            let val = row.values.get(idx).cloned().unwrap_or(Value::Null);
+                            pk_params.push(val);
+                            parts.push(format!("{} = ${}", quote_sql_ident(col_name), pk_params.len()));
+                        }
+                        if parts.len() == 1 {
+                            if let Some(only) = parts.into_iter().next() {
+                                pk_disjuncts.push(only);
+                            }
+                        } else {
+                            pk_disjuncts.push(format!("({})", parts.join(" AND ")));
+                        }
+                    }
+
+                    let after_sql = format!("SELECT {col_list} FROM {quoted_table} WHERE {}", pk_disjuncts.join(" OR "));
+                    let (after_rows, _) = self
+                        .database
+                        .query_params_with_schema_for_session(self.session_id, &after_sql, &pk_params)
+                        .map_err(|e| e.to_string())?;
+
+                    let row_pk_key = |row: &Tuple| -> Vec<String> {
+                        pk_indices
+                            .iter()
+                            .map(|&idx| {
+                                row.values
+                                    .get(idx)
+                                    .map(|v| format!("{v:?}"))
+                                    .unwrap_or_else(|| "NULL".to_string())
+                            })
+                            .collect()
+                    };
+                    let after_map: HashMap<Vec<String>, &[Value]> = after_rows
+                        .iter()
+                        .map(|r| (row_pk_key(r), r.values.as_slice()))
+                        .collect();
+
+                    let mut changed = 0u64;
+                    for b in &before_rows {
+                        let key = row_pk_key(b);
+                        if after_map.get(&key).is_some_and(|after_vals| *after_vals != b.values.as_slice()) {
+                            changed += 1;
+                        }
+                    }
+                    Ok(changed)
+                })();
+
+                match outcome {
+                    Ok(changed) => {
+                        if started_txn {
+                            if let Err(e) = self.database.commit_transaction_for_session(self.session_id) {
+                                return Some(Err(e.to_string()));
+                            }
+                        }
+                        Some(Ok(changed))
+                    }
+                    Err(e) => {
+                        if started_txn {
+                            let _ = self.database.rollback_transaction_for_session(self.session_id);
+                        }
+                        Some(Err(e))
+                    }
+                }
             }
         }
     }
@@ -3088,21 +3946,36 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             ShowKind::Databases => return self.show_databases(trimmed).await,
             ShowKind::TableStatus => return self.handle_show_table_status(trimmed).await,
             ShowKind::Tables => {
-                // sprinter 1703dba8e82d: `list_tables` filters session-private
-                // (`pg_temp_*`) tables against the caller's namespace, and this
-                // path never enters an engine `_for_session` funnel — so publish
-                // the namespace from the `SessionId` first or this connection's
-                // SHOW TABLES would be filtered as if it had no session at all.
-                let mut tables = {
+                let explicit_db = extract_show_target_db(trimmed);
+                let target_schema = explicit_db
+                    .clone()
+                    .or_else(|| self.active_schema_name())
+                    .unwrap_or_else(|| "public".to_string());
+                let display_db = explicit_db
+                    .as_deref()
+                    .or(self.current_database.as_deref())
+                    .filter(|d| !d.is_empty())
+                    .unwrap_or("heliosdb")
+                    .to_string();
+                let mut tables: Vec<String> = {
                     let _temp_ns = self.temp_namespace_guard();
-                    self.database.storage.catalog().list_tables().unwrap_or_default()
+                    self.database
+                        .storage
+                        .catalog()
+                        .list_tables_qualified()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|(sch, _)| sch.eq_ignore_ascii_case(&target_schema))
+                        .map(|(_, tbl)| tbl)
+                        .collect()
                 };
                 // SHOW TABLES LIKE 'pattern' — apply LIKE filter
                 if let Some(like_pattern) = extract_like_pattern(trimmed) {
                     tables.retain(|t| sql_like_match(t, &like_pattern));
                 }
+                let col_header = format!("Tables_in_{display_db}");
                 let refs: Vec<&str> = tables.iter().map(String::as_str).collect();
-                return self.show_single_column("Tables_in_heliosdb", &refs).await;
+                return self.show_single_column(&col_header, &refs).await;
             }
             ShowKind::Index => return self.handle_show_index(trimmed).await,
             ShowKind::Columns => return self.handle_show_columns(trimmed).await,
@@ -3333,8 +4206,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             None => return self.send_ok(0, 0).await,
         };
 
+        let resolved_table = self.resolve_catalog_table_key(&table_name);
+        let instance_id = self.database.storage.instance_id();
+
         // Read schema from catalog directly for complete metadata
-        let schema = match self.database.storage.catalog().get_table_schema(&table_name) {
+        let schema = match self.database.storage.catalog().get_table_schema(&resolved_table) {
             Ok(s) => s,
             Err(_) => {
                 return self
@@ -3360,6 +4236,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
                 .columns
                 .iter()
                 .map(|c| {
+                    let field_name = compat_rewrite::declared_column_name(instance_id, &resolved_table, &c.name)
+                        .unwrap_or_else(|| c.name.clone());
                     let type_str = datatype_to_mysql(&c.data_type);
                     let null_str = if c.nullable { "YES" } else { "NO" };
                     let key_str = if c.primary_key {
@@ -3377,7 +4255,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
                         ""
                     };
                     Tuple::new(vec![
-                        Value::String(c.name.clone()),
+                        Value::String(field_name),
                         Value::String(type_str),
                         Value::String("utf8mb4_unicode_ci".to_string()),
                         Value::String(null_str.to_string()),
@@ -3404,6 +4282,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
                 .columns
                 .iter()
                 .map(|c| {
+                    let field_name = compat_rewrite::declared_column_name(instance_id, &resolved_table, &c.name)
+                        .unwrap_or_else(|| c.name.clone());
                     let type_str = datatype_to_mysql(&c.data_type);
                     let null_str = if c.nullable { "YES" } else { "NO" };
                     let key_str = if c.primary_key {
@@ -3421,7 +4301,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
                         ""
                     };
                     Tuple::new(vec![
-                        Value::String(c.name.clone()),
+                        Value::String(field_name),
                         Value::String(type_str),
                         Value::String(null_str.to_string()),
                         Value::String(key_str.to_string()),
@@ -3455,7 +4335,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
 
     /// Generate MySQL-compatible CREATE TABLE DDL from the catalog schema.
     fn generate_create_table_ddl(&self, table_name: &str) -> String {
-        let schema = match self.database.storage.catalog().get_table_schema(table_name) {
+        let resolved_table = self.resolve_catalog_table_key(table_name);
+        let instance_id = self.database.storage.instance_id();
+        let schema = match self.database.storage.catalog().get_table_schema(&resolved_table) {
             Ok(s) => s,
             Err(_) => {
                 return format!(
@@ -3469,15 +4351,17 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         let mut pk_cols = Vec::new();
 
         for col in &schema.columns {
+            let col_display = compat_rewrite::declared_column_name(instance_id, &resolved_table, &col.name)
+                .unwrap_or_else(|| col.name.clone());
             let mysql_type = datatype_to_mysql(&col.data_type);
             let nullable = if col.nullable { "" } else { " NOT NULL" };
             let default = col
                 .default_expr
                 .as_ref()
                 .map_or(String::new(), |d| format!(" DEFAULT {}", d));
-            col_defs.push(format!("  `{}` {}{}{}", col.name, mysql_type, nullable, default));
+            col_defs.push(format!("  `{}` {}{}{}", col_display, mysql_type, nullable, default));
             if col.primary_key {
-                pk_cols.push(format!("`{}`", col.name));
+                pk_cols.push(format!("`{}`", col_display));
             }
         }
 
@@ -3488,21 +4372,25 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         // Add UNIQUE constraints
         for col in &schema.columns {
             if col.unique && !col.primary_key {
-                col_defs.push(format!("  UNIQUE KEY `idx_{}_unique` (`{}`)", col.name, col.name));
+                let col_display = compat_rewrite::declared_column_name(instance_id, &resolved_table, &col.name)
+                    .unwrap_or_else(|| col.name.clone());
+                col_defs.push(format!("  UNIQUE KEY `idx_{}_unique` (`{}`)", col_display, col_display));
             }
         }
 
+        let display_table = table_name.rsplit('.').next().unwrap_or(table_name);
         format!(
             "CREATE TABLE `{}` (\n{}\n) ENGINE=InnoDB DEFAULT CHARSET=utf8mb4",
-            table_name,
+            display_table,
             col_defs.join(",\n")
         )
     }
 
     /// Handle SHOW INDEX FROM / SHOW INDEXES FROM / SHOW KEYS FROM.
     ///
-    /// Returns MySQL-compatible index metadata columns. At minimum, returns the
-    /// primary key if one exists.
+    /// Returns MySQL-compatible index metadata columns, including primary keys,
+    /// column/table UNIQUE constraints, and secondary indexes registered via
+    /// `CREATE [UNIQUE] INDEX` or `ALTER TABLE ... ADD [UNIQUE] KEY|INDEX`.
     async fn handle_show_index(&mut self, sql: &str) -> Result<()> {
         let table_name = sql.to_uppercase().find("FROM ").and_then(|pos| {
             let rest = sql.get(pos + 5..)?;
@@ -3516,8 +4404,6 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             if name.is_empty() {
                 return None;
             }
-            // Strip database qualifier (db.table -> table)
-            let name = name.rsplit('.').next().unwrap_or(name);
             Some(name.to_string())
         });
 
@@ -3525,7 +4411,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             Some(t) => t,
             None => return self.send_ok(0, 0).await,
         };
-        tracing::debug!("handle_show_index: resolved table_name = '{}'", table_name);
+        let resolved_table = self.resolve_catalog_table_key(&table_name);
+        let display_table = table_name.rsplit('.').next().unwrap_or(&table_name).to_string();
+        let instance_id = self.database.storage.instance_id();
+        tracing::debug!("handle_show_index: resolved table_name = '{}'", resolved_table);
 
         let cols = vec![
             "Table".to_string(),
@@ -3544,18 +4433,22 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         ];
 
         let mut rows: Vec<Tuple> = Vec::new();
+        let mut seen_key_cols: std::collections::HashSet<(String, String)> = std::collections::HashSet::new();
 
-        // Try to read primary key info from catalog
-        if let Ok(schema) = self.database.storage.catalog().get_table_schema(&table_name) {
+        // Try to read primary key and constraint info from catalog
+        if let Ok(schema) = self.database.storage.catalog().get_table_schema(&resolved_table) {
             let mut seq = 1i64;
             for col in &schema.columns {
                 if col.primary_key {
+                    let col_display = compat_rewrite::declared_column_name(instance_id, &resolved_table, &col.name)
+                        .unwrap_or_else(|| col.name.clone());
+                    seen_key_cols.insert(("PRIMARY".to_string(), col.name.to_ascii_lowercase()));
                     rows.push(Tuple::new(vec![
-                        Value::String(table_name.clone()),    // Table
+                        Value::String(display_table.clone()), // Table
                         Value::String("0".to_string()),       // Non_unique (0 = unique)
                         Value::String("PRIMARY".to_string()), // Key_name
                         Value::String(seq.to_string()),       // Seq_in_index
-                        Value::String(col.name.clone()),      // Column_name
+                        Value::String(col_display),           // Column_name
                         Value::String("A".to_string()),       // Collation
                         Value::String("0".to_string()),       // Cardinality
                         Value::Null,                          // Sub_part
@@ -3571,17 +4464,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
 
             // Also add UNIQUE indexes from column-level unique flags
             let mut unique_seq = 1i64;
-            // Collect column-level unique names so we can de-dup below
             let mut seen_unique_cols: std::collections::HashSet<String> = std::collections::HashSet::new();
             for col in &schema.columns {
                 if col.unique && !col.primary_key {
+                    let col_display = compat_rewrite::declared_column_name(instance_id, &resolved_table, &col.name)
+                        .unwrap_or_else(|| col.name.clone());
+                    let key_name = format!("idx_{}_unique", col.name);
                     seen_unique_cols.insert(col.name.to_uppercase());
+                    seen_key_cols.insert((key_name.to_ascii_lowercase(), col.name.to_ascii_lowercase()));
                     rows.push(Tuple::new(vec![
-                        Value::String(table_name.clone()),
+                        Value::String(display_table.clone()),
                         Value::String("0".to_string()),
-                        Value::String(format!("idx_{}_unique", col.name)),
+                        Value::String(key_name),
                         Value::String(unique_seq.to_string()),
-                        Value::String(col.name.clone()),
+                        Value::String(col_display),
                         Value::String("A".to_string()),
                         Value::String("0".to_string()),
                         Value::Null,
@@ -3601,7 +4497,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
 
             // Add UNIQUE indexes from table-level constraints (multi-column or
             // any not already covered by column-level flags above).
-            if let Ok(constraints) = self.database.storage.catalog().load_table_constraints(&table_name) {
+            if let Ok(constraints) = self.database.storage.catalog().load_table_constraints(&resolved_table) {
                 for uc in &constraints.unique_constraints {
                     if uc.is_primary_key {
                         continue; // already emitted in the PK section
@@ -3616,17 +4512,20 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
                     }
                     let key_name = uc.name.clone();
                     for (idx, col_name) in uc.columns.iter().enumerate() {
+                        let col_display = compat_rewrite::declared_column_name(instance_id, &resolved_table, col_name)
+                            .unwrap_or_else(|| col_name.clone());
                         let nullable = schema
                             .columns
                             .iter()
                             .find(|c| c.name.eq_ignore_ascii_case(col_name))
-                            .map_or(false, |c| c.nullable);
+                            .is_some_and(|c| c.nullable);
+                        seen_key_cols.insert((key_name.to_ascii_lowercase(), col_name.to_ascii_lowercase()));
                         rows.push(Tuple::new(vec![
-                            Value::String(table_name.clone()),
+                            Value::String(display_table.clone()),
                             Value::String("0".to_string()),
                             Value::String(key_name.clone()),
                             Value::String((idx as i64 + 1).to_string()),
-                            Value::String(col_name.clone()),
+                            Value::String(col_display),
                             Value::String("A".to_string()),
                             Value::String("0".to_string()),
                             Value::Null,
@@ -3637,6 +4536,59 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
                                 Value::String(String::new())
                             },
                             Value::String("BTREE".to_string()),
+                            Value::String(String::new()),
+                            Value::String(String::new()),
+                        ]));
+                    }
+                }
+            }
+
+            // Add persisted secondary indexes (`CREATE [UNIQUE] INDEX` / `ALTER TABLE ... ADD KEY`).
+            if let Ok(index_defs) = self.database.storage.catalog().list_index_definitions() {
+                for (index_name, def) in index_defs {
+                    let def_bare = def.table_name.rsplit('.').next().unwrap_or(&def.table_name);
+                    if !(def.table_name.eq_ignore_ascii_case(&resolved_table)
+                        || (!resolved_table.contains('.') && def_bare.eq_ignore_ascii_case(&display_table)))
+                    {
+                        continue;
+                    }
+                    let shape =
+                        crate::storage::index_form::IndexShape::of(&def.column_name, def.index_type.as_deref(), &def.options);
+                    let non_unique = if shape.unique { "0" } else { "1" };
+                    let index_type = if shape.method.eq_ignore_ascii_case("hash") {
+                        "HASH"
+                    } else if shape.method.eq_ignore_ascii_case("gin") || shape.method.eq_ignore_ascii_case("fulltext") {
+                        "FULLTEXT"
+                    } else {
+                        "BTREE"
+                    };
+                    for (idx, part) in shape.parts.iter().enumerate() {
+                        if !seen_key_cols.insert((index_name.to_ascii_lowercase(), part.to_ascii_lowercase())) {
+                            continue;
+                        }
+                        let col_display = compat_rewrite::declared_column_name(instance_id, &resolved_table, part)
+                            .unwrap_or_else(|| part.clone());
+                        let nullable = schema
+                            .columns
+                            .iter()
+                            .find(|c| c.name.eq_ignore_ascii_case(part))
+                            .is_some_and(|c| c.nullable);
+                        rows.push(Tuple::new(vec![
+                            Value::String(display_table.clone()),
+                            Value::String(non_unique.to_string()),
+                            Value::String(index_name.clone()),
+                            Value::String((idx as i64 + 1).to_string()),
+                            Value::String(col_display),
+                            Value::String("A".to_string()),
+                            Value::String("0".to_string()),
+                            Value::Null,
+                            Value::Null,
+                            if nullable {
+                                Value::String("YES".to_string())
+                            } else {
+                                Value::String(String::new())
+                            },
+                            Value::String(index_type.to_string()),
                             Value::String(String::new()),
                             Value::String(String::new()),
                         ]));
@@ -3704,9 +4656,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
     async fn handle_show_table_status(&mut self, sql: &str) -> Result<()> {
         // sprinter 1703dba8e82d: see `handle_show` — the namespace must come
         // from the `SessionId` on this path.
-        let tables = {
+        let explicit_db = extract_show_target_db(sql);
+        let target_schema = explicit_db
+            .or_else(|| self.active_schema_name())
+            .unwrap_or_else(|| "public".to_string());
+        let tables: Vec<String> = {
             let _temp_ns = self.temp_namespace_guard();
-            self.database.storage.catalog().list_tables().unwrap_or_default()
+            self.database
+                .storage
+                .catalog()
+                .list_tables_qualified()
+                .unwrap_or_default()
+                .into_iter()
+                .filter(|(sch, _)| sch.eq_ignore_ascii_case(&target_schema))
+                .map(|(_, tbl)| tbl)
+                .collect()
         };
 
         let like_pattern = extract_like_pattern(sql);
@@ -3798,8 +4762,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
 
         let mut rows: Vec<Tuple> = Vec::new();
 
-        if let Ok(schema) = self.database.storage.catalog().get_table_schema(&table_name) {
+        let resolved_table = self.resolve_catalog_table_key(&table_name);
+        let instance_id = self.database.storage.instance_id();
+
+        if let Ok(schema) = self.database.storage.catalog().get_table_schema(&resolved_table) {
             for col in &schema.columns {
+                let field_name = compat_rewrite::declared_column_name(instance_id, &resolved_table, &col.name)
+                    .unwrap_or_else(|| col.name.clone());
                 let mysql_type = datatype_to_mysql(&col.data_type);
                 let null_str = if col.nullable { "YES" } else { "NO" };
                 let key_str = if col.primary_key {
@@ -3812,7 +4781,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
                 let default_val = col.default_expr.clone().unwrap_or_default();
 
                 rows.push(Tuple::new(vec![
-                    Value::String(col.name.clone()),
+                    Value::String(field_name),
                     Value::String(mysql_type),
                     Value::String(null_str.to_string()),
                     Value::String(key_str.to_string()),
@@ -3888,8 +4857,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
                 .await;
         }
 
-        let raw_sql = String::from_utf8_lossy(&payload).to_string();
+        let raw_sql = super::translator::decode_wire_sql_bytes(&payload);
         debug!("COM_STMT_PREPARE: {}", raw_sql);
+        let calc_found_rows = compat_rewrite::has_sql_calc_found_rows(&raw_sql);
         let sql = super::translator::translate(&raw_sql);
 
         let stmt_id = self.next_stmt_id;
@@ -3908,6 +4878,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
                 param_sql,
                 num_params,
                 param_types: Vec::new(),
+                long_data: HashMap::new(),
+                calc_found_rows,
             },
         );
 
@@ -3947,6 +4919,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             .get(&stmt_id)
             .ok_or(MySqlError::StatementNotFound(stmt_id))?
             .clone();
+        let mut long_data = if let Some(entry) = self.prepared_statements.get_mut(&stmt_id) {
+            std::mem::take(&mut entry.long_data)
+        } else {
+            HashMap::new()
+        };
 
         debug!("COM_STMT_EXECUTE: id={} sql={}", stmt_id, stmt.sql);
 
@@ -3998,6 +4975,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
                 let null_byte = null_bitmap.get(i / 8).copied().unwrap_or(0);
                 if null_byte & (1 << (i % 8)) != 0 {
                     params.push(Value::Null);
+                } else if let Some(bytes) = long_data.remove(&(i as u16)) {
+                    const TYPE_TINY_BLOB: u8 = 0xf9;
+                    const TYPE_MEDIUM_BLOB: u8 = 0xfa;
+                    const TYPE_LONG_BLOB: u8 = 0xfb;
+                    const TYPE_BLOB: u8 = 0xfc;
+                    let val = match String::from_utf8(bytes) {
+                        Ok(s)
+                            if matches!(
+                                ty,
+                                TYPE_BLOB | TYPE_TINY_BLOB | TYPE_MEDIUM_BLOB | TYPE_LONG_BLOB
+                            ) && (s.trim().starts_with("0x") || s.trim().starts_with("\\x")) =>
+                        {
+                            Value::Bytes(s.into_bytes())
+                        }
+                        Ok(s) => Value::String(s),
+                        Err(e) => Value::Bytes(e.into_bytes()),
+                    };
+                    params.push(val);
                 } else {
                     params.push(decode_binary_param(&mut payload, ty, unsigned)?);
                 }
@@ -4044,6 +5039,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             bound_sql.trim()
         };
 
+        let call_uvar_slots = if is_call_keyword(trimmed) {
+            extract_call_uvar_slots(trimmed)
+        } else {
+            Vec::new()
+        };
+
         // The same session rules as the text protocol: variables are replaced
         // by their values, a READ ONLY transaction and sql_safe_updates
         // refuse, a statement that defines data commits first, and under
@@ -4076,52 +5077,53 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         }
 
         if is_row_returning {
-            // Note: an intercepted shape (@@vars etc.) that nevertheless
-            // carries parameters cannot use the text replay path without
-            // dropping its params (the C6 bug), so it also lands here and
-            // surfaces whatever the engine says.
-            match self
-                .database
-                .query_params_with_columns_for_session(self.session_id, trimmed, &params)
-            {
-                Ok((mut rows, columns)) => {
-                    if let Some(limit) = self.select_row_limit(&bound_view) {
-                        rows.truncate(limit);
-                    }
-                    self.last_row_count = rows.len() as u64;
-                    self.send_binary_result_set(&columns, &rows).await
-                }
-                Err(e) => self.send_statement_error(&e.to_string()).await,
-            }
+            let limit = self.select_row_limit(&bound_view);
+            self.run_mysql_select(trimmed, &params, limit, stmt.calc_found_rows, true)
+                .await
+        } else if is_call_keyword(trimmed) {
+            self.execute_prepared_mysql_call(trimmed, &params, &call_uvar_slots)
+                .await
         } else {
             // DML / DDL with bound parameters
-            let is_insert = starts_with_icase(trimmed, "INSERT");
-            let table_name = if is_insert {
-                Self::extract_insert_table(trimmed)
-            } else {
-                None
-            };
+            if let Some(scoped) = self.scoped_state() {
+                scoped.reset_statement_first_lastval();
+            }
             // sprinter 5b70b7ac5513: the prepared/binary twin of the
             // `execute_dml` arm — the extended protocol is how most MySQL
             // drivers send a multi-row INSERT, so the statement savepoint has to
             // cover it too or the hole simply moves here.
             let savepoint = self.statement_savepoint();
-            let outcome = match self.try_multi_table_delete(trimmed, &params) {
-                Some(result) => result,
-                None => self
-                    .database
+            let outcome = if let Some(result) = self.try_multi_table_delete(trimmed, &params) {
+                result
+            } else if let Some(result) = self.try_replace_into(trimmed, &params) {
+                result
+            } else if let Some(result) = self.try_update_changed_rows(trimmed, &params) {
+                result
+            } else {
+                self.database
                     .execute_params_for_session(self.session_id, trimmed, &params)
-                    .map_err(|e| e.to_string()),
+                    .map_err(|e| e.to_string())
             };
             match outcome {
                 Ok(affected) => {
-                    let mut insert_id = 0;
-                    if is_insert && affected > 0 {
-                        if let Some(ref tbl) = table_name {
-                            let id = self.query_last_serial_id(tbl);
-                            if id > 0 {
-                                insert_id = id;
-                                self.last_insert_id = id;
+                    if starts_with_icase(trimmed, "CREATE")
+                        || starts_with_icase(trimmed, "ALTER")
+                        || starts_with_icase(trimmed, "DROP")
+                    {
+                        let instance_id = self.database.storage.instance_id();
+                        let schema_prefix = self.active_schema_name();
+                        compat_rewrite::record_table_column_case_from_ddl(
+                            instance_id,
+                            schema_prefix.as_deref(),
+                            trimmed,
+                        );
+                    }
+                    let mut insert_id = 0u64;
+                    if let Some(scoped) = self.scoped_state() {
+                        if let Some(id) = scoped.take_statement_first_lastval() {
+                            if affected > 0 && id > 0 {
+                                insert_id = id as u64;
+                                self.last_insert_id = insert_id;
                             }
                         }
                     }
@@ -4129,9 +5131,181 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
                     self.send_ok(affected, insert_id).await
                 }
                 Err(e) => {
+                    if let Some(scoped) = self.scoped_state() {
+                        scoped.reset_statement_first_lastval();
+                    }
                     self.rollback_failed_statement(savepoint);
                     self.send_statement_error(&e.to_string()).await
                 }
+            }
+        }
+    }
+
+    async fn execute_prepared_mysql_call(
+        &mut self,
+        sql: &str,
+        params: &[Value],
+        uvar_slots: &[(usize, String)],
+    ) -> Result<()> {
+        let savepoint = self.statement_savepoint();
+        let (exec_res, result_sets, updated_uvars, call_outs) = {
+            crate::sql::procedural::host_channel::seed_mysql_user_vars(self.vars.export_user_vars());
+            let _guard = crate::sql::procedural::host_channel::enable_call_result_sets();
+            let res = self
+                .database
+                .execute_params_for_session(self.session_id, sql, params)
+                .map_err(|e| e.to_string());
+            let sets = crate::sql::procedural::host_channel::take_call_result_sets();
+            let uvars = crate::sql::procedural::host_channel::drain_mysql_user_vars();
+            let outs = crate::sql::procedural::host_channel::take_call_outs();
+            (res, sets, uvars, outs)
+        };
+
+        let affected = match exec_res {
+            Ok(affected) => affected,
+            Err(e) => {
+                self.rollback_failed_statement(savepoint);
+                return self.send_statement_error(&e).await;
+            }
+        };
+
+        for (k, v) in updated_uvars {
+            self.vars.set_user(&k, v);
+        }
+        for (param_idx, val) in &call_outs {
+            if let Some((_, var_name)) = uvar_slots.iter().find(|(idx, _)| *idx == *param_idx) {
+                self.vars.set_user(var_name, val.clone());
+            }
+        }
+
+        for (columns, value_rows) in result_sets {
+            let tuples: Vec<Tuple> = value_rows.into_iter().map(Tuple::new).collect();
+            self.last_row_count = tuples.len() as u64;
+            self.more_results = true;
+            if let Err(err) = self.send_binary_result_set(&columns, &tuples).await {
+                self.more_results = false;
+                return Err(err);
+            }
+        }
+
+        let placeholder_outs: Vec<(usize, Value)> = call_outs
+            .into_iter()
+            .filter(|(idx, _)| !uvar_slots.iter().any(|(u_idx, _)| *u_idx == *idx))
+            .collect();
+
+        if !placeholder_outs.is_empty() {
+            let proc_name = sql
+                .trim_start()
+                .get(4..)
+                .unwrap_or("")
+                .trim_start()
+                .split('(')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .trim_matches('"')
+                .trim_matches('`');
+            let proc_def = if proc_name.is_empty() {
+                None
+            } else {
+                self.database.function_registry.get_procedure(proc_name)
+            };
+
+            let mut out_cols = Vec::with_capacity(placeholder_outs.len());
+            let mut out_vals = Vec::with_capacity(placeholder_outs.len());
+            let mut schema_cols = Vec::with_capacity(placeholder_outs.len());
+            for (param_idx, val) in placeholder_outs {
+                let param_meta = proc_def.as_ref().and_then(|p| p.params.get(param_idx));
+                let col_name = param_meta
+                    .map(|p| p.name.clone())
+                    .unwrap_or_else(|| format!("out_{param_idx}"));
+                let data_type = param_meta
+                    .map(|p| p.data_type.clone())
+                    .unwrap_or(crate::DataType::Text);
+                out_cols.push(col_name.clone());
+                out_vals.push(val);
+                schema_cols.push(crate::Column::new(col_name, data_type));
+            }
+            let out_schema = crate::Schema::new(schema_cols);
+            self.last_row_count = 1;
+            self.more_results = true;
+            self.ps_out_params = true;
+            let out_res = self
+                .send_binary_result_set_with_schema(Some(&out_schema), &out_cols, &[Tuple::new(out_vals)])
+                .await;
+            self.ps_out_params = false;
+            if let Err(err) = out_res {
+                self.more_results = false;
+                return Err(err);
+            }
+        }
+
+        self.more_results = false;
+        self.send_ok(affected, 0).await
+    }
+
+    fn handle_stmt_send_long_data(&mut self, mut payload: Bytes) -> Result<()> {
+        if payload.remaining() < 6 {
+            return Err(MySqlError::Protocol("COM_STMT_SEND_LONG_DATA too short".into()));
+        }
+        let stmt_id = payload.get_u32_le();
+        let param_id = payload.get_u16_le();
+        let entry = self
+            .prepared_statements
+            .get_mut(&stmt_id)
+            .ok_or(MySqlError::StatementNotFound(stmt_id))?;
+        if param_id >= entry.num_params {
+            return Err(MySqlError::Protocol(format!(
+                "COM_STMT_SEND_LONG_DATA param_id {param_id} out of range (num_params={})",
+                entry.num_params
+            )));
+        }
+        let chunk = payload.chunk();
+        let buf = entry.long_data.entry(param_id).or_default();
+        if buf.len().saturating_add(chunk.len()) > MAX_ALLOWED_PACKET {
+            return Err(MySqlError::Protocol(
+                "Got a packet bigger than 'max_allowed_packet' bytes".into(),
+            ));
+        }
+        buf.extend_from_slice(chunk);
+        Ok(())
+    }
+
+    async fn handle_stmt_reset(&mut self, mut payload: Bytes) -> Result<()> {
+        if payload.remaining() < 4 {
+            return Err(MySqlError::Protocol("COM_STMT_RESET too short".into()));
+        }
+        let stmt_id = payload.get_u32_le();
+        let Some(entry) = self.prepared_statements.get_mut(&stmt_id) else {
+            return self
+                .send_error(
+                    1243,
+                    "HY000",
+                    &format!("Unknown prepared statement handler ({stmt_id}) given to COM_STMT_RESET"),
+                )
+                .await;
+        };
+        entry.long_data.clear();
+        self.send_ok(0, 0).await
+    }
+
+    async fn handle_set_option(&mut self, mut payload: Bytes) -> Result<()> {
+        if payload.remaining() < 2 {
+            return Err(MySqlError::Protocol("COM_SET_OPTION too short".into()));
+        }
+        let opt = payload.get_u16_le();
+        match opt {
+            0 => {
+                self.capabilities.set(CapabilityFlags::CLIENT_MULTI_STATEMENTS);
+                self.send_eof().await
+            }
+            1 => {
+                self.capabilities.clear(CapabilityFlags::CLIENT_MULTI_STATEMENTS);
+                self.send_eof().await
+            }
+            other => {
+                self.send_error(1064, "42000", &format!("Unsupported COM_SET_OPTION value: {other}"))
+                    .await
             }
         }
     }
@@ -4151,6 +5325,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
 
     /// Encode and send a full result set (column defs + rows + EOF).
     async fn send_result_set(&mut self, columns: &[String], rows: &[Tuple]) -> Result<()> {
+        self.send_result_set_with_schema(None, columns, rows).await
+    }
+
+    async fn send_result_set_with_schema(
+        &mut self,
+        schema: Option<&crate::Schema>,
+        columns: &[String],
+        rows: &[Tuple],
+    ) -> Result<()> {
         let ncols = columns.len();
         // Spec R5.2: before the first byte of the result set.
         if let Some(refused) = Self::refuse_mismatched_rows(ncols, rows) {
@@ -4164,17 +5347,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             self.write_pkt(&buf).await?;
         }
 
-        // 2. Column definitions
-        // Infer types by scanning rows for the first non-NULL value per column.
-        // If all values are NULL, fall back to VarString (never send Null type).
-        for (i, col_name) in columns.iter().enumerate() {
-            let col_type = rows
-                .iter()
-                .filter_map(|r| r.values.get(i))
-                .find(|v| !matches!(v, Value::Null))
-                .map(ColumnType::from_value)
-                .unwrap_or(ColumnType::VarString);
-            self.send_column_def(col_name, col_type).await?;
+        // 2. Column definitions (type widening across all rows + schema fallback)
+        let col_types = infer_column_types(schema, rows, ncols);
+        for (col_name, col_type) in columns.iter().zip(col_types.iter()) {
+            self.send_column_def(col_name, *col_type).await?;
         }
 
         // 3. EOF after column defs (unless CLIENT_DEPRECATE_EOF)
@@ -4182,7 +5358,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             self.send_eof().await?;
         }
 
-        // 4. Row data (text protocol — length-encoded strings)
+        // 4. Row data (text protocol — length-encoded strings / raw binary bytes)
         for row in rows {
             self.send_text_result_row(row).await?;
         }
@@ -4213,11 +5389,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         write_lenenc_str(&mut p, name); // physical column name
 
         // Fixed-length fields (0x0c = 12 bytes follow)
+        let (charset, flags) = if col_type == ColumnType::Blob {
+            (u16::from(BINARY_CHARSET), 0x0080u16) // BINARY_FLAG
+        } else {
+            (u16::from(UTF8MB4_GENERAL_CI), 0u16)
+        };
         write_lenenc_int(&mut p, 0x0c);
-        p.put_u16_le(u16::from(UTF8MB4_GENERAL_CI)); // charset
+        p.put_u16_le(charset); // charset
         p.put_u32_le(255); // column length
         p.put_u8(col_type as u8); // type
-        p.put_u16_le(0); // flags
+        p.put_u16_le(flags); // flags
         p.put_u8(0); // decimals
         p.put_u16_le(0); // filler
 
@@ -4231,6 +5412,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             match val {
                 Value::Null => {
                     p.put_u8(0xFB); // NULL marker
+                }
+                Value::Bytes(b) => {
+                    write_lenenc_bytes(&mut p, b);
                 }
                 _ => {
                     let s = value_to_mysql_string(val);
@@ -4246,6 +5430,15 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
     /// after a prepared execute corrupt libmysqlclient / Connector family
     /// decoders).
     async fn send_binary_result_set(&mut self, columns: &[String], rows: &[Tuple]) -> Result<()> {
+        self.send_binary_result_set_with_schema(None, columns, rows).await
+    }
+
+    async fn send_binary_result_set_with_schema(
+        &mut self,
+        schema: Option<&crate::Schema>,
+        columns: &[String],
+        rows: &[Tuple],
+    ) -> Result<()> {
         let ncols = columns.len();
         // Spec R5.2: before the first byte of the result set.
         if let Some(refused) = Self::refuse_mismatched_rows(ncols, rows) {
@@ -4259,19 +5452,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             self.write_pkt(&buf).await?;
         }
 
-        // 2. Column definitions — same inference as the text path so both
-        // protocols advertise identical metadata. The inferred type also
-        // dictates each column's binary value encoding below.
-        let mut col_types = Vec::with_capacity(ncols);
-        for (i, col_name) in columns.iter().enumerate() {
-            let col_type = rows
-                .iter()
-                .filter_map(|r| r.values.get(i))
-                .find(|v| !matches!(v, Value::Null))
-                .map(ColumnType::from_value)
-                .unwrap_or(ColumnType::VarString);
-            col_types.push(col_type);
-            self.send_column_def(col_name, col_type).await?;
+        // 2. Column definitions — widened across all rows with Schema fallback.
+        let col_types = infer_column_types(schema, rows, ncols);
+        for (col_name, col_type) in columns.iter().zip(col_types.iter()) {
+            self.send_column_def(col_name, *col_type).await?;
         }
 
         // 3. EOF after column defs (unless CLIENT_DEPRECATE_EOF)
@@ -4327,6 +5511,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         let mut flags = self.status_flags;
         if self.more_results {
             flags.set(StatusFlags::SERVER_MORE_RESULTS_EXISTS);
+        }
+        if self.ps_out_params {
+            flags.set(StatusFlags::SERVER_PS_OUT_PARAMS);
         }
         flags.as_u16()
     }
@@ -4400,6 +5587,89 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         }
 
         self.write_pkt(&p).await
+    }
+}
+
+fn quote_table_ref(name: &str) -> String {
+    if name.contains('.') {
+        name.split('.').map(quote_sql_ident).collect::<Vec<_>>().join(".")
+    } else {
+        quote_sql_ident(name)
+    }
+}
+
+fn dedupe_key_for_row(row: &Tuple, prefix_len: usize) -> Vec<String> {
+    row.values
+        .get(..prefix_len)
+        .unwrap_or(&row.values)
+        .iter()
+        .map(|val| match val {
+            Value::Null => "N".to_string(),
+            Value::Boolean(b) => format!("B:{b}"),
+            Value::Int2(i) => format!("I:{i}"),
+            Value::Int4(i) => format!("I:{i}"),
+            Value::Int8(i) => format!("I:{i}"),
+            Value::Float4(f) => format!("F:{}", f64::from(*f).to_bits()),
+            Value::Float8(f) => format!("F:{}", f.to_bits()),
+            Value::Numeric(s) => format!("D:{s}"),
+            Value::String(s) => format!("S:{s}"),
+            Value::Bytes(b) => format!("X:{}", hex::encode(b)),
+            other => format!("O:{other:?}"),
+        })
+        .collect()
+}
+
+fn eval_limit_offset_expr(expr: &sqlparser::ast::Expr, params: &[Value]) -> Option<usize> {
+    match expr {
+        sqlparser::ast::Expr::Nested(inner) => eval_limit_offset_expr(inner, params),
+        sqlparser::ast::Expr::Value(sqlparser::ast::Value::Number(s, _)) => s.parse::<usize>().ok(),
+        sqlparser::ast::Expr::Value(sqlparser::ast::Value::Placeholder(p)) => {
+            let idx = p.strip_prefix('$')?.parse::<usize>().ok()?.checked_sub(1)?;
+            let val = params.get(idx)?;
+            usize::try_from(value_as_i64(val)).ok()
+        }
+        _ => None,
+    }
+}
+
+fn extract_show_target_db(sql: &str) -> Option<String> {
+    let view = super::translator::code_view(sql);
+    let bytes = view.as_bytes();
+    let pos = view.find("TABLES")?;
+    let after_tables = view.get(pos + 6..)?;
+    let trimmed_after = after_tables.trim_start();
+    let ws1 = after_tables.len() - trimmed_after.len();
+    let kw_len = if trimmed_after.starts_with("FROM")
+        && trimmed_after
+            .as_bytes()
+            .get(4)
+            .is_some_and(|b| b.is_ascii_whitespace())
+    {
+        4
+    } else if trimmed_after.starts_with("IN")
+        && trimmed_after
+            .as_bytes()
+            .get(2)
+            .is_some_and(|b| b.is_ascii_whitespace())
+    {
+        2
+    } else {
+        return None;
+    };
+    let after_kw = trimmed_after.get(kw_len..)?;
+    let ws2 = after_kw.len() - after_kw.trim_start().len();
+    let db_offset = pos + 6 + ws1 + kw_len + ws2;
+    let raw_tail = sql.get(db_offset..)?;
+    let _ = bytes;
+    let token = raw_tail
+        .split(|c: char| c.is_ascii_whitespace() || c == ';')
+        .next()
+        .unwrap_or("")
+        .trim_matches(|c| c == '"' || c == '`');
+    if token.is_empty() {
+        None
+    } else {
+        Some(token.to_string())
     }
 }
 
@@ -4592,22 +5862,34 @@ fn put_binary_value(p: &mut BytesMut, col_type: ColumnType, val: &Value) {
             }
         }
         ColumnType::Timestamp | ColumnType::DateTime => {
-            if let Value::Timestamp(ts) = val {
-                use chrono::{Datelike, Timelike};
-                let ndt = ts.naive_utc();
-                let micros = (ndt.nanosecond() % 1_000_000_000) / 1000;
-                p.put_u8(if micros > 0 { 11 } else { 7 });
-                p.put_u16_le(ndt.year() as u16);
-                p.put_u8(ndt.month() as u8);
-                p.put_u8(ndt.day() as u8);
-                p.put_u8(ndt.hour() as u8);
-                p.put_u8(ndt.minute() as u8);
-                p.put_u8(ndt.second() as u8);
-                if micros > 0 {
-                    p.put_u32_le(micros);
+            use chrono::{Datelike, Timelike};
+            match val {
+                Value::Timestamp(ts) => {
+                    let ndt = ts.naive_utc();
+                    let micros = (ndt.nanosecond() % 1_000_000_000) / 1000;
+                    p.put_u8(if micros > 0 { 11 } else { 7 });
+                    p.put_u16_le(ndt.year() as u16);
+                    p.put_u8(ndt.month() as u8);
+                    p.put_u8(ndt.day() as u8);
+                    p.put_u8(ndt.hour() as u8);
+                    p.put_u8(ndt.minute() as u8);
+                    p.put_u8(ndt.second() as u8);
+                    if micros > 0 {
+                        p.put_u32_le(micros);
+                    }
                 }
-            } else {
-                p.put_u8(0);
+                Value::Date(d) => {
+                    p.put_u8(7);
+                    p.put_u16_le(d.year() as u16);
+                    p.put_u8(d.month() as u8);
+                    p.put_u8(d.day() as u8);
+                    p.put_u8(0);
+                    p.put_u8(0);
+                    p.put_u8(0);
+                }
+                _ => {
+                    p.put_u8(0);
+                }
             }
         }
         ColumnType::Time => {
@@ -4629,10 +5911,14 @@ fn put_binary_value(p: &mut BytesMut, col_type: ColumnType, val: &Value) {
         }
         // Everything else (VarString / String / Blob / NewDecimal / Json /
         // Bit / VarChar / Decimal / Null) travels as a length-encoded string
-        // of the same text form the text protocol uses.
+        // (or raw length-encoded bytes for Value::Bytes).
         _ => {
-            let s = value_to_mysql_string(val);
-            write_lenenc_str(p, &s);
+            if let Value::Bytes(b) = val {
+                write_lenenc_bytes(p, b);
+            } else {
+                let s = value_to_mysql_string(val);
+                write_lenenc_str(p, &s);
+            }
         }
     }
 }
@@ -4837,10 +6123,16 @@ pub(super) fn map_error_code(err_msg: &str) -> (u16, &'static str) {
         (1215, "HY000") // ER_CANNOT_ADD_FOREIGN
     } else if lower.contains("duplicate") || lower.contains("unique") || lower.contains("already exists") {
         (1062, "23000") // ER_DUP_ENTRY
+    } else if lower.contains("unknown column")
+        || (lower.contains("column")
+            && !lower.contains("table ")
+            && (lower.contains("not found")
+                || lower.contains("does not exist")
+                || lower.contains("doesn't exist")))
+    {
+        (1054, "42S22") // ER_BAD_FIELD_ERROR
     } else if lower.contains("does not exist") || lower.contains("not found") || lower.contains("doesn't exist") {
         (1146, "42S02") // ER_NO_SUCH_TABLE
-    } else if lower.contains("unknown column") || (lower.contains("column") && lower.contains("not found")) {
-        (1054, "42S22") // ER_BAD_FIELD_ERROR
     } else if lower.contains("syntax") || lower.contains("parse") {
         (1064, "42000") // ER_PARSE_ERROR
     } else if lower.contains("access denied") {
@@ -5403,5 +6695,111 @@ mod tests {
         assert!(SERVER_VERSION.starts_with("8.0.35-HeliosDB-Nano-"));
         assert!(SERVER_VERSION.ends_with(env!("CARGO_PKG_VERSION")));
         assert!(!SERVER_VERSION.contains("4.42.2"));
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    async fn http2_multi_packet_reassembly_and_split_round_trip() {
+        // Test payload >= 0xFFFFFF (exact boundary and continuation)
+        let big = vec![0xABu8; MAX_PACKET_PAYLOAD + 17];
+        let (mut a, mut b) = tokio::io::duplex(64 * 1024);
+        let big_clone = big.clone();
+        let writer = tokio::spawn(async move {
+            let next_seq = write_packet_seq(&mut a, 3, &big_clone).await.unwrap();
+            assert_eq!(next_seq, 5);
+        });
+        let (last_seq, got) = read_logical_packet_deadlined(&mut b, None, Some(3), MAX_ALLOWED_PACKET)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(last_seq, 4);
+        assert_eq!(got.len(), big.len());
+        assert_eq!(got.as_ref(), big.as_slice());
+        writer.await.unwrap();
+    }
+
+    #[tokio::test]
+    #[allow(clippy::unwrap_used, clippy::expect_used)]
+    async fn http2_exact_16mb_zero_length_terminator_and_overflow_rejection() {
+        let exact = vec![0x42u8; MAX_PACKET_PAYLOAD];
+        let (mut a, mut b) = tokio::io::duplex(64 * 1024);
+        let exact_clone = exact.clone();
+        let writer = tokio::spawn(async move {
+            let next_seq = write_packet_seq(&mut a, 0, &exact_clone).await.unwrap();
+            assert_eq!(next_seq, 2);
+        });
+        let (last_seq, got) = read_logical_packet_deadlined(&mut b, None, Some(0), MAX_ALLOWED_PACKET)
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(last_seq, 1);
+        assert_eq!(got.len(), MAX_PACKET_PAYLOAD);
+        writer.await.unwrap();
+
+        // Overflow returns PacketTooLarge with last sequence id
+        let (mut a2, mut b2) = tokio::io::duplex(1024);
+        tokio::spawn(async move {
+            // Send 1 packet claiming 20 bytes while max_packet_size = 10
+            a2.write_all(&[20, 0, 0, 0]).await.unwrap();
+            a2.write_all(&[0u8; 20]).await.unwrap();
+        });
+        let err = read_logical_packet_deadlined(&mut b2, None, Some(0), 10)
+            .await
+            .unwrap_err();
+        assert!(matches!(err, MySqlError::PacketTooLarge(0)));
+    }
+
+    #[test]
+    fn http9_widen_and_infer_column_types_with_schema_fallback() {
+        let schema = crate::Schema {
+            columns: vec![
+                crate::Column::new("id", crate::DataType::Int8),
+                crate::Column::new("amt", crate::DataType::Numeric),
+                crate::Column::new("payload", crate::DataType::Bytea),
+                crate::Column::new("dt", crate::DataType::Timestamp),
+            ],
+        };
+        // Empty rows fall back to schema DataTypes
+        assert_eq!(
+            infer_column_types(Some(&schema), &[], 4),
+            vec![
+                ColumnType::LongLong,
+                ColumnType::NewDecimal,
+                ColumnType::Blob,
+                ColumnType::Timestamp
+            ]
+        );
+        // Mixed Int2 + Int8 widens to LongLong; Date + Timestamp widens to Timestamp
+        let rows = vec![
+            Tuple::new(vec![
+                Value::Null,
+                Value::Int4(1),
+                Value::Null,
+                Value::Date(chrono::NaiveDate::from_ymd_opt(2025, 1, 2).unwrap()),
+            ]),
+            Tuple::new(vec![
+                Value::Int2(5),
+                Value::Numeric("2.50".into()),
+                Value::Bytes(vec![1, 2]),
+                Value::Timestamp(chrono::Utc::now()),
+            ]),
+        ];
+        assert_eq!(
+            infer_column_types(Some(&schema), &rows, 4),
+            vec![
+                ColumnType::Short,
+                ColumnType::NewDecimal,
+                ColumnType::Blob,
+                ColumnType::Timestamp
+            ]
+        );
+    }
+
+    #[test]
+    fn http14_split_sql_respecting_quotes_handles_double_minus_one() {
+        let stmts = split_sql_respecting_quotes("SELECT 1--1; SELECT 2");
+        assert_eq!(stmts, vec!["SELECT 1--1", "SELECT 2"]);
+        let commented = split_sql_respecting_quotes("SELECT 1 -- ; still a comment\n; SELECT 2");
+        assert_eq!(commented, vec!["SELECT 1 -- ; still a comment", "SELECT 2"]);
     }
 }

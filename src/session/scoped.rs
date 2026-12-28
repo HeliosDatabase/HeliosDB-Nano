@@ -522,6 +522,10 @@ pub struct SessionScopedState {
     /// happens-before to establish; the atomic exists only so the evaluator can
     /// write through a shared `&`.
     lastval: AtomicI64,
+    /// First auto-generated ID latched during the current DML statement
+    /// (MySQL `LAST_INSERT_ID()` / `OK.last_insert_id` semantics for multi-row inserts).
+    /// Reset before each statement; [`LASTVAL_UNDEFINED`] until set.
+    statement_first_lastval: AtomicI64,
     /// The session's `application_name` GUC. Empty string = PostgreSQL's
     /// default, which is a VALUE, not "unset" — `SHOW application_name` on a
     /// stock server prints an empty line, it does not error.
@@ -804,6 +808,7 @@ impl SessionScopedState {
             engine_instance,
             backend_start,
             lastval: AtomicI64::new(LASTVAL_UNDEFINED),
+            statement_first_lastval: AtomicI64::new(LASTVAL_UNDEFINED),
             application_name: parking_lot::RwLock::new(String::new()),
             application_name_saved: parking_lot::Mutex::new(None),
             has_local_txn_overrides: AtomicBool::new(false),
@@ -896,6 +901,7 @@ impl SessionScopedState {
             engine_instance,
             backend_start,
             lastval: AtomicI64::new(LASTVAL_UNDEFINED),
+            statement_first_lastval: AtomicI64::new(LASTVAL_UNDEFINED),
             application_name: parking_lot::RwLock::new(String::new()),
             application_name_saved: parking_lot::Mutex::new(None),
             has_local_txn_overrides: AtomicBool::new(false),
@@ -1082,6 +1088,29 @@ impl SessionScopedState {
     /// driver that does not know the sequence name.
     pub fn note_lastval(&self, value: i64) {
         self.lastval.store(value, Ordering::Relaxed);
+        let _ = self.statement_first_lastval.compare_exchange(
+            LASTVAL_UNDEFINED,
+            value,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Clear the per-statement first-generated-ID latch before running a DML statement.
+    pub fn reset_statement_first_lastval(&self) {
+        self.statement_first_lastval
+            .store(LASTVAL_UNDEFINED, Ordering::Relaxed);
+    }
+
+    /// Read and clear the first auto-generated ID produced by the just-finished statement.
+    pub fn take_statement_first_lastval(&self) -> Option<i64> {
+        match self
+            .statement_first_lastval
+            .swap(LASTVAL_UNDEFINED, Ordering::Relaxed)
+        {
+            LASTVAL_UNDEFINED => None,
+            v => Some(v),
+        }
     }
 
     /// `lastval()` — `None` when no `nextval` has run in this session.

@@ -174,7 +174,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         self.send_error(error.code, error.state, &error.message).await
     }
 
-    fn scoped_state(&self) -> Option<Arc<crate::session::scoped::SessionScopedState>> {
+    pub(super) fn scoped_state(&self) -> Option<Arc<crate::session::scoped::SessionScopedState>> {
         self.database
             .session_manager
             .get_session(self.session_id)
@@ -682,6 +682,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         self.prepared_statements.clear();
         self.last_insert_id = 0;
         self.last_row_count = 0;
+        self.found_rows = 0;
         self.status_flags = StatusFlags::default_flags();
     }
 

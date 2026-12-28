@@ -1,0 +1,829 @@
+//! Wire-level regression tests for M5-L3 MySQL protocol fixes & T4 parity:
+//! - #1 `http-2`: Multi-packet reassembly (`>= 0xFFFFFF`), sequence check,
+//!   outbound splitting, and `MAX_ALLOWED_PACKET` -> `ERR 1153` + close.
+//! - #2 `http-9`: Schema-backed & all-row widened `ColumnType` metadata and
+//!   aligned binary result-set encoding.
+//! - #3 `http-10`: Raw binary wire bytes, `\0`, `\Z`, `X'...'`, `0x...`,
+//!   `_binary'...'`, charset 63 (`BINARY`), and raw byte result rows.
+//! - #4 `http-11`: `LAST_INSERT_ID()` first-generated-ID latch, multi-row
+//!   `INSERT`, explicit PK, failed `INSERT`, `UPDATE`, and `LAST_INSERT_ID(expr)`.
+//! - #5 `http-12`: `ALTER TABLE ... ADD [PRIMARY KEY | UNIQUE | KEY | FULLTEXT]`
+//!   preserving sibling clauses + `SHOW INDEX`.
+//! - #6 `http-14`: `--1` arithmetic vs `-- comment` with whitespace/control.
+//! - #7 `5/2` (`__mysql_div`, `div_precision_increment = 4`) & `DIV` (`__mysql_int_div`).
+//! - #8 `REPLACE INTO` (PK/unique conflicts, column reset, `deleted + inserted`,
+//!   `SET`, `SELECT`, multi-row, prepared).
+//! - #9 T4 corpus gaps & protocol ops: `SQL_CALC_FOUND_ROWS`/`FOUND_ROWS()`,
+//!   `ONLY_FULL_GROUP_BY`, `CLIENT_FOUND_ROWS` on `UPDATE`, `SELECT *` declared
+//!   casing, `USE <db>` / `SHOW TABLES`, `DISTINCT ... ORDER BY`, `LIKE` -> `ILIKE`
+//!   vs `LIKE BINARY`, `COM_STMT_SEND_LONG_DATA`, `COM_STMT_RESET`,
+//!   `COM_SET_OPTION`, and parameterized `CALL` `OUT` params (`SERVER_PS_OUT_PARAMS`).
+
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+
+mod mysql_wire_client;
+
+use mysql_wire_client::{
+    decode_err, decode_ok, read_lenenc_str, read_lenenc_u64, test_db, trust_session, Answer, Client, CAPS,
+    CAPS_MULTI, COM_QUERY, SERVER_MORE_RESULTS_EXISTS,
+};
+use tokio::io::{AsyncReadExt, AsyncWriteExt, DuplexStream};
+
+const CLIENT_FOUND_ROWS: u32 = 0x0000_0002;
+const SERVER_PS_OUT_PARAMS: u16 = 0x1000;
+const MAX_PACKET_PAYLOAD: usize = 0x00FF_FFFF;
+
+const COM_STMT_PREPARE: u8 = 0x16;
+const COM_STMT_EXECUTE: u8 = 0x17;
+const COM_STMT_SEND_LONG_DATA: u8 = 0x18;
+const COM_STMT_RESET: u8 = 0x1a;
+const COM_SET_OPTION: u8 = 0x1b;
+
+const TYPE_LONG: u8 = 0x03;
+const TYPE_DOUBLE: u8 = 0x05;
+const TYPE_TIMESTAMP: u8 = 0x07;
+const TYPE_LONGLONG: u8 = 0x08;
+const TYPE_DATE: u8 = 0x0a;
+const TYPE_NEWDECIMAL: u8 = 0xf6;
+const TYPE_BLOB: u8 = 0xfc;
+const TYPE_VAR_STRING: u8 = 0xfd;
+
+#[derive(Debug, Clone)]
+struct ColMeta {
+    name: String,
+    charset: u16,
+    col_type: u8,
+    flags: u16,
+}
+
+fn parse_col_meta(def: &[u8]) -> ColMeta {
+    let mut pos = 0usize;
+    for _ in 0..4 {
+        let _ = read_lenenc_str(def, &mut pos);
+    }
+    let name = read_lenenc_str(def, &mut pos);
+    let _physical = read_lenenc_str(def, &mut pos);
+    let fixed_len = read_lenenc_u64(def, &mut pos);
+    assert_eq!(fixed_len, 0x0c);
+    let charset = u16::from_le_bytes([def[pos], def[pos + 1]]);
+    let _col_len = u32::from_le_bytes([def[pos + 2], def[pos + 3], def[pos + 4], def[pos + 5]]);
+    let col_type = def[pos + 6];
+    let flags = u16::from_le_bytes([def[pos + 7], def[pos + 8]]);
+    ColMeta {
+        name,
+        charset,
+        col_type,
+        flags,
+    }
+}
+
+fn read_lenenc_raw_bytes(buf: &[u8], pos: &mut usize) -> Vec<u8> {
+    let len = usize::try_from(read_lenenc_u64(buf, pos)).unwrap();
+    let out = buf[*pos..*pos + len].to_vec();
+    *pos += len;
+    out
+}
+
+async fn write_logical_packet(stream: &mut DuplexStream, start_seq: u8, payload: &[u8]) -> u8 {
+    let mut seq = start_seq;
+    let mut offset = 0usize;
+    loop {
+        let chunk_len = (payload.len() - offset).min(MAX_PACKET_PAYLOAD);
+        let len_bytes = u32::try_from(chunk_len).unwrap().to_le_bytes();
+        let hdr = [len_bytes[0], len_bytes[1], len_bytes[2], seq];
+        stream.write_all(&hdr).await.unwrap();
+        if chunk_len > 0 {
+            stream.write_all(&payload[offset..offset + chunk_len]).await.unwrap();
+        }
+        seq = seq.wrapping_add(1);
+        offset += chunk_len;
+        if chunk_len < MAX_PACKET_PAYLOAD {
+            break;
+        }
+    }
+    stream.flush().await.unwrap();
+    seq
+}
+
+async fn read_logical_packet(client: &mut Client<DuplexStream>) -> (u8, Vec<u8>) {
+    let mut full = Vec::new();
+    let mut last_seq;
+    loop {
+        let mut hdr = [0u8; 4];
+        client.stream.read_exact(&mut hdr).await.unwrap();
+        let len = (hdr[0] as usize) | ((hdr[1] as usize) << 8) | ((hdr[2] as usize) << 16);
+        last_seq = hdr[3];
+        let mut chunk = vec![0u8; len];
+        client.stream.read_exact(&mut chunk).await.unwrap();
+        full.extend_from_slice(&chunk);
+        if len < MAX_PACKET_PAYLOAD {
+            break;
+        }
+    }
+    client.last_seq = last_seq;
+    (last_seq, full)
+}
+
+async fn send_com_query_bytes(client: &mut Client<DuplexStream>, sql_bytes: &[u8]) {
+    let mut pkt = Vec::with_capacity(1 + sql_bytes.len());
+    pkt.push(COM_QUERY);
+    pkt.extend_from_slice(sql_bytes);
+    write_logical_packet(&mut client.stream, 0, &pkt).await;
+}
+
+async fn read_text_result_with_meta(client: &mut Client<DuplexStream>) -> (Vec<ColMeta>, Vec<Vec<Option<Vec<u8>>>>) {
+    let (_, first) = read_logical_packet(client).await;
+    assert_ne!(first[0], 0xFF, "unexpected ERR: {:?}", decode_err(&first));
+    assert!(first[0] != 0x00 && first[0] != 0xFE, "expected result set, got {first:?}");
+    let mut pos = 0usize;
+    let ncols = usize::try_from(read_lenenc_u64(&first, &mut pos)).unwrap();
+    let mut cols = Vec::with_capacity(ncols);
+    for _ in 0..ncols {
+        let (_, def) = read_logical_packet(client).await;
+        cols.push(parse_col_meta(&def));
+    }
+    let (_, eof) = read_logical_packet(client).await;
+    assert_eq!(eof[0], 0xFE);
+
+    let mut rows = Vec::new();
+    loop {
+        let (_, pkt) = read_logical_packet(client).await;
+        if pkt[0] == 0xFE && pkt.len() < 9 {
+            break;
+        }
+        let mut rp = 0usize;
+        let mut row = Vec::with_capacity(ncols);
+        for _ in 0..ncols {
+            if pkt[rp] == 0xFB {
+                rp += 1;
+                row.push(None);
+            } else {
+                row.push(Some(read_lenenc_raw_bytes(&pkt, &mut rp)));
+            }
+        }
+        rows.push(row);
+    }
+    (cols, rows)
+}
+
+async fn stmt_prepare(client: &mut Client<DuplexStream>, sql: &str) -> (u32, u16) {
+    let mut p = Vec::with_capacity(1 + sql.len());
+    p.push(COM_STMT_PREPARE);
+    p.extend_from_slice(sql.as_bytes());
+    client.write_packet(0, &p).await;
+    let resp = client.read_packet().await;
+    assert_eq!(resp[0], 0x00, "PREPARE failed: {:?}", decode_err(&resp));
+    let stmt_id = u32::from_le_bytes([resp[1], resp[2], resp[3], resp[4]]);
+    let num_cols = u16::from_le_bytes([resp[5], resp[6]]);
+    let num_params = u16::from_le_bytes([resp[7], resp[8]]);
+    for _ in 0..num_cols {
+        let _ = client.read_packet().await;
+    }
+    if num_cols > 0 {
+        let eof = client.read_packet().await;
+        assert_eq!(eof[0], 0xFE);
+    }
+    for _ in 0..num_params {
+        let _ = client.read_packet().await;
+    }
+    if num_params > 0 {
+        let eof = client.read_packet().await;
+        assert_eq!(eof[0], 0xFE);
+    }
+    (stmt_id, num_params)
+}
+
+fn write_lenenc_bytes(out: &mut Vec<u8>, bytes: &[u8]) {
+    let len = bytes.len();
+    if let Ok(small) = u8::try_from(len) {
+        if small < 251 {
+            out.push(small);
+        } else {
+            out.push(0xFC);
+            out.extend_from_slice(&u16::from(small).to_le_bytes());
+        }
+    } else if let Ok(med) = u16::try_from(len) {
+        out.push(0xFC);
+        out.extend_from_slice(&med.to_le_bytes());
+    } else if len < 16_777_216 {
+        let len_bytes = u32::try_from(len).unwrap().to_le_bytes();
+        out.push(0xFD);
+        out.push(len_bytes[0]);
+        out.push(len_bytes[1]);
+        out.push(len_bytes[2]);
+    } else {
+        out.push(0xFE);
+        out.extend_from_slice(&(len as u64).to_le_bytes());
+    }
+    out.extend_from_slice(bytes);
+}
+
+#[allow(dead_code)]
+#[derive(Clone)]
+enum PsVal {
+    Null,
+    I32(i32),
+    I64(i64),
+    Bytes(u8, Vec<u8>),
+    Str(String),
+    LongDataOmitted(u8),
+}
+
+fn build_execute_payload(stmt_id: u32, params: &[PsVal]) -> Vec<u8> {
+    let mut p = Vec::new();
+    p.push(COM_STMT_EXECUTE);
+    p.extend_from_slice(&stmt_id.to_le_bytes());
+    p.push(0); // flags
+    p.extend_from_slice(&1u32.to_le_bytes()); // iteration_count
+    if !params.is_empty() {
+        let bitmap_len = params.len().div_ceil(8);
+        let start = p.len();
+        p.resize(start + bitmap_len, 0);
+        for (i, val) in params.iter().enumerate() {
+            if matches!(val, PsVal::Null) {
+                p[start + i / 8] |= 1 << (i % 8);
+            }
+        }
+        p.push(1); // new-params-bound
+        for val in params {
+            let ty = match val {
+                PsVal::Null | PsVal::Str(_) => TYPE_VAR_STRING,
+                PsVal::I32(_) => TYPE_LONG,
+                PsVal::I64(_) => TYPE_LONGLONG,
+                PsVal::Bytes(ty, _) | PsVal::LongDataOmitted(ty) => *ty,
+            };
+            p.push(ty);
+            p.push(0);
+        }
+        for val in params {
+            match val {
+                PsVal::Null | PsVal::LongDataOmitted(_) => {}
+                PsVal::I32(v) => p.extend_from_slice(&v.to_le_bytes()),
+                PsVal::I64(v) => p.extend_from_slice(&v.to_le_bytes()),
+                PsVal::Bytes(_, b) => write_lenenc_bytes(&mut p, b),
+                PsVal::Str(s) => write_lenenc_bytes(&mut p, s.as_bytes()),
+            }
+        }
+    }
+    p
+}
+
+#[allow(dead_code)]
+#[derive(Debug)]
+enum BinField {
+    Null,
+    I32(i32),
+    I64(i64),
+    F64(f64),
+    Bytes(Vec<u8>),
+    Date(u16, u8, u8),
+    DateTime(u16, u8, u8, u8, u8, u8),
+}
+
+fn decode_bin_field(col_type: u8, buf: &[u8], pos: &mut usize) -> BinField {
+    match col_type {
+        TYPE_LONG => {
+            let v = i32::from_le_bytes([buf[*pos], buf[*pos + 1], buf[*pos + 2], buf[*pos + 3]]);
+            *pos += 4;
+            BinField::I32(v)
+        }
+        TYPE_LONGLONG => {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&buf[*pos..*pos + 8]);
+            *pos += 8;
+            BinField::I64(i64::from_le_bytes(b))
+        }
+        TYPE_DOUBLE => {
+            let mut b = [0u8; 8];
+            b.copy_from_slice(&buf[*pos..*pos + 8]);
+            *pos += 8;
+            BinField::F64(f64::from_le_bytes(b))
+        }
+        TYPE_DATE => {
+            let len = buf[*pos];
+            *pos += 1;
+            assert_eq!(len, 4);
+            let y = u16::from_le_bytes([buf[*pos], buf[*pos + 1]]);
+            let m = buf[*pos + 2];
+            let d = buf[*pos + 3];
+            *pos += 4;
+            BinField::Date(y, m, d)
+        }
+        TYPE_TIMESTAMP | 0x0c => {
+            let len = buf[*pos];
+            *pos += 1;
+            if len == 0 {
+                return BinField::DateTime(0, 0, 0, 0, 0, 0);
+            }
+            let year = u16::from_le_bytes([buf[*pos], buf[*pos + 1]]);
+            let month = buf[*pos + 2];
+            let day = buf[*pos + 3];
+            let hour = if len >= 7 { buf[*pos + 4] } else { 0 };
+            let minute = if len >= 7 { buf[*pos + 5] } else { 0 };
+            let second = if len >= 7 { buf[*pos + 6] } else { 0 };
+            *pos += len as usize;
+            BinField::DateTime(year, month, day, hour, minute, second)
+        }
+        _ => BinField::Bytes(read_lenenc_raw_bytes(buf, pos)),
+    }
+}
+
+async fn read_binary_result_set(client: &mut Client<DuplexStream>) -> (Vec<ColMeta>, Vec<Vec<BinField>>, u16) {
+    let first = client.read_packet().await;
+    assert!(first[0] != 0xFF, "unexpected ERR: {:?}", decode_err(&first));
+    let mut pos = 0usize;
+    let ncols = usize::try_from(read_lenenc_u64(&first, &mut pos)).unwrap();
+    let mut cols = Vec::with_capacity(ncols);
+    for _ in 0..ncols {
+        let def = client.read_packet().await;
+        cols.push(parse_col_meta(&def));
+    }
+    let eof = client.read_packet().await;
+    assert_eq!(eof[0], 0xFE);
+
+    let mut rows = Vec::new();
+    let status;
+    loop {
+        let pkt = client.read_packet().await;
+        if pkt[0] == 0xFE && pkt.len() < 9 {
+            status = u16::from_le_bytes([pkt[3], pkt[4]]);
+            break;
+        }
+        assert_eq!(pkt[0], 0x00, "binary row header");
+        let bitmap_len = (ncols + 7 + 2) / 8;
+        let bitmap = &pkt[1..=bitmap_len];
+        let mut rp = 1 + bitmap_len;
+        let mut row = Vec::with_capacity(ncols);
+        for (i, col) in cols.iter().enumerate() {
+            let bit_pos = i + 2;
+            if (bitmap[bit_pos / 8] & (1 << (bit_pos % 8))) != 0 {
+                row.push(BinField::Null);
+            } else {
+                row.push(decode_bin_field(col.col_type, &pkt, &mut rp));
+            }
+        }
+        rows.push(row);
+    }
+    (cols, rows, status)
+}
+
+// ===========================================================================
+// #1 http-2: Large multi-packet (> 16 MiB) & MAX_ALLOWED_PACKET enforcement
+// ===========================================================================
+
+#[tokio::test]
+async fn http2_multi_packet_query_and_large_result_and_overflow() {
+    let db = test_db();
+    let mut c = trust_session(&db, CAPS).await;
+
+    // 1. Send a > 16 MiB SELECT string across 2 physical packets and receive > 16 MiB back.
+    let payload_text = "A".repeat(MAX_PACKET_PAYLOAD + 128);
+    let sql = format!("SELECT '{payload_text}' AS big_val");
+    send_com_query_bytes(&mut c, sql.as_bytes()).await;
+    let (cols, rows) = read_text_result_with_meta(&mut c).await;
+    assert_eq!(cols.len(), 1);
+    assert_eq!(cols[0].name, "big_val");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0].as_ref().unwrap().len(), payload_text.len());
+
+    // 2. Exceed MAX_ALLOWED_PACKET (67_108_864): server responds with ERR 1153 and closes.
+    let mut hdr;
+    let too_big = 67_108_865usize;
+    // Send 5 full 16MiB claims? Simpler: send 4 * 0xFFFFFF (~67,108,860) then 10 bytes!
+    let mut seq = 0u8;
+    let mut sent = 0usize;
+    let zero_buf = vec![b' '; 65536];
+    while sent + MAX_PACKET_PAYLOAD <= 67_108_860 {
+        hdr = [0xFF, 0xFF, 0xFF, seq];
+        c.stream.write_all(&hdr).await.unwrap();
+        let mut rem = MAX_PACKET_PAYLOAD;
+        while rem > 0 {
+            let n = rem.min(zero_buf.len());
+            c.stream.write_all(&zero_buf[..n]).await.unwrap();
+            rem -= n;
+        }
+        seq = seq.wrapping_add(1);
+        sent += MAX_PACKET_PAYLOAD;
+    }
+    let overflow_chunk = too_big - sent;
+    let ovf_bytes = u32::try_from(overflow_chunk).unwrap().to_le_bytes();
+    hdr = [ovf_bytes[0], ovf_bytes[1], ovf_bytes[2], seq];
+    c.stream.write_all(&hdr).await.unwrap();
+    c.stream.flush().await.unwrap();
+
+    let err_pkt = c.read_packet().await;
+    let ans = decode_err(&err_pkt);
+    assert_eq!(ans.err_code(), Some(1153), "expected ERR 1153, got {ans:?}");
+    assert!(c.try_read_packet().await.is_none(), "connection must close after 1153");
+}
+
+// ===========================================================================
+// #2 http-9: All-row widened ColumnType + Schema fallback on binary/text
+// ===========================================================================
+
+#[tokio::test]
+async fn http9_schema_fallback_and_row_widening_in_binary_protocol() {
+    let db = test_db();
+    let mut c = trust_session(&db, CAPS).await;
+    c.ok("CREATE TABLE t_types (id BIGINT PRIMARY KEY, amt DECIMAL(10, 2), raw BLOB, d DATE)")
+        .await;
+
+    // Empty result set still reports real schema ColumnTypes (not VarString)
+    let (stmt_empty, _) = stmt_prepare(&mut c, "SELECT id, amt, raw, d FROM t_types WHERE id = ?").await;
+    c.write_packet(0, &build_execute_payload(stmt_empty, &[PsVal::I64(999)]))
+        .await;
+    let (cols, rows, _) = read_binary_result_set(&mut c).await;
+    assert!(rows.is_empty());
+    assert_eq!(cols[0].col_type, TYPE_LONGLONG);
+    assert_eq!(cols[1].col_type, TYPE_NEWDECIMAL);
+    assert_eq!(cols[2].col_type, TYPE_BLOB);
+    assert_eq!(cols[3].col_type, TYPE_DATE);
+
+    // Heterogeneous rows: DATE + TIMESTAMP widens to TIMESTAMP, Int + Decimal widens to NewDecimal
+    let (stmt_mix, _) = stmt_prepare(
+        &mut c,
+        "SELECT CAST('2025-01-02' AS DATE) AS ts UNION ALL SELECT CAST('2025-01-02 03:04:05' AS TIMESTAMP)",
+    )
+    .await;
+    c.write_packet(0, &build_execute_payload(stmt_mix, &[])).await;
+    let (cols, rows, _) = read_binary_result_set(&mut c).await;
+    assert_eq!(cols[0].col_type, TYPE_TIMESTAMP);
+    assert_eq!(rows.len(), 2);
+    match &rows[0][0] {
+        BinField::DateTime(2025, 1, 2, 0, 0, 0) => {}
+        other => panic!("expected promoted DateTime(2025,1,2,0,0,0), got {other:?}"),
+    }
+    match &rows[1][0] {
+        BinField::DateTime(2025, 1, 2, 3, 4, 5) => {}
+        other => panic!("expected DateTime(2025,1,2,3,4,5), got {other:?}"),
+    }
+}
+
+// ===========================================================================
+// #3 http-10: Raw binary bytes, \0, \Z, X'...', 0x..., _binary'...'
+// ===========================================================================
+
+#[tokio::test]
+async fn http10_raw_binary_bytes_and_hex_literals_round_trip() {
+    let db = test_db();
+    let mut c = trust_session(&db, CAPS).await;
+    c.ok("CREATE TABLE t_bin (id INT PRIMARY KEY, payload BLOB)").await;
+
+    // 1. Raw COM_QUERY bytes with invalid UTF-8 (0xFF, 0xFE), NUL, and \Z inside single quotes
+    let mut raw_sql = b"INSERT INTO t_bin VALUES (1, '".to_vec();
+    raw_sql.extend_from_slice(&[0xFF, 0x00, 0x1A, 0xFE]);
+    raw_sql.extend_from_slice(b"')");
+    send_com_query_bytes(&mut c, &raw_sql).await;
+    let (_, ok1) = read_logical_packet(&mut c).await;
+    assert_eq!(ok1[0], 0x00, "raw binary INSERT failed: {:?}", decode_err(&ok1));
+
+    // 2. X'...', 0x..., and _binary'...'
+    c.ok("INSERT INTO t_bin VALUES (2, X'deadbeef'), (3, 0xcafe), (4, _binary'0x1234')")
+        .await;
+
+    send_com_query_bytes(&mut c, b"SELECT id, payload FROM t_bin ORDER BY id").await;
+    let (cols, rows) = read_text_result_with_meta(&mut c).await;
+    assert_eq!(cols[1].col_type, TYPE_BLOB);
+    assert_eq!(cols[1].charset, 63, "BLOB column must advertise binary charset 63");
+    assert_ne!(cols[1].flags & 0x0080, 0, "BLOB column must carry BINARY_FLAG");
+
+    assert_eq!(rows[0][1].as_deref(), Some([0xFF, 0x00, 0x1A, 0xFE].as_slice()));
+    assert_eq!(rows[1][1].as_deref(), Some([0xde, 0xad, 0xbe, 0xef].as_slice()));
+    assert_eq!(rows[2][1].as_deref(), Some([0xca, 0xfe].as_slice()));
+    assert_eq!(rows[3][1].as_deref(), Some(b"0x1234".as_slice()));
+}
+
+// ===========================================================================
+// #4 http-11: LAST_INSERT_ID semantics
+// ===========================================================================
+
+#[tokio::test]
+async fn http11_last_insert_id_semantics() {
+    let db = test_db();
+    let mut c = trust_session(&db, CAPS).await;
+    c.ok("CREATE TABLE t_auto (id BIGINT NOT NULL AUTO_INCREMENT PRIMARY KEY, v TEXT)")
+        .await;
+
+    // Multi-row INSERT must return the FIRST generated ID (1), NOT the last (3)
+    let ans = c.query("INSERT INTO t_auto (v) VALUES ('a'), ('b'), ('c')").await;
+    match ans {
+        Answer::Ok {
+            affected,
+            last_insert_id,
+            ..
+        } => {
+            assert_eq!(affected, 3);
+            assert_eq!(last_insert_id, 1);
+        }
+        other => panic!("expected Ok, got {other:?}"),
+    }
+    assert_eq!(c.scalar("SELECT LAST_INSERT_ID()").await, "1");
+
+    // Next single-row INSERT generates 4
+    let ans2 = c.query("INSERT INTO t_auto (v) VALUES ('d')").await;
+    assert!(matches!(ans2, Answer::Ok { last_insert_id: 4, .. }));
+
+    // Explicit PK INSERT does not generate an ID -> OK insert_id=0 and session last_insert_id preserved (4)
+    let ans_exp = c.query("INSERT INTO t_auto (id, v) VALUES (100, 'explicit')").await;
+    assert!(matches!(ans_exp, Answer::Ok { last_insert_id: 0, .. }));
+    assert_eq!(c.scalar("SELECT LAST_INSERT_ID()").await, "4");
+
+    // Failed INSERT preserves previous last_insert_id (4)
+    let (code, _) = c.err("INSERT INTO t_auto (id, v) VALUES (100, 'dup')").await;
+    assert_eq!(code, 1062);
+    assert_eq!(c.scalar("SELECT LAST_INSERT_ID()").await, "4");
+
+    // UPDATE preserves last_insert_id
+    c.ok("UPDATE t_auto SET v = 'updated' WHERE id = 1").await;
+    assert_eq!(c.scalar("SELECT LAST_INSERT_ID()").await, "4");
+
+    // LAST_INSERT_ID(expr) updates and returns expr
+    assert_eq!(c.scalar("SELECT LAST_INSERT_ID(40 + 2) AS lid").await, "42");
+    assert_eq!(c.scalar("SELECT LAST_INSERT_ID()").await, "42");
+}
+
+// ===========================================================================
+// #5 http-12: ALTER TABLE ADD KEY/UNIQUE/PRIMARY KEY + SHOW INDEX
+// ===========================================================================
+
+#[tokio::test]
+async fn http12_alter_table_keys_preserve_sibling_clauses_and_show_index() {
+    let db = test_db();
+    let mut c = trust_session(&db, CAPS).await;
+    c.ok("CREATE TABLE t_alt (id INT NOT NULL, slug VARCHAR(64), status VARCHAR(16), title TEXT)")
+        .await;
+
+    c.ok(
+        "ALTER TABLE t_alt ADD COLUMN extra INT NOT NULL DEFAULT 7, \
+         ADD UNIQUE KEY idx_slug (slug), \
+         ADD KEY idx_status (status), \
+         ADD FULLTEXT KEY idx_ft (title)",
+    )
+    .await;
+
+    // Sibling ADD COLUMN must actually exist!
+    c.ok("INSERT INTO t_alt (id, slug, status, title) VALUES (1, 'hello', 'open', 'world')")
+        .await;
+    assert_eq!(c.scalar("SELECT extra FROM t_alt WHERE id = 1").await, "7");
+
+    // UNIQUE constraint from ADD UNIQUE KEY must be enforced!
+    let (code, _) = c
+        .err("INSERT INTO t_alt (id, slug, status, title) VALUES (2, 'hello', 'open', 'dup')")
+        .await;
+    assert_eq!(code, 1062);
+
+    // SHOW INDEX must report idx_slug, idx_status, idx_ft
+    let idx_rows = c.rows("SHOW INDEX FROM t_alt").await;
+    let key_names: Vec<&str> = idx_rows.iter().map(|r| r[2].as_str()).collect();
+    assert!(key_names.contains(&"idx_slug"), "{idx_rows:?}");
+    assert!(key_names.contains(&"idx_status"), "{idx_rows:?}");
+    assert!(key_names.contains(&"idx_ft"), "{idx_rows:?}");
+}
+
+// ===========================================================================
+// #6 http-14: `--1` vs `-- comment`
+// ===========================================================================
+
+#[tokio::test]
+async fn http14_double_minus_without_whitespace_evaluates_as_subtraction() {
+    let db = test_db();
+    let mut c = trust_session(&db, CAPS_MULTI).await;
+    assert_eq!(c.scalar("SELECT 1--1").await, "2");
+    assert_eq!(c.scalar("SELECT 5--2").await, "7");
+
+    let answers = c.query_all("SELECT 1--1; SELECT 2 -- trailing comment\n + 3").await;
+    assert_eq!(answers.len(), 2);
+    assert_eq!(answers[0].rows(), [["2"]]);
+    assert_eq!(answers[1].rows(), [["5"]]);
+}
+
+// ===========================================================================
+// #7 5/2 decimal division & DIV integer division
+// ===========================================================================
+
+#[tokio::test]
+async fn mysql_division_and_div_operator_parity() {
+    let db = test_db();
+    // PG embedded engine keeps PG integer division 5/2 = 2
+    let pg_rows = db.query("SELECT 5 / 2", &[]).unwrap();
+    assert_eq!(pg_rows[0].values[0], heliosdb_nano::Value::Int4(2));
+
+    // MySQL wire evaluates 5/2 as DECIMAL with div_precision_increment=4
+    let mut c = trust_session(&db, CAPS).await;
+    assert_eq!(c.scalar("SELECT 5 / 2").await, "2.5000");
+    assert_eq!(c.scalar("SELECT 6 / 2").await, "3.0000");
+    assert_eq!(c.scalar("SELECT 7 DIV 2").await, "3");
+    assert_eq!(c.scalar("SELECT -7 DIV 2").await, "-3");
+}
+
+// ===========================================================================
+// #8 REPLACE INTO parity
+// ===========================================================================
+
+#[tokio::test]
+async fn replace_into_conflicts_resets_defaults_and_reports_deleted_plus_inserted() {
+    let db = test_db();
+    let mut c = trust_session(&db, CAPS).await;
+    c.ok("CREATE TABLE t_rep (id INT PRIMARY KEY, email VARCHAR(64) UNIQUE, note TEXT DEFAULT 'def')")
+        .await;
+    c.ok("INSERT INTO t_rep VALUES (1, 'a@x', 'keep1'), (2, 'b@x', 'keep2')")
+        .await;
+
+    // 1. Conflicting on BOTH PK (id=1) and UNIQUE (email='b@x' on row 2): deletes 2 + inserts 1 = 3!
+    // Also omits `note` -> resets to 'def'.
+    let aff = c
+        .affected("REPLACE INTO t_rep (id, email) VALUES (1, 'b@x')")
+        .await;
+    assert_eq!(aff, 3);
+    assert_eq!(c.rows("SELECT id, email, note FROM t_rep ORDER BY id").await, [["1", "b@x", "def"]]);
+
+    // 2. REPLACE ... SET syntax
+    let aff2 = c
+        .affected("REPLACE LOW_PRIORITY t_rep SET id = 1, email = 'c@x', note = 'set_val'")
+        .await;
+    assert_eq!(aff2, 2);
+    assert_eq!(
+        c.rows("SELECT id, email, note FROM t_rep ORDER BY id").await,
+        [["1", "c@x", "set_val"]]
+    );
+
+    // 3. REPLACE ... SELECT syntax
+    c.ok("CREATE TABLE t_rep_src (id INT, email VARCHAR(64), note TEXT)")
+        .await;
+    c.ok("INSERT INTO t_rep_src VALUES (1, 'c@x', 'from_sel'), (5, 'e@x', 'new_sel')")
+        .await;
+    let aff3 = c.affected("REPLACE INTO t_rep SELECT id, email, note FROM t_rep_src").await;
+    assert_eq!(aff3, 3); // 1 deleted + 2 inserted
+    assert_eq!(
+        c.rows("SELECT id, email, note FROM t_rep ORDER BY id").await,
+        [["1", "c@x", "from_sel"], ["5", "e@x", "new_sel"]]
+    );
+}
+
+// ===========================================================================
+// #9 T4 WordPress corpus gaps & protocol commands
+// ===========================================================================
+
+#[tokio::test]
+async fn t4_calc_found_rows_group_by_distinct_order_like_and_use_db() {
+    let db = test_db();
+    let mut c = trust_session(&db, CAPS).await;
+    c.ok("CREATE TABLE items (id INT PRIMARY KEY, grp TEXT, sort_k INT, name TEXT)")
+        .await;
+    c.ok(
+        "INSERT INTO items VALUES \
+         (1, 'a', 30, 'Alpha'), \
+         (2, 'a', 10, 'alpha_two'), \
+         (3, 'b', 20, 'Beta'), \
+         (4, 'c', 40, 'Gamma')",
+    )
+    .await;
+
+    // 1. SQL_CALC_FOUND_ROWS + FOUND_ROWS() across separate COM_QUERY packets
+    let page = c
+        .rows("SELECT SQL_CALC_FOUND_ROWS id FROM items ORDER BY id LIMIT 2 OFFSET 1")
+        .await;
+    assert_eq!(page, [["2"], ["3"]]);
+    assert_eq!(c.scalar("SELECT FOUND_ROWS()").await, "4");
+
+    // 2. ONLY_FULL_GROUP_BY: default ON -> 1055; unknown col -> 1054; unset -> succeeds with hidden __hdb_ob stripped
+    let (err_code, _) = c
+        .err("SELECT grp, name FROM items GROUP BY grp ORDER BY sort_k")
+        .await;
+    assert_eq!(err_code, 1055);
+    let (unk_code, _) = c
+        .err("SELECT grp, no_such_col FROM items GROUP BY grp")
+        .await;
+    assert_eq!(unk_code, 1054);
+
+    c.ok("SET SESSION sql_mode = ''").await;
+    let gb_ans = c
+        .query("SELECT grp, name FROM items GROUP BY grp ORDER BY MAX(sort_k)")
+        .await;
+    assert_eq!(gb_ans.columns(), ["grp", "name"]);
+    assert_eq!(gb_ans.rows().len(), 3);
+
+    // 3. DISTINCT ... ORDER BY non-selected column
+    let d_ans = c
+        .query("SELECT DISTINCT grp FROM items ORDER BY sort_k ASC LIMIT 2 OFFSET 1")
+        .await;
+    assert_eq!(d_ans.columns(), ["grp"]);
+    assert_eq!(d_ans.rows(), [["b"], ["c"]]);
+
+    // 4. LIKE case-insensitive vs LIKE BINARY case-sensitive
+    assert_eq!(
+        c.rows("SELECT id FROM items WHERE name LIKE 'alpha%' ORDER BY id").await,
+        [["1"], ["2"]]
+    );
+    assert_eq!(
+        c.rows("SELECT id FROM items WHERE name LIKE BINARY 'alpha%' ORDER BY id")
+            .await,
+        [["2"]]
+    );
+
+    // 5. USE <db> isolation + SHOW TABLES
+    c.ok("CREATE DATABASE wp_sub").await;
+    c.ok("USE wp_sub").await;
+    c.ok("CREATE TABLE sub_tbl (k INT PRIMARY KEY)").await;
+    let sub_show = c.query("SHOW TABLES").await;
+    assert_eq!(sub_show.columns(), ["Tables_in_wp_sub"]);
+    assert_eq!(sub_show.rows(), [["sub_tbl"]]);
+    c.ok("USE public").await;
+    let pub_show = c.query("SHOW TABLES").await;
+    assert!(!pub_show.rows().iter().any(|r| r == &vec!["sub_tbl".to_string()]));
+}
+
+#[tokio::test]
+async fn t4_client_found_rows_on_update() {
+    let db = test_db();
+    // Connection WITHOUT CLIENT_FOUND_ROWS: unchanged UPDATE reports 0
+    let mut c_changed = trust_session(&db, CAPS).await;
+    c_changed.ok("CREATE TABLE u_tbl (id INT PRIMARY KEY, v INT)").await;
+    c_changed.ok("INSERT INTO u_tbl VALUES (1, 10), (2, 20)").await;
+    assert_eq!(c_changed.affected("UPDATE u_tbl SET v = 10 WHERE id = 1").await, 0);
+    assert_eq!(c_changed.affected("UPDATE u_tbl SET v = 99 WHERE id = 1").await, 1);
+
+    // Connection WITH CLIENT_FOUND_ROWS: unchanged UPDATE reports 1
+    let mut c_found = trust_session(&db, CAPS | CLIENT_FOUND_ROWS).await;
+    assert_eq!(c_found.affected("UPDATE u_tbl SET v = 99 WHERE id = 1").await, 1);
+}
+
+#[tokio::test]
+async fn t4_stmt_send_long_data_reset_set_option_and_call_out_params() {
+    let db = test_db();
+    let mut c = trust_session(&db, CAPS).await;
+    c.ok("CREATE TABLE ps_long (id INT PRIMARY KEY, data BLOB)").await;
+
+    // 1. COM_STMT_SEND_LONG_DATA (chunked) + COM_STMT_RESET + EXECUTE
+    let (stmt_id, _) = stmt_prepare(&mut c, "INSERT INTO ps_long VALUES (?, ?)").await;
+
+    let mut ld1 = Vec::new();
+    ld1.push(COM_STMT_SEND_LONG_DATA);
+    ld1.extend_from_slice(&stmt_id.to_le_bytes());
+    ld1.extend_from_slice(&1u16.to_le_bytes());
+    ld1.extend_from_slice(b"stale-data");
+    c.write_packet(0, &ld1).await;
+
+    // Reset clears buffered long data
+    let mut rst = vec![COM_STMT_RESET];
+    rst.extend_from_slice(&stmt_id.to_le_bytes());
+    c.write_packet(0, &rst).await;
+    assert!(decode_ok(&c.read_packet().await).is_ok());
+
+    // Now send two long-data chunks for param 1 (including raw non-UTF-8 bytes)
+    let mut ld2 = vec![COM_STMT_SEND_LONG_DATA];
+    ld2.extend_from_slice(&stmt_id.to_le_bytes());
+    ld2.extend_from_slice(&1u16.to_le_bytes());
+    ld2.extend_from_slice(&[0xDE, 0xAD]);
+    c.write_packet(0, &ld2).await;
+
+    let mut ld3 = vec![COM_STMT_SEND_LONG_DATA];
+    ld3.extend_from_slice(&stmt_id.to_le_bytes());
+    ld3.extend_from_slice(&1u16.to_le_bytes());
+    ld3.extend_from_slice(&[0x00, 0xFF]);
+    c.write_packet(0, &ld3).await;
+
+    c.write_packet(
+        0,
+        &build_execute_payload(stmt_id, &[PsVal::I32(1), PsVal::LongDataOmitted(TYPE_BLOB)]),
+    )
+    .await;
+    assert!(decode_ok(&c.read_packet().await).is_ok());
+
+    send_com_query_bytes(&mut c, b"SELECT data FROM ps_long WHERE id = 1").await;
+    let (_, rows) = read_text_result_with_meta(&mut c).await;
+    assert_eq!(rows[0][0].as_deref(), Some([0xDE, 0xAD, 0x00, 0xFF].as_slice()));
+
+    // 2. COM_SET_OPTION enables CLIENT_MULTI_STATEMENTS dynamically
+    let mut opt_on = vec![COM_SET_OPTION];
+    opt_on.extend_from_slice(&0u16.to_le_bytes()); // MYSQL_OPTION_MULTI_STATEMENTS_ON
+    c.write_packet(0, &opt_on).await;
+    let eof = c.read_packet().await;
+    assert_eq!(eof[0], 0xFE, "COM_SET_OPTION must return EOF");
+
+    let multi = c.query_all("SELECT 10; SELECT 20").await;
+    assert_eq!(multi.len(), 2);
+    assert_eq!(multi[0].rows(), [["10"]]);
+    assert_eq!(multi[1].rows(), [["20"]]);
+
+    // 3. Parameterized COM_STMT_EXECUTE CALL returning OUT param with SERVER_PS_OUT_PARAMS
+    c.ok("CREATE PROCEDURE p_add(IN a INT, OUT total INT) BEGIN SET total = a + 5; END")
+        .await;
+    let (call_id, _) = stmt_prepare(&mut c, "CALL p_add(?, ?)").await;
+    c.write_packet(0, &build_execute_payload(call_id, &[PsVal::I32(10), PsVal::Null]))
+        .await;
+    let (out_cols, out_rows, out_status) = read_binary_result_set(&mut c).await;
+    assert_ne!(out_status & SERVER_PS_OUT_PARAMS, 0, "expected SERVER_PS_OUT_PARAMS");
+    assert_ne!(
+        out_status & SERVER_MORE_RESULTS_EXISTS,
+        0,
+        "expected SERVER_MORE_RESULTS_EXISTS before final OK"
+    );
+    assert_eq!(out_cols[0].name, "total");
+    match out_rows[0][0] {
+        BinField::I32(15) | BinField::I64(15) => {}
+        ref other => panic!("expected 15, got {other:?}"),
+    }
+    let trailing_ok = decode_ok(&c.read_packet().await);
+    assert!(trailing_ok.is_ok());
+}
