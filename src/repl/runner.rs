@@ -18,6 +18,7 @@ use super::writers::{writer_for, ResultWriter, WriterOptions};
 use super::OutputFormat;
 use crate::protocol::postgres::handler::{pg_skip_leading_comments, pg_split_sql_respecting_quotes};
 use crate::StatementOutcome;
+use std::collections::BTreeMap;
 use std::io::{self, Read, Write};
 
 /// Every statement ran.
@@ -179,11 +180,15 @@ fn run_meta(
     line: &str,
     pipe_mode: &mut bool,
     pipe_echo: &mut bool,
+    vars: &mut BTreeMap<String, String>,
     out: &mut dyn Write,
 ) -> Result<bool, String> {
     let Some(command) = super::MetaCommand::parse(line) else {
         return Err(format!("Unknown meta command: {line}. Type \\h for help."));
     };
+    if super::commands::apply_variable_command(vars, &command, out)? {
+        return Ok(false);
+    }
     let col_lookup_owned = super::completion::CompletionCatalog::new();
     let mut catalog = col_lookup_owned;
     if matches!(
@@ -364,6 +369,7 @@ pub fn run_batch(
     let mut failed = false;
     let mut pipe_mode = options.pipe_syntax;
     let mut pipe_echo = false;
+    let mut vars: BTreeMap<String, String> = BTreeMap::new();
 
     let mut run = |sql: &str,
                    pipe_on: bool,
@@ -426,7 +432,7 @@ pub fn run_batch(
                 ScriptItem::Sql(statement) => pg_skip_leading_comments(statement).trim(),
                 ScriptItem::Meta(line) => {
                     out.flush()?;
-                    match run_meta(db, line, &mut pipe_mode, &mut pipe_echo, out) {
+                    match run_meta(db, line, &mut pipe_mode, &mut pipe_echo, &mut vars, out) {
                         Ok(true) => break,
                         Ok(false) => {}
                         Err(message) => {
@@ -447,7 +453,8 @@ pub fn run_batch(
             if sql.is_empty() {
                 continue;
             }
-            if !run(sql, pipe_mode, pipe_echo, index + 1, out, err)? {
+            let expanded = super::commands::expand_variables(sql, &vars);
+            if !run(&expanded, pipe_mode, pipe_echo, index + 1, out, err)? {
                 failed = true;
                 if options.single_transaction {
                     // Rolled back whatever the on-error setting: a half-applied script is not wanted.
@@ -643,5 +650,27 @@ mod tests {
             OutputFormat::Csv,
         ));
         assert_eq!(out, "");
+    }
+
+    #[test]
+    fn set_and_unset_expand_variables_in_batch_scripts() {
+        let (code, out, err) = run(&commands(
+            &[
+                "CREATE TABLE items (id INT PRIMARY KEY, label TEXT);\n\
+                 \\set id 7\n\
+                 \\set label \"O'Brien\"\n\
+                 \\set tbl items\n\
+                 INSERT INTO :\"tbl\" VALUES (:id, :'label');\n\
+                 SELECT id::int AS id, label, ':id' AS literal FROM :\"tbl\";\n\
+                 \\set\n\
+                 \\unset label\n\
+                 SELECT :id AS kept, ':label' AS lit;\n",
+            ],
+            OutputFormat::Csv,
+        ));
+        assert_eq!(code, EXIT_OK, "stderr: {err}");
+        assert!(out.contains("id,label,literal\n7,O'Brien,:id\n"), "stdout:\n{out}");
+        assert!(out.contains("id = '7'"), "stdout:\n{out}");
+        assert!(out.contains("kept,lit\n7,:label\n"), "stdout:\n{out}");
     }
 }

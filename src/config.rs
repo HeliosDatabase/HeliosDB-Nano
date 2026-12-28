@@ -525,23 +525,6 @@ const KNOWN_SECTIONS: &[&str] = &[
 /// does not gets nothing. This table is the one place to shrink when a key
 /// is wired.
 pub const INERT_KEYS: &[(&str, &str)] = &[
-    (
-        "server.tls_enabled",
-        "the PostgreSQL listener takes --tls-cert/--tls-key; the key is read only as the fallback for the replication port",
-    ),
-    (
-        "server.tls_cert_path",
-        "the PostgreSQL listener takes --tls-cert; the key is read only as the fallback for the replication port",
-    ),
-    (
-        "server.tls_key_path",
-        "the PostgreSQL listener takes --tls-key; the key is read only as the fallback for the replication port",
-    ),
-    ("server.tls_post_quantum", "the --tls-post-quantum flag is authoritative"),
-    ("server.mysql_tls_enabled", "the MySQL listener takes --mysql-tls-cert/--mysql-tls-key"),
-    ("server.mysql_tls_cert_path", "the MySQL listener takes --mysql-tls-cert"),
-    ("server.mysql_tls_key_path", "the MySQL listener takes --mysql-tls-key"),
-    ("server.mysql_tls_post_quantum", "the --mysql-tls-post-quantum flag is authoritative"),
     ("performance.simd_enabled", "nothing reads it"),
     ("performance.parallel_query", "nothing reads it"),
     ("optimizer.enabled", "the optimizer builds its own defaults and does not read this section"),
@@ -554,8 +537,6 @@ pub const INERT_KEYS: &[(&str, &str)] = &[
     ("optimizer.random_page_cost", "the optimizer builds its own defaults and does not read this section"),
     ("optimizer.cpu_tuple_cost", "the optimizer builds its own defaults and does not read this section"),
     ("optimizer.cpu_index_tuple_cost", "the optimizer builds its own defaults and does not read this section"),
-    ("authentication.enabled", "`start` takes the method from --auth; this section is not read"),
-    ("authentication.method", "`start` takes the method from --auth; this section is not read"),
     ("authentication.jwt_secret", "JWT authentication is not served by `start`"),
     ("authentication.jwt_expiration_secs", "JWT authentication is not served by `start`"),
     ("authentication.password_hash_algorithm", "nothing reads it"),
@@ -563,6 +544,90 @@ pub const INERT_KEYS: &[(&str, &str)] = &[
     (
         "storage.partition_policy",
         "declarative partitioning is built in from 5.0; this pre-5.0 switch has no effect",
+    ),
+    (
+        "compression.default_type",
+        "use [storage] compression instead; this legacy section is not wired to storage",
+    ),
+    (
+        "compression.level",
+        "use [storage] compression instead; this legacy section is not wired to storage",
+    ),
+    (
+        "compression.enable_alp",
+        "nothing reads it; [compression] is not wired to storage",
+    ),
+    (
+        "compression.enable_fsst",
+        "nothing reads it; [compression] is not wired to storage",
+    ),
+    (
+        "compression.min_size_bytes",
+        "nothing reads it; [compression] is not wired to storage",
+    ),
+    ("session.cleanup_interval_secs", "nothing reads it"),
+    ("locks.deadlock_check_interval_ms", "nothing reads it"),
+    ("locks.max_lock_holders", "nothing reads it"),
+    ("resource_quotas.max_concurrent_queries", "nothing reads it"),
+    (
+        "resource_quotas.query_timeout_secs",
+        "use [performance] query_timeout_secs or [storage] query_timeout_ms instead; nothing reads this key",
+    ),
+    (
+        "audit.log_ddl",
+        "applies only to the library-only in-DB AuditLogger; the server `[audit]` file log ignores it",
+    ),
+    (
+        "audit.log_dml",
+        "applies only to the library-only in-DB AuditLogger; the server `[audit]` file log ignores it",
+    ),
+    (
+        "audit.log_select",
+        "applies only to the library-only in-DB AuditLogger; the server `[audit]` file log ignores it",
+    ),
+    (
+        "audit.log_transactions",
+        "applies only to the library-only in-DB AuditLogger; the server `[audit]` file log ignores it",
+    ),
+    (
+        "audit.log_auth",
+        "applies only to the library-only in-DB AuditLogger; the server `[audit]` file log ignores it",
+    ),
+    (
+        "audit.retention_days",
+        "applies only to the library-only in-DB AuditLogger; use `[audit] max_segments` for the server file log",
+    ),
+    (
+        "audit.async_buffer_size",
+        "applies only to the library-only in-DB AuditLogger; the server `[audit]` file log ignores it",
+    ),
+    (
+        "audit.enable_checksums",
+        "applies only to the library-only in-DB AuditLogger; the server `[audit]` file log always SHA-256 chains",
+    ),
+    (
+        "audit.max_query_length",
+        "applies only to the library-only in-DB AuditLogger; the server `[audit]` file log ignores it",
+    ),
+    (
+        "audit.capture_metadata.capture_client_ip",
+        "applies only to the library-only in-DB AuditLogger; the server `[audit]` file log ignores it",
+    ),
+    (
+        "audit.capture_metadata.capture_application_name",
+        "applies only to the library-only in-DB AuditLogger; the server `[audit]` file log ignores it",
+    ),
+    (
+        "audit.capture_metadata.capture_database_name",
+        "applies only to the library-only in-DB AuditLogger; the server `[audit]` file log ignores it",
+    ),
+    (
+        "audit.capture_metadata.capture_execution_time",
+        "applies only to the library-only in-DB AuditLogger; the server `[audit]` file log ignores it",
+    ),
+    (
+        "audit.capture_metadata.capture_custom_fields",
+        "applies only to the library-only in-DB AuditLogger; the server `[audit]` file log ignores it",
     ),
 ];
 
@@ -4058,11 +4123,23 @@ mod tests {
             assert!(!reason.is_empty(), "{path} needs a reason");
             let (section, key) = path.split_once('.').unwrap();
             let value = match key {
-                k if k.ends_with("_secs") || k.ends_with("_threads") || k.ends_with("_port") => "1",
+                k if k.ends_with("_secs")
+                    || k.ends_with("_threads")
+                    || k.ends_with("_port")
+                    || k.ends_with("_bytes")
+                    || k.ends_with("_ms")
+                    || k.ends_with("_days")
+                    || k.ends_with("_size")
+                    || k.ends_with("_length") =>
+                {
+                    "10"
+                }
                 k if k.contains("cost") => "1.0",
                 k if k.ends_with("_path") || k.ends_with("_file") || k == "jwt_secret" || k.ends_with("_url") => {
                     "\"x\""
                 }
+                "level" | "max_lock_holders" | "max_concurrent_queries" => "3",
+                "default_type" => "\"Zstd\"",
                 "method" => "\"trust\"",
                 "partition_policy" => "\"warn\"",
                 "password_hash_algorithm" => "\"argon2\"",

@@ -95,23 +95,55 @@ fn quote_literal(text: &str) -> String {
 }
 
 /// Read a line from the terminal without echoing it (unix: the terminal's
-/// echo is switched off while the line is read). `None` when standard input
-/// is not a terminal or cannot be read.
+/// echo is switched off while the line is read). Falls back to `/dev/tty`
+/// when stdin is redirected; returns `None` when no terminal is available.
 fn read_hidden_line(prompt: &str) -> Option<String> {
-    use std::io::{IsTerminal, Write};
+    use std::io::{BufRead, IsTerminal, Write};
     let stdin = std::io::stdin();
-    if !stdin.is_terminal() {
-        return None;
+    if stdin.is_terminal() {
+        eprint!("{prompt}");
+        let _ = std::io::stderr().flush();
+        let mut line = String::new();
+        #[cfg(unix)]
+        let echo_off = {
+            use std::os::fd::AsRawFd;
+            EchoOff::new(stdin.as_raw_fd())
+        };
+        #[cfg(not(unix))]
+        let echo_off = EchoOff::new(());
+        let read = stdin.read_line(&mut line);
+        drop(echo_off);
+        eprintln!();
+        read.ok()?;
+        return Some(line.trim_end_matches(['\r', '\n']).to_string());
     }
-    eprint!("{prompt}");
-    let _ = std::io::stderr().flush();
-    let mut line = String::new();
-    let echo_off = EchoOff::new(&stdin);
-    let read = stdin.read_line(&mut line);
-    drop(echo_off);
-    eprintln!();
-    read.ok()?;
-    Some(line.trim_end_matches(['\r', '\n']).to_string())
+    #[cfg(unix)]
+    {
+        use std::os::fd::AsRawFd;
+        let tty = std::fs::OpenOptions::new().read(true).write(true).open("/dev/tty").ok()?;
+        if !tty.is_terminal() {
+            return None;
+        }
+        let mut tty_out = &tty;
+        if tty_out.write_all(prompt.as_bytes()).is_err() {
+            eprint!("{prompt}");
+            let _ = std::io::stderr().flush();
+        } else {
+            let _ = tty_out.flush();
+        }
+        let echo_off = EchoOff::new(tty.as_raw_fd());
+        let mut reader = std::io::BufReader::new(&tty);
+        let mut line = String::new();
+        let read = reader.read_line(&mut line);
+        drop(echo_off);
+        let _ = (&tty).write_all(b"\n");
+        read.ok()?;
+        Some(line.trim_end_matches(['\r', '\n']).to_string())
+    }
+    #[cfg(not(unix))]
+    {
+        None
+    }
 }
 
 /// The terminal's echo, switched off while this lives and restored when it
@@ -124,9 +156,7 @@ struct EchoOff {
 
 impl EchoOff {
     #[cfg(unix)]
-    fn new(stdin: &std::io::Stdin) -> Self {
-        use std::os::fd::AsRawFd;
-        let fd = stdin.as_raw_fd();
+    fn new(fd: std::os::fd::RawFd) -> Self {
         let mut current = std::mem::MaybeUninit::<libc::termios>::uninit();
         // SAFETY: `tcgetattr` writes a whole `termios` through the pointer
         // when it succeeds; the value is read only after it returned 0.
@@ -137,8 +167,8 @@ impl EchoOff {
         let saved = unsafe { current.assume_init() };
         let mut quiet = saved;
         quiet.c_lflag &= !libc::ECHO;
-        // SAFETY: `fd` is this process's standard input and `quiet` a valid
-        // `termios` read from it.
+        // SAFETY: `fd` is an open terminal file descriptor owned by this process
+        // for the duration of `EchoOff` and `quiet` is a valid `termios` read from it.
         if unsafe { libc::tcsetattr(fd, libc::TCSANOW, &quiet) } != 0 {
             return Self { saved: None };
         }
@@ -148,7 +178,7 @@ impl EchoOff {
     }
 
     #[cfg(not(unix))]
-    fn new(_stdin: &std::io::Stdin) -> Self {
+    fn new(_fd: ()) -> Self {
         Self {}
     }
 }
@@ -163,10 +193,10 @@ impl Drop for EchoOff {
     }
 }
 
-/// The new password for `\password <user>`: asked twice on the terminal,
+/// The new password for `\password [user]`: asked twice on the terminal,
 /// never echoed. `None` (and a message) when there is no terminal, the two
 /// entries differ or the password is empty.
-fn read_new_password(user: &str) -> Option<String> {
+pub fn read_new_password(user: &str) -> Option<String> {
     let Some(first) = read_hidden_line(&format!("Enter new password for \"{user}\": ")) else {
         eprintln!("\\password needs a terminal to read the password from");
         return None;
@@ -181,6 +211,274 @@ fn read_new_password(user: &str) -> Option<String> {
         return None;
     }
     Some(first)
+}
+
+pub fn build_alter_role_password_sql(user: &str, password: &str) -> String {
+    format!(
+        "ALTER ROLE {} WITH PASSWORD {}",
+        quote_identifier(user),
+        quote_literal(password)
+    )
+}
+
+pub fn resolve_password_target_user(
+    session: &dyn super::session::ShellSession,
+    user: Option<&str>,
+) -> String {
+    if let Some(u) = user.filter(|u| !u.is_empty()) {
+        return u.to_string();
+    }
+    if let Ok(crate::StatementOutcome::Rows { rows, .. }) = session.run_statement("SELECT current_user") {
+        if let Some(val) = rows.first().and_then(|r| r.values.first()) {
+            let s = match val {
+                crate::Value::String(text) => text.clone(),
+                other => other.to_string().trim_matches('\'').to_string(),
+            };
+            if !s.is_empty() {
+                return s;
+            }
+        }
+    }
+    "postgres".to_string()
+}
+
+pub fn apply_variable_command(
+    vars: &mut std::collections::BTreeMap<String, String>,
+    command: &MetaCommand,
+    out: &mut dyn std::io::Write,
+) -> std::result::Result<bool, String> {
+    match command {
+        MetaCommand::SetVariable(name, value) => {
+            let valid = !name.is_empty()
+                && name
+                    .bytes()
+                    .enumerate()
+                    .all(|(idx, b)| if idx == 0 { b.is_ascii_alphabetic() || b == b'_' } else { b.is_ascii_alphanumeric() || b == b'_' });
+            if !valid {
+                return Err(format!("invalid variable name '{name}'"));
+            }
+            vars.insert(name.clone(), value.clone());
+            Ok(true)
+        }
+        MetaCommand::UnsetVariable(name) => {
+            vars.remove(name);
+            Ok(true)
+        }
+        MetaCommand::ShowVariables => {
+            if vars.is_empty() {
+                let _ = writeln!(out, "(no variables set)");
+            } else {
+                for (name, value) in vars {
+                    let _ = writeln!(out, "{name} = {}", quote_literal(value));
+                }
+            }
+            Ok(true)
+        }
+        _ => Ok(false),
+    }
+}
+
+fn dollar_quote_tag(s: &str) -> Option<&str> {
+    let rest = s.strip_prefix('$')?;
+    if rest.starts_with('$') {
+        return s.get(..2);
+    }
+    let first = rest.as_bytes().first().copied()?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    let mut len = 1usize;
+    while let Some(&b) = rest.as_bytes().get(len) {
+        if b == b'$' {
+            return s.get(..len + 2);
+        }
+        if !(b.is_ascii_alphanumeric() || b == b'_') {
+            return None;
+        }
+        len += 1;
+    }
+    None
+}
+
+fn scan_var_ident(s: &str) -> Option<&str> {
+    let bytes = s.as_bytes();
+    let first = bytes.first().copied()?;
+    if !(first.is_ascii_alphabetic() || first == b'_') {
+        return None;
+    }
+    let mut end = 1usize;
+    while let Some(&b) = bytes.get(end) {
+        if !(b.is_ascii_alphanumeric() || b == b'_') {
+            break;
+        }
+        end += 1;
+    }
+    s.get(..end)
+}
+
+/// Expand psql-style client variables (`:var`, `:'var'`, `:"var"`) outside SQL
+/// quotes (`'...'`, `"..."`, `$tag$...$tag$`), comments (`--`, `/* ... */`), and
+/// `::` type casts.
+pub fn expand_variables(sql: &str, vars: &std::collections::BTreeMap<String, String>) -> String {
+    if vars.is_empty() || !sql.contains(':') {
+        return sql.to_string();
+    }
+    let mut out = String::with_capacity(sql.len());
+    let mut i = 0usize;
+    while let Some(rest) = sql.get(i..) {
+        if rest.is_empty() {
+            break;
+        }
+        if rest.starts_with('\'') {
+            out.push('\'');
+            i += 1;
+            while let Some(inner) = sql.get(i..) {
+                if let Some(ch) = inner.chars().next() {
+                    out.push(ch);
+                    i += ch.len_utf8();
+                    if ch == '\'' {
+                        if sql.get(i..).is_some_and(|after| after.starts_with('\'')) {
+                            out.push('\'');
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        if rest.starts_with('"') {
+            out.push('"');
+            i += 1;
+            while let Some(inner) = sql.get(i..) {
+                if let Some(ch) = inner.chars().next() {
+                    out.push(ch);
+                    i += ch.len_utf8();
+                    if ch == '"' {
+                        if sql.get(i..).is_some_and(|after| after.starts_with('"')) {
+                            out.push('"');
+                            i += 1;
+                        } else {
+                            break;
+                        }
+                    }
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        if rest.starts_with('$') {
+            if let Some(tag) = dollar_quote_tag(rest) {
+                out.push_str(tag);
+                i += tag.len();
+                if let Some(after) = sql.get(i..) {
+                    if let Some(end) = after.find(tag) {
+                        if let Some(body) = after.get(..end + tag.len()) {
+                            out.push_str(body);
+                            i += body.len();
+                            continue;
+                        }
+                    }
+                    out.push_str(after);
+                    break;
+                }
+                continue;
+            }
+        }
+        if rest.starts_with("--") {
+            if let Some(nl) = rest.find('\n') {
+                if let Some(line) = rest.get(..=nl) {
+                    out.push_str(line);
+                    i += line.len();
+                    continue;
+                }
+            }
+            out.push_str(rest);
+            break;
+        }
+        if rest.starts_with("/*") {
+            out.push_str("/*");
+            i += 2;
+            let mut depth = 1usize;
+            while depth > 0 {
+                let Some(inner) = sql.get(i..) else { break };
+                if inner.is_empty() {
+                    break;
+                }
+                if inner.starts_with("/*") {
+                    out.push_str("/*");
+                    i += 2;
+                    depth += 1;
+                } else if inner.starts_with("*/") {
+                    out.push_str("*/");
+                    i += 2;
+                    depth -= 1;
+                } else if let Some(ch) = inner.chars().next() {
+                    out.push(ch);
+                    i += ch.len_utf8();
+                } else {
+                    break;
+                }
+            }
+            continue;
+        }
+        if rest.starts_with("::") {
+            out.push_str("::");
+            i += 2;
+            continue;
+        }
+        if let Some(after_q) = rest.strip_prefix(":'") {
+            if let Some(name) = scan_var_ident(after_q) {
+                if after_q.get(name.len()..).is_some_and(|s| s.starts_with('\'')) {
+                    if let Some(val) = vars.get(name) {
+                        out.push_str(&quote_literal(val));
+                        i += 2 + name.len() + 1;
+                        continue;
+                    }
+                }
+            }
+            out.push(':');
+            i += 1;
+            continue;
+        }
+        if let Some(after_q) = rest.strip_prefix(":\"") {
+            if let Some(name) = scan_var_ident(after_q) {
+                if after_q.get(name.len()..).is_some_and(|s| s.starts_with('"')) {
+                    if let Some(val) = vars.get(name) {
+                        out.push_str(&quote_identifier(val));
+                        i += 2 + name.len() + 1;
+                        continue;
+                    }
+                }
+            }
+            out.push(':');
+            i += 1;
+            continue;
+        }
+        if let Some(after_c) = rest.strip_prefix(':') {
+            if let Some(name) = scan_var_ident(after_c) {
+                if let Some(val) = vars.get(name) {
+                    out.push_str(val);
+                } else {
+                    out.push(':');
+                    out.push_str(name);
+                }
+                i += 1 + name.len();
+                continue;
+            }
+        }
+        if let Some(ch) = rest.chars().next() {
+            out.push(ch);
+            i += ch.len_utf8();
+        } else {
+            break;
+        }
+    }
+    out
 }
 
 /// `\admin <group> <verb> [args] [--yes]`: the administrative command of
@@ -338,9 +636,11 @@ pub enum MetaCommand {
     ShowCompressionTable(String),
 
     // v2.1 Feature Commands
-    /// \set `<var>` `<value>` - REPL variables are not supported; says so
+    /// \set `<var>` [`<value>`] - Set a client-side shell variable
     SetVariable(String, String),
-    /// \set - REPL variables are not supported; says so
+    /// \unset `<var>` - Remove a client-side shell variable
+    UnsetVariable(String),
+    /// \set - List client-side shell variables
     ShowVariables,
     /// \conninfo - Show what this shell is connected to
     ConnInfo,
@@ -363,8 +663,8 @@ pub enum MetaCommand {
     UserAdd(String),
     /// \user remove `<name>` - Remove user
     UserRemove(String),
-    /// \password `<user>` - Change user password
-    ChangePassword(String),
+    /// \password [`<user>`] - Change user password (defaults to current_user)
+    ChangePassword(Option<String>),
     /// \config - Show current configuration
     ShowConfig,
     /// \config reload - Reload configuration from file
@@ -852,14 +1152,26 @@ impl MetaCommand {
 
             // v2.1 Feature commands
             Some("set") => {
-                if parts.len() > 2 {
-                    let value = parts.get(2..).map_or(String::new(), |s| s.join(" "));
-                    Some(MetaCommand::SetVariable(
-                        parts.get(1).copied().unwrap_or("").to_string(),
-                        value,
-                    ))
-                } else {
+                let args = quoted()?;
+                if args.len() == 1 {
                     Some(MetaCommand::ShowVariables)
+                } else {
+                    let name = args.get(1).cloned().unwrap_or_default();
+                    let value = if args.len() > 2 {
+                        args.get(2..).map_or(String::new(), |s| s.join(" "))
+                    } else {
+                        String::new()
+                    };
+                    Some(MetaCommand::SetVariable(name, value))
+                }
+            }
+            Some("unset") => {
+                let args = quoted()?;
+                if args.len() == 2 {
+                    Some(MetaCommand::UnsetVariable(args.get(1).cloned().unwrap_or_default()))
+                } else {
+                    eprintln!("Usage: \\unset <name>");
+                    None
                 }
             }
             Some("conninfo") => Some(MetaCommand::ConnInfo),
@@ -912,12 +1224,12 @@ impl MetaCommand {
                 }
             }
             Some("password") => {
-                if parts.len() > 1 {
-                    Some(MetaCommand::ChangePassword(
-                        parts.get(1).copied().unwrap_or("").to_string(),
-                    ))
-                } else {
+                let args = quoted()?;
+                if args.len() > 2 {
+                    eprintln!("Usage: \\password [user]");
                     None
+                } else {
+                    Some(MetaCommand::ChangePassword(args.get(1).cloned()))
                 }
             }
             Some("config") => {
@@ -2120,31 +2432,14 @@ impl MetaCommand {
                 Ok(MetaCommandResult::Continue)
             }
 
-            // v2.1 Feature commands
-            MetaCommand::SetVariable(name, _) => {
-                println!(
-                    "{}",
-                    format!("\\set: shell variables are not supported, so '{name}' was not stored.").yellow()
-                );
-                println!("{}", "Use the SQL statement for a session setting:".dimmed());
-                println!("  {}", format!("SET {name} = ...;").cyan());
-                Ok(MetaCommandResult::Continue)
-            }
-
-            MetaCommand::ShowVariables => {
-                println!(
-                    "{}",
-                    "\\set: shell variables are not supported. Session settings are shown with SQL:".yellow()
-                );
-                println!("  {}", "SHOW ALL;".cyan());
-                println!("  {}", "SHOW statement_timeout;".cyan());
-                Ok(MetaCommandResult::Continue)
-            }
-
-            // The shell applies these to its own settings before it gets here.
-            MetaCommand::Expanded(_) | MetaCommand::Pset { .. } | MetaCommand::TuplesOnly(_) | MetaCommand::Aligned => {
-                Ok(MetaCommandResult::Continue)
-            }
+            // The shell applies these to its own settings / variable map before it gets here.
+            MetaCommand::SetVariable(_, _)
+            | MetaCommand::UnsetVariable(_)
+            | MetaCommand::ShowVariables
+            | MetaCommand::Expanded(_)
+            | MetaCommand::Pset { .. }
+            | MetaCommand::TuplesOnly(_)
+            | MetaCommand::Aligned => Ok(MetaCommandResult::Continue),
 
             MetaCommand::ConnInfo => {
                 println!("{}", super::status::render_conninfo(db));
@@ -2288,16 +2583,14 @@ impl MetaCommand {
             }
 
             MetaCommand::ChangePassword(user) => {
-                let Some(password) = read_new_password(user) else {
-                    println!("{}", format!("\\password: nothing changed for '{user}'.").yellow());
-                    return Ok(MetaCommandResult::Continue);
+                let target_user = resolve_password_target_user(db, user.as_deref());
+                let Some(password) = read_new_password(&target_user) else {
+                    return Err(Error::Generic(format!(
+                        "\\password requires an interactive terminal to change password for '{target_user}'"
+                    )));
                 };
-                db.execute(&format!(
-                    "ALTER ROLE {} WITH PASSWORD {}",
-                    quote_identifier(user),
-                    quote_literal(&password)
-                ))?;
-                println!("{}", format!("Password of '{user}' changed.").green());
+                db.execute(&build_alter_role_password_sql(&target_user, &password))?;
+                println!("{}", format!("Password of '{target_user}' changed.").green());
                 Ok(MetaCommandResult::Continue)
             }
 
@@ -5273,22 +5566,20 @@ impl MetaCommand {
         storage_features: &[crate::sql::explain_storage::StorageFeatureReport],
         options: &ExplainOptions,
     ) -> String {
-        let mut yaml_parts = Vec::new();
+        use serde_json::json;
 
-        // Main explain output
-        if let Ok(yaml) = serde_yaml::to_string(output) {
-            yaml_parts.push(yaml);
-        }
+        let mut result = serde_json::to_value(output).unwrap_or_else(|_| json!({}));
 
-        // Storage features
         if options.storage && !storage_features.is_empty() {
-            yaml_parts.push("\n# Storage Features".to_string());
-            if let Ok(yaml) = serde_yaml::to_string(storage_features) {
-                yaml_parts.push(yaml);
+            if let serde_json::Value::Object(ref mut map) = result {
+                map.insert(
+                    "storage_features".to_string(),
+                    serde_json::to_value(storage_features).unwrap_or_else(|_| json!([])),
+                );
             }
         }
 
-        yaml_parts.join("\n")
+        crate::yaml_util::to_yaml_string(&result).unwrap_or_else(|_| "---\n".to_string())
     }
 
     /// Print ANALYZE execution results
@@ -5607,4 +5898,67 @@ pub enum MetaCommandResult {
     SetPipeEcho(bool),
     /// Configuration was reloaded (new config)
     ConfigReloaded(super::ReplConfig),
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod tests {
+    use super::*;
+    use std::collections::BTreeMap;
+
+    #[test]
+    fn parses_set_unset_and_password_variants() {
+        assert_eq!(MetaCommand::parse("\\set"), Some(MetaCommand::ShowVariables));
+        assert_eq!(
+            MetaCommand::parse("\\set x"),
+            Some(MetaCommand::SetVariable("x".into(), String::new()))
+        );
+        assert_eq!(
+            MetaCommand::parse("\\set x 42"),
+            Some(MetaCommand::SetVariable("x".into(), "42".into()))
+        );
+        assert_eq!(
+            MetaCommand::parse("\\set x 'hello world'"),
+            Some(MetaCommand::SetVariable("x".into(), "hello world".into()))
+        );
+        assert_eq!(
+            MetaCommand::parse("\\unset x"),
+            Some(MetaCommand::UnsetVariable("x".into()))
+        );
+        assert_eq!(MetaCommand::parse("\\unset"), None);
+        assert_eq!(MetaCommand::parse("\\password"), Some(MetaCommand::ChangePassword(None)));
+        assert_eq!(
+            MetaCommand::parse("\\password alice"),
+            Some(MetaCommand::ChangePassword(Some("alice".into())))
+        );
+        assert_eq!(MetaCommand::parse("\\password a b"), None);
+    }
+
+    #[test]
+    fn expands_variables_respecting_quotes_comments_and_casts() {
+        let mut vars = BTreeMap::new();
+        vars.insert("id".into(), "42".into());
+        vars.insert("name".into(), "O'Reilly".into());
+        vars.insert("col".into(), "my\"col".into());
+
+        assert_eq!(
+            expand_variables("SELECT :id::int, :'name', :\"col\", :missing FROM t", &vars),
+            "SELECT 42::int, 'O''Reilly', \"my\"\"col\", :missing FROM t"
+        );
+        assert_eq!(
+            expand_variables("SELECT ':id', \":name\", $$:id$$ -- :id\n/* :id /* :name */ */", &vars),
+            "SELECT ':id', \":name\", $$:id$$ -- :id\n/* :id /* :name */ */"
+        );
+    }
+
+    #[test]
+    fn password_helpers_quote_identifiers_and_literals_safely() {
+        assert_eq!(
+            build_alter_role_password_sql("a\"b", "p'w"),
+            "ALTER ROLE \"a\"\"b\" WITH PASSWORD 'p''w'"
+        );
+        let db = EmbeddedDatabase::new_in_memory().unwrap();
+        assert_eq!(resolve_password_target_user(&db, None), "heliosdb");
+        assert_eq!(resolve_password_target_user(&db, Some("alice")), "alice");
+    }
 }

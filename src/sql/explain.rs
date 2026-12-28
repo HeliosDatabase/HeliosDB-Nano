@@ -1203,7 +1203,7 @@ impl ExplainPlanner {
     }
 
     fn format_yaml(&self, output: &ExplainOutput) -> String {
-        serde_yaml::to_string(output).unwrap_or_else(|_| "---\n".to_string())
+        crate::yaml_util::to_yaml_string(output).unwrap_or_else(|_| "---\n".to_string())
     }
 
     fn format_tree(&self, output: &ExplainOutput) -> String {

@@ -898,7 +898,8 @@ impl BackupScheduler {
             None if cfg.auto_dump_enabled && !cfg.schedule.trim().is_empty() => cfg.schedule.trim().to_string(),
             None => return Ok(None),
         };
-        let interval = parse_schedule_interval(&sched_raw)?;
+        let schedule = parse_schedule(&sched_raw)?;
+        let nominal_interval = schedule.nominal_interval()?;
         let keep_last = cfg.keep_dumps;
         let keep_days = cfg.keep_days;
         let shutdown = Arc::new(AtomicBool::new(false));
@@ -909,21 +910,25 @@ impl BackupScheduler {
             .spawn(move || {
                 info!(
                     schedule = %sched_raw,
-                    interval_ms = interval.as_millis() as u64,
+                    nominal_interval_ms = nominal_interval.as_millis() as u64,
                     keep_last,
                     keep_days,
                     "scheduled backup worker started"
                 );
                 let step = Duration::from_millis(50);
                 loop {
-                    let mut waited = Duration::ZERO;
-                    while waited < interval {
+                    let wait_for = schedule.wait_duration_from(chrono::Utc::now());
+                    let deadline = std::time::Instant::now() + wait_for;
+                    loop {
                         if shutdown_clone.load(Ordering::Relaxed) {
                             return;
                         }
-                        let nap = step.min(interval.saturating_sub(waited));
+                        let now = std::time::Instant::now();
+                        if now >= deadline {
+                            break;
+                        }
+                        let nap = step.min(deadline.saturating_duration_since(now));
                         std::thread::sleep(nap);
-                        waited += nap;
                     }
                     if shutdown_clone.load(Ordering::Relaxed) {
                         return;
@@ -1013,8 +1018,244 @@ pub fn enforce_scheduled_retention(storage: &StorageEngine, keep_last: usize, ke
     Ok(removed)
 }
 
-/// Parse `@every <duration>`, `@hourly`, `@daily`, or standard 5-field cron into a repeat `Duration`.
-pub fn parse_schedule_interval(raw: &str) -> Result<Duration> {
+/// Parsed 5-field UTC cron schedule (`min hour dom mon dow`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CronSchedule {
+    minutes: [bool; 60],
+    hours: [bool; 24],
+    dom: [bool; 32],
+    dom_wildcard: bool,
+    months: [bool; 13],
+    dow: [bool; 7],
+    dow_wildcard: bool,
+}
+
+impl CronSchedule {
+    /// Parse a 5-field cron expression (`min hour dom mon dow`), supporting
+    /// `*`, `N`, `*/S`, `A-B`, `A-B/S`, and comma lists `A,B`.
+    pub fn parse(expr: &str) -> Result<Self> {
+        let fields: Vec<&str> = expr.split_whitespace().collect();
+        if fields.len() != 5 {
+            return Err(Error::config(format!(
+                "invalid backup cron schedule '{expr}': expected 5 fields (min hour dom mon dow) or '@every <duration>'"
+            )));
+        }
+        let min_f = fields.first().copied().unwrap_or("");
+        let hour_f = fields.get(1).copied().unwrap_or("");
+        let dom_f = fields.get(2).copied().unwrap_or("");
+        let mon_f = fields.get(3).copied().unwrap_or("");
+        let dow_f = fields.get(4).copied().unwrap_or("");
+
+        let mut minutes = [false; 60];
+        parse_cron_field(min_f, 0, 59, false, expr, &mut minutes)?;
+        let mut hours = [false; 24];
+        parse_cron_field(hour_f, 0, 23, false, expr, &mut hours)?;
+        let mut dom = [false; 32];
+        let dom_wildcard = parse_cron_field(dom_f, 1, 31, false, expr, &mut dom)?;
+        let mut months = [false; 13];
+        parse_cron_field(mon_f, 1, 12, false, expr, &mut months)?;
+        let mut dow = [false; 7];
+        let dow_wildcard = parse_cron_field(dow_f, 0, 7, true, expr, &mut dow)?;
+
+        let sched = Self {
+            minutes,
+            hours,
+            dom,
+            dom_wildcard,
+            months,
+            dow,
+            dow_wildcard,
+        };
+        // Reject impossible dates (e.g. Feb 31) at parse time.
+        let _ = sched.next_run_after(chrono::Utc::now())?;
+        Ok(sched)
+    }
+
+    /// Compute the next UTC timestamp matching this schedule strictly after `after`.
+    pub fn next_run_after(&self, after: chrono::DateTime<chrono::Utc>) -> Result<chrono::DateTime<chrono::Utc>> {
+        use chrono::{Datelike, NaiveDate, Timelike};
+
+        let start = after
+            .with_second(0)
+            .and_then(|dt| dt.with_nanosecond(0))
+            .unwrap_or(after)
+            + chrono::Duration::minutes(1);
+
+        let mut date: NaiveDate = start.date_naive();
+        let start_hour = start.hour() as usize;
+        let start_minute = start.minute() as usize;
+
+        // Search up to 8 years (covers leap-year Feb 29 schedules).
+        for day_offset in 0..(366 * 8) {
+            let month = date.month() as usize;
+            let day = date.day() as usize;
+            let weekday = date.weekday().num_days_from_sunday() as usize;
+
+            let month_ok = self.months.get(month).copied().unwrap_or(false);
+            let dom_ok = self.dom.get(day).copied().unwrap_or(false);
+            let dow_ok = self.dow.get(weekday).copied().unwrap_or(false);
+            let day_matches = if self.dom_wildcard && self.dow_wildcard {
+                true
+            } else if self.dom_wildcard {
+                dow_ok
+            } else if self.dow_wildcard {
+                dom_ok
+            } else {
+                dom_ok || dow_ok
+            };
+
+            if month_ok && day_matches {
+                let first_hour = if day_offset == 0 { start_hour } else { 0 };
+                for h in first_hour..24 {
+                    if !self.hours.get(h).copied().unwrap_or(false) {
+                        continue;
+                    }
+                    let first_min = if day_offset == 0 && h == start_hour {
+                        start_minute
+                    } else {
+                        0
+                    };
+                    for m in first_min..60 {
+                        if self.minutes.get(m).copied().unwrap_or(false) {
+                            if let Some(naive) = date.and_hms_opt(h as u32, m as u32, 0) {
+                                return Ok(chrono::DateTime::<chrono::Utc>::from_naive_utc_and_offset(
+                                    naive,
+                                    chrono::Utc,
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
+
+            date = date
+                .succ_opt()
+                .ok_or_else(|| Error::config("cron schedule date overflow"))?;
+        }
+
+        Err(Error::config("backup cron schedule has no valid occurrence within 8 years"))
+    }
+}
+
+fn parse_cron_field(
+    field: &str,
+    min_val: usize,
+    max_val: usize,
+    is_dow: bool,
+    full_expr: &str,
+    out: &mut [bool],
+) -> Result<bool> {
+    if field.is_empty() {
+        return Err(Error::config(format!(
+            "empty field in backup cron schedule '{full_expr}'"
+        )));
+    }
+    let mut is_wildcard = false;
+    for part in field.split(',') {
+        if part.is_empty() {
+            return Err(Error::config(format!(
+                "invalid field '{field}' in backup cron schedule '{full_expr}'"
+            )));
+        }
+        let (range_part, step) = if let Some((lhs, rhs)) = part.split_once('/') {
+            let s = rhs.parse::<usize>().map_err(|_| {
+                Error::config(format!(
+                    "invalid step '{part}' in backup cron schedule '{full_expr}'"
+                ))
+            })?;
+            if s == 0 {
+                return Err(Error::config(format!(
+                    "step cannot be 0 in backup cron schedule '{full_expr}'"
+                )));
+            }
+            (lhs, s)
+        } else {
+            (part, 1)
+        };
+
+        let (start, end) = if range_part == "*" {
+            if step == 1 && !field.contains(',') {
+                is_wildcard = true;
+            }
+            (min_val, max_val)
+        } else if let Some((lo_str, hi_str)) = range_part.split_once('-') {
+            let lo = lo_str.parse::<usize>().map_err(|_| {
+                Error::config(format!(
+                    "invalid field '{field}' in backup cron schedule '{full_expr}'"
+                ))
+            })?;
+            let hi = hi_str.parse::<usize>().map_err(|_| {
+                Error::config(format!(
+                    "invalid field '{field}' in backup cron schedule '{full_expr}'"
+                ))
+            })?;
+            if lo < min_val || hi > max_val || lo > hi {
+                return Err(Error::config(format!(
+                    "out-of-range '{part}' in backup cron schedule '{full_expr}'"
+                )));
+            }
+            (lo, hi)
+        } else {
+            let val = range_part.parse::<usize>().map_err(|_| {
+                Error::config(format!(
+                    "invalid field '{field}' in backup cron schedule '{full_expr}'"
+                ))
+            })?;
+            if val < min_val || val > max_val {
+                return Err(Error::config(format!(
+                    "out-of-range '{part}' in backup cron schedule '{full_expr}'"
+                )));
+            }
+            if part.contains('/') {
+                (val, max_val)
+            } else {
+                (val, val)
+            }
+        };
+
+        let mut v = start;
+        while v <= end {
+            let idx = if is_dow && v == 7 { 0 } else { v };
+            if let Some(slot) = out.get_mut(idx) {
+                *slot = true;
+            }
+            v = v.saturating_add(step);
+        }
+    }
+    Ok(is_wildcard)
+}
+
+#[derive(Debug, Clone)]
+enum ParsedSchedule {
+    Interval(Duration),
+    Cron(CronSchedule),
+}
+
+impl ParsedSchedule {
+    fn wait_duration_from(&self, now: chrono::DateTime<chrono::Utc>) -> Duration {
+        match self {
+            Self::Interval(d) => *d,
+            Self::Cron(cron) => cron
+                .next_run_after(now)
+                .ok()
+                .and_then(|next| (next - now).to_std().ok())
+                .unwrap_or(Duration::from_secs(60)),
+        }
+    }
+
+    fn nominal_interval(&self) -> Result<Duration> {
+        match self {
+            Self::Interval(d) => Ok(*d),
+            Self::Cron(cron) => {
+                let first = cron.next_run_after(chrono::Utc::now())?;
+                let second = cron.next_run_after(first)?;
+                Ok((second - first).to_std().unwrap_or(Duration::from_secs(60)))
+            }
+        }
+    }
+}
+
+fn parse_schedule(raw: &str) -> Result<ParsedSchedule> {
     let s = raw.trim();
     if s.is_empty() {
         return Err(Error::config("backup schedule cannot be empty"));
@@ -1026,47 +1267,64 @@ pub fn parse_schedule_interval(raw: &str) -> Result<Duration> {
                 .trim()
                 .parse::<u64>()
                 .map_err(|_| Error::config(format!("invalid @every schedule '{s}'")))?;
-            return Ok(Duration::from_millis(n.max(50)));
+            return Ok(ParsedSchedule::Interval(Duration::from_millis(n.max(50))));
         }
         let secs = crate::config::parse_retention_duration_secs(t)?;
-        return Ok(Duration::from_secs(secs.max(1)));
+        return Ok(ParsedSchedule::Interval(Duration::from_secs(secs.max(1))));
     }
-    match s.to_ascii_lowercase().as_str() {
-        "@minutely" => return Ok(Duration::from_secs(60)),
-        "@hourly" => return Ok(Duration::from_secs(3600)),
-        "@daily" | "@midnight" => return Ok(Duration::from_secs(86_400)),
-        "@weekly" => return Ok(Duration::from_secs(7 * 86_400)),
-        _ => {}
+    let normalized = match s.to_ascii_lowercase().as_str() {
+        "@minutely" => "* * * * *",
+        "@hourly" => "0 * * * *",
+        "@daily" | "@midnight" => "0 0 * * *",
+        "@weekly" => "0 0 * * 0",
+        "@monthly" => "0 0 1 * *",
+        _ => s,
+    };
+    Ok(ParsedSchedule::Cron(CronSchedule::parse(normalized)?))
+}
+
+/// Parse `@every <duration>`, `@minutely`, `@hourly`, `@daily`, `@weekly`, `@monthly`,
+/// or a standard 5-field UTC cron expression into its repeat cadence `Duration`.
+pub fn parse_schedule_interval(raw: &str) -> Result<Duration> {
+    parse_schedule(raw)?.nominal_interval()
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used)]
+mod cron_tests {
+    use super::*;
+    use chrono::TimeZone;
+
+    #[test]
+    fn cron_parser_honors_cadences_ranges_and_lists() {
+        let anchor = chrono::Utc.with_ymd_and_hms(2026, 3, 15, 10, 14, 20).unwrap();
+
+        let hourly = CronSchedule::parse("0 * * * *").unwrap();
+        let next_h = hourly.next_run_after(anchor).unwrap();
+        assert_eq!(next_h, chrono::Utc.with_ymd_and_hms(2026, 3, 15, 11, 0, 0).unwrap());
+        let next_h2 = hourly.next_run_after(next_h).unwrap();
+        assert_eq!(next_h2 - next_h, chrono::Duration::hours(1));
+
+        let q15 = CronSchedule::parse("*/15 * * * *").unwrap();
+        let next_q = q15.next_run_after(anchor).unwrap();
+        assert_eq!(next_q, chrono::Utc.with_ymd_and_hms(2026, 3, 15, 10, 15, 0).unwrap());
+        let next_q2 = q15.next_run_after(next_q).unwrap();
+        assert_eq!(next_q2 - next_q, chrono::Duration::minutes(15));
+
+        let range_list = CronSchedule::parse("5,20 9-11 * * 1-5").unwrap();
+        // 2026-03-15 is Sunday; next weekday is Monday 2026-03-16 at 09:05 UTC.
+        let next_rl = range_list.next_run_after(anchor).unwrap();
+        assert_eq!(next_rl, chrono::Utc.with_ymd_and_hms(2026, 3, 16, 9, 5, 0).unwrap());
+
+        let sunday = CronSchedule::parse("30 2 * * 0").unwrap();
+        let next_sun = sunday.next_run_after(anchor).unwrap();
+        assert_eq!(next_sun, chrono::Utc.with_ymd_and_hms(2026, 3, 22, 2, 30, 0).unwrap());
+
+        assert_eq!(parse_schedule_interval("0 * * * *").unwrap(), Duration::from_secs(3600));
+        assert_eq!(parse_schedule_interval("*/15 * * * *").unwrap(), Duration::from_secs(900));
+        assert_eq!(parse_schedule_interval("@hourly").unwrap(), Duration::from_secs(3600));
+        assert!(CronSchedule::parse("60 * * * *").is_err());
+        assert!(CronSchedule::parse("*/0 * * * *").is_err());
+        assert!(CronSchedule::parse("0 0 31 2 *").is_err());
     }
-    let fields: Vec<&str> = s.split_whitespace().collect();
-    if fields.len() != 5 {
-        return Err(Error::config(format!(
-            "invalid backup cron schedule '{s}': expected 5 fields (min hour dom mon dow) or '@every <duration>'"
-        )));
-    }
-    for f in &fields {
-        if *f != "*" && !f.starts_with("*/") && f.parse::<u32>().is_err() {
-            return Err(Error::config(format!(
-                "invalid field '{f}' in backup cron schedule '{s}'"
-            )));
-        }
-    }
-    let min_field = fields.first().copied().unwrap_or("*");
-    let hour_field = fields.get(1).copied().unwrap_or("*");
-    if min_field == "*" && hour_field == "*" {
-        return Ok(Duration::from_secs(60));
-    }
-    if let Some(step) = min_field.strip_prefix("*/") {
-        let m = step
-            .parse::<u64>()
-            .map_err(|_| Error::config(format!("invalid minute step in '{s}'")))?;
-        return Ok(Duration::from_secs(m.max(1) * 60));
-    }
-    if let Some(step) = hour_field.strip_prefix("*/") {
-        let h = step
-            .parse::<u64>()
-            .map_err(|_| Error::config(format!("invalid hour step in '{s}'")))?;
-        return Ok(Duration::from_secs(h.max(1) * 3600));
-    }
-    Ok(Duration::from_secs(86_400))
 }

@@ -69,16 +69,8 @@ pub mod udf_bridge;
 
 // EXPLAIN modules (Week 7-8)
 pub mod explain;
-pub mod explain_advanced;
-pub mod explain_api;
-pub mod explain_integrations;
-pub mod explain_interactive;
-pub mod explain_optimizer;
 pub mod explain_options;
-pub mod explain_production;
 pub mod explain_storage;
-pub mod explain_transaction;
-pub mod explain_webui;
 
 // Phase 3: SQL Extensions for branching, time-travel, and MVs
 pub mod phase3;

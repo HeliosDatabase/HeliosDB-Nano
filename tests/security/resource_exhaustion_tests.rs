@@ -3,7 +3,7 @@
 //! Tests to verify that the database handles resource-intensive operations
 //! gracefully and doesn't allow denial-of-service attacks.
 
-use heliosdb_nano::{EmbeddedDatabase, Result};
+use heliosdb_nano::EmbeddedDatabase;
 
 #[test]
 fn test_large_query_result_set() {
@@ -348,19 +348,32 @@ fn test_memory_limit_insert() {
     }
 
     let end_memory = get_memory_usage_mb();
-    let memory_increase = end_memory - start_memory;
 
-    println!(
-        "Memory usage: start={} MB, end={} MB, increase={} MB",
-        start_memory, end_memory, memory_increase
-    );
+    #[cfg(target_os = "linux")]
+    {
+        let start_mb = start_memory.expect("Linux /proc/self/status VmRSS should be readable");
+        let end_mb = end_memory.expect("Linux /proc/self/status VmRSS should be readable");
+        assert!(
+            start_mb > 0.0 && end_mb > 0.0,
+            "Expected positive RSS measurements on Linux, got start={start_mb} MB, end={end_mb} MB"
+        );
+        let memory_increase = end_mb - start_mb;
 
-    // Memory increase should be reasonable (< 500 MB for 5000 rows)
-    assert!(
-        memory_increase < 500.0,
-        "Memory usage increased too much: {} MB",
-        memory_increase
-    );
+        println!(
+            "Memory usage: start={start_mb:.2} MB, end={end_mb:.2} MB, increase={memory_increase:.2} MB"
+        );
+
+        // Memory increase should be reasonable (< 500 MB for 5000 rows)
+        assert!(
+            memory_increase < 500.0,
+            "Memory usage increased too much: {memory_increase:.2} MB"
+        );
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    {
+        let _ = (start_memory, end_memory);
+    }
 }
 
 #[test]
@@ -389,10 +402,20 @@ fn test_division_by_zero_protection() {
     assert!(verify.is_ok(), "Database should be responsive after division by zero");
 }
 
-// Helper function to get memory usage (approximate)
-fn get_memory_usage_mb() -> f64 {
-    // Simple approximation - in production, use a proper memory profiler
-    // For testing purposes, we just return 0.0
-    // In a real implementation, this would use platform-specific APIs
-    0.0
+// Helper function to get resident process memory usage (RSS) in MiB on Linux.
+#[cfg(target_os = "linux")]
+fn get_memory_usage_mb() -> Option<f64> {
+    let status = std::fs::read_to_string("/proc/self/status").ok()?;
+    for line in status.lines() {
+        if let Some(rest) = line.strip_prefix("VmRSS:") {
+            let kb: f64 = rest.split_whitespace().next()?.parse().ok()?;
+            return Some(kb / 1024.0);
+        }
+    }
+    None
+}
+
+#[cfg(not(target_os = "linux"))]
+fn get_memory_usage_mb() -> Option<f64> {
+    None
 }

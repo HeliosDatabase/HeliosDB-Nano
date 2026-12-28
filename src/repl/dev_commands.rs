@@ -773,6 +773,20 @@ pub fn try_execute_attached_dictionary_meta(
             execute_attached_admin(session, words, out)?;
             Ok(DevCommandOutcome::Handled)
         }
+        M::ChangePassword(user) => {
+            let target_user = super::commands::resolve_password_target_user(session, user.as_deref());
+            let Some(password) = super::commands::read_new_password(&target_user) else {
+                return Err(Error::Generic(format!(
+                    "\\password requires an interactive terminal to change password for '{target_user}'"
+                )));
+            };
+            session.run_statement(&super::commands::build_alter_role_password_sql(
+                &target_user,
+                &password,
+            ))?;
+            let _ = writeln!(out, "Password of '{target_user}' changed.");
+            Ok(DevCommandOutcome::Handled)
+        }
         _ => Ok(DevCommandOutcome::NotHandled),
     }
 }

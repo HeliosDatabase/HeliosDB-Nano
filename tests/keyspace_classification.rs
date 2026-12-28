@@ -95,8 +95,6 @@ const ALLOW: &[(&str, &str)] = &[
     // `branch@lsn:N` / `branch@scn:N` diff targets.
     ("src/git_integration/diff/mod.rs", "lsn:"),
     ("src/git_integration/diff/mod.rs", "scn:"),
-    // Prometheus alert text a unit test asserts on.
-    ("src/sql/explain_integrations.rs", "alert:"),
     // EXPLAIN output substring matched for REPL fast-path badges.
     ("src/repl/dev_commands.rs", "scan:"),
     // MCP session `application_name` display label (`mcp:<id>`).

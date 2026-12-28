@@ -7,9 +7,9 @@ The release keeps the exact `cargo audit --deny warnings` command and both fatal
 | Advisory ID | Package | Reason and removal work |
 |---|---|---|
 | RUSTSEC-2025-0141 | bincode | Existing on-disk/value codec. Replace through a storage-format migration with compatibility proof, not a dependency bump to suppress a warning. |
-| RUSTSEC-2025-0134 | rustls-pemfile | Existing migration to rustls-pki-types remains tracked. |
-| RUSTSEC-2025-0119 | number_prefix | Existing indicatif leaf dependency used for display. Remove through a compatible dependency update. |
-| RUSTSEC-2024-0449 | unsafe-libyaml | Existing serde_yaml backend. Parse inputs are the compiled-in OpenAPI spec; EXPLAIN YAML output is engine-built. Replace with output-compatibility validation. |
+| RUSTSEC-2025-0134 | rustls-pemfile | **Remediated & removed from `deny.toml` / `.cargo/audit.toml`**: migrated PEM parsing to `rustls::pki_types::pem::PemObject`. |
+| RUSTSEC-2025-0119 | number_prefix | **Remediated & removed from `deny.toml` / `.cargo/audit.toml`**: upgraded `indicatif` to `0.18` (uses `unit-prefix`). |
+| RUSTSEC-2024-0449 | unsafe-libyaml | **Remediated & removed from `deny.toml` / `.cargo/audit.toml`**: replaced `serde_yaml` with pure-Rust `yaml-rust2` (`src/yaml_util.rs`). |
 | RUSTSEC-2024-0436 | paste | NEW: optional code-embed -> FastEmbed7.5.0 -> Tokenizers0.23.2 -> paste1.0.15 in reviewed source32. No reachable default-feature paste edge. Remove through a compatible published Tokenizers maintenance release or fully publishable compatible fork chain. |
 | RUSTSEC-2026-0543 | chrono | NEW, confirmed by the owner 2026-11-17: see the next section. |
 

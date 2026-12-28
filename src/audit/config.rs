@@ -238,6 +238,7 @@ impl AuditConfig {
 
 /// Configuration for metadata capture
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(default)]
 pub struct MetadataCapture {
     /// Capture client IP address
     pub capture_client_ip: bool,

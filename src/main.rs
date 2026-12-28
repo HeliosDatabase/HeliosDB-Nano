@@ -9,7 +9,7 @@
     clippy::manual_string_new
 )]
 
-use clap::{Parser, Subcommand};
+use clap::{CommandFactory, FromArgMatches, Parser, Subcommand};
 use heliosdb_nano::{Config, EmbeddedDatabase, Error, Result};
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -2271,7 +2271,9 @@ fn main() -> Result<()> {
     // Initialize tracing. Default to WARN when RUST_LOG is unset so
     // operator-facing diagnostics (e.g. the slow-query log) are visible
     // out of the box instead of silently filtered (D3).
-    let cli = Cli::parse();
+    let matches = Cli::command().get_matches();
+    let cli = Cli::from_arg_matches(&matches).unwrap_or_else(|e| e.exit());
+    let start_sources = StartCliSources::from_arg_matches(matches.subcommand_matches("start"));
     let logs = tracing_subscriber::fmt().with_env_filter(
         tracing_subscriber::EnvFilter::try_from_default_env()
             .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("warn")),
@@ -2297,9 +2299,143 @@ fn main() -> Result<()> {
     let runtime = rt_builder
         .build()
         .map_err(|e| Error::config(format!("failed to start the async runtime: {e}")))?;
-    let res = runtime.block_on(run(cli));
+    let res = runtime.block_on(run_with_sources(cli, start_sources));
     runtime.shutdown_timeout(std::time::Duration::from_secs(3));
     res
+}
+
+#[derive(Debug, Clone, Copy, Default)]
+struct StartCliSources {
+    auth_explicit: bool,
+    tls_post_quantum_explicit: bool,
+    mysql_tls_post_quantum_explicit: bool,
+}
+
+impl StartCliSources {
+    fn from_arg_matches(start_matches: Option<&clap::ArgMatches>) -> Self {
+        let is_cli = |id: &str| {
+            start_matches.and_then(|m| m.value_source(id)) == Some(clap::parser::ValueSource::CommandLine)
+        };
+        Self {
+            auth_explicit: is_cli("auth"),
+            tls_post_quantum_explicit: is_cli("tls_post_quantum"),
+            mysql_tls_post_quantum_explicit: is_cli("mysql_tls_post_quantum"),
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn resolve_start_tls_and_auth(
+    file_config: Option<&Config>,
+    sources: StartCliSources,
+    tls_cert: &mut Option<PathBuf>,
+    tls_key: &mut Option<PathBuf>,
+    tls_post_quantum: &mut bool,
+    require_tls: bool,
+    mysql_tls_cert: &mut Option<PathBuf>,
+    mysql_tls_key: &mut Option<PathBuf>,
+    mysql_tls_post_quantum: &mut bool,
+    auth: &mut String,
+) -> Result<()> {
+    use heliosdb_nano::config::AuthMethod as ConfigAuthMethod;
+
+    if tls_cert.is_some() != tls_key.is_some() {
+        return Err(Error::config(
+            "Both --tls-cert and --tls-key must be specified together for TLS.".to_string(),
+        ));
+    }
+    if mysql_tls_cert.is_some() != mysql_tls_key.is_some() {
+        return Err(Error::config(
+            "Both --mysql-tls-cert and --mysql-tls-key must be specified together for MySQL TLS.".to_string(),
+        ));
+    }
+
+    if let Some(cfg) = file_config {
+        // PostgreSQL listener TLS fallback from [server] tls_*.
+        if tls_cert.is_none() && tls_key.is_none() {
+            if cfg.server.tls_cert_path.is_some() != cfg.server.tls_key_path.is_some() {
+                return Err(Error::config(
+                    "Both server.tls_cert_path and server.tls_key_path must be specified together for TLS."
+                        .to_string(),
+                ));
+            }
+            if cfg.server.tls_enabled {
+                let (Some(cert), Some(key)) = (&cfg.server.tls_cert_path, &cfg.server.tls_key_path) else {
+                    return Err(Error::config(
+                        "server.tls_enabled = true requires both server.tls_cert_path and server.tls_key_path (or --tls-cert and --tls-key).".to_string(),
+                    ));
+                };
+                *tls_cert = Some(cert.clone());
+                *tls_key = Some(key.clone());
+            }
+        }
+        if !sources.tls_post_quantum_explicit {
+            *tls_post_quantum = cfg.server.tls_post_quantum;
+        }
+
+        // MySQL listener TLS fallback from [server] mysql_tls_*.
+        if mysql_tls_cert.is_none() && mysql_tls_key.is_none() {
+            if cfg.server.mysql_tls_cert_path.is_some() != cfg.server.mysql_tls_key_path.is_some() {
+                return Err(Error::config(
+                    "Both server.mysql_tls_cert_path and server.mysql_tls_key_path must be specified together for MySQL TLS.".to_string(),
+                ));
+            }
+            if cfg.server.mysql_tls_enabled {
+                let (Some(cert), Some(key)) = (&cfg.server.mysql_tls_cert_path, &cfg.server.mysql_tls_key_path) else {
+                    return Err(Error::config(
+                        "server.mysql_tls_enabled = true requires both server.mysql_tls_cert_path and server.mysql_tls_key_path (or --mysql-tls-cert and --mysql-tls-key).".to_string(),
+                    ));
+                };
+                *mysql_tls_cert = Some(cert.clone());
+                *mysql_tls_key = Some(key.clone());
+            }
+        }
+        if !sources.mysql_tls_post_quantum_explicit {
+            *mysql_tls_post_quantum = cfg.server.mysql_tls_post_quantum;
+        }
+
+        // [authentication] validation (fail closed) and fallback when --auth was not explicitly passed.
+        if cfg.authentication.users_file.is_some() {
+            return Err(Error::config(
+                "authentication.users_file is not supported by `start`; remove authentication.users_file or use --password-file / HELIOSDB_PASSWORD_FILE.".to_string(),
+            ));
+        }
+        match cfg.authentication.method {
+            ConfigAuthMethod::Jwt => {
+                return Err(Error::config(
+                    "authentication.method = 'jwt' is not supported by `start`; use 'trust' or 'password' (or pass --auth password|md5|scram-sha-256).".to_string(),
+                ));
+            }
+            ConfigAuthMethod::Ldap => {
+                return Err(Error::config(
+                    "authentication.method = 'ldap' is not supported by `start`; use 'trust' or 'password' (or pass --auth password|md5|scram-sha-256).".to_string(),
+                ));
+            }
+            ConfigAuthMethod::Trust if cfg.authentication.enabled => {
+                return Err(Error::config(
+                    "Conflicting [authentication] config: authentication.enabled = true cannot be paired with authentication.method = 'trust'.".to_string(),
+                ));
+            }
+            ConfigAuthMethod::Password if !cfg.authentication.enabled => {
+                return Err(Error::config(
+                    "Conflicting [authentication] config: authentication.enabled = false conflicts with authentication.method = 'password'.".to_string(),
+                ));
+            }
+            ConfigAuthMethod::Password if cfg.authentication.enabled && !sources.auth_explicit => {
+                *auth = "password".to_string();
+            }
+            ConfigAuthMethod::Trust | ConfigAuthMethod::Password => {}
+        }
+    }
+
+    if require_tls && (tls_cert.is_none() || tls_key.is_none()) {
+        return Err(Error::config(
+            "--require-tls requires both --tls-cert and --tls-key (or [server] tls_enabled with tls_cert_path and tls_key_path)."
+                .to_string(),
+        ));
+    }
+
+    Ok(())
 }
 
 fn configured_runtime_worker_threads(cli: &Cli) -> Option<usize> {
@@ -2350,7 +2486,12 @@ fn logs_to_stderr(cli: &Cli) -> bool {
 
 /// The former `#[tokio::main]` body, reached only after the synchronous
 /// argv-reexec preflight in [`main`].
+#[allow(dead_code)]
 async fn run(cli: Cli) -> Result<()> {
+    Box::pin(run_with_sources(cli, StartCliSources::default())).await
+}
+
+async fn run_with_sources(cli: Cli, start_sources: StartCliSources) -> Result<()> {
     match cli.command {
         Commands::Start {
             data_dir,
@@ -2361,13 +2502,11 @@ async fn run(cli: Cli) -> Result<()> {
             strict_config,
             daemon,
             pid_file,
-            dump_on_shutdown,
-            dump_schedule,
-            tls_cert,
-            tls_key,
+            mut tls_cert,
+            mut tls_key,
             require_tls,
-            tls_post_quantum,
-            auth,
+            mut tls_post_quantum,
+            mut auth,
             allow_insecure_trust,
             password,
             password_file,
@@ -2391,9 +2530,9 @@ async fn run(cli: Cli) -> Result<()> {
             mysql,
             mysql_listen,
             mysql_socket,
-            mysql_tls_cert,
-            mysql_tls_key,
-            mysql_tls_post_quantum,
+            mut mysql_tls_cert,
+            mut mysql_tls_key,
+            mut mysql_tls_post_quantum,
             mysql_rsa_private_key,
             pg_socket_dir,
             max_connections,
@@ -2413,6 +2552,8 @@ async fn run(cli: Cli) -> Result<()> {
             admin_socket,
             pg_socket_mode,
             mysql_socket_mode,
+            dump_on_shutdown,
+            dump_schedule,
         } => {
             // Validate that either --data-dir or --memory is specified
             if !memory && data_dir.is_none() {
@@ -2420,55 +2561,6 @@ async fn run(cli: Cli) -> Result<()> {
                     "Either --data-dir or --memory must be specified. Use --help for more information.".to_string(),
                 ));
             }
-
-            // Validate TLS options
-            if tls_cert.is_some() != tls_key.is_some() {
-                return Err(Error::config(
-                    "Both --tls-cert and --tls-key must be specified together for TLS.".to_string(),
-                ));
-            }
-            // --require-tls is meaningless without a certificate/key pair, and
-            // silently accepting it would leave an operator believing the
-            // PostgreSQL TCP listener is TLS-only while it still offers
-            // plaintext. Fail before the database is opened or a daemon is
-            // spawned. PostgreSQL TCP only: this does not govern MySQL TLS or
-            // the (authenticated, local) PostgreSQL Unix-socket listener.
-            if require_tls && (tls_cert.is_none() || tls_key.is_none()) {
-                return Err(Error::config(
-                    "--require-tls requires both --tls-cert and --tls-key.".to_string(),
-                ));
-            }
-            if mysql_tls_cert.is_some() != mysql_tls_key.is_some() {
-                return Err(Error::config(
-                    "Both --mysql-tls-cert and --mysql-tls-key must be specified together for MySQL TLS.".to_string(),
-                ));
-            }
-
-            // Validate auth options. Password source precedence:
-            // --password > --password-file > $HELIOSDB_PASSWORD_FILE
-            // > $HELIOSDB_PASSWORD. A literal --password was already moved off
-            // argv by `preflight_argv_reexec` (which owns the deprecation
-            // warning) and reaches this point as the value source.
-            let auth_lower = auth.to_lowercase();
-            let password_source = resolve_password(
-                password,
-                password_file,
-                std::env::var_os("HELIOSDB_PASSWORD_FILE"),
-                std::env::var_os("HELIOSDB_PASSWORD"),
-            )?;
-            if auth_lower != "trust" && password_source.is_absent() {
-                return Err(Error::config(format!(
-                    "Authentication method '{}' requires a password: set --password-file, \
-                     the HELIOSDB_PASSWORD_FILE or HELIOSDB_PASSWORD environment variable, \
-                     or the (deprecated) --password.",
-                    auth
-                )));
-            }
-
-            // MCP-over-HTTP bearer token: same hygiene as the password. It is
-            // read from $HELIOSDB_MCP_TOKEN when --mcp-token is absent, and the
-            // daemon re-exec hands it to the child through the environment.
-            let mcp_token = resolve_mcp_token(mcp_token, std::env::var_os("HELIOSDB_MCP_TOKEN"))?;
 
             if let Some(ref sched) = dump_schedule {
                 heliosdb_nano::storage::backup::parse_schedule_interval(sched)?;
@@ -2514,6 +2606,47 @@ async fn run(cli: Cli) -> Result<()> {
                 cfg.dump.auto_dump_enabled = true;
                 cfg.dump.schedule = sched;
             }
+
+            // Resolve TLS and authentication options (CLI overrides > [server]/[authentication] > defaults),
+            // failing closed on incomplete TLS pairs, unsupported auth methods, or conflicting settings.
+            resolve_start_tls_and_auth(
+                file_config.as_ref(),
+                start_sources,
+                &mut tls_cert,
+                &mut tls_key,
+                &mut tls_post_quantum,
+                require_tls,
+                &mut mysql_tls_cert,
+                &mut mysql_tls_key,
+                &mut mysql_tls_post_quantum,
+                &mut auth,
+            )?;
+
+            // Validate auth options. Password source precedence:
+            // --password > --password-file > $HELIOSDB_PASSWORD_FILE
+            // > $HELIOSDB_PASSWORD. A literal --password was already moved off
+            // argv by `preflight_argv_reexec` (which owns the deprecation
+            // warning) and reaches this point as the value source.
+            let auth_lower = auth.to_lowercase();
+            let password_source = resolve_password(
+                password,
+                password_file,
+                std::env::var_os("HELIOSDB_PASSWORD_FILE"),
+                std::env::var_os("HELIOSDB_PASSWORD"),
+            )?;
+            if auth_lower != "trust" && password_source.is_absent() {
+                return Err(Error::config(format!(
+                    "Authentication method '{}' requires a password: set --password-file, \
+                     the HELIOSDB_PASSWORD_FILE or HELIOSDB_PASSWORD environment variable, \
+                     or the (deprecated) --password.",
+                    auth
+                )));
+            }
+
+            // MCP-over-HTTP bearer token: same hygiene as the password. It is
+            // read from $HELIOSDB_MCP_TOKEN when --mcp-token is absent, and the
+            // daemon re-exec hands it to the child through the environment.
+            let mcp_token = resolve_mcp_token(mcp_token, std::env::var_os("HELIOSDB_MCP_TOKEN"))?;
             // Listen address and port: explicit flag > `[server]` key > default.
             // Resolved values (not the raw flags) are forwarded to the daemon
             // child and written into `db_config.server`.
@@ -3086,9 +3219,14 @@ fn durability_contract(config: &Config) -> String {
         "off"
     };
 
-    if s.memory_only || !s.wal_enabled {
+    if s.memory_only {
         return format!(
-            "{profile}durability: none (in-memory / WAL disabled) — data does not survive process exit; result_cache={rc}"
+            "{profile}durability: none (in-memory) — data does not survive process exit; result_cache={rc}"
+        );
+    }
+    if !s.wal_enabled {
+        return format!(
+            "{profile}durability: none across crashes (storage.wal_enabled = false) — clean shutdown flushes to disk, crash recovery WAL disabled; result_cache={rc}"
         );
     }
 
@@ -3312,6 +3450,21 @@ async fn start_server(
     } else {
         db_config.storage.memory_only = false;
         db_config.storage.path = Some(data_dir.clone());
+    }
+    if dump_on_shutdown {
+        std::fs::create_dir_all(&data_dir).map_err(|e| {
+            Error::io(format!(
+                "Cannot create --dump-on-shutdown directory {}: {e}",
+                data_dir.display()
+            ))
+        })?;
+        let probe = tempfile::NamedTempFile::new_in(&data_dir).map_err(|e| {
+            Error::io(format!(
+                "--dump-on-shutdown directory {} is not writable: {e}",
+                data_dir.display()
+            ))
+        })?;
+        drop(probe);
     }
 
     // v5.2.0: apply `--profile` and persistent server defaults (`durable_commit=on`,
@@ -4138,6 +4291,8 @@ async fn start_server(
         },
     };
 
+    let mysql_tracker = std::sync::Arc::new(heliosdb_nano::protocol::mysql::server::MysqlConnectionTracker::new());
+
     // Start MySQL listener if enabled.
     //
     // Uses `protocol::mysql::server::MysqlServer` (mirroring the PostgreSQL
@@ -4163,7 +4318,8 @@ async fn start_server(
         let mut mysql_server_config = heliosdb_nano::protocol::mysql::MysqlServerConfig::with_address(mysql_addr)
             .with_max_connections(max_connections)
             .with_timeouts(connection_policy.clone())
-            .with_auth(mysql_auth.clone());
+            .with_auth(mysql_auth.clone())
+            .with_connection_tracker(Arc::clone(&mysql_tracker));
         if let (Some(cert_path), Some(key_path)) = (&mysql_tls_cert, &mysql_tls_key) {
             let mysql_ssl_config = heliosdb_nano::protocol::mysql::MysqlSslConfig::new(cert_path, key_path)
                 .with_post_quantum(mysql_tls_post_quantum);
@@ -4194,6 +4350,7 @@ async fn start_server(
         // Remove stale socket file if it exists (best-effort)
         let _ = std::fs::remove_file(&path);
         let mysql_db = Arc::clone(&db);
+        let mysql_tracker = Arc::clone(&mysql_tracker);
         let conn_counter = std::sync::Arc::new(std::sync::atomic::AtomicU32::new(1_000_000));
         let conn_limiter = std::sync::Arc::new(tokio::sync::Semaphore::new(max_connections));
         let policy = connection_policy.clone();
@@ -4234,7 +4391,10 @@ async fn start_server(
                         let conn_id = conn_counter.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                         let conn_policy = policy.clone();
                         let conn_auth = socket_auth.clone();
-                        tokio::spawn(async move {
+                        let conn_guard = mysql_tracker.reserve();
+                        let conn_track_id = conn_guard.id();
+                        let task = tokio::spawn(async move {
+                            let _guard = conn_guard;
                             let _permit = permit;
                             if let Err(e) =
                                 heliosdb_nano::protocol::mysql::handler::handle_mysql_connection_unix_with_auth(
@@ -4249,6 +4409,7 @@ async fn start_server(
                                 tracing::debug!("MySQL UDS connection error: {}", e);
                             }
                         });
+                        mysql_tracker.attach(conn_track_id, task.abort_handle());
                     }
                     Err(e) => {
                         tracing::error!("MySQL UDS accept error: {}", e);
@@ -4826,10 +4987,43 @@ async fn start_server(
     // Do not prolong a poisoned receiver's process lifetime with shutdown dumps.
     server_result?;
 
+    // Drain/terminate active PostgreSQL and MySQL client sessions before running
+    // final shutdown dump or closing the database so no in-flight writer can commit
+    // after the dump begins.
+    let pg_drained = heliosdb_nano::protocol::postgres::sessions::registry()
+        .terminate_scoped(
+            heliosdb_nano::protocol::postgres::sessions::TerminateCause::Shutdown,
+            heliosdb_nano::protocol::postgres::sessions::TerminateScope::All,
+            "server shutting down",
+            heliosdb_nano::protocol::postgres::sessions::TERMINATE_DRAIN_TIMEOUT,
+        )
+        .await;
+    if pg_drained.remaining > 0 {
+        tracing::warn!(
+            remaining = pg_drained.remaining,
+            "PostgreSQL session(s) still unwinding at shutdown"
+        );
+    }
+    let mysql_remaining = mysql_tracker.abort_and_drain(std::time::Duration::from_secs(2)).await;
+    if mysql_remaining > 0 {
+        tracing::warn!(
+            remaining = mysql_remaining,
+            "MySQL session(s) still unwinding at shutdown"
+        );
+    }
+
     // Perform dump on shutdown if enabled
     if dump_on_shutdown {
         println!();
         println!("{}", "Performing database dump before shutdown...".cyan());
+
+        if let Err(e) = std::fs::create_dir_all(&data_dir) {
+            tracing::error!("Failed to prepare shutdown dump directory {}: {e}", data_dir.display());
+            return Err(Error::io(format!(
+                "Failed to prepare shutdown dump directory {}: {e}",
+                data_dir.display()
+            )));
+        }
 
         let dump_path = data_dir.join("shutdown_dump.heliodump");
         let dump_manager = DumpManager::new(data_dir.clone(), DumpCompressionType::Zstd);
@@ -4862,6 +5056,7 @@ async fn start_server(
             }
             Err(e) => {
                 tracing::error!("Failed to dump database on shutdown: {e}");
+                return Err(e);
             }
         }
     }
@@ -5043,20 +5238,42 @@ struct ReplArgs {
 /// its storage and `[encryption]` settings apply, as for `dump --config`; without
 /// one, an encrypted directory's error names the option that supplies the key.
 fn open_repl_database(data_dir: &std::path::Path, server_config: Option<&std::path::Path>) -> Result<EmbeddedDatabase> {
+    let has_redo = data_dir.join("redo").is_dir();
     match server_config {
         Some(path) => {
             let mut config = Config::from_file(path)?;
             config.storage.memory_only = false;
             config.storage.path = Some(data_dir.to_path_buf());
+            if has_redo
+                && config.storage.wal_enabled
+                && !config.replication.physical.enabled
+                && config.storage.direct_redo_lgwr.is_none()
+                && !config.storage.durable_commit
+            {
+                config.storage.direct_redo_lgwr = Some(true);
+            }
             EmbeddedDatabase::with_config(config)
         }
-        None => EmbeddedDatabase::new(data_dir).map_err(|err| match err {
-            Error::Encryption(msg) if msg.contains("written with encryption enabled") => Error::Encryption(format!(
-                "{msg} Pass the configuration file the server was started with using --server-config <file> \
-                 (its [encryption] section and key_source supply the key)."
-            )),
-            other => other,
-        }),
+        None => {
+            let open_res = if has_redo {
+                let mut config = Config::default();
+                config.storage.memory_only = false;
+                config.storage.path = Some(data_dir.to_path_buf());
+                // Replay pending redo entries from `<data_dir>/redo` without enabling
+                // durable writes unless explicitly configured.
+                config.storage.direct_redo_lgwr = Some(true);
+                EmbeddedDatabase::with_config(config)
+            } else {
+                EmbeddedDatabase::new(data_dir)
+            };
+            open_res.map_err(|err| match err {
+                Error::Encryption(msg) if msg.contains("written with encryption enabled") => Error::Encryption(format!(
+                    "{msg} Pass the configuration file the server was started with using --server-config <file> \
+                     (its [encryption] section and key_source supply the key)."
+                )),
+                other => other,
+            })
+        }
     }
 }
 
@@ -16093,5 +16310,168 @@ mod listen_resolution_tests {
         for p in heliosdb_nano::config::ProfileConfig::ALL {
             assert!(table.contains(p.as_str()), "table missing {}", p.as_str());
         }
+    }
+
+    #[test]
+    fn durability_contract_distinguishes_memory_only_from_wal_disabled() {
+        let mut mem_cfg = Config::in_memory();
+        mem_cfg.storage.memory_only = true;
+        mem_cfg.storage.wal_enabled = false;
+        let mem_line = durability_contract(&mem_cfg);
+        assert!(mem_line.contains("data does not survive process exit"), "{mem_line}");
+
+        let mut disk_no_wal = Config::default();
+        disk_no_wal.storage.memory_only = false;
+        disk_no_wal.storage.wal_enabled = false;
+        let no_wal_line = durability_contract(&disk_no_wal);
+        assert!(
+            !no_wal_line.contains("does not survive process exit"),
+            "persistent store with wal_enabled=false must not claim data is lost on clean exit: {no_wal_line}"
+        );
+        assert!(no_wal_line.contains("storage.wal_enabled = false"), "{no_wal_line}");
+    }
+
+    #[test]
+    fn start_wires_server_tls_and_authentication_fallbacks_and_fails_closed() {
+        let full_toml = r#"
+[server]
+tls_enabled = true
+tls_cert_path = "/etc/helios/srv.crt"
+tls_key_path = "/etc/helios/srv.key"
+tls_post_quantum = false
+mysql_tls_enabled = true
+mysql_tls_cert_path = "/etc/helios/mysql.crt"
+mysql_tls_key_path = "/etc/helios/mysql.key"
+mysql_tls_post_quantum = false
+
+[authentication]
+enabled = true
+method = "password"
+"#;
+        let cfg = Config::from_toml_str_with(full_toml, true).expect("wired TLS/auth keys must be strict-clean");
+        let mut tls_cert = None;
+        let mut tls_key = None;
+        let mut tls_pq = true;
+        let mut mysql_cert = None;
+        let mut mysql_key = None;
+        let mut mysql_pq = true;
+        let mut auth = "trust".to_string();
+
+        resolve_start_tls_and_auth(
+            Some(&cfg),
+            StartCliSources::default(),
+            &mut tls_cert,
+            &mut tls_key,
+            &mut tls_pq,
+            false,
+            &mut mysql_cert,
+            &mut mysql_key,
+            &mut mysql_pq,
+            &mut auth,
+        )
+        .expect("valid TLS & password config must resolve");
+        assert_eq!(tls_cert, Some(PathBuf::from("/etc/helios/srv.crt")));
+        assert_eq!(tls_key, Some(PathBuf::from("/etc/helios/srv.key")));
+        assert!(!tls_pq);
+        assert_eq!(mysql_cert, Some(PathBuf::from("/etc/helios/mysql.crt")));
+        assert_eq!(mysql_key, Some(PathBuf::from("/etc/helios/mysql.key")));
+        assert!(!mysql_pq);
+        assert_eq!(auth, "password");
+
+        // Explicit CLI flags override config fallbacks.
+        let mut cli_tls_cert = Some(PathBuf::from("/cli/srv.crt"));
+        let mut cli_tls_key = Some(PathBuf::from("/cli/srv.key"));
+        let mut cli_tls_pq = true;
+        let mut cli_mysql_cert = None;
+        let mut cli_mysql_key = None;
+        let mut cli_mysql_pq = true;
+        let mut cli_auth = "scram-sha-256".to_string();
+        resolve_start_tls_and_auth(
+            Some(&cfg),
+            StartCliSources {
+                auth_explicit: true,
+                tls_post_quantum_explicit: true,
+                mysql_tls_post_quantum_explicit: true,
+            },
+            &mut cli_tls_cert,
+            &mut cli_tls_key,
+            &mut cli_tls_pq,
+            true,
+            &mut cli_mysql_cert,
+            &mut cli_mysql_key,
+            &mut cli_mysql_pq,
+            &mut cli_auth,
+        )
+        .expect("explicit CLI flags must override config");
+        assert_eq!(cli_tls_cert, Some(PathBuf::from("/cli/srv.crt")));
+        assert!(cli_tls_pq);
+        assert!(cli_mysql_pq);
+        assert_eq!(cli_auth, "scram-sha-256");
+
+        // Fail-closed cases:
+        for bad_toml in [
+            "[server]\ntls_enabled = true\n",
+            "[server]\ntls_cert_path = \"/only/cert.pem\"\n",
+            "[server]\nmysql_tls_enabled = true\n",
+            "[server]\nmysql_tls_key_path = \"/only/mysql.key\"\n",
+            "[authentication]\nenabled = true\nmethod = \"jwt\"\n",
+            "[authentication]\nenabled = true\nmethod = \"ldap\"\n",
+            "[authentication]\nenabled = true\nmethod = \"trust\"\n",
+            "[authentication]\nenabled = false\nmethod = \"password\"\n",
+            "[authentication]\nusers_file = \"/etc/helios/users.json\"\n",
+        ] {
+            let bad_cfg = Config::from_toml_str(bad_toml).unwrap();
+            let mut tc = None;
+            let mut tk = None;
+            let mut tpq = true;
+            let mut mc = None;
+            let mut mk = None;
+            let mut mpq = true;
+            let mut a = "trust".to_string();
+            assert!(
+                resolve_start_tls_and_auth(
+                    Some(&bad_cfg),
+                    StartCliSources::default(),
+                    &mut tc,
+                    &mut tk,
+                    &mut tpq,
+                    false,
+                    &mut mc,
+                    &mut mk,
+                    &mut mpq,
+                    &mut a,
+                )
+                .is_err(),
+                "must fail closed for:\n{bad_toml}"
+            );
+        }
+    }
+
+    #[test]
+    fn open_repl_database_recovers_redo_dir_without_enabling_durable_writes() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut durable_cfg = Config::default();
+        durable_cfg.storage.memory_only = false;
+        durable_cfg.storage.path = Some(dir.path().to_path_buf());
+        durable_cfg.storage.durable_commit = true;
+        {
+            let db = EmbeddedDatabase::with_config(durable_cfg).unwrap();
+            db.execute("CREATE TABLE t (id INT PRIMARY KEY)").unwrap();
+            db.execute("INSERT INTO t VALUES (42)").unwrap();
+        }
+        assert!(dir.path().join("redo").is_dir());
+
+        let repl_db = open_repl_database(dir.path(), None).unwrap();
+        assert!(
+            !repl_db.storage.config().storage.durable_commit,
+            "sql -d must not enable durable_commit writes unless configured"
+        );
+        assert_eq!(
+            repl_db.storage.config().storage.direct_redo_lgwr,
+            Some(true),
+            "sql -d must enable redo recovery when <data_dir>/redo exists"
+        );
+        let rows = repl_db.query("SELECT id FROM t", &[]).unwrap();
+        assert_eq!(rows.len(), 1);
     }
 }

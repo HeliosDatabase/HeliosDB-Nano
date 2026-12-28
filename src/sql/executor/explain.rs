@@ -414,23 +414,20 @@ fn format_yaml_output(
     storage_features: &[crate::sql::explain_storage::StorageFeatureReport],
     options: &ExplainOptions,
 ) -> String {
-    // Build a combined structure for YAML output
-    let mut yaml_parts = Vec::new();
+    use serde_json::json;
 
-    // Main explain output
-    if let Ok(yaml) = serde_yaml::to_string(output) {
-        yaml_parts.push(yaml);
-    }
+    let mut result = serde_json::to_value(output).unwrap_or_else(|_| json!({}));
 
-    // Storage features
     if options.storage && !storage_features.is_empty() {
-        yaml_parts.push("\n# Storage Features".to_string());
-        if let Ok(yaml) = serde_yaml::to_string(storage_features) {
-            yaml_parts.push(yaml);
+        if let serde_json::Value::Object(ref mut map) = result {
+            map.insert(
+                "storage_features".to_string(),
+                serde_json::to_value(storage_features).unwrap_or_else(|_| json!([])),
+            );
         }
     }
 
-    yaml_parts.join("\n")
+    crate::yaml_util::to_yaml_string(&result).unwrap_or_else(|_| "---\n".to_string())
 }
 
 /// Format output as text (or tree)
@@ -748,5 +745,39 @@ fn format_plan(lines: &mut Vec<String>, plan: &LogicalPlan, depth: usize, verbos
         _ => {
             lines.push(format!("{}{}Plan: {:?}", indent, arrow, std::mem::discriminant(plan)));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn explain_format_yaml_storage_emits_single_valid_yaml_document() -> crate::Result<()> {
+        let db = crate::EmbeddedDatabase::new_in_memory()?;
+        db.execute("CREATE TABLE users (id INT PRIMARY KEY, name TEXT)")?;
+        db.execute("INSERT INTO users VALUES (1, 'Alice')")?;
+
+        let rows = db.query(
+            "EXPLAIN (FORMAT YAML, STORAGE) SELECT * FROM users WHERE id = 1",
+            &[],
+        )?;
+        let yaml = rows
+            .iter()
+            .filter_map(|row| match row.values.first() {
+                Some(crate::Value::String(s)) => Some(s.as_str()),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+
+        let parsed = crate::yaml_util::parse_yaml_to_json(&yaml).map_err(crate::Error::query_execution)?;
+        assert!(parsed.get("plan").is_some(), "expected 'plan' in parsed YAML: {parsed}");
+        assert!(
+            parsed
+                .get("storage_features")
+                .and_then(serde_json::Value::as_array)
+                .is_some_and(|arr| !arr.is_empty()),
+            "expected non-empty 'storage_features' in parsed YAML: {parsed}"
+        );
+        Ok(())
     }
 }
