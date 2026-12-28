@@ -17360,10 +17360,10 @@ impl EmbeddedDatabase {
             Ok(done) => Ok(done),
             Err(error)
                 if CALL_BATCHES_COMMITTED.with(std::cell::Cell::get) != committed_before
-                    && matches!(
+                    && (matches!(
                         error,
                         Error::WriteConflict { .. } | Error::SerializationFailure { .. }
-                    ) =>
+                    ) || crate::protocol::postgres::handler::sqlstate_for_error(&error) == "40001") =>
             {
                 Err(Error::Raised {
                     sqlstate: "40001".to_string(),
