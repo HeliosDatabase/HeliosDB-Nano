@@ -22,6 +22,7 @@ use std::cell::Cell;
 use std::collections::HashSet;
 use std::sync::Arc;
 
+use crate::api::caller::{Caller, RowScope};
 use crate::api::graphql_parser::{
     parse_document, Directive, Document, Field, InputValue, Operation, OperationKind, Selection, MAX_DEPTH,
 };
