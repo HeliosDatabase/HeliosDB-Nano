@@ -148,6 +148,7 @@ pub fn recover_from_archive(
                 options.data_dir.display()
             ))
         })?;
+    load_data_keys(&stage, key.as_deref()).map_err(refused)?;
     let started_at = stage.cursor().source_sequence();
     let outcome = recover_stage(&stage, options, key.as_deref(), started_at, progress);
     // The engine and its applier are gone: the stage holds the only handle.
@@ -169,6 +170,15 @@ pub fn recover_from_archive(
             reason: format!("the standby's store could not be closed cleanly: {error}"),
         }),
     }
+}
+
+/// Add the data keys the standby holds to the configured one: segments of releases up to 5.5.0 are sealed
+/// with them.
+fn load_data_keys(stage: &ReopenedPhysicalStage, key: Option<&KeyManager>) -> Result<(), String> {
+    key.map_or(Ok(()), |key| {
+        crate::storage::tde::load_envelope_if_present(stage.writer().db(), key)
+            .map_err(|error| format!("the standby's keyring cannot be opened: {error}"))
+    })
 }
 
 /// [`recover_from_archive`] over an opened stage.
@@ -426,6 +436,7 @@ pub fn run_archive_standby(
                 options.data_dir.display()
             )
         })?;
+    load_data_keys(&stage, key.as_deref())?;
     let applier = attach(stage.path(), stage.writer())?;
     let sources = describe_sources(&options.sources);
     tracing::info!(

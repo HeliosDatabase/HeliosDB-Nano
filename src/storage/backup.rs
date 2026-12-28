@@ -17,11 +17,13 @@ use sha2::{Digest, Sha256};
 use tracing::{info, warn};
 
 use super::dump::{
-    CompressionType, DumpEncryptionSecret, DumpExtraOptions, DumpManager, RestoreExisting, RestoreOptions,
+    CompressionType, DatabaseInterface, DumpEncryptionSecret, DumpExtraOptions, DumpManager, NewFile, RestoreExisting,
+    RestoreOptions,
 };
 use super::engine::StorageEngine;
 use super::tde;
 use super::time_travel::bounded_read_options;
+use crate::crypto::KeyManager;
 use crate::{EmbeddedDatabase, Error, Result};
 
 /// Prefix of durable backup history records in RocksDB (`meta:backup:{id:06}`).
@@ -79,6 +81,9 @@ pub struct PhysicalBackupManifest {
     pub created_at_secs: u64,
     pub wal_lsn: u64,
     pub encrypted: bool,
+    /// Fingerprint of the key-encryption key an encrypted copy opens with.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub kek_fingerprint: Option<String>,
     pub files: Vec<PhysicalBackupFileDigest>,
     pub total_sha256: String,
 }
@@ -389,6 +394,8 @@ pub fn execute_online_backup(
         Ok(())
     };
 
+    // A failed backup removes what it made itself, never a backup that already had the name.
+    let copied = AtomicBool::new(false);
     let outcome: Result<(u64, u64, bool)> = (|| {
         check_cancelled()?;
         let wal_lsn = db.storage.current_wal_lsn();
@@ -415,16 +422,18 @@ pub fn execute_online_backup(
                 no_roles: false,
                 secret: opts.passphrase.clone().map(DumpEncryptionSecret::Passphrase),
             };
-            let meta = mgr.create_full_dump_v4(&target_path, db, None, &[], false, &extra)?;
+            let new = NewFile::beside(&target_path);
+            let meta = mgr.create_full_dump_v4(new.path(), db, None, &[], false, &extra)?;
             check_cancelled()?;
             if max_bytes > 0 && meta.compressed_size > max_bytes {
-                let _ = fs::remove_file(&target_path);
                 return Err(Error::storage(format!(
                     "backup size {} bytes exceeds configured max_dump_size_mb ({} MB)",
                     meta.compressed_size,
                     db.storage.config().dump.max_dump_size_mb
                 )));
             }
+            new.put_in_place(&target_path)
+                .map_err(|e| Error::storage(format!("cannot write the backup {}: {e}", target_path.display())))?;
             let is_enc = db_encrypted && opts.encrypt != Some(false) || opts.passphrase.is_some();
             update_phase("completed", meta.compressed_size, tables_total);
             Ok((meta.compressed_size, wal_lsn, is_enc))
@@ -447,6 +456,7 @@ pub fn execute_online_backup(
                 .map_err(|e| Error::storage(format!("failed to initialize RocksDB checkpoint: {e}")))?;
             cp.create_checkpoint(&target_path)
                 .map_err(|e| Error::storage(format!("failed to create physical checkpoint: {e}")))?;
+            copied.store(true, Ordering::SeqCst);
             check_cancelled()?;
 
             // Copy `IDENTITY` and `heliosdb.auto.conf` if present on the source data directory.
@@ -459,11 +469,20 @@ pub fn execute_online_backup(
                 }
             }
 
+            // The copy carries its keyring; make sure it opens with the key in use now.
+            let kek_fingerprint = match db.storage.key_manager_ref() {
+                Some(km) => {
+                    let current = KeyManager::from_key(&km.kek());
+                    StorageEngine::unlock_directory(&target_path, db.storage.config(), &current)?;
+                    Some(current.kek_fingerprint())
+                }
+                None => None,
+            };
+
             update_phase("computing_manifest", 0, tables_total);
-            let manifest = write_physical_manifest(&target_path, wal_lsn, db_encrypted)?;
+            let manifest = write_physical_manifest(&target_path, wal_lsn, kek_fingerprint)?;
             let total_bytes: u64 = manifest.files.iter().map(|f| f.size_bytes).sum();
             if max_bytes > 0 && total_bytes > max_bytes {
-                let _ = fs::remove_dir_all(&target_path);
                 return Err(Error::storage(format!(
                     "physical backup size {} bytes exceeds configured max_dump_size_mb ({} MB)",
                     total_bytes,
@@ -498,10 +517,8 @@ pub fn execute_online_backup(
             Ok(rec)
         }
         Err(err) => {
-            if target_path.is_dir() {
+            if copied.load(Ordering::SeqCst) {
                 let _ = fs::remove_dir_all(&target_path);
-            } else if target_path.is_file() {
-                let _ = fs::remove_file(&target_path);
             }
             let rec = BackupHistoryRecord {
                 backup_id,
@@ -526,7 +543,11 @@ pub fn execute_online_backup(
     }
 }
 
-fn write_physical_manifest(dir: &Path, wal_lsn: u64, encrypted: bool) -> Result<PhysicalBackupManifest> {
+fn write_physical_manifest(
+    dir: &Path,
+    wal_lsn: u64,
+    kek_fingerprint: Option<String>,
+) -> Result<PhysicalBackupManifest> {
     let mut files = Vec::new();
     collect_dir_digests(dir, dir, &mut files)?;
     files.sort_by(|a, b| a.relative_path.cmp(&b.relative_path));
@@ -542,7 +563,8 @@ fn write_physical_manifest(dir: &Path, wal_lsn: u64, encrypted: bool) -> Result<
         algorithm: "SHA-256".to_string(),
         created_at_secs: now_secs(),
         wal_lsn,
-        encrypted,
+        encrypted: kek_fingerprint.is_some(),
+        kek_fingerprint,
         files,
         total_sha256: hex_encode(total.finalize().as_slice()),
     };
@@ -688,6 +710,12 @@ pub fn execute_online_restore(
         let mut cfg = db.storage.config().clone();
         cfg.storage.memory_only = false;
         cfg.storage.path = Some(stage_dir.clone());
+        // The configuration still names the key this server started with; a rotation since then changed
+        // the key the copy needs.
+        if let Some(km) = db.storage.key_manager_ref() {
+            let configured = KeyManager::resolve_key_source(&cfg.encryption.key_source)?;
+            tde::rewrap_copy(&stage_dir, &cfg, km, &configured)?;
+        }
         EmbeddedDatabase::with_config(cfg)?
     } else {
         fs::create_dir_all(&stage_dir)
@@ -701,7 +729,11 @@ pub fn execute_online_restore(
         }
         let mut staged = EmbeddedDatabase::with_config(cfg)?;
         let mgr = DumpManager::new(stage_dir.clone(), CompressionType::Zstd);
-        let secret = opts.passphrase.clone().map(DumpEncryptionSecret::Passphrase);
+        // This server's keys, not those of the staging database.
+        let secret = match &opts.passphrase {
+            Some(passphrase) => Some(DumpEncryptionSecret::Passphrase(passphrase.clone())),
+            None => db.backup_keys().map(DumpEncryptionSecret::Keyring),
+        };
         mgr.restore_from_dump_with_secret(&source_path, &mut staged, secret.as_ref())?;
         staged
     };
@@ -761,7 +793,14 @@ pub fn execute_online_restore(
 /// Offline restore of a verified physical checkpoint backup directory into `target_dir`.
 /// Preserves any existing `NANO-NODE.json` in `target_dir` (never copies `NANO-NODE.json`
 /// from `source_dir`) and marks any restored `shard:map` unconfirmed per Section 7.5.
+/// A `target_dir` that already holds a database is refused: its files would mix with the copy's.
 pub fn restore_physical_backup_to_dir(source_dir: &Path, target_dir: &Path) -> Result<()> {
+    if StorageEngine::is_existing_store(target_dir)? {
+        return Err(Error::storage(format!(
+            "{} already holds a database: restore a physical backup into another directory, or move that one away first",
+            target_dir.display()
+        )));
+    }
     verify_physical_backup(source_dir)?;
     copy_dir_recursive(source_dir, target_dir)?;
     let opts = rocksdb::Options::default();
@@ -769,6 +808,15 @@ pub fn restore_physical_backup_to_dir(source_dir: &Path, target_dir: &Path) -> R
         .map_err(|e| Error::storage(format!("open restored checkpoint {}: {e}", target_dir.display())))?;
     crate::shard::map::mark_unconfirmed_db(&raw_db)?;
     Ok(())
+}
+
+/// The fingerprint of the key-encryption key the physical backup in `dir` opens with, when its manifest
+/// names one.
+pub(crate) fn physical_backup_key(dir: &Path) -> Option<String> {
+    let manifest = fs::read(dir.join("backup_manifest.json")).ok()?;
+    serde_json::from_slice::<PhysicalBackupManifest>(&manifest)
+        .ok()?
+        .kek_fingerprint
 }
 
 fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {

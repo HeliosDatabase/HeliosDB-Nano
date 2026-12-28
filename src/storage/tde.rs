@@ -555,14 +555,42 @@ pub(crate) fn load_envelope_if_present(db: &DB, km: &KeyManager) -> Result<()> {
     };
     let manifest: crypto::EnvelopeManifest = bincode::deserialize(&raw)
         .map_err(|e| Error::encryption(format!("Corrupt encryption envelope manifest: {e}")))?;
+    let needed = manifest.kek_fingerprint.clone();
     km.load_envelope_manifest(manifest).map_err(|_| {
         Error::encryption(format!(
-            "the configured encryption key does not match this database (key source: {:?}). Refusing to \
+            "the configured encryption key does not match this database (key source: {:?}): it needs the \
+             key-encryption key with fingerprint {needed}, the configured one is {}. Refusing to \
              open: continuing would read every stored value as if it were unencrypted and write new values \
              under a key the existing ones were not sealed with.",
-            km.source()
+            km.source(),
+            km.kek_fingerprint()
         ))
     })
+}
+
+/// Make the copy of a store in `dir`, whose keyring opens with `from`, open with `to` instead. A copy that
+/// needs another key, or that never rotated one, is left as it is.
+pub(crate) fn rewrap_copy(
+    dir: &std::path::Path,
+    config: &crate::Config,
+    from: &KeyManager,
+    to: &crypto::EncryptionKey,
+) -> Result<()> {
+    let current = KeyManager::from_key(&from.kek());
+    if crypto::key_fingerprint(to) == current.kek_fingerprint() {
+        return Ok(());
+    }
+    let (options, families) = super::StorageEngine::build_db_options(config, dir)?;
+    let db = DB::open_cf_descriptors(&options, dir, families)
+        .map_err(|e| Error::storage(format!("cannot open the copy {}: {e}", dir.display())))?;
+    if load_envelope_if_present(&db, &current).is_err() || !current.envelope_enabled() {
+        return Ok(());
+    }
+    let manifest = current.rotate_kek(None, *to, &crypto::KeyRotationStanding::unreplicated())?;
+    let encoded = bincode::serialize(&manifest)
+        .map_err(|e| Error::storage(format!("Failed to serialize encryption envelope manifest: {e}")))?;
+    db.put(ENVELOPE_MANIFEST_KEY, encoded)
+        .map_err(|e| Error::storage(format!("cannot write the copy {}: {e}", dir.display())))
 }
 
 /// Persist `manifest` at `meta:tde:envelope` alongside a refreshed `meta:tde:keycheck` in one atomic batch.

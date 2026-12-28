@@ -2117,6 +2117,12 @@ enum Commands {
         #[arg(short, long, value_name = "FILE")]
         config: Option<PathBuf>,
 
+        /// For a sealed dump of a release up to 5.5.0 made after a key rotation:
+        /// the data directory it was made from (its server stopped), whose
+        /// keyring opens it
+        #[arg(long, value_name = "DIR", requires = "config", conflicts_with = "connection")]
+        source_data_dir: Option<PathBuf>,
+
         /// Verbose output
         #[arg(short, long)]
         verbose: bool,
@@ -2248,6 +2254,15 @@ enum DumpAction {
     Verify {
         /// The dump file
         file: PathBuf,
+
+        /// Config file whose [encryption] section names the key of a sealed dump
+        #[arg(short, long, value_name = "FILE")]
+        config: Option<PathBuf>,
+
+        /// For a sealed dump of a release up to 5.5.0 made after a key rotation:
+        /// the data directory it was made from, whose keyring opens it
+        #[arg(long, value_name = "DIR", requires = "config")]
+        source_data_dir: Option<PathBuf>,
     },
 }
 
@@ -2964,8 +2979,17 @@ async fn run(cli: Cli) -> Result<()> {
             data_only,
             action,
         } => {
-            if let Some(DumpAction::Verify { file }) = action {
-                return heliosdb_nano::cli::verify_dump_file(&file);
+            if let Some(DumpAction::Verify {
+                file,
+                config,
+                source_data_dir,
+            }) = action
+            {
+                return heliosdb_nano::cli::verify_dump_file_with_config(
+                    &file,
+                    config.as_deref(),
+                    source_data_dir.as_deref(),
+                );
             }
             use heliosdb_nano::cli::DumpCommand;
             let cmd = DumpCommand {
@@ -3000,6 +3024,7 @@ async fn run(cli: Cli) -> Result<()> {
             data_only,
             clean,
             if_not_exists,
+            source_data_dir,
         } => {
             use heliosdb_nano::cli::RestoreCommand;
             let cmd = RestoreCommand {
@@ -3017,7 +3042,7 @@ async fn run(cli: Cli) -> Result<()> {
                 clean,
                 if_not_exists,
             };
-            cmd.execute()
+            cmd.execute_with_source(source_data_dir.as_deref())
         }
 
         #[cfg(feature = "code-graph")]

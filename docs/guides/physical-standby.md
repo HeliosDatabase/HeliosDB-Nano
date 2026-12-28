@@ -537,9 +537,14 @@ of write groups, when the first and the last were **observed** by the archiver
 (RocksDB records no commit time, so nothing here is called one), and a SHA-256
 over the whole file. Each frame is one write group exactly as the replication
 connection carries it, digest included, so every frame is verified on its own.
-On an encrypted dataset every frame is sealed with the dataset key: keys inside
-a write group are plaintext data, so the whole frame is sealed. Files are mode
-0600 in 0700 directories.
+On an encrypted dataset every frame is sealed: keys inside a write group are
+plaintext data, so the whole frame is sealed, under a random key of the segment
+that is wrapped under the configured dataset key. A segment therefore opens with
+the dataset key configured when it was written, also after
+`ALTER SYSTEM ROTATE DATA KEY`; keep a retired key as long as you keep segments
+written under it. Releases up to 5.5.0 refuse these segments (`unknown header
+flags`), so upgrade the nodes that read an archive before the one that writes
+it. Files are mode 0600 in 0700 directories.
 
 A segment being written is `<first>-open.hseg.partial`; it is sealed by writing
 its footer, fsyncing and renaming it. The frames are fsynced at every seal and
@@ -1743,14 +1748,13 @@ The test suites are listed in the [HA testing guide](ha_testing.md).
   `ssh -N -L 127.0.0.1:5433:127.0.0.1:5433 primary.example`) still works, with
   plaintext on loopback at each end.
 - **Encryption keys.** A standby must be started with the same dataset key as
-  its primary: it holds the primary's ciphertext verbatim. There is no key
-  rotation command in this release, and nothing re-encrypts a dataset; the one
-  internal rotation entry point (`StorageEngine::rotate_encryption_key`,
-  reached by no SQL, CLI or HTTP surface) fails closed while a rotation would
-  strand a standby, from the store's own state: it is refused on a physical
-  standby (its key is its primary's), and on a primary whose replication port
-  serves (the refusal names the standbys attached; a standby that is away holds
-  the key too); otherwise it is refused because nothing re-encrypts. No standby can hold
+  its primary: it holds the primary's ciphertext verbatim.
+  `ALTER SYSTEM ROTATE DATA KEY` on the primary reaches the standbys in the
+  replication stream. `ALTER SYSTEM ROTATE KEY ENCRYPTION KEY` fails closed
+  while it would strand a standby, from the store's own state: it is refused on
+  a physical standby (its key is its primary's), and on a primary whose
+  replication port serves (the refusal names the standbys attached; a standby
+  that is away holds the key too). No standby can hold
   two keys, so the procedure is: re-key a primary that serves no standby, then
   rebuild each standby from it with the new key configured
   (`recover --from-primary --full --replace`).

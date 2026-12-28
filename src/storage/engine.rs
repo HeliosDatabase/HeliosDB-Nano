@@ -4388,8 +4388,10 @@ impl StorageEngine {
                 "encryption key rotation refused: this store is not encrypted ([encryption] enabled = false)",
             ));
         };
-        let manifest = km.rotate_kek(expected_from, new_kek, &standing)?;
-        super::tde::persist_envelope_manifest(&self.db, &self.gate, km, &manifest)
+        km.rotate_kek_stored(expected_from, new_kek, &standing, |manifest| {
+            super::tde::persist_envelope_manifest(&self.db, &self.gate, km, manifest)
+        })?;
+        Ok(())
     }
 
     /// Mint and activate a new data encryption key (`ALTER SYSTEM ROTATE DATA KEY`), persisting
@@ -4407,8 +4409,10 @@ impl StorageEngine {
                 "data key rotation refused: this store is not encrypted ([encryption] enabled = false)",
             ));
         };
-        let (new_key_id, manifest) = km.rotate_data_key(&crate::crypto::KeyRotationStanding::unreplicated())?;
-        super::tde::persist_envelope_manifest(&self.db, &self.gate, km, &manifest)?;
+        let standing = crate::crypto::KeyRotationStanding::unreplicated();
+        let (new_key_id, _) = km.rotate_data_key_stored(&standing, |manifest| {
+            super::tde::persist_envelope_manifest(&self.db, &self.gate, km, manifest)
+        })?;
         for _ in 0..max_steps {
             if self.reencrypt_sealed_values_step(128)? {
                 break;
@@ -4478,8 +4482,9 @@ impl StorageEngine {
         } else {
             None
         };
-        let updated = km.update_reencrypt_progress(next_cursor, done, total, disk_counts.as_ref())?;
-        super::tde::persist_envelope_manifest(&self.db, &self.gate, km, &updated)?;
+        km.update_reencrypt_progress_stored(next_cursor, done, total, disk_counts.as_ref(), |manifest| {
+            super::tde::persist_envelope_manifest(&self.db, &self.gate, km, manifest)
+        })?;
         Ok(finished)
     }
 
@@ -5291,7 +5296,7 @@ impl StorageEngine {
     /// non-file `CURRENT`, a `CURRENT`-less directory that still holds a
     /// recognizable RocksDB remnant, or a lookup error that is not `NotFound`)
     /// is an error the caller must surface rather than paper over.
-    fn is_existing_store(db_path: &Path) -> Result<bool> {
+    pub(crate) fn is_existing_store(db_path: &Path) -> Result<bool> {
         match std::fs::symlink_metadata(db_path.join("CURRENT")) {
             Ok(metadata) if metadata.file_type().is_file() => Ok(true),
             Ok(_) => Err(Error::storage(format!(
@@ -5347,6 +5352,29 @@ impl StorageEngine {
                 db_path.display()
             ))),
         }
+    }
+
+    /// Unlock `km` with the keyring of the store in `dir`, or refuse a key that is not that store's.
+    /// Nothing is written to `dir`.
+    pub(crate) fn unlock_directory(dir: &Path, config: &Config, km: &KeyManager) -> Result<()> {
+        if !Self::is_existing_store(dir)? {
+            return Err(Error::storage(format!("{} holds no database", dir.display())));
+        }
+        let (opts, _) = Self::db_options_inner(config, false, false)?;
+        Self::preflight_existing_store(dir, &opts, Some(km))
+    }
+
+    /// The keys of the backups of the database in `dir`, unlocked with the key `config` names: what opens
+    /// its backups of releases up to 5.5.0. Stop its server first; nothing is written to `dir`.
+    pub fn backup_keys_of_directory(dir: &Path, config: &Config) -> Result<crate::crypto::BackupKeyring> {
+        if !config.encryption.enabled {
+            return Err(Error::config(
+                "the keyring of a source directory opens with its key: a configuration with [encryption] is needed",
+            ));
+        }
+        let km = KeyManager::from_source(&config.encryption.key_source)?;
+        Self::unlock_directory(dir, config, &km)?;
+        Ok(km.backup_keyring())
     }
 
     /// Preflight an EXISTING store through a READ-ONLY handle before the

@@ -32239,9 +32239,12 @@ impl EmbeddedDatabase {
     }
 
     /// Verify a dump file (recorded checksum and every section) without
-    /// restoring it. Returns the names of the tables it holds.
+    /// restoring it; a sealed one is opened with this database's keys. Returns
+    /// the names of the tables it holds.
     pub fn verify_dump(&self, path: &std::path::Path) -> Result<Vec<String>> {
-        self.dump_manager.verify_dump(path)
+        let keys =
+            storage::dump::DatabaseInterface::backup_keys(self).map(storage::dump::DumpEncryptionSecret::Keyring);
+        storage::dump::verify_dump_file_with_secret(path, keys.as_ref()).map(|layout| layout.tables)
     }
 
     /// Read dump metadata without restoring
@@ -32254,8 +32257,8 @@ impl EmbeddedDatabase {
     /// * `path` - Path to the dump file
     pub fn read_dump_metadata(&self, path: &std::path::Path) -> Result<storage::DumpMetadata> {
         use std::io::{Read, Seek, SeekFrom};
-        let file = std::fs::File::open(path).map_err(|e| Error::io(e.to_string()))?;
-        let mut reader = std::io::BufReader::new(file);
+        let keys = storage::dump::DatabaseInterface::backup_keys(self);
+        let mut reader = std::io::Cursor::new(storage::dump::read_dump_head(path, keys.as_ref())?);
 
         // Skip magic (8) and version (4)
         reader.seek(SeekFrom::Start(12)).map_err(|e| Error::io(e.to_string()))?;

@@ -5,6 +5,7 @@
 
 mod format;
 mod manager;
+mod sealed;
 /// HDB-005: the one schema-aware SQL text serializer behind `dump_sql` and the
 /// REPL's `\dump`. Everything else in this module writes the BINARY format.
 pub(crate) mod sql_text;
@@ -21,4 +22,6 @@ pub use manager::{
     RestoreOptions, RestoreReport, RestoreSelection, RestoreValidation, RowSecurityDump, SchemaObjects, SequenceDump,
     ShardTableDump, SqlDialect, SqlDumpOptions, TriggerDump, ViewDump,
 };
+pub use sealed::read_dump_head;
+pub(crate) use sealed::NewFile;
 pub use verify::{verify_dump_file, verify_dump_file_with_secret, DumpLayout};

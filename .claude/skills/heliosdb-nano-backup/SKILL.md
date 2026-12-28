@@ -22,7 +22,7 @@ allowed-tools: Bash(heliosdb-nano *), Read
 | dump from server | CLI | `heliosdb-nano dump --output bk.heliodump --connection ./mydata` |
 | scheduled dump | CLI (start) | `heliosdb-nano start --data-dir ./mydata --dump-schedule "0 */6 * * *"` |
 | dump on shutdown | CLI (start/repl) | `heliosdb-nano repl --memory --dump-on-shutdown --dump-file bk.heliodump` |
-| dump verify | CLI | `heliosdb-nano dump verify bk.heliodump` |
+| dump verify | CLI | `heliosdb-nano dump verify bk.heliodump` (sealed: add `--config heliosdb.toml`) |
 | restore (full) | CLI | `heliosdb-nano restore --input bk.heliodump --target ./newdata` |
 | restore (verify first) | CLI | `heliosdb-nano restore --input bk.heliodump --target ./newdata --verify` |
 | restore (server branch) | CLI | `heliosdb-nano restore --input bk.heliodump --connection ./mydata --target restored_branch` |
@@ -109,10 +109,11 @@ The server streams its on-disk state through the wire — no need for SSH access
 ## Pitfalls
 - **Default output filename is `backup.heliodump`** if `--output` is omitted. Easy to overwrite by accident — always pass `--output`.
 - **`zstd` is the default compression** and almost always the right choice. `gzip` for legacy tools; `brotli` for absolute size; `none` for already-compressed media.
-- **`restore` to a non-empty `--target` overwrites it**. Use `--verify` first; consider backing up the target before restore.
+- **`restore` to a non-empty `--target` overwrites it**. Use `--verify` first; consider backing up the target before restore. A physical backup is refused there: give it a directory without a database.
 - **`\dump` (REPL) writes SQL text, not the binary `.heliodump`.** Useful for inspection / cross-DB import; not the right format for full-fidelity restores (no MVCC history, no branches).
 - **Integrity & Checksums (5.0 format v4).** Full dumps carry both an IEEE CRC32 file-header checksum and a `MANI` section containing per-section SHA-256 digests plus a total SHA-256 manifest digest; `restore` and `heliosdb-nano dump verify <file>` verify both before writing anything, naming any altered or truncated section. Physical checkpoints (`BACKUP DATABASE … WITH (format = 'physical')`) carry `backup_manifest.json` with SHA-256 digests of every file.
-- **Authenticated Backup Sealing (`HBAK0001`).** When database encryption at rest is enabled, logical dumps are automatically sealed in chunked AES-256-GCM (`HBAK0001`) derived from the active Data Encryption Key (`encrypt = false` is refused without `allow_plaintext = true`). Dumps of unencrypted databases may also be sealed with a passphrase.
+- **Authenticated Backup Sealing (`HBAK0001`).** When database encryption at rest is enabled, logical dumps are automatically sealed in chunked AES-256-GCM (`HBAK0001`) under a random key of their own, wrapped under the configured key-encryption key (`encrypt = false` is refused without `allow_plaintext = true`). Dumps of unencrypted databases may also be sealed with a passphrase.
+- **Which key a sealed backup needs.** The key-encryption key that was configured when it was made (`restore --config <file>`, `dump verify <file> --config <file>`), and nothing else. Keep a retired key as long as backups made under it; a wrong key is refused by fingerprint before the target changes. The database it was made from opens it after later rotations too. Releases up to 5.5.0 sealed under the active data key: after a data key rotation such a backup opens only with the keyring of its source directory (`--source-data-dir <dir>`), so make a new backup now, do not delete that directory, and upgrade before the next data key rotation. Details: `docs/guides/encryption-at-rest.md`.
 - **What a dump contains (5.0 format v4).** Tables, rows (from a single consistent snapshot), PRIMARY KEY / UNIQUE / CHECK / FOREIGN KEY constraints, sequences with positions, SERIAL and IDENTITY columns, every user index, plain views, materialized views (with rows or `refresh_mvs = true`), triggers, functions and procedures, schemas, databases, enum types, comments, roles (with password verifiers and connection/timeout/memory limits), memberships, grants, ownership, row-level security policies and table flags, tenants, and partition definitions. Optional flags include `ALTER SYSTEM` settings (`with_settings = true`), database branches (`branches = true`), and MVCC version history (`history = 'since=<scn>'`). Dumps from 4.42.0 (v1–v3) continue to restore cleanly.
 
 ## See also

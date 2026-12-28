@@ -14,7 +14,8 @@
 //!
 //! Every refusal names the file; `verify` exits 1 at the first failure (or
 //! lists all with `--keep-going`); `prune --dry-run` changes nothing; a real
-//! `prune` is refused while a running node archives into the directory.
+//! `prune` of a running node's archive is done by that node, and refused when
+//! only the directory is named.
 //!
 //! Red on the base of this change (f0ec2d58): there was no `archive`
 //! subcommand, no segment format and no archiver.
@@ -25,12 +26,19 @@
 #[path = "support/physical_pair.rs"]
 mod physical_pair;
 
-use heliosdb_nano::replication::archive_segment::{segment_dir, SegmentInfo, HEADER_LEN};
+use heliosdb_nano::config::KeySource;
+use heliosdb_nano::crypto::{
+    key_fingerprint, wrap_dek, DataKeyState, EnvelopeManifest, KeyManager, WrappedDataKeyRecord,
+};
+use heliosdb_nano::replication::archive_segment::{
+    repair_partial, segment_dir, OpenSegment, SegmentHeader, SegmentInfo, FLAG_SEALED, HEADER_LEN,
+};
 use heliosdb_nano::replication::archiver::{SegmentLimits, SegmentWriter};
 use heliosdb_nano::replication::physical::{poll_source, FlushMemo, PhysicalBatch, MAX_BATCH_BYTES};
 use physical_pair::*;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::sync::Arc;
 use std::time::Duration;
 use uuid::Uuid;
 
@@ -51,12 +59,22 @@ fn groups(root: &Path, name: &str, count: u32) -> (Uuid, Vec<PhysicalBatch>) {
 
 /// Archive `batches` under `root`, sealing a segment every `per` groups.
 fn archive(root: &Path, history: Uuid, batches: &[PhysicalBatch], per: usize) -> Vec<SegmentInfo> {
+    archive_with(root, history, batches, per, None)
+}
+
+fn archive_with(
+    root: &Path,
+    history: Uuid,
+    batches: &[PhysicalBatch],
+    per: usize,
+    key: Option<Arc<KeyManager>>,
+) -> Vec<SegmentInfo> {
     let limits = SegmentLimits {
         max_bytes: 1 << 20,
         max_secs: 3600,
         fsync_bytes: 4096,
     };
-    let mut writer = SegmentWriter::new(root, history, 1, Uuid::new_v4(), None, [0; 32], limits, None);
+    let mut writer = SegmentWriter::new(root, history, 1, Uuid::new_v4(), key, [0; 32], limits, None);
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -226,6 +244,136 @@ fn only_a_deep_verify_reads_the_body() {
     );
 }
 
+/// The key manager of a primary configured with `file` whose active data key is a later one.
+fn after_a_data_key_rotation(file: &Path) -> KeyManager {
+    let manager = KeyManager::from_source(&KeySource::File(file.to_path_buf())).unwrap();
+    let kek = *manager.key();
+    let record = |key_id: u16, state, key: [u8; 32]| WrappedDataKeyRecord {
+        key_id,
+        state,
+        wrapped_key: Some(wrap_dek(&kek, key_id, &key).unwrap()),
+        fingerprint: key_fingerprint(&key),
+        created_at_secs: 0,
+        retired_at_secs: None,
+        invocations: 0,
+    };
+    manager
+        .load_envelope_manifest(EnvelopeManifest {
+            format_version: 1,
+            active_key_id: 1,
+            kek_fingerprint: key_fingerprint(&kek),
+            kek_rotated_at_secs: None,
+            kek_salt: None,
+            keys: vec![
+                record(0, DataKeyState::Retiring, kek),
+                record(1, DataKeyState::Active, [9; 32]),
+            ],
+            reencrypt_cursor: None,
+            reencrypt_values_done: 0,
+            reencrypt_values_total: 0,
+        })
+        .unwrap();
+    manager
+}
+
+/// Segments archived after a data key rotation open with the configured key alone, as a node that
+/// recovers from them has nothing else; another key is refused by name. Segments of releases that
+/// sealed frames with the data key itself still open.
+#[test]
+fn segments_open_with_the_configured_key_alone_after_a_data_key_rotation() {
+    let root = tempfile::tempdir().unwrap();
+    let key = root.path().join("dataset.key");
+    std::fs::write(&key, [5_u8; 32]).unwrap();
+    let other = root.path().join("other.key");
+    std::fs::write(&other, [6_u8; 32]).unwrap();
+    let configured = KeyManager::from_source(&KeySource::File(key.clone())).unwrap();
+
+    let dir = root.path().join("archive");
+    let (history, batches) = groups(root.path(), "a", 6);
+    let manager = Arc::new(after_a_data_key_rotation(&key));
+    let sealed = archive_with(&dir, history, &batches, 3, Some(manager));
+    assert_eq!(sealed.len(), 2);
+    let digests = |batches: &[PhysicalBatch]| batches.iter().map(PhysicalBatch::digest).collect::<Vec<_>>();
+    let mut read = Vec::new();
+    for info in &sealed {
+        assert!(info.sealed_frames());
+        info.verify_deep(Some(&configured)).unwrap();
+        read.extend(info.frames(Some(&configured)).unwrap().map(Result::unwrap));
+    }
+    assert_eq!(digests(&read), digests(&batches));
+
+    let verify = |file: &Path| {
+        cli(&[
+            "verify",
+            "--deep",
+            "--archive-dir",
+            text(&dir).as_str(),
+            "--key-file",
+            text(file).as_str(),
+        ])
+    };
+    let good = verify(&key);
+    assert!(good.status.success(), "{}{}", stdout(&good), stderr(&good));
+    let refused = verify(&other);
+    assert_eq!(refused.status.code(), Some(1));
+    let (needs, has) = (key_fingerprint(&[5; 32]), key_fingerprint(&[6; 32]));
+    let report = stdout(&refused);
+    assert!(report.contains(&needs) && report.contains(&has), "{report}");
+
+    // The older format: the frames sealed with the data key, which was the configured one.
+    let header = SegmentHeader {
+        flags: FLAG_SEALED,
+        first_sequence: 1,
+        ..sealed[0].header.clone()
+    };
+    let mut open = OpenSegment::create(&root.path().join("older"), header).unwrap();
+    for batch in &batches {
+        open.append(batch, 1, Some(&configured)).unwrap();
+    }
+    open.seal().unwrap().verify_deep(Some(&configured)).unwrap();
+}
+
+/// A primary killed after a data key rotation: its open segment is repaired at the next start, and one
+/// that needs another key is kept, not taken for an empty one.
+#[test]
+fn an_open_segment_is_repaired_after_a_data_key_rotation_and_kept_with_another_key() {
+    let root = tempfile::tempdir().unwrap();
+    let key = root.path().join("dataset.key");
+    std::fs::write(&key, [5_u8; 32]).unwrap();
+    let (history, batches) = groups(root.path(), "a", 3);
+    let limits = SegmentLimits {
+        max_bytes: 1 << 20,
+        max_secs: 3600,
+        fsync_bytes: 1 << 20,
+    };
+    let manager = Arc::new(after_a_data_key_rotation(&key));
+    let dir = root.path().join("archive");
+    let mut writer = SegmentWriter::new(
+        &dir,
+        history,
+        1,
+        Uuid::new_v4(),
+        Some(Arc::clone(&manager)),
+        [0; 32],
+        limits,
+        None,
+    );
+    for batch in &batches {
+        writer.append(batch, 1).unwrap();
+    }
+    drop(writer);
+    let open = walk(&dir).pop().unwrap();
+    assert!(text(&open).ends_with(".partial"), "{}", open.display());
+
+    let stranger = KeyManager::generate_random();
+    let refused = repair_partial(&open, Some(&stranger));
+    assert!(refused.is_err(), "{refused:?}");
+    assert!(open.exists(), "a segment that needs another key is kept");
+    let repaired = repair_partial(&open, Some(&manager)).unwrap().unwrap();
+    assert_eq!(repaired.batch_count(), 3);
+    repaired.verify_deep(Some(&manager)).unwrap();
+}
+
 #[test]
 fn gaps_name_the_hole_and_the_corrupt_interval() {
     let archive = prepared();
@@ -289,10 +437,11 @@ fn walk(dir: &Path) -> Vec<PathBuf> {
     files
 }
 
-/// Spec P3.1 §5: a real prune is refused while a running node archives into
-/// the directory (its archiver holds the directory's lock).
+/// While a node runs, a prune of its data directory is done by its own
+/// archiver, through its admin socket. Spec P3.1 §5: an offline one, which
+/// names only the archive, is refused (the archiver holds its lock).
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
-async fn prune_is_refused_while_a_node_archives_into_the_directory() {
+async fn prune_goes_through_the_node_that_archives_into_the_directory() {
     let pair = pair();
     let data = pair.dir.path().join("primary");
     let primary = Daemon::spawn(pair.dir.path(), "primary", &data, &pair.token, &pair.primary_args, None);
@@ -303,6 +452,14 @@ async fn prune_is_refused_while_a_node_archives_into_the_directory() {
         primary.tail(12)
     );
     let output = cli(&["prune", "--data-dir", text(&data).as_str()]);
+    assert!(output.status.success(), "{}", stderr(&output));
+    let report = stdout(&output);
+    assert!(
+        report.contains("segment(s) pruned") && report.contains("primary.archive"),
+        "{report}"
+    );
+    let archive = pair.dir.path().join("primary.archive");
+    let output = cli(&["prune", "--archive-dir", text(&archive).as_str()]);
     assert!(!output.status.success(), "{}", stdout(&output));
     let refusal = stderr(&output);
     assert!(refusal.contains("archive prune refused"), "{refusal}");
@@ -424,7 +581,11 @@ async fn recover_is_refused_while_a_node_runs_on_the_directory() {
     ]);
     assert_eq!(output.status.code(), Some(1), "{}", stdout(&output));
     let refusal = stderr(&output);
-    assert!(refusal.contains("in use by a running node"), "{refusal}");
+    // "is served by" when its admin socket answers, else "is in use by" (its LOCK is held).
+    assert!(
+        refusal.contains("recover refused") && refusal.contains("by a running node"),
+        "{refusal}"
+    );
     assert!(standby.alive(), "the running standby is untouched");
     wait_http(pair.http_s, "/ready", 200, Duration::from_secs(30), &standby).await;
 }

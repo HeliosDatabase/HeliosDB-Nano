@@ -313,10 +313,13 @@ pub struct ViewDump {
 /// Secret material used to seal or open an `HBAK0001` encrypted backup stream.
 #[derive(Clone)]
 pub enum DumpEncryptionSecret {
-    /// Raw 256-bit Data Encryption Key from the database's envelope hierarchy.
+    /// A raw 256-bit key: wraps the key of a new backup, and opens a backup wrapped under it or, from a
+    /// release up to 5.5.0, sealed under it.
     Dek([u8; 32]),
     /// Operator passphrase (stretched with Argon2id per backup stream).
     Passphrase(String),
+    /// The keys of a database: what its own backups are sealed and opened with.
+    Keyring(crate::crypto::BackupKeyring),
 }
 
 impl std::fmt::Debug for DumpEncryptionSecret {
@@ -324,6 +327,7 @@ impl std::fmt::Debug for DumpEncryptionSecret {
         match self {
             Self::Dek(_) => f.write_str("DumpEncryptionSecret::Dek([REDACTED])"),
             Self::Passphrase(_) => f.write_str("DumpEncryptionSecret::Passphrase([REDACTED])"),
+            Self::Keyring(keys) => write!(f, "DumpEncryptionSecret::{keys:?}"),
         }
     }
 }
@@ -539,6 +543,11 @@ pub trait DatabaseInterface: Send + Sync {
     fn active_backup_dek(&self) -> Option<[u8; 32]> {
         None
     }
+
+    /// The keys this database's backups are sealed with (`None` when it is not encrypted).
+    fn backup_keys(&self) -> Option<crate::crypto::BackupKeyring> {
+        self.active_backup_dek().map(crate::crypto::BackupKeyring::from_key)
+    }
 }
 
 /// A read snapshot held open while a dump runs ([`DatabaseInterface::open_dump_snapshot`]).
@@ -709,6 +718,11 @@ pub trait DatabaseRestoreInterface {
     /// Active Data Encryption Key on the restore target, if encrypted at rest.
     fn active_restore_dek(&self) -> Option<[u8; 32]> {
         None
+    }
+
+    /// The keys a sealed dump is opened with when none is given.
+    fn restore_keys(&self) -> Option<crate::crypto::BackupKeyring> {
+        self.active_restore_dek().map(crate::crypto::BackupKeyring::from_key)
     }
 }
 
@@ -1275,13 +1289,24 @@ impl DumpManager {
     /// This is a simplified interface for CLI use. For more control,
     /// use `restore_from_dump` directly.
     pub fn restore<D: DatabaseRestoreInterface>(&self, opts: &RestoreOptions, db: &mut D) -> Result<RestoreReport> {
+        self.restore_with_secret(opts, db, None)
+    }
+
+    /// [`Self::restore`] of a dump opened with `secret` instead of the target's own keys.
+    pub fn restore_with_secret<D: DatabaseRestoreInterface>(
+        &self,
+        opts: &RestoreOptions,
+        db: &mut D,
+        secret: Option<&DumpEncryptionSecret>,
+    ) -> Result<RestoreReport> {
         let start_time = Instant::now();
 
-        let stats = self.restore_from_dump_stats(
+        let stats = self.restore_from_dump_stats_with_secret(
             &opts.input_path,
             db,
             RestoreValidation::from_validate_flag(opts.validate_constraints),
             &RestoreSelection::from_options(opts),
+            secret,
         )?;
 
         let duration_ms = start_time.elapsed().as_millis() as u64;
@@ -1366,7 +1391,6 @@ impl DumpManager {
         schema_only: bool,
         extra: &DumpExtraOptions,
     ) -> Result<DumpMetadata> {
-        let db_dek = db.active_backup_dek();
         let effective_secret: Option<DumpEncryptionSecret> = if let Some(explicit) = &extra.secret {
             if extra.encrypt == Some(false) {
                 return Err(Error::config(
@@ -1374,7 +1398,7 @@ impl DumpManager {
                 ));
             }
             Some(explicit.clone())
-        } else if let Some(dek) = db_dek {
+        } else if let Some(keys) = db.backup_keys() {
             match extra.encrypt {
                 Some(false) if !extra.allow_plaintext => {
                     return Err(Error::config(
@@ -1382,7 +1406,7 @@ impl DumpManager {
                     ));
                 }
                 Some(false) => None,
-                _ => Some(DumpEncryptionSecret::Dek(dek)),
+                _ => Some(DumpEncryptionSecret::Keyring(keys)),
             }
         } else if extra.encrypt == Some(true) {
             return Err(Error::config(
@@ -1393,19 +1417,11 @@ impl DumpManager {
         };
 
         // When sealing is enabled, stage the unsealed dump into a sibling temp file first,
-        // compute CRC32 + SHA-256 manifest, then stream-encrypt into `output_path`.
-        let temp_unsealed = effective_secret.as_ref().map(|_| {
-            let parent = output_path
-                .parent()
-                .filter(|p| !p.as_os_str().is_empty())
-                .unwrap_or_else(|| Path::new("."));
-            parent.join(format!(
-                ".heliodump-stage-{}-{}.tmp",
-                std::process::id(),
-                uuid::Uuid::new_v4()
-            ))
-        });
-        let write_target: &Path = temp_unsealed.as_deref().unwrap_or(output_path);
+        // compute CRC32 + SHA-256 manifest, then seal it into `output_path`.
+        let stage = effective_secret
+            .map(|secret| super::sealed::Stage::new(output_path, secret))
+            .transpose()?;
+        let write_target: &Path = stage.as_ref().map_or(output_path, |stage| stage.path());
 
         let narrows = only.is_some() || !exclude.is_empty();
         if narrows {
@@ -1716,37 +1732,9 @@ impl DumpManager {
         // Write metadata to header
         self.write_metadata_header(write_target, metadata_pos, &metadata)?;
 
-        // Seal into `output_path` if encryption is active, then remove the unsealed staging file.
-        if let (Some(secret), Some(stage_path)) = (&effective_secret, &temp_unsealed) {
-            let seal_res = (|| -> Result<()> {
-                let mut src = BufReader::new(
-                    File::open(stage_path).map_err(|e| Error::storage(format!("Failed to open staged dump: {e}")))?,
-                );
-                let mut dst = BufWriter::new(
-                    File::create(output_path)
-                        .map_err(|e| Error::storage(format!("Failed to create encrypted dump: {e}")))?,
-                );
-                match secret {
-                    DumpEncryptionSecret::Dek(dek) => {
-                        crate::crypto::envelope::encrypt_backup_stream_with_key(&mut src, &mut dst, dek)?;
-                    }
-                    DumpEncryptionSecret::Passphrase(pass) => {
-                        crate::crypto::envelope::encrypt_backup_stream_with_passphrase(
-                            &mut src,
-                            &mut dst,
-                            pass.as_bytes(),
-                        )?;
-                    }
-                }
-                dst.flush()
-                    .map_err(|e| Error::storage(format!("Failed to flush encrypted dump: {e}")))?;
-                Ok(())
-            })();
-            let _ = std::fs::remove_file(stage_path);
-            seal_res?;
-            metadata.compressed_size = std::fs::metadata(output_path)
-                .map(|m| m.len())
-                .unwrap_or(metadata.compressed_size);
+        if let Some(stage) = &stage {
+            let own_keys = if extra.secret.is_none() { db.backup_keys() } else { None };
+            metadata.compressed_size = stage.seal_into(output_path, own_keys)?;
         }
 
         // Update history and clear dirty state
@@ -1793,6 +1781,26 @@ impl DumpManager {
             return Err(Error::storage("No dirty tables to dump"));
         }
 
+        // The file of an encrypted database is written in the clear beside `output_path`, starting with
+        // what an append continues, and sealed as a whole.
+        let sealed_path = output_path;
+        let stage = match db.backup_keys() {
+            Some(keys) if append => Some(super::sealed::Stage::continuing(output_path, keys)?),
+            Some(keys) => Some(super::sealed::Stage::new(
+                output_path,
+                DumpEncryptionSecret::Keyring(keys),
+            )?),
+            None if append && output_path.exists() && super::verify::is_sealed_backup(output_path)? => {
+                return Err(Error::storage(format!(
+                    "{} is an encrypted backup and this database has no encryption key to append to it with; write \
+                     the incremental dump to a file of its own",
+                    output_path.display()
+                )));
+            }
+            None => None,
+        };
+        let output_path = stage.as_ref().map_or(output_path, |stage| stage.path());
+
         let start_time = Instant::now();
         let dump_id = self.get_next_dump_id();
         let mut metadata = DumpMetadata::new(dump_id, DumpType::Incremental);
@@ -1803,7 +1811,7 @@ impl DumpManager {
         // TABL sections carry no constraint blob, and one file must not mix the
         // two shapes or the reader — which decides by the header version — will
         // mis-parse everything after the first appended section.
-        let appending = append && output_path.exists();
+        let appending = append && sealed_path.exists();
         let section_version = if appending {
             Self::read_file_version(output_path).unwrap_or(DUMP_VERSION)
         } else {
@@ -1949,6 +1957,9 @@ impl DumpManager {
             .map_err(|e| Error::storage(format!("Failed to get file metadata: {}", e)))?
             .len();
         metadata.compressed_size = file_size;
+        if let Some(stage) = &stage {
+            metadata.compressed_size = stage.seal_into(sealed_path, db.backup_keys())?;
+        }
 
         self.dump_history.write().push(metadata.clone());
         self.dirty_tracker.clear_dirty();
@@ -2108,8 +2119,8 @@ impl DumpManager {
         if !outer_path.exists() {
             return Err(Error::storage("Dump file does not exist"));
         }
-        let fallback_dek = db.active_restore_dek().map(DumpEncryptionSecret::Dek);
-        let secret_ref = explicit_secret.or(fallback_dek.as_ref());
+        let own_keys = db.restore_keys().map(DumpEncryptionSecret::Keyring);
+        let secret_ref = explicit_secret.or(own_keys.as_ref());
         let temp_decrypted = if super::verify::is_sealed_backup(outer_path)? {
             let Some(sec) = secret_ref else {
                 return Err(Error::storage(

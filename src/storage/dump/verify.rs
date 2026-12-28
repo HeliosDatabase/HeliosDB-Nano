@@ -14,6 +14,7 @@
 use super::format::{DumpManifest, DumpSectionDigest};
 use super::manager::{DumpEncryptionSecret, DumpMetadata, DumpType};
 use super::DUMP_MAGIC_NUMBER;
+use crate::crypto::BackupKeyring;
 use crate::{Error, Result};
 use sha2::{Digest, Sha256};
 use std::fs::File;
@@ -52,7 +53,7 @@ pub fn verify_dump_file_with_secret(path: &Path, secret: Option<&DumpEncryptionS
     if is_sealed_backup(path)? {
         let Some(secret) = secret else {
             return Err(refused(
-                "backup file is encrypted (HBAK0001); supply the database encryption key or passphrase",
+                "backup file is encrypted (HBAK0001); supply the database encryption key (`--config`) or passphrase",
             ));
         };
         let temp_guard = decrypt_to_temp(path, secret)?;
@@ -63,6 +64,8 @@ pub fn verify_dump_file_with_secret(path: &Path, secret: Option<&DumpEncryptionS
 
 pub(crate) struct TempDecryptedFile {
     pub path: std::path::PathBuf,
+    /// The locked handle of a file with content in the clear ([`super::sealed::private_beside`]).
+    pub _lock: Option<File>,
 }
 
 impl Drop for TempDecryptedFile {
@@ -83,36 +86,24 @@ pub(crate) fn is_sealed_backup(path: &Path) -> Result<bool> {
 }
 
 pub(crate) fn decrypt_to_temp(path: &Path, secret: &DumpEncryptionSecret) -> Result<TempDecryptedFile> {
-    let parent = path
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
-    let temp_name = format!(".heliodump-dec-{}-{}.tmp", std::process::id(), uuid::Uuid::new_v4());
-    let temp_path = parent.join(temp_name);
-    let mut reader = BufReader::new(
-        File::open(path).map_err(|e| refused(format!("cannot open encrypted backup {}: {}", path.display(), e)))?,
-    );
-    let mut writer = std::io::BufWriter::new(
-        File::create(&temp_path)
-            .map_err(|e| refused(format!("cannot create temporary buffer {}: {}", temp_path.display(), e)))?,
-    );
-    let guard = TempDecryptedFile { path: temp_path };
-    match secret {
-        DumpEncryptionSecret::Dek(dek) => {
-            crate::crypto::envelope::decrypt_backup_stream_with_key(&mut reader, &mut writer, dek)
-                .map_err(|e| refused(format!("authenticated backup decryption failed: {e}")))?;
-        }
+    let sealed =
+        std::fs::read(path).map_err(|e| refused(format!("cannot read encrypted backup {}: {}", path.display(), e)))?;
+    let clear = match secret {
+        DumpEncryptionSecret::Dek(key) => BackupKeyring::from_key(*key).open(&sealed),
+        DumpEncryptionSecret::Keyring(keys) => keys.open(&sealed),
         DumpEncryptionSecret::Passphrase(pass) => {
-            crate::crypto::envelope::decrypt_backup_stream_with_passphrase(&mut reader, &mut writer, pass.as_bytes())
-                .map_err(|e| refused(format!("passphrase backup decryption failed: {e}")))?;
+            crate::crypto::envelope::open_backup_stream(&sealed, |_| None, Some(pass))
         }
     }
-    use std::io::Write as _;
-    writer
-        .flush()
-        .map_err(|e| refused(format!("flush error during backup verification: {e}")))?;
-    drop(writer);
-    Ok(guard)
+    .map_err(refused)?;
+    super::sealed::private_beside(path, "dec")
+        .and_then(|guard| std::fs::write(&guard.path, clear).map(|()| guard))
+        .map_err(|e| {
+            refused(format!(
+                "cannot create a temporary buffer beside {}: {e}",
+                path.display()
+            ))
+        })
 }
 
 fn verify_unsealed_dump_file(path: &Path) -> Result<DumpLayout> {

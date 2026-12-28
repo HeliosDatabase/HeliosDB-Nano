@@ -451,6 +451,55 @@ async fn recover_needs_the_dataset_key_of_an_encrypted_dataset() {
     );
 }
 
+/// Segments written after two data key rotations: a standby that stopped before them recovers with its
+/// configured key alone, the group that carries the new data key included.
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn recover_needs_no_more_than_the_configured_key_after_data_key_rotations() {
+    let key_dir = tempfile::tempdir().unwrap();
+    let key = key_dir.path().join("dataset.key");
+    std::fs::write(&key, [0x5a_u8; 32]).unwrap();
+    let encryption = format!(
+        "[encryption]\nenabled = true\nkey_source = {{ File = \"{}\" }}\n",
+        key.display()
+    );
+    let fixture = recoverable(Some(encryption.as_str()), 20).await;
+    let admin = connect_admin(&fixture.pair.dir.path().join("primary")).await;
+    for rows in [21..=30, 31..=40] {
+        admin.batch_execute("ALTER SYSTEM ROTATE DATA KEY").await.unwrap();
+        assert_eq!(insert(&fixture.writer, rows, "rotated").await, 0);
+    }
+    let through = primary_sequence(&fixture.writer).await;
+    let dir = fixture.pair.dir.path().to_path_buf();
+    wait_sealed_through(&dir.join("primary.archive"), through, &fixture.primary).await;
+    let output = recover(&[
+        "--data-dir",
+        &text(&fixture.standby),
+        "--from-archive",
+        &text(&dir.join("primary.archive")),
+        "--through",
+        &through.to_string(),
+        "--config",
+        &text(&dir.join("standby.toml")),
+    ]);
+    assert!(output.status.success(), "{}{}", stdout(&output), stderr(&output));
+    assert_eq!(standby_cursor(&fixture.standby), through);
+
+    let resumed = Daemon::spawn(
+        &dir,
+        "standby-resumed",
+        &fixture.standby,
+        &fixture.pair.token,
+        &fixture.pair.standby_args,
+        Some(encryption.as_str()),
+    );
+    let want: Vec<i32> = (1..=40).collect();
+    assert_eq!(
+        settle(fixture.pair.pg_s, &want, Duration::from_secs(90)).await,
+        Ok(want)
+    );
+    drop(resumed);
+}
+
 /// Sprinter ffe805264aac: a directory an archive-only standby cannot follow is
 /// refused before its HTTP endpoint opens, so its first `/ready` says why.
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -323,6 +323,12 @@ heliosdb-nano start … --dump-schedule "0 */6 * * *"            # periodic dump
 Library: `db.dump_full(path)` / `db.restore_from_dump(path)` /
 `db.restore_tables(path, [t…])`.
 
+A backup of an encrypted database needs the key-encryption key that was
+configured when it was made (`restore --config FILE`), and nothing else. Keep a
+retired key as long as backups made under it. For a backup made by a release up
+to 5.5.0 after a key rotation, keep the source directory and add
+`--source-data-dir DIR`.
+
 Binary dump format v2 (v4.35+) carries each table's FOREIGN KEY, CHECK and
 table-level UNIQUE constraints alongside its schema, indexes and rows. Restore
 creates and populates every table first, then registers the whole constraint
