@@ -6,8 +6,9 @@ use heliosdb_nano::protocol::postgres::handler::sqlstate_for_error;
 use heliosdb_nano::protocol::postgres::server::{PgServer, PgServerConfig};
 use heliosdb_nano::session::IsolationLevel;
 use heliosdb_nano::{Config, EmbeddedDatabase, Error, Value};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use tokio::time::timeout;
 use tokio_postgres::NoTls;
 
@@ -42,21 +43,28 @@ fn setup_db() -> Arc<EmbeddedDatabase> {
     db
 }
 
-fn run_with_concurrent_delete<T>(db: &Arc<EmbeddedDatabase>, op: impl FnOnce() -> heliosdb_nano::Result<T>) -> Error {
-    let holder = db
-        .create_session("delete_holder", IsolationLevel::ReadCommitted)
-        .unwrap();
+fn spawn_delete_committer(
+    db: &Arc<EmbeddedDatabase>,
+    name: &str,
+) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+    let holder = db.create_session(name, IsolationLevel::ReadCommitted).unwrap();
     db.execute_for_session(holder, "BEGIN").unwrap();
     db.execute_for_session(holder, "DELETE FROM ev WHERE id = 1").unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_flag = Arc::clone(&stop);
     let db_commit = Arc::clone(db);
-    let committer = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(60));
+    let handle = std::thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !stop_flag.load(Ordering::Relaxed)
+            && db_commit.storage.row_locks().waiting() == 0
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(1));
+        }
         db_commit.execute_for_session(holder, "COMMIT").unwrap();
         let _ = db_commit.destroy_session(holder);
     });
-    let res = op();
-    let _ = committer.join();
-    res.err().expect("expected 40001 serialization failure after COMMIT")
+    (stop, handle)
 }
 
 #[test]
@@ -66,7 +74,8 @@ fn committed_procedure_does_not_retry_across_embedded_surfaces() {
         let sid = db
             .create_session("call_retry_test", IsolationLevel::ReadCommitted)
             .unwrap();
-        let err = run_with_concurrent_delete(&db, || match mode {
+        let (stop, committer) = spawn_delete_committer(&db, "delete_holder");
+        let res = match mode {
             "execute" => db.execute("CALL steps()"),
             "execute_params" => db.execute_params("CALL steps()", &[]),
             "session_text" => db.execute_for_session(sid, "CALL steps()"),
@@ -79,7 +88,10 @@ fn committed_procedure_does_not_retry_across_embedded_surfaces() {
                  END $$",
             ),
             _ => unreachable!(),
-        });
+        };
+        stop.store(true, Ordering::Relaxed);
+        let _ = committer.join();
+        let err = res.err().expect("expected 40001 serialization failure after COMMIT");
         assert_eq!(sqlstate_for_error(&err), "40001", "{mode}: {err}");
         match &err {
             Error::Raised { sqlstate, hint, .. } => {
@@ -124,32 +136,23 @@ async fn committed_procedure_does_not_retry_over_pg_wire() {
             let _ = connection.await;
         });
 
-        let holder = db
-            .create_session("wire_delete_holder", IsolationLevel::ReadCommitted)
-            .unwrap();
-        db.execute_for_session(holder, "BEGIN").unwrap();
-        db.execute_for_session(holder, "DELETE FROM ev WHERE id = 1").unwrap();
-        let db_commit = Arc::clone(&db);
-        let committer = std::thread::spawn(move || {
-            std::thread::sleep(Duration::from_millis(60));
-            db_commit.execute_for_session(holder, "COMMIT").unwrap();
-            let _ = db_commit.destroy_session(holder);
-        });
-
-        let wire_err = if extended {
+        let (stop, committer) = spawn_delete_committer(&db, "wire_delete_holder");
+        let wire_res = if extended {
             timeout(Duration::from_secs(5), client.execute("CALL steps()", &[]))
                 .await
                 .unwrap()
-                .unwrap_err()
+                .map(|_| ())
         } else {
             timeout(Duration::from_secs(5), client.simple_query("CALL steps()"))
                 .await
                 .unwrap()
-                .unwrap_err()
+                .map(|_| ())
         };
+        stop.store(true, Ordering::Relaxed);
         let _ = committer.join();
         server_handle.abort();
 
+        let wire_err = wire_res.unwrap_err();
         let db_err = wire_err.as_db_error().expect("expected PG DB error");
         assert_eq!(db_err.code().code(), "40001", "extended={extended}: {db_err}");
         assert!(
