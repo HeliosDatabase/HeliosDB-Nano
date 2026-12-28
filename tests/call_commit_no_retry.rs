@@ -23,7 +23,6 @@ fn int_val(value: &Value) -> i64 {
 fn setup_db() -> Arc<EmbeddedDatabase> {
     let mut cfg = Config::default();
     cfg.storage.memory_only = true;
-    cfg.locks.timeout_ms = 50;
     cfg.locks.statement_retry_max = 3;
     cfg.locks.statement_retry_backoff_ms = 5;
     cfg.locks.statement_retry_backoff_max_ms = 20;
@@ -36,24 +35,28 @@ fn setup_db() -> Arc<EmbeddedDatabase> {
          BEGIN \
            INSERT INTO log VALUES ('one'); \
            COMMIT; \
-           UPDATE ev SET v = 2 WHERE id = 1; \
+           INSERT INTO ev VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET v = 2; \
          END $$",
     )
     .unwrap();
     db
 }
 
-fn run_with_held_row_lock<T>(db: &Arc<EmbeddedDatabase>, op: impl FnOnce() -> heliosdb_nano::Result<T>) -> Error {
+fn run_with_concurrent_delete<T>(db: &Arc<EmbeddedDatabase>, op: impl FnOnce() -> heliosdb_nano::Result<T>) -> Error {
     let holder = db
-        .create_session("lock_holder", IsolationLevel::ReadCommitted)
+        .create_session("delete_holder", IsolationLevel::ReadCommitted)
         .unwrap();
     db.execute_for_session(holder, "BEGIN").unwrap();
-    db.execute_for_session(holder, "UPDATE ev SET v = 99 WHERE id = 1")
-        .unwrap();
+    db.execute_for_session(holder, "DELETE FROM ev WHERE id = 1").unwrap();
+    let db_commit = Arc::clone(db);
+    let committer = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(60));
+        db_commit.execute_for_session(holder, "COMMIT").unwrap();
+        let _ = db_commit.destroy_session(holder);
+    });
     let res = op();
-    let _ = db.execute_for_session(holder, "ROLLBACK");
-    let _ = db.destroy_session(holder);
-    res.err().expect("expected 40001 write conflict after COMMIT")
+    let _ = committer.join();
+    res.err().expect("expected 40001 serialization failure after COMMIT")
 }
 
 #[test]
@@ -63,7 +66,7 @@ fn committed_procedure_does_not_retry_across_embedded_surfaces() {
         let sid = db
             .create_session("call_retry_test", IsolationLevel::ReadCommitted)
             .unwrap();
-        let err = run_with_held_row_lock(&db, || match mode {
+        let err = run_with_concurrent_delete(&db, || match mode {
             "execute" => db.execute("CALL steps()"),
             "execute_params" => db.execute_params("CALL steps()", &[]),
             "session_text" => db.execute_for_session(sid, "CALL steps()"),
@@ -72,7 +75,7 @@ fn committed_procedure_does_not_retry_across_embedded_surfaces() {
                 "DO $$ BEGIN \
                    INSERT INTO log VALUES ('one'); \
                    COMMIT; \
-                   UPDATE ev SET v = 2 WHERE id = 1; \
+                   INSERT INTO ev VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET v = 2; \
                  END $$",
             ),
             _ => unreachable!(),
@@ -122,11 +125,16 @@ async fn committed_procedure_does_not_retry_over_pg_wire() {
         });
 
         let holder = db
-            .create_session("wire_lock_holder", IsolationLevel::ReadCommitted)
+            .create_session("wire_delete_holder", IsolationLevel::ReadCommitted)
             .unwrap();
         db.execute_for_session(holder, "BEGIN").unwrap();
-        db.execute_for_session(holder, "UPDATE ev SET v = 99 WHERE id = 1")
-            .unwrap();
+        db.execute_for_session(holder, "DELETE FROM ev WHERE id = 1").unwrap();
+        let db_commit = Arc::clone(&db);
+        let committer = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(60));
+            db_commit.execute_for_session(holder, "COMMIT").unwrap();
+            let _ = db_commit.destroy_session(holder);
+        });
 
         let wire_err = if extended {
             timeout(Duration::from_secs(5), client.execute("CALL steps()", &[]))
@@ -139,8 +147,7 @@ async fn committed_procedure_does_not_retry_over_pg_wire() {
                 .unwrap()
                 .unwrap_err()
         };
-        let _ = db.execute_for_session(holder, "ROLLBACK");
-        let _ = db.destroy_session(holder);
+        let _ = committer.join();
         server_handle.abort();
 
         let db_err = wire_err.as_db_error().expect("expected PG DB error");
