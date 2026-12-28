@@ -7670,7 +7670,6 @@ impl<'a> Executor<'a> {
                             && !matches!(as_of, Some(AsOfClause::VersionsBetween { .. }))
                             && !storage.is_branch_active()
                             && !Self::is_registry_backed_system_view(table_name)
-                            && !self.txn_forces_slow_reads_for_table(table_name)
                         {
                             // Storage-level OFFSET pushdown: skip the first
                             // `offset` rows without deserialising them, then
@@ -7683,6 +7682,7 @@ impl<'a> Executor<'a> {
                             };
                             let storage_table_name = self.fast_path_storage_table_name(table_name)?;
                             let rows_of_now = matches!(as_of, None | Some(AsOfClause::Now))
+                                && !self.txn_forces_slow_reads_for_table(table_name)
                                 && !self.txn_forces_slow_reads_for_table(&storage_table_name);
                             let (tuples, scan_schema) = if rows_of_now {
                                 let tuples = storage.scan_table_with_offset_limit(&storage_table_name, skip, most)?;
