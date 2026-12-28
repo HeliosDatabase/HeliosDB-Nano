@@ -1436,13 +1436,21 @@ impl TenantManager {
     }
 
     /// Who the statement running on this thread is, for row-level security:
-    /// the session's login role, whether that role is exempt, and the tenant
-    /// in force.
+    /// the user of the request's token, else the session's login role; whether
+    /// that role is exempt; and the tenant in force.
     pub fn rls_identity(&self) -> crate::rls::RlsIdentity {
-        let role = self.rls.effective_role();
-        let exempt = match role.as_deref() {
-            None => true,
-            Some(role) => self.rls.role_is_exempt(role),
+        let (role, exempt) = match crate::privileges::request::row_user() {
+            // A request with a user's token: that user's role, whatever account
+            // the request came in with, and never exempt.
+            Some(user) => (self.rls.token_role(&user).subject(), false),
+            None => {
+                let role = self.rls.effective_role();
+                let exempt = match role.as_deref() {
+                    None => true,
+                    Some(role) => self.rls.role_is_exempt(role),
+                };
+                (role, exempt)
+            }
         };
         let tenant = self.effective_context();
         let tenant_rls = tenant
@@ -1476,10 +1484,26 @@ impl TenantManager {
         if self.rls.has_owner_rights_views() {
             return true;
         }
+        if crate::privileges::request::row_user().is_some() {
+            return true;
+        }
         match self.rls.effective_role() {
             None => false,
             Some(role) => !self.rls.role_is_exempt(&role),
         }
+    }
+
+    /// What `current_user` is in a policy when the statement runs for the user
+    /// of a token: the role the token names, NULL when it may not name it.
+    /// `None` without such a user: `current_user` is what it is elsewhere.
+    pub(crate) fn policy_current_user(&self) -> Option<crate::Value> {
+        let user = crate::privileges::request::row_user()?;
+        Some(match self.rls.token_role(&user) {
+            crate::rls::store::TokenRole::Exists(name) | crate::rls::store::TokenRole::Unknown(name) => {
+                crate::Value::String(name.to_string())
+            }
+            crate::rls::store::TokenRole::Refused => crate::Value::Null,
+        })
     }
 
     /// Check resource quota for tenant

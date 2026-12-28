@@ -20,7 +20,7 @@ use tower_http::{compression::CompressionLayer, cors::CorsLayer, trace::TraceLay
 use tracing::info;
 
 use super::auth_bridge::AuthBridge;
-use super::caller::verify_caller;
+use super::caller::{name_caller, verify_caller};
 use super::change_notifier::ChangeNotifier;
 use super::middleware::{rate_limit_middleware, AuthMiddleware, RateLimitMiddleware};
 use super::oauth::OAuthRegistry;
@@ -471,7 +471,9 @@ impl ApiServer {
                 "/realtime/v1/websocket",
                 axum::routing::get(super::handlers::ws_handler::ws_upgrade),
             );
-        // A role that the token decides holds for all of the request.
+        // The token decides about the rows on every route; with
+        // `enforce_token_roles` its role holds for all of the request, and a
+        // role that cannot be enforced is refused here.
         let enforced = self
             .state
             .auth_bridge
@@ -480,7 +482,7 @@ impl ApiServer {
         let protocol_routes = if enforced {
             protocol_routes.layer(verify)
         } else {
-            protocol_routes
+            protocol_routes.layer(axum::middleware::from_fn_with_state(self.state.clone(), name_caller))
         };
         let router = Router::new()
             .merge(v1_routes)

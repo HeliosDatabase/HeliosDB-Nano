@@ -134,6 +134,11 @@ pub struct AuthBridge {
     enforce_token_roles: bool,
 }
 
+/// The claims of a token as the text policies read.
+fn json_text(claims: serde_json::Map<String, serde_json::Value>) -> Arc<str> {
+    Arc::from(serde_json::Value::Object(claims).to_string())
+}
+
 impl AuthBridge {
     /// Create a new `AuthBridge` with default token lifetimes.
     ///
@@ -575,12 +580,18 @@ impl AuthBridge {
             return Ok(Caller::ServiceRole);
         }
         if is_key(&self.anon_key) {
-            return Ok(Caller::from_claims(None, Some("anon".to_string())));
+            let claims = Arc::from(r#"{"role":"anon"}"#);
+            return Ok(Caller::from_claims(None, Some("anon".to_string()), claims));
         }
 
         let mut validation = Validation::default();
         validation.validate_aud = false;
-        let claims: TokenClaims = self.decode_claims(token, &validation)?;
+        let mut all: serde_json::Map<String, serde_json::Value> = self.decode_claims(token, &validation)?;
+        let claims: TokenClaims =
+            serde_json::from_value(serde_json::Value::Object(all.clone())).map_err(|_| AuthError {
+                error: "token_error".into(),
+                error_description: Some("Token validation failed".into()),
+            })?;
         let given = |claim: Option<String>| claim.filter(|text| !text.trim().is_empty());
         let id = given(claims.sub);
         let issued_here = claims.aud.as_ref().and_then(serde_json::Value::as_str) == Some(ACCESS_TOKEN_AUDIENCE)
@@ -588,10 +599,12 @@ impl AuthBridge {
             && claims.jti.is_some();
         if let (true, Some(id)) = (issued_here, &id) {
             let user = self.fetch_user_by_id(id)?;
-            return Ok(Caller::from_claims(Some(user.id), Some(user.role)));
+            // The role the user has now, not the one they had at sign-in.
+            all.insert("role".to_string(), serde_json::Value::String(user.role.clone()));
+            return Ok(Caller::from_claims(Some(user.id), Some(user.role), json_text(all)));
         }
         let role = given(claims.role).or_else(|| id.clone());
-        Ok(Caller::from_claims(id, role))
+        Ok(Caller::from_claims(id, role, json_text(all)))
     }
 
     fn verify_token(&self, token: &str) -> Result<Claims, AuthError> {
@@ -629,6 +642,7 @@ impl AuthBridge {
         // The server's own lookup: not under the grants of the account the
         // request came in with.
         let _server = crate::privileges::request::pin_account("postgres");
+        let _rows = crate::privileges::request::with_own_rights();
         let rows = self
             .db
             .with_request_branch_scope("main", || {

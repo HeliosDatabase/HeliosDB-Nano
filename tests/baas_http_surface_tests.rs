@@ -2675,10 +2675,17 @@ async fn chat_completions_and_dual_auth_scope_documents_and_memory_to_the_user()
         let _ = axum::serve(listener, ai_app).await;
     });
 
-    let toml = format!(
-        r#"
+    for enforce in [false, true] {
+        let toml = format!(
+            r#"
 [storage]
 memory_only = true
+
+[api]
+jwt_secret = "{SIGNING_KEY}"
+anon_key = "configured-anon-key"
+service_role_key = "configured-service-key"
+enforce_token_roles = {enforce}
 
 [ai]
 default_embedding = "mock"
@@ -2689,118 +2696,120 @@ kind = "openai-compatible"
 base_url = "http://{ai_addr}"
 model = "mock-chat"
 "#
-    );
-    let (cfg, _) = Config::load_report(&toml).unwrap();
-    let db = Arc::new(EmbeddedDatabase::with_config(cfg).unwrap());
-    let router = attach_http_auth(router_with_key(&db), Arc::new(HttpAuthPolicy::disabled()));
+        );
+        let (cfg, _) = Config::load_report(&toml).unwrap();
+        let db = Arc::new(EmbeddedDatabase::with_config(cfg).unwrap());
+        db.execute("CREATE ROLE authenticated").expect("create role authenticated");
+        let router = attach_http_auth(router_with_db(Arc::clone(&db)), Arc::new(HttpAuthPolicy::disabled()));
 
-    let (_, ann) = sign_up(&router, "ann").await;
-    let (_, ben) = sign_up(&router, "ben").await;
-    let (ann, ben) = (format!("Bearer {ann}"), format!("Bearer {ben}"));
-    let pg_basic = basic("postgres");
-    let as_ann = [("authorization", ann.as_str())];
-    let as_ben = [("authorization", ben.as_str())];
-    let dual_ann = [
-        ("x-heliosdb-authorization", pg_basic.as_str()),
-        ("authorization", ann.as_str()),
-    ];
+        let (_, ann) = sign_up(&router, "ann").await;
+        let (_, ben) = sign_up(&router, "ben").await;
+        let (ann, ben) = (format!("Bearer {ann}"), format!("Bearer {ben}"));
+        let pg_basic = basic("postgres");
+        let as_ann = [("authorization", ann.as_str())];
+        let as_ben = [("authorization", ben.as_str())];
+        let dual_ann = [
+            ("x-heliosdb-authorization", pg_basic.as_str()),
+            ("authorization", ann.as_str()),
+        ];
 
-    for (headers, id, content) in [
-        (&as_ann[..], "doc-ann", "cobalt beacon secret ann"),
-        (&as_ben[..], "doc-ben", "cobalt beacon secret ben"),
-        (&[][..], "doc-old", "cobalt beacon secret legacy"),
-    ] {
-        let doc = serde_json::json!({"id": id, "content": content, "embed": false});
-        let (status, answer) = send(&router, headers, "POST", "/v1/documents/", Some(doc)).await;
-        assert_eq!(status, StatusCode::CREATED, "{answer}");
-    }
-    db.execute("UPDATE hdb_app.documents SET owner = 'authenticated' WHERE id = 'doc-old'")
-        .unwrap();
-    db.execute("UPDATE hdb_app.document_chunks SET owner = 'authenticated' WHERE doc_id = 'doc-old'")
-        .unwrap();
+        for (headers, id, content) in [
+            (&as_ann[..], "doc-ann", "cobalt beacon secret ann"),
+            (&as_ben[..], "doc-ben", "cobalt beacon secret ben"),
+            (&[][..], "doc-old", "cobalt beacon secret legacy"),
+        ] {
+            let doc = serde_json::json!({"id": id, "content": content, "embed": false});
+            let (status, answer) = send(&router, headers, "POST", "/v1/documents/", Some(doc)).await;
+            assert_eq!(status, StatusCode::CREATED, "enforce={enforce}: {answer}");
+        }
+        db.execute("UPDATE hdb_app.documents SET owner = 'authenticated' WHERE id = 'doc-old'")
+            .unwrap();
+        db.execute("UPDATE hdb_app.document_chunks SET owner = 'authenticated' WHERE doc_id = 'doc-old'")
+            .unwrap();
 
-    for (headers, sid, msg) in [
-        (&as_ann[..], "sess-ann", "ann history alpha"),
-        (&as_ben[..], "sess-ben", "ben history beta"),
-        (&[][..], "sess-old", "legacy history gamma"),
-    ] {
-        let (status, answer) = send(
-            &router,
-            headers,
-            "POST",
-            "/v1/agents/memory",
-            Some(serde_json::json!({"session_id": sid})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{answer}");
-        let uri = format!("/v1/agents/memory/{sid}/add");
-        let (status, answer) = send(
-            &router,
-            headers,
-            "POST",
-            &uri,
-            Some(serde_json::json!({"role": "user", "content": msg})),
-        )
-        .await;
-        assert_eq!(status, StatusCode::CREATED, "{answer}");
-    }
-    db.execute("UPDATE hdb_app.agent_sessions SET owner = 'authenticated' WHERE session_id = 'sess-old'")
-        .unwrap();
-    db.execute("UPDATE hdb_app.agent_messages SET owner = 'authenticated' WHERE session_id = 'sess-old'")
-        .unwrap();
+        for (headers, sid, msg) in [
+            (&as_ann[..], "sess-ann", "ann history alpha"),
+            (&as_ben[..], "sess-ben", "ben history beta"),
+            (&[][..], "sess-old", "legacy history gamma"),
+        ] {
+            let (status, answer) = send(
+                &router,
+                headers,
+                "POST",
+                "/v1/agents/memory",
+                Some(serde_json::json!({"session_id": sid})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "enforce={enforce}: {answer}");
+            let uri = format!("/v1/agents/memory/{sid}/add");
+            let (status, answer) = send(
+                &router,
+                headers,
+                "POST",
+                &uri,
+                Some(serde_json::json!({"role": "user", "content": msg})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "enforce={enforce}: {answer}");
+        }
+        db.execute("UPDATE hdb_app.agent_sessions SET owner = 'authenticated' WHERE session_id = 'sess-old'")
+            .unwrap();
+        db.execute("UPDATE hdb_app.agent_messages SET owner = 'authenticated' WHERE session_id = 'sess-old'")
+            .unwrap();
 
-    // Dual auth: Basic postgres + Bearer ann must still see ONLY ann's rows.
-    let (status, docs) = send(&router, &dual_ann, "GET", "/v1/documents/", None).await;
-    assert_eq!(status, StatusCode::OK, "{docs}");
-    let doc_ids: Vec<&str> = docs["documents"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|d| d["id"].as_str())
-        .collect();
-    assert_eq!(doc_ids, vec!["doc-ann"]);
+        // Dual auth: Basic postgres + Bearer ann must still see ONLY ann's rows.
+        let (status, docs) = send(&router, &dual_ann, "GET", "/v1/documents/", None).await;
+        assert_eq!(status, StatusCode::OK, "enforce={enforce}: {docs}");
+        let doc_ids: Vec<&str> = docs["documents"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|d| d["id"].as_str())
+            .collect();
+        assert_eq!(doc_ids, vec!["doc-ann"]);
 
-    let (status, mem) = send(&router, &dual_ann, "GET", "/v1/agents/memory", None).await;
-    assert_eq!(status, StatusCode::OK, "{mem}");
-    let sids: Vec<&str> = mem["sessions"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter_map(|s| s["session_id"].as_str())
-        .collect();
-    assert_eq!(sids, vec!["sess-ann"]);
+        let (status, mem) = send(&router, &dual_ann, "GET", "/v1/agents/memory", None).await;
+        assert_eq!(status, StatusCode::OK, "enforce={enforce}: {mem}");
+        let sids: Vec<&str> = mem["sessions"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|s| s["session_id"].as_str())
+            .collect();
+        assert_eq!(sids, vec!["sess-ann"]);
 
-    // Chat completions with RAG + session_id under dual auth sees only ann's documents & session.
-    let chat_req = serde_json::json!({
-        "messages": [{"role": "user", "content": "cobalt beacon"}],
-        "rag": {"vector_stores": [], "top_k": 5},
-        "session_id": "sess-ann"
-    });
-    let (status, chat_ans) = send(&router, &dual_ann, "POST", "/v1/chat/completions", Some(chat_req)).await;
-    assert_eq!(status, StatusCode::OK, "{chat_ans}");
-    let reply = chat_ans["choices"][0]["message"]["content"].as_str().unwrap();
-    assert!(reply.contains("cobalt beacon secret ann"), "{reply}");
-    assert!(reply.contains("ann history alpha"), "{reply}");
-    assert!(!reply.contains("secret ben"), "{reply}");
-    assert!(!reply.contains("secret legacy"), "{reply}");
-    assert!(!reply.contains("ben history beta"), "{reply}");
-    assert!(!reply.contains("legacy history gamma"), "{reply}");
-
-    let (status, msgs) = send(&router, &as_ann, "GET", "/v1/agents/memory/sess-ann/messages", None).await;
-    assert_eq!(status, StatusCode::OK, "{msgs}");
-    assert_eq!(msgs["total"], 3, "{msgs}");
-
-    // Cross-user or legacy session_id on /v1/chat/completions is refused 404.
-    for sid in ["sess-ann", "sess-old"] {
-        let req = serde_json::json!({
-            "messages": [{"role": "user", "content": "hijack"}],
-            "session_id": sid
+        // Chat completions with RAG + session_id under dual auth sees only ann's documents & session.
+        let chat_req = serde_json::json!({
+            "messages": [{"role": "user", "content": "cobalt beacon"}],
+            "rag": {"vector_stores": [], "top_k": 5},
+            "session_id": "sess-ann"
         });
-        let (status, answer) = send(&router, &as_ben, "POST", "/v1/chat/completions", Some(req)).await;
-        assert_eq!(status, StatusCode::NOT_FOUND, "{sid}: {answer}");
+        let (status, chat_ans) = send(&router, &dual_ann, "POST", "/v1/chat/completions", Some(chat_req)).await;
+        assert_eq!(status, StatusCode::OK, "enforce={enforce}: {chat_ans}");
+        let reply = chat_ans["choices"][0]["message"]["content"].as_str().unwrap();
+        assert!(reply.contains("cobalt beacon secret ann"), "{reply}");
+        assert!(reply.contains("ann history alpha"), "{reply}");
+        assert!(!reply.contains("secret ben"), "{reply}");
+        assert!(!reply.contains("secret legacy"), "{reply}");
+        assert!(!reply.contains("ben history beta"), "{reply}");
+        assert!(!reply.contains("legacy history gamma"), "{reply}");
+
+        let (status, msgs) = send(&router, &as_ann, "GET", "/v1/agents/memory/sess-ann/messages", None).await;
+        assert_eq!(status, StatusCode::OK, "enforce={enforce}: {msgs}");
+        assert_eq!(msgs["total"], 3, "{msgs}");
+
+        // Cross-user or legacy session_id on /v1/chat/completions is refused 404.
+        for sid in ["sess-ann", "sess-old"] {
+            let req = serde_json::json!({
+                "messages": [{"role": "user", "content": "hijack"}],
+                "session_id": sid
+            });
+            let (status, answer) = send(&router, &as_ben, "POST", "/v1/chat/completions", Some(req)).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "enforce={enforce} {sid}: {answer}");
+        }
+        let (_, msgs_after) = send(&router, &as_ann, "GET", "/v1/agents/memory/sess-ann/messages", None).await;
+        assert_eq!(msgs_after["total"], 3, "ann's session was not mutated");
     }
-    let (_, msgs_after) = send(&router, &as_ann, "GET", "/v1/agents/memory/sess-ann/messages", None).await;
-    assert_eq!(msgs_after["total"], 3, "ann's session was not mutated");
 }
 
 // ===========================================================================
@@ -2809,7 +2818,7 @@ model = "mock-chat"
 
 /// With `[api] enforce_token_roles` a request with the token of an app user
 /// runs as the role the token names, on every endpoint; without it (the
-/// default) `/rest/v1` keeps to the owner column alone.
+/// default) only the row-level security policies of that role apply.
 #[tokio::test]
 async fn the_role_of_a_token_decides_when_it_is_enforced() {
     use heliosdb_nano::api::{attach_http_auth, HttpAuthPolicy};
@@ -2843,21 +2852,144 @@ async fn the_role_of_a_token_decides_when_it_is_enforced() {
             db.execute(sql).expect(sql);
         }
         let (_, token) = sign_up(&router, "ann").await;
+        let (_, ben_token) = sign_up(&router, "ben").await;
         let named = |role: &str| {
             let claims = serde_json::json!({"sub": "u", "role": role, "exp": now() + 3600});
             format!("Bearer {}", signed(SIGNING_KEY, &claims))
         };
         let user = format!("Bearer {token}");
+        let ben_user = format!("Bearer {ben_token}");
         let account = basic("postgres");
         let as_user = [("authorization", user.as_str())];
+        let as_ben = [("authorization", ben_user.as_str())];
         let behind = [("x-heliosdb-authorization", account.as_str()), as_user[0]];
         let anon = [("apikey", "configured-anon-key")];
         let service = [("apikey", "configured-service-key")];
 
+        // With CREATE ROLE authenticated; signed-up users still reach /v1/documents/*
+        // and /v1/agents/memory* (isolated by sub) while hdb_app.* SQL stays denied.
+        for (idx, headers) in [&as_user[..], &behind[..]].iter().enumerate() {
+            let doc_id = format!("d-ann-{idx}");
+            let sess_id = format!("s-ann-{idx}");
+            let (status, answer) = send(
+                &router,
+                headers,
+                "POST",
+                "/v1/documents/",
+                Some(serde_json::json!({"id": doc_id, "content": "ann note", "embed": false})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "enforce={enforce} idx={idx}: {answer}");
+
+            let (status, answer) = send(
+                &router,
+                headers,
+                "POST",
+                "/v1/agents/memory",
+                Some(serde_json::json!({"session_id": sess_id})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "enforce={enforce} idx={idx}: {answer}");
+            let add_uri = format!("/v1/agents/memory/{sess_id}/add");
+            let (status, answer) = send(
+                &router,
+                headers,
+                "POST",
+                &add_uri,
+                Some(serde_json::json!({"role": "user", "content": "ann msg"})),
+            )
+            .await;
+            assert_eq!(status, StatusCode::CREATED, "enforce={enforce} idx={idx}: {answer}");
+        }
+        let (status, answer) = send(
+            &router,
+            &as_ben,
+            "POST",
+            "/v1/documents/",
+            Some(serde_json::json!({"id": "d-ben", "content": "ben note", "embed": false})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "enforce={enforce}: {answer}");
+        let (status, answer) = send(
+            &router,
+            &as_ben,
+            "POST",
+            "/v1/agents/memory",
+            Some(serde_json::json!({"session_id": "s-ben"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CREATED, "enforce={enforce}: {answer}");
+
+        for headers in [&as_user[..], &behind[..]] {
+            let (status, docs_list) = send(&router, headers, "GET", "/v1/documents/", None).await;
+            assert_eq!(status, StatusCode::OK, "enforce={enforce}: {docs_list}");
+            let mut doc_ids: Vec<&str> = docs_list["documents"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|d| d["id"].as_str())
+                .collect();
+            doc_ids.sort_unstable();
+            assert_eq!(doc_ids, vec!["d-ann-0", "d-ann-1"], "enforce={enforce}: {docs_list}");
+            let (status, _) = send(&router, headers, "GET", "/v1/documents/d-ben", None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "enforce={enforce}");
+
+            let (status, mem_list) = send(&router, headers, "GET", "/v1/agents/memory", None).await;
+            assert_eq!(status, StatusCode::OK, "enforce={enforce}: {mem_list}");
+            let mut sess_ids: Vec<&str> = mem_list["sessions"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .filter_map(|s| s["session_id"].as_str())
+                .collect();
+            sess_ids.sort_unstable();
+            assert_eq!(sess_ids, vec!["s-ann-0", "s-ann-1"], "enforce={enforce}: {mem_list}");
+            let (status, _) = send(&router, headers, "GET", "/v1/agents/memory/s-ben", None).await;
+            assert_eq!(status, StatusCode::NOT_FOUND, "enforce={enforce}");
+        }
+
+        // anon cannot write documents/memory and sees 0 rows; service_role sees all.
+        let (status, _) = send(
+            &router,
+            &anon,
+            "POST",
+            "/v1/documents/",
+            Some(serde_json::json!({"id": "d-anon", "content": "x", "embed": false})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "enforce={enforce}");
+        let (status, anon_docs) = send(&router, &anon, "GET", "/v1/documents/", None).await;
+        assert_eq!((status, anon_docs["total"].as_u64()), (StatusCode::OK, Some(0)));
+        let (status, _) = send(
+            &router,
+            &anon,
+            "POST",
+            "/v1/agents/memory",
+            Some(serde_json::json!({"session_id": "s-anon"})),
+        )
+        .await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "enforce={enforce}");
+        let (status, anon_mem) = send(&router, &anon, "GET", "/v1/agents/memory", None).await;
+        assert_eq!((status, anon_mem["total"].as_u64()), (StatusCode::OK, Some(0)));
+        let (status, svc_docs) = send(&router, &service, "GET", "/v1/documents/", None).await;
+        assert_eq!((status, svc_docs["total"].as_u64()), (StatusCode::OK, Some(3)));
+
+        // Direct SQL against hdb_app.documents stays 403 for authenticated users, while
+        // Basic postgres + JWT under enforce=false remains able to inspect/backfill.
+        let hdb_sql = serde_json::json!({"sql": "SELECT id FROM hdb_app.documents ORDER BY id"});
+        let (status, answer) = send(&router, &as_user, "POST", "/v1/branches/main/query", Some(hdb_sql.clone())).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "as_user SQL hdb_app enforce={enforce}: {answer}");
+        let (status, answer) = send(&router, &behind, "POST", "/v1/branches/main/query", Some(hdb_sql)).await;
+        assert_eq!(
+            status,
+            if enforce { StatusCode::FORBIDDEN } else { StatusCode::OK },
+            "behind SQL hdb_app enforce={enforce}: {answer}"
+        );
+
         for headers in [&as_user[..], &behind[..]] {
             let (status, rows) = send(&router, headers, "GET", "/rest/v1/posts?order=id", None).await;
             assert_eq!(status, StatusCode::OK, "{rows}");
-            assert_eq!(ids(&rows), if enforce { vec![1] } else { vec![1, 2] });
+            assert_eq!(ids(&rows), vec![1], "the policy counts with and without the setting");
             let (status, answer) = send(
                 &router,
                 headers,
@@ -2935,6 +3067,9 @@ async fn the_role_of_a_token_decides_when_it_is_enforced() {
                     Some(serde_json::json!({"sql": "SELECT 1"})),
                 ),
                 ("GET", "/v1/documents/", None),
+                ("POST", "/v1/documents/", Some(serde_json::json!({"content": "x", "embed": false}))),
+                ("GET", "/v1/agents/memory", None),
+                ("POST", "/v1/agents/memory", Some(serde_json::json!({}))),
                 ("POST", "/v2/pipeline", Some(serde_json::json!({"requests": []}))),
                 ("GET", "/indexes", None),
             ] {

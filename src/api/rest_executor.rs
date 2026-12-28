@@ -47,6 +47,8 @@ struct Relation {
     sql_name: String,
     /// The name as a message shows it.
     name: String,
+    /// The name as the catalog knows it.
+    key: String,
     schema: Schema,
     is_view: bool,
 }
@@ -79,6 +81,7 @@ impl Relation {
                         return Ok(Self {
                             sql_name: quote_table_name(&key),
                             name: name.to_string(),
+                            key,
                             schema,
                             is_view,
                         });
@@ -728,28 +731,56 @@ impl RestExecutor {
                 owned.push((obj, relation.check_owner(obj, scope, true)?));
             }
 
+            // Rows that a policy checks are written by one statement: a refused
+            // row leaves none of the others behind.
+            let checked = crate::privileges::request::token_user().is_some()
+                && db.tenant_manager.should_apply_rls(&relation.key, "INSERT");
             let mut total_affected: u64 = 0;
-            for (obj, owner) in owned {
-                let mut col_names = Vec::with_capacity(obj.len());
-                let mut placeholders = Vec::with_capacity(obj.len());
-                let mut params: Vec<Value> = Vec::with_capacity(obj.len());
-
-                for (name, val) in obj {
-                    col_names.push(quote_ident(&relation.target_column(name)?.name));
-                    params.push(json_value_to_db_value(val));
-                    placeholders.push(format!("${}", params.len()));
+            for rows in owned.chunks(if checked { owned.len() } else { 1 }) {
+                let mut columns: Vec<&str> = Vec::new();
+                let mut values: Vec<Vec<(&str, Value)>> = Vec::with_capacity(rows.len());
+                for (obj, owner) in rows {
+                    let mut row = Vec::with_capacity(obj.len().saturating_add(1));
+                    for (name, val) in *obj {
+                        row.push((relation.target_column(name)?.name.as_str(), json_value_to_db_value(val)));
+                    }
+                    if let Some((column, value)) = owner {
+                        row.push((column.name.as_str(), value.clone()));
+                    }
+                    for (name, _) in &row {
+                        if rows.len() == 1 || !columns.contains(name) {
+                            columns.push(*name);
+                        }
+                    }
+                    values.push(row);
                 }
-                if let Some((column, value)) = owner {
-                    col_names.push(quote_ident(&column.name));
-                    params.push(value);
-                    placeholders.push(format!("${}", params.len()));
+                let mut params: Vec<Value> = Vec::new();
+                let mut tuples = Vec::with_capacity(values.len());
+                for row in &mut values {
+                    let mut terms = Vec::with_capacity(columns.len());
+                    for column in &columns {
+                        match row.iter().position(|(name, _)| name == column) {
+                            Some(at) => {
+                                params.push(row.remove(at).1);
+                                terms.push(format!("${}", params.len()));
+                            }
+                            None => terms.push("DEFAULT".to_string()),
+                        }
+                    }
+                    if let Some((name, _)) = row.first() {
+                        return Err(Error::sql_state(
+                            "42701",
+                            format!("column \"{name}\" specified more than once"),
+                        ));
+                    }
+                    tuples.push(format!("({})", terms.join(", ")));
                 }
-
+                let names: Vec<_> = columns.iter().map(|name| quote_ident(name)).collect();
                 let sql = format!(
-                    "INSERT INTO {} ({}) VALUES ({})",
+                    "INSERT INTO {} ({}) VALUES {}",
                     relation.sql_name,
-                    col_names.join(", "),
-                    placeholders.join(", "),
+                    names.join(", "),
+                    tuples.join(", "),
                 );
 
                 total_affected = total_affected.saturating_add(db.execute_params(&sql, &params)?);
@@ -1142,6 +1173,7 @@ mod tests {
         Relation {
             sql_name: "items".to_string(),
             name: "items".to_string(),
+            key: "items".to_string(),
             schema: Schema::new(columns.map(|(name, data_type)| Column::new(name, data_type)).to_vec()),
             is_view: false,
         }

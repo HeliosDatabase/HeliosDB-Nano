@@ -3839,8 +3839,8 @@ pub struct ApiConfig {
     /// Service-role API key that grants full admin access (bypasses RLS).
     pub service_role_key: Option<String>,
     /// Run a request that carries the token of an app user as the database role
-    /// the token names, on every HTTP endpoint: its grants and row-level
-    /// security policies apply, a role that does not exist or that is a
+    /// the token names, on every HTTP endpoint: its grants apply (its row-level
+    /// security policies do without this setting too), a role that does not exist or that is a
     /// superuser is refused. Off by default. See `docs/guides/baas.md`.
     pub enforce_token_roles: bool,
     /// OAuth2 provider configurations (Google, GitHub, etc.).

@@ -23,7 +23,7 @@ use crate::api::models::ApiError;
 use crate::api::caller::Caller;
 use crate::api::protocol_common::{
     extract_branch_header, open_protocol_session, quote_sql_ident, run_as_role,
-    sanitize_table_ident, ProtocolSessionGuard,
+    run_server_meta, sanitize_table_ident, ProtocolSessionGuard,
 };
 use crate::api::server::AppState;
 use crate::search::Bm25Index;
@@ -180,10 +180,12 @@ fn ensure_meta_table(db: &EmbeddedDatabase, guard: &ProtocolSessionGuard) -> Res
             created_at TEXT NOT NULL\
         )"
     );
-    run_as_role(guard.catalog_role(), || {
-        db.execute_for_session(guard.session_id(), &sql)
+    run_server_meta(db, guard.branch(), || {
+        if db.storage.catalog().table_exists(META_TABLE).unwrap_or(false) {
+            return Ok(());
+        }
+        db.execute(&sql).map(|_| ())
     })
-    .map(|_| ())
     .map_err(ApiError::from)
 }
 
@@ -235,10 +237,8 @@ fn list_meta(db: &EmbeddedDatabase, guard: &ProtocolSessionGuard) -> Result<Vec<
         "SELECT name, table_name, dimension, metric, deletion_protection, spec, tags, created_at \
          FROM {META_TABLE} ORDER BY name"
     );
-    let rows = run_as_role(guard.catalog_role(), || {
-        db.query_params_for_session(guard.session_id(), &sql, &[])
-    })
-    .map_err(ApiError::from)?;
+    let rows = run_server_meta(db, guard.branch(), || db.query_params(&sql, &[]))
+        .map_err(ApiError::from)?;
     Ok(rows.iter().filter_map(|t| parse_meta_row(&t.values)).collect())
 }
 
@@ -252,8 +252,8 @@ fn get_meta(
         "SELECT name, table_name, dimension, metric, deletion_protection, spec, tags, created_at \
          FROM {META_TABLE} WHERE name = $1"
     );
-    let rows = run_as_role(guard.catalog_role(), || {
-        db.query_params_for_session(guard.session_id(), &sql, &[Value::String(name.to_string())])
+    let rows = run_server_meta(db, guard.branch(), || {
+        db.query_params(&sql, &[Value::String(name.to_string())])
     })
     .map_err(ApiError::from)?;
     rows.first()
@@ -518,19 +518,22 @@ pub async fn create_index(
             let _ = db.execute_for_session(guard.session_id(), &hnsw_sql);
         }
 
-        let spec_json = req
-            .spec
-            .clone()
-            .unwrap_or_else(|| json!({ "serverless": { "cloud": "local", "region": "heliosdb-nano" } }));
-        let tags_json = req.tags.clone().unwrap_or_else(|| json!({}));
-        let created_at = chrono::Utc::now().to_rfc3339();
-        let insert_sql = format!(
-            "INSERT INTO {META_TABLE} \
-             (name, table_name, dimension, metric, deletion_protection, spec, tags, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"
-        );
-        db.execute_params_for_session(
-            guard.session_id(),
+        Ok(())
+    })?;
+
+    let spec_json = req
+        .spec
+        .clone()
+        .unwrap_or_else(|| json!({ "serverless": { "cloud": "local", "region": "heliosdb-nano" } }));
+    let tags_json = req.tags.clone().unwrap_or_else(|| json!({}));
+    let created_at = chrono::Utc::now().to_rfc3339();
+    let insert_sql = format!(
+        "INSERT INTO {META_TABLE} \
+         (name, table_name, dimension, metric, deletion_protection, spec, tags, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8)"
+    );
+    run_server_meta(&db, guard.branch(), || {
+        db.execute_params(
             &insert_sql,
             &[
                 Value::String(req.name.clone()),
@@ -543,9 +546,8 @@ pub async fn create_index(
                 Value::String(created_at.clone()),
             ],
         )
-        .map_err(ApiError::from)?;
-        Ok(())
-    })?;
+    })
+    .map_err(ApiError::from)?;
 
     let meta = IndexMeta {
         name: req.name,
@@ -596,12 +598,17 @@ pub async fn configure_index(
     if let Some(tags) = req.tags {
         meta.tags = tags;
     }
+    run_as_role(guard.catalog_role(), || {
+        db.with_request_branch_scope(guard.branch(), || {
+            crate::privileges::gate::check_relation_owner(&db.storage, &meta.table_name)
+        })
+    })
+    .map_err(ApiError::from)?;
     let sql = format!(
         "UPDATE {META_TABLE} SET deletion_protection = $1, tags = $2 WHERE name = $3"
     );
-    run_as_role(guard.catalog_role(), || {
-        db.execute_params_for_session(
-            guard.session_id(),
+    run_server_meta(&db, guard.branch(), || {
+        db.execute_params(
             &sql,
             &[
                 Value::String(meta.deletion_protection.clone()),
@@ -631,11 +638,13 @@ pub async fn delete_index(
         let drop_sql = format!("DROP TABLE IF EXISTS {q_table}");
         db.execute_for_session(guard.session_id(), &drop_sql)
             .map_err(ApiError::from)?;
-        let del_sql = format!("DELETE FROM {META_TABLE} WHERE name = $1");
-        db.execute_params_for_session(guard.session_id(), &del_sql, &[Value::String(index_name)])
-            .map_err(ApiError::from)?;
         Ok(())
     })?;
+    let del_sql = format!("DELETE FROM {META_TABLE} WHERE name = $1");
+    run_server_meta(&db, guard.branch(), || {
+        db.execute_params(&del_sql, &[Value::String(index_name)])
+    })
+    .map_err(ApiError::from)?;
     Ok(StatusCode::ACCEPTED)
 }
 

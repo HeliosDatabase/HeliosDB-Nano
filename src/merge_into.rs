@@ -1298,7 +1298,7 @@ impl EmbeddedDatabase {
                 let target_eval = Evaluator::with_parameters(Arc::clone(&target_arc), params.to_vec());
                 let has_subquery = crate::sql::Executor::expr_contains_subquery(&select_rls.expr);
                 let expr = if has_subquery {
-                    self.apply_rls_to_expr(select_rls.expr)?
+                    self.rls_expanded_policy(&m.target, select_rls.expr)?
                 } else {
                     select_rls.expr
                 };

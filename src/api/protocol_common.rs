@@ -21,6 +21,7 @@ pub struct ProtocolSessionGuard {
     db: Arc<EmbeddedDatabase>,
     session_id: SessionId,
     catalog_role: Option<String>,
+    branch: String,
 }
 
 impl ProtocolSessionGuard {
@@ -34,6 +35,12 @@ impl ProtocolSessionGuard {
     #[inline]
     pub fn catalog_role(&self) -> Option<&str> {
         self.catalog_role.as_deref()
+    }
+
+    /// Active branch bound to this session.
+    #[inline]
+    pub fn branch(&self) -> &str {
+        &self.branch
     }
 }
 
@@ -105,14 +112,20 @@ pub fn open_protocol_session(
             .map_err(ApiError::from)?;
         created
     } else {
-        db.create_session(role.unwrap_or("heliosdb"), IsolationLevel::ReadCommitted)
-            .map_err(ApiError::from)?
+        let created = db
+            .create_session(role.unwrap_or("heliosdb"), IsolationLevel::ReadCommitted)
+            .map_err(ApiError::from)?;
+        if role.is_some() {
+            db.set_session_login_user(created, None).map_err(ApiError::from)?;
+        }
+        created
     };
 
     let guard = ProtocolSessionGuard {
         db: Arc::clone(db),
         session_id: sid,
         catalog_role,
+        branch: branch_name.to_string(),
     };
 
     let _ = db.set_session_surface_override(sid, "http", surface_kind);
@@ -194,6 +207,18 @@ pub fn run_as_role<T>(role: Option<&str>, f: impl FnOnce() -> T) -> T {
     } else {
         f()
     }
+}
+
+/// Run a synchronous metadata operation as the server owner on `branch`,
+/// bypassing any catalog-role session login identity.
+pub fn run_server_meta<T>(
+    db: &EmbeddedDatabase,
+    branch: &str,
+    f: impl FnOnce() -> crate::Result<T>,
+) -> crate::Result<T> {
+    let _server = crate::privileges::request::pin_account("postgres");
+    let _rows = crate::privileges::request::with_own_rights();
+    db.with_request_branch_scope(branch, f)
 }
 
 /// Escape a single SQL string literal value (prefer `$1..$N` parameters whenever possible).

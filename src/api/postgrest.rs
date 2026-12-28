@@ -327,7 +327,10 @@ pub fn execute_rpc(
         }
     };
 
-    let session_user = effective_role.as_deref().unwrap_or("heliosdb");
+    let session_user = effective_role
+        .as_deref()
+        .or_else(|| request_role.filter(|r| *r != "service_role"))
+        .unwrap_or("heliosdb");
     let sid = db
         .create_session(session_user, IsolationLevel::ReadCommitted)
         .map_err(ApiError::from)?;
@@ -344,6 +347,9 @@ pub fn execute_rpc(
 
     if let Some(role) = &effective_role {
         db.set_session_login_user(sid, Some(role.clone()))
+            .map_err(ApiError::from)?;
+    } else {
+        db.set_session_login_user(sid, None)
             .map_err(ApiError::from)?;
     }
     if let Ok(lock) = db.session_manager.get_session(sid) {

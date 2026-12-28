@@ -101,7 +101,7 @@ Live `Catalog`-reflected schema over user tables (internal `_hdb_*`, `_auth_*`, 
 - Bidirectional FK relations: outgoing single-column FKs resolve as nested parent objects; incoming FKs resolve as filterable child lists
 - Root mutation fields per table `t`: `insert_t`, `insert_t_one`, `update_t`, `update_t_by_pk`, `delete_t`, `delete_t_by_pk`
 - Document features: aliases, variable definitions with defaults, named and inline fragments, `@include(if: ...)`, `@skip(if: ...)`
-- Security: honors catalog-role `CREATE POLICY` RLS and `GRANT`s (when authenticated as a catalog role) as well as BaaS JWT `owner_id`/`user_id` scoping with `service_role` bypass
+- Security: row-level security policies apply to the user of a JWT, also beside a Basic account; `owner_id`/`user_id` scoping applies on top; `service_role` keys and requests without a token are held to their account. `GRANT`s are checked for a Basic account that is a catalog role, for the role of a JWT without an account, and with `[api] enforce_token_roles` for the role of every JWT ([which rows a request reaches](guides/baas.md#which-rows-a-request-reaches))
 
 ### Fail-Closed (`501 Not Implemented`)
 - `subscription` operations return HTTP `501` with a GraphQL `errors` array (use `/realtime/v1/websocket` for realtime subscriptions).

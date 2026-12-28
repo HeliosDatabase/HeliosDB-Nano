@@ -25,6 +25,7 @@ use crate::api::change_notifier::{SubscriberEvent, WsSubscriberGuard};
 use crate::api::models::ApiError;
 use crate::api::server::AppState;
 use crate::privileges::gate::{Gate, RequiredColumns};
+use crate::privileges::request::{act_for, pin_account, TokenUser};
 use crate::sql::Evaluator;
 use crate::storage::commit_bus::{tuple_to_json_record, CommittedRowEvent, RowOp};
 use crate::{EmbeddedDatabase, Schema, Tuple, Value};
@@ -42,18 +43,21 @@ pub async fn ws_upgrade(
     let key: Vec<String> = params.get("apikey").cloned().into_iter().collect();
     let caller = Caller::resolve(&state, &headers, &key, params.get("token").map(String::as_str))?;
     let role = caller.sql_role();
+    let user = caller.token_user();
     Ok(ws
         .write_buffer_size(4 * 1024)
         .max_write_buffer_size(16 * 1024)
-        .on_upgrade(move |socket| handle_ws(socket, state, role)))
+        .on_upgrade(move |socket| handle_ws(socket, state, role, user)))
 }
 
 /// Evaluate whether `subscriber_role` may observe `ev` under catalog `SELECT`
-/// privileges and row-level security `SELECT` policies, returning the sanitized
+/// privileges, and row-level security `SELECT` policies as that role or as the
+/// `user` of the subscription's token, returning the sanitized
 /// `(new_record, old_record)` JSON pair when visible, or `None` when hidden.
 fn filter_event_for_subscriber(
     db: &EmbeddedDatabase,
     subscriber_role: Option<&str>,
+    user: Option<&Arc<TokenUser>>,
     ev: &CommittedRowEvent,
 ) -> Option<(Option<serde_json::Value>, Option<serde_json::Value>)> {
     let Ok(schema) = db.storage.catalog().get_table_schema(&ev.table) else {
@@ -73,21 +77,24 @@ fn filter_event_for_subscriber(
         }
     };
 
-    let Some(restricted_role) = catalog_role else {
+    if catalog_role.is_none() && user.is_none() {
         let new_json = ev.new_tuple.as_ref().map(|t| tuple_to_json_record(&schema, t));
         let old_json = ev.old_tuple.as_ref().map(|t| tuple_to_json_record(&schema, t));
         return Some((new_json, old_json));
-    };
+    }
 
-    let _pin = crate::privileges::request::pin_account(restricted_role);
+    let _user = act_for(user.cloned());
+    let _pin = catalog_role.map(pin_account);
 
-    // 1. Table-level SELECT privilege check (fail-closed).
-    if let Some(gate) = Gate::current(&db.storage).ok()? {
-        if gate
-            .require_relation(&ev.table, "SELECT", &RequiredColumns::AllColumns)
-            .is_err()
-        {
-            return None;
+    // 1. Table-level SELECT privilege check of the role (fail-closed).
+    if catalog_role.is_some() {
+        if let Some(gate) = Gate::current(&db.storage).ok()? {
+            if gate
+                .require_relation(&ev.table, "SELECT", &RequiredColumns::AllColumns)
+                .is_err()
+            {
+                return None;
+            }
         }
     }
 
@@ -168,7 +175,12 @@ async fn disconnect_slow_subscriber(socket: &mut WebSocket) {
 }
 
 /// Main loop for a single WebSocket connection.
-async fn handle_ws(mut socket: WebSocket, state: AppState, subscriber_role: Option<String>) {
+async fn handle_ws(
+    mut socket: WebSocket,
+    state: AppState,
+    subscriber_role: Option<String>,
+    user: Option<Arc<TokenUser>>,
+) {
     info!(role = ?subscriber_role, "WS client connected");
 
     let Some(notifier) = state.change_notifier.clone() else {
@@ -241,7 +253,7 @@ async fn handle_ws(mut socket: WebSocket, state: AppState, subscriber_role: Opti
 
                 let payload_opt = match item {
                     SubscriberEvent::CommittedRow(ev) => {
-                        filter_event_for_subscriber(&state.db, subscriber_role.as_deref(), &ev)
+                        filter_event_for_subscriber(&state.db, subscriber_role.as_deref(), user.as_ref(), &ev)
                             .map(|(new_rec, old_rec)| {
                                 serde_json::json!({
                                     "event": "postgres_changes",

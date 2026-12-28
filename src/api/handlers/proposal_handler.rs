@@ -22,6 +22,7 @@ use crate::oads::core::spectx::{
 };
 use crate::oads::core::traits::OadsReceiptSigner;
 use crate::oads::spectx_provider;
+use crate::rls::withheld_from_app_user;
 use crate::session::IsolationLevel;
 use crate::{Error, SessionScopedStateGuard};
 
@@ -339,13 +340,15 @@ pub async fn diff_proposal(
         .storage
         .generate_branch_patch(&rec.branch_name, &rec.parent_branch, None)
         .map_err(ApiError::from)?;
-    rows.retain(|entry| !is_hidden_table(&entry.table));
+    rows.retain(|entry| !is_hidden_table(&entry.table) && !withheld_from_app_user(&state.db.storage, &entry.table));
     let mut conflicts = state
         .db
         .storage
         .branch_conflicts(&rec.branch_name, &rec.parent_branch)
         .map_err(ApiError::from)?;
-    conflicts.retain(|conflict| !is_hidden_table(&conflict.table_name));
+    conflicts.retain(|conflict| {
+        !is_hidden_table(&conflict.table_name) && !withheld_from_app_user(&state.db.storage, &conflict.table_name)
+    });
     Ok(Json(serde_json::json!({
         "proposal_id": rec.proposal_id,
         "name": rec.name,

@@ -31,6 +31,8 @@ struct BatonSession {
     sid: SessionId,
     pid: i32,
     owner_role: Option<String>,
+    /// Whom the token of the request that opened the stream names.
+    caller: Caller,
     catalog_role: Option<String>,
     stored_sql: HashMap<i32, String>,
     last_used: Instant,
@@ -242,6 +244,7 @@ fn open_baton_session(
     db: &Arc<crate::EmbeddedDatabase>,
     branch_name: &str,
     role: Option<&str>,
+    caller: Caller,
 ) -> Result<BatonSession, ApiError> {
     let catalog_role = match role {
         Some("service_role") | None => None,
@@ -258,8 +261,13 @@ fn open_baton_session(
             .map_err(ApiError::from)?;
         created
     } else {
-        db.create_session(role.unwrap_or("heliosdb"), IsolationLevel::ReadCommitted)
-            .map_err(ApiError::from)?
+        let created = db
+            .create_session(role.unwrap_or("heliosdb"), IsolationLevel::ReadCommitted)
+            .map_err(ApiError::from)?;
+        if role.is_some() {
+            db.set_session_login_user(created, None).map_err(ApiError::from)?;
+        }
+        created
     };
     let _ = db.set_session_surface_override(sid, "http", "hrana");
     let _ = db.set_session_database_name(sid, "heliosdb");
@@ -277,6 +285,7 @@ fn open_baton_session(
         sid,
         pid,
         owner_role: role.map(ToOwned::to_owned),
+        caller,
         catalog_role,
         stored_sql: HashMap::new(),
         last_used: Instant::now(),
@@ -984,7 +993,10 @@ pub async fn execute_pipeline(
         };
         {
             let mut guard = found.lock();
-            if guard.db_instance_id != state.db.storage.instance_id() || guard.owner_role != caller_role {
+            if guard.db_instance_id != state.db.storage.instance_id()
+                || guard.owner_role != caller_role
+                || !guard.caller.is_same(&caller)
+            {
                 return Err(ApiError::forbidden(
                     "Hrana baton belongs to a different session or role",
                 ));
@@ -993,7 +1005,7 @@ pub async fn execute_pipeline(
         }
         found
     } else {
-        let opened = open_baton_session(&state.db, &branch_name, caller_role.as_deref())?;
+        let opened = open_baton_session(&state.db, &branch_name, caller_role.as_deref(), caller)?;
         Arc::new(Mutex::new(opened))
     };
 

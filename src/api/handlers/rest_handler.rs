@@ -61,7 +61,8 @@ fn table_error(operation: &str, table: &str, err: Error) -> ApiError {
 ///   of them, two on the same column included.
 ///
 /// RLS: when the request carries the token of a user and the table has an
-/// `owner_id`/`user_id` column, only the rows of that user are returned.
+/// `owner_id`/`user_id` column, only the rows of that user are returned. The
+/// policies of a table with row-level security apply to that user as well.
 /// A `service_role` key bypasses RLS.
 pub async fn rest_select(
     State(state): State<AppState>,

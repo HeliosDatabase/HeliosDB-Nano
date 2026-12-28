@@ -601,6 +601,8 @@ pub fn race_proposals(
         format!("SELECT ({score_expr})")
     };
 
+    // The rows of a request's app user hold on the worker threads as well.
+    let user = &crate::privileges::request::token_user();
     let mut candidates: Vec<RaceCandidateScore> = std::thread::scope(|scope| {
         let handles: Vec<_> = proposals
             .iter()
@@ -608,7 +610,10 @@ pub fn race_proposals(
                 let name = name.clone();
                 let guards = &guards;
                 let score_sql = &score_sql;
-                scope.spawn(move || evaluate_race_candidate(db, runtime, &name, guards, score_sql, timeout_ms))
+                scope.spawn(move || {
+                    let _user = crate::privileges::request::act_for(user.clone());
+                    evaluate_race_candidate(db, runtime, &name, guards, score_sql, timeout_ms)
+                })
             })
             .collect();
         handles.into_iter().filter_map(|h| h.join().ok()).collect()

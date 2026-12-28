@@ -19,7 +19,7 @@ use std::sync::Arc;
 use tracing::{error, warn};
 
 use crate::api::{auth_bridge::AuthError, models::ApiError, server::AppState};
-use crate::privileges::request as served;
+use crate::privileges::request::{self as served, TokenUser};
 
 /// The role whose holder sees every row.
 const SERVICE_ROLE: &str = "service_role";
@@ -38,7 +38,14 @@ pub enum Caller {
         id: Option<String>,
         /// The database role the token carries.
         role: Option<String>,
+        /// The verified claims, as a JSON object.
+        claims: Arc<str>,
     },
+}
+
+tokio::task_local! {
+    /// The caller a middleware verified for the request of this task.
+    static VERIFIED: Caller;
 }
 
 /// The rows of a table with an owner column that a request may reach.
@@ -53,12 +60,45 @@ pub enum RowScope<'a> {
 }
 
 impl Caller {
+    /// The caller a middleware verified for the current HTTP request, if any.
+    pub(crate) fn current() -> Option<Self> {
+        VERIFIED.try_with(Clone::clone).ok()
+    }
+
     /// The caller a verified token stands for.
-    pub(crate) fn from_claims(id: Option<String>, role: Option<String>) -> Self {
+    pub(crate) fn from_claims(id: Option<String>, role: Option<String>, claims: Arc<str>) -> Self {
         if role.as_deref() == Some(SERVICE_ROLE) {
             Self::ServiceRole
         } else {
-            Self::User { id, role }
+            Self::User { id, role, claims }
+        }
+    }
+
+    /// Whose rows row-level security lets the statements of the request reach,
+    /// `None` when that is for its account to say.
+    pub(crate) fn token_user(&self) -> Option<Arc<TokenUser>> {
+        let Self::User { id, role, claims } = self else {
+            return None;
+        };
+        Some(Arc::new(TokenUser {
+            role: role.as_deref().map(Arc::from),
+            id: id.as_deref().map(Arc::from),
+            claims: Arc::clone(claims),
+        }))
+    }
+
+    /// Do both name the same user in the same role? A renewed token does.
+    pub(crate) fn is_same(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::User { id, role, .. },
+                Self::User {
+                    id: other_id,
+                    role: other_role,
+                    ..
+                },
+            ) => id == other_id && role == other_role,
+            _ => self == other,
         }
     }
 
@@ -81,6 +121,10 @@ impl Caller {
         let Some(bridge) = &state.auth_bridge else {
             return Ok(Self::Direct);
         };
+        // The middleware has read the tokens of this request already.
+        if let Ok(caller) = VERIFIED.try_with(Clone::clone) {
+            return Ok(caller);
+        }
         let bearer = bearer_token(headers).or(bearer);
         let header_keys = ["apikey", "x-api-key"]
             .into_iter()
@@ -218,23 +262,13 @@ fn query_keys(uri: &Uri) -> Vec<String> {
 
 /// Resolve the caller before the handler runs, so that a route which does not
 /// look at the caller refuses a token that does not verify as well.
-pub async fn verify_caller(State(state): State<AppState>, mut request: Request, next: Next) -> Response {
+pub async fn verify_caller(State(state): State<AppState>, request: Request, next: Next) -> Response {
     // A webhook carries the secret of its sender, not the token of a user.
     if request.uri().path().starts_with("/v1/webhooks/") {
         return next.run(request).await;
     }
     match Caller::resolve(&state, request.headers(), &query_keys(request.uri()), None) {
-        Ok(caller) => {
-            let role = caller.enforced_role(&state).map(ToString::to_string);
-            request.extensions_mut().insert(caller);
-            match role {
-                Some(role) => {
-                    let gated = served::role_gate(Arc::clone(&state.db), request, next);
-                    served::scope(Some(&role), gated).await
-                }
-                None => next.run(request).await,
-            }
-        }
+        Ok(caller) => run_for(caller, &state, request, next).await,
         Err(err) => {
             let mut response = err.into_response();
             if response.status() == axum::http::StatusCode::UNAUTHORIZED {
@@ -245,6 +279,38 @@ pub async fn verify_caller(State(state): State<AppState>, mut request: Request, 
             }
             response
         }
+    }
+}
+
+/// [`verify_caller`] for the routes that refuse a token in the format of their
+/// own protocol: the handler is reached with such a token, and until it answers
+/// the request reaches no row that a policy protects.
+pub async fn name_caller(State(state): State<AppState>, request: Request, next: Next) -> Response {
+    match Caller::resolve(&state, request.headers(), &query_keys(request.uri()), None) {
+        Ok(caller) => run_for(caller, &state, request, next).await,
+        Err(_) => served::acting_for(Arc::new(TokenUser::nobody()), next.run(request)).await,
+    }
+}
+
+/// Run the request for `caller`: its rows are those of the token's user, and
+/// with `[api] enforce_token_roles` its account is the token's role as well.
+async fn run_for(caller: Caller, state: &AppState, mut request: Request, next: Next) -> Response {
+    let role = caller.enforced_role(state).map(ToString::to_string);
+    let user = caller.token_user();
+    request.extensions_mut().insert(caller.clone());
+    let run = async {
+        match role {
+            Some(role) => {
+                let gated = served::role_gate(Arc::clone(&state.db), request, next);
+                served::scope(Some(&role), gated).await
+            }
+            None => next.run(request).await,
+        }
+    };
+    let run = VERIFIED.scope(caller, run);
+    match user {
+        Some(user) => served::acting_for(user, run).await,
+        None => run.await,
     }
 }
 

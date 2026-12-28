@@ -843,8 +843,9 @@ capture_custom_fields = false
 # service_role_key = "..."
 #
 # Run a request with the token of an app user as the database role the token
-# names, on every HTTP endpoint: the grants and row-level security policies of
-# that role apply. A role that does not exist or that is a superuser is refused.
+# names, on every HTTP endpoint: the grants of that role apply. Its row-level
+# security policies apply without this setting too. A role that does not exist or that
+# is a superuser is refused.
 # Create the roles first (CREATE ROLE anon; CREATE ROLE authenticated; GRANT ...).
 # enforce_token_roles = false
 #

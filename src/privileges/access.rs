@@ -359,10 +359,12 @@ pub fn session_user_name() -> String {
 }
 
 /// True while the running statement's role is not its session's login (`SET
-/// ROLE`, `SET SESSION AUTHORIZATION`, the account of an HTTP request): the
-/// shared result cache, which tags entries by session login, is bypassed.
+/// ROLE`, `SET SESSION AUTHORIZATION`, the account of an HTTP request), or the
+/// request acts for the user of a token: the shared result cache, which tags
+/// entries by session login, is bypassed.
 pub fn role_override_active() -> bool {
     super::request::account_is_set()
+        || super::request::token_user().is_some()
         || crate::SESSION_SCOPED_STATE.with(|slot| {
             slot.borrow()
                 .as_ref()

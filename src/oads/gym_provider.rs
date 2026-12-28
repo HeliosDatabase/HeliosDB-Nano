@@ -164,12 +164,15 @@ impl BranchGymCoordinator {
             });
         }
         let chunk_size = req.steps.len().div_ceil(MAX_PARALLEL_WORKERS.min(req.steps.len()));
+        // The rows of a request's app user hold on the worker threads as well.
+        let user = &crate::privileges::request::token_user();
         let mut outcomes: Vec<StepOutcome> = std::thread::scope(|scope| {
             let handles: Vec<_> = req
                 .steps
                 .chunks(chunk_size.max(1))
                 .map(|chunk| {
                     scope.spawn(move || {
+                        let _user = crate::privileges::request::act_for(user.clone());
                         chunk
                             .iter()
                             .map(|item| run_single_step(db, &item.branch, &item.sql, req.step_timeout_ms))
@@ -215,12 +218,14 @@ impl BranchGymCoordinator {
             .branches
             .len()
             .div_ceil(MAX_PARALLEL_WORKERS.min(req.branches.len()));
+        let user = &crate::privileges::request::token_user();
         let mut outcomes: Vec<RewardOutcome> = std::thread::scope(|scope| {
             let handles: Vec<_> = req
                 .branches
                 .chunks(chunk_size.max(1))
                 .map(|chunk| {
                     scope.spawn(move || {
+                        let _user = crate::privileges::request::act_for(user.clone());
                         chunk
                             .iter()
                             .map(|branch| run_single_verify(db, branch, req))

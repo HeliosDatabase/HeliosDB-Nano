@@ -16,6 +16,7 @@ use crate::api::{
     },
     server::AppState,
 };
+use crate::rls::withheld_from_app_user;
 use crate::storage::BranchOptions;
 
 /// List all branches
@@ -367,7 +368,9 @@ pub async fn diff_branch(
         warn!("Failed to diff '{}' against '{}': {}", source_name, target, e);
         ApiError::from(e)
     })?;
-    comparison.tables.retain(|diff| !is_hidden_table(&diff.table));
+    comparison
+        .tables
+        .retain(|diff| !is_hidden_table(&diff.table) && !withheld_from_app_user(&state.db.storage, &diff.table));
     Ok(Json(crate::sql::branch_diff_functions::diff_json(&comparison)))
 }
 
@@ -440,7 +443,7 @@ pub async fn patch_branch(
             .generate_branch_patch(&source_name, &target, table.as_deref())
     })
     .map_err(ApiError::from)?;
-    entries.retain(|entry| !is_hidden_table(&entry.table));
+    entries.retain(|entry| !is_hidden_table(&entry.table) && !withheld_from_app_user(&state.db.storage, &entry.table));
     Ok(Json(serde_json::json!({
         "source": source_name,
         "target": target,
@@ -458,7 +461,9 @@ pub async fn conflicts_branch(
     let mut conflicts =
         crate::runtime_offload::offload_statement(|| state.db.storage.branch_conflicts(&source_name, &target))
             .map_err(ApiError::from)?;
-    conflicts.retain(|conflict| !is_hidden_table(&conflict.table_name));
+    conflicts.retain(|conflict| {
+        !is_hidden_table(&conflict.table_name) && !withheld_from_app_user(&state.db.storage, &conflict.table_name)
+    });
     Ok(Json(serde_json::json!({
         "source": source_name,
         "target": target,

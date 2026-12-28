@@ -77,6 +77,7 @@ pub fn ensure_app_schema(db: &EmbeddedDatabase) -> Result<()> {
     }
     db.with_request_branch_scope("main", || {
         let _super_guard = crate::privileges::request::pin_account("postgres");
+        let _rows = crate::privileges::request::with_own_rights();
         db.execute("CREATE SCHEMA IF NOT EXISTS hdb_app")?;
         db.execute(
             "CREATE TABLE IF NOT EXISTS hdb_app.documents (\
@@ -166,6 +167,8 @@ pub struct AppSession<'a> {
     pub db: &'a EmbeddedDatabase,
     sid: SessionId,
     catalog_role: Option<String>,
+    server_rights: bool,
+    ai_role: Option<String>,
     owner: String,
     own_rows: OwnRows,
     audit_http: bool,
@@ -181,8 +184,38 @@ impl<'a> AppSession<'a> {
     /// Open an `AppSession` for HTTP handlers. An app user reaches the rows
     /// they own, and owns the rows they create.
     pub fn open_http(state: &'a AppState, caller: &Caller) -> std::result::Result<Self, ApiError> {
-        let role = caller.sql_role();
-        let mut session = Self::open_internal(&state.db, role.as_deref(), true).map_err(ApiError::from)?;
+        let enforce = state
+            .auth_bridge
+            .as_ref()
+            .is_some_and(|bridge| bridge.enforces_token_roles());
+        let listener_account = crate::privileges::request::account();
+        let use_server_rights = matches!(caller, Caller::User { .. })
+            && (enforce
+                || match listener_account.as_deref() {
+                    None => true,
+                    Some(acc) => {
+                        crate::storage::is_reserved_role_name(acc)
+                            || crate::privileges::catalog::snapshot(&state.db.storage)
+                                .map_err(ApiError::from)?
+                                .role(acc)
+                                .is_none_or(|r| r.rolsuper)
+                    }
+                });
+        let mut session = if use_server_rights {
+            let mut s = Self::open_internal(&state.db, Some("postgres"), true).map_err(ApiError::from)?;
+            s.server_rights = true;
+            s.ai_role = match caller.sql_role().as_deref() {
+                Some("service_role") | None => None,
+                Some(candidate) => crate::privileges::catalog::snapshot(&state.db.storage)
+                    .map_err(ApiError::from)?
+                    .role(candidate)
+                    .map(|_| candidate.to_string()),
+            };
+            s
+        } else {
+            let role = caller.sql_role();
+            Self::open_internal(&state.db, role.as_deref(), true).map_err(ApiError::from)?
+        };
         match caller.row_scope() {
             RowScope::All => {}
             RowScope::Owner(user) => {
@@ -208,7 +241,7 @@ impl<'a> AppSession<'a> {
     fn open_internal(db: &'a EmbeddedDatabase, role: Option<&str>, audit_http: bool) -> Result<Self> {
         ensure_app_schema(db)?;
         let catalog_role = match role {
-            Some("service_role") | None => None,
+            Some("service_role") | Some("postgres") | Some("helios") | None => None,
             Some(candidate) => {
                 let snap = crate::privileges::catalog::snapshot(&db.storage)?;
                 snap.role(candidate).map(|_| candidate.to_string())
@@ -219,7 +252,11 @@ impl<'a> AppSession<'a> {
             db.set_session_login_user(created, Some(r.clone()))?;
             created
         } else {
-            db.create_session(role.unwrap_or("heliosdb"), IsolationLevel::ReadCommitted)?
+            let created = db.create_session(role.unwrap_or("heliosdb"), IsolationLevel::ReadCommitted)?;
+            if role.is_some() {
+                db.set_session_login_user(created, None)?;
+            }
+            created
         };
         if audit_http {
             let _ = db.set_session_surface_override(sid, "http", "token");
@@ -237,6 +274,8 @@ impl<'a> AppSession<'a> {
             db,
             sid,
             catalog_role,
+            server_rights: false,
+            ai_role: None,
             owner,
             own_rows: OwnRows::All,
             audit_http,
@@ -278,21 +317,27 @@ impl<'a> AppSession<'a> {
     }
 
     pub fn role_for_ai(&self) -> Option<&str> {
-        self.catalog_role.as_deref()
+        self.ai_role.as_deref().or(self.catalog_role.as_deref())
     }
 
     pub fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Tuple>> {
-        let _pin = self
-            .catalog_role
-            .as_deref()
-            .map(crate::privileges::request::pin_account);
+        let _pin = if self.server_rights {
+            Some(crate::privileges::request::pin_account("postgres"))
+        } else {
+            self.catalog_role
+                .as_deref()
+                .map(crate::privileges::request::pin_account)
+        };
+        let _own_rights = self
+            .server_rights
+            .then(crate::privileges::request::with_own_rights);
         let res = self.db.query_params_for_session(self.sid, sql, params);
         if self.audit_http {
             match &res {
-                Ok(rows) => record_http_audit(self.sid.0, self.catalog_role.as_deref(), sql, "ok", rows.len() as u64),
+                Ok(rows) => record_http_audit(self.sid.0, self.role_for_ai(), sql, "ok", rows.len() as u64),
                 Err(err) => {
                     let code = crate::protocol::postgres::handler::sqlstate_for_error(err);
-                    record_http_audit(self.sid.0, self.catalog_role.as_deref(), sql, code, 0);
+                    record_http_audit(self.sid.0, self.role_for_ai(), sql, code, 0);
                 }
             }
         }
@@ -300,17 +345,23 @@ impl<'a> AppSession<'a> {
     }
 
     pub fn exec(&self, sql: &str, params: &[Value]) -> Result<u64> {
-        let _pin = self
-            .catalog_role
-            .as_deref()
-            .map(crate::privileges::request::pin_account);
+        let _pin = if self.server_rights {
+            Some(crate::privileges::request::pin_account("postgres"))
+        } else {
+            self.catalog_role
+                .as_deref()
+                .map(crate::privileges::request::pin_account)
+        };
+        let _own_rights = self
+            .server_rights
+            .then(crate::privileges::request::with_own_rights);
         let res = self.db.execute_params_for_session(self.sid, sql, params);
         if self.audit_http {
             match &res {
-                Ok(affected) => record_http_audit(self.sid.0, self.catalog_role.as_deref(), sql, "ok", *affected),
+                Ok(affected) => record_http_audit(self.sid.0, self.role_for_ai(), sql, "ok", *affected),
                 Err(err) => {
                     let code = crate::protocol::postgres::handler::sqlstate_for_error(err);
-                    record_http_audit(self.sid.0, self.catalog_role.as_deref(), sql, code, 0);
+                    record_http_audit(self.sid.0, self.role_for_ai(), sql, code, 0);
                 }
             }
         }

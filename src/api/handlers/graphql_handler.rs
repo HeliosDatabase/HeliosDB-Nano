@@ -1148,28 +1148,55 @@ fn exec_insert(
     }
     let qtable = quote_sql_ident(&tm.name).map_err(|e| e.message)?;
     let mut returned = Vec::with_capacity(objects.len());
-    for obj in objects {
-        let mut cols = Vec::new();
-        let mut phs = Vec::new();
-        let mut params = Vec::new();
-        for (k, v) in obj {
-            let cty = col_type(tm, k).ok_or_else(|| format!("Unknown column '{k}' on table '{}'", tm.name))?;
-            cols.push(quote_sql_ident(k).map_err(|e| e.message)?);
-            params.push(json_to_sql_value(v, Some(cty)));
-            phs.push(format!("${}", params.len()));
-        }
-        // The owner of a row is the user who inserts it.
-        if let (RowScope::Owner(uid), Some(rcol)) = (ctx.row_scope, baas_rls_col(tm)) {
-            if !obj.contains_key(rcol) {
-                cols.push(quote_sql_ident(rcol).map_err(|e| e.message)?);
-                params.push(Value::String(uid.to_string()));
-                phs.push(format!("${}", params.len()));
+    // The owner of a row is the user who inserts it.
+    let owner = match (ctx.row_scope, baas_rls_col(tm)) {
+        (RowScope::Owner(uid), Some(rcol)) => Some((rcol, uid)),
+        _ => None,
+    };
+    // Rows that a policy checks are written by one statement: a refused row
+    // leaves none of the others behind.
+    let checked = crate::privileges::request::token_user().is_some()
+        && ctx.db.tenant_manager.should_apply_rls(&tm.name, "INSERT");
+    for chunk in objects.chunks(if checked { objects.len().max(1) } else { 1 }) {
+        let mut names: Vec<&str> = Vec::new();
+        for name in chunk.iter().flat_map(Map::keys).map(String::as_str) {
+            if !names.contains(&name) {
+                names.push(name);
             }
         }
+        if let Some((rcol, _)) = owner.filter(|(rcol, _)| !names.contains(rcol)) {
+            names.push(rcol);
+        }
+        let mut params = Vec::new();
+        let mut tuples = Vec::with_capacity(chunk.len());
+        for obj in chunk {
+            let mut terms = Vec::with_capacity(names.len());
+            for name in &names {
+                let value = match (obj.get(*name), owner) {
+                    (Some(given), _) => {
+                        let cty =
+                            col_type(tm, name).ok_or_else(|| format!("Unknown column '{name}' on table '{}'", tm.name))?;
+                        json_to_sql_value(given, Some(cty))
+                    }
+                    (None, Some((rcol, uid))) if rcol == *name => Value::String(uid.to_string()),
+                    (None, _) => {
+                        terms.push("DEFAULT".to_string());
+                        continue;
+                    }
+                };
+                params.push(value);
+                terms.push(format!("${}", params.len()));
+            }
+            tuples.push(format!("({})", terms.join(", ")));
+        }
+        let cols = names
+            .iter()
+            .map(|name| quote_sql_ident(name).map_err(|e| e.message))
+            .collect::<Result<Vec<_>, _>>()?;
         let sql = format!(
-            "INSERT INTO {qtable} ({}) VALUES ({}) RETURNING *",
+            "INSERT INTO {qtable} ({}) VALUES {} RETURNING *",
             cols.join(", "),
-            phs.join(", ")
+            tuples.join(", ")
         );
         let rows = query_rows_as_maps(ctx, tm, &sql, &params)?;
         returned.extend(rows);

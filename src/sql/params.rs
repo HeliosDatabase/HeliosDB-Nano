@@ -1050,6 +1050,13 @@ pub fn current_value(name: &str) -> Option<String> {
         }
         return replication_param_from_config(&crate::Config::default(), name);
     }
+    // What the verified token of an HTTP request says. A value the session set
+    // under the same name never stands in for it.
+    if let Some(claim) = name.strip_prefix("request.jwt.") {
+        if let Some(user) = crate::privileges::request::token_user() {
+            return user.setting(claim);
+        }
+    }
     if is_user_settable(name) {
         return crate::session_guc_tls(name)
             .or_else(|| default_value(name))

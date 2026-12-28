@@ -120,6 +120,28 @@ impl std::fmt::Debug for PolicyStore {
     }
 }
 
+/// The role a token names, for row-level security.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) enum TokenRole {
+    /// A role in the catalog that policies apply to.
+    Exists(Arc<str>),
+    /// The catalog has no such role.
+    Unknown(Arc<str>),
+    /// No role, a reserved name, a superuser, a role with BYPASSRLS, or one
+    /// whose record cannot be read: a token gains nothing by naming it.
+    Refused,
+}
+
+impl TokenRole {
+    /// The role whose policies apply; `None`: only those for PUBLIC.
+    pub(crate) fn subject(self) -> Option<Arc<str>> {
+        match self {
+            Self::Exists(role) => Some(role),
+            Self::Unknown(_) | Self::Refused => None,
+        }
+    }
+}
+
 /// The roles that exist without a record and are superusers.
 pub fn is_bootstrap_superuser(role: &str) -> bool {
     role == "postgres" || role == "helios"
@@ -352,6 +374,24 @@ impl PolicyStore {
     /// session's login role, else an HTTP / MCP request role in the catalog.
     pub fn effective_role(&self) -> Option<Arc<str>> {
         effective_role_for(self.storage.get().map(Arc::as_ref))
+    }
+
+    /// What the role of a request's token counts for.
+    pub(crate) fn token_role(&self, user: &crate::privileges::request::TokenUser) -> TokenRole {
+        let Some(role) = user.role.as_ref() else {
+            return TokenRole::Refused;
+        };
+        if crate::storage::is_reserved_role_name(role) {
+            return TokenRole::Refused;
+        }
+        let Some(storage) = self.storage.get() else {
+            return TokenRole::Unknown(Arc::clone(role));
+        };
+        match storage.catalog().get_role(role) {
+            Ok(Some(record)) if !record.rolsuper && !record.rolbypassrls => TokenRole::Exists(Arc::clone(role)),
+            Ok(None) => TokenRole::Unknown(Arc::clone(role)),
+            Ok(Some(_)) | Err(_) => TokenRole::Refused,
+        }
     }
 
     /// Is `role` exempt from every policy (a superuser, or BYPASSRLS)?

@@ -86,7 +86,11 @@ fn open_http_session<'a>(
         db.set_session_login_user(created, Some(r.clone()))?;
         created
     } else {
-        db.create_session(role.unwrap_or("heliosdb"), IsolationLevel::ReadCommitted)?
+        let created = db.create_session(role.unwrap_or("heliosdb"), IsolationLevel::ReadCommitted)?;
+        if role.is_some() {
+            db.set_session_login_user(created, None)?;
+        }
+        created
     };
     let _ = db.set_session_surface_override(sid, "http", "token");
     let _ = db.set_session_database_name(sid, "heliosdb");
@@ -158,7 +162,8 @@ pub async fn execute_query(
     Path(branch_name): Path<String>,
     Json(request): Json<QueryRequest>,
 ) -> Result<Json<QueryResponse>, ApiError> {
-    let role = crate::privileges::request::account().map(|a| a.to_string());
+    let role = Caller::current()
+        .map_or_else(|| crate::privileges::request::account().map(|a| a.to_string()), |c| c.sql_role());
     execute_query_inner(state, branch_name, role, request).await
 }
 
@@ -277,7 +282,8 @@ pub async fn execute_statement(
     headers: HeaderMap,
     Json(request): Json<ExecuteRequest>,
 ) -> Result<Json<ExecuteResponse>, ApiError> {
-    let role = crate::privileges::request::account().map(|a| a.to_string());
+    let role = Caller::current()
+        .map_or_else(|| crate::privileges::request::account().map(|a| a.to_string()), |c| c.sql_role());
     #[cfg(feature = "oads")]
     if state.db.oads_runtime.trusttags.has_policies() {
         let env = headers.get("x-trust-envelope").and_then(|v| v.to_str().ok());
