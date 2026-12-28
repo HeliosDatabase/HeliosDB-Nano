@@ -409,6 +409,18 @@ static COMMANDS: &[CommandSpec] = &[
         hidden: false,
     },
     CommandSpec {
+        name: "\\recommend",
+        aliases: &[],
+        args: "[table]",
+        summary: "Show workload-driven index recommendations",
+        category: Category::Schema,
+        section: "Indexes",
+        examples: &["\\recommend", "\\recommend products"],
+        show_examples: true,
+        local_only: false,
+        hidden: false,
+    },
+    CommandSpec {
         name: "\\branches",
         aliases: &[],
         args: "",

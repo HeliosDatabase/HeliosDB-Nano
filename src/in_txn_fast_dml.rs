@@ -1079,6 +1079,7 @@ impl EmbeddedDatabase {
             || self
                 .storage
                 .has_foreign_uncommitted_pk_removals_for_table(&spec.table_name, txn)
+            || self.storage.should_track_tenant_cdc_for_table(&spec.table_name)
         {
             return None;
         }

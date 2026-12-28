@@ -407,8 +407,9 @@ impl VectorIndexManager {
         self.persistent_key_manager.get().and_then(Option::as_ref).cloned()
     }
 
-    /// Stage authoritative latest row images and invalidate every vector dump
-    /// in the owning heap batch. No hook or mutation is executed here.
+    /// Stage authoritative latest row images in the owning heap batch (`N-L02`
+    /// keeps `vecsnapv:` markers on disk for WAL-tail replay). No hook or
+    /// mutation is executed here.
     pub(crate) fn stage_row_images(
         &self,
         table: &str,
@@ -419,47 +420,40 @@ impl VectorIndexManager {
         ceiling: usize,
     ) -> Result<()> {
         #[cfg(not(feature = "vector-persist"))]
-        let _ = (row, schema, tuple);
+        let _ = (row, schema, tuple, batch, ceiling);
         if !self.has_any_index() {
             return Ok(());
         }
-        // Preserve the existing global clean/dirty contract: the first
-        // mutation invalidates every cache marker, now in the owning row group.
-        if self.snapshot_clean.load(std::sync::atomic::Ordering::Acquire) {
-            for name in self.metadata.read().keys() {
-                batch.delete(super::index_snapshot::vec_snapshot_marker_key(name));
-                if batch.size_in_bytes() > ceiling {
-                    return Err(Error::write_group_too_large(batch.size_in_bytes(), ceiling));
+        #[cfg(feature = "vector-persist")]
+        {
+            let metadata: Vec<_> = self
+                .metadata
+                .read()
+                .values()
+                .filter(|meta| meta.table_name == table)
+                .cloned()
+                .collect();
+            for meta in metadata {
+                if let VectorIndexType::Persistent(config) = &meta.index_type {
+                    let vector = tuple.and_then(|tuple| Self::tuple_vector_value(schema, tuple, &meta.column_name));
+                    if vector.is_some_and(|vector| vector.len() != config.dimension) {
+                        return Err(Error::query_execution(format!(
+                            "vector dimension mismatch for index '{}'",
+                            meta.name
+                        )));
+                    }
+                    let image = crate::vector::persistent::encode_row_image(
+                        self.persistent_key_manager().as_deref(),
+                        vector,
+                    )?;
+                    batch.put(
+                        crate::vector::persistent::row_image_key(stable_index_id(&meta.name), row),
+                        image,
+                    );
+                    if batch.size_in_bytes() > ceiling {
+                        return Err(Error::write_group_too_large(batch.size_in_bytes(), ceiling));
+                    }
                 }
-            }
-        }
-        let metadata: Vec<_> = self
-            .metadata
-            .read()
-            .values()
-            .filter(|meta| meta.table_name == table)
-            .cloned()
-            .collect();
-        for meta in metadata {
-            batch.delete(super::index_snapshot::vec_snapshot_marker_key(&meta.name));
-            #[cfg(feature = "vector-persist")]
-            if let VectorIndexType::Persistent(config) = &meta.index_type {
-                let vector = tuple.and_then(|tuple| Self::tuple_vector_value(schema, tuple, &meta.column_name));
-                if vector.is_some_and(|vector| vector.len() != config.dimension) {
-                    return Err(Error::query_execution(format!(
-                        "vector dimension mismatch for index '{}'",
-                        meta.name
-                    )));
-                }
-                let image =
-                    crate::vector::persistent::encode_row_image(self.persistent_key_manager().as_deref(), vector)?;
-                batch.put(
-                    crate::vector::persistent::row_image_key(stable_index_id(&meta.name), row),
-                    image,
-                );
-            }
-            if batch.size_in_bytes() > ceiling {
-                return Err(Error::write_group_too_large(batch.size_in_bytes(), ceiling));
             }
         }
         Ok(())
@@ -3282,31 +3276,9 @@ mod tests {
         manager
             .stage_row_images("t", 1, &schema, Some(&new), &mut batch, usize::MAX)
             .unwrap();
-        #[derive(Default)]
-        struct Deleted {
-            keys: std::collections::BTreeSet<Vec<u8>>,
-            saw_put: bool,
-        }
-        impl rocksdb::WriteBatchIterator for Deleted {
-            fn put(&mut self, _: Box<[u8]>, _: Box<[u8]>) {
-                self.saw_put = true;
-            }
-            fn delete(&mut self, key: Box<[u8]>) {
-                self.keys.insert(key.into_vec());
-            }
-        }
-        let mut deleted = Deleted::default();
-        batch.iterate(&mut deleted);
-        assert!(!deleted.saw_put, "Standard snapshot staging has no value writes");
-        assert_eq!(
-            deleted.keys,
-            [
-                super::super::index_snapshot::vec_snapshot_marker_key("t_vec"),
-                super::super::index_snapshot::vec_snapshot_marker_key("u_vec"),
-            ]
-            .into_iter()
-            .collect(),
-            "all dump validity markers ride the owning group"
+        assert!(
+            batch.is_empty(),
+            "Standard staging writes no row images and keeps v2 vecsnapv markers for N-L02 WAL-tail replay"
         );
         for action in undo.iter().rev() {
             manager.apply_undo_ram_only(action);

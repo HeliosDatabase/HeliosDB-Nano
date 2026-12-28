@@ -551,6 +551,10 @@ struct CommitPostGateCtx {
     staged_snapshot: Option<super::time_travel::SnapshotMetadata>,
     handed_snapshot_to_gate: bool,
     pending_commit_events: Vec<super::commit_bus::CommittedRowEvent>,
+    pending_tcdc_publish: Option<(
+        Arc<crate::tenant::TenantManager>,
+        Vec<(crate::tenant::TenantId, Vec<crate::tenant::ChangeEvent>)>,
+    )>,
     group_fsync: bool,
 }
 
@@ -3582,7 +3586,9 @@ impl Transaction {
             || self.derive_wal_at_commit.load(Ordering::Acquire)
             || self.vector_rows.get().is_some()
             || (self.versioning_enabled && !super::engine::copy_vrange_enabled())
-            || engine.is_some_and(|e| e.should_track_mv_deltas() || e.commit_bus().has_any_listeners())
+            || engine.is_some_and(|e| {
+                e.should_track_mv_deltas() || e.commit_bus().has_any_listeners() || e.has_active_tenant_cdc()
+            })
     }
 
     /// Stage a sorted external `.sst` bulk COPY for zero-WAL O(1) ingestion on COMMIT.
@@ -4558,7 +4564,8 @@ impl Transaction {
         let mv_or_rt_active = engine_ref.is_some_and(|engine| {
             let check_mv = engine.should_track_mv_deltas();
             let check_rt = engine.commit_bus().has_any_listeners();
-            if !check_mv && !check_rt {
+            let check_tcdc = engine.has_active_tenant_cdc();
+            if !check_mv && !check_rt && !check_tcdc {
                 return false;
             }
             let unattr = unattributed_writes;
@@ -4573,6 +4580,11 @@ impl Transaction {
                         || tables_guard
                             .as_ref()
                             .is_some_and(|g| g.iter().any(|t| engine.commit_bus().has_table_subscribers(t)))))
+                || (check_tcdc
+                    && (unattr
+                        || tables_guard
+                            .as_ref()
+                            .is_some_and(|g| g.iter().any(|t| engine.should_track_tenant_cdc_for_table(t)))))
         });
         let mut cached_no_non_deferred_smfi: Option<bool> = None;
         let mut check_no_non_deferred_smfi = || -> bool {
@@ -4624,14 +4636,17 @@ impl Transaction {
             && self.serializable_registry.as_ref().is_none_or(|r| !r.should_publish())
             && check_no_non_deferred_smfi();
 
-        if has_pending_sst_commit && self.versioning_enabled {
+        if has_pending_sst_commit {
             let batch = batch_opt.get_or_insert_with(rocksdb::WriteBatch::default);
             for sc in &sst_copies {
-                let marker_key =
-                    super::copy_marker::CopyMarkers::marker_key(&sc.table_name, sc.first_row_id, sc.last_row_id);
-                batch.put(marker_key.as_bytes(), commit_ts_bytes);
-                if crate::write_volume::enabled() {
-                    crate::write_volume::add(crate::write_volume::Category::Version, (marker_key.len() + 8) as u64);
+                batch.delete(super::index_snapshot::art_snapshot_marker_key(&sc.table_name));
+                if self.versioning_enabled {
+                    let marker_key =
+                        super::copy_marker::CopyMarkers::marker_key(&sc.table_name, sc.first_row_id, sc.last_row_id);
+                    batch.put(marker_key.as_bytes(), commit_ts_bytes);
+                    if crate::write_volume::enabled() {
+                        crate::write_volume::add(crate::write_volume::Category::Version, (marker_key.len() + 8) as u64);
+                    }
                 }
             }
         }
@@ -4821,6 +4836,34 @@ impl Transaction {
             }
         } else {
             (Vec::new(), false)
+        };
+        if let Some(engine) = engine_ref {
+            let tables_guard = self.written_tables.read_guard();
+            if let Err(error) = engine.check_tenant_migration_fence_for_txn(
+                unattributed_writes,
+                tables_guard.iter().map(String::as_str),
+                &self.insert_log.read(),
+                self.write_set.as_dashmap(),
+            ) {
+                return Err(self.abort_partial_commit(commit_ts, error));
+            }
+        }
+        let mut pending_tcdc_publish = if let Some(engine) = engine_ref {
+            if engine.has_active_tenant_cdc() {
+                let batch = batch_opt.get_or_insert_with(rocksdb::WriteBatch::default);
+                match engine.stage_txn_tcdc_events(
+                    &self.insert_log.read(),
+                    self.write_set.as_dashmap(),
+                    batch,
+                ) {
+                    Ok(tcdc) => tcdc,
+                    Err(error) => return Err(self.abort_partial_commit(commit_ts, error)),
+                }
+            } else {
+                None
+            }
+        } else {
+            None
         };
 
         // W2.5: raise the committed-write watermark for every table this
@@ -5047,7 +5090,8 @@ impl Transaction {
             plan.write_call_started();
         }
         let wal_last_lsn = staged_wal.as_ref().and_then(|(_, staged)| staged.highest_lsn());
-        let needs_sync_write = (self.sync_commit && (!group_fsync || has_pending_sst_commit)) || wal_force_sync;
+        let needs_sync_write =
+            (self.sync_commit && !group_fsync) || has_pending_sst_commit || wal_force_sync;
         let can_combine = self.gate.has_counter_values()
             && self.rocksdb_wal_enabled
             && !needs_sync_write
@@ -5078,6 +5122,7 @@ impl Transaction {
                     staged_snapshot: $ss,
                     handed_snapshot_to_gate: $h,
                     pending_commit_events,
+                    pending_tcdc_publish: pending_tcdc_publish.take(),
                     group_fsync,
                 }
             };
@@ -5110,7 +5155,8 @@ impl Transaction {
                 && on_commit.is_empty()
                 && vector_plan.is_none()
                 && !self.is_on_branch()
-                && !self.has_unattributed_writes.load(Ordering::Acquire);
+                && !self.has_unattributed_writes.load(Ordering::Acquire)
+                && pending_tcdc_publish.is_none();
 
             if allow_async_follower
                 && trusted_cf0_dml
@@ -5443,6 +5489,8 @@ impl Transaction {
                     eng.row_locks().note_rows_changed(&sc.table_name);
                     eng.implicit_smfi().invalidate_table(&sc.table_name);
                     eng.smfi_slab_cache.invalidate_table(&sc.table_name);
+                    eng.predicate_pushdown().invalidate_or_mark_dirty(&sc.table_name);
+                    eng.gin_indexes().mark_table_dirty(&sc.table_name);
                 }
                 if let Some(ser_reg) = &self.serializable_registry {
                     if ser_reg.should_publish() {
@@ -5631,6 +5679,7 @@ impl Transaction {
             staged_snapshot,
             handed_snapshot_to_gate,
             pending_commit_events,
+            pending_tcdc_publish,
             group_fsync,
         } = ctx;
 
@@ -5773,6 +5822,26 @@ impl Transaction {
         if result.is_ok() && !pending_commit_events.is_empty() {
             if let Some(engine) = engine_ref {
                 engine.commit_bus().publish(&pending_commit_events);
+            }
+        }
+        if result.is_ok() {
+            if let Some((tm, grouped_tcdc)) = pending_tcdc_publish {
+                for (tid, tcdc_events) in grouped_tcdc {
+                    tm.commit_cdc_events(tid, tcdc_events);
+                }
+            }
+            if let Some(engine) = engine_ref {
+                let tables_guard = self.written_tables.read_guard();
+                engine.apply_txn_commit_filter_updates(
+                    &self.insert_log.read(),
+                    self.write_set.as_dashmap(),
+                    tables_guard.iter().map(String::as_str),
+                );
+            }
+        } else if let Some(engine) = engine_ref {
+            for table in self.written_tables.read_guard().iter() {
+                engine.predicate_pushdown().invalidate_or_mark_dirty(table);
+                engine.gin_indexes().mark_table_dirty(table);
             }
         }
 
@@ -8187,12 +8256,14 @@ impl Transaction {
         };
         let has_mv = engine.should_track_mv_deltas();
         let has_rt = engine.commit_bus().has_any_listeners();
-        if !has_mv && !has_rt {
+        let has_tcdc = engine.has_active_tenant_cdc();
+        if !has_mv && !has_rt && !has_tcdc {
             return true;
         }
         !self.staged_deltas.lock().iter().any(|d| {
             (has_mv && engine.should_track_mv_deltas_for_table(&d.table_name))
                 || (has_rt && engine.commit_bus().has_table_subscribers(&d.table_name))
+                || (has_tcdc && engine.should_track_tenant_cdc_for_table(&d.table_name))
         })
     }
 

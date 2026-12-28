@@ -2262,31 +2262,12 @@ impl Drop for EmbeddedDatabase {
             }
         }
 
-        // R4.2: checkpoint ART/HNSW index snapshots at clean shutdown so the
-        // next open loads them instead of re-scanning every table. Skipped
-        // when any transaction is still open — its eagerly-applied index
-        // entries are not committed data and must not be snapshotted (the
-        // next open rebuilds from rows instead, which is always correct).
-        // Runs LAST of the two durable close-time writes — see the ordering
-        // requirement documented on the counter flush above.
+        // GH#35 (A2): advance the durable logical-WAL checkpoint at a CLEAN
+        // close, after the row counters above are durable and BEFORE the index
+        // snapshot checkpoint so the snapshot markers record the final clean
+        // RocksDB sequence number prior to memtable flush.
         let txn_open = self.global_txn_active.load(std::sync::atomic::Ordering::Acquire)
             || self.session_txn_count.load(std::sync::atomic::Ordering::Acquire) > 0;
-        if writes_at_close && last_owner && !txn_open && self.storage.index_snapshots_on_close() {
-            if let Err(e) = self.storage.persist_index_snapshots() {
-                tracing::warn!("index snapshot checkpoint at close failed: {}", e);
-            }
-        } else if last_owner && txn_open {
-            tracing::debug!("skipping index snapshot checkpoint: transaction still open at drop");
-        }
-
-        // GH#35 (A2): advance the durable logical-WAL checkpoint at a CLEAN
-        // close, after the row counters and index snapshots above are durable.
-        // Every entry a session wrote is already applied by the time this runs,
-        // so leaving it above the checkpoint only gives the next open history
-        // it cannot tell apart from redo — the GH#35 data-loss shape. Skipped
-        // with a transaction still open (its write set is not committed data)
-        // and on `clone_for_trigger()` clones (the last-owner gate below), so a
-        // trigger firing mid-statement can never checkpoint.
         if writes_at_close
             && !txn_open
             && self.storage.wal_checkpoint_on_close()
@@ -2295,6 +2276,21 @@ impl Drop for EmbeddedDatabase {
             if let Err(e) = self.storage.checkpoint_logical_wal() {
                 tracing::warn!("logical WAL checkpoint at close failed: {}", e);
             }
+        }
+
+        // R4.2: checkpoint ART/HNSW index snapshots at clean shutdown so the
+        // next open loads them instead of re-scanning every table. Skipped
+        // when any transaction is still open — its eagerly-applied index
+        // entries are not committed data and must not be snapshotted (the
+        // next open rebuilds from rows instead, which is always correct).
+        // Runs LAST of the durable close-time writes — see the ordering
+        // requirement documented on the counter flush above.
+        if writes_at_close && last_owner && !txn_open && self.storage.index_snapshots_on_close() {
+            if let Err(e) = self.storage.persist_index_snapshots() {
+                tracing::warn!("index snapshot checkpoint at close failed: {}", e);
+            }
+        } else if last_owner && txn_open {
+            tracing::debug!("skipping index snapshot checkpoint: transaction still open at drop");
         }
 
         // Flush RocksDB's memtables after every close-time write above, so the
@@ -14489,19 +14485,6 @@ impl EmbeddedDatabase {
                                     return Err(Error::query_execution(format!("Storage quota exceeded: {}", e)));
                                 }
                             }
-
-                            // Record CDC event for INSERT
-                            let new_values = serde_json::to_string(&tuple.values).unwrap_or_else(|_| "[]".to_string());
-
-                            self.tenant_manager.record_change_event(
-                                crate::tenant::ChangeType::Insert,
-                                table_name.to_string(),
-                                row_id.to_string(),
-                                None, // no old values for INSERT
-                                Some(new_values),
-                                context.tenant_id,
-                                None, // transaction_id could be added if tracked
-                            );
                         }
 
                         self.trigger_after_insert(trg.as_ref(), table_name, &schema, &tuple, row_id)?;
@@ -15112,24 +15095,6 @@ impl EmbeddedDatabase {
                         let row_id = new_tuple.row_id.unwrap_or(0);
                         updates.push((row_id, old_tuple.clone(), new_tuple.clone()));
 
-                        // Record CDC event for UPDATE
-                        if let Some(context) = self.effective_tenant_context() {
-                            let old_values =
-                                serde_json::to_string(&old_tuple.values).unwrap_or_else(|_| "[]".to_string());
-                            let new_values =
-                                serde_json::to_string(&new_tuple.values).unwrap_or_else(|_| "[]".to_string());
-
-                            self.tenant_manager.record_change_event(
-                                crate::tenant::ChangeType::Update,
-                                table_name.to_string(),
-                                row_id.to_string(),
-                                Some(old_values),
-                                Some(new_values),
-                                context.tenant_id,
-                                None,
-                            );
-                        }
-
                         if let Some(trg) = &trg {
                             trg.after_row(Some(&old_tuple), Some(&new_tuple));
                         }
@@ -15470,22 +15435,6 @@ impl EmbeddedDatabase {
                             // Collect tuple for RETURNING clause before deletion
                             if let Some(p) = &returning_projection {
                                 returned_tuples.push(p.project(&tuple)?);
-                            }
-
-                            // Record CDC event for DELETE
-                            if let Some(context) = self.effective_tenant_context() {
-                                let old_values =
-                                    serde_json::to_string(&tuple.values).unwrap_or_else(|_| "[]".to_string());
-
-                                self.tenant_manager.record_change_event(
-                                    crate::tenant::ChangeType::Delete,
-                                    table_name.to_string(),
-                                    row_id.to_string(),
-                                    Some(old_values),
-                                    None, // no new values for DELETE
-                                    context.tenant_id,
-                                    None,
-                                );
                             }
                         }
 
@@ -17909,8 +17858,14 @@ impl EmbeddedDatabase {
 
         let table_name = Self::plan_insert_table(plan)?;
         let shard_info = self.shard_fast_write_info(table_name)?;
+        if let Err(e) = self.storage.check_tenant_migration_fence(table_name) {
+            return Some(Err(e));
+        }
         // Spec R5.1: before the spec, so it is read with no schema statement running.
         let _locks = lock_main_table_or_return!(self, table_name);
+        if let Err(e) = self.storage.check_tenant_migration_fence(table_name) {
+            return Some(Err(e));
+        }
         let spec = match self.fast_param_insert_spec(sql, plan, true)? {
             Ok(spec) => spec,
             Err(e) => return Some(Err(e)),
@@ -18076,8 +18031,14 @@ impl EmbeddedDatabase {
             return Some(self.insert_validated_tuples_in_transaction(&spec.table_name, tuples, &spec.schema, txn));
         }
         drop(txn_guard);
+        if let Err(e) = self.storage.check_tenant_migration_fence(&spec.table_name) {
+            return Some(Err(e));
+        }
         // Spec R5.1: through the batch's write or commit, every branch below.
         let _locks = lock_main_table_at_generation_or_return!(self, &spec.table_name, generation);
+        if let Err(e) = self.storage.check_tenant_migration_fence(&spec.table_name) {
+            return Some(Err(e));
+        }
 
         if !self.storage.fast_dml_requires_logical_wal() && Self::fast_insert_batch_can_use_direct_write(&spec.schema) {
             let prepared = match self.prepare_fast_insert_batch(&spec.table_name, tuples, &spec.schema) {
@@ -18530,12 +18491,18 @@ impl EmbeddedDatabase {
             return Err(rows);
         }
 
+        if let Err(e) = self.storage.check_tenant_migration_fence(table_name) {
+            return Ok(Err(e));
+        }
         // Spec R5.1: COPY FROM's lock, through its one batch. COPY reaches this from the
         // wire handler with no statement above it, off the async worker.
         let _locks = match self.storage.lock_main_table_for_write(table_name) {
             Ok(locks) => locks,
             Err(e) => return Ok(Err(e)),
         };
+        if let Err(e) = self.storage.check_tenant_migration_fence(table_name) {
+            return Ok(Err(e));
+        }
         let explicit_columns: Option<Vec<&str>> =
             (!columns.is_empty()).then(|| columns.iter().map(String::as_str).collect());
         // `fast_literal_insert_spec` resolves the schema + column indices and
@@ -20029,8 +19996,14 @@ impl EmbeddedDatabase {
                 returning,
                 ..
             } => {
+                if let Err(e) = self.storage.check_tenant_migration_fence(table_name) {
+                    return Some(Err(e));
+                }
                 // Spec R5.1: through the whole batch.
                 let _locks = lock_main_table_or_return!(self, table_name);
+                if let Err(e) = self.storage.check_tenant_migration_fence(table_name) {
+                    return Some(Err(e));
+                }
                 let spec = match self.fast_param_update_spec(sql, table_name, assignments, selection, returning)? {
                     Ok(spec) => spec,
                     Err(e) => return Some(Err(e)),
@@ -20073,8 +20046,14 @@ impl EmbeddedDatabase {
                 returning,
                 ..
             } => {
+                if let Err(e) = self.storage.check_tenant_migration_fence(table_name) {
+                    return Some(Err(e));
+                }
                 // Spec R5.1: through the whole batch.
                 let _locks = lock_main_table_or_return!(self, table_name);
+                if let Err(e) = self.storage.check_tenant_migration_fence(table_name) {
+                    return Some(Err(e));
+                }
                 let spec = match self.fast_param_delete_spec(sql, table_name, selection, returning)? {
                     Ok(spec) => spec,
                     Err(e) => return Some(Err(e)),
@@ -20153,7 +20132,13 @@ impl EmbeddedDatabase {
         let prefix = trimmed.as_bytes().get(..6)?;
         if prefix.eq_ignore_ascii_case(b"UPDATE") {
             let spec = self.cached_fast_param_update_spec(sql)?;
+            if let Err(e) = self.storage.check_tenant_migration_fence(&spec.table_name) {
+                return Some(Err(e));
+            }
             let _locks = lock_main_table_at_generation_or_return!(self, &spec.table_name, generation);
+            if let Err(e) = self.storage.check_tenant_migration_fence(&spec.table_name) {
+                return Some(Err(e));
+            }
             if self.tenant_manager.should_apply_rls(&spec.table_name, "UPDATE")
                 || self.trigger_registry.has_triggers_for_table(&spec.table_name)
                 || self.partition_is_parent(&spec.table_name)
@@ -20166,7 +20151,13 @@ impl EmbeddedDatabase {
 
         if prefix.eq_ignore_ascii_case(b"DELETE") {
             let spec = self.cached_fast_param_delete_spec(sql)?;
+            if let Err(e) = self.storage.check_tenant_migration_fence(&spec.table_name) {
+                return Some(Err(e));
+            }
             let _locks = lock_main_table_at_generation_or_return!(self, &spec.table_name, generation);
+            if let Err(e) = self.storage.check_tenant_migration_fence(&spec.table_name) {
+                return Some(Err(e));
+            }
             if self.tenant_manager.should_apply_rls(&spec.table_name, "DELETE")
                 || self.trigger_registry.has_triggers_for_table(&spec.table_name)
                 || self.partition_is_parent(&spec.table_name)
@@ -20287,8 +20278,14 @@ impl EmbeddedDatabase {
             return None;
         }
 
+        if let Err(e) = self.storage.check_tenant_migration_fence(table_name) {
+            return Some(Err(e));
+        }
         // Spec R5.1: before the spec and before the row it reads.
         let _locks = lock_main_table_or_return!(self, table_name);
+        if let Err(e) = self.storage.check_tenant_migration_fence(table_name) {
+            return Some(Err(e));
+        }
         let spec = match self.fast_param_update_spec(sql, table_name, assignments, selection, returning)? {
             Ok(spec) => spec,
             Err(e) => return Some(Err(e)),
@@ -20536,8 +20533,14 @@ impl EmbeddedDatabase {
             return None;
         }
 
+        if let Err(e) = self.storage.check_tenant_migration_fence(table_name) {
+            return Some(Err(e));
+        }
         // Spec R5.1: before the spec and before the row it reads.
         let _locks = lock_main_table_or_return!(self, table_name);
+        if let Err(e) = self.storage.check_tenant_migration_fence(table_name) {
+            return Some(Err(e));
+        }
         let spec = match self.fast_param_delete_spec(sql, table_name, selection, returning)? {
             Ok(spec) => spec,
             Err(e) => return Some(Err(e)),
@@ -20595,9 +20598,10 @@ impl EmbeddedDatabase {
             return None;
         }
         let pk_key = crate::storage::art_manager::ArtIndexManager::encode_key(std::slice::from_ref(pk_value));
+        let use_pk_only = spec.pk_only_delete && !self.storage.should_track_tenant_cdc_for_table(&spec.table_name);
         // Spec R5.4 (P12): the epoch before the read, the row's lock after it.
         let epoch = self.storage.row_locks().table_epoch(&spec.table_name);
-        let (row_id, existing_row) = if spec.pk_only_delete {
+        let (row_id, existing_row) = if use_pk_only {
             match self.storage.art_indexes().pk_index_lookup(&spec.table_name, &pk_key) {
                 Some(row_id) => (row_id, None),
                 None => return Some(Ok(0)),
@@ -20644,7 +20648,7 @@ impl EmbeddedDatabase {
             ),
         };
         let existing_row = match checked {
-            FastPkRow::Current(row) => (!spec.pk_only_delete).then_some(row),
+            FastPkRow::Current(row) => (!use_pk_only).then_some(row),
             FastPkRow::Gone => return Some(Ok(0)),
             FastPkRow::Decline => return None,
             FastPkRow::Failed(e) => return Some(Err(e)),
@@ -20653,7 +20657,7 @@ impl EmbeddedDatabase {
         // Spec R5.4 (F1.3): the logical-WAL entry rides the delete's own write group
         // (`StorageEngine::write_fast_row_change`).
         let result = (|| {
-            if spec.pk_only_delete {
+            if use_pk_only {
                 self.storage
                     .delete_tuple_fast_pk_only(&spec.table_name, row_id, &pk_key, pk_value)
             } else {
@@ -22321,9 +22325,15 @@ impl EmbeddedDatabase {
             return None;
         }
         let shard_info = self.shard_fast_write_info(table_name)?;
+        if let Err(e) = self.storage.check_tenant_migration_fence(table_name) {
+            return Some(Err(e));
+        }
 
         // Spec R5.1: before the spec, so it is read with no schema statement running.
         let _locks = lock_main_table_or_return!(self, table_name);
+        if let Err(e) = self.storage.check_tenant_migration_fence(table_name) {
+            return Some(Err(e));
+        }
         let spec = match self.fast_literal_insert_spec(table_name, columns.as_deref(), None, true)? {
             Ok(spec) => spec,
             Err(e) => return Some(Err(e)),
@@ -23244,9 +23254,15 @@ impl EmbeddedDatabase {
         }
 
         let shard_info = self.shard_fast_write_info(table_name)?;
+        if let Err(e) = self.storage.check_tenant_migration_fence(table_name) {
+            return Some(Err(e));
+        }
 
         // Spec R5.1: before the spec and before the row it reads.
         let _locks = lock_main_table_or_return!(self, table_name);
+        if let Err(e) = self.storage.check_tenant_migration_fence(table_name) {
+            return Some(Err(e));
+        }
         let set_cols: Vec<&str> = assignments.iter().map(|(c, _)| *c).collect();
         let pk_cols: Vec<&str> = pk_preds.iter().map(|(c, _)| *c).collect();
         let spec = match self.fast_literal_update_spec(table_name, &set_cols, &pk_cols)? {
@@ -23533,6 +23549,9 @@ impl EmbeddedDatabase {
             return None;
         }
 
+        if let Err(e) = self.storage.check_tenant_migration_fence(table_name) {
+            return Some(Err(e));
+        }
         // Spec R5.1: before the spec and before the row it reads, into the scope both
         // callers opened, which outlives the write.
         let in_callers_scope = self.storage.table_locks().statement_scope();
@@ -23540,6 +23559,9 @@ impl EmbeddedDatabase {
             return Some(Err(e));
         }
         drop(in_callers_scope);
+        if let Err(e) = self.storage.check_tenant_migration_fence(table_name) {
+            return Some(Err(e));
+        }
         let fk_mode = self.session_fk_mode();
         let fk_source = *self.fk_validation_source.read();
         let spec = match self.fast_literal_delete_spec(table_name, pk_col, fk_mode, fk_source)? {
@@ -23561,9 +23583,11 @@ impl EmbeddedDatabase {
         // with no valid key for the PK column's type (GH#15).
         let pk_value = Self::fast_parse_pk_probe_value(pk_val_str, &spec.pk_data_type)?;
         let pk_key = crate::storage::art_manager::ArtIndexManager::encode_key(std::slice::from_ref(&pk_value));
+        let use_pk_only =
+            spec.pk_only_delete && !require_tuple && !self.storage.should_track_tenant_cdc_for_table(&spec.table_name);
         // Spec R5.4 (P12): before the row is read (`FastDeleteTarget::epoch`).
         let epoch = self.storage.row_locks().table_epoch(&spec.table_name);
-        let (row_id, existing_row) = if spec.pk_only_delete && !require_tuple {
+        let (row_id, existing_row) = if use_pk_only {
             match self.storage.art_indexes().pk_index_lookup(&spec.table_name, &pk_key) {
                 Some(row_id) => (row_id, None),
                 None => return Some(Ok(None)),
@@ -23598,7 +23622,7 @@ impl EmbeddedDatabase {
             pk_value,
             schema: std::sync::Arc::clone(&spec.schema),
             existing_row,
-            pk_only_delete: spec.pk_only_delete,
+            pk_only_delete: use_pk_only,
             pk_col_idx: spec.pk_col_idx,
             epoch,
         })))
@@ -25066,7 +25090,10 @@ impl EmbeddedDatabase {
             projection,
             &analyzed_predicates,
         ) {
-            Ok(Some(rows)) => Some(Ok(rows)),
+            Ok(Some(rows)) => {
+                self.storage.index_workload().maybe_record_plan(plan);
+                Some(Ok(rows))
+            }
             Ok(None) => None,
             Err(e) => Some(Err(e)),
         }
@@ -38097,10 +38124,16 @@ impl EmbeddedDatabase {
         if !self.storage.fast_row_write_is_bounded(&spec.table_name, &spec.schema) {
             return None;
         }
+        if let Err(e) = self.storage.check_tenant_migration_fence(&spec.table_name) {
+            return Some(Err(e));
+        }
         let _table_hold = match self.storage.lock_main_table_for_write_owned(&spec.table_name) {
             Ok(h) => h,
             Err(_) => return None,
         };
+        if let Err(e) = self.storage.check_tenant_migration_fence(&spec.table_name) {
+            return Some(Err(e));
+        }
         if self.storage.schema_generation() != generation
             || self.tenant_manager.should_apply_rls(&spec.table_name, "UPDATE")
             || self.trigger_registry.has_triggers_for_table(&spec.table_name)

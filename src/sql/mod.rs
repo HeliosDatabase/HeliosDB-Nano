@@ -26,6 +26,7 @@ pub mod functions;
 pub mod graph_functions;
 pub mod hybrid_search_fn;
 pub(crate) mod index_form_plan; // CREATE INDEX: multi-column keys, partial predicates, expression keys
+pub mod index_recommender; // Workload-driven index recommendation engine (N-L03)
 pub mod interpolate; // Shared `$`-placeholder scanner + SQL-literal renderer for routine bodies
 pub mod json_sql_std; // SQL:2023 / PG 18 SQL/JSON syntax & JSON_TABLE
 pub mod jsonpath; // RFC 9535 / SQL:2023 JSONPath extensions & syntax validation

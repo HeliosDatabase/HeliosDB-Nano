@@ -2996,6 +2996,12 @@ impl LogicalPlan {
                     }
                     return Arc::new(schema);
                 }
+                if let Some(mut schema) = crate::sql::index_recommender::srf_schema(function_name, alias.as_deref()) {
+                    if decoded.with_ordinality {
+                        crate::sql::procedural::srf::append_ordinality_column(&mut schema, &src);
+                    }
+                    return Arc::new(schema);
+                }
                 if matches!(
                     function_name.as_str(),
                     "json_each" | "json_each_text" | "jsonb_each" | "jsonb_each_text"

@@ -2174,15 +2174,58 @@ impl Evaluator {
     }
 
     fn recommend_indexes_json(args: &[Value]) -> Result<Value> {
-        let sql = Self::required_string_arg(args, 0, "heliosdb_recommend_indexes")?;
-        Ok(Value::Json(
-            serde_json::Value::Array(Self::recommendations_for_sql(sql)).to_string(),
-        ))
+        let arg_opt = match args.first() {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) | Some(Value::Json(s)) => Some(s.as_str()),
+            Some(_) => {
+                return Err(Error::query_execution(
+                    "heliosdb_recommend_indexes() argument must be text",
+                ))
+            }
+        };
+        let recs = crate::sql::index_recommender::recommend_for_sql_or_engine(
+            crate::sql::sequences::current_engine().as_deref(),
+            arg_opt,
+        )?;
+        let json_recs: Vec<serde_json::Value> = recs
+            .into_iter()
+            .map(|r| {
+                serde_json::json!({
+                    "table": r.table_name,
+                    "columns": r.columns,
+                    "index_type": r.index_type.as_str(),
+                    "estimated_selectivity": r.estimated_selectivity,
+                    "estimated_scan_savings": r.estimated_scan_savings,
+                    "roi_score": r.roi_score,
+                    "reason": r.reason,
+                    "create_statement": r.create_statement,
+                })
+            })
+            .collect();
+        Ok(Value::Json(serde_json::Value::Array(json_recs).to_string()))
     }
 
     fn self_drive_plan_json(args: &[Value]) -> Result<Value> {
         let sql = Self::required_string_arg(args, 0, "heliosdb_self_drive_plan")?;
-        let recommendations = Self::recommendations_for_sql(sql);
+        let recs = crate::sql::index_recommender::recommend_for_sql_or_engine(
+            crate::sql::sequences::current_engine().as_deref(),
+            Some(sql),
+        )?;
+        let recommendations: Vec<serde_json::Value> = recs
+            .into_iter()
+            .map(|r| {
+                serde_json::json!({
+                    "table": r.table_name,
+                    "columns": r.columns,
+                    "index_type": r.index_type.as_str(),
+                    "estimated_selectivity": r.estimated_selectivity,
+                    "estimated_scan_savings": r.estimated_scan_savings,
+                    "roi_score": r.roi_score,
+                    "reason": r.reason,
+                    "create_statement": r.create_statement,
+                })
+            })
+            .collect();
         let plan = serde_json::json!({
             "mode": "preview",
             "safe_loop": [
@@ -2195,48 +2238,6 @@ impl Evaluator {
             "auto_promote": false,
         });
         Ok(Value::Json(plan.to_string()))
-    }
-
-    fn recommendations_for_sql(sql: &str) -> Vec<serde_json::Value> {
-        let lower = sql.to_ascii_lowercase();
-        let Some(from_pos) = lower.find(" from ") else {
-            return Vec::new();
-        };
-        let after_from = &sql[from_pos + 6..];
-        let table = after_from
-            .split_whitespace()
-            .next()
-            .unwrap_or_default()
-            .trim_matches(|c: char| c == '"' || c == '`' || c == ';');
-        if table.is_empty() {
-            return Vec::new();
-        }
-
-        let Some(where_pos) = lower.find(" where ") else {
-            return Vec::new();
-        };
-        let after_where = &sql[where_pos + 7..];
-        let column = after_where
-            .split(|c: char| c == '=' || c == '<' || c == '>' || c.is_whitespace())
-            .find(|part| {
-                let p = part.trim_matches(|c: char| c == '"' || c == '`' || c == '(' || c == ')');
-                !p.is_empty() && !matches!(p.to_ascii_lowercase().as_str(), "and" | "or" | "not")
-            })
-            .unwrap_or_default()
-            .trim_matches(|c: char| c == '"' || c == '`' || c == '(' || c == ')');
-        if column.is_empty() {
-            return Vec::new();
-        }
-
-        let index_name = format!("idx_{}_{}", table.replace('.', "_"), column);
-        vec![serde_json::json!({
-            "table": table,
-            "columns": [column],
-            "index_type": "btree",
-            "roi_score": 70.0,
-            "reason": "Frequent filtered lookup candidate detected from SQL text",
-            "create_statement": format!("CREATE INDEX {} ON {} ({})", index_name, table, column),
-        })]
     }
 
     fn required_string_arg<'a>(args: &'a [Value], index: usize, function_name: &str) -> Result<&'a str> {

@@ -237,11 +237,8 @@ pub(crate) fn teardown_index_structures(
             }
         }
         Some(IndexFamily::DdlOnly) => {
-            // DDL-only by construction — `handle_create_index` persists the
-            // definition and builds NOTHING (the `@@` operator scans). So there
-            // is no backing structure to remove and this is not a silent skip:
-            // deleting the definition is the entire drop.
-            // An expression index over a tree method has a tree (`index_form`).
+            // Expression index over a tree method has a tree (`index_form`);
+            // GIN indexes have a live JSONB/FTS structure in `gin_indexes`.
             if storage.art_indexes().index_exists(index_name) {
                 if let Err(e) = storage.art_indexes().drop_index(index_name) {
                     return Err(Error::query_execution(format!(
@@ -249,10 +246,11 @@ pub(crate) fn teardown_index_structures(
                         index_name, e
                     )));
                 }
+            } else if storage.gin_indexes().index_exists(index_name) {
+                storage.gin_indexes().drop_index(index_name);
             } else {
                 tracing::info!(
-                    "dropping index '{}': gin/gist indexes are DDL-only in this build; \
-                     removing the catalog definition (there is no backing index)",
+                    "dropping index '{}': no live GIN/GiST structure registered; removing catalog definition",
                     index_name
                 );
             }
@@ -271,6 +269,53 @@ pub(crate) fn teardown_index_structures(
             )));
         }
     }
+    Ok(())
+}
+
+/// Build and backfill a live JSONB or FTS GIN index (`USING gin`) if the
+/// index definition targets a compatible column.
+pub fn build_gin_index_for_definition(
+    storage: &StorageEngine,
+    index_name: &str,
+    table_name: &str,
+    column_name: &str,
+    index_type: Option<&str>,
+    options: &[crate::sql::logical_plan::IndexOption],
+) -> Result<()> {
+    let target_col: Option<String> = match index_type {
+        Some("gin") => Some(column_name.to_string()),
+        Some("expression") => options.iter().find_map(|opt| match opt {
+            crate::sql::logical_plan::IndexOption::Expression { method, columns, .. }
+                if method == "gin" && columns.len() == 1 =>
+            {
+                columns.first().cloned()
+            }
+            _ => None,
+        }),
+        _ => None,
+    };
+    let Some(target_col) = target_col else {
+        return Ok(());
+    };
+    let catalog = Catalog::new(storage);
+    let schema = catalog.get_table_schema(table_name)?;
+    let Some(col) = schema.get_column(&target_col) else {
+        return Ok(());
+    };
+    let gin_mgr = storage.gin_indexes();
+    if super::gin_index::GinIndexManager::is_json_data_type(&col.data_type) {
+        gin_mgr.create_jsonb_index(index_name.to_string(), table_name.to_string(), col.name.clone());
+    } else if super::gin_index::GinIndexManager::is_fts_data_type(&col.data_type) {
+        gin_mgr.create_fts_index(index_name.to_string(), table_name.to_string(), col.name.clone());
+    } else {
+        return Ok(());
+    }
+    let tuples = storage.scan_table_with_schema(table_name, &schema)?;
+    let rows: Vec<(u64, crate::Tuple)> = tuples
+        .into_iter()
+        .filter_map(|t| t.row_id.map(|rid| (rid, t)))
+        .collect();
+    gin_mgr.backfill_index(index_name, &schema, &rows);
     Ok(())
 }
 
@@ -4415,16 +4460,21 @@ impl<'a> Catalog<'a> {
         let mut report = super::index_snapshot::IndexOpenReport::default();
         let persisted_indexes = self.list_index_definitions()?;
 
-        // R4.2: read every valid snapshot BEFORE registering any index — the
-        // registrations below count as mutations and consume the validity
-        // markers, so the read phase must come first.
-        let art_snapshots = self.storage.load_art_table_snapshots();
-        let vector_sidecars = self.storage.load_vector_sidecars();
+        // R4.2 + N-L02: read every valid v2 snapshot & WAL-tail plan BEFORE
+        // registering any index.
+        let art_snapshots = super::index_wal_replay::load_art_snapshots_with_markers(self.storage);
+        let vector_sidecars = super::index_wal_replay::load_vector_sidecars_with_markers(self.storage);
+        let tail_plan = super::index_wal_replay::build_wal_tail_plan(self.storage, &art_snapshots, &vector_sidecars);
+        let sidecar_map: std::collections::HashMap<String, super::index_snapshot::VectorGraphSidecar> =
+            vector_sidecars
+                .iter()
+                .map(|(name, (sidecar, _))| (name.clone(), sidecar.clone()))
+                .collect();
         // Sprinter 746342a0bfbb: dump files no valid sidecar references (an
         // orphan, a crashed dump's staging directory, a previous dump a crash
         // kept, any dump on an encrypted store) are deleted before the indexes
         // are built.
-        report.vector_dump_files_swept = self.storage.sweep_hnsw_snapshot_dir(&vector_sidecars);
+        report.vector_dump_files_swept = self.storage.sweep_hnsw_snapshot_dir(&sidecar_map);
 
         // Pass 0 — the tables to rebuild, with their schemas, in NAME order.
         //
@@ -4526,6 +4576,18 @@ impl<'a> Catalog<'a> {
                 continue;
             }
             self.register_persisted_art_index(index_name, definition);
+            if matches!(definition.index_type.as_deref(), Some("gin") | Some("expression")) {
+                if let Err(e) = build_gin_index_for_definition(
+                    self.storage,
+                    index_name,
+                    &definition.table_name,
+                    &definition.column_name,
+                    definition.index_type.as_deref(),
+                    &definition.options,
+                ) {
+                    tracing::warn!("GIN index rebuild for '{}' failed: {}", index_name, e);
+                }
+            }
         }
 
         // Pass 2 — per table: PK, column-flag UNIQUEs, constraint records (all
@@ -4546,22 +4608,78 @@ impl<'a> Catalog<'a> {
                 .table_index_shapes(&table_name)
                 .iter()
                 .any(|shape| shape.form.as_ref().is_some_and(|form| form.has_expression_part()));
-            if let Some(snapshot) = art_snapshots.get(&table_name).filter(|_| !from_rows) {
-                match self.load_table_from_snapshot(&table_name, &schema, snapshot) {
-                    Ok(entries) => {
-                        report.entries_loaded += entries;
-                        report.tables_from_snapshot += 1;
-                        total_tables += 1;
-                        continue;
+            if let Some((snapshot, marker)) = art_snapshots.get(&table_name).filter(|_| !from_rows) {
+                if tail_plan.table_requires_full_scan(&table_name, marker) {
+                    if tail_plan.wal_gap {
+                        report.wal_gap_fallbacks += 1;
                     }
-                    Err(e) => {
-                        tracing::warn!(
-                            "Index rebuild: snapshot load for '{}' failed ({}) — falling back to scan",
-                            table_name,
-                            e
-                        );
-                        // Drop any partially loaded entries; registrations stay.
-                        art_manager.clear_table_indexes(&table_name);
+                    tracing::warn!(
+                        "Index rebuild: WAL tail unavailable or DDL-touched for '{}' — falling back to scan",
+                        table_name
+                    );
+                } else {
+                    let (touched_rows, tail_max_row_id) = tail_plan.touched_rows_for(&table_name, marker);
+                    match self.load_table_from_snapshot_excluding(&table_name, &schema, snapshot, &touched_rows) {
+                        Ok((entries, snap_max_row_id)) => {
+                            let mut replayed_rows = 0u64;
+                            let mut replay_err: Option<Error> = None;
+                            for &row_id in &touched_rows {
+                                match self.storage.get_row_by_id(&table_name, row_id, &schema) {
+                                    Ok(Some(tuple)) => {
+                                        if let Err(e) = art_manager.on_insert_tuple(&table_name, row_id, &schema, &tuple)
+                                        {
+                                            replay_err = Some(Error::storage(format!(
+                                                "ART WAL-tail replay failed for '{}' row {}: {}",
+                                                table_name, row_id, e
+                                            )));
+                                            break;
+                                        }
+                                        replayed_rows += 1;
+                                    }
+                                    Ok(None) => {}
+                                    Err(e) => {
+                                        replay_err = Some(e);
+                                        break;
+                                    }
+                                }
+                            }
+                            if let Some(e) = replay_err {
+                                tracing::warn!(
+                                    "Index rebuild: WAL-tail replay for '{}' failed ({}) — falling back to scan",
+                                    table_name,
+                                    e
+                                );
+                                art_manager.clear_table_indexes(&table_name);
+                            } else {
+                                let max_id = match (snap_max_row_id, tail_max_row_id) {
+                                    (Some(a), Some(b)) => Some(a.max(b)),
+                                    (a, b) => a.or(b),
+                                };
+                                if let Some(max_id) = max_id {
+                                    if let Err(e) = self.storage.reseed_row_counter_from_max_row_id(&table_name, max_id) {
+                                        tracing::warn!(
+                                            "Index rebuild: row-counter reseed for '{}' failed ({})",
+                                            table_name,
+                                            e
+                                        );
+                                    }
+                                }
+                                report.entries_loaded += entries;
+                                report.tables_from_snapshot += 1;
+                                report.wal_tail_rows_replayed += replayed_rows;
+                                total_tables += 1;
+                                continue;
+                            }
+                        }
+                        Err(e) => {
+                            tracing::warn!(
+                                "Index rebuild: snapshot load for '{}' failed ({}) — falling back to scan",
+                                table_name,
+                                e
+                            );
+                            // Drop any partially loaded entries; registrations stay.
+                            art_manager.clear_table_indexes(&table_name);
+                        }
                     }
                 }
             }
@@ -4603,7 +4721,7 @@ impl<'a> Catalog<'a> {
             total_tables += 1;
         }
 
-        self.rebuild_vector_indexes(&persisted_indexes, &vector_sidecars, &mut report)?;
+        self.rebuild_vector_indexes(&persisted_indexes, &vector_sidecars, &tail_plan, &mut report)?;
 
         report.tables_total = total_tables;
         report.rows_scanned = total_rows;
@@ -5049,12 +5167,25 @@ impl<'a> Catalog<'a> {
     /// caller falls back to the scan rebuild) when the snapshot's index set
     /// does not exactly match the registered set — e.g. an index was created
     /// or dropped between the checkpoint and a crash.
+    #[allow(dead_code)]
     fn load_table_from_snapshot(
         &self,
         table_name: &str,
         schema: &Schema,
         snapshot: &super::index_snapshot::ArtTableSnapshot,
     ) -> Result<u64> {
+        let empty = std::collections::HashSet::new();
+        let (loaded, _) = self.load_table_from_snapshot_excluding(table_name, schema, snapshot, &empty)?;
+        Ok(loaded)
+    }
+
+    fn load_table_from_snapshot_excluding(
+        &self,
+        table_name: &str,
+        schema: &Schema,
+        snapshot: &super::index_snapshot::ArtTableSnapshot,
+        excluded_row_ids: &std::collections::HashSet<u64>,
+    ) -> Result<(u64, Option<u64>)> {
         use super::art_manager::index_type_tag;
 
         let art_manager = self.storage.art_indexes();
@@ -5092,24 +5223,35 @@ impl<'a> Catalog<'a> {
         };
 
         let mut loaded: u64 = 0;
+        let mut max_row_id: Option<u64> = None;
         for index_snapshot in &snapshot.indexes {
             let width = if index_snapshot.index_type == index_type_tag(crate::storage::ArtIndexType::PrimaryKey) {
                 pk_int_width
             } else {
                 None
             };
-            loaded += art_manager
-                .load_index_entries(&index_snapshot.name, &index_snapshot.entries, width)
-                .map_err(|e| Error::storage(format!("loading '{}': {}", index_snapshot.name, e)))?
-                as u64;
+            let (count, idx_max) = art_manager
+                .load_index_entries_excluding(&index_snapshot.name, &index_snapshot.entries, width, excluded_row_ids)
+                .map_err(|e| Error::storage(format!("loading '{}': {}", index_snapshot.name, e)))?;
+            loaded += count as u64;
+            if let Some(m) = idx_max {
+                max_row_id = Some(max_row_id.map_or(m, |cur| cur.max(m)));
+            }
         }
-        Ok(loaded)
+        Ok((loaded, max_row_id))
     }
 
     fn rebuild_vector_indexes(
         &self,
         indexes: &[(String, PersistedIndexDefinition)],
-        sidecars: &std::collections::HashMap<String, super::index_snapshot::VectorGraphSidecar>,
+        sidecars: &std::collections::HashMap<
+            String,
+            (
+                super::index_snapshot::VectorGraphSidecar,
+                super::index_snapshot::SnapshotMarkerV2,
+            ),
+        >,
+        tail_plan: &super::index_wal_replay::WalTailPlan,
         report: &mut super::index_snapshot::IndexOpenReport,
     ) -> Result<()> {
         let dump_dir = self.storage.hnsw_snapshot_dir();
@@ -5222,30 +5364,75 @@ impl<'a> Catalog<'a> {
                 }
             }
 
-            // R4.2 fast path: reload a dumped HNSW graph instead of
-            // re-scanning the table and rebuilding the graph from scratch.
+            // R4.2 + N-L02 fast path: reload a dumped HNSW graph and replay any
+            // WAL-tail row mutations instead of rebuilding from a full scan.
             if matches!(definition.index_type.as_deref(), Some("hnsw")) {
-                if let (Some(sidecar), Some(dir)) = (sidecars.get(index_name), dump_dir.as_ref()) {
-                    let reload_started = std::time::Instant::now();
-                    match vector_indexes.reload_standard_index(sidecar, dir) {
-                        Ok(()) => {
-                            report.vector_reloaded += 1;
-                            tracing::info!(
-                                "vector index '{}' reloaded from its graph dump ({} points) in {:.1}ms",
-                                index_name,
-                                sidecar.id_mapping.len(),
-                                reload_started.elapsed().as_secs_f64() * 1000.0
-                            );
-                            continue;
-                        }
-                        Err(e) => {
-                            // Surface loudly and fall back to the full rebuild —
-                            // never leave a silently empty index behind.
-                            tracing::warn!(
-                                "Vector index rebuild: graph reload of '{}' failed: {} — rebuilding from rows",
-                                index_name,
-                                e
-                            );
+                if let (Some((sidecar, marker)), Some(dir)) = (sidecars.get(index_name), dump_dir.as_ref()) {
+                    if tail_plan.table_requires_full_scan(&definition.table_name, marker) {
+                        tracing::warn!(
+                            "Vector index rebuild: WAL tail unavailable or DDL-touched for '{}' — rebuilding from rows",
+                            index_name
+                        );
+                    } else {
+                        let reload_started = std::time::Instant::now();
+                        match vector_indexes.reload_standard_index(sidecar, dir) {
+                            Ok(()) => {
+                                let (touched_rows, _) = tail_plan.touched_rows_for(&definition.table_name, marker);
+                                let col_idx = schema.get_column_index(&definition.column_name);
+                                let mut tail_err: Option<Error> = None;
+                                for &row_id in &touched_rows {
+                                    if let Err(e) = vector_indexes.delete_vector_if_present(index_name, row_id) {
+                                        tail_err = Some(e);
+                                        break;
+                                    }
+                                    match self.storage.get_row_by_id(&definition.table_name, row_id, &schema) {
+                                        Ok(Some(tuple)) => {
+                                            if let Some(idx) = col_idx {
+                                                if let Some(crate::Value::Vector(vec_val)) = tuple.values.get(idx) {
+                                                    if let Err(e) =
+                                                        vector_indexes.insert_vector(index_name, row_id, vec_val)
+                                                    {
+                                                        tail_err = Some(e);
+                                                        break;
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        Ok(None) => {}
+                                        Err(e) => {
+                                            tail_err = Some(e);
+                                            break;
+                                        }
+                                    }
+                                }
+                                if let Some(e) = tail_err {
+                                    let _ = vector_indexes.drop_index(index_name);
+                                    tracing::warn!(
+                                        "Vector index rebuild: WAL-tail replay for '{}' failed: {} — rebuilding from rows",
+                                        index_name,
+                                        e
+                                    );
+                                } else {
+                                    report.vector_reloaded += 1;
+                                    tracing::info!(
+                                        "vector index '{}' reloaded from its graph dump ({} points, {} WAL-tail rows) in {:.1}ms",
+                                        index_name,
+                                        sidecar.id_mapping.len(),
+                                        touched_rows.len(),
+                                        reload_started.elapsed().as_secs_f64() * 1000.0
+                                    );
+                                    continue;
+                                }
+                            }
+                            Err(e) => {
+                                // Surface loudly and fall back to the full rebuild —
+                                // never leave a silently empty index behind.
+                                tracing::warn!(
+                                    "Vector index rebuild: graph reload of '{}' failed: {} — rebuilding from rows",
+                                    index_name,
+                                    e
+                                );
+                            }
                         }
                     }
                 }

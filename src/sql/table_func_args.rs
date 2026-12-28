@@ -235,6 +235,10 @@ fn schema_for(function_name: &str) -> Option<TableFuncSpec> {
             ],
             required: 2,
         }),
+        "heliosdb_recommend_indexes" | "recommend_indexes" => Some(TableFuncSpec {
+            slots: &[&["table_name", "table", "target"]],
+            required: 0,
+        }),
         _ => None,
     }
 }

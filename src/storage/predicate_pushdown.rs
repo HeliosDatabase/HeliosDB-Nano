@@ -14,12 +14,12 @@
 
 use parking_lot::RwLock;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use crate::sql::logical_plan::{BinaryOperator, LogicalExpr};
 use crate::storage::bloom_filter::TableBloomFilters;
-use crate::storage::simd_filter::{FilterOp, FilterPredicate};
+use crate::storage::simd_filter::{FilterOp, FilterPredicate, SimdPredicateFilteringEngine};
 use crate::storage::zone_map::{RangeOp, TableZoneMap, ZoneMapStats};
 use crate::{DataType, Schema, Tuple, Value};
 
@@ -233,6 +233,17 @@ pub struct PredicatePushdownManager {
     bloom_filters: Arc<RwLock<HashMap<String, TableBloomFilters>>>,
     /// Per-table zone maps
     zone_maps: Arc<RwLock<HashMap<String, TableZoneMap>>>,
+    /// Tables whose bloom/zone-map filters were invalidated by DML/bulk mutations
+    /// and must not prune reads until rebuilt.
+    dirty_tables: Arc<RwLock<HashSet<String>>>,
+    /// Columns explicitly registered for bloom filter maintenance per table.
+    registered_bloom_columns: Arc<RwLock<HashMap<String, Vec<String>>>>,
+    /// Tables explicitly registered for zone-map maintenance.
+    registered_zone_tables: Arc<RwLock<HashSet<String>>>,
+    /// Block sizes configured per registered zone-map table.
+    registered_zone_block_sizes: Arc<RwLock<HashMap<String, usize>>>,
+    /// Shared SIMD predicate filtering engine (dispatches AVX2 for Int4 batches).
+    simd_engine: SimdPredicateFilteringEngine,
     /// Statistics
     stats: Arc<RwLock<PushdownStats>>,
 }
@@ -244,6 +255,11 @@ impl PredicatePushdownManager {
             config,
             bloom_filters: Arc::new(RwLock::new(HashMap::new())),
             zone_maps: Arc::new(RwLock::new(HashMap::new())),
+            dirty_tables: Arc::new(RwLock::new(HashSet::new())),
+            registered_bloom_columns: Arc::new(RwLock::new(HashMap::new())),
+            registered_zone_tables: Arc::new(RwLock::new(HashSet::new())),
+            registered_zone_block_sizes: Arc::new(RwLock::new(HashMap::new())),
+            simd_engine: SimdPredicateFilteringEngine::new(),
             stats: Arc::new(RwLock::new(PushdownStats::default())),
         }
     }
@@ -261,14 +277,25 @@ impl PredicatePushdownManager {
             tbf.add_column(col.clone(), self.config.bloom_expected_distinct);
         }
         self.bloom_filters.write().insert(table_name.to_string(), tbf);
+        self.registered_bloom_columns
+            .write()
+            .insert(table_name.to_string(), columns.to_vec());
 
         // Create zone map
         let tzm = TableZoneMap::new(table_name.to_string(), self.config.zone_map_block_size);
         self.zone_maps.write().insert(table_name.to_string(), tzm);
+        self.registered_zone_tables.write().insert(table_name.to_string());
+        self.registered_zone_block_sizes
+            .write()
+            .insert(table_name.to_string(), self.config.zone_map_block_size);
+        self.dirty_tables.write().remove(table_name);
     }
 
     /// Index a row (call when inserting/updating)
     pub fn index_row(&self, table_name: &str, row_id: u64, values: &[(String, Value)]) {
+        if self.dirty_tables.read().contains(table_name) {
+            return;
+        }
         // Update bloom filters
         if let Some(tbf) = self.bloom_filters.write().get_mut(table_name) {
             tbf.index_row(row_id, values);
@@ -277,6 +304,58 @@ impl PredicatePushdownManager {
         // Update zone map
         if let Some(tzm) = self.zone_maps.write().get_mut(table_name) {
             tzm.add_row(row_id, values);
+        }
+    }
+
+    /// Index a batch of committed rows (e.g. bulk COPY) when filters exist and are clean.
+    pub fn index_rows_batch(&self, table_name: &str, rows: &[(u64, &Tuple)], schema: &Schema) {
+        if rows.is_empty() || self.dirty_tables.read().contains(table_name) {
+            return;
+        }
+        let has_bloom = self.bloom_filters.read().contains_key(table_name);
+        let has_zone = self.zone_maps.read().contains_key(table_name);
+        if !has_bloom && !has_zone {
+            return;
+        }
+        let mut bloom_guard = if has_bloom {
+            Some(self.bloom_filters.write())
+        } else {
+            None
+        };
+        let mut zone_guard = if has_zone { Some(self.zone_maps.write()) } else { None };
+        let tbf = bloom_guard.as_mut().and_then(|g| g.get_mut(table_name));
+        let tzm = zone_guard.as_mut().and_then(|g| g.get_mut(table_name));
+        let mut values: Vec<(String, Value)> = Vec::with_capacity(schema.columns.len());
+        match (tbf, tzm) {
+            (Some(tbf), Some(tzm)) => {
+                for &(row_id, tuple) in rows {
+                    values.clear();
+                    for (col, val) in schema.columns.iter().zip(tuple.values.iter()) {
+                        values.push((col.name.clone(), val.clone()));
+                    }
+                    tbf.index_row(row_id, &values);
+                    tzm.add_row(row_id, &values);
+                }
+            }
+            (Some(tbf), None) => {
+                for &(row_id, tuple) in rows {
+                    values.clear();
+                    for (col, val) in schema.columns.iter().zip(tuple.values.iter()) {
+                        values.push((col.name.clone(), val.clone()));
+                    }
+                    tbf.index_row(row_id, &values);
+                }
+            }
+            (None, Some(tzm)) => {
+                for &(row_id, tuple) in rows {
+                    values.clear();
+                    for (col, val) in schema.columns.iter().zip(tuple.values.iter()) {
+                        values.push((col.name.clone(), val.clone()));
+                    }
+                    tzm.add_row(row_id, &values);
+                }
+            }
+            (None, None) => {}
         }
     }
 
@@ -381,32 +460,30 @@ impl PredicatePushdownManager {
                 high,
                 negated,
             } => {
-                if let LogicalExpr::Column { name, .. } = expr.as_ref() {
-                    if let (Some(low_val), Some(high_val)) = (
-                        Self::resolve_pushdown_value(low, parameters),
-                        Self::resolve_pushdown_value(high, parameters),
-                    ) {
-                        if let Some(col_idx) = schema.get_column_index(name) {
-                            let Some(column) = schema.columns.get(col_idx) else {
-                                return;
-                            };
-                            let low_value = coerce_literal_for_column(low_val, &column.data_type);
-                            let high_value = coerce_literal_for_column(high_val, &column.data_type);
-                            predicates.push(AnalyzedPredicate {
-                                column_name: name.clone(),
-                                column_index: col_idx,
-                                op: if *negated {
-                                    PredicateOp::NotEq
-                                } else {
-                                    PredicateOp::Between
-                                },
-                                value: low_value,
-                                value2: Some(high_value),
-                                value_list: Vec::new(),
-                                selectivity: 0.2, // Estimate
-                                can_use_bloom: false,
-                                can_use_zone_map: true,
-                            });
+                if !*negated {
+                    if let LogicalExpr::Column { name, .. } = expr.as_ref() {
+                        if let (Some(low_val), Some(high_val)) = (
+                            Self::resolve_pushdown_value(low, parameters),
+                            Self::resolve_pushdown_value(high, parameters),
+                        ) {
+                            if let Some(col_idx) = schema.get_column_index(name) {
+                                let Some(column) = schema.columns.get(col_idx) else {
+                                    return;
+                                };
+                                let low_value = coerce_literal_for_column(low_val, &column.data_type);
+                                let high_value = coerce_literal_for_column(high_val, &column.data_type);
+                                predicates.push(AnalyzedPredicate {
+                                    column_name: name.clone(),
+                                    column_index: col_idx,
+                                    op: PredicateOp::Between,
+                                    value: low_value,
+                                    value2: Some(high_value),
+                                    value_list: Vec::new(),
+                                    selectivity: 0.2, // Estimate
+                                    can_use_bloom: false,
+                                    can_use_zone_map: true,
+                                });
+                            }
                         }
                     }
                 }
@@ -588,9 +665,10 @@ impl PredicatePushdownManager {
         stats.pushdown_scans += 1;
 
         // Phase 1: Bloom filter pre-filtering (for equality predicates)
+        let table_dirty = self.dirty_tables.read().contains(table_name);
         let mut candidate_indices: Vec<usize> = (0..tuples.len()).collect();
 
-        if prune && self.config.capabilities.bloom_filter {
+        if prune && !table_dirty && self.config.capabilities.bloom_filter {
             if let Some(tbf) = self.bloom_filters.write().get_mut(table_name) {
                 for pred in predicates.iter().filter(|p| p.can_use_bloom) {
                     if pred.op == PredicateOp::Eq {
@@ -617,8 +695,12 @@ impl PredicatePushdownManager {
         }
 
         // Phase 2: Zone map block skipping (for range predicates)
-        if prune && self.config.capabilities.zone_map && tuples.len() >= self.config.zone_map_min_rows {
+        // Always derive `block_id` from `tuple.row_id` (matching `TableZoneMap::add_row`),
+        // never from RocksDB lexicographic scan position `idx`. If a tuple lacks
+        // `row_id`, retain it conservatively so no row is ever falsely pruned.
+        if prune && !table_dirty && self.config.capabilities.zone_map && tuples.len() >= self.config.zone_map_min_rows {
             if let Some(tzm) = self.zone_maps.write().get_mut(table_name) {
+                let block_size = tzm.block_size().max(1);
                 for pred in predicates.iter().filter(|p| p.can_use_zone_map) {
                     if let Some(range_op) = pred.op.to_range_op() {
                         let matching_blocks = if pred.op == PredicateOp::Between {
@@ -631,14 +713,17 @@ impl PredicatePushdownManager {
                             tzm.get_matching_blocks_range(&pred.column_name, range_op, &pred.value)
                         };
 
-                        // Filter candidate indices to only matching blocks
-                        let block_size = self.config.zone_map_block_size;
                         let matching_set: std::collections::HashSet<u64> = matching_blocks.into_iter().collect();
 
                         let before_count = candidate_indices.len();
                         candidate_indices.retain(|&idx| {
-                            let block_id = (idx / block_size) as u64;
-                            matching_set.contains(&block_id)
+                            match tuples.get(idx).and_then(|t| t.row_id) {
+                                Some(row_id) => {
+                                    let block_id = row_id / (block_size as u64);
+                                    matching_set.contains(&block_id)
+                                }
+                                None => true,
+                            }
                         });
                         let skipped = before_count - candidate_indices.len();
                         stats.zone_blocks_skipped += (skipped / block_size) as u64;
@@ -669,6 +754,49 @@ impl PredicatePushdownManager {
 
         let total_count = candidate_indices.len();
         let all_rows_are_candidates = candidate_indices.len() == tuples.len();
+
+        // Fast AVX2/SIMD path for Int4 scalar comparison predicates over batches.
+        if limit.is_none() && all_rows_are_candidates && tuples.len() >= 16 {
+            if let Some((simd_pos, col_idx, op, cmp_val)) = filter_predicates.iter().enumerate().find_map(|(pos, fp)| {
+                if matches!(
+                    fp.op,
+                    FilterOp::Eq | FilterOp::NotEq | FilterOp::Lt | FilterOp::LtEq | FilterOp::Gt | FilterOp::GtEq
+                ) && schema
+                    .columns
+                    .get(fp.column_index)
+                    .is_some_and(|c| c.data_type == DataType::Int4)
+                {
+                    if let Value::Int4(v) = fp.value {
+                        return Some((pos, fp.column_index, fp.op, v));
+                    }
+                }
+                None
+            }) {
+                let matched_idx = self.simd_engine.filter_tuples_int32_simd_indices(&tuples, col_idx, op, cmp_val);
+                let mut matching_tuples = Vec::with_capacity(matched_idx.len());
+                for idx in matched_idx {
+                    if let Some(tuple) = tuples.get(idx) {
+                        let rest_ok = filter_predicates
+                            .iter()
+                            .enumerate()
+                            .all(|(pos, fp)| {
+                                pos == simd_pos
+                                    || tuple
+                                        .values
+                                        .get(fp.column_index)
+                                        .is_some_and(|value| fp.evaluate(value))
+                            });
+                        if rest_ok {
+                            matching_tuples.push(tuple.clone());
+                        }
+                    }
+                }
+                stats.simd_rows_filtered += total_count.saturating_sub(matching_tuples.len()) as u64;
+                stats.returned_rows += matching_tuples.len() as u64;
+                return matching_tuples;
+            }
+        }
+
         let candidate_set = if all_rows_are_candidates {
             None
         } else {
@@ -746,12 +874,97 @@ impl PredicatePushdownManager {
 
     /// Register bloom filters for a table
     pub fn register_bloom_filters(&self, table_name: String, filters: TableBloomFilters) {
+        let cols: Vec<String> = filters
+            .column_filters
+            .iter()
+            .map(|c| c.column_name.clone())
+            .collect();
+        self.registered_bloom_columns
+            .write()
+            .insert(table_name.clone(), cols);
+        self.dirty_tables.write().remove(&table_name);
         self.bloom_filters.write().insert(table_name, filters);
     }
 
     /// Register zone maps for a table
     pub fn register_zone_maps(&self, table_name: String, zone_map: TableZoneMap) {
+        self.registered_zone_tables.write().insert(table_name.clone());
+        self.registered_zone_block_sizes
+            .write()
+            .insert(table_name.clone(), zone_map.block_size());
+        self.dirty_tables.write().remove(&table_name);
         self.zone_maps.write().insert(table_name, zone_map);
+    }
+
+    /// Mark a table's bloom/zone-map filters dirty after DML/bulk mutation and drop
+    /// stale structures so queries never suffer false-negative pruning until refreshed.
+    pub fn invalidate_or_mark_dirty(&self, table_name: &str) {
+        let has_any = self.bloom_filters.read().contains_key(table_name)
+            || self.zone_maps.read().contains_key(table_name)
+            || self.registered_bloom_columns.read().contains_key(table_name)
+            || self.registered_zone_tables.read().contains(table_name);
+        if !has_any {
+            return;
+        }
+        self.dirty_tables.write().insert(table_name.to_string());
+        self.bloom_filters.write().remove(table_name);
+        self.zone_maps.write().remove(table_name);
+    }
+
+    /// Whether `table_name` has pending filter invalidation awaiting rebuild.
+    pub fn is_dirty(&self, table_name: &str) -> bool {
+        self.dirty_tables.read().contains(table_name)
+    }
+
+    /// Clear pending dirty flag for `table_name` after filters have been rebuilt.
+    pub fn clear_table_dirty(&self, table_name: &str) {
+        self.dirty_tables.write().remove(table_name);
+    }
+
+    /// Snapshot all table names currently awaiting pushdown filter refresh.
+    pub fn dirty_tables_snapshot(&self) -> Vec<String> {
+        self.dirty_tables.read().iter().cloned().collect()
+    }
+
+    /// Columns registered for bloom filter maintenance on `table_name`.
+    pub fn registered_bloom_columns(&self, table_name: &str) -> Option<Vec<String>> {
+        self.registered_bloom_columns.read().get(table_name).cloned()
+    }
+
+    /// Whether zone maps have been registered/built for `table_name`.
+    pub fn has_registered_zone_map(&self, table_name: &str) -> bool {
+        self.registered_zone_tables.read().contains(table_name)
+    }
+
+    /// Alias for `has_registered_zone_map`.
+    pub fn has_zone_map(&self, table_name: &str) -> bool {
+        self.has_registered_zone_map(table_name)
+    }
+
+    /// Configured zone-map block size for `table_name`, if known.
+    pub fn zone_map_block_size(&self, table_name: &str) -> Option<usize> {
+        self.zone_maps
+            .read()
+            .get(table_name)
+            .map(TableZoneMap::block_size)
+            .or_else(|| self.registered_zone_block_sizes.read().get(table_name).copied())
+    }
+
+    /// All table names that currently have registered bloom or zone-map maintenance.
+    pub fn registered_tables(&self) -> Vec<String> {
+        let mut tables: HashSet<String> = self.registered_bloom_columns.read().keys().cloned().collect();
+        tables.extend(self.registered_zone_tables.read().iter().cloned());
+        tables.into_iter().collect()
+    }
+
+    /// Shared bloom filter map handle (allows `FilterConsolidationWorker` to update live filters).
+    pub fn bloom_filters_arc(&self) -> Arc<RwLock<HashMap<String, TableBloomFilters>>> {
+        Arc::clone(&self.bloom_filters)
+    }
+
+    /// Shared zone map handle (allows `FilterConsolidationWorker` to update live zone maps).
+    pub fn zone_maps_arc(&self) -> Arc<RwLock<HashMap<String, TableZoneMap>>> {
+        Arc::clone(&self.zone_maps)
     }
 
     /// Remove bloom filters and zone maps for a dropped table.
@@ -767,6 +980,10 @@ impl PredicatePushdownManager {
     pub fn remove_table(&self, table_name: &str) {
         self.bloom_filters.write().remove(table_name);
         self.zone_maps.write().remove(table_name);
+        self.dirty_tables.write().remove(table_name);
+        self.registered_bloom_columns.write().remove(table_name);
+        self.registered_zone_tables.write().remove(table_name);
+        self.registered_zone_block_sizes.write().remove(table_name);
     }
 
     /// Does this manager still hold a bloom filter or a zone map for

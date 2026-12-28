@@ -297,7 +297,7 @@ pub(crate) fn render_pg_text(v: &Value) -> Option<String> {
     None
 }
 
-fn decode_query_node(v: &Value) -> Option<TsQueryNode> {
+pub(crate) fn decode_query_node(v: &Value) -> Option<TsQueryNode> {
     match v {
         Value::Json(s) => {
             if let Ok(sq) = serde_json::from_str::<StoredTsQuery>(s) {
