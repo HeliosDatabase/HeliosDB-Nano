@@ -402,7 +402,13 @@ fn mysql_names_are_numbers() {
         &db,
         "CREATE TABLE y (ts TIMESTAMP) PARTITION BY RANGE (YEAR(ts)) (PARTITION y_all VALUES LESS THAN MAXVALUE)",
     );
-    run(&db, "CREATE TABLE b (k INT) PARTITION BY LIST (bucket(k, 2)) (PARTITION b_0 VALUES IN (0), PARTITION b_1 VALUES IN (1))");
+    run(
+        &db,
+        concat!(
+            "CREATE TABLE b (k INT) PARTITION BY LIST (bucket(k, 2)) ",
+            "(PARTITION b_0 VALUES IN (0), PARTITION b_1 VALUES IN (1))",
+        ),
+    );
     run(&db, "INSERT INTO b VALUES (1), (2), (3), (4), (5)");
 
     // A session that speaks MySQL needs no partition list for its meaning.
@@ -615,11 +621,17 @@ fn mysql_names_are_numbers() {
     );
     run(
         &db,
-        "CREATE TABLE ok_list_semi (id INT, k INT) PARTITION BY RANGE (id) (PARTITION ok_p0 VALUES LESS THAN (10)) /* ok */;",
+        concat!(
+            "CREATE TABLE ok_list_semi (id INT, k INT) PARTITION BY RANGE (id) ",
+            "(PARTITION ok_p0 VALUES LESS THAN (10)) /* ok */;",
+        ),
     );
     run(
         &db,
-        "CREATE TABLE ok_sub_first (id INT, k INT) PARTITION BY HASH (id) SUBPARTITION BY HASH (k) SUBPARTITIONS 4 PARTITIONS 2;",
+        concat!(
+            "CREATE TABLE ok_sub_first (id INT, k INT) PARTITION BY HASH (id) ",
+            "SUBPARTITION BY HASH (k) SUBPARTITIONS 4 PARTITIONS 2;",
+        ),
     );
     assert_eq!(
         one(&db, "SELECT count(*) FROM pg_partition_tree('ok_sub_first') WHERE isleaf"),
@@ -1833,7 +1845,10 @@ fn dumps_of_transforms() {
         "CREATE TABLE by_day_2 PARTITION OF by_day DEFAULT",
         "INSERT INTO by_day VALUES ('2026-05-01 10:00:00', 1), ('2026-05-02 10:00:00', 2), (NULL, 3)",
         "CREATE TABLE by_month (tz TIMESTAMPTZ, d DATE, n INT) PARTITION BY RANGE (month(tz), month(d))",
-        "CREATE TABLE by_month_1 PARTITION OF by_month FOR VALUES FROM ('2026-05-01', MINVALUE) TO ('2026-06-01', MINVALUE)",
+        concat!(
+            "CREATE TABLE by_month_1 PARTITION OF by_month ",
+            "FOR VALUES FROM ('2026-05-01', MINVALUE) TO ('2026-06-01', MINVALUE)",
+        ),
         "INSERT INTO by_month VALUES ('2026-05-31 23:00:00', '2026-01-31', 1)",
         "CREATE TABLE by_hour (ts TIMESTAMP, n INT) PARTITION BY RANGE (hour(ts)) INTERVAL ('1 hour')",
         "INSERT INTO by_hour VALUES ('2026-05-01 10:30:00', 1), ('2026-05-01 11:30:00', 2)",
@@ -1895,7 +1910,10 @@ fn dumps_of_transforms() {
     let keys = |db: &EmbeddedDatabase| {
         rows(
             db,
-            "SELECT c.relname, pg_get_partkeydef(c.oid) FROM pg_class c JOIN pg_partitioned_table t ON t.partrelid = c.oid",
+            concat!(
+                "SELECT c.relname, pg_get_partkeydef(c.oid) FROM pg_class c ",
+                "JOIN pg_partitioned_table t ON t.partrelid = c.oid",
+            ),
             &[],
         )
     };
@@ -1951,7 +1969,10 @@ fn dumps_of_transforms() {
         ("by_day", r#" PARTITION BY RANGE (("ts"::date))"#),
         (
             "by_month",
-            r#" PARTITION BY RANGE ((date_trunc('month', ("tz" AT TIME ZONE 'UTC'))::date), (date_trunc('month', "d"::timestamp)::date))"#,
+            concat!(
+                r#" PARTITION BY RANGE ((date_trunc('month', ("tz" AT TIME ZONE 'UTC'))::date), "#,
+                r#"(date_trunc('month', "d"::timestamp)::date))"#,
+            ),
         ),
         ("by_hour", r#" PARTITION BY RANGE ((date_trunc('hour', "ts")))"#),
         ("by_year", r#" PARTITION BY LIST ((extract(year FROM "d")::int))"#),

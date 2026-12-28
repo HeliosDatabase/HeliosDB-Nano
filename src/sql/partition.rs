@@ -6498,9 +6498,15 @@ mod tests {
     #[test]
     fn refuses_mysql_subpartition_without_partition_list() {
         for sql in [
-            "CREATE TABLE t (id INT, k INT) PARTITION BY RANGE (id) SUBPARTITION BY HASH (TRUNCATE(k, 2)) SUBPARTITIONS 4",
+            concat!(
+                "CREATE TABLE t (id INT, k INT) PARTITION BY RANGE (id) ",
+                "SUBPARTITION BY HASH (TRUNCATE(k, 2)) SUBPARTITIONS 4",
+            ),
             "ALTER TABLE t PARTITION BY RANGE (id) SUBPARTITION BY HASH (TRUNCATE(k, 2)) SUBPARTITIONS 4",
-            "CREATE TABLE t (id INT, k INT) PARTITION BY HASH (id) SUBPARTITION BY HASH (TRUNCATE(k, 2)) SUBPARTITIONS 4",
+            concat!(
+                "CREATE TABLE t (id INT, k INT) PARTITION BY HASH (id) ",
+                "SUBPARTITION BY HASH (TRUNCATE(k, 2)) SUBPARTITIONS 4",
+            ),
         ] {
             let err = extract_partition_by(sql).unwrap().unwrap_err();
             assert_eq!(crate::protocol::postgres::handler::sqlstate_for_error(&err), "0A000", "{sql}: {err}");
@@ -6513,9 +6519,10 @@ mod tests {
             let err = extract_partition_by(sql).unwrap().unwrap_err();
             assert_eq!(crate::protocol::postgres::handler::sqlstate_for_error(&err), "42601", "{sql}: {err}");
         }
-        let with_partitions = extract_partition_by(
-            "CREATE TABLE t (id INT, k INT) PARTITION BY HASH (id) SUBPARTITION BY HASH (k) SUBPARTITIONS 4 PARTITIONS 2",
-        )
+        let with_partitions = extract_partition_by(concat!(
+            "CREATE TABLE t (id INT, k INT) PARTITION BY HASH (id) ",
+            "SUBPARTITION BY HASH (k) SUBPARTITIONS 4 PARTITIONS 2",
+        ))
         .unwrap()
         .unwrap();
         let inline = with_partitions.mysql_inline.unwrap();
@@ -6523,20 +6530,38 @@ mod tests {
         assert_eq!(inline.subpartition.unwrap().count, 4);
 
         for sql in [
-            "CREATE TABLE t (id INT, k INT) PARTITION BY HASH (id) PARTITIONS 4 SUBPARTITION BY HASH (TRUNCATE(k, 2)) SUBPARTITIONS 4;",
+            concat!(
+                "CREATE TABLE t (id INT, k INT) PARTITION BY HASH (id) PARTITIONS 4 ",
+                "SUBPARTITION BY HASH (TRUNCATE(k, 2)) SUBPARTITIONS 4;",
+            ),
             "ALTER TABLE t PARTITION BY HASH (id) PARTITIONS 4 SUBPARTITION BY HASH (TRUNCATE(k, 2)) SUBPARTITIONS 4;",
-            "CREATE TABLE t (id INT, k INT) PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10)) SUBPARTITION BY HASH (TRUNCATE(k, 2)) SUBPARTITIONS 4;",
+            concat!(
+                "CREATE TABLE t (id INT, k INT) PARTITION BY RANGE (id) ",
+                "(PARTITION p0 VALUES LESS THAN (10)) SUBPARTITION BY HASH (TRUNCATE(k, 2)) SUBPARTITIONS 4;",
+            ),
         ] {
             let err = extract_partition_by(sql).unwrap().unwrap_err();
             assert_eq!(crate::protocol::postgres::handler::sqlstate_for_error(&err), "0A000", "{sql}: {err}");
         }
         for sql in [
-            "CREATE TABLE t (id INT, k INT) PARTITION BY HASH (id) PARTITIONS 4 SUBPARTITION BY HASH (k) SUBPARTITIONS 4;",
-            "CREATE TABLE t (id INT, k INT) PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10)) SUBPARTITION BY HASH (k) SUBPARTITIONS 4;",
+            concat!(
+                "CREATE TABLE t (id INT, k INT) PARTITION BY HASH (id) PARTITIONS 4 ",
+                "SUBPARTITION BY HASH (k) SUBPARTITIONS 4;",
+            ),
+            concat!(
+                "CREATE TABLE t (id INT, k INT) PARTITION BY RANGE (id) ",
+                "(PARTITION p0 VALUES LESS THAN (10)) SUBPARTITION BY HASH (k) SUBPARTITIONS 4;",
+            ),
             "CREATE TABLE t (id INT, k INT) PARTITION BY HASH (id) PARTITIONS 4 EXTRA_GARBAGE;",
             "CREATE TABLE t (id INT, k INT) PARTITION BY HASH (id) PARTITIONS 4abc;",
-            "CREATE TABLE t (id INT, k INT) PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10)) EXTRA_GARBAGE;",
-            "CREATE TABLE t (id INT, k INT) PARTITION BY RANGE (id) SUBPARTITION BY HASH (k) SUBPARTITIONS 4 (PARTITION p0 VALUES LESS THAN (10)) EXTRA_GARBAGE;",
+            concat!(
+                "CREATE TABLE t (id INT, k INT) PARTITION BY RANGE (id) ",
+                "(PARTITION p0 VALUES LESS THAN (10)) EXTRA_GARBAGE;",
+            ),
+            concat!(
+                "CREATE TABLE t (id INT, k INT) PARTITION BY RANGE (id) ",
+                "SUBPARTITION BY HASH (k) SUBPARTITIONS 4 (PARTITION p0 VALUES LESS THAN (10)) EXTRA_GARBAGE;",
+            ),
         ] {
             let err = extract_partition_by(sql).unwrap().unwrap_err();
             assert_eq!(crate::protocol::postgres::handler::sqlstate_for_error(&err), "42601", "{sql}: {err}");
@@ -6545,7 +6570,10 @@ mod tests {
             "CREATE TABLE t (id INT, k INT) PARTITION BY HASH (id) PARTITIONS 4;",
             "CREATE TABLE t (id INT, k INT) PARTITION BY HASH (id) PARTITIONS 4 /* comment */;",
             "CREATE TABLE t (id INT, k INT) PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10));",
-            "CREATE TABLE t (id INT, k INT) PARTITION BY RANGE (id) (PARTITION p0 VALUES LESS THAN (10)) /* comment */;",
+            concat!(
+                "CREATE TABLE t (id INT, k INT) PARTITION BY RANGE (id) ",
+                "(PARTITION p0 VALUES LESS THAN (10)) /* comment */;",
+            ),
         ] {
             let clause = extract_partition_by(sql).unwrap().unwrap();
             assert!(clause.mysql_inline.is_some(), "{sql}");

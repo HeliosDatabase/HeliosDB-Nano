@@ -380,6 +380,39 @@ UPDATE events SET day = '2030-01-01' WHERE id = 1;  -- moves the row to events_r
   `BEFORE INSERT` trigger that only the new partition has cannot send the row to another
   one (0A000), as in PostgreSQL.
 
+## Scaling measurements and design departures
+
+Measured head-to-head on `gpc001gb-wg` (`16` logical CPUs, `--release --locked`) across `P in {16, 256, 1024}`:
+
+- **Plain `RANGE (ts)` (`16 / 256 / 1024`)**: INSERT `633.62 / 5,715.07 / 22,416.66 us` (`0.997x` vs `main` at `1,024`);
+  pruned SELECT `289.50 / 690.39 / 4,024.06 us` (`explain_scanned = 1 / P`).
+- **Hidden `RANGE (day(ts))` (`16 / 256 / 1024`)**: `covering_pk` INSERT `655.27 / 4,043.06 / 23,722.48 us` vs
+  `non_covering_pk` `650.00 / 5,516.58 / 40,243.58 us` (`1.70x` at `1,024`); pruned SELECT
+  `406.54 / 767.77 / 4,506.45 us` (`2 / P`).
+- **`HILBERT` (`P_act = 26 / 512 / 1,703`)**: `narrowed_pk` INSERT `840.00 / 10,887.53 / 38,970.95 us` vs
+  `shared_pk` `833.72 / 10,838.67 / 70,380.51 us` (`1.81x` slower); inbound FK `narrowed_pk`
+  `306.72 / 1,341.93 / 4,493.53 us` vs `shared_pk` `292.27 / 2,351.27 / 14,002.09 us` (`3.12x` faster when
+  narrowed); box SELECT pruning `4/26`, `3/512`, `2/1,703` (`253.23 / 1,426.59 / 7,659.28 us`).
+- **`ZORDER` (`P_act = 19 / 512 / 1,739`)**: `narrowed_pk` INSERT `640.34 / 10,685.69 / 38,646.18 us` vs
+  `shared_pk` `676.47 / 9,256.88 / 71,471.61 us` (`1.85x` slower); inbound FK `narrowed_pk`
+  `240.86 / 1,450.43 / 4,449.77 us` vs `shared_pk` `270.66 / 1,862.55 / 11,330.96 us` (`2.55x` faster when
+  narrowed); box SELECT pruning `4/19`, `3/512`, `3/1,739` (`218.66 / 1,708.58 / 7,948.11 us`).
+- **`COMMUNITY` (`16 / 256 / 1,024`)**: `pk_narrowed` INSERT `589.00 / 5,430.49 / 23,022.49 us` (`1.02x` vs plain
+  `RANGE`) vs `unique_shared_key` `644.21 / 5,545.94 / 26,630.77 us`. On a planted `64x32` graph (`2,048` nodes,
+  `16,448` edges, `16` partitions), `LEIDEN` cut edges `0.9330 -> 0.0014` (`-99.85%`, `3.41s`) and hop-2 scans
+  `16/16 -> 1/16` (`413.84 us` vs `714.69 us` HASH); `LABEL_PROPAGATION` cut `0.9330 -> 0.0022` (`-99.77%`, `3.54s`).
+
+Guardrail departures (`RS-14(d)`):
+
+- **`ProbeScope` for row-moving kinds**: unique-key and inbound-FK validation probes `home + unsettled + prev_home +
+  strays` partitions instead of requiring a narrowed key or unconditional full-fanout probing.
+- **Layout-derived 256-bit zone bitmaps**: `HILBERT` and `ZORDER` pruning uses 256-bit axis zone bitmaps derived
+  from the curve layout rather than SMFI block-zone indexes.
+- **Asynchronous `REBALANCE PARTITIONS`**: runs concurrently with active readers and writers and returns after
+  completion while concurrent queries continue.
+- **`DEFAULT_CURVE_AUTO_SPLIT_ROWS = 100_000`**: default automatic split threshold for `HILBERT` and `ZORDER`
+  partitions (configurable via `WITH (auto_split_rows = n)`, minimum `4`).
+
 ## The hash of HASH partitions
 
 A row goes to the partition with `partition_hash(key) % modulus = remainder`.
