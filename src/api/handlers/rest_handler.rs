@@ -15,7 +15,52 @@ use tracing::{debug, info, warn};
 use crate::api::{models::ApiError, rest_executor::RestExecutor, server::AppState};
 
 /// Reserved query-string keys that are NOT filter columns.
-const RESERVED_KEYS: &[&str] = &["select", "order", "limit", "offset", "apikey"];
+const RESERVED_KEYS: &[&str] = &["select", "order", "limit", "offset", "apikey", "as_of"];
+
+fn parse_rest_as_of(raw: &str) -> Result<String, ApiError> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return Err(ApiError::bad_request("as_of parameter must not be empty"));
+    }
+    if trimmed.eq_ignore_ascii_case("now") {
+        return Ok("AS OF NOW".to_string());
+    }
+    if let Some(scn_s) = trimmed.strip_prefix("scn.") {
+        let scn: u64 = scn_s
+            .parse()
+            .map_err(|_| ApiError::bad_request(format!("Invalid as_of SCN: '{trimmed}'")))?;
+        return Ok(format!("AS OF SCN {scn}"));
+    }
+    if let Some(txn_s) = trimmed
+        .strip_prefix("txn.")
+        .or_else(|| trimmed.strip_prefix("transaction."))
+    {
+        let txn: u64 = txn_s
+            .parse()
+            .map_err(|_| ApiError::bad_request(format!("Invalid as_of transaction: '{trimmed}'")))?;
+        return Ok(format!("AS OF TRANSACTION {txn}"));
+    }
+    let ts_raw = trimmed.strip_prefix("ts.").unwrap_or(trimmed);
+    if let Ok(num) = ts_raw.parse::<u64>() {
+        let dt = if num >= 10_000_000_000 {
+            i64::try_from(num)
+                .ok()
+                .and_then(chrono::DateTime::from_timestamp_millis)
+        } else {
+            i64::try_from(num)
+                .ok()
+                .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+        }
+        .ok_or_else(|| ApiError::bad_request(format!("Invalid as_of timestamp: '{trimmed}'")))?;
+        return Ok(format!("AS OF TIMESTAMP '{}'", dt.to_rfc3339()));
+    }
+    if let Ok(dt) = chrono::DateTime::parse_from_rfc3339(ts_raw) {
+        return Ok(format!("AS OF TIMESTAMP '{}'", dt.to_rfc3339()));
+    }
+    Err(ApiError::bad_request(format!(
+        "Invalid as_of parameter '{trimmed}': expected now, scn.<n>, txn.<n>, ts.<rfc3339|unix>, unix timestamp, or RFC3339"
+    )))
+}
 
 /// Convert a `crate::Value` to a `serde_json::Value`.
 fn value_to_json(val: &crate::Value) -> serde_json::Value {
@@ -99,6 +144,7 @@ pub async fn rest_select(
     let order = params.get("order").map(|s| s.as_str());
     let limit: Option<usize> = params.get("limit").and_then(|s| s.parse().ok());
     let offset: Option<usize> = params.get("offset").and_then(|s| s.parse().ok());
+    let as_of = params.get("as_of").map(|s| parse_rest_as_of(s)).transpose()?;
     let filters = collect_filters(&params);
 
     // ── RLS ──────────────────────────────────────────────────────────
@@ -112,14 +158,23 @@ pub async fn rest_select(
 
     let (tuples, columns) = if user_id.is_some() && !bypass_rls {
         executor
-            .select_with_rls(&table, select, &filters, order, limit, offset, user_id.as_deref())
+            .select_with_rls_as_of(
+                &table,
+                select,
+                &filters,
+                order,
+                limit,
+                offset,
+                user_id.as_deref(),
+                as_of.as_deref(),
+            )
             .map_err(|e| {
                 warn!(table = %table, error = %e, "REST SELECT (RLS) failed");
                 ApiError::from(e)
             })?
     } else {
         executor
-            .select(&table, select, &filters, order, limit, offset)
+            .select_as_of(&table, select, &filters, order, limit, offset, as_of.as_deref())
             .map_err(|e| {
                 warn!(table = %table, error = %e, "REST SELECT failed");
                 ApiError::from(e)
@@ -150,9 +205,16 @@ pub async fn rest_select(
 pub async fn rest_insert(
     State(state): State<AppState>,
     Path(table): Path<String>,
+    Query(params): Query<HashMap<String, String>>,
     Json(body): Json<serde_json::Value>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     info!(table = %table, "REST INSERT");
+
+    if params.contains_key("as_of") {
+        return Err(ApiError::bad_request(
+            "as_of query parameter is only supported on GET /rest/v1/:table",
+        ));
+    }
 
     let executor = RestExecutor::new(state.db.clone());
 
@@ -194,6 +256,12 @@ pub async fn rest_update(
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     info!(table = %table, "REST UPDATE");
+
+    if params.contains_key("as_of") {
+        return Err(ApiError::bad_request(
+            "as_of query parameter is only supported on GET /rest/v1/:table",
+        ));
+    }
 
     let executor = RestExecutor::new(state.db.clone());
     let filters = collect_filters(&params);
@@ -238,6 +306,12 @@ pub async fn rest_delete(
     headers: HeaderMap,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     info!(table = %table, "REST DELETE");
+
+    if params.contains_key("as_of") {
+        return Err(ApiError::bad_request(
+            "as_of query parameter is only supported on GET /rest/v1/:table",
+        ));
+    }
 
     let executor = RestExecutor::new(state.db.clone());
     let filters = collect_filters(&params);
@@ -440,7 +514,13 @@ mod tests {
 
         let body = serde_json::json!({"id": 1, "label": "test"});
 
-        let result = rest_insert(State(state), Path("items".to_string()), Json(body)).await;
+        let result = rest_insert(
+            State(state),
+            Path("items".to_string()),
+            Query(HashMap::new()),
+            Json(body),
+        )
+        .await;
 
         assert!(result.is_ok());
         let (status, json) = result.unwrap();
@@ -458,7 +538,13 @@ mod tests {
             {"id": 2, "label": "b"},
         ]);
 
-        let result = rest_insert(State(state), Path("items".to_string()), Json(body)).await;
+        let result = rest_insert(
+            State(state),
+            Path("items".to_string()),
+            Query(HashMap::new()),
+            Json(body),
+        )
+        .await;
 
         assert!(result.is_ok());
         let (_, json) = result.unwrap();
@@ -532,7 +618,13 @@ mod tests {
 
         let body = serde_json::json!("not an object");
 
-        let result = rest_insert(State(state), Path("t".to_string()), Json(body)).await;
+        let result = rest_insert(
+            State(state),
+            Path("t".to_string()),
+            Query(HashMap::new()),
+            Json(body),
+        )
+        .await;
 
         assert!(result.is_err());
     }

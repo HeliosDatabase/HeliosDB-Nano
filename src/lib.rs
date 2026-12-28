@@ -32974,6 +32974,8 @@ impl EmbeddedDatabase {
         // NOTIFYs are dropped with the rollback below.
         if let Ok(pid) = self.session_backend_pid(session_id) {
             crate::notify::hub().release(pid);
+            #[cfg(feature = "oads")]
+            self.oads_runtime.clear_session_proposal_for_pid(pid);
         }
         // A dropped connection must not leak its open transaction (write-set
         // buffers, row locks) or its eager ART index mutations. Taking the
@@ -40536,8 +40538,13 @@ impl EmbeddedDatabase {
         self.refuse_write_on_physical_standby("insert_vectors")?;
         let vector_mgr = self.storage.vector_indexes();
 
-        // Verify store exists
-        let _ = vector_mgr.get_metadata(store)?;
+        // Verify store exists and validate all inputs upfront before mutating index state
+        let store_meta = vector_mgr.get_metadata(store)?;
+        let expected_dim = match &store_meta.index_type {
+            storage::VectorIndexType::Standard(c) => c.dimension,
+            storage::VectorIndexType::Quantized(c) => c.dimension,
+            storage::VectorIndexType::Persistent(c) => c.dimension,
+        };
 
         if let Some(ref requested_ids) = ids {
             if requested_ids.len() != vectors.len() {
@@ -40545,12 +40552,28 @@ impl EmbeddedDatabase {
                     "Number of vector IDs must match number of vectors".to_string(),
                 ));
             }
+            if requested_ids.iter().any(|id| id.is_empty()) {
+                return Err(Error::VectorIndex("Vector ID must not be empty".to_string()));
+            }
         }
         if let Some(ref metadata_items) = metadata {
             if metadata_items.len() != vectors.len() {
                 return Err(Error::query_execution(
                     "Number of metadata entries must match number of vectors".to_string(),
                 ));
+            }
+        }
+        for (idx, vector) in vectors.iter().enumerate() {
+            if vector.len() != expected_dim {
+                return Err(Error::VectorIndex(format!(
+                    "Vector at index {idx} has dimension {}; store '{store}' requires {expected_dim}",
+                    vector.len()
+                )));
+            }
+            if !vector.iter().all(|f| f.is_finite()) {
+                return Err(Error::VectorIndex(format!(
+                    "Vector at index {idx} contains non-finite float values (NaN or Infinity)"
+                )));
             }
         }
 
@@ -40575,11 +40598,9 @@ impl EmbeddedDatabase {
     pub fn upsert_vectors(&self, store: &str, vectors: Vec<(String, Vec<f32>)>) -> Result<()> {
         // sprinter ccebc95977f1: off the async worker serving the client (`runtime_offload`).
         offload_statement(|| -> Result<()> {
-            // Spec P1.4: refused up front — the delete below ignores its error.
             self.refuse_write_on_physical_standby("upsert_vectors")?;
             let ids: Vec<String> = vectors.iter().map(|(id, _)| id.clone()).collect();
             let values: Vec<Vec<f32>> = vectors.into_iter().map(|(_, vector)| vector).collect();
-            let _ = self.delete_vectors(store, ids.clone());
             self.insert_vectors_with_options(store, Some(ids), values, None, None)?;
             Ok(())
         })
@@ -40595,9 +40616,7 @@ impl EmbeddedDatabase {
     ) -> Result<()> {
         // sprinter ccebc95977f1: off the async worker serving the client (`runtime_offload`).
         offload_statement(|| -> Result<()> {
-            // Spec P1.4: refused up front — the delete below ignores its error.
             self.refuse_write_on_physical_standby("upsert_vectors")?;
-            let _ = self.delete_vectors(store, ids.clone());
             self.insert_vectors_with_options(store, Some(ids), vectors, metadata, namespace)?;
             Ok(())
         })
@@ -40628,6 +40647,26 @@ impl EmbeddedDatabase {
         Ok(())
     }
 
+    fn validate_vector_store_query(
+        store: &str,
+        meta: &storage::VectorIndexMetadata,
+        query: &[f32],
+    ) -> Result<()> {
+        let expected_dim = meta.dimension();
+        if query.len() != expected_dim {
+            return Err(Error::VectorIndex(format!(
+                "Query vector has dimension {}; store '{store}' requires {expected_dim}",
+                query.len()
+            )));
+        }
+        if !query.iter().all(|f| f.is_finite()) {
+            return Err(Error::VectorIndex(
+                "Query vector contains non-finite float values (NaN or Infinity)".to_string(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Search for similar vectors
     ///
     /// Returns (vector_id, distance) pairs sorted by similarity
@@ -40636,8 +40675,9 @@ impl EmbeddedDatabase {
         offload_statement(|| -> Result<Vec<(String, f32)>> {
             let vector_mgr = self.storage.vector_indexes();
 
-            // Verify store exists
-            let _ = vector_mgr.get_metadata(store)?;
+            // Verify store exists and query vector is valid
+            let store_meta = vector_mgr.get_metadata(store)?;
+            Self::validate_vector_store_query(store, &store_meta, &query)?;
 
             let results = vector_mgr.search_with_filters(store, &query, k, None, None)?;
 
@@ -40657,7 +40697,8 @@ impl EmbeddedDatabase {
         // sprinter ccebc95977f1: off the async worker serving the client (`runtime_offload`).
         offload_statement(|| -> Result<Vec<storage::StoredVectorSearchResult>> {
             let vector_mgr = self.storage.vector_indexes();
-            let _ = vector_mgr.get_metadata(store)?;
+            let store_meta = vector_mgr.get_metadata(store)?;
+            Self::validate_vector_store_query(store, &store_meta, &query)?;
             vector_mgr.search_with_filters(store, &query, k, filter, namespace)
         })
     }
@@ -40696,9 +40737,10 @@ impl EmbeddedDatabase {
         namespace: Option<&str>,
     ) -> Result<Vec<storage::StoredVectorSearchResult>> {
         offload_statement(|| -> Result<Vec<storage::StoredVectorSearchResult>> {
-            let query_vec = self.ai_runtime.embed_one(query, None)?;
             let vector_mgr = self.storage.vector_indexes();
-            let _ = vector_mgr.get_metadata(store)?;
+            let store_meta = vector_mgr.get_metadata(store)?;
+            let query_vec = self.ai_runtime.embed_one(query, None)?;
+            Self::validate_vector_store_query(store, &store_meta, &query_vec)?;
             vector_mgr.search_with_filters(store, &query_vec, k, filter, namespace)
         })
     }
@@ -40719,6 +40761,26 @@ impl EmbeddedDatabase {
     ) -> Result<Vec<String>> {
         offload_statement(|| -> Result<Vec<String>> {
             self.refuse_write_on_physical_standby("store_texts")?;
+            if let Some(ref requested_ids) = ids {
+                if requested_ids.len() != texts.len() {
+                    return Err(Error::query_execution(
+                        "Number of vector IDs must match number of texts".to_string(),
+                    ));
+                }
+                if requested_ids.iter().any(|id| id.is_empty()) {
+                    return Err(Error::VectorIndex("Vector ID must not be empty".to_string()));
+                }
+            }
+            if let Some(ref metadata_items) = metadata {
+                if metadata_items.len() != texts.len() {
+                    return Err(Error::query_execution(
+                        "Number of metadata entries must match number of texts".to_string(),
+                    ));
+                }
+            }
+            if self.ai_runtime.has_default_embedding() {
+                let _ = self.storage.vector_indexes().get_metadata(store)?;
+            }
             let vectors = self.ai_runtime.embed_texts(&texts, None)?;
             let mut merged_meta = Vec::with_capacity(texts.len());
             for (idx, text) in texts.into_iter().enumerate() {
@@ -40737,16 +40799,43 @@ impl EmbeddedDatabase {
 
     /// Hybrid search (BM25 + vector kNN fused with Reciprocal Rank Fusion `k=60`) on `store`.
     pub fn hybrid_search(&self, store: &str, query: &str, k: usize) -> Result<Vec<(String, f32)>> {
-        offload_statement(|| -> Result<Vec<(String, f32)>> {
-            let query_vec = self.ai_runtime.embed_one(query, None)?;
+        let results = self.hybrid_search_with_options(store, query, None, k, None, None)?;
+        Ok(results.into_iter().map(|r| (r.id, r.score)).collect())
+    }
+
+    /// Hybrid search (BM25 + vector kNN fused with Reciprocal Rank Fusion `k=60`) on `store`
+    /// with optional precomputed query vector, metadata filter, and namespace scope.
+    pub fn hybrid_search_with_options(
+        &self,
+        store: &str,
+        query: &str,
+        query_vector: Option<Vec<f32>>,
+        k: usize,
+        filter: Option<&std::collections::HashMap<String, serde_json::Value>>,
+        namespace: Option<&str>,
+    ) -> Result<Vec<storage::StoredVectorSearchResult>> {
+        offload_statement(|| -> Result<Vec<storage::StoredVectorSearchResult>> {
+            let vector_mgr = self.storage.vector_indexes();
+            let preloaded_meta = if query_vector.is_some() || self.ai_runtime.has_default_embedding() {
+                Some(vector_mgr.get_metadata(store)?)
+            } else {
+                None
+            };
+            let query_vec = match query_vector {
+                Some(v) => v,
+                None => self.ai_runtime.embed_one(query, None)?,
+            };
+            let store_meta = match preloaded_meta {
+                Some(meta) => meta,
+                None => vector_mgr.get_metadata(store)?,
+            };
+            Self::validate_vector_store_query(store, &store_meta, &query_vec)?;
             if k == 0 {
                 return Ok(Vec::new());
             }
-            let vector_mgr = self.storage.vector_indexes();
-            let _ = vector_mgr.get_metadata(store)?;
             let pool = k.saturating_mul(4).max(32);
 
-            let records = vector_mgr.list_records(store)?;
+            let records = vector_mgr.list_records_in_namespace(store, filter, namespace)?;
             let mut id_to_slot: std::collections::HashMap<String, u64> =
                 std::collections::HashMap::with_capacity(records.len());
             let bm25 = crate::search::bm25::Bm25Index::new();
@@ -40762,7 +40851,7 @@ impl EmbeddedDatabase {
                     bm25.add_document(slot, txt);
                 }
             }
-            let vec_hits = vector_mgr.search_with_filters(store, &query_vec, pool, None, None)?;
+            let vec_hits = vector_mgr.search_with_filters(store, &query_vec, pool, filter, namespace)?;
             let vec_ranked: Vec<u64> = vec_hits
                 .into_iter()
                 .filter_map(|h| id_to_slot.get(&h.id).copied())
@@ -40776,7 +40865,16 @@ impl EmbeddedDatabase {
             Ok(fused
                 .into_iter()
                 .take(k)
-                .filter_map(|(slot, score)| records.get(slot as usize).map(|r| (r.id.clone(), score as f32)))
+                .filter_map(|(slot, score)| {
+                    records.get(slot as usize).map(|r| storage::StoredVectorSearchResult {
+                        id: r.id.clone(),
+                        row_id: r.row_id,
+                        score: score as f32,
+                        vector: Some(r.vector.clone()),
+                        metadata: r.metadata.clone(),
+                        namespace: r.namespace.clone(),
+                    })
+                })
                 .collect())
         })
     }

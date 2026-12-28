@@ -198,6 +198,11 @@ impl StorageEngine {
     pub fn compare_branches(&self, source: &str, target: &str, only_table: Option<&str>) -> Result<BranchComparison> {
         let (source_name, source_as_of) = split_branch_as_of(self, source)?;
         let (target_name, target_as_of) = split_branch_as_of(self, target)?;
+        if self.is_ghost_branch(source_name) || self.is_ghost_branch(target_name) {
+            return Err(Error::query_execution(format!(
+                "[GB001] ghost branch cannot be diffed (source='{source_name}', target='{target_name}')"
+            )));
+        }
         let manager = self
             .branch_manager()
             .ok_or_else(|| Error::storage("Branch manager not available"))?;
@@ -489,6 +494,11 @@ impl StorageEngine {
     pub fn compare_branch_schemas(&self, source: &str, target: &str) -> Result<Vec<BranchSchemaChange>> {
         let (source_name, _) = split_branch_as_of(self, source)?;
         let (target_name, _) = split_branch_as_of(self, target)?;
+        if self.is_ghost_branch(source_name) || self.is_ghost_branch(target_name) {
+            return Err(Error::query_execution(format!(
+                "[GB001] ghost branch cannot be diffed (source='{source_name}', target='{target_name}')"
+            )));
+        }
         let manager = self
             .branch_manager()
             .ok_or_else(|| Error::storage("Branch manager not available"))?;

@@ -9,6 +9,8 @@
 
 use std::collections::HashMap;
 
+pub const MAX_DEPTH: usize = 256;
+
 #[derive(Debug, Clone)]
 pub struct ParseError {
     pub message: String,
@@ -21,6 +23,10 @@ impl ParseError {
             message: msg.into(),
             unsupported: false,
         }
+    }
+
+    fn too_deep() -> Self {
+        Self::syntax("GraphQL document exceeds maximum nesting depth")
     }
 
     fn unsupported(msg: impl Into<String>) -> Self {
@@ -301,9 +307,20 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, ParseError> {
 struct Parser<'a> {
     toks: &'a [Tok],
     pos: usize,
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
+    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, ParseError>) -> Result<T, ParseError> {
+        if self.depth >= MAX_DEPTH {
+            return Err(ParseError::too_deep());
+        }
+        self.depth += 1;
+        let res = f(self);
+        self.depth -= 1;
+        res
+    }
+
     fn peek(&self) -> Option<&'a Tok> {
         self.toks.get(self.pos)
     }
@@ -424,83 +441,87 @@ impl<'a> Parser<'a> {
     }
 
     fn skip_type_ref(&mut self) -> Result<(), ParseError> {
-        match self.next() {
-            Some(Tok::Name(_)) => {}
-            Some(Tok::LBracket) => {
-                self.skip_type_ref()?;
-                self.expect(&Tok::RBracket)?;
+        self.nested(|p| {
+            match p.next() {
+                Some(Tok::Name(_)) => {}
+                Some(Tok::LBracket) => {
+                    p.skip_type_ref()?;
+                    p.expect(&Tok::RBracket)?;
+                }
+                other => return Err(ParseError::syntax(format!("Expected type reference, got {other:?}"))),
             }
-            other => return Err(ParseError::syntax(format!("Expected type reference, got {other:?}"))),
-        }
-        if matches!(self.peek(), Some(Tok::Bang)) {
-            self.next();
-        }
-        Ok(())
+            if matches!(p.peek(), Some(Tok::Bang)) {
+                p.next();
+            }
+            Ok(())
+        })
     }
 
     fn parse_selection_set(&mut self) -> Result<Vec<Selection>, ParseError> {
-        self.expect(&Tok::LBrace)?;
-        let mut selections = Vec::new();
-        while !matches!(self.peek(), Some(Tok::RBrace)) {
-            if self.peek().is_none() {
-                return Err(ParseError::syntax("Unterminated selection set"));
-            }
-            if matches!(self.peek(), Some(Tok::Spread)) {
-                self.next();
-                if matches!(self.peek(), Some(Tok::Name(n)) if n == "on") {
-                    self.next();
-                    let ty = self.take_name("inline fragment type")?;
-                    let directives = self.parse_directives()?;
-                    let selection_set = self.parse_selection_set()?;
-                    selections.push(Selection::InlineFragment {
-                        type_condition: Some(ty),
-                        directives,
-                        selection_set,
-                    });
-                } else if matches!(self.peek(), Some(Tok::At) | Some(Tok::LBrace)) {
-                    let directives = self.parse_directives()?;
-                    let selection_set = self.parse_selection_set()?;
-                    selections.push(Selection::InlineFragment {
-                        type_condition: None,
-                        directives,
-                        selection_set,
-                    });
-                } else {
-                    let name = self.take_name("fragment spread name")?;
-                    let directives = self.parse_directives()?;
-                    selections.push(Selection::FragmentSpread { name, directives });
+        self.nested(|p| {
+            p.expect(&Tok::LBrace)?;
+            let mut selections = Vec::new();
+            while !matches!(p.peek(), Some(Tok::RBrace)) {
+                if p.peek().is_none() {
+                    return Err(ParseError::syntax("Unterminated selection set"));
                 }
-            } else {
-                let first_name = self.take_name("field name")?;
-                let (alias, name) = if matches!(self.peek(), Some(Tok::Colon)) {
-                    self.next();
-                    let real = self.take_name("aliased field name")?;
-                    (Some(first_name), real)
+                if matches!(p.peek(), Some(Tok::Spread)) {
+                    p.next();
+                    if matches!(p.peek(), Some(Tok::Name(n)) if n == "on") {
+                        p.next();
+                        let ty = p.take_name("inline fragment type")?;
+                        let directives = p.parse_directives()?;
+                        let selection_set = p.parse_selection_set()?;
+                        selections.push(Selection::InlineFragment {
+                            type_condition: Some(ty),
+                            directives,
+                            selection_set,
+                        });
+                    } else if matches!(p.peek(), Some(Tok::At) | Some(Tok::LBrace)) {
+                        let directives = p.parse_directives()?;
+                        let selection_set = p.parse_selection_set()?;
+                        selections.push(Selection::InlineFragment {
+                            type_condition: None,
+                            directives,
+                            selection_set,
+                        });
+                    } else {
+                        let name = p.take_name("fragment spread name")?;
+                        let directives = p.parse_directives()?;
+                        selections.push(Selection::FragmentSpread { name, directives });
+                    }
                 } else {
-                    (None, first_name)
-                };
-                let arguments = if matches!(self.peek(), Some(Tok::LParen)) {
-                    self.parse_arguments()?
-                } else {
-                    Vec::new()
-                };
-                let directives = self.parse_directives()?;
-                let selection_set = if matches!(self.peek(), Some(Tok::LBrace)) {
-                    self.parse_selection_set()?
-                } else {
-                    Vec::new()
-                };
-                selections.push(Selection::Field(Field {
-                    alias,
-                    name,
-                    arguments,
-                    directives,
-                    selection_set,
-                }));
+                    let first_name = p.take_name("field name")?;
+                    let (alias, name) = if matches!(p.peek(), Some(Tok::Colon)) {
+                        p.next();
+                        let real = p.take_name("aliased field name")?;
+                        (Some(first_name), real)
+                    } else {
+                        (None, first_name)
+                    };
+                    let arguments = if matches!(p.peek(), Some(Tok::LParen)) {
+                        p.parse_arguments()?
+                    } else {
+                        Vec::new()
+                    };
+                    let directives = p.parse_directives()?;
+                    let selection_set = if matches!(p.peek(), Some(Tok::LBrace)) {
+                        p.parse_selection_set()?
+                    } else {
+                        Vec::new()
+                    };
+                    selections.push(Selection::Field(Field {
+                        alias,
+                        name,
+                        arguments,
+                        directives,
+                        selection_set,
+                    }));
+                }
             }
-        }
-        self.expect(&Tok::RBrace)?;
-        Ok(selections)
+            p.expect(&Tok::RBrace)?;
+            Ok(selections)
+        })
     }
 
     fn parse_arguments(&mut self) -> Result<Vec<(String, InputValue)>, ParseError> {
@@ -535,8 +556,8 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_value(&mut self) -> Result<InputValue, ParseError> {
-        match self.next() {
-            Some(Tok::Dollar) => Ok(InputValue::Variable(self.take_name("variable name")?)),
+        self.nested(|p| match p.next() {
+            Some(Tok::Dollar) => Ok(InputValue::Variable(p.take_name("variable name")?)),
             Some(Tok::Int(n)) => Ok(InputValue::Int(*n)),
             Some(Tok::Float(f)) => Ok(InputValue::Float(*f)),
             Some(Tok::Str(s)) => Ok(InputValue::String(s.clone())),
@@ -546,31 +567,35 @@ impl<'a> Parser<'a> {
             Some(Tok::Name(n)) => Ok(InputValue::Enum(n.clone())),
             Some(Tok::LBracket) => {
                 let mut items = Vec::new();
-                while !matches!(self.peek(), Some(Tok::RBracket)) {
-                    items.push(self.parse_value()?);
+                while !matches!(p.peek(), Some(Tok::RBracket)) {
+                    items.push(p.parse_value()?);
                 }
-                self.expect(&Tok::RBracket)?;
+                p.expect(&Tok::RBracket)?;
                 Ok(InputValue::List(items))
             }
             Some(Tok::LBrace) => {
                 let mut fields = Vec::new();
-                while !matches!(self.peek(), Some(Tok::RBrace)) {
-                    let k = self.take_name("input object field")?;
-                    self.expect(&Tok::Colon)?;
-                    let v = self.parse_value()?;
+                while !matches!(p.peek(), Some(Tok::RBrace)) {
+                    let k = p.take_name("input object field")?;
+                    p.expect(&Tok::Colon)?;
+                    let v = p.parse_value()?;
                     fields.push((k, v));
                 }
-                self.expect(&Tok::RBrace)?;
+                p.expect(&Tok::RBrace)?;
                 Ok(InputValue::Object(fields))
             }
             other => Err(ParseError::syntax(format!("Expected input value, got {other:?}"))),
-        }
+        })
     }
 }
 
 /// Parse a GraphQL document string.
 pub fn parse_document(source: &str) -> Result<Document, ParseError> {
     let toks = tokenize(source)?;
-    let mut parser = Parser { toks: &toks, pos: 0 };
+    let mut parser = Parser {
+        toks: &toks,
+        pos: 0,
+        depth: 0,
+    };
     parser.parse_doc()
 }

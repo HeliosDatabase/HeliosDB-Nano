@@ -534,3 +534,867 @@ async fn dynamodb_branch_isolation_and_disk_persistence() {
         assert_eq!(g["Item"]["v"]["S"], "main");
     }
 }
+
+#[tokio::test]
+async fn dynamodb_d1_bounded_expression_recursion_returns_validation_exception() {
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+    let app = test_router_with_main_health(Arc::clone(&db));
+
+    let (st, _) = ddb_call(
+        &app,
+        "/",
+        "CreateTable",
+        &[],
+        json!({
+            "TableName": "ExprTbl",
+            "AttributeDefinitions": [{ "AttributeName": "pk", "AttributeType": "S" }],
+            "KeySchema": [{ "AttributeName": "pk", "KeyType": "HASH" }]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let _ = ddb_call(
+        &app,
+        "/",
+        "PutItem",
+        &[],
+        json!({ "TableName": "ExprTbl", "Item": { "pk": { "S": "k1" }, "n": { "N": "1" }, "s": { "S": "abc" } } }),
+    )
+    .await;
+
+    // Deeply nested parens, NOT chains, and size(size(...)) -> 400 ValidationException
+    let deep_parens = format!("{}pk = :k{}", "(".repeat(200), ")".repeat(200));
+    let deep_not = format!("{}pk = :k", "NOT ".repeat(200));
+    let deep_size = format!("{}s{} = :n", "size(".repeat(200), ")".repeat(200));
+    for cond in [deep_parens, deep_not, deep_size] {
+        let (st, resp) = ddb_call(
+            &app,
+            "/",
+            "PutItem",
+            &[],
+            json!({
+                "TableName": "ExprTbl",
+                "Item": { "pk": { "S": "k1" }, "n": { "N": "2" } },
+                "ConditionExpression": cond,
+                "ExpressionAttributeValues": { ":k": { "S": "k1" }, ":n": { "N": "1" } }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{resp}");
+        assert!(
+            resp["__type"].as_str().unwrap_or("").contains("ValidationException"),
+            "{resp}"
+        );
+    }
+
+    // Deeply nested UpdateExpression (if_not_exists + arithmetic chain) -> 400 ValidationException
+    let mut deep_if = ":one".to_string();
+    for _ in 0..100 {
+        deep_if = format!("if_not_exists(missing, {deep_if})");
+    }
+    let deep_arith = std::iter::repeat_n("n", 100).collect::<Vec<_>>().join(" + ");
+    for uexpr in [format!("SET x = {deep_if}"), format!("SET x = {deep_arith}")] {
+        let (st, resp) = ddb_call(
+            &app,
+            "/",
+            "UpdateItem",
+            &[],
+            json!({
+                "TableName": "ExprTbl",
+                "Key": { "pk": { "S": "k1" } },
+                "UpdateExpression": uexpr,
+                "ExpressionAttributeValues": { ":one": { "N": "1" } }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::BAD_REQUEST, "{resp}");
+        assert!(
+            resp["__type"].as_str().unwrap_or("").contains("ValidationException"),
+            "{resp}"
+        );
+    }
+
+    // Server remains healthy afterwards
+    let (st, g) = ddb_call(
+        &app,
+        "/",
+        "GetItem",
+        &[],
+        json!({ "TableName": "ExprTbl", "Key": { "pk": { "S": "k1" } } }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{g}");
+    assert_eq!(g["Item"]["n"]["N"], "1");
+}
+
+#[tokio::test]
+async fn dynamodb_d2_concurrent_atomic_counters_and_conditional_writes_no_lost_updates() {
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+    let app = test_router_with_main_health(Arc::clone(&db));
+
+    let (st, _) = ddb_call(
+        &app,
+        "/",
+        "CreateTable",
+        &[],
+        json!({
+            "TableName": "Counters",
+            "AttributeDefinitions": [{ "AttributeName": "pk", "AttributeType": "S" }],
+            "KeySchema": [{ "AttributeName": "pk", "KeyType": "HASH" }]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    // 1. 16 concurrent UpdateItem atomic increments starting from non-existent key
+    let mut handles = Vec::new();
+    for _ in 0..16 {
+        let app_c = app.clone();
+        handles.push(tokio::spawn(async move {
+            ddb_call(
+                &app_c,
+                "/",
+                "UpdateItem",
+                &[],
+                json!({
+                    "TableName": "Counters",
+                    "Key": { "pk": { "S": "hits" } },
+                    "UpdateExpression": "ADD visits :one SET total = if_not_exists(total, :zero) + :ten",
+                    "ExpressionAttributeValues": {
+                        ":one": { "N": "1" },
+                        ":zero": { "N": "0" },
+                        ":ten": { "N": "10" }
+                    }
+                }),
+            )
+            .await
+        }));
+    }
+    for h in handles {
+        let (st, body) = h.await.unwrap();
+        assert_eq!(st, StatusCode::OK, "{body}");
+    }
+    let (_, got) = ddb_call(
+        &app,
+        "/",
+        "GetItem",
+        &[],
+        json!({ "TableName": "Counters", "Key": { "pk": { "S": "hits" } } }),
+    )
+    .await;
+    assert_eq!(got["Item"]["visits"]["N"], "16", "{got}");
+    assert_eq!(got["Item"]["total"]["N"], "160", "{got}");
+
+    // 2. 16 concurrent PutItem with attribute_not_exists(pk) -> exactly 1 winner
+    let mut put_handles = Vec::new();
+    for i in 0..16 {
+        let app_c = app.clone();
+        put_handles.push(tokio::spawn(async move {
+            ddb_call(
+                &app_c,
+                "/",
+                "PutItem",
+                &[],
+                json!({
+                    "TableName": "Counters",
+                    "Item": { "pk": { "S": "leader" }, "owner": { "N": i.to_string() } },
+                    "ConditionExpression": "attribute_not_exists(pk)"
+                }),
+            )
+            .await
+        }));
+    }
+    let mut ok_count = 0usize;
+    let mut cond_fail = 0usize;
+    for h in put_handles {
+        let (st, body) = h.await.unwrap();
+        if st == StatusCode::OK {
+            ok_count += 1;
+        } else {
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+            assert!(
+                body["__type"]
+                    .as_str()
+                    .unwrap_or("")
+                    .contains("ConditionalCheckFailedException"),
+                "{body}"
+            );
+            cond_fail += 1;
+        }
+    }
+    assert_eq!(ok_count, 1, "expected exactly 1 conditional PutItem winner");
+    assert_eq!(cond_fail, 15);
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn dynamodb_d2_concurrent_transact_write_items_and_write_skew_safety() {
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+    let app = test_router_with_main_health(Arc::clone(&db));
+
+    let (st, _) = ddb_call(
+        &app,
+        "/",
+        "CreateTable",
+        &[],
+        json!({
+            "TableName": "TxAccounts",
+            "AttributeDefinitions": [{ "AttributeName": "pk", "AttributeType": "S" }],
+            "KeySchema": [{ "AttributeName": "pk", "KeyType": "HASH" }]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+    let _ = ddb_call(
+        &app,
+        "/",
+        "PutItem",
+        &[],
+        json!({ "TableName": "TxAccounts", "Item": { "pk": { "S": "A" }, "bal": { "N": "100" } } }),
+    )
+    .await;
+    let _ = ddb_call(
+        &app,
+        "/",
+        "PutItem",
+        &[],
+        json!({ "TableName": "TxAccounts", "Item": { "pk": { "S": "B" }, "bal": { "N": "100" } } }),
+    )
+    .await;
+    let _ = ddb_call(
+        &app,
+        "/",
+        "PutItem",
+        &[],
+        json!({ "TableName": "TxAccounts", "Item": { "pk": { "S": "shared" }, "c": { "N": "0" } } }),
+    )
+    .await;
+
+    // Concurrent TransactWriteItems incrementing shared counter: committed_count == final c, conflicts are 400 (never 500)
+    let mut tx_handles = Vec::new();
+    for i in 0..8 {
+        let app_c = app.clone();
+        tx_handles.push(tokio::spawn(async move {
+            ddb_call(
+                &app_c,
+                "/",
+                "TransactWriteItems",
+                &[],
+                json!({
+                    "TransactItems": [
+                        {
+                            "Update": {
+                                "TableName": "TxAccounts",
+                                "Key": { "pk": { "S": "shared" } },
+                                "UpdateExpression": "SET c = c + :one",
+                                "ExpressionAttributeValues": { ":one": { "N": "1" } }
+                            }
+                        },
+                        {
+                            "Put": {
+                                "TableName": "TxAccounts",
+                                "Item": { "pk": { "S": format!("audit#{i}") }, "ok": { "BOOL": true } }
+                            }
+                        }
+                    ]
+                }),
+            )
+            .await
+        }));
+    }
+    let mut committed = 0i64;
+    for h in tx_handles {
+        let (st, body) = h.await.unwrap();
+        assert_ne!(st, StatusCode::INTERNAL_SERVER_ERROR, "must never 500: {body}");
+        if st == StatusCode::OK {
+            committed += 1;
+        } else {
+            assert_eq!(st, StatusCode::BAD_REQUEST, "{body}");
+        }
+    }
+    assert!(committed >= 1);
+    let (_, shared) = ddb_call(
+        &app,
+        "/",
+        "GetItem",
+        &[],
+        json!({ "TableName": "TxAccounts", "Key": { "pk": { "S": "shared" } } }),
+    )
+    .await;
+    assert_eq!(
+        shared["Item"]["c"]["N"].as_str().unwrap().parse::<i64>().unwrap(),
+        committed,
+        "lost update in TransactWriteItems: {shared}"
+    );
+
+    // Write-skew guard via ConditionCheck + FOR UPDATE: T1 checks A>=100 & debits B, T2 checks B>=100 & debits A
+    let app1 = app.clone();
+    let app2 = app.clone();
+    let t1 = tokio::spawn(async move {
+        ddb_call(
+            &app1,
+            "/",
+            "TransactWriteItems",
+            &[],
+            json!({
+                "TransactItems": [
+                    {
+                        "ConditionCheck": {
+                            "TableName": "TxAccounts",
+                            "Key": { "pk": { "S": "A" } },
+                            "ConditionExpression": "bal >= :min",
+                            "ExpressionAttributeValues": { ":min": { "N": "100" } }
+                        }
+                    },
+                    {
+                        "Update": {
+                            "TableName": "TxAccounts",
+                            "Key": { "pk": { "S": "B" } },
+                            "UpdateExpression": "SET bal = bal - :amt",
+                            "ExpressionAttributeValues": { ":amt": { "N": "100" } }
+                        }
+                    }
+                ]
+            }),
+        )
+        .await
+    });
+    let t2 = tokio::spawn(async move {
+        ddb_call(
+            &app2,
+            "/",
+            "TransactWriteItems",
+            &[],
+            json!({
+                "TransactItems": [
+                    {
+                        "ConditionCheck": {
+                            "TableName": "TxAccounts",
+                            "Key": { "pk": { "S": "B" } },
+                            "ConditionExpression": "bal >= :min",
+                            "ExpressionAttributeValues": { ":min": { "N": "100" } }
+                        }
+                    },
+                    {
+                        "Update": {
+                            "TableName": "TxAccounts",
+                            "Key": { "pk": { "S": "A" } },
+                            "UpdateExpression": "SET bal = bal - :amt",
+                            "ExpressionAttributeValues": { ":amt": { "N": "100" } }
+                        }
+                    }
+                ]
+            }),
+        )
+        .await
+    });
+    let (r1, r2) = tokio::join!(t1, t2);
+    let (s1, b1) = r1.unwrap();
+    let (s2, b2) = r2.unwrap();
+    assert_ne!(s1, StatusCode::INTERNAL_SERVER_ERROR, "{b1}");
+    assert_ne!(s2, StatusCode::INTERNAL_SERVER_ERROR, "{b2}");
+    let (_, a_after) = ddb_call(
+        &app,
+        "/",
+        "GetItem",
+        &[],
+        json!({ "TableName": "TxAccounts", "Key": { "pk": { "S": "A" } } }),
+    )
+    .await;
+    let (_, b_after) = ddb_call(
+        &app,
+        "/",
+        "GetItem",
+        &[],
+        json!({ "TableName": "TxAccounts", "Key": { "pk": { "S": "B" } } }),
+    )
+    .await;
+    let sum = a_after["Item"]["bal"]["N"].as_str().unwrap().parse::<i64>().unwrap()
+        + b_after["Item"]["bal"]["N"].as_str().unwrap().parse::<i64>().unwrap();
+    assert!(sum >= 100, "write skew drained both A and B: A={a_after} B={b_after}");
+}
+
+#[tokio::test]
+async fn dynamodb_d2_sql_table_namespace_isolation() {
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+    db.execute("CREATE TABLE sql_orders (id INT PRIMARY KEY, note TEXT)")
+        .unwrap();
+    db.execute("INSERT INTO sql_orders VALUES (1, 'keep')").unwrap();
+    let app = test_router_with_main_health(Arc::clone(&db));
+
+    // CreateTable with same name as existing SQL table -> 400 ResourceInUseException
+    let (st, resp) = ddb_call(
+        &app,
+        "/",
+        "CreateTable",
+        &[],
+        json!({
+            "TableName": "sql_orders",
+            "AttributeDefinitions": [{ "AttributeName": "pk", "AttributeType": "S" }],
+            "KeySchema": [{ "AttributeName": "pk", "KeyType": "HASH" }]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{resp}");
+    assert!(
+        resp["__type"].as_str().unwrap_or("").contains("ResourceInUseException"),
+        "{resp}"
+    );
+
+    let (_, listed) = ddb_call(&app, "/", "ListTables", &[], json!({})).await;
+    assert_eq!(listed["TableNames"], json!([]));
+
+    let (st, desc) = ddb_call(&app, "/", "DescribeTable", &[], json!({ "TableName": "sql_orders" })).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{desc}");
+    assert!(
+        desc["__type"].as_str().unwrap_or("").contains("ResourceNotFoundException"),
+        "{desc}"
+    );
+
+    let (st, del) = ddb_call(&app, "/", "DeleteTable", &[], json!({ "TableName": "sql_orders" })).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{del}");
+    assert!(
+        del["__type"].as_str().unwrap_or("").contains("ResourceNotFoundException"),
+        "{del}"
+    );
+
+    // SQL table must remain completely intact!
+    let rows = db.query("SELECT id, note FROM sql_orders", &[]).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].values[1], heliosdb_nano::Value::String("keep".into()));
+}
+
+#[tokio::test]
+#[allow(clippy::too_many_lines)]
+async fn dynamodb_d2_gsi_and_lsi_multi_page_pagination() {
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+    let app = test_router_with_main_health(Arc::clone(&db));
+
+    let (st, _) = ddb_call(
+        &app,
+        "/",
+        "CreateTable",
+        &[],
+        json!({
+            "TableName": "Catalog",
+            "AttributeDefinitions": [
+                { "AttributeName": "pk", "AttributeType": "S" },
+                { "AttributeName": "sk", "AttributeType": "S" },
+                { "AttributeName": "status", "AttributeType": "S" },
+                { "AttributeName": "cat", "AttributeType": "S" },
+                { "AttributeName": "score", "AttributeType": "N" },
+                { "AttributeName": "created", "AttributeType": "N" }
+            ],
+            "KeySchema": [
+                { "AttributeName": "pk", "KeyType": "HASH" },
+                { "AttributeName": "sk", "KeyType": "RANGE" }
+            ],
+            "GlobalSecondaryIndexes": [
+                {
+                    "IndexName": "status-only-idx",
+                    "KeySchema": [{ "AttributeName": "status", "KeyType": "HASH" }]
+                },
+                {
+                    "IndexName": "cat-score-idx",
+                    "KeySchema": [
+                        { "AttributeName": "cat", "KeyType": "HASH" },
+                        { "AttributeName": "score", "KeyType": "RANGE" }
+                    ]
+                }
+            ],
+            "LocalSecondaryIndexes": [
+                {
+                    "IndexName": "pk-created-idx",
+                    "KeySchema": [
+                        { "AttributeName": "pk", "KeyType": "HASH" },
+                        { "AttributeName": "created", "KeyType": "RANGE" }
+                    ]
+                }
+            ]
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let items = [
+        json!({ "pk": { "S": "p1" }, "sk": { "S": "s1" }, "status": { "S": "open" }, "cat": { "S": "books" }, "score": { "N": "10" }, "created": { "N": "100" } }),
+        json!({ "pk": { "S": "p1" }, "sk": { "S": "s2" }, "status": { "S": "open" }, "cat": { "S": "books" }, "score": { "N": "10" }, "created": { "N": "100" } }),
+        json!({ "pk": { "S": "p1" }, "sk": { "S": "s3" }, "status": { "S": "open" }, "cat": { "S": "books" }, "score": { "N": "20" }, "created": { "N": "200" } }),
+        json!({ "pk": { "S": "p1" }, "sk": { "S": "s4" }, "status": { "S": "open" }, "cat": { "S": "books" }, "score": { "N": "10" }, "created": { "N": "300" } }),
+        // Sparse item: omits `created` (must be excluded from pk-created-idx LSI!)
+        json!({ "pk": { "S": "p1" }, "sk": { "S": "s5" }, "status": { "S": "open" }, "cat": { "S": "books" }, "score": { "N": "30" } }),
+    ];
+    for it in items {
+        let (st, _) = ddb_call(&app, "/", "PutItem", &[], json!({ "TableName": "Catalog", "Item": it })).await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    // 1. HASH-only GSI multi-page Query (Limit: 2 -> pages 2, 2, 1)
+    let mut seen_hash_only = Vec::new();
+    let mut start_key: Option<JsonValue> = None;
+    let mut pages = 0usize;
+    loop {
+        let mut req = json!({
+            "TableName": "Catalog",
+            "IndexName": "status-only-idx",
+            "KeyConditionExpression": "#st = :open",
+            "ExpressionAttributeNames": { "#st": "status" },
+            "ExpressionAttributeValues": { ":open": { "S": "open" } },
+            "Limit": 2
+        });
+        if let Some(ref esk) = start_key {
+            req["ExclusiveStartKey"] = esk.clone();
+        }
+        let (st, page) = ddb_call(&app, "/", "Query", &[], req).await;
+        assert_eq!(st, StatusCode::OK, "{page}");
+        pages += 1;
+        for row in page["Items"].as_array().unwrap() {
+            seen_hash_only.push(row["sk"]["S"].as_str().unwrap().to_string());
+        }
+        if let Some(lek) = page.get("LastEvaluatedKey").cloned() {
+            assert!(lek.get("pk").is_some() && lek.get("sk").is_some(), "LastEvaluatedKey must include base keys: {lek}");
+            start_key = Some(lek);
+        } else {
+            break;
+        }
+    }
+    assert_eq!(pages, 3);
+    assert_eq!(seen_hash_only, vec!["s1", "s2", "s3", "s4", "s5"]);
+
+    // 2. HASH+RANGE GSI with tied score=10, both forward and reverse pagination
+    for forward in [true, false] {
+        let mut collected = Vec::new();
+        let mut esk: Option<JsonValue> = None;
+        loop {
+            let mut req = json!({
+                "TableName": "Catalog",
+                "IndexName": "cat-score-idx",
+                "KeyConditionExpression": "cat = :c",
+                "ExpressionAttributeValues": { ":c": { "S": "books" } },
+                "ScanIndexForward": forward,
+                "Limit": 2
+            });
+            if let Some(ref k) = esk {
+                req["ExclusiveStartKey"] = k.clone();
+            }
+            let (st, page) = ddb_call(&app, "/", "Query", &[], req).await;
+            assert_eq!(st, StatusCode::OK, "{page}");
+            for row in page["Items"].as_array().unwrap() {
+                collected.push(row["sk"]["S"].as_str().unwrap().to_string());
+            }
+            match page.get("LastEvaluatedKey") {
+                Some(lek) => esk = Some(lek.clone()),
+                None => break,
+            }
+        }
+        assert_eq!(collected.len(), 5, "forward={forward}: {collected:?}");
+        if forward {
+            assert_eq!(collected, vec!["s1", "s2", "s4", "s3", "s5"]);
+        } else {
+            assert_eq!(collected, vec!["s5", "s3", "s4", "s2", "s1"]);
+        }
+    }
+
+    // 3. LSI sparse index + multi-page pagination (s5 omitted because it lacks `created`)
+    let mut lsi_items = Vec::new();
+    let mut esk: Option<JsonValue> = None;
+    loop {
+        let mut req = json!({
+            "TableName": "Catalog",
+            "IndexName": "pk-created-idx",
+            "KeyConditionExpression": "pk = :p",
+            "ExpressionAttributeValues": { ":p": { "S": "p1" } },
+            "Limit": 2
+        });
+        if let Some(ref k) = esk {
+            req["ExclusiveStartKey"] = k.clone();
+        }
+        let (st, page) = ddb_call(&app, "/", "Query", &[], req).await;
+        assert_eq!(st, StatusCode::OK, "{page}");
+        for row in page["Items"].as_array().unwrap() {
+            lsi_items.push(row["sk"]["S"].as_str().unwrap().to_string());
+        }
+        match page.get("LastEvaluatedKey") {
+            Some(lek) => esk = Some(lek.clone()),
+            None => break,
+        }
+    }
+    assert_eq!(lsi_items, vec!["s1", "s2", "s3", "s4"]);
+
+    // 4. GSI Scan multi-page pagination
+    let mut scan_items = Vec::new();
+    let mut esk: Option<JsonValue> = None;
+    loop {
+        let mut req = json!({
+            "TableName": "Catalog",
+            "IndexName": "cat-score-idx",
+            "Limit": 2
+        });
+        if let Some(ref k) = esk {
+            req["ExclusiveStartKey"] = k.clone();
+        }
+        let (st, page) = ddb_call(&app, "/", "Scan", &[], req).await;
+        assert_eq!(st, StatusCode::OK, "{page}");
+        for row in page["Items"].as_array().unwrap() {
+            scan_items.push(row["sk"]["S"].as_str().unwrap().to_string());
+        }
+        match page.get("LastEvaluatedKey") {
+            Some(lek) => esk = Some(lek.clone()),
+            None => break,
+        }
+    }
+    assert_eq!(scan_items, vec!["s1", "s2", "s4", "s3", "s5"]);
+}
+
+async fn assert_bad_esk_rejected(
+    app: &axum::Router,
+    op: &str,
+    index_name: Option<&str>,
+    bad_esk: JsonValue,
+) {
+    let mut req = json!({ "TableName": "CursorTbl", "ExclusiveStartKey": bad_esk });
+    if let Some(idx) = index_name {
+        req["IndexName"] = json!(idx);
+    }
+    if op == "Query" {
+        if index_name.is_some() {
+            req["KeyConditionExpression"] = json!("cat = :c");
+            req["ExpressionAttributeValues"] = json!({ ":c": { "S": "books" } });
+        } else {
+            req["KeyConditionExpression"] = json!("pk = :p");
+            req["ExpressionAttributeValues"] = json!({ ":p": { "S": "p1" } });
+        }
+    }
+    let (st, resp) = ddb_call(app, "/", op, &[], req).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{op} {index_name:?} {bad_esk} -> {resp}");
+    assert!(
+        resp["__type"].as_str().is_some_and(|t| t.contains("ValidationException")),
+        "{op} {index_name:?} {bad_esk} -> {resp}"
+    );
+}
+
+#[tokio::test]
+async fn ddb_query_and_scan_reject_invalid_exclusive_start_key() {
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+    let app = test_router_with_main_health(db);
+
+    let (st, _) = ddb_call(
+        &app,
+        "/",
+        "CreateTable",
+        &[],
+        json!({
+            "TableName": "CursorTbl",
+            "KeySchema": [
+                { "AttributeName": "pk", "KeyType": "HASH" },
+                { "AttributeName": "sk", "KeyType": "RANGE" }
+            ],
+            "AttributeDefinitions": [
+                { "AttributeName": "pk", "AttributeType": "S" },
+                { "AttributeName": "sk", "AttributeType": "S" },
+                { "AttributeName": "cat", "AttributeType": "S" },
+                { "AttributeName": "score", "AttributeType": "N" }
+            ],
+            "GlobalSecondaryIndexes": [{
+                "IndexName": "cat-score-idx",
+                "KeySchema": [
+                    { "AttributeName": "cat", "KeyType": "HASH" },
+                    { "AttributeName": "score", "KeyType": "RANGE" }
+                ],
+                "Projection": { "ProjectionType": "ALL" }
+            }],
+            "BillingMode": "PAY_PER_REQUEST"
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    let (st, _) = ddb_call(
+        &app,
+        "/",
+        "PutItem",
+        &[],
+        json!({
+            "TableName": "CursorTbl",
+            "Item": {
+                "pk": { "S": "p1" },
+                "sk": { "S": "s1" },
+                "cat": { "S": "books" },
+                "score": { "N": "10" }
+            }
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK);
+
+    for bad_esk in [
+        json!({}),
+        json!("not-a-map"),
+        json!({ "unrelated": { "S": "x" } }),
+        json!({ "pk": { "S": "p1" } }),
+        json!({ "pk": { "S": "p1" }, "sk": { "S": "s1" }, "extra": { "S": "z" } }),
+        json!({ "pk": { "N": "123" }, "sk": { "S": "s1" } }),
+    ] {
+        for op in ["Query", "Scan"] {
+            assert_bad_esk_rejected(&app, op, None, bad_esk.clone()).await;
+        }
+    }
+
+    // Partial GSI key (missing base pk/sk) and extra attribute on GSI must also fail with 400 ValidationException.
+    for bad_gsi_esk in [
+        json!({ "cat": { "S": "books" }, "score": { "N": "10" } }),
+        json!({ "cat": { "S": "books" }, "score": { "N": "10" }, "pk": { "S": "p1" }, "sk": { "S": "s1" }, "extra": { "S": "x" } }),
+        json!({ "cat": { "S": "books" }, "score": { "S": "wrong-type" }, "pk": { "S": "p1" }, "sk": { "S": "s1" } }),
+    ] {
+        for op in ["Query", "Scan"] {
+            assert_bad_esk_rejected(&app, op, Some("cat-score-idx"), bad_gsi_esk.clone()).await;
+        }
+    }
+}
+
+async fn assert_bad_limit_rejected(app: &axum::Router, action: &str, body: JsonValue) {
+    let (st, resp) = ddb_call(app, "/", action, &[], body.clone()).await;
+    assert_eq!(st, StatusCode::BAD_REQUEST, "{action} {body} -> {resp}");
+    assert!(
+        resp["__type"].as_str().unwrap_or("").contains("ValidationException"),
+        "{action} {body} -> {resp}"
+    );
+}
+
+async fn setup_limit_tables(app: &axum::Router) {
+    for tbl in ["LimitTbl", "LimitTbl2"] {
+        let (st, _) = ddb_call(
+            app,
+            "/",
+            "CreateTable",
+            &[],
+            json!({
+                "TableName": tbl,
+                "KeySchema": [
+                    { "AttributeName": "pk", "KeyType": "HASH" },
+                    { "AttributeName": "sk", "KeyType": "RANGE" }
+                ],
+                "AttributeDefinitions": [
+                    { "AttributeName": "pk", "AttributeType": "S" },
+                    { "AttributeName": "sk", "AttributeType": "S" }
+                ],
+                "BillingMode": "PAY_PER_REQUEST"
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+
+    for sk in ["s1", "s2"] {
+        let (st, _) = ddb_call(
+            app,
+            "/",
+            "PutItem",
+            &[],
+            json!({
+                "TableName": "LimitTbl",
+                "Item": { "pk": { "S": "p1" }, "sk": { "S": sk } }
+            }),
+        )
+        .await;
+        assert_eq!(st, StatusCode::OK);
+    }
+}
+
+async fn assert_limit_valid_pagination(app: &axum::Router) {
+    for extra in [json!({}), json!({ "Limit": null })] {
+        let mut q_body = json!({
+            "TableName": "LimitTbl",
+            "KeyConditionExpression": "pk = :p",
+            "ExpressionAttributeValues": { ":p": { "S": "p1" } }
+        });
+        let mut s_body = json!({ "TableName": "LimitTbl" });
+        if let Some(lim) = extra.get("Limit") {
+            q_body.as_object_mut().unwrap().insert("Limit".to_string(), lim.clone());
+            s_body.as_object_mut().unwrap().insert("Limit".to_string(), lim.clone());
+        }
+        let (st, q_resp) = ddb_call(app, "/", "Query", &[], q_body).await;
+        assert_eq!(st, StatusCode::OK, "{q_resp}");
+        assert_eq!(q_resp["Count"], 2, "{q_resp}");
+        let (st, s_resp) = ddb_call(app, "/", "Scan", &[], s_body).await;
+        assert_eq!(st, StatusCode::OK, "{s_resp}");
+        assert_eq!(s_resp["Count"], 2, "{s_resp}");
+        let (st, lt_resp) = ddb_call(app, "/", "ListTables", &[], extra).await;
+        assert_eq!(st, StatusCode::OK, "{lt_resp}");
+        assert_eq!(lt_resp["TableNames"].as_array().unwrap().len(), 2, "{lt_resp}");
+    }
+
+    let (st, q1) = ddb_call(
+        app,
+        "/",
+        "Query",
+        &[],
+        json!({
+            "TableName": "LimitTbl",
+            "KeyConditionExpression": "pk = :p",
+            "ExpressionAttributeValues": { ":p": { "S": "p1" } },
+            "Limit": 1
+        }),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{q1}");
+    assert_eq!(q1["Count"], 1, "{q1}");
+    assert!(q1.get("LastEvaluatedKey").is_some(), "{q1}");
+
+    let (st, s1) = ddb_call(app, "/", "Scan", &[], json!({ "TableName": "LimitTbl", "Limit": 1 })).await;
+    assert_eq!(st, StatusCode::OK, "{s1}");
+    assert_eq!(s1["Count"], 1, "{s1}");
+    assert!(s1.get("LastEvaluatedKey").is_some(), "{s1}");
+
+    let (st, lt1) = ddb_call(app, "/", "ListTables", &[], json!({ "Limit": 1 })).await;
+    assert_eq!(st, StatusCode::OK, "{lt1}");
+    assert_eq!(lt1["TableNames"].as_array().unwrap().len(), 1, "{lt1}");
+    assert!(lt1.get("LastEvaluatedTableName").is_some(), "{lt1}");
+}
+
+#[tokio::test]
+async fn ddb_query_scan_and_list_tables_limit_validation() {
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+    let app = test_router_with_main_health(Arc::clone(&db));
+    setup_limit_tables(&app).await;
+
+    let over_i64_max = u64::try_from(i64::MAX).unwrap() + 1;
+    for bad_lim in [
+        json!(0),
+        json!(-1),
+        json!("1"),
+        json!(1.5),
+        json!(0.0),
+        json!(true),
+        json!(over_i64_max),
+        json!(u64::MAX),
+        json!(1e30),
+    ] {
+        assert_bad_limit_rejected(
+            &app,
+            "Query",
+            json!({
+                "TableName": "LimitTbl",
+                "KeyConditionExpression": "pk = :p",
+                "ExpressionAttributeValues": { ":p": { "S": "p1" } },
+                "Limit": bad_lim
+            }),
+        )
+        .await;
+        assert_bad_limit_rejected(&app, "Scan", json!({ "TableName": "LimitTbl", "Limit": bad_lim })).await;
+    }
+
+    for bad_list_lim in [
+        json!(0),
+        json!(-1),
+        json!("1"),
+        json!(1.5),
+        json!(true),
+        json!(101),
+        json!(u64::MAX),
+    ] {
+        assert_bad_limit_rejected(&app, "ListTables", json!({ "Limit": bad_list_lim })).await;
+    }
+
+    assert_limit_valid_pagination(&app).await;
+}

@@ -33,7 +33,7 @@ pub struct BeginProposalBody {
     pub reason: Option<String>,
     #[serde(default = "default_mode")]
     pub storage_mode: String,
-    #[serde(default)]
+    #[serde(default, alias = "inline_guards")]
     pub guards: Vec<String>,
 }
 

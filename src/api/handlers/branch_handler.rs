@@ -356,6 +356,13 @@ pub async fn diff_branch(
     }
     let target = params.get("target").map_or("main", String::as_str).to_string();
     let table = params.get("table").cloned();
+    if state.db.storage.is_ghost_branch(&source_name) || state.db.storage.is_ghost_branch(&target) {
+        let mut err = ApiError::forbidden(format!(
+            "[GB001] ghost branch '{source_name}' cannot be read via unmasked diff endpoint"
+        ));
+        err.code = Some("GB001".to_string());
+        return Err(err);
+    }
     let compared = crate::runtime_offload::offload_statement(|| {
         state
             .db
@@ -402,6 +409,13 @@ pub async fn schema_diff_branch(
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let target = params.get("target").map_or("main", String::as_str).to_string();
+    if state.db.storage.is_ghost_branch(&source_name) || state.db.storage.is_ghost_branch(&target) {
+        let mut err = ApiError::forbidden(format!(
+            "[GB001] ghost branch '{source_name}' cannot be read via unmasked schema-diff endpoint"
+        ));
+        err.code = Some("GB001".to_string());
+        return Err(err);
+    }
     let changes =
         crate::runtime_offload::offload_statement(|| state.db.storage.compare_branch_schemas(&source_name, &target))
             .map_err(ApiError::from)?;
@@ -419,6 +433,13 @@ pub async fn patch_branch(
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let target = params.get("target").map_or("main", String::as_str).to_string();
+    if state.db.storage.is_ghost_branch(&source_name) || state.db.storage.is_ghost_branch(&target) {
+        let mut err = ApiError::forbidden(format!(
+            "[GB001] ghost branch '{source_name}' cannot be read via unmasked patch endpoint"
+        ));
+        err.code = Some("GB001".to_string());
+        return Err(err);
+    }
     let table = params.get("table").cloned();
     let entries = crate::runtime_offload::offload_statement(|| {
         state
@@ -441,6 +462,13 @@ pub async fn conflicts_branch(
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let target = params.get("target").map_or("main", String::as_str).to_string();
+    if state.db.storage.is_ghost_branch(&source_name) || state.db.storage.is_ghost_branch(&target) {
+        let mut err = ApiError::forbidden(format!(
+            "[GB001] ghost branch '{source_name}' cannot be read via unmasked conflicts endpoint"
+        ));
+        err.code = Some("GB001".to_string());
+        return Err(err);
+    }
     let conflicts =
         crate::runtime_offload::offload_statement(|| state.db.storage.branch_conflicts(&source_name, &target))
             .map_err(ApiError::from)?;

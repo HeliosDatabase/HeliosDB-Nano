@@ -380,3 +380,68 @@ async fn the_mcp_endpoint_is_for_superusers_and_accounts_that_are_not_roles() {
         assert_eq!(answer["result"]["isError"], false, "{user}: {answer:?}");
     }
 }
+
+#[tokio::test]
+async fn d5_sql_created_login_role_authenticates_over_http_basic_and_rejects_nologin_expired() {
+    let db = database();
+    db.execute("CREATE ROLE app_user WITH LOGIN PASSWORD 'app-secret'")
+        .unwrap();
+    db.execute("GRANT SELECT ON orders TO app_user").unwrap();
+    db.execute("CREATE ROLE nologin_user WITH NOLOGIN PASSWORD 'app-secret'")
+        .unwrap();
+    db.execute("CREATE ROLE expired_user WITH LOGIN PASSWORD 'app-secret' VALID UNTIL '2000-01-01T00:00:00Z'")
+        .unwrap();
+
+    let (server, _warnings) =
+        ApiServer::from_config("127.0.0.1:0".parse().unwrap(), Arc::clone(&db), &ApiConfig::default());
+    let app = server.into_router();
+    let app = attach_role_gate(app, Arc::clone(&db));
+    let auth_policy = policy(true);
+    auth_policy.attach_storage(Arc::clone(&db.storage));
+    let app = attach_http_auth(app, auth_policy);
+
+    let basic_for = |user: &str, pw: &str| {
+        use base64::Engine as _;
+        format!(
+            "Basic {}",
+            base64::engine::general_purpose::STANDARD.encode(format!("{user}:{pw}"))
+        )
+    };
+    let send_q = |auth: String, sql: &str| {
+        let app = app.clone();
+        let sql = sql.to_string();
+        async move {
+            let req = Request::builder()
+                .method("POST")
+                .uri("/v1/branches/main/query")
+                .header(header::AUTHORIZATION, auth)
+                .header("content-type", "application/json")
+                .body(Body::from(serde_json::json!({ "sql": sql }).to_string()))
+                .unwrap();
+            let resp = app.oneshot(req).await.unwrap();
+            let status = resp.status();
+            let bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+            let json = serde_json::from_slice(&bytes).unwrap_or(serde_json::Value::Null);
+            (status, json)
+        }
+    };
+
+    // Valid SQL-created LOGIN role authenticates and inherits granted SELECT on orders.
+    let (st, ok_body) = send_q(basic_for("app_user", "app-secret"), "SELECT id FROM orders ORDER BY id").await;
+    assert_eq!(st, StatusCode::OK, "{ok_body:?}");
+    assert_eq!(ok_body["row_count"], 2, "{ok_body:?}");
+
+    // Granted RBAC still applies (app_user cannot read secrets).
+    let (st, denied_body) = send_q(basic_for("app_user", "app-secret"), "SELECT * FROM secrets").await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "{denied_body:?}");
+
+    // Wrong password, NOLOGIN role, and expired VALID UNTIL role must all return 401.
+    for (user, pw, label) in [
+        ("app_user", "wrong-secret", "wrong password"),
+        ("nologin_user", "app-secret", "NOLOGIN role"),
+        ("expired_user", "app-secret", "expired VALID UNTIL"),
+    ] {
+        let (st, body) = send_q(basic_for(user, pw), "SELECT 1").await;
+        assert_eq!(st, StatusCode::UNAUTHORIZED, "{label} must return 401, got {st} {body:?}");
+    }
+}

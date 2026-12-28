@@ -1,9 +1,10 @@
-//! The branch data route (`POST /v1/branches/:name/tables/:table/data`) for a
-//! table that has an enabled trigger.
+//! The rows of `POST /v1/branches/:name/tables/:table/data`, written as one
+//! `INSERT` statement.
 //!
-//! That route writes its rows straight to storage, which cannot fire a
-//! trigger. For a table with one, the rows are written as a single `INSERT`
-//! statement instead: the triggers fire, and the request is all or nothing.
+//! The request is held to what the statement is held to: defaults, types,
+//! NOT NULL, CHECK, UNIQUE and foreign keys, triggers, partition bounds and
+//! shard rules. It is all or nothing: a row that is refused leaves none of the
+//! others behind.
 
 use axum::{http::StatusCode, Json};
 
@@ -14,18 +15,27 @@ use crate::api::{
     },
     server::AppState,
 };
+use crate::storage::dump::sql_text::{quote_ident, quote_table_name};
 use crate::{Schema, Value};
 
-fn quoted(name: &str) -> String {
-    format!("\"{}\"", name.replace('"', "\"\""))
+/// Why the storage row ids of a request cannot be reported, `None` when they
+/// can.
+fn no_row_ids(state: &AppState, table_name: &str) -> Option<String> {
+    if state.db.table_fires_triggers(table_name) {
+        Some(format!("table '{table_name}' has triggers"))
+    } else if state.db.partition_involved(table_name) {
+        Some(format!("'{table_name}' is a partitioned table or a partition"))
+    } else if state.db.storage.shard_state().is_sharded_node() {
+        Some("this node holds a shard".to_string())
+    } else {
+        None
+    }
 }
 
 /// Write the request's rows as one `INSERT` statement on the branch.
 ///
-/// A column the request leaves out is written as NULL when it is nullable and
-/// refused otherwise, as the storage route does. The storage row ids are not
-/// known to a statement: a request that asks for them is refused instead of
-/// being answered without them.
+/// A column a row leaves out gets its default. Row ids that cannot be reported
+/// are refused instead of the request being answered without them.
 pub(super) fn insert_rows_as_statement(
     state: &AppState,
     branch_name: &str,
@@ -34,51 +44,81 @@ pub(super) fn insert_rows_as_statement(
     request: &InsertDataRequest,
 ) -> Result<(StatusCode, Json<InsertDataResponse>), ApiError> {
     if request.return_ids {
+        if let Some(reason) = no_row_ids(state, table_name) {
+            return Err(ApiError::bad_request(format!(
+                "{reason}: row ids are not reported for its rows. Send the request without return_ids"
+            )));
+        }
+    }
+    if let Some(unknown) = request
+        .rows
+        .iter()
+        .flat_map(|row| row.keys())
+        .find(|name| !schema.columns.iter().any(|column| column.name == **name))
+    {
         return Err(ApiError::bad_request(format!(
-            "table '{table_name}' has triggers: its rows are written as an INSERT statement, which does not \
-             report row ids. Send the request without return_ids"
+            "Column '{unknown}' does not exist in table '{table_name}'"
         )));
     }
-    let width = schema.columns.len();
-    let mut params: Vec<Value> = Vec::with_capacity(request.rows.len().saturating_mul(width));
+    // The columns at least one row has. Rows without any get all defaults.
+    let mut columns: Vec<_> = schema
+        .columns
+        .iter()
+        .filter(|column| request.rows.iter().any(|row| row.contains_key(&column.name)))
+        .collect();
+    if columns.is_empty() {
+        columns.extend(schema.columns.first());
+    }
+    let mut params: Vec<Value> = Vec::with_capacity(request.rows.len().saturating_mul(columns.len()));
     let mut tuples: Vec<String> = Vec::with_capacity(request.rows.len());
     for row in &request.rows {
-        let mut placeholders: Vec<String> = Vec::with_capacity(width);
-        for column in &schema.columns {
-            let value = if let Some(json) = row.get(&column.name) {
-                json_to_value(json, &column.data_type)
-                    .map_err(|e| ApiError::bad_request(format!("Invalid value for column '{}': {}", column.name, e)))?
-            } else if column.nullable {
-                Value::Null
-            } else {
-                return Err(ApiError::bad_request(format!(
-                    "Missing required column: {}",
-                    column.name
-                )));
+        let mut values: Vec<String> = Vec::with_capacity(columns.len());
+        for column in &columns {
+            let Some(json) = row.get(&column.name) else {
+                values.push("DEFAULT".to_string());
+                continue;
             };
+            let value = json_to_value(json, &column.data_type)
+                .map_err(|e| ApiError::bad_request(format!("Invalid value for column '{}': {}", column.name, e)))?;
             params.push(value);
-            placeholders.push(format!("${}", params.len()));
+            values.push(format!("${}", params.len()));
         }
-        tuples.push(format!("({})", placeholders.join(", ")));
+        tuples.push(format!("({})", values.join(", ")));
     }
-    let columns: Vec<String> = schema.columns.iter().map(|c| quoted(&c.name)).collect();
-    let sql = format!(
-        "INSERT INTO {table_name} ({}) VALUES {}",
-        columns.join(", "),
+    let names: Vec<String> = columns.iter().map(|column| quote_ident(&column.name)).collect();
+    let mut sql = format!(
+        "INSERT INTO {} ({}) VALUES {}",
+        quote_table_name(table_name),
+        names.join(", "),
         tuples.join(", ")
     );
-    let inserted = state
+    if request.return_ids {
+        sql.push_str(" RETURNING ");
+        sql.push_str(names.first().map_or("*", String::as_str));
+    }
+    let (inserted, row_ids) = state
         .db
-        .with_request_branch_scope(branch_name, || state.db.execute_params(&sql, &params))
+        .with_request_branch_scope(branch_name, || {
+            if request.return_ids {
+                let (inserted, rows) = state.db.execute_params_returning(&sql, &params)?;
+                Ok((inserted, Some(rows.iter().filter_map(|row| row.row_id).collect())))
+            } else {
+                Ok((state.db.execute_params(&sql, &params)?, None))
+            }
+        })
         .map_err(|e| {
             tracing::error!("Failed to insert data: {}", e);
+            let message = e.to_string();
+            if message.contains("null value in column") {
+                return ApiError::bad_request(message);
+            }
             ApiError::from(e)
         })?;
     Ok((
         StatusCode::CREATED,
         Json(InsertDataResponse {
             inserted,
-            row_ids: None,
+            row_ids,
             message: format!("Successfully inserted {inserted} row(s)"),
         }),
     ))
@@ -211,7 +251,7 @@ mod tests {
         assert!(message.contains("return_ids"), "{message}");
         assert_eq!(texts(&state, "SELECT id FROM items").len(), 0);
 
-        // A table without a trigger keeps the storage route and its row ids.
+        // A table without a trigger reports its row ids.
         let (status, body) = insert_data(
             State(state.clone()),
             Path(("main".to_string(), "plain".to_string())),

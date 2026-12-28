@@ -289,10 +289,27 @@ impl RestExecutor {
         limit: Option<usize>,
         offset: Option<usize>,
     ) -> Result<(Vec<Tuple>, Vec<String>)> {
+        self.select_as_of(table, select_cols, filters, order, limit, offset, None)
+    }
+
+    /// Execute a SELECT query with optional `AS OF` time-travel clause.
+    pub fn select_as_of(
+        &self,
+        table: &str,
+        select_cols: &str,
+        filters: &[(String, String)],
+        order: Option<&str>,
+        limit: Option<usize>,
+        offset: Option<usize>,
+        as_of_clause: Option<&str>,
+    ) -> Result<(Vec<Tuple>, Vec<String>)> {
         validate_identifier(table)?;
         let columns = parse_select_columns(select_cols)?;
 
-        let mut sql = format!("SELECT {columns} FROM {}", quote_ident(table));
+        let mut sql = match as_of_clause {
+            Some(clause) => format!("SELECT {columns} FROM {} {clause}", quote_ident(table)),
+            None => format!("SELECT {columns} FROM {}", quote_ident(table)),
+        };
         let mut params: Vec<Value> = Vec::new();
         let mut param_idx: usize = 1;
 
@@ -365,6 +382,22 @@ impl RestExecutor {
         offset: Option<usize>,
         user_id: Option<&str>,
     ) -> Result<(Vec<Tuple>, Vec<String>)> {
+        self.select_with_rls_as_of(table, select_cols, filters, order, limit, offset, user_id, None)
+    }
+
+    /// Execute a SELECT query with implicit Row-Level Security filtering and optional `AS OF`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_with_rls_as_of(
+        &self,
+        table: &str,
+        select_cols: &str,
+        filters: &[(String, String)],
+        order: Option<&str>,
+        limit: Option<usize>,
+        offset: Option<usize>,
+        user_id: Option<&str>,
+        as_of_clause: Option<&str>,
+    ) -> Result<(Vec<Tuple>, Vec<String>)> {
         // Build the base filter list, then maybe add an ownership filter.
         let mut all_filters: Vec<(String, String)> = filters.to_vec();
 
@@ -374,7 +407,7 @@ impl RestExecutor {
             }
         }
 
-        self.select(table, select_cols, &all_filters, order, limit, offset)
+        self.select_as_of(table, select_cols, &all_filters, order, limit, offset, as_of_clause)
     }
 
     // ── UPDATE with RLS ─────────────────────────────────────────────────

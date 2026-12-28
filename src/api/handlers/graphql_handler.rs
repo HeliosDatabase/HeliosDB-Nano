@@ -18,10 +18,13 @@ use axum::{
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::Deserialize;
 use serde_json::{json, Map, Value as JsonValue};
+use std::cell::Cell;
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use crate::api::graphql_parser::{
     parse_document, Directive, Document, Field, InputValue, Operation, OperationKind, Selection,
+    MAX_DEPTH,
 };
 use crate::api::graphql_schema::{
     build_introspection_schema, reflect_catalog, ReflectedSchema, TableMeta,
@@ -96,6 +99,75 @@ struct ExecCtx<'a> {
     vars: &'a Map<String, JsonValue>,
     baas_user_id: Option<&'a str>,
     bypass_rls: bool,
+    levels: Cell<usize>,
+}
+
+const MOST_DEFAULT_VALUES: usize = 1_000_000;
+
+fn one_level_down<T>(ctx: &ExecCtx<'_>, read: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let levels = ctx.levels.get();
+    if levels >= MAX_DEPTH {
+        return Err("GraphQL execution exceeds maximum nesting depth".to_string());
+    }
+    ctx.levels.set(levels + 1);
+    let result = read();
+    ctx.levels.set(levels);
+    result
+}
+
+fn levels_of_default(
+    value: &InputValue,
+    vars: &Map<String, JsonValue>,
+    left: &mut usize,
+    depth: usize,
+) -> Option<usize> {
+    if depth >= MAX_DEPTH {
+        return None;
+    }
+    let mut below = 0;
+    match value {
+        InputValue::Variable(name) => {
+            return match vars.get(name) {
+                Some(filled_in) => levels_of_json(filled_in, left, depth).filter(|l| *l <= MAX_DEPTH),
+                None => Some(1),
+            };
+        }
+        InputValue::List(items) => {
+            for item in items {
+                below = levels_of_default(item, vars, left, depth + 1)?.max(below);
+            }
+        }
+        InputValue::Object(entries) => {
+            for (_, item) in entries {
+                below = levels_of_default(item, vars, left, depth + 1)?.max(below);
+            }
+        }
+        _ => {}
+    }
+    *left = left.checked_sub(1)?;
+    Some(below + 1)
+}
+
+fn levels_of_json(value: &JsonValue, left: &mut usize, depth: usize) -> Option<usize> {
+    if depth >= MAX_DEPTH {
+        return None;
+    }
+    let mut below = 0;
+    match value {
+        JsonValue::Array(items) => {
+            for item in items {
+                below = levels_of_json(item, left, depth + 1)?.max(below);
+            }
+        }
+        JsonValue::Object(entries) => {
+            for item in entries.values() {
+                below = levels_of_json(item, left, depth + 1)?.max(below);
+            }
+        }
+        _ => {}
+    }
+    *left = left.checked_sub(1)?;
+    Some(below + 1)
 }
 
 fn execute_graphql(
@@ -145,11 +217,21 @@ fn execute_graphql(
 
     // Merge declared variable defaults with provided variables
     let mut vars = raw_vars.clone();
+    let mut left = MOST_DEFAULT_VALUES;
     for vdef in &op.variables {
         if !vars.contains_key(&vdef.name) {
             if let Some(ref dv) = vdef.default_value {
-                if let Ok(resolved) = input_to_json(dv, &vars) {
-                    vars.insert(vdef.name.clone(), resolved);
+                if levels_of_default(dv, &vars, &mut left, 0).is_none() {
+                    return gql_err_resp(
+                        StatusCode::BAD_REQUEST,
+                        "GraphQL variable default values exceed maximum depth or size",
+                    );
+                }
+                match input_to_json(dv, &vars, 0) {
+                    Ok(resolved) => {
+                        vars.insert(vdef.name.clone(), resolved);
+                    }
+                    Err(msg) => return gql_err_resp(StatusCode::BAD_REQUEST, msg),
                 }
             }
         }
@@ -157,6 +239,12 @@ fn execute_graphql(
 
     // Reflect catalog inside the request's branch scope!
     let branch_name = branch.unwrap_or_else(|| "main".to_string());
+    if db.storage.is_ghost_branch(&branch_name) {
+        return gql_err_resp(
+            StatusCode::FORBIDDEN,
+            format!("[GB001] ghost branch '{branch_name}' cannot be queried via unmasked GraphQL"),
+        );
+    }
     let schema = match db.with_request_branch_scope(&branch_name, || Ok(reflect_catalog(&db.storage.catalog()))) {
         Ok(s) => s,
         Err(e) => return gql_err_resp(StatusCode::INTERNAL_SERVER_ERROR, e.to_string()),
@@ -170,9 +258,21 @@ fn execute_graphql(
         vars: &vars,
         baas_user_id: if guard.catalog_role().is_some() { None } else { baas_user_id.as_deref() },
         bypass_rls,
+        levels: Cell::new(0),
     };
 
-    let fields = collect_fields(&ctx, &op.selection_set, if op.kind == OperationKind::Query { "Query" } else { "Mutation" });
+    let fields = match collect_fields(
+        &ctx,
+        &op.selection_set,
+        if op.kind == OperationKind::Query {
+            "Query"
+        } else {
+            "Mutation"
+        },
+    ) {
+        Ok(f) => f,
+        Err(msg) => return gql_err_resp(StatusCode::BAD_REQUEST, msg),
+    };
     let mut data = Map::new();
     let mut errors: Vec<JsonValue> = Vec::new();
     for f in fields {
@@ -215,29 +315,43 @@ fn select_operation<'a>(doc: &'a Document, op_name: Option<&str>) -> Result<&'a 
     }
 }
 
-fn should_include(dirs: &[Directive], vars: &Map<String, JsonValue>) -> bool {
+fn should_include(dirs: &[Directive], vars: &Map<String, JsonValue>) -> Result<bool, String> {
     for d in dirs {
-        let flag = d
-            .arguments
-            .iter()
-            .find(|(k, _)| k == "if")
-            .and_then(|(_, v)| input_to_json(v, vars).ok())
-            .and_then(|j| j.as_bool());
+        let flag = match d.arguments.iter().find(|(k, _)| k == "if") {
+            Some((_, v)) => input_to_json(v, vars, 0)?.as_bool(),
+            None => None,
+        };
         match (d.name.as_str(), flag) {
-            ("include", Some(false)) => return false,
-            ("skip", Some(true)) => return false,
+            ("include", Some(false)) => return Ok(false),
+            ("skip", Some(true)) => return Ok(false),
             _ => {}
         }
     }
-    true
+    Ok(true)
 }
 
-fn collect_fields<'a>(ctx: &ExecCtx<'a>, sels: &'a [Selection], runtime_type: &str) -> Vec<&'a Field> {
+fn collect_fields<'a>(
+    ctx: &ExecCtx<'a>,
+    sels: &'a [Selection],
+    runtime_type: &str,
+) -> Result<Vec<&'a Field>, String> {
     let mut out = Vec::new();
+    let mut visited = HashSet::new();
+    collect_fields_into(ctx, sels, runtime_type, &mut visited, &mut out)?;
+    Ok(out)
+}
+
+fn collect_fields_into<'a>(
+    ctx: &ExecCtx<'a>,
+    sels: &'a [Selection],
+    runtime_type: &str,
+    visited: &mut HashSet<&'a str>,
+    out: &mut Vec<&'a Field>,
+) -> Result<(), String> {
     for sel in sels {
         match sel {
             Selection::Field(f) => {
-                if should_include(&f.directives, ctx.vars) {
+                if should_include(&f.directives, ctx.vars)? {
                     out.push(f);
                 }
             }
@@ -246,32 +360,42 @@ fn collect_fields<'a>(ctx: &ExecCtx<'a>, sels: &'a [Selection], runtime_type: &s
                 directives,
                 selection_set,
             } => {
-                if !should_include(directives, ctx.vars) {
+                if !should_include(directives, ctx.vars)? {
                     continue;
                 }
                 if type_condition
                     .as_deref()
                     .is_none_or(|tc| tc == runtime_type)
                 {
-                    out.extend(collect_fields(ctx, selection_set, runtime_type));
+                    one_level_down(ctx, || {
+                        collect_fields_into(ctx, selection_set, runtime_type, visited, out)
+                    })?;
                 }
             }
             Selection::FragmentSpread { name, directives } => {
-                if !should_include(directives, ctx.vars) {
+                if !should_include(directives, ctx.vars)? {
+                    continue;
+                }
+                if !visited.insert(name.as_str()) {
                     continue;
                 }
                 if let Some(frag) = ctx.doc.fragments.get(name) {
                     if frag.type_condition == runtime_type {
-                        out.extend(collect_fields(ctx, &frag.selection_set, runtime_type));
+                        one_level_down(ctx, || {
+                            collect_fields_into(ctx, &frag.selection_set, runtime_type, visited, out)
+                        })?;
                     }
                 }
             }
         }
     }
-    out
+    Ok(())
 }
 
-fn input_to_json(val: &InputValue, vars: &Map<String, JsonValue>) -> Result<JsonValue, String> {
+fn input_to_json(val: &InputValue, vars: &Map<String, JsonValue>, depth: usize) -> Result<JsonValue, String> {
+    if depth >= MAX_DEPTH {
+        return Err("GraphQL input value exceeds maximum nesting depth".to_string());
+    }
     match val {
         InputValue::Variable(name) => Ok(vars.get(name).cloned().unwrap_or(JsonValue::Null)),
         InputValue::Int(i) => Ok(json!(i)),
@@ -283,14 +407,14 @@ fn input_to_json(val: &InputValue, vars: &Map<String, JsonValue>) -> Result<Json
         InputValue::List(items) => {
             let mut arr = Vec::with_capacity(items.len());
             for it in items {
-                arr.push(input_to_json(it, vars)?);
+                arr.push(input_to_json(it, vars, depth + 1)?);
             }
             Ok(JsonValue::Array(arr))
         }
         InputValue::Object(entries) => {
             let mut m = Map::new();
             for (k, v) in entries {
-                m.insert(k.clone(), input_to_json(v, vars)?);
+                m.insert(k.clone(), input_to_json(v, vars, depth + 1)?);
             }
             Ok(JsonValue::Object(m))
         }
@@ -301,44 +425,81 @@ fn get_arg_json(ctx: &ExecCtx<'_>, field: &Field, name: &str) -> Result<Option<J
     let Some((_, val)) = field.arguments.iter().find(|(k, _)| k == name) else {
         return Ok(None);
     };
-    input_to_json(val, ctx.vars).map(Some)
+    input_to_json(val, ctx.vars, 0).map(Some)
 }
 
-fn json_to_sql_value(v: &JsonValue, col_ty: Option<&DataType>) -> Value {
+fn parse_non_neg_int_arg(ctx: &ExecCtx<'_>, field: &Field, name: &str) -> Result<Option<usize>, String> {
+    let Some(val) = get_arg_json(ctx, field, name)? else {
+        return Ok(None);
+    };
+    if val.is_null() {
+        return Ok(None);
+    }
+    let Some(u) = val.as_u64() else {
+        return Err(format!("Argument '{name}' must be a non-negative integer"));
+    };
+    usize::try_from(u)
+        .map(Some)
+        .map_err(|_| format!("Argument '{name}' is out of range"))
+}
+
+fn json_to_sql_value(v: &JsonValue, col_ty: Option<&DataType>) -> Result<Value, String> {
     if v.is_null() {
-        return Value::Null;
+        return Ok(Value::Null);
     }
     if let Some(DataType::Vector(_)) = col_ty {
-        if let Some(arr) = v.as_array() {
-            let vec: Vec<f32> = arr.iter().filter_map(|x| x.as_f64().map(|f| f as f32)).collect();
-            return Value::Vector(vec);
+        let Some(arr) = v.as_array() else {
+            return Err("Expected array for vector column".to_string());
+        };
+        let mut vec = Vec::with_capacity(arr.len());
+        for x in arr {
+            let Some(f) = x.as_f64() else {
+                return Err("Vector elements must be numeric".to_string());
+            };
+            if !f.is_finite() {
+                return Err("Vector elements must be finite numbers".to_string());
+            }
+            vec.push(f as f32);
         }
+        return Ok(Value::Vector(vec));
     }
     if let Some(DataType::Json | DataType::Jsonb) = col_ty {
-        return Value::Json(v.to_string());
+        return Ok(Value::Json(v.to_string()));
     }
     match v {
-        JsonValue::Null => Value::Null,
-        JsonValue::Bool(b) => Value::Boolean(*b),
+        JsonValue::Null => Ok(Value::Null),
+        JsonValue::Bool(b) => Ok(Value::Boolean(*b)),
         JsonValue::Number(n) => {
             if matches!(col_ty, Some(DataType::Int2)) {
-                if let Some(i) = n.as_i64() {
-                    return Value::Int2(i as i16);
-                }
+                let i = n
+                    .as_i64()
+                    .ok_or_else(|| format!("Value {v} is not a valid Int2 integer"))?;
+                let i16_val =
+                    i16::try_from(i).map_err(|_| format!("Value {v} is out of range for Int2"))?;
+                return Ok(Value::Int2(i16_val));
             }
             if matches!(col_ty, Some(DataType::Int4)) {
-                if let Some(i) = n.as_i64() {
-                    return Value::Int4(i as i32);
-                }
+                let i = n
+                    .as_i64()
+                    .ok_or_else(|| format!("Value {v} is not a valid Int4 integer"))?;
+                let i32_val =
+                    i32::try_from(i).map_err(|_| format!("Value {v} is out of range for Int4"))?;
+                return Ok(Value::Int4(i32_val));
+            }
+            if matches!(col_ty, Some(DataType::Int8)) {
+                let i = n
+                    .as_i64()
+                    .ok_or_else(|| format!("Value {v} is out of range or not a valid Int8 integer"))?;
+                return Ok(Value::Int8(i));
             }
             if let Some(i) = n.as_i64() {
-                Value::Int8(i)
+                Ok(Value::Int8(i))
             } else {
-                Value::Float8(n.as_f64().unwrap_or(0.0))
+                Ok(Value::Float8(n.as_f64().unwrap_or(0.0)))
             }
         }
-        JsonValue::String(s) => Value::String(s.clone()),
-        JsonValue::Array(_) | JsonValue::Object(_) => Value::Json(v.to_string()),
+        JsonValue::String(s) => Ok(Value::String(s.clone())),
+        JsonValue::Array(_) | JsonValue::Object(_) => Ok(Value::Json(v.to_string())),
     }
 }
 
@@ -372,7 +533,7 @@ fn build_where_clause(
 ) -> Result<String, String> {
     let mut clauses = Vec::new();
     if let Some(w) = where_json {
-        let compiled = compile_bool_exp(tm, w, params)?;
+        let compiled = compile_bool_exp(tm, w, params, 0)?;
         if !compiled.is_empty() {
             clauses.push(compiled);
         }
@@ -391,7 +552,15 @@ fn build_where_clause(
     }
 }
 
-fn compile_bool_exp(tm: &TableMeta, expr: &JsonValue, params: &mut Vec<Value>) -> Result<String, String> {
+fn compile_bool_exp(
+    tm: &TableMeta,
+    expr: &JsonValue,
+    params: &mut Vec<Value>,
+    depth: usize,
+) -> Result<String, String> {
+    if depth >= MAX_DEPTH {
+        return Err("GraphQL where expression exceeds maximum nesting depth".to_string());
+    }
     let JsonValue::Object(map) = expr else {
         return Err("where expression must be an object".to_string());
     };
@@ -402,7 +571,7 @@ fn compile_bool_exp(tm: &TableMeta, expr: &JsonValue, params: &mut Vec<Value>) -
                 let arr = v.as_array().ok_or_else(|| "_and requires a list".to_string())?;
                 let mut sub = Vec::new();
                 for item in arr {
-                    let s = compile_bool_exp(tm, item, params)?;
+                    let s = compile_bool_exp(tm, item, params, depth + 1)?;
                     if !s.is_empty() {
                         sub.push(format!("({s})"));
                     }
@@ -415,7 +584,7 @@ fn compile_bool_exp(tm: &TableMeta, expr: &JsonValue, params: &mut Vec<Value>) -
                 let arr = v.as_array().ok_or_else(|| "_or requires a list".to_string())?;
                 let mut sub = Vec::new();
                 for item in arr {
-                    let s = compile_bool_exp(tm, item, params)?;
+                    let s = compile_bool_exp(tm, item, params, depth + 1)?;
                     if !s.is_empty() {
                         sub.push(format!("({s})"));
                     }
@@ -425,7 +594,7 @@ fn compile_bool_exp(tm: &TableMeta, expr: &JsonValue, params: &mut Vec<Value>) -
                 }
             }
             "_not" => {
-                let s = compile_bool_exp(tm, v, params)?;
+                let s = compile_bool_exp(tm, v, params, depth + 1)?;
                 if !s.is_empty() {
                     parts.push(format!("NOT ({s})"));
                 }
@@ -458,7 +627,7 @@ fn compile_bool_exp(tm: &TableMeta, expr: &JsonValue, params: &mut Vec<Value>) -
                                 "_ilike" => "ILIKE",
                                 _ => "=",
                             };
-                            params.push(json_to_sql_value(operand, Some(cty)));
+                            params.push(json_to_sql_value(operand, Some(cty))?);
                             parts.push(format!("{qcol} {sql_op} ${}", params.len()));
                         }
                         "_in" | "_nin" => {
@@ -470,7 +639,7 @@ fn compile_bool_exp(tm: &TableMeta, expr: &JsonValue, params: &mut Vec<Value>) -
                             } else {
                                 let mut phs = Vec::with_capacity(arr.len());
                                 for item in arr {
-                                    params.push(json_to_sql_value(item, Some(cty)));
+                                    params.push(json_to_sql_value(item, Some(cty))?);
                                     phs.push(format!("${}", params.len()));
                                 }
                                 let kw = if op == "_in" { "IN" } else { "NOT IN" };
@@ -522,7 +691,7 @@ fn resolve_query_field(ctx: &ExecCtx<'_>, field: &Field) -> Result<JsonValue, St
         "__typename" => return Ok(JsonValue::String("Query".to_string())),
         "__schema" => {
             let schema_json = build_introspection_schema(ctx.schema);
-            return Ok(project_json(ctx, &schema_json, &field.selection_set, "__Schema"));
+            return project_json(ctx, &schema_json, &field.selection_set, "__Schema");
         }
         "__type" => {
             let want = get_arg_json(ctx, field, "name")?
@@ -533,10 +702,10 @@ fn resolve_query_field(ctx: &ExecCtx<'_>, field: &Field) -> Result<JsonValue, St
                 .get("types")
                 .and_then(JsonValue::as_array)
                 .and_then(|arr| arr.iter().find(|t| t.get("name").and_then(JsonValue::as_str) == Some(want.as_str())));
-            return Ok(match found {
+            return match found {
                 Some(t) => project_json(ctx, t, &field.selection_set, "__Type"),
-                None => JsonValue::Null,
-            });
+                None => Ok(JsonValue::Null),
+            };
         }
         _ => {}
     }
@@ -556,7 +725,7 @@ fn resolve_query_field(ctx: &ExecCtx<'_>, field: &Field) -> Result<JsonValue, St
             let val = get_arg_json(ctx, field, pk)?
                 .ok_or_else(|| format!("{}_by_pk missing primary key argument '{pk}'", tname))?;
             let qcol = quote_sql_ident(pk).map_err(|e| e.message)?;
-            params.push(json_to_sql_value(&val, col_type(tm, pk)));
+            params.push(json_to_sql_value(&val, col_type(tm, pk))?);
             conds.push(format!("{qcol} = ${}", params.len()));
         }
         if !ctx.bypass_rls {
@@ -603,7 +772,7 @@ fn resolve_query_field(ctx: &ExecCtx<'_>, field: &Field) -> Result<JsonValue, St
                 _ => 0,
             });
         let full = json!({ "aggregate": { "count": count } });
-        return Ok(project_json(ctx, &full, &field.selection_set, &field.name));
+        return project_json(ctx, &full, &field.selection_set, &field.name);
     }
 
     let tm = ctx
@@ -613,8 +782,8 @@ fn resolve_query_field(ctx: &ExecCtx<'_>, field: &Field) -> Result<JsonValue, St
         .ok_or_else(|| format!("Unknown query field '{}'", field.name))?;
     let where_j = get_arg_json(ctx, field, "where")?;
     let order_j = get_arg_json(ctx, field, "order_by")?;
-    let limit = get_arg_json(ctx, field, "limit")?.and_then(|v| v.as_u64()).map(|n| n as usize);
-    let offset = get_arg_json(ctx, field, "offset")?.and_then(|v| v.as_u64()).map(|n| n as usize);
+    let limit = parse_non_neg_int_arg(ctx, field, "limit")?;
+    let offset = parse_non_neg_int_arg(ctx, field, "offset")?;
     let after = get_arg_json(ctx, field, "after")?.and_then(|v| v.as_str().map(ToOwned::to_owned));
     let near = get_arg_json(ctx, field, "near")?;
     let search = get_arg_json(ctx, field, "search")?;
@@ -672,7 +841,7 @@ fn resolve_table_list(
         let raw_s = String::from_utf8(decoded).map_err(|_| "Invalid UTF-8 'after' cursor".to_string())?;
         let jval: JsonValue = serde_json::from_str(&raw_s).unwrap_or(JsonValue::String(raw_s));
         let qpk = quote_sql_ident(pk_col).map_err(|e| e.message)?;
-        params.push(json_to_sql_value(&jval, col_type(tm, pk_col)));
+        params.push(json_to_sql_value(&jval, col_type(tm, pk_col))?);
         let cond = format!("{qpk} > ${}", params.len());
         if where_sql.is_empty() {
             where_sql = cond;
@@ -798,7 +967,7 @@ fn project_row(
     row: &Map<String, JsonValue>,
     selection_set: &[Selection],
 ) -> Result<JsonValue, String> {
-    let fields = collect_fields(ctx, selection_set, &tm.name);
+    let fields = collect_fields(ctx, selection_set, &tm.name)?;
     let mut obj = Map::new();
     for f in fields {
         if f.name == "__typename" {
@@ -822,7 +991,7 @@ fn project_row(
                 let mut params = Vec::new();
                 let mut where_sql = build_where_clause(target_tm, None, ctx, &mut params)?;
                 let qtarget_col = quote_sql_ident(&fk.target_col).map_err(|e| e.message)?;
-                params.push(json_to_sql_value(local_val, col_type(target_tm, &fk.target_col)));
+                params.push(json_to_sql_value(local_val, col_type(target_tm, &fk.target_col))?);
                 let cond = format!("{qtarget_col} = ${}", params.len());
                 if where_sql.is_empty() {
                     where_sql = cond;
@@ -833,7 +1002,9 @@ fn project_row(
                 let sql = format!("SELECT * FROM {qtable} WHERE {where_sql} LIMIT 1");
                 let rows = query_rows_as_maps(ctx, target_tm, &sql, &params)?;
                 let nested = match rows.first() {
-                    Some(parent) => project_row(ctx, target_tm, parent, &f.selection_set)?,
+                    Some(parent) => {
+                        one_level_down(ctx, || project_row(ctx, target_tm, parent, &f.selection_set))?
+                    }
                     None => JsonValue::Null,
                 };
                 obj.insert(f.response_key().to_string(), nested);
@@ -848,22 +1019,24 @@ fn project_row(
             if let Some(child_tm) = ctx.schema.tables.get(&fk.child_table) {
                 let where_j = get_arg_json(ctx, f, "where")?;
                 let order_j = get_arg_json(ctx, f, "order_by")?;
-                let limit = get_arg_json(ctx, f, "limit")?.and_then(|v| v.as_u64()).map(|n| n as usize);
-                let offset = get_arg_json(ctx, f, "offset")?.and_then(|v| v.as_u64()).map(|n| n as usize);
-                let extra_val = json_to_sql_value(local_val, col_type(child_tm, &fk.child_col));
-                let list = resolve_table_list(
-                    ctx,
-                    child_tm,
-                    where_j.as_ref(),
-                    order_j.as_ref(),
-                    limit,
-                    offset,
-                    None,
-                    None,
-                    None,
-                    Some((&fk.child_col, extra_val)),
-                    &f.selection_set,
-                )?;
+                let limit = parse_non_neg_int_arg(ctx, f, "limit")?;
+                let offset = parse_non_neg_int_arg(ctx, f, "offset")?;
+                let extra_val = json_to_sql_value(local_val, col_type(child_tm, &fk.child_col))?;
+                let list = one_level_down(ctx, || {
+                    resolve_table_list(
+                        ctx,
+                        child_tm,
+                        where_j.as_ref(),
+                        order_j.as_ref(),
+                        limit,
+                        offset,
+                        None,
+                        None,
+                        None,
+                        Some((&fk.child_col, extra_val)),
+                        &f.selection_set,
+                    )
+                })?;
                 obj.insert(f.response_key().to_string(), list);
                 continue;
             }
@@ -873,18 +1046,27 @@ fn project_row(
     Ok(JsonValue::Object(obj))
 }
 
-fn project_json(ctx: &ExecCtx<'_>, val: &JsonValue, selection_set: &[Selection], runtime_type: &str) -> JsonValue {
+fn project_json(
+    ctx: &ExecCtx<'_>,
+    val: &JsonValue,
+    selection_set: &[Selection],
+    runtime_type: &str,
+) -> Result<JsonValue, String> {
     if selection_set.is_empty() {
-        return val.clone();
+        return Ok(val.clone());
     }
-    match val {
-        JsonValue::Array(arr) => JsonValue::Array(
-            arr.iter()
-                .map(|el| project_json(ctx, el, selection_set, runtime_type))
-                .collect(),
-        ),
+    Ok(match val {
+        JsonValue::Array(arr) => {
+            let mut out = Vec::with_capacity(arr.len());
+            for el in arr {
+                out.push(one_level_down(ctx, || {
+                    project_json(ctx, el, selection_set, runtime_type)
+                })?);
+            }
+            JsonValue::Array(out)
+        }
         JsonValue::Object(map) => {
-            let fields = collect_fields(ctx, selection_set, runtime_type);
+            let fields = collect_fields(ctx, selection_set, runtime_type)?;
             let mut out = Map::new();
             for f in fields {
                 if f.name == "__typename" {
@@ -892,7 +1074,7 @@ fn project_json(ctx: &ExecCtx<'_>, val: &JsonValue, selection_set: &[Selection],
                 } else if let Some(inner) = map.get(&f.name) {
                     out.insert(
                         f.response_key().to_string(),
-                        project_json(ctx, inner, &f.selection_set, &f.name),
+                        one_level_down(ctx, || project_json(ctx, inner, &f.selection_set, &f.name))?,
                     );
                 } else {
                     out.insert(f.response_key().to_string(), JsonValue::Null);
@@ -901,7 +1083,7 @@ fn project_json(ctx: &ExecCtx<'_>, val: &JsonValue, selection_set: &[Selection],
             JsonValue::Object(out)
         }
         other => other.clone(),
-    }
+    })
 }
 
 // ── Mutation resolvers ───────────────────────────────────────────────────────
@@ -929,8 +1111,12 @@ fn resolve_mutation_field(ctx: &ExecCtx<'_>, field: &Field) -> Result<JsonValue,
             .and_then(|v| v.as_array().cloned())
             .ok_or_else(|| "insert_* requires objects array argument".to_string())?
             .into_iter()
-            .filter_map(|v| v.as_object().cloned())
-            .collect();
+            .map(|v| {
+                v.as_object()
+                    .cloned()
+                    .ok_or_else(|| "insert_* objects elements must be objects".to_string())
+            })
+            .collect::<Result<Vec<_>, _>>()?;
         let rows = exec_insert(ctx, tm, &objs)?;
         return project_mutation_response(ctx, tm, &rows, &field.selection_set);
     }
@@ -989,35 +1175,79 @@ fn exec_insert(
     tm: &TableMeta,
     objects: &[Map<String, JsonValue>],
 ) -> Result<Vec<Map<String, JsonValue>>, String> {
+    if objects.is_empty() {
+        return Ok(Vec::new());
+    }
     let qtable = quote_sql_ident(&tm.name).map_err(|e| e.message)?;
+    let sid = ctx.guard.session_id();
+    ctx.db
+        .begin_transaction_for_session(sid)
+        .map_err(|e| e.to_string())?;
     let mut returned = Vec::with_capacity(objects.len());
     for obj in objects {
         let mut cols = Vec::new();
         let mut phs = Vec::new();
         let mut params = Vec::new();
         for (k, v) in obj {
-            let cty = col_type(tm, k).ok_or_else(|| format!("Unknown column '{k}' on table '{}'", tm.name))?;
-            cols.push(quote_sql_ident(k).map_err(|e| e.message)?);
-            params.push(json_to_sql_value(v, Some(cty)));
+            let Some(cty) = col_type(tm, k) else {
+                let _ = ctx.db.rollback_transaction_for_session(sid);
+                return Err(format!("Unknown column '{k}' on table '{}'", tm.name));
+            };
+            let qcol = match quote_sql_ident(k) {
+                Ok(q) => q,
+                Err(e) => {
+                    let _ = ctx.db.rollback_transaction_for_session(sid);
+                    return Err(e.message);
+                }
+            };
+            let sql_val = match json_to_sql_value(v, Some(cty)) {
+                Ok(val) => val,
+                Err(err) => {
+                    let _ = ctx.db.rollback_transaction_for_session(sid);
+                    return Err(err);
+                }
+            };
+            cols.push(qcol);
+            params.push(sql_val);
             phs.push(format!("${}", params.len()));
         }
         // Automatically enforce BaaS owner_id/user_id on insert when authenticated via BaaS JWT.
         if !ctx.bypass_rls {
             if let (Some(uid), Some(rcol)) = (ctx.baas_user_id, baas_rls_col(tm)) {
                 if !obj.contains_key(rcol) {
-                    cols.push(quote_sql_ident(rcol).map_err(|e| e.message)?);
+                    let qcol = match quote_sql_ident(rcol) {
+                        Ok(q) => q,
+                        Err(e) => {
+                            let _ = ctx.db.rollback_transaction_for_session(sid);
+                            return Err(e.message);
+                        }
+                    };
+                    cols.push(qcol);
                     params.push(Value::String(uid.to_string()));
                     phs.push(format!("${}", params.len()));
                 }
             }
         }
-        let sql = format!(
-            "INSERT INTO {qtable} ({}) VALUES ({}) RETURNING *",
-            cols.join(", "),
-            phs.join(", ")
-        );
-        let rows = query_rows_as_maps(ctx, tm, &sql, &params)?;
-        returned.extend(rows);
+        let sql = if cols.is_empty() {
+            format!("INSERT INTO {qtable} DEFAULT VALUES RETURNING *")
+        } else {
+            format!(
+                "INSERT INTO {qtable} ({}) VALUES ({}) RETURNING *",
+                cols.join(", "),
+                phs.join(", ")
+            )
+        };
+        match query_rows_as_maps(ctx, tm, &sql, &params) {
+            Ok(rows) => returned.extend(rows),
+            Err(err) => {
+                let _ = ctx.db.rollback_transaction_for_session(sid);
+                return Err(err);
+            }
+        }
+    }
+    if let Err(err) = ctx.db.commit_transaction_for_session(sid) {
+        let _ = ctx.db.rollback_transaction_for_session(sid);
+        return Err(err.to_string());
     }
     Ok(returned)
 }
@@ -1038,7 +1268,7 @@ fn exec_update(
     for (k, v) in set_obj {
         let cty = col_type(tm, k).ok_or_else(|| format!("Unknown column '{k}' on table '{}'", tm.name))?;
         let qcol = quote_sql_ident(k).map_err(|e| e.message)?;
-        params.push(json_to_sql_value(v, Some(cty)));
+        params.push(json_to_sql_value(v, Some(cty))?);
         sets.push(format!("{qcol} = ${}", params.len()));
     }
     let mut where_sql = build_where_clause(tm, where_j, ctx, &mut params)?;
@@ -1046,7 +1276,7 @@ fn exec_update(
         for (pk, pv) in pks {
             let cty = col_type(tm, pk).ok_or_else(|| format!("Unknown pk column '{pk}'"))?;
             let qcol = quote_sql_ident(pk).map_err(|e| e.message)?;
-            params.push(json_to_sql_value(pv, Some(cty)));
+            params.push(json_to_sql_value(pv, Some(cty))?);
             let cond = format!("{qcol} = ${}", params.len());
             if where_sql.is_empty() {
                 where_sql = cond;
@@ -1076,7 +1306,7 @@ fn exec_delete(
         for (pk, pv) in pks {
             let cty = col_type(tm, pk).ok_or_else(|| format!("Unknown pk column '{pk}'"))?;
             let qcol = quote_sql_ident(pk).map_err(|e| e.message)?;
-            params.push(json_to_sql_value(pv, Some(cty)));
+            params.push(json_to_sql_value(pv, Some(cty))?);
             let cond = format!("{qcol} = ${}", params.len());
             if where_sql.is_empty() {
                 where_sql = cond;
@@ -1099,7 +1329,7 @@ fn project_mutation_response(
     rows: &[Map<String, JsonValue>],
     selection_set: &[Selection],
 ) -> Result<JsonValue, String> {
-    let fields = collect_fields(ctx, selection_set, &format!("{}_mutation_response", tm.name));
+    let fields = collect_fields(ctx, selection_set, &format!("{}_mutation_response", tm.name))?;
     let mut obj = Map::new();
     for f in fields {
         match f.name.as_str() {

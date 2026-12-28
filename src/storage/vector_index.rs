@@ -96,6 +96,10 @@ pub struct VectorIndexDescriptor {
     pub memory_bytes: Option<i64>,
 }
 
+fn normalize_namespace(namespace: Option<&str>) -> Option<&str> {
+    namespace.filter(|ns| !ns.is_empty())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct VectorExternalKey {
     id: String,
@@ -106,7 +110,7 @@ impl VectorExternalKey {
     fn new(id: impl Into<String>, namespace: Option<&str>) -> Self {
         Self {
             id: id.into(),
-            namespace: namespace.map(ToOwned::to_owned),
+            namespace: normalize_namespace(namespace).map(ToOwned::to_owned),
         }
     }
 }
@@ -1800,6 +1804,7 @@ impl VectorIndexManager {
         metadata: Option<HashMap<String, serde_json::Value>>,
         namespace: Option<String>,
     ) -> Result<()> {
+        let namespace = namespace.filter(|ns| !ns.is_empty());
         let key = VectorExternalKey::new(&external_id, namespace.as_deref());
         let existing_row = self
             .external_ids
@@ -1845,6 +1850,7 @@ impl VectorIndexManager {
         ids: &[String],
         namespace: Option<&str>,
     ) -> Result<Vec<StoredVectorRecord>> {
+        let namespace = normalize_namespace(namespace);
         let external_ids = self.external_ids.read();
         let records = self.records.read();
         let id_map = external_ids.get(index_name).ok_or_else(|| {
@@ -1862,12 +1868,10 @@ impl VectorIndexManager {
             .flat_map(|id| {
                 id_map
                     .iter()
-                    .filter(move |(key, _)| {
-                        key.id == *id && namespace.map_or(true, |ns| key.namespace.as_deref() == Some(ns))
-                    })
+                    .filter(move |(key, _)| key.id == *id && key.namespace.as_deref() == namespace)
                     .filter_map(|(_, row_id)| record_map.get(row_id).cloned())
             })
-            .filter(|record| namespace.map_or(true, |ns| record.namespace.as_deref() == Some(ns)))
+            .filter(|record| normalize_namespace(record.namespace.as_deref()) == namespace)
             .collect())
     }
 
@@ -1883,6 +1887,7 @@ impl VectorIndexManager {
         ids: &[String],
         namespace: Option<&str>,
     ) -> Result<usize> {
+        let namespace = normalize_namespace(namespace);
         let row_ids: Vec<u64> = {
             let external_ids = self.external_ids.read();
             let Some(id_map) = external_ids.get(index_name) else {
@@ -1894,9 +1899,7 @@ impl VectorIndexManager {
             id_map
                 .iter()
                 .filter_map(|(key, row_id)| {
-                    if ids.iter().any(|id| id == &key.id)
-                        && namespace.map_or(true, |ns| key.namespace.as_deref() == Some(ns))
-                    {
+                    if ids.iter().any(|id| id == &key.id) && key.namespace.as_deref() == namespace {
                         Some(*row_id)
                     } else {
                         None
@@ -1922,21 +1925,46 @@ impl VectorIndexManager {
         filter: Option<&HashMap<String, serde_json::Value>>,
         namespace: Option<&str>,
     ) -> Result<Vec<StoredVectorSearchResult>> {
-        if filter.is_none() && namespace.is_none() {
+        let meta = self.get_metadata(index_name)?;
+        if query.len() != meta.dimension() {
+            return Err(Error::VectorIndex(format!(
+                "Query vector has dimension {}; store '{}' requires {}",
+                query.len(),
+                index_name,
+                meta.dimension()
+            )));
+        }
+        if !query.iter().all(|f| f.is_finite()) {
+            return Err(Error::VectorIndex(
+                "Query vector contains non-finite float values (NaN or Infinity)".to_string(),
+            ));
+        }
+
+        let namespace = normalize_namespace(namespace);
+        let has_named_namespaces = self
+            .records
+            .read()
+            .get(index_name)
+            .is_some_and(|m| m.values().any(|r| normalize_namespace(r.namespace.as_deref()).is_some()));
+
+        if filter.is_none() && namespace.is_none() && !has_named_namespaces {
             let rows = self.search(index_name, query, k)?;
             let records = self.records.read();
             let record_map = records.get(index_name);
             return Ok(rows
                 .into_iter()
                 .filter_map(|(row_id, score)| match record_map {
-                    Some(records) => records.get(&row_id).map(|record| StoredVectorSearchResult {
-                        id: record.id.clone(),
-                        row_id,
-                        score,
-                        vector: Some(record.vector.clone()),
-                        metadata: record.metadata.clone(),
-                        namespace: record.namespace.clone(),
-                    }),
+                    Some(records) => records
+                        .get(&row_id)
+                        .filter(|record| normalize_namespace(record.namespace.as_deref()).is_none())
+                        .map(|record| StoredVectorSearchResult {
+                            id: record.id.clone(),
+                            row_id,
+                            score,
+                            vector: Some(record.vector.clone()),
+                            metadata: record.metadata.clone(),
+                            namespace: None,
+                        }),
                     None => Some(StoredVectorSearchResult {
                         id: format!("vec_{}", row_id),
                         row_id,
@@ -1949,7 +1977,6 @@ impl VectorIndexManager {
                 .collect());
         }
 
-        let meta = self.get_metadata(index_name)?;
         let metric = meta.distance_metric();
         let records = self.records.read();
         let Some(record_map) = records.get(index_name) else {
@@ -1957,7 +1984,7 @@ impl VectorIndexManager {
         };
         let mut scored: Vec<_> = record_map
             .values()
-            .filter(|record| namespace.map_or(true, |ns| record.namespace.as_deref() == Some(ns)))
+            .filter(|record| normalize_namespace(record.namespace.as_deref()) == namespace)
             .filter(|record| metadata_matches(record.metadata.as_ref(), filter))
             .map(|record| StoredVectorSearchResult {
                 id: record.id.clone(),
@@ -1965,7 +1992,7 @@ impl VectorIndexManager {
                 score: exact_distance(metric, query, &record.vector),
                 vector: Some(record.vector.clone()),
                 metadata: record.metadata.clone(),
-                namespace: record.namespace.clone(),
+                namespace: normalize_namespace(record.namespace.as_deref()).map(ToOwned::to_owned),
             })
             .collect();
         scored.sort_by(|a, b| a.score.partial_cmp(&b.score).unwrap_or(std::cmp::Ordering::Equal));
@@ -1980,6 +2007,28 @@ impl VectorIndexManager {
         Ok(records
             .get(index_name)
             .map(|m| m.values().cloned().collect())
+            .unwrap_or_default())
+    }
+
+    /// Return stored vector records for `index_name` matching `filter` and `namespace`.
+    pub fn list_records_in_namespace(
+        &self,
+        index_name: &str,
+        filter: Option<&HashMap<String, serde_json::Value>>,
+        namespace: Option<&str>,
+    ) -> Result<Vec<StoredVectorRecord>> {
+        let _ = self.get_metadata(index_name)?;
+        let namespace = normalize_namespace(namespace);
+        let records = self.records.read();
+        Ok(records
+            .get(index_name)
+            .map(|m| {
+                m.values()
+                    .filter(|record| normalize_namespace(record.namespace.as_deref()) == namespace)
+                    .filter(|record| metadata_matches(record.metadata.as_ref(), filter))
+                    .cloned()
+                    .collect()
+            })
             .unwrap_or_default())
     }
 

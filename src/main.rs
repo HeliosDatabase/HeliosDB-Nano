@@ -10864,6 +10864,10 @@ async fn run_http_listener_with_replication(
         Json(serde_json::json!({ "status": "ok" }))
     }
 
+    // Attach storage before `health_only` returns so SQL-created LOGIN roles
+    // authenticate consistently on health-only standby listeners as well.
+    http_auth.attach_storage(std::sync::Arc::clone(&db.storage));
+
     if health_only {
         async fn version() -> Json<serde_json::Value> {
             Json(serde_json::json!({ "version": env!("CARGO_PKG_VERSION") }))

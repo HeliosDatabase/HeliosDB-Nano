@@ -43,6 +43,10 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
 use tracing::{debug, error, info, warn};
 
+thread_local! {
+    static GHOST_BRANCH_ACCESS_TLS: RefCell<Option<String>> = const { RefCell::new(None) };
+}
+
 // sprinter 6bc4a4040eb7 (phase B2): the branch view (`storage/branch_view.rs`,
 // an ordinary `storage` module — no `#[path]`, so the write-gate funnel scan
 // sees every write it makes). It reaches the engine through `pub(crate)`
@@ -18327,6 +18331,16 @@ impl StorageEngine {
             Ok(meta) if meta.state == super::BranchState::Active => meta,
             _ => return Err(Error::branch_not_active(parent)),
         };
+        if self.is_ghost_branch(parent) {
+            return Err(Error::query_execution(format!(
+                "[GB001] ghost branch '{parent}' cannot be cloned (one-way sink invariant)"
+            )));
+        }
+        if parent_meta.storage_mode() == super::branch::BranchStorageMode::Ephemeral {
+            return Err(Error::query_execution(format!(
+                "[BG001] ephemeral branch '{parent}' cannot be forked into a child branch"
+            )));
+        }
         let parent_id = parent_meta.branch_id;
         let parent_is_main = parent_id == MAIN_LEVEL;
         let _parent_hold = if parent_is_main {
@@ -18611,6 +18625,16 @@ impl StorageEngine {
             Ok(meta) if meta.state == super::BranchState::Active => meta,
             _ => return Err(Error::branch_not_active(parent_name)),
         };
+        if self.is_ghost_branch(parent_name) {
+            return Err(Error::query_execution(format!(
+                "[GB001] ghost branch '{parent_name}' cannot be cloned (one-way sink invariant)"
+            )));
+        }
+        if parent_meta.storage_mode() == super::branch::BranchStorageMode::Ephemeral {
+            return Err(Error::query_execution(format!(
+                "[BG001] ephemeral branch '{parent_name}' cannot be forked into a child branch"
+            )));
+        }
         let parent_id = parent_meta.branch_id;
         let parent_is_main = parent_id == MAIN_LEVEL;
         let _parent_hold = if parent_is_main {
@@ -18802,8 +18826,7 @@ impl StorageEngine {
         // DDL on the tables it holds.
         let _merge_scope = MergeDdlScope::enter(self.instance_id);
         // OADS-009 GhostBranch one-way sink invariant: ghost branches can never merge back.
-        #[cfg(feature = "oads")]
-        if let Ok(Some(_)) = self.get_raw_kv(format!("oads:ghost:{source_name}").as_bytes()) {
+        if self.is_ghost_branch(source_name) {
             return Err(Error::query_execution(format!(
                 "[GB001] ghost branch '{source_name}' cannot be merged into '{target_name}' (one-way sink invariant)"
             )));
@@ -18815,6 +18838,11 @@ impl StorageEngine {
         let source_id = source.branch_id;
         let target_id = target.branch_id;
         let merge_to_main = target_name == "main" || target_id == 1;
+        if source.storage_mode() == super::branch::BranchStorageMode::Ephemeral {
+            return Err(Error::query_execution(format!(
+                "[BG001] ephemeral/gym branch '{source_name}' cannot be merged into '{target_name}'"
+            )));
+        }
 
         // sprinter 6bc4a4040eb7 (B1 fix pass): take the source out of `Active`
         // BEFORE copying a single row — after the statements running on it have
@@ -29316,10 +29344,47 @@ impl StorageEngine {
     /// `SET heliosdb.branch`, the PostgreSQL startup forms, REPL `\use` and
     /// `EmbeddedDatabase::switch_branch`. Unknown, dropped and merged branches
     /// are refused with SQLSTATE 3D000 and leave the binding unchanged.
+    /// True when `name` is an OADS GhostBranch (marked in KV or branch metadata).
+    pub fn is_ghost_branch(&self, name: &str) -> bool {
+        if name == "main" || name.is_empty() {
+            return false;
+        }
+        if matches!(self.get_raw_kv(format!("oads:ghost:{name}").as_bytes()), Ok(Some(_))) {
+            return true;
+        }
+        self.get_branch(name)
+            .is_ok_and(|m| m.options.metadata.get("oads:ghost").is_some_and(|v| v == "true"))
+    }
+
+    /// Temporarily allow the current thread to bind and query ghost branch `name`
+    /// exclusively inside `GhostBranchStore::query` (which enforces masking).
+    pub fn with_ghost_branch_access<R>(&self, name: &str, f: impl FnOnce() -> R) -> R {
+        struct Guard(Option<String>);
+        impl Drop for Guard {
+            fn drop(&mut self) {
+                GHOST_BRANCH_ACCESS_TLS.with(|cell| {
+                    *cell.borrow_mut() = self.0.take();
+                });
+            }
+        }
+        let prev = GHOST_BRANCH_ACCESS_TLS.with(|cell| cell.borrow_mut().replace(name.to_string()));
+        let _guard = Guard(prev);
+        f()
+    }
+
+    fn ghost_branch_access_allowed(name: &str) -> bool {
+        GHOST_BRANCH_ACCESS_TLS.with(|cell| cell.borrow().as_deref() == Some(name))
+    }
+
     pub fn bind_session_branch(&self, state: &crate::session::SessionScopedState, name: &str) -> Result<()> {
         if name == "main" {
             state.unbind_branch();
             return Ok(());
+        }
+        if self.is_ghost_branch(name) && !Self::ghost_branch_access_allowed(name) {
+            return Err(Error::query_execution(format!(
+                "[GB001] ghost branch '{name}' cannot be accessed outside masked GhostBranch endpoints"
+            )));
         }
         let binding = self.resolve_active_branch(name)?;
         tracing::debug!(branch = %binding.name, branch_id = binding.branch_id, "session bound to branch");

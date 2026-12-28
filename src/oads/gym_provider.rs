@@ -17,7 +17,7 @@ use super::core::error::{sqlstate_for_message, OadsError};
 use super::proposal_store::current_unix_ms;
 use crate::api::models::data::value_to_json;
 use crate::session::IsolationLevel;
-use crate::storage::branch_diff;
+use crate::storage::{branch_diff, BRANCH_STORAGE_MODE};
 use crate::{EmbeddedDatabase, Value};
 
 const SNAP_PREFIX: &str = "gym:snap:";
@@ -83,24 +83,30 @@ impl BranchGymCoordinator {
             let short: String = id.chars().take(10).collect();
             format!("gym_{short}")
         });
-        let resolved_parent = if req.parent != "main" && db.storage.resolve_active_branch(&req.parent).is_err() {
-            let key = format!("{SNAP_PREFIX}{}", req.parent);
-            match db.storage.get_raw_kv(key.as_bytes()) {
-                Ok(Some(bytes)) => {
-                    let snap: CaptureSnapshotResponse = serde_json::from_slice(&bytes)
-                        .map_err(|e| OadsError::Internal(format!("decode gym snapshot '{}': {e}", req.parent)))?;
-                    snap.branch
+        let (resolved_parent, pin_scn) =
+            if req.parent != "main" && db.storage.resolve_active_branch(&req.parent).is_err() {
+                let key = format!("{SNAP_PREFIX}{}", req.parent);
+                match db.storage.get_raw_kv(key.as_bytes()) {
+                    Ok(Some(bytes)) => {
+                        let snap: CaptureSnapshotResponse = serde_json::from_slice(&bytes)
+                            .map_err(|e| OadsError::Internal(format!("decode gym snapshot '{}': {e}", req.parent)))?;
+                        (snap.branch, Some(snap.scn))
+                    }
+                    _ => {
+                        return Err(OadsError::SnapshotNotFound(format!(
+                            "branch or gym snapshot '{}' not found",
+                            req.parent
+                        )));
+                    }
                 }
-                _ => {
-                    return Err(OadsError::SnapshotNotFound(format!(
-                        "branch or gym snapshot '{}' not found",
-                        req.parent
-                    )));
-                }
-            }
-        } else {
-            req.parent.clone()
-        };
+            } else {
+                (req.parent.clone(), None)
+            };
+        if db.storage.is_ghost_branch(&resolved_parent) {
+            return Err(OadsError::MaskPolicyError(format!(
+                "[GB001] ghost branch '{resolved_parent}' cannot be cloned into BranchGym"
+            )));
+        }
         let start = Instant::now();
         let created = db
             .storage
@@ -109,7 +115,7 @@ impl BranchGymCoordinator {
                 &batch_id,
                 count_u32,
                 req.ttl_ms,
-                None,
+                pin_scn,
                 req.max_delta_bytes,
             )
             .map_err(|e| OadsError::Internal(format!("fork_ephemeral_batch failed: {e}")))?;
@@ -138,11 +144,44 @@ impl BranchGymCoordinator {
         })
     }
 
+    fn validate_gym_branch(&self, db: &EmbeddedDatabase, branch: &str) -> Result<(), OadsError> {
+        let trimmed = branch.trim();
+        if trimmed.is_empty() || trimmed == "main" {
+            return Err(OadsError::PermissionDenied(
+                "[BG001] BranchGym cannot target 'main'".into(),
+            ));
+        }
+        let owned = self
+            .batches
+            .iter()
+            .any(|b| b.branches.iter().any(|name| name == trimmed));
+        if !owned {
+            return Err(OadsError::PermissionDenied(format!(
+                "[BG001] branch '{trimmed}' is not an active BranchGym-owned rollout branch"
+            )));
+        }
+        let meta = db.storage.get_branch(trimmed).map_err(|_| {
+            OadsError::PermissionDenied(format!("[BG001] branch '{trimmed}' is not active"))
+        })?;
+        let is_ephemeral = meta
+            .options
+            .metadata
+            .get(BRANCH_STORAGE_MODE)
+            .is_some_and(|m| m.eq_ignore_ascii_case("ephemeral"));
+        if !is_ephemeral || meta.state != crate::storage::BranchState::Active {
+            return Err(OadsError::PermissionDenied(format!(
+                "[BG001] branch '{trimmed}' is not an active EPHEMERAL BranchGym branch"
+            )));
+        }
+        Ok(())
+    }
+
     pub fn reset_branch(
         &self,
         db: &EmbeddedDatabase,
         req: &ResetBranchRequest,
     ) -> Result<ResetBranchResponse, OadsError> {
+        self.validate_gym_branch(db, &req.branch)?;
         let start = Instant::now();
         db.storage
             .reset_branch(&req.branch, req.keep_snapshot)
@@ -162,6 +201,10 @@ impl BranchGymCoordinator {
                 outcomes: Vec::new(),
                 elapsed_ms: 0.0,
             });
+        }
+        for item in &req.steps {
+            self.validate_gym_branch(db, &item.branch)?;
+            validate_gym_step_sql(&item.sql)?;
         }
         let chunk_size = req.steps.len().div_ceil(MAX_PARALLEL_WORKERS.min(req.steps.len()));
         let mut outcomes: Vec<StepOutcome> = std::thread::scope(|scope| {
@@ -197,10 +240,13 @@ impl BranchGymCoordinator {
         let is_read_sql = crate::starts_with_icase(trimmed, "SELECT")
             || crate::starts_with_icase(trimmed, "WITH")
             || crate::starts_with_icase(trimmed, "SHOW");
-        if !is_read_sql {
+        if !is_read_sql || has_multiple_statements(&req.verifier_sql)? {
             return Err(OadsError::InvalidSyntax(
-                "verify_batch verifier_sql must be read-only (SELECT/WITH/SHOW)".into(),
+                "verify_batch verifier_sql must be a single read-only query (SELECT/WITH/SHOW)".into(),
             ));
+        }
+        for branch in &req.branches {
+            self.validate_gym_branch(db, branch)?;
         }
         if req.branches.is_empty() {
             return Ok(VerifyBatchResponse {
@@ -303,6 +349,83 @@ impl BranchGymCoordinator {
         }
         count
     }
+}
+
+fn tokenize_significant(sql: &str) -> Result<Vec<sqlparser::tokenizer::Token>, OadsError> {
+    let dialect = sqlparser::dialect::PostgreSqlDialect {};
+    let tokens = sqlparser::tokenizer::Tokenizer::new(&dialect, sql)
+        .with_unescape(false)
+        .tokenize()
+        .map_err(|e| OadsError::InvalidSyntax(format!("SQL tokenization error: {e}")))?;
+    Ok(tokens
+        .into_iter()
+        .filter(|t| !matches!(t, sqlparser::tokenizer::Token::Whitespace(_)))
+        .collect())
+}
+
+fn has_multiple_statements(sql: &str) -> Result<bool, OadsError> {
+    let toks = tokenize_significant(sql)?;
+    if let Some(semi) = toks.iter().position(|t| matches!(t, sqlparser::tokenizer::Token::SemiColon)) {
+        Ok(semi + 1 < toks.len())
+    } else {
+        Ok(false)
+    }
+}
+
+fn validate_gym_step_sql(sql: &str) -> Result<(), OadsError> {
+    if super::is_oads_sql_prefix(sql) {
+        return Err(OadsError::PermissionDenied(
+            "[BG001] BranchGym step SQL cannot invoke OADS control statements".into(),
+        ));
+    }
+    let toks = tokenize_significant(sql)?;
+    if toks.is_empty() {
+        return Err(OadsError::InvalidSyntax("BranchGym step SQL cannot be empty".into()));
+    }
+    if let Some(semi) = toks.iter().position(|t| matches!(t, sqlparser::tokenizer::Token::SemiColon)) {
+        if semi + 1 < toks.len() {
+            return Err(OadsError::PermissionDenied(
+                "[BG001] BranchGym step SQL must be a single statement".into(),
+            ));
+        }
+    }
+    let words: Vec<String> = toks
+        .iter()
+        .filter_map(|t| match t {
+            sqlparser::tokenizer::Token::Word(w) => Some(w.value.to_ascii_uppercase()),
+            _ => None,
+        })
+        .collect();
+    if let Some(first) = words.first().map(String::as_str) {
+        match first {
+            "USE" if words.get(1).map(String::as_str) == Some("BRANCH") => {
+                return Err(OadsError::PermissionDenied(
+                    "[BG001] BranchGym step SQL cannot execute USE BRANCH".into(),
+                ));
+            }
+            "CREATE" | "ALTER" | "DROP" | "MERGE" => {
+                if words.iter().any(|w| matches!(w.as_str(), "BRANCH" | "ROLE" | "USER" | "SYSTEM")) {
+                    return Err(OadsError::PermissionDenied(
+                        "[BG001] BranchGym step SQL cannot execute branch/role/system DDL".into(),
+                    ));
+                }
+            }
+            "SET" | "RESET" => {
+                if words.iter().any(|w| w == "BRANCH" || w == "ALL" || w == "ROLE") {
+                    return Err(OadsError::PermissionDenied(
+                        "[BG001] BranchGym step SQL cannot switch session branch or role".into(),
+                    ));
+                }
+            }
+            "GRANT" | "REVOKE" | "COPY" | "CHECKPOINT" | "VACUUM" => {
+                return Err(OadsError::PermissionDenied(format!(
+                    "[BG001] BranchGym step SQL cannot execute {first}"
+                )));
+            }
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 struct SessionDrop<'a> {
