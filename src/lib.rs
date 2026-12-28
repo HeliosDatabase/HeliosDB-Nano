@@ -727,6 +727,8 @@ thread_local! {
     /// Active rotatable statement-scoped transaction for top-level autocommit `CALL` / `DO`
     /// executing intra-routine `COMMIT`/`ROLLBACK` boundaries.
     static ACTIVE_CALL_TXN: std::cell::RefCell<Option<ActiveCallTxn>> = const { std::cell::RefCell::new(None) };
+    /// How many transactions procedures and `DO` blocks have committed on this thread.
+    static CALL_BATCHES_COMMITTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
 }
 
 struct ActiveCallTxn {
@@ -9622,6 +9624,7 @@ impl EmbeddedDatabase {
             }
             if ok {
                 self.storage.increment_lsn();
+                CALL_BATCHES_COMMITTED.with(|n| n.set(n.get().wrapping_add(1)));
             }
             committed
         } else {
@@ -17351,14 +17354,36 @@ impl EmbeddedDatabase {
         offload_statement(statement)
     }
 
+    fn guard_committed_call_batch<T>(op: impl FnOnce() -> Result<T>) -> Result<T> {
+        let committed_before = CALL_BATCHES_COMMITTED.with(std::cell::Cell::get);
+        match op() {
+            Ok(done) => Ok(done),
+            Err(error)
+                if CALL_BATCHES_COMMITTED.with(std::cell::Cell::get) != committed_before
+                    && matches!(
+                        error,
+                        Error::WriteConflict { .. } | Error::SerializationFailure { .. }
+                    ) =>
+            {
+                Err(Error::Raised {
+                    sqlstate: "40001".to_string(),
+                    message: error.to_string(),
+                    detail: error.serialization_detail(),
+                    hint: None,
+                })
+            }
+            Err(error) => Err(error),
+        }
+    }
+
     fn run_embedded_autocommit_retry<T>(&self, retriable: bool, mut op: impl FnMut() -> Result<T>) -> Result<T> {
         let policy = storage::StatementRetryPolicy::from_lock_config(&self.config.locks);
         if !retriable || !policy.is_enabled() {
-            return op();
+            return Self::guard_committed_call_batch(op);
         }
         let mut retries_done = 0u32;
         loop {
-            let outcome = op();
+            let outcome = Self::guard_committed_call_batch(&mut op);
             let backoff = match &outcome {
                 Err(e) => policy.retry_after(retries_done, e),
                 Ok(_) => None,
@@ -35996,8 +36021,10 @@ impl EmbeddedDatabase {
             return Ok(cursor.count);
         }
         let statement = || {
-            self.run_layout_statement(self.session_has_open_transaction(session_id), || {
-                self.execute_for_session_body(session_id, sql)
+            Self::guard_committed_call_batch(|| {
+                self.run_layout_statement(self.session_has_open_transaction(session_id), || {
+                    self.execute_for_session_body(session_id, sql)
+                })
             })
         };
         // 4.42.0 R1: a primary-key UPDATE/DELETE with a cached spec is a bounded
@@ -36330,8 +36357,10 @@ impl EmbeddedDatabase {
         }
         // sprinter ccebc95977f1: off the async worker serving the client (`runtime_offload`).
         let out = offload_statement(|| {
-            self.run_layout_statement(self.session_has_open_transaction(session_id), || {
-                self.execute_returning_for_session_body(session_id, sql)
+            Self::guard_committed_call_batch(|| {
+                self.run_layout_statement(self.session_has_open_transaction(session_id), || {
+                    self.execute_returning_for_session_body(session_id, sql)
+                })
             })
         })?;
         self.enforce_session_result_limits(session_id, &out.1)?;
@@ -36518,8 +36547,10 @@ impl EmbeddedDatabase {
     ) -> Result<(u64, Vec<Tuple>)> {
         // sprinter ccebc95977f1: off the async worker serving the client (`runtime_offload`).
         let out = offload_statement(|| {
-            self.run_layout_statement(self.session_has_open_transaction(session_id), || {
-                self.execute_params_returning_for_session_body(session_id, sql, params, expected)
+            Self::guard_committed_call_batch(|| {
+                self.run_layout_statement(self.session_has_open_transaction(session_id), || {
+                    self.execute_params_returning_for_session_body(session_id, sql, params, expected)
+                })
             })
         })?;
         self.enforce_session_result_limits(session_id, &out.1)?;
@@ -36683,11 +36714,15 @@ impl EmbeddedDatabase {
     ) -> Result<u64> {
         let in_txn = self.session_has_open_transaction(session_id);
         if in_txn {
-            return self.execute_params_for_session_inner_body(session_id, sql, params, plan_override, true);
+            return Self::guard_committed_call_batch(|| {
+                self.execute_params_for_session_inner_body(session_id, sql, params, plan_override, true)
+            });
         }
         let statement = || {
-            self.run_layout_statement(false, || {
-                self.execute_params_for_session_inner_body(session_id, sql, params, plan_override, false)
+            Self::guard_committed_call_batch(|| {
+                self.run_layout_statement(false, || {
+                    self.execute_params_for_session_inner_body(session_id, sql, params, plan_override, false)
+                })
             })
         };
         // 4.42.0 R1: a cached primary-key UPDATE/DELETE is a bounded write and

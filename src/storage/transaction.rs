@@ -4137,7 +4137,17 @@ impl Transaction {
             .map(super::table_locks::TransactionLocks::bind_existing);
         // Before any durable effect or the committed-state transition. A
         // failed deferred parent check aborts the same whole transaction.
-        if let Err(error) = self.validate_parent_fk_checks() {
+        // The checks read the catalog as this transaction leaves it: a foreign
+        // key it dropped (`DROP TABLE parent CASCADE`) has nothing left to check.
+        let checked = {
+            let _own_schema_changes = self
+                .ddl_journal
+                .get()
+                .filter(|journal| !journal.is_empty())
+                .map(|journal| super::ddl_journal::bind(std::sync::Arc::clone(journal)));
+            self.validate_parent_fk_checks()
+        };
+        if let Err(error) = checked {
             // Low-level callers may already have announced this timestamp. The
             // refusal precedes every write, but must retire that announcement.
             return Err(self.abort_partial_commit(commit_ts, error));

@@ -23,6 +23,7 @@ mod index_form_ddl;
 mod index_form_scan;
 pub mod join;
 pub mod lock_rows;
+pub(crate) mod outer_refs;
 pub mod phase3;
 pub mod project;
 pub mod scan;
@@ -9827,7 +9828,7 @@ fn collect_expr_qualifiers(expr: &crate::sql::LogicalExpr, qualifiers: &mut Vec<
 
 /// Apply `visit` to every directly nested expression of `expr`. The one place
 /// the `LogicalExpr` shape is walked for [`scalar_subquery_is_correlated`].
-fn walk_expr_children(expr: &crate::sql::LogicalExpr, visit: &mut dyn FnMut(&crate::sql::LogicalExpr)) {
+pub(crate) fn walk_expr_children(expr: &crate::sql::LogicalExpr, visit: &mut dyn FnMut(&crate::sql::LogicalExpr)) {
     use crate::sql::LogicalExpr;
     match expr {
         LogicalExpr::BinaryExpr { left, right, .. } => {
@@ -9901,7 +9902,7 @@ fn walk_expr_children(expr: &crate::sql::LogicalExpr, visit: &mut dyn FnMut(&cra
 }
 
 /// Apply `visit` to every sub-PLAN reachable through `expr`, at any depth.
-fn walk_expr_subplans(expr: &crate::sql::LogicalExpr, visit: &mut dyn FnMut(&crate::sql::LogicalPlan)) {
+pub(crate) fn walk_expr_subplans(expr: &crate::sql::LogicalExpr, visit: &mut dyn FnMut(&crate::sql::LogicalPlan)) {
     use crate::sql::LogicalExpr;
     match expr {
         LogicalExpr::ScalarSubquery { subquery } | LogicalExpr::Exists { subquery, .. } => visit(subquery.as_ref()),

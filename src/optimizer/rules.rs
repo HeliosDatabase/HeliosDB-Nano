@@ -173,6 +173,23 @@ impl SelectionPushdownRule {
         }
     }
 
+    /// Does a subquery in `conjunct` name a column of a join input other than
+    /// the one input the rest of `conjunct` names? Then it can run only for a
+    /// row of the join: [`Self::extract_column_table_refs`] does not look into
+    /// subqueries, so its answer alone must not decide where `conjunct` goes.
+    fn subquery_needs_joined_row(
+        conjunct: &LogicalExpr,
+        left: &LogicalPlan,
+        right: &LogicalPlan,
+        touches_left: bool,
+        touches_right: bool,
+    ) -> bool {
+        use crate::sql::executor::outer_refs::subquery_names_row_of;
+        Self::contains_subquery(conjunct)
+            && ((touches_right && subquery_names_row_of(conjunct, left))
+                || (touches_left && subquery_names_row_of(conjunct, right)))
+    }
+
     /// Is there a window call anywhere inside `expr`?
     fn contains_window_call(expr: &LogicalExpr) -> bool {
         match expr {
@@ -419,6 +436,13 @@ impl SelectionPushdownRule {
 
                 let touches_left = refs.iter().any(|r| left_tables.contains(r));
                 let touches_right = refs.iter().any(|r| right_tables.contains(r));
+
+                // Above the join a correlated subquery runs for each joined
+                // row. Below it, or in ON, the row it names is not there.
+                if Self::subquery_needs_joined_row(&conjunct, &left, &right, touches_left, touches_right) {
+                    remaining_preds.push(conjunct);
+                    continue;
+                }
 
                 match (touches_left, touches_right) {
                     (true, false) => {
@@ -1862,6 +1886,21 @@ impl JoinPredicatePushdownRule {
 
                     let touches_left = refs.iter().any(|r| left_tables.contains(r));
                     let touches_right = refs.iter().any(|r| right_tables.contains(r));
+
+                    // `b.x = (SELECT max(c.x) FROM c WHERE c.k = a.k)` names
+                    // only `b` outside the subquery. Pushed to `b`, the
+                    // subquery finds no `a.k` and the join silently loses its
+                    // rows; kept here, the join builder refuses it (0A000).
+                    if SelectionPushdownRule::subquery_needs_joined_row(
+                        &conjunct,
+                        &left,
+                        &right,
+                        touches_left,
+                        touches_right,
+                    ) {
+                        keep_on.push(conjunct);
+                        continue;
+                    }
 
                     match (touches_left, touches_right) {
                         (true, false) => {

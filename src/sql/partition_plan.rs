@@ -52,6 +52,11 @@ pub(crate) fn policy_table_of_scan<'a>(table: &'a str, alias: Option<&'a str>) -
     alias.and_then(|a| a.strip_prefix(PARTITIONS_OF)).unwrap_or(table)
 }
 
+/// The name a scan of `table` with `alias` goes by in a query.
+pub(crate) fn name_of_scan<'a>(table: &'a str, alias: Option<&'a str>) -> &'a str {
+    alias.map_or(table, |a| a.strip_prefix(PARTITIONS_OF).unwrap_or(a))
+}
+
 /// True when `alias` is the synthetic marker attached by partition scan expansion.
 #[inline]
 pub(crate) fn is_partition_scan_alias(alias: &str) -> bool {
