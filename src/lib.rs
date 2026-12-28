@@ -52661,27 +52661,33 @@ mod tests {
         let db = EmbeddedDatabase::new_in_memory().unwrap();
 
         // Parameter widths (Int8 / Int2) match Int4 literals in EXCEPT.
-        assert!(db
-            .query_params("SELECT $1 EXCEPT SELECT 1", &[Value::Int8(1)])
-            .unwrap()
-            .is_empty());
+        assert_eq!(
+            db.query_params("SELECT $1 EXCEPT SELECT 1", &[Value::Int8(1)])
+                .unwrap()
+                .len(),
+            0
+        );
         assert_eq!(
             db.query_params("SELECT $1 EXCEPT SELECT 1", &[Value::Int8(0)])
                 .unwrap()
                 .len(),
             1
         );
-        assert!(db
-            .query_params("SELECT $1 EXCEPT SELECT 1", &[Value::Int2(1)])
-            .unwrap()
-            .is_empty());
+        assert_eq!(
+            db.query_params("SELECT $1 EXCEPT SELECT 1", &[Value::Int2(1)])
+                .unwrap()
+                .len(),
+            0
+        );
 
         // Cross-type numeric deduplication / set equivalence.
         assert_eq!(db.query("SELECT 1 UNION SELECT 1.0", &[]).unwrap().len(), 1);
-        assert!(db
-            .query("SELECT 1 EXCEPT SELECT 1.0::numeric", &[])
-            .unwrap()
-            .is_empty());
+        assert_eq!(
+            db.query("SELECT 1 EXCEPT SELECT 1.0::numeric", &[])
+                .unwrap()
+                .len(),
+            0
+        );
         assert_eq!(
             db.query("SELECT (-0.0)::float8 UNION SELECT (0.0)::float8", &[])
                 .unwrap()
