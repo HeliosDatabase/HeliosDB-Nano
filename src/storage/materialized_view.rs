@@ -44,6 +44,9 @@ pub struct MaterializedViewMetadata {
 }
 
 impl MaterializedViewMetadata {
+    /// Metadata key storing the creator's JSON-encoded `search_path` schemas.
+    pub const CREATOR_SEARCH_PATH_KEY: &str = "creator_search_path";
+
     /// Create a new materialized view metadata
     pub fn new(
         view_name: String,
@@ -130,6 +133,14 @@ impl MaterializedViewMetadata {
     pub fn mark_refreshed(&mut self, row_count: u64) {
         self.last_refresh = Some(Utc::now());
         self.row_count = Some(row_count);
+    }
+
+    /// Ordered `search_path` schemas captured when this materialized view was created,
+    /// if recorded (`None` for legacy views created before this metadata was stored).
+    pub(crate) fn creator_search_path(&self) -> Option<Vec<String>> {
+        self.metadata
+            .get(Self::CREATOR_SEARCH_PATH_KEY)
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
     }
 }
 

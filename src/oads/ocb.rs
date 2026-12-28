@@ -116,6 +116,7 @@ impl OcbStore {
             (req.branch.clone(), current_scn(db))
         };
         let mut tables = db.storage.catalog().list_tables().unwrap_or_default();
+        tables.retain(|t| !crate::api::internal_tables::is_hidden_table(t));
         tables.sort();
         let sql_payload = serde_json::json!({
             "branch": effective_branch,

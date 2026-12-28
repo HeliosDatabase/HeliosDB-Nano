@@ -3194,41 +3194,6 @@ impl EmbeddedDatabase {
         Ok(())
     }
 
-    /// Rows given as values in the order of `schema`'s columns, inserted into
-    /// `table` (a partitioned table or a partition) through one `INSERT`
-    /// statement, so each row is routed to its partition, or checked against
-    /// the partition's bound, all or nothing. For the REST insert route, which
-    /// otherwise writes rows straight to a table's storage.
-    pub(crate) fn partition_insert_values(&self, table: &str, schema: &Schema, rows: Vec<Vec<Value>>) -> Result<u64> {
-        if rows.is_empty() {
-            return Ok(0);
-        }
-        let columns: Vec<String> = schema.columns.iter().map(|c| quote_ident(&c.name)).collect();
-        let mut params: Vec<Value> = Vec::with_capacity(rows.len() * columns.len());
-        let mut tuples: Vec<String> = Vec::with_capacity(rows.len());
-        for row in rows {
-            if row.len() != columns.len() {
-                return Err(Error::query_execution(format!(
-                    "a row of {} values for the {} columns of \"{}\"",
-                    row.len(),
-                    columns.len(),
-                    display_name(table)
-                )));
-            }
-            let first = params.len();
-            let placeholders: Vec<String> = (1..=row.len()).map(|i| format!("${}", first + i)).collect();
-            tuples.push(format!("({})", placeholders.join(", ")));
-            params.extend(row);
-        }
-        let sql = format!(
-            "INSERT INTO {} ({}) VALUES {}",
-            crate::storage::dump::sql_text::quote_table_name(table),
-            columns.join(", "),
-            tuples.join(", ")
-        );
-        self.execute_params(&sql, &params)
-    }
-
     /// Before `MERGE BRANCH source`: every row `source` holds in a partition
     /// must still belong there under the partitions the tables have now (a
     /// partition added, detached or dropped since the branch was made can

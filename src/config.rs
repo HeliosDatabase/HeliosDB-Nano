@@ -3838,6 +3838,11 @@ pub struct ApiConfig {
     pub anon_key: Option<String>,
     /// Service-role API key that grants full admin access (bypasses RLS).
     pub service_role_key: Option<String>,
+    /// Run a request that carries the token of an app user as the database role
+    /// the token names, on every HTTP endpoint: its grants and row-level
+    /// security policies apply, a role that does not exist or that is a
+    /// superuser is refused. Off by default. See `docs/guides/baas.md`.
+    pub enforce_token_roles: bool,
     /// OAuth2 provider configurations (Google, GitHub, etc.).
     ///
     /// # Example (TOML)
@@ -3925,6 +3930,7 @@ impl std::fmt::Debug for ApiConfig {
             .field("jwt_secret_is_ephemeral", &self.jwt_secret_is_ephemeral)
             .field("anon_key", &redacted_opt(&self.anon_key))
             .field("service_role_key", &redacted_opt(&self.service_role_key))
+            .field("enforce_token_roles", &self.enforce_token_roles)
             // `OAuthProviderConfig` redacts its own secret, so nesting is safe.
             .field("oauth_providers", &self.oauth_providers)
             .field("http_auth_max_failures", &self.http_auth_max_failures)
@@ -3956,6 +3962,7 @@ impl Default for ApiConfig {
             jwt_secret_is_ephemeral: true,
             anon_key: None,
             service_role_key: None,
+            enforce_token_roles: false,
             oauth_providers: Vec::new(),
             http_auth_max_failures: crate::api::http_auth::MAX_FAILURES,
             http_auth_failure_window_secs: crate::api::http_auth::FAILURE_WINDOW.as_secs(),

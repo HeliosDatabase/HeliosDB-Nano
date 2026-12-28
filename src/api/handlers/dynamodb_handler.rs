@@ -23,8 +23,10 @@ use crate::api::dynamodb_expr::{
     apply_projection, apply_update_expression, encode_key_attr, eval_condition,
     parse_decimal, ExprError, ItemMap,
 };
+use crate::api::caller::Caller;
+use crate::api::internal_tables::is_hidden_table;
 use crate::api::protocol_common::{
-    extract_branch_header, extract_caller_role, open_protocol_session, quote_sql_ident,
+    extract_branch_header, open_protocol_session, quote_sql_ident,
     run_as_role, sanitize_table_ident, ProtocolSessionGuard,
 };
 use crate::api::server::AppState;
@@ -107,7 +109,6 @@ fn encode_ddb_key(pk_val: &str, sk_val: Option<&str>) -> String {
 }
 
 fn chosen_sql_table_name(table_name: &str) -> String {
-    let lower = table_name.to_ascii_lowercase();
     let is_safe_ident = !table_name.is_empty()
         && table_name.len() <= 60
         && table_name
@@ -117,9 +118,7 @@ fn chosen_sql_table_name(table_name: &str) -> String {
         && table_name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && !lower.starts_with("_hdb_")
-        && !lower.starts_with("_auth_")
-        && !lower.starts_with("pg_");
+        && !is_hidden_table(table_name);
     if is_safe_ident {
         table_name.to_string()
     } else {
@@ -259,7 +258,10 @@ fn get_table_meta(
         )
     })
     .map_err(|e| e.to_string())?;
-    Ok(rows.first().and_then(|t| parse_meta_row(&t.values)))
+    Ok(rows
+        .first()
+        .and_then(|t| parse_meta_row(&t.values))
+        .filter(|meta| !is_hidden_table(&meta.sql_table_name)))
 }
 
 fn table_description(meta: &TableMeta, item_count: usize) -> JsonValue {
@@ -646,8 +648,8 @@ pub async fn dispatch(
     };
     let action = target.strip_prefix(TARGET_PREFIX).unwrap_or(target);
 
-    let role = match extract_caller_role(&headers, &state) {
-        Ok(r) => r,
+    let role = match Caller::resolve(&state, &headers, &[], None) {
+        Ok(caller) => caller.sql_role(),
         Err(e) => return ddb_err(e.status, "UnrecognizedClientException", e.message),
     };
     let branch = match extract_branch_header(&headers) {

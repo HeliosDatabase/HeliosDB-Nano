@@ -1,0 +1,14 @@
+### Fixed
+
+- **Token verification across every HTTP surface** (`Authorization: Bearer`, `apikey`, `x-api-key`, `/rest/v1` `apikey` query parameter, and WebSocket `apikey` / `token`): invalid, expired, or deleted-user tokens now return `401` (`PGRST301`) across all HTTP surfaces rather than falling back to direct access; `X-HeliosDB-Authorization` paired with an app JWT preserves the user's `sub` row scope.
+- **Server-internal tables and views hidden from table APIs (R3 Decision (c))**: `_auth_*`, `_hdb_*`, `hdb_app.*`, `helios_*`, `__mv_*`, `pg_*`, `information_schema.*`, system dictionary views (`hdb_*`, `sqlite_*`, `heliosdb_*`, `hdb.*`, `mysql.*`, `performance_schema.*`), and views or materialized views reading them return `404` (`42P01`) on `/rest/v1`, `/v1/branches/:branch/tables`, `/v1/branches/:branch/tables/:table/data`, and GraphQL, keep an isolated `ddb_*` table in the DynamoDB API, are excluded from branch `diff` / `schema-diff` / `patch` / `conflicts` and `hdb_branch_diff*` RPCs, and emit no realtime events. Use SQL for administration.
+- **Documents, agent memory, and chat completions scoped by JWT `sub` (R3 Decision (c))**: `/v1/documents`, `/v1/agents/memory`, and `/v1/chat/completions` (`rag` and `session_id`) scope rows by the token's `sub` (`anon` keys and tokens without a `sub` receive `403` on writes and empty lists; `service_role` tokens and direct SQL / Basic clients continue to see all rows).
+  - **Upgrade backfill**: Rows written by earlier versions with `owner = 'authenticated'` remain visible only to administrators (`service_role` or direct SQL) until reassigned in SQL by looking up the user's `id` in `_auth_users` and updating all four `hdb_app` tables:
+    `UPDATE hdb_app.documents SET owner = '<user-sub>' WHERE owner = 'authenticated';` (and the same for `hdb_app.document_chunks`, `hdb_app.agent_sessions`, and `hdb_app.agent_messages`).
+- **Branch table routing, typed `/rest/v1` filters, and single-statement branch data inserts**: `/v1/branches/:branch/tables` and `/v1/branches/:branch/tables/:table/data` mount under `/v1/branches`; every `/rest/v1` filter applies (including multiple filters on the same column and `HH:MM:SS` interval literals such as `24:00:00`), typed by column; reserved query parameter names as filters and filterless `PATCH` / `DELETE` are refused (`400`); `POST /v1/branches/:branch/tables/:table/data` inserts all rows as one atomic `INSERT` statement.
+
+### Added
+
+- **`[api] enforce_token_roles`** (default `false`): runs requests carrying a user's token as the token's database role across HTTP endpoints, refusing unknown, superuser, or reserved roles (`postgres`, `helios`, `public`) with `403` (`42501`).
+
+Tests: `tests/baas_http_surface_tests.rs`, `src/api/internal_tables.rs`, `src/api/rest_executor.rs`, `src/api/handlers/data_insert.rs`.

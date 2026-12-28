@@ -134,10 +134,18 @@ pub fn prove_proposal(
         .storage
         .compare_branches(&rec.branch_name, &rec.parent_branch, None)
         .map_err(|e| OadsError::Internal(format!("compare_branches failed: {e}")))?;
-    let schema_changes = db
+    let mut schema_changes = db
         .storage
         .compare_branch_schemas(&rec.branch_name, &rec.parent_branch)
         .unwrap_or_default();
+    schema_changes.retain(|ch| {
+        let target = if ch.object_type == "COLUMN" {
+            ch.object_name.rsplit_once('.').map_or(ch.object_name.as_str(), |(t, _)| t)
+        } else {
+            ch.object_name.as_str()
+        };
+        !crate::api::internal_tables::is_hidden_table(target)
+    });
 
     let mut inserted = 0u64;
     let mut updated = 0u64;
@@ -145,6 +153,9 @@ pub fn prove_proposal(
     let mut tables = BTreeSet::new();
     let mut leaves = Vec::new();
     for tbl in &comparison.tables {
+        if crate::api::internal_tables::is_hidden_table(&tbl.table) {
+            continue;
+        }
         tables.insert(tbl.table.clone());
         for row in &tbl.rows {
             match row.kind {
@@ -693,6 +704,16 @@ fn evaluate_race_candidate(
             passed: false,
             score: None,
             error: Some("[SX001] guard violation".into()),
+            elapsed_us: u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX),
+        };
+    }
+
+    if let Err(e) = super::util::ensure_sql_no_private_tables(db, &rec.branch_name, score_sql, true) {
+        return RaceCandidateScore {
+            proposal: name.to_string(),
+            passed: false,
+            score: None,
+            error: Some(e.to_string()),
             elapsed_us: u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX),
         };
     }

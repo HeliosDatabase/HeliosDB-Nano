@@ -660,7 +660,7 @@ pub fn try_execute_extended_sql(db: &EmbeddedDatabase, sql: &str) -> Result<Opti
         let name = toks.get(3).copied().unwrap_or("").trim_matches('"').to_string();
         let src = toks.get(5).copied().unwrap_or("").trim_matches('"').to_string();
         let rec = db.oads_runtime.toolddl.create_tool(
-            &db.storage,
+            db,
             wave2::CreateToolRequest {
                 name,
                 source_object: src,
@@ -849,6 +849,7 @@ pub fn try_execute_extended_sql(db: &EmbeddedDatabase, sql: &str) -> Result<Opti
             .active_branch()
             .map(|b| b.name.clone())
             .unwrap_or_else(|| "main".into());
+        util::ensure_sql_no_private_tables(db, &branch, sql_start, true)?;
         let (cols, rows) = util::query_on_branch(db, &branch, sql_start, true)?;
         if (rows.len() as u64) > max_rows && !allow_approximate {
             return Err(crate::Error::from(OadsError::BudgetExceeded(format!(

@@ -125,83 +125,108 @@ pub fn compile_context(db: &EmbeddedDatabase, req: &ContextCompileRequest) -> Re
     // Skip table scan if delta_since_scn is already at or ahead of current SCN.
     let skip_scan = req.delta_since_scn.is_some_and(|since| scn <= since);
     if !skip_scan {
-        let candidate_tables: Vec<String> = if req.tables.is_empty() {
-            db.storage
-                .catalog()
-                .list_tables()
-                .unwrap_or_default()
-                .into_iter()
-                .filter(|t| {
-                    !crate::storage::internal_relations::is_hidden_storage_table(t) && !t.starts_with("_helios_mcp_")
-                })
-                .take(16)
-                .collect()
-        } else {
-            req.tables.clone()
-        };
+        let scan_res: Result<(), OadsError> = db
+            .with_request_branch_scope(&req.branch, || -> crate::Result<Result<(), OadsError>> {
+                let candidate_tables: Vec<String> = if req.tables.is_empty() {
+                    db.storage
+                        .catalog()
+                        .list_tables()
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|t| {
+                            !crate::api::internal_tables::is_hidden_table(t)
+                                && !crate::api::internal_tables::view_reads_private_table(db, t)
+                                && !t.starts_with("_helios_mcp_")
+                        })
+                        .take(16)
+                        .collect()
+                } else {
+                    req.tables.clone()
+                };
 
-        for table in candidate_tables {
-            if !super::util::is_safe_ident(&table) {
-                continue;
-            }
-            let sql = format!("SELECT * FROM \"{table}\" LIMIT 64");
-            let Ok((cols, rows)) = query_on_branch(db, &req.branch, &sql, true) else {
-                continue;
-            };
-            for (idx, tuple) in rows.iter().enumerate() {
-                let mut pairs = Vec::with_capacity(tuple.values.len());
-                let mut pk = idx.to_string();
-                for (ci, v) in tuple.values.iter().enumerate() {
-                    let cname = cols.get(ci).map(String::as_str).unwrap_or("col");
-                    let jv = value_to_json(v);
-                    if ci == 0 {
-                        pk = match &jv {
-                            serde_json::Value::String(s) => s.clone(),
-                            other => other.to_string(),
-                        };
+                for table in candidate_tables {
+                    if crate::api::internal_tables::is_hidden_table(&table)
+                        || crate::api::internal_tables::view_reads_private_table(db, &table)
+                        || table.starts_with("_helios_mcp_")
+                    {
+                        if !req.tables.is_empty() {
+                            return Ok(Err(OadsError::PermissionDenied(format!(
+                                "access to internal or private relation '{table}' is denied"
+                            ))));
+                        }
+                        continue;
                     }
-                    pairs.push(format!("{cname}={jv}"));
-                }
-                let content = pairs.join(", ");
-                let row_tokens: BTreeSet<String> = tokenize_ascii(&content).into_iter().collect();
-                let overlap = if q_tokens.is_empty() {
-                    0usize
-                } else {
-                    q_tokens.intersection(&row_tokens).count()
-                };
-                let (tier, score) = if !q_tokens.is_empty() && overlap == q_tokens.len() {
-                    (ContextTier::Exact, 1.0 + overlap as f64)
-                } else {
-                    let base = if q_tokens.is_empty() {
-                        0.5
-                    } else {
-                        (overlap as f64) / (q_tokens.len() as f64)
+                    if !super::util::is_safe_ident(&table) {
+                        continue;
+                    }
+                    let qtbl = crate::storage::dump::sql_text::quote_table_name(&table);
+                    let sql = format!("SELECT * FROM {qtbl} LIMIT 64");
+                    let Ok((cols, rows)) = query_on_branch(db, &req.branch, &sql, true) else {
+                        continue;
                     };
-                    (ContextTier::Ranked, base.max(0.05))
-                };
-                let tokens = estimate_tokens(&content);
-                let chunk = ContextChunk {
-                    id: format!("{table}:{pk}"),
-                    table: table.clone(),
-                    pk: pk.clone(),
-                    scn,
-                    tier,
-                    tokens,
-                    utility_score: score,
-                    citation: format!("[hdb:{table}:{pk}@scn={scn}]"),
-                    content,
-                };
-                match tier {
-                    ContextTier::Exact => exact.push(chunk),
-                    ContextTier::Ranked => ranked.push(chunk),
-                    ContextTier::Pinned => pinned.push(chunk),
+                    for (idx, tuple) in rows.iter().enumerate() {
+                        let mut pairs = Vec::with_capacity(tuple.values.len());
+                        let mut pk = idx.to_string();
+                        for (ci, v) in tuple.values.iter().enumerate() {
+                            let cname = cols.get(ci).map(String::as_str).unwrap_or("col");
+                            let jv = value_to_json(v);
+                            if ci == 0 {
+                                pk = match &jv {
+                                    serde_json::Value::String(s) => s.clone(),
+                                    other => other.to_string(),
+                                };
+                            }
+                            pairs.push(format!("{cname}={jv}"));
+                        }
+                        let content = pairs.join(", ");
+                        let row_tokens: BTreeSet<String> = tokenize_ascii(&content).into_iter().collect();
+                        let overlap = if q_tokens.is_empty() {
+                            0usize
+                        } else {
+                            q_tokens.intersection(&row_tokens).count()
+                        };
+                        let (tier, score) = if !q_tokens.is_empty() && overlap == q_tokens.len() {
+                            (ContextTier::Exact, 1.0 + overlap as f64)
+                        } else {
+                            let base = if q_tokens.is_empty() {
+                                0.5
+                            } else {
+                                (overlap as f64) / (q_tokens.len() as f64)
+                            };
+                            (ContextTier::Ranked, base.max(0.05))
+                        };
+                        let tokens = estimate_tokens(&content);
+                        let chunk = ContextChunk {
+                            id: format!("{table}:{pk}"),
+                            table: table.clone(),
+                            pk: pk.clone(),
+                            scn,
+                            tier,
+                            tokens,
+                            utility_score: score,
+                            citation: format!("[hdb:{table}:{pk}@scn={scn}]"),
+                            content,
+                        };
+                        match tier {
+                            ContextTier::Exact => exact.push(chunk),
+                            ContextTier::Ranked => ranked.push(chunk),
+                            ContextTier::Pinned => pinned.push(chunk),
+                        }
+                    }
                 }
-            }
-        }
+                Ok(Ok(()))
+            })
+            .map_err(|e| OadsError::InvalidSyntax(e.to_string()))?;
+        scan_res?;
     }
 
     // Optional hybrid vector + BM25 retrieval folded into the Ranked knapsack tier.
     if let (Some(ref idx_name), Some(ref qvec)) = (&req.vector_index, &req.query_vector) {
+        if crate::api::internal_tables::is_hidden_table(idx_name) {
+            return Err(OadsError::PermissionDenied(format!(
+                "access to internal vector index '{idx_name}' is denied"
+            )));
+        }
         if let Ok(hits) = db.storage.vector_indexes().search(idx_name, qvec, 16) {
             for (doc_id, score) in hits {
                 let content = format!("vector_hit index={idx_name} doc_id={doc_id} score={score:.4}");
@@ -221,6 +246,11 @@ pub fn compile_context(db: &EmbeddedDatabase, req: &ContextCompileRequest) -> Re
     }
     #[cfg(feature = "mcp-endpoint")]
     if let Some(ref bm25_name) = req.bm25_index {
+        if crate::api::internal_tables::is_hidden_table(bm25_name) {
+            return Err(OadsError::PermissionDenied(format!(
+                "access to internal bm25 index '{bm25_name}' is denied"
+            )));
+        }
         if let Some(idx) = crate::mcp::tools::BM25_INDEXES.get(bm25_name) {
             for hit in crate::search::hybrid::bm25_hits(idx.value(), &req.query, Some(16)) {
                 let content = format!(

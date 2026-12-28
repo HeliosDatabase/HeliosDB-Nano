@@ -5569,6 +5569,7 @@ impl<'a> Planner<'a> {
                         next_stack.push(view_key.clone());
                         let view_planner = Planner::with_catalog(catalog)
                             .with_current_schema(view_metadata.creator_schema.clone())
+                            .with_search_path(view_metadata.creator_search_path.clone())
                             .with_view_expansion_stack(next_stack);
                         // GH#29 (c12, M1/M3): read the view BODY's select-list
                         // shape before the statement is consumed.
@@ -8728,21 +8729,99 @@ impl<'a> Planner<'a> {
 
     pub(crate) fn parse_interval_text(value: &str) -> Result<i64> {
         let tokens: Vec<&str> = value.split_whitespace().collect();
-        if tokens.is_empty() || tokens.len() % 2 != 0 {
+        if tokens.is_empty() {
             return Err(Error::query_execution(format!(
                 "Unsupported interval literal '{value}'. Expected '<number> <unit>' pairs"
             )));
         }
 
         let mut micros = 0f64;
-        for pair in tokens.chunks_exact(2) {
-            let amount = pair[0]
+        let mut idx = 0;
+        while let Some(&tok) = tokens.get(idx) {
+            if tok.contains(':') {
+                micros += Self::parse_interval_hms(tok, value)? as f64;
+                idx += 1;
+                continue;
+            }
+            let Some(&unit) = tokens.get(idx + 1) else {
+                return Err(Error::query_execution(format!(
+                    "Unsupported interval literal '{value}'. Expected '<number> <unit>' pairs"
+                )));
+            };
+            let amount = tok
                 .parse::<f64>()
-                .map_err(|e| Error::query_execution(format!("Invalid interval amount '{}': {e}", pair[0])))?;
-            micros += Self::interval_unit_name_to_micros(amount, pair[1])? as f64;
+                .map_err(|e| Error::query_execution(format!("Invalid interval amount '{tok}': {e}")))?;
+            if !amount.is_finite() {
+                return Err(Error::query_execution(format!("Invalid interval amount '{tok}'")));
+            }
+            micros += Self::interval_unit_name_to_micros(amount, unit)? as f64;
+            idx += 2;
         }
 
+        if !micros.is_finite() {
+            return Err(Error::query_execution(format!("Interval '{value}' out of range")));
+        }
         Ok(micros.round() as i64)
+    }
+
+    fn parse_interval_hms(tok: &str, full_value: &str) -> Result<i64> {
+        let (sign, rest) = if let Some(s) = tok.strip_prefix('-') {
+            (-1_i64, s)
+        } else if let Some(s) = tok.strip_prefix('+') {
+            (1_i64, s)
+        } else {
+            (1_i64, tok)
+        };
+        let parts: Vec<&str> = rest.split(':').collect();
+        if parts.len() != 2 && parts.len() != 3 {
+            return Err(Error::query_execution(format!(
+                "Invalid interval syntax '{full_value}'"
+            )));
+        }
+        let parse_digits = |part: &str| -> Option<i64> {
+            (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| part.parse::<i64>().ok())
+                .flatten()
+        };
+        let hours = parse_digits(parts.first().copied().unwrap_or_default())
+            .ok_or_else(|| Error::query_execution(format!("Invalid interval syntax '{full_value}'")))?;
+        let mins = parse_digits(parts.get(1).copied().unwrap_or_default())
+            .filter(|&m| m < 60)
+            .ok_or_else(|| Error::query_execution(format!("Invalid interval syntax '{full_value}'")))?;
+        let sec_us = match parts.get(2).copied() {
+            Some(sec_str) => {
+                let valid_sec = match sec_str.split_once('.') {
+                    Some((whole, frac)) => {
+                        !whole.is_empty()
+                            && whole.bytes().all(|b| b.is_ascii_digit())
+                            && !frac.is_empty()
+                            && frac.bytes().all(|b| b.is_ascii_digit())
+                    }
+                    None => !sec_str.is_empty() && sec_str.bytes().all(|b| b.is_ascii_digit()),
+                };
+                if !valid_sec {
+                    return Err(Error::query_execution(format!(
+                        "Invalid interval syntax '{full_value}'"
+                    )));
+                }
+                let secs: f64 = sec_str
+                    .parse()
+                    .map_err(|_| Error::query_execution(format!("Invalid interval syntax '{full_value}'")))?;
+                if !secs.is_finite() || !(0.0..60.0).contains(&secs) {
+                    return Err(Error::query_execution(format!(
+                        "Invalid interval syntax '{full_value}'"
+                    )));
+                }
+                (secs * 1_000_000.0).round() as i64
+            }
+            None => 0,
+        };
+        hours
+            .checked_mul(3_600_000_000)
+            .and_then(|h| mins.checked_mul(60_000_000).and_then(|m| h.checked_add(m)))
+            .and_then(|hm| hm.checked_add(sec_us))
+            .and_then(|t| t.checked_mul(sign))
+            .ok_or_else(|| Error::query_execution(format!("Interval '{full_value}' out of range")))
     }
 
     fn interval_unit_to_micros(amount: f64, field: &sqlparser::ast::DateTimeField) -> Result<i64> {

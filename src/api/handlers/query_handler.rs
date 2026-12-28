@@ -13,6 +13,7 @@ use std::time::Instant;
 use tracing::{error, info, warn};
 
 use crate::api::{
+    caller::Caller,
     models::{ApiError, ExecuteRequest, ExecuteResponse, QueryRequest, QueryResponse},
     server::AppState,
 };
@@ -31,28 +32,6 @@ fn resolve_database_or_branch(db: &crate::EmbeddedDatabase, name: &str) -> Optio
         return Some("main".to_string());
     }
     None
-}
-
-fn extract_header_role(headers: Option<&HeaderMap>, state: &AppState) -> Result<Option<String>, ApiError> {
-    if let Some(account) = crate::privileges::request::account() {
-        return Ok(Some(account.to_string()));
-    }
-    let Some(hdrs) = headers else {
-        return Ok(None);
-    };
-    let bearer_tok = hdrs
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")));
-    if let Some(token) = bearer_tok {
-        if let Some(bridge) = &state.auth_bridge {
-            let claim = bridge
-                .decode_role_claim(token)
-                .map_err(|e| ApiError::unauthorized(e.to_string()))?;
-            return Ok(claim);
-        }
-    }
-    Ok(None)
 }
 
 fn record_http_audit(
@@ -136,13 +115,13 @@ fn sqlstate_for_http_error(err: &Error) -> &'static str {
 pub async fn execute_database_query(
     State(state): State<AppState>,
     Path(target_name): Path<String>,
-    headers: HeaderMap,
+    caller: Caller,
     Json(request): Json<QueryRequest>,
 ) -> Result<Json<QueryResponse>, ApiError> {
     let Some(branch_name) = resolve_database_or_branch(&state.db, &target_name) else {
         return Err(ApiError::from(Error::branch_not_active(&target_name)));
     };
-    let role = extract_header_role(Some(&headers), &state)?;
+    let role = caller.sql_role();
     execute_query_inner(state, branch_name, role, request).await
 }
 
@@ -150,13 +129,14 @@ pub async fn execute_database_query(
 pub async fn execute_database_statement(
     State(state): State<AppState>,
     Path(target_name): Path<String>,
+    caller: Caller,
     headers: HeaderMap,
     Json(request): Json<ExecuteRequest>,
 ) -> Result<Json<ExecuteResponse>, ApiError> {
     let Some(branch_name) = resolve_database_or_branch(&state.db, &target_name) else {
         return Err(ApiError::from(Error::branch_not_active(&target_name)));
     };
-    let role = extract_header_role(Some(&headers), &state)?;
+    let role = caller.sql_role();
     #[cfg(feature = "oads")]
     if state.db.oads_runtime.trusttags.has_policies() {
         let env = headers.get("x-trust-envelope").and_then(|v| v.to_str().ok());
@@ -167,6 +147,8 @@ pub async fn execute_database_statement(
             .check_write_sql_with_envelope(env, &request.sql)
             .map_err(|e| ApiError::from(Error::from(e)))?;
     }
+    #[cfg(not(feature = "oads"))]
+    let _ = headers;
     execute_statement_inner(state, branch_name, role, request).await
 }
 

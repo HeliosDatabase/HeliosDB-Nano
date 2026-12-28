@@ -318,6 +318,17 @@ impl Drop for SessionDrop<'_> {
 
 fn run_single_step(db: &EmbeddedDatabase, branch: &str, sql: &str, timeout_ms: u64) -> StepOutcome {
     let start = Instant::now();
+    if let Err(e) = super::util::ensure_sql_no_private_tables(db, branch, sql, false) {
+        return StepOutcome {
+            branch: branch.to_string(),
+            ok: false,
+            affected_rows: 0,
+            rows: Vec::new(),
+            sqlstate: Some("42501".to_string()),
+            error: Some(e.to_string()),
+            elapsed_us: u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX),
+        };
+    }
     let sid = match db.create_session("heliosdb", IsolationLevel::ReadCommitted) {
         Ok(s) => s,
         Err(e) => {
@@ -416,6 +427,17 @@ fn run_single_step(db: &EmbeddedDatabase, branch: &str, sql: &str, timeout_ms: u
 
 fn run_single_verify(db: &EmbeddedDatabase, branch: &str, req: &VerifyBatchRequest) -> RewardOutcome {
     let start = Instant::now();
+    if let Err(e) = super::util::ensure_sql_no_private_tables(db, branch, &req.verifier_sql, true) {
+        return RewardOutcome {
+            branch: branch.to_string(),
+            ok: false,
+            reward: 0.0,
+            advantage: 0.0,
+            diff_hash: None,
+            error: Some(e.to_string()),
+            elapsed_us: u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX),
+        };
+    }
     let sid = match db.create_session("heliosdb", IsolationLevel::ReadCommitted) {
         Ok(s) => s,
         Err(e) => {
@@ -478,6 +500,9 @@ fn run_single_verify(db: &EmbeddedDatabase, branch: &str, req: &VerifyBatchReque
             .map(|cmp| {
                 let mut entries: Vec<String> = Vec::new();
                 for tbl in &cmp.tables {
+                    if crate::api::internal_tables::is_hidden_table(&tbl.table) {
+                        continue;
+                    }
                     for row in &tbl.rows {
                         let ref_img = row.source.as_ref().or(row.target.as_ref()).or(row.base.as_ref());
                         let pk = ref_img

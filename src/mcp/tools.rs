@@ -937,7 +937,7 @@ fn do_list_tables(db: &EmbeddedDatabase, args: JsonValue) -> ToolOutcome {
     };
     let mut user_tables: Vec<String> = names
         .into_iter()
-        .filter(|n| !crate::storage::internal_relations::is_hidden_storage_table(n) && !n.starts_with("_helios_mcp_"))
+        .filter(|n| !crate::api::internal_tables::is_hidden_table(n) && !n.starts_with("_helios_mcp_"))
         .collect();
     if super::principal::role_bound() {
         user_tables.retain(|t| visible_to_role(db, &effective_branch, t));

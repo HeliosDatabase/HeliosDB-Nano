@@ -22,7 +22,7 @@ pub mod schema;
 pub mod vectors;
 pub mod webhooks;
 
-use crate::api::handlers::query_handler;
+use crate::api::handlers::{branch_handler, query_handler};
 use crate::api::openapi;
 use crate::api::server::AppState;
 use axum::{routing::post, Router};
@@ -35,10 +35,14 @@ pub fn v1_routes() -> Router<AppState> {
 
     let router = Router::new()
         // Core database routes
+        .route(
+            "/branches/",
+            axum::routing::get(branch_handler::list_branches).post(branch_handler::create_branch),
+        )
         .nest("/branches", branches::routes())
         .nest("/branches", query::routes())
         .nest("/databases", databases_router)
-        .merge(data::routes())
+        .nest("/branches", data::routes())
         // Query management and cancellation
         .nest("/queries", cancellation::routes())
         // AI-native routes

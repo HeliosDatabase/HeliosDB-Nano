@@ -13,7 +13,11 @@ use serde::{Deserialize, Serialize};
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::api::{caller::Caller, http_auth::constant_time_bytes_eq};
 use crate::{EmbeddedDatabase, Value};
+
+/// The `aud` claim of the access tokens this server issues.
+const ACCESS_TOKEN_AUDIENCE: &str = "authenticated";
 
 // ---------------------------------------------------------------------------
 // Error type
@@ -125,6 +129,9 @@ pub struct AuthBridge {
     jwt_secret: String,
     access_token_expiry: u64,
     refresh_token_expiry: u64,
+    anon_key: Option<String>,
+    service_role_key: Option<String>,
+    enforce_token_roles: bool,
 }
 
 impl AuthBridge {
@@ -138,7 +145,30 @@ impl AuthBridge {
             jwt_secret: jwt_secret.to_string(),
             access_token_expiry: 3600,
             refresh_token_expiry: 604_800,
+            anon_key: None,
+            service_role_key: None,
+            enforce_token_roles: false,
         }
+    }
+
+    /// Run a request with the token of an app user as the role the token names
+    /// (`[api] enforce_token_roles`).
+    pub fn with_enforced_token_roles(mut self, enforce: bool) -> Self {
+        self.enforce_token_roles = enforce;
+        self
+    }
+
+    /// Whether the role of a token decides what its request may do.
+    pub(crate) fn enforces_token_roles(&self) -> bool {
+        self.enforce_token_roles
+    }
+
+    /// Accept the `anon_key` and `service_role_key` of the `[api]` section next
+    /// to signed tokens.
+    pub fn with_api_keys(mut self, anon_key: Option<String>, service_role_key: Option<String>) -> Self {
+        self.anon_key = anon_key;
+        self.service_role_key = service_role_key;
+        self
     }
 
     // -- bootstrap --------------------------------------------------------
@@ -472,7 +502,7 @@ impl AuthBridge {
             sub: user.id.clone(),
             email: user.email.clone(),
             role: user.role.clone(),
-            aud: "authenticated".into(),
+            aud: ACCESS_TOKEN_AUDIENCE.into(),
             exp,
             iat: now,
             jti: uuid::Uuid::new_v4().to_string(),
@@ -517,81 +547,96 @@ impl AuthBridge {
         })
     }
 
-    /// Verify a JWT access token and return the decoded claims.
-    /// Verify an HS256 JWT signed with this bridge's secret and return its `role`
-    /// (or `sub` fallback) claim for PostgREST / HTTP role-gated execution.
+    /// Whom a token of a request stands for.
+    ///
+    /// An access token this server issued stands for its user, who has to exist
+    /// still; the user's current role counts. Any other token signed with the
+    /// server's key (an `anon` or `service_role` key, a token of another issuer
+    /// that shares the key) stands for its own `sub` and `role`, and the two
+    /// keys of the `[api]` section for what they are named after.
     ///
     /// # Errors
-    /// Returns [`AuthError`] if the token signature is invalid or expired.
-    pub fn decode_role_claim(&self, token: &str) -> Result<Option<String>, AuthError> {
+    ///
+    /// The token does not verify, has expired, or its user is gone.
+    pub(crate) fn identify(&self, token: &str) -> Result<Caller, AuthError> {
         #[derive(Deserialize)]
-        struct RoleClaims {
-            #[serde(default)]
-            role: Option<String>,
-            #[serde(default)]
+        struct TokenClaims {
             sub: Option<String>,
-            #[allow(dead_code)]
-            exp: u64,
+            role: Option<String>,
+            aud: Option<serde_json::Value>,
+            email: Option<String>,
+            jti: Option<String>,
+        }
+        let is_key = |key: &Option<String>| {
+            key.as_deref()
+                .is_some_and(|key| !key.is_empty() && constant_time_bytes_eq(key.as_bytes(), token.as_bytes()))
+        };
+        if is_key(&self.service_role_key) {
+            return Ok(Caller::ServiceRole);
+        }
+        if is_key(&self.anon_key) {
+            return Ok(Caller::from_claims(None, Some("anon".to_string())));
         }
 
         let mut validation = Validation::default();
-        validation.validate_exp = true;
         validation.validate_aud = false;
-
-        let token_data = decode::<RoleClaims>(
-            token,
-            &DecodingKey::from_secret(self.jwt_secret.as_bytes()),
-            &validation,
-        )
-        .map_err(|e| AuthError {
-            error: "invalid_token".into(),
-            error_description: Some(format!("Token validation failed: {e}")),
-        })?;
-
-        let chosen = token_data
-            .claims
-            .role
-            .filter(|r| !r.is_empty())
-            .or_else(|| token_data.claims.sub.filter(|s| !s.is_empty()));
-        Ok(chosen)
+        let claims: TokenClaims = self.decode_claims(token, &validation)?;
+        let given = |claim: Option<String>| claim.filter(|text| !text.trim().is_empty());
+        let id = given(claims.sub);
+        let issued_here = claims.aud.as_ref().and_then(serde_json::Value::as_str) == Some(ACCESS_TOKEN_AUDIENCE)
+            && claims.email.is_some()
+            && claims.jti.is_some();
+        if let (true, Some(id)) = (issued_here, &id) {
+            let user = self.fetch_user_by_id(id)?;
+            return Ok(Caller::from_claims(Some(user.id), Some(user.role)));
+        }
+        let role = given(claims.role).or_else(|| id.clone());
+        Ok(Caller::from_claims(id, role))
     }
 
     fn verify_token(&self, token: &str) -> Result<Claims, AuthError> {
         let mut validation = Validation::default();
-        validation.validate_exp = true;
-        validation.set_audience(&["authenticated"]);
+        validation.set_audience(&[ACCESS_TOKEN_AUDIENCE]);
+        self.decode_claims(token, &validation)
+    }
 
-        let token_data = decode::<Claims>(
-            token,
-            &DecodingKey::from_secret(self.jwt_secret.as_bytes()),
-            &validation,
-        )
-        .map_err(|e| {
-            let (code, desc) = match e.kind() {
-                jsonwebtoken::errors::ErrorKind::ExpiredSignature => ("token_expired", "Token has expired"),
-                jsonwebtoken::errors::ErrorKind::InvalidToken => ("invalid_token", "Token is invalid"),
-                jsonwebtoken::errors::ErrorKind::InvalidSignature => {
-                    ("invalid_signature", "Token signature is invalid")
+    /// The claims of a token signed with the server's key that has not expired.
+    fn decode_claims<T: serde::de::DeserializeOwned>(
+        &self,
+        token: &str,
+        validation: &Validation,
+    ) -> Result<T, AuthError> {
+        decode::<T>(token, &DecodingKey::from_secret(self.jwt_secret.as_bytes()), validation)
+            .map(|data| data.claims)
+            .map_err(|e| {
+                let (code, desc) = match e.kind() {
+                    jsonwebtoken::errors::ErrorKind::ExpiredSignature => ("token_expired", "Token has expired"),
+                    jsonwebtoken::errors::ErrorKind::InvalidToken => ("invalid_token", "Token is invalid"),
+                    jsonwebtoken::errors::ErrorKind::InvalidSignature => {
+                        ("invalid_signature", "Token signature is invalid")
+                    }
+                    _ => ("token_error", "Token validation failed"),
+                };
+                AuthError {
+                    error: code.into(),
+                    error_description: Some(desc.into()),
                 }
-                _ => ("token_error", "Token validation failed"),
-            };
-            AuthError {
-                error: code.into(),
-                error_description: Some(desc.into()),
-            }
-        })?;
-
-        Ok(token_data.claims)
+            })
     }
 
     /// Fetch a user from `_auth_users` by primary key.
     fn fetch_user_by_id(&self, user_id: &str) -> Result<AuthUser, AuthError> {
+        // The server's own lookup: not under the grants of the account the
+        // request came in with.
+        let _server = crate::privileges::request::pin_account("postgres");
         let rows = self
             .db
-            .query_params(
-                "SELECT id, email, role, created_at FROM _auth_users WHERE id = $1",
-                &[Value::String(user_id.into())],
-            )
+            .with_request_branch_scope("main", || {
+                self.db.query_params(
+                    "SELECT id, email, role, created_at FROM _auth_users WHERE id = $1",
+                    &[Value::String(user_id.into())],
+                )
+            })
             .map_err(|e| AuthError {
                 error: "database_error".into(),
                 error_description: Some(format!("{e}")),
@@ -686,7 +731,7 @@ fn value_to_i64(v: Option<&Value>) -> i64 {
 // ---------------------------------------------------------------------------
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::assert_is_empty)]
 mod tests {
     use super::*;
 

@@ -162,7 +162,17 @@ pub fn query_on_branch(
     sql: &str,
     read_only: bool,
 ) -> Result<(Vec<String>, Vec<Tuple>), crate::Error> {
-    let sid = db.create_session("heliosdb", IsolationLevel::ReadCommitted)?;
+    let role = match crate::privileges::access::current_principal(&db.storage) {
+        crate::privileges::Principal::Role { name, operator: false } => Some(name),
+        _ => None,
+    };
+    let sid = if let Some(ref r) = role {
+        let s = db.create_session(r, IsolationLevel::ReadCommitted)?;
+        let _ = db.set_session_login_user(s, Some(r.to_string()));
+        s
+    } else {
+        db.create_session("heliosdb", IsolationLevel::ReadCommitted)?
+    };
     let res = (|| {
         if let Ok(lock) = db.session_manager.get_session(sid) {
             let scoped = Arc::clone(&lock.read().scoped);
@@ -182,7 +192,17 @@ pub fn query_on_branch(
 
 /// Execute a DML/DDL SQL statement against `branch` in an isolated session.
 pub fn execute_on_branch(db: &EmbeddedDatabase, branch: &str, sql: &str) -> Result<u64, crate::Error> {
-    let sid = db.create_session("heliosdb", IsolationLevel::ReadCommitted)?;
+    let role = match crate::privileges::access::current_principal(&db.storage) {
+        crate::privileges::Principal::Role { name, operator: false } => Some(name),
+        _ => None,
+    };
+    let sid = if let Some(ref r) = role {
+        let s = db.create_session(r, IsolationLevel::ReadCommitted)?;
+        let _ = db.set_session_login_user(s, Some(r.to_string()));
+        s
+    } else {
+        db.create_session("heliosdb", IsolationLevel::ReadCommitted)?
+    };
     let res = (|| {
         if branch != "main" {
             if let Ok(lock) = db.session_manager.get_session(sid) {
@@ -194,6 +214,36 @@ pub fn execute_on_branch(db: &EmbeddedDatabase, branch: &str, sql: &str) -> Resu
     })();
     let _ = db.destroy_session(sid);
     res
+}
+
+/// Ensure `sql` does not reference hidden/private tables, views, or routines on `branch`.
+pub fn ensure_sql_no_private_tables(
+    db: &EmbeddedDatabase,
+    branch: &str,
+    sql: &str,
+    read_only_only: bool,
+) -> Result<(), OadsError> {
+    db.with_request_branch_scope(branch, || {
+        crate::api::internal_tables::check_sql_reads_no_private_tables(db, sql, read_only_only)
+    })
+    .map_err(|e| OadsError::PermissionDenied(e.to_string()))
+}
+
+/// Ensure `table` is neither a hidden internal table nor a view reading private tables on `branch`.
+pub fn ensure_relation_not_private(db: &EmbeddedDatabase, branch: &str, table: &str) -> Result<(), OadsError> {
+    let hidden = db
+        .with_request_branch_scope(branch, || {
+            Ok(crate::api::internal_tables::is_hidden_table(table)
+                || crate::api::internal_tables::view_reads_private_table(db, table)
+                || table.starts_with("_helios_mcp_"))
+        })
+        .map_err(|e| OadsError::PermissionDenied(e.to_string()))?;
+    if hidden {
+        return Err(OadsError::PermissionDenied(format!(
+            "access to internal or private relation '{table}' is denied"
+        )));
+    }
+    Ok(())
 }
 
 /// Return true if `sql` starts with a read-only keyword (`SELECT`, `WITH`, `SHOW`, `EXPLAIN`).

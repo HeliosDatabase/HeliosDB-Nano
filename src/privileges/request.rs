@@ -200,7 +200,9 @@ fn refusal(account: &str) -> Response {
     (StatusCode::FORBIDDEN, axum::Json(body)).into_response()
 }
 
-async fn role_gate(db: Arc<EmbeddedDatabase>, request: Request, next: Next) -> Response {
+/// Answer 403 when the request's account is a role that is not a superuser and
+/// the endpoint does not run through the statement gate; run it otherwise.
+pub(crate) async fn role_gate(db: Arc<EmbeddedDatabase>, request: Request, next: Next) -> Response {
     if let Some(account) = account() {
         if !is_statement_endpoint(request.method(), request.uri().path()) && is_restricted(&db, &account) {
             return refusal(&account);

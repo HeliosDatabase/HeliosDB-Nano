@@ -10,6 +10,7 @@ use axum::{
 use tracing::{error, info, warn};
 
 use crate::api::{
+    internal_tables::is_hidden_table,
     models::{
         ApiError, BranchListResponse, BranchResponse, CreateBranchRequest, MergeBranchRequest, MergeBranchResponse,
     },
@@ -362,10 +363,11 @@ pub async fn diff_branch(
             .storage
             .compare_branches(&source_name, &target, table.as_deref())
     });
-    let comparison = compared.map_err(|e| {
+    let mut comparison = compared.map_err(|e| {
         warn!("Failed to diff '{}' against '{}': {}", source_name, target, e);
         ApiError::from(e)
     })?;
+    comparison.tables.retain(|diff| !is_hidden_table(&diff.table));
     Ok(Json(crate::sql::branch_diff_functions::diff_json(&comparison)))
 }
 
@@ -402,9 +404,20 @@ pub async fn schema_diff_branch(
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let target = params.get("target").map_or("main", String::as_str).to_string();
-    let changes =
+    let mut changes =
         crate::runtime_offload::offload_statement(|| state.db.storage.compare_branch_schemas(&source_name, &target))
             .map_err(ApiError::from)?;
+    changes.retain(|change| {
+        let target = if change.object_type == "COLUMN" {
+            change
+                .object_name
+                .rsplit_once('.')
+                .map_or(change.object_name.as_str(), |(tbl, _)| tbl)
+        } else {
+            change.object_name.as_str()
+        };
+        !is_hidden_table(target)
+    });
     Ok(Json(serde_json::json!({
         "source": source_name,
         "target": target,
@@ -420,13 +433,14 @@ pub async fn patch_branch(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let target = params.get("target").map_or("main", String::as_str).to_string();
     let table = params.get("table").cloned();
-    let entries = crate::runtime_offload::offload_statement(|| {
+    let mut entries = crate::runtime_offload::offload_statement(|| {
         state
             .db
             .storage
             .generate_branch_patch(&source_name, &target, table.as_deref())
     })
     .map_err(ApiError::from)?;
+    entries.retain(|entry| !is_hidden_table(&entry.table));
     Ok(Json(serde_json::json!({
         "source": source_name,
         "target": target,
@@ -441,9 +455,10 @@ pub async fn conflicts_branch(
     axum::extract::Query(params): axum::extract::Query<std::collections::HashMap<String, String>>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let target = params.get("target").map_or("main", String::as_str).to_string();
-    let conflicts =
+    let mut conflicts =
         crate::runtime_offload::offload_statement(|| state.db.storage.branch_conflicts(&source_name, &target))
             .map_err(ApiError::from)?;
+    conflicts.retain(|conflict| !is_hidden_table(&conflict.table_name));
     Ok(Json(serde_json::json!({
         "source": source_name,
         "target": target,
@@ -555,7 +570,7 @@ mod tests {
             snapshot_id: None,
             options: None,
         };
-        create_branch(State(state.clone()), Json(request)).await.unwrap();
+        let _ = create_branch(State(state.clone()), Json(request)).await.unwrap();
 
         // Delete it
         let result = delete_branch(State(state), Path("temp-branch".to_string())).await;
@@ -582,7 +597,7 @@ mod tests {
             snapshot_id: None,
             options: None,
         };
-        create_branch(State(state.clone()), Json(create_req)).await.unwrap();
+        let _ = create_branch(State(state.clone()), Json(create_req)).await.unwrap();
 
         // Merge it back
         let merge_req = MergeBranchRequest {

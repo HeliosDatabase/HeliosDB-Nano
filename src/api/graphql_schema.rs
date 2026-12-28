@@ -5,7 +5,7 @@
 use serde_json::{json, Value as JsonValue};
 use std::collections::HashMap;
 
-use crate::storage::internal_relations::is_internal_relation;
+use crate::api::internal_tables::is_hidden_table;
 use crate::storage::Catalog;
 use crate::types::{Column, DataType};
 
@@ -38,18 +38,6 @@ pub struct IncomingFk {
 pub struct ReflectedSchema {
     pub tables: HashMap<String, TableMeta>,
     pub ordered_names: Vec<String>,
-}
-
-fn is_hidden_table(name: &str) -> bool {
-    if is_internal_relation(name).is_some() {
-        return true;
-    }
-    let lower = name.to_ascii_lowercase();
-    lower.starts_with("_hdb_")
-        || lower.starts_with("_auth_")
-        || lower.starts_with("hdb_app.")
-        || lower.starts_with("pg_")
-        || lower.starts_with("information_schema.")
 }
 
 fn fk_object_field_name(local_col: &str, target_table: &str) -> String {

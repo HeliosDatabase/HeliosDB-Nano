@@ -28,8 +28,9 @@ use crate::api::graphql_parser::{
 use crate::api::graphql_schema::{
     build_introspection_schema, reflect_catalog, ReflectedSchema, TableMeta,
 };
+use crate::api::caller::{Caller, RowScope};
 use crate::api::protocol_common::{
-    extract_baas_user_id, extract_branch_header, extract_caller_role, open_protocol_session,
+    extract_branch_header, open_protocol_session,
     quote_sql_ident, run_as_role, ProtocolSessionGuard,
 };
 use crate::api::server::AppState;
@@ -96,10 +97,9 @@ struct ExecCtx<'a> {
     schema: &'a ReflectedSchema,
     doc: &'a Document,
     vars: &'a Map<String, JsonValue>,
-    baas_user_id: Option<&'a str>,
-    bypass_rls: bool,
     /// Rows, relations and fragments the answer is inside of at the moment.
     levels: Cell<usize>,
+    row_scope: RowScope<'a>,
 }
 
 /// Read something one level further down. A fragment may contain itself: then the
@@ -197,15 +197,15 @@ fn execute_graphql(
         );
     }
 
-    let role = match extract_caller_role(headers, state) {
-        Ok(r) => r,
+    let caller = match Caller::resolve(state, headers, &[], None) {
+        Ok(caller) => caller,
         Err(e) => return gql_err_resp(e.status, e.message),
     };
     let branch = match extract_branch_header(headers) {
         Ok(b) => b,
         Err(e) => return gql_err_resp(e.status, e.message),
     };
-    let (baas_user_id, bypass_rls) = extract_baas_user_id(headers, state);
+    let role = caller.sql_role();
     let db = Arc::clone(&state.db);
     let guard = match open_protocol_session(&db, role.as_deref(), branch.as_deref(), "graphql") {
         Ok(g) => g,
@@ -244,9 +244,15 @@ fn execute_graphql(
         schema: &schema,
         doc: &doc,
         vars: &vars,
-        baas_user_id: if guard.catalog_role().is_some() { None } else { baas_user_id.as_deref() },
-        bypass_rls,
         levels: Cell::new(0),
+        // The grants and policies of a catalog role the token names decide what
+        // it reaches. The account of the listener is shared by the users of an
+        // application, so there the owner column still counts.
+        row_scope: if guard.catalog_role().is_some() && !crate::privileges::request::account_is_set() {
+            RowScope::All
+        } else {
+            caller.row_scope()
+        },
     };
 
     let fields = match collect_fields(
@@ -469,6 +475,49 @@ fn baas_rls_col(tm: &TableMeta) -> Option<&str> {
     }
 }
 
+/// The condition that limits a request to the rows its caller owns.
+fn owner_condition(tm: &TableMeta, ctx: &ExecCtx<'_>, params: &mut Vec<Value>) -> Result<Option<String>, String> {
+    let Some(rcol) = baas_rls_col(tm) else {
+        return Ok(None);
+    };
+    match ctx.row_scope {
+        RowScope::All => Ok(None),
+        RowScope::Nobody => Ok(Some("1 = 0".to_string())),
+        RowScope::Owner(uid) => {
+            let qcol = quote_sql_ident(rcol).map_err(|e| e.message)?;
+            params.push(Value::String(uid.to_string()));
+            Ok(Some(format!("{qcol} = ${}", params.len())))
+        }
+    }
+}
+
+/// Refuse values that make a row somebody else's. A new row without an owner
+/// gets the caller, so it is refused only for a caller who is nobody.
+fn require_own_row(
+    tm: &TableMeta,
+    ctx: &ExecCtx<'_>,
+    values: &Map<String, JsonValue>,
+    is_new: bool,
+) -> Result<(), String> {
+    let Some(rcol) = baas_rls_col(tm) else {
+        return Ok(());
+    };
+    let own = match (ctx.row_scope, values.get(rcol)) {
+        (RowScope::All, _) => true,
+        (RowScope::Nobody, given) => given.is_none() && !is_new,
+        (RowScope::Owner(_), None) => true,
+        (RowScope::Owner(uid), Some(given)) => given.as_str() == Some(uid),
+    };
+    if own {
+        Ok(())
+    } else {
+        Err(format!(
+            "new row violates row-level security policy for table \"{}\"",
+            tm.name
+        ))
+    }
+}
+
 fn col_type<'a>(tm: &'a TableMeta, col_name: &str) -> Option<&'a DataType> {
     tm.columns.iter().find(|c| c.name == col_name).map(|c| &c.data_type)
 }
@@ -486,13 +535,7 @@ fn build_where_clause(
             clauses.push(compiled);
         }
     }
-    if !ctx.bypass_rls {
-        if let (Some(uid), Some(rcol)) = (ctx.baas_user_id, baas_rls_col(tm)) {
-            let qcol = quote_sql_ident(rcol).map_err(|e| e.message)?;
-            params.push(Value::String(uid.to_string()));
-            clauses.push(format!("{qcol} = ${}", params.len()));
-        }
-    }
+    clauses.extend(owner_condition(tm, ctx, params)?);
     if clauses.is_empty() {
         Ok(String::new())
     } else {
@@ -669,13 +712,7 @@ fn resolve_query_field(ctx: &ExecCtx<'_>, field: &Field) -> Result<JsonValue, St
             params.push(json_to_sql_value(&val, col_type(tm, pk)));
             conds.push(format!("{qcol} = ${}", params.len()));
         }
-        if !ctx.bypass_rls {
-            if let (Some(uid), Some(rcol)) = (ctx.baas_user_id, baas_rls_col(tm)) {
-                let qcol = quote_sql_ident(rcol).map_err(|e| e.message)?;
-                params.push(Value::String(uid.to_string()));
-                conds.push(format!("{qcol} = ${}", params.len()));
-            }
-        }
+        conds.extend(owner_condition(tm, ctx, &mut params)?);
         let qtable = quote_sql_ident(&tm.name).map_err(|e| e.message)?;
         let sql = format!("SELECT * FROM {qtable} WHERE {} LIMIT 1", conds.join(" AND "));
         let rows = query_rows_as_maps(ctx, tm, &sql, &params)?;
@@ -1106,6 +1143,9 @@ fn exec_insert(
     tm: &TableMeta,
     objects: &[Map<String, JsonValue>],
 ) -> Result<Vec<Map<String, JsonValue>>, String> {
+    for obj in objects {
+        require_own_row(tm, ctx, obj, true)?;
+    }
     let qtable = quote_sql_ident(&tm.name).map_err(|e| e.message)?;
     let mut returned = Vec::with_capacity(objects.len());
     for obj in objects {
@@ -1118,14 +1158,12 @@ fn exec_insert(
             params.push(json_to_sql_value(v, Some(cty)));
             phs.push(format!("${}", params.len()));
         }
-        // Automatically enforce BaaS owner_id/user_id on insert when authenticated via BaaS JWT.
-        if !ctx.bypass_rls {
-            if let (Some(uid), Some(rcol)) = (ctx.baas_user_id, baas_rls_col(tm)) {
-                if !obj.contains_key(rcol) {
-                    cols.push(quote_sql_ident(rcol).map_err(|e| e.message)?);
-                    params.push(Value::String(uid.to_string()));
-                    phs.push(format!("${}", params.len()));
-                }
+        // The owner of a row is the user who inserts it.
+        if let (RowScope::Owner(uid), Some(rcol)) = (ctx.row_scope, baas_rls_col(tm)) {
+            if !obj.contains_key(rcol) {
+                cols.push(quote_sql_ident(rcol).map_err(|e| e.message)?);
+                params.push(Value::String(uid.to_string()));
+                phs.push(format!("${}", params.len()));
             }
         }
         let sql = format!(
@@ -1149,6 +1187,7 @@ fn exec_update(
     if set_obj.is_empty() {
         return Err("_set must contain at least one column".to_string());
     }
+    require_own_row(tm, ctx, set_obj, false)?;
     let qtable = quote_sql_ident(&tm.name).map_err(|e| e.message)?;
     let mut params = Vec::new();
     let mut sets = Vec::new();

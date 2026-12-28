@@ -4,12 +4,14 @@
 
 pub mod app_store;
 pub mod auth_bridge;
+pub mod caller;
 pub mod change_notifier;
 pub mod dynamodb_expr;
 pub mod graphql_parser;
 pub mod graphql_schema;
 pub mod handlers;
 pub mod http_auth;
+pub(crate) mod internal_tables;
 pub mod jwt;
 pub mod metrics;
 pub mod middleware;

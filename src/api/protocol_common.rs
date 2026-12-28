@@ -10,7 +10,6 @@ use axum::http::HeaderMap;
 use std::sync::Arc;
 
 use crate::api::models::ApiError;
-use crate::api::server::AppState;
 use crate::session::{IsolationLevel, SessionId};
 use crate::EmbeddedDatabase;
 
@@ -185,53 +184,6 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
         hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
     }
     hash
-}
-
-/// Extract caller catalog role from request task-local account or Bearer JWT role claim.
-pub fn extract_caller_role(headers: &HeaderMap, state: &AppState) -> Result<Option<String>, ApiError> {
-    if let Some(account) = crate::privileges::request::account() {
-        return Ok(Some(account.to_string()));
-    }
-    let bearer_tok = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")));
-    if let Some(token) = bearer_tok {
-        if let Some(bridge) = &state.auth_bridge {
-            let claim = bridge
-                .decode_role_claim(token)
-                .map_err(|e| ApiError::unauthorized(e.to_string()))?;
-            return Ok(claim);
-        }
-    }
-    Ok(None)
-}
-
-/// Extract BaaS JWT `user_id` (`sub`) and whether a `service_role` API key bypassed RLS.
-pub fn extract_baas_user_id(headers: &HeaderMap, state: &AppState) -> (Option<String>, bool) {
-    let Some(bridge) = state.auth_bridge.as_ref() else {
-        return (None, false);
-    };
-
-    if let Some(key) = headers
-        .get("apikey")
-        .or_else(|| headers.get("x-api-key"))
-        .and_then(|v| v.to_str().ok())
-    {
-        if let Ok(user) = bridge.get_user(key) {
-            if user.role == "service_role" {
-                return (None, true);
-            }
-        }
-    }
-
-    let user_id = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
-        .and_then(|token| bridge.get_user(token).ok())
-        .map(|u| u.id);
-    (user_id, false)
 }
 
 /// Run a synchronous closure on a `ProtocolSessionGuard` with its catalog role pinned.

@@ -13,6 +13,7 @@ use std::sync::Arc;
 
 use axum::http::StatusCode;
 
+use crate::api::internal_tables::{is_hidden_table, routine_reads_private_table};
 use crate::api::models::ApiError;
 use crate::session::{IsolationLevel, SessionId};
 use crate::{DataType, EmbeddedDatabase, Schema, Tuple, Value};
@@ -261,6 +262,22 @@ fn format_rpc_rows(tuples: &[Tuple], schema: &Schema, scalar_collapse: bool) -> 
     serde_json::Value::Array(rows)
 }
 
+/// The rows of a branch diff function without those about the server's own
+/// tables.
+fn without_hidden_tables(function: &str, mut rows: Vec<Tuple>, schema: &Schema) -> Vec<Tuple> {
+    if crate::sql::branch_diff_functions::is_branch_diff_function(function) {
+        let subject = schema
+            .columns
+            .iter()
+            .position(|column| matches!(column.name.as_str(), "table_name" | "object_name"));
+        rows.retain(|row| match subject.and_then(|at| row.values.get(at)) {
+            Some(Value::String(name)) => !is_hidden_table(name),
+            _ => true,
+        });
+    }
+    rows
+}
+
 fn record_rpc_audit(role: Option<&str>, sql: &str, outcome: &str, rows: u64) {
     if crate::audit::sink::active().is_none() {
         return;
@@ -289,7 +306,14 @@ pub fn execute_rpc(
     function: &str,
     args: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<serde_json::Value, ApiError> {
-    let fn_name = validate_rpc_identifier(function)?;
+    let trimmed = function.trim();
+    if routine_reads_private_table(db, trimmed) {
+        return Err(ApiError {
+            code: Some("42P01".to_string()),
+            ..ApiError::not_found(format!("RPC function '{function}' does not exist"))
+        });
+    }
+    let fn_name = validate_rpc_identifier(trimmed)?;
 
     let effective_role: Option<String> = match request_role {
         Some("service_role") | None => None,
@@ -393,6 +417,7 @@ pub fn execute_rpc(
         let sql = format!("SELECT * FROM {fn_name}({})", named_parts.join(", "));
         return match db.query_params_with_schema_for_session(sid, &sql, &params) {
             Ok((rows, schema)) => {
+                let rows = without_hidden_tables(&fn_name, rows, &schema);
                 record_rpc_audit(effective_role.as_deref(), &sql, "ok", rows.len() as u64);
                 Ok(format_rpc_rows(&rows, &schema, false))
             }

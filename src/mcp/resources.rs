@@ -64,7 +64,7 @@ fn all_tables(db: &EmbeddedDatabase, uri: &str) -> Result<ResourcePayload, Strin
         .list_tables()
         .map_err(|e| e.to_string())?
         .into_iter()
-        .filter(|n| !crate::storage::internal_relations::is_hidden_storage_table(n))
+        .filter(|n| !crate::api::internal_tables::is_hidden_table(n) && !n.starts_with("_helios_mcp_"))
         .collect::<Vec<_>>();
     Ok(ResourcePayload {
         uri: uri.to_string(),
@@ -89,6 +89,12 @@ fn all_branches(db: &EmbeddedDatabase, uri: &str) -> Result<ResourcePayload, Str
 }
 
 fn table_schema(db: &EmbeddedDatabase, uri: &str, table: &str) -> Result<ResourcePayload, String> {
+    if crate::api::internal_tables::is_hidden_table(table)
+        || crate::api::internal_tables::view_reads_private_table(db, table)
+        || table.starts_with("_helios_mcp_")
+    {
+        return Err(format!("Table '{table}' does not exist"));
+    }
     let schema = db
         .storage
         .catalog()
@@ -118,11 +124,18 @@ fn table_schema(db: &EmbeddedDatabase, uri: &str, table: &str) -> Result<Resourc
 }
 
 fn table_stats(db: &EmbeddedDatabase, uri: &str, table: &str) -> Result<ResourcePayload, String> {
+    if crate::api::internal_tables::is_hidden_table(table)
+        || crate::api::internal_tables::view_reads_private_table(db, table)
+        || table.starts_with("_helios_mcp_")
+    {
+        return Err(format!("Table '{table}' does not exist"));
+    }
     // COUNT(*) is the cheapest correct answer Nano gives us today.
     // Catalog doesn't carry maintained row counts; an explicit query is
     // accurate and adapts to whatever branch / time-travel scope the
     // session is in.
-    let sql = format!("SELECT COUNT(*) FROM {table}");
+    let qtbl = crate::storage::dump::sql_text::quote_table_name(table);
+    let sql = format!("SELECT COUNT(*) FROM {qtbl}");
     let row_count = match db.query(&sql, &[]) {
         Ok(rows) => rows
             .first()

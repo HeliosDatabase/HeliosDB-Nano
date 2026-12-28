@@ -20,8 +20,9 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
 use crate::api::models::ApiError;
+use crate::api::caller::Caller;
 use crate::api::protocol_common::{
-    extract_branch_header, extract_caller_role, open_protocol_session, quote_sql_ident, run_as_role,
+    extract_branch_header, open_protocol_session, quote_sql_ident, run_as_role,
     sanitize_table_ident, ProtocolSessionGuard,
 };
 use crate::api::server::AppState;
@@ -398,7 +399,7 @@ fn open_ctx(
     state: &AppState,
     headers: &HeaderMap,
 ) -> Result<(Arc<EmbeddedDatabase>, ProtocolSessionGuard), ApiError> {
-    let role = extract_caller_role(headers, state)?;
+    let role = Caller::resolve(state, headers, &[], None)?.sql_role();
     let branch = extract_branch_header(headers)?;
     let db = Arc::clone(&state.db);
     let guard = open_protocol_session(&db, role.as_deref(), branch.as_deref(), "pinecone")?;

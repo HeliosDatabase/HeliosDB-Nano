@@ -746,6 +746,13 @@ fn handle_create_materialized_view(
         base_tables.clone(),
         (*schema).clone(),
     );
+    let creator_sp = crate::sql::functions::active_search_path_schemas();
+    if let Ok(encoded) = serde_json::to_string(&creator_sp) {
+        metadata.metadata.insert(
+            crate::storage::MaterializedViewMetadata::CREATOR_SEARCH_PATH_KEY.to_string(),
+            encoded,
+        );
+    }
     {
         let mv_cfg = &storage_arc.config().materialized_views;
         metadata
@@ -1082,6 +1089,7 @@ fn handle_refresh_materialized_view(
 
     // Full materialization path (CONCURRENTLY, manual full refresh, or documented fallback).
     let pre_scan_delta_id = storage_arc.mv_delta_tracker().current_delta_id();
+    let creator_sp = metadata.creator_search_path();
     let tuples = {
         let mut mat_exec = Executor::with_storage(storage_arc);
         let mut run_full = || -> Result<Vec<crate::Tuple>> {
@@ -1092,7 +1100,11 @@ fn handle_refresh_materialized_view(
             }
             Ok(out)
         };
-        match run_full() {
+        let res = match creator_sp.as_deref() {
+            Some(sp) => crate::with_routine_search_path(sp, run_full),
+            None => run_full(),
+        };
+        match res {
             Ok(rows) => rows,
             Err(err) => {
                 let mut failed = metadata;
@@ -1348,29 +1360,289 @@ fn stamp_next_refresh_at(metadata: &mut crate::storage::MaterializedViewMetadata
 ///
 /// Recursively walks the plan tree and collects all table names from Scan nodes.
 fn extract_base_tables(plan: &LogicalPlan) -> Vec<String> {
-    let mut tables = Vec::new();
+    use crate::sql::LogicalExpr;
 
-    match plan {
-        LogicalPlan::Scan { table_name, .. } | LogicalPlan::FilteredScan { table_name, .. } => {
-            tables.push(table_name.clone());
+    fn collect_expr(expr: &LogicalExpr, tables: &mut Vec<String>) {
+        match expr {
+            LogicalExpr::ScalarSubquery { subquery } | LogicalExpr::Exists { subquery, .. } => {
+                collect_plan(subquery, tables);
+            }
+            LogicalExpr::InSubquery { expr, subquery, .. } => {
+                collect_expr(expr, tables);
+                collect_plan(subquery, tables);
+            }
+            LogicalExpr::BinaryExpr { left, right, .. }
+            | LogicalExpr::ArraySubscript {
+                array: left,
+                index: right,
+            } => {
+                collect_expr(left, tables);
+                collect_expr(right, tables);
+            }
+            LogicalExpr::UnaryExpr { expr, .. }
+            | LogicalExpr::Cast { expr, .. }
+            | LogicalExpr::IsNull { expr, .. }
+            | LogicalExpr::InSet { expr, .. } => collect_expr(expr, tables),
+            LogicalExpr::AggregateFunction { args, .. }
+            | LogicalExpr::ScalarFunction { args, .. }
+            | LogicalExpr::Tuple { items: args } => {
+                for arg in args {
+                    collect_expr(arg, tables);
+                }
+            }
+            LogicalExpr::Case {
+                expr,
+                when_then,
+                else_result,
+            } => {
+                if let Some(op) = expr {
+                    collect_expr(op, tables);
+                }
+                for (cond, res) in when_then {
+                    collect_expr(cond, tables);
+                    collect_expr(res, tables);
+                }
+                if let Some(el) = else_result {
+                    collect_expr(el, tables);
+                }
+            }
+            LogicalExpr::Between { expr, low, high, .. } => {
+                collect_expr(expr, tables);
+                collect_expr(low, tables);
+                collect_expr(high, tables);
+            }
+            LogicalExpr::InList { expr, list, .. } => {
+                collect_expr(expr, tables);
+                for item in list {
+                    collect_expr(item, tables);
+                }
+            }
+            LogicalExpr::WindowFunction {
+                args,
+                partition_by,
+                order_by,
+                ..
+            } => {
+                for arg in args.iter().chain(partition_by.iter()) {
+                    collect_expr(arg, tables);
+                }
+                for (expr, _) in order_by {
+                    collect_expr(expr, tables);
+                }
+            }
+            LogicalExpr::Column { .. }
+            | LogicalExpr::Literal(_)
+            | LogicalExpr::DefaultValue
+            | LogicalExpr::Wildcard
+            | LogicalExpr::Parameter { .. }
+            | LogicalExpr::NewRow { .. }
+            | LogicalExpr::OldRow { .. }
+            | LogicalExpr::BoundColumn { .. } => {}
         }
-        LogicalPlan::Filter { input, .. }
-        | LogicalPlan::Project { input, .. }
-        | LogicalPlan::Sort { input, .. }
-        | LogicalPlan::Limit { input, .. }
-        | LogicalPlan::Aggregate { input, .. } => {
-            tables.extend(extract_base_tables(input));
-        }
-        LogicalPlan::Join { left, right, .. }
-        | LogicalPlan::Union { left, right, .. }
-        | LogicalPlan::Intersect { left, right, .. }
-        | LogicalPlan::Except { left, right, .. } => {
-            tables.extend(extract_base_tables(left));
-            tables.extend(extract_base_tables(right));
-        }
-        _ => {}
     }
 
+    fn collect_plan(plan: &LogicalPlan, tables: &mut Vec<String>) {
+        match plan {
+            LogicalPlan::Scan { table_name, .. } => tables.push(table_name.clone()),
+            LogicalPlan::FilteredScan {
+                table_name, predicate, ..
+            } => {
+                tables.push(table_name.clone());
+                if let Some(pred) = predicate {
+                    collect_expr(pred, tables);
+                }
+            }
+            LogicalPlan::Filter { input, predicate } => {
+                collect_plan(input, tables);
+                collect_expr(predicate, tables);
+            }
+            LogicalPlan::Project {
+                input,
+                exprs,
+                distinct_on,
+                ..
+            } => {
+                collect_plan(input, tables);
+                for expr in exprs {
+                    collect_expr(expr, tables);
+                }
+                if let Some(exprs) = distinct_on {
+                    for expr in exprs {
+                        collect_expr(expr, tables);
+                    }
+                }
+            }
+            LogicalPlan::Sort { input, exprs, .. } => {
+                collect_plan(input, tables);
+                for expr in exprs {
+                    collect_expr(expr, tables);
+                }
+            }
+            LogicalPlan::Limit { input, .. }
+            | LogicalPlan::Explain { input, .. }
+            | LogicalPlan::ViewAsOwner { input, .. } => collect_plan(input, tables),
+            LogicalPlan::Aggregate {
+                input,
+                group_by,
+                aggr_exprs,
+                having,
+            } => {
+                collect_plan(input, tables);
+                for expr in group_by.iter().chain(aggr_exprs.iter()).chain(having.iter()) {
+                    collect_expr(expr, tables);
+                }
+            }
+            LogicalPlan::Join { left, right, on, .. } => {
+                collect_plan(left, tables);
+                collect_plan(right, tables);
+                if let Some(expr) = on {
+                    collect_expr(expr, tables);
+                }
+            }
+            LogicalPlan::Union { left, right, .. }
+            | LogicalPlan::Intersect { left, right, .. }
+            | LogicalPlan::Except { left, right, .. } => {
+                collect_plan(left, tables);
+                collect_plan(right, tables);
+            }
+            LogicalPlan::LockRows {
+                input,
+                tables: lock_tables,
+                ..
+            } => {
+                tables.extend(lock_tables.iter().cloned());
+                collect_plan(input, tables);
+            }
+            LogicalPlan::With { ctes, query, .. } => {
+                for (_, cte_plan, _) in ctes {
+                    collect_plan(cte_plan, tables);
+                }
+                collect_plan(query, tables);
+            }
+            LogicalPlan::TableFunction { args, .. } | LogicalPlan::SystemView { args, .. } => {
+                for arg in args {
+                    collect_expr(arg, tables);
+                }
+            }
+            LogicalPlan::CopyFile { table_name, query, .. } => {
+                if let Some(name) = table_name {
+                    tables.push(name.clone());
+                }
+                if let Some(q) = query {
+                    collect_plan(q, tables);
+                }
+            }
+            LogicalPlan::CreateMaterializedView { query, .. } | LogicalPlan::CreateTableAs { query, .. } => {
+                collect_plan(query, tables);
+            }
+            LogicalPlan::InsertSelect { source, .. } => collect_plan(source, tables),
+            LogicalPlan::DropMulti { drops } => {
+                for drop in drops {
+                    collect_plan(drop, tables);
+                }
+            }
+            LogicalPlan::AlterTableMulti { operations } => {
+                for op in operations {
+                    collect_plan(op, tables);
+                }
+            }
+            LogicalPlan::Prepare { statement, .. } => collect_plan(statement, tables),
+            LogicalPlan::CreateTrigger {
+                when_condition, body, ..
+            } => {
+                if let Some(cond) = when_condition {
+                    collect_expr(cond, tables);
+                }
+                for stmt in body {
+                    collect_plan(stmt, tables);
+                }
+            }
+            LogicalPlan::Insert { .. }
+            | LogicalPlan::CreateTable { .. }
+            | LogicalPlan::DropTable { .. }
+            | LogicalPlan::Truncate { .. }
+            | LogicalPlan::Update { .. }
+            | LogicalPlan::Delete { .. }
+            | LogicalPlan::CreateIndex { .. }
+            | LogicalPlan::CreateSequence { .. }
+            | LogicalPlan::AlterSequence(_)
+            | LogicalPlan::DropSequence { .. }
+            | LogicalPlan::CreateEnumType { .. }
+            | LogicalPlan::DropEnumType { .. }
+            | LogicalPlan::PgUtilityDdl(_)
+            | LogicalPlan::CreateSchema { .. }
+            | LogicalPlan::DropSchema { .. }
+            | LogicalPlan::CreateExtension { .. }
+            | LogicalPlan::CreateDatabase { .. }
+            | LogicalPlan::DropDatabase { .. }
+            | LogicalPlan::DropExtension { .. }
+            | LogicalPlan::AlterColumnStorage { .. }
+            | LogicalPlan::AlterTableAddColumn { .. }
+            | LogicalPlan::AlterTableDropColumn { .. }
+            | LogicalPlan::AlterTableRenameColumn { .. }
+            | LogicalPlan::AlterTableAlterColumnNullability { .. }
+            | LogicalPlan::AlterTableRename { .. }
+            | LogicalPlan::AlterTableSetSchema { .. }
+            | LogicalPlan::AlterTableAddForeignKey { .. }
+            | LogicalPlan::AlterTableAlterConstraintEnforcement { .. }
+            | LogicalPlan::AlterTableDropConstraint { .. }
+            | LogicalPlan::CreateBranch { .. }
+            | LogicalPlan::DropBranch { .. }
+            | LogicalPlan::AlterBranch { .. }
+            | LogicalPlan::ResetBranch { .. }
+            | LogicalPlan::MergeBranch { .. }
+            | LogicalPlan::UseBranch { .. }
+            | LogicalPlan::ShowBranches
+            | LogicalPlan::RefreshMaterializedView { .. }
+            | LogicalPlan::DropMaterializedView { .. }
+            | LogicalPlan::AlterMaterializedView { .. }
+            | LogicalPlan::CreateView { .. }
+            | LogicalPlan::DropView { .. }
+            | LogicalPlan::DropTrigger { .. }
+            | LogicalPlan::StartTransaction
+            | LogicalPlan::Commit
+            | LogicalPlan::Rollback
+            | LogicalPlan::Savepoint { .. }
+            | LogicalPlan::ReleaseSavepoint { .. }
+            | LogicalPlan::RollbackToSavepoint { .. }
+            | LogicalPlan::Execute { .. }
+            | LogicalPlan::Deallocate { .. }
+            | LogicalPlan::SetConstraints { .. }
+            | LogicalPlan::CreateFunction { .. }
+            | LogicalPlan::CreateProcedure { .. }
+            | LogicalPlan::DropFunction { .. }
+            | LogicalPlan::DropProcedure { .. }
+            | LogicalPlan::Call { .. }
+            | LogicalPlan::DualScan
+            | LogicalPlan::Noop
+            | LogicalPlan::DropRole { .. }
+            | LogicalPlan::CreateRole { .. }
+            | LogicalPlan::AlterRole { .. }
+            | LogicalPlan::GrantPrivileges { .. }
+            | LogicalPlan::RevokePrivileges { .. }
+            | LogicalPlan::DropIndex { .. }
+            | LogicalPlan::AlterTableAddUnique { .. }
+            | LogicalPlan::AlterTableAddPrimaryKey { .. }
+            | LogicalPlan::AlterTableAddCheck { .. }
+            | LogicalPlan::DropTableCascade { .. }
+            | LogicalPlan::Notification(_)
+            | LogicalPlan::RowSecurity(_)
+            | LogicalPlan::AlterTableAlterColumn { .. }
+            | LogicalPlan::AccessControl(_)
+            | LogicalPlan::MergeInto { .. }
+            | LogicalPlan::Do { .. }
+            | LogicalPlan::TruncateTables { .. } => {}
+            #[cfg(feature = "ha-tier1")]
+            LogicalPlan::Switchover { .. }
+            | LogicalPlan::SwitchoverCheck { .. }
+            | LogicalPlan::ClusterStatus
+            | LogicalPlan::SetNodeAlias { .. }
+            | LogicalPlan::ShowTopology => {}
+        }
+    }
+
+    let mut tables = Vec::new();
+    collect_plan(plan, &mut tables);
     tables.sort();
     tables.dedup();
     tables
@@ -1532,17 +1804,27 @@ fn handle_create_view(
     // non-`public` `search_path`) derives the correct result columns — the same
     // schema the body will later bind to at read time.
     let catalog = storage.catalog();
-    let planner = crate::sql::Planner::with_catalog(&catalog).with_current_schema(creator_schema.clone());
+    let mut creator_search_path = crate::sql::functions::active_search_path_schemas();
+    if let Some(ref cs) = creator_schema {
+        let low = cs.to_ascii_lowercase();
+        if !creator_search_path.iter().any(|s| s == &low) {
+            creator_search_path.insert(0, low);
+        }
+    }
+    let planner = crate::sql::Planner::with_catalog(&catalog)
+        .with_current_schema(creator_schema.clone())
+        .with_search_path(creator_search_path.clone());
     // Privileges: the body is planned for its columns, not run. Who may read
     // through the view is decided each time it is read.
     let plan = planner.statement_to_plan_unchecked(stmt)?;
     let schema = (*plan.schema()).clone();
 
-    // Create view metadata, capturing the creator's schema so the body binds at
-    // CREATE (not per-reader).
+    // Create view metadata, capturing the creator's schema and full ordered
+    // search_path so the body binds at CREATE (not per-reader).
     let metadata = crate::storage::ViewMetadata::new(name.to_string(), query_sql.to_string(), schema)
         .with_or_replace(or_replace)
-        .with_creator_schema(creator_schema);
+        .with_creator_schema(creator_schema)
+        .with_creator_search_path(creator_search_path);
 
     // Store the view
     let stored_at = metadata.created_at;

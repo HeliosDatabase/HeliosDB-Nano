@@ -20,7 +20,9 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use tracing::{debug, info, warn};
 
+use crate::api::caller::Caller;
 use crate::api::change_notifier::{SubscriberEvent, WsSubscriberGuard};
+use crate::api::models::ApiError;
 use crate::api::server::AppState;
 use crate::privileges::gate::{Gate, RequiredColumns};
 use crate::sql::Evaluator;
@@ -35,35 +37,15 @@ pub async fn ws_upgrade(
     State(state): State<AppState>,
     headers: HeaderMap,
     Query(params): Query<HashMap<String, String>>,
-) -> impl IntoResponse {
-    let role = resolve_ws_subscriber_role(&headers, &params, &state);
-    ws.write_buffer_size(4 * 1024)
+) -> Result<impl IntoResponse, ApiError> {
+    // A browser cannot set headers on an upgrade: the token travels in the URL.
+    let key: Vec<String> = params.get("apikey").cloned().into_iter().collect();
+    let caller = Caller::resolve(&state, &headers, &key, params.get("token").map(String::as_str))?;
+    let role = caller.sql_role();
+    Ok(ws
+        .write_buffer_size(4 * 1024)
         .max_write_buffer_size(16 * 1024)
-        .on_upgrade(move |socket| handle_ws(socket, state, role))
-}
-
-fn resolve_ws_subscriber_role(
-    headers: &HeaderMap,
-    params: &HashMap<String, String>,
-    state: &AppState,
-) -> Option<String> {
-    if let Some(account) = crate::privileges::request::account() {
-        if !account.is_empty() {
-            return Some(account.to_string());
-        }
-    }
-    let bearer = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")))
-        .map(ToString::to_string)
-        .or_else(|| params.get("apikey").or_else(|| params.get("token")).cloned());
-    if let (Some(tok), Some(bridge)) = (bearer, &state.auth_bridge) {
-        if let Ok(Some(role)) = bridge.decode_role_claim(&tok) {
-            return Some(role);
-        }
-    }
-    None
+        .on_upgrade(move |socket| handle_ws(socket, state, role)))
 }
 
 /// Evaluate whether `subscriber_role` may observe `ev` under catalog `SELECT`

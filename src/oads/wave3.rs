@@ -8,8 +8,8 @@ use serde::{Deserialize, Serialize};
 
 use super::core::error::OadsError;
 use super::util::{
-    cosine_similarity, current_scn, current_unix_secs, is_read_only_sql, is_safe_ident, json_rows_from_tuples,
-    kv_delete, kv_get_json, kv_load_prefix_json, kv_put_json, oci_digest, query_on_branch,
+    cosine_similarity, current_scn, current_unix_secs, ensure_sql_no_private_tables, is_read_only_sql, is_safe_ident,
+    json_rows_from_tuples, kv_delete, kv_get_json, kv_load_prefix_json, kv_put_json, oci_digest, query_on_branch,
 };
 use crate::storage::{BranchOptions, StorageEngine};
 use crate::EmbeddedDatabase;
@@ -431,6 +431,7 @@ impl CausalTraceStore {
         }
         let scn = current_scn(db);
         let row_count = if is_read_only_sql(&req.sql) {
+            ensure_sql_no_private_tables(db, &req.branch, &req.sql, true)?;
             let (_, rows) = query_on_branch(db, &req.branch, &req.sql, true)
                 .map_err(|e| OadsError::CausalTraceError(e.to_string()))?;
             rows.len() as u64
@@ -528,6 +529,7 @@ impl CausalTraceStore {
 
     pub fn replay(&self, db: &EmbeddedDatabase, trace_id: &str) -> Result<serde_json::Value, OadsError> {
         let rec = self.get(trace_id)?;
+        ensure_sql_no_private_tables(db, &rec.branch, &rec.sql, true)?;
         let (_, rows) = query_on_branch(db, &rec.branch, &rec.sql, true)
             .map_err(|e| OadsError::CausalTraceError(format!("replay failed: {e}")))?;
         let observed_rows = rows.len() as u64;
@@ -564,6 +566,7 @@ pub fn evaluate_budget(db: &EmbeddedDatabase, req: &BudgetEvaluateRequest) -> Re
     let estimated = if let Some(est) = req.estimated_rows {
         est
     } else if let Some(ref sql) = req.sql {
+        ensure_sql_no_private_tables(db, &req.branch, sql, true)?;
         let (_, rows) =
             query_on_branch(db, &req.branch, sql, true).map_err(|e| OadsError::InvalidSyntax(e.to_string()))?;
         rows.len() as u64
@@ -823,10 +826,11 @@ impl MeshSyncStore {
         peer_id: &str,
         key_id: &str,
     ) -> Result<serde_json::Value, OadsError> {
-        let patches = db
+        let mut patches = db
             .storage
             .generate_branch_patch(source_branch, target_branch, None)
             .map_err(|e| OadsError::MeshSyncError(format!("generate_branch_patch failed: {e}")))?;
+        patches.retain(|e| !crate::api::internal_tables::is_hidden_table(&e.table));
         let payload = serde_json::to_vec(&patches)
             .map_err(|e| OadsError::MeshSyncError(format!("serialize branch patch: {e}")))?;
         let digest = oci_digest(&payload);
@@ -938,6 +942,8 @@ impl ShadowCutStore {
             .get(cut_id)
             .map(|r| r.value().clone())
             .ok_or_else(|| OadsError::ShadowCutMismatch(format!("shadow cut '{cut_id}' not found")))?;
+        ensure_sql_no_private_tables(db, &rec.primary_branch, sql, true)?;
+        ensure_sql_no_private_tables(db, &rec.shadow_branch, sql, true)?;
         let (p_cols, p_rows) = query_on_branch(db, &rec.primary_branch, sql, true)
             .map_err(|e| OadsError::ShadowCutMismatch(format!("primary failed: {e}")))?;
         let (s_cols, s_rows) = query_on_branch(db, &rec.shadow_branch, sql, true)
