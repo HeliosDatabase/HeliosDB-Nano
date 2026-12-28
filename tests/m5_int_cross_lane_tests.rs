@@ -6,18 +6,19 @@
 )]
 
 //! Cross-lane integration tests for M5-INT (Phase 3 Lanes 1–5 integration):
-//! 1. RowFormatV2 (L1) x N-W03 Tenant CDC + N-L06 Live Migration + N-W06 GIN/ZoneMap + write_fast_row_change (L5).
-//! 2. PG wire streaming COPY FROM STDIN (L1 stor-10) x Active N-W03 Tenant CDC (L5 needs_sst_commit_materialization).
-//! 3. open_with_mode combining L1 MemoryBudget + RowFormatV2 + L5 DirectRedoLgwr crash recovery + F1-T1-04 + F1-T1-06 + F4-T2-01.
+//! 1. `RowFormatV2` (L1) x N-W03 Tenant CDC + N-L06 Live Migration + N-W06 GIN/ZoneMap + `write_fast_row_change` (L5).
+//! 2. PG wire streaming COPY FROM STDIN (L1 stor-10) x Active N-W03 Tenant CDC (L5 `needs_sst_commit_materialization`).
+//! 3. `open_with_mode` combining L1 `MemoryBudget` + `RowFormatV2` + L5 `DirectRedoLgwr` crash recovery + F1-T1-04 + F1-T1-06 + F4-T2-01.
 
 use heliosdb_nano::protocol::postgres::server::{PgServer, PgServerConfig};
 use heliosdb_nano::storage::predicate_pushdown::{AnalyzedPredicate, PredicateOp};
 use heliosdb_nano::storage::row_format_v2::ROW_FORMAT_V2_MAGIC;
 use heliosdb_nano::storage::ArtIndexManager;
-use heliosdb_nano::tenant::{CdcRetentionPolicy, ChangeType, IsolationMode, MigrationState, TenantContext};
-use heliosdb_nano::{Config, EmbeddedDatabase, Tuple, Value};
+use heliosdb_nano::tenant::{CdcRetentionPolicy, ChangeType, IsolationMode, MigrationState, TenantContext, TenantId};
+use heliosdb_nano::{Config, EmbeddedDatabase, Schema, Tuple, Value};
 use std::fmt::Write as _;
 use std::net::SocketAddr;
+use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -201,6 +202,156 @@ impl RawPg {
     }
 }
 
+fn assert_table_has_v2_magic(db: &EmbeddedDatabase, prefix: &[u8], msg: &str) {
+    let mut found_v2_magic = false;
+    for item in db
+        .storage
+        .db()
+        .iterator(rocksdb::IteratorMode::From(prefix, rocksdb::Direction::Forward))
+    {
+        let (k, v) = item.unwrap();
+        if !k.starts_with(prefix) {
+            break;
+        }
+        if v.starts_with(&ROW_FORMAT_V2_MAGIC) {
+            found_v2_magic = true;
+            break;
+        }
+    }
+    assert!(found_v2_magic, "{msg}");
+}
+
+fn verify_fast_dml_and_tcdc_v2(db: &EmbeddedDatabase, src_id: TenantId, schema: &Schema) {
+    let row_1_id = db
+        .storage
+        .art_indexes()
+        .pk_index_lookup("alpha.docs", &ArtIndexManager::encode_key(&[Value::Int4(1)]))
+        .expect("row 1 pk must exist in ART");
+    let row_1_old = db
+        .storage
+        .get_row_by_pk_with_schema("alpha.docs", &Value::Int4(1), schema)
+        .unwrap()
+        .expect("row 1 must exist");
+    let row_1_new = Tuple::new(vec![
+        Value::Int4(1),
+        Value::String("{\"role\":\"admin\",\"fast\":true}".to_string()),
+        Value::Int4(150),
+    ]);
+    db.storage
+        .update_tuple_fast("alpha.docs", row_1_id, row_1_new, &row_1_old, schema)
+        .unwrap();
+
+    let row_2_id = db
+        .storage
+        .art_indexes()
+        .pk_index_lookup("alpha.docs", &ArtIndexManager::encode_key(&[Value::Int4(2)]))
+        .expect("row 2 pk must exist in ART");
+    let row_2_old = db
+        .storage
+        .get_row_by_pk_with_schema("alpha.docs", &Value::Int4(2), schema)
+        .unwrap()
+        .expect("row 2 must exist");
+    db.storage
+        .delete_tuple_fast("alpha.docs", row_2_id, &row_2_old, schema)
+        .unwrap();
+
+    let log = db
+        .tenant_manager
+        .get_cdc_log(src_id)
+        .expect("tenant CDC log must be populated");
+    let inserts_count = log
+        .changes
+        .iter()
+        .filter(|e| e.table_name == "alpha.docs" && e.change_type == ChangeType::Insert)
+        .count();
+    let updates: Vec<_> = log
+        .changes
+        .iter()
+        .filter(|e| e.table_name == "alpha.docs" && e.change_type == ChangeType::Update)
+        .collect();
+    let deletes: Vec<_> = log
+        .changes
+        .iter()
+        .filter(|e| e.table_name == "alpha.docs" && e.change_type == ChangeType::Delete)
+        .collect();
+    assert_eq!(inserts_count, 3, "3 V2 inserts must produce 3 CDC insert events: {log:?}");
+    assert_eq!(updates.len(), 2, "SQL + fast V2 updates must produce 2 CDC update events");
+    assert_eq!(deletes.len(), 2, "SQL + fast V2 deletes must produce 2 CDC delete events");
+    assert!(
+        updates.iter().all(|e| e.new_values.is_some()),
+        "V2 update CDC events must decode post_tuple via decode_row_auto"
+    );
+    assert!(
+        deletes.iter().all(|e| e.new_values.is_none() && e.old_values.is_some()),
+        "V2 delete CDC events (including write_fast_row_change delete) must emit post_tuple = None"
+    );
+}
+
+fn verify_gin_zonemap_and_live_migration(
+    db: &EmbeddedDatabase,
+    src_id: TenantId,
+    tgt_id: TenantId,
+    schema: &Schema,
+) {
+    let hits_before = db.storage.gin_indexes().lookup_hits();
+    let gin_rows = db
+        .query(
+            "SELECT id, score FROM alpha.docs WHERE meta @> '{\"role\":\"admin\"}' ORDER BY id",
+            &[],
+        )
+        .unwrap();
+    assert_eq!(gin_rows.len(), 1);
+    assert_eq!(as_i64(&gin_rows[0].values[0]), 1);
+    assert_eq!(as_i64(&gin_rows[0].values[1]), 150);
+    assert!(
+        db.storage.gin_indexes().lookup_hits() > hits_before,
+        "GIN lookup must remain active after RowFormatV2 + fast DML"
+    );
+
+    db.storage.build_zone_maps_for_table("alpha.docs", 10).unwrap();
+    let tuples = db.storage.scan_table_with_schema("alpha.docs", schema).unwrap();
+    let zm_pred = AnalyzedPredicate {
+        column_name: "score".to_string(),
+        column_index: 2,
+        op: PredicateOp::Gt,
+        value: Value::Int4(120),
+        value2: None,
+        value_list: Vec::new(),
+        selectivity: 0.5,
+        can_use_bloom: false,
+        can_use_zone_map: true,
+    };
+    let pruned = db
+        .storage
+        .predicate_pushdown()
+        .scan_with_pushdown("alpha.docs", tuples, &[zm_pred], schema, None);
+    assert_eq!(pruned.len(), 1);
+    assert_eq!(as_i64(&pruned[0].values[0]), 1);
+
+    db.tenant_manager.clear_current_context();
+    db.tenant_manager
+        .start_migration(src_id, tgt_id)
+        .expect("N-L06 live migration on RowFormatV2 table must succeed");
+    let status = db
+        .tenant_manager
+        .get_migration_status(src_id, tgt_id)
+        .expect("migration status recorded");
+    assert_eq!(status.migration_state, MigrationState::Completed);
+    assert!(status.source_checksum.is_some());
+    assert_eq!(status.source_checksum, status.target_checksum);
+    assert!(db
+        .tenant_manager
+        .verify_migration_consistency(src_id, tgt_id)
+        .unwrap());
+
+    let migrated = db
+        .query("SELECT id, score FROM beta.docs ORDER BY id", &[])
+        .unwrap();
+    assert_eq!(migrated.len(), 1);
+    assert_eq!(as_i64(&migrated[0].values[0]), 1);
+    assert_eq!(as_i64(&migrated[0].values[1]), 150);
+}
+
 #[test]
 fn cross_lane_row_format_v2_tcdc_live_migration_gin_fast_dml() {
     let dir = TempDir::new().unwrap();
@@ -230,7 +381,6 @@ fn cross_lane_row_format_v2_tcdc_live_migration_gin_fast_dml() {
     db.execute("CREATE INDEX idx_alpha_docs_meta_gin ON alpha.docs USING gin (meta)")
         .unwrap();
 
-    // SQL INSERT / UPDATE / DELETE exercising RowFormatV2 + stage_txn_tcdc_events + apply_txn_commit_filter_updates.
     db.execute(
         "INSERT INTO alpha.docs VALUES \
          (1, '{\"role\":\"admin\",\"tier\":1}', 100), \
@@ -242,152 +392,14 @@ fn cross_lane_row_format_v2_tcdc_live_migration_gin_fast_dml() {
         .unwrap();
     db.execute("DELETE FROM alpha.docs WHERE id = 3").unwrap();
 
-    // Verify RowFormatV2 magic is actually written on disk for alpha.docs.
-    let mut found_v2_magic = false;
-    for item in db.storage.db().iterator(rocksdb::IteratorMode::From(
+    assert_table_has_v2_magic(
+        &db,
         b"data:alpha.docs:",
-        rocksdb::Direction::Forward,
-    )) {
-        let (k, v) = item.unwrap();
-        if !k.starts_with(b"data:alpha.docs:") {
-            break;
-        }
-        if v.starts_with(&ROW_FORMAT_V2_MAGIC) {
-            found_v2_magic = true;
-            break;
-        }
-    }
-    assert!(
-        found_v2_magic,
-        "alpha.docs rows must be encoded with ROW_FORMAT_V2_MAGIC"
+        "alpha.docs rows must be encoded with ROW_FORMAT_V2_MAGIC",
     );
-
-    // Exercise write_fast_row_change (both update_tuple_fast with V2 post_tuple decode AND delete_tuple_fast with post_tuple = None).
     let schema = db.storage.catalog().get_table_schema("alpha.docs").unwrap();
-    let row_1_id = db
-        .storage
-        .art_indexes()
-        .pk_index_lookup("alpha.docs", &ArtIndexManager::encode_key(&[Value::Int4(1)]))
-        .expect("row 1 pk must exist in ART");
-    let row_1_old = db
-        .storage
-        .get_row_by_pk_with_schema("alpha.docs", &Value::Int4(1), &schema)
-        .unwrap()
-        .expect("row 1 must exist");
-    let row_1_new = Tuple::new(vec![
-        Value::Int4(1),
-        Value::String("{\"role\":\"admin\",\"fast\":true}".to_string()),
-        Value::Int4(150),
-    ]);
-    db.storage
-        .update_tuple_fast("alpha.docs", row_1_id, row_1_new, &row_1_old, &schema)
-        .unwrap();
-
-    let row_2_id = db
-        .storage
-        .art_indexes()
-        .pk_index_lookup("alpha.docs", &ArtIndexManager::encode_key(&[Value::Int4(2)]))
-        .expect("row 2 pk must exist in ART");
-    let row_2_old = db
-        .storage
-        .get_row_by_pk_with_schema("alpha.docs", &Value::Int4(2), &schema)
-        .unwrap()
-        .expect("row 2 must exist");
-    db.storage
-        .delete_tuple_fast("alpha.docs", row_2_id, &row_2_old, &schema)
-        .unwrap();
-
-    // Verify N-W03 CDC log decoded RowFormatV2 payloads cleanly (no dropped events, and Delete has new_value == None).
-    let log = db
-        .tenant_manager
-        .get_cdc_log(src.id)
-        .expect("tenant CDC log must be populated");
-    let inserts: Vec<_> = log
-        .changes
-        .iter()
-        .filter(|e| e.table_name == "alpha.docs" && e.change_type == ChangeType::Insert)
-        .collect();
-    let updates: Vec<_> = log
-        .changes
-        .iter()
-        .filter(|e| e.table_name == "alpha.docs" && e.change_type == ChangeType::Update)
-        .collect();
-    let deletes: Vec<_> = log
-        .changes
-        .iter()
-        .filter(|e| e.table_name == "alpha.docs" && e.change_type == ChangeType::Delete)
-        .collect();
-    assert_eq!(inserts.len(), 3, "3 V2 inserts must produce 3 CDC insert events: {log:?}");
-    assert_eq!(updates.len(), 2, "SQL + fast V2 updates must produce 2 CDC update events");
-    assert_eq!(deletes.len(), 2, "SQL + fast V2 deletes must produce 2 CDC delete events");
-    assert!(
-        updates.iter().all(|e| e.new_values.is_some()),
-        "V2 update CDC events must decode post_tuple via decode_row_auto"
-    );
-    assert!(
-        deletes.iter().all(|e| e.new_values.is_none() && e.old_values.is_some()),
-        "V2 delete CDC events (including write_fast_row_change delete) must emit post_tuple = None"
-    );
-
-    // Verify N-W06 GIN + zone-map pruning stay consistent with RowFormatV2 + fast DML.
-    let hits_before = db.storage.gin_indexes().lookup_hits();
-    let gin_rows = db
-        .query(
-            "SELECT id, score FROM alpha.docs WHERE meta @> '{\"role\":\"admin\"}' ORDER BY id",
-            &[],
-        )
-        .unwrap();
-    assert_eq!(gin_rows.len(), 1);
-    assert_eq!(as_i64(&gin_rows[0].values[0]), 1);
-    assert_eq!(as_i64(&gin_rows[0].values[1]), 150);
-    assert!(
-        db.storage.gin_indexes().lookup_hits() > hits_before,
-        "GIN lookup must remain active after RowFormatV2 + fast DML"
-    );
-
-    db.storage.build_zone_maps_for_table("alpha.docs", 10).unwrap();
-    let tuples = db.storage.scan_table_with_schema("alpha.docs", &schema).unwrap();
-    let zm_pred = AnalyzedPredicate {
-        column_name: "score".to_string(),
-        column_index: 2,
-        op: PredicateOp::Gt,
-        value: Value::Int4(120),
-        value2: None,
-        value_list: Vec::new(),
-        selectivity: 0.5,
-        can_use_bloom: false,
-        can_use_zone_map: true,
-    };
-    let pruned = db
-        .storage
-        .predicate_pushdown()
-        .scan_with_pushdown("alpha.docs", tuples, &[zm_pred], &schema, None);
-    assert_eq!(pruned.len(), 1);
-    assert_eq!(as_i64(&pruned[0].values[0]), 1);
-
-    // Verify N-L06 live migration + checksum parity on RowFormatV2 table.
-    db.tenant_manager.clear_current_context();
-    db.tenant_manager
-        .start_migration(src.id, tgt.id)
-        .expect("N-L06 live migration on RowFormatV2 table must succeed");
-    let status = db
-        .tenant_manager
-        .get_migration_status(src.id, tgt.id)
-        .expect("migration status recorded");
-    assert_eq!(status.migration_state, MigrationState::Completed);
-    assert!(status.source_checksum.is_some());
-    assert_eq!(status.source_checksum, status.target_checksum);
-    assert!(db
-        .tenant_manager
-        .verify_migration_consistency(src.id, tgt.id)
-        .unwrap());
-
-    let migrated = db
-        .query("SELECT id, score FROM beta.docs ORDER BY id", &[])
-        .unwrap();
-    assert_eq!(migrated.len(), 1);
-    assert_eq!(as_i64(&migrated[0].values[0]), 1);
-    assert_eq!(as_i64(&migrated[0].values[1]), 150);
+    verify_fast_dml_and_tcdc_v2(&db, src.id, &schema);
+    verify_gin_zonemap_and_live_migration(&db, src.id, tgt.id, &schema);
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -489,14 +501,9 @@ async fn cross_lane_pgwire_streaming_copy_with_active_tenant_cdc() {
     );
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn cross_lane_open_with_mode_memory_budget_v2_direct_redo_and_e2e2() {
-    let bin = env!("CARGO_BIN_EXE_heliosdb-nano");
-    let dir = TempDir::new().unwrap();
-    let srv_dir = dir.path().join("unified_srv");
-    let ready_file = dir.path().join("srv.ready");
-    let cfg_path = dir.path().join("unified.toml");
-
+async fn seed_durable_server_v2_and_sigkill(bin: &str, srv_dir: &Path, dir: &Path) {
+    let ready_file = dir.join("srv.ready");
+    let cfg_path = dir.join("unified.toml");
     // Combine L1 (cache_size = 16 MiB MemoryBudget, row_format_v2 = true)
     // with L5 (durable_commit = true, wal_enabled = true -> DirectRedoLgwr).
     std::fs::write(
@@ -525,7 +532,7 @@ async fn cross_lane_open_with_mode_memory_budget_v2_direct_redo_and_e2e2() {
         .unwrap();
     let mut guard = ChildGuard(Some(child));
 
-    let sock = heliosdb_nano::admin::socket::default_socket_path(&srv_dir);
+    let sock = heliosdb_nano::admin::socket::default_socket_path(srv_dir);
     let deadline = Instant::now() + Duration::from_secs(15);
     while (!ready_file.exists() || !heliosdb_nano::admin::client::is_listening(&sock)) && Instant::now() < deadline {
         tokio::time::sleep(Duration::from_millis(25)).await;
@@ -562,55 +569,10 @@ async fn cross_lane_open_with_mode_memory_budget_v2_direct_redo_and_e2e2() {
     let _ = child.kill();
     let _ = child.wait();
     assert!(srv_dir.join("redo").is_dir(), "durable server must create redo directory");
+}
 
-    // Reopen via EmbeddedDatabase::with_config exercising open_with_mode reconciliation
-    // (MemoryBudget + is_existing_store + preflight_existing_store(..., direct_redo_active) + DirectRedoLgwr tail).
-    let mut reopen_cfg = Config::default();
-    reopen_cfg.storage.path = Some(srv_dir.clone());
-    reopen_cfg.storage.memory_only = false;
-    reopen_cfg.storage.cache_size = 16 * 1024 * 1024;
-    reopen_cfg.storage.row_format_v2 = true;
-    reopen_cfg.storage.durable_commit = true;
-    reopen_cfg.storage.wal_enabled = true;
-    reopen_cfg.storage.direct_redo_lgwr = Some(true);
-    reopen_cfg.storage.version_gc_interval_secs = Some(0);
-    let db = Arc::new(EmbeddedDatabase::with_config(reopen_cfg).unwrap());
-
-    let budget = db.storage.memory_budget_snapshot();
-    assert_eq!(
-        budget.total_budget_bytes,
-        16 * 1024 * 1024,
-        "L1 MemoryBudget must remain wired in open_with_mode alongside DirectRedoLgwr"
-    );
-
-    let recovered = db
-        .query("SELECT id, note FROM crash_v2 ORDER BY id", &[])
-        .unwrap();
-    assert_eq!(recovered.len(), 2);
-    assert_eq!(recovered[0].values[1], Value::String("before_sigkill_v2".to_string()));
-    assert_eq!(recovered[1].values[1], Value::String("second_v2".to_string()));
-
-    let mut found_v2_magic = false;
-    for item in db.storage.db().iterator(rocksdb::IteratorMode::From(
-        b"data:crash_v2:",
-        rocksdb::Direction::Forward,
-    )) {
-        let (k, v) = item.unwrap();
-        if !k.starts_with(b"data:crash_v2:") {
-            break;
-        }
-        if v.starts_with(&ROW_FORMAT_V2_MAGIC) {
-            found_v2_magic = true;
-            break;
-        }
-    }
-    assert!(
-        found_v2_magic,
-        "SIGKILL-recovered V2 rows must carry ROW_FORMAT_V2_MAGIC"
-    );
-
-    // Serve PG wire on the recovered unified engine and verify F1-T1-04 + F4-T2-01.
-    let addr = serve_pg(Arc::clone(&db)).await;
+async fn verify_pg_explain_and_join_on_exists(db: Arc<EmbeddedDatabase>) {
+    let addr = serve_pg(db).await;
     let conn = format!("host=127.0.0.1 port={} user=postgres dbname=postgres", addr.port());
     let (client, connection) = timeout(TIMEOUT, tokio_postgres::connect(&conn, NoTls))
         .await
@@ -659,4 +621,46 @@ async fn cross_lane_open_with_mode_memory_budget_v2_direct_redo_and_e2e2() {
             db_err.message()
         );
     }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn cross_lane_open_with_mode_memory_budget_v2_direct_redo_and_e2e2() {
+    let bin = env!("CARGO_BIN_EXE_heliosdb-nano");
+    let dir = TempDir::new().unwrap();
+    let srv_dir = dir.path().join("unified_srv");
+    seed_durable_server_v2_and_sigkill(bin, &srv_dir, dir.path()).await;
+
+    // Reopen via EmbeddedDatabase::with_config exercising open_with_mode reconciliation
+    // (MemoryBudget + is_existing_store + preflight_existing_store(..., direct_redo_active) + DirectRedoLgwr tail).
+    let mut reopen_cfg = Config::default();
+    reopen_cfg.storage.path = Some(srv_dir);
+    reopen_cfg.storage.memory_only = false;
+    reopen_cfg.storage.cache_size = 16 * 1024 * 1024;
+    reopen_cfg.storage.row_format_v2 = true;
+    reopen_cfg.storage.durable_commit = true;
+    reopen_cfg.storage.wal_enabled = true;
+    reopen_cfg.storage.direct_redo_lgwr = Some(true);
+    reopen_cfg.storage.version_gc_interval_secs = Some(0);
+    let db = Arc::new(EmbeddedDatabase::with_config(reopen_cfg).unwrap());
+
+    let budget = db.storage.memory_budget_snapshot();
+    assert_eq!(
+        budget.total_budget_bytes,
+        16 * 1024 * 1024,
+        "L1 MemoryBudget must remain wired in open_with_mode alongside DirectRedoLgwr"
+    );
+
+    let recovered = db
+        .query("SELECT id, note FROM crash_v2 ORDER BY id", &[])
+        .unwrap();
+    assert_eq!(recovered.len(), 2);
+    assert_eq!(recovered[0].values[1], Value::String("before_sigkill_v2".to_string()));
+    assert_eq!(recovered[1].values[1], Value::String("second_v2".to_string()));
+
+    assert_table_has_v2_magic(
+        &db,
+        b"data:crash_v2:",
+        "SIGKILL-recovered V2 rows must carry ROW_FORMAT_V2_MAGIC",
+    );
+    verify_pg_explain_and_join_on_exists(db).await;
 }
