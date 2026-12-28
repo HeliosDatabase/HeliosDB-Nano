@@ -157,7 +157,7 @@ impl Raw {
         let mut parse = BytesMut::new();
         cstr(&mut parse, "");
         cstr(&mut parse, sql);
-        parse.put_i16(param_oids.len() as i16);
+        parse.put_i16(i16::try_from(param_oids.len()).expect("param_oids count fits in i16"));
         for &oid in param_oids {
             parse.put_i32(oid);
         }
@@ -166,9 +166,9 @@ impl Raw {
         cstr(&mut bind, "");
         cstr(&mut bind, "");
         bind.put_i16(0);
-        bind.put_i16(params.len() as i16);
+        bind.put_i16(i16::try_from(params.len()).expect("params count fits in i16"));
         for p in params {
-            bind.put_i32(p.len() as i32);
+            bind.put_i32(i32::try_from(p.len()).expect("param len fits in i32"));
             bind.extend_from_slice(p.as_bytes());
         }
         bind.put_i16(0);
