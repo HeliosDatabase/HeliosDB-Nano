@@ -1034,7 +1034,7 @@ async fn mysql_com_query_and_prepared_explain_return_query_plan_result_sets() {
     assert_eq!(cols, vec!["QUERY PLAN"]);
     assert_ne!(rows.len(), 0);
     // Ensure EXPLAIN INSERT did not mutate exp_t
-    assert_eq!(db.query("SELECT id FROM exp_t", &[]).map(|r| r.len()), Ok(2));
+    assert!(matches!(db.query("SELECT id FROM exp_t", &[]), Ok(r) if r.len() == 2));
 
     // 4. Prepared EXPLAIN over 3000-way EXCEPT (parameterless & parameterized).
     let (stmt_deep0, nd0) = client.prepare(&format!("EXPLAIN {sql_3000_except}")).await;
