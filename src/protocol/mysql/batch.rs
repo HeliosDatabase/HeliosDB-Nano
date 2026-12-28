@@ -17,6 +17,10 @@ pub fn split_statements(sql: &str) -> Vec<&str> {
     let mut start = 0usize;
     let mut i = 0usize;
     while let Some(&b) = bytes.get(i) {
+        if let Some(clen) = super::translator::comment_byte_len(bytes, i) {
+            i += clen;
+            continue;
+        }
         match b {
             b'\'' | b'"' | b'`' => {
                 i += 1;
@@ -35,28 +39,6 @@ pub fn split_statements(sql: &str) -> Vec<&str> {
                     i += 1;
                 }
                 i += 1;
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i += 2;
-                while i < bytes.len() && !(bytes.get(i) == Some(&b'*') && bytes.get(i + 1) == Some(&b'/')) {
-                    i += 1;
-                }
-                i += 2;
-            }
-            b'-' if bytes.get(i + 1) == Some(&b'-')
-                && bytes
-                    .get(i + 2)
-                    .is_none_or(|c| c.is_ascii_whitespace() || c.is_ascii_control()) =>
-            {
-                while bytes.get(i).is_some_and(|c| *c != b'\n') {
-                    i += 1;
-                }
-            }
-            // `#` opens a comment, except in the operators `#>`, `#>>`, `#-`, `<#>`.
-            b'#' if !matches!(bytes.get(i + 1), Some(b'>' | b'-')) && (i == 0 || bytes.get(i - 1) != Some(&b'<')) => {
-                while bytes.get(i).is_some_and(|c| *c != b'\n') {
-                    i += 1;
-                }
             }
             b';' => {
                 keep(&mut out, sql, start, i);
@@ -168,5 +150,13 @@ mod tests {
         assert_eq!(versioned_set("/*!40000 ALTER TABLE `t` DISABLE KEYS */"), None);
         assert_eq!(versioned_set("/* SET x = 1 */"), None);
         assert_eq!(versioned_set("/*!40101 SET a=1 */ SELECT 1 /* x */"), None);
+    }
+
+    #[test]
+    fn c2_1_triple_and_quad_dashes_do_not_swallow_semicolons() {
+        assert_eq!(split_statements("SELECT 5 --- 1; SELECT 2"), ["SELECT 5 --- 1", "SELECT 2"]);
+        assert_eq!(split_statements("SELECT 5 ---- 1; SELECT 2"), ["SELECT 5 ---- 1", "SELECT 2"]);
+        assert_eq!(split_statements("SELECT 5 -- 1; SELECT 2"), ["SELECT 5 -- 1; SELECT 2"]);
+        assert_eq!(split_statements("SELECT 5/*c*/-- 1; SELECT 2"), ["SELECT 5/*c*/-- 1; SELECT 2"]);
     }
 }

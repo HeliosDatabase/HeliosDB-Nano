@@ -80,6 +80,34 @@ pub fn translate(sql: &str) -> String {
     unmask_protected_regions(&result, &regions)
 }
 
+/// Byte length of a MySQL comment starting at `raw[i]`, if any (`/* ... */`,
+/// `# ...`, or `-- ` / `--<ctrl>` / `--<EOF>` when not preceded by `-`).
+pub(crate) fn comment_byte_len(raw: &[u8], i: usize) -> Option<usize> {
+    let rest = raw.get(i..)?;
+    if rest.starts_with(b"/*") {
+        let tail = rest.get(2..)?;
+        let end = tail
+            .windows(2)
+            .position(|w| w == b"*/")
+            .map_or(rest.len(), |pos| 2 + pos + 2);
+        return Some(end);
+    }
+    let prev = i.checked_sub(1).and_then(|p| raw.get(p).copied());
+    let is_hash = rest.first() == Some(&b'#')
+        && prev != Some(b'<')
+        && !matches!(rest.get(1), Some(b'>' | b'-'));
+    let is_dash = rest.starts_with(b"--")
+        && prev != Some(b'-')
+        && rest
+            .get(2)
+            .is_none_or(|b| b.is_ascii_whitespace() || b.is_ascii_control());
+    if is_hash || is_dash {
+        let end = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
+        return Some(end);
+    }
+    None
+}
+
 /// Pre-UTF-8 byte-level SQL scanner for `COM_QUERY` and `COM_STMT_PREPARE`.
 ///
 /// Preserves arbitrary raw binary bytes inside `'...'`, `_binary'...'`,
@@ -171,31 +199,6 @@ pub(crate) fn decode_wire_sql_bytes(raw: &[u8]) -> String {
             i += 1;
         }
         raw.len()
-    }
-
-    fn comment_byte_len(raw: &[u8], i: usize) -> Option<usize> {
-        let rest = raw.get(i..)?;
-        if rest.starts_with(b"/*") {
-            let tail = rest.get(2..)?;
-            let end = tail
-                .windows(2)
-                .position(|w| w == b"*/")
-                .map_or(rest.len(), |pos| 2 + pos + 2);
-            return Some(end);
-        }
-        let prev = i.checked_sub(1).and_then(|p| raw.get(p).copied());
-        let is_hash = rest.first() == Some(&b'#')
-            && prev != Some(b'<')
-            && !matches!(rest.get(1), Some(b'>' | b'-'));
-        let is_dash = rest.starts_with(b"--")
-            && rest
-                .get(2)
-                .is_none_or(|b| b.is_ascii_whitespace() || b.is_ascii_control());
-        if is_hash || is_dash {
-            let end = rest.iter().position(|&b| b == b'\n').unwrap_or(rest.len());
-            return Some(end);
-        }
-        None
     }
 
     let mut out = String::with_capacity(raw.len());
@@ -711,18 +714,19 @@ fn first_char(rest: &str) -> char {
 /// `translate_backslash_escapes` (which copies comments through untouched) and
 /// `mask_protected_regions` (which hides them from the regex passes), so the
 /// two can never disagree about where a comment starts or ends.
-fn comment_len(rest: &str, prev: Option<char>) -> Option<usize> {
+pub(crate) fn comment_len(rest: &str, prev: Option<char>) -> Option<usize> {
     if let Some(tail) = rest.strip_prefix("/*") {
         return Some(tail.find("*/").map_or(rest.len(), |end| 2 + end + 2));
     }
 
     let line_comment = match rest.strip_prefix('#') {
         Some(tail) => prev != Some('<') && !matches!(tail.chars().next(), Some('>' | '-')),
-        None => rest.strip_prefix("--").is_some_and(|tail| {
-            tail.as_bytes()
-                .first()
-                .is_none_or(|b| b.is_ascii_whitespace() || b.is_ascii_control())
-        }),
+        None => prev != Some('-')
+            && rest.strip_prefix("--").is_some_and(|tail| {
+                tail.as_bytes()
+                    .first()
+                    .is_none_or(|b| b.is_ascii_whitespace() || b.is_ascii_control())
+            }),
     };
 
     line_comment.then(|| rest.find('\n').unwrap_or(rest.len()))
@@ -3371,5 +3375,24 @@ mod tests {
 
         let show_like = translate("SHOW VARIABLES LIKE 'sql_mode'");
         assert!(!show_like.contains("ILIKE"), "{show_like}");
+    }
+
+    #[test]
+    fn c2_1_unifies_dash_operators_vs_comments() {
+        assert_eq!(translate("SELECT 5--1"), "SELECT 5- -1");
+        assert_eq!(translate("SELECT 5---1"), "SELECT 5-1");
+        assert_eq!(translate("SELECT 5----1"), "SELECT 5- -1");
+        assert_eq!(translate("SELECT 5 -- 1"), "SELECT 5 -- 1");
+        assert_eq!(translate("SELECT 5 --- 1"), "SELECT 5 - 1");
+        assert_eq!(translate("SELECT 5 ---- 1"), "SELECT 5 - - 1");
+        assert_eq!(translate("SELECT 5----- 1"), "SELECT 5- 1");
+        assert_eq!(translate("SELECT -- -1"), "SELECT -- -1");
+        assert_eq!(translate("SELECT 5--comment"), "SELECT 5- -comment");
+        assert_eq!(translate("SELECT 5--"), "SELECT 5--");
+
+        let decoded_hex = decode_wire_sql_bytes(b"SELECT 5 --- X'61'");
+        assert!(decoded_hex.contains("decode('61', 'hex')"), "{decoded_hex}");
+        let decoded_bin = decode_wire_sql_bytes(b"SELECT 5 --- '\xFF'");
+        assert!(decoded_bin.contains("decode('ff', 'hex')"), "{decoded_bin}");
     }
 }

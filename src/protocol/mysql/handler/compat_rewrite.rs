@@ -10,8 +10,8 @@
 use parking_lot::RwLock;
 use sqlparser::ast::{
     AlterTableOperation, BinaryOperator, Distinct, Expr, Function, FunctionArg, FunctionArgExpr,
-    FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, ObjectName, ObjectType, SelectItem,
-    SetExpr, Statement, TableFactor,
+    FunctionArgumentList, FunctionArguments, GroupByExpr, Ident, ObjectName, ObjectType, Select, SelectItem,
+    SetExpr, Statement, TableFactor, With,
 };
 use sqlparser::dialect::{MySqlDialect, PostgreSqlDialect};
 use sqlparser::parser::Parser;
@@ -129,11 +129,121 @@ pub(super) fn declared_column_name(instance_id: u64, table: &str, col_name: &str
     None
 }
 
-/// Detect whether the statement carried `SQL_CALC_FOUND_ROWS` at top-level
-/// before `translator::translate` stripped it.
+/// Detect whether the statement carried `SQL_CALC_FOUND_ROWS` at the outermost
+/// query level (including parenthesized queries like `(SELECT SQL_CALC_FOUND_ROWS ...) UNION ALL ...`
+/// and optional `WITH` CTEs, while ignoring nested scalar subqueries).
 pub(super) fn has_sql_calc_found_rows(raw_sql: &str) -> bool {
     let view = super::super::translator::code_view(raw_sql);
-    super::session::view_has_top_level_word(&view, "SQL_CALC_FOUND_ROWS")
+    if super::session::view_has_top_level_word(&view, "SQL_CALC_FOUND_ROWS") {
+        return true;
+    }
+    outermost_parenthesized_has_sql_calc_found_rows(&view)
+}
+
+fn next_view_word(s: &str) -> Option<(&str, &str)> {
+    let trimmed = s.trim_start();
+    let first = trimmed.chars().next()?;
+    if !(first.is_ascii_alphanumeric() || first == '_') {
+        return None;
+    }
+    let len = trimmed
+        .find(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
+        .unwrap_or(trimmed.len());
+    Some((&trimmed[..len], &trimmed[len..]))
+}
+
+fn skip_balanced_parens(s: &str) -> Option<&str> {
+    let trimmed = s.trim_start();
+    if !trimmed.starts_with('(') {
+        return None;
+    }
+    let mut depth = 0usize;
+    for (idx, ch) in trimmed.char_indices() {
+        match ch {
+            '(' => depth += 1,
+            ')' => {
+                depth -= 1;
+                if depth == 0 {
+                    return Some(&trimmed[idx + 1..]);
+                }
+            }
+            _ => {}
+        }
+    }
+    None
+}
+
+fn outermost_parenthesized_has_sql_calc_found_rows(view: &str) -> bool {
+    let mut rest = view.trim_start();
+    if let Some((kw, after_with)) = next_view_word(rest) {
+        if kw == "WITH" {
+            rest = after_with.trim_start();
+            if let Some((rec, after_rec)) = next_view_word(rest) {
+                if rec == "RECURSIVE" {
+                    rest = after_rec.trim_start();
+                }
+            }
+            loop {
+                // CTE name (word or blanked quoted ident)
+                if let Some((_, after_name)) = next_view_word(rest) {
+                    rest = after_name.trim_start();
+                } else if rest.starts_with('"') || rest.starts_with('`') {
+                    let q = rest.chars().next().unwrap_or('"');
+                    if let Some(end) = rest.get(1..).and_then(|t| t.find(q)) {
+                        rest = rest[end + 2..].trim_start();
+                    } else {
+                        return false;
+                    }
+                } else {
+                    return false;
+                }
+                if rest.starts_with('(') {
+                    let Some(after_cols) = skip_balanced_parens(rest) else {
+                        return false;
+                    };
+                    rest = after_cols.trim_start();
+                }
+                let Some((as_kw, after_as)) = next_view_word(rest) else {
+                    return false;
+                };
+                if as_kw != "AS" {
+                    return false;
+                }
+                rest = after_as.trim_start();
+                if let Some((m1, after_m1)) = next_view_word(rest) {
+                    if m1 == "MATERIALIZED" {
+                        rest = after_m1.trim_start();
+                    } else if m1 == "NOT" {
+                        if let Some((m2, after_m2)) = next_view_word(after_m1) {
+                            if m2 == "MATERIALIZED" {
+                                rest = after_m2.trim_start();
+                            }
+                        }
+                    }
+                }
+                let Some(after_cte_body) = skip_balanced_parens(rest) else {
+                    return false;
+                };
+                rest = after_cte_body.trim_start();
+                if let Some(after_comma) = rest.strip_prefix(',') {
+                    rest = after_comma.trim_start();
+                } else {
+                    break;
+                }
+            }
+        }
+    }
+    rest = rest.trim_start_matches(|c: char| c.is_whitespace() || c == '(');
+    let Some((first_kw, after_select)) = next_view_word(rest) else {
+        return false;
+    };
+    if first_kw != "SELECT" {
+        return false;
+    }
+    let Some((second_kw, _)) = next_view_word(after_select) else {
+        return false;
+    };
+    second_kw == "SQL_CALC_FOUND_ROWS"
 }
 
 /// Match `SELECT LAST_INSERT_ID(<expr>) [[AS] alias]` with a non-empty `<expr>`.
@@ -548,6 +658,692 @@ fn wrap_non_grouped_with_any_value(expr: &mut Expr, group_keys: &[Expr]) {
     }
 }
 
+struct FromCol {
+    name: String,
+    primary_key: bool,
+    not_null_unique: bool,
+}
+
+struct FromEntry {
+    qualifier: Option<String>,
+    match_names: Vec<String>,
+    cols: Vec<FromCol>,
+    pk_cols: Vec<String>,
+    unique_not_null_sets: Vec<Vec<String>>,
+    schema_known: bool,
+    table_missing_in_catalog: bool,
+}
+
+fn make_ident(name: &str) -> Ident {
+    let plain = !name.is_empty()
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+        && !name.as_bytes().first().is_some_and(u8::is_ascii_digit);
+    if plain {
+        Ident::new(name)
+    } else {
+        Ident::with_quote('"', name)
+    }
+}
+
+fn extract_query_output_cols(query: &sqlparser::ast::Query) -> Option<Vec<String>> {
+    fn from_set_expr(set_expr: &SetExpr) -> Option<Vec<String>> {
+        match set_expr {
+            SetExpr::Select(sel) => {
+                let mut cols = Vec::with_capacity(sel.projection.len());
+                for item in &sel.projection {
+                    match item {
+                        SelectItem::ExprWithAlias { alias, .. } => cols.push(alias.value.clone()),
+                        SelectItem::UnnamedExpr(Expr::Identifier(id)) => cols.push(id.value.clone()),
+                        SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => {
+                            cols.push(parts.last()?.value.clone());
+                        }
+                        _ => return None,
+                    }
+                }
+                (!cols.is_empty()).then_some(cols)
+            }
+            SetExpr::Query(inner) => extract_query_output_cols(inner),
+            SetExpr::SetOperation { left, .. } => from_set_expr(left),
+            _ => None,
+        }
+    }
+    from_set_expr(&query.body)
+}
+
+fn resolve_from_entries(
+    select: &Select,
+    with: Option<&With>,
+    catalog: Option<&crate::storage::Catalog<'_>>,
+    schema_prefix: Option<&str>,
+) -> Vec<FromEntry> {
+    let mut cte_cols: HashMap<String, Vec<String>> = HashMap::new();
+    if let Some(w) = with {
+        for cte in &w.cte_tables {
+            let name = cte.alias.name.value.to_ascii_lowercase();
+            let cols = if !cte.alias.columns.is_empty() {
+                Some(cte.alias.columns.iter().map(|c| c.name.value.clone()).collect())
+            } else {
+                extract_query_output_cols(&cte.query)
+            };
+            if let Some(cols) = cols {
+                cte_cols.insert(name, cols);
+            }
+        }
+    }
+
+    let mut entries = Vec::new();
+    for twj in &select.from {
+        let factors = std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation));
+        for factor in factors {
+            match factor {
+                TableFactor::Table { name, alias, .. } => {
+                    let bare_raw = name.0.last().map(|i| i.value.clone()).unwrap_or_default();
+                    let bare_lower = bare_raw.to_ascii_lowercase();
+                    let tkey = normalize_table_key(name, schema_prefix);
+                    let qualifier = alias
+                        .as_ref()
+                        .map(|a| a.name.value.clone())
+                        .or_else(|| (!bare_raw.is_empty()).then_some(bare_raw.clone()));
+                    let mut match_names = Vec::new();
+                    if let Some(al) = alias {
+                        match_names.push(al.name.value.to_ascii_lowercase());
+                    } else {
+                        if !bare_lower.is_empty() {
+                            match_names.push(bare_lower.clone());
+                        }
+                        if !tkey.is_empty() && tkey != bare_lower {
+                            match_names.push(tkey.clone());
+                        }
+                    }
+
+                    if name.0.len() == 1 {
+                        if let Some(cols) = cte_cols.get(&bare_lower) {
+                            entries.push(FromEntry {
+                                qualifier,
+                                match_names,
+                                cols: cols
+                                    .iter()
+                                    .map(|c| FromCol {
+                                        name: c.clone(),
+                                        primary_key: false,
+                                        not_null_unique: false,
+                                    })
+                                    .collect(),
+                                pk_cols: Vec::new(),
+                                unique_not_null_sets: Vec::new(),
+                                schema_known: true,
+                                table_missing_in_catalog: false,
+                            });
+                            continue;
+                        }
+                    }
+
+                    if let Some(cat) = catalog {
+                        let isolated_non_public = name.0.len() == 1
+                            && schema_prefix.is_some_and(|sp| !sp.eq_ignore_ascii_case("public"));
+                        let (resolved_key, schema_opt) = match cat.get_table_schema(&tkey) {
+                            Ok(s) => (tkey.clone(), Some(s)),
+                            Err(_) if !isolated_non_public => match cat.get_table_schema(&bare_lower) {
+                                Ok(s) => (bare_lower.clone(), Some(s)),
+                                Err(_) => (tkey.clone(), None),
+                            },
+                            Err(_) => (tkey.clone(), None),
+                        };
+
+                        if let Some(schema) = schema_opt {
+                            let mut pk_cols = Vec::new();
+                            let mut unique_not_null_sets = Vec::new();
+                            let mut cols = Vec::with_capacity(schema.columns.len());
+                            for c in &schema.columns {
+                                let not_null_unique = !c.nullable && c.unique;
+                                if c.primary_key {
+                                    pk_cols.push(c.name.to_ascii_lowercase());
+                                }
+                                if not_null_unique {
+                                    unique_not_null_sets.push(vec![c.name.to_ascii_lowercase()]);
+                                }
+                                cols.push(FromCol {
+                                    name: c.name.clone(),
+                                    primary_key: c.primary_key,
+                                    not_null_unique,
+                                });
+                            }
+                            if let Ok(constraints) = cat.load_table_constraints(&resolved_key) {
+                                for uc in &constraints.unique_constraints {
+                                    if uc.columns.is_empty() {
+                                        continue;
+                                    }
+                                    let all_not_null = uc.columns.iter().all(|col_name| {
+                                        schema
+                                            .columns
+                                            .iter()
+                                            .find(|sc| sc.name.eq_ignore_ascii_case(col_name))
+                                            .is_some_and(|sc| !sc.nullable)
+                                    });
+                                    if all_not_null {
+                                        let set: Vec<String> =
+                                            uc.columns.iter().map(|s| s.to_ascii_lowercase()).collect();
+                                        if uc.is_primary_key && pk_cols.is_empty() {
+                                            pk_cols = set.clone();
+                                        }
+                                        unique_not_null_sets.push(set);
+                                    }
+                                }
+                            }
+                            entries.push(FromEntry {
+                                qualifier,
+                                match_names,
+                                cols,
+                                pk_cols,
+                                unique_not_null_sets,
+                                schema_known: true,
+                                table_missing_in_catalog: false,
+                            });
+                            continue;
+                        }
+
+                        // Check regular views (`view_catalog`), respecting active-schema isolation.
+                        let view_opt = cat
+                            .storage()
+                            .view_catalog()
+                            .get_view(&tkey)
+                            .ok()
+                            .or_else(|| {
+                                if !isolated_non_public {
+                                    cat.storage().view_catalog().get_view(&bare_lower).ok()
+                                } else {
+                                    None
+                                }
+                            });
+                        if let Some(view_meta) = view_opt {
+                            let cols = view_meta
+                                .schema
+                                .columns
+                                .iter()
+                                .map(|c| FromCol {
+                                    name: c.name.clone(),
+                                    primary_key: false,
+                                    not_null_unique: false,
+                                })
+                                .collect();
+                            entries.push(FromEntry {
+                                qualifier,
+                                match_names,
+                                cols,
+                                pk_cols: Vec::new(),
+                                unique_not_null_sets: Vec::new(),
+                                schema_known: true,
+                                table_missing_in_catalog: false,
+                            });
+                            continue;
+                        }
+
+                        entries.push(FromEntry {
+                            qualifier,
+                            match_names,
+                            cols: Vec::new(),
+                            pk_cols: Vec::new(),
+                            unique_not_null_sets: Vec::new(),
+                            schema_known: false,
+                            table_missing_in_catalog: true,
+                        });
+                    } else {
+                        entries.push(FromEntry {
+                            qualifier,
+                            match_names,
+                            cols: Vec::new(),
+                            pk_cols: Vec::new(),
+                            unique_not_null_sets: Vec::new(),
+                            schema_known: false,
+                            table_missing_in_catalog: false,
+                        });
+                    }
+                }
+                TableFactor::Derived { subquery, alias, .. } => {
+                    let qualifier = alias.as_ref().map(|a| a.name.value.clone());
+                    let match_names = alias
+                        .as_ref()
+                        .map(|a| vec![a.name.value.to_ascii_lowercase()])
+                        .unwrap_or_default();
+                    let col_names = alias.as_ref().and_then(|al| {
+                        if !al.columns.is_empty() {
+                            Some(al.columns.iter().map(|c| c.name.value.clone()).collect())
+                        } else {
+                            extract_query_output_cols(subquery)
+                        }
+                    });
+                    if let Some(names) = col_names {
+                        entries.push(FromEntry {
+                            qualifier,
+                            match_names,
+                            cols: names
+                                .into_iter()
+                                .map(|name| FromCol {
+                                    name,
+                                    primary_key: false,
+                                    not_null_unique: false,
+                                })
+                                .collect(),
+                            pk_cols: Vec::new(),
+                            unique_not_null_sets: Vec::new(),
+                            schema_known: true,
+                            table_missing_in_catalog: false,
+                        });
+                    } else {
+                        entries.push(FromEntry {
+                            qualifier,
+                            match_names,
+                            cols: Vec::new(),
+                            pk_cols: Vec::new(),
+                            unique_not_null_sets: Vec::new(),
+                            schema_known: false,
+                            table_missing_in_catalog: false,
+                        });
+                    }
+                }
+                _ => {
+                    entries.push(FromEntry {
+                        qualifier: None,
+                        match_names: Vec::new(),
+                        cols: Vec::new(),
+                        pk_cols: Vec::new(),
+                        unique_not_null_sets: Vec::new(),
+                        schema_known: false,
+                        table_missing_in_catalog: false,
+                    });
+                }
+            }
+        }
+    }
+    entries
+}
+
+fn build_select_alias_exprs(projection: &[SelectItem]) -> HashMap<String, Option<Expr>> {
+    let mut map: HashMap<String, Option<Expr>> = HashMap::new();
+    for item in projection {
+        if let SelectItem::ExprWithAlias { expr, alias } = item {
+            let key = alias.value.to_ascii_lowercase();
+            match map.get(&key) {
+                None => {
+                    map.insert(key, Some(expr.clone()));
+                }
+                Some(_) => {
+                    map.insert(key, None);
+                }
+            }
+        }
+    }
+    // If an unaliased projection column shares a name with an `ExprWithAlias`
+    // whose expression is not that same column, treat the alias as ambiguous.
+    for item in projection {
+        let bare = match item {
+            SelectItem::UnnamedExpr(Expr::Identifier(id)) => Some(id.value.to_ascii_lowercase()),
+            SelectItem::UnnamedExpr(Expr::CompoundIdentifier(parts)) => {
+                parts.last().map(|p| p.value.to_ascii_lowercase())
+            }
+            _ => None,
+        };
+        if let Some(name) = bare {
+            if let Some(Some(existing)) = map.get(&name) {
+                let same_col = match unwrap_nested(existing) {
+                    Expr::Identifier(id) => id.value.eq_ignore_ascii_case(&name),
+                    Expr::CompoundIdentifier(parts) => parts
+                        .last()
+                        .is_some_and(|p| p.value.eq_ignore_ascii_case(&name)),
+                    _ => false,
+                };
+                if !same_col {
+                    map.insert(name, None);
+                }
+            }
+        }
+    }
+    map
+}
+
+fn is_atomic_expr(expr: &Expr) -> bool {
+    matches!(
+        expr,
+        Expr::Identifier(_)
+            | Expr::CompoundIdentifier(_)
+            | Expr::Value(_)
+            | Expr::Function(_)
+            | Expr::Nested(_)
+    )
+}
+
+fn substitute_select_aliases_in_expr(expr: &mut Expr, alias_map: &HashMap<String, Option<Expr>>) {
+    if alias_map.is_empty() {
+        return;
+    }
+    match expr {
+        Expr::Identifier(id) => {
+            if let Some(Some(repl)) = alias_map.get(&id.value.to_ascii_lowercase()) {
+                *expr = if is_atomic_expr(repl) {
+                    repl.clone()
+                } else {
+                    Expr::Nested(Box::new(repl.clone()))
+                };
+            }
+        }
+        Expr::Function(f) if is_aggregate_function_name(&f.name) || f.over.is_some() => {}
+        Expr::Function(f) => {
+            if let FunctionArguments::List(list) = &mut f.args {
+                for arg in &mut list.args {
+                    if let FunctionArg::Unnamed(FunctionArgExpr::Expr(inner))
+                    | FunctionArg::Named {
+                        arg: FunctionArgExpr::Expr(inner),
+                        ..
+                    } = arg
+                    {
+                        substitute_select_aliases_in_expr(inner, alias_map);
+                    }
+                }
+            }
+        }
+        Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. } => {}
+        Expr::BinaryOp { left, right, .. } => {
+            substitute_select_aliases_in_expr(left, alias_map);
+            substitute_select_aliases_in_expr(right, alias_map);
+        }
+        Expr::UnaryOp { expr: inner, .. }
+        | Expr::Nested(inner)
+        | Expr::Cast { expr: inner, .. }
+        | Expr::IsNull(inner)
+        | Expr::IsNotNull(inner) => {
+            substitute_select_aliases_in_expr(inner, alias_map);
+        }
+        Expr::IsDistinctFrom(l, r) | Expr::IsNotDistinctFrom(l, r) => {
+            substitute_select_aliases_in_expr(l, alias_map);
+            substitute_select_aliases_in_expr(r, alias_map);
+        }
+        Expr::InList { expr: inner, list, .. } => {
+            substitute_select_aliases_in_expr(inner, alias_map);
+            for item in list {
+                substitute_select_aliases_in_expr(item, alias_map);
+            }
+        }
+        Expr::Between { expr: inner, low, high, .. } => {
+            substitute_select_aliases_in_expr(inner, alias_map);
+            substitute_select_aliases_in_expr(low, alias_map);
+            substitute_select_aliases_in_expr(high, alias_map);
+        }
+        Expr::Case {
+            operand,
+            conditions,
+            results,
+            else_result,
+        } => {
+            if let Some(op) = operand {
+                substitute_select_aliases_in_expr(op, alias_map);
+            }
+            for c in conditions {
+                substitute_select_aliases_in_expr(c, alias_map);
+            }
+            for r in results {
+                substitute_select_aliases_in_expr(r, alias_map);
+            }
+            if let Some(el) = else_result {
+                substitute_select_aliases_in_expr(el, alias_map);
+            }
+        }
+        Expr::Like { expr: l, pattern: r, .. } | Expr::ILike { expr: l, pattern: r, .. } => {
+            substitute_select_aliases_in_expr(l, alias_map);
+            substitute_select_aliases_in_expr(r, alias_map);
+        }
+        Expr::Tuple(items) => {
+            for item in items {
+                substitute_select_aliases_in_expr(item, alias_map);
+            }
+        }
+        _ => {}
+    }
+}
+
+fn entry_has_gb_col(entry: &FromEntry, col_lower: &str, all_entries: &[FromEntry], group_keys: &[Expr]) -> bool {
+    let bare_matches_unique = all_entries.len() == 1
+        || all_entries
+            .iter()
+            .filter(|e| e.cols.iter().any(|c| c.name.eq_ignore_ascii_case(col_lower)))
+            .count()
+            == 1;
+    group_keys.iter().any(|g| match unwrap_nested(g) {
+        Expr::Identifier(id) => bare_matches_unique && id.value.eq_ignore_ascii_case(col_lower),
+        Expr::CompoundIdentifier(parts) => {
+            let [.., qualifier, col_part] = parts.as_slice() else {
+                return false;
+            };
+            if !col_part.value.eq_ignore_ascii_case(col_lower) {
+                return false;
+            }
+            let q = qualifier.value.to_ascii_lowercase();
+            entry.match_names.iter().any(|m| m == &q)
+        }
+        _ => false,
+    })
+}
+
+fn compute_fd_covered_entries(from_entries: &[FromEntry], group_keys: &[Expr]) -> Vec<bool> {
+    if group_keys.is_empty() {
+        return vec![false; from_entries.len()];
+    }
+    from_entries
+        .iter()
+        .map(|entry| {
+            if !entry.schema_known {
+                return false;
+            }
+            let pk_ok = !entry.pk_cols.is_empty()
+                && entry
+                    .pk_cols
+                    .iter()
+                    .all(|pk| entry_has_gb_col(entry, pk, from_entries, group_keys));
+            if pk_ok {
+                return true;
+            }
+            entry.unique_not_null_sets.iter().any(|uset| {
+                !uset.is_empty()
+                    && uset
+                        .iter()
+                        .all(|uc| entry_has_gb_col(entry, uc, from_entries, group_keys))
+            })
+        })
+        .collect()
+}
+
+fn is_fd_covered_col(expr: &Expr, from_entries: &[FromEntry], fd_covered: &[bool]) -> bool {
+    match unwrap_nested(expr) {
+        Expr::Identifier(id) => {
+            let mut matched = from_entries
+                .iter()
+                .enumerate()
+                .filter(|(_, e)| e.schema_known && e.cols.iter().any(|c| c.name.eq_ignore_ascii_case(&id.value)));
+            let Some((first_idx, _)) = matched.next() else {
+                return false;
+            };
+            matched.next().is_none() && fd_covered.get(first_idx).copied().unwrap_or(false)
+        }
+        Expr::CompoundIdentifier(parts) => {
+            let [.., qualifier, col_part] = parts.as_slice() else {
+                return false;
+            };
+            let q = qualifier.value.to_ascii_lowercase();
+            from_entries
+                .iter()
+                .enumerate()
+                .find(|(_, e)| {
+                    e.schema_known
+                        && e.match_names.iter().any(|m| m == &q)
+                        && e.cols.iter().any(|c| c.name.eq_ignore_ascii_case(&col_part.value))
+                })
+                .is_some_and(|(idx, _)| fd_covered.get(idx).copied().unwrap_or(false))
+        }
+        _ => false,
+    }
+}
+
+fn find_non_grouped_col_with_fd(
+    expr: &Expr,
+    group_keys: &[Expr],
+    alias_names: &HashSet<String>,
+    from_entries: &[FromEntry],
+    fd_covered: &[bool],
+) -> Option<String> {
+    if matches_group_key(expr, group_keys) {
+        return None;
+    }
+    match expr {
+        Expr::Identifier(id) => {
+            if alias_names.contains(&id.value.to_ascii_lowercase())
+                || matches_group_key(expr, group_keys)
+                || is_fd_covered_col(expr, from_entries, fd_covered)
+            {
+                None
+            } else {
+                Some(id.value.clone())
+            }
+        }
+        Expr::CompoundIdentifier(_) => {
+            if matches_group_key(expr, group_keys) || is_fd_covered_col(expr, from_entries, fd_covered) {
+                None
+            } else {
+                Some(expr.to_string())
+            }
+        }
+        Expr::Function(f) if is_aggregate_function_name(&f.name) || f.over.is_some() => None,
+        Expr::Function(f) => {
+            if let FunctionArguments::List(list) = &f.args {
+                for arg in &list.args {
+                    if let FunctionArg::Unnamed(FunctionArgExpr::Expr(inner))
+                    | FunctionArg::Named {
+                        arg: FunctionArgExpr::Expr(inner),
+                        ..
+                    } = arg
+                    {
+                        if let Some(found) =
+                            find_non_grouped_col_with_fd(inner, group_keys, alias_names, from_entries, fd_covered)
+                        {
+                            return Some(found);
+                        }
+                    }
+                }
+            }
+            None
+        }
+        Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. } => None,
+        _ => {
+            if matches_group_key(expr, group_keys) {
+                return None;
+            }
+            let mut found = None;
+            let _ = sqlparser::ast::visit_expressions(expr, |sub| {
+                if std::ptr::eq(sub, expr) {
+                    return ControlFlow::Continue(());
+                }
+                if let Some(col) =
+                    find_non_grouped_col_with_fd(sub, group_keys, alias_names, from_entries, fd_covered)
+                {
+                    found = Some(col);
+                    return ControlFlow::Break(());
+                }
+                ControlFlow::Continue(())
+            });
+            found
+        }
+    }
+}
+
+/// Rewrite column and group-key references inside `HAVING` to `ANY_VALUE(...)`
+/// so Nano's `AggregateOperator` (whose output schema is `[group_N, agg_N]`)
+/// can evaluate both grouped expressions (`HAVING grp = 'g1'`) and
+/// non-grouped columns under `sql_mode = ''` (`HAVING sort_k + 1 > 15`).
+fn wrap_having_with_any_value(expr: &mut Expr, group_keys: &[Expr]) {
+    if matches_group_key(expr, group_keys) && !expr_contains_aggregate(expr) {
+        let inner = expr.clone();
+        *expr = make_any_value(inner);
+        return;
+    }
+    match expr {
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => {
+            let inner = expr.clone();
+            *expr = make_any_value(inner);
+        }
+        Expr::Function(f) if is_aggregate_function_name(&f.name) || f.over.is_some() => {}
+        Expr::Function(f) => {
+            if let FunctionArguments::List(list) = &mut f.args {
+                for arg in &mut list.args {
+                    if let FunctionArg::Unnamed(FunctionArgExpr::Expr(inner))
+                    | FunctionArg::Named {
+                        arg: FunctionArgExpr::Expr(inner),
+                        ..
+                    } = arg
+                    {
+                        wrap_having_with_any_value(inner, group_keys);
+                    }
+                }
+            }
+        }
+        Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. } => {}
+        Expr::BinaryOp { left, right, .. } => {
+            wrap_having_with_any_value(left, group_keys);
+            wrap_having_with_any_value(right, group_keys);
+        }
+        Expr::UnaryOp { expr: inner, .. }
+        | Expr::Nested(inner)
+        | Expr::Cast { expr: inner, .. }
+        | Expr::IsNull(inner)
+        | Expr::IsNotNull(inner) => {
+            wrap_having_with_any_value(inner, group_keys);
+        }
+        Expr::IsDistinctFrom(l, r) | Expr::IsNotDistinctFrom(l, r) => {
+            wrap_having_with_any_value(l, group_keys);
+            wrap_having_with_any_value(r, group_keys);
+        }
+        Expr::InList { expr: inner, list, .. } => {
+            wrap_having_with_any_value(inner, group_keys);
+            for item in list {
+                wrap_having_with_any_value(item, group_keys);
+            }
+        }
+        Expr::Between { expr: inner, low, high, .. } => {
+            wrap_having_with_any_value(inner, group_keys);
+            wrap_having_with_any_value(low, group_keys);
+            wrap_having_with_any_value(high, group_keys);
+        }
+        Expr::Case {
+            operand,
+            conditions,
+            results,
+            else_result,
+        } => {
+            if let Some(op) = operand {
+                wrap_having_with_any_value(op, group_keys);
+            }
+            for c in conditions {
+                wrap_having_with_any_value(c, group_keys);
+            }
+            for r in results {
+                wrap_having_with_any_value(r, group_keys);
+            }
+            if let Some(el) = else_result {
+                wrap_having_with_any_value(el, group_keys);
+            }
+        }
+        Expr::Like { expr: l, pattern: r, .. } | Expr::ILike { expr: l, pattern: r, .. } => {
+            wrap_having_with_any_value(l, group_keys);
+            wrap_having_with_any_value(r, group_keys);
+        }
+        Expr::Tuple(items) => {
+            for item in items {
+                wrap_having_with_any_value(item, group_keys);
+            }
+        }
+        _ => {}
+    }
+}
+
 /// Inspect and rewrite a translated SELECT statement for MySQL parity:
 /// - `ONLY_FULL_GROUP_BY` validation (`1055`) or `ANY_VALUE(...)` rewrite
 /// - `DISTINCT ... ORDER BY` non-selected col rewrite
@@ -566,6 +1362,29 @@ pub(super) fn prepare_select_for_mysql(
     let [Statement::Query(ref mut query)] = stmts.as_mut_slice() else {
         return Ok(PreparedSelectPlan::passthrough(sql));
     };
+    // Unwrap redundant outer parentheses (e.g. `(SELECT ... LIMIT 2)`) when the
+    // outer Query adds no LIMIT/OFFSET/ORDER BY of its own so SQL_CALC_FOUND_ROWS
+    // and ONLY_FULL_GROUP_BY see the inner query's clauses.
+    while query.limit.is_none()
+        && query.offset.is_none()
+        && query.order_by.is_none()
+        && matches!(&*query.body, SetExpr::Query(_))
+    {
+        let outer_with = query.with.take();
+        let SetExpr::Query(mut inner) = std::mem::replace(
+            &mut *query.body,
+            SetExpr::Values(sqlparser::ast::Values {
+                explicit_row: false,
+                rows: Vec::new(),
+            }),
+        ) else {
+            break;
+        };
+        if inner.with.is_none() {
+            inner.with = outer_with;
+        }
+        *query = inner;
+    }
     let SetExpr::Select(ref mut select) = *query.body else {
         let count_sql = if calc_found_rows
             && matches!(
@@ -632,7 +1451,70 @@ pub(super) fn prepare_select_for_mysql(
                     .as_ref()
                     .is_some_and(|ob| ob.exprs.iter().any(|o| expr_has_outer_aggregate(&o.expr))));
         if !gb_exprs.is_empty() || has_implicit_agg {
-            // Resolve ordinals and projection aliases in GROUP BY.
+            // 1a. Resolve FROM entries (respecting active-schema isolation) and expand wildcards.
+            let from_entries = resolve_from_entries(select, query.with.as_ref(), catalog, schema_prefix);
+            let any_missing = from_entries.iter().any(|e| e.table_missing_in_catalog);
+            let mut has_unexpanded_wildcard = false;
+            if !any_missing {
+                let mut expanded_proj = Vec::with_capacity(select.projection.len());
+                for item in std::mem::take(&mut select.projection) {
+                    match item {
+                        SelectItem::Wildcard(_) => {
+                            if !from_entries.is_empty()
+                                && from_entries.iter().all(|e| e.schema_known && !e.cols.is_empty())
+                            {
+                                for entry in &from_entries {
+                                    for col in &entry.cols {
+                                        let expr = match &entry.qualifier {
+                                            Some(q) => Expr::CompoundIdentifier(vec![
+                                                make_ident(q),
+                                                make_ident(&col.name),
+                                            ]),
+                                            None => Expr::Identifier(make_ident(&col.name)),
+                                        };
+                                        expanded_proj.push(SelectItem::UnnamedExpr(expr));
+                                    }
+                                }
+                            } else {
+                                has_unexpanded_wildcard = true;
+                                expanded_proj.push(item);
+                            }
+                        }
+                        SelectItem::QualifiedWildcard(ref obj, _) => {
+                            let target_q = obj.0.last().map(|i| i.value.to_ascii_lowercase()).unwrap_or_default();
+                            let target_full = normalize_table_key(obj, schema_prefix);
+                            let matched = from_entries.iter().find(|e| {
+                                e.match_names
+                                    .iter()
+                                    .any(|m| m == &target_q || m == &target_full)
+                            });
+                            if let Some(entry) = matched.filter(|e| e.schema_known && !e.cols.is_empty()) {
+                                let q_ident = obj.0.last().cloned().unwrap_or_else(|| make_ident(&target_q));
+                                for col in &entry.cols {
+                                    expanded_proj.push(SelectItem::UnnamedExpr(Expr::CompoundIdentifier(vec![
+                                        q_ident.clone(),
+                                        make_ident(&col.name),
+                                    ])));
+                                }
+                            } else {
+                                has_unexpanded_wildcard = true;
+                                expanded_proj.push(item);
+                            }
+                        }
+                        other => expanded_proj.push(other),
+                    }
+                }
+                select.projection = expanded_proj;
+            }
+
+            let is_known_from_col_strict = |col: &str| -> bool {
+                let lower = col.to_ascii_lowercase();
+                from_entries
+                    .iter()
+                    .any(|e| e.schema_known && e.cols.iter().any(|c| c.name.eq_ignore_ascii_case(&lower)))
+            };
+
+            // 1b. Resolve ordinals and aliases in GROUP BY (FROM columns win over SELECT aliases).
             let mut resolved_gb: Vec<Expr> = Vec::with_capacity(gb_exprs.len());
             for g in gb_exprs {
                 if let Expr::Value(sqlparser::ast::Value::Number(n, _)) = g {
@@ -651,18 +1533,29 @@ pub(super) fn prepare_select_for_mysql(
                     }
                 }
                 if let Expr::Identifier(id) = g {
-                    if let Some(proj_expr) = select.projection.iter().find_map(|item| match item {
-                        SelectItem::ExprWithAlias { expr, alias } if alias.value.eq_ignore_ascii_case(&id.value) => {
-                            Some(expr.clone())
+                    if !is_known_from_col_strict(&id.value) {
+                        if let Some(proj_expr) = select.projection.iter().find_map(|item| match item {
+                            SelectItem::ExprWithAlias { expr, alias } if alias.value.eq_ignore_ascii_case(&id.value) => {
+                                Some(expr.clone())
+                            }
+                            _ => None,
+                        }) {
+                            resolved_gb.push(proj_expr);
+                            continue;
                         }
-                        _ => None,
-                    }) {
-                        resolved_gb.push(proj_expr);
-                        continue;
                     }
                 }
                 resolved_gb.push(g.clone());
             }
+
+            // 1c. Substitute unambiguous SELECT projection aliases in HAVING before validation/wrapping.
+            let select_alias_exprs = build_select_alias_exprs(&select.projection);
+            if let Some(ref mut having) = select.having {
+                substitute_select_aliases_in_expr(having, &select_alias_exprs);
+            }
+
+            // 1d. Compute functional dependency coverage (PK or NOT NULL UNIQUE).
+            let fd_covered = compute_fd_covered_entries(&from_entries, &resolved_gb);
 
             let select_aliases: HashSet<String> = select
                 .projection
@@ -679,42 +1572,43 @@ pub(super) fn prepare_select_for_mysql(
 
             if only_full_group_by {
                 // Verify column exists on FROM tables before blaming ONLY_FULL_GROUP_BY
-                // (unknown columns must still fail as 1054 / 42S22).
-                let from_cols: Option<HashSet<String>> = catalog.map(|cat| {
-                    let mut cols = HashSet::new();
-                    for twj in &select.from {
-                        let factors = std::iter::once(&twj.relation).chain(twj.joins.iter().map(|j| &j.relation));
-                        for f in factors {
-                            if let TableFactor::Table { name, .. } = f {
-                                let tkey = normalize_table_key(name, schema_prefix);
-                                if let Ok(schema) = cat.get_table_schema(&tkey).or_else(|_| {
-                                    let bare = name.0.last().map(|i| i.value.to_ascii_lowercase()).unwrap_or_default();
-                                    cat.get_table_schema(&bare)
-                                }) {
-                                    for c in &schema.columns {
-                                        cols.insert(c.name.to_ascii_lowercase());
-                                    }
-                                }
-                            }
-                        }
+                // (unknown columns must still fail as 1054 / 42S22; missing tables as 1146).
+                let all_known = !from_entries.is_empty() && from_entries.iter().all(|e| e.schema_known);
+                let mut known_cols = HashSet::new();
+                for entry in &from_entries {
+                    for c in &entry.cols {
+                        known_cols.insert(c.name.to_ascii_lowercase());
                     }
-                    cols
-                });
+                }
                 let is_known_from_col = |col_ref: &str| -> bool {
+                    if any_missing {
+                        return false;
+                    }
+                    if !all_known {
+                        return true;
+                    }
                     let bare = col_ref.rsplit('.').next().unwrap_or(col_ref).to_ascii_lowercase();
-                    from_cols
-                        .as_ref()
-                        .is_none_or(|set| set.is_empty() || set.contains(&bare))
+                    known_cols.contains(&bare)
                 };
 
+                if has_unexpanded_wildcard && resolved_gb.is_empty() && !any_missing {
+                    return Err((
+                        1055,
+                        "42000",
+                        "Expression #1 of SELECT list is not in GROUP BY clause and contains nonaggregated column '*' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by".to_string(),
+                    ));
+                }
+
                 let empty_aliases = HashSet::new();
-                for (idx, item) in select.projection.iter().enumerate() {
+                for (idx, item) in select.projection.iter_mut().enumerate() {
                     let expr_opt = match item {
                         SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
                         _ => None,
                     };
                     if let Some(e) = expr_opt {
-                        if let Some(bad_col) = find_non_grouped_col(e, &resolved_gb, &empty_aliases) {
+                        if let Some(bad_col) =
+                            find_non_grouped_col_with_fd(e, &resolved_gb, &empty_aliases, &from_entries, &fd_covered)
+                        {
                             if is_known_from_col(&bad_col) {
                                 return Err((
                                     1055,
@@ -728,9 +1622,34 @@ pub(super) fn prepare_select_for_mysql(
                             }
                         }
                     }
+                    // Wrap FD-covered non-grouped columns in ANY_VALUE(...) so Nano's AggregateOperator projects them.
+                    match item {
+                        SelectItem::UnnamedExpr(e) => {
+                            if find_non_grouped_col(e, &resolved_gb, &empty_aliases).is_some()
+                                && find_non_grouped_col_with_fd(e, &resolved_gb, &empty_aliases, &from_entries, &fd_covered)
+                                    .is_none()
+                            {
+                                let alias = derived_col_alias(e);
+                                let mut wrapped = e.clone();
+                                wrap_non_grouped_with_any_value(&mut wrapped, &resolved_gb);
+                                *item = SelectItem::ExprWithAlias { expr: wrapped, alias };
+                            }
+                        }
+                        SelectItem::ExprWithAlias { expr: e, .. } => {
+                            if find_non_grouped_col(e, &resolved_gb, &empty_aliases).is_some()
+                                && find_non_grouped_col_with_fd(e, &resolved_gb, &empty_aliases, &from_entries, &fd_covered)
+                                    .is_none()
+                            {
+                                wrap_non_grouped_with_any_value(e, &resolved_gb);
+                            }
+                        }
+                        _ => {}
+                    }
                 }
-                if let Some(ref having) = select.having {
-                    if let Some(bad_col) = find_non_grouped_col(having, &resolved_gb, &empty_aliases) {
+                if let Some(ref mut having) = select.having {
+                    if let Some(bad_col) =
+                        find_non_grouped_col_with_fd(having, &resolved_gb, &empty_aliases, &from_entries, &fd_covered)
+                    {
                         if is_known_from_col(&bad_col) {
                             return Err((
                                 1055,
@@ -742,6 +1661,7 @@ pub(super) fn prepare_select_for_mysql(
                             ));
                         }
                     }
+                    wrap_having_with_any_value(having, &resolved_gb);
                 }
                 if let Some(ref mut ob) = query.order_by {
                     let mut ob_adds = Vec::new();
@@ -749,7 +1669,13 @@ pub(super) fn prepare_select_for_mysql(
                         if matches!(ob_expr.expr, Expr::Value(sqlparser::ast::Value::Number(_, _))) {
                             continue;
                         }
-                        if let Some(bad_col) = find_non_grouped_col(&ob_expr.expr, &resolved_gb, &select_aliases) {
+                        if let Some(bad_col) = find_non_grouped_col_with_fd(
+                            &ob_expr.expr,
+                            &resolved_gb,
+                            &select_aliases,
+                            &from_entries,
+                            &fd_covered,
+                        ) {
                             if is_known_from_col(&bad_col) {
                                 return Err((
                                     1055,
@@ -762,11 +1688,15 @@ pub(super) fn prepare_select_for_mysql(
                                 ));
                             }
                         }
-                        if expr_contains_aggregate(&ob_expr.expr) {
+                        if expr_contains_aggregate(&ob_expr.expr)
+                            || find_non_grouped_col(&ob_expr.expr, &resolved_gb, &select_aliases).is_some()
+                        {
+                            let mut wrapped = ob_expr.expr.clone();
+                            wrap_non_grouped_with_any_value(&mut wrapped, &resolved_gb);
                             let hidden_name = format!("{HIDDEN_ORDER_PREFIX}{strip_ob_cols}");
                             strip_ob_cols += 1;
                             ob_adds.push(SelectItem::ExprWithAlias {
-                                expr: ob_expr.expr.clone(),
+                                expr: wrapped,
                                 alias: Ident::new(hidden_name.clone()),
                             });
                             ob_expr.expr = Expr::Identifier(Ident::new(hidden_name));
@@ -795,7 +1725,7 @@ pub(super) fn prepare_select_for_mysql(
                     }
                 }
                 if let Some(ref mut having) = select.having {
-                    wrap_non_grouped_with_any_value(having, &resolved_gb);
+                    wrap_having_with_any_value(having, &resolved_gb);
                 }
                 if let Some(ref mut ob) = query.order_by {
                     let mut ob_adds = Vec::new();
@@ -1110,6 +2040,38 @@ mod tests {
 
         let fn_gb = "SELECT YEAR(post_date), MONTH(post_date), COUNT(*) FROM wp_posts GROUP BY YEAR(post_date), MONTH(post_date)";
         assert!(prepare_select_for_mysql(fn_gb, true, false, false, None, None).is_ok());
+
+        // Parenthesized SQL_CALC_FOUND_ROWS detection & LIMIT unwrapping
+        assert!(has_sql_calc_found_rows("(SELECT SQL_CALC_FOUND_ROWS id FROM u_fr) UNION ALL (SELECT id FROM u_fr) LIMIT 2"));
+        assert!(has_sql_calc_found_rows("(SELECT SQL_CALC_FOUND_ROWS id FROM u_fr LIMIT 2)"));
+        assert!(has_sql_calc_found_rows("WITH c AS (SELECT 1) (SELECT SQL_CALC_FOUND_ROWS id FROM u_fr LIMIT 2)"));
+        assert!(!has_sql_calc_found_rows("SELECT id, (SELECT SQL_CALC_FOUND_ROWS id FROM u_fr LIMIT 1) FROM u_fr LIMIT 1"));
+
+        let paren_plan = prepare_select_for_mysql("(SELECT id FROM u_fr LIMIT 2)", false, true, false, None, None).unwrap();
+        assert!(paren_plan.count_sql.as_deref().is_some_and(|c| !c.contains("LIMIT")), "{paren_plan:?}");
+
+        // HAVING alias substitution and ANY_VALUE wrapping for grouped keys & non-grouped cols
+        let h_ok = prepare_select_for_mysql(
+            "SELECT grp AS g, COUNT(*) FROM items GROUP BY g HAVING g = 'g1'",
+            true,
+            false,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(h_ok.sql.contains("ANY_VALUE(grp) = 'g1'"), "{}", h_ok.sql);
+
+        let h_nonstrict = prepare_select_for_mysql(
+            "SELECT grp, sort_k + 1 AS s1 FROM items GROUP BY grp HAVING s1 > 15",
+            false,
+            false,
+            false,
+            None,
+            None,
+        )
+        .unwrap();
+        assert!(h_nonstrict.sql.contains("ANY_VALUE(sort_k)"), "{}", h_nonstrict.sql);
     }
 
     #[test]

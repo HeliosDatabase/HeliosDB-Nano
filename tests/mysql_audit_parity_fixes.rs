@@ -1154,3 +1154,405 @@ async fn c2_6_only_full_group_by_implicit_aggregate_and_having() {
         .await;
     assert_eq!(r2.rows(), [["a", "2"], ["b", "1"]]);
 }
+
+#[tokio::test]
+async fn c1_1_prepared_show_describe_explain_and_last_insert_id_params() {
+    let db = test_db();
+    let mut c = trust_session(&db, CAPS).await;
+    c.ok("CREATE TABLE t_c11 (id INT AUTO_INCREMENT PRIMARY KEY, name VARCHAR(32))")
+        .await;
+    c.ok("INSERT INTO t_c11 (name) VALUES ('alice'), ('bob')").await;
+
+    // Every SHOW / DESCRIBE / DESC / EXPLAIN variant prepared + executed must emit
+    // binary-protocol rows (`0x00` header + NULL bitmap) rather than text rows.
+    for sql in [
+        "SHOW TABLES",
+        "SHOW TABLES LIKE 't_%'",
+        "SHOW DATABASES",
+        "SHOW VARIABLES LIKE 'sql_mode'",
+        "SHOW STATUS LIKE 'Threads%'",
+        "SHOW COLUMNS FROM t_c11",
+        "SHOW FULL COLUMNS FROM t_c11",
+        "SHOW INDEX FROM t_c11",
+        "SHOW CREATE TABLE t_c11",
+        "SHOW TABLE STATUS",
+        "SHOW ENGINES",
+        "SHOW COLLATION",
+        "SHOW CHARACTER SET",
+        "SHOW PLUGINS",
+        "SHOW PRIVILEGES",
+        "SHOW GRANTS",
+        "SHOW WARNINGS",
+        "SHOW PROCESSLIST",
+        "SHOW BRANCHES",
+        "SHOW heliosdb.branch",
+        "DESCRIBE t_c11",
+        "DESC t_c11",
+        "EXPLAIN t_c11",
+        "EXPLAIN SELECT * FROM t_c11",
+        "EXPLAIN ANALYZE SELECT * FROM t_c11",
+        "DESCRIBE SELECT * FROM t_c11",
+    ] {
+        let (sid, n) = stmt_prepare(&mut c, sql).await;
+        assert_eq!(n, 0, "sql={sql}");
+        c.write_packet(0, &build_execute_payload(sid, &[])).await;
+        let (cols, rows, _) = read_binary_result_set(&mut c).await;
+        assert!(!cols.is_empty(), "sql={sql}");
+        if sql == "SHOW WARNINGS" {
+            assert!(rows.is_empty(), "sql={sql}");
+        } else {
+            assert!(!rows.is_empty(), "sql={sql}");
+        }
+        if matches!(sql, "DESCRIBE t_c11" | "DESC t_c11" | "EXPLAIN t_c11") {
+            // `Default` column (index 4) has NULL encoded in the binary NULL bitmap.
+            assert!(matches!(rows[0][4], BinField::Null), "sql={sql} row={:?}", rows[0]);
+        }
+    }
+
+    // Parameterized EXPLAIN over COM_STMT_EXECUTE
+    let (esid, en) = stmt_prepare(&mut c, "EXPLAIN SELECT * FROM t_c11 WHERE id = ?").await;
+    assert_eq!(en, 1);
+    c.write_packet(0, &build_execute_payload(esid, &[PsVal::I32(1)])).await;
+    let (ecols, erows, _) = read_binary_result_set(&mut c).await;
+    assert_eq!(ecols[0].name, "QUERY PLAN");
+    assert!(!erows.is_empty());
+
+    // COM_QUERY EXPLAIN & DESCRIBE <stmt> must return a QUERY PLAN result set, not OK.
+    let exp_ans = c.query("EXPLAIN SELECT * FROM t_c11").await;
+    assert!(!exp_ans.rows().is_empty(), "{exp_ans:?}");
+    let desc_ans = c.query("DESCRIBE SELECT * FROM t_c11").await;
+    assert!(!desc_ans.rows().is_empty(), "{desc_ans:?}");
+
+    // LAST_INSERT_ID(?) and LAST_INSERT_ID(@x) in both COM_QUERY and COM_STMT_EXECUTE
+    c.ok("SET @x = 77").await;
+    assert_eq!(c.rows("SELECT LAST_INSERT_ID(@x)").await, [["77"]]);
+    assert_eq!(c.scalar("SELECT LAST_INSERT_ID()").await, "77");
+
+    let (lsid, ln) = stmt_prepare(&mut c, "SELECT LAST_INSERT_ID(?) AS lid").await;
+    assert_eq!(ln, 1);
+    c.write_packet(0, &build_execute_payload(lsid, &[PsVal::I32(123)])).await;
+    let (lcols, lrows, _) = read_binary_result_set(&mut c).await;
+    assert_eq!(lcols[0].name, "lid");
+    match lrows[0][0] {
+        BinField::I32(v) => assert_eq!(v, 123),
+        BinField::I64(v) => assert_eq!(v, 123),
+        ref other => panic!("unexpected {other:?}"),
+    }
+    assert_eq!(c.scalar("SELECT LAST_INSERT_ID()").await, "123");
+
+    let (expr_sid, expr_n) = stmt_prepare(&mut c, "SELECT LAST_INSERT_ID(? + 5) AS lid").await;
+    assert_eq!(expr_n, 1);
+    c.write_packet(0, &build_execute_payload(expr_sid, &[PsVal::I32(40)])).await;
+    let (_, expr_rows, _) = read_binary_result_set(&mut c).await;
+    match expr_rows[0][0] {
+        BinField::I32(v) => assert_eq!(v, 45),
+        BinField::I64(v) => assert_eq!(v, 45),
+        ref other => panic!("unexpected {other:?}"),
+    }
+    assert_eq!(c.scalar("SELECT LAST_INSERT_ID()").await, "45");
+
+    c.ok("SET @y = 301").await;
+    let (var_sid, _) = stmt_prepare(&mut c, "SELECT LAST_INSERT_ID(@y) AS lid").await;
+    c.write_packet(0, &build_execute_payload(var_sid, &[])).await;
+    let (_, var_rows, _) = read_binary_result_set(&mut c).await;
+    match var_rows[0][0] {
+        BinField::I32(v) => assert_eq!(v, 301),
+        BinField::I64(v) => assert_eq!(v, 301),
+        ref other => panic!("unexpected {other:?}"),
+    }
+    assert_eq!(c.scalar("SELECT LAST_INSERT_ID()").await, "301");
+}
+
+#[tokio::test]
+async fn c1_3_mysql_procedures_functions_triggers_with_escapes_and_hash_comments() {
+    let db = test_db();
+    for caps in [CAPS, CAPS_MULTI] {
+        let mut c = trust_session(&db, caps).await;
+        c.ok("DROP PROCEDURE IF EXISTS p_sq").await;
+        c.ok("DROP PROCEDURE IF EXISTS p_hash").await;
+        c.ok("DROP FUNCTION IF EXISTS fn_hash").await;
+        c.ok("DROP TABLE IF EXISTS t_c13_trg").await;
+        c.ok("CREATE TABLE t_c13_trg (id INT PRIMARY KEY, v TEXT)").await;
+
+        c.ok("CREATE PROCEDURE p_sq() BEGIN SELECT 'it\\'s; END;' AS s; SELECT 42 AS n; END")
+            .await;
+        c.ok("CREATE PROCEDURE p_hash() BEGIN SELECT 1 AS a; # comment (END) 'quote ; semi\n SELECT 2 AS b; END")
+            .await;
+        c.ok("CREATE FUNCTION fn_hash(x INT) RETURNS INT DETERMINISTIC NO SQL BEGIN # END\n RETURN x + 1; END")
+            .await;
+        c.ok(
+            "CREATE TRIGGER trg_hash BEFORE INSERT ON t_c13_trg FOR EACH ROW \
+             BEGIN # END 'quote; @var\n SET NEW.v = 'it\\'s; END;'; END # trailing",
+        )
+        .await;
+
+        c.ok("INSERT INTO t_c13_trg (id) VALUES (1)").await;
+        assert_eq!(c.rows("SELECT v FROM t_c13_trg WHERE id = 1").await, [["it's; END;"]]);
+        assert_eq!(c.scalar("SELECT fn_hash(41)").await, "42");
+
+        // Call p_sq() and consume both result sets + trailing OK
+        send_com_query_bytes(&mut c, b"CALL p_sq()").await;
+        let (_, r1) = read_text_result_with_meta(&mut c).await;
+        assert_eq!(String::from_utf8_lossy(r1[0][0].as_ref().unwrap()), "it's; END;");
+        let (_, r2) = read_text_result_with_meta(&mut c).await;
+        assert_eq!(String::from_utf8_lossy(r2[0][0].as_ref().unwrap()), "42");
+        let ok = c.read_packet().await;
+        assert_eq!(ok[0], 0x00);
+
+        // Single-statement trigger with `#` comment and `\'` escape
+        c.ok("DROP TABLE IF EXISTS t_c13_simple").await;
+        c.ok("CREATE TABLE t_c13_simple (id INT PRIMARY KEY, v TEXT)").await;
+        c.ok("CREATE TRIGGER trg_simple BEFORE INSERT ON t_c13_simple FOR EACH ROW # comment\n SET NEW.v = 'it\\'s; ok';")
+            .await;
+        c.ok("INSERT INTO t_c13_simple (id) VALUES (1)").await;
+        assert_eq!(c.rows("SELECT v FROM t_c13_simple WHERE id = 1").await, [["it's; ok"]]);
+
+        // CREATE EVENT ... DO BEGIN ... END stays rejoined and hits routine_ddl event refusal, not 1064.
+        let (ev_code, ev_msg) = c
+            .err("CREATE EVENT ev1 ON SCHEDULE EVERY 1 HOUR DO BEGIN SELECT 1; SELECT 2; END")
+            .await;
+        assert_ne!(ev_code, 1064, "must not split inside BEGIN..END: {ev_msg}");
+        assert!(ev_msg.contains("CREATE EVENT is not supported"), "{ev_code}: {ev_msg}");
+    }
+}
+
+#[tokio::test]
+async fn c2_1_wire_triple_and_quad_dashes_plus_binary_decode() {
+    let db = test_db();
+    let mut c = trust_session(&db, CAPS_MULTI).await;
+
+    assert_eq!(c.scalar("SELECT 5--1").await, "6");
+    assert_eq!(c.scalar("SELECT 5---1").await, "4");
+    assert_eq!(c.scalar("SELECT 5----1").await, "6");
+    assert_eq!(c.scalar("SELECT 5 -- 1").await, "5");
+    assert_eq!(c.scalar("SELECT 5 --- 1").await, "4");
+    assert_eq!(c.scalar("SELECT 5 ---- 1").await, "6");
+    assert_eq!(c.scalar("SELECT 5----- 1").await, "4");
+    assert_eq!(c.scalar("SELECT 5--").await, "5");
+    assert_eq!(c.scalar("SELECT '5 --- 1'").await, "5 --- 1");
+    assert_eq!(c.scalar("SELECT `5 --- 1` FROM (SELECT 1 AS `5 --- 1`) t").await, "1");
+    assert_eq!(c.scalar("SELECT /* 5 --- 1 */ 1").await, "1");
+    assert_eq!(c.scalar("SELECT 1 # 5 --- 1").await, "1");
+
+    let (bad_dash_code, _) = c.err("SELECT -- -1").await;
+    assert_eq!(bad_dash_code, 1064);
+    let (bad_col_code, _) = c.err("SELECT 5--comment").await;
+    assert_eq!(bad_col_code, 1054);
+
+    // Multi-statement batch: `5 --- 1` must not swallow `; SELECT 2`.
+    send_com_query_bytes(&mut c, b"SELECT 5 --- 1; SELECT 2").await;
+    let (_, r1) = read_text_result_with_meta(&mut c).await;
+    assert_eq!(String::from_utf8_lossy(r1[0][0].as_ref().unwrap()), "4");
+    let (_, r2) = read_text_result_with_meta(&mut c).await;
+    assert_eq!(String::from_utf8_lossy(r2[0][0].as_ref().unwrap()), "2");
+
+    // `5 --- X'61'` must NOT treat `--- X'61'` as a comment.
+    send_com_query_bytes(&mut c, b"SELECT 5 --- X'61'").await;
+    let (_, err_pkt) = read_logical_packet(&mut c).await;
+    assert_eq!(err_pkt[0], 0xFF, "expected error for 5 - bytea, got {err_pkt:?}");
+}
+
+#[tokio::test]
+async fn c2_6_r2_2_wildcards_having_aliases_and_fd_group_by() {
+    let db = test_db();
+    let mut c = trust_session(&db, CAPS).await;
+    c.ok("CREATE TABLE wp_t (ID INT PRIMARY KEY, title TEXT, non_pk INT)")
+        .await;
+    c.ok("INSERT INTO wp_t VALUES (1, 'one', 10), (2, 'two', 10)").await;
+
+    c.ok("CREATE TABLE items_r22 (id INT PRIMARY KEY, grp TEXT, sort_k INT, name TEXT)")
+        .await;
+    c.ok("INSERT INTO items_r22 VALUES (1, 'g1', 10, 'alpha'), (2, 'g2', 20, 'beta'), (3, 'g2', 5, 'gamma')")
+        .await;
+
+    // ONLY_FULL_GROUP_BY ON
+    assert_eq!(c.err("SELECT *, COUNT(*) FROM wp_t").await.0, 1055);
+    assert_eq!(c.err("SELECT wp_t.*, COUNT(*) FROM wp_t").await.0, 1055);
+    assert_eq!(c.err("SELECT *, COUNT(*) FROM wp_t GROUP BY non_pk").await.0, 1055);
+    assert_eq!(c.err("SELECT *, COUNT(*) FROM no_such_tbl").await.0, 1146);
+
+    // Functional dependency on PK allows `SELECT *, COUNT(*) FROM wp_t GROUP BY ID`.
+    let pk_fd = c.query("SELECT *, COUNT(*) FROM wp_t GROUP BY ID ORDER BY ID").await;
+    assert_eq!(pk_fd.columns(), ["ID", "title", "non_pk", "count"]);
+    assert_eq!(pk_fd.rows(), [["1", "one", "10", "1"], ["2", "two", "10", "1"]]);
+
+    assert_eq!(
+        c.rows("SELECT grp AS g, COUNT(*) FROM items_r22 GROUP BY g HAVING g = 'g1'")
+            .await,
+        [["g1", "1"]]
+    );
+    assert_eq!(
+        c.rows("SELECT grp, COUNT(*) FROM items_r22 GROUP BY grp HAVING grp = 'g1'")
+            .await,
+        [["g1", "1"]]
+    );
+    assert_eq!(
+        c.rows("SELECT grp, COUNT(*) AS c FROM items_r22 GROUP BY grp HAVING c > 1 ORDER BY grp")
+            .await,
+        [["g2", "2"]]
+    );
+    assert_eq!(
+        c.rows("SELECT grp, COUNT(*) AS sort_k FROM items_r22 GROUP BY grp HAVING sort_k > 1 ORDER BY grp")
+            .await,
+        [["g2", "2"]]
+    );
+    assert_eq!(
+        c.err("SELECT grp, sort_k + 1 AS s1 FROM items_r22 GROUP BY grp HAVING s1 > 15")
+            .await
+            .0,
+        1055
+    );
+
+    // sql_mode = ''
+    c.ok("SET SESSION sql_mode = ''").await;
+    let nonstrict_star = c.query("SELECT *, COUNT(*) FROM wp_t").await;
+    assert_eq!(nonstrict_star.columns(), ["ID", "title", "non_pk", "count"]);
+    assert_eq!(nonstrict_star.rows().len(), 1);
+    assert_eq!(nonstrict_star.rows()[0][3], "2");
+    assert!(
+        nonstrict_star.rows()[0][1] == "one" || nonstrict_star.rows()[0][1] == "two",
+        "{:?}",
+        nonstrict_star.rows()
+    );
+
+    let qual_star_res = c.query("SELECT wp_t.*, COUNT(*) FROM wp_t").await;
+    assert_eq!(qual_star_res.columns(), ["ID", "title", "non_pk", "count"]);
+    assert_eq!(qual_star_res.rows().len(), 1);
+    assert_eq!(qual_star_res.rows()[0][3], "2");
+
+    assert_eq!(
+        c.rows("SELECT grp, sort_k + 1 AS s1, UPPER(name) FROM items_r22 GROUP BY grp HAVING s1 > 15 ORDER BY grp")
+            .await,
+        [["g2", "21", "BETA"]]
+    );
+    assert_eq!(
+        c.rows("SELECT grp AS g, COUNT(*) FROM items_r22 GROUP BY g HAVING g = 'g1'")
+            .await,
+        [["g1", "1"]]
+    );
+    assert_eq!(
+        c.rows("SELECT grp, COUNT(*) AS c FROM items_r22 GROUP BY grp HAVING c > 0 ORDER BY grp")
+            .await,
+        [["g1", "1"], ["g2", "2"]]
+    );
+}
+
+#[tokio::test]
+async fn unchallenged_spatial_key_parenthesized_calc_found_rows_and_replace_triggers() {
+    let db = test_db();
+    let mut c = trust_session(&db, CAPS).await;
+
+    // 1. ADD SPATIAL KEY -> SHOW INDEX reports Index_type = "SPATIAL"
+    c.ok("CREATE TABLE t_sp (id INT PRIMARY KEY, geom TEXT)").await;
+    c.ok("ALTER TABLE t_sp ADD SPATIAL KEY idx_sp (geom)").await;
+    let idx_ans = c.query("SHOW INDEX FROM t_sp").await;
+    let idx_rows = idx_ans.rows();
+    let sp_row = idx_rows
+        .iter()
+        .find(|r| r.get(2).map(String::as_str) == Some("idx_sp"))
+        .expect("idx_sp in SHOW INDEX");
+    assert_eq!(sp_row[10], "SPATIAL");
+
+    // 2. Parenthesized SQL_CALC_FOUND_ROWS on UNION ALL & single query + negative control
+    c.ok("CREATE TABLE u_fr_p (id INT PRIMARY KEY)").await;
+    c.ok("INSERT INTO u_fr_p VALUES (1), (2), (3), (4)").await;
+
+    let u_ans = c
+        .query("(SELECT SQL_CALC_FOUND_ROWS id FROM u_fr_p) UNION ALL (SELECT id FROM u_fr_p) LIMIT 2")
+        .await;
+    assert_eq!(u_ans.rows().len(), 2);
+    assert_eq!(c.scalar("SELECT FOUND_ROWS()").await, "8");
+
+    let (psid, pn) =
+        stmt_prepare(&mut c, "(SELECT SQL_CALC_FOUND_ROWS id FROM u_fr_p) UNION ALL (SELECT id FROM u_fr_p) LIMIT ?")
+            .await;
+    assert_eq!(pn, 1);
+    c.write_packet(0, &build_execute_payload(psid, &[PsVal::I32(2)])).await;
+    let (_, prows, _) = read_binary_result_set(&mut c).await;
+    assert_eq!(prows.len(), 2);
+    assert_eq!(c.scalar("SELECT FOUND_ROWS()").await, "8");
+
+    let single_paren = c.query("(SELECT SQL_CALC_FOUND_ROWS id FROM u_fr_p LIMIT 2)").await;
+    assert_eq!(single_paren.rows().len(), 2);
+    assert_eq!(c.scalar("SELECT FOUND_ROWS()").await, "4");
+
+    // Negative control: nested scalar subquery SQL_CALC_FOUND_ROWS must not override outer FOUND_ROWS().
+    let neg = c
+        .query("SELECT id, (SELECT SQL_CALC_FOUND_ROWS id FROM u_fr_p LIMIT 1) AS sub FROM u_fr_p ORDER BY id LIMIT 1")
+        .await;
+    assert_eq!(neg.rows().len(), 1);
+    assert_eq!(c.scalar("SELECT FOUND_ROWS()").await, "1");
+
+    // 3. REPLACE INTO with BEFORE/AFTER DELETE and BEFORE/AFTER INSERT row triggers
+    c.ok("CREATE TABLE rep_t (id INT AUTO_INCREMENT PRIMARY KEY, u INT UNIQUE, val TEXT)")
+        .await;
+    c.ok("CREATE TABLE rep_log (seq INT AUTO_INCREMENT PRIMARY KEY, phase TEXT, row_id INT, row_val TEXT)")
+        .await;
+    c.ok(
+        "CREATE TRIGGER rep_bd BEFORE DELETE ON rep_t FOR EACH ROW \
+         BEGIN \
+           IF OLD.val = 'lock_del' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'delete blocked'; END IF; \
+           INSERT INTO rep_log (phase, row_id, row_val) VALUES ('BD', OLD.id, OLD.val); \
+         END",
+    )
+    .await;
+    c.ok(
+        "CREATE TRIGGER rep_ad AFTER DELETE ON rep_t FOR EACH ROW \
+         INSERT INTO rep_log (phase, row_id, row_val) VALUES ('AD', OLD.id, OLD.val);",
+    )
+    .await;
+    c.ok(
+        "CREATE TRIGGER rep_bi BEFORE INSERT ON rep_t FOR EACH ROW \
+         BEGIN \
+           IF NEW.val = 'lock_ins' THEN SIGNAL SQLSTATE '45000' SET MESSAGE_TEXT = 'insert blocked'; END IF; \
+           SET NEW.val = CONCAT('bi:', NEW.val); \
+         END",
+    )
+    .await;
+    c.ok(
+        "CREATE TRIGGER rep_ai AFTER INSERT ON rep_t FOR EACH ROW \
+         INSERT INTO rep_log (phase, row_id, row_val) VALUES ('AI', NEW.id, NEW.val);",
+    )
+    .await;
+
+    c.ok("INSERT INTO rep_t (id, u, val) VALUES (1, 10, 'orig1'), (2, 20, 'orig2')")
+        .await;
+    c.ok("DELETE FROM rep_log").await;
+
+    // Dual conflict (id=1 AND u=20) deletes 2 rows and inserts 1 row => affected = 3
+    assert_eq!(c.affected("REPLACE INTO rep_t (id, u, val) VALUES (1, 20, 'v_dual')").await, 3);
+    assert_eq!(c.rows("SELECT id, u, val FROM rep_t ORDER BY id").await, [["1", "20", "bi:v_dual"]]);
+    let phases = c.rows("SELECT phase, row_id, row_val FROM rep_log ORDER BY seq").await;
+    assert_eq!(phases.iter().filter(|r| r[0] == "BD").count(), 2, "{phases:?}");
+    assert_eq!(phases.iter().filter(|r| r[0] == "AD").count(), 2, "{phases:?}");
+    assert_eq!(phases.iter().filter(|r| r[0] == "AI").count(), 1, "{phases:?}");
+    assert!(phases.iter().any(|r| r[0] == "AI" && r[1] == "1" && r[2] == "bi:v_dual"), "{phases:?}");
+
+    // AUTO_INCREMENT PK visibility in AFTER INSERT via REPLACE INTO (no id given)
+    c.ok("DELETE FROM rep_log").await;
+    assert_eq!(c.affected("REPLACE INTO rep_t (u, val) VALUES (30, 'auto_v')").await, 1);
+    let ai_rows = c.rows("SELECT row_id, row_val FROM rep_log WHERE phase = 'AI'").await;
+    assert_eq!(ai_rows.len(), 1);
+    assert!(ai_rows[0][0].parse::<i64>().unwrap() >= 2, "{ai_rows:?}");
+    assert_eq!(ai_rows[0][1], "bi:auto_v");
+
+    // Atomic rollback when BEFORE INSERT signals AFTER DELETE already ran for the replaced row
+    c.ok("INSERT INTO rep_t (id, u, val) VALUES (50, 500, 'keep_me')").await;
+    c.ok("DELETE FROM rep_log").await;
+    let (sig_code, _) = c.err("REPLACE INTO rep_t (id, u, val) VALUES (50, 500, 'lock_ins')").await;
+    assert_eq!(sig_code, 1644);
+    assert_eq!(c.rows("SELECT val FROM rep_t WHERE id = 50").await, [["bi:keep_me"]]);
+    assert_eq!(c.rows("SELECT phase FROM rep_log").await, Vec::<Vec<String>>::new());
+
+    // Prepared REPLACE INTO fires row triggers too
+    let (rsid, rn) = stmt_prepare(&mut c, "REPLACE INTO rep_t (id, u, val) VALUES (?, ?, ?)").await;
+    assert_eq!(rn, 3);
+    c.write_packet(
+        0,
+        &build_execute_payload(rsid, &[PsVal::I32(50), PsVal::I32(500), PsVal::Str("prep".into())]),
+    )
+    .await;
+    let ok = c.read_packet().await;
+    assert_eq!(ok[0], 0x00);
+    assert_eq!(c.rows("SELECT val FROM rep_t WHERE id = 50").await, [["bi:prep"]]);
+}
