@@ -6,9 +6,8 @@ use heliosdb_nano::protocol::postgres::handler::sqlstate_for_error;
 use heliosdb_nano::protocol::postgres::server::{PgServer, PgServerConfig};
 use heliosdb_nano::session::IsolationLevel;
 use heliosdb_nano::{Config, EmbeddedDatabase, Error, Value};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::sync::{mpsc, Arc};
+use std::time::Duration;
 use tokio::time::timeout;
 use tokio_postgres::NoTls;
 
@@ -36,35 +35,25 @@ fn setup_db() -> Arc<EmbeddedDatabase> {
          BEGIN \
            INSERT INTO log VALUES ('one'); \
            COMMIT; \
-           INSERT INTO ev VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET v = 2; \
+           UPDATE ev SET v = v + 1 WHERE id = 1; \
          END $$",
     )
     .unwrap();
     db
 }
 
-fn spawn_delete_committer(
-    db: &Arc<EmbeddedDatabase>,
-    name: &str,
-) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
-    let holder = db.create_session(name, IsolationLevel::ReadCommitted).unwrap();
-    db.execute_for_session(holder, "BEGIN").unwrap();
-    db.execute_for_session(holder, "DELETE FROM ev WHERE id = 1").unwrap();
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_flag = Arc::clone(&stop);
-    let db_commit = Arc::clone(db);
-    let handle = std::thread::spawn(move || {
-        let deadline = Instant::now() + Duration::from_secs(3);
-        while !stop_flag.load(Ordering::Relaxed)
-            && db_commit.storage.row_locks().waiting() == 0
-            && Instant::now() < deadline
-        {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        db_commit.execute_for_session(holder, "COMMIT").unwrap();
-        let _ = db_commit.destroy_session(holder);
+fn hold_change(db: &EmbeddedDatabase, table: &'static str) -> (mpsc::Sender<()>, std::thread::JoinHandle<()>) {
+    let epochs = Arc::clone(db.storage.layout_epochs());
+    let (begun_tx, begun_rx) = mpsc::channel();
+    let (end_tx, end_rx) = mpsc::channel::<()>();
+    let holder = std::thread::spawn(move || {
+        let change = epochs.debug_begin_change(&[table]);
+        begun_tx.send(()).unwrap();
+        let _ = end_rx.recv();
+        drop(change);
     });
-    (stop, handle)
+    begun_rx.recv().unwrap();
+    (end_tx, holder)
 }
 
 #[test]
@@ -74,7 +63,7 @@ fn committed_procedure_does_not_retry_across_embedded_surfaces() {
         let sid = db
             .create_session("call_retry_test", IsolationLevel::ReadCommitted)
             .unwrap();
-        let (stop, committer) = spawn_delete_committer(&db, "delete_holder");
+        let (end, holder) = hold_change(&db, "ev");
         let res = match mode {
             "execute" => db.execute("CALL steps()"),
             "execute_params" => db.execute_params("CALL steps()", &[]),
@@ -84,13 +73,13 @@ fn committed_procedure_does_not_retry_across_embedded_surfaces() {
                 "DO $$ BEGIN \
                    INSERT INTO log VALUES ('one'); \
                    COMMIT; \
-                   INSERT INTO ev VALUES (1, 2) ON CONFLICT (id) DO UPDATE SET v = 2; \
+                   UPDATE ev SET v = v + 1 WHERE id = 1; \
                  END $$",
             ),
             _ => unreachable!(),
         };
-        stop.store(true, Ordering::Relaxed);
-        let _ = committer.join();
+        let _ = end.send(());
+        let _ = holder.join();
         let err = res.err().expect("expected 40001 serialization failure after COMMIT");
         assert_eq!(sqlstate_for_error(&err), "40001", "{mode}: {err}");
         match &err {
@@ -136,7 +125,7 @@ async fn committed_procedure_does_not_retry_over_pg_wire() {
             let _ = connection.await;
         });
 
-        let (stop, committer) = spawn_delete_committer(&db, "wire_delete_holder");
+        let (end, holder) = hold_change(&db, "ev");
         let wire_res = if extended {
             timeout(Duration::from_secs(5), client.execute("CALL steps()", &[]))
                 .await
@@ -148,8 +137,8 @@ async fn committed_procedure_does_not_retry_over_pg_wire() {
                 .unwrap()
                 .map(|_| ())
         };
-        stop.store(true, Ordering::Relaxed);
-        let _ = committer.join();
+        let _ = end.send(());
+        let _ = holder.join();
         server_handle.abort();
 
         let wire_err = wire_res.unwrap_err();
