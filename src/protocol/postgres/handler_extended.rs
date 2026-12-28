@@ -803,7 +803,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
                     .unwrap_or_default();
                 self.prepared_statements
                     .update_portal_state(&portal_name, PortalState::Complete)?;
-                return self.answer_pg_promote(call, Some(&formats)).await;
+                return Box::pin(self.answer_pg_promote(call, Some(&formats))).await;
             }
             #[cfg(feature = "ha-tier1")]
             if let Some(parsed) = crate::replication::online_ops::statement::parse(&statement.query) {
@@ -814,7 +814,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
                     .unwrap_or_default();
                 self.prepared_statements
                     .update_portal_state(&portal_name, PortalState::Complete)?;
-                return self.answer_online_ha(parsed, Some(&formats)).await;
+                return Box::pin(self.answer_online_ha(parsed, Some(&formats))).await;
             }
 
             let trimmed_query = statement.query.trim();
@@ -855,7 +855,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
                 let reported_before = self.statement_error_reported;
                 self.suppress_ready_for_query = true;
                 self.statement_error_reported = false;
-                let result = self.handle_single_query(&statement.query).await;
+                let result = Box::pin(self.handle_single_query(&statement.query)).await;
                 let inline_error = self.statement_error_reported;
                 self.statement_error_reported |= reported_before;
                 self.suppress_ready_for_query = previous_suppress_ready;
@@ -952,10 +952,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
                 .prepared_statements
                 .get_portal(&portal_name)?
                 .ok_or_else(|| Error::query_execution(format!("Portal '{}' not found", portal_name)))?;
-            if self
-                .execute_sql_std_extended(&statement, &portal, &param_values)
-                .await?
-            {
+            if Box::pin(self.execute_sql_std_extended(&statement, &portal, &param_values)).await? {
                 return Ok(());
             }
         }

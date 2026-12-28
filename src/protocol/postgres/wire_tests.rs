@@ -15256,24 +15256,69 @@ async fn wire_call_plpgsql_if_takes_the_selected_branch_on_both_protocols() {
 }
 
 /// Run one statement through Parse / Bind / Execute with text parameters.
+/// Boxed so multi-statement tests on 2 MiB threads do not accumulate inline
+/// handler future frames on the stack.
 #[allow(clippy::unwrap_used, clippy::expect_used)]
-async fn extended_run(
-    handler: &mut PgConnectionHandler<DuplexStream>,
-    client: &mut DuplexStream,
-    sql: &str,
+fn extended_run<'a>(
+    handler: &'a mut PgConnectionHandler<DuplexStream>,
+    client: &'a mut DuplexStream,
+    sql: &'a str,
     params: &[&str],
-) -> Vec<u8> {
-    handler
-        .handle_parse_extended("x".into(), sql.into(), vec![])
-        .await
-        .expect("parse");
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = Vec<u8>> + 'a>> {
     let values: Vec<Option<Vec<u8>>> = params.iter().map(|p| Some(p.as_bytes().to_vec())).collect();
-    handler
-        .handle_bind_extended("xp".into(), "x".into(), vec![0; values.len()], values, vec![])
+    Box::pin(async move {
+        Box::pin(handler.handle_parse_extended("x".into(), sql.into(), vec![]))
+            .await
+            .expect("parse");
+        Box::pin(handler.handle_bind_extended(
+            "xp".into(),
+            "x".into(),
+            vec![0; values.len()],
+            values,
+            vec![],
+        ))
         .await
         .expect("bind");
-    handler.handle_execute_extended("xp".into(), 0).await.expect("execute");
-    drain(client).await
+        let mut out = Vec::new();
+        let mut buf = vec![0u8; 65536];
+        let mut exec_fut = Box::pin(handler.handle_execute_extended("xp".into(), 0));
+        let mut client_open = true;
+        loop {
+            if client_open {
+                tokio::select! {
+                    res = &mut exec_fut => {
+                        res.expect("execute");
+                        break;
+                    }
+                    read_res = client.read(&mut buf) => {
+                        match read_res {
+                            Ok(0) | Err(_) => client_open = false,
+                            Ok(n) => out.extend_from_slice(&buf[..n]),
+                        }
+                    }
+                }
+            } else {
+                exec_fut.await.expect("execute");
+                break;
+            }
+        }
+        out.extend_from_slice(&drain(client).await);
+        out
+    })
+}
+
+#[allow(clippy::expect_used)]
+fn extended_parse_expect_err<'a>(
+    handler: &'a mut PgConnectionHandler<DuplexStream>,
+    name: &'a str,
+    sql: &'a str,
+    msg: &'a str,
+) -> std::pin::Pin<Box<dyn std::future::Future<Output = crate::Error> + 'a>> {
+    Box::pin(async move {
+        Box::pin(handler.handle_parse_extended(name.into(), sql.into(), vec![]))
+            .await
+            .expect_err(msg)
+    })
 }
 
 /// v06.1: a bound `UPDATE … WHERE id = $1` inside BEGIN, after an INSERT of
@@ -15458,17 +15503,23 @@ fn extended_query_deep_set_ops_and_54001_on_2mib_stack() {
                     .map(|i| format!("SELECT {i} AS v"))
                     .collect::<Vec<_>>()
                     .join(" EXCEPT ");
-                let err = handler
-                    .handle_parse_extended("too_deep".into(), sql_4098_except.clone(), vec![])
-                    .await
-                    .expect_err("4098-way EXCEPT must return 54001");
+                let err = extended_parse_expect_err(
+                    &mut handler,
+                    "too_deep",
+                    &sql_4098_except,
+                    "4098-way EXCEPT must return 54001",
+                )
+                .await;
                 assert_eq!(super::handler::sqlstate_for_error(&err), "54001", "got {err}");
 
                 let win_sql = format!("SELECT count(*) OVER (PARTITION BY ({sql_4098_except}))");
-                let win_err = handler
-                    .handle_parse_extended("too_deep_win".into(), win_sql, vec![])
-                    .await
-                    .expect_err("4098-way window PARTITION BY must return 54001");
+                let win_err = extended_parse_expect_err(
+                    &mut handler,
+                    "too_deep_win",
+                    &win_sql,
+                    "4098-way window PARTITION BY must return 54001",
+                )
+                .await;
                 assert_eq!(super::handler::sqlstate_for_error(&win_err), "54001", "got {win_err}");
 
                 let _ = extended_run(
@@ -15482,10 +15533,13 @@ fn extended_query_deep_set_ops_and_54001_on_2mib_stack() {
                     "INSERT INTO pg_conf_t VALUES (1, 10) ON CONFLICT (id) \
                      DO UPDATE SET v = ({sql_4098_except})"
                 );
-                let upsert_err = handler
-                    .handle_parse_extended("too_deep_upsert".into(), upsert_sql, vec![])
-                    .await
-                    .expect_err("4098-way ON CONFLICT DO UPDATE must return 54001");
+                let upsert_err = extended_parse_expect_err(
+                    &mut handler,
+                    "too_deep_upsert",
+                    &upsert_sql,
+                    "4098-way ON CONFLICT DO UPDATE must return 54001",
+                )
+                .await;
                 assert_eq!(
                     super::handler::sqlstate_for_error(&upsert_err),
                     "54001",
