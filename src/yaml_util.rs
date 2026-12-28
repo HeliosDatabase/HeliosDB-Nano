@@ -27,7 +27,6 @@ pub fn to_yaml_string<T: Serialize + ?Sized>(value: &T) -> std::result::Result<S
     let yaml_val = json_to_yaml(json_val);
     let mut out = String::new();
     let mut emitter = YamlEmitter::new(&mut out);
-    emitter.multiline_strings(true);
     emitter.dump(&yaml_val).map_err(|e| e.to_string())?;
     if !out.ends_with('\n') {
         out.push('\n');
@@ -171,6 +170,21 @@ mod tests {
         assert!(yaml.is_ok(), "YAML emission should succeed: {yaml:?}");
         if let Ok(text) = yaml {
             assert!(text.ends_with('\n'));
+            let back = parse_yaml_to_json(&text);
+            assert_eq!(back, Ok(input));
+        }
+    }
+
+    #[test]
+    fn roundtrips_multiline_strings_without_trailing_newline_drift() {
+        let input = json!({
+            "without_trailing": "line1\nline2",
+            "with_trailing": "line1\nline2\n",
+            "nested": ["a\nb", "c\nd\n"]
+        });
+        let yaml = to_yaml_string(&input);
+        assert!(yaml.is_ok(), "YAML emission should succeed: {yaml:?}");
+        if let Ok(text) = yaml {
             let back = parse_yaml_to_json(&text);
             assert_eq!(back, Ok(input));
         }

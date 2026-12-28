@@ -279,8 +279,11 @@ fn valid_body(route: &Route) -> &'static str {
         ("pinecone", "POST", path) if path.ends_with("/query") => r#"{"vector":[1.0,0.0,0.0],"topK":1}"#,
         ("pinecone", "POST", path) if path.ends_with("/vectors/update") => r#"{"id":"x1"}"#,
         ("pinecone", "POST", path) if path.ends_with("/vectors/delete") => r#"{"ids":["x1"]}"#,
-        ("pinecone", "POST", _) => "{}",
-        ("query", "POST", _) => r#"{"sql":"SELECT 1"}"#,
+        ("query", "POST", _)
+        | ("proposals", "POST", "/:id/execute" | "/:id/query")
+        | ("oads", "POST", "/ghostbranch/branches/:name/query" | "/shadowcut/cuts/:id/compare") => {
+            r#"{"sql":"SELECT 1"}"#
+        }
         ("data", "DELETE", _) => "{}",
         (_, "GET" | "DELETE", _) => "",
         ("webhooks", "POST", "/github") => {
@@ -315,8 +318,9 @@ fn valid_body(route: &Route) -> &'static str {
         ("vectors", "POST", "/stores/:store_name/vectors") => r#"{"vectors":[[1.0,2.0,3.0]]}"#,
         ("vectors", "POST", "/stores/:store_name/upsert") => r#"{"vectors":[{"id":"a","values":[1.0,2.0,3.0]}]}"#,
         ("vectors", "POST", "/stores/:store_name/search") => r#"{"vector":[1.0,2.0,3.0]}"#,
-        ("vectors", "POST", "/stores/:store_name/search/text") => r#"{"text":"hello"}"#,
-        ("vectors", "POST", "/stores/:store_name/search/hybrid") => r#"{"text":"hello"}"#,
+        ("vectors", "POST", "/stores/:store_name/search/text" | "/stores/:store_name/search/hybrid") => {
+            r#"{"text":"hello"}"#
+        }
         ("vectors", "POST", "/stores/:store_name/texts") => r#"{"texts":["hello"]}"#,
         ("branches", "POST", "/") => r#"{"name":"ft_branch"}"#,
         ("branches", "POST", "/:name/merge") => r#"{"target":"main"}"#,
@@ -324,7 +328,8 @@ fn valid_body(route: &Route) -> &'static str {
         ("data", "POST", _) => r#"{"rows":[{"id":2,"name":"two"}]}"#,
         ("data", "PUT", _) => r#"{"values":{"name":"uno"},"filter":"id = 1"}"#,
         // OADS-002 BranchGym (/v1/gym/*) — 11 POST routes
-        ("gym", "POST", "/capture" | "/snapshots" | "/snapshots/capture") => {
+        ("gym", "POST", "/capture" | "/snapshots" | "/snapshots/capture")
+        | ("oads", "POST", "/tags" | "/mind/export") => {
             r#"{"name":"x1","branch":"main"}"#
         }
         ("gym", "POST", "/fork" | "/fork_batch") => {
@@ -341,8 +346,6 @@ fn valid_body(route: &Route) -> &'static str {
         // OADS-001 SpecTX (/v1/proposals/*, /v1/spectx/*)
         ("proposals", "POST", "/") => r#"{"name":"ft_prop"}"#,
         ("proposals", "POST", "/race") => r#"{"proposals":["x1"],"score_expr":"SELECT 1"}"#,
-        ("proposals", "POST", "/:id/execute") => r#"{"sql":"SELECT 1"}"#,
-        ("proposals", "POST", "/:id/query") => r#"{"sql":"SELECT 1"}"#,
         ("proposals", "POST", "/guards") => {
             r#"{"name":"ft_guard","kind":{"kind":"no_ddl_drop"},"severity":"block"}"#
         }
@@ -350,7 +353,6 @@ fn valid_body(route: &Route) -> &'static str {
             r#"{"spec_version":"0.1","proposal_id":"x1","proposal_name":"x1","branch_name":"main","parent_branch":"main","base_scn":0,"head_scn":0,"author":"test","rows_inserted":0,"rows_updated":0,"rows_deleted":0,"schema_changes":0,"affected_tables":[],"pk_merkle_root":"","guard_verdicts":[],"all_block_guards_passed":true,"created_at_rfc3339":"2026-01-01T00:00:00Z","signature_alg":"none"}"#
         }
         // OADS Wave 1–3 (/v1/*)
-        ("oads", "POST", "/tags") => r#"{"name":"x1","branch":"main"}"#,
         ("oads", "POST", "/trusttags/policies") => {
             r#"{"name":"ft_pol","mask":1,"protected_tables":["ft_items"]}"#
         }
@@ -360,7 +362,6 @@ fn valid_body(route: &Route) -> &'static str {
         ("oads", "POST", "/context/compile") => {
             r#"{"query":"SELECT * FROM ft_items","budget_tokens":100}"#
         }
-        ("oads", "POST", "/mind/export") => r#"{"name":"x1","branch":"main"}"#,
         ("oads", "POST", "/mind/hibernate" | "/mind/wake" | "/mind/archive") => r#"{"name":"x1"}"#,
         ("oads", "POST", "/mind/import") => r#"{"bundle_b64":""}"#,
         ("oads", "POST", "/polyspec/validate") => r#"{"name":"ft_stack","bindings":[]}"#,
@@ -370,7 +371,6 @@ fn valid_body(route: &Route) -> &'static str {
             r#"{"name":"ft_bind","query_sql":"SELECT 1","target_channel":"ch1"}"#
         }
         ("oads", "POST", "/ghostbranch/branches") => r#"{"name":"ft_ghost"}"#,
-        ("oads", "POST", "/ghostbranch/branches/:name/query") => r#"{"sql":"SELECT 1"}"#,
         ("oads", "POST", "/ghostbranch/branches/:name/export") => r#"{"table":"ft_items"}"#,
         ("oads", "POST", "/agentwasm/functions") => r#"{"name":"ft_wasm","wasm_hex":"0061736d01000000"}"#,
         ("oads", "POST", "/semcache/put") => {
@@ -412,7 +412,6 @@ fn valid_body(route: &Route) -> &'static str {
             r#"{"source_branch":"main","peer_id":"p1","key_id":"k1"}"#
         }
         ("oads", "POST", "/shadowcut/cuts") => r#"{"cut_id":"x1"}"#,
-        ("oads", "POST", "/shadowcut/cuts/:id/compare") => r#"{"sql":"SELECT 1"}"#,
         _ => "{}",
     }
 }

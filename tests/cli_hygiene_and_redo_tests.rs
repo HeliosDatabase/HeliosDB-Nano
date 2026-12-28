@@ -350,3 +350,148 @@ fn cli_dump_append_captures_only_modified_tables_across_invocations() {
         "expected 'No dirty tables to dump', got: {err}"
     );
 }
+
+#[test]
+fn cli_dump_append_rejects_existing_full_dump_and_preserves_dirty_state() {
+    let bin = env!("CARGO_BIN_EXE_heliosdb-nano");
+    let dir = tempfile::tempdir().unwrap();
+    let db_dir = dir.path().join("db");
+    let full_dump = dir.path().join("full.heliodump");
+    let inc_dump = dir.path().join("inc.heliodump");
+    let restored_dir = dir.path().join("restored");
+
+    let init_sql = Command::new(bin)
+        .args([
+            "sql",
+            "-d",
+            db_dir.to_str().unwrap(),
+            "-c",
+            "CREATE TABLE t1 (id INT PRIMARY KEY, v TEXT); INSERT INTO t1 VALUES (1, 'keep'); CREATE TABLE t2 (id INT PRIMARY KEY, v TEXT); INSERT INTO t2 VALUES (1, 'v1'), (2, 'v2');",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        init_sql.status.success(),
+        "init sql failed: {}",
+        String::from_utf8_lossy(&init_sql.stderr)
+    );
+
+    let full = Command::new(bin)
+        .args([
+            "dump",
+            "-d",
+            db_dir.to_str().unwrap(),
+            "-o",
+            full_dump.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        full.status.success(),
+        "full dump failed: {}",
+        String::from_utf8_lossy(&full.stderr)
+    );
+    let full_bytes_before = fs::read(&full_dump).unwrap();
+
+    let insert_row3 = Command::new(bin)
+        .args([
+            "sql",
+            "-d",
+            db_dir.to_str().unwrap(),
+            "-c",
+            "INSERT INTO t2 VALUES (3, 'v3');",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        insert_row3.status.success(),
+        "insert row 3 failed: {}",
+        String::from_utf8_lossy(&insert_row3.stderr)
+    );
+
+    // Appending to an existing full dump must fail closed without mutating the full dump or baseline.
+    let bad_append = Command::new(bin)
+        .args([
+            "dump",
+            "-d",
+            db_dir.to_str().unwrap(),
+            "-o",
+            full_dump.to_str().unwrap(),
+            "--append",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        !bad_append.status.success(),
+        "dump --append onto existing full dump must fail non-zero"
+    );
+    let bad_err = format!(
+        "{}{}",
+        String::from_utf8_lossy(&bad_append.stdout),
+        String::from_utf8_lossy(&bad_append.stderr)
+    );
+    assert!(
+        bad_err.contains("existing full dump"),
+        "expected full-dump append refusal message, got: {bad_err}"
+    );
+    assert_eq!(
+        fs::read(&full_dump).unwrap(),
+        full_bytes_before,
+        "full dump must remain untouched when --append is rejected"
+    );
+
+    // Dirty state must be preserved so a subsequent --append to an incremental path succeeds.
+    let inc = Command::new(bin)
+        .args([
+            "dump",
+            "-d",
+            db_dir.to_str().unwrap(),
+            "-o",
+            inc_dump.to_str().unwrap(),
+            "--append",
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        inc.status.success(),
+        "dump --append to separate incremental path failed: {}",
+        String::from_utf8_lossy(&inc.stderr)
+    );
+    let layout = heliosdb_nano::storage::dump::verify_dump_file(&inc_dump).unwrap();
+    assert_eq!(layout.tables, vec!["t2"]);
+
+    let restore = Command::new(bin)
+        .args([
+            "restore",
+            "-i",
+            inc_dump.to_str().unwrap(),
+            "-t",
+            restored_dir.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert!(
+        restore.status.success(),
+        "restore incremental dump failed: {}",
+        String::from_utf8_lossy(&restore.stderr)
+    );
+
+    let check = Command::new(bin)
+        .args([
+            "sql",
+            "-d",
+            restored_dir.to_str().unwrap(),
+            "-c",
+            "SELECT id, v FROM t2 ORDER BY id",
+            "--format",
+            "csv",
+        ])
+        .output()
+        .unwrap();
+    assert!(check.status.success());
+    let csv = String::from_utf8_lossy(&check.stdout);
+    assert!(
+        csv.contains("3,v3"),
+        "restored incremental dump must contain (3, 'v3'); got:\n{csv}"
+    );
+}

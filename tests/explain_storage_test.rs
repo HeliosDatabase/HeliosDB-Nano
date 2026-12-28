@@ -114,3 +114,44 @@ fn test_explain_all_options() {
 
     assert!(!output.is_empty(), "Output should not be empty");
 }
+
+#[test]
+fn test_explain_storage_format_yaml_single_document() {
+    let db = EmbeddedDatabase::new_in_memory().expect("Failed to create database");
+
+    db.execute("CREATE TABLE test_products (id INT PRIMARY KEY, name TEXT, price DECIMAL)")
+        .expect("Failed to create table");
+    db.execute("INSERT INTO test_products VALUES (1, 'Widget', 9.99)")
+        .expect("Failed to insert row");
+
+    let results = db
+        .query(
+            "EXPLAIN (FORMAT YAML, STORAGE) SELECT * FROM test_products WHERE price > 5",
+            &[],
+        )
+        .expect("EXPLAIN (FORMAT YAML, STORAGE) should work");
+
+    let yaml: String = results
+        .iter()
+        .filter_map(|row| match row.values.first() {
+            Some(heliosdb_nano::Value::String(s)) => Some(s.as_str()),
+            _ => None,
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+
+    assert!(yaml.starts_with("---\n"), "Expected YAML header, got:\n{yaml}");
+    assert_eq!(
+        yaml.matches("\n---").count(),
+        0,
+        "EXPLAIN (FORMAT YAML, STORAGE) must emit a single YAML document, got:\n{yaml}"
+    );
+    assert!(
+        yaml.contains("storage_features:"),
+        "Expected storage_features key in YAML output, got:\n{yaml}"
+    );
+    assert!(
+        !yaml.contains("# Storage Features"),
+        "Must not emit multi-document comment separator, got:\n{yaml}"
+    );
+}

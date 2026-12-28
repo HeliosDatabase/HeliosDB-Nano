@@ -995,7 +995,9 @@ impl DumpManager {
 
     fn save_baseline(&self, state: PersistedDumpState) -> Result<()> {
         if let Some(path) = self.state_file_path() {
-            let tmp_name = format!("{DUMP_STATE_FILE}.{}.tmp", std::process::id());
+            static BASELINE_TMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let seq = BASELINE_TMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+            let tmp_name = format!("{DUMP_STATE_FILE}.{}.{}.tmp", std::process::id(), seq);
             let tmp_path = self.data_dir.join(tmp_name);
             let json = serde_json::to_vec_pretty(&state)
                 .map_err(|e| Error::storage(format!("Failed to serialize dump baseline state: {e}")))?;
@@ -2428,9 +2430,22 @@ impl DumpManager {
         db: &D,
         append: bool,
     ) -> Result<DumpMetadata> {
+        // Validate the append target before scanning tables or mutating any baseline/dirty state.
+        let appending = append && output_path.exists();
+        let section_version = if appending {
+            Self::ensure_appendable_incremental_dump(output_path)?
+        } else {
+            DUMP_VERSION
+        };
+
         let existing_tables = db.list_tables()?;
         let existing_set: BTreeSet<String> = existing_tables.iter().cloned().collect();
-        let mut dirty_set: BTreeSet<String> = self.dirty_tracker.get_dirty_tables().into_iter().collect();
+        let mut dirty_set: BTreeSet<String> = self
+            .dirty_tracker
+            .get_dirty_tables()
+            .into_iter()
+            .filter(|t| existing_set.contains(t))
+            .collect();
 
         let mut loaded_baseline = self.load_baseline();
         if let Some(ref baseline) = loaded_baseline {
@@ -2457,22 +2472,6 @@ impl DumpManager {
         let mut metadata = DumpMetadata::new(dump_id, DumpType::Incremental);
 
         info!("Starting incremental dump {} (append={})", dump_id, append);
-
-        // Appending keeps the EXISTING file's section shape: a format-v1 file's
-        // TABL sections carry no constraint blob, and one file must not mix the
-        // two shapes or the reader — which decides by the header version — will
-        // mis-parse everything after the first appended section.
-        let appending = append && output_path.exists();
-        if appending && super::verify::is_sealed_backup(output_path)? {
-            return Err(Error::storage(
-                "Cannot append incremental dump to an encrypted HBAK0001 backup file",
-            ));
-        }
-        let section_version = if appending {
-            Self::read_file_version(output_path).unwrap_or(DUMP_VERSION)
-        } else {
-            DUMP_VERSION
-        };
 
         // Open file in append or create mode
         let file = if appending {
@@ -3463,18 +3462,72 @@ impl DumpManager {
         Ok(bytes.len() as u64)
     }
 
-    /// The format version stamped in an existing dump file's header, or `None`
-    /// when the file is unreadable or not a dump at all.
-    fn read_file_version(path: &Path) -> Option<u32> {
-        let mut file = File::open(path).ok()?;
-        let mut magic = [0u8; 8];
-        file.read_exact(&mut magic).ok()?;
-        if &magic != DUMP_MAGIC_NUMBER {
-            return None;
+    /// Verify that an existing `--append` target is an unsealed incremental dump
+    /// (never an `HBAK0001` backup or a full dump terminated by `ENDD`) and return
+    /// its format version so appended `TABL` sections match the existing layout.
+    fn ensure_appendable_incremental_dump(path: &Path) -> Result<u32> {
+        if super::verify::is_sealed_backup(path)? {
+            return Err(Error::storage(
+                "Cannot append incremental dump to an encrypted HBAK0001 backup file",
+            ));
         }
-        let mut version = [0u8; 4];
-        file.read_exact(&mut version).ok()?;
-        Some(u32::from_le_bytes(version))
+
+        let mut file = File::open(path).map_err(|e| Error::storage(format!("Failed to open dump file: {e}")))?;
+        let mut magic = [0u8; 8];
+        if file.read_exact(&mut magic).is_err() || &magic != DUMP_MAGIC_NUMBER {
+            return Err(Error::storage(
+                "Cannot append incremental dump to an existing file that is not an incremental dump; \
+                 pass a separate incremental output path with --append",
+            ));
+        }
+
+        let mut version_bytes = [0u8; 4];
+        if file.read_exact(&mut version_bytes).is_err() {
+            return Err(Error::storage(
+                "Cannot append incremental dump to a truncated dump file; \
+                 pass a separate incremental output path with --append",
+            ));
+        }
+        let version = u32::from_le_bytes(version_bytes);
+        if version == 0 || version > DUMP_VERSION {
+            return Err(Error::storage(format!("Unsupported dump version: {version}")));
+        }
+
+        let mut len_bytes = [0u8; 4];
+        if file.read_exact(&mut len_bytes).is_ok() {
+            let len = u32::from_le_bytes(len_bytes) as usize;
+            if len > 0 && len <= 8192 - 4 {
+                let mut json = vec![0u8; len];
+                if file.read_exact(&mut json).is_ok() {
+                    if let Ok(meta) = serde_json::from_slice::<DumpMetadata>(&json) {
+                        if meta.dump_type == DumpType::Full {
+                            return Err(Error::storage(
+                                "Cannot append incremental dump to an existing full dump file; \
+                                 pass a separate incremental output path with --append",
+                            ));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Incremental dumps leave the 8 KB metadata region zeroed and begin with `INCR`.
+        // Full dumps (including legacy v1 files) start with `TABL`/`SCHM`/`MANI`/`ENDD`.
+        file.seek(SeekFrom::Start(12 + 8192)).map_err(|_| {
+            Error::storage(
+                "Cannot append incremental dump to an existing full or truncated dump file; \
+                 pass a separate incremental output path with --append",
+            )
+        })?;
+        let mut first_marker = [0u8; 4];
+        if file.read_exact(&mut first_marker).is_err() || &first_marker != b"INCR" {
+            return Err(Error::storage(
+                "Cannot append incremental dump to an existing full dump file; \
+                 pass a separate incremental output path with --append",
+            ));
+        }
+
+        Ok(version)
     }
 
     /// The batch compression the dump file's own header records, or `None` when
@@ -4283,6 +4336,73 @@ mod tests {
             err_fresh.contains("No dirty tables to dump"),
             "expected persisted cleared state, got: {err_fresh}"
         );
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_incremental_append_rejects_existing_full_dump_and_preserves_dirty_state() -> Result<()> {
+        let db_dir = tempfile::tempdir().map_err(|e| Error::io(e.to_string()))?;
+        let dump_dir = tempfile::tempdir().map_err(|e| Error::io(e.to_string()))?;
+        let full_path = dump_dir.path().join("full.heliodump");
+        let inc_path = dump_dir.path().join("inc.heliodump");
+
+        let db = crate::EmbeddedDatabase::new(db_dir.path())?;
+        db.execute("CREATE TABLE t2 (id INT PRIMARY KEY, v TEXT)")?;
+        db.execute("INSERT INTO t2 VALUES (1, 'v1'), (2, 'v2')")?;
+
+        let mgr = DumpManager::new(db_dir.path().to_path_buf(), CompressionType::Zstd);
+        mgr.create_full_dump(&full_path, &db)?;
+        let full_bytes_before = std::fs::read(&full_path)?;
+
+        db.execute("INSERT INTO t2 VALUES (3, 'v3')")?;
+
+        let err = mgr
+            .create_incremental_dump(&full_path, &db, true)
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_default();
+        assert!(
+            err.contains("existing full dump"),
+            "expected full-dump append rejection, got: {err}"
+        );
+        assert_eq!(
+            std::fs::read(&full_path)?,
+            full_bytes_before,
+            "full dump file must not be modified on rejected --append"
+        );
+
+        // Baseline/dirty state must remain intact so a subsequent separate --append succeeds.
+        let inc_meta = mgr.create_incremental_dump(&inc_path, &db, true)?;
+        assert_eq!(inc_meta.table_count, 1);
+        assert_eq!(inc_meta.total_rows, 3);
+
+        let restore_dir = tempfile::tempdir().map_err(|e| Error::io(e.to_string()))?;
+        let mut restored = crate::EmbeddedDatabase::new(restore_dir.path())?;
+        mgr.restore_from_dump(&inc_path, &mut restored)?;
+        let rows = restored.query("SELECT id, v FROM t2 ORDER BY id", &[])?;
+        assert_eq!(rows.len(), 3);
+
+        Ok(())
+    }
+
+    #[test]
+    fn test_incremental_dump_ignores_dropped_dirty_table() -> Result<()> {
+        let temp_dir = tempfile::tempdir().map_err(|e| Error::io(e.to_string()))?;
+        let manager = DumpManager::new(temp_dir.path().to_path_buf(), CompressionType::None);
+
+        manager.dirty_tracker().mark_table_dirty("dropped_tbl");
+        manager.dirty_tracker().mark_table_dirty("real_tbl");
+
+        let mut db = MockDatabase::new();
+        let schema = Schema::new(vec![Column::new("id", DataType::Int4)]);
+        db.add_table("real_tbl", schema, vec![Tuple::new(vec![Value::Int4(1)])]);
+
+        let dump_path = temp_dir.path().join("inc_dropped.dump");
+        let meta = manager.create_incremental_dump(&dump_path, &db, false)?;
+        assert_eq!(meta.table_count, 1);
+        let layout = super::super::verify::verify_dump_file(&dump_path)?;
+        assert_eq!(layout.tables, vec!["real_tbl"]);
 
         Ok(())
     }

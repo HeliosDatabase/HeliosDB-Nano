@@ -5530,22 +5530,20 @@ impl MetaCommand {
         storage_features: &[crate::sql::explain_storage::StorageFeatureReport],
         options: &ExplainOptions,
     ) -> String {
-        let mut yaml_parts = Vec::new();
+        use serde_json::json;
 
-        // Main explain output
-        if let Ok(yaml) = crate::yaml_util::to_yaml_string(output) {
-            yaml_parts.push(yaml);
-        }
+        let mut result = serde_json::to_value(output).unwrap_or_else(|_| json!({}));
 
-        // Storage features
         if options.storage && !storage_features.is_empty() {
-            yaml_parts.push("\n# Storage Features".to_string());
-            if let Ok(yaml) = crate::yaml_util::to_yaml_string(storage_features) {
-                yaml_parts.push(yaml);
+            if let serde_json::Value::Object(ref mut map) = result {
+                map.insert(
+                    "storage_features".to_string(),
+                    serde_json::to_value(storage_features).unwrap_or_else(|_| json!([])),
+                );
             }
         }
 
-        yaml_parts.join("\n")
+        crate::yaml_util::to_yaml_string(&result).unwrap_or_else(|_| "---\n".to_string())
     }
 
     /// Print ANALYZE execution results
