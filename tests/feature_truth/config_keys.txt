@@ -21,7 +21,6 @@
 [no_test_sets_it]
 storage.version_gc_max_per_cycle | runtime-config
 storage.rocksdb_min_write_buffer_number_to_merge | runtime-config
-storage.direct_redo_lgwr | runtime-config
 storage.rocksdb_compaction_rate_limit_mb_sec | runtime-config
 storage.rocksdb_max_subcompactions | runtime-config
 encryption.zke.enabled | backup
