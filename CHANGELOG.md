@@ -5,6 +5,68 @@ All notable changes to HeliosDB Nano will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.5.1] - 2026-12-25
+
+### Security
+- **Internal tables and views hidden from HTTP table APIs:** `_auth_*`, `_hdb_*`, `hdb_app.*`, `helios_*`, `__mv_*`, `pg_*`, `information_schema.*`, system dictionary views (`hdb_*`, `sqlite_*`, `heliosdb_*`, `hdb.*`, `mysql.*`, `performance_schema.*`), and views or materialized views reading them now return `404` (`42P01`) on `/rest/v1`, `/v1/branches/:branch/tables`, `/v1/branches/:branch/tables/:table/data`, and GraphQL, keep an isolated `ddb_*` namespace in the DynamoDB API, are excluded from branch diff/patch/conflicts and `hdb_branch_diff*` RPCs, and emit no realtime events. Use SQL for administration.
+- **Row-level security policies enforced for token users over HTTP by default:** On tables with `ENABLE ROW LEVEL SECURITY`, requests carrying an app-user JWT now enforce the policies of the token's database role (`role`, or `sub` fallback) across `/rest/v1`, GraphQL, `/v1/branches/:branch/tables/:table/data`, `/v1/query`, `/v1/execute`, `/v2`/`/v3` pipelines, Pinecone, DynamoDB, and realtime events — including when paired with `X-HeliosDB-Authorization: Basic ...`. `service_role` keys, unauthenticated requests, and tables without RLS are unchanged; role `GRANT` checks remain behind `[api] enforce_token_roles` (default `false`), though protocol routes with `enforce_token_roles = false` bind unreadable tokens to an empty `nobody` identity until rejected. View/materialized-view creator `search_path`, OADS/MCP/Hrana metadata isolation, and app-store/Pinecone/DynamoDB server rights are also hardened. See [Policies for App Users](docs/guides/baas.md#policies-for-app-users).
+  - **Upgrade checks:** Verify every token role exists in `pg_roles` (e.g., `authenticated`, `anon`) and has `SELECT`/`INSERT`/`UPDATE`/`DELETE` policies (`SELECT * FROM pg_policies`); tokens whose role is missing, superuser, `BYPASSRLS`, or reserved (`postgres`, `helios`, `public`) receive only `PUBLIC` policies (no rows if none exist). Policies comparing `current_user` now see the token's role (whereas `DEFAULT current_user` remains the server account), and refused rows return HTTP `403` (`42501`, previously `409`).
+- **Token verification and user-scoped documents and agent memory:** Invalid, expired, or deleted-user tokens now fail closed with `401` (`PGRST301`) across all HTTP and WebSocket surfaces (`Authorization: Bearer`, `apikey`, `x-api-key`, `/rest/v1` `?apikey=`, WebSocket `apikey`/`token`). `/v1/documents`, `/v1/agents/memory`, and `/v1/chat/completions` (`rag` / `session_id`) scope rows by the verified token's `sub` (`anon` keys and tokens without `sub` receive `403` on writes and empty lists; `service_role` and direct SQL / Basic clients continue to see all rows).
+  - **Upgrade backfill:** Legacy rows created by earlier releases with `owner = 'authenticated'` remain visible only to administrators (`service_role` or direct SQL) until reassigned to the user's `id` from `_auth_users` across all four `hdb_app` tables:
+    `UPDATE hdb_app.documents SET owner = '<user-sub>' WHERE owner = 'authenticated';` (and the same for `hdb_app.document_chunks`, `hdb_app.agent_sessions`, and `hdb_app.agent_messages`).
+- **Hrana baton isolation & `[api] enforce_token_roles`:** Hrana batons are accepted only from the user who opened the stream. Setting `[api] enforce_token_roles = true` also enforces the token role's database `GRANT`s across HTTP endpoints (refusing unknown, superuser, or reserved roles with `403` / `42501`).
+
+### Added
+- **JWT claim settings for RLS policies:** Policies can read `current_setting('request.jwt.claim.sub', true)`, `request.jwt.claim.role`, and `request.jwt.claims` from verified request tokens (`SET` cannot spoof them; `auth.uid()`, `auth.role()`, and `auth.jwt()` are not built-ins — use `current_setting(...)`).
+- **Damaged redo log refusal & explicit opt-in (`--accept-redo-loss`):** Opening a database whose direct redo log has torn middle blocks, an overwritten start block, or missing segments now refuses to open *before* touching RocksDB (`"Nothing was changed"`), preventing silent loss of committed writes. Operators may restore from backup/standby or pass `heliosdb-nano start --accept-redo-loss --data-dir <dir>` (embedded: `StorageConfig::accept_redo_loss`; ignored in TOML config). A full redo ring now returns `SQLSTATE 53000` instead of overwriting uncheckpointed commits. See [Crash Recovery](docs/guides/crash-recovery.md).
+- **Post-rotation backup recovery options:** `heliosdb-nano restore` and `dump verify` add `--config <FILE>` and `--source-data-dir <DIR>` (for stopped pre-5.5.1 data directories) to open pre-5.5.1 sealed dumps created after a key rotation. Library API adds `DumpEncryptionSecret::Keyring` and `PhysicalBackupManifest.kek_fingerprint`.
+- **Server request caps:** Added `[server]` / CLI caps for HTTP request bodies, SQL statement size, query nesting depth, GraphQL query depth/field count, and `[storage] snapshot_wait_timeout_ms` (`55P03` on lock/snapshot waits instead of hanging).
+
+### Changed
+- **PostgreSQL compatibility version reporting:** Updated `server_version` (`SHOW server_version`) to `18.0 (PG Wire Protocol v3.0; HeliosDB Nano 5.5.1)`, `SELECT version()` to `PostgreSQL 18.0 (PG Wire Protocol v3.0; HeliosDB Nano 5.5.1)`, and `server_version_num` to `180000`.
+- **Atomic multi-row HTTP inserts & RLS branch diffs:** Multi-row inserts via `/rest/v1/:table`, `/v1/branches/:branch/tables/:table/data`, and GraphQL `insert_*` execute as a single atomic statement when user-scoped RLS policies apply; branch comparisons (`diff`, `patch`, `conflicts`, `hdb_branch_diff*`) omit tables governed by user-token RLS policies.
+- **Backup & key rotation hardening:** Sealed dumps (`HBAK0001`) wrap the backup key under both the active KEK and active DEK (retiring old DEKs safely in the keyring), KEK/DEK rotations persist the manifest before activating in-memory keys, `ROTATE KEY ENCRYPTION KEY TO PASSPHRASE` is refused, physical `restore` refuses non-empty target directories with key-fingerprint diagnostics on wrong-key errors, failed physical/logical backups preserve prior output files, and temporary dump files use `0o600` + `flock` with stale-file cleanup after 1 hour.
+  - **Upgrade note:** Releases up to `5.5.0` refuse `5.5.1` sealed backups (`"Unsupported sealed backup key mode 3"`) and WAL segments (`"unknown header flags"`) — upgrade WAL archive readers before writers. Upgrade before running `ALTER SYSTEM ROTATE DATA KEY` again, take a fresh backup right after upgrading so the new backup carries the updated key-wrapping header, and keep `--source-data-dir` available while pre-`5.5.1` post-rotation backups are needed.
+
+### Fixed
+- **Vector indexes and transactional table renames:** `ALTER TABLE ... RENAME TO` and `SET SCHEMA` now move vector indexes, `ANALYZE` statistics, and row counters atomically with the table; transactional renames take effect at `COMMIT` (and clean up on `ROLLBACK`) instead of half-applying immediately, and same-transaction reads/writes of an already-renamed table are refused (`0A000`) instead of silently returning zero rows. Physical standbys follow renamed table indexes cleanly.
+  - **Upgrade note:** For tables with non-persistent vector indexes renamed under an earlier release, opening the database once with 5.5.1 rebuilds any misplaced index from its table's rows. For indexes created `WITH (persistent = true)` on a renamed table — or any table renamed, written to, and renamed back — run `DROP INDEX` and `CREATE INDEX` (`REINDEX` does not rebuild vector indexes).
+- **Direct redo crash recovery:** Reserved ring space before staging commits, handled pre-5.5.1 redo log layouts cleanly, checkpointed redo before bulk SST ingest, and hardened `WriteGate::delete` / `RedoTicket` rollback paths.
+- **Key lookups & Top-K index consistency:** Fenced concurrent mutations and bulk SST batch ingestion during ART/SMFI/Top-K scans, repaired stale key lookups after index rebuilds and NaN float filter repair, and fixed fruitless-scan caching.
+- **REST filters & boolean/interval parsing:** Enforced all `/rest/v1` query filters (including multiple predicates on the same column and `HH:MM:SS` interval literals such as `24:00:00`), rejected filterless or windowed (`limit`/`offset`/`order`) `PATCH`/`DELETE` and reserved parameter names (`400`), tightened `pg_catalog` / strict boolean parsing (`true`/`false`/`t`/`f`/`on`/`off`/`yes`/`no`/`1`/`0`, `22P02` otherwise), and preserved left-hand constants in reversed comparisons (`20 < x`, `$1 >= x`).
+- **SQL parsing & DML clause correctness:** Fixed `IS [NOT] DISTINCT FROM` operator precedence with `AND`/`OR` (including stored trigger `WHEN`, partial/expression indexes, `CHECK` constraints, defaults, and materialized views — see SQL check queries below), wired `FETCH FIRST n ROWS ONLY`, fixed `UPDATE`/`DELETE ... ORDER BY ... LIMIT`, enforced `LIMIT` inside transactions and `AS OF`, fixed MySQL `--` comment handling (whitespace required) and string literal preservation in text rewrites, fixed long-text index lookups across restarts, and fixed `TRUNCATE ... RESTART IDENTITY` row counters. *(Statements that previously accepted and ignored clauses — `UPDATE ... FROM`, `DELETE ... USING`, `SELECT TOP`, `GROUP BY ALL`, `QUALIFY`, `FOR JSON`/`XML` — now fail explicitly with `0A000`.)*
+- **`DELETE ... RETURNING` parsing and `?` parameter cache isolation:** Fixed `DELETE FROM <table> RETURNING returning <op>`, `returning AS alias`, and parenthesized expressions (`(returning)`, `(a, b)`), tightened `RETURNING` token detection across infix operators, leading comments, and `LEFT`/`RIGHT`/`QUALIFY`/`PREWHERE`, and isolated `?` parse-cache entries by SQL dialect. Where `DELETE FROM t returning RETURNING -1` and `DELETE FROM t RETURNING returning - 1` produce identical unquoted token streams, `RETURNING returning <op>` takes precedence over bare unquoted table alias `returning` (use `AS returning` or `"returning"` with unary `-1`/`+1`/`~1`).
+- **Deferred foreign key `COMMIT` after `DROP TABLE ... CASCADE`:** `COMMIT` now validates deferred foreign keys against the transaction's own resulting schema so dropping the referenced parent table with `CASCADE` no longer triggers a false FK violation.
+- **Committed procedure / `DO` block non-retry on conflict:** A `CALL` or `DO` block that already committed an inner batch via `COMMIT` no longer re-executes after a subsequent `40001` serialization conflict (suppressing automatic retry and retry hints).
+- **Correlated scalar subqueries over joins:** Predicates over a join whose subquery references the other side of the join now remain above the join in `WHERE` (or fail cleanly with `0A000` in `JOIN ... ON`) instead of being pushed to one input and silently returning zero rows.
+
+### Known Issues
+- **`SERIAL` / `BIGSERIAL` / `SMALLSERIAL` and `GENERATED ... AS IDENTITY` on non-PK or composite/partitioned columns:**
+  A `SERIAL`, `BIGSERIAL`, `SMALLSERIAL`, or `GENERATED ... AS IDENTITY` column is auto-numbered only when it is the sole integer primary key column of a non-partitioned table. Elsewhere, an `INSERT` that omits it succeeds and stores `NULL` (or generates unintended values on omitted integer composite-PK columns, or overlaps across partitions). Full support is scheduled for `5.6.0`.
+  - **Workaround (new table):**
+    ```sql
+    CREATE SEQUENCE orders_numbers;
+    CREATE TABLE orders (id TEXT PRIMARY KEY, n BIGINT NOT NULL DEFAULT nextval('orders_numbers'));
+    ```
+  - **Workaround (existing table; stop writes first):**
+    ```sql
+    ALTER TABLE orders ALTER COLUMN n DROP IDENTITY IF EXISTS;  -- also for SERIAL
+    CREATE SEQUENCE orders_numbers;
+    SELECT setval('orders_numbers', (SELECT max(n) FROM orders)); -- if existing rows have values
+    UPDATE orders SET n = nextval('orders_numbers') WHERE n IS NULL;
+    ALTER TABLE orders ALTER COLUMN n SET DEFAULT nextval('orders_numbers');
+    ALTER TABLE orders ALTER COLUMN n SET NOT NULL;
+    ```
+    Sequence values are unique across restarts (gaps of several hundred may appear after restart), and explicit values are accepted even on `GENERATED ALWAYS` columns.
+- **`REFRESH MATERIALIZED VIEW` inside explicit transactions:** `REFRESH MATERIALIZED VIEW` currently executes with autocommit semantics even inside a `BEGIN` block (a subsequent `ROLLBACK` does not revert the refreshed view). Transactional `REFRESH MATERIALIZED VIEW` with index undo is scheduled for `5.6.0`.
+- **Stored `IS [NOT] DISTINCT FROM ... AND/OR` expressions from earlier releases:** Views, policies, routines, trigger `WHEN` clauses, and partial/expression indexes recover automatically (drop & recreate if a unique expression index reports duplicates on open). Existing `CHECK` constraints, generated columns, column defaults, and materialized views created under an earlier release retain the old parenthesized grouping (`DISTINCT FROM (...)`) and should be recreated; inspect affected constraints/columns with:
+  ```sql
+  SELECT constraint_name, check_clause FROM information_schema.check_constraints
+  WHERE check_clause LIKE '%DISTINCT FROM (%';
+  SELECT table_name, column_name, column_default, generation_expression FROM information_schema.columns
+  WHERE column_default LIKE '%DISTINCT FROM (%' OR generation_expression LIKE '%DISTINCT FROM (%';
+  ```
+
 ## [5.5.0] - 2026-12-23
 
 Full release notes: [`docs/release-notes/v5.5.0.md`](docs/release-notes/v5.5.0.md).
