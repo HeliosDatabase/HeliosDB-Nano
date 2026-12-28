@@ -140,7 +140,9 @@ pub fn prove_proposal(
         .unwrap_or_default();
     schema_changes.retain(|ch| {
         let target = if ch.object_type == "COLUMN" {
-            ch.object_name.rsplit_once('.').map_or(ch.object_name.as_str(), |(t, _)| t)
+            ch.object_name
+                .rsplit_once('.')
+                .map_or(ch.object_name.as_str(), |(t, _)| t)
         } else {
             ch.object_name.as_str()
         };

@@ -25,13 +25,9 @@ use std::sync::Arc;
 use crate::api::graphql_parser::{
     parse_document, Directive, Document, Field, InputValue, Operation, OperationKind, Selection, MAX_DEPTH,
 };
-use crate::api::graphql_schema::{
-    build_introspection_schema, reflect_catalog, ReflectedSchema, TableMeta,
-};
-use crate::api::caller::{Caller, RowScope};
+use crate::api::graphql_schema::{build_introspection_schema, reflect_catalog, ReflectedSchema, TableMeta};
 use crate::api::protocol_common::{
-    extract_branch_header, open_protocol_session,
-    quote_sql_ident, run_as_role, ProtocolSessionGuard,
+    extract_branch_header, open_protocol_session, quote_sql_ident, run_as_role, ProtocolSessionGuard,
 };
 use crate::api::server::AppState;
 use crate::search::Bm25Index;
@@ -1174,8 +1170,8 @@ fn exec_insert(
             for name in &names {
                 let value = match (obj.get(*name), owner) {
                     (Some(given), _) => {
-                        let cty =
-                            col_type(tm, name).ok_or_else(|| format!("Unknown column '{name}' on table '{}'", tm.name))?;
+                        let cty = col_type(tm, name)
+                            .ok_or_else(|| format!("Unknown column '{name}' on table '{}'", tm.name))?;
                         json_to_sql_value(given, Some(cty))
                     }
                     (None, Some((rcol, uid))) if rcol == *name => Value::String(uid.to_string()),

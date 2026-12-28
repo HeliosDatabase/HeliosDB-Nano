@@ -2935,7 +2935,7 @@ pub(crate) mod scan_work {
     }
 
     /// `(scans, rows read)` since the last call.
-    pub(crate) fn take() -> (u64, u64) {
+    pub fn take() -> (u64, u64) {
         (SCANS.take(), ROWS.take())
     }
 }
@@ -3495,8 +3495,7 @@ impl ImplicitSmfiManager {
         let untracked_ep = engine.row_locks().untracked_table_epoch(table_name);
         let counter_ep = engine.counter_change_epoch_by_hash(table_hash);
         let row_cnt = engine.row_counter_high_water(table_name).unwrap_or(0);
-        if engine.has_uncommitted_writes_for_table(table_name)
-            || engine.row_locks().has_in_flight_mutation(table_name)
+        if engine.has_uncommitted_writes_for_table(table_name) || engine.row_locks().has_in_flight_mutation(table_name)
         {
             return None;
         }
@@ -4514,7 +4513,10 @@ impl ImplicitSmfiManager {
         if targets.is_empty() {
             return;
         }
-        if matches!(self.build_columns_for_table(engine, table_name, schema, &targets), Ok(false)) {
+        if matches!(
+            self.build_columns_for_table(engine, table_name, schema, &targets),
+            Ok(false)
+        ) {
             // It did not come to a scan (another one is running, a transaction is open): ask
             // again soon.
             for target in targets {

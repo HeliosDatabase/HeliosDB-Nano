@@ -966,18 +966,14 @@ mod tests {
                 "clean stamp must be None while table mutation fence is active"
             );
         }
-        assert!(
-            super::super::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(&db.storage, "t_topk").is_some()
-        );
+        assert!(super::super::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(&db.storage, "t_topk").is_some());
 
         // Phase 1: Concurrent writes + Range-TopK under warm SMFI regime.
         run_concurrent_topk_stress(Arc::clone(&db), false, false, Duration::from_millis(600));
 
         // Phase 2: Deterministic fallback (`used_smfi_stamp.is_none()`) with cold and warm row_cache.
-        db.execute(
-            "UPDATE t_topk SET score = -99999, tag = 'tag_500_-99999', note = 'note_500_-99999' WHERE id = 500",
-        )
-        .unwrap();
+        db.execute("UPDATE t_topk SET score = -99999, tag = 'tag_500_-99999', note = 'note_500_-99999' WHERE id = 500")
+            .unwrap();
         db.storage.implicit_smfi().invalidate_table("t_topk");
         db.storage.row_cache().invalidate_table("t_topk");
         assert_topk_matches_ground_truth(&db, false, true, false, 7);
@@ -1073,8 +1069,7 @@ mod tests {
             )
             .unwrap();
 
-        let mut truth_by_id: HashMap<i64, (i64, Option<i64>, String, String)> =
-            HashMap::with_capacity(all_rows.len());
+        let mut truth_by_id: HashMap<i64, (i64, Option<i64>, String, String)> = HashMap::with_capacity(all_rows.len());
         let mut expected_scores: Vec<Option<i64>> = Vec::with_capacity(all_rows.len());
         for row in &all_rows {
             let id = value_i64(&row.values[0]).unwrap();
@@ -1625,9 +1620,7 @@ mod tests {
                 &[],
             )
             .unwrap();
-        let all_rows = db
-            .query("SELECT id, score, tag, note FROM t_order_perm", &[])
-            .unwrap();
+        let all_rows = db.query("SELECT id, score, tag, note FROM t_order_perm", &[]).unwrap();
         let mut expected: Vec<(i64, i64, String, String)> = all_rows
             .iter()
             .map(|r| {
@@ -1653,12 +1646,7 @@ mod tests {
                 0 => {
                     let id = value_i64(&r.values[0]).unwrap();
                     let score = value_i64(&r.values[1]).unwrap();
-                    parse_tag_score_and_assert_untorn(
-                        id,
-                        value_str(&r.values[2]),
-                        value_str(&r.values[3]),
-                        Some(score),
-                    )
+                    parse_tag_score_and_assert_untorn(id, value_str(&r.values[2]), value_str(&r.values[3]), Some(score))
                 }
                 1 => {
                     let id = value_i64(&r.values[0]).unwrap();
@@ -1826,7 +1814,14 @@ mod tests {
         }
 
         // Post-quiescence parity across offsets & projection modes.
-        for (asc, offset) in [(true, 0), (false, 0), (true, 40), (false, 40), (true, 498), (false, 498)] {
+        for (asc, offset) in [
+            (true, 0),
+            (false, 0),
+            (true, 40),
+            (false, 40),
+            (true, 498),
+            (false, 498),
+        ] {
             for mode in [0_u8, 1, 2] {
                 assert_order_perm_matches_ground_truth(&db, asc, offset, 5, mode);
             }

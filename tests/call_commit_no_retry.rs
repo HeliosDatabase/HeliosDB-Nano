@@ -58,7 +58,13 @@ fn hold_change(db: &EmbeddedDatabase, table: &'static str) -> (mpsc::Sender<()>,
 
 #[test]
 fn committed_procedure_does_not_retry_across_embedded_surfaces() {
-    for mode in ["execute", "execute_params", "session_text", "session_params", "do_block"] {
+    for mode in [
+        "execute",
+        "execute_params",
+        "session_text",
+        "session_params",
+        "do_block",
+    ] {
         let db = setup_db();
         let sid = db
             .create_session("call_retry_test", IsolationLevel::ReadCommitted)

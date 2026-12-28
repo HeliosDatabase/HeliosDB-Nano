@@ -97,15 +97,7 @@ pub fn is_hidden_table(name: &str) -> bool {
         || is_private_name(&bare)
         || matches!(
             schema.as_deref(),
-            Some(
-                "hdb_app"
-                    | "information_schema"
-                    | "pg_catalog"
-                    | "hdb"
-                    | "mysql"
-                    | "performance_schema"
-                    | "sys"
-            )
+            Some("hdb_app" | "information_schema" | "pg_catalog" | "hdb" | "mysql" | "performance_schema" | "sys")
         )
         || schema
             .as_deref()
@@ -831,19 +823,14 @@ impl<'a> PrivateCheckCtx<'a> {
                 let effective_creator_sp = if !creator_search_path.is_empty() {
                     normalize_search_schemas(&creator_search_path)
                 } else {
-                    let sp: Vec<String> = creator_schema
-                        .into_iter()
-                        .map(|s| s.to_ascii_lowercase())
-                        .collect();
+                    let sp: Vec<String> = creator_schema.into_iter().map(|s| s.to_ascii_lowercase()).collect();
                     normalize_search_schemas(&sp)
                 };
                 if self.check_statement(&stmt, Some(&effective_creator_sp)).is_some() {
                     return true;
                 }
                 let norm_db_sp = normalize_search_schemas(&self.db.current_search_path());
-                if norm_db_sp != effective_creator_sp
-                    && self.check_statement(&stmt, Some(&norm_db_sp)).is_some()
-                {
+                if norm_db_sp != effective_creator_sp && self.check_statement(&stmt, Some(&norm_db_sp)).is_some() {
                     return true;
                 }
                 match norm_caller_sp {
@@ -1081,11 +1068,7 @@ impl<'a> PrivateCheckCtx<'a> {
         if self.check_procedural_stmts(&block.statements, search_schemas) {
             return true;
         }
-        for handler in block
-            .exception_handlers
-            .iter()
-            .chain(block.continue_handlers.iter())
-        {
+        for handler in block.exception_handlers.iter().chain(block.continue_handlers.iter()) {
             if self.check_procedural_stmts(&handler.body, search_schemas) {
                 return true;
             }
@@ -1118,8 +1101,7 @@ impl<'a> PrivateCheckCtx<'a> {
                     else_block,
                 } => {
                     when_branches.iter().any(|(cond, body)| {
-                        self.check_pl_expr(cond, search_schemas)
-                            || self.check_procedural_stmts(body, search_schemas)
+                        self.check_pl_expr(cond, search_schemas) || self.check_procedural_stmts(body, search_schemas)
                     }) || else_block
                         .as_deref()
                         .is_some_and(|body| self.check_procedural_stmts(body, search_schemas))
@@ -1140,8 +1122,7 @@ impl<'a> PrivateCheckCtx<'a> {
                 }
                 ProceduralStatement::Loop { body, .. } => self.check_procedural_stmts(body, search_schemas),
                 ProceduralStatement::While { condition, body, .. } => {
-                    self.check_pl_expr(condition, search_schemas)
-                        || self.check_procedural_stmts(body, search_schemas)
+                    self.check_pl_expr(condition, search_schemas) || self.check_procedural_stmts(body, search_schemas)
                 }
                 ProceduralStatement::Repeat {
                     body, until_condition, ..
@@ -1162,30 +1143,27 @@ impl<'a> PrivateCheckCtx<'a> {
                         || self.check_procedural_stmts(body, search_schemas)
                 }
                 ProceduralStatement::ForQuery { query, body, .. } => {
-                    self.check_sql_text(query, search_schemas)
-                        || self.check_procedural_stmts(body, search_schemas)
+                    self.check_sql_text(query, search_schemas) || self.check_procedural_stmts(body, search_schemas)
                 }
                 ProceduralStatement::ForExecute { .. }
                 | ProceduralStatement::ReturnQueryExecute { .. }
                 | ProceduralStatement::ExecuteDynamic { .. } => true,
                 ProceduralStatement::ForEachArray { array_expr, body, .. } => {
-                    self.check_pl_expr(array_expr, search_schemas)
-                        || self.check_procedural_stmts(body, search_schemas)
+                    self.check_pl_expr(array_expr, search_schemas) || self.check_procedural_stmts(body, search_schemas)
                 }
                 ProceduralStatement::Exit { when_condition, .. }
                 | ProceduralStatement::Continue { when_condition, .. } => when_condition
                     .as_ref()
                     .is_some_and(|cond| self.check_pl_expr(cond, search_schemas)),
-                ProceduralStatement::Return { value } | ProceduralStatement::ReturnNext { value } => {
-                    value.as_ref().is_some_and(|val| self.check_pl_expr(val, search_schemas))
+                ProceduralStatement::Return { value } | ProceduralStatement::ReturnNext { value } => value
+                    .as_ref()
+                    .is_some_and(|val| self.check_pl_expr(val, search_schemas)),
+                ProceduralStatement::ReturnQuery { query } | ProceduralStatement::SelectInto { query, .. } => {
+                    self.check_sql_text(query, search_schemas)
                 }
-                ProceduralStatement::ReturnQuery { query }
-                | ProceduralStatement::SelectInto { query, .. } => self.check_sql_text(query, search_schemas),
                 ProceduralStatement::Assert { condition, message } => {
                     self.check_pl_expr(condition, search_schemas)
-                        || message
-                            .as_ref()
-                            .is_some_and(|m| self.check_pl_expr(m, search_schemas))
+                        || message.as_ref().is_some_and(|m| self.check_pl_expr(m, search_schemas))
                 }
                 ProceduralStatement::Raise { args, options, .. } => {
                     args.iter().any(|a| self.check_pl_expr(a, search_schemas))
@@ -1211,9 +1189,7 @@ impl<'a> PrivateCheckCtx<'a> {
                     is_hidden_function(procedure_name)
                         || self.check_procedure_with_schemas(procedure_name, search_schemas)
                         || self.check_function_with_schemas(procedure_name, search_schemas)
-                        || arguments
-                            .iter()
-                            .any(|arg| self.check_logical_expr(arg, search_schemas))
+                        || arguments.iter().any(|arg| self.check_logical_expr(arg, search_schemas))
                 }
                 ProceduralStatement::GetDiagnostics { .. }
                 | ProceduralStatement::FetchCursor { .. }
@@ -1243,7 +1219,10 @@ impl<'a> PrivateCheckCtx<'a> {
                 .db
                 .function_registry
                 .get_function_overloads_in_schemas(&lookup_name, schemas),
-            None => self.db.function_registry.get_all_function_overloads_matching(&lookup_name),
+            None => self
+                .db
+                .function_registry
+                .get_all_function_overloads_matching(&lookup_name),
         };
         let Ok(overloads) = overloads else {
             return true;
@@ -1311,7 +1290,10 @@ impl<'a> PrivateCheckCtx<'a> {
                 .db
                 .function_registry
                 .get_procedure_overloads_in_schemas(&lookup_name, schemas),
-            None => self.db.function_registry.get_all_procedure_overloads_matching(&lookup_name),
+            None => self
+                .db
+                .function_registry
+                .get_all_procedure_overloads_matching(&lookup_name),
         };
         let Ok(overloads) = overloads else {
             return true;
@@ -1372,10 +1354,7 @@ fn sql_mutates_search_path(sql: &str) -> bool {
     let Ok(tokens) = Tokenizer::new(&PostgreSqlDialect {}, sql).tokenize() else {
         return true;
     };
-    let compact: Vec<&Token> = tokens
-        .iter()
-        .filter(|t| !matches!(t, Token::Whitespace(_)))
-        .collect();
+    let compact: Vec<&Token> = tokens.iter().filter(|t| !matches!(t, Token::Whitespace(_))).collect();
     for (idx, tok) in compact.iter().enumerate() {
         if let Token::Word(w) = tok {
             if w.value.eq_ignore_ascii_case("set") {
@@ -1390,8 +1369,7 @@ fn sql_mutates_search_path(sql: &str) -> bool {
                     }
                     break;
                 }
-            } else if w.value.eq_ignore_ascii_case("set_config")
-                && matches!(compact.get(idx + 1), Some(Token::LParen))
+            } else if w.value.eq_ignore_ascii_case("set_config") && matches!(compact.get(idx + 1), Some(Token::LParen))
             {
                 match compact.get(idx + 2) {
                     Some(Token::SingleQuotedString(s)) => {
@@ -1419,8 +1397,7 @@ fn sql_mutates_search_path(sql: &str) -> bool {
 pub fn view_reads_private_table(db: &EmbeddedDatabase, name: &str) -> bool {
     let db_sp = normalize_search_schemas(&db.current_search_path());
     let mut ctx = PrivateCheckCtx::new(db);
-    ctx.check_view_or_table_with_caller(name, Some(&db_sp))
-        || ctx.check_view_or_table_in_schemas(name, Some(&db_sp))
+    ctx.check_view_or_table_with_caller(name, Some(&db_sp)) || ctx.check_view_or_table_in_schemas(name, Some(&db_sp))
 }
 
 /// Whether the RPC routine called `name` is a hidden internal routine or a
@@ -1447,21 +1424,16 @@ pub fn routine_reads_private_table(db: &EmbeddedDatabase, name: &str) -> bool {
                 || ctx.check_registered_procedure_with_schemas(name, Some(sp))
         });
     }
-    paths.iter().any(|sp| {
-        ctx.check_function_with_schemas(name, Some(sp))
-            || ctx.check_procedure_with_schemas(name, Some(sp))
-    })
+    paths
+        .iter()
+        .any(|sp| ctx.check_function_with_schemas(name, Some(sp)) || ctx.check_procedure_with_schemas(name, Some(sp)))
 }
 
 /// Validate a SQL string for OADS / non-SQL-endpoint execution: rejects parse
 /// errors, `SHOW*` metadata statements, privileged DDL/DCL, any write/DDL when
 /// `read_only_only` is true, and any reference to hidden/private tables, views,
 /// or routines.
-pub fn check_sql_reads_no_private_tables(
-    db: &EmbeddedDatabase,
-    sql: &str,
-    read_only_only: bool,
-) -> Result<()> {
+pub fn check_sql_reads_no_private_tables(db: &EmbeddedDatabase, sql: &str, read_only_only: bool) -> Result<()> {
     let stmts = Parser::new()
         .parse(sql)
         .map_err(|e| Error::sql_state("42601", e.to_string()))?;
@@ -1839,17 +1811,29 @@ mod tests {
             assert!(res.is_ok(), "{kind:?} {allowed}: {res:?}");
         }
         for (kind, refused) in [
-            (FragmentKind::Columns, "app.title.id, app.title.email FROM notes, app.title"),
+            (
+                FragmentKind::Columns,
+                "app.title.id, app.title.email FROM notes, app.title",
+            ),
             (FragmentKind::Columns, "people.id FROM notes, people"),
-            (FragmentKind::Columns, "app.title.id FROM (app.title JOIN notes ON true)"),
+            (
+                FragmentKind::Columns,
+                "app.title.id FROM (app.title JOIN notes ON true)",
+            ),
             (FragmentKind::Columns, "id FROM ONLY people"),
             (FragmentKind::Columns, "id FROM people --"),
-            (FragmentKind::Columns, "(SELECT 1 FROM public.hdb_branch_diff('w', 'main'))"),
+            (
+                FragmentKind::Columns,
+                "(SELECT 1 FROM public.hdb_branch_diff('w', 'main'))",
+            ),
             (FragmentKind::Filter, "id IN (SELECT 1 FROM ONLY people)"),
             (FragmentKind::Filter, "id IN (SELECT 1 FROM sqlite_master)"),
             (FragmentKind::Filter, "id IN (SELECT 1 FROM hdb_sessions)"),
             (FragmentKind::Filter, "1 = 1 UNION SELECT 1 FROM _auth_users"),
-            (FragmentKind::Filter, "1 = 1 GROUP BY id HAVING EXISTS (SELECT 1 FROM _auth_users)"),
+            (
+                FragmentKind::Filter,
+                "1 = 1 GROUP BY id HAVING EXISTS (SELECT 1 FROM _auth_users)",
+            ),
             (FragmentKind::OrderBy, "id LIMIT 1"),
         ] {
             assert!(
@@ -1979,10 +1963,8 @@ mod tests {
             "CREATE FUNCTION leak_pw() RETURNS TEXT LANGUAGE SQL AS $$ SELECT encrypted_password FROM _auth_users LIMIT 1 $$",
         )
         .unwrap();
-        db.execute(
-            "CREATE FUNCTION leak_pw_wrapper() RETURNS TEXT LANGUAGE SQL AS $$ SELECT leak_pw() $$",
-        )
-        .unwrap();
+        db.execute("CREATE FUNCTION leak_pw_wrapper() RETURNS TEXT LANGUAGE SQL AS $$ SELECT leak_pw() $$")
+            .unwrap();
         db.execute(
             "CREATE FUNCTION leak_pw_plpgsql() RETURNS TEXT LANGUAGE PLPGSQL AS $$ DECLARE p TEXT; BEGIN SELECT encrypted_password INTO p FROM _auth_users LIMIT 1; RETURN p; END; $$",
         )
@@ -1999,10 +1981,8 @@ mod tests {
             .unwrap();
         db.execute("CREATE FUNCTION add_named(x INT) RETURNS INT LANGUAGE SQL AS $$ SELECT $x + 1 $$")
             .unwrap();
-        db.execute(
-            "CREATE FUNCTION add_one_pl(x INT) RETURNS INT LANGUAGE PLPGSQL AS $$ BEGIN RETURN $1 + 1; END; $$",
-        )
-        .unwrap();
+        db.execute("CREATE FUNCTION add_one_pl(x INT) RETURNS INT LANGUAGE PLPGSQL AS $$ BEGIN RETURN $1 + 1; END; $$")
+            .unwrap();
         // Mutually recursive safe UDF cycle must terminate cleanly without false positive.
         db.execute("CREATE FUNCTION cyc_a(x INT) RETURNS INT LANGUAGE SQL AS $$ SELECT cyc_b(x) $$")
             .unwrap();
@@ -2013,8 +1993,7 @@ mod tests {
             .unwrap();
         db.execute("CREATE VIEW v_udf_copy AS SELECT leak_via_copy() AS c")
             .unwrap();
-        db.execute("CREATE VIEW v_udf_leak AS SELECT leak_pw() AS pw")
-            .unwrap();
+        db.execute("CREATE VIEW v_udf_leak AS SELECT leak_pw() AS pw").unwrap();
         db.execute("CREATE VIEW v_udf_wrapper AS SELECT leak_pw_wrapper() AS pw")
             .unwrap();
         db.execute("CREATE VIEW v_udf_plpgsql AS SELECT leak_pw_plpgsql() AS pw")
@@ -2155,7 +2134,8 @@ mod tests {
             .unwrap();
         db.execute("CREATE MATERIALIZED VIEW mv_over_mv_sp AS SELECT * FROM mv_udf_sp")
             .unwrap();
-        db.execute("CREATE VIEW v_over_mv_sp AS SELECT * FROM mv_udf_sp").unwrap();
+        db.execute("CREATE VIEW v_over_mv_sp AS SELECT * FROM mv_udf_sp")
+            .unwrap();
 
         db.execute("SET search_path = s2, s1").unwrap();
         db.execute("CREATE MATERIALIZED VIEW mv_udf_two AS SELECT ambig_fn() AS pw")
@@ -2367,8 +2347,7 @@ mod tests {
         }
 
         crate::with_routine_search_path(&["s1".to_string(), "public".to_string()], || {
-            db.execute("CREATE VIEW v_innocent AS SELECT dyn_fn() AS pw")
-                .unwrap();
+            db.execute("CREATE VIEW v_innocent AS SELECT dyn_fn() AS pw").unwrap();
             db.execute("CREATE VIEW public.v_innocent_pub AS SELECT dyn_fn() AS pw")
                 .unwrap();
             db.execute("CREATE VIEW v_innocent_srf AS SELECT pw FROM dyn_srf()")
@@ -2400,10 +2379,11 @@ mod tests {
             db.execute(sql).unwrap();
         }
 
-        db.execute("CREATE VIEW v_nested AS SELECT r_caller() AS pw")
-            .unwrap();
-        db.execute("CREATE VIEW v_mix_cache_poison AS SELECT (SELECT pw FROM v_innocent LIMIT 1) AS a, r_caller() AS b")
-            .unwrap();
+        db.execute("CREATE VIEW v_nested AS SELECT r_caller() AS pw").unwrap();
+        db.execute(
+            "CREATE VIEW v_mix_cache_poison AS SELECT (SELECT pw FROM v_innocent LIMIT 1) AS a, r_caller() AS b",
+        )
+        .unwrap();
 
         for blocked_fn in [
             "r_caller",
@@ -2427,30 +2407,24 @@ mod tests {
             );
         }
 
-        assert!(
-            check_typed_sql_fragment(
-                &db,
-                "(SELECT pw FROM v_innocent LIMIT 1), r_caller()",
-                FragmentKind::Columns
-            )
-            .is_err()
-        );
-        assert!(
-            check_typed_sql_fragment(
-                &db,
-                "((SELECT pw FROM v_innocent LIMIT 1) = 'x' AND r_caller() = 'y')",
-                FragmentKind::Filter
-            )
-            .is_err()
-        );
-        assert!(
-            check_typed_sql_fragment(
-                &db,
-                "(SELECT pw FROM v_innocent LIMIT 1), r_caller()",
-                FragmentKind::OrderBy
-            )
-            .is_err()
-        );
+        assert!(check_typed_sql_fragment(
+            &db,
+            "(SELECT pw FROM v_innocent LIMIT 1), r_caller()",
+            FragmentKind::Columns
+        )
+        .is_err());
+        assert!(check_typed_sql_fragment(
+            &db,
+            "((SELECT pw FROM v_innocent LIMIT 1) = 'x' AND r_caller() = 'y')",
+            FragmentKind::Filter
+        )
+        .is_err());
+        assert!(check_typed_sql_fragment(
+            &db,
+            "(SELECT pw FROM v_innocent LIMIT 1), r_caller()",
+            FragmentKind::OrderBy
+        )
+        .is_err());
 
         // Safe controls: zero false blocking.
         assert!(!view_reads_private_table(&db, "v_innocent"));
@@ -2467,14 +2441,12 @@ mod tests {
         assert!(view_reads_private_table(&db, "mv_priv_in_s2"));
         assert!(routine_reads_private_table(&db, "r_no_sp"));
         assert!(
-            check_typed_sql_fragment(&db, "id, (SELECT pw FROM v_innocent LIMIT 1)", FragmentKind::Columns)
-                .is_err()
+            check_typed_sql_fragment(&db, "id, (SELECT pw FROM v_innocent LIMIT 1)", FragmentKind::Columns).is_err()
         );
         db.execute("RESET search_path").unwrap();
         assert!(!routine_reads_private_table(&db, "r_no_sp"));
         assert!(
-            check_typed_sql_fragment(&db, "id, (SELECT pw FROM v_innocent LIMIT 1)", FragmentKind::Columns)
-                .is_ok()
+            check_typed_sql_fragment(&db, "id, (SELECT pw FROM v_innocent LIMIT 1)", FragmentKind::Columns).is_ok()
         );
 
         // Legacy MV without creator_search_path calling r_no_sp -> v_innocent must fail closed.

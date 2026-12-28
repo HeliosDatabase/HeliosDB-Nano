@@ -3038,12 +3038,8 @@ impl ArtIndexManager {
             let null_exhausted = if !zero_in_bounds {
                 true
             } else if has_residual || combined.len() < k_target {
-                let nulls = guard.range_scan_row_ids(
-                    Some((ZERO_KEY, true)),
-                    Some((ZERO_KEY, true)),
-                    true,
-                    Some(fetch_k),
-                );
+                let nulls =
+                    guard.range_scan_row_ids(Some((ZERO_KEY, true)), Some((ZERO_KEY, true)), true, Some(fetch_k));
                 let exhausted_nulls = nulls.len() < fetch_k;
                 combined.extend(nulls);
                 exhausted_nulls

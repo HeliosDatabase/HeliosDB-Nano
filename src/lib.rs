@@ -17360,10 +17360,8 @@ impl EmbeddedDatabase {
             Ok(done) => Ok(done),
             Err(error)
                 if CALL_BATCHES_COMMITTED.with(std::cell::Cell::get) != committed_before
-                    && (matches!(
-                        error,
-                        Error::WriteConflict { .. } | Error::SerializationFailure { .. }
-                    ) || crate::protocol::postgres::handler::sqlstate_for_error(&error) == "40001") =>
+                    && (matches!(error, Error::WriteConflict { .. } | Error::SerializationFailure { .. })
+                        || crate::protocol::postgres::handler::sqlstate_for_error(&error) == "40001") =>
             {
                 Err(Error::Raised {
                     sqlstate: "40001".to_string(),
@@ -26614,8 +26612,8 @@ impl EmbeddedDatabase {
         unique_cols.dedup();
         let decode_cols = (unique_cols.len() < scan_schema.columns.len()).then_some(unique_cols.as_slice());
 
-        let Some((index_epoch_arc, index_epoch_before, has_null, row_ids)) =
-            art.index_range_scan_row_ids_offset_limit_with_epoch(
+        let Some((index_epoch_arc, index_epoch_before, has_null, row_ids)) = art
+            .index_range_scan_row_ids_offset_limit_with_epoch(
                 &index_name,
                 lower_bound.as_ref().map(|(k, inc)| (k.as_slice(), *inc)),
                 upper_bound.as_ref().map(|(k, inc)| (k.as_slice(), *inc)),

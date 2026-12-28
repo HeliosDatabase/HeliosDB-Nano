@@ -1983,7 +1983,10 @@ async fn materialized_views_and_views_honor_creator_search_path_across_http() {
             "v_ol_arity",
         ] {
             let (status, answer) = send(&router, headers, "GET", &format!("/rest/v1/{blocked}"), None).await;
-            assert!(!answer.to_string().contains("$argon2"), "GET /rest/v1/{blocked}: {answer}");
+            assert!(
+                !answer.to_string().contains("$argon2"),
+                "GET /rest/v1/{blocked}: {answer}"
+            );
             assert_eq!(status, StatusCode::NOT_FOUND, "GET /rest/v1/{blocked}: {answer}");
             assert_eq!(answer["code"], "42P01", "GET /rest/v1/{blocked}: {answer}");
 
@@ -2104,8 +2107,7 @@ async fn postgrest_rpc_blocks_private_routines_and_allows_safe_ones() {
             "_auth_users",
         ] {
             for (method, body) in [("POST", Some(serde_json::json!({}))), ("GET", None)] {
-                let (status, answer) =
-                    send(&router, headers, method, &format!("/rest/v1/rpc/{blocked}"), body).await;
+                let (status, answer) = send(&router, headers, method, &format!("/rest/v1/rpc/{blocked}"), body).await;
                 let text = answer.to_string();
                 assert!(
                     !text.contains("$argon2")
@@ -2367,9 +2369,27 @@ async fn documents_belong_to_the_user_who_created_them() {
     let as_ben = [("authorization", ben.as_str())];
     let service = [("apikey", "configured-service-key")];
     let anon = [("apikey", "configured-anon-key")];
-    let missing_sub = format!("Bearer {}", signed(SIGNING_KEY, &serde_json::json!({"role": "authenticated", "exp": now() + 3600})));
-    let empty_sub = format!("Bearer {}", signed(SIGNING_KEY, &serde_json::json!({"sub": "", "role": "authenticated", "exp": now() + 3600})));
-    let whitespace_sub = format!("Bearer {}", signed(SIGNING_KEY, &serde_json::json!({"sub": "   ", "role": "authenticated", "exp": now() + 3600})));
+    let missing_sub = format!(
+        "Bearer {}",
+        signed(
+            SIGNING_KEY,
+            &serde_json::json!({"role": "authenticated", "exp": now() + 3600})
+        )
+    );
+    let empty_sub = format!(
+        "Bearer {}",
+        signed(
+            SIGNING_KEY,
+            &serde_json::json!({"sub": "", "role": "authenticated", "exp": now() + 3600})
+        )
+    );
+    let whitespace_sub = format!(
+        "Bearer {}",
+        signed(
+            SIGNING_KEY,
+            &serde_json::json!({"sub": "   ", "role": "authenticated", "exp": now() + 3600})
+        )
+    );
     let as_missing_sub = [("authorization", missing_sub.as_str())];
     let as_empty_sub = [("authorization", empty_sub.as_str())];
     let as_whitespace_sub = [("authorization", whitespace_sub.as_str())];
@@ -2384,7 +2404,12 @@ async fn documents_belong_to_the_user_who_created_them() {
     let batch = serde_json::json!({"documents": [document("a2"), document("a3")]});
     let (status, answer) = send(&router, &as_ann, "POST", "/v1/documents/batch", Some(batch)).await;
     assert_eq!(status, StatusCode::CREATED, "{answer}");
-    for nobody in [&anon[..], &as_missing_sub[..], &as_empty_sub[..], &as_whitespace_sub[..]] {
+    for nobody in [
+        &anon[..],
+        &as_missing_sub[..],
+        &as_empty_sub[..],
+        &as_whitespace_sub[..],
+    ] {
         let (status, _) = send(&router, nobody, "POST", "/v1/documents/", Some(document("n1"))).await;
         assert_eq!(status, StatusCode::FORBIDDEN, "nobody owns no document");
     }
@@ -2467,10 +2492,7 @@ async fn documents_belong_to_the_user_who_created_them() {
     assert_eq!(answer["content"], "alpha notes b1", "{answer}");
     assert_eq!(answer["chunks"].as_array().map(Vec::len), Some(1), "{answer}");
 
-    for (headers, uri) in [
-        (&as_ben[..], "/v1/documents/b1"),
-        (&service[..], "/v1/documents/a1"),
-    ] {
+    for (headers, uri) in [(&as_ben[..], "/v1/documents/b1"), (&service[..], "/v1/documents/a1")] {
         let change = serde_json::json!({"content": "changed"});
         let (status, answer) = send(&router, headers, "PUT", uri, Some(change)).await;
         assert_eq!(status, StatusCode::OK, "{uri}: {answer}");
@@ -2509,9 +2531,27 @@ async fn agent_memory_belongs_to_the_user_who_created_it() {
     let as_ben = [("authorization", ben.as_str())];
     let service = [("apikey", "configured-service-key")];
     let anon = [("apikey", "configured-anon-key")];
-    let missing_sub = format!("Bearer {}", signed(SIGNING_KEY, &serde_json::json!({"role": "authenticated", "exp": now() + 3600})));
-    let empty_sub = format!("Bearer {}", signed(SIGNING_KEY, &serde_json::json!({"sub": "", "role": "authenticated", "exp": now() + 3600})));
-    let whitespace_sub = format!("Bearer {}", signed(SIGNING_KEY, &serde_json::json!({"sub": "   ", "role": "authenticated", "exp": now() + 3600})));
+    let missing_sub = format!(
+        "Bearer {}",
+        signed(
+            SIGNING_KEY,
+            &serde_json::json!({"role": "authenticated", "exp": now() + 3600})
+        )
+    );
+    let empty_sub = format!(
+        "Bearer {}",
+        signed(
+            SIGNING_KEY,
+            &serde_json::json!({"sub": "", "role": "authenticated", "exp": now() + 3600})
+        )
+    );
+    let whitespace_sub = format!(
+        "Bearer {}",
+        signed(
+            SIGNING_KEY,
+            &serde_json::json!({"sub": "   ", "role": "authenticated", "exp": now() + 3600})
+        )
+    );
     let as_missing_sub = [("authorization", missing_sub.as_str())];
     let as_empty_sub = [("authorization", empty_sub.as_str())];
     let as_whitespace_sub = [("authorization", whitespace_sub.as_str())];
@@ -2524,7 +2564,12 @@ async fn agent_memory_belongs_to_the_user_who_created_it() {
         let (status, answer) = send(&router, headers, "POST", &uri, Some(body)).await;
         assert_eq!(status, StatusCode::CREATED, "{answer}");
     }
-    for nobody in [&anon[..], &as_missing_sub[..], &as_empty_sub[..], &as_whitespace_sub[..]] {
+    for nobody in [
+        &anon[..],
+        &as_missing_sub[..],
+        &as_empty_sub[..],
+        &as_whitespace_sub[..],
+    ] {
         let (status, _) = send(
             &router,
             nobody,
@@ -2699,7 +2744,8 @@ model = "mock-chat"
         );
         let (cfg, _) = Config::load_report(&toml).unwrap();
         let db = Arc::new(EmbeddedDatabase::with_config(cfg).unwrap());
-        db.execute("CREATE ROLE authenticated").expect("create role authenticated");
+        db.execute("CREATE ROLE authenticated")
+            .expect("create role authenticated");
         let router = attach_http_auth(router_with_db(Arc::clone(&db)), Arc::new(HttpAuthPolicy::disabled()));
 
         let (_, ann) = sign_up(&router, "ann").await;
@@ -2977,8 +3023,19 @@ async fn the_role_of_a_token_decides_when_it_is_enforced() {
         // Direct SQL against hdb_app.documents stays 403 for authenticated users, while
         // Basic postgres + JWT under enforce=false remains able to inspect/backfill.
         let hdb_sql = serde_json::json!({"sql": "SELECT id FROM hdb_app.documents ORDER BY id"});
-        let (status, answer) = send(&router, &as_user, "POST", "/v1/branches/main/query", Some(hdb_sql.clone())).await;
-        assert_eq!(status, StatusCode::FORBIDDEN, "as_user SQL hdb_app enforce={enforce}: {answer}");
+        let (status, answer) = send(
+            &router,
+            &as_user,
+            "POST",
+            "/v1/branches/main/query",
+            Some(hdb_sql.clone()),
+        )
+        .await;
+        assert_eq!(
+            status,
+            StatusCode::FORBIDDEN,
+            "as_user SQL hdb_app enforce={enforce}: {answer}"
+        );
         let (status, answer) = send(&router, &behind, "POST", "/v1/branches/main/query", Some(hdb_sql)).await;
         assert_eq!(
             status,
@@ -3067,7 +3124,11 @@ async fn the_role_of_a_token_decides_when_it_is_enforced() {
                     Some(serde_json::json!({"sql": "SELECT 1"})),
                 ),
                 ("GET", "/v1/documents/", None),
-                ("POST", "/v1/documents/", Some(serde_json::json!({"content": "x", "embed": false}))),
+                (
+                    "POST",
+                    "/v1/documents/",
+                    Some(serde_json::json!({"content": "x", "embed": false})),
+                ),
                 ("GET", "/v1/agents/memory", None),
                 ("POST", "/v1/agents/memory", Some(serde_json::json!({}))),
                 ("POST", "/v2/pipeline", Some(serde_json::json!({"requests": []}))),
@@ -3092,7 +3153,8 @@ async fn rest_blocks_caller_search_path_into_regular_views_across_postures() {
     let (_ann, ann_token) = sign_up(&router, "ann").await;
     db.execute("CREATE TABLE notes (id INT PRIMARY KEY, title TEXT)")
         .expect("notes");
-    db.execute("INSERT INTO notes VALUES (1, 'hello')").expect("insert notes");
+    db.execute("INSERT INTO notes VALUES (1, 'hello')")
+        .expect("insert notes");
     db.execute("CREATE SCHEMA s1").expect("s1");
     db.execute("CREATE SCHEMA s2").expect("s2");
 
@@ -3197,7 +3259,14 @@ async fn rest_blocks_caller_search_path_into_regular_views_across_postures() {
     assert_eq!(st, StatusCode::OK, "v_innocent: {rows}");
     assert_eq!(rows, serde_json::json!([{"pw": "safe-pub"}]));
 
-    let (st, rows) = send(&router, &[], "POST", "/rest/v1/rpc/r_safe_s1", Some(serde_json::json!({}))).await;
+    let (st, rows) = send(
+        &router,
+        &[],
+        "POST",
+        "/rest/v1/rpc/r_safe_s1",
+        Some(serde_json::json!({})),
+    )
+    .await;
     assert_eq!(st, StatusCode::OK, "r_safe_s1: {rows}");
     assert_eq!(rows, serde_json::json!("safe-s1"));
 
@@ -3254,7 +3323,13 @@ async fn oads_endpoints_block_private_tables_views_and_routines() {
     assert!(!s.contains("mv_auth_leak"), "ctxql leaked mv_auth_leak: {s}");
 
     // Explicit private targets in POST /v1/context/compile are rejected.
-    for target in ["_auth_users", "_AUTH_users", "hdb_app.documents", "v_auth_leak", "mv_auth_leak"] {
+    for target in [
+        "_auth_users",
+        "_AUTH_users",
+        "hdb_app.documents",
+        "v_auth_leak",
+        "mv_auth_leak",
+    ] {
         let (st, body) = send(
             &router,
             &auth,
@@ -3495,7 +3570,11 @@ async fn oads_endpoints_block_private_tables_views_and_routines() {
     )
     .await;
     assert!(!body.to_string().contains("$argon2"), "gym/verify {st}: {body}");
-    assert_eq!(body["outcomes"][0]["ok"], serde_json::json!(false), "gym/verify: {body}");
+    assert_eq!(
+        body["outcomes"][0]["ok"],
+        serde_json::json!(false),
+        "gym/verify: {body}"
+    );
 
     let (st, prop) = send(
         &router,
@@ -3569,10 +3648,8 @@ async fn mcp_resources_and_hrana_metadata_enforce_private_table_guards() {
     };
     let (server, _) = ApiServer::from_config("127.0.0.1:0".parse().unwrap(), Arc::clone(&db), &config);
     #[cfg(feature = "mcp-endpoint")]
-    let router = heliosdb_nano::mcp::attach_mcp_routes(
-        server.into_router(),
-        heliosdb_nano::mcp::McpState::new(Arc::clone(&db)),
-    );
+    let router =
+        heliosdb_nano::mcp::attach_mcp_routes(server.into_router(), heliosdb_nano::mcp::McpState::new(Arc::clone(&db)));
     #[cfg(not(feature = "mcp-endpoint"))]
     let router = server.into_router();
 
@@ -3693,5 +3770,10 @@ async fn mcp_resources_and_hrana_metadata_enforce_private_table_guards() {
     assert_eq!(st, StatusCode::OK, "hrana notes control: {body}");
     assert_eq!(body["results"][0]["type"], "ok", "{body}");
     assert_eq!(body["results"][1]["type"], "ok", "{body}");
-    assert!(body["results"][1]["response"]["result"]["cols"].to_string().contains("body"), "{body}");
+    assert!(
+        body["results"][1]["response"]["result"]["cols"]
+            .to_string()
+            .contains("body"),
+        "{body}"
+    );
 }

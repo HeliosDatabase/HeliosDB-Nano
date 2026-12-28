@@ -533,9 +533,7 @@ impl GhostBranchStore {
 
     pub fn query(&self, db: &EmbeddedDatabase, name: &str, sql: &str) -> Result<serde_json::Value, OadsError> {
         if !is_read_only_sql(sql) {
-            return Err(OadsError::MaskPolicyError(
-                "ghostbranch query must be read-only".into(),
-            ));
+            return Err(OadsError::MaskPolicyError("ghostbranch query must be read-only".into()));
         }
         let rec = self
             .branches

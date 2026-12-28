@@ -19,15 +19,14 @@ use serde_json::{json, Map, Value as JsonValue};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use crate::api::dynamodb_expr::{
-    apply_projection, apply_update_expression, encode_key_attr, eval_condition,
-    parse_decimal, ExprError, ItemMap,
-};
 use crate::api::caller::Caller;
+use crate::api::dynamodb_expr::{
+    apply_projection, apply_update_expression, encode_key_attr, eval_condition, parse_decimal, ExprError, ItemMap,
+};
 use crate::api::internal_tables::is_hidden_table;
 use crate::api::protocol_common::{
-    extract_branch_header, open_protocol_session, quote_sql_ident,
-    run_as_role, run_server_meta, sanitize_table_ident, ProtocolSessionGuard,
+    extract_branch_header, open_protocol_session, quote_sql_ident, run_as_role, run_server_meta, sanitize_table_ident,
+    ProtocolSessionGuard,
 };
 use crate::api::server::AppState;
 use crate::types::Value;

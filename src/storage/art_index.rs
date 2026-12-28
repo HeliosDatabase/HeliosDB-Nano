@@ -259,7 +259,7 @@ pub(crate) mod dense_map_work {
     }
 
     /// `(walks, entries visited)` since the last call.
-    pub(crate) fn take() -> (u64, u64) {
+    pub fn take() -> (u64, u64) {
         (WALKS.take(), ENTRIES.take())
     }
 }

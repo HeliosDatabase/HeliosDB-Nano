@@ -349,8 +349,7 @@ pub fn execute_rpc(
         db.set_session_login_user(sid, Some(role.clone()))
             .map_err(ApiError::from)?;
     } else {
-        db.set_session_login_user(sid, None)
-            .map_err(ApiError::from)?;
+        db.set_session_login_user(sid, None).map_err(ApiError::from)?;
     }
     if let Ok(lock) = db.session_manager.get_session(sid) {
         let scoped = Arc::clone(&lock.read().scoped);

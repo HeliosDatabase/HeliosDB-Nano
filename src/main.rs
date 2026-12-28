@@ -15929,11 +15929,7 @@ mod listen_resolution_tests {
     #[test]
     fn accept_redo_loss_cli_flag_applies_and_forwards() {
         let parsed = Cli::try_parse_from(["nano", "start", "--data-dir", "/tmp/d", "--accept-redo-loss"]).unwrap();
-        let Commands::Start {
-            accept_redo_loss,
-            ..
-        } = parsed.command
-        else {
+        let Commands::Start { accept_redo_loss, .. } = parsed.command else {
             panic!("expected start");
         };
         assert!(accept_redo_loss);

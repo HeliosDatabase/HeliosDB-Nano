@@ -449,9 +449,13 @@ mod tests {
         let catalog = ViewCatalog::new(&storage);
 
         let schema = Schema::new(vec![Column::new("id", DataType::Int4)]);
-        let metadata = ViewMetadata::new("multi_sp_view".to_string(), "SELECT id FROM t".to_string(), schema.clone())
-            .with_creator_schema(Some("s1".to_string()))
-            .with_creator_search_path(vec!["s1".to_string(), "s2".to_string(), "public".to_string()]);
+        let metadata = ViewMetadata::new(
+            "multi_sp_view".to_string(),
+            "SELECT id FROM t".to_string(),
+            schema.clone(),
+        )
+        .with_creator_schema(Some("s1".to_string()))
+        .with_creator_search_path(vec!["s1".to_string(), "s2".to_string(), "public".to_string()]);
         catalog.create_view(metadata, false, false).unwrap();
 
         let got = catalog.get_view("multi_sp_view").unwrap();

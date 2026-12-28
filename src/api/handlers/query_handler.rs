@@ -162,8 +162,10 @@ pub async fn execute_query(
     Path(branch_name): Path<String>,
     Json(request): Json<QueryRequest>,
 ) -> Result<Json<QueryResponse>, ApiError> {
-    let role = Caller::current()
-        .map_or_else(|| crate::privileges::request::account().map(|a| a.to_string()), |c| c.sql_role());
+    let role = Caller::current().map_or_else(
+        || crate::privileges::request::account().map(|a| a.to_string()),
+        |c| c.sql_role(),
+    );
     execute_query_inner(state, branch_name, role, request).await
 }
 
@@ -282,8 +284,10 @@ pub async fn execute_statement(
     headers: HeaderMap,
     Json(request): Json<ExecuteRequest>,
 ) -> Result<Json<ExecuteResponse>, ApiError> {
-    let role = Caller::current()
-        .map_or_else(|| crate::privileges::request::account().map(|a| a.to_string()), |c| c.sql_role());
+    let role = Caller::current().map_or_else(
+        || crate::privileges::request::account().map(|a| a.to_string()),
+        |c| c.sql_role(),
+    );
     #[cfg(feature = "oads")]
     if state.db.oads_runtime.trusttags.has_policies() {
         let env = headers.get("x-trust-envelope").and_then(|v| v.to_str().ok());

@@ -234,7 +234,10 @@ fn show_current_setting_and_pg_settings_agree_for_every_parameter() {
 fn server_version_is_one_value_everywhere() {
     let db = EmbeddedDatabase::new_in_memory().unwrap();
     let shown = scalar(&db, "SHOW server_version");
-    assert!(shown.starts_with("18.0 (PG Wire Protocol v3.0; HeliosDB Nano "), "{shown}");
+    assert!(
+        shown.starts_with("18.0 (PG Wire Protocol v3.0; HeliosDB Nano "),
+        "{shown}"
+    );
     assert_eq!(scalar(&db, "SELECT current_setting('server_version')"), shown);
     assert_eq!(
         scalar(&db, "SELECT setting FROM pg_settings WHERE name = 'server_version'"),

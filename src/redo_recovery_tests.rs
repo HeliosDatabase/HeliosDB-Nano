@@ -645,8 +645,7 @@ fn an_accepted_loss_recovers_missing_segment_and_missing_superblock() {
         {
             let db = EmbeddedDatabase::with_config(config).unwrap();
             assert!(missing_seg.exists(), "recovery recreates {missing_seg_name}");
-            db.execute("INSERT INTO kept VALUES (60, 'after-missing-seg')")
-                .unwrap();
+            db.execute("INSERT INTO kept VALUES (60, 'after-missing-seg')").unwrap();
         }
         let reopened = after_crash(crashed.path());
         assert_eq!(ints(&reopened, "SELECT id FROM kept WHERE id = 60"), [60]);

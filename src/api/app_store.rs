@@ -328,9 +328,7 @@ impl<'a> AppSession<'a> {
                 .as_deref()
                 .map(crate::privileges::request::pin_account)
         };
-        let _own_rights = self
-            .server_rights
-            .then(crate::privileges::request::with_own_rights);
+        let _own_rights = self.server_rights.then(crate::privileges::request::with_own_rights);
         let res = self.db.query_params_for_session(self.sid, sql, params);
         if self.audit_http {
             match &res {
@@ -352,9 +350,7 @@ impl<'a> AppSession<'a> {
                 .as_deref()
                 .map(crate::privileges::request::pin_account)
         };
-        let _own_rights = self
-            .server_rights
-            .then(crate::privileges::request::with_own_rights);
+        let _own_rights = self.server_rights.then(crate::privileges::request::with_own_rights);
         let res = self.db.execute_params_for_session(self.sid, sql, params);
         if self.audit_http {
             match &res {

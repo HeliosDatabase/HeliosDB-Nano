@@ -1791,10 +1791,8 @@ impl<'a> Executor<'a> {
             !storage.is_branch_active()
                 && !storage.has_uncommitted_writes_for_table(&spec.table_name)
                 && storage.smfi_table_ddl_generation(&spec.table_name) == ddl_gen
-                && crate::storage::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(
-                    storage,
-                    &spec.table_name,
-                ) == Some(before_stamp)
+                && crate::storage::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(storage, &spec.table_name)
+                    == Some(before_stamp)
         };
 
         if let Some(pred) = range_predicate {
@@ -2350,9 +2348,8 @@ impl<'a> Executor<'a> {
             storage.smfi_table_ddl_generation(table_name) == ddl_gen
                 && art.registry_epoch() == registry_epoch_before
                 && !storage.has_uncommitted_writes_for_table(table_name)
-                && locked_epoch.is_none_or(|(arc, expected)| {
-                    arc.load(std::sync::atomic::Ordering::Acquire) == *expected
-                })
+                && locked_epoch
+                    .is_none_or(|(arc, expected)| arc.load(std::sync::atomic::Ordering::Acquire) == *expected)
                 && crate::storage::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(storage, table_name)
                     == Some(before_stamp)
         };
@@ -2382,18 +2379,16 @@ impl<'a> Executor<'a> {
 
         if residual.is_none() && limit != usize::MAX && (!sort_col_nullable || is_null_zero_key_type) {
             let check_null_key = sort_col_nullable && is_null_zero_key_type;
-            let Some((ep_arc, ep_before, has_null, row_ids)) =
-                art.index_range_scan_row_ids_offset_limit_with_epoch(
-                    &index_name,
-                    lower.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
-                    upper.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
-                    ascending,
-                    offset,
-                    limit,
-                    check_null_key,
-                    check_null_key,
-                )
-            else {
+            let Some((ep_arc, ep_before, has_null, row_ids)) = art.index_range_scan_row_ids_offset_limit_with_epoch(
+                &index_name,
+                lower.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
+                upper.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
+                ascending,
+                offset,
+                limit,
+                check_null_key,
+                check_null_key,
+            ) else {
                 return Ok(None);
             };
             locked_index_epoch = Some((ep_arc, ep_before));

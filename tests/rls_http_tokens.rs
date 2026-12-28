@@ -372,7 +372,9 @@ async fn graphql_writes_are_held_to_the_policies() {
 async fn the_owner_of_a_table_is_exempt_unless_forced() {
     let db = database();
     run(&db, &["GRANT CREATE ON SCHEMA public TO keeper"]);
-    let keeper = db.create_session("keeper", IsolationLevel::ReadCommitted).expect("session");
+    let keeper = db
+        .create_session("keeper", IsolationLevel::ReadCommitted)
+        .expect("session");
     for sql in ["CREATE TABLE kept (id INT PRIMARY KEY)", "INSERT INTO kept VALUES (1)"] {
         db.execute_in_session(keeper, sql).expect(sql);
     }
@@ -683,7 +685,11 @@ async fn service_role_and_operator_accounts_bypass_rls_on_every_route() {
         let sql = json!({"sql": "SELECT id FROM docs ORDER BY id"});
         for route in ["/v1/branches/main/query", "/v1/databases/main/query"] {
             let (status, answer) = send(&app, &headers, "POST", route, Some(sql.clone())).await;
-            assert_eq!((status, ids(&answer)), (StatusCode::OK, vec![1, 2, 3]), "{route}, {headers:?}");
+            assert_eq!(
+                (status, ids(&answer)),
+                (StatusCode::OK, vec![1, 2, 3]),
+                "{route}, {headers:?}"
+            );
         }
         let pipeline = json!({"requests": [
             {"type": "execute", "stmt": {"sql": "SELECT count(*) FROM docs"}},
@@ -781,14 +787,14 @@ async fn the_policies_hold_on_the_vector_and_item_routes() {
     let service_key = ("apikey", "the-service-key".to_string());
     let service_jwt = ("authorization", bearer("svc", "service_role"));
     let admin = ("x-heliosdb-authorization", basic("admin"));
-    for headers in [
-        vec![service_key],
-        vec![service_jwt.clone()],
-        vec![service_jwt, admin],
-    ] {
+    for headers in [vec![service_key], vec![service_jwt.clone()], vec![service_jwt, admin]] {
         let (status, answer) = send(&app, &headers, "POST", "/indexes/vecs/query", Some(query.clone())).await;
         assert_eq!(status, StatusCode::OK, "{headers:?}: {answer}");
-        assert_eq!(answer["matches"].as_array().map(Vec::len), Some(2), "{headers:?}: {answer}");
+        assert_eq!(
+            answer["matches"].as_array().map(Vec::len),
+            Some(2),
+            "{headers:?}: {answer}"
+        );
         let mut ddb = headers.clone();
         ddb.push(("x-amz-target", "DynamoDB_20120810.Scan".to_string()));
         let (status, answer) = send(&app, &ddb, "POST", "/dynamodb", Some(scan.clone())).await;
@@ -1083,7 +1089,14 @@ async fn member_jwt_alone_works_on_pinecone_and_dynamodb_without_escalation() {
 
     let mut sec_scan = member_alone.clone();
     sec_scan.push(("x-amz-target", "DynamoDB_20120810.Scan".to_string()));
-    let (status, answer) = send(&app, &sec_scan, "POST", "/dynamodb", Some(json!({"TableName": "secret_items"}))).await;
+    let (status, answer) = send(
+        &app,
+        &sec_scan,
+        "POST",
+        "/dynamodb",
+        Some(json!({"TableName": "secret_items"})),
+    )
+    .await;
     assert!(!status.is_success(), "ungranted dynamodb: {status} {answer}");
 
     let (status, answer) = send(
@@ -1167,7 +1180,14 @@ async fn member_jwt_alone_works_on_pinecone_and_dynamodb_without_escalation() {
 
     let mut ttl_desc = member_alone.clone();
     ttl_desc.push(("x-amz-target", "DynamoDB_20120810.DescribeTimeToLive".to_string()));
-    let (status, ttl_ans) = send(&app, &ttl_desc, "POST", "/dynamodb", Some(json!({"TableName": "items"}))).await;
+    let (status, ttl_ans) = send(
+        &app,
+        &ttl_desc,
+        "POST",
+        "/dynamodb",
+        Some(json!({"TableName": "items"})),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{ttl_ans}");
     assert_eq!(ttl_ans["TimeToLiveDescription"]["TimeToLiveStatus"], "DISABLED");
 
@@ -1222,13 +1242,27 @@ async fn member_jwt_alone_works_on_pinecone_and_dynamodb_without_escalation() {
 
     let mut m_ddb_feat = m_feat.clone();
     m_ddb_feat.push(("x-amz-target", "DynamoDB_20120810.Scan".to_string()));
-    let (status, feat_scan) = send(&app, &m_ddb_feat, "POST", "/dynamodb", Some(json!({"TableName": "items"}))).await;
+    let (status, feat_scan) = send(
+        &app,
+        &m_ddb_feat,
+        "POST",
+        "/dynamodb",
+        Some(json!({"TableName": "items"})),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{feat_scan}");
     assert_eq!(feat_scan["Count"], 2, "{feat_scan}");
 
     let mut m_ddb_main = member_alone.clone();
     m_ddb_main.push(("x-amz-target", "DynamoDB_20120810.Scan".to_string()));
-    let (status, main_scan) = send(&app, &m_ddb_main, "POST", "/dynamodb", Some(json!({"TableName": "items"}))).await;
+    let (status, main_scan) = send(
+        &app,
+        &m_ddb_main,
+        "POST",
+        "/dynamodb",
+        Some(json!({"TableName": "items"})),
+    )
+    .await;
     assert_eq!(status, StatusCode::OK, "{main_scan}");
     assert_eq!(main_scan["Count"], 1, "{main_scan}");
 }
@@ -1265,13 +1299,11 @@ async fn realtime_events_enforce_token_roles_with_catalog_role() {
         let jwt = jwt.clone();
         async move {
             let url = format!("ws://{addr}/realtime/v1/websocket?apikey={jwt}");
-            let mut req = tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(url)
-                .expect("ws req");
+            let mut req =
+                tokio_tungstenite::tungstenite::client::IntoClientRequest::into_client_request(url).expect("ws req");
             if with_basic {
-                req.headers_mut().insert(
-                    "x-heliosdb-authorization",
-                    basic("postgres").parse().unwrap(),
-                );
+                req.headers_mut()
+                    .insert("x-heliosdb-authorization", basic("postgres").parse().unwrap());
             }
             let (mut socket, _) = tokio_tungstenite::connect_async(req).await.expect("connect");
             let join = json!({
@@ -1297,7 +1329,9 @@ async fn realtime_events_enforce_token_roles_with_catalog_role() {
     );
     for socket in [&mut ws_alone_before, &mut ws_behind_before] {
         let mut seen = Vec::new();
-        while let Ok(Some(Ok(Message::Text(text)))) = tokio::time::timeout(Duration::from_millis(500), socket.next()).await {
+        while let Ok(Some(Ok(Message::Text(text)))) =
+            tokio::time::timeout(Duration::from_millis(500), socket.next()).await
+        {
             let event: Json = serde_json::from_str(&text).expect("json");
             seen.extend(ids(&event["payload"]["record"]));
         }
@@ -1317,7 +1351,9 @@ async fn realtime_events_enforce_token_roles_with_catalog_role() {
     );
     for socket in [&mut ws_alone_after, &mut ws_behind_after] {
         let mut seen = Vec::new();
-        while let Ok(Some(Ok(Message::Text(text)))) = tokio::time::timeout(Duration::from_millis(700), socket.next()).await {
+        while let Ok(Some(Ok(Message::Text(text)))) =
+            tokio::time::timeout(Duration::from_millis(700), socket.next()).await
+        {
             let event: Json = serde_json::from_str(&text).expect("json");
             seen.extend(ids(&event["payload"]["record"]));
         }

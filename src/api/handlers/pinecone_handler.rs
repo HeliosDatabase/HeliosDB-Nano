@@ -19,11 +19,11 @@ use serde_json::{json, Map, Value as JsonValue};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::Arc;
 
-use crate::api::models::ApiError;
 use crate::api::caller::Caller;
+use crate::api::models::ApiError;
 use crate::api::protocol_common::{
-    extract_branch_header, open_protocol_session, quote_sql_ident, run_as_role,
-    run_server_meta, sanitize_table_ident, ProtocolSessionGuard,
+    extract_branch_header, open_protocol_session, quote_sql_ident, run_as_role, run_server_meta, sanitize_table_ident,
+    ProtocolSessionGuard,
 };
 use crate::api::server::AppState;
 use crate::search::Bm25Index;
@@ -237,8 +237,7 @@ fn list_meta(db: &EmbeddedDatabase, guard: &ProtocolSessionGuard) -> Result<Vec<
         "SELECT name, table_name, dimension, metric, deletion_protection, spec, tags, created_at \
          FROM {META_TABLE} ORDER BY name"
     );
-    let rows = run_server_meta(db, guard.branch(), || db.query_params(&sql, &[]))
-        .map_err(ApiError::from)?;
+    let rows = run_server_meta(db, guard.branch(), || db.query_params(&sql, &[])).map_err(ApiError::from)?;
     Ok(rows.iter().filter_map(|t| parse_meta_row(&t.values)).collect())
 }
 

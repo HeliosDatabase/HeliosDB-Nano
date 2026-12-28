@@ -2616,7 +2616,15 @@ impl EmbeddedDatabase {
                         on_conflict,
                         ..
                     } => self
-                        .partition_insert(&table, columns.as_deref(), values, returning, on_conflict, params, active_txn)
+                        .partition_insert(
+                            &table,
+                            columns.as_deref(),
+                            values,
+                            returning,
+                            on_conflict,
+                            params,
+                            active_txn,
+                        )
                         .map(Some),
                     LogicalPlan::InsertSelect {
                         columns,
@@ -2653,10 +2661,12 @@ impl EmbeddedDatabase {
                         )
                         .map(Some)
                     }
-                    LogicalPlan::Update { .. } | LogicalPlan::Delete { .. } => {
-                        self.partition_update_or_delete(&table, plan, params, active_txn).map(Some)
-                    }
-                    _ => self.partition_each_source(&table, plan, None, params, active_txn).map(Some),
+                    LogicalPlan::Update { .. } | LogicalPlan::Delete { .. } => self
+                        .partition_update_or_delete(&table, plan, params, active_txn)
+                        .map(Some),
+                    _ => self
+                        .partition_each_source(&table, plan, None, params, active_txn)
+                        .map(Some),
                 }
             }
             LogicalPlan::CreateIndex { table_name, .. } => {

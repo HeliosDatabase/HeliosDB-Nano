@@ -142,9 +142,7 @@ where
                 })
                 .unwrap_or(true);
         if is_reserved_super {
-            return Err(ApiError::forbidden(
-                "cannot assume superuser role via x-helios-role",
-            ));
+            return Err(ApiError::forbidden("cannot assume superuser role via x-helios-role"));
         }
     }
     let sid_opt = if let Some(ref r) = role {

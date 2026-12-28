@@ -437,7 +437,7 @@ pub(super) fn build_insert_sql_for_relation(
 
 /// Build an injection-safe multi-row INSERT for a batch of COPY rows.
 /// `None` if the batch is empty.
-pub(crate) fn build_insert_sql(table: &str, columns: &[String], rows: &[Vec<Option<String>>]) -> Option<String> {
+pub(super) fn build_insert_sql(table: &str, columns: &[String], rows: &[Vec<Option<String>>]) -> Option<String> {
     build_insert_sql_for_relation(None, table, columns, rows)
 }
 

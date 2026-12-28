@@ -1,9 +1,4 @@
-#![allow(
-    clippy::unwrap_used,
-    clippy::expect_used,
-    clippy::panic,
-    clippy::indexing_slicing
-)]
+#![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
 //! End-to-end CLI acceptance tests for fail-closed damaged redo recovery and
 //! `heliosdb-nano start --accept-redo-loss` (R3 Decision (b)).
@@ -30,11 +25,7 @@ struct Server {
 
 impl Server {
     fn spawn(data_dir: &Path, port: u16, log: &Path, extra: &[&str]) -> Self {
-        let log_file = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(log)
-            .unwrap();
+        let log_file = std::fs::OpenOptions::new().create(true).append(true).open(log).unwrap();
         let mut command = Command::new(env!("CARGO_BIN_EXE_heliosdb-nano"));
         command
             .arg("start")
@@ -93,7 +84,11 @@ impl Server {
                     tokio::time::sleep(Duration::from_millis(100)).await;
                 }
                 Err(error) => {
-                    panic!("timed out connecting on {}: {error}; log:\n{}", self.port, self.log_text());
+                    panic!(
+                        "timed out connecting on {}: {error}; log:\n{}",
+                        self.port,
+                        self.log_text()
+                    );
                 }
             }
         }
@@ -156,10 +151,7 @@ impl RawLog {
     fn at(&self, block: u64) -> (PathBuf, usize) {
         let place = block % self.blocks();
         let file = self.dir.join(format!("redo_{}.seg", place / self.blocks_per_segment));
-        (
-            file,
-            usize::try_from(place % self.blocks_per_segment).unwrap() * SECTOR,
-        )
+        (file, usize::try_from(place % self.blocks_per_segment).unwrap() * SECTOR)
     }
 
     fn read(&self, block: u64) -> Option<Vec<u8>> {
