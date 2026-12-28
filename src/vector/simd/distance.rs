@@ -571,4 +571,62 @@ mod tests {
             );
         }
     }
+
+    #[test]
+    fn test_large_finite_vectors_overflow_fallback() {
+        let features = cpu_features();
+        if !features.fma {
+            assert!(!features.description().contains("FMA"));
+        }
+
+        // 16-dim and 24-dim vectors with 1e20_f32 magnitudes: pairwise products/squares
+        // exceed f32::MAX (~3.4e38) so SIMD/scalar f32 accumulators overflow to Inf/NaN
+        // and must fall back cleanly to f64 precision with finite outputs.
+        for len in [16usize, 24] {
+            let a = vec![1e20_f32; len];
+            let b = vec![1e20_f32; len];
+            let c: Vec<f32> = (0..len)
+                .map(|i| if i % 2 == 0 { 1e20_f32 } else { 2e20_f32 })
+                .collect();
+
+            // Cancel large +/-1e40 products so the true dot product fits in f32 while
+            // intermediate f32 / AVX2+FMA accumulation overflows (+inf + -inf = NaN).
+            let mut dot_a = vec![1e20_f32; len];
+            let mut dot_b = vec![1e20_f32; len];
+            for i in 8..16 {
+                dot_a[i] = -1e20_f32;
+            }
+            for i in 16..len {
+                dot_a[i] = 3.0_f32;
+                dot_b[i] = 4.0_f32;
+            }
+            let dot = dot_product(&dot_a, &dot_b);
+            let expected_dot = ((len - 16) as f32) * 12.0_f32;
+            assert!(
+                dot.is_finite() && (dot - expected_dot).abs() < 1e-3,
+                "dot_product on len={len} 1e20_f32 canceling terms must fall back to f64 and return {expected_dot}, got {dot}"
+            );
+
+            let l2 = l2_distance(&a, &c);
+            assert!(
+                l2.is_finite() && l2 > 0.0,
+                "l2_distance on len={len} 1e20_f32 must fall back to f64 and stay finite, got {l2}"
+            );
+            let expected_l2 = (((len / 2) as f64).sqrt() * 1e20_f64) as f32;
+            let rel_l2 = ((l2 - expected_l2) / expected_l2).abs();
+            assert!(rel_l2 < 1e-4, "l2_distance len={len} relative error too large: {rel_l2}");
+
+            let cos_same = cosine_distance(&a, &b);
+            assert!(
+                cos_same.is_finite() && cos_same.abs() < 1e-4,
+                "cosine_distance(a, a) on len={len} 1e20_f32 must be finite near 0.0, got {cos_same}"
+            );
+
+            let cos_diff = cosine_distance(&a, &c);
+            assert!(
+                cos_diff.is_finite() && (0.0..=2.0).contains(&cos_diff),
+                "cosine_distance(a, c) on len={len} 1e20_f32 must be finite in [0, 2], got {cos_diff}"
+            );
+        }
+    }
 }
