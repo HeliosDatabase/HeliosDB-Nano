@@ -6,7 +6,6 @@ use heliosdb_nano::protocol::postgres::handler::sqlstate_for_error;
 use heliosdb_nano::protocol::postgres::server::{PgServer, PgServerConfig};
 use heliosdb_nano::session::IsolationLevel;
 use heliosdb_nano::{Config, EmbeddedDatabase, Error, Value};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::time::timeout;
@@ -24,6 +23,7 @@ fn int_val(value: &Value) -> i64 {
 fn setup_db() -> Arc<EmbeddedDatabase> {
     let mut cfg = Config::default();
     cfg.storage.memory_only = true;
+    cfg.locks.timeout_ms = 50;
     cfg.locks.statement_retry_max = 3;
     cfg.locks.statement_retry_backoff_ms = 5;
     cfg.locks.statement_retry_backoff_max_ms = 20;
@@ -36,28 +36,24 @@ fn setup_db() -> Arc<EmbeddedDatabase> {
          BEGIN \
            INSERT INTO log VALUES ('one'); \
            COMMIT; \
-           UPDATE ev SET v = v + 1 WHERE id = 1 AND pg_sleep(0.06) IS NOT NULL; \
+           UPDATE ev SET v = 2 WHERE id = 1; \
          END $$",
     )
     .unwrap();
     db
 }
 
-fn run_under_conflict<T>(db: &Arc<EmbeddedDatabase>, op: impl FnOnce() -> heliosdb_nano::Result<T>) -> Error {
-    let stop = Arc::new(AtomicBool::new(false));
-    let stop_writer = Arc::clone(&stop);
-    let writer_db = Arc::clone(db);
-    let writer = std::thread::spawn(move || {
-        while !stop_writer.load(Ordering::Relaxed) {
-            let _ = writer_db.execute("UPDATE ev SET v = v + 1 WHERE id = 1");
-            std::thread::sleep(Duration::from_millis(5));
-        }
-    });
-    std::thread::sleep(Duration::from_millis(10));
+fn run_with_held_row_lock<T>(db: &Arc<EmbeddedDatabase>, op: impl FnOnce() -> heliosdb_nano::Result<T>) -> Error {
+    let holder = db
+        .create_session("lock_holder", IsolationLevel::ReadCommitted)
+        .unwrap();
+    db.execute_for_session(holder, "BEGIN").unwrap();
+    db.execute_for_session(holder, "UPDATE ev SET v = 99 WHERE id = 1")
+        .unwrap();
     let res = op();
-    stop.store(true, Ordering::Relaxed);
-    let _ = writer.join();
-    res.err().expect("expected 40001 serialization conflict after COMMIT")
+    let _ = db.execute_for_session(holder, "ROLLBACK");
+    let _ = db.destroy_session(holder);
+    res.err().expect("expected 40001 write conflict after COMMIT")
 }
 
 #[test]
@@ -67,7 +63,7 @@ fn committed_procedure_does_not_retry_across_embedded_surfaces() {
         let sid = db
             .create_session("call_retry_test", IsolationLevel::ReadCommitted)
             .unwrap();
-        let err = run_under_conflict(&db, || match mode {
+        let err = run_with_held_row_lock(&db, || match mode {
             "execute" => db.execute("CALL steps()"),
             "execute_params" => db.execute_params("CALL steps()", &[]),
             "session_text" => db.execute_for_session(sid, "CALL steps()"),
@@ -76,7 +72,7 @@ fn committed_procedure_does_not_retry_across_embedded_surfaces() {
                 "DO $$ BEGIN \
                    INSERT INTO log VALUES ('one'); \
                    COMMIT; \
-                   UPDATE ev SET v = v + 1 WHERE id = 1 AND pg_sleep(0.06) IS NOT NULL; \
+                   UPDATE ev SET v = 2 WHERE id = 1; \
                  END $$",
             ),
             _ => unreachable!(),
@@ -125,16 +121,12 @@ async fn committed_procedure_does_not_retry_over_pg_wire() {
             let _ = connection.await;
         });
 
-        let stop = Arc::new(AtomicBool::new(false));
-        let stop_writer = Arc::clone(&stop);
-        let writer_db = Arc::clone(&db);
-        let writer = std::thread::spawn(move || {
-            while !stop_writer.load(Ordering::Relaxed) {
-                let _ = writer_db.execute("UPDATE ev SET v = v + 1 WHERE id = 1");
-                std::thread::sleep(Duration::from_millis(5));
-            }
-        });
-        tokio::time::sleep(Duration::from_millis(10)).await;
+        let holder = db
+            .create_session("wire_lock_holder", IsolationLevel::ReadCommitted)
+            .unwrap();
+        db.execute_for_session(holder, "BEGIN").unwrap();
+        db.execute_for_session(holder, "UPDATE ev SET v = 99 WHERE id = 1")
+            .unwrap();
 
         let wire_err = if extended {
             timeout(Duration::from_secs(5), client.execute("CALL steps()", &[]))
@@ -147,8 +139,8 @@ async fn committed_procedure_does_not_retry_over_pg_wire() {
                 .unwrap()
                 .unwrap_err()
         };
-        stop.store(true, Ordering::Relaxed);
-        let _ = writer.join();
+        let _ = db.execute_for_session(holder, "ROLLBACK");
+        let _ = db.destroy_session(holder);
         server_handle.abort();
 
         let db_err = wire_err.as_db_error().expect("expected PG DB error");
