@@ -3888,8 +3888,12 @@ impl Transaction {
             let key = format!("data:{}:{}", table_name, row_id).into_bytes();
 
             // Serialize tuple
-            let value = bincode::serialize(&tuple)
-                .map_err(|e| crate::Error::storage(format!("Failed to serialize tuple: {}", e)))?;
+            let use_v2 = self
+                .engine_weak
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .is_some_and(|e| e.config().storage.row_format_v2);
+            let value = super::row_format_v2::encode_row_for_storage(&tuple, use_v2)?;
 
             // Buffer in write set (will be applied on commit)
             self.put(key, value)?;

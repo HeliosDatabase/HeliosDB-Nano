@@ -14154,8 +14154,10 @@ impl EmbeddedDatabase {
                                         if stage_columnar_grouped {
                                             pending_columnar.push((existing_row_id, existing_tuple.clone()));
                                         }
-                                        let updated_val = bincode::serialize(&existing_tuple)
-                                            .map_err(|err| Error::storage(err.to_string()))?;
+                                        let updated_val = storage::row_format_v2::encode_row_for_storage(
+                                            &existing_tuple,
+                                            self.storage.config().storage.row_format_v2,
+                                        )?;
                                         // B2: the branch's own image (and its own
                                         // tombstone cleared) on a branch — never
                                         // main's `data:` key.
@@ -14387,7 +14389,10 @@ impl EmbeddedDatabase {
                         if stage_columnar_grouped {
                             pending_columnar.push((row_id, tuple.clone()));
                         }
-                        let val = bincode::serialize(&tuple).map_err(|e| Error::storage(e.to_string()))?;
+                        let val = storage::row_format_v2::encode_row_for_storage(
+                            &tuple,
+                            self.storage.config().storage.row_format_v2,
+                        )?;
 
                         // sprinter 5a78b8288153: CLAIM the row's PK/UNIQUE keys
                         // BEFORE it is staged — the enforcing tree decides, in
@@ -15124,8 +15129,10 @@ impl EmbeddedDatabase {
                         continue;
                     }
                     let key = self.storage.branch_aware_data_key(table_name, *row_id);
-                    let value = bincode::serialize(tuple)
-                        .map_err(|e| Error::storage(format!("Failed to serialize tuple: {}", e)))?;
+                    let value = storage::row_format_v2::encode_row_for_storage(
+                        tuple,
+                        self.storage.config().storage.row_format_v2,
+                    )?;
                     txn.put(key.clone(), value.clone())?;
 
                     // R0.2: only touch ART when an indexed column changed.
@@ -22901,7 +22908,10 @@ impl EmbeddedDatabase {
                 return Err(e);
             }
         }
-        let val = bincode::serialize(&tuple).map_err(|e| Error::storage(e.to_string()))?;
+        let val = storage::row_format_v2::encode_row_for_storage(
+            &tuple,
+            self.storage.config().storage.row_format_v2,
+        )?;
         let key = self.storage.branch_aware_data_key(table_name, row_id);
         if let Err(e) = txn.put_insert_fast(key, val) {
             // On a branch no ART entry was written (see the `on_branch` gate
@@ -24104,7 +24114,10 @@ impl EmbeddedDatabase {
         self.storage
             .stage_tuple_for_column_storage_in_transaction(table_name, row_id, updated, schema, txn)?;
         let key = self.storage.branch_aware_data_key(table_name, row_id);
-        let value = bincode::serialize(updated).map_err(|e| Error::storage(e.to_string()))?;
+        let value = storage::row_format_v2::encode_row_for_storage(
+            updated,
+            self.storage.config().storage.row_format_v2,
+        )?;
         if self.storage.implicit_smfi().has_table(table_name)
             && self.storage.key_manager_ref().is_none()
             && !self.storage.is_branch_active()
@@ -24242,7 +24255,10 @@ impl EmbeddedDatabase {
         self.storage
             .stage_columnar_rows_grouped_in_transaction(table_name, &[(row_id, row)], schema, txn, true)?;
         let key = self.storage.branch_aware_data_key(table_name, row_id);
-        let val = bincode::serialize(row).map_err(|e| Error::storage(e.to_string()))?;
+        let val = storage::row_format_v2::encode_row_for_storage(
+            row,
+            self.storage.config().storage.row_format_v2,
+        )?;
         self.claim_row_keys_in_transaction(txn, table_name, row_id, schema, row)?;
         if let Err(e) = txn.put(key, val) {
             // The row never landed, so the claim is a phantom.
@@ -30428,8 +30444,10 @@ impl EmbeddedDatabase {
                             continue;
                         }
                         let key = self.storage.branch_aware_data_key(table_name, *row_id);
-                        let value = bincode::serialize(tuple)
-                            .map_err(|e| Error::storage(format!("Failed to serialize tuple: {}", e)))?;
+                        let value = storage::row_format_v2::encode_row_for_storage(
+                            tuple,
+                            self.storage.config().storage.row_format_v2,
+                        )?;
                         txn.put(key.clone(), value)?;
 
                         // R0.2: only touch ART when an indexed column
@@ -40044,8 +40062,10 @@ impl EmbeddedDatabase {
                 // Direct RocksDB write — bypasses txn.write_set so
                 // subsequent SQL statements in the outer txn don't pay
                 // O(N) merge_with_write_set cost.
-                let val = bincode::serialize(&tuple)
-                    .map_err(|e| Error::storage(format!("Failed to serialize tuple: {}", e)))?;
+                let val = storage::row_format_v2::encode_row_for_storage(
+                    &tuple,
+                    self.storage.config().storage.row_format_v2,
+                )?;
                 let key = self.storage.branch_aware_data_key(table_name, row_id);
                 self.storage
                     .put_bulk_row(table_name, row_id, &schema, &tuple, &key, &val)?;
@@ -42804,7 +42824,10 @@ impl EmbeddedDatabase {
             }
             for (row_id, new_tuple) in &rows_to_update {
                 let key = self.storage.branch_aware_data_key(table_name, *row_id);
-                let val = bincode::serialize(new_tuple).map_err(|e| Error::storage(e.to_string()))?;
+                let val = storage::row_format_v2::encode_row_for_storage(
+                    new_tuple,
+                    self.storage.config().storage.row_format_v2,
+                )?;
                 txn.put(key.clone(), val.clone())?;
 
                 // Log to WAL for crash recovery — skipped inside an explicit or
@@ -42839,7 +42862,10 @@ impl EmbeddedDatabase {
         }
         for (row_id, new_tuple) in rows_to_update {
             let key = self.storage.branch_aware_data_key(table_name, row_id);
-            let val = bincode::serialize(&new_tuple).map_err(|e| Error::storage(e.to_string()))?;
+            let val = storage::row_format_v2::encode_row_for_storage(
+                &new_tuple,
+                self.storage.config().storage.row_format_v2,
+            )?;
             txn.put(key.clone(), val.clone())?;
 
             // Log to WAL for crash recovery

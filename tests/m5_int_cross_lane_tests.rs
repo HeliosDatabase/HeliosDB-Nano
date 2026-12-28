@@ -56,7 +56,19 @@ async fn serve_pg(db: Arc<EmbeddedDatabase>) -> SocketAddr {
     tokio::spawn(async move {
         let _ = server.serve().await;
     });
-    tokio::time::sleep(Duration::from_millis(120)).await;
+    let deadline = Instant::now() + Duration::from_secs(5);
+    loop {
+        match tokio::net::TcpStream::connect(addr).await {
+            Ok(stream) => {
+                drop(stream);
+                break;
+            }
+            Err(_) if Instant::now() < deadline => {
+                tokio::time::sleep(Duration::from_millis(15)).await;
+            }
+            Err(e) => panic!("PgServer failed to become ready on {addr}: {e}"),
+        }
+    }
     addr
 }
 

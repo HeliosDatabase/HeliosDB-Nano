@@ -19525,8 +19525,8 @@ impl StorageEngine {
                 let key = Self::build_data_key(table, row.row_id);
                 match &row.new {
                     Some(new) => {
-                        let value = bincode::serialize(new)
-                            .map_err(|e| Error::storage(format!("Failed to serialize tuple: {}", e)))?;
+                        let value =
+                            super::row_format_v2::encode_row_for_storage(new, self.config.storage.row_format_v2)?;
                         txn.put(key, value)?;
                     }
                     None => txn.delete(key)?,
@@ -29871,8 +29871,7 @@ impl StorageEngine {
                     )));
                 }
             }
-            let value = bincode::serialize(&tuple)
-                .map_err(|error| Error::storage(format!("Failed to serialize tuple: {error}")))?;
+            let value = super::row_format_v2::encode_row_for_storage(&tuple, self.config.storage.row_format_v2)?;
             txn.put(Self::build_data_key(table_name, row), value)?;
             if !table_name.starts_with("__mv_") && self.config.materialized_views.enable_delta_tracking {
                 self.mv_delta_tracker.stage_mutation_in_transaction(
