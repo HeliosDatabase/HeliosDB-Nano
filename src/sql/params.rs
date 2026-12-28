@@ -3,7 +3,7 @@
 //! `SHOW <name>`, `SHOW ALL`, `pg_settings`, `current_setting('<name>')` and the
 //! PostgreSQL startup `ParameterStatus` burst used to answer from five separate
 //! tables, and they disagreed: `server_version` alone had three answers
-//! (`16.0 (HeliosDB Nano x)`, `17.0` and the crate version). Every reader now
+//! (`18.0 (PG Wire Protocol v3.0; HeliosDB Nano x)`, `17.0` and the crate version). Every reader now
 //! goes through [`PARAMS`] for the list of names and [`current_value`] for the
 //! value, so a name is known everywhere or nowhere and has one value.
 //!
@@ -23,16 +23,19 @@ use std::collections::HashMap;
 use std::sync::{OnceLock, RwLock, Weak};
 
 /// The PostgreSQL major version this server reports, on every surface.
-pub const PG_COMPAT_VERSION: &str = "16.0";
+pub const PG_COMPAT_VERSION: &str = "18.0";
 /// `server_version_num` for [`PG_COMPAT_VERSION`].
-pub const PG_COMPAT_VERSION_NUM: &str = "160000";
+pub const PG_COMPAT_VERSION_NUM: &str = "180000";
 
-/// `server_version` as every surface reports it: `16.0 (HeliosDB Nano 5.0.0)`.
+/// `server_version` as every surface reports it: `18.0 (PG Wire Protocol v3.0; HeliosDB Nano 5.5.1)`.
 pub fn pg_server_version_string() -> String {
-    format!("{PG_COMPAT_VERSION} (HeliosDB Nano {})", env!("CARGO_PKG_VERSION"))
+    format!(
+        "{PG_COMPAT_VERSION} (PG Wire Protocol v3.0; HeliosDB Nano {})",
+        env!("CARGO_PKG_VERSION")
+    )
 }
 
-/// `version()`: `PostgreSQL 16.0 (HeliosDB Nano 5.0.0)`.
+/// `version()`: `PostgreSQL 18.0 (PG Wire Protocol v3.0; HeliosDB Nano 5.5.1)`.
 pub fn pg_version_function_string() -> String {
     format!("PostgreSQL {}", pg_server_version_string())
 }
@@ -1239,8 +1242,10 @@ mod tests {
         assert_eq!(current_value("server_version"), Some(pg_server_version_string()));
         assert!(pg_version_function_string().contains(&pg_server_version_string()));
         assert!(pg_version_function_string().contains(env!("CARGO_PKG_VERSION")));
+        assert!(pg_server_version_string().contains("PG Wire Protocol v3.0"));
+        assert!(!pg_version_function_string().contains("PostgreSQL 16"));
         assert!(!pg_version_function_string().contains("4.42.2"));
-        assert_eq!(current_value("server_version_num").as_deref(), Some("160000"));
+        assert_eq!(current_value("server_version_num").as_deref(), Some("180000"));
         assert!(pg_server_version_string().starts_with(PG_COMPAT_VERSION));
     }
 

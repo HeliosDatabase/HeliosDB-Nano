@@ -1434,8 +1434,16 @@ async fn test_wire_bare_version_still_works() {
     assert_eq!(rows[0].len(), 1, "version() must return exactly one column");
     let text = first_data_row_text(&out).expect("version text");
     assert!(
-        text.starts_with("PostgreSQL 16.0"),
+        text.starts_with("PostgreSQL 18.0"),
         "version() must return the PostgreSQL version banner, got {text:?}"
+    );
+    assert!(
+        text.contains("PG Wire Protocol v3.0"),
+        "version() must include wire protocol label, got {text:?}"
+    );
+    assert!(
+        text.contains(env!("CARGO_PKG_VERSION")),
+        "version() must include crate version, got {text:?}"
     );
 }
 
@@ -14390,7 +14398,7 @@ async fn server_version_is_one_value_on_every_surface_body() {
         .contains(&expected));
     assert_eq!(
         rs_scalar(&mut handler, &mut client, "SHOW server_version_num").await,
-        "160000"
+        "180000"
     );
     assert_eq!(
         rs_scalar(
@@ -14399,7 +14407,7 @@ async fn server_version_is_one_value_on_every_surface_body() {
             "SELECT current_setting('server_version_num')"
         )
         .await,
-        "160000"
+        "180000"
     );
     for (name, listed) in [
         ("max_connections", "max_connections"),
