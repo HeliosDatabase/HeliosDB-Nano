@@ -295,7 +295,7 @@ fn schema_plan_tables(storage: &StorageEngine, plan: &LogicalPlan) -> Vec<String
         | LogicalPlan::CreateIndex { table_name, .. }
         | LogicalPlan::CreateTrigger { table_name, .. }
         | LogicalPlan::AlterTableSetSchema { table_name, .. } => vec![table_name.clone()],
-        LogicalPlan::DropMaterializedView { name, .. } => {
+        LogicalPlan::DropMaterializedView { name, .. } | LogicalPlan::AlterMaterializedView { name, .. } => {
             vec![crate::storage::MaterializedViewCatalog::mv_data_table_name(name)]
         }
         LogicalPlan::DropTrigger { table_name, .. } => table_name.iter().cloned().collect(),

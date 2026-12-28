@@ -365,8 +365,8 @@ pub use error::{
     BRANCH_SCHEMA_UNSUPPORTED_MARKER, BRANCH_STATEMENT_UNSUPPORTED_MARKER, BRANCH_SWITCH_IN_TRANSACTION_MARKER,
     BRANCH_TABLE_BUSY_MARKER, BRANCH_WRITE_UNSUPPORTED_MARKER, COMMIT_OF_FAILED_TRANSACTION_MESSAGE,
     DDL_OVER_STAGED_ROWS_MARKER, EXPLAIN_ANALYZE_UNSUPPORTED_MARKER, IN_FAILED_TRANSACTION_MESSAGE,
-    NOT_NULL_VIOLATION_MARKER, PG_PROMOTE_SERVER_ONLY, PHYSICAL_STANDBY_WRITE_REFUSED, ROW_DESCRIPTION_MISMATCH_MARKER,
-    ROW_LOCK_TIMEOUT_MARKER, TABLE_LOCK_TIMEOUT_MARKER, TABLE_NAME_HOLDS_COLON_MARKER,
+    NOT_NULL_VIOLATION_MARKER, PG_PROMOTE_SERVER_ONLY, PHYSICAL_STANDBY_WRITE_REFUSED, ROWS_OF_RENAMED_TABLE_MARKER,
+    ROW_DESCRIPTION_MISMATCH_MARKER, ROW_LOCK_TIMEOUT_MARKER, TABLE_LOCK_TIMEOUT_MARKER, TABLE_NAME_HOLDS_COLON_MARKER,
 };
 pub use storage::StorageEngine;
 pub use types::{
@@ -896,10 +896,10 @@ impl Drop for SessionBoundStatementGuard {
 /// `Drop` (including an unwinding panic) rather than clearing unconditionally, so
 /// nesting and early returns can never leak a stale flag onto a pooled worker
 /// thread — the same failure mode `SessionSchemaOverrideGuard` guards against.
-struct GlobalTxnLockMarker(bool);
+pub(crate) struct GlobalTxnLockMarker(bool);
 
 impl GlobalTxnLockMarker {
-    fn set() -> Self {
+    pub(crate) fn set() -> Self {
         Self(GLOBAL_TXN_LOCK_HELD.with(|c| c.replace(true)))
     }
 }
@@ -1909,6 +1909,10 @@ pub struct EmbeddedDatabase {
     /// Fast embedded PREPARE metadata for simple PK lookups.
     prepared_fast_selects:
         std::sync::Arc<parking_lot::RwLock<std::collections::HashMap<(i32, String), PreparedFastSelectSpec>>>,
+    /// Keys of prepared statements planned while `shared_sql_cache_bypassed()` was true,
+    /// so `EXECUTE` after `RESET search_path` does not take public fast paths.
+    prepared_non_clean_schema: std::sync::Arc<parking_lot::RwLock<std::collections::HashSet<(i32, String)>>>,
+    any_non_clean_prepared: std::sync::Arc<std::sync::atomic::AtomicBool>,
     /// Database-level settings for embedded SQL entry points.
     session_settings: sql::SessionSettings,
     /// EMBEDDED single-session `search_path` current schema (first non-`public`,
@@ -2346,6 +2350,9 @@ impl Drop for EmbeddedDatabase {
             self.prepared_statements.write().clear();
             self.prepared_statement_sql.write().clear();
             self.prepared_fast_selects.write().clear();
+            if self.any_non_clean_prepared.load(std::sync::atomic::Ordering::Acquire) {
+                self.prepared_non_clean_schema.write().clear();
+            }
 
             self.plan_cache.clear();
             self.parse_cache.clear();
@@ -2383,8 +2390,8 @@ impl crate::replication::physical_applier::DerivedStateListener for EmbeddedData
             KeyClass::MetaFunction => self.reload_routine_record(false, key, deleted),
             KeyClass::MetaProcedure => self.reload_routine_record(true, key, deleted),
             KeyClass::Trigger => self.reload_trigger_record(key, deleted),
-            KeyClass::TriggerRowMut => match Self::trigger_key_parts(key, "trigger_rowmut:") {
-                Some((table, name)) => self.reload_trigger_row_mutation(table, name),
+            KeyClass::TriggerRowMut => match self.resolve_trigger_key_parts(key, "trigger_rowmut:", deleted) {
+                Some((table, name)) => self.reload_trigger_row_mutation(&table, &name),
                 None => tracing::warn!(
                     "physical standby: trigger recipe key {:?} is malformed; the registry is left as it was",
                     String::from_utf8_lossy(key)
@@ -2460,14 +2467,26 @@ pub(crate) const SAVEPOINT_NOT_FOUND_SUFFIX: &str = "\" does not exist";
 /// rest of the block (`Transaction::has_savepoints`) and would interleave with
 /// the user's own names.
 pub(crate) struct ImplicitStatementSavepoint {
-    /// Staged writes as of just before the statement — the write set plus the
-    /// append-only `insert_log` length, which is what the multi-row INSERT
-    /// funnel actually stages through.
-    write_set_snapshot: storage::TransactionSavepointSnapshot,
+    /// Session transaction slot whose active `Transaction`'s `implicit_savepoint`
+    /// tracks this statement's pre-statement snapshot (cleared automatically on
+    /// `Drop` or consumed on statement rollback).
+    slot: std::sync::Weak<parking_lot::RwLock<Option<storage::Transaction>>>,
+    txn_id: u64,
     /// ART/vector undo-log length as of just before the statement, so the index
     /// entries the statement made are replayed away with its rows. Omitting this
     /// is what leaves a ghost index entry behind a rolled-back INSERT.
     art_undo_len: usize,
+}
+
+impl Drop for ImplicitStatementSavepoint {
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot.upgrade() {
+            let guard = slot.read();
+            if let Some(txn) = guard.as_ref().filter(|t| t.transaction_id() == self.txn_id) {
+                txn.end_implicit_savepoint();
+            }
+        }
+    }
 }
 
 /// Decision 2(h) (spec R5.2): the result shape a wire client was Described for a
@@ -2518,6 +2537,13 @@ enum ArtUndoOp {
     StagedRowsInIndex {
         index_name: String,
         rows: Vec<storage::art_manager::StagedIndexKeys>,
+    },
+    UndoColumnRename {
+        table_name: String,
+        ref_targets: Vec<(String, u64, u64)>,
+        from_col: String,
+        to_col: String,
+        reverted: std::sync::Arc<std::sync::atomic::AtomicBool>,
     },
 }
 
@@ -4902,6 +4928,21 @@ impl EmbeddedDatabase {
         (backend, name.to_string())
     }
 
+    fn note_prepared_schema_state(&self, key: &(i32, String)) {
+        if self.shared_sql_cache_bypassed() {
+            self.prepared_non_clean_schema.write().insert(key.clone());
+            self.any_non_clean_prepared
+                .store(true, std::sync::atomic::Ordering::Release);
+        } else if self.any_non_clean_prepared.load(std::sync::atomic::Ordering::Acquire) {
+            self.prepared_non_clean_schema.write().remove(key);
+        }
+    }
+
+    fn is_prepared_non_clean_schema(&self, key: &(i32, String)) -> bool {
+        self.any_non_clean_prepared.load(std::sync::atomic::Ordering::Acquire)
+            && self.prepared_non_clean_schema.read().contains(key)
+    }
+
     fn clear_prepared_statements_for_backend(&self, backend: i32) {
         self.prepared_statements
             .write()
@@ -4912,6 +4953,11 @@ impl EmbeddedDatabase {
         self.prepared_fast_selects
             .write()
             .retain(|(owner, _), _| *owner != backend);
+        if self.any_non_clean_prepared.load(std::sync::atomic::Ordering::Acquire) {
+            self.prepared_non_clean_schema
+                .write()
+                .retain(|(owner, _)| *owner != backend);
+        }
         self.note_sql_deallocated_all(backend);
     }
 
@@ -5134,23 +5180,25 @@ impl EmbeddedDatabase {
             };
             if let Some(spec) = self.fast_prepared_select_spec(statement_sql) {
                 let spec = spec?;
-                self.prepared_fast_selects
-                    .write()
-                    .insert(self.prepared_statement_key(&name), spec);
+                let key = self.prepared_statement_key(&name);
+                self.prepared_fast_selects.write().insert(key.clone(), spec);
+                self.prepared_statements.write().remove(&key);
                 self.prepared_statement_sql
                     .write()
-                    .insert(self.prepared_statement_key(&name), statement_sql.to_string());
+                    .insert(key.clone(), statement_sql.to_string());
+                self.note_prepared_schema_state(&key);
                 self.note_sql_prepared(&name, statement_sql, Some(rest));
                 return Ok(Some((Vec::new(), Self::empty_result_schema())));
             }
             let plan = (*self.parameterized_plan_cached(statement_sql)?).clone();
             Self::validate_sql_prepared_body(&plan)?;
-            self.prepared_statements
-                .write()
-                .insert(self.prepared_statement_key(&name), plan);
+            let key = self.prepared_statement_key(&name);
+            self.prepared_statements.write().insert(key.clone(), plan);
+            self.prepared_fast_selects.write().remove(&key);
             self.prepared_statement_sql
                 .write()
-                .insert(self.prepared_statement_key(&name), statement_sql.to_string());
+                .insert(key.clone(), statement_sql.to_string());
+            self.note_prepared_schema_state(&key);
             self.note_sql_prepared(&name, statement_sql, Some(rest));
             return Ok(Some((Vec::new(), Self::empty_result_schema())));
         }
@@ -5169,7 +5217,7 @@ impl EmbeddedDatabase {
             let stored_plan = self.prepared_plan_or_lazy_fast_plan(&name)?;
 
             let columns = stored_plan.schema();
-            if let Some(rows) = self.try_prepared_fast_select_rows(&name, &params) {
+            if let Some(rows) = self.try_prepared_fast_select_rows(&name, &params, &stored_plan) {
                 return Ok(Some((rows?, columns)));
             }
             let rows = if matches!(
@@ -5222,16 +5270,19 @@ impl EmbeddedDatabase {
         if session_txn.is_some()
             || self.in_transaction()
             || self.session_txns_block_fast_inserts()
+            || self.shared_sql_cache_bypassed()
+            || self.has_effective_tenant_context()
+            || self.storage.is_branch_active()
             || self.storage.has_any_inherits()
             || self.storage.has_any_rules()
         {
             return None;
         }
-        let source_sql = self
-            .prepared_statement_sql
-            .read()
-            .get(&self.prepared_statement_key(name))
-            .cloned()?;
+        let key = self.prepared_statement_key(name);
+        if self.is_prepared_non_clean_schema(&key) {
+            return None;
+        }
+        let source_sql = self.prepared_statement_sql.read().get(&key).cloned()?;
         let cls = sql::classifier::classify_sql(&source_sql);
         if !matches!(
             cls.kind,
@@ -5247,35 +5298,38 @@ impl EmbeddedDatabase {
     }
 
     fn prepared_plan_or_lazy_fast_plan(&self, name: &str) -> Result<sql::LogicalPlan> {
-        if let Some(plan) = self
-            .prepared_statements
-            .read()
-            .get(&self.prepared_statement_key(name))
-            .cloned()
-        {
-            return Ok(plan);
+        let key = self.prepared_statement_key(name);
+        let fast = lock_census::pl_rwlock_read(lock_census::Site::StatementRegistry, &self.prepared_fast_selects)
+            .get(&key)
+            .cloned();
+        let on_branch_or_ddl = self.storage.is_branch_active() || storage::ddl_journal::current_non_empty().is_some();
+        if !(fast.is_some() && on_branch_or_ddl) {
+            if let Some(plan) = self.prepared_statements.read().get(&key).cloned() {
+                return Ok(plan);
+            }
         }
 
-        let source_sql =
-            if lock_census::pl_rwlock_read(lock_census::Site::StatementRegistry, &self.prepared_fast_selects)
-                .contains_key(&self.prepared_statement_key(name))
-            {
-                self.prepared_statement_sql
-                    .read()
-                    .get(&self.prepared_statement_key(name))
-                    .cloned()
-            } else {
-                None
-            };
+        let source_sql = if fast.is_some() {
+            self.prepared_statement_sql.read().get(&key).cloned()
+        } else {
+            None
+        };
 
-        let Some(source_sql) = source_sql else {
+        let (Some(fast), Some(source_sql)) = (fast, source_sql) else {
             return Err(Error::prepared_statement_missing(name));
         };
 
-        let plan = (*self.parameterized_plan_cached(&source_sql)?).clone();
-        self.prepared_statements
-            .write()
-            .insert(self.prepared_statement_key(name), plan.clone());
+        let plan = (*self.parameterized_plan_in_public_namespace(&source_sql)?).clone();
+        let now_schema = plan.schema();
+        if !Self::result_shape_matches(&fast.select.schema, &now_schema) {
+            return Err(Error::cached_plan_result_changed(
+                &Self::render_prepared_shape(&fast.select.schema),
+                &Self::render_prepared_shape(&now_schema),
+            ));
+        }
+        if !self.storage.is_branch_active() && storage::ddl_journal::current_non_empty().is_none() {
+            self.prepared_statements.write().insert(key, plan.clone());
+        }
         Ok(plan)
     }
 
@@ -5283,21 +5337,17 @@ impl EmbeddedDatabase {
     /// plan, and its text when the parser rendered one (spec R5.6:
     /// [`Self::run_prepared_plan`] plans it again from the text after a schema change).
     fn store_parsed_prepared_statement(&self, name: &str, statement: &sql::LogicalPlan, source_sql: &str) {
-        self.prepared_statements
-            .write()
-            .insert(self.prepared_statement_key(name), statement.clone());
+        let key = self.prepared_statement_key(name);
+        self.prepared_statements.write().insert(key.clone(), statement.clone());
         if source_sql.is_empty() {
-            self.prepared_statement_sql
-                .write()
-                .remove(&self.prepared_statement_key(name));
+            self.prepared_statement_sql.write().remove(&key);
         } else {
             self.prepared_statement_sql
                 .write()
-                .insert(self.prepared_statement_key(name), source_sql.to_string());
+                .insert(key.clone(), source_sql.to_string());
         }
-        self.prepared_fast_selects
-            .write()
-            .remove(&self.prepared_statement_key(name));
+        self.note_prepared_schema_state(&key);
+        self.prepared_fast_selects.write().remove(&key);
     }
 
     /// Spec R5.6: run prepared statement `name`'s `plan` with `run`. A plan of an older
@@ -5322,15 +5372,15 @@ impl EmbeddedDatabase {
                     && storage::layout_epochs::statement_still_valid()
                     && storage::layout_epochs::statement_may_retry() =>
             {
-                let Some(source_sql) = self
-                    .prepared_statement_sql
-                    .read()
-                    .get(&self.prepared_statement_key(name))
-                    .cloned()
-                else {
+                let key = self.prepared_statement_key(name);
+                let Some(source_sql) = self.prepared_statement_sql.read().get(&key).cloned() else {
                     return Err(error);
                 };
-                let fresh = (*self.parameterized_plan_cached(&source_sql)?).clone();
+                let fresh = if self.is_prepared_non_clean_schema(&key) {
+                    (*self.parameterized_plan_cached(&source_sql)?).clone()
+                } else {
+                    (*self.parameterized_plan_in_public_namespace(&source_sql)?).clone()
+                };
                 let (before, now) = (plan.schema(), fresh.schema());
                 let same = before.columns.len() == now.columns.len()
                     && before
@@ -5344,9 +5394,9 @@ impl EmbeddedDatabase {
                         &Self::render_prepared_shape(&now),
                     ));
                 }
-                self.prepared_statements
-                    .write()
-                    .insert(self.prepared_statement_key(name), fresh.clone());
+                if !self.storage.is_branch_active() && storage::ddl_journal::current_non_empty().is_none() {
+                    self.prepared_statements.write().insert(key, fresh.clone());
+                }
                 run(&fresh)
             }
             other => other,
@@ -5372,16 +5422,48 @@ impl EmbeddedDatabase {
         };
         let removed_sql = self.prepared_statement_sql.write().remove(&key).is_some();
         let removed_fast = self.prepared_fast_selects.write().remove(&key).is_some();
+        if self.any_non_clean_prepared.load(std::sync::atomic::Ordering::Acquire) {
+            self.prepared_non_clean_schema.write().remove(&key);
+        }
         self.note_sql_deallocated(name);
         removed_plan || removed_sql || removed_fast
     }
 
-    fn try_prepared_fast_select_rows(&self, name: &str, params: &[Value]) -> Option<Result<Vec<Tuple>>> {
-        let source_sql = self
-            .prepared_statement_sql
-            .read()
-            .get(&self.prepared_statement_key(name))
-            .cloned()?;
+    fn single_scan_table_and_schema(plan: &sql::LogicalPlan) -> Option<(&str, &Schema)> {
+        let mut cur = plan;
+        loop {
+            match cur {
+                sql::LogicalPlan::Project { input, .. } | sql::LogicalPlan::Filter { input, .. } => {
+                    cur = input.as_ref();
+                }
+                sql::LogicalPlan::Scan { table_name, schema, .. }
+                | sql::LogicalPlan::FilteredScan { table_name, schema, .. } => {
+                    return Some((table_name.as_str(), schema.as_ref()));
+                }
+                _ => return None,
+            }
+        }
+    }
+
+    fn try_prepared_fast_select_rows(
+        &self,
+        name: &str,
+        params: &[Value],
+        stored_plan: &sql::LogicalPlan,
+    ) -> Option<Result<Vec<Tuple>>> {
+        let key = self.prepared_statement_key(name);
+        if self.is_prepared_non_clean_schema(&key) {
+            return None;
+        }
+        if let Some((table_name, plan_schema)) = Self::single_scan_table_and_schema(stored_plan) {
+            let Ok(live_schema) = self.storage.catalog().get_table_schema(table_name) else {
+                return None;
+            };
+            if !Self::result_shape_matches(plan_schema, &live_schema) {
+                return None;
+            }
+        }
+        let source_sql = self.prepared_statement_sql.read().get(&key).cloned()?;
         self.try_fast_select_params(&source_sql, params)
     }
 
@@ -5389,7 +5471,13 @@ impl EmbeddedDatabase {
         // sprinter 6bc4a4040eb7 (B1 fix pass): this direct PK probe reads main's
         // index and one overlay key, which is not what a branch sees — decline
         // on a branch session, like every other fast point lookup.
-        if self.in_transaction() || self.storage.is_branch_active() {
+        if self.in_transaction()
+            || self.storage.is_branch_active()
+            || self.shared_sql_cache_bypassed()
+            || self.has_effective_tenant_context()
+            || self.storage.has_any_inherits()
+            || self.storage.has_any_rules()
+        {
             return None;
         }
 
@@ -5455,6 +5543,7 @@ impl EmbeddedDatabase {
         // EXECUTEd on a branch must not take main's PK probe.
         if self.in_transaction()
             || self.storage.is_branch_active()
+            || self.shared_sql_cache_bypassed()
             || self.storage.has_any_inherits()
             || self.storage.has_any_rules()
         {
@@ -6379,6 +6468,8 @@ impl EmbeddedDatabase {
             || !sql::params::null_ordering_is_postgres()
             || !sql::params::row_security_enabled()
             || !crate::session_search_path_tls().is_empty()
+            || sql::temp_tables::caller_holds_temp_tables()
+            || storage::ddl_journal::current_non_empty().is_some()
             || cache_disabled
     }
 
@@ -6772,15 +6863,18 @@ impl EmbeddedDatabase {
             return body();
         }
         let mut journal_opt = None;
+        let mut bound_locks = storage::table_locks::BoundLockOwner::inert();
         {
             let guard = self.current_transaction.lock();
             if let Some(txn) = guard.as_ref() {
                 Self::refuse_if_transaction_failed(txn, sql)?;
+                bound_locks = txn.bind_existing_table_locks();
                 if !txn.is_statement_scoped() {
                     journal_opt = Some(std::sync::Arc::clone(txn.ddl_journal()));
                 }
             }
         }
+        let _bound_locks = bound_locks;
         let _ddl_guard = journal_opt.as_ref().cloned().map(storage::ddl_journal::bind);
         // Spec R5.6: as in `run_statement_in_transaction`.
         let result = (|| {
@@ -7204,6 +7298,7 @@ impl EmbeddedDatabase {
     /// autocommit paths take it. The wire command tag ("ALTER TABLE" /
     /// "ALTER INDEX") is derived from the statement prefix by `get_command_tag`.
     fn try_handle_partition_attach_detach(&self, sql: &str) -> Result<Option<u64>> {
+        let _bound_locks = self.bind_statement_transaction(None);
         if let Some(rows) = self.partition_alter_statement(sql)? {
             return Ok(Some(rows));
         }
@@ -8232,8 +8327,6 @@ impl EmbeddedDatabase {
             let attempt = storage::write_outcome::WriteAttempt::default();
             let result = txn.commit_with_timestamp_settled(commit_ts, &attempt, |txn, outcome, succeeded| {
                 if self.commit_needs_index_undo(txn, outcome, succeeded) {
-                    let _ddl_guard = (!txn.ddl_journal().is_empty())
-                        .then(|| storage::ddl_journal::bind(std::sync::Arc::clone(txn.ddl_journal())));
                     self.rollback_art_undo_log();
                 } else {
                     self.art_undo_log.write().clear();
@@ -8345,10 +8438,7 @@ impl EmbeddedDatabase {
     fn abort_global_slot_locked(&self, txn_ref: &mut Option<storage::Transaction>) -> Result<()> {
         if let Some(txn) = txn_ref.take() {
             let had_ddl = !txn.ddl_journal().is_empty();
-            {
-                let _ddl_guard = had_ddl.then(|| storage::ddl_journal::bind(std::sync::Arc::clone(txn.ddl_journal())));
-                self.rollback_art_undo_log();
-            }
+            self.rollback_art_undo_log();
             if had_ddl {
                 self.invalidate_plan_cache();
                 self.storage.refresh_inherits_and_rules_flags();
@@ -8395,6 +8485,26 @@ impl EmbeddedDatabase {
     /// `EmbeddedDatabase` serves every connection and
     /// `begin_autocommit_transaction` takes no global lock and sets no flag —
     /// and the whole of beefd0d3d069 followed from believing it.
+    fn resolve_art_undo_op_table(txn: &storage::Transaction, mut op: ArtUndoOp) -> ArtUndoOp {
+        if let Some(journal) = txn.existing_ddl_journal() {
+            let tbl = match &mut op {
+                ArtUndoOp::RemoveInserted { table_name, .. }
+                | ArtUndoOp::RestoreDeleted { table_name, .. }
+                | ArtUndoOp::RestoreUpdated { table_name, .. }
+                | ArtUndoOp::RestoreSelectiveUpdated { table_name, .. } => Some(table_name),
+                ArtUndoOp::VectorUndo(_) | ArtUndoOp::StagedRowsInIndex { .. } | ArtUndoOp::UndoColumnRename { .. } => {
+                    None
+                }
+            };
+            if let Some(table_name) = tbl {
+                if let Some(priv_name) = journal.private_art_table(table_name) {
+                    *table_name = priv_name;
+                }
+            }
+        }
+        op
+    }
+
     fn push_art_undo(&self, txn: &storage::Transaction, op: ArtUndoOp) {
         // THE funnel for every eager ART mutation made inside a transaction —
         // which makes it the one place that knows a key was taken OUT of an
@@ -8430,8 +8540,12 @@ impl EmbeddedDatabase {
             // `note_written_key` has already armed this table's cardinality
             // half from the staged `data:` key.
             // (`create_index_over_staged_rows` notes its own removals.)
-            ArtUndoOp::RemoveInserted { .. } | ArtUndoOp::VectorUndo(_) | ArtUndoOp::StagedRowsInIndex { .. } => {}
+            ArtUndoOp::RemoveInserted { .. }
+            | ArtUndoOp::VectorUndo(_)
+            | ArtUndoOp::StagedRowsInIndex { .. }
+            | ArtUndoOp::UndoColumnRename { .. } => {}
         }
+        let op = Self::resolve_art_undo_op_table(txn, op);
         match txn.session_id() {
             Some(session_id) => match self.session_art_undo.entry(session_id) {
                 dashmap::mapref::entry::Entry::Occupied(mut entry) => entry.get_mut().push(op),
@@ -8451,6 +8565,15 @@ impl EmbeddedDatabase {
     /// [`Self::push_art_undo`], but replayed LAST. Only with no savepoint on the
     /// stack: a savepoint records a position in this log.
     fn push_art_undo_first(&self, txn: &storage::Transaction, op: ArtUndoOp) {
+        debug_assert!(
+            !txn.has_savepoints(),
+            "push_art_undo_first shifts pre-savepoint art_undo_log indices"
+        );
+        if txn.has_savepoints() {
+            self.push_art_undo(txn, op);
+            return;
+        }
+        let op = Self::resolve_art_undo_op_table(txn, op);
         match txn.session_id() {
             Some(session_id) => match self.session_art_undo.entry(session_id) {
                 dashmap::mapref::entry::Entry::Occupied(mut entry) => entry.get_mut().insert(0, op),
@@ -8549,8 +8672,6 @@ impl EmbeddedDatabase {
     /// `target_len`, reverting the eager index changes made since the savepoint
     /// while leaving earlier entries intact for a later COMMIT/ROLLBACK.
     fn rollback_art_undo_to(&self, txn: &storage::Transaction, target_len: usize) {
-        let _ddl_guard = (!txn.ddl_journal().is_empty())
-            .then(|| storage::ddl_journal::bind(std::sync::Arc::clone(txn.ddl_journal())));
         let drained: Vec<ArtUndoOp> = match txn.session_id() {
             Some(sid) => match self.session_art_undo.get_mut(&sid) {
                 Some(mut entry) if entry.len() > target_len => entry.split_off(target_len),
@@ -8926,7 +9047,11 @@ impl EmbeddedDatabase {
                     row_id,
                     col_values,
                 } => {
-                    if let Err(e) = self.storage.art_indexes().on_delete(&table_name, row_id, &col_values) {
+                    if let Err(e) = self
+                        .storage
+                        .art_indexes()
+                        .on_delete_for_undo(&table_name, row_id, &col_values)
+                    {
                         tracing::debug!("ART rollback remove insert for '{}' row {}: {}", table_name, row_id, e);
                     }
                 }
@@ -8935,7 +9060,11 @@ impl EmbeddedDatabase {
                     row_id,
                     col_values,
                 } => {
-                    if let Err(e) = self.storage.art_indexes().on_insert(&table_name, row_id, &col_values) {
+                    if let Err(e) = self
+                        .storage
+                        .art_indexes()
+                        .on_insert_for_undo(&table_name, row_id, &col_values)
+                    {
                         tracing::debug!("ART rollback restore delete for '{}' row {}: {}", table_name, row_id, e);
                     }
                 }
@@ -8948,14 +9077,14 @@ impl EmbeddedDatabase {
                     if let Err(e) = self
                         .storage
                         .art_indexes()
-                        .on_delete(&table_name, row_id, &new_col_values)
+                        .on_delete_for_undo(&table_name, row_id, &new_col_values)
                     {
                         tracing::debug!("ART rollback remove update for '{}' row {}: {}", table_name, row_id, e);
                     }
                     if let Err(e) = self
                         .storage
                         .art_indexes()
-                        .on_insert(&table_name, row_id, &old_col_values)
+                        .on_insert_for_undo(&table_name, row_id, &old_col_values)
                     {
                         tracing::debug!("ART rollback restore update for '{}' row {}: {}", table_name, row_id, e);
                     }
@@ -8969,7 +9098,7 @@ impl EmbeddedDatabase {
                     ..
                 } => {
                     if !index_names.is_empty() {
-                        if let Err(e) = self.storage.art_indexes().on_delete_named_indexes(
+                        if let Err(e) = self.storage.art_indexes().on_delete_named_indexes_for_undo(
                             &table_name,
                             row_id,
                             &new_col_values,
@@ -8982,7 +9111,7 @@ impl EmbeddedDatabase {
                                 e
                             );
                         }
-                        if let Err(e) = self.storage.art_indexes().on_insert_named_indexes(
+                        if let Err(e) = self.storage.art_indexes().on_insert_named_indexes_for_undo(
                             &table_name,
                             row_id,
                             &old_col_values,
@@ -9009,6 +9138,22 @@ impl EmbeddedDatabase {
                         .restore_committed_rows_in_index(&index_name, &rows)
                     {
                         tracing::warn!("ART rollback of index '{}' over staged rows: {}", index_name, e);
+                    }
+                }
+                ArtUndoOp::UndoColumnRename {
+                    table_name,
+                    ref_targets,
+                    from_col,
+                    to_col,
+                    reverted,
+                } => {
+                    if !self
+                        .storage
+                        .art_indexes()
+                        .rename_column_in_indexes_with_refs(&table_name, &ref_targets, &from_col, &to_col)
+                        .is_empty()
+                    {
+                        reverted.store(true, std::sync::atomic::Ordering::Release);
                     }
                 }
             }
@@ -9443,13 +9588,7 @@ impl EmbeddedDatabase {
                 self.validate_deferred_fk_checks(Some(&txn))
             };
             if let Err(err) = validation {
-                {
-                    let _ddl_guard = txn
-                        .existing_ddl_journal()
-                        .filter(|j| !j.is_empty())
-                        .map(|j| storage::ddl_journal::bind(std::sync::Arc::clone(j)));
-                    self.rollback_art_undo_for(undo_txn_id);
-                }
+                self.rollback_art_undo_for(undo_txn_id);
                 let _ = txn.rollback();
                 if had_ddl {
                     self.invalidate_plan_cache();
@@ -9486,13 +9625,7 @@ impl EmbeddedDatabase {
             }
             committed
         } else {
-            {
-                let _ddl_guard = txn
-                    .existing_ddl_journal()
-                    .filter(|j| !j.is_empty())
-                    .map(|j| storage::ddl_journal::bind(std::sync::Arc::clone(j)));
-                self.rollback_art_undo_for(undo_txn_id);
-            }
+            self.rollback_art_undo_for(undo_txn_id);
             let _ = txn.rollback();
             if had_ddl {
                 self.invalidate_plan_cache();
@@ -10361,7 +10494,9 @@ impl EmbeddedDatabase {
                 target,
             );
         }
-        if let Ok(Some(_)) = self.trigger_registry.get_trigger(table_name, name) {
+        storage::ddl_journal::refuse_rows_of_renamed(table_name)?;
+        let existing_trigger = self.trigger_registry.get_trigger(table_name, name).ok().flatten();
+        if existing_trigger.is_some() {
             if if_not_exists {
                 return Ok(0);
             }
@@ -10448,10 +10583,13 @@ impl EmbeddedDatabase {
         };
 
         // The registry decides whether the name is taken (atomically); spec R5.3:
-        // undone if the statement's group is not written.
-        self.trigger_registry.register_trigger(definition.clone())?;
+        // undone if the statement's group is not written. When an older table under
+        // `table_name` was renamed away in this transaction (`vacated`), its live
+        // triggers still live under `table_name` until `publish_rename` runs at COMMIT,
+        // so defer live registration until after `publish_rename`.
         let mut ddl = storage::DdlBatch::new(&self.storage);
-        {
+        if !ddl.is_journalled() {
+            self.trigger_registry.register_trigger(definition.clone())?;
             let registry = std::sync::Arc::clone(&self.trigger_registry);
             let table = table_name.to_string();
             let trigger = name.to_string();
@@ -10468,10 +10606,8 @@ impl EmbeddedDatabase {
         self.storage
             .catalog()
             .stage_trigger(&definition, mutation.as_ref(), &mut ddl)?;
-        if let Some(mutation) = mutation {
-            if ddl.is_journalled() {
-                self.trigger_registry.register_row_mutation(table_name, name, mutation);
-            } else {
+        if !ddl.is_journalled() {
+            if let Some(mutation) = mutation {
                 let registry = std::sync::Arc::clone(&self.trigger_registry);
                 let table = table_name.to_string();
                 let trigger = name.to_string();
@@ -10500,6 +10636,7 @@ impl EmbeddedDatabase {
                 .unwrap_or_else(|_| tbl_raw.clone())
         };
         let tbl = &resolved_tbl;
+        storage::ddl_journal::refuse_rows_of_renamed(tbl)?;
 
         let existing = self.trigger_registry.get_trigger(tbl, name)?;
         if existing.is_none() && !if_exists {
@@ -10509,26 +10646,7 @@ impl EmbeddedDatabase {
 
         let mut ddl = storage::DdlBatch::new(&self.storage);
         storage::Catalog::stage_trigger_drop(tbl, name, &mut ddl);
-        if ddl.is_journalled() {
-            let existing_exec = self.trigger_registry.exec_info(tbl, name);
-            let existing_recipe = self.storage.catalog().load_trigger_row_mutation(tbl, name)?;
-            let _ = self.trigger_registry.drop_trigger(tbl, name);
-            self.trigger_registry.drop_row_mutation(tbl, name);
-            let undo_registry = std::sync::Arc::clone(&self.trigger_registry);
-            let table = tbl.clone();
-            let trigger = name.to_string();
-            ddl.on_abort_engine(move |_| {
-                if let Some(old) = existing {
-                    let _ = undo_registry.register_trigger(old);
-                }
-                if let Some(exec) = existing_exec {
-                    undo_registry.register_exec(&table, &trigger, (*exec).clone());
-                }
-                if let Some(recipe) = existing_recipe {
-                    undo_registry.register_row_mutation(&table, &trigger, recipe);
-                }
-            });
-        } else {
+        if !ddl.is_journalled() {
             let registry = std::sync::Arc::clone(&self.trigger_registry);
             let table = tbl.clone();
             let trigger = name.to_string();
@@ -10587,6 +10705,9 @@ impl EmbeddedDatabase {
     /// scan failed would be worse than the leak. Failures are warned, loudly and
     /// by name.
     fn on_table_dropped(&self, table_name: &str) {
+        if storage::ddl_journal::current_non_empty().is_some() {
+            return;
+        }
         if let Err(e) = self.trigger_registry.drop_table_triggers(table_name) {
             tracing::warn!("DROP TABLE '{}': failed to deregister triggers: {}", table_name, e);
         }
@@ -11532,7 +11653,7 @@ impl EmbeddedDatabase {
     /// BEFORE-row rewrite recipe, which follows its definition.
     #[cfg(feature = "ha-tier1")]
     fn reload_trigger_record(&self, key: &[u8], deleted: bool) {
-        let Some((table, name)) = Self::trigger_key_parts(key, "trigger:") else {
+        let Some((table, name)) = self.resolve_trigger_key_parts(key, "trigger:", deleted) else {
             tracing::warn!(
                 "physical standby: trigger key {:?} is malformed; the registry is left as it was",
                 String::from_utf8_lossy(key)
@@ -11542,7 +11663,7 @@ impl EmbeddedDatabase {
         let registry = &self.trigger_registry;
         // `register_trigger` refuses a name already present: a changed
         // definition replaces the old one by going through absence.
-        if let Err(e) = registry.drop_trigger(table, name) {
+        if let Err(e) = registry.drop_trigger(&table, &name) {
             tracing::warn!(
                 "physical standby: unregistering trigger '{}.{}' failed: {}",
                 table,
@@ -11551,7 +11672,7 @@ impl EmbeddedDatabase {
             );
         }
         if !deleted {
-            match self.storage.catalog().load_trigger(table, name) {
+            match self.storage.catalog().load_trigger(&table, &name) {
                 Ok(Some(definition)) if definition.table_name == table && definition.name == name => {
                     if let Err(e) = registry.register_trigger(definition) {
                         tracing::warn!("physical standby: trigger '{}.{}' did not register: {}", table, name, e);
@@ -11572,7 +11693,7 @@ impl EmbeddedDatabase {
                 ),
             }
         }
-        self.reload_trigger_row_mutation(table, name);
+        self.reload_trigger_row_mutation(&table, &name);
     }
 
     /// Reload one trigger's rewrite recipe. Attached only while its
@@ -11631,6 +11752,35 @@ impl EmbeddedDatabase {
             .ok()?
             .rsplit_once(':')
             .filter(|(table, name)| !table.is_empty() && !name.is_empty())
+    }
+
+    #[cfg(feature = "ha-tier1")]
+    fn resolve_trigger_key_parts(&self, key: &[u8], prefix: &str, deleted: bool) -> Option<(String, String)> {
+        let suffix = std::str::from_utf8(key.strip_prefix(prefix.as_bytes())?).ok()?;
+        if prefix == "trigger:" && !deleted {
+            let key_vec = key.to_vec();
+            if let Ok(Some(bytes)) = self.storage.get(&key_vec) {
+                if let Some(def) = storage::Catalog::decode_trigger_definition_bytes(&bytes) {
+                    return Some((def.table_name, def.name));
+                }
+            }
+        }
+        if let Some(pair) = self.trigger_registry.find_by_storage_suffix(suffix) {
+            return Some(pair);
+        }
+        if prefix == "trigger_rowmut:" {
+            if let Ok(defs) = self.storage.catalog().load_all_triggers() {
+                if let Some(def) = defs.into_iter().find(|d| {
+                    suffix.len() == d.table_name.len() + 1 + d.name.len()
+                        && suffix.starts_with(d.table_name.as_str())
+                        && suffix.as_bytes().get(d.table_name.len()) == Some(&b':')
+                        && suffix[d.table_name.len() + 1..] == d.name
+                }) {
+                    return Some((def.table_name, def.name));
+                }
+            }
+        }
+        Self::trigger_key_parts(key, prefix).map(|(t, n)| (t.to_string(), n.to_string()))
     }
 
     /// Evict the cached sequence runtime a `meta:sequence:` / `meta:seqstate:`
@@ -11953,13 +12103,13 @@ impl EmbeddedDatabase {
                             .map(|(k, v)| (k.len() + v.as_ref().map_or(0, Vec::len)) as u64)
                             .sum();
                         if bytes > max_bytes {
-                            txn.discard_staged_for_table(name);
+                            let _ = txn.discard_staged_for_table(name);
                             return Err(Error::atomic_alter_too_large(name, "CREATE TABLE AS", bytes, max_bytes));
                         }
                         Ok(count)
                     }
                     Err(e) => {
-                        txn.discard_staged_for_table(name);
+                        let _ = txn.discard_staged_for_table(name);
                         Err(e)
                     }
                 }
@@ -13299,7 +13449,8 @@ impl EmbeddedDatabase {
                 // statement, never per row (see `RlsWriteGuard`). `None` when no
                 // tenant context is active or the table has no applicable policy —
                 // the free path every non-multi-tenant workload takes.
-                let rls_guard_insert = self.build_rls_insert_guard(table_name, &schema, returning.is_some())?;
+                let rls_guard_insert =
+                    self.build_rls_insert_guard(table_name, &schema, returning.is_some(), Some(txn))?;
                 let shard_guard = crate::shard::guard::ShardGuard::for_write(&self.storage, table_name)?;
                 // The DO UPDATE leg below mutates an EXISTING row, so it is governed
                 // by the UPDATE policy, not the INSERT one. Resolved only when this
@@ -13307,7 +13458,7 @@ impl EmbeddedDatabase {
                 // nothing extra.
                 let do_update = matches!(on_conflict, Some(sql::logical_plan::OnConflictAction::DoUpdate { .. }));
                 let rls_guard_update = if do_update {
-                    self.build_rls_write_guard(table_name, "UPDATE", &schema)?
+                    self.build_rls_write_guard(table_name, "UPDATE", &schema, Some(txn))?
                 } else {
                     None
                 };
@@ -14287,7 +14438,8 @@ impl EmbeddedDatabase {
 
                 // RLS WITH CHECK on the TARGET table, resolved once per statement
                 // (see `RlsWriteGuard`); `None` on the free no-context path.
-                let rls_guard_insert = self.build_rls_insert_guard(table_name, &schema, returning.is_some())?;
+                let rls_guard_insert =
+                    self.build_rls_insert_guard(table_name, &schema, returning.is_some(), Some(txn))?;
                 let shard_guard = crate::shard::guard::ShardGuard::for_write(&self.storage, table_name)?;
 
                 // ONE shared row-assembly + validation gate, built once per
@@ -14538,7 +14690,7 @@ impl EmbeddedDatabase {
                 // the tuple-fetch strategy is chosen, so the PK-point-lookup branch
                 // below stays exactly as it was — the per-row loop is identical code
                 // whether `tuples` holds one row or the whole table.
-                let rls_guard = self.build_rls_write_guard(table_name, "UPDATE", &schema)?;
+                let rls_guard = self.build_rls_write_guard(table_name, "UPDATE", &schema, Some(txn))?;
                 let shard_guard = crate::shard::guard::ShardGuard::for_write(&self.storage, table_name)?;
                 // GH#32: a subquery in WHERE — uncorrelated ones run once here,
                 // before the rows are fetched; correlated ones per row below.
@@ -15016,7 +15168,7 @@ impl EmbeddedDatabase {
                 // RLS (ROADMAP_V5 §1.1): resolved + parsed once per statement, before
                 // the tuple-fetch strategy is chosen (see the UPDATE arm). DELETE has
                 // no WITH CHECK — only USING, and only as a filter.
-                let rls_guard = self.build_rls_write_guard(table_name, "DELETE", &schema)?;
+                let rls_guard = self.build_rls_write_guard(table_name, "DELETE", &schema, Some(txn))?;
                 let shard_guard = crate::shard::guard::ShardGuard::for_write(&self.storage, table_name)?;
                 let schema_arc = std::sync::Arc::new(schema);
                 // Stamp source_table_name so qualified predicates
@@ -15434,7 +15586,7 @@ impl EmbeddedDatabase {
                 table_name,
                 new_schema,
                 if_exists,
-            } => self.alter_table_set_schema(table_name, new_schema, *if_exists),
+            } => self.alter_table_set_schema(table_name, new_schema, *if_exists, Some(txn)),
             sql::LogicalPlan::AlterTableAddForeignKey { .. } => {
                 self.execute_alter_statement(std::slice::from_ref(&plan), Some(txn))
             }
@@ -15540,7 +15692,7 @@ impl EmbeddedDatabase {
                     self.on_table_dropped(&dropped);
                     // GH#62: rows this transaction staged for the dropped table
                     // must not be flushed into a later table of the same name.
-                    txn.discard_staged_for_table(&dropped);
+                    txn.discard_staged_for_table(&dropped)?;
                 }
                 Ok(count)
             }
@@ -15730,6 +15882,10 @@ impl EmbeddedDatabase {
             prepared_fast_selects: std::sync::Arc::new(parking_lot::RwLock::new(
                 std::collections::HashMap::new(),
             )),
+            prepared_non_clean_schema: std::sync::Arc::new(parking_lot::RwLock::new(
+                std::collections::HashSet::new(),
+            )),
+            any_non_clean_prepared: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             session_settings,
             current_schema: std::sync::Arc::new(parking_lot::RwLock::new(None)),
             search_path: std::sync::Arc::new(parking_lot::RwLock::new(Vec::new())),
@@ -15925,6 +16081,10 @@ impl EmbeddedDatabase {
             prepared_fast_selects: std::sync::Arc::new(parking_lot::RwLock::new(
                 std::collections::HashMap::new(),
             )),
+            prepared_non_clean_schema: std::sync::Arc::new(parking_lot::RwLock::new(
+                std::collections::HashSet::new(),
+            )),
+            any_non_clean_prepared: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             session_settings,
             current_schema: std::sync::Arc::new(parking_lot::RwLock::new(None)),
             search_path: std::sync::Arc::new(parking_lot::RwLock::new(Vec::new())),
@@ -16280,6 +16440,8 @@ impl EmbeddedDatabase {
             prepared_statements: std::sync::Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new())),
             prepared_statement_sql: std::sync::Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new())),
             prepared_fast_selects: std::sync::Arc::new(parking_lot::RwLock::new(std::collections::HashMap::new())),
+            prepared_non_clean_schema: std::sync::Arc::new(parking_lot::RwLock::new(std::collections::HashSet::new())),
+            any_non_clean_prepared: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             session_settings,
             current_schema: std::sync::Arc::new(parking_lot::RwLock::new(None)),
             search_path: std::sync::Arc::new(parking_lot::RwLock::new(Vec::new())),
@@ -17309,21 +17471,24 @@ impl EmbeddedDatabase {
         let start = std::time::Instant::now();
 
         if !cls.is_pure_dml() {
-            // Every pre-parse utility interceptor, in one shared funnel so this
-            // autocommit path and the in-session-transaction paths
-            // (`execute_for_session`, `execute_returning_for_session`) cannot drift.
-            if let Some(count) = self.try_handle_utility_statement(sql)? {
-                return Ok(count);
-            }
-
-            #[cfg(feature = "oads")]
-            if self.oads_runtime.has_active_proposals() {
-                self.oads_runtime.record_and_check_proposal_ddl(self, sql)?;
-            }
-
-            // Check if this is a transaction control statement
+            // Check transaction control first (boundary statements cannot run inside `run_global_statement`).
             if cls.is_transaction_control() && Self::is_transaction_control(sql) {
                 return self.handle_transaction_control(sql);
+            }
+
+            // Every pre-parse utility interceptor runs inside `run_global_statement`
+            // so `DdlJournal` is bound and failures mark an open global txn aborted.
+            if let Some(count) = self.run_global_statement(sql, || -> Result<Option<u64>> {
+                if let Some(count) = self.try_handle_utility_statement(sql)? {
+                    return Ok(Some(count));
+                }
+                #[cfg(feature = "oads")]
+                if self.oads_runtime.has_active_proposals() {
+                    self.oads_runtime.record_and_check_proposal_ddl(self, sql)?;
+                }
+                Ok(None)
+            })? {
+                return Ok(count);
             }
         }
 
@@ -17538,6 +17703,7 @@ impl EmbeddedDatabase {
         // session's savepoint could ever have undone a write made here.
         if self.in_transaction()
             || self.session_txns_block_fast_inserts()
+            || self.shared_sql_cache_bypassed()
             || self.has_effective_tenant_context()
             || self.storage.is_branch_active()
             || self.storage.has_any_inherits()
@@ -17905,7 +18071,11 @@ impl EmbeddedDatabase {
         let Some(txn) = guard.as_ref() else {
             return Err(rows);
         };
-        if txn.is_sql_aborted() || txn.is_read_only_mode() || txn.has_savepoints() {
+        if txn.is_sql_aborted()
+            || txn.is_read_only_mode()
+            || txn.has_savepoints()
+            || txn.existing_ddl_journal().is_some_and(|j| !j.is_empty())
+        {
             return Err(rows);
         }
         if let Err(e) = self.refuse_write_on_physical_standby("COPY FROM") {
@@ -18922,6 +19092,12 @@ impl EmbeddedDatabase {
         if matches!(value_count, Some(0)) || shard_declined {
             return None;
         }
+        if self.storage.temp_tables_present() && crate::sql::temp_tables::is_temp_key(table_name) {
+            let mine = crate::sql::temp_tables::current_temp_namespace();
+            if !crate::sql::temp_tables::key_is_visible(table_name, mine.as_deref()) {
+                return None;
+            }
+        }
 
         let cache_key = Self::fast_literal_insert_cache_key(table_name, explicit_columns);
         if let Some(spec) = self.fast_literal_insert_cache.get(&cache_key) {
@@ -19547,6 +19723,7 @@ impl EmbeddedDatabase {
         // only on the transaction that captured it.
         if self.in_transaction()
             || self.session_txns_block_fast_inserts()
+            || self.shared_sql_cache_bypassed()
             || self.has_effective_tenant_context()
             || self.storage.is_branch_active()
             || self.storage.has_any_inherits()
@@ -19594,6 +19771,7 @@ impl EmbeddedDatabase {
         // only on the transaction that captured it.
         if self.in_transaction()
             || self.session_txns_block_fast_inserts()
+            || self.shared_sql_cache_bypassed()
             || self.has_effective_tenant_context()
             || self.storage.is_branch_active()
             || self.storage.has_any_inherits()
@@ -19720,6 +19898,7 @@ impl EmbeddedDatabase {
         // only on the transaction that captured it.
         if self.in_transaction()
             || self.session_txns_block_fast_inserts()
+            || self.shared_sql_cache_bypassed()
             || self.has_effective_tenant_context()
             || self.storage.is_branch_active()
             || self.storage.has_any_inherits()
@@ -19764,16 +19943,16 @@ impl EmbeddedDatabase {
     /// The cached spec of a fast parameterized primary-key `UPDATE`, if `sql`
     /// has one.
     fn cached_fast_param_update_spec(&self, sql: &str) -> Option<std::sync::Arc<FastParamUpdateSpec>> {
-        let schema_active = self.shared_sql_cache_bypassed();
+        if self.shared_sql_cache_bypassed() {
+            return None;
+        }
         let stamp = (
             self.storage.instance_id(),
             self.storage.schema_generation(),
             self.wire_plan_epoch(),
         );
-        if !schema_active {
-            if let Some(hit) = Self::fast_param_update_tls_get(stamp, sql) {
-                return Some(hit);
-            }
+        if let Some(hit) = Self::fast_param_update_tls_get(stamp, sql) {
+            return Some(hit);
         }
         if let Some(spec) = self
             .hot_fast_param_update_spec
@@ -19781,21 +19960,20 @@ impl EmbeddedDatabase {
             .as_ref()
             .and_then(|(cached_sql, spec)| (cached_sql == sql).then(|| std::sync::Arc::clone(spec)))
         {
-            if !schema_active {
-                Self::fast_param_update_tls_put(stamp, sql, &spec);
-            }
+            Self::fast_param_update_tls_put(stamp, sql, &spec);
             return Some(spec);
         }
         let spec = self.fast_param_update_cache.get(sql)?;
-        if !schema_active {
-            Self::fast_param_update_tls_put(stamp, sql, &spec);
-        }
+        Self::fast_param_update_tls_put(stamp, sql, &spec);
         Some(spec)
     }
 
     /// The cached spec of a fast parameterized primary-key `DELETE`, if `sql`
     /// has one under the foreign-key validation mode in force.
     fn cached_fast_param_delete_spec(&self, sql: &str) -> Option<std::sync::Arc<FastParamDeleteSpec>> {
+        if self.shared_sql_cache_bypassed() {
+            return None;
+        }
         let fk_mode = self.session_fk_mode();
         let fk_source = *self.fk_validation_source.read();
         let cache_key = format!("\0fast_param_delete\0{fk_mode:?}\0{fk_source:?}\0{sql}");
@@ -20282,13 +20460,10 @@ impl EmbeddedDatabase {
             if let Some(hit) = Self::fast_param_update_tls_get(stamp, sql) {
                 return Some(Ok(hit));
             }
-        }
-
-        if let Some(spec) = self.fast_param_update_cache.get(sql) {
-            if !schema_active {
+            if let Some(spec) = self.fast_param_update_cache.get(sql) {
                 Self::fast_param_update_tls_put(stamp, sql, &spec);
+                return Some(Ok(spec));
             }
-            return Some(Ok(spec));
         }
 
         let generation = self.storage.schema_generation();
@@ -20296,12 +20471,14 @@ impl EmbeddedDatabase {
             Ok(spec) => std::sync::Arc::new(spec),
             Err(e) => return Some(Err(e)),
         };
-        self.fast_param_update_cache
-            .put(sql.to_string(), std::sync::Arc::clone(&spec));
-        *self.hot_fast_param_update_spec.write() = Some((sql.to_string(), std::sync::Arc::clone(&spec)));
-        if !schema_active && self.storage.schema_generation() == generation {
-            let fresh_stamp = (self.storage.instance_id(), generation, self.wire_plan_epoch());
-            Self::fast_param_update_tls_put(fresh_stamp, sql, &spec);
+        if !schema_active {
+            self.fast_param_update_cache
+                .put(sql.to_string(), std::sync::Arc::clone(&spec));
+            *self.hot_fast_param_update_spec.write() = Some((sql.to_string(), std::sync::Arc::clone(&spec)));
+            if self.storage.schema_generation() == generation {
+                let fresh_stamp = (self.storage.instance_id(), generation, self.wire_plan_epoch());
+                Self::fast_param_update_tls_put(fresh_stamp, sql, &spec);
+            }
         }
         Some(Ok(spec))
     }
@@ -20484,20 +20661,25 @@ impl EmbeddedDatabase {
             return None;
         }
 
+        let schema_active = self.shared_sql_cache_bypassed();
         let fk_mode = self.session_fk_mode();
         let fk_source = *self.fk_validation_source.read();
         let cache_key = format!("\0fast_param_delete\0{fk_mode:?}\0{fk_source:?}\0{sql}");
-        if let Some(spec) = self.fast_param_delete_cache.get(&cache_key) {
-            return Some(Ok(spec));
+        if !schema_active {
+            if let Some(spec) = self.fast_param_delete_cache.get(&cache_key) {
+                return Some(Ok(spec));
+            }
         }
 
         let spec = match self.build_fast_param_delete_spec(table_name, selection, returning, fk_mode, fk_source)? {
             Ok(spec) => std::sync::Arc::new(spec),
             Err(e) => return Some(Err(e)),
         };
-        self.fast_param_delete_cache
-            .put(cache_key.clone(), std::sync::Arc::clone(&spec));
-        *self.hot_fast_param_delete_spec.write() = Some((cache_key, std::sync::Arc::clone(&spec)));
+        if !schema_active {
+            self.fast_param_delete_cache
+                .put(cache_key.clone(), std::sync::Arc::clone(&spec));
+            *self.hot_fast_param_delete_spec.write() = Some((cache_key, std::sync::Arc::clone(&spec)));
+        }
         Some(Ok(spec))
     }
 
@@ -21197,7 +21379,13 @@ impl EmbeddedDatabase {
     /// after the move — Nano stores view bodies as text bound to the creator's
     /// schema, not as PostgreSQL-style OID references. Table moves have no such
     /// caveat.
-    fn alter_table_set_schema(&self, old_key: &str, new_schema: &str, if_exists: bool) -> Result<u64> {
+    fn alter_table_set_schema(
+        &self,
+        old_key: &str,
+        new_schema: &str,
+        if_exists: bool,
+        txn: Option<&storage::Transaction>,
+    ) -> Result<u64> {
         let catalog = self.storage.catalog();
 
         // Destination key: bare for the schemas Nano keeps in the bare
@@ -21248,7 +21436,11 @@ impl EmbeddedDatabase {
             // — `Catalog::rename_table` carries those itself now, so a plain
             // `RENAME TO` cannot lose the CHECK/FK enforcement that this path
             // has always preserved.
+            Self::refuse_ddl_over_staged_rows(txn, "ALTER TABLE … SET SCHEMA", old_key)?;
             self.storage.rename_table(old_key, &new_key)?;
+            if let Some(txn) = txn {
+                txn.note_own_history_cut(&new_key);
+            }
         } else {
             // Regular view: move the metadata record; rebind its creator schema
             // to the destination so a bare reference in the body binds there.
@@ -21560,6 +21752,9 @@ impl EmbeddedDatabase {
                 "CREATE INDEX on a table with column storage",
                 table_name,
             ));
+        }
+        if txn.has_staged_delta_for_table(table_name) {
+            txn.promote_escrow_for_table(table_name)?;
         }
 
         let prefix = format!("data:{table_name}:");
@@ -24556,6 +24751,7 @@ impl EmbeddedDatabase {
         // reason `fast_select_lookup` gives.
         if self.in_transaction()
             || self.storage.is_branch_active()
+            || self.shared_sql_cache_bypassed()
             || self.storage.has_any_inherits()
             || self.storage.has_any_rules()
         {
@@ -25550,10 +25746,24 @@ impl EmbeddedDatabase {
         }
     }
 
+    fn parameterized_plan_in_public_namespace(&self, sql: &str) -> Result<std::sync::Arc<sql::LogicalPlan>> {
+        self.parameterized_plan_stamped_inner(sql, None, true)
+            .map(|stamped| stamped.plan)
+    }
+
     fn parameterized_plan_stamped_with_stmt(
         &self,
         sql: &str,
         pre_parsed: Option<&sqlparser::ast::Statement>,
+    ) -> Result<StampedPlan> {
+        self.parameterized_plan_stamped_inner(sql, pre_parsed, false)
+    }
+
+    fn parameterized_plan_stamped_inner(
+        &self,
+        sql: &str,
+        pre_parsed: Option<&sqlparser::ast::Statement>,
+        public_namespace_only: bool,
     ) -> Result<StampedPlan> {
         // Under a non-`public` `search_path`, bare names resolve against a
         // per-session schema. The plan cache is keyed by SQL text only and
@@ -25561,9 +25771,17 @@ impl EmbeddedDatabase {
         // never be read by, or written for, another. Bypass it entirely (plan
         // fresh) so the shared cache stays public-schema-only — the invariant
         // that lets the default public path keep using it unchanged.
-        let schema_active = self.shared_sql_cache_bypassed();
+        let bypass_read = if public_namespace_only {
+            self.storage.is_branch_active()
+                || storage::ddl_journal::current_non_empty().is_some()
+                || sql::dict::alias::catalog_dialect() != sql::dict::alias::CatalogDialect::PostgreSql
+                || !sql::params::null_ordering_is_postgres()
+                || trigger_runtime::transition_tables_active()
+        } else {
+            self.shared_sql_cache_bypassed()
+        };
         let cache_key = Self::params_plan_cache_key(sql);
-        if !schema_active {
+        if !bypass_read {
             if let Some(stamped) = self.plan_cache.get_stamped(&cache_key) {
                 return Ok(stamped);
             }
@@ -25577,7 +25795,7 @@ impl EmbeddedDatabase {
         // `starts_with_icase("CREATE")` gate keeps this off the hot path.
         if let Some(plan) = Self::try_plan_pg_create_procedure(sql)? {
             let plan = std::sync::Arc::new(plan);
-            if !schema_active {
+            if !self.shared_sql_cache_bypassed() {
                 self.plan_cache
                     .put(cache_key, std::sync::Arc::clone(&plan), storage::LayoutStamp::empty());
             }
@@ -25623,10 +25841,18 @@ impl EmbeddedDatabase {
             None => self.parse_cached(sql)?.0,
         };
         let catalog = self.storage.catalog();
-        let planner = sql::Planner::with_catalog(&catalog)
-            .with_sql(sql.to_string())
-            .with_current_schema(self.current_schema())
-            .with_search_path(self.current_search_path());
+        let planner = if public_namespace_only {
+            sql::Planner::with_catalog(&catalog)
+                .with_sql(sql.to_string())
+                .with_current_schema(None)
+                .with_search_path(Vec::new())
+                .with_ignore_temp_tables(true)
+        } else {
+            sql::Planner::with_catalog(&catalog)
+                .with_sql(sql.to_string())
+                .with_current_schema(self.current_schema())
+                .with_search_path(self.current_search_path())
+        };
         let raw_plan = planner.statement_to_plan(statement)?;
         let optimized = if Self::is_optimizable_read_plan(&raw_plan) {
             self.cold_optimizer().optimize_recursive(raw_plan)?
@@ -25643,7 +25869,7 @@ impl EmbeddedDatabase {
         // (`Planner::resolve_create_target`). Admitting on the stale sample
         // would publish one connection's private target to every other
         // connection that sends the same statement text.
-        if !schema_active && !self.shared_sql_cache_bypassed() {
+        if !self.shared_sql_cache_bypassed() {
             self.plan_cache_put_if_current(cache_key, std::sync::Arc::clone(&plan), plan_generation, layout.clone());
         }
         Ok(StampedPlan { plan, layout })
@@ -27454,7 +27680,7 @@ impl EmbeddedDatabase {
         // These batch fast paths cache a spec under the SQL text (shared across
         // sessions); a non-`public` `search_path` maps the same SQL to a
         // different schema, so yield to the per-row planner path below.
-        if !self.current_schema_is_set() {
+        if !self.shared_sql_cache_bypassed() {
             if let Some(result) = self.try_fast_insert_many_params(sql, &plan, rows) {
                 let count = result?;
                 if !self.in_transaction() {
@@ -27615,6 +27841,9 @@ impl EmbeddedDatabase {
                 return Ok((count, Vec::new()));
             }
             if let Some(count) = self.try_handle_analyze_statement(sql)? {
+                return Ok((count, Vec::new()));
+            }
+            if let Some(count) = self.try_handle_reindex_statement(sql)? {
                 return Ok((count, Vec::new()));
             }
         }
@@ -28487,20 +28716,6 @@ impl EmbeddedDatabase {
                     sql::Evaluator::with_parameters(std::sync::Arc::new(Schema { columns: vec![] }), params.to_vec());
                 let empty_tuple = Tuple::new(vec![]);
 
-                // RLS (ROADMAP_V5 §1.1): same policy resolution as the text family's
-                // Insert arm, through the same shared helpers, so the two families
-                // cannot drift. Once per statement; `None` on the free no-context path.
-                let rls_guard_insert = self.build_rls_insert_guard(table_name, &schema, returning.is_some())?;
-                let shard_guard = crate::shard::guard::ShardGuard::for_write(&self.storage, table_name)?;
-                // The DO UPDATE leg mutates an EXISTING row → UPDATE policy, resolved
-                // only when this statement can reach that leg.
-                let do_update = matches!(on_conflict, Some(sql::logical_plan::OnConflictAction::DoUpdate { .. }));
-                let rls_guard_update = if do_update {
-                    self.build_rls_write_guard(table_name, "UPDATE", &schema)?
-                } else {
-                    None
-                };
-
                 // R0.2: resolve the active transaction so parameterized
                 // INSERTs stage through the write set. Previously this arm
                 // always wrote directly to storage — inside a transaction
@@ -28516,6 +28731,20 @@ impl EmbeddedDatabase {
                         _txn_guard = self.lock_owned_global_txn();
                         _txn_guard.as_ref().and_then(|guard| guard.as_ref())
                     }
+                };
+                // RLS (ROADMAP_V5 §1.1): same policy resolution as the text family's
+                // Insert arm, through the same shared helpers, so the two families
+                // cannot drift. Once per statement; `None` on the free no-context path.
+                let rls_guard_insert =
+                    self.build_rls_insert_guard(table_name, &schema, returning.is_some(), active_txn)?;
+                let shard_guard = crate::shard::guard::ShardGuard::for_write(&self.storage, table_name)?;
+                // The DO UPDATE leg mutates an EXISTING row → UPDATE policy, resolved
+                // only when this statement can reach that leg.
+                let do_update = matches!(on_conflict, Some(sql::logical_plan::OnConflictAction::DoUpdate { .. }));
+                let rls_guard_update = if do_update {
+                    self.build_rls_write_guard(table_name, "UPDATE", &schema, active_txn)?
+                } else {
+                    None
                 };
                 // sprinter 6bc4a4040eb7 (B2): on a branch the PRIMARY KEY /
                 // UNIQUE pre-check, the ON CONFLICT arbiter, the read of the
@@ -29312,8 +29541,6 @@ impl EmbeddedDatabase {
                 let catalog = self.storage.catalog();
                 let schema = catalog.get_table_schema(table_name)?;
 
-                // RLS WITH CHECK on the TARGET table, once per statement.
-                let rls_guard_insert = self.build_rls_insert_guard(table_name, &schema, returning.is_some())?;
                 let shard_guard = crate::shard::guard::ShardGuard::for_write(&self.storage, table_name)?;
 
                 // THE SAME gate the text family's InsertSelect arm builds
@@ -29364,6 +29591,9 @@ impl EmbeddedDatabase {
                     }
                     None => None,
                 };
+                // RLS WITH CHECK on the TARGET table, once per statement.
+                let rls_guard_insert =
+                    self.build_rls_insert_guard(table_name, &schema, returning.is_some(), active_txn)?;
 
                 // Source SELECT built AFTER the transaction is resolved so it
                 // can see rows staged earlier in the same transaction (#100). With
@@ -29587,9 +29817,21 @@ impl EmbeddedDatabase {
                     None => None,
                 };
 
+                let mut _txn_guard = None;
+                let active_txn: Option<&storage::Transaction> = match session_txn {
+                    Some(txn) => Some(txn),
+                    None => {
+                        // sprinter 0d6695bf8a86: the global slot only when this
+                        // caller owns it. These arms used to lock and attach it
+                        // unconditionally, so every session-less params write
+                        // staged into whatever embedded `BEGIN` was open.
+                        _txn_guard = self.lock_owned_global_txn();
+                        _txn_guard.as_ref().and_then(|guard| guard.as_ref())
+                    }
+                };
                 // RLS (ROADMAP_V5 §1.1): same helpers as the text family's Update arm.
                 // Once per statement, before the row loop.
-                let rls_guard = self.build_rls_write_guard(table_name, "UPDATE", &schema)?;
+                let rls_guard = self.build_rls_write_guard(table_name, "UPDATE", &schema, active_txn)?;
                 let shard_guard = crate::shard::guard::ShardGuard::for_write(&self.storage, table_name)?;
                 // v05.6: a subquery in `SET col = (SELECT … FROM protected …)` is
                 // evaluated outside the plan rewrite, so apply read policies to its
@@ -29606,19 +29848,6 @@ impl EmbeddedDatabase {
                     None
                 };
                 let assignments = rls_assignments.as_ref().unwrap_or(assignments);
-
-                let mut _txn_guard = None;
-                let active_txn: Option<&storage::Transaction> = match session_txn {
-                    Some(txn) => Some(txn),
-                    None => {
-                        // sprinter 0d6695bf8a86: the global slot only when this
-                        // caller owns it. These arms used to lock and attach it
-                        // unconditionally, so every session-less params write
-                        // staged into whatever embedded `BEGIN` was open.
-                        _txn_guard = self.lock_owned_global_txn();
-                        _txn_guard.as_ref().and_then(|guard| guard.as_ref())
-                    }
-                };
                 // GH#32: a subquery in WHERE — uncorrelated ones run once here,
                 // before the rows are fetched; correlated ones per row below.
                 let (dml_materialised, dml_per_row) =
@@ -29981,11 +30210,6 @@ impl EmbeddedDatabase {
                 let eval_schema = schema.clone().with_source_table_name(table_name);
                 let evaluator = sql::Evaluator::with_parameters(std::sync::Arc::new(eval_schema), params.to_vec());
 
-                // RLS (ROADMAP_V5 §1.1): same helpers as the text family's Delete arm.
-                // DELETE has USING only, and only as a filter.
-                let rls_guard = self.build_rls_write_guard(table_name, "DELETE", &schema)?;
-                let shard_guard = crate::shard::guard::ShardGuard::for_write(&self.storage, table_name)?;
-
                 let mut _txn_guard = None;
                 let active_txn: Option<&storage::Transaction> = match session_txn {
                     Some(txn) => Some(txn),
@@ -29998,6 +30222,10 @@ impl EmbeddedDatabase {
                         _txn_guard.as_ref().and_then(|guard| guard.as_ref())
                     }
                 };
+                // RLS (ROADMAP_V5 §1.1): same helpers as the text family's Delete arm.
+                // DELETE has USING only, and only as a filter.
+                let rls_guard = self.build_rls_write_guard(table_name, "DELETE", &schema, active_txn)?;
+                let shard_guard = crate::shard::guard::ShardGuard::for_write(&self.storage, table_name)?;
                 // GH#32: a subquery in WHERE — uncorrelated ones run once here,
                 // before the rows are fetched; correlated ones per row below.
                 let (dml_materialised, dml_per_row) =
@@ -30658,7 +30886,7 @@ impl EmbeddedDatabase {
                     self.on_table_dropped(&table);
                     // GH#62: see the text family's catch-all.
                     if let Some(txn) = session_txn {
-                        txn.discard_staged_for_table(&table);
+                        txn.discard_staged_for_table(&table)?;
                     }
                 }
                 Ok((results.len() as u64, Vec::new()))
@@ -30843,7 +31071,7 @@ impl EmbeddedDatabase {
             }
 
             // Round-2: PostgreSQL REINDEX … no-op.
-            if let Some(_count) = self.try_handle_reindex_statement(sql)? {
+            if let Some(_count) = self.run_global_statement(sql, || self.try_handle_reindex_statement(sql))? {
                 return Ok(Vec::new());
             }
 
@@ -31261,6 +31489,7 @@ impl EmbeddedDatabase {
         sql: &str,
     ) -> Option<(std::sync::Arc<Vec<Tuple>>, std::sync::Arc<Schema>)> {
         if self.in_transaction()
+            || self.shared_sql_cache_bypassed()
             || Self::query_is_non_deterministic(sql)
             || !self.result_cache_nonempty.load(std::sync::atomic::Ordering::Acquire)
         {
@@ -31598,7 +31827,29 @@ impl EmbeddedDatabase {
                 }
             }
 
-            if let Some(result) = self.try_handle_utility_query(sql)? {
+            let utility_result = {
+                let mut journal_opt = None;
+                let in_global = self.global_txn_visible() && !GLOBAL_TXN_LOCK_HELD.with(|held| held.get());
+                if in_global {
+                    let guard = self.current_transaction.lock();
+                    if let Some(txn) = guard.as_ref() {
+                        Self::refuse_if_transaction_failed(txn, sql)?;
+                        if !txn.is_statement_scoped() {
+                            journal_opt = Some(std::sync::Arc::clone(txn.ddl_journal()));
+                        }
+                    }
+                }
+                let _ddl_guard = journal_opt.map(storage::ddl_journal::bind);
+                let res = self.try_handle_utility_query(sql);
+                if res.is_err() && in_global {
+                    let guard = self.current_transaction.lock();
+                    if let Some(txn) = guard.as_ref() {
+                        txn.mark_sql_aborted();
+                    }
+                }
+                res?
+            };
+            if let Some(result) = utility_result {
                 return Ok(result);
             }
             if starts_with_icase(cls.body, "CALL") {
@@ -33158,13 +33409,7 @@ impl EmbeddedDatabase {
                     }
                 })
         } {
-            {
-                let _ddl_guard = txn
-                    .existing_ddl_journal()
-                    .filter(|j| !j.is_empty())
-                    .map(|j| storage::ddl_journal::bind(std::sync::Arc::clone(j)));
-                self.finish_session_art_undo(session_id, true);
-            }
+            self.finish_session_art_undo(session_id, true);
             let _ = txn.rollback();
             if had_ddl {
                 self.invalidate_plan_cache();
@@ -33198,10 +33443,6 @@ impl EmbeddedDatabase {
                 Some(&self.storage),
                 |txn, outcome, succeeded| {
                     let undo = self.commit_needs_index_undo(txn, outcome, succeeded);
-                    let _ddl_guard = txn
-                        .existing_ddl_journal()
-                        .filter(|j| undo && !j.is_empty())
-                        .map(|j| storage::ddl_journal::bind(std::sync::Arc::clone(j)));
                     self.finish_session_art_undo(session_id, undo);
                 },
             )
@@ -33406,13 +33647,7 @@ impl EmbeddedDatabase {
                         }
                     })
             } {
-                {
-                    let _ddl_guard = txn
-                        .existing_ddl_journal()
-                        .filter(|j| !j.is_empty())
-                        .map(|j| storage::ddl_journal::bind(std::sync::Arc::clone(j)));
-                    self.finish_session_art_undo(session_id, true);
-                }
+                self.finish_session_art_undo(session_id, true);
                 let _ = txn.rollback();
                 if had_ddl {
                     self.invalidate_plan_cache();
@@ -33437,10 +33672,6 @@ impl EmbeddedDatabase {
             let commit_res =
                 txn.commit_with_timestamp_settled_by_ref(commit_ts, &attempt, |txn, outcome, succeeded| {
                     let undo = self.commit_needs_index_undo(txn, outcome, succeeded);
-                    let _ddl_guard = txn
-                        .existing_ddl_journal()
-                        .filter(|j| undo && !j.is_empty())
-                        .map(|j| storage::ddl_journal::bind(std::sync::Arc::clone(j)));
                     self.finish_session_art_undo(session_id, undo);
                 });
             if had_ddl {
@@ -33535,11 +33766,7 @@ impl EmbeddedDatabase {
             if let Some(txn) = slot.write().take() {
                 self.session_txn_count.fetch_sub(1, std::sync::atomic::Ordering::AcqRel);
                 let had_ddl = !txn.ddl_journal().is_empty();
-                {
-                    let _ddl_guard =
-                        had_ddl.then(|| storage::ddl_journal::bind(std::sync::Arc::clone(txn.ddl_journal())));
-                    self.finish_session_art_undo(session_id, true);
-                }
+                self.finish_session_art_undo(session_id, true);
                 let res = txn.rollback();
                 if had_ddl {
                     self.invalidate_plan_cache();
@@ -33659,6 +33886,10 @@ impl EmbeddedDatabase {
         if let Some(handled) = self.try_handle_session_fast_autocommit(session_id, sql)? {
             return Ok(handled);
         }
+        if let Some(handled) = self.try_handle_session_search_path(session_id, sql)? {
+            return Ok(handled);
+        }
+        let _schema_override = self.session_schema_override_guard(session_id);
         let session_lock = self.session_manager.get_session(session_id)?;
         let mut session = session_lock.write();
         session.touch();
@@ -33873,6 +34104,10 @@ impl EmbeddedDatabase {
         if let Some(handled) = self.try_handle_session_guc(session_id, sql)? {
             return Ok(handled.0);
         }
+        if let Some(_handled) = self.try_handle_session_search_path(session_id, sql)? {
+            return Ok(Vec::new());
+        }
+        let _schema_override = self.session_schema_override_guard(session_id);
         let session_lock = self.session_manager.get_session(session_id)?;
         let mut session = session_lock.write();
         session.touch();
@@ -34026,8 +34261,10 @@ impl EmbeddedDatabase {
         let slot = self.session_txn_slot(session_id)?;
         let guard = slot.read();
         let txn = guard.as_ref()?;
+        txn.begin_implicit_savepoint();
         Some(ImplicitStatementSavepoint {
-            write_set_snapshot: txn.savepoint_snapshot(),
+            slot: std::sync::Arc::downgrade(&slot),
+            txn_id: txn.transaction_id(),
             art_undo_len: self.art_undo_len_for(txn),
         })
     }
@@ -34062,11 +34299,14 @@ impl EmbeddedDatabase {
         let Some(txn) = guard.as_ref() else {
             return;
         };
-        txn.rollback_to_savepoint_with_index_undo(&savepoint.write_set_snapshot, || {
+        let Some(snapshot) = txn.take_implicit_savepoint() else {
+            return;
+        };
+        txn.rollback_to_savepoint_with_index_undo(&snapshot, || {
             self.rollback_art_undo_to(txn, savepoint.art_undo_len);
         });
         // Spec R5.4 (review F9): the failed statement's row locks, after the index undo.
-        txn.release_row_locks_after_savepoint(&savepoint.write_set_snapshot);
+        txn.release_row_locks_after_savepoint(&snapshot);
     }
 
     /// W3.3 autocommit statement-retry policy (from `[locks]` config). Read by
@@ -35085,20 +35325,24 @@ impl EmbeddedDatabase {
     /// state is already installed on this thread. `!Send`: never hold it
     /// across an `.await`.
     pub(crate) fn session_ddl_journal_len(&self, session_id: crate::session::SessionId) -> usize {
+        self.session_ddl_journal_stamp(session_id).0
+    }
+
+    pub(crate) fn session_ddl_journal_stamp(&self, session_id: crate::session::SessionId) -> (usize, u64) {
         if !self.any_session_txns() {
-            return 0;
+            return (0, 0);
         }
         let Some(slot) = self.session_transactions.get(&session_id) else {
-            return 0;
+            return (0, 0);
         };
         let guard = slot.read();
         guard
             .as_ref()
             .and_then(|txn| txn.existing_ddl_journal())
-            .map_or(0, |j| j.statement_count())
+            .map_or((0, 0), |j| (j.statement_count(), j.revision()))
     }
 
-    fn session_ddl_journal_bind_guard(
+    pub(crate) fn session_ddl_journal_bind_guard(
         &self,
         session_id: crate::session::SessionId,
     ) -> Option<storage::ddl_journal::JournalBindGuard> {
@@ -35870,11 +36114,6 @@ impl EmbeddedDatabase {
         Self::refuse_alter_system_in_session_transaction(sql)?;
         Self::refuse_shard_statement_in_session_transaction(sql)?;
         let is_alter_shard = crate::shard::ddl::parse_alter_shard_statement(sql).is_some();
-        if !is_alter_shard {
-            if let Some(count) = self.try_handle_utility_statement(sql)? {
-                return Ok(count);
-            }
-        }
 
         let start = std::time::Instant::now();
         let slot = self
@@ -35892,7 +36131,11 @@ impl EmbeddedDatabase {
         // HDB-008: inside the failed-transaction boundary.
         let result = self.run_statement_in_transaction(&txn, sql, || {
             txn.ensure_rc_snapshot_fresh(&self.storage);
-            if is_alter_shard {
+            if !is_alter_shard {
+                if let Some(count) = self.try_handle_utility_statement(sql)? {
+                    return Ok(count);
+                }
+            } else {
                 let _j = (!txn.is_statement_scoped() && storage::ddl_journal::current().is_none())
                     .then(|| storage::ddl_journal::bind(std::sync::Arc::clone(txn.ddl_journal())));
                 if let Some(count) = self.try_handle_shard_alter_table(sql)? {
@@ -36004,11 +36247,6 @@ impl EmbeddedDatabase {
         Self::refuse_alter_system_in_session_transaction(sql)?;
         Self::refuse_shard_statement_in_session_transaction(sql)?;
         let is_alter_shard = crate::shard::ddl::parse_alter_shard_statement(sql).is_some();
-        if !is_alter_shard {
-            if let Some(result) = self.try_handle_utility_query(sql)? {
-                return Ok(result);
-            }
-        }
 
         let start = std::time::Instant::now();
         let slot = self
@@ -36020,6 +36258,19 @@ impl EmbeddedDatabase {
         self.touch_session_for_statement(session_id)?;
         let txn = parking_lot::RwLockReadGuard::try_map(slot.read(), |t| t.as_ref())
             .map_err(|_| Error::transaction("Session transaction disappeared during query"))?;
+        if !is_alter_shard {
+            let _bound_locks = txn.bind_existing_table_locks();
+            let _j = (!txn.is_statement_scoped() && storage::ddl_journal::current().is_none())
+                .then(|| storage::ddl_journal::bind(std::sync::Arc::clone(txn.ddl_journal())));
+            match self.try_handle_utility_query(sql) {
+                Ok(Some(result)) => return Ok(result),
+                Ok(None) => {}
+                Err(e) => {
+                    txn.mark_sql_aborted();
+                    return Err(e);
+                }
+            }
+        }
 
         // HDB-008: parse + plan + execute inside the failed-transaction
         // boundary.
@@ -36163,11 +36414,6 @@ impl EmbeddedDatabase {
         Self::refuse_alter_system_in_session_transaction(sql)?;
         Self::refuse_shard_statement_in_session_transaction(sql)?;
         let is_alter_shard = crate::shard::ddl::parse_alter_shard_statement(sql).is_some();
-        if !is_alter_shard {
-            if let Some(count) = self.try_handle_utility_statement(sql)? {
-                return Ok((count, Vec::new()));
-            }
-        }
 
         let slot = self
             .session_txn_slot(session_id)
@@ -36181,7 +36427,11 @@ impl EmbeddedDatabase {
         // HDB-008: plan + execute inside the failed-transaction boundary.
         let out = self.run_statement_in_transaction(&txn, sql, || {
             txn.ensure_rc_snapshot_fresh(&self.storage);
-            if is_alter_shard {
+            if !is_alter_shard {
+                if let Some(count) = self.try_handle_utility_statement(sql)? {
+                    return Ok((count, Vec::new()));
+                }
+            } else {
                 let _j = (!txn.is_statement_scoped() && storage::ddl_journal::current().is_none())
                     .then(|| storage::ddl_journal::bind(std::sync::Arc::clone(txn.ddl_journal())));
                 if let Some(count) = self.try_handle_shard_alter_table(sql)? {
@@ -36377,6 +36627,11 @@ impl EmbeddedDatabase {
         // and discarded by ROLLBACK / ROLLBACK TO SAVEPOINT.
         // HDB-008: plan + execute inside the failed-transaction boundary.
         let out = self.run_statement_in_transaction(&txn, sql, || {
+            if params.is_empty() {
+                if let Some(count) = self.try_handle_reindex_statement(sql)? {
+                    return Ok((count, Vec::new()));
+                }
+            }
             self.maybe_with_event_triggers(sql, Some(&txn), || {
                 let rewritten_wco = crate::cursor::try_rewrite_where_current_of(self, sql)?;
                 let eff_sql = rewritten_wco.as_deref().unwrap_or(sql);
@@ -36582,6 +36837,11 @@ impl EmbeddedDatabase {
                 // HDB-008: plan + fast path + execute inside the failed-transaction
                 // boundary.
                 self.run_statement_in_transaction(&txn, sql, || {
+                    if params.is_empty() {
+                        if let Some(count) = self.try_handle_reindex_statement(sql)? {
+                            return Ok(count);
+                        }
+                    }
                     self.maybe_with_event_triggers(sql, Some(&txn), || {
                         let rewritten_wco = crate::cursor::try_rewrite_where_current_of(self, sql)?;
                         let eff_sql = rewritten_wco.as_deref().unwrap_or(sql);
@@ -37010,7 +37270,8 @@ impl EmbeddedDatabase {
         self.prepared_fast_selects.write().insert(key.clone(), spec);
         self.prepared_statement_sql
             .write()
-            .insert(key, statement_sql.to_string());
+            .insert(key.clone(), statement_sql.to_string());
+        self.note_prepared_schema_state(&key);
         handles.1.prepared().note(
             &name,
             &format!("PREPARE {}", rest.trim()),
@@ -37124,6 +37385,9 @@ impl EmbeddedDatabase {
         let key = (handles.1.backend_pid(), name.to_string());
         let removed_fast = self.prepared_fast_selects.write().remove(&key).is_some();
         let removed_sql = self.prepared_statement_sql.write().remove(&key).is_some();
+        if self.any_non_clean_prepared.load(std::sync::atomic::Ordering::Acquire) {
+            self.prepared_non_clean_schema.write().remove(&key);
+        }
         let removed_plan = if self.prepared_statements.read().contains_key(&key) {
             self.prepared_statements.write().remove(&key).is_some()
         } else {
@@ -37729,7 +37993,10 @@ impl EmbeddedDatabase {
         params: &[Value],
         plan_override: Option<&PinnedPlan>,
     ) -> Option<Result<u64>> {
-        if self.storage.is_branch_active() || self.has_effective_tenant_context() {
+        if self.storage.is_branch_active()
+            || self.has_effective_tenant_context()
+            || sql::Parser::is_reindex_statement(sql)
+        {
             return None;
         }
         let slot = self.session_txn_slot(session_id)?;
@@ -38255,6 +38522,7 @@ impl EmbeddedDatabase {
         txn: &storage::Transaction,
     ) -> Option<Result<u64>> {
         if txn.has_savepoints()
+            || txn.existing_ddl_journal().is_some_and(|j| !j.is_empty())
             || txn.is_on_branch()
             || self.has_effective_tenant_context()
             || self.storage.is_branch_active()
@@ -38294,6 +38562,7 @@ impl EmbeddedDatabase {
         // row would stage into, which is exactly the one whose
         // `ROLLBACK TO SAVEPOINT` would have to undo it.
         if txn.has_savepoints()
+            || txn.existing_ddl_journal().is_some_and(|j| !j.is_empty())
             || self.has_effective_tenant_context()
             || self.storage.is_branch_active()
             || (!self.storage.time_travel_enabled()
@@ -41083,6 +41352,8 @@ impl EmbeddedDatabase {
             prepared_statements: self.prepared_statements.clone(),
             prepared_statement_sql: self.prepared_statement_sql.clone(),
             prepared_fast_selects: self.prepared_fast_selects.clone(),
+            prepared_non_clean_schema: self.prepared_non_clean_schema.clone(),
+            any_non_clean_prepared: self.any_non_clean_prepared.clone(),
             session_settings: self.session_settings.clone(),
             current_schema: self.current_schema.clone(),
             search_path: self.search_path.clone(),
@@ -43795,6 +44066,48 @@ impl EmbeddedDatabase {
                         .collect::<Result<Vec<_>>>()?,
                 })
             }
+            LogicalExpr::AggregateFunction { fun, args, distinct }
+                if args.iter().any(sql::Executor::expr_contains_subquery) =>
+            {
+                Ok(LogicalExpr::AggregateFunction {
+                    fun: fun.clone(),
+                    args: args
+                        .iter()
+                        .map(|e| {
+                            self.materialize_scalar_subqueries_for_row(
+                                e,
+                                outer_row,
+                                outer_schema,
+                                outer_table,
+                                params,
+                                txn,
+                            )
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                    distinct: *distinct,
+                })
+            }
+            LogicalExpr::WindowFunction {
+                fun,
+                args,
+                partition_by,
+                order_by,
+                frame,
+            } if sql::Executor::expr_contains_subquery(expr) => {
+                let m = |e: &LogicalExpr| {
+                    self.materialize_scalar_subqueries_for_row(e, outer_row, outer_schema, outer_table, params, txn)
+                };
+                Ok(LogicalExpr::WindowFunction {
+                    fun: fun.clone(),
+                    args: args.iter().map(m).collect::<Result<Vec<_>>>()?,
+                    partition_by: partition_by.iter().map(m).collect::<Result<Vec<_>>>()?,
+                    order_by: order_by
+                        .iter()
+                        .map(|(e, asc)| Ok((m(e)?, *asc)))
+                        .collect::<Result<Vec<_>>>()?,
+                    frame: frame.clone(),
+                })
+            }
             LogicalExpr::Case {
                 expr: operand,
                 when_then,
@@ -43810,6 +44123,43 @@ impl EmbeddedDatabase {
                         .map(|(w, t)| Ok((m(w)?, m(t)?)))
                         .collect::<Result<Vec<_>>>()?,
                     else_result: else_result.as_deref().map(m).transpose()?.map(Box::new),
+                })
+            }
+            LogicalExpr::Tuple { items } if items.iter().any(sql::Executor::expr_contains_subquery) => {
+                Ok(LogicalExpr::Tuple {
+                    items: items
+                        .iter()
+                        .map(|e| {
+                            self.materialize_scalar_subqueries_for_row(
+                                e,
+                                outer_row,
+                                outer_schema,
+                                outer_table,
+                                params,
+                                txn,
+                            )
+                        })
+                        .collect::<Result<Vec<_>>>()?,
+                })
+            }
+            LogicalExpr::ArraySubscript { array, index } if sql::Executor::expr_contains_subquery(expr) => {
+                Ok(LogicalExpr::ArraySubscript {
+                    array: Box::new(self.materialize_scalar_subqueries_for_row(
+                        array,
+                        outer_row,
+                        outer_schema,
+                        outer_table,
+                        params,
+                        txn,
+                    )?),
+                    index: Box::new(self.materialize_scalar_subqueries_for_row(
+                        index,
+                        outer_row,
+                        outer_schema,
+                        outer_table,
+                        params,
+                        txn,
+                    )?),
                 })
             }
             // Everything else passes through unchanged.
@@ -43836,6 +44186,7 @@ impl EmbeddedDatabase {
         if let Some(txn) = txn {
             executor = executor.with_transaction(txn);
         }
+        let _query_guard = storage::StatementQueryReadGuard::enter(true);
         executor.execute(&bound_plan)
     }
 
@@ -43855,7 +44206,17 @@ impl EmbeddedDatabase {
                 }
                 E::Between { expr, low, high, .. } => walk(expr, f) || walk(low, f) || walk(high, f),
                 E::InList { expr, list, .. } => walk(expr, f) || list.iter().any(|x| walk(x, f)),
-                E::ScalarFunction { args, .. } => args.iter().any(|x| walk(x, f)),
+                E::ScalarFunction { args, .. } | E::AggregateFunction { args, .. } => args.iter().any(|x| walk(x, f)),
+                E::WindowFunction {
+                    args,
+                    partition_by,
+                    order_by,
+                    ..
+                } => {
+                    args.iter().any(|x| walk(x, f))
+                        || partition_by.iter().any(|x| walk(x, f))
+                        || order_by.iter().any(|(x, _)| walk(x, f))
+                }
                 E::Case {
                     expr,
                     when_then,
@@ -43865,6 +44226,8 @@ impl EmbeddedDatabase {
                         || when_then.iter().any(|(w, t)| walk(w, f) || walk(t, f))
                         || else_result.as_deref().is_some_and(|x| walk(x, f))
                 }
+                E::Tuple { items } => items.iter().any(|x| walk(x, f)),
+                E::ArraySubscript { array, index } => walk(array, f) || walk(index, f),
                 _ => false,
             }
         }
@@ -43958,10 +44321,17 @@ impl EmbeddedDatabase {
             | LogicalPlan::Aggregate { input, .. }
             | LogicalPlan::Sort { input, .. }
             | LogicalPlan::Limit { input, .. }
-            | LogicalPlan::LockRows { input, .. } => Self::subquery_has_relation_named(input, name),
+            | LogicalPlan::LockRows { input, .. }
+            | LogicalPlan::ViewAsOwner { input, .. } => Self::subquery_has_relation_named(input, name),
             LogicalPlan::Join { left, right, .. } => {
                 Self::subquery_has_relation_named(left, name) || Self::subquery_has_relation_named(right, name)
             }
+            LogicalPlan::Union { left, right, .. }
+            | LogicalPlan::Intersect { left, right, .. }
+            | LogicalPlan::Except { left, right, .. } => {
+                Self::subquery_has_relation_named(left, name) && Self::subquery_has_relation_named(right, name)
+            }
+            LogicalPlan::With { .. } => false,
             _ => false,
         }
     }
@@ -43994,21 +44364,40 @@ impl EmbeddedDatabase {
                 distinct,
                 distinct_on,
                 source_alias,
-            } => LogicalPlan::Project {
+            } => {
+                if source_alias.is_some() && Self::subquery_has_relation_named(input, outer_table) {
+                    return plan.clone();
+                }
+                LogicalPlan::Project {
+                    input: Box::new(Self::bind_outer_refs_in_plan(
+                        input,
+                        outer_row,
+                        outer_schema,
+                        outer_table,
+                    )),
+                    exprs: exprs
+                        .iter()
+                        .map(|e| Self::bind_outer_refs_in_expr(e, outer_row, outer_schema, outer_table))
+                        .collect(),
+                    aliases: aliases.clone(),
+                    distinct: *distinct,
+                    distinct_on: distinct_on.as_ref().map(|es| {
+                        es.iter()
+                            .map(|e| Self::bind_outer_refs_in_expr(e, outer_row, outer_schema, outer_table))
+                            .collect()
+                    }),
+                    source_alias: source_alias.clone(),
+                }
+            }
+            LogicalPlan::ViewAsOwner { input, view, owner } => LogicalPlan::ViewAsOwner {
                 input: Box::new(Self::bind_outer_refs_in_plan(
                     input,
                     outer_row,
                     outer_schema,
                     outer_table,
                 )),
-                exprs: exprs
-                    .iter()
-                    .map(|e| Self::bind_outer_refs_in_expr(e, outer_row, outer_schema, outer_table))
-                    .collect(),
-                aliases: aliases.clone(),
-                distinct: *distinct,
-                distinct_on: distinct_on.clone(),
-                source_alias: source_alias.clone(),
+                view: view.clone(),
+                owner: owner.clone(),
             },
             LogicalPlan::Limit {
                 input,
@@ -44106,6 +44495,106 @@ impl EmbeddedDatabase {
                     .collect(),
                 alias: alias.clone(),
                 column_alias: column_alias.clone(),
+            },
+            LogicalPlan::Join {
+                left,
+                right,
+                join_type,
+                on,
+                lateral,
+            } => {
+                let left_has = Self::subquery_has_relation_named(left, outer_table);
+                let right_has = Self::subquery_has_relation_named(right, outer_table);
+                LogicalPlan::Join {
+                    left: Box::new(Self::bind_outer_refs_in_subquery(
+                        left,
+                        outer_row,
+                        outer_schema,
+                        outer_table,
+                    )),
+                    right: Box::new(if *lateral && left_has {
+                        (**right).clone()
+                    } else {
+                        Self::bind_outer_refs_in_subquery(right, outer_row, outer_schema, outer_table)
+                    }),
+                    join_type: *join_type,
+                    on: if left_has || right_has {
+                        on.clone()
+                    } else {
+                        on.as_ref()
+                            .map(|e| Self::bind_outer_refs_in_expr(e, outer_row, outer_schema, outer_table))
+                    },
+                    lateral: *lateral,
+                }
+            }
+            LogicalPlan::Union { left, right, all } => LogicalPlan::Union {
+                left: Box::new(Self::bind_outer_refs_in_subquery(
+                    left,
+                    outer_row,
+                    outer_schema,
+                    outer_table,
+                )),
+                right: Box::new(Self::bind_outer_refs_in_subquery(
+                    right,
+                    outer_row,
+                    outer_schema,
+                    outer_table,
+                )),
+                all: *all,
+            },
+            LogicalPlan::Intersect { left, right, all } => LogicalPlan::Intersect {
+                left: Box::new(Self::bind_outer_refs_in_subquery(
+                    left,
+                    outer_row,
+                    outer_schema,
+                    outer_table,
+                )),
+                right: Box::new(Self::bind_outer_refs_in_subquery(
+                    right,
+                    outer_row,
+                    outer_schema,
+                    outer_table,
+                )),
+                all: *all,
+            },
+            LogicalPlan::Except { left, right, all } => LogicalPlan::Except {
+                left: Box::new(Self::bind_outer_refs_in_subquery(
+                    left,
+                    outer_row,
+                    outer_schema,
+                    outer_table,
+                )),
+                right: Box::new(Self::bind_outer_refs_in_subquery(
+                    right,
+                    outer_row,
+                    outer_schema,
+                    outer_table,
+                )),
+                all: *all,
+            },
+            LogicalPlan::With { ctes, query, recursive } => LogicalPlan::With {
+                ctes: ctes
+                    .iter()
+                    .map(|(name, cte, cols)| {
+                        (
+                            name.clone(),
+                            Box::new(Self::bind_outer_refs_in_subquery(
+                                cte,
+                                outer_row,
+                                outer_schema,
+                                outer_table,
+                            )),
+                            cols.clone(),
+                        )
+                    })
+                    .collect(),
+                query: Box::new(Self::bind_outer_refs_in_subquery(
+                    query,
+                    outer_row,
+                    outer_schema,
+                    outer_table,
+                )),
+                recursive: *recursive,
             },
             other => other.clone(),
         }
@@ -44296,6 +44785,53 @@ impl EmbeddedDatabase {
                     .map(|e| Self::bind_outer_refs_in_expr(e, outer_row, outer_schema, outer_table))
                     .collect(),
                 distinct: *distinct,
+            },
+            LogicalExpr::WindowFunction {
+                fun,
+                args,
+                partition_by,
+                order_by,
+                frame,
+            } => LogicalExpr::WindowFunction {
+                fun: fun.clone(),
+                args: args
+                    .iter()
+                    .map(|e| Self::bind_outer_refs_in_expr(e, outer_row, outer_schema, outer_table))
+                    .collect(),
+                partition_by: partition_by
+                    .iter()
+                    .map(|e| Self::bind_outer_refs_in_expr(e, outer_row, outer_schema, outer_table))
+                    .collect(),
+                order_by: order_by
+                    .iter()
+                    .map(|(e, asc)| {
+                        (
+                            Self::bind_outer_refs_in_expr(e, outer_row, outer_schema, outer_table),
+                            *asc,
+                        )
+                    })
+                    .collect(),
+                frame: frame.clone(),
+            },
+            LogicalExpr::Tuple { items } => LogicalExpr::Tuple {
+                items: items
+                    .iter()
+                    .map(|e| Self::bind_outer_refs_in_expr(e, outer_row, outer_schema, outer_table))
+                    .collect(),
+            },
+            LogicalExpr::ArraySubscript { array, index } => LogicalExpr::ArraySubscript {
+                array: Box::new(Self::bind_outer_refs_in_expr(
+                    array,
+                    outer_row,
+                    outer_schema,
+                    outer_table,
+                )),
+                index: Box::new(Self::bind_outer_refs_in_expr(
+                    index,
+                    outer_row,
+                    outer_schema,
+                    outer_table,
+                )),
             },
             other => other.clone(),
         }

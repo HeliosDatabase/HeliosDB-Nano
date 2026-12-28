@@ -623,6 +623,8 @@ pub(super) fn try_form_index_for_scan(
     if !gates_pass(executor, storage, table_name)? {
         return Ok(None);
     }
+    let live_schema = storage.catalog().get_table_schema(table_name)?;
+    scan::refuse_plan_of_another_layout(storage, table_name, table_name, schema.as_ref(), &live_schema)?;
     let source_name = alias.as_ref().unwrap_or(table_name);
     let (materialized_predicate, actual_schema) =
         scan::materialize_scan_predicate(executor, predicate, schema.as_ref(), source_name, table_name)?;

@@ -104,6 +104,12 @@ impl EmbeddedDatabase {
         if self.storage.is_branch_active() {
             return Err(Error::query_execution("REINDEX must run on the main branch"));
         }
+        if crate::storage::ddl_journal::current_non_empty().is_some() {
+            return Err(Error::sql_state(
+                "25001",
+                "REINDEX cannot run inside a transaction that has uncommitted DDL",
+            ));
+        }
         let catalog = self.storage.catalog();
         let planner = sql::Planner::with_catalog(&catalog)
             .with_current_schema(self.current_schema())
@@ -170,6 +176,7 @@ impl EmbeddedDatabase {
     /// Rebuild `only`, or every tree index of `table`, from the table's rows (see
     /// the module docs). Returns the indexes rebuilt.
     fn reindex_table(&self, table: &str, only: Option<&str>) -> Result<u64> {
+        crate::storage::ddl_journal::refuse_rows_of_renamed(table)?;
         // Asked before the lock too: the lock would wait for the very transaction
         // that holds the rows (the caller's own, in a session), not answer.
         if self.storage.has_uncommitted_writes_for_table(table) {

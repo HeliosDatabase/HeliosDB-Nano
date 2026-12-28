@@ -344,6 +344,10 @@ pub const RESULT_TYPE_REFUSED_BEFORE_RUN_MARKER: &str = "the statement did not r
 /// ([`Error::ddl_over_staged_rows`]). SQLSTATE 0A000.
 pub const DDL_OVER_STAGED_ROWS_MARKER: &str = "after writing it in the same transaction is not supported";
 
+/// The marker of a statement on the rows of a table its own transaction renamed
+/// ([`Error::rows_of_renamed_table`]). SQLSTATE 0A000.
+pub const ROWS_OF_RENAMED_TABLE_MARKER: &str = "after renaming it in the same transaction is not supported";
+
 /// Spec R5.3 (review F17): the marker of a `CREATE` / `ALTER SEQUENCE` parameter out
 /// of range ([`Error::sequence_parameter_invalid`]). SQLSTATE 22023, PostgreSQL's
 /// `invalid_parameter_value`.
@@ -880,6 +884,15 @@ impl Error {
              transaction (the PostgreSQL wire, the embedded API), its writes are discarded, a COMMIT included: \
              commit the rows in a transaction of their own, then run the statement. A restore in one \
              transaction (psql -1) has to be split there"
+        ))
+    }
+
+    /// A statement that reads or writes rows of `table`, which its transaction renamed:
+    /// they take the new name with the commit. Nothing was read or written. SQLSTATE 0A000.
+    pub fn rows_of_renamed_table(table: &str) -> Self {
+        Error::QueryExecution(format!(
+            "reading or writing rows of table \"{table}\" {ROWS_OF_RENAMED_TABLE_MARKER}: commit the rename first, \
+             or run the statement before it"
         ))
     }
 

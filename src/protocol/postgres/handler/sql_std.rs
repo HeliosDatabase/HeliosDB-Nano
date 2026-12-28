@@ -115,7 +115,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
             self.send_command_complete(&outcome.tag).await?;
             return self.send_ready_for_query().await;
         }
-        let schema = super::run_guarded(|| db.merge_returning_schema(query))?;
+        let schema = super::run_guarded(|| db.merge_returning_schema_for_session(sid, query))?;
         let (affected, rows) = super::run_guarded(|| db.execute_returning_for_session(sid, query))?;
         if let Some(schema) = schema {
             let plan = crate::protocol::postgres::codec::wire_plan(&schema, &[]);
@@ -171,7 +171,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
             // open now; Execute checks it is still that cursor.
             super::run_guarded(|| db.describe_cursor_statement_for_session(sid, query))?.flatten()
         } else {
-            super::run_guarded(|| db.merge_returning_schema(query))?
+            super::run_guarded(|| db.merge_returning_schema_for_session(sid, query))?
         };
         Ok(Some(PreparedStatement {
             name: name.to_string(),

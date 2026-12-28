@@ -295,6 +295,44 @@ enum EscrowCommitTry {
 }
 
 #[derive(Debug)]
+enum PrevEscrowPromoteLock {
+    AlreadyExclusive,
+    WasNone,
+    WasShared(i32),
+    WasEscrow(Box<EscrowHoldState>, Option<CachedEscrowRow>),
+}
+
+pub(crate) struct EscrowPromoteLockGuard<'a> {
+    locks: &'a RowLocks,
+    owner: u64,
+    key: RowKey,
+    prev: Option<PrevEscrowPromoteLock>,
+}
+
+impl EscrowPromoteLockGuard<'_> {
+    #[inline]
+    pub(crate) fn needs_held_rows_entry(&self) -> bool {
+        matches!(
+            self.prev,
+            Some(PrevEscrowPromoteLock::WasNone | PrevEscrowPromoteLock::WasEscrow(_, _))
+        )
+    }
+
+    #[inline]
+    pub(crate) fn commit(mut self) {
+        self.prev = None;
+    }
+}
+
+impl Drop for EscrowPromoteLockGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(prev) = self.prev.take() {
+            self.locks.revert_escrow_promotion(self.owner, self.key, prev);
+        }
+    }
+}
+
+#[derive(Debug)]
 struct EscrowHoldState {
     col_idx: usize,
     is_int4: bool,
@@ -1107,6 +1145,124 @@ impl RowLocks {
         self.lock_contended_with_mode(owner, key, table, row_id, mode, bounds)
     }
 
+    pub(crate) fn lock_for_escrow_promotion(
+        &self,
+        owner: u64,
+        table: &str,
+        row_id: u64,
+        bounds: RowLockBounds,
+    ) -> Result<EscrowPromoteLockGuard<'_>> {
+        let key = RowKey::new(table, row_id);
+        let prev = {
+            let mut state = self.shard(key).state.lock();
+            Self::try_acquire_for_escrow_promote_in_shard(&mut state, owner, key)
+        };
+        let prev = match prev {
+            Some(prev) => prev,
+            None => self.lock_contended_with_try(owner, key, table, row_id, RowLockMode::Update, bounds, |state| {
+                Self::try_acquire_for_escrow_promote_in_shard(state, owner, key)
+            })?,
+        };
+        Ok(EscrowPromoteLockGuard {
+            locks: self,
+            owner,
+            key,
+            prev: Some(prev),
+        })
+    }
+
+    #[inline]
+    fn try_acquire_for_escrow_promote_in_shard(
+        state: &mut ShardState,
+        owner: u64,
+        key: RowKey,
+    ) -> Option<PrevEscrowPromoteLock> {
+        let pid = current_backend_pid();
+        match state.rows.get_mut(&key) {
+            None => {
+                state.rows.insert(key, LockHolders::Exclusive { owner, pid });
+                Some(PrevEscrowPromoteLock::WasNone)
+            }
+            Some(LockHolders::Exclusive { owner: holder, .. }) => {
+                if *holder == owner {
+                    Some(PrevEscrowPromoteLock::AlreadyExclusive)
+                } else {
+                    None
+                }
+            }
+            Some(holders @ LockHolders::Shared(_)) => {
+                let sole_owner_pid = match holders {
+                    LockHolders::Shared(list) => match list.as_slice() {
+                        [(h, old_pid)] if *h == owner => Some(*old_pid),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(old_pid) = sole_owner_pid {
+                    *holders = LockHolders::Exclusive { owner, pid };
+                    Some(PrevEscrowPromoteLock::WasShared(old_pid))
+                } else {
+                    None
+                }
+            }
+            Some(LockHolders::Escrow(_)) => {
+                let sole_owner = matches!(
+                    state.rows.get(&key),
+                    Some(LockHolders::Escrow(esc))
+                        if !esc.claims_iter().any(|(h, _)| h != owner)
+                            && esc.commit_holder.is_none_or(|(h, _)| h == owner)
+                );
+                if sole_owner {
+                    let prev_cached = state.escrow_cache.remove(&key);
+                    let Some(LockHolders::Escrow(prev_esc)) =
+                        state.rows.insert(key, LockHolders::Exclusive { owner, pid })
+                    else {
+                        unreachable!();
+                    };
+                    Some(PrevEscrowPromoteLock::WasEscrow(prev_esc, prev_cached))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn revert_escrow_promotion(&self, owner: u64, key: RowKey, prev: PrevEscrowPromoteLock) {
+        if matches!(prev, PrevEscrowPromoteLock::AlreadyExclusive) {
+            return;
+        }
+        let shard = self.shard(key);
+        let mut evicted_cache = None;
+        let mut state = shard.state.lock();
+        let still_mine = matches!(
+            state.rows.get(&key),
+            Some(LockHolders::Exclusive { owner: holder, .. }) if *holder == owner
+        );
+        if !still_mine {
+            return;
+        }
+        match prev {
+            PrevEscrowPromoteLock::AlreadyExclusive => return,
+            PrevEscrowPromoteLock::WasNone => {
+                state.rows.remove(&key);
+            }
+            PrevEscrowPromoteLock::WasShared(pid) => {
+                state.rows.insert(key, LockHolders::Shared(vec![(owner, pid)]));
+            }
+            PrevEscrowPromoteLock::WasEscrow(esc, cached_opt) => {
+                state.rows.insert(key, LockHolders::Escrow(esc));
+                if let Some(cached) = cached_opt {
+                    evicted_cache = Self::upsert_escrow_cache(&mut state, key, cached);
+                }
+            }
+        }
+        if state.waiting > 0 && state.waiters.iter().any(|w| w.key == key) {
+            shard.released.notify_all();
+        }
+        drop(state);
+        drop(evicted_cache);
+    }
+
     #[inline]
     fn try_acquire_in_shard(
         state: &mut ShardState,
@@ -1206,6 +1362,23 @@ impl RowLocks {
         mode: RowLockMode,
         bounds: RowLockBounds,
     ) -> Result<RowLockOutcome> {
+        self.lock_contended_with_try(owner, key, table, row_id, mode, bounds, |state| {
+            Self::try_acquire_in_shard(state, owner, key, mode)
+        })
+    }
+
+    #[cold]
+    #[allow(clippy::too_many_arguments)]
+    fn lock_contended_with_try<T: Send>(
+        &self,
+        owner: u64,
+        key: RowKey,
+        table: &str,
+        row_id: u64,
+        mode: RowLockMode,
+        bounds: RowLockBounds,
+        mut try_acquire: impl FnMut(&mut ShardState) -> Option<T> + Send,
+    ) -> Result<T> {
         self.contended.fetch_add(1, Ordering::Relaxed);
         let shard = self.shard(key);
         let started = Instant::now();
@@ -1227,7 +1400,7 @@ impl RowLocks {
             });
             let mut last_recorded_blocker: Option<u64> = None;
             let outcome = loop {
-                if let Some(acquired) = Self::try_acquire_in_shard(&mut state, owner, key, mode) {
+                if let Some(acquired) = try_acquire(&mut state) {
                     break Ok(acquired);
                 }
                 let blockers = Self::blockers_of(&state, key, owner);

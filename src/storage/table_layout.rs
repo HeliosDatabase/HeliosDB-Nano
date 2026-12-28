@@ -124,6 +124,17 @@ impl TableLayout {
         self.steps.push(LayoutStep::Cut { at, cause, through_row });
     }
 
+    /// Give the cuts recorded at one of the times `from` the time `to`.
+    pub(super) fn restamp_cuts(&mut self, from: &std::collections::HashSet<u64>, to: u64) {
+        for step in &mut self.steps {
+            if let LayoutStep::Cut { at, .. } = step {
+                if from.contains(at) {
+                    *at = to;
+                }
+            }
+        }
+    }
+
     /// The time of the newest change; 0 for none.
     pub fn newest(&self) -> u64 {
         self.steps.iter().map(LayoutStep::at).max().unwrap_or(0)
@@ -196,6 +207,17 @@ impl TableLayout {
     /// which it returns. The caller then shapes the row to today's width as ever
     /// (`storage::row_shape`).
     pub fn try_bring_forward(&self, written: u64, tuple: &mut Tuple) -> Option<HistoryCut> {
+        self.try_bring_forward_ignoring_cut(written, None, tuple)
+    }
+
+    /// Like [`Self::try_bring_forward`], but ignores a single expected [`HistoryCut::Renamed`]
+    /// cut at `expected_rename_cut_at` when following `meta:table_lineage:`.
+    pub fn try_bring_forward_ignoring_cut(
+        &self,
+        written: u64,
+        expected_rename_cut_at: Option<u64>,
+        tuple: &mut Tuple,
+    ) -> Option<HistoryCut> {
         for step in &self.steps {
             match step {
                 LayoutStep::DroppedColumn { at, width, position } if *at > written => {
@@ -208,6 +230,9 @@ impl TableLayout {
                     }
                 }
                 LayoutStep::Cut { at, cause, .. } if *at > written && *cause != HistoryCut::StorageMoved => {
+                    if *cause == HistoryCut::Renamed && expected_rename_cut_at == Some(*at) {
+                        continue;
+                    }
                     return Some(*cause);
                 }
                 _ => {}
@@ -219,6 +244,20 @@ impl TableLayout {
     /// [`Self::try_bring_forward`], a cut being `AS OF`'s refusal (0A000).
     pub fn bring_forward(&self, table: &str, written: u64, tuple: &mut Tuple) -> Result<()> {
         match self.try_bring_forward(written, tuple) {
+            Some(cause) => Err(Error::history_before_layout_change(table, &describe_cut(cause, table))),
+            None => Ok(()),
+        }
+    }
+
+    /// [`Self::try_bring_forward_ignoring_cut`], returning `0A000` on any blocking cut.
+    pub fn bring_forward_ignoring_cut(
+        &self,
+        table: &str,
+        written: u64,
+        expected_rename_cut_at: Option<u64>,
+        tuple: &mut Tuple,
+    ) -> Result<()> {
+        match self.try_bring_forward_ignoring_cut(written, expected_rename_cut_at, tuple) {
             Some(cause) => Err(Error::history_before_layout_change(table, &describe_cut(cause, table))),
             None => Ok(()),
         }

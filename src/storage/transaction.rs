@@ -397,6 +397,11 @@ pub struct Transaction {
     /// the whole point. Destroyed with the transaction, which is exactly
     /// PostgreSQL's "savepoints are destroyed at COMMIT and ROLLBACK".
     savepoints: RwLock<Vec<SavepointEntry>>,
+    /// Per-statement implicit savepoint (MySQL statement atomicity), kept
+    /// separate from `savepoints` so `has_savepoints()` stays unchanged while
+    /// escrow promotion, insert-log capture, and table-drop cleanup keep it in sync.
+    implicit_savepoint: parking_lot::Mutex<Option<TransactionSavepointSnapshot>>,
+    has_implicit_savepoint: AtomicBool,
     /// sprinter 6bc4a4040eb7 (phase B2): the branch rows this transaction has
     /// staged, indexed per (branch level, table) as the branch view stages
     /// them, so a constraint check reads them without rescanning the write
@@ -594,6 +599,7 @@ where
             None,
             self.engine_hint,
             true,
+            None,
             &mut |txn, outcome, succeeded| {
                 if let Some(settle) = settle.take() {
                     settle(txn, outcome, succeeded);
@@ -1869,6 +1875,7 @@ pub struct TransactionSavepointSnapshot {
     /// ([`Transaction::release_row_locks_after_savepoint`]).
     row_locks_len: usize,
     staged_deltas_len: usize,
+    non_escrow_tables: Vec<String>,
     noted_shard_writes: Option<crate::shard::guard::NotedShardWrites>,
 }
 
@@ -1977,6 +1984,8 @@ impl Transaction {
             table_locks: None,
             raw_table_locks: OnceLock::new(),
             savepoints: RwLock::new(Vec::new()),
+            implicit_savepoint: parking_lot::Mutex::new(None),
+            has_implicit_savepoint: AtomicBool::new(false),
             branch_staged: parking_lot::Mutex::new(super::BranchStagedWrites::default()),
             branch_staged_touched: AtomicBool::new(false),
             branch_claims: parking_lot::Mutex::new(Vec::new()),
@@ -2227,6 +2236,9 @@ impl Transaction {
     }
 
     fn ensure_staged_table_shared_on_level(&self, level: u64, table: &str) -> Result<()> {
+        if level == super::table_locks::MAIN_LEVEL {
+            self.refuse_rows_of_renamed(table)?;
+        }
         if let Some(locks) = self.table_locks.as_ref().or_else(|| self.raw_table_locks.get()) {
             return locks.ensure_raw_write_shared(level, table);
         }
@@ -2239,6 +2251,15 @@ impl Transaction {
         self.raw_table_locks
             .get_or_init(|| super::table_locks::TransactionLocks::new(Arc::clone(&set.table_locks)))
             .ensure_raw_write_shared(level, table)
+    }
+
+    /// See `DdlJournal::refuse_rows_of_renamed`.
+    #[inline]
+    fn refuse_rows_of_renamed(&self, table: &str) -> Result<()> {
+        match self.ddl_journal.get() {
+            Some(journal) => journal.refuse_rows_of_renamed(table),
+            None => Ok(()),
+        }
     }
 
     /// Every nonempty table/column split is a possible owner, including a
@@ -3034,6 +3055,8 @@ impl Transaction {
             table_locks: None,
             raw_table_locks: OnceLock::new(),
             savepoints: RwLock::new(Vec::new()),
+            implicit_savepoint: parking_lot::Mutex::new(None),
+            has_implicit_savepoint: AtomicBool::new(false),
             branch_staged: parking_lot::Mutex::new(super::BranchStagedWrites::default()),
             branch_staged_touched: AtomicBool::new(false),
             branch_claims: parking_lot::Mutex::new(Vec::new()),
@@ -3097,6 +3120,11 @@ impl Transaction {
             StagedValue::Put(value) => Ok(Some(value)),
             StagedValue::Deleted => Ok(None),
             StagedValue::Nothing => {
+                if self.ddl_journal.get().is_some() {
+                    if let Some((super::table_locks::MAIN_LEVEL, table, _)) = parse_txn_row_key(key) {
+                        self.refuse_rows_of_renamed(table)?;
+                    }
+                }
                 if self.is_key_masked_by_ddl(key) {
                     return Ok(None);
                 }
@@ -3105,11 +3133,25 @@ impl Transaction {
         }
     }
 
+    /// Read only what this transaction itself staged under `key`, without
+    /// falling back to committed storage or version history.
+    pub(crate) fn get_staged_only(&self, key: &Key) -> Result<Option<Vec<u8>>> {
+        match self.read_staged(key)? {
+            StagedValue::Put(value) => Ok(Some(value)),
+            StagedValue::Deleted | StagedValue::Nothing => Ok(None),
+        }
+    }
+
     pub(crate) fn get_latest(&self, key: &Key) -> Result<Option<Vec<u8>>> {
         match self.read_staged(key)? {
             StagedValue::Put(value) => Ok(Some(value)),
             StagedValue::Deleted => Ok(None),
             StagedValue::Nothing => {
+                if self.ddl_journal.get().is_some() {
+                    if let Some((super::table_locks::MAIN_LEVEL, table, _)) = parse_txn_row_key(key) {
+                        self.refuse_rows_of_renamed(table)?;
+                    }
+                }
                 if self.is_key_masked_by_ddl(key) {
                     return Ok(None);
                 }
@@ -3153,7 +3195,7 @@ impl Transaction {
         if self.has_pending_sst.load(Ordering::Acquire) {
             self.materialize_all_pending_sst();
         }
-        if self.stmt_view_active.load(Ordering::Acquire) && is_statement_query_read() {
+        if self.is_statement_view_query_read() {
             if let Some(prior) = self.stmt_shadow.lock().get(key).cloned() {
                 return Ok(match prior {
                     Some(Some(value)) => StagedValue::Put(value),
@@ -3358,7 +3400,7 @@ impl Transaction {
         }
         self.enroll_staged_key(&key)?;
         let key_copy = key.clone();
-        self.record_stmt_shadow(&key);
+        self.record_stmt_shadow(&key)?;
         if self.has_staged_deltas.load(Ordering::Acquire) {
             if let Some((_, table, row_id)) =
                 parse_txn_row_key(&key).filter(|(lvl, _, _)| *lvl == super::table_locks::MAIN_LEVEL)
@@ -3412,7 +3454,7 @@ impl Transaction {
         }
         self.enroll_staged_key(&key)?;
         self.invalidate_last_staged_tuple(&key);
-        self.record_stmt_shadow(&key);
+        self.record_stmt_shadow(&key)?;
         if self.has_staged_deltas.load(Ordering::Acquire) {
             if let Some((_, table, row_id)) =
                 parse_txn_row_key(&key).filter(|(lvl, _, _)| *lvl == super::table_locks::MAIN_LEVEL)
@@ -3670,7 +3712,7 @@ impl Transaction {
         }
         self.enroll_staged_key(&key)?;
         self.invalidate_last_staged_tuple(&key);
-        self.record_stmt_shadow(&key);
+        self.record_stmt_shadow(&key)?;
         if self.has_staged_deltas.load(Ordering::Acquire) {
             if let Some((_, table, row_id)) =
                 parse_txn_row_key(&key).filter(|(lvl, _, _)| *lvl == super::table_locks::MAIN_LEVEL)
@@ -3973,6 +4015,7 @@ impl Transaction {
                     None,
                     engine_hint,
                     true,
+                    None,
                     &mut |txn, outcome, succeeded| {
                         if let Some(settle) = settle.take() {
                             settle(txn, outcome, succeeded);
@@ -4041,9 +4084,14 @@ impl Transaction {
             .as_ref()
             .map(|_| super::write_outcome::WriteAttempt::default());
         let attempt = attempt.or(vector_attempt.as_ref());
+        // Spec R5.6: as in a schema statement of its own, the layout changes the write makes
+        // end after their publication (`DdlJournal::settle_commit`), so no reader takes the
+        // new catalog together with what the engine still keeps of the old one.
+        let journal = self.ddl_journal.get().filter(|journal| !journal.is_empty());
+        let publication = journal.map(|_| super::layout_epochs::PublicationScope::enter());
         match self.prepare_commit_and_write(commit_ts, attempt, false, engine_hint, &mut vector_plan)? {
-            CommitPrepareOutcome::Ready { result, ctx } => self
-                .finish_commit_after_gate(
+            CommitPrepareOutcome::Ready { result, ctx } => {
+                self.finish_commit_after_gate(
                     commit_ts,
                     attempt,
                     result,
@@ -4051,9 +4099,19 @@ impl Transaction {
                     vector_plan.as_mut(),
                     engine_hint,
                     false,
+                    publication,
                     settle,
-                )
-                .map(|_| ()),
+                )?;
+                if let Some(journal) = journal {
+                    if let Some(engine) = engine_hint
+                        .cloned()
+                        .or_else(|| self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade))
+                    {
+                        journal.purge_vacated_names(&engine);
+                    }
+                }
+                Ok(())
+            }
             CommitPrepareOutcome::PendingAsync { .. } => {
                 Err(Error::internal("unexpected pending async follower in sync commit"))
             }
@@ -4324,11 +4382,15 @@ impl Transaction {
         // Apply write set atomically using RocksDB batch (materialized lazily when eager keys are written)
         let mut batch_opt: Option<rocksdb::WriteBatch> = None;
         let mut ddl_wal_ops = Vec::new();
+        let mut renamed_side_data = super::table_moves::SideDataGuards::default();
         if let Some(journal) = self.ddl_journal.get().filter(|j| !j.is_empty()) {
-            if let Some(engine) = self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade) {
+            if let Some(engine) = engine_ref {
                 let batch = batch_opt.get_or_insert_with(rocksdb::WriteBatch::default);
-                match journal.prepare_commit(&engine, commit_ts, batch) {
-                    Ok(ops) => ddl_wal_ops = ops,
+                match journal.prepare_commit(engine, commit_ts, batch) {
+                    Ok((ops, guards)) => {
+                        ddl_wal_ops = ops;
+                        renamed_side_data = guards;
+                    }
                     Err(error) => return Err(self.abort_partial_commit(commit_ts, error)),
                 }
             }
@@ -4353,6 +4415,24 @@ impl Transaction {
             if self.write_set_nonempty.load(Ordering::Acquire) {
                 for entry in self.write_set.iter().filter(|entry| is_sidecar(entry.key())) {
                     history_sidecars.insert(entry.key().clone(), entry.value().clone());
+                }
+            }
+            if self.versioning_enabled || self.vector_rows.get().is_some() {
+                if let Some(journal) = self.ddl_journal.get().filter(|j| !j.is_empty()) {
+                    for prefix in [b"meta:table:".as_slice(), b"meta:attmissing:".as_slice()] {
+                        for (key, op) in journal.scan_overlay_prefix(prefix) {
+                            let value = match op {
+                                super::ddl_journal::StagedCatalogOp::Put(plain) => {
+                                    match super::tde::seal(self.key_manager.as_deref(), &plain) {
+                                        Ok(sealed) => Some(sealed.into_owned()),
+                                        Err(error) => return Err(self.abort_partial_commit(commit_ts, error)),
+                                    }
+                                }
+                                super::ddl_journal::StagedCatalogOp::Deleted => None,
+                            };
+                            history_sidecars.insert(key, value);
+                        }
+                    }
                 }
             }
         }
@@ -4556,6 +4636,7 @@ impl Transaction {
             }
         }
 
+        let active_journal = self.ddl_journal.get().filter(|j| !j.is_empty()).map(Arc::as_ref);
         if !can_defer_batch_to_combiner && insert_count > 0 {
             let batch = batch_opt.get_or_insert_with(rocksdb::WriteBatch::default);
             let insert_log = self.insert_log.read();
@@ -4567,7 +4648,7 @@ impl Transaction {
                     all_staged_keys_are_data = false;
                 }
                 if let Some(plan) = vector_plan.as_mut() {
-                    if let Err(error) = plan.stage(key, Some(val.as_slice()), pending_history, batch) {
+                    if let Err(error) = plan.stage(key, Some(val.as_slice()), pending_history, active_journal, batch) {
                         return Err(self.abort_partial_commit(commit_ts, error));
                     }
                 }
@@ -4652,7 +4733,7 @@ impl Transaction {
                     }
                 }
                 if let Some(plan) = vector_plan.as_mut() {
-                    if let Err(error) = plan.stage(key, value.as_deref(), pending_history, batch) {
+                    if let Err(error) = plan.stage(key, value.as_deref(), pending_history, active_journal, batch) {
                         return Err(self.abort_partial_commit(commit_ts, error));
                     }
                 }
@@ -4803,7 +4884,10 @@ impl Transaction {
                 }
             }
         }
-        let _columnar_stats_guard = touches_columnar.then(super::columnar::stats_write_lock);
+        let _columnar_stats_guard = renamed_side_data
+            .columnar
+            .take()
+            .or_else(|| touches_columnar.then(super::columnar::stats_write_lock));
         // A staged complete marker requests a cold manifest rebuild in THIS
         // group. Use current rows under the stats lock, plus final transaction
         // changes, so an intervening committed insert cannot be lost.
@@ -4848,6 +4932,11 @@ impl Transaction {
                         pending_presence_keys.push(entry.key().clone());
                     }
                 }
+                let skip_committed_rows = self
+                    .ddl_journal
+                    .get()
+                    .is_some_and(|j| j.is_created_in_journal(&table) || j.hidden_row_ceiling(&table).is_some())
+                    || self.ddl_row_masks.lock().contains_key(&table);
                 let batch = batch_opt.get_or_insert_with(rocksdb::WriteBatch::default);
                 if let Err(error) = super::columnar::ColumnarStore::stage_complete_presence_for_transaction(
                     &self.db,
@@ -4855,6 +4944,7 @@ impl Transaction {
                     &table,
                     &changes,
                     &pending_presence_keys,
+                    skip_committed_rows,
                 ) {
                     return Err(self.abort_partial_commit(commit_ts, error));
                 }
@@ -5552,6 +5642,7 @@ impl Transaction {
         mut vector_plan: Option<&mut super::vector_row::VectorRowPlan>,
         engine_hint: Option<&Arc<super::engine::StorageEngine>>,
         defer_group_fsync: bool,
+        publication: Option<super::layout_epochs::PublicationScope>,
         settle: &mut dyn FnMut(&Transaction, super::write_outcome::WriteOutcome, bool),
     ) -> Result<Option<DeferredCommitWaits>> {
         let upgraded_engine;
@@ -5698,13 +5789,15 @@ impl Transaction {
         // Success publication and attempted-write cache fences share one queue.
         // A failed write may have applied; its fences still precede end_commit.
         // Native success remains the truth for every ownership callback, even
-        // if a graph publisher fails. Collect that error, complete the native-OK
-        // queue, then settle/fence before releasing the snapshot barrier.
-        let mut publication_error = if result.is_ok() {
-            vector_plan.as_deref().and_then(|plan| plan.publish().err())
-        } else {
-            None
-        };
+        // if a graph publisher fails. Settle the DDL journal first so vector
+        // index metadata and table ownership reflect committed DDL before
+        // `vector_plan.publish()` or `after_commit` hooks inspect them. Both
+        // run under `publication` (dropped below).
+        if let Some(journal) = self.ddl_journal.get() {
+            if let Some(engine) = engine_ref {
+                journal.settle_commit(engine, result.is_ok());
+            }
+        }
         let after_commit = std::mem::take(&mut *self.after_commit.lock());
         for hook in after_commit {
             match hook {
@@ -5713,11 +5806,18 @@ impl Transaction {
                 AfterWriteHook::Committed(_) => {}
             }
         }
-        if let Some(journal) = self.ddl_journal.get() {
-            if let Some(engine) = engine_ref {
-                journal.settle_commit(engine, result.is_ok());
+        let mut publication_error = if result.is_ok() {
+            if let Some(plan) = vector_plan.as_deref_mut() {
+                plan.refresh_fault_baseline();
+                plan.publish().err()
+            } else {
+                None
             }
-        }
+        } else {
+            None
+        };
+        // Before the waits below (a group fsync, a standby): no reader waits for them.
+        drop(publication);
         if result.is_ok() && !pending_commit_events.is_empty() {
             if let Some(engine) = engine_ref {
                 engine.commit_bus().publish(&pending_commit_events);
@@ -6105,6 +6205,8 @@ impl Transaction {
         self.named_fk_check_timing.get_mut().clear();
         self.own_history_cuts.get_mut().clear();
         self.savepoints.get_mut().clear();
+        *self.implicit_savepoint.get_mut() = None;
+        self.has_implicit_savepoint.store(false, Ordering::Relaxed);
         if *self.branch_staged_touched.get_mut() {
             *self.branch_staged.get_mut() = super::BranchStagedWrites::default();
             *self.branch_staged_touched.get_mut() = false;
@@ -7118,6 +7220,7 @@ impl Transaction {
             named_fk_check_timing: self.named_fk_check_timing.lock().clone(),
             row_locks_len: self.held_rows.lock().len(),
             staged_deltas_len: self.staged_deltas.lock().len(),
+            non_escrow_tables: self.non_escrow_tables.lock().clone(),
             noted_shard_writes: self.noted_shard_writes.lock().clone(),
         }
     }
@@ -7125,12 +7228,15 @@ impl Transaction {
     /// Copy `insert_log` into any live savepoints that have no copy yet before a schema
     /// statement rewrites, re-keys, or discards staged rows (`designs/ddl-txn.md` §4.4).
     pub fn copy_insert_log_for_savepoints(&self) {
+        let has_implicit = self.has_implicit_savepoint();
         let mut stack = self.savepoints.write();
-        if stack.is_empty() {
-            return;
-        }
-        let need_copy = stack.iter().any(|sp| sp.snapshot.insert_log_copy.is_none());
-        if !need_copy {
+        let mut implicit_guard = has_implicit.then(|| self.implicit_savepoint.lock());
+        let need_stack = stack.iter().any(|sp| sp.snapshot.insert_log_copy.is_none());
+        let need_implicit = implicit_guard
+            .as_ref()
+            .and_then(|g| g.as_ref())
+            .is_some_and(|snap| snap.insert_log_copy.is_none());
+        if !need_stack && !need_implicit {
             return;
         }
         let log_snapshot = self.insert_log.read().clone();
@@ -7138,6 +7244,14 @@ impl Transaction {
             if sp.snapshot.insert_log_copy.is_none() {
                 let len = sp.snapshot.insert_log_len.min(log_snapshot.len());
                 sp.snapshot.insert_log_copy = log_snapshot.get(..len).map(<[(Key, Vec<u8>)]>::to_vec);
+            }
+        }
+        if let Some(ref mut guard) = implicit_guard {
+            if let Some(ref mut snap) = **guard {
+                if snap.insert_log_copy.is_none() {
+                    let len = snap.insert_log_len.min(log_snapshot.len());
+                    snap.insert_log_copy = log_snapshot.get(..len).map(<[(Key, Vec<u8>)]>::to_vec);
+                }
             }
         }
     }
@@ -7216,12 +7330,6 @@ impl Transaction {
         } else {
             self.insert_log.write().truncate(snapshot.insert_log_len);
         }
-        if let Some(journal) = self.ddl_journal.get() {
-            if let Some(engine) = self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade) {
-                journal.rollback_to_savepoint(&engine, snapshot.ddl_journal_len);
-            }
-            *self.ddl_row_masks.lock() = journal.row_masks_snapshot();
-        }
         *self.noted_shard_writes.lock() = snapshot.noted_shard_writes.clone();
 
         // sprinter 6bc4a4040eb7 (B2): the branch rows staged after the
@@ -7230,13 +7338,23 @@ impl Transaction {
         // released — another writer may take those keys now, as on main.
         *self.last_staged_tuple.lock() = None;
         self.restore_staged_deltas_to(snapshot.staged_deltas_len);
+        *self.non_escrow_tables.lock() = snapshot.non_escrow_tables.clone();
         self.branch_staged.lock().rewound();
         self.branch_claims.lock().truncate(snapshot.branch_claims_len);
         self.commit_wal_ops.write().truncate(snapshot.commit_wal_ops_len);
         self.after_commit.lock().truncate(snapshot.after_commit_len);
         self.holds_index_keys
             .store(snapshot.holds_index_keys, Ordering::Release);
+        // Run index undo BEFORE rewinding `ddl_journal` so private ART
+        // namespaces, vector index metadata/handles, and pre-savepoint ART
+        // column names are still active; `reconcile_rollback_actions_from`
+        // still runs last.
         undo_indexes();
+        if let Some(journal) = self.ddl_journal.get() {
+            if let Some(engine) = self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade) {
+                journal.rollback_to_savepoint(&engine, snapshot.ddl_journal_len);
+            }
+        }
         self.reconcile_rollback_actions_from(snapshot.rollback_actions_len);
         self.deferred_parent_fk_checks
             .lock()
@@ -7254,6 +7372,28 @@ impl Transaction {
     #[inline]
     pub fn has_savepoints(&self) -> bool {
         !self.savepoints.read().is_empty()
+    }
+
+    #[inline]
+    pub(crate) fn has_implicit_savepoint(&self) -> bool {
+        self.has_implicit_savepoint.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn begin_implicit_savepoint(&self) {
+        let snap = self.savepoint_snapshot();
+        *self.implicit_savepoint.lock() = Some(snap);
+        self.has_implicit_savepoint.store(true, Ordering::Release);
+    }
+
+    pub(crate) fn take_implicit_savepoint(&self) -> Option<TransactionSavepointSnapshot> {
+        self.has_implicit_savepoint.store(false, Ordering::Release);
+        self.implicit_savepoint.lock().take()
+    }
+
+    pub(crate) fn end_implicit_savepoint(&self) {
+        if self.has_implicit_savepoint.swap(false, Ordering::AcqRel) {
+            *self.implicit_savepoint.lock() = None;
+        }
     }
 
     /// `SAVEPOINT name` — establish a savepoint in this transaction.
@@ -7331,19 +7471,106 @@ impl Transaction {
     /// `INSERT; DROP TABLE; COMMIT; CREATE TABLE same_name` resurrected the
     /// dropped table's rows in the new one. Called by the DROP funnel with the
     /// dropped name; also clears the table's staged row counter.
-    pub fn discard_staged_for_table(&self, table_name: &str) {
+    pub fn discard_staged_for_table(&self, table_name: &str) -> Result<()> {
         self.copy_insert_log_for_savepoints();
+        if self.has_staged_deltas.load(Ordering::Acquire) {
+            if self.has_savepoints() || self.has_implicit_savepoint() {
+                self.promote_escrow_for_table(table_name)?;
+            }
+            let mut deltas = self.staged_deltas.lock();
+            let has_matching = deltas.iter().any(|d| d.table_name == table_name);
+            if has_matching {
+                if self.has_savepoints() || self.has_implicit_savepoint() {
+                    let has_implicit = self.has_implicit_savepoint();
+                    let mut sp_stack = self.savepoints.write();
+                    let mut implicit_guard = has_implicit.then(|| self.implicit_savepoint.lock());
+                    for sp in sp_stack.iter_mut() {
+                        let cap = sp.snapshot.staged_deltas_len.min(deltas.len());
+                        let removed_before = deltas
+                            .get(..cap)
+                            .unwrap_or_default()
+                            .iter()
+                            .filter(|d| d.table_name == table_name)
+                            .count();
+                        sp.snapshot.staged_deltas_len = cap.saturating_sub(removed_before);
+                    }
+                    if let Some(ref mut guard) = implicit_guard {
+                        if let Some(ref mut snap) = **guard {
+                            let cap = snap.staged_deltas_len.min(deltas.len());
+                            let removed_before = deltas
+                                .get(..cap)
+                                .unwrap_or_default()
+                                .iter()
+                                .filter(|d| d.table_name == table_name)
+                                .count();
+                            snap.staged_deltas_len = cap.saturating_sub(removed_before);
+                        }
+                    }
+                }
+                if self.stmt_view_active.load(Ordering::Acquire) {
+                    let stmt_cap = self.stmt_deltas_mark.load(Ordering::Acquire).min(deltas.len());
+                    let stmt_removed = deltas
+                        .get(..stmt_cap)
+                        .unwrap_or_default()
+                        .iter()
+                        .filter(|d| d.table_name == table_name)
+                        .count();
+                    self.stmt_deltas_mark
+                        .store(stmt_cap.saturating_sub(stmt_removed), Ordering::Release);
+                }
+                let mut kept = Vec::with_capacity(deltas.len());
+                let mut removed = Vec::new();
+                for d in deltas.drain(..) {
+                    if d.table_name == table_name {
+                        removed.push(d);
+                    } else {
+                        kept.push(d);
+                    }
+                }
+                *deltas = kept;
+                self.has_staged_deltas.store(!deltas.is_empty(), Ordering::Release);
+                if let Some(set) = &self.row_locks {
+                    for d in removed {
+                        let remove_owner = !deltas
+                            .iter()
+                            .any(|kept_d| kept_d.row_id == d.row_id && kept_d.table_name == d.table_name);
+                        set.locks.release_escrow_claim(
+                            self.transaction_id,
+                            super::row_locks::RowKey::new(&d.table_name, d.row_id),
+                            d.pos_added,
+                            d.neg_added,
+                            remove_owner,
+                        );
+                    }
+                }
+            }
+        }
+        self.non_escrow_tables.lock().retain(|t| t != table_name);
         if self.has_pending_sst.load(Ordering::Acquire) {
             let mut pending = self.pending_sst_copies.write();
             pending.retain(|sc| sc.table_name != table_name);
             self.has_pending_sst.store(!pending.is_empty(), Ordering::Release);
         }
         let prefix = format!("data:{}:", table_name).into_bytes();
-        self.write_set.retain(|key, _| !key.starts_with(&prefix));
+        let col_prefix = format!("col:{}:", table_name).into_bytes();
+        let colz_prefix = format!("colz:{}:", table_name).into_bytes();
+        let colp_prefix = format!("colp:{}:", table_name).into_bytes();
+        let colpm_key = format!("colpm:{}", table_name).into_bytes();
+        let dict_prefix = format!("dict:{}:", table_name).into_bytes();
+        let belongs_to_table = |key: &Vec<u8>| {
+            key.starts_with(&prefix)
+                || key.starts_with(&col_prefix)
+                || key.starts_with(&colz_prefix)
+                || key.starts_with(&colp_prefix)
+                || key.as_slice() == colpm_key.as_slice()
+                || key.starts_with(&dict_prefix)
+        };
+        self.write_set.retain(|key, _| !belongs_to_table(key));
         self.write_set_nonempty
             .store(!self.write_set.is_empty(), Ordering::Release);
-        self.insert_log.write().retain(|(key, _)| !key.starts_with(&prefix));
+        self.insert_log.write().retain(|(key, _)| !belongs_to_table(key));
         self.row_counter_stages.write().remove(table_name);
+        Ok(())
     }
 
     /// `merge_with_write_set`, with every STAGED row through the row-shape
@@ -7384,6 +7611,7 @@ impl Transaction {
             .iter()
             .any(|entry| entry.key().starts_with(&prefix) && entry.value().is_some())
             || self.insert_log.read().iter().any(|(key, _)| key.starts_with(&prefix))
+            || self.has_staged_delta_for_table(table_name)
     }
 
     /// Does this transaction hold any staged change of a row of `table_name`: an
@@ -7398,6 +7626,7 @@ impl Transaction {
         let prefix = format!("data:{}:", table_name).into_bytes();
         self.write_set.iter().any(|entry| entry.key().starts_with(&prefix))
             || self.insert_log.read().iter().any(|(key, _)| key.starts_with(&prefix))
+            || self.has_staged_delta_for_table(table_name)
     }
 
     /// Spec R5.2: apply `each` to every staged image of a row of `table_name`, in
@@ -7556,6 +7785,106 @@ impl Transaction {
         key.push(b':');
         let mut itoa_buf = itoa::Buffer::new();
         key.extend_from_slice(itoa_buf.format(row_id).as_bytes());
+        if self.is_statement_view_query_read() {
+            if let Some(prior) = self.stmt_shadow.lock().get(&key).cloned() {
+                return match prior {
+                    Some(Some(bytes)) => {
+                        let mut tuple: crate::Tuple = bincode::deserialize(&bytes)
+                            .map_err(|e| Error::storage(format!("Failed to deserialize staged tuple: {e}")))?;
+                        tuple.row_id = Some(row_id);
+                        Ok(Some(Some(tuple)))
+                    }
+                    Some(None) => Ok(Some(None)),
+                    None => {
+                        let mark = self.stmt_insert_log_mark.load(Ordering::Acquire);
+                        let log = self.insert_log.read();
+                        let capped = mark.min(log.len());
+                        if let Some((_, bytes)) = log
+                            .get(..capped)
+                            .unwrap_or_default()
+                            .iter()
+                            .rev()
+                            .find(|(k, _)| k == &key)
+                        {
+                            let mut tuple: crate::Tuple = bincode::deserialize(bytes).map_err(|e| {
+                                Error::storage(format!("Failed to deserialize staged insert tuple: {e}"))
+                            })?;
+                            tuple.row_id = Some(row_id);
+                            return Ok(Some(Some(tuple)));
+                        }
+                        Ok(None)
+                    }
+                };
+            }
+            if self.write_set_nonempty.load(Ordering::Acquire) {
+                if let Some(entry) = self.write_set.get(&key) {
+                    return match entry.value() {
+                        Some(bytes) => {
+                            let mut tuple: crate::Tuple = bincode::deserialize(bytes)
+                                .map_err(|e| Error::storage(format!("Failed to deserialize staged tuple: {e}")))?;
+                            tuple.row_id = Some(row_id);
+                            Ok(Some(Some(tuple)))
+                        }
+                        None => Ok(Some(None)),
+                    };
+                }
+            }
+            let mark = self.stmt_insert_log_mark.load(Ordering::Acquire);
+            let log = self.insert_log.read();
+            let capped = mark.min(log.len());
+            if let Some((_, bytes)) = log
+                .get(..capped)
+                .unwrap_or_default()
+                .iter()
+                .rev()
+                .find(|(k, _)| k == &key)
+            {
+                let mut tuple: crate::Tuple = bincode::deserialize(bytes)
+                    .map_err(|e| Error::storage(format!("Failed to deserialize staged insert tuple: {e}")))?;
+                tuple.row_id = Some(row_id);
+                return Ok(Some(Some(tuple)));
+            }
+            drop(log);
+            if self.has_staged_deltas.load(Ordering::Acquire) {
+                let deltas_cap = self.stmt_deltas_mark.load(Ordering::Acquire);
+                if deltas_cap > 0 {
+                    if let Some((col_idx, is_int4, net_delta, schema)) =
+                        self.net_staged_delta_for_row_up_to(table_name, row_id, Some(deltas_cap))
+                    {
+                        if let Some(set) = &self.row_locks {
+                            set.locks.mark_read_after_write_table(table_name);
+                        }
+                        let schema_gen = self.snapshot_generation();
+                        if let Some(mut tuple) = self
+                            .row_locks
+                            .as_ref()
+                            .and_then(|set| set.locks.peek_escrow_cached_tuple(table_name, row_id, schema_gen))
+                        {
+                            let _ = Self::apply_delta_to_tuple(&mut tuple, col_idx, is_int4, net_delta)?;
+                            tuple.row_id = Some(row_id);
+                            return Ok(Some(Some(tuple)));
+                        }
+                        if let Some(engine) = self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade) {
+                            if let Some((mut tuple, _)) =
+                                engine.get_row_by_id_for_write_with_raw(table_name, row_id, &schema)?
+                            {
+                                let _ = Self::apply_delta_to_tuple(&mut tuple, col_idx, is_int4, net_delta)?;
+                                tuple.row_id = Some(row_id);
+                                return Ok(Some(Some(tuple)));
+                            }
+                        } else if let Some(raw) = self.read_raw_decoded(&key)? {
+                            let mut tuple: crate::Tuple = bincode::deserialize(&raw)
+                                .map_err(|e| Error::storage(format!("Failed to deserialize committed tuple: {e}")))?;
+                            self.shape_escrow_tuple_if_possible(table_name, &schema, &mut tuple)?;
+                            let _ = Self::apply_delta_to_tuple(&mut tuple, col_idx, is_int4, net_delta)?;
+                            tuple.row_id = Some(row_id);
+                            return Ok(Some(Some(tuple)));
+                        }
+                    }
+                }
+            }
+            return Ok(None);
+        }
         {
             let cached = self.last_staged_tuple.lock();
             if let Some((cached_key, cached_tuple)) = cached.as_ref() {
@@ -7663,6 +7992,34 @@ impl Transaction {
                 .lock()
                 .iter()
                 .any(|d| d.row_id == row_id && d.table_name == table_name)
+    }
+
+    /// True if this transaction currently holds any uncommitted escrow delta for `table_name`.
+    #[inline]
+    pub(crate) fn has_staged_delta_for_table(&self, table_name: &str) -> bool {
+        self.has_staged_deltas.load(Ordering::Acquire)
+            && self.staged_deltas.lock().iter().any(|d| d.table_name == table_name)
+    }
+
+    /// Upgrade all escrow claims on `table_name` into regular exclusive `RowLock` + `write_set` entries.
+    pub(crate) fn promote_escrow_for_table(&self, table_name: &str) -> Result<()> {
+        if !self.has_staged_deltas.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let mut row_ids: Vec<u64> = {
+            let deltas = self.staged_deltas.lock();
+            deltas
+                .iter()
+                .filter(|d| d.table_name == table_name)
+                .map(|d| d.row_id)
+                .collect()
+        };
+        row_ids.sort_unstable();
+        row_ids.dedup();
+        for row_id in row_ids {
+            self.promote_escrow_for_row(table_name, row_id)?;
+        }
+        Ok(())
     }
 
     /// Append a commutative arithmetic claim under O'Neil's Escrow protocol.
@@ -7821,12 +8178,22 @@ impl Transaction {
         if let Some(set) = &self.row_locks {
             set.locks.mark_read_after_write_table(table);
         }
-        let Some(raw) = self.read_raw_decoded(key)? else {
-            return Ok(StagedValue::Nothing);
+        let mut tuple = if let Some(engine) = self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade) {
+            let Some((t, _raw)) = engine.get_row_by_id_for_write_with_raw(table, row_id, &schema)? else {
+                return Ok(StagedValue::Nothing);
+            };
+            t
+        } else {
+            let Some(raw) = self.read_raw_decoded(key)? else {
+                return Ok(StagedValue::Nothing);
+            };
+            let mut t: crate::Tuple = bincode::deserialize(&raw)
+                .map_err(|e| Error::storage(format!("Failed to deserialize committed tuple: {e}")))?;
+            self.shape_escrow_tuple_if_possible(table, &schema, &mut t)?;
+            t
         };
-        let mut tuple: crate::Tuple = bincode::deserialize(&raw)
-            .map_err(|e| Error::storage(format!("Failed to deserialize committed tuple: {e}")))?;
-        self.shape_escrow_tuple_if_possible(table, &schema, &mut tuple)?;
+        tuple.row_id = None;
+        tuple.branch_id = None;
         let _ = Self::apply_delta_to_tuple(&mut tuple, col_idx, is_int4, net_delta)?;
         let encoded = bincode::serialize(&tuple)
             .map_err(|e| Error::storage(format!("Failed to serialize escrow overlay tuple: {e}")))?;
@@ -7851,14 +8218,26 @@ impl Transaction {
         let Some(set) = &self.row_locks else {
             return Ok(());
         };
-        let _ = set.locks.lock(
+        let state = TransactionState::from_u8(self.state.load(Ordering::Acquire));
+        if state != TransactionState::Active {
+            return Err(Error::transaction("Transaction is not active"));
+        }
+        if self.read_only_mode.load(Ordering::Relaxed) {
+            return Err(Error::read_only_sql_transaction("write"));
+        }
+        if self.has_pending_sst.load(Ordering::Acquire) {
+            self.materialize_all_pending_sst();
+        }
+        let key = escrow_data_key(table_name, row_id);
+        self.enroll_staged_key(&key)?;
+
+        let lock_guard = set.locks.lock_for_escrow_promotion(
             self.transaction_id,
             table_name,
             row_id,
             set.table_locks.row_lock_bounds(),
         )?;
 
-        let key = escrow_data_key(table_name, row_id);
         let loaded = if let Some(engine) = self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade) {
             engine.get_row_by_id_for_write_with_raw(table_name, row_id, &schema)?
         } else {
@@ -7887,8 +8266,10 @@ impl Transaction {
 
         let row_key = super::row_locks::RowKey::new(table_name, row_id);
         let Some((base_tuple, raw_pre)) = loaded else {
+            let has_implicit = self.has_implicit_savepoint();
             let mut sp_stack = self.savepoints.write();
-            let first_pre_sp = sp_stack
+            let mut implicit_guard = has_implicit.then(|| self.implicit_savepoint.lock());
+            let mut first_pre_sp = sp_stack
                 .iter()
                 .filter(|sp| {
                     let cap = sp.snapshot.staged_deltas_len.min(deltas.len());
@@ -7900,15 +8281,31 @@ impl Transaction {
                 })
                 .map(|sp| sp.snapshot.row_locks_len)
                 .min();
-            {
-                let mut held = self.held_rows.lock();
-                if let Some(pos) = first_pre_sp {
-                    let insert_idx = pos.min(held.len());
-                    held.insert(insert_idx, row_key);
-                } else {
-                    held.push(row_key);
+            if let Some(Some(snap)) = implicit_guard.as_ref().map(|g| g.as_ref()) {
+                let cap = snap.staged_deltas_len.min(deltas.len());
+                if deltas
+                    .get(..cap)
+                    .unwrap_or_default()
+                    .iter()
+                    .any(|d| d.row_id == row_id && d.table_name == table_name)
+                {
+                    first_pre_sp = Some(first_pre_sp.map_or(snap.row_locks_len, |m| m.min(snap.row_locks_len)));
                 }
             }
+            let inserted_row_lock = {
+                let mut held = self.held_rows.lock();
+                if lock_guard.needs_held_rows_entry() && !held.contains(&row_key) {
+                    if let Some(pos) = first_pre_sp {
+                        let insert_idx = pos.min(held.len());
+                        held.insert(insert_idx, row_key);
+                    } else {
+                        held.push(row_key);
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
             for sp in sp_stack.iter_mut() {
                 let cap = sp.snapshot.staged_deltas_len.min(deltas.len());
                 let count_before = deltas
@@ -7918,19 +8315,53 @@ impl Transaction {
                     .filter(|d| d.row_id == row_id && d.table_name == table_name)
                     .count();
                 if count_before > 0 {
-                    sp.snapshot.row_locks_len += 1;
+                    if inserted_row_lock {
+                        sp.snapshot.row_locks_len += 1;
+                    }
+                    if !sp.snapshot.non_escrow_tables.iter().any(|t| t == table_name) {
+                        sp.snapshot.non_escrow_tables.push(table_name.to_string());
+                    }
                 }
                 sp.snapshot.staged_deltas_len = cap.saturating_sub(count_before);
             }
+            if let Some(ref mut guard) = implicit_guard {
+                if let Some(ref mut snap) = **guard {
+                    let cap = snap.staged_deltas_len.min(deltas.len());
+                    let count_before = deltas
+                        .get(..cap)
+                        .unwrap_or_default()
+                        .iter()
+                        .filter(|d| d.row_id == row_id && d.table_name == table_name)
+                        .count();
+                    if count_before > 0 {
+                        if inserted_row_lock {
+                            snap.row_locks_len += 1;
+                        }
+                        if !snap.non_escrow_tables.iter().any(|t| t == table_name) {
+                            snap.non_escrow_tables.push(table_name.to_string());
+                        }
+                    }
+                    snap.staged_deltas_len = cap.saturating_sub(count_before);
+                }
+            }
+            if self.stmt_view_active.load(Ordering::Acquire) {
+                let stmt_cap = self.stmt_deltas_mark.load(Ordering::Acquire).min(deltas.len());
+                let stmt_removed = deltas
+                    .get(..stmt_cap)
+                    .unwrap_or_default()
+                    .iter()
+                    .filter(|d| d.row_id == row_id && d.table_name == table_name)
+                    .count();
+                self.stmt_deltas_mark
+                    .store(stmt_cap.saturating_sub(stmt_removed), Ordering::Release);
+            }
             deltas.retain(|d| !(d.row_id == row_id && d.table_name == table_name));
             self.has_staged_deltas.store(!deltas.is_empty(), Ordering::Release);
+            lock_guard.commit();
             return Ok(());
         };
 
         let (col_idx, is_int4) = col_info.ok_or_else(|| Error::storage("missing escrow delta metadata"))?;
-        if self.key_manager.is_none() {
-            self.record_pre_image_if_absent(key.clone(), raw_pre);
-        }
 
         let mut final_tuple = base_tuple.clone();
         final_tuple.row_id = None;
@@ -7939,31 +8370,73 @@ impl Transaction {
         let final_bytes =
             bincode::serialize(&final_tuple).map_err(|e| Error::storage(format!("Failed to serialize tuple: {e}")))?;
 
+        let encode_sp_bytes = |cap: usize| -> Result<Option<Vec<u8>>> {
+            let pre_slice = deltas.get(..cap).unwrap_or_default();
+            let mut count_before = 0usize;
+            let mut delta_before: i128 = 0;
+            for d in pre_slice
+                .iter()
+                .filter(|d| d.row_id == row_id && d.table_name == table_name)
+            {
+                count_before += 1;
+                delta_before += i128::from(d.delta);
+            }
+            if count_before > 0 {
+                let mut sp_tuple = base_tuple.clone();
+                sp_tuple.row_id = None;
+                sp_tuple.branch_id = None;
+                let _ = Self::apply_delta_to_tuple(&mut sp_tuple, col_idx, is_int4, delta_before)?;
+                let sp_bytes = bincode::serialize(&sp_tuple)
+                    .map_err(|e| Error::storage(format!("Failed to serialize tuple: {e}")))?;
+                Ok(Some(sp_bytes))
+            } else {
+                Ok(None)
+            }
+        };
+
+        let (sp_bytes_list, implicit_sp_bytes) = {
+            let has_implicit = self.has_implicit_savepoint();
+            let sp_stack = self.savepoints.read();
+            let implicit_guard = has_implicit.then(|| self.implicit_savepoint.lock());
+            let mut list = Vec::with_capacity(sp_stack.len());
+            for sp in sp_stack.iter() {
+                let cap = sp.snapshot.staged_deltas_len.min(deltas.len());
+                list.push(encode_sp_bytes(cap)?);
+            }
+            let implicit_bytes = if let Some(Some(snap)) = implicit_guard.as_ref().map(|g| g.as_ref()) {
+                let cap = snap.staged_deltas_len.min(deltas.len());
+                encode_sp_bytes(cap)?
+            } else {
+                None
+            };
+            (list, implicit_bytes)
+        };
+        drop(deltas);
+
+        self.put_promoted_escrow_with_tuple(key.clone(), final_bytes, final_tuple)?;
+
+        if self.key_manager.is_none() {
+            self.record_pre_image_if_absent(key.clone(), raw_pre);
+        }
+
+        let mut deltas = self.staged_deltas.lock();
         {
+            let has_implicit = self.has_implicit_savepoint();
             let mut sp_stack = self.savepoints.write();
+            let mut implicit_guard = has_implicit.then(|| self.implicit_savepoint.lock());
             let mut first_pre_sp: Option<usize> = None;
             let mut promoted_sp_counts = Vec::with_capacity(sp_stack.len());
-            for sp in sp_stack.iter_mut() {
+            for (sp, sp_bytes_opt) in sp_stack.iter_mut().zip(sp_bytes_list) {
                 let cap = sp.snapshot.staged_deltas_len.min(deltas.len());
-                let pre_slice = deltas.get(..cap).unwrap_or_default();
-                let mut count_before = 0usize;
-                let mut delta_before: i128 = 0;
-                for d in pre_slice
+                let count_before = deltas
+                    .get(..cap)
+                    .unwrap_or_default()
                     .iter()
                     .filter(|d| d.row_id == row_id && d.table_name == table_name)
-                {
-                    count_before += 1;
-                    delta_before += i128::from(d.delta);
-                }
-                if count_before > 0 {
+                    .count();
+                if let Some(sp_bytes) = sp_bytes_opt {
                     first_pre_sp =
                         Some(first_pre_sp.map_or(sp.snapshot.row_locks_len, |m| m.min(sp.snapshot.row_locks_len)));
-                    let mut sp_tuple = base_tuple.clone();
-                    sp_tuple.row_id = None;
-                    sp_tuple.branch_id = None;
-                    let _ = Self::apply_delta_to_tuple(&mut sp_tuple, col_idx, is_int4, delta_before)?;
-                    let sp_bytes = bincode::serialize(&sp_tuple)
-                        .map_err(|e| Error::storage(format!("Failed to serialize tuple: {e}")))?;
                     if let Some((_, val)) = sp.snapshot.write_set.iter_mut().find(|(k, _)| k == &key) {
                         *val = Some(sp_bytes);
                     } else {
@@ -7973,27 +8446,195 @@ impl Transaction {
                 sp.snapshot.staged_deltas_len = cap.saturating_sub(count_before);
                 promoted_sp_counts.push(count_before > 0);
             }
-            {
-                let mut held = self.held_rows.lock();
-                if let Some(pos) = first_pre_sp {
-                    let insert_idx = pos.min(held.len());
-                    held.insert(insert_idx, row_key);
-                } else {
-                    held.push(row_key);
+            let mut implicit_had_pre = false;
+            if let Some(ref mut guard) = implicit_guard {
+                if let Some(ref mut snap) = **guard {
+                    let cap = snap.staged_deltas_len.min(deltas.len());
+                    let count_before = deltas
+                        .get(..cap)
+                        .unwrap_or_default()
+                        .iter()
+                        .filter(|d| d.row_id == row_id && d.table_name == table_name)
+                        .count();
+                    if let Some(sp_bytes) = implicit_sp_bytes {
+                        first_pre_sp = Some(first_pre_sp.map_or(snap.row_locks_len, |m| m.min(snap.row_locks_len)));
+                        if let Some((_, val)) = snap.write_set.iter_mut().find(|(k, _)| k == &key) {
+                            *val = Some(sp_bytes);
+                        } else {
+                            snap.write_set.push((key.clone(), Some(sp_bytes)));
+                        }
+                    }
+                    snap.staged_deltas_len = cap.saturating_sub(count_before);
+                    implicit_had_pre = count_before > 0;
                 }
             }
+            let inserted_row_lock = {
+                let mut held = self.held_rows.lock();
+                if lock_guard.needs_held_rows_entry() && !held.contains(&row_key) {
+                    if let Some(pos) = first_pre_sp {
+                        let insert_idx = pos.min(held.len());
+                        held.insert(insert_idx, row_key);
+                    } else {
+                        held.push(row_key);
+                    }
+                    true
+                } else {
+                    false
+                }
+            };
             for (sp, had_pre) in sp_stack.iter_mut().zip(promoted_sp_counts) {
                 if had_pre {
-                    sp.snapshot.row_locks_len += 1;
+                    if inserted_row_lock {
+                        sp.snapshot.row_locks_len += 1;
+                    }
+                    if !sp.snapshot.non_escrow_tables.iter().any(|t| t == table_name) {
+                        sp.snapshot.non_escrow_tables.push(table_name.to_string());
+                    }
+                }
+            }
+            if implicit_had_pre {
+                if let Some(ref mut guard) = implicit_guard {
+                    if let Some(ref mut snap) = **guard {
+                        if inserted_row_lock {
+                            snap.row_locks_len += 1;
+                        }
+                        if !snap.non_escrow_tables.iter().any(|t| t == table_name) {
+                            snap.non_escrow_tables.push(table_name.to_string());
+                        }
+                    }
                 }
             }
         }
 
+        if self.stmt_view_active.load(Ordering::Acquire) {
+            let stmt_cap = self.stmt_deltas_mark.load(Ordering::Acquire).min(deltas.len());
+            let stmt_removed = deltas
+                .get(..stmt_cap)
+                .unwrap_or_default()
+                .iter()
+                .filter(|d| d.row_id == row_id && d.table_name == table_name)
+                .count();
+            self.stmt_deltas_mark
+                .store(stmt_cap.saturating_sub(stmt_removed), Ordering::Release);
+        }
+
         deltas.retain(|d| !(d.row_id == row_id && d.table_name == table_name));
         self.has_staged_deltas.store(!deltas.is_empty(), Ordering::Release);
-        drop(deltas);
+        lock_guard.commit();
+        Ok(())
+    }
 
-        self.put_with_tuple(key, final_bytes, final_tuple)
+    fn check_staged_bytes_for_put(&self, key: &[u8], added: usize) -> Result<()> {
+        let key_len = key.len();
+        let replaced = self
+            .write_set
+            .get(key)
+            .map_or(0, |old| key_len + old.value().as_ref().map_or(0, |v| v.len()));
+        let current = self.staged_bytes.load(Ordering::Relaxed);
+        let projected = if added >= replaced {
+            current.saturating_add(added - replaced)
+        } else {
+            current.saturating_sub(replaced - added)
+        };
+        let limit = self.gate.write_group_ceiling();
+        if projected.saturating_mul(MAX_GROUP_COPIES) <= limit {
+            return Ok(());
+        }
+        let copies = self.write_group_copies();
+        if projected.saturating_mul(copies) <= limit {
+            return Ok(());
+        }
+        let (mut data, mut other) = self.measure_staged_bytes();
+        if key.starts_with(b"data:") {
+            data = if added >= replaced {
+                data.saturating_add(added - replaced)
+            } else {
+                data.saturating_sub(replaced - added)
+            };
+        } else {
+            other = if added >= replaced {
+                other.saturating_add(added - replaced)
+            } else {
+                other.saturating_sub(replaced - added)
+            };
+        }
+        let estimate = data.saturating_mul(copies).saturating_add(other);
+        if estimate > limit {
+            return Err(Error::write_group_too_large(estimate, limit));
+        }
+        Ok(())
+    }
+
+    fn put_promoted_escrow_with_tuple(&self, key: Key, value: Vec<u8>, tuple: crate::Tuple) -> Result<()> {
+        let state = TransactionState::from_u8(self.state.load(Ordering::Acquire));
+        if state != TransactionState::Active {
+            return Err(Error::transaction("Transaction is not active"));
+        }
+        if self.read_only_mode.load(Ordering::Relaxed) {
+            return Err(Error::read_only_sql_transaction("write"));
+        }
+        if self.has_pending_sst.load(Ordering::Acquire) {
+            self.materialize_all_pending_sst();
+        }
+        self.enroll_staged_key(&key)?;
+        let key_len = key.len();
+        let added = key_len + value.len();
+        self.check_staged_bytes_for_put(&key, added)?;
+
+        if let Some(ref lock_mgr) = self.lock_manager {
+            let lock_guard = match std::str::from_utf8(&key) {
+                Ok(key_str) => lock_mgr.acquire_lock(key_str, self.transaction_id, LockType::Write)?,
+                Err(_) => {
+                    let key_str = String::from_utf8_lossy(&key);
+                    lock_mgr.acquire_lock(&key_str, self.transaction_id, LockType::Write)?
+                }
+            };
+            self.acquired_locks.write().push(lock_guard);
+        }
+
+        if let Some(ref tracker) = self.dirty_tracker {
+            const DATA_PREFIX: &[u8] = b"data:";
+            if key.starts_with(DATA_PREFIX) {
+                if !tracker.records_history() {
+                    tracker.mark_dirty_fast();
+                } else if let Ok(key_str) = std::str::from_utf8(&key) {
+                    let rest = &key_str[5..];
+                    if let Some(colon_pos) = rest.find(':') {
+                        let table_name = &rest[..colon_pos];
+                        let row_key = &rest[colon_pos + 1..];
+                        let _ = tracker.track_insert(table_name, row_key, &value);
+                    }
+                }
+            }
+        }
+
+        self.note_written_key(&key, StagedKey::Value)?;
+        self.invalidate_last_staged_tuple(&key);
+        self.record_stmt_shadow(&key)?;
+
+        let key_copy = key.clone();
+        let had_nonempty = self.write_set_nonempty.swap(true, Ordering::AcqRel);
+        let prev_entry = self.write_set.insert(key.clone(), Some(value));
+        let replaced = prev_entry
+            .as_ref()
+            .map_or(0, |old| key_len + old.as_ref().map_or(0, |old| old.len()));
+        if let Err(err) = self.note_staged_bytes(added, replaced) {
+            match prev_entry {
+                Some(old) => {
+                    self.write_set.insert(key, old);
+                }
+                None => {
+                    self.write_set.remove(&key);
+                }
+            }
+            if !had_nonempty {
+                self.write_set_nonempty
+                    .store(!self.write_set.is_empty(), Ordering::Release);
+            }
+            return Err(err);
+        }
+        *self.last_staged_tuple.lock() = Some((key_copy, tuple));
+        Ok(())
     }
 
     fn put_escrow_committed_row(&self, key: Key, value: Vec<u8>) -> Result<()> {
@@ -8227,6 +8868,16 @@ impl Transaction {
             };
 
             let step_res: Result<()> = (|| {
+                if self.is_row_masked_by_ddl(&item.table_name, item.row_id)
+                    || self
+                        .ddl_journal
+                        .get()
+                        .is_some_and(|j| j.check_readable_and_hidden_row_ceiling(&item.table_name).is_err())
+                {
+                    set.locks
+                        .finish_escrow_commit(self.transaction_id, row_key, item.pos_added, item.neg_added, None);
+                    return Ok(());
+                }
                 let data_key = escrow_data_key(&item.table_name, item.row_id);
                 let loaded = if let Some(cached) = cached.filter(|_| self.key_manager.is_none()) {
                     let mut t = match cached.tuple {
@@ -8466,16 +9117,40 @@ impl Transaction {
     }
 
     #[inline]
-    fn record_stmt_shadow(&self, key: &Key) {
+    pub(crate) fn is_statement_view_query_read(&self) -> bool {
+        self.stmt_view_active.load(Ordering::Acquire) && is_statement_query_read()
+    }
+
+    #[inline]
+    fn record_stmt_shadow(&self, key: &Key) -> Result<()> {
         if !self.stmt_view_active.load(Ordering::Acquire) {
-            return;
+            return Ok(());
         }
+        {
+            let shadow = self.stmt_shadow.lock();
+            if shadow.contains_key(key) {
+                return Ok(());
+            }
+        }
+        let prior = match self.write_set.get(key).map(|e| e.value().clone()) {
+            Some(existing) => Some(existing),
+            None if self.has_staged_deltas.load(Ordering::Acquire) => {
+                let cap = self.stmt_deltas_mark.load(Ordering::Acquire);
+                if cap > 0 {
+                    match self.read_escrow_staged_value(key, Some(cap))? {
+                        StagedValue::Put(encoded) => Some(Some(encoded)),
+                        StagedValue::Deleted => Some(None),
+                        StagedValue::Nothing => None,
+                    }
+                } else {
+                    None
+                }
+            }
+            None => None,
+        };
         let mut shadow = self.stmt_shadow.lock();
-        if shadow.contains_key(key) {
-            return;
-        }
-        let prior = self.write_set.get(key).map(|e| e.value().clone());
-        shadow.insert(key.clone(), prior);
+        shadow.entry(key.clone()).or_insert(prior);
+        Ok(())
     }
 
     fn publish_committed_rows_to_write_log(
@@ -8543,7 +9218,7 @@ impl Transaction {
         if let Some(floor) = mask_floor {
             tuples.retain(|t| t.row_id.is_none_or(|rid| rid > floor));
         }
-        let use_stmt_view = self.stmt_view_active.load(Ordering::Acquire) && is_statement_query_read();
+        let use_stmt_view = self.is_statement_view_query_read();
 
         if use_stmt_view {
             let shadow = self.stmt_shadow.lock();
@@ -9737,6 +10412,351 @@ mod tests {
                 next > prev,
                 "transaction ids must come from ONE monotonic counter, saw {prev} then {next} in {ids:?}"
             );
+        }
+    }
+
+    #[test]
+    fn discard_staged_for_table_propagates_promote_error_and_preserves_deltas() {
+        use crate::Schema;
+
+        let config = Config::in_memory();
+        let engine = StorageEngine::open_in_memory(&config).expect("Failed to open in-memory storage");
+        let lock_manager = Arc::new(LockManager::new(25));
+        let dirty_tracker = Arc::new(DirtyTracker::new());
+
+        let schema = Arc::new(Schema::new(vec![
+            crate::Column::new("id", crate::DataType::Int4).primary_key(),
+            crate::Column::new("v", crate::DataType::Int4),
+        ]));
+        let row_key = escrow_data_key("esc_err", 1);
+        let row_bytes = bincode::serialize(&Tuple::new(vec![crate::Value::Int4(1), crate::Value::Int4(100)])).unwrap();
+        engine.db.put(&row_key, &row_bytes).unwrap();
+
+        let tx1 = Transaction::new_with_session(
+            Arc::clone(&engine.db),
+            Arc::clone(engine.write_gate()),
+            engine.next_timestamp(),
+            engine.snapshot_manager_arc(),
+            SessionId(1),
+            IsolationLevel::ReadCommitted,
+            Arc::clone(&lock_manager),
+            Arc::clone(&dirty_tracker),
+        )
+        .unwrap();
+        let tx2 = Transaction::new_with_session(
+            Arc::clone(&engine.db),
+            Arc::clone(engine.write_gate()),
+            engine.next_timestamp(),
+            engine.snapshot_manager_arc(),
+            SessionId(2),
+            IsolationLevel::ReadCommitted,
+            Arc::clone(&lock_manager),
+            Arc::clone(&dirty_tracker),
+        )
+        .unwrap();
+
+        let table_locks = crate::storage::table_locks::TableLocks::new(1, 25, None, Arc::new(AtomicU64::new(0)));
+        let tx1_row_locks = Arc::new(crate::storage::row_locks::RowLocks::new());
+        let tx2_row_locks = Arc::clone(&tx1_row_locks);
+        let clock = Arc::new(crate::storage::LogicalClock::new(1));
+        let load_row = || {
+            let tuple = Tuple::new(vec![crate::Value::Int4(1), crate::Value::Int4(100)]);
+            Ok(Some((Some(tuple), row_bytes.clone(), Some(100), None)))
+        };
+        let (pos1, neg1) = match tx1_row_locks
+            .try_claim_escrow(tx1.transaction_id(), "esc_err", 1, 1, true, 10, 1, load_row)
+            .unwrap()
+        {
+            crate::storage::row_locks::EscrowClaimOutcome::Claimed { pos_added, neg_added } => (pos_added, neg_added),
+            other => panic!("expected Claimed for tx1, got {other:?}"),
+        };
+        let (pos2, neg2) = match tx2_row_locks
+            .try_claim_escrow(tx2.transaction_id(), "esc_err", 1, 1, true, 20, 1, load_row)
+            .unwrap()
+        {
+            crate::storage::row_locks::EscrowClaimOutcome::Claimed { pos_added, neg_added } => (pos_added, neg_added),
+            other => panic!("expected Claimed for tx2, got {other:?}"),
+        };
+
+        let mut tx1 = tx1;
+        tx1.set_row_locks(Arc::clone(&tx1_row_locks), Arc::clone(&table_locks), Arc::clone(&clock));
+        let mut tx2 = tx2;
+        tx2.set_row_locks(Arc::clone(&tx2_row_locks), table_locks, clock);
+
+        let delta = StagedEscrowDelta {
+            table_name: "esc_err".to_string(),
+            schema: Arc::clone(&schema),
+            row_id: 1,
+            col_idx: 1,
+            is_int4: true,
+            delta: 10,
+            pos_added: pos1,
+            neg_added: neg1,
+            schema_gen: 1,
+            affected_manual_indexes: Arc::from([]),
+        };
+        tx1.stage_escrow_delta(delta).unwrap();
+        let snap = tx1.savepoint_snapshot();
+        tx1.push_savepoint("sp".to_string(), snap, 0, 0);
+
+        let err = tx1
+            .discard_staged_for_table("esc_err")
+            .expect_err("concurrent escrow claim must prevent silent promotion/discard");
+        assert!(!err.to_string().is_empty());
+        assert_eq!(tx1.staged_deltas.lock().len(), 1);
+        assert_eq!(tx1.savepoints.read()[0].snapshot.staged_deltas_len, 1);
+
+        let (restore_snap, _, _) = tx1.resolve_savepoint_target("sp").unwrap();
+        tx1.rollback_to_savepoint(&restore_snap);
+        assert_eq!(tx1.staged_deltas.lock().len(), 1);
+
+        tx1.rollback().unwrap();
+        tx2_row_locks.release_escrow_claim(
+            tx2.transaction_id(),
+            crate::storage::row_locks::RowKey::new("esc_err", 1),
+            pos2,
+            neg2,
+            true,
+        );
+        tx2.rollback().unwrap();
+    }
+
+    #[test]
+    fn promote_escrow_for_row_ceiling_failure_preserves_deltas_without_savepoint() {
+        use crate::Schema;
+
+        let config = Config::in_memory();
+        let engine = StorageEngine::open_in_memory(&config).expect("Failed to open in-memory storage");
+        let lock_manager = Arc::new(LockManager::new(25));
+        let dirty_tracker = Arc::new(DirtyTracker::new());
+
+        let schema = Arc::new(Schema::new(vec![
+            crate::Column::new("id", crate::DataType::Int4).primary_key(),
+            crate::Column::new("v", crate::DataType::Int4),
+        ]));
+        let row_key = escrow_data_key("esc_cap", 1);
+        let row_bytes = bincode::serialize(&Tuple::new(vec![crate::Value::Int4(1), crate::Value::Int4(100)])).unwrap();
+        engine.db.put(&row_key, &row_bytes).unwrap();
+
+        let mut tx = Transaction::new_with_session(
+            Arc::clone(&engine.db),
+            Arc::clone(engine.write_gate()),
+            engine.next_timestamp(),
+            engine.snapshot_manager_arc(),
+            SessionId(1),
+            IsolationLevel::ReadCommitted,
+            Arc::clone(&lock_manager),
+            Arc::clone(&dirty_tracker),
+        )
+        .unwrap();
+        let table_locks = crate::storage::table_locks::TableLocks::new(1, 25, None, Arc::new(AtomicU64::new(0)));
+        let row_locks = Arc::new(crate::storage::row_locks::RowLocks::new());
+        let clock = Arc::new(crate::storage::LogicalClock::new(1));
+        let load_row = || {
+            let tuple = Tuple::new(vec![crate::Value::Int4(1), crate::Value::Int4(100)]);
+            Ok(Some((Some(tuple), row_bytes.clone(), Some(100), None)))
+        };
+        let (pos, neg) = match row_locks
+            .try_claim_escrow(tx.transaction_id(), "esc_cap", 1, 1, true, 25, 1, load_row)
+            .unwrap()
+        {
+            crate::storage::row_locks::EscrowClaimOutcome::Claimed { pos_added, neg_added } => (pos_added, neg_added),
+            other => panic!("expected Claimed, got {other:?}"),
+        };
+        tx.set_row_locks(Arc::clone(&row_locks), table_locks, Arc::clone(&clock));
+
+        tx.stage_escrow_delta(StagedEscrowDelta {
+            table_name: "esc_cap".to_string(),
+            schema,
+            row_id: 1,
+            col_idx: 1,
+            is_int4: true,
+            delta: 25,
+            pos_added: pos,
+            neg_added: neg,
+            schema_gen: 1,
+            affected_manual_indexes: Arc::from([]),
+        })
+        .unwrap();
+
+        engine.debug_set_write_group_ceiling(Some(1));
+        let err = tx
+            .promote_escrow_for_row("esc_cap", 1)
+            .expect_err("promote must fail under write-group ceiling");
+        engine.debug_set_write_group_ceiling(None);
+        assert!(!err.to_string().is_empty());
+        assert_eq!(tx.staged_deltas.lock().len(), 1);
+        assert!(tx.has_staged_deltas.load(Ordering::Acquire));
+        assert!(tx.write_set.is_empty());
+        assert_eq!(tx.staged_bytes.load(Ordering::Relaxed), 0);
+
+        let tx_id = tx.transaction_id();
+        let row_key = crate::storage::row_locks::RowKey::new("esc_cap", 1);
+        assert!(
+            matches!(row_locks.holder("esc_cap", 1), Some(h) if h == tx_id),
+            "failed promotion must preserve the existing escrow claim holder"
+        );
+        tx.rollback().unwrap();
+        assert!(
+            row_locks.holder("esc_cap", 1).is_none(),
+            "rollback after failed promote_escrow_for_row must not leak row lock"
+        );
+
+        let mut tx2 = Transaction::new_with_session(
+            Arc::clone(&engine.db),
+            Arc::clone(engine.write_gate()),
+            engine.next_timestamp(),
+            engine.snapshot_manager_arc(),
+            SessionId(2),
+            IsolationLevel::ReadCommitted,
+            Arc::clone(&lock_manager),
+            Arc::clone(&dirty_tracker),
+        )
+        .unwrap();
+        let tl2 = crate::storage::table_locks::TableLocks::new(1, 25, None, Arc::new(AtomicU64::new(0)));
+        let bounds = tl2.row_lock_bounds();
+        tx2.set_row_locks(Arc::clone(&row_locks), tl2, Arc::clone(&clock));
+        assert!(
+            row_locks.lock(tx2.transaction_id(), "esc_cap", 1, bounds).unwrap(),
+            "tx2 must acquire lock immediately without leaking Exclusive lock"
+        );
+        row_locks.unlock(tx2.transaction_id(), row_key);
+        tx2.rollback().unwrap();
+    }
+
+    #[test]
+    fn promote_escrow_for_row_savepoint_error_reverts_lock_and_allows_commit_or_rollback() {
+        use crate::Schema;
+
+        for do_commit in [true, false] {
+            let config = Config::in_memory();
+            let engine = StorageEngine::open_in_memory(&config).expect("Failed to open in-memory storage");
+            let lock_manager = Arc::new(LockManager::new(25));
+            let dirty_tracker = Arc::new(DirtyTracker::new());
+
+            let schema = Arc::new(Schema::new(vec![
+                crate::Column::new("id", crate::DataType::Int4).primary_key(),
+                crate::Column::new("v", crate::DataType::Int4),
+            ]));
+            let row_key = escrow_data_key("esc_sp_err", 1);
+            let row_bytes =
+                bincode::serialize(&Tuple::new(vec![crate::Value::Int4(1), crate::Value::Int4(100)])).unwrap();
+            engine.db.put(&row_key, &row_bytes).unwrap();
+
+            let mut tx = Transaction::new_with_session(
+                Arc::clone(&engine.db),
+                Arc::clone(engine.write_gate()),
+                engine.next_timestamp(),
+                engine.snapshot_manager_arc(),
+                SessionId(1),
+                IsolationLevel::ReadCommitted,
+                Arc::clone(&lock_manager),
+                Arc::clone(&dirty_tracker),
+            )
+            .unwrap();
+            let table_locks = crate::storage::table_locks::TableLocks::new(1, 25, None, Arc::new(AtomicU64::new(0)));
+            let row_locks = Arc::new(crate::storage::row_locks::RowLocks::new());
+            let clock = Arc::new(crate::storage::LogicalClock::new(1));
+            let load_row = || {
+                let tuple = Tuple::new(vec![crate::Value::Int4(1), crate::Value::Int4(100)]);
+                Ok(Some((Some(tuple), row_bytes.clone(), Some(100), None)))
+            };
+            let (pos1, neg1) = match row_locks
+                .try_claim_escrow(tx.transaction_id(), "esc_sp_err", 1, 1, true, 25, 1, load_row)
+                .unwrap()
+            {
+                crate::storage::row_locks::EscrowClaimOutcome::Claimed { pos_added, neg_added } => {
+                    (pos_added, neg_added)
+                }
+                other => panic!("expected Claimed, got {other:?}"),
+            };
+            tx.set_row_locks(Arc::clone(&row_locks), table_locks, Arc::clone(&clock));
+            tx.stage_escrow_delta(StagedEscrowDelta {
+                table_name: "esc_sp_err".to_string(),
+                schema: Arc::clone(&schema),
+                row_id: 1,
+                col_idx: 1,
+                is_int4: true,
+                delta: 25,
+                pos_added: pos1,
+                neg_added: neg1,
+                schema_gen: 1,
+                affected_manual_indexes: Arc::from([]),
+            })
+            .unwrap();
+
+            let sp = tx.savepoint_snapshot();
+            let (pos2, neg2) = match row_locks
+                .try_claim_escrow(tx.transaction_id(), "esc_sp_err", 1, 1, true, 10, 1, load_row)
+                .unwrap()
+            {
+                crate::storage::row_locks::EscrowClaimOutcome::Claimed { pos_added, neg_added } => {
+                    (pos_added, neg_added)
+                }
+                other => panic!("expected Claimed, got {other:?}"),
+            };
+            tx.stage_escrow_delta(StagedEscrowDelta {
+                table_name: "esc_sp_err".to_string(),
+                schema: Arc::clone(&schema),
+                row_id: 1,
+                col_idx: 1,
+                is_int4: true,
+                delta: 10,
+                pos_added: pos2,
+                neg_added: neg2,
+                schema_gen: 1,
+                affected_manual_indexes: Arc::from([]),
+            })
+            .unwrap();
+
+            engine.debug_set_write_group_ceiling(Some(1));
+            let err = tx
+                .promote_escrow_for_row("esc_sp_err", 1)
+                .expect_err("promote must fail under write-group ceiling");
+            engine.debug_set_write_group_ceiling(None);
+            assert!(!err.to_string().is_empty());
+
+            // Lock must still be owned in Escrow state (not leaked Exclusive).
+            assert_eq!(row_locks.holder("esc_sp_err", 1), Some(tx.transaction_id()));
+            tx.rollback_to_savepoint(&sp);
+            tx.release_row_locks_after_savepoint(&sp);
+            assert_eq!(tx.staged_deltas.lock().len(), 1);
+            assert_eq!(row_locks.holder("esc_sp_err", 1), Some(tx.transaction_id()));
+
+            if do_commit {
+                tx.commit().unwrap();
+                let stored = engine.db.get(&row_key).unwrap().unwrap();
+                let decoded: Tuple = bincode::deserialize(&stored).unwrap();
+                assert_eq!(decoded.values[1], crate::Value::Int4(125));
+            } else {
+                tx.rollback().unwrap();
+            }
+
+            assert!(
+                row_locks.holder("esc_sp_err", 1).is_none(),
+                "do_commit={do_commit}: lock must be completely released after transaction end"
+            );
+
+            let mut tx2 = Transaction::new_with_session(
+                Arc::clone(&engine.db),
+                Arc::clone(engine.write_gate()),
+                engine.next_timestamp(),
+                engine.snapshot_manager_arc(),
+                SessionId(2),
+                IsolationLevel::ReadCommitted,
+                Arc::clone(&lock_manager),
+                Arc::clone(&dirty_tracker),
+            )
+            .unwrap();
+            let tl2 = crate::storage::table_locks::TableLocks::new(1, 25, None, Arc::new(AtomicU64::new(0)));
+            let bounds = tl2.row_lock_bounds();
+            tx2.set_row_locks(Arc::clone(&row_locks), tl2, Arc::clone(&clock));
+            assert!(row_locks.lock(tx2.transaction_id(), "esc_sp_err", 1, bounds).unwrap());
+            row_locks.unlock(
+                tx2.transaction_id(),
+                crate::storage::row_locks::RowKey::new("esc_sp_err", 1),
+            );
+            tx2.rollback().unwrap();
         }
     }
 }

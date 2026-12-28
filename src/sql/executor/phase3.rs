@@ -936,6 +936,23 @@ fn handle_refresh_materialized_view(
         metadata.query_text
     );
 
+    let mut sorted_bases = metadata.base_tables.clone();
+    sorted_bases.sort();
+    sorted_bases.dedup();
+    let pre_incarnations: Vec<(String, Option<u64>)> = sorted_bases
+        .iter()
+        .map(|base| Ok((base.clone(), storage_arc.catalog().main_table_incarnation(base)?)))
+        .collect::<Result<Vec<_>>>()?;
+    let verify_base_incarnations = || -> Result<()> {
+        for (base, pre_inc) in &pre_incarnations {
+            let cur_inc = storage_arc.catalog().main_table_incarnation(base)?;
+            if cur_inc != *pre_inc {
+                return Err(Error::concurrent_update(base));
+            }
+        }
+        Ok(())
+    };
+
     let query_plan = match metadata.get_query_plan().and_then(|mut p| {
         rebind_view_layouts(&mut p, storage_arc)?;
         Ok(p)
@@ -944,7 +961,7 @@ fn handle_refresh_materialized_view(
         Err(err) => {
             let mut failed = metadata;
             failed.metadata.insert("last_error".to_string(), err.to_string());
-            let _ = mv_catalog.update_view(&failed);
+            let _ = mv_catalog.update_view_locked(&failed);
             return Err(err);
         }
     };
@@ -986,6 +1003,7 @@ fn handle_refresh_materialized_view(
                             .metadata
                             .insert("last_delta_id".to_string(), max_seen_id.to_string());
                         stamp_next_refresh_at(&mut updated);
+                        verify_base_incarnations()?;
                         mv_catalog.refresh_metadata_in_one_group(&updated, concurrent, incremental_requested)?;
                         return Ok(Box::new(ScanOperator::new(
                             "".to_string(),
@@ -1029,6 +1047,7 @@ fn handle_refresh_materialized_view(
                                 concurrent: false,
                                 incremental: true,
                             };
+                            verify_base_incarnations()?;
                             mv_catalog.refresh_view_in_one_group(name, &tuples, &schema, &refreshed, refresh_entry)?;
                             tracing::info!(
                                 "Incremental refresh completed for MV '{}': {} rows (processed {} deltas)",
@@ -1050,7 +1069,7 @@ fn handle_refresh_materialized_view(
                         Err(err) => {
                             let mut failed = metadata;
                             failed.metadata.insert("last_error".to_string(), err.to_string());
-                            let _ = mv_catalog.update_view(&failed);
+                            let _ = mv_catalog.update_view_locked(&failed);
                             return Err(err);
                         }
                     }
@@ -1078,7 +1097,7 @@ fn handle_refresh_materialized_view(
             Err(err) => {
                 let mut failed = metadata;
                 failed.metadata.insert("last_error".to_string(), err.to_string());
-                let _ = mv_catalog.update_view(&failed);
+                let _ = mv_catalog.update_view_locked(&failed);
                 return Err(err);
             }
         }
@@ -1121,6 +1140,7 @@ fn handle_refresh_materialized_view(
             concurrent,
             incremental: incremental_requested,
         };
+        verify_base_incarnations()?;
         mv_catalog.refresh_view_in_one_group(name, &tuples, &schema, &refreshed, refresh_entry)?;
         tracing::info!(
             "Successfully refreshed materialized view '{}' with {} rows{}",
@@ -1153,6 +1173,8 @@ fn handle_drop_materialized_view(
     tracing::info!("DROP MATERIALIZED VIEW {} (IF EXISTS: {})", name, if_exists);
 
     if let Some(storage) = executor.storage() {
+        let mv_table = crate::storage::MaterializedViewCatalog::mv_data_table_name(name);
+        let _guard = storage.main_catalog_write(&[mv_table.as_str()], "ALTER MATERIALIZED VIEW")?;
         let mv_catalog = storage.mv_catalog();
 
         // Check if view exists
@@ -1207,6 +1229,8 @@ fn handle_alter_materialized_view(
     tracing::info!("ALTER MATERIALIZED VIEW {} SET {:?}", name, options);
 
     if let Some(storage) = executor.storage() {
+        let mv_table = crate::storage::MaterializedViewCatalog::mv_data_table_name(name);
+        let _guard = storage.main_catalog_write(&[mv_table.as_str()], "ALTER MATERIALIZED VIEW")?;
         let mv_catalog = storage.mv_catalog();
 
         // Check if view exists
@@ -1265,7 +1289,7 @@ fn handle_alter_materialized_view(
         }
 
         // Update the metadata in catalog
-        mv_catalog.update_view(&metadata)?;
+        mv_catalog.update_view_locked(&metadata)?;
 
         tracing::info!("Successfully altered materialized view '{}'", name);
     } else {

@@ -1305,7 +1305,19 @@ impl<'a> Executor<'a> {
         }
     }
 
+    /// See `DdlJournal::refuse_rows_of_renamed`: here for every table of the plan at
+    /// once, as an answer can come from an index or a count without a row being read.
+    fn refuse_rows_of_renamed(plan: &LogicalPlan) -> Result<()> {
+        if crate::storage::ddl_journal::renames_tables() {
+            for table in crate::rls::derived::scan_targets(plan) {
+                crate::storage::ddl_journal::refuse_rows_of_renamed(&table)?;
+            }
+        }
+        Ok(())
+    }
+
     fn execute_body(&mut self, plan: &LogicalPlan) -> Result<Vec<Tuple>> {
+        Self::refuse_rows_of_renamed(plan)?;
         // sprinter d15933f528b0: publish WHICH database this statement runs
         // against for its whole duration. `nextval`/`currval`/`setval` are
         // evaluated inside `sql::evaluator`, which holds no engine, so this
@@ -1369,6 +1381,7 @@ impl<'a> Executor<'a> {
     }
 
     fn execute_with_schema_body(&mut self, plan: &LogicalPlan) -> Result<(Vec<Tuple>, Arc<Schema>)> {
+        Self::refuse_rows_of_renamed(plan)?;
         // sprinter d15933f528b0: publish WHICH database this statement runs
         // against for its whole duration. `nextval`/`currval`/`setval` are
         // evaluated inside `sql::evaluator`, which holds no engine, so this
@@ -1628,10 +1641,17 @@ impl<'a> Executor<'a> {
             if let Some((perm_spec, perm_pred)) =
                 self.direct_topk_project_spec_with_range(spec_input, &stripped_isnull_exprs)?
             {
-                if let Some(op) =
-                    self.try_smfi_order_perm_topk(storage, &perm_spec, &stripped_isnull_asc, perm_pred, limit, offset)?
-                {
-                    return Ok(Some(op));
+                if !self.txn_forces_slow_reads_for_table(&perm_spec.table_name) {
+                    if let Some(op) = self.try_smfi_order_perm_topk(
+                        storage,
+                        &perm_spec,
+                        &stripped_isnull_asc,
+                        perm_pred,
+                        limit,
+                        offset,
+                    )? {
+                        return Ok(Some(op));
+                    }
                 }
             }
         }
@@ -2916,18 +2936,20 @@ impl<'a> Executor<'a> {
         if !publication_is_current() {
             return decline_changed_publication();
         }
-        let mut chosen: Option<String> = None;
+        let mut chosen: Option<(String, bool)> = None;
         for index_name in vector_indexes.find_indexes(&table_name, &col_name) {
             if let Ok(meta) = vector_indexes.get_metadata(&index_name) {
                 if meta.distance_metric() == metric && meta.dimension() == query_vec.len() {
-                    chosen = Some(index_name);
+                    let is_quantized = matches!(meta.index_type, crate::storage::VectorIndexType::Quantized(_));
+                    chosen = Some((index_name, is_quantized));
                     break;
                 }
             }
         }
-        let Some(index_name) = chosen else {
+        let Some((index_name, is_quantized)) = chosen else {
             return Ok(None);
         };
+        let vec_col_idx = scan_schema.get_column_index(&col_name);
 
         // Pull k = limit + offset neighbours, already ordered ascending by
         // distance, then load the full tuples by row_id.
@@ -2955,10 +2977,14 @@ impl<'a> Executor<'a> {
             .index_physical_size(&index_name)
             .unwrap_or(k_target)
             .max(k_target);
-        let mut fetch_k = k_target
-            .saturating_mul(2)
-            .max(k_target.saturating_add(16))
-            .min(physical_size);
+        let mut fetch_k = if is_quantized {
+            k_target.saturating_mul(4).max(200).min(physical_size)
+        } else {
+            k_target
+                .saturating_mul(2)
+                .max(k_target.saturating_add(16))
+                .min(physical_size)
+        };
 
         // R5.V4 post-filter: evaluate the WHERE predicate on each candidate
         // tuple with the same evaluator `FilterOperator` uses, so semantics
@@ -2978,6 +3004,7 @@ impl<'a> Executor<'a> {
 
         let mut results: Vec<(u64, f32)> = Vec::new();
         let mut tuples: Vec<Tuple> = Vec::new();
+        let mut surviving_adc: Vec<f32> = Vec::new();
         // Candidate count of the previous round: when a wider fetch stops
         // producing more candidates the graph search has saturated —
         // hnsw_rs's beam can terminate well below the requested k on
@@ -2987,12 +3014,14 @@ impl<'a> Executor<'a> {
         loop {
             results.clear();
             tuples.clear();
+            surviving_adc.clear();
             let neighbours = match vector_indexes.search(&index_name, &query_vec, fetch_k) {
                 Ok(neighbours) => neighbours,
                 Err(_) if !publication_is_current() => return decline_changed_publication(),
                 Err(error) => return Err(error),
             };
             let candidates = neighbours.len();
+            let last_adc = neighbours.last().map(|n| n.1);
             #[cfg(all(test, feature = "vector-search"))]
             ann_publication_tests::run_hook("after_candidates");
             for (row_id, distance) in neighbours {
@@ -3016,13 +3045,48 @@ impl<'a> Executor<'a> {
                         }
                     }
                 }
-                results.push((row_id, distance));
+                let exact_dist = if is_quantized {
+                    match vec_col_idx.and_then(|idx| tuple.values.get(idx)) {
+                        Some(crate::Value::Vector(v)) if v.len() == query_vec.len() => {
+                            crate::storage::exact_distance(metric, &query_vec, v)
+                        }
+                        _ => f32::INFINITY,
+                    }
+                } else {
+                    distance
+                };
+                results.push((row_id, exact_dist));
                 tuples.push(tuple);
-                if results.len() >= k_target {
+                surviving_adc.push(distance);
+                if !is_quantized && results.len() >= k_target {
                     break;
                 }
             }
             if results.len() >= k_target {
+                let adc_boundary_tied = is_quantized
+                    && k_target > 0
+                    && candidates == fetch_k
+                    && fetch_k < physical_size
+                    && surviving_adc
+                        .get(k_target - 1)
+                        .zip(last_adc)
+                        .is_some_and(|(kth_adc, last)| kth_adc.total_cmp(&last) == std::cmp::Ordering::Equal);
+                if adc_boundary_tied {
+                    if post_filter.is_some() {
+                        if candidates <= prev_candidates {
+                            return Ok(None);
+                        }
+                        let next = fetch_k.saturating_mul(4);
+                        if next >= physical_size {
+                            return Ok(None);
+                        }
+                        prev_candidates = candidates;
+                        fetch_k = next;
+                        continue;
+                    }
+                    fetch_k = physical_size;
+                    continue;
+                }
                 break;
             }
             match &post_filter {
@@ -3084,6 +3148,13 @@ impl<'a> Executor<'a> {
                     fetch_k = physical_size;
                 }
             }
+        }
+
+        if is_quantized && !results.is_empty() {
+            let mut paired: Vec<((u64, f32), Tuple)> = results.into_iter().zip(tuples).collect();
+            paired.sort_by(|(a, _), (b, _)| a.1.total_cmp(&b.1));
+            paired.truncate(k_target);
+            (results, tuples) = paired.into_iter().unzip();
         }
 
         tracing::debug!(
@@ -3775,6 +3846,46 @@ impl<'a> Executor<'a> {
                     else_result: materialized_else,
                 })
             }
+            LogicalExpr::AggregateFunction { fun, args, distinct } => Ok(LogicalExpr::AggregateFunction {
+                fun: fun.clone(),
+                args: args
+                    .iter()
+                    .map(|e| self.materialize_subqueries_inner(e, refuse_correlated_scalar))
+                    .collect::<Result<Vec<_>>>()?,
+                distinct: *distinct,
+            }),
+            LogicalExpr::WindowFunction {
+                fun,
+                args,
+                partition_by,
+                order_by,
+                frame,
+            } => Ok(LogicalExpr::WindowFunction {
+                fun: fun.clone(),
+                args: args
+                    .iter()
+                    .map(|e| self.materialize_subqueries_inner(e, refuse_correlated_scalar))
+                    .collect::<Result<Vec<_>>>()?,
+                partition_by: partition_by
+                    .iter()
+                    .map(|e| self.materialize_subqueries_inner(e, refuse_correlated_scalar))
+                    .collect::<Result<Vec<_>>>()?,
+                order_by: order_by
+                    .iter()
+                    .map(|(e, asc)| Ok((self.materialize_subqueries_inner(e, refuse_correlated_scalar)?, *asc)))
+                    .collect::<Result<Vec<_>>>()?,
+                frame: frame.clone(),
+            }),
+            LogicalExpr::Tuple { items } => Ok(LogicalExpr::Tuple {
+                items: items
+                    .iter()
+                    .map(|e| self.materialize_subqueries_inner(e, refuse_correlated_scalar))
+                    .collect::<Result<Vec<_>>>()?,
+            }),
+            LogicalExpr::ArraySubscript { array, index } => Ok(LogicalExpr::ArraySubscript {
+                array: Box::new(self.materialize_subqueries_inner(array, refuse_correlated_scalar)?),
+                index: Box::new(self.materialize_subqueries_inner(index, refuse_correlated_scalar)?),
+            }),
             // For other expressions, return as-is
             _ => Ok(expr.clone()),
         }
@@ -3807,7 +3918,19 @@ impl<'a> Executor<'a> {
             E::InList { expr, list, .. } => {
                 Self::expr_contains_subquery(expr) || list.iter().any(Self::expr_contains_subquery)
             }
-            E::ScalarFunction { args, .. } => args.iter().any(Self::expr_contains_subquery),
+            E::ScalarFunction { args, .. } | E::AggregateFunction { args, .. } => {
+                args.iter().any(Self::expr_contains_subquery)
+            }
+            E::WindowFunction {
+                args,
+                partition_by,
+                order_by,
+                ..
+            } => {
+                args.iter().any(Self::expr_contains_subquery)
+                    || partition_by.iter().any(Self::expr_contains_subquery)
+                    || order_by.iter().any(|(e, _)| Self::expr_contains_subquery(e))
+            }
             E::Case {
                 expr,
                 when_then,
@@ -3821,52 +3944,189 @@ impl<'a> Executor<'a> {
                         .as_ref()
                         .is_some_and(|expr| Self::expr_contains_subquery(expr))
             }
-            _ => false,
+            E::Tuple { items } => items.iter().any(Self::expr_contains_subquery),
+            E::ArraySubscript { array, index } => {
+                Self::expr_contains_subquery(array) || Self::expr_contains_subquery(index)
+            }
+            E::Column { .. }
+            | E::Literal(_)
+            | E::DefaultValue
+            | E::Wildcard
+            | E::Parameter { .. }
+            | E::NewRow { .. }
+            | E::OldRow { .. }
+            | E::BoundColumn { .. } => false,
         }
     }
 
-    /// The subquery's base relation: its schema and the name it is VISIBLE
-    /// by in its `FROM` (the alias, else the table name).
-    fn base_scan_rel(plan: &LogicalPlan) -> Option<(std::sync::Arc<Schema>, String)> {
+    /// Every relation/alias name visible at the top of `plan`'s `FROM` level,
+    /// stopping at `Project { source_alias: Some(_) }` (derived tables / views).
+    fn from_visible_names(plan: &LogicalPlan) -> Vec<String> {
+        match plan {
+            LogicalPlan::Scan { alias, table_name, .. } | LogicalPlan::FilteredScan { alias, table_name, .. } => {
+                vec![alias.clone().unwrap_or_else(|| table_name.clone())]
+            }
+            LogicalPlan::TableFunction {
+                alias, function_name, ..
+            } => vec![alias.clone().unwrap_or_else(|| function_name.clone())],
+            LogicalPlan::Project {
+                source_alias: Some(derived),
+                ..
+            } => vec![derived.clone()],
+            LogicalPlan::Project {
+                input,
+                source_alias: None,
+                ..
+            }
+            | LogicalPlan::Filter { input, .. }
+            | LogicalPlan::Aggregate { input, .. }
+            | LogicalPlan::Sort { input, .. }
+            | LogicalPlan::Limit { input, .. }
+            | LogicalPlan::LockRows { input, .. }
+            | LogicalPlan::ViewAsOwner { input, .. } => Self::from_visible_names(input),
+            LogicalPlan::Join { left, right, .. } => {
+                let mut names = Self::from_visible_names(left);
+                names.extend(Self::from_visible_names(right));
+                names
+            }
+            LogicalPlan::With { query, .. } => Self::from_visible_names(query),
+            _ => Vec::new(),
+        }
+    }
+
+    /// Stamped schema and visible relation/alias names provided by `plan` at the
+    /// current query level.
+    fn inner_scope(plan: &LogicalPlan) -> Option<(Schema, Vec<String>)> {
         match plan {
             LogicalPlan::Scan {
                 schema,
+                projection,
                 alias,
                 table_name,
                 ..
             }
             | LogicalPlan::FilteredScan {
                 schema,
+                projection,
                 alias,
                 table_name,
                 ..
-            } => Some((schema.clone(), alias.clone().unwrap_or_else(|| table_name.clone()))),
+            } => {
+                let visible = alias.clone().unwrap_or_else(|| table_name.clone());
+                let proj_schema = if let Some(indices) = projection {
+                    let columns = indices.iter().filter_map(|&i| schema.columns.get(i).cloned()).collect();
+                    Schema { columns }
+                } else {
+                    (**schema).clone()
+                };
+                let stamped = scan::schema_with_source(&proj_schema, &visible, table_name);
+                Some((stamped, vec![visible]))
+            }
+            LogicalPlan::TableFunction {
+                alias, function_name, ..
+            } => {
+                let visible = alias.clone().unwrap_or_else(|| function_name.clone());
+                let mut s = (*plan.schema()).clone();
+                for col in &mut s.columns {
+                    if col.source_table.is_none() {
+                        col.source_table = Some(visible.clone());
+                    }
+                }
+                Some((s, vec![visible]))
+            }
+            LogicalPlan::Project {
+                source_alias: Some(derived),
+                ..
+            } => Some(((*plan.schema()).clone(), vec![derived.clone()])),
+            LogicalPlan::Project {
+                input,
+                source_alias: None,
+                ..
+            } => {
+                let mut columns = Vec::new();
+                let names = if let Some((in_schema, in_names)) = Self::inner_scope(input) {
+                    columns.extend(in_schema.columns);
+                    in_names
+                } else {
+                    Vec::new()
+                };
+                columns.extend(plan.schema().columns.iter().cloned());
+                Some((Schema { columns }, names))
+            }
             LogicalPlan::Filter { input, .. }
-            | LogicalPlan::Project { input, .. }
-            | LogicalPlan::Aggregate { input, .. }
             | LogicalPlan::Sort { input, .. }
             | LogicalPlan::Limit { input, .. }
-            | LogicalPlan::LockRows { input, .. } => Self::base_scan_rel(input),
+            | LogicalPlan::LockRows { input, .. }
+            | LogicalPlan::ViewAsOwner { input, .. } => Self::inner_scope(input),
+            LogicalPlan::Aggregate { input, .. } => {
+                let mut columns = Vec::new();
+                let names = if let Some((in_schema, in_names)) = Self::inner_scope(input) {
+                    columns.extend(in_schema.columns);
+                    in_names
+                } else {
+                    Vec::new()
+                };
+                columns.extend(plan.schema().columns.iter().cloned());
+                Some((Schema { columns }, names))
+            }
+            LogicalPlan::Join { left, right, .. } => {
+                let mut columns = Vec::new();
+                let mut names = Vec::new();
+                if let Some((ls, ln)) = Self::inner_scope(left) {
+                    columns.extend(ls.columns);
+                    names.extend(ln);
+                }
+                if let Some((rs, rn)) = Self::inner_scope(right) {
+                    columns.extend(rs.columns);
+                    names.extend(rn);
+                }
+                Some((Schema { columns }, names))
+            }
+            LogicalPlan::With { query, .. } => Self::inner_scope(query),
+            LogicalPlan::Union { .. }
+            | LogicalPlan::Intersect { .. }
+            | LogicalPlan::Except { .. }
+            | LogicalPlan::DualScan => Some(((*plan.schema()).clone(), Vec::new())),
             _ => None,
         }
     }
 
-    /// Does the subquery's own relation provide `table.name`? Decided by the
-    /// VISIBLE name first: a qualifier equal to the inner relation's visible
-    /// name (or its bare table key) is inner; a qualifier the OUTER schema
-    /// exposes as a visible name is outer, even when it is the inner table's
-    /// real name (`(SELECT .. FROM acct AS a WHERE a.grp = acct.grp) .. FROM
-    /// acct`). Only then today's lookup, which also accepts the real name of an
-    /// aliased inner column (single-level leniency, unscoped plans).
-    fn inner_provides(table: &Option<String>, name: &str, inner: Option<(&Schema, &str)>, outer: &Schema) -> bool {
-        let Some((schema, visible)) = inner else {
+    fn lateral_masked_outer(left: &LogicalPlan, outer: &Schema) -> Schema {
+        let left_names = Self::from_visible_names(left);
+        if left_names.is_empty() {
+            return outer.clone();
+        }
+        let mut masked = outer.clone();
+        for col in &mut masked.columns {
+            if let Some(src) = col.source_table.as_deref() {
+                let src_bare = src.rsplit('.').next().unwrap_or(src);
+                let shadowed = left_names.iter().any(|visible| {
+                    let v_bare = visible.rsplit('.').next().unwrap_or(visible.as_str());
+                    src.eq_ignore_ascii_case(visible) || src_bare.eq_ignore_ascii_case(v_bare)
+                });
+                if shadowed {
+                    col.name.clear();
+                    col.source_table = None;
+                    col.source_table_name = None;
+                }
+            }
+        }
+        masked
+    }
+
+    /// Does the subquery's own relation provide `table.name`?
+    fn inner_provides(table: &Option<String>, name: &str, inner: Option<(&Schema, &[String])>, outer: &Schema) -> bool {
+        let Some((schema, visible_names)) = inner else {
             return false;
         };
         if let Some(q) = table.as_deref() {
-            let bare = visible.rsplit('.').next().unwrap_or(visible);
-            if q == visible || q == bare {
-                return schema.get_column_index(name).is_some()
-                    || schema.get_qualified_column_index(Some(q), name).is_some();
+            let matches_visible = visible_names.iter().any(|visible| {
+                let bare = visible.rsplit('.').next().unwrap_or(visible.as_str());
+                q.eq_ignore_ascii_case(visible) || q.eq_ignore_ascii_case(bare)
+            });
+            if matches_visible {
+                return schema.get_qualified_column_index(Some(q), name).is_some()
+                    || (visible_names.len() == 1 && schema.get_column_index(name).is_some());
             }
             if outer
                 .columns
@@ -3879,14 +4139,23 @@ impl<'a> Executor<'a> {
         schema.get_qualified_column_index(table.as_deref(), name).is_some()
     }
 
-    /// A column ref is a FREE outer reference if the subquery's own base table does
+    /// A column ref is a FREE outer reference if the subquery's own relations do
     /// not provide it but `outer` does.
-    fn col_is_free_outer(table: &Option<String>, name: &str, inner: Option<(&Schema, &str)>, outer: &Schema) -> bool {
+    fn col_is_free_outer(
+        table: &Option<String>,
+        name: &str,
+        inner: Option<(&Schema, &[String])>,
+        outer: &Schema,
+    ) -> bool {
         !Self::inner_provides(table, name, inner, outer)
             && outer.get_qualified_column_index(table.as_deref(), name).is_some()
     }
 
-    fn expr_has_free_outer_ref(expr: &crate::sql::LogicalExpr, inner: Option<(&Schema, &str)>, outer: &Schema) -> bool {
+    fn expr_has_free_outer_ref(
+        expr: &crate::sql::LogicalExpr,
+        inner: Option<(&Schema, &[String])>,
+        outer: &Schema,
+    ) -> bool {
         use crate::sql::LogicalExpr as E;
         match expr {
             E::Column { table, name } => Self::col_is_free_outer(table, name, inner, outer),
@@ -3905,9 +4174,23 @@ impl<'a> Executor<'a> {
                 Self::expr_has_free_outer_ref(expr, inner, outer)
                     || list.iter().any(|e| Self::expr_has_free_outer_ref(e, inner, outer))
             }
-            E::ScalarFunction { args, .. } => args
+            E::ScalarFunction { args, .. } | E::AggregateFunction { args, .. } => args
                 .iter()
                 .any(|expr| Self::expr_has_free_outer_ref(expr, inner, outer)),
+            E::WindowFunction {
+                args,
+                partition_by,
+                order_by,
+                ..
+            } => {
+                args.iter().any(|e| Self::expr_has_free_outer_ref(e, inner, outer))
+                    || partition_by
+                        .iter()
+                        .any(|e| Self::expr_has_free_outer_ref(e, inner, outer))
+                    || order_by
+                        .iter()
+                        .any(|(e, _)| Self::expr_has_free_outer_ref(e, inner, outer))
+            }
             E::Case {
                 expr,
                 when_then,
@@ -3922,11 +4205,11 @@ impl<'a> Executor<'a> {
                         .as_ref()
                         .is_some_and(|e| Self::expr_has_free_outer_ref(e, inner, outer))
             }
-            // The left side of `x IN (SELECT …)` belongs to this level. The
-            // sub-plans themselves (a nested level naming the outer row) are
-            // judged by `plan_has_free_outer_ref`, which knows every name
-            // this level is visible by.
             E::InSubquery { expr, .. } => Self::expr_has_free_outer_ref(expr, inner, outer),
+            E::Tuple { items } => items.iter().any(|e| Self::expr_has_free_outer_ref(e, inner, outer)),
+            E::ArraySubscript { array, index } => {
+                Self::expr_has_free_outer_ref(array, inner, outer) || Self::expr_has_free_outer_ref(index, inner, outer)
+            }
             _ => false,
         }
     }
@@ -3935,8 +4218,7 @@ impl<'a> Executor<'a> {
     /// from a subquery nested inside a correlated one, it names the OUTER row:
     /// it is qualified, no level in between (`shadow`, their visible names)
     /// is visible by that name, and the outer schema exposes the qualifier as
-    /// a visible name. Strict on purpose: no real-name fallback, no bare
-    /// names; anything else is left for the nested level's own execution.
+    /// a visible name.
     fn nested_outer_index(table: &Option<String>, name: &str, shadow: &[String], outer: &Schema) -> Option<usize> {
         let q = table.as_deref()?;
         if shadow
@@ -3951,52 +4233,9 @@ impl<'a> Executor<'a> {
             .position(|c| c.name == name && c.source_table.as_deref() == Some(q))
     }
 
-    /// Every name a single-relation level is visible by, outermost first: the
-    /// alias of each derived table or expanded view on the way down (a
-    /// `Project` carrying `source_alias`) and the base scan's alias or table
-    /// name. `None` when the level is not a single relation. All of them
-    /// shadow the outer row: `v.id` inside `… FROM v` is that level's own
-    /// column even though the scan under the view is `acct`, and the view's
-    /// body names `acct` for itself.
-    fn level_visible_names(plan: &LogicalPlan) -> Option<Vec<String>> {
-        let mut names = Vec::new();
-        let mut at = plan;
-        loop {
-            match at {
-                LogicalPlan::Scan { alias, table_name, .. } | LogicalPlan::FilteredScan { alias, table_name, .. } => {
-                    names.push(alias.clone().unwrap_or_else(|| table_name.clone()));
-                    return Some(names);
-                }
-                LogicalPlan::Project {
-                    input, source_alias, ..
-                } => {
-                    if let Some(derived) = source_alias {
-                        names.push(derived.clone());
-                    }
-                    at = input.as_ref();
-                }
-                LogicalPlan::Filter { input, .. }
-                | LogicalPlan::Aggregate { input, .. }
-                | LogicalPlan::Sort { input, .. }
-                | LogicalPlan::Limit { input, .. }
-                | LogicalPlan::LockRows { input, .. } => at = input.as_ref(),
-                LogicalPlan::TableFunction {
-                    alias, function_name, ..
-                } => {
-                    names.push(alias.clone().unwrap_or_else(|| function_name.clone()));
-                    return Some(names);
-                }
-                _ => return None,
-            }
-        }
-    }
-
-    /// Does the nested subquery `plan` (any depth) name the outer row? Only a
-    /// single-relation level is entered: its visible names join `shadow`.
+    /// Does the nested subquery `plan` (any depth) name the outer row?
     fn nested_plan_names_outer(plan: &LogicalPlan, shadow: &mut Vec<String>, outer: &Schema) -> bool {
-        let Some(names) = Self::level_visible_names(plan) else {
-            return false;
-        };
+        let names = Self::from_visible_names(plan);
         let depth = shadow.len();
         shadow.extend(names);
         let found = Self::nested_level_names_outer(plan, shadow, outer);
@@ -4011,31 +4250,152 @@ impl<'a> Executor<'a> {
                 Self::nested_expr_names_outer(predicate, shadow, outer)
                     || Self::nested_level_names_outer(input, shadow, outer)
             }
-            LogicalPlan::Project { input, .. }
-            | LogicalPlan::Aggregate { input, .. }
-            | LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Limit { input, .. }
-            | LogicalPlan::LockRows { input, .. } => Self::nested_level_names_outer(input, shadow, outer),
+            LogicalPlan::Project {
+                input,
+                exprs,
+                distinct_on,
+                source_alias,
+                ..
+            } => {
+                if source_alias.is_some() {
+                    let inner_names = Self::from_visible_names(input);
+                    let depth = shadow.len();
+                    shadow.extend(inner_names);
+                    let hit = exprs.iter().any(|e| Self::nested_expr_names_outer(e, shadow, outer))
+                        || distinct_on
+                            .as_ref()
+                            .is_some_and(|es| es.iter().any(|e| Self::nested_expr_names_outer(e, shadow, outer)))
+                        || Self::nested_level_names_outer(input, shadow, outer);
+                    shadow.truncate(depth);
+                    hit
+                } else {
+                    exprs.iter().any(|e| Self::nested_expr_names_outer(e, shadow, outer))
+                        || distinct_on
+                            .as_ref()
+                            .is_some_and(|es| es.iter().any(|e| Self::nested_expr_names_outer(e, shadow, outer)))
+                        || Self::nested_level_names_outer(input, shadow, outer)
+                }
+            }
+            LogicalPlan::Aggregate {
+                input,
+                group_by,
+                aggr_exprs,
+                having,
+            } => {
+                group_by
+                    .iter()
+                    .chain(aggr_exprs.iter())
+                    .chain(having.iter())
+                    .any(|e| Self::nested_expr_names_outer(e, shadow, outer))
+                    || Self::nested_level_names_outer(input, shadow, outer)
+            }
+            LogicalPlan::Sort { input, exprs, .. } => {
+                exprs.iter().any(|e| Self::nested_expr_names_outer(e, shadow, outer))
+                    || Self::nested_level_names_outer(input, shadow, outer)
+            }
+            LogicalPlan::Limit { input, .. }
+            | LogicalPlan::LockRows { input, .. }
+            | LogicalPlan::ViewAsOwner { input, .. } => Self::nested_level_names_outer(input, shadow, outer),
             LogicalPlan::TableFunction { args, .. } => {
                 args.iter().any(|a| Self::nested_expr_names_outer(a, shadow, outer))
+            }
+            LogicalPlan::Join {
+                left,
+                right,
+                on,
+                lateral,
+                ..
+            } => {
+                if on
+                    .as_ref()
+                    .is_some_and(|e| Self::nested_expr_names_outer(e, shadow, outer))
+                {
+                    return true;
+                }
+                if Self::nested_level_names_outer(left, shadow, outer) {
+                    return true;
+                }
+                if *lateral {
+                    let depth = shadow.len();
+                    shadow.extend(Self::from_visible_names(left));
+                    let hit = Self::nested_level_names_outer(right, shadow, outer);
+                    shadow.truncate(depth);
+                    hit
+                } else {
+                    Self::nested_level_names_outer(right, shadow, outer)
+                }
+            }
+            LogicalPlan::Union { left, right, .. }
+            | LogicalPlan::Intersect { left, right, .. }
+            | LogicalPlan::Except { left, right, .. } => {
+                Self::nested_plan_names_outer(left, shadow, outer)
+                    || Self::nested_plan_names_outer(right, shadow, outer)
+            }
+            LogicalPlan::With { ctes, query, recursive } => {
+                let mut hit = ctes.iter().any(|(cte_name, cte, _)| {
+                    if *recursive {
+                        let depth = shadow.len();
+                        shadow.push(cte_name.clone());
+                        let found = Self::nested_plan_names_outer(cte, shadow, outer);
+                        shadow.truncate(depth);
+                        found
+                    } else {
+                        Self::nested_plan_names_outer(cte, shadow, outer)
+                    }
+                });
+                if !hit {
+                    let depth = shadow.len();
+                    for (cte_name, _, _) in ctes {
+                        shadow.push(cte_name.clone());
+                    }
+                    hit = Self::nested_plan_names_outer(query, shadow, outer);
+                    shadow.truncate(depth);
+                }
+                hit
             }
             _ => false,
         }
     }
 
     fn nested_expr_names_outer(expr: &crate::sql::LogicalExpr, shadow: &mut Vec<String>, outer: &Schema) -> bool {
+        use crate::sql::LogicalExpr as E;
         let mut hit = false;
         {
-            let shadow: &[String] = shadow;
+            let shadow_slice: &[String] = shadow;
             let _ = crate::sql::evaluator::map_column_refs(expr.clone(), &mut |table, name| {
-                if Self::nested_outer_index(&table, &name, shadow, outer).is_some() {
+                if Self::nested_outer_index(&table, &name, shadow_slice, outer).is_some() {
                     hit = true;
                 }
-                crate::sql::LogicalExpr::Column { table, name }
+                E::Column { table, name }
             });
         }
         if hit {
             return true;
+        }
+        match expr {
+            E::AggregateFunction { args, .. } => {
+                if args.iter().any(|a| Self::nested_expr_names_outer(a, shadow, outer)) {
+                    return true;
+                }
+            }
+            E::WindowFunction {
+                args,
+                partition_by,
+                order_by,
+                ..
+            } => {
+                if args.iter().any(|a| Self::nested_expr_names_outer(a, shadow, outer))
+                    || partition_by
+                        .iter()
+                        .any(|p| Self::nested_expr_names_outer(p, shadow, outer))
+                    || order_by
+                        .iter()
+                        .any(|(o, _)| Self::nested_expr_names_outer(o, shadow, outer))
+                {
+                    return true;
+                }
+            }
+            _ => {}
         }
         let mut nested = false;
         walk_expr_subplans(expr, &mut |sub| {
@@ -4049,9 +4409,7 @@ impl<'a> Executor<'a> {
     /// Bind, inside the nested subquery `plan`, the references that name the
     /// outer row (see [`Self::nested_outer_index`]) to `row`'s values.
     fn bind_nested_plan_mut(plan: &mut LogicalPlan, shadow: &mut Vec<String>, outer: &Schema, row: &Tuple) {
-        let Some(names) = Self::level_visible_names(plan) else {
-            return;
-        };
+        let names = Self::from_visible_names(plan);
         let depth = shadow.len();
         shadow.extend(names);
         Self::bind_nested_level_mut(plan, shadow, outer, row);
@@ -4065,15 +4423,111 @@ impl<'a> Executor<'a> {
                 Self::bind_nested_expr_mut(predicate, shadow, outer, row);
                 Self::bind_nested_level_mut(input, shadow, outer, row);
             }
-            LogicalPlan::Project { input, .. }
-            | LogicalPlan::Aggregate { input, .. }
-            | LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Limit { input, .. }
-            | LogicalPlan::LockRows { input, .. } => Self::bind_nested_level_mut(input, shadow, outer, row),
+            LogicalPlan::Project {
+                input,
+                exprs,
+                distinct_on,
+                source_alias,
+                ..
+            } => {
+                if source_alias.is_some() {
+                    let inner_names = Self::from_visible_names(input);
+                    let depth = shadow.len();
+                    shadow.extend(inner_names);
+                    for e in exprs.iter_mut() {
+                        Self::bind_nested_expr_mut(e, shadow, outer, row);
+                    }
+                    if let Some(es) = distinct_on.as_mut() {
+                        for e in es.iter_mut() {
+                            Self::bind_nested_expr_mut(e, shadow, outer, row);
+                        }
+                    }
+                    Self::bind_nested_level_mut(input, shadow, outer, row);
+                    shadow.truncate(depth);
+                } else {
+                    for e in exprs.iter_mut() {
+                        Self::bind_nested_expr_mut(e, shadow, outer, row);
+                    }
+                    if let Some(es) = distinct_on.as_mut() {
+                        for e in es.iter_mut() {
+                            Self::bind_nested_expr_mut(e, shadow, outer, row);
+                        }
+                    }
+                    Self::bind_nested_level_mut(input, shadow, outer, row);
+                }
+            }
+            LogicalPlan::Aggregate {
+                input,
+                group_by,
+                aggr_exprs,
+                having,
+            } => {
+                for e in group_by
+                    .iter_mut()
+                    .chain(aggr_exprs.iter_mut())
+                    .chain(having.iter_mut())
+                {
+                    Self::bind_nested_expr_mut(e, shadow, outer, row);
+                }
+                Self::bind_nested_level_mut(input, shadow, outer, row);
+            }
+            LogicalPlan::Sort { input, exprs, .. } => {
+                for e in exprs.iter_mut() {
+                    Self::bind_nested_expr_mut(e, shadow, outer, row);
+                }
+                Self::bind_nested_level_mut(input, shadow, outer, row);
+            }
+            LogicalPlan::Limit { input, .. }
+            | LogicalPlan::LockRows { input, .. }
+            | LogicalPlan::ViewAsOwner { input, .. } => Self::bind_nested_level_mut(input, shadow, outer, row),
             LogicalPlan::TableFunction { args, .. } => {
                 for a in args.iter_mut() {
                     Self::bind_nested_expr_mut(a, shadow, outer, row);
                 }
+            }
+            LogicalPlan::Join {
+                left,
+                right,
+                on,
+                lateral,
+                ..
+            } => {
+                if let Some(on_expr) = on {
+                    Self::bind_nested_expr_mut(on_expr, shadow, outer, row);
+                }
+                Self::bind_nested_level_mut(left, shadow, outer, row);
+                if *lateral {
+                    let depth = shadow.len();
+                    shadow.extend(Self::from_visible_names(left));
+                    Self::bind_nested_level_mut(right, shadow, outer, row);
+                    shadow.truncate(depth);
+                } else {
+                    Self::bind_nested_level_mut(right, shadow, outer, row);
+                }
+            }
+            LogicalPlan::Union { left, right, .. }
+            | LogicalPlan::Intersect { left, right, .. }
+            | LogicalPlan::Except { left, right, .. } => {
+                Self::bind_nested_plan_mut(left, shadow, outer, row);
+                Self::bind_nested_plan_mut(right, shadow, outer, row);
+            }
+            LogicalPlan::With { ctes, query, recursive } => {
+                for (cte_name, cte, _) in ctes.iter_mut() {
+                    if *recursive {
+                        let depth = shadow.len();
+                        shadow.push(cte_name.clone());
+                        Self::bind_nested_plan_mut(cte, shadow, outer, row);
+                        shadow.truncate(depth);
+                    } else {
+                        Self::bind_nested_plan_mut(cte, shadow, outer, row);
+                    }
+                }
+                let depth = shadow.len();
+                for (cte_name, _, _) in ctes.iter() {
+                    shadow.push(cte_name.clone());
+                }
+                Self::bind_nested_plan_mut(query, shadow, outer, row);
+                shadow.truncate(depth);
             }
             _ => {}
         }
@@ -4095,6 +4549,30 @@ impl<'a> Executor<'a> {
                 Some(value) => E::Literal(value.clone()),
                 None => E::Column { table, name },
             });
+        }
+        match expr {
+            E::AggregateFunction { args, .. } => {
+                for a in args.iter_mut() {
+                    Self::bind_nested_expr_mut(a, shadow, outer, row);
+                }
+            }
+            E::WindowFunction {
+                args,
+                partition_by,
+                order_by,
+                ..
+            } => {
+                for a in args.iter_mut() {
+                    Self::bind_nested_expr_mut(a, shadow, outer, row);
+                }
+                for p in partition_by.iter_mut() {
+                    Self::bind_nested_expr_mut(p, shadow, outer, row);
+                }
+                for (o, _) in order_by.iter_mut() {
+                    Self::bind_nested_expr_mut(o, shadow, outer, row);
+                }
+            }
+            _ => {}
         }
         Self::for_each_subplan_mut(expr, &mut |sub| Self::bind_nested_plan_mut(sub, shadow, outer, row));
     }
@@ -4127,8 +4605,24 @@ impl<'a> Executor<'a> {
                     Self::for_each_subplan_mut(e, visit);
                 }
             }
-            E::ScalarFunction { args, .. } => {
+            E::ScalarFunction { args, .. } | E::AggregateFunction { args, .. } => {
                 for e in args {
+                    Self::for_each_subplan_mut(e, visit);
+                }
+            }
+            E::WindowFunction {
+                args,
+                partition_by,
+                order_by,
+                ..
+            } => {
+                for e in args {
+                    Self::for_each_subplan_mut(e, visit);
+                }
+                for e in partition_by {
+                    Self::for_each_subplan_mut(e, visit);
+                }
+                for (e, _) in order_by {
                     Self::for_each_subplan_mut(e, visit);
                 }
             }
@@ -4148,6 +4642,15 @@ impl<'a> Executor<'a> {
                     Self::for_each_subplan_mut(e, visit);
                 }
             }
+            E::Tuple { items } => {
+                for e in items {
+                    Self::for_each_subplan_mut(e, visit);
+                }
+            }
+            E::ArraySubscript { array, index } => {
+                Self::for_each_subplan_mut(array, visit);
+                Self::for_each_subplan_mut(index, visit);
+            }
             _ => {}
         }
     }
@@ -4162,28 +4665,31 @@ impl<'a> Executor<'a> {
                 ..
             } => {
                 let visible = alias.as_deref().unwrap_or(table_name);
-                // A subquery nested in this one may name the outer row itself
-                // (`… WHERE EXISTS (SELECT 1 FROM acct AS b WHERE b.id >
-                // acct.id)` inside `(SELECT … FROM acct AS a …)` under `FROM
-                // acct`).
-                Self::expr_has_free_outer_ref(p, Some((schema, visible)), outer)
+                let names = [visible.to_string()];
+                let stamped = scan::schema_with_source(schema, visible, table_name);
+                Self::expr_has_free_outer_ref(p, Some((&stamped, &names)), outer)
                     || Self::nested_expr_names_outer(p, &mut vec![visible.to_string()], outer)
             }
             LogicalPlan::Filter { input, predicate } => {
-                let inner = Self::base_scan_rel(input);
-                Self::expr_has_free_outer_ref(predicate, inner.as_ref().map(|(s, v)| (&**s, v.as_str())), outer)
-                    || Self::level_visible_names(input)
-                        .is_some_and(|mut names| Self::nested_expr_names_outer(predicate, &mut names, outer))
+                let scope = Self::inner_scope(input);
+                let inner_ref = scope.as_ref().map(|(s, n)| (s, n.as_slice()));
+                let mut names = Self::from_visible_names(input);
+                Self::expr_has_free_outer_ref(predicate, inner_ref, outer)
+                    || Self::nested_expr_names_outer(predicate, &mut names, outer)
                     || Self::plan_has_free_outer_ref(input, outer)
             }
-            // The subquery's select list may name the outer row too
-            // (`SELECT MAX(a.id) - acct.id FROM acct AS a …`). Only QUALIFIED
-            // references count there: a bare name may be an aggregate's output.
-            LogicalPlan::Project { input, exprs, .. } => {
-                Self::level_visible_names(input).is_some_and(|mut names| {
-                    exprs
-                        .iter()
-                        .any(|e| Self::nested_expr_names_outer(e, &mut names, outer))
+            LogicalPlan::Project {
+                input,
+                exprs,
+                distinct_on,
+                ..
+            } => {
+                let scope = Self::inner_scope(input);
+                let inner_ref = scope.as_ref().map(|(s, n)| (s, n.as_slice()));
+                let mut names = Self::from_visible_names(input);
+                exprs.iter().chain(distinct_on.iter().flatten()).any(|e| {
+                    Self::expr_has_free_outer_ref(e, inner_ref, outer)
+                        || Self::nested_expr_names_outer(e, &mut names, outer)
                 }) || Self::plan_has_free_outer_ref(input, outer)
             }
             LogicalPlan::Aggregate {
@@ -4192,23 +4698,69 @@ impl<'a> Executor<'a> {
                 aggr_exprs,
                 having,
             } => {
-                let extra_hit = Self::level_visible_names(input).is_some_and(|mut names| {
-                    group_by
-                        .iter()
-                        .chain(aggr_exprs.iter())
-                        .chain(having.iter())
-                        .any(|e| match e {
-                            crate::sql::LogicalExpr::AggregateFunction { args, .. } => args
-                                .iter()
-                                .any(|arg| Self::nested_expr_names_outer(arg, &mut names, outer)),
-                            other => Self::nested_expr_names_outer(other, &mut names, outer),
-                        })
+                let scope = Self::inner_scope(input);
+                let inner_ref = scope.as_ref().map(|(s, n)| (s, n.as_slice()));
+                let mut names = Self::from_visible_names(input);
+                let extra_hit = group_by.iter().chain(aggr_exprs.iter()).chain(having.iter()).any(|e| {
+                    Self::expr_has_free_outer_ref(e, inner_ref, outer)
+                        || Self::nested_expr_names_outer(e, &mut names, outer)
                 });
                 extra_hit || Self::plan_has_free_outer_ref(input, outer)
             }
-            LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Limit { input, .. }
-            | LogicalPlan::LockRows { input, .. } => Self::plan_has_free_outer_ref(input, outer),
+            LogicalPlan::Sort { input, exprs, .. } => {
+                let scope = Self::inner_scope(input);
+                let inner_ref = scope.as_ref().map(|(s, n)| (s, n.as_slice()));
+                let mut names = Self::from_visible_names(input);
+                exprs.iter().any(|e| {
+                    Self::expr_has_free_outer_ref(e, inner_ref, outer)
+                        || Self::nested_expr_names_outer(e, &mut names, outer)
+                }) || Self::plan_has_free_outer_ref(input, outer)
+            }
+            LogicalPlan::Limit { input, .. }
+            | LogicalPlan::LockRows { input, .. }
+            | LogicalPlan::ViewAsOwner { input, .. } => Self::plan_has_free_outer_ref(input, outer),
+            LogicalPlan::Join {
+                left,
+                right,
+                on,
+                lateral,
+                ..
+            } => {
+                let on_hit = on.as_ref().is_some_and(|on_expr| {
+                    let mut cols = Vec::new();
+                    let mut names = Vec::new();
+                    if let Some((ls, ln)) = Self::inner_scope(left) {
+                        cols.extend(ls.columns);
+                        names.extend(ln);
+                    }
+                    if let Some((rs, rn)) = Self::inner_scope(right) {
+                        cols.extend(rs.columns);
+                        names.extend(rn);
+                    }
+                    let combined = Schema { columns: cols };
+                    let mut shadow = names.clone();
+                    Self::expr_has_free_outer_ref(on_expr, Some((&combined, &names)), outer)
+                        || Self::nested_expr_names_outer(on_expr, &mut shadow, outer)
+                });
+                if on_hit || Self::plan_has_free_outer_ref(left, outer) {
+                    return true;
+                }
+                if *lateral {
+                    let masked_outer = Self::lateral_masked_outer(left, outer);
+                    Self::plan_has_free_outer_ref(right, &masked_outer)
+                } else {
+                    Self::plan_has_free_outer_ref(right, outer)
+                }
+            }
+            LogicalPlan::Union { left, right, .. }
+            | LogicalPlan::Intersect { left, right, .. }
+            | LogicalPlan::Except { left, right, .. } => {
+                Self::plan_has_free_outer_ref(left, outer) || Self::plan_has_free_outer_ref(right, outer)
+            }
+            LogicalPlan::With { ctes, query, .. } => {
+                ctes.iter().any(|(_, cte, _)| Self::plan_has_free_outer_ref(cte, outer))
+                    || Self::plan_has_free_outer_ref(query, outer)
+            }
             LogicalPlan::TableFunction { args, .. } => args.iter().any(|a| {
                 Self::expr_has_free_outer_ref(a, None, outer)
                     || Self::nested_expr_names_outer(a, &mut Vec::new(), outer)
@@ -4350,7 +4902,21 @@ impl<'a> Executor<'a> {
                 self.expr_has_correlated_subquery(expr, outer)
                     || list.iter().any(|e| self.expr_has_correlated_subquery(e, outer))
             }
-            E::ScalarFunction { args, .. } => args.iter().any(|expr| self.expr_has_correlated_subquery(expr, outer)),
+            E::ScalarFunction { args, .. } | E::AggregateFunction { args, .. } => {
+                args.iter().any(|expr| self.expr_has_correlated_subquery(expr, outer))
+            }
+            E::WindowFunction {
+                args,
+                partition_by,
+                order_by,
+                ..
+            } => {
+                args.iter().any(|e| self.expr_has_correlated_subquery(e, outer))
+                    || partition_by.iter().any(|e| self.expr_has_correlated_subquery(e, outer))
+                    || order_by
+                        .iter()
+                        .any(|(e, _)| self.expr_has_correlated_subquery(e, outer))
+            }
             E::Case {
                 expr,
                 when_then,
@@ -4365,6 +4931,10 @@ impl<'a> Executor<'a> {
                         .as_ref()
                         .is_some_and(|e| self.expr_has_correlated_subquery(e, outer))
             }
+            E::Tuple { items } => items.iter().any(|e| self.expr_has_correlated_subquery(e, outer)),
+            E::ArraySubscript { array, index } => {
+                self.expr_has_correlated_subquery(array, outer) || self.expr_has_correlated_subquery(index, outer)
+            }
             _ => false,
         }
     }
@@ -4372,7 +4942,7 @@ impl<'a> Executor<'a> {
     /// Bind a subquery's FREE outer column refs to the outer row's values (in place).
     fn bind_expr_to_outer(
         expr: &mut crate::sql::LogicalExpr,
-        inner: Option<(&Schema, &str)>,
+        inner: Option<(&Schema, &[String])>,
         outer: &Schema,
         row: &Tuple,
     ) {
@@ -4406,8 +4976,24 @@ impl<'a> Executor<'a> {
                     Self::bind_expr_to_outer(e, inner, outer, row);
                 }
             }
-            E::ScalarFunction { args, .. } => {
+            E::ScalarFunction { args, .. } | E::AggregateFunction { args, .. } => {
                 for expr in args {
+                    Self::bind_expr_to_outer(expr, inner, outer, row);
+                }
+            }
+            E::WindowFunction {
+                args,
+                partition_by,
+                order_by,
+                ..
+            } => {
+                for expr in args {
+                    Self::bind_expr_to_outer(expr, inner, outer, row);
+                }
+                for expr in partition_by {
+                    Self::bind_expr_to_outer(expr, inner, outer, row);
+                }
+                for (expr, _) in order_by {
                     Self::bind_expr_to_outer(expr, inner, outer, row);
                 }
             }
@@ -4430,6 +5016,15 @@ impl<'a> Executor<'a> {
             // The left side of `x IN (SELECT …)` belongs to this level; the
             // sub-plans are bound by `bind_plan_mut` (nested levels).
             E::InSubquery { expr, .. } => Self::bind_expr_to_outer(expr, inner, outer, row),
+            E::Tuple { items } => {
+                for e in items {
+                    Self::bind_expr_to_outer(e, inner, outer, row);
+                }
+            }
+            E::ArraySubscript { array, index } => {
+                Self::bind_expr_to_outer(array, inner, outer, row);
+                Self::bind_expr_to_outer(index, inner, outer, row);
+            }
             _ => {}
         }
     }
@@ -4451,32 +5046,38 @@ impl<'a> Executor<'a> {
                 table_name,
                 ..
             } => {
-                let inner = schema.clone();
                 let visible = alias.clone().unwrap_or_else(|| table_name.clone());
+                let stamped = scan::schema_with_source(schema, &visible, table_name);
+                let names = [visible.clone()];
                 if let Some(p) = predicate {
-                    Self::bind_expr_to_outer(p, Some((&inner, &visible)), outer, row);
-                    // Nested levels that name the outer row (see
-                    // `plan_has_free_outer_ref`).
+                    Self::bind_expr_to_outer(p, Some((&stamped, &names)), outer, row);
                     Self::bind_nested_expr_mut(p, &mut vec![visible], outer, row);
                 }
             }
             LogicalPlan::Filter { input, predicate } => {
-                let inner = Self::base_scan_rel(input);
-                Self::bind_expr_to_outer(predicate, inner.as_ref().map(|(s, v)| (&**s, v.as_str())), outer, row);
-                if let Some(mut names) = Self::level_visible_names(input) {
-                    Self::bind_nested_expr_mut(predicate, &mut names, outer, row);
-                }
+                let scope = Self::inner_scope(input);
+                let inner_ref = scope.as_ref().map(|(s, n)| (s, n.as_slice()));
+                Self::bind_expr_to_outer(predicate, inner_ref, outer, row);
+                let mut names = Self::from_visible_names(input);
+                Self::bind_nested_expr_mut(predicate, &mut names, outer, row);
                 Self::bind_plan_mut(input, outer, row);
             }
-            // Qualified and outer-only references in the select list (see
-            // `plan_has_free_outer_ref`), plus LATERAL derived projections.
-            LogicalPlan::Project { input, exprs, .. } => {
-                let inner_schema = input.schema();
+            LogicalPlan::Project {
+                input,
+                exprs,
+                distinct_on,
+                ..
+            } => {
+                let scope = Self::inner_scope(input);
+                let inner_ref = scope.as_ref().map(|(s, n)| (s, n.as_slice()));
+                let mut names = Self::from_visible_names(input);
                 for e in exprs.iter_mut() {
-                    Self::bind_expr_to_outer(e, Some((&inner_schema, "")), outer, row);
+                    Self::bind_expr_to_outer(e, inner_ref, outer, row);
+                    Self::bind_nested_expr_mut(e, &mut names, outer, row);
                 }
-                if let Some(mut names) = Self::level_visible_names(input) {
-                    for e in exprs.iter_mut() {
+                if let Some(es) = distinct_on.as_mut() {
+                    for e in es.iter_mut() {
+                        Self::bind_expr_to_outer(e, inner_ref, outer, row);
                         Self::bind_nested_expr_mut(e, &mut names, outer, row);
                     }
                 }
@@ -4489,20 +5090,36 @@ impl<'a> Executor<'a> {
                     Self::bind_nested_expr_mut(arg, &mut empty_names, outer, row);
                 }
             }
-            LogicalPlan::Join { left, right, on, .. } => {
+            LogicalPlan::Join {
+                left,
+                right,
+                on,
+                lateral,
+                ..
+            } => {
                 if let Some(on_expr) = on {
-                    let combined_cols: Vec<crate::Column> = left
-                        .schema()
-                        .columns
-                        .iter()
-                        .chain(right.schema().columns.iter())
-                        .cloned()
-                        .collect();
-                    let inner_schema = Schema { columns: combined_cols };
-                    Self::bind_expr_to_outer(on_expr, Some((&inner_schema, "")), outer, row);
+                    let mut cols = Vec::new();
+                    let mut names = Vec::new();
+                    if let Some((ls, ln)) = Self::inner_scope(left) {
+                        cols.extend(ls.columns);
+                        names.extend(ln);
+                    }
+                    if let Some((rs, rn)) = Self::inner_scope(right) {
+                        cols.extend(rs.columns);
+                        names.extend(rn);
+                    }
+                    let combined = Schema { columns: cols };
+                    let mut shadow = names.clone();
+                    Self::bind_expr_to_outer(on_expr, Some((&combined, &names)), outer, row);
+                    Self::bind_nested_expr_mut(on_expr, &mut shadow, outer, row);
                 }
                 Self::bind_plan_mut(left, outer, row);
-                Self::bind_plan_mut(right, outer, row);
+                if *lateral {
+                    let masked_outer = Self::lateral_masked_outer(left, outer);
+                    Self::bind_plan_mut(right, &masked_outer, row);
+                } else {
+                    Self::bind_plan_mut(right, outer, row);
+                }
             }
             LogicalPlan::Union { left, right, .. }
             | LogicalPlan::Intersect { left, right, .. }
@@ -4522,26 +5139,32 @@ impl<'a> Executor<'a> {
                 aggr_exprs,
                 having,
             } => {
-                if let Some(mut names) = Self::level_visible_names(input) {
-                    for e in group_by
-                        .iter_mut()
-                        .chain(aggr_exprs.iter_mut())
-                        .chain(having.iter_mut())
-                    {
-                        if let crate::sql::LogicalExpr::AggregateFunction { args, .. } = e {
-                            for arg in args.iter_mut() {
-                                Self::bind_nested_expr_mut(arg, &mut names, outer, row);
-                            }
-                        } else {
-                            Self::bind_nested_expr_mut(e, &mut names, outer, row);
-                        }
-                    }
+                let scope = Self::inner_scope(input);
+                let inner_ref = scope.as_ref().map(|(s, n)| (s, n.as_slice()));
+                let mut names = Self::from_visible_names(input);
+                for e in group_by
+                    .iter_mut()
+                    .chain(aggr_exprs.iter_mut())
+                    .chain(having.iter_mut())
+                {
+                    Self::bind_expr_to_outer(e, inner_ref, outer, row);
+                    Self::bind_nested_expr_mut(e, &mut names, outer, row);
                 }
                 Self::bind_plan_mut(input, outer, row);
             }
-            LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Limit { input, .. }
-            | LogicalPlan::LockRows { input, .. } => Self::bind_plan_mut(input, outer, row),
+            LogicalPlan::Sort { input, exprs, .. } => {
+                let scope = Self::inner_scope(input);
+                let inner_ref = scope.as_ref().map(|(s, n)| (s, n.as_slice()));
+                let mut names = Self::from_visible_names(input);
+                for e in exprs.iter_mut() {
+                    Self::bind_expr_to_outer(e, inner_ref, outer, row);
+                    Self::bind_nested_expr_mut(e, &mut names, outer, row);
+                }
+                Self::bind_plan_mut(input, outer, row);
+            }
+            LogicalPlan::Limit { input, .. }
+            | LogicalPlan::LockRows { input, .. }
+            | LogicalPlan::ViewAsOwner { input, .. } => Self::bind_plan_mut(input, outer, row),
             _ => {}
         }
     }
@@ -4655,6 +5278,36 @@ impl<'a> Executor<'a> {
                     .map(|expr| self.materialize_subqueries_with_outer(expr, outer, row))
                     .collect::<Result<Vec<_>>>()?,
             }),
+            E::AggregateFunction { fun, args, distinct } => Ok(E::AggregateFunction {
+                fun: fun.clone(),
+                args: args
+                    .iter()
+                    .map(|expr| self.materialize_subqueries_with_outer(expr, outer, row))
+                    .collect::<Result<Vec<_>>>()?,
+                distinct: *distinct,
+            }),
+            E::WindowFunction {
+                fun,
+                args,
+                partition_by,
+                order_by,
+                frame,
+            } => Ok(E::WindowFunction {
+                fun: fun.clone(),
+                args: args
+                    .iter()
+                    .map(|expr| self.materialize_subqueries_with_outer(expr, outer, row))
+                    .collect::<Result<Vec<_>>>()?,
+                partition_by: partition_by
+                    .iter()
+                    .map(|expr| self.materialize_subqueries_with_outer(expr, outer, row))
+                    .collect::<Result<Vec<_>>>()?,
+                order_by: order_by
+                    .iter()
+                    .map(|(expr, asc)| Ok((self.materialize_subqueries_with_outer(expr, outer, row)?, *asc)))
+                    .collect::<Result<Vec<_>>>()?,
+                frame: frame.clone(),
+            }),
             E::InSet { expr, values, negated } => Ok(E::InSet {
                 expr: Box::new(self.materialize_subqueries_with_outer(expr, outer, row)?),
                 values: values.clone(),
@@ -4722,6 +5375,16 @@ impl<'a> Executor<'a> {
                     else_result: me,
                 })
             }
+            E::Tuple { items } => Ok(E::Tuple {
+                items: items
+                    .iter()
+                    .map(|e| self.materialize_subqueries_with_outer(e, outer, row))
+                    .collect::<Result<Vec<_>>>()?,
+            }),
+            E::ArraySubscript { array, index } => Ok(E::ArraySubscript {
+                array: Box::new(self.materialize_subqueries_with_outer(array, outer, row)?),
+                index: Box::new(self.materialize_subqueries_with_outer(index, outer, row)?),
+            }),
             _ => Ok(expr.clone()),
         }
     }
@@ -5118,8 +5781,8 @@ impl<'a> Executor<'a> {
                     group_by,
                     ..
                 } => {
-                    let raw_schema = if let Some((scan_schema, visible)) = Self::base_scan_rel(agg_input) {
-                        Arc::new(scan::schema_with_source(scan_schema.as_ref(), &visible, &visible))
+                    let raw_schema = if let Some((stamped, _)) = Self::inner_scope(agg_input) {
+                        Arc::new(stamped)
                     } else {
                         agg_input.schema()
                     };
@@ -6735,7 +7398,7 @@ impl<'a> Executor<'a> {
                     for (i, (expr, alias)) in exprs.iter().zip(aliases.iter()).enumerate() {
                         if matches!(expr, LogicalExpr::WindowFunction { .. }) {
                             window_indices.insert(i, window_exprs.len());
-                            window_exprs.push((expr.clone(), alias.clone()));
+                            window_exprs.push((self.materialize_subqueries(expr)?, alias.clone()));
                         }
                     }
 
@@ -6766,20 +7429,22 @@ impl<'a> Executor<'a> {
                     let modified_exprs: Vec<LogicalExpr> = exprs
                         .iter()
                         .enumerate()
-                        .map(|(i, expr)| match window_indices.get(&i) {
-                            // Reference the appended window column by POSITION. By
-                            // name, two window calls that share an output name
-                            // (`count(*) OVER (ORDER BY id), count(*) OVER ()` are
-                            // `count` both) both read the first one's column, and a
-                            // window call named like an input column read that.
-                            Some(&k) => LogicalExpr::BoundColumn {
-                                index: input_col_count + k,
-                                table: None,
-                                name: aliases.get(i).cloned().unwrap_or_default(),
-                            },
-                            None => expr.clone(),
+                        .map(|(i, expr)| {
+                            Ok(match window_indices.get(&i) {
+                                // Reference the appended window column by POSITION. By
+                                // name, two window calls that share an output name
+                                // (`count(*) OVER (ORDER BY id), count(*) OVER ()` are
+                                // `count` both) both read the first one's column, and a
+                                // window call named like an input column read that.
+                                Some(&k) => LogicalExpr::BoundColumn {
+                                    index: input_col_count + k,
+                                    table: None,
+                                    name: aliases.get(i).cloned().unwrap_or_default(),
+                                },
+                                None => self.materialize_subqueries(expr)?,
+                            })
                         })
-                        .collect();
+                        .collect::<Result<Vec<_>>>()?;
 
                     Ok(Box::new(
                         ProjectOperator::new_with_distinct_on(
@@ -7009,6 +7674,7 @@ impl<'a> Executor<'a> {
                             && !matches!(as_of, Some(AsOfClause::VersionsBetween { .. }))
                             && !storage.is_branch_active()
                             && !Self::is_registry_backed_system_view(table_name)
+                            && !self.txn_forces_slow_reads_for_table(table_name)
                         {
                             // Storage-level OFFSET pushdown: skip the first
                             // `offset` rows without deserialising them, then
@@ -7448,12 +8114,20 @@ impl<'a> Executor<'a> {
                         return Ok(Box::new(scan::MaterializedOperator::new(kept, output_schema)));
                     }
                 }
-                // Materialize any uncorrelated subqueries in the HAVING expression.
+                // Materialize any uncorrelated subqueries in GROUP BY, aggregates, and HAVING.
+                let group_by = group_by
+                    .iter()
+                    .map(|g| self.materialize_subqueries(g))
+                    .collect::<Result<Vec<_>>>()?;
+                let aggr_exprs = aggr_exprs
+                    .iter()
+                    .map(|a| self.materialize_subqueries(a))
+                    .collect::<Result<Vec<_>>>()?;
                 let having = having.as_ref().map(|h| self.materialize_subqueries(h)).transpose()?;
                 Ok(Box::new(AggregateOperator::new(
                     input_op,
-                    group_by.clone(),
-                    aggr_exprs.clone(),
+                    group_by,
+                    aggr_exprs,
                     having,
                     self.parameters.clone(),
                     self.timeout_ctx.clone(),
@@ -8671,6 +9345,7 @@ impl<'a> Executor<'a> {
     fn txn_snapshot_is_statement_fresh(txn: &crate::storage::Transaction) -> bool {
         txn.isolation_level() == crate::session::IsolationLevel::ReadCommitted
             && (txn.session_id().is_some() || txn.is_statement_scoped())
+            && txn.existing_ddl_journal().is_none_or(|j| j.is_empty())
     }
 
     /// R2.3 coarse fast-path gate, for sites that haven't resolved the target
@@ -8700,8 +9375,10 @@ impl<'a> Executor<'a> {
     ///   preserving the R2.3 exclusion of non-refreshing global-slot transactions
     ///   (`session_id() == None && !is_statement_scoped()`).
     pub(crate) fn txn_supports_index_probe(&self) -> bool {
-        self.transaction
-            .is_some_and(|txn| txn.serializable_txn().is_some() || Self::txn_snapshot_is_statement_fresh(txn))
+        self.transaction.is_some_and(|txn| {
+            !txn.is_statement_view_query_read()
+                && (txn.serializable_txn().is_some() || Self::txn_snapshot_is_statement_fresh(txn))
+        })
     }
 }
 

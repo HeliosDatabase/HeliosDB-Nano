@@ -420,6 +420,7 @@ pub(super) fn handle_create_index(executor: &Executor, plan: &LogicalPlan) -> Re
     } = plan
     {
         if let Some(storage) = executor.storage() {
+            crate::storage::ddl_journal::refuse_rows_of_renamed(table_name)?;
             crate::shard::ddl::check_create_unique_index(storage, table_name, options, column_name)?;
             if crate::storage::shard_catalog::shard_key_info(storage, table_name)?.is_some() {
                 crate::shard::ddl::check_no_active_move_for_ddl(storage, "CREATE INDEX on a sharded table")?;
@@ -1067,7 +1068,9 @@ pub(super) fn handle_drop_tables(
             continue;
         }
         if let Some(txn) = executor.transaction() {
-            txn.discard_staged_for_table(table);
+            if txn.has_savepoints() || txn.has_implicit_savepoint() {
+                txn.promote_escrow_for_table(table)?;
+            }
         }
         catalog.stage_drop_table_after_dependencies(table, &all, &mut ddl)?;
         dropped.push(table.clone());
@@ -1088,6 +1091,11 @@ pub(super) fn handle_drop_tables(
     ddl.commit()
         .map_err(|e| Error::storage(format!("{}: batch delete failed: {}", label, e)))?
         .wait_replicated();
+    if let Some(txn) = executor.transaction() {
+        for table in &dropped {
+            txn.discard_staged_for_table(table)?;
+        }
+    }
     catalog.finish_dropped_table_history(&dropped);
     Ok(empty_ddl_result(executor))
 }

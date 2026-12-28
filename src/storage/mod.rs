@@ -98,6 +98,7 @@ pub(crate) mod table_locks;
 // Spec R5.5: what a row version written before a table's layout changed needs to be
 // read under its definition now (`meta:table_layout:`).
 pub(crate) mod table_layout;
+pub(crate) mod table_moves;
 mod transaction;
 pub(crate) use transaction::{StagedEscrowDelta, StatementQueryReadGuard};
 mod vector_index;
@@ -212,6 +213,7 @@ pub use transaction::debug_next_commit_stamped;
 pub use transaction::{
     RowLockHold, Transaction, TransactionSavepointSnapshot, UncommittedWriteCensus, UncommittedWriteHold,
 };
+pub(crate) use vector_index::exact_distance;
 pub use vector_index::{
     PersistentPolicy, StandardDumpState, StandardIndexDump, StoredVectorRecord, StoredVectorSearchResult,
     VectorIndexManager, VectorIndexMetadata, VectorIndexStats, VectorIndexType, VectorIndexUndoOp,

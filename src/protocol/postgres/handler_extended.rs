@@ -122,7 +122,8 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
             && !query.as_bytes().contains(&b'?')
             && !self.database.shared_sql_cache_bypassed()
             && !self.database.session_holds_temp_tables(self.session_id)
-            && !self.database.session_null_ordering_is_legacy(self.session_id);
+            && !self.database.session_null_ordering_is_legacy(self.session_id)
+            && self.database.session_ddl_journal_len(self.session_id) == 0;
         let scope = if reuse_allowed { self.session_scope() } else { None };
         if reuse_allowed
             && self
@@ -364,6 +365,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
             && !self.database.session_on_branch(self.session_id)
             && !self.database.session_holds_temp_tables(self.session_id)
             && !self.database.session_null_ordering_is_legacy(self.session_id)
+            && self.database.session_ddl_journal_len(self.session_id) == 0
         {
             if let Some((nsql, bound_literals)) = crate::sql::normalize::normalize_select_literals(&query) {
                 if !bound_literals.is_empty() {
@@ -410,6 +412,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
             && !self.database.session_on_branch(self.session_id)
             && !self.database.session_holds_temp_tables(self.session_id)
             && !self.database.session_null_ordering_is_legacy(self.session_id)
+            && self.database.session_ddl_journal_len(self.session_id) == 0
         {
             if let Some((schema, pinned, epoch)) = self.database.try_cached_wire_parameterized_plan(&query) {
                 self.prepared_statements.store_statement(PreparedStatement {
@@ -2491,7 +2494,10 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
         // Spec R5.4 (P11): and for a session holding temp tables, whose bare names
         // resolve to its temp schema first. Planned here, with no session
         // installed, `INSERT INTO t` named the permanent `t` (or none at all).
-        if database.session_holds_temp_tables(session_id) || database.session_null_ordering_is_legacy(session_id) {
+        if database.session_holds_temp_tables(session_id)
+            || database.session_null_ordering_is_legacy(session_id)
+            || database.session_ddl_journal_len(session_id) > 0
+        {
             return None;
         }
         // Spec R5.6: and while the layout epochs it was built under are current; a
@@ -2575,10 +2581,12 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
         if self.database.session_on_branch(self.session_id) {
             return None;
         }
-        // Spec R5.4 (P11): likewise for a session holding temp tables, or when
-        // session `null_ordering = 'legacy'` diverges from shared cache default.
+        // Spec R5.4 (P11): likewise for a session holding temp tables, when
+        // session `null_ordering = 'legacy'` diverges from shared cache default,
+        // or when the session has uncommitted DDL in its transaction journal.
         if self.database.session_holds_temp_tables(self.session_id)
             || self.database.session_null_ordering_is_legacy(self.session_id)
+            || self.database.session_ddl_journal_len(self.session_id) > 0
         {
             return None;
         }
@@ -2728,7 +2736,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
         let on_branch = self.database.session_on_branch(self.session_id);
         // Spec R5.4 (P11): a temp table can shadow a permanent one of its name.
         let temp = self.database.session_holds_temp_tables(self.session_id);
-        let ddl_journal_len = self.database.session_ddl_journal_len(self.session_id);
+        let (ddl_journal_len, ddl_journal_rev) = self.database.session_ddl_journal_stamp(self.session_id);
         if !schema_active && !on_branch && !temp && ddl_journal_len == 0 {
             return None;
         }
@@ -2739,7 +2747,9 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
         } else {
             None
         };
-        Some(format!("{schema:?} {path:?} {branch:?} {temp} ddl:{ddl_journal_len}"))
+        Some(format!(
+            "{schema:?} {path:?} {branch:?} {temp} ddl:{ddl_journal_len}:{ddl_journal_rev}"
+        ))
     }
 
     /// `statement`'s result schema derived again, by the rule Parse used, when
@@ -2957,6 +2967,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
         // sprinter 6bc4a4040eb7 (phase B3): type the parameters from the
         // session's branch catalog when it is on a branch.
         let _branch_catalog = self.temp_namespace_guard();
+        let _ddl_journal = self.database.session_ddl_journal_bind_guard(self.session_id);
         let _engine_scope = crate::sql::sequences::EngineScope::enter(&self.database.storage);
         let current_schema = self.database.session_current_schema(self.session_id).unwrap_or(None);
         let current_search_path = self.database.session_search_path(self.session_id).unwrap_or_default();
@@ -3034,6 +3045,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
         // will execute against — on a branch, its branch catalog's definition
         // (an ADD COLUMN on the branch widens the RowDescription there only).
         let _branch_catalog = self.temp_namespace_guard();
+        let _ddl_journal = self.database.session_ddl_journal_bind_guard(self.session_id);
         let _engine_scope = crate::sql::sequences::EngineScope::enter(&self.database.storage);
 
         // Resolve bare names against THIS session's `search_path` so Describe

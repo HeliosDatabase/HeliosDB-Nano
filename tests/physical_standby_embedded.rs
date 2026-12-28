@@ -53,7 +53,7 @@ use heliosdb_nano::replication::history::load_or_create_primary_history;
 use heliosdb_nano::replication::physical::{poll_source, FlushMemo, MAX_BATCH_BYTES};
 use heliosdb_nano::replication::physical_applier::{DerivedStateListener, NoopDerivedStateListener, PhysicalApplier};
 use heliosdb_nano::storage::lockfree::LockFreeIngestionConfig;
-use heliosdb_nano::storage::{StorageEngine, WriteGate};
+use heliosdb_nano::storage::{ArtIndexType, StorageEngine, WriteGate};
 use heliosdb_nano::{Config, EmbeddedDatabase, Tuple, Value, PHYSICAL_STANDBY_WRITE_REFUSED};
 use rocksdb::DB;
 use sha2::{Digest, Sha256};
@@ -234,6 +234,10 @@ impl Standby {
                 applied += 1;
             }
         }
+    }
+
+    fn rebuilds(&self) -> u64 {
+        self.applier.as_ref().expect("the standby is served").stats().rebuilds
     }
 }
 
@@ -918,4 +922,655 @@ fn key_rotation_is_refused_on_a_physical_standby() {
     let attached = primary.rotate_encryption_key([9; 32]).unwrap_err().to_string();
     assert!(attached.contains("serves 1 physical standby(s)"), "{attached}");
     assert!(attached.contains("node n at 127.0.0.1:41000"), "{attached}");
+}
+
+const STANDBY_ROWS: i64 = 1200;
+
+fn standby_vector(seed: i64) -> Vec<f32> {
+    (1..=16i64)
+        .map(|d| {
+            let rem = i16::try_from((seed * 7919 + d * 104_729 + seed * seed * d * 31) % 2003).unwrap();
+            f32::from(rem) / 1000.0 - 1.0
+        })
+        .collect()
+}
+
+fn standby_literal(v: &[f32]) -> String {
+    let parts: Vec<String> = v.iter().map(|x| format!("{x:.3}")).collect();
+    format!("'[{}]'", parts.join(","))
+}
+
+fn standby_check(db: &EmbeddedDatabase, table: &str, base: i64, at: &str) {
+    let ids = |sql: &str| -> Vec<i64> {
+        let rows = db.query(sql, &[]).unwrap_or_else(|e| panic!("{at}: {sql}: {e}"));
+        rows.iter()
+            .map(|row| match row.values[0] {
+                Value::Int8(id) => id,
+                Value::Int4(id) => i64::from(id),
+                ref other => panic!("{other:?}"),
+            })
+            .collect()
+    };
+    assert_eq!(
+        ids(&format!("SELECT count(*) FROM {table}")),
+        [STANDBY_ROWS],
+        "{at}: {table}"
+    );
+    assert_eq!(
+        ids(&format!("SELECT id FROM {table} WHERE id = {}", base + 77)),
+        [base + 77],
+        "{at}: {table}"
+    );
+    let mut group = ids(&format!("SELECT id FROM {table} WHERE grp = 7"));
+    group.sort_unstable();
+    let right: Vec<i64> = (0..STANDBY_ROWS / 50).map(|n| base + n * 50 + 7).collect();
+    assert_eq!(group, right, "{at}: {table}");
+    let mut hits = 0;
+    for q in 0..10 {
+        let to = standby_vector(1_000_000 + q);
+        let distance = |id: i64| -> f32 { standby_vector(id).iter().zip(&to).map(|(a, b)| (a - b) * (a - b)).sum() };
+        let mut near: Vec<(f32, i64)> = (1..=STANDBY_ROWS).map(|n| (distance(base + n), base + n)).collect();
+        near.sort_by(|a, b| a.partial_cmp(b).unwrap());
+        let found = ids(&format!(
+            "SELECT id FROM {table} ORDER BY v <-> {} LIMIT 10",
+            standby_literal(&to)
+        ));
+        hits += near.iter().take(10).filter(|(_, id)| found.contains(id)).count();
+    }
+    assert!(hits >= 85, "{at}: {table} finds {hits} of 100 nearest rows");
+}
+
+fn standby_check_ownership(standby: &Standby, table: &str, grp_index: &str, hnsw_index: &str, at: &str) {
+    let art = standby.engine.art_indexes();
+    assert!(art.index_exists(grp_index), "{at}: {grp_index} missing");
+    assert_eq!(
+        art.index_kind_and_table(grp_index).map(|(_, owner)| owner),
+        Some(table.to_string()),
+        "{at}: {grp_index} owner"
+    );
+    assert!(
+        art.list_table_indexes(table)
+            .iter()
+            .any(|(name, _, _)| name == grp_index),
+        "{at}: {table} list_table_indexes missing {grp_index}"
+    );
+    assert_eq!(
+        art.index_entry_count(grp_index),
+        Some(u64::try_from(STANDBY_ROWS).unwrap()),
+        "{at}: {grp_index} entry count"
+    );
+    assert_eq!(
+        art.pk_index_len(table),
+        Some(usize::try_from(STANDBY_ROWS).unwrap()),
+        "{at}: {table} pk_index_len"
+    );
+    let vec_idx = standby.engine.vector_indexes();
+    assert!(
+        vec_idx
+            .indexes_on_table(table)
+            .iter()
+            .any(|(name, _)| name == hnsw_index),
+        "{at}: {table} vector_indexes missing {hnsw_index}"
+    );
+    assert_eq!(
+        vec_idx.get_metadata(hnsw_index).unwrap().table_name,
+        table,
+        "{at}: {hnsw_index} metadata table_name"
+    );
+}
+
+/// Each table's rows with their nearest neighbours, by an index and by the test's own
+/// arithmetic, after tables were swapped by renames on the primary.
+#[test]
+fn a_standbys_indexes_follow_tables_the_primary_renames() {
+    let mut setup = Vec::new();
+    for (table, base) in [("live", 0), ("fresh", 100_000)] {
+        setup.push(format!(
+            "CREATE TABLE {table} (id BIGINT PRIMARY KEY, grp INT, v VECTOR(16))"
+        ));
+        for from in (1..=STANDBY_ROWS).step_by(300) {
+            let rows: Vec<String> = (from..from + 300)
+                .map(|n| {
+                    format!(
+                        "({},{},{})",
+                        base + n,
+                        n % 50,
+                        standby_literal(&standby_vector(base + n))
+                    )
+                })
+                .collect();
+            setup.push(format!("INSERT INTO {table} VALUES {}", rows.join(",")));
+        }
+        setup.push(format!("CREATE INDEX {table}_grp ON {table} (grp)"));
+        setup.push(format!(
+            "CREATE INDEX {table}_h ON {table} USING hnsw (v vector_l2_ops)"
+        ));
+    }
+    let setup: Vec<&str> = setup.iter().map(String::as_str).collect();
+    let standby = Standby::new(&setup);
+
+    standby_check(standby.db(), "live", 0, "before");
+    standby_check(standby.db(), "fresh", 100_000, "before");
+    standby_check_ownership(&standby, "live", "live_grp", "live_h", "before");
+    standby_check_ownership(&standby, "fresh", "fresh_grp", "fresh_h", "before");
+    standby.run(&["ALTER TABLE live RENAME TO old", "ALTER TABLE fresh RENAME TO live"]);
+    standby.sync();
+    standby_check(standby.db(), "live", 100_000, "one by one");
+    standby_check(standby.db(), "old", 0, "one by one");
+    standby_check_ownership(&standby, "live", "fresh_grp", "fresh_h", "one by one");
+    standby_check_ownership(&standby, "old", "live_grp", "live_h", "one by one");
+    let fresh_art = standby.engine.art_indexes().list_table_indexes("fresh");
+    assert!(fresh_art.is_empty(), "expected empty: {fresh_art:?}");
+    let fresh_vec = standby.engine.vector_indexes().indexes_on_table("fresh");
+    assert!(fresh_vec.is_empty(), "expected empty: {fresh_vec:?}");
+    standby.run(&[
+        "BEGIN",
+        "ALTER TABLE live RENAME TO spare",
+        "ALTER TABLE old RENAME TO live",
+        "ALTER TABLE spare RENAME TO fresh",
+        "COMMIT",
+    ]);
+    standby.sync();
+    standby_check(standby.db(), "live", 0, "in a transaction");
+    standby_check(standby.db(), "fresh", 100_000, "in a transaction");
+    standby_check_ownership(&standby, "live", "live_grp", "live_h", "in a transaction");
+    standby_check_ownership(&standby, "fresh", "fresh_grp", "fresh_h", "in a transaction");
+    let old_art = standby.engine.art_indexes().list_table_indexes("old");
+    assert!(old_art.is_empty(), "expected empty: {old_art:?}");
+    let old_vec = standby.engine.vector_indexes().indexes_on_table("old");
+    assert!(old_vec.is_empty(), "expected empty: {old_vec:?}");
+    let spare_art = standby.engine.art_indexes().list_table_indexes("spare");
+    assert!(spare_art.is_empty(), "expected empty: {spare_art:?}");
+    let spare_vec = standby.engine.vector_indexes().indexes_on_table("spare");
+    assert!(spare_vec.is_empty(), "expected empty: {spare_vec:?}");
+    // What the primary writes afterwards goes to the right index as well.
+    // No row of either table has it: the vectors repeat every 2003 seeds.
+    let far = standby_vector(1500);
+    standby.run(&[&format!(
+        "INSERT INTO fresh VALUES (900001, 7, {})",
+        standby_literal(&far)
+    )]);
+    standby.sync();
+    let nearest = |table: &str| {
+        let sql = format!(
+            "SELECT id FROM {table} ORDER BY v <-> {} LIMIT 1",
+            standby_literal(&far)
+        );
+        values(standby.db().query(&sql, &[]).unwrap())
+    };
+    assert_eq!(nearest("fresh"), [[Value::Int8(900_001)]]);
+    assert_ne!(nearest("live"), [[Value::Int8(900_001)]]);
+    assert_eq!(standby.refusals(), 0);
+}
+
+#[test]
+fn standby_vector_index_follows_rename_column_and_same_txn_dml() {
+    for persistent in [false, true] {
+        let with_clause = if persistent { " WITH (persistent = true)" } else { "" };
+        let mut setup = vec!["CREATE TABLE t (id BIGINT PRIMARY KEY, grp INT, v VECTOR(16))".to_string()];
+        for from in (1..=STANDBY_ROWS).step_by(300) {
+            let rows: Vec<String> = (from..from + 300)
+                .map(|n| format!("({n},{},{})", n % 50, standby_literal(&standby_vector(n))))
+                .collect();
+            setup.push(format!("INSERT INTO t VALUES {}", rows.join(",")));
+        }
+        setup.push(format!(
+            "CREATE INDEX t_h ON t USING hnsw (v vector_l2_ops){with_clause}"
+        ));
+        let setup_refs: Vec<&str> = setup.iter().map(String::as_str).collect();
+        let standby = Standby::new(&setup_refs);
+
+        standby.run(&[
+            "BEGIN",
+            "ALTER TABLE t RENAME COLUMN v TO v2",
+            &format!(
+                "INSERT INTO t VALUES (9001, 1, {})",
+                standby_literal(&standby_vector(1501))
+            ),
+            &format!(
+                "UPDATE t SET v2 = {} WHERE id = 10",
+                standby_literal(&standby_vector(1502))
+            ),
+            "DELETE FROM t WHERE id = 11",
+            "COMMIT",
+        ]);
+        standby.sync();
+
+        assert_eq!(
+            standby.engine.vector_indexes().indexes_on_table("t"),
+            vec![("t_h".to_string(), "v2".to_string())],
+            "persistent={persistent}"
+        );
+        let ann_id = |seed: i64| -> Vec<Vec<Value>> {
+            values(
+                standby
+                    .db()
+                    .query(
+                        &format!(
+                            "SELECT id FROM t ORDER BY v2 <-> {} LIMIT 1",
+                            standby_literal(&standby_vector(seed))
+                        ),
+                        &[],
+                    )
+                    .unwrap(),
+            )
+        };
+        assert_eq!(ann_id(1501), [[Value::Int8(9001)]], "persistent={persistent}");
+        assert_eq!(ann_id(1502), [[Value::Int8(10)]], "persistent={persistent}");
+        assert!(
+            standby
+                .db()
+                .query("SELECT id FROM t WHERE id = 11", &[])
+                .unwrap()
+                .is_empty(),
+            "persistent={persistent}: deleted row 11 must be absent"
+        );
+
+        // Subsequent autocommit DML must continue maintaining the renamed column's index.
+        standby.run(&[&format!(
+            "INSERT INTO t VALUES (9002, 2, {})",
+            standby_literal(&standby_vector(1503))
+        )]);
+        standby.sync();
+        assert_eq!(ann_id(1503), [[Value::Int8(9002)]], "persistent={persistent}");
+        assert_eq!(standby.refusals(), 0);
+    }
+}
+
+#[test]
+fn standby_add_foreign_key_then_rename_to_registers_and_backfills_index() {
+    let standby = Standby::new(&[
+        "CREATE TABLE p (id INT PRIMARY KEY)",
+        "INSERT INTO p VALUES (10), (20)",
+        "CREATE TABLE c (id INT PRIMARY KEY, pid INT)",
+        "INSERT INTO c VALUES (1, 10), (2, 20)",
+    ]);
+
+    standby.run(&[
+        "BEGIN",
+        "ALTER TABLE c ADD CONSTRAINT c_pid_fk FOREIGN KEY (pid) REFERENCES p(id)",
+        "ALTER TABLE c RENAME TO c2",
+        "COMMIT",
+    ]);
+    standby.sync();
+
+    let c_art = standby.engine.art_indexes().list_table_indexes("c");
+    assert!(c_art.is_empty(), "old name must have no indexes: {c_art:?}");
+    let renamed_art = standby.engine.art_indexes().list_table_indexes("c2");
+    assert!(
+        renamed_art
+            .iter()
+            .any(|(name, _, _)| name == "c_pid_fk" || name == "c2_pid_fk"),
+        "c2 must own FK index on standby: {renamed_art:?}"
+    );
+    assert_eq!(
+        values(standby.db().query("SELECT id FROM c2 WHERE pid = 10", &[]).unwrap()),
+        [[Value::Int4(1)]]
+    );
+    assert_eq!(
+        values(standby.db().query("SELECT id FROM c2 WHERE pid = 20", &[]).unwrap()),
+        [[Value::Int4(2)]]
+    );
+    assert_eq!(standby.refusals(), 0);
+}
+
+#[test]
+fn standby_rename_create_same_fk_name_and_drop_readd_fk() {
+    use heliosdb_nano::storage::ArtIndexType;
+
+    let standby = Standby::new(&[
+        "CREATE TABLE p (id INT PRIMARY KEY)",
+        "INSERT INTO p VALUES (10), (20)",
+        "CREATE TABLE c (id INT PRIMARY KEY, pid INT, pid2 INT)",
+        "INSERT INTO c VALUES (1, 10, 20)",
+        "ALTER TABLE c ADD CONSTRAINT shared_fk FOREIGN KEY (pid) REFERENCES p(id)",
+    ]);
+
+    standby.run(&[
+        "BEGIN",
+        "ALTER TABLE c RENAME TO c2",
+        "CREATE TABLE c (id INT PRIMARY KEY, pid INT, pid2 INT)",
+        "ALTER TABLE c ADD CONSTRAINT shared_fk FOREIGN KEY (pid) REFERENCES p(id)",
+        "INSERT INTO c VALUES (2, 20, 10)",
+        "COMMIT",
+    ]);
+    standby.sync();
+
+    for tbl in ["c", "c2"] {
+        let idxs = standby.engine.art_indexes().list_table_indexes(tbl);
+        assert!(
+            idxs.iter()
+                .any(|(_, kind, cols)| *kind == ArtIndexType::ForeignKey && cols == &["pid"]),
+            "{tbl} must own FK index on standby: {idxs:?}"
+        );
+    }
+    assert_eq!(
+        values(standby.db().query("SELECT id FROM c WHERE pid = 20", &[]).unwrap()),
+        [[Value::Int4(2)]]
+    );
+    assert_eq!(
+        values(standby.db().query("SELECT id FROM c2 WHERE pid = 10", &[]).unwrap()),
+        [[Value::Int4(1)]]
+    );
+
+    standby.run(&[
+        "BEGIN",
+        "ALTER TABLE c DROP CONSTRAINT shared_fk",
+        "ALTER TABLE c ADD CONSTRAINT shared_fk FOREIGN KEY (pid2) REFERENCES p(id)",
+        "COMMIT",
+    ]);
+    standby.sync();
+
+    let c_idxs = standby.engine.art_indexes().list_table_indexes("c");
+    assert!(
+        c_idxs
+            .iter()
+            .any(|(_, kind, cols)| *kind == ArtIndexType::ForeignKey && cols == &["pid2"]),
+        "standby c must have FK index on pid2: {c_idxs:?}"
+    );
+    assert!(
+        !c_idxs
+            .iter()
+            .any(|(_, kind, cols)| *kind == ArtIndexType::ForeignKey && cols == &["pid"]),
+        "standby c must not retain stale FK index on pid: {c_idxs:?}"
+    );
+    assert_eq!(
+        values(standby.db().query("SELECT id FROM c WHERE pid2 = 10", &[]).unwrap()),
+        [[Value::Int4(2)]]
+    );
+    assert_eq!(standby.refusals(), 0);
+}
+
+#[test]
+fn probe_3c_standby_auto_fk_name_rename_create_and_cross_table() {
+    use heliosdb_nano::storage::ArtIndexType;
+
+    let standby = Standby::new(&[
+        "CREATE TABLE p (id INT PRIMARY KEY)",
+        "INSERT INTO p VALUES (10), (20)",
+        "CREATE TABLE c_auto (id INT PRIMARY KEY, pid INT)",
+        "INSERT INTO c_auto VALUES (1, 10)",
+        "ALTER TABLE c_auto ADD FOREIGN KEY (pid) REFERENCES p(id)",
+    ]);
+
+    standby.run(&[
+        "BEGIN",
+        "ALTER TABLE c_auto RENAME TO c_auto2",
+        "CREATE TABLE c_auto (id INT PRIMARY KEY, pid INT)",
+        "ALTER TABLE c_auto ADD FOREIGN KEY (pid) REFERENCES p(id)",
+        "INSERT INTO c_auto VALUES (2, 20)",
+        "COMMIT",
+    ]);
+    standby.sync();
+
+    for tbl in ["c_auto", "c_auto2"] {
+        let idxs = standby.engine.art_indexes().list_table_indexes(tbl);
+        assert!(
+            idxs.iter()
+                .any(|(_, k, cols)| *k == ArtIndexType::ForeignKey && cols.as_slice() == ["pid"]),
+            "standby {tbl} missing auto-named FK index: {idxs:?}"
+        );
+    }
+    assert_eq!(
+        values(standby.db().query("SELECT id FROM c_auto WHERE pid = 20", &[]).unwrap()),
+        [[Value::Int4(2)]]
+    );
+    assert_eq!(
+        values(
+            standby
+                .db()
+                .query("SELECT id FROM c_auto2 WHERE pid = 10", &[])
+                .unwrap()
+        ),
+        [[Value::Int4(1)]]
+    );
+    assert_eq!(standby.refusals(), 0);
+}
+
+#[test]
+fn probe_standby_rename_column_pk_unique_fk_and_genuine_drop_add() {
+    use heliosdb_nano::storage::ArtIndexType;
+
+    let standby = Standby::new(&[
+        "CREATE TABLE parents (id INT PRIMARY KEY, code TEXT UNIQUE)",
+        "INSERT INTO parents VALUES (1, 'c1'), (2, 'c2')",
+        "CREATE TABLE children (id INT PRIMARY KEY, tag TEXT, pcode TEXT REFERENCES parents(code), CONSTRAINT ch_tag_uq UNIQUE (tag))",
+        "INSERT INTO children VALUES (10, 't1', 'c1'), (20, 't2', 'c2')",
+    ]);
+
+    let initial_rebuilds = standby.rebuilds();
+
+    // 4a. Rename PK column on children -> rebuilds must stay 0
+    standby.run(&["ALTER TABLE children RENAME COLUMN id TO cid"]);
+    standby.sync();
+    assert_eq!(standby.rebuilds(), initial_rebuilds, "PK rename must not rebuild");
+    assert_eq!(
+        values(
+            standby
+                .db()
+                .query("SELECT cid FROM children WHERE cid = 10", &[])
+                .unwrap()
+        ),
+        [[Value::Int4(10)]]
+    );
+
+    // 4b. Rename named UNIQUE column on children -> rebuilds must stay 0
+    standby.run(&["ALTER TABLE children RENAME COLUMN tag TO label"]);
+    standby.sync();
+    assert_eq!(standby.rebuilds(), initial_rebuilds, "UNIQUE rename must not rebuild");
+    assert_eq!(
+        values(
+            standby
+                .db()
+                .query("SELECT label FROM children WHERE label = 't2'", &[])
+                .unwrap()
+        ),
+        [[Value::String("t2".to_string())]]
+    );
+
+    // 4c. Rename parent referenced column + child FK column in ONE batch -> rebuilds must stay 0
+    standby.run(&[
+        "BEGIN",
+        "ALTER TABLE parents RENAME COLUMN code TO p_code",
+        "ALTER TABLE children RENAME COLUMN pcode TO parent_code",
+        "COMMIT",
+    ]);
+    standby.sync();
+    assert_eq!(
+        standby.rebuilds(),
+        initial_rebuilds,
+        "in-batch parent+child FK column rename must not rebuild"
+    );
+    assert_eq!(
+        values(
+            standby
+                .db()
+                .query("SELECT cid FROM children WHERE parent_code = 'c2'", &[])
+                .unwrap()
+        ),
+        [[Value::Int4(20)]]
+    );
+
+    // 4d. Genuine DROP CONSTRAINT + ADD CONSTRAINT with SAME name on DIFFERENT column -> MUST rebuild!
+    standby.run(&[
+        "BEGIN",
+        "ALTER TABLE children DROP CONSTRAINT ch_tag_uq",
+        "ALTER TABLE children ADD CONSTRAINT ch_tag_uq UNIQUE (parent_code)",
+        "COMMIT",
+    ]);
+    standby.sync();
+    assert!(
+        standby.rebuilds() > initial_rebuilds,
+        "DROP+ADD same constraint name on different column MUST trigger rebuild, got rebuilds={}",
+        standby.rebuilds()
+    );
+    let ch_idxs = standby.engine.art_indexes().list_table_indexes("children");
+    assert!(
+        ch_idxs
+            .iter()
+            .any(|(_, k, cols)| *k == ArtIndexType::Unique && cols.as_slice() == ["parent_code"]),
+        "standby must have rebuilt UNIQUE index on parent_code: {ch_idxs:?}"
+    );
+    assert!(
+        !ch_idxs
+            .iter()
+            .any(|(_, k, cols)| *k == ArtIndexType::Unique && cols.as_slice() == ["label"]),
+        "standby must not keep stale UNIQUE index on label: {ch_idxs:?}"
+    );
+    assert_eq!(standby.refusals(), 0);
+}
+
+#[test]
+fn standby_parent_rename_then_drop_cascade_retires_child_fk_indexes() {
+    let standby = Standby::new(&[
+        "CREATE TABLE p_sep (id INT PRIMARY KEY)",
+        "INSERT INTO p_sep VALUES (10)",
+        "CREATE TABLE c_sep (id INT PRIMARY KEY, pid INT)",
+        "ALTER TABLE c_sep ADD CONSTRAINT c_sep_fk FOREIGN KEY (pid) REFERENCES p_sep(id)",
+        "INSERT INTO c_sep VALUES (1, 10)",
+        "CREATE TABLE p_one (id INT PRIMARY KEY)",
+        "INSERT INTO p_one VALUES (20)",
+        "CREATE TABLE c_one (id INT PRIMARY KEY, pid INT)",
+        "ALTER TABLE c_one ADD CONSTRAINT c_one_fk FOREIGN KEY (pid) REFERENCES p_one(id)",
+        "INSERT INTO c_one VALUES (2, 20)",
+    ]);
+
+    // Separate sync batches: rename parent, sync, then DROP CASCADE, sync.
+    standby.run(&["ALTER TABLE p_sep RENAME TO p_sep2"]);
+    standby.sync();
+    standby.run(&["DROP TABLE p_sep2 CASCADE"]);
+    standby.sync();
+    assert!(
+        !standby
+            .engine
+            .art_indexes()
+            .list_table_indexes("c_sep")
+            .iter()
+            .any(|(_, k, _)| *k == ArtIndexType::ForeignKey),
+        "standby c_sep leaked FK ART index after separate-batch parent rename + DROP CASCADE"
+    );
+
+    // Single-transaction batch: rename parent + DROP CASCADE in one commit.
+    standby.run(&[
+        "BEGIN",
+        "ALTER TABLE p_one RENAME TO p_one2",
+        "DROP TABLE p_one2 CASCADE",
+        "COMMIT",
+    ]);
+    standby.sync();
+    assert!(
+        !standby
+            .engine
+            .art_indexes()
+            .list_table_indexes("c_one")
+            .iter()
+            .any(|(_, k, _)| *k == ArtIndexType::ForeignKey),
+        "standby c_one leaked FK ART index after single-txn parent rename + DROP CASCADE"
+    );
+    assert_eq!(standby.refusals(), 0);
+}
+
+fn standby_ids(db: &EmbeddedDatabase, sql: &str) -> Vec<i64> {
+    let mut out: Vec<i64> = db
+        .query(sql, &[])
+        .unwrap_or_else(|e| panic!("standby query `{sql}`: {e}"))
+        .into_iter()
+        .map(|row| match &row.values[0] {
+            Value::Int2(n) => i64::from(*n),
+            Value::Int4(n) => i64::from(*n),
+            Value::Int8(n) => *n,
+            other => panic!("expected integer from `{sql}`, got {other:?}"),
+        })
+        .collect();
+    out.sort_unstable();
+    out
+}
+
+fn standby_fk_names(engine: &StorageEngine, table: &str) -> Vec<String> {
+    engine
+        .art_indexes()
+        .list_table_indexes(table)
+        .into_iter()
+        .filter(|(_, k, _)| *k == ArtIndexType::ForeignKey)
+        .map(|(n, _, _)| n)
+        .collect()
+}
+
+#[test]
+fn probe4a_standby_rename_create_drop_cascade_single_txn_and_multi_batch() {
+    let standby = Standby::new(&[
+        "CREATE TABLE p_s (id INT PRIMARY KEY)",
+        "INSERT INTO p_s VALUES (10)",
+        "CREATE TABLE c_s (id INT PRIMARY KEY, pid INT)",
+        "ALTER TABLE c_s ADD CONSTRAINT cs_fk FOREIGN KEY (pid) REFERENCES p_s(id)",
+        "INSERT INTO c_s VALUES (1, 10)",
+        "CREATE TABLE p_m (id INT PRIMARY KEY)",
+        "INSERT INTO p_m VALUES (20)",
+        "CREATE TABLE c_m (id INT PRIMARY KEY, pid INT)",
+        "ALTER TABLE c_m ADD CONSTRAINT cm_fk FOREIGN KEY (pid) REFERENCES p_m(id)",
+        "INSERT INTO c_m VALUES (2, 20)",
+    ]);
+
+    // 1. Single-transaction replay
+    standby.run(&[
+        "BEGIN",
+        "ALTER TABLE p_s RENAME TO p_s2",
+        "CREATE TABLE p_s (id INT PRIMARY KEY)",
+        "INSERT INTO p_s VALUES (100)",
+        "CREATE TABLE c_s2 (id INT PRIMARY KEY, pid INT)",
+        "ALTER TABLE c_s2 ADD CONSTRAINT cs2_fk FOREIGN KEY (pid) REFERENCES p_s(id)",
+        "INSERT INTO c_s2 VALUES (10, 100)",
+        "DROP TABLE p_s2 CASCADE",
+        "COMMIT",
+    ]);
+    standby.sync();
+
+    assert!(
+        standby_fk_names(&standby.engine, "c_s").is_empty(),
+        "standby c_s leaked FK index after single-txn RENAME+CREATE+DROP CASCADE"
+    );
+    assert!(standby.engine.art_indexes().get_fk_info("cs_fk").is_none());
+    let cs2_fks = standby_fk_names(&standby.engine, "c_s2");
+    assert_eq!(cs2_fks.len(), 1, "standby c_s2 missing FK index: {cs2_fks:?}");
+    assert_eq!(
+        standby.engine.art_indexes().get_fk_info("cs2_fk").unwrap().ref_table,
+        "p_s"
+    );
+    assert_eq!(standby_ids(standby.db(), "SELECT id FROM p_s"), [100]);
+    assert_eq!(standby_ids(standby.db(), "SELECT id FROM c_s2 WHERE pid = 100"), [10]);
+    assert!(standby.db().query("SELECT * FROM p_s2", &[]).is_err());
+
+    // 2. Multi-batch replay (sync between each step)
+    standby.run(&["ALTER TABLE p_m RENAME TO p_m2"]);
+    standby.sync();
+    standby.run(&[
+        "CREATE TABLE p_m (id INT PRIMARY KEY)",
+        "INSERT INTO p_m VALUES (200)",
+        "CREATE TABLE c_m2 (id INT PRIMARY KEY, pid INT)",
+        "ALTER TABLE c_m2 ADD CONSTRAINT cm2_fk FOREIGN KEY (pid) REFERENCES p_m(id)",
+        "INSERT INTO c_m2 VALUES (20, 200)",
+    ]);
+    standby.sync();
+    standby.run(&["DROP TABLE p_m2 CASCADE"]);
+    standby.sync();
+
+    assert!(
+        standby_fk_names(&standby.engine, "c_m").is_empty(),
+        "standby c_m leaked FK index after multi-batch RENAME+CREATE+DROP CASCADE"
+    );
+    assert!(standby.engine.art_indexes().get_fk_info("cm_fk").is_none());
+    let multi_c_m2_fks = standby_fk_names(&standby.engine, "c_m2");
+    assert_eq!(
+        multi_c_m2_fks.len(),
+        1,
+        "standby c_m2 missing FK index: {multi_c_m2_fks:?}"
+    );
+    assert_eq!(
+        standby.engine.art_indexes().get_fk_info("cm2_fk").unwrap().ref_table,
+        "p_m"
+    );
+    assert_eq!(standby_ids(standby.db(), "SELECT id FROM p_m"), [200]);
+    assert_eq!(standby_ids(standby.db(), "SELECT id FROM c_m2 WHERE pid = 200"), [20]);
+    assert!(standby.db().query("SELECT * FROM p_m2", &[]).is_err());
+    assert_eq!(standby.refusals(), 0);
 }

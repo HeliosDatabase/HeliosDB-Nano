@@ -5671,6 +5671,7 @@ where
             let cached_query = if is_show_branches
                 || self.database.session_in_transaction(self.session_id)
                 || self.database.session_schema_active(self.session_id)
+                || self.database.session_holds_temp_tables(self.session_id)
             {
                 None
             } else {
@@ -6260,7 +6261,10 @@ where
             return self.handle_copy_binary_from_stdin(copy).await;
         }
 
-        let rel_name = copy.relation_name();
+        let (_, rel_name, _, _) = match self.resolve_copy_target_columns(&copy) {
+            Ok(v) => v,
+            Err((code, msg)) => return self.send_error("ERROR", code, &msg, None, None).await,
+        };
         // Privileges: INSERT is asked before the client is told to send rows
         // (the same check the load makes; with no rows it changes nothing).
         if let Some(Err(e)) = self
@@ -6378,54 +6382,96 @@ where
         }
     }
 
-    /// Resolve the target table key and ordered `(column_name, DataType)` list for
-    /// `COPY <rel> [(cols)] FROM STDIN`.
+    /// Resolve `(effective_sql_schema, catalog_storage_key, Schema)` for
+    /// `COPY <rel> ... FROM STDIN`, checking `pg_temp_<pid>` ahead of
+    /// `session_search_path` when `copy.schema` is `None`.
+    fn resolve_copy_target_inner(
+        &self,
+        copy: &super::copy::CopyStatement,
+    ) -> Option<(Option<String>, String, crate::Schema)> {
+        let _temp_ns = self.temp_namespace_guard();
+        let _ddl_journal = self.database.session_ddl_journal_bind_guard(self.session_id);
+        let catalog = self.database.storage.catalog();
+        let mut candidates: Vec<(Option<String>, String)> = Vec::new();
+        let session_temp_schema = if self.database.session_holds_temp_tables(self.session_id) {
+            self.database
+                .session_backend_pid(self.session_id)
+                .ok()
+                .map(crate::sql::temp_tables::temp_schema_for)
+        } else {
+            None
+        };
+        if let Some(explicit_schema) = &copy.schema {
+            if explicit_schema == "pg_temp" {
+                if let Some(ts) = session_temp_schema {
+                    candidates.push((Some(ts.clone()), format!("{ts}.{}", copy.table)));
+                }
+            } else if explicit_schema == "public" {
+                candidates.push((Some("public".to_string()), copy.table.clone()));
+            } else {
+                candidates.push((
+                    Some(explicit_schema.clone()),
+                    format!("{explicit_schema}.{}", copy.table),
+                ));
+            }
+        } else {
+            if let Some(ref ts) = session_temp_schema {
+                candidates.push((Some(ts.clone()), format!("{ts}.{}", copy.table)));
+            }
+            for sp in self.database.session_search_path(self.session_id).unwrap_or_default() {
+                if sp == "pg_temp" {
+                    if let Some(ref ts) = session_temp_schema {
+                        candidates.push((Some(ts.clone()), format!("{ts}.{}", copy.table)));
+                    }
+                } else if sp == "public" {
+                    candidates.push((Some("public".to_string()), copy.table.clone()));
+                } else {
+                    candidates.push((Some(sp.clone()), format!("{sp}.{}", copy.table)));
+                }
+            }
+            candidates.push((Some("public".to_string()), copy.table.clone()));
+        }
+        for (sql_schema, storage_key) in candidates {
+            if let Ok(schema) = catalog.get_table_schema(&storage_key) {
+                return Some((sql_schema, storage_key, schema));
+            }
+        }
+        None
+    }
+
+    /// Resolve `(effective_sql_schema, catalog_storage_key)` for `COPY FROM STDIN`,
+    /// falling back to the statement's literal schema/table if not yet in catalog.
+    fn resolve_copy_target_relation(&self, copy: &super::copy::CopyStatement) -> (Option<String>, String) {
+        if let Some((sql_schema, storage_key, _)) = self.resolve_copy_target_inner(copy) {
+            return (sql_schema, storage_key);
+        }
+        let storage_key = match copy.schema.as_deref() {
+            Some(schema) if schema != "public" => copy.relation_name(),
+            _ => copy.table.clone(),
+        };
+        (copy.schema.clone(), storage_key)
+    }
+
+    /// Resolve the effective schema, target table key, and ordered
+    /// `(column_name, DataType)` list for `COPY <rel> [(cols)] FROM STDIN`.
     fn resolve_copy_target_columns(
         &self,
         copy: &super::copy::CopyStatement,
-    ) -> std::result::Result<(String, Vec<String>, Vec<crate::DataType>), (&'static str, String)> {
-        let catalog = self.database.storage.catalog();
-        let mut candidates = Vec::new();
-        if let Some(explicit_schema) = &copy.schema {
-            if explicit_schema.eq_ignore_ascii_case("public") {
-                candidates.push(copy.table.clone());
-            }
-            candidates.push(format!("{explicit_schema}.{}", copy.table));
-        } else {
-            for sp in self.database.session_search_path(self.session_id).unwrap_or_default() {
-                if sp.eq_ignore_ascii_case("public") {
-                    candidates.push(copy.table.clone());
-                } else {
-                    candidates.push(format!("{sp}.{}", copy.table));
-                }
-            }
-            candidates.push(copy.table.clone());
-        }
-        let mut found = None;
-        for cand in candidates {
-            if let Ok(schema) = catalog.get_table_schema(&cand) {
-                found = Some((cand, schema));
-                break;
-            }
-        }
-        let Some((resolved_key, table_schema)) = found else {
+    ) -> std::result::Result<(Option<String>, String, Vec<String>, Vec<crate::DataType>), (&'static str, String)> {
+        let Some((resolved_schema, resolved_key, table_schema)) = self.resolve_copy_target_inner(copy) else {
             return Err(("42P01", format!("relation \"{}\" does not exist", copy.relation_name())));
         };
 
         if copy.columns.is_empty() {
             let names = table_schema.columns.iter().map(|c| c.name.clone()).collect();
             let types = table_schema.columns.iter().map(|c| c.data_type.clone()).collect();
-            return Ok((resolved_key, names, types));
+            return Ok((resolved_schema, resolved_key, names, types));
         }
 
         let mut names = Vec::with_capacity(copy.columns.len());
         let mut types = Vec::with_capacity(copy.columns.len());
         for wanted in &copy.columns {
-            let Some(col) = table_schema
-                .columns
-                .iter()
-                .find(|c| c.name.eq_ignore_ascii_case(wanted))
-            else {
+            let Some(col) = table_schema.columns.iter().find(|c| c.name == *wanted) else {
                 return Err((
                     "42703",
                     format!(
@@ -6437,12 +6483,12 @@ where
             names.push(col.name.clone());
             types.push(col.data_type.clone());
         }
-        Ok((resolved_key, names, types))
+        Ok((resolved_schema, resolved_key, names, types))
     }
 
     /// `COPY ... FROM STDIN WITH (FORMAT binary)` wire state machine.
     async fn handle_copy_binary_from_stdin(&mut self, copy: super::copy::CopyStatement) -> Result<()> {
-        let (resolved_rel, col_names, col_types) = match self.resolve_copy_target_columns(&copy) {
+        let (resolved_schema, resolved_rel, col_names, col_types) = match self.resolve_copy_target_columns(&copy) {
             Ok(v) => v,
             Err((code, msg)) => return self.send_error("ERROR", code, &msg, None, None).await,
         };
@@ -6535,7 +6581,7 @@ where
             }
         };
 
-        let quoted_rel = copy.quoted_relation();
+        let quoted_rel = super::copy::quote_relation(resolved_schema.as_deref(), &copy.table);
         let applied = crate::runtime_offload::offload_statement(|| {
             self.apply_copy_binary_rows(&quoted_rel, &col_names, &decoded_rows)
         })?;
@@ -6634,10 +6680,7 @@ where
         // `pg_restore`); declines safely for shapes it does not cover, in which
         // case we fall through to the generic SQL path below with identical
         // semantics.
-        let fast_table = match copy.schema.as_deref() {
-            Some(schema) if !schema.eq_ignore_ascii_case("public") => copy.relation_name(),
-            _ => copy.table.clone(),
-        };
+        let (resolved_schema, fast_table) = self.resolve_copy_target_relation(copy);
         let rows = if !self.database.session_in_transaction(self.session_id) {
             // HDB-009: `_for_session`, so a `DEFAULT current_user` column this
             // path evaluates itself records THIS connection's login — the
@@ -6702,7 +6745,12 @@ where
             let _wv = crate::write_volume::stmt_scope(crate::write_volume::StmtClass::Copy);
             let mut err = None;
             for chunk in rows.chunks(BATCH) {
-                if let Some(sql) = super::copy::build_insert_sql(&copy.table, &copy.columns, chunk) {
+                if let Some(sql) = super::copy::build_insert_sql_for_relation(
+                    resolved_schema.as_deref(),
+                    &copy.table,
+                    &copy.columns,
+                    chunk,
+                ) {
                     if let Err(e) = self.database.execute_for_session(self.session_id, &sql) {
                         err = Some(e);
                         break;
@@ -10660,6 +10708,7 @@ fn sqlstate_for_query_execution_message(message: &str) -> &'static str {
     // statement the transaction's own staged rows cannot follow.
     if message.contains(crate::error::ROW_DESCRIPTION_MISMATCH_MARKER)
         || message.contains(crate::error::DDL_OVER_STAGED_ROWS_MARKER)
+        || message.contains(crate::error::ROWS_OF_RENAMED_TABLE_MARKER)
         || message.contains(crate::error::EXPLAIN_ANALYZE_UNSUPPORTED_MARKER)
     {
         return sqlstate::FEATURE_NOT_SUPPORTED; // 0A000

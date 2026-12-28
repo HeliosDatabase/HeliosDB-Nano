@@ -37,6 +37,16 @@ pub struct TableShapeChange {
     pub(crate) renamed_through_row: Option<u64>,
 }
 
+/// A stored [`TableShapeChange`] of one of the times `from`, moved to the time `to`.
+pub(super) fn restamp_shape_change(value: &[u8], from: &std::collections::HashSet<u64>, to: u64) -> Result<Vec<u8>> {
+    let mut change: TableShapeChange =
+        bincode::deserialize(value).map_err(|e| Error::storage(format!("a shape record does not decode: {e}")))?;
+    if from.contains(&change.changed_at) {
+        change.changed_at = to;
+    }
+    bincode::serialize(&change).map_err(|e| Error::storage(format!("Failed to serialize a shape record: {e}")))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 enum TableShapeChangeKind {
     Columns,
@@ -647,19 +657,26 @@ impl<'a> Catalog<'a> {
     pub(crate) fn load_all_trigger_row_mutations_strict(
         &self,
     ) -> Result<Vec<(String, String, crate::sql::triggers::TriggerRowMutation)>> {
-        self.storage
-            .meta_blobs_with_prefix_strict("trigger_rowmut:")?
+        let entries = self.storage.meta_blobs_with_prefix_strict("trigger_rowmut:")?;
+        let has_rowmut = entries.iter().any(|(_, bytes)| !bytes.starts_with(TRIGGER_EXEC_MAGIC));
+        let pair_map = if has_rowmut {
+            self.trigger_key_pair_map_strict()?
+        } else {
+            std::collections::HashMap::new()
+        };
+        entries
             .into_iter()
             .map(|(suffix, bytes)| {
-                let (table, name) = suffix
-                    .rsplit_once(':')
-                    .filter(|(t, n)| !t.is_empty() && !n.is_empty())
-                    .ok_or_else(|| {
-                        Error::storage(format!("physical snapshot trigger_rowmut:{suffix}: malformed key"))
-                    })?;
                 if bytes.starts_with(TRIGGER_EXEC_MAGIC) {
                     return Ok(None);
                 }
+                let (table, name) = pair_map
+                    .get(&suffix)
+                    .map(|(t, n)| (t.as_str(), n.as_str()))
+                    .or_else(|| suffix.rsplit_once(':').filter(|(t, n)| !t.is_empty() && !n.is_empty()))
+                    .ok_or_else(|| {
+                        Error::storage(format!("physical snapshot trigger_rowmut:{suffix}: malformed key"))
+                    })?;
                 let mutation = Self::decode_tagged::<crate::sql::triggers::TriggerRowMutation>(
                     TRIGGER_ROWMUT_MAGIC,
                     TRIGGER_ROWMUT_FORMAT_VERSION,
@@ -1173,6 +1190,7 @@ impl<'a> Catalog<'a> {
         // simply gets `acct_role_name_key_2` and BOTH enforce.
         // `rebuild_all_indexes` registers the same flag through the same call at
         // reopen, so DDL and reopen agree.
+        let prev_masked_hw = super::ddl_journal::current().and_then(|j| j.hidden_row_ceiling(table_name));
         let art_manager = self.storage.art_indexes();
         let mut unique_index_plan: Vec<Vec<String>> = Vec::new();
         for col in schema.columns.iter() {
@@ -1185,7 +1203,10 @@ impl<'a> Catalog<'a> {
             // before `rebuild_all_indexes` ran). Benign, and NOT a name
             // conflict. A user `CREATE UNIQUE INDEX` over the same column does
             // not count — see `constraint_owned_unique_index_on`.
-            if self.constraint_owned_unique_index_on(table_name, &unique_columns)? {
+            // When `prev_masked_hw.is_some()`, this table will get a fresh
+            // private ART namespace below (`table_name` still belongs to the
+            // dropped/renamed-away table until COMMIT).
+            if prev_masked_hw.is_none() && self.constraint_owned_unique_index_on(table_name, &unique_columns)? {
                 continue;
             }
             unique_index_plan.push(unique_columns);
@@ -1209,7 +1230,6 @@ impl<'a> Catalog<'a> {
         // `CreateTable` entry go in the statement's ONE write group, with its
         // constraints, identity and partition records. A table never exists
         // without its id. Sealed as every writer of these keys seals them (`put`).
-        let prev_masked_hw = super::ddl_journal::current().and_then(|j| j.hidden_row_ceiling(table_name));
         let initial_counter = prev_masked_hw.unwrap_or(0);
         if initial_counter > 0 {
             self.storage.ensure_row_counter_at_least(table_name, initial_counter);
@@ -1254,6 +1274,11 @@ impl<'a> Catalog<'a> {
             Some(journal) => journal.register_private_art_table(table_name),
             None => table_name.to_string(),
         };
+        ddl.note_table_change(super::table_moves::TableChange::Created {
+            table: table_name.to_string(),
+            art: art_table_name.clone(),
+            fk_uid_start: art_manager.current_fk_uid(),
+        });
 
         {
             let table = table_name.to_string();
@@ -1319,7 +1344,7 @@ impl<'a> Catalog<'a> {
                 // not written, and its undo takes the trees above back out.
                 Err(e) => {
                     if self
-                        .constraint_owned_unique_index_on(table_name, unique_columns)
+                        .constraint_owned_unique_index_on(&art_table_name, unique_columns)
                         .unwrap_or(false)
                     {
                         tracing::debug!(
@@ -1827,7 +1852,7 @@ impl<'a> Catalog<'a> {
     /// cached in the name-keyed `schema_cache` (it is not main's); a table no
     /// level has an entry for resolves exactly as on main, caches included.
     pub fn get_table_schema(&self, table_name: &str) -> Result<Schema> {
-        self.storage.check_table_readable(table_name)?;
+        self.storage.check_table_available(table_name)?;
         // The temp-table visibility rule applies whatever branch the session
         // is on (and a branch refuses CREATE TEMPORARY TABLE, so no level has
         // an entry for a temp key).
@@ -1880,7 +1905,7 @@ impl<'a> Catalog<'a> {
     /// (phase B3): what a branch's first `ADD COLUMN` starts from and what
     /// MERGE compares and changes.
     pub(crate) fn main_table_schema(&self, table_name: &str) -> Result<Schema> {
-        self.storage.check_table_readable(table_name)?;
+        self.storage.check_table_available(table_name)?;
         // sprinter 1703dba8e82d: a session-private (`pg_temp_*`) relation
         // resolves ONLY for the backend that owns it.
         //
@@ -1974,7 +1999,7 @@ impl<'a> Catalog<'a> {
     /// Resolve `table_name`'s schema as of `as_of_ts` when `snapshot_schema_evolution = "versioned"`
     /// and `as_of_ts >= catalog_history_since`, falling back to [`Self::get_table_schema`] otherwise.
     pub fn table_schema_as_of(&self, table_name: &str, as_of_ts: u64) -> Result<Schema> {
-        self.storage.check_table_readable(table_name)?;
+        self.storage.check_table_available(table_name)?;
         self.refuse_invisible_temp_table(table_name)?;
         if !self.storage.is_time_travel_enabled() || !self.storage.versioned_snapshot_schema() {
             return self.get_table_schema(table_name);
@@ -2988,7 +3013,7 @@ impl<'a> Catalog<'a> {
         let locks: &'a super::table_locks::TableLocks = self.storage.table_locks().as_ref();
         let scope = locks.statement_scope();
         for table in &owners {
-            self.storage.check_table_readable(table)?;
+            self.storage.check_table_available(table)?;
         }
         if locks.current_statement_holds_any()
             && owners
@@ -3044,7 +3069,7 @@ impl<'a> Catalog<'a> {
         tables.sort_unstable();
         tables.dedup();
         for table in &tables {
-            self.storage.check_table_readable(table)?;
+            self.storage.check_table_available(table)?;
         }
         Ok((tables, records))
     }
@@ -3179,9 +3204,25 @@ impl<'a> Catalog<'a> {
         for (child, constraints, retired) in updates {
             self.stage_table_constraints(&child, &constraints, ddl)?;
             ddl.delete(super::index_snapshot::art_snapshot_marker_key(&child));
+            let retired_uids: Vec<(crate::sql::ForeignKeyConstraint, Vec<u64>)> = retired
+                .into_iter()
+                .map(|fk| {
+                    let uids = self
+                        .storage
+                        .art_indexes()
+                        .fk_index_uids_for_constraint(&fk.table_name, &fk);
+                    (fk, uids)
+                })
+                .collect();
             ddl.on_commit_engine(move |storage| {
-                for fk in retired {
-                    storage.art_indexes().retire_fk_index_ram_only(&fk);
+                for (fk, uids) in retired_uids {
+                    if uids.is_empty() {
+                        storage.art_indexes().retire_fk_index_ram_only(&fk);
+                    } else {
+                        for uid in uids {
+                            storage.art_indexes().retire_fk_index_by_uid(uid);
+                        }
+                    }
                 }
             });
         }
@@ -3244,7 +3285,8 @@ impl<'a> Catalog<'a> {
             ddl.delete(Self::index_metadata_key(index_name));
         }
         if ddl.is_journalled() {
-            for (idx_name, _, _) in self.storage.art_indexes().list_table_indexes(table_name) {
+            let art_table = super::ddl_journal::registered_art_table(table_name);
+            for (idx_name, _, _) in self.storage.art_indexes().list_registered_table_indexes(&art_table) {
                 ddl.retire_index(&idx_name);
             }
         }
@@ -3263,6 +3305,9 @@ impl<'a> Catalog<'a> {
         if ddl.is_journalled() {
             let high_water = self.storage.current_row_counter_high_water(table_name);
             ddl.set_row_mask(table_name, high_water);
+            ddl.note_table_change(super::table_moves::TableChange::Dropped {
+                table: table_name.to_string(),
+            });
             let table_for_gen = table_name.to_string();
             ddl.at_commit(move |engine, _commit_ts, batch| {
                 let cat = engine.catalog();
@@ -3288,6 +3333,7 @@ impl<'a> Catalog<'a> {
             self.storage.invalidate_schema_cache(table_name);
         }
 
+        let is_journalled = ddl.is_journalled();
         let table = table_name.to_string();
         ddl.on_commit_engine(move |storage| {
             for (index_name, definition) in &definitions {
@@ -3305,6 +3351,9 @@ impl<'a> Catalog<'a> {
                 }
             }
             storage.art_indexes().retire_table_indexes_ram_only(&table);
+            if !is_journalled {
+                storage.deregister_dropped_table_triggers(&table);
+            }
             if let Err(e) = storage.statistics_cache().invalidate(&table) {
                 tracing::warn!("DROP TABLE '{}': failed to invalidate its statistics: {}", table, e);
             }
@@ -3409,6 +3458,12 @@ impl<'a> Catalog<'a> {
             }
             batch.delete(super::rename_lineage::lineage_key(inc_id));
         }
+        // An archive a rename in this transaction would have filled at the commit.
+        if let Some(journal) = super::ddl_journal::current_non_empty() {
+            if let Some(archive) = journal.table_moves().archive(table_name) {
+                batch.delete(super::table_layout::TableLayout::key(archive));
+            }
+        }
         batch.delete(Self::table_incarnation_key(table_name));
         batch.delete(Self::table_shape_key(table_name));
         // Spec R5.5: a later CREATE of the name starts a history of its own.
@@ -3421,6 +3476,8 @@ impl<'a> Catalog<'a> {
         batch.delete(Self::table_statistics_key(table_name));
         batch.delete(Self::identity_key(table_name));
         batch.delete(Self::column_options_key(table_name));
+        batch.delete(Self::table_options_key(table_name));
+        batch.delete(format!("meta:history_retention:{table_name}").into_bytes());
         self.stage_table_comments_drop(table_name, batch);
         batch.delete(super::index_snapshot::art_snapshot_key(table_name));
         batch.delete(super::index_snapshot::art_snapshot_marker_key(table_name));
@@ -3452,6 +3509,7 @@ impl<'a> Catalog<'a> {
                 .storage
                 .db
                 .raw_iterator_opt(Self::bounded_upper_read_options(b"trigger~"));
+            let active_journal = super::ddl_journal::current_non_empty();
             for prefix in [
                 format!("trigger:{}:", table_name),
                 format!("trigger_rowmut:{}:", table_name),
@@ -3476,6 +3534,13 @@ impl<'a> Catalog<'a> {
                         e
                     );
                 }
+                if let Some(journal) = &active_journal {
+                    for (k, op) in journal.scan_overlay_prefix(pbytes) {
+                        if matches!(op, super::ddl_journal::StagedCatalogOp::Put(_)) {
+                            batch.delete(&k);
+                        }
+                    }
+                }
             }
         }
         for prefix in [
@@ -3483,7 +3548,7 @@ impl<'a> Catalog<'a> {
             format!("meta:col_storage:{}:", table_name),
             Self::attmissing_prefix(table_name),
             format!("meta:acl:table:{}:", table_name),
-            format!("meta:rule:{}:", table_name.to_ascii_lowercase()),
+            format!("meta:rule:{}:", super::pg_objects::normalize_pg_object_name(table_name)),
         ] {
             if let Err(e) = self.stage_prefix_delete(&prefix, batch) {
                 tracing::warn!(
@@ -3494,7 +3559,7 @@ impl<'a> Catalog<'a> {
                 );
             }
         }
-        batch.delete(format!("meta:inherits:{}", table_name.to_ascii_lowercase()).into_bytes());
+        batch.delete(Self::inherits_key(table_name));
 
         // Partition registry. (1) `table_name` is itself a child: detach it
         // from its parent's list, so a later DROP of the parent never touches
@@ -3548,6 +3613,7 @@ impl<'a> Catalog<'a> {
         for key in super::partition_catalog::record_keys_of(table_name) {
             batch.delete(key);
         }
+        super::partition_catalog::forget(self.storage);
         for key in super::shard_catalog::record_keys_of(table_name) {
             batch.delete(key);
         }
@@ -3610,11 +3676,11 @@ impl<'a> Catalog<'a> {
 
     /// `meta:history_purge:{t}`: the history under name `t` is to go, and no table has
     /// the name. See [`Self::history_purge_lock`].
-    fn history_purge_key(table_name: &str) -> Vec<u8> {
+    pub(super) fn history_purge_key(table_name: &str) -> Vec<u8> {
         format!("meta:history_purge:{}", table_name).into_bytes()
     }
 
-    fn stage_history_purge_intent(&self, table_name: &str, batch: &mut rocksdb::WriteBatch) -> Result<()> {
+    pub(super) fn stage_history_purge_intent(&self, table_name: &str, batch: &mut rocksdb::WriteBatch) -> Result<()> {
         // The original's own write holds it; during the replay the name may be a later
         // table's by now.
         if self.storage.in_wal_replay() {
@@ -3628,10 +3694,18 @@ impl<'a> Catalog<'a> {
         Ok(())
     }
 
+    /// Before a commit copies history to `archive` ([`super::table_moves`]): the copies go
+    /// again, unless the commit's own write deletes the record.
+    pub(super) fn begin_history_archive(&self, archive: &str) -> Result<()> {
+        let mut batch = rocksdb::WriteBatch::default();
+        self.stage_history_purge_intent(archive, &mut batch)?;
+        self.storage.write_batch_through_gate(batch)
+    }
+
     /// After a `DROP` or `RENAME` took the table off `table_name`: its history goes, and
     /// the record with it. Never fails the statement, which is done: what is left is
     /// finished by the next `CREATE` or `RENAME` onto the name, or the next open.
-    fn finish_history_purge(&self, table_name: &str) {
+    pub(super) fn finish_history_purge(&self, table_name: &str) {
         if self.storage.in_wal_replay() {
             return;
         }
@@ -3647,6 +3721,9 @@ impl<'a> Catalog<'a> {
     }
 
     fn finish_history_purge_locked(&self, table_name: &str) -> Result<()> {
+        if super::table_moves::is_archive_in_use(table_name) {
+            return Ok(());
+        }
         // A `CREATE` or `RENAME` onto the name finished it already, and its table's
         // history is not this.
         let pending = self
@@ -3882,7 +3959,7 @@ impl<'a> Catalog<'a> {
         opts
     }
 
-    fn has_table_version_history(&self, table_name: &str) -> Result<bool> {
+    pub(super) fn has_table_version_history(&self, table_name: &str) -> Result<bool> {
         if self
             .storage
             .db
@@ -3946,6 +4023,14 @@ impl<'a> Catalog<'a> {
         }
         iter.status()
             .map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
+        if let Some(journal) = super::ddl_journal::current_non_empty() {
+            for (k, op) in journal.scan_overlay_prefix(prefix_bytes) {
+                if matches!(op, super::ddl_journal::StagedCatalogOp::Put(_)) {
+                    batch.delete(&k);
+                    count += 1;
+                }
+            }
+        }
         Ok(count)
     }
 
@@ -4700,6 +4785,15 @@ impl<'a> Catalog<'a> {
                 );
             }
             for fk in &constraints.foreign_keys {
+                if art_manager.has_fk_index(
+                    &fk.table_name,
+                    &fk.name,
+                    &fk.columns,
+                    &fk.references_table,
+                    &fk.references_columns,
+                ) {
+                    continue;
+                }
                 if let Err(e) = art_manager.create_fk_index(
                     &fk.table_name,
                     &fk.columns,
@@ -5089,7 +5183,7 @@ impl<'a> Catalog<'a> {
 
             // A previous failed persistent reopen can fence this table. Never
             // register another usable graph over the same unavailable rows.
-            if let Err(error) = self.storage.check_table_readable(&definition.table_name) {
+            if let Err(error) = self.storage.check_table_available(&definition.table_name) {
                 self.storage
                     .vector_indexes()
                     .mark_degraded(index_name, error.to_string());
@@ -5183,7 +5277,25 @@ impl<'a> Catalog<'a> {
             // R4.2 fast path: reload a dumped HNSW graph instead of
             // re-scanning the table and rebuilding the graph from scratch.
             if matches!(definition.index_type.as_deref(), Some("hnsw")) {
-                if let (Some(sidecar), Some(dir)) = (sidecars.get(index_name), dump_dir.as_ref()) {
+                // A dump of another table is not this index: it was taken before a rename,
+                // or under a release that left the index with the old name's table, whose
+                // rows it then has and misses. The definition is right in both cases.
+                let sidecar = sidecars.get(index_name).filter(|sidecar| {
+                    let same = sidecar.table_name == definition.table_name
+                        && sidecar.column_name.eq_ignore_ascii_case(&definition.column_name);
+                    if !same {
+                        tracing::info!(
+                            "vector index '{}' on '{}.{}': its graph dump is of '{}.{}'; rebuilding from rows",
+                            index_name,
+                            definition.table_name,
+                            definition.column_name,
+                            sidecar.table_name,
+                            sidecar.column_name
+                        );
+                    }
+                    same
+                });
+                if let (Some(sidecar), Some(dir)) = (sidecar, dump_dir.as_ref()) {
                     let reload_started = std::time::Instant::now();
                     match vector_indexes.reload_standard_index(sidecar, dir) {
                         Ok(()) => {
@@ -5342,6 +5454,18 @@ impl<'a> Catalog<'a> {
     /// The internal three-step swap of a CONCURRENT materialized-view refresh is
     /// a different operation and uses [`Self::rename_table_data_swap`].
     pub fn rename_table(&self, old_name: &str, new_name: &str) -> Result<()> {
+        if super::internal_relations::is_hidden_storage_table(old_name)
+            || super::internal_relations::is_hidden_storage_table(new_name)
+        {
+            return Err(Error::query_execution(format!(
+                "Cannot rename internal storage table '{}'",
+                if super::internal_relations::is_hidden_storage_table(old_name) {
+                    old_name
+                } else {
+                    new_name
+                }
+            )));
+        }
         Self::refuse_unstorable_table_name(new_name)?;
         // Check that new table name is not already in use (MAIN's catalog —
         // `rename_table_inner` refuses a branch session).
@@ -5408,14 +5532,28 @@ impl<'a> Catalog<'a> {
             self.storage.materialize_mvcc_branches_up_to(u64::MAX, Some(old_name))?;
         }
 
+        // In a transaction the rows and what else is read from the store by name stay where
+        // they are until the commit, and so does everything in memory.
+        let in_transaction = match super::ddl_journal::current() {
+            Some(journal) => Some(super::table_moves::StagedRename::prepare(
+                self.storage,
+                &journal,
+                old_name,
+                new_name,
+            )?),
+            None => None,
+        };
+
         // Get the schema from old table
         let schema = self.main_table_schema(old_name)?;
 
         // Get current row counter
         let old_counter_key = Self::table_counter_key(old_name);
-        let counter_value = match self.storage.get(&old_counter_key)? {
-            Some(data) => data,
-            None => {
+        let counter_value = match (&in_transaction, self.storage.get(&old_counter_key)?) {
+            (Some(rename), _) => bincode::serialize(&rename.counter)
+                .map_err(|e| Error::storage(format!("Failed to serialize counter: {}", e)))?,
+            (None, Some(data)) => data,
+            (None, None) => {
                 // Default to 0 if counter doesn't exist
                 bincode::serialize(&0u64).map_err(|e| Error::storage(format!("Failed to serialize counter: {}", e)))?
             }
@@ -5460,18 +5598,20 @@ impl<'a> Catalog<'a> {
         // table — its incarnation id moves with it, in the batch that moves its
         // schema, whichever rename this is (the MV swap and WAL replay too).
         let mut incarnation = self.storage.get(&Self::table_incarnation_key(old_name))?;
-        let lineage_incarnation: Option<u64> = if move_side_records && self.storage.time_travel_enabled() {
-            let decoded = incarnation
-                .as_deref()
-                .and_then(|b| bincode::deserialize::<u64>(b).ok())
-                .unwrap_or_else(super::branch_catalog::fresh_table_incarnation);
-            if incarnation.is_none() {
-                incarnation = bincode::serialize(&decoded).ok();
-            }
-            Some(decoded)
-        } else {
-            None
-        };
+        let keeps_history = in_transaction.as_ref().is_none_or(|rename| rename.leaves_store_name);
+        let lineage_incarnation: Option<u64> =
+            if move_side_records && keeps_history && self.storage.time_travel_enabled() {
+                let decoded = incarnation
+                    .as_deref()
+                    .and_then(|b| bincode::deserialize::<u64>(b).ok())
+                    .unwrap_or_else(super::branch_catalog::fresh_table_incarnation);
+                if incarnation.is_none() {
+                    incarnation = bincode::serialize(&decoded).ok();
+                }
+                Some(decoded)
+            } else {
+                None
+            };
 
         // The two values this batch SYNTHESIZES — the schema blob and the row
         // counter — are in-memory plaintext (`schema_bytes` was just serialized
@@ -5519,13 +5659,18 @@ impl<'a> Catalog<'a> {
         }
         batch.delete(Self::table_incarnation_key(old_name));
         // Spec R5.2: the table's missing values move with its rows, or a row older
-        // than a column would read NULL under the new name. Verbatim, like them.
-        self.stage_missing_values_move(old_name, new_name, batch)?;
+        // than a column would read NULL under the new name.
+        self.stage_missing_values_move(old_name, new_name, &mut ddl)?;
+        self.stage_table_statistics_move(old_name, new_name, &mut ddl)?;
+        let batch = ddl.batch_mut();
 
         let old_data_prefix = format!("data:{}:", old_name);
         let old_prefix_bytes = old_data_prefix.as_bytes();
         let new_data_prefix = format!("data:{}:", new_name);
-        let mut highest_row = 0u64;
+        let mut highest_row = in_transaction.as_ref().map_or_else(
+            || self.storage.current_row_counter_high_water(old_name),
+            |rename| rename.counter,
+        );
 
         // Seek to the table's data prefix instead of scanning from the start
         // of the keyspace; stage each move (raw bytes, verbatim) in the batch.
@@ -5533,7 +5678,7 @@ impl<'a> Catalog<'a> {
             rocksdb::IteratorMode::From(old_prefix_bytes, rocksdb::Direction::Forward),
             super::time_travel::bounded_read_options(old_prefix_bytes),
         );
-        for item in iter {
+        for item in iter.take_while(|_| in_transaction.is_none()) {
             let (key, value) = item.map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
 
             if !key.starts_with(old_prefix_bytes) {
@@ -5560,10 +5705,14 @@ impl<'a> Catalog<'a> {
         // Sprinter 6bc4a4040eb7 (B4 fix pass): the old name's history goes after this
         // batch, as a drop's does, and what is left under the new one before it: the name
         // is no table until the batch, and the lock is held until it is written.
-        let new_history = Self::history_purge_lock(new_name);
-        self.purge_version_history_locked(new_name)?;
+        let new_history = in_transaction.is_none().then(|| Self::history_purge_lock(new_name));
+        if new_history.is_some() {
+            self.purge_version_history_locked(new_name)?;
+        }
         batch.delete(Self::history_purge_key(new_name));
-        self.stage_history_purge_intent(old_name, batch)?;
+        if in_transaction.is_none() {
+            self.stage_history_purge_intent(old_name, batch)?;
+        }
         let changed_at = self.storage.next_timestamp();
         let rename_archive_table = if let Some(inc_id) = lineage_incarnation {
             let archive_tbl = super::rename_lineage::archive_table_name(inc_id, changed_at);
@@ -5595,7 +5744,8 @@ impl<'a> Catalog<'a> {
         // reads at the newest snapshot at or before the time, and a rename wrote none: a
         // time after it, with nothing committed since, read at a snapshot before it and
         // was refused as a read from before the rename.
-        let rename_snapshot = if self.storage.time_travel_enabled() {
+        // In a transaction it is the commit's.
+        let rename_snapshot = if self.storage.time_travel_enabled() && in_transaction.is_none() {
             Some(
                 self.storage
                     .snapshot_manager()
@@ -5621,7 +5771,7 @@ impl<'a> Catalog<'a> {
         // silently fails to come back at the next open (`rebuild_all_indexes` cannot
         // find its table), so the rewrite is what makes a renamed table's user
         // indexes durable at all. The live entries follow after the write.
-        let preserved_index_names = self.stage_index_definitions_move(old_name, new_name, &mut ddl);
+        let preserved_index_names = self.stage_index_definitions_move(old_name, new_name, &mut ddl)?;
 
         // #85: carry the table's TRIGGER records to the new name, in this batch
         // (spec R5.3). Both the `trigger:{table}:*` definitions and the
@@ -5640,7 +5790,11 @@ impl<'a> Catalog<'a> {
         // Spec R5.3 (review F8): the dictionaries, the columnar side data and the
         // `meta:col_storage:` records, keyed by the table's name, in this batch too.
         // Last before the write: it takes the zone-stats lock and holds it until then.
-        self.stage_column_side_storage_move(old_name, new_name, None, &mut ddl)?;
+        if in_transaction.is_none() {
+            self.stage_column_side_storage_move(old_name, new_name, None, &mut ddl)?;
+        } else {
+            self.stage_column_storage_records_move(old_name, new_name, None, &mut ddl)?;
+        }
 
         // Spec R1 §4 (sprinter e21903322db7): the rename and its logical-WAL
         // `RenameTable` entry are ONE write group (as `drop_table`'s) — no
@@ -5652,119 +5806,47 @@ impl<'a> Catalog<'a> {
             new_table: new_name.to_string(),
         });
         ddl.exit_after_write("rename", old_name);
+
+        // What the engine keeps by table name in memory follows in the statement's
+        // publication, so that no reader finds the new name with the old table's rows or
+        // indexes (`layout_epochs`): after the write, or at the transaction's commit.
+        let moves_counter = in_transaction.is_none();
+        let mut indexed_as = old_name.to_string();
+        if let Some(mut rename) = in_transaction {
+            rename.at = changed_at;
+            rename.archive.clone_from(&rename_archive_table);
+            rename.move_created_indexes(&preserved_index_names, &mut ddl)?;
+            indexed_as = rename.published_art().to_string();
+            ddl.note_table_change(super::table_moves::TableChange::Renamed(rename));
+        }
+        let fk_ref_cutoff = move_side_records.then(|| self.storage.art_indexes().current_fk_uid());
+        {
+            let (old_name, new_name) = (old_name.to_string(), new_name.to_string());
+            ddl.on_commit_engine(move |storage| {
+                Catalog::new(storage).publish_rename(
+                    &old_name,
+                    &new_name,
+                    &indexed_as,
+                    moves_counter,
+                    schema,
+                    &preserved_index_names,
+                    &moved_constraints,
+                    rename_snapshot,
+                    fk_ref_cutoff,
+                );
+            });
+        }
         let written = ddl
             .commit()
             .map_err(|e| Error::storage(format!("Rename batch write failed: {}", e)))?;
         drop(new_history);
 
-        // Carry the VOLATILE in-memory row-id counter to the new name. The batch
-        // above moved the durable `counter:{table}` key, but `next_row_id_volatile`
-        // seeds a missing in-memory entry at 0 (not from the durable key), so the
-        // first insert into the renamed table would otherwise reuse a row id and
-        // overwrite a pre-existing row (and strand its PK-index key, inflating the
-        // COUNT(*) fast path).
-        self.storage.rename_row_counter(old_name, new_name);
-
-        // Spec R5.3 (review F8): the live trigger registry follows the records the
-        // batch moved. Left keyed by the old name, the renamed table's triggers
-        // stopped firing, `DROP TRIGGER … ON <new>` found nothing, and `DROP TRIGGER
-        // … ON <old>` dropped only the live entry: the record, under the new name,
-        // brought the trigger back at the next open.
-        self.storage.rename_live_table_triggers(old_name, new_name);
-
-        // Rename compression manager resources (no-op - compression handled by RocksDB LZ4)
-        super::CompressionManager::new().rename_table(old_name, new_name)?;
-
-        // Rename ART indexes. Renaming the live entry of a recorded index away from
-        // its record (rewritten above, in the batch) would desync the two: `DROP
-        // INDEX "Account_email_key"` would then find no live index, delete the
-        // record, and leave the renamed entry enforcing forever — an index the user
-        // can neither name nor drop, still rejecting rows.
-        let art_manager = self.storage.art_indexes();
-        if let Err(e) = art_manager.rename_table_indexes(old_name, new_name, &preserved_index_names) {
-            tracing::warn!(
-                "Failed to rename ART indexes from '{}' to '{}': {}",
-                old_name,
-                new_name,
-                e
-            );
-        }
-
-        // CACHES FIRST, and unconditionally. The durable rename is already
-        // committed by the batch above, so from here on the table IS `new_name`
-        // whatever else happens; a cache that still answers for `old_name` (or
-        // does not answer for `new_name`) is wrong on BOTH the success and the
-        // failure path. Doing this after the fallible `move_table_side_records`
-        // below left an error path that skipped it entirely: the rename had
-        // physically happened, the statement reported failure, and the process
-        // went on serving the OLD name from `schema_cache` — a table readable
-        // under a name whose keys no longer exist.
-        //
-        // W1.3: rename changes existence for BOTH names (old → Missing,
-        // new → Table); bump so the existence cache recomputes both. Before the cache
-        // moves (R5 decision 11): a reader's fill of the old name's record either ran
-        // already and is removed here, or finds the generation moved and is refused.
-        self.storage.bump_schema_generation();
-        // Spec R5.2: both names' loaded missing values, before the new name's
-        // schema is in reach (the keys moved in the durable batch above).
-        self.storage.invalidate_missing_values(old_name);
-        self.storage.invalidate_missing_values(new_name);
-        self.storage.invalidate_schema_cache(old_name);
-        self.storage.cache_schema(new_name, schema);
-        // `AS OF` resolves to the rename once the names answer as it left them.
-        if let Some(snapshot) = rename_snapshot {
-            self.storage
-                .snapshot_manager()
-                .publish_rewrite_snapshot(new_name, snapshot);
-        }
-
-        // The per-table SIDE records — `table_constraints:{t}` (every CHECK,
-        // FOREIGN KEY and table-level UNIQUE the table owns), the IDENTITY
-        // record and the Stage-0 partition registry.
-        //
-        // These were left behind entirely: a renamed table's CHECK constraints
-        // and foreign keys silently STOPPED BEING ENFORCED (the enforcement
-        // paths load `table_constraints:{new_name}`, which did not exist, and an
-        // absent record reads as `TableConstraints::default()` — no constraints,
-        // no error), `DROP CONSTRAINT <name>` could no longer find them, and the
-        // orphaned record under the old name was inherited by the next
-        // `CREATE TABLE <old_name>`. Fail-open, durable, and invisible: nothing
-        // reported anything.
-        //
-        // `ALTER TABLE … SET SCHEMA` — which is *implemented as* a rename onto a
-        // new storage key — already carried them by calling this same helper
-        // itself; doing it HERE is what makes every RELATION rename (both
-        // executor families' `AlterTableRename` arms, SET SCHEMA and WAL replay)
-        // get the same treatment from one place. The MV refresh swap is not a
-        // relation rename and opts out — see `rename_table_data_swap`.
-        //
-        // Propagated, not warn-and-continue: a table whose constraint records
-        // did not follow it is a table with unenforced constraints, so the
-        // statement must report failure rather than return success over it. This
-        // is the same posture `alter_table_set_schema` already had (`?`).
-        //
-        // Since B4 they are staged into the rename's batch itself, read before it,
-        // so a refusal to read them refuses the rename before anything changed.
-        //
-        // Skipped by `rename_table_data_swap` (the CONCURRENT MV refresh), where
-        // the rename moves a ROW SET under a stable name rather than renaming a
-        // relation — see that function for why the records must stay put.
-        //
-        // Sprinter 6bc4a4040eb7 (B4 fix pass, R1): moved in the rename's own batch
-        // above (`stage_table_side_records_move`); what is left here is the caches.
-        if move_side_records {
-            self.forget_moved_constraints(&moved_constraints);
-        }
-
-        // GH#56: cached rows are keyed by table NAME. Rows cached under the old
-        // name belong to a relation that no longer has it, and rows cached under
-        // the new name belong to a table that was dropped to make room for it.
-        self.storage.row_cache().invalidate_table(old_name);
-        self.storage.row_cache().invalidate_table(new_name);
-
         // Spec R1 §4: the standbys' acknowledgement last, after the row
         // counter, the ART and index-definition moves and the caches.
         written.wait_replicated();
+        if !moves_counter {
+            return Ok(());
+        }
         if let Some(archive_tbl) = &rename_archive_table {
             let _ = super::rename_lineage::archive_pre_rename_row_history(self.storage, old_name, archive_tbl);
         }
@@ -5774,53 +5856,117 @@ impl<'a> Catalog<'a> {
         Ok(())
     }
 
+    /// Everything the engine keeps in memory under a table's name, after the rename's
+    /// durable write. `indexed_as` is the name its ART indexes are registered under. A
+    /// transaction's row counters move at its commit, all at once
+    /// ([`super::table_moves::publish`]).
+    #[allow(clippy::too_many_arguments)]
+    fn publish_rename(
+        &self,
+        old_name: &str,
+        new_name: &str,
+        indexed_as: &str,
+        moves_counter: bool,
+        schema: Schema,
+        preserved_index_names: &std::collections::HashSet<String>,
+        moved_constraints: &[String],
+        snapshot: Option<super::time_travel::SnapshotMetadata>,
+        fk_ref_cutoff: Option<u64>,
+    ) {
+        let storage = self.storage;
+        // Carry the VOLATILE in-memory row-id counter to the new name. The batch
+        // above moved the durable `counter:{table}` key, but `next_row_id_volatile`
+        // seeds a missing in-memory entry at 0 (not from the durable key), so the
+        // first insert into the renamed table would otherwise reuse a row id and
+        // overwrite a pre-existing row (and strand its PK-index key, inflating the
+        // COUNT(*) fast path).
+        if moves_counter {
+            storage.rename_row_counter(old_name, new_name);
+            // Spec R5.3 (review F8): the live trigger registry follows the records the
+            // batch moved (for autocommit/WAL replay; journalled txns apply `TriggerOverlay`
+            // in `DdlJournal::settle_commit`).
+            storage.rename_live_table_triggers(old_name, new_name);
+        }
+
+        // Rename ART indexes. Renaming the live entry of a recorded index away from
+        // its record (rewritten above, in the batch) would desync the two: `DROP
+        // INDEX "Account_email_key"` would then find no live index, delete the
+        // record, and leave the renamed entry enforcing forever — an index the user
+        // can neither name nor drop, still rejecting rows.
+        if let Err(e) = storage
+            .art_indexes()
+            .rename_table_indexes(indexed_as, new_name, preserved_index_names)
+        {
+            tracing::warn!(
+                "Failed to rename ART indexes from '{}' to '{}': {}",
+                old_name,
+                new_name,
+                e
+            );
+        }
+        if let Some(max_uid) = fk_ref_cutoff {
+            storage
+                .art_indexes()
+                .rename_fk_ref_table_up_to(old_name, new_name, max_uid);
+        }
+        super::partition_catalog::forget(storage);
+        storage
+            .vector_indexes()
+            .move_to_table(preserved_index_names, old_name, new_name);
+
+        // W1.3: rename changes existence for BOTH names (old → Missing,
+        // new → Table); bump so the existence cache recomputes both. Before the cache
+        // moves (R5 decision 11): a reader's fill of the old name's record either ran
+        // already and is removed here, or finds the generation moved and is refused.
+        storage.bump_schema_generation();
+        // Spec R5.2: both names' loaded missing values, before the new name's
+        // schema is in reach (the keys moved in the durable batch above).
+        storage.invalidate_missing_values(old_name);
+        storage.invalidate_missing_values(new_name);
+        storage.invalidate_schema_cache(old_name);
+        storage.cache_schema(new_name, schema);
+        // `AS OF` resolves to the rename once the names answer as it left them.
+        if let Some(snapshot) = snapshot {
+            storage.snapshot_manager().publish_rewrite_snapshot(new_name, snapshot);
+        }
+        self.forget_moved_constraints(moved_constraints);
+        super::partition_catalog::forget(storage);
+        super::shard_catalog::forget(storage);
+
+        // GH#56: cached rows are keyed by table NAME. Rows cached under the old
+        // name belong to a relation that no longer has it, and rows cached under
+        // the new name belong to a table that was dropped to make room for it.
+        for name in [old_name, new_name] {
+            storage.row_cache().invalidate_table(name);
+            storage.predicate_pushdown().remove_table(name);
+            if let Err(e) = storage.statistics_cache().invalidate(name) {
+                tracing::warn!("RENAME TABLE: failed to forget the statistics of '{}': {}", name, e);
+            }
+        }
+    }
+
     /// Spec R5.3: a rename's rewrite of every `meta:index:` record of `old_name` to
     /// name `new_name`, into the rename's own batch. Returns the names of the indexes
-    /// that keep their name (the recorded ones), for `rename_table_indexes`. Fails
-    /// SAFE: with the record list unknown, every live index of the table keeps its
-    /// name (none is rewritten), rather than risk desyncing one.
+    /// that keep their name (the recorded ones), for the live registries. A record that
+    /// cannot be read or written refuses the rename: an index left with the old name is
+    /// the index of whatever table takes that name next.
     fn stage_index_definitions_move(
         &self,
         old_name: &str,
         new_name: &str,
         ddl: &mut super::DdlBatch<'_>,
-    ) -> std::collections::HashSet<String> {
-        let mut preserved: std::collections::HashSet<String> = std::collections::HashSet::new();
-        match self.list_index_definitions() {
-            Ok(definitions) => {
-                for (index_name, mut definition) in definitions {
-                    if definition.table_name != old_name {
-                        continue;
-                    }
-                    preserved.insert(index_name.clone());
-                    definition.table_name = new_name.to_string();
-                    let staged = Self::encode_index_definition(&definition)
-                        .and_then(|value| ddl.put(Self::index_metadata_key(&index_name), &value));
-                    if let Err(e) = staged {
-                        tracing::warn!(
-                            "RENAME TABLE '{}' -> '{}': failed to move index definition '{}': {}",
-                            old_name,
-                            new_name,
-                            index_name,
-                            e
-                        );
-                    }
-                }
+    ) -> Result<std::collections::HashSet<String>> {
+        let mut preserved = std::collections::HashSet::new();
+        for (index_name, mut definition) in self.list_index_definitions()? {
+            if definition.table_name != old_name {
+                continue;
             }
-            Err(e) => {
-                tracing::warn!(
-                    "RENAME TABLE '{}' -> '{}': could not list index definitions ({}); \
-                     leaving every index name unchanged",
-                    old_name,
-                    new_name,
-                    e
-                );
-                for (name, _, _) in self.storage.art_indexes().list_table_indexes(old_name) {
-                    preserved.insert(name);
-                }
-            }
+            definition.table_name = new_name.to_string();
+            let value = Self::encode_index_definition(&definition)?;
+            ddl.put(Self::index_metadata_key(&index_name), &value)?;
+            preserved.insert(index_name);
         }
-        preserved
+        Ok(preserved)
     }
 
     /// Spec R5.3: [`Self::move_table_triggers`], staged into the rename's batch.
@@ -5833,6 +5979,7 @@ impl<'a> Catalog<'a> {
         ddl: &mut super::DdlBatch<'_>,
     ) -> Result<usize> {
         let mut moved = 0usize;
+        let mut moved_triggers = std::collections::HashSet::new();
         let definition_prefix = format!("trigger:{}:", old_name);
         for (trigger_name, value) in self.storage.meta_blobs_with_prefix(&definition_prefix)? {
             let mut definition: crate::sql::TriggerDefinition = match bincode::deserialize(&value) {
@@ -5850,6 +5997,9 @@ impl<'a> Catalog<'a> {
                     continue;
                 }
             };
+            if definition.table_name != old_name {
+                continue;
+            }
             definition.table_name = new_name.to_string();
             let encoded = bincode::serialize(&definition)
                 .map_err(|e| Error::storage(format!("Failed to serialize trigger definition: {}", e)))?;
@@ -5858,6 +6008,7 @@ impl<'a> Catalog<'a> {
             // ever disagreed, deleting by the field would leave the old key behind —
             // the exact orphan this exists to remove.
             ddl.delete(Self::trigger_metadata_key(old_name, &trigger_name));
+            moved_triggers.insert(trigger_name);
             moved += 1;
         }
         // `trigger_rowmut:` does NOT collide with the `trigger:` scan above — the two
@@ -5866,6 +6017,9 @@ impl<'a> Catalog<'a> {
         // sealed again for its new key.
         let recipe_prefix = format!("trigger_rowmut:{}:", old_name);
         for (trigger_name, value) in self.storage.meta_blobs_with_prefix(&recipe_prefix)? {
+            if !moved_triggers.contains(&trigger_name) {
+                continue;
+            }
             ddl.put(Self::trigger_row_mutation_key(new_name, &trigger_name), &value)?;
             ddl.delete(Self::trigger_row_mutation_key(old_name, &trigger_name));
         }
@@ -5920,23 +6074,7 @@ impl<'a> Catalog<'a> {
         let stats = super::columnar::stats_write_lock();
         super::ColumnarStore::stage_sidecar_move(&storage.db, table, new_table, renamed, ddl.batch_mut())?;
         ddl.hold_until_written(stats);
-
-        // `meta:col_storage:{table}:{column}`, decoded by the scan and sealed again
-        // for its new key.
-        let prefix = format!("meta:col_storage:{}:", table);
-        let records = storage.meta_blobs_with_prefix(&prefix)?;
-        if let Some((_, new)) = renamed {
-            ddl.delete(format!("meta:col_storage:{}:{}", new_table, new));
-        }
-        for (column, value) in records {
-            let new_column = match renamed {
-                None => column.clone(),
-                Some((old, new)) if column == old => new.to_string(),
-                Some(_) => continue,
-            };
-            ddl.put(format!("meta:col_storage:{}:{}", new_table, new_column), &value)?;
-            ddl.delete(format!("{}{}", prefix, column));
-        }
+        self.stage_column_storage_records_move(table, new_table, renamed, ddl)?;
 
         let table = table.to_string();
         let new_table = new_table.to_string();
@@ -5950,20 +6088,55 @@ impl<'a> Catalog<'a> {
         Ok(())
     }
 
-    /// Stage the move of `old_name`'s `meta:attmissing:` keys to `new_name`.
-    fn stage_missing_values_move(&self, old_name: &str, new_name: &str, batch: &mut rocksdb::WriteBatch) -> Result<()> {
-        let prefix = Self::attmissing_prefix(old_name);
-        let iter = self.storage.db.iterator_opt(
-            rocksdb::IteratorMode::From(prefix.as_bytes(), rocksdb::Direction::Forward),
-            super::time_travel::bounded_read_options(prefix.as_bytes()),
-        );
-        for item in iter {
-            let (key, value) = item.map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
-            let Some(column) = key.strip_prefix(prefix.as_bytes()) else {
-                break;
+    /// `meta:col_storage:{table}:{column}`, decoded by the scan and sealed again
+    /// for its new key.
+    fn stage_column_storage_records_move(
+        &self,
+        table: &str,
+        new_table: &str,
+        renamed: Option<(&str, &str)>,
+        ddl: &mut super::DdlBatch<'_>,
+    ) -> Result<()> {
+        let prefix = format!("meta:col_storage:{}:", table);
+        let records = self.storage.meta_blobs_with_prefix(&prefix)?;
+        if let Some((_, new)) = renamed {
+            ddl.delete(format!("meta:col_storage:{}:{}", new_table, new));
+        }
+        for (column, value) in records {
+            let new_column = match renamed {
+                None => column.clone(),
+                Some((old, new)) if column == old => new.to_string(),
+                Some(_) => continue,
             };
-            batch.put(Self::attmissing_key(new_name, &String::from_utf8_lossy(column)), &value);
-            batch.delete(&key);
+            ddl.put(format!("meta:col_storage:{}:{}", new_table, new_column), &value)?;
+            ddl.delete(format!("{}{}", prefix, column));
+        }
+        Ok(())
+    }
+
+    /// The `ANALYZE` statistics of a renamed table, whose record names it.
+    fn stage_table_statistics_move(&self, old_name: &str, new_name: &str, ddl: &mut super::DdlBatch<'_>) -> Result<()> {
+        let stored = self.storage.get(&Self::table_statistics_key(old_name))?;
+        ddl.delete(Self::table_statistics_key(old_name));
+        // Statistics that do not decode are none: ANALYZE writes them again.
+        match stored.and_then(|bytes| bincode::deserialize::<TableStatistics>(&bytes).ok()) {
+            Some(mut statistics) => {
+                statistics.table_name = new_name.to_string();
+                let value = bincode::serialize(&statistics)
+                    .map_err(|e| Error::storage(format!("Failed to serialize table statistics: {}", e)))?;
+                ddl.put(Self::table_statistics_key(new_name), &value)?;
+            }
+            None => ddl.delete(Self::table_statistics_key(new_name)),
+        }
+        Ok(())
+    }
+
+    /// Stage the move of `old_name`'s `meta:attmissing:` keys to `new_name`.
+    fn stage_missing_values_move(&self, old_name: &str, new_name: &str, ddl: &mut super::DdlBatch<'_>) -> Result<()> {
+        let prefix = Self::attmissing_prefix(old_name);
+        for (column, value) in self.storage.meta_blobs_with_prefix(&prefix)? {
+            ddl.put(Self::attmissing_key(new_name, &column), &value)?;
+            ddl.delete(Self::attmissing_key(old_name, &column));
         }
         Ok(())
     }
@@ -6123,6 +6296,74 @@ impl<'a> Catalog<'a> {
         if let Some(options) = self.storage.get(&Self::column_options_key(old))? {
             put(batch, Self::column_options_key(new), options)?;
             batch.delete(Self::column_options_key(old));
+        }
+        // Table/column PG catalog options (`CLUSTER ON`, `REPLICA IDENTITY`, reloptions, etc.).
+        let old_opt_key = Self::table_options_key(old);
+        let new_opt_key = Self::table_options_key(new);
+        if old_opt_key != new_opt_key {
+            match self.storage.get(&old_opt_key)? {
+                Some(options) => {
+                    put(batch, new_opt_key, options)?;
+                    batch.delete(old_opt_key);
+                }
+                None => batch.delete(new_opt_key),
+            }
+        }
+        // Table inheritance parents (`INHERITS`).
+        let old_inh_key = Self::inherits_key(old);
+        let new_inh_key = Self::inherits_key(new);
+        if old_inh_key != new_inh_key {
+            match self.storage.get(&old_inh_key)? {
+                Some(parents) => {
+                    put(batch, new_inh_key, parents)?;
+                    batch.delete(old_inh_key);
+                }
+                None => batch.delete(new_inh_key),
+            }
+        }
+        // Rewrite rules (`CREATE RULE`), whose `RuleDef::table_name` also names the table.
+        let old_rule_norm = super::pg_objects::normalize_pg_object_name(old);
+        let new_rule_norm = super::pg_objects::normalize_pg_object_name(new);
+        if old_rule_norm != new_rule_norm {
+            let old_prefix = format!("meta:rule:{old_rule_norm}:");
+            for (rule_suffix, bytes) in self.storage.meta_blobs_with_prefix(&old_prefix)? {
+                if let Ok(mut rule) = bincode::deserialize::<super::pg_objects::RuleDef>(&bytes) {
+                    rule.table_name.clone_from(&new_rule_norm);
+                    let encoded = bincode::serialize(&rule)
+                        .map_err(|e| Error::storage(format!("Failed to serialize rule: {e}")))?;
+                    put(batch, Self::rule_key(&new_rule_norm, &rule.name), encoded)?;
+                } else {
+                    put(
+                        batch,
+                        format!("meta:rule:{new_rule_norm}:{rule_suffix}").into_bytes(),
+                        bytes,
+                    )?;
+                }
+                batch.delete(format!("{old_prefix}{rule_suffix}").into_bytes());
+            }
+        }
+        // Table-level ACL grants (`meta:acl:table:{table}:{grantee}`).
+        if old != new {
+            let old_acl_prefix = format!("meta:acl:table:{old}:");
+            for (grantee, bytes) in self.storage.meta_blobs_with_prefix(&old_acl_prefix)? {
+                let mut record: AclRecord = Self::decode_tagged(ACL_MAGIC, ACL_FORMAT_VERSION, &bytes, "ACL")?;
+                record.object_name = new.to_string();
+                let encoded = Self::encode_tagged(ACL_MAGIC, ACL_FORMAT_VERSION, &record, "ACL")?;
+                put(batch, Self::acl_key("table", new, &grantee), encoded)?;
+                batch.delete(Self::acl_key("table", old, &grantee));
+            }
+        }
+        // Per-table version-GC history retention override (`u64` BE bytes, TDE-sealed on encrypted stores).
+        let old_ret_key = format!("meta:history_retention:{old}").into_bytes();
+        let new_ret_key = format!("meta:history_retention:{new}").into_bytes();
+        if old_ret_key != new_ret_key {
+            match self.storage.get(&old_ret_key)? {
+                Some(val) => {
+                    put(batch, new_ret_key, val)?;
+                    batch.delete(old_ret_key);
+                }
+                None => batch.delete(new_ret_key),
+            }
         }
         // The comments on the table, its columns and its constraints.
         for (from, to, value) in self.table_comment_moves(old, new) {
@@ -6853,7 +7094,7 @@ impl<'a> Catalog<'a> {
         Ok(missing)
     }
 
-    fn table_metadata_key(table_name: &str) -> Vec<u8> {
+    pub(super) fn table_metadata_key(table_name: &str) -> Vec<u8> {
         format!("meta:table:{}", table_name).into_bytes()
     }
 
@@ -8363,10 +8604,14 @@ impl<'a> Catalog<'a> {
 
     /// Get table statistics
     pub fn get_table_statistics(&self, table_name: &str) -> Result<Option<TableStatistics>> {
-        // Try cache first
+        // Try cache first, which knows only what is committed.
         let cache = self.storage.statistics_cache();
-        if let Some(cached_stats) = cache.get(table_name)? {
-            return Ok(Some((*cached_stats).clone()));
+        let changed_here =
+            super::ddl_journal::current_non_empty().is_some_and(|journal| journal.touched_table(table_name));
+        if !changed_here {
+            if let Some(cached_stats) = cache.get(table_name)? {
+                return Ok(Some((*cached_stats).clone()));
+            }
         }
 
         // Cache miss - load from storage
@@ -8377,7 +8622,9 @@ impl<'a> Catalog<'a> {
                     .map_err(|e| Error::storage(format!("Failed to deserialize table statistics: {}", e)))?;
 
                 // Store in cache
-                cache.put(table_name.to_string(), stats.clone())?;
+                if !changed_here {
+                    cache.put(table_name.to_string(), stats.clone())?;
+                }
 
                 Ok(Some(stats))
             }
@@ -8534,7 +8781,7 @@ impl<'a> Catalog<'a> {
     /// of which record names which table is current
     /// (`StorageEngine::index_definitions_of_table`); otherwise it walks every
     /// record once and leaves the map for the next statement.
-    fn table_index_definitions(&self, table_name: &str) -> Result<Vec<(String, PersistedIndexDefinition)>> {
+    pub(crate) fn table_index_definitions(&self, table_name: &str) -> Result<Vec<(String, PersistedIndexDefinition)>> {
         if let Some(names) = self.storage.index_definitions_of_table(table_name) {
             let mut definitions = Vec::with_capacity(names.len());
             for name in names {
@@ -8600,6 +8847,7 @@ impl<'a> Catalog<'a> {
     /// `EmbeddedDatabase` layer.
     pub fn move_table_triggers(&self, old_name: &str, new_name: &str) -> Result<usize> {
         let mut moved = 0usize;
+        let mut moved_triggers = std::collections::HashSet::new();
 
         let definition_prefix = format!("trigger:{}:", old_name);
         for (trigger_name, value) in self.storage.meta_blobs_with_prefix(&definition_prefix)? {
@@ -8618,6 +8866,9 @@ impl<'a> Catalog<'a> {
                     continue;
                 }
             };
+            if definition.table_name != old_name {
+                continue;
+            }
             definition.table_name = new_name.to_string();
             if let Err(e) = self.save_trigger(&definition) {
                 tracing::warn!(
@@ -8647,6 +8898,7 @@ impl<'a> Catalog<'a> {
                 );
                 continue;
             }
+            moved_triggers.insert(trigger_name);
             moved += 1;
         }
 
@@ -8654,6 +8906,9 @@ impl<'a> Catalog<'a> {
         // the two prefixes diverge at byte 7 (`_` 0x5F vs `:` 0x3A).
         let recipe_prefix = format!("trigger_rowmut:{}:", old_name);
         for (trigger_name, value) in self.storage.meta_blobs_with_prefix(&recipe_prefix)? {
+            if !moved_triggers.contains(&trigger_name) {
+                continue;
+            }
             // The value is the tagged `TriggerRowMutation` blob and carries no
             // table name, so it moves verbatim — no decode, no re-encode. It came
             // back from `get` (decrypted) and goes out through `put` (sealed), so
@@ -8822,6 +9077,22 @@ impl<'a> Catalog<'a> {
         }
     }
 
+    fn trigger_key_pair_map(&self) -> Result<std::collections::HashMap<String, (String, String)>> {
+        let mut map = std::collections::HashMap::new();
+        for def in self.load_all_triggers()? {
+            map.insert(format!("{}:{}", def.table_name, def.name), (def.table_name, def.name));
+        }
+        Ok(map)
+    }
+
+    fn trigger_key_pair_map_strict(&self) -> Result<std::collections::HashMap<String, (String, String)>> {
+        let mut map = std::collections::HashMap::new();
+        for def in self.load_all_triggers_strict()? {
+            map.insert(format!("{}:{}", def.table_name, def.name), (def.table_name, def.name));
+        }
+        Ok(map)
+    }
+
     /// Every persisted rewrite recipe, as `(table_name, trigger_name, recipe)`.
     ///
     /// Unreadable entries are warned about and skipped, for the same reason
@@ -8830,20 +9101,28 @@ impl<'a> Catalog<'a> {
         &self,
     ) -> Result<Vec<(String, String, crate::sql::triggers::TriggerRowMutation)>> {
         let mut out = Vec::new();
-        for (suffix, value) in self.storage.meta_blobs_with_prefix("trigger_rowmut:")? {
-            // `suffix` is `{table}:{trigger}`. Split from the RIGHT: trigger
-            // names are bare identifiers, while a table name may be schema
-            // qualified (`s.t`).
-            let Some((table_name, trigger_name)) = suffix.rsplit_once(':') else {
+        let entries = self.storage.meta_blobs_with_prefix("trigger_rowmut:")?;
+        let has_rowmut = entries.iter().any(|(_, value)| !value.starts_with(TRIGGER_EXEC_MAGIC));
+        let pair_map = if has_rowmut {
+            self.trigger_key_pair_map()?
+        } else {
+            std::collections::HashMap::new()
+        };
+        for (suffix, value) in entries {
+            if value.starts_with(TRIGGER_EXEC_MAGIC) {
+                continue;
+            }
+            let Some((table_name, trigger_name)) = pair_map
+                .get(&suffix)
+                .map(|(t, n)| (t.as_str(), n.as_str()))
+                .or_else(|| suffix.rsplit_once(':').filter(|(t, n)| !t.is_empty() && !n.is_empty()))
+            else {
                 tracing::warn!(
                     "malformed trigger row-mutation key 'trigger_rowmut:{}' — skipped",
                     suffix
                 );
                 continue;
             };
-            if value.starts_with(TRIGGER_EXEC_MAGIC) {
-                continue;
-            }
             match Self::decode_tagged::<crate::sql::triggers::TriggerRowMutation>(
                 TRIGGER_ROWMUT_MAGIC,
                 TRIGGER_ROWMUT_FORMAT_VERSION,
@@ -8899,16 +9178,61 @@ impl<'a> Catalog<'a> {
         }
     }
 
+    pub(crate) fn is_trigger_exec_bytes(bytes: &[u8]) -> bool {
+        bytes.starts_with(TRIGGER_EXEC_MAGIC)
+    }
+
+    pub(crate) fn decode_trigger_definition_bytes(bytes: &[u8]) -> Option<crate::sql::TriggerDefinition> {
+        bincode::deserialize(bytes).ok()
+    }
+
+    pub(crate) fn decode_trigger_row_mutation_bytes(bytes: &[u8]) -> Option<crate::sql::triggers::TriggerRowMutation> {
+        if bytes.starts_with(TRIGGER_EXEC_MAGIC) {
+            return None;
+        }
+        Self::decode_tagged(
+            TRIGGER_ROWMUT_MAGIC,
+            TRIGGER_ROWMUT_FORMAT_VERSION,
+            bytes,
+            "trigger row mutation",
+        )
+        .ok()
+    }
+
+    pub(crate) fn decode_trigger_exec_bytes(bytes: &[u8]) -> Option<crate::sql::trigger_exec::TriggerExecInfo> {
+        if !bytes.starts_with(TRIGGER_EXEC_MAGIC) {
+            return None;
+        }
+        Self::decode_tagged(
+            TRIGGER_EXEC_MAGIC,
+            TRIGGER_EXEC_FORMAT_VERSION,
+            bytes,
+            "trigger function reference",
+        )
+        .ok()
+    }
+
     /// Every recorded `(table, trigger, what it runs)`. An unreadable record is
     /// warned about and skipped: its trigger then does not fire and is listed
     /// with the triggers that need re-creating.
     pub fn load_all_trigger_exec(&self) -> Result<Vec<(String, String, crate::sql::trigger_exec::TriggerExecInfo)>> {
         let mut out = Vec::new();
-        for (suffix, value) in self.storage.meta_blobs_with_prefix("trigger_rowmut:")? {
+        let entries = self.storage.meta_blobs_with_prefix("trigger_rowmut:")?;
+        let has_exec = entries.iter().any(|(_, value)| value.starts_with(TRIGGER_EXEC_MAGIC));
+        let pair_map = if has_exec {
+            self.trigger_key_pair_map()?
+        } else {
+            std::collections::HashMap::new()
+        };
+        for (suffix, value) in entries {
             if !value.starts_with(TRIGGER_EXEC_MAGIC) {
                 continue;
             }
-            let Some((table_name, trigger_name)) = suffix.rsplit_once(':') else {
+            let Some((table_name, trigger_name)) = pair_map
+                .get(&suffix)
+                .map(|(t, n)| (t.as_str(), n.as_str()))
+                .or_else(|| suffix.rsplit_once(':').filter(|(t, n)| !t.is_empty() && !n.is_empty()))
+            else {
                 continue;
             };
             match Self::decode_tagged::<crate::sql::trigger_exec::TriggerExecInfo>(
@@ -9130,11 +9454,7 @@ impl<'a> Catalog<'a> {
     /// here.
     pub(crate) fn register_foreign_key_index(&self, fk: &crate::sql::ForeignKeyConstraint) {
         let art_manager = self.storage.art_indexes();
-        // The name `create_fk_index` registers under (the constraint's own, as
-        // passed below), hidden before it exists.
-        let expected = fk.name.clone();
-        art_manager.hide_index(&expected);
-        match art_manager.create_fk_index(
+        match art_manager.create_fk_index_hidden(
             &fk.table_name,
             &fk.columns,
             &fk.references_table,
@@ -9175,12 +9495,12 @@ impl<'a> Catalog<'a> {
                     fk.name,
                     fk.table_name
                 );
+                art_manager.reveal_index(&index_name);
             }
             Err(e) => {
                 tracing::warn!("Failed to create FK ART index for constraint '{}': {}", fk.name, e);
             }
         }
-        art_manager.reveal_index(&expected);
     }
 
     /// Get all foreign key constraints referencing a specific table
@@ -9307,19 +9627,25 @@ impl<'a> Catalog<'a> {
         let fk_to_drop = constraints
             .foreign_keys
             .iter()
-            .find(|fk| fk.name == constraint_name)
+            .find(|fk| fk.name.eq_ignore_ascii_case(constraint_name))
             .cloned();
 
         // Find unique constraint to drop its ART index
         let unique_to_drop = constraints
             .unique_constraints
             .iter()
-            .find(|u| u.name == constraint_name)
+            .find(|u| u.name.eq_ignore_ascii_case(constraint_name))
             .cloned();
 
-        constraints.foreign_keys.retain(|fk| fk.name != constraint_name);
-        constraints.check_constraints.retain(|c| c.name != constraint_name);
-        constraints.unique_constraints.retain(|u| u.name != constraint_name);
+        constraints
+            .foreign_keys
+            .retain(|fk| !fk.name.eq_ignore_ascii_case(constraint_name));
+        constraints
+            .check_constraints
+            .retain(|c| !c.name.eq_ignore_ascii_case(constraint_name));
+        constraints
+            .unique_constraints
+            .retain(|u| !u.name.eq_ignore_ascii_case(constraint_name));
 
         let final_len =
             constraints.foreign_keys.len() + constraints.check_constraints.len() + constraints.unique_constraints.len();
@@ -9333,9 +9659,10 @@ impl<'a> Catalog<'a> {
 
             // Drop FK ART index if constraint was a foreign key
             if let Some(fk) = fk_to_drop {
-                let fk_index_name = format!("fk_{}_{}", fk.table_name, fk.name);
-                if let Err(e) = art_manager.drop_index(&fk_index_name) {
-                    tracing::warn!("Failed to drop FK ART index '{}': {}", fk_index_name, e);
+                for fk_index_name in art_manager.fk_indexes_for_constraint(table_name, &fk.name) {
+                    if let Err(e) = art_manager.drop_index(&fk_index_name) {
+                        tracing::warn!("Failed to drop FK ART index '{}': {}", fk_index_name, e);
+                    }
                 }
             }
 
@@ -10233,5 +10560,82 @@ mod tests {
                 .is_none(),
             "the rewrite recipe was copied but the old record was left behind"
         );
+    }
+
+    #[test]
+    fn trigger_loaders_handle_colons_in_trigger_and_table_names() {
+        use crate::sql::logical_plan::{TriggerEvent, TriggerFor, TriggerTiming};
+        use crate::sql::trigger_exec::TriggerExecInfo;
+        use crate::sql::triggers::{TriggerDefinition, TriggerRowMutation};
+
+        let config = Config::in_memory();
+        let storage = StorageEngine::open_in_memory(&config).expect("open in-memory");
+        let catalog = Catalog::new(&storage);
+
+        catalog
+            .create_table("tbl", Schema::new(vec![Column::new("id", DataType::Int4)]))
+            .expect("create tbl");
+        catalog
+            .create_table("s.t", Schema::new(vec![Column::new("id", DataType::Int4)]))
+            .expect("create s.t");
+
+        let mk_def = |table: &str, name: &str| {
+            TriggerDefinition::new(
+                name.to_string(),
+                table.to_string(),
+                TriggerTiming::Before,
+                vec![TriggerEvent::Insert],
+                TriggerFor::Row,
+                None,
+                Vec::new(),
+                Vec::new(),
+            )
+        };
+        catalog.save_trigger(&mk_def("tbl", "a:b")).expect("save tbl a:b");
+        catalog.save_trigger(&mk_def("s.t", "x:y:z")).expect("save s.t x:y:z");
+
+        catalog
+            .save_trigger_row_mutation(
+                "tbl",
+                "a:b",
+                &TriggerRowMutation {
+                    events: vec![TriggerEvent::Insert],
+                    assignments: Vec::new(),
+                    returns_null: true,
+                },
+            )
+            .expect("save rowmut");
+
+        let mut ddl = super::super::DdlBatch::new(&storage);
+        Catalog::stage_trigger_exec(
+            "s.t",
+            "x:y:z",
+            &TriggerExecInfo {
+                function: Some("fn_c".to_string()),
+                args: Vec::new(),
+                inline: None,
+                when_source: None,
+            },
+            &mut ddl,
+        )
+        .expect("stage exec");
+        let _ = ddl.commit().expect("commit exec");
+
+        let rowmuts = catalog.load_all_trigger_row_mutations().expect("load rowmuts");
+        assert_eq!(rowmuts.len(), 1);
+        assert_eq!((rowmuts[0].0.as_str(), rowmuts[0].1.as_str()), ("tbl", "a:b"));
+
+        let strict_rowmuts = catalog
+            .load_all_trigger_row_mutations_strict()
+            .expect("load strict rowmuts");
+        assert_eq!(strict_rowmuts.len(), 1);
+        assert_eq!(
+            (strict_rowmuts[0].0.as_str(), strict_rowmuts[0].1.as_str()),
+            ("tbl", "a:b")
+        );
+
+        let execs = catalog.load_all_trigger_exec().expect("load execs");
+        assert_eq!(execs.len(), 1);
+        assert_eq!((execs[0].0.as_str(), execs[0].1.as_str()), ("s.t", "x:y:z"));
     }
 }

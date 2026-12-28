@@ -269,22 +269,38 @@ pub fn scanned_tables(plan: &LogicalPlan) -> Vec<String> {
     tables
 }
 
+/// As [`scanned_tables`], with a partition under its own name, for a locking query too.
+pub fn scan_targets(plan: &LogicalPlan) -> Vec<String> {
+    if let LogicalPlan::LockRows { input, .. } = plan {
+        return scan_targets(input);
+    }
+    let mut tables = Vec::new();
+    visit_scans(plan, &mut |table_name, _| tables.push(table_name.to_string()));
+    tables
+}
+
 fn collect_tables(plan: &LogicalPlan, tables: &mut Vec<String>) {
-    if let LogicalPlan::Scan { table_name, alias, .. } | LogicalPlan::FilteredScan { table_name, alias, .. } = plan {
-        let governed = crate::sql::partition_plan::policy_table_of_scan(table_name, alias.as_deref());
+    visit_scans(plan, &mut |table_name, alias| {
+        let governed = crate::sql::partition_plan::policy_table_of_scan(table_name, alias);
         if !tables.iter().any(|t| t == governed) {
             tables.push(governed.to_string());
         }
+    });
+}
+
+fn visit_scans(plan: &LogicalPlan, visit: &mut dyn FnMut(&str, Option<&str>)) {
+    if let LogicalPlan::Scan { table_name, alias, .. } | LogicalPlan::FilteredScan { table_name, alias, .. } = plan {
+        visit(table_name, alias.as_deref());
     }
     let Some((inputs, exprs)) = parts(plan) else { return };
     for input in inputs {
-        collect_tables(input, tables);
+        visit_scans(input, visit);
     }
     for expr in exprs {
         let (mut flat, mut subqueries) = (Vec::new(), Vec::new());
         flatten(expr, &mut flat, &mut subqueries);
         for subquery in subqueries {
-            collect_tables(subquery, tables);
+            visit_scans(subquery, visit);
         }
     }
 }

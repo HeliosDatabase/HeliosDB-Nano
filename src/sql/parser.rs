@@ -463,8 +463,8 @@ impl Parser {
         }
     }
 
-    /// The rewrites of a statement that come first: `USER` to `ROLE`, time
-    /// travel clauses, `DECIMAL`, `UNLOGGED`, row lock clauses and `IS JSON`.
+    /// The rewrites of a statement that come first: `USER` to `ROLE`,
+    /// `DECIMAL`, `UNLOGGED`, row lock clauses and `IS JSON`.
     /// `code` is the statement as [`sql_scan::rewrite_code`] shows it.
     fn rewrite_statement_head(&self, code: &str) -> String {
         // HC4: `CREATE/ALTER/DROP USER` → `CREATE/ALTER/DROP ROLE`. sqlparser
@@ -473,10 +473,7 @@ impl Parser {
         // ("Expected: an object type after CREATE, found: USER") before the
         // planner ever saw it. PostgreSQL defines CREATE USER as CREATE ROLE …
         // LOGIN, which is exactly what this produces.
-        let sql_compat = Self::preprocess_user_to_role(code.to_string());
-
-        // Preprocess to remove time-travel syntax for parsing
-        let mut processed_sql = self.preprocess_time_travel_sql(&sql_compat);
+        let mut processed_sql = Self::preprocess_user_to_role(code.to_string());
 
         // Preprocess DECIMAL to NUMERIC for sqlparser compatibility
         processed_sql = Self::preprocess_decimal_to_numeric(&processed_sql);
@@ -607,7 +604,11 @@ impl Parser {
         // when it runs, statement by statement.
         let sql_projected = sql_scan::fill_empty_projection(&sql_triggers);
         let sql_compat = crate::sql::sqlite_compat::translate(&sql_projected)?;
-        let sql_pg_norm = crate::sql::pg_frontend::lexer_norm::normalize_pg_tokens(&sql_compat);
+        // Strip time-travel clauses (`AS OF ...`, `VERSIONS BETWEEN ...`) before
+        // `normalize_pg_tokens` so `TIMESTAMP '...'` operands (including after
+        // `BETWEEN` and `AND`) are not rewritten to `CAST('...' AS timestamp)`.
+        let sql_no_time_travel = self.preprocess_time_travel_sql(&sql_compat);
+        let sql_pg_norm = crate::sql::pg_frontend::lexer_norm::normalize_pg_tokens(&sql_no_time_travel);
 
         // The rewrites below edit text. `rewrite_code` keeps what literals and
         // quoted names hold out of their sight, so none of them can change data.

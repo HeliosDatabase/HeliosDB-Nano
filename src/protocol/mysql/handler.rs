@@ -4745,6 +4745,7 @@ pub(super) fn map_error_code(err_msg: &str) -> (u16, &'static str) {
         // statement the transaction's own staged rows cannot follow.
         || err_msg.contains(crate::error::ROW_DESCRIPTION_MISMATCH_MARKER)
         || err_msg.contains(crate::error::DDL_OVER_STAGED_ROWS_MARKER)
+        || err_msg.contains(crate::error::ROWS_OF_RENAMED_TABLE_MARKER)
     {
         return (1235, "0A000"); // ER_NOT_SUPPORTED_YET
     }
@@ -4830,15 +4831,20 @@ pub(super) fn map_error_code(err_msg: &str) -> (u16, &'static str) {
         // transaction N", storage/lock_manager.rs). MySQL reports SQLSTATE
         // 40001 for deadlocks (no 40P01 in MySQL).
         (1213, "40001")
-    } else if lower.contains("no primary key for referenced table") || lower.contains("for foreign key disagree") {
-        // GH#27: DDL-time foreign-key defaulting / arity rejection
+    } else if lower.contains("no primary key for referenced table")
+        || lower.contains("for foreign key disagree")
+        || lower.contains("no unique constraint matching given keys")
+    {
+        // GH#27: DDL-time foreign-key defaulting / arity / uniqueness rejection
         // (`EmbeddedDatabase::validate_fk_reference`). MySQL reports
         // ER_CANNOT_ADD_FOREIGN for a foreign key it cannot create; without
         // this arm the arity text hit the `foreign key` arm below and reported
-        // the DML code 1452 for a DDL error.
+        // the DML code 1452 for a DDL error, and the uniqueness text hit 1062.
         (1215, "HY000") // ER_CANNOT_ADD_FOREIGN
     } else if lower.contains("duplicate") || lower.contains("unique") || lower.contains("already exists") {
         (1062, "23000") // ER_DUP_ENTRY
+    } else if lower.contains("constraint \"") && lower.contains("does not exist") {
+        (1091, "42000") // ER_CANT_DROP_FIELD_OR_KEY
     } else if lower.contains("does not exist") || lower.contains("not found") || lower.contains("doesn't exist") {
         (1146, "42S02") // ER_NO_SUCH_TABLE
     } else if lower.contains("unknown column") || (lower.contains("column") && lower.contains("not found")) {
@@ -5250,11 +5256,19 @@ mod tests {
         for msg in [
             "there is no primary key for referenced table \"parent\"",
             "number of referencing and referenced columns for foreign key disagree",
+            "there is no unique constraint matching given keys for referenced table \"parent\"",
         ] {
             let (code, state) = map_error_code(msg);
             assert_eq!(code, 1215, "{msg}");
             assert_eq!(state, "HY000", "{msg}");
         }
+    }
+
+    #[test]
+    fn test_map_error_code_cant_drop_missing_constraint() {
+        let (code, state) = map_error_code("constraint \"fk_x\" of relation \"c\" does not exist");
+        assert_eq!(code, 1091);
+        assert_eq!(state, "42000");
     }
 
     #[test]

@@ -367,20 +367,28 @@ impl StorageEngine {
 
     /// Does main hold any row of `table`? One seek.
     pub(crate) fn table_has_rows(&self, table: &str) -> Result<bool> {
+        super::ddl_journal::refuse_rows_of_renamed(table)?;
+        let hidden_ceiling = super::ddl_journal::current_non_empty().and_then(|j| j.hidden_row_ceiling(table));
         let prefix = format!("data:{table}:");
         // Bounded: the walks below stop at the end of the table's rows (see
         // `stored_missing_values`).
         let read_opts = super::time_travel::bounded_read_options(prefix.as_bytes());
-        let mut iter = self
+        let iter = self
             .db
             .iterator_opt(IteratorMode::From(prefix.as_bytes(), Direction::Forward), read_opts);
-        match iter.next() {
-            Some(item) => {
-                let (key, _) = item.map_err(|e| Error::storage(format!("Iterator error: {e}")))?;
-                Ok(key.starts_with(prefix.as_bytes()))
+        for item in iter {
+            let (key, _) = item.map_err(|e| Error::storage(format!("Iterator error: {e}")))?;
+            if !key.starts_with(prefix.as_bytes()) {
+                return Ok(false);
             }
-            None => Ok(false),
+            if hidden_ceiling
+                .is_some_and(|mask| Self::parse_row_id_after_prefix(&key, prefix.len()).is_some_and(|rid| rid <= mask))
+            {
+                continue;
+            }
+            return Ok(true);
         }
+        Ok(false)
     }
 
     /// Does main hold a row of `table` outside `row_ids`? Stops at the first.
@@ -389,6 +397,8 @@ impl StorageEngine {
         table: &str,
         row_ids: &std::collections::HashSet<u64>,
     ) -> Result<bool> {
+        super::ddl_journal::refuse_rows_of_renamed(table)?;
+        let hidden_ceiling = super::ddl_journal::current_non_empty().and_then(|j| j.hidden_row_ceiling(table));
         let prefix = format!("data:{table}:");
         let read_opts = super::time_travel::bounded_read_options(prefix.as_bytes());
         let iter = self
@@ -400,7 +410,7 @@ impl StorageEngine {
                 break;
             }
             match Self::parse_row_id_after_prefix(&key, prefix.len()) {
-                Some(row_id) if row_ids.contains(&row_id) => {}
+                Some(row_id) if hidden_ceiling.is_some_and(|mask| row_id <= mask) || row_ids.contains(&row_id) => {}
                 _ => return Ok(true),
             }
         }

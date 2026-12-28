@@ -258,3 +258,111 @@ fn savepoints_partial_rollback_ddl_and_dml_together_and_refuse_25001_statements(
         db.execute("ROLLBACK").expect("ROLLBACK after 25001");
     }
 }
+
+#[test]
+fn transactional_drop_table_and_drop_trigger_savepoint_and_rollback_preserve_triggers() {
+    let db = EmbeddedDatabase::new_in_memory().expect("open db");
+    db.execute("CREATE TABLE tr_t (id INT PRIMARY KEY, tag TEXT)").unwrap();
+    db.execute(
+        "CREATE FUNCTION tr_old_fn() RETURNS TRIGGER LANGUAGE plpgsql AS $$ \
+         BEGIN NEW.tag = 'old-trg'; RETURN NEW; END; $$",
+    )
+    .unwrap();
+    db.execute(
+        "CREATE FUNCTION tr_new_fn() RETURNS TRIGGER LANGUAGE plpgsql AS $$ \
+         BEGIN NEW.tag = 'new-trg'; RETURN NEW; END; $$",
+    )
+    .unwrap();
+    db.execute("CREATE TRIGGER tr_old BEFORE INSERT ON tr_t FOR EACH ROW EXECUTE FUNCTION tr_old_fn()")
+        .unwrap();
+
+    // 1. BEGIN; DROP TABLE tr_t; ROLLBACK; -> trigger still fires!
+    db.execute("BEGIN").unwrap();
+    db.execute("DROP TABLE tr_t").unwrap();
+    db.execute("ROLLBACK").unwrap();
+    db.execute("INSERT INTO tr_t VALUES (1, 'orig')").unwrap();
+    assert_eq!(
+        db.query("SELECT tag FROM tr_t WHERE id = 1", &[]).unwrap()[0].values[0],
+        Value::String("old-trg".into())
+    );
+
+    // 2. BEGIN; SAVEPOINT sp; DROP TABLE tr_t; ROLLBACK TO SAVEPOINT sp; COMMIT; -> trigger still fires!
+    db.execute("BEGIN").unwrap();
+    db.execute("SAVEPOINT sp_drop").unwrap();
+    db.execute("DROP TABLE tr_t").unwrap();
+    db.execute("ROLLBACK TO SAVEPOINT sp_drop").unwrap();
+    db.execute("COMMIT").unwrap();
+    db.execute("INSERT INTO tr_t VALUES (2, 'orig')").unwrap();
+    assert_eq!(
+        db.query("SELECT tag FROM tr_t WHERE id = 2", &[]).unwrap()[0].values[0],
+        Value::String("old-trg".into())
+    );
+
+    // 3. BEGIN; DROP TRIGGER tr_old ON tr_t; SAVEPOINT; ... ROLLBACK; -> trigger still fires!
+    db.execute("BEGIN").unwrap();
+    db.execute("DROP TRIGGER tr_old ON tr_t").unwrap();
+    db.execute("INSERT INTO tr_t VALUES (3, 'no-trg')").unwrap();
+    assert_eq!(
+        db.query("SELECT tag FROM tr_t WHERE id = 3", &[]).unwrap()[0].values[0],
+        Value::String("no-trg".into())
+    );
+    db.execute("ROLLBACK").unwrap();
+    db.execute("INSERT INTO tr_t VALUES (4, 'orig')").unwrap();
+    assert_eq!(
+        db.query("SELECT tag FROM tr_t WHERE id = 4", &[]).unwrap()[0].values[0],
+        Value::String("old-trg".into())
+    );
+
+    // 4. RENAME + CREATE + CREATE TRIGGER tr_new + SAVEPOINT + DROP TABLE tr_t + ROLLBACK TO SAVEPOINT + INSERT + COMMIT.
+    db.execute("BEGIN").unwrap();
+    db.execute("ALTER TABLE tr_t RENAME TO tr_t2").unwrap();
+    db.execute("CREATE TABLE tr_t (id INT PRIMARY KEY, tag TEXT)").unwrap();
+    db.execute("CREATE TRIGGER tr_new BEFORE INSERT ON tr_t FOR EACH ROW EXECUTE FUNCTION tr_new_fn()")
+        .unwrap();
+    db.execute("SAVEPOINT sp_vac").unwrap();
+    db.execute("DROP TABLE tr_t").unwrap();
+    db.execute("ROLLBACK TO SAVEPOINT sp_vac").unwrap();
+    db.execute("INSERT INTO tr_t VALUES (10, 'orig')").unwrap();
+    assert_eq!(
+        db.query("SELECT tag FROM tr_t WHERE id = 10", &[]).unwrap()[0].values[0],
+        Value::String("new-trg".into())
+    );
+    db.execute("COMMIT").unwrap();
+
+    db.execute("INSERT INTO tr_t VALUES (11, 'orig')").unwrap();
+    assert_eq!(
+        db.query("SELECT tag FROM tr_t WHERE id = 11", &[]).unwrap()[0].values[0],
+        Value::String("new-trg".into())
+    );
+    db.execute("INSERT INTO tr_t2 VALUES (12, 'orig')").unwrap();
+    assert_eq!(
+        db.query("SELECT tag FROM tr_t2 WHERE id = 12", &[]).unwrap()[0].values[0],
+        Value::String("old-trg".into())
+    );
+}
+
+#[test]
+fn execute_params_for_session_in_txn_rename_then_insert_refuses_0a000() {
+    let db = EmbeddedDatabase::new_in_memory().expect("open db");
+    db.execute("CREATE TABLE ren_p (id INT PRIMARY KEY, v INT)").unwrap();
+    db.execute("INSERT INTO ren_p VALUES (1, 10)").unwrap();
+
+    let sid = db.create_session("p", IsolationLevel::ReadCommitted).unwrap();
+    db.begin_transaction_for_session(sid).unwrap();
+    db.execute_for_session(sid, "ALTER TABLE ren_p RENAME TO ren_p_new")
+        .unwrap();
+    let err = db
+        .execute_params_for_session(
+            sid,
+            "INSERT INTO ren_p_new VALUES ($1, $2)",
+            &[Value::Int4(2), Value::Int4(20)],
+        )
+        .expect_err("params INSERT into in-txn renamed table must be refused with 0A000");
+    assert_eq!(sqlstate_for_error(&err), "0A000", "{err}");
+    db.rollback_transaction_for_session(sid).unwrap();
+    db.destroy_session(sid).unwrap();
+
+    let rows = db.query("SELECT id, v FROM ren_p ORDER BY id", &[]).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].values, vec![Value::Int4(1), Value::Int4(10)]);
+}

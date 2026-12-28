@@ -52,7 +52,11 @@ impl EmbeddedDatabase {
             return Ok(false);
         };
         let journalled = crate::storage::ddl_journal::current().is_some();
-        if !txn.has_staged_changes(table) || (!journalled && txn.has_savepoints()) || self.storage.is_branch_active() {
+        if !txn.has_staged_changes(table)
+            || txn.has_staged_delta_for_table(table)
+            || (!journalled && txn.has_savepoints())
+            || self.storage.is_branch_active()
+        {
             return Ok(false);
         }
         let Ok(schema) = self.storage.catalog().get_table_schema(table) else {

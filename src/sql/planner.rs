@@ -154,6 +154,8 @@ pub struct Planner<'a> {
     /// through its OWN `table_factor_to_plan` before this branch sets its own,
     /// so nothing can leak outward.
     written_select_list_of_last_factor: Cell<bool>,
+    /// When true, unqualified table lookup ignores session temp tables (`pg_temp`).
+    ignore_temp_tables: bool,
 }
 
 impl<'a> Planner<'a> {
@@ -171,6 +173,7 @@ impl<'a> Planner<'a> {
             view_expansion_stack: Vec::new(),
             scopes: RefCell::new(super::scope::ScopeStack::default()),
             written_select_list_of_last_factor: Cell::new(false),
+            ignore_temp_tables: false,
         }
     }
 
@@ -188,6 +191,7 @@ impl<'a> Planner<'a> {
             view_expansion_stack: Vec::new(),
             scopes: RefCell::new(super::scope::ScopeStack::default()),
             written_select_list_of_last_factor: Cell::new(false),
+            ignore_temp_tables: false,
         }
     }
 
@@ -222,6 +226,12 @@ impl<'a> Planner<'a> {
     /// per statement alongside `with_current_schema`.
     pub fn with_search_path(mut self, search_path: Vec<String>) -> Self {
         self.search_path = search_path;
+        self
+    }
+
+    /// Ignore session temp tables when resolving unqualified table names.
+    pub fn with_ignore_temp_tables(mut self, ignore: bool) -> Self {
+        self.ignore_temp_tables = ignore;
         self
     }
 
@@ -1743,7 +1753,7 @@ impl<'a> Planner<'a> {
         // connection — this item's leak reached through the cache. One
         // predicate for both, so they cannot drift. A session that has never
         // created a temp table pays one relaxed atomic load and no probe.
-        if super::temp_tables::caller_holds_temp_tables() {
+        if !self.ignore_temp_tables && super::temp_tables::caller_holds_temp_tables() {
             if let Some(catalog) = self.catalog {
                 if let Some(namespace) = super::temp_tables::current_temp_namespace() {
                     let private = format!("{namespace}.{base}");
@@ -6276,7 +6286,13 @@ impl<'a> Planner<'a> {
                 source_alias,
             } if !distinct || distinct_on.is_some() => {
                 let input_schema = Self::runtime_stamped_schema(&input);
-                if Self::order_by_resolves_against_schema(&exprs, &input_schema) {
+                if Self::order_by_resolves_against_schema(&exprs, &input_schema)
+                    || (!matches!(*input, LogicalPlan::Aggregate { .. })
+                        && distinct_on.is_none()
+                        && !exprs
+                            .iter()
+                            .any(|k| Self::order_by_uses_project_alias(k, &aliases, &input_schema)))
+                {
                     return LogicalPlan::Project {
                         input: Box::new(LogicalPlan::Sort { input, exprs, asc }),
                         exprs: project_exprs,
@@ -6455,6 +6471,59 @@ impl<'a> Planner<'a> {
         exprs
             .iter()
             .all(|expr| Self::expr_resolves_against_schema(expr, schema))
+    }
+
+    fn order_by_uses_project_alias(expr: &LogicalExpr, aliases: &[String], input_schema: &Schema) -> bool {
+        match expr {
+            LogicalExpr::Column { table: None, name } => {
+                input_schema.get_column_index(name).is_none() && aliases.iter().any(|a| a.eq_ignore_ascii_case(name))
+            }
+            LogicalExpr::BinaryExpr { left, right, .. } => {
+                Self::order_by_uses_project_alias(left, aliases, input_schema)
+                    || Self::order_by_uses_project_alias(right, aliases, input_schema)
+            }
+            LogicalExpr::UnaryExpr { expr, .. }
+            | LogicalExpr::Cast { expr, .. }
+            | LogicalExpr::IsNull { expr, .. }
+            | LogicalExpr::InSet { expr, .. } => Self::order_by_uses_project_alias(expr, aliases, input_schema),
+            LogicalExpr::Between { expr, low, high, .. } => {
+                Self::order_by_uses_project_alias(expr, aliases, input_schema)
+                    || Self::order_by_uses_project_alias(low, aliases, input_schema)
+                    || Self::order_by_uses_project_alias(high, aliases, input_schema)
+            }
+            LogicalExpr::InList { expr, list, .. } => {
+                Self::order_by_uses_project_alias(expr, aliases, input_schema)
+                    || list
+                        .iter()
+                        .any(|e| Self::order_by_uses_project_alias(e, aliases, input_schema))
+            }
+            LogicalExpr::ScalarFunction { args, .. } | LogicalExpr::AggregateFunction { args, .. } => args
+                .iter()
+                .any(|e| Self::order_by_uses_project_alias(e, aliases, input_schema)),
+            LogicalExpr::Case {
+                expr,
+                when_then,
+                else_result,
+            } => {
+                expr.as_deref()
+                    .is_some_and(|e| Self::order_by_uses_project_alias(e, aliases, input_schema))
+                    || when_then.iter().any(|(w, t)| {
+                        Self::order_by_uses_project_alias(w, aliases, input_schema)
+                            || Self::order_by_uses_project_alias(t, aliases, input_schema)
+                    })
+                    || else_result
+                        .as_deref()
+                        .is_some_and(|e| Self::order_by_uses_project_alias(e, aliases, input_schema))
+            }
+            LogicalExpr::ArraySubscript { array, index } => {
+                Self::order_by_uses_project_alias(array, aliases, input_schema)
+                    || Self::order_by_uses_project_alias(index, aliases, input_schema)
+            }
+            LogicalExpr::Tuple { items } => items
+                .iter()
+                .any(|e| Self::order_by_uses_project_alias(e, aliases, input_schema)),
+            _ => false,
+        }
     }
 
     fn expr_resolves_against_schema(expr: &LogicalExpr, schema: &Schema) -> bool {

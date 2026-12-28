@@ -103,6 +103,9 @@ impl StorageEngine {
         nulls_first: Option<bool>,
         k: usize,
     ) -> Result<Option<Vec<Tuple>>> {
+        if self.check_table_readable_with_ceiling(table_name)?.is_some() {
+            return Ok(None);
+        }
         if self.is_branch_active() || k == 0 {
             if k == 0 {
                 return Ok(Some(Vec::new()));

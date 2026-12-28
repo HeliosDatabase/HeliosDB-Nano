@@ -527,6 +527,12 @@ pub struct ForeignKeyInfo {
     pub index_name: String,
 }
 
+#[derive(Debug, Clone)]
+struct FkInfoRecord {
+    info: ForeignKeyInfo,
+    uid: u64,
+}
+
 /// sprinter 6bc4a4040eb7 (phase B2): one PRIMARY KEY / UNIQUE rule of a
 /// table, as [`ArtIndexManager::enforced_unique_indexes`] reports it.
 #[derive(Debug, Clone)]
@@ -688,7 +694,9 @@ pub struct ArtIndexManager {
     /// Foreign key indexes by table (table -> list of FK index names)
     fk_indexes: RwLock<HashMap<String, Vec<String>>>,
     /// Foreign key metadata by index name
-    fk_info: RwLock<HashMap<String, ForeignKeyInfo>>,
+    fk_info: RwLock<HashMap<String, FkInfoRecord>>,
+    /// Monotonic FK registration sequence for statement-cutoff parent renames
+    next_fk_uid: AtomicU64,
     /// Unique constraint indexes by table (table -> list of unique index names)
     unique_indexes: RwLock<HashMap<String, Vec<String>>>,
     /// W3.4 §3.2: complete per-table index name list — PK, FK, Unique, AND
@@ -946,6 +954,7 @@ impl ArtIndexManager {
             pk_indexes: RwLock::new(HashMap::new()),
             fk_indexes: RwLock::new(HashMap::new()),
             fk_info: RwLock::new(HashMap::new()),
+            next_fk_uid: AtomicU64::new(0),
             unique_indexes: RwLock::new(HashMap::new()),
             table_indexes: RwLock::new(HashMap::new()),
             hidden: RwLock::new(HashMap::new()),
@@ -1315,6 +1324,8 @@ impl ArtIndexManager {
     /// PRIMARY KEY.
     pub fn create_pk_index(&self, table: &str, columns: &[String]) -> ArtResult<String> {
         self.note_mutation();
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
 
         // Check if PK already exists for this table. Unchanged and still FIRST:
         // it is what makes a second registration for the same table idempotent
@@ -1366,37 +1377,56 @@ impl ArtIndexManager {
         ref_columns: &[String],
         constraint_name: Option<&str>,
     ) -> ArtResult<String> {
+        self.create_fk_index_inner(table, columns, ref_table, ref_columns, constraint_name, false)
+    }
+
+    /// [`Self::create_fk_index`], registered HIDDEN in the same critical section
+    /// that mints its name, so no reader takes it before backfill and commit.
+    pub(crate) fn create_fk_index_hidden(
+        &self,
+        table: &str,
+        columns: &[String],
+        ref_table: &str,
+        ref_columns: &[String],
+        constraint_name: Option<&str>,
+    ) -> ArtResult<String> {
+        self.create_fk_index_inner(table, columns, ref_table, ref_columns, constraint_name, true)
+    }
+
+    fn create_fk_index_inner(
+        &self,
+        table: &str,
+        columns: &[String],
+        ref_table: &str,
+        ref_columns: &[String],
+        constraint_name: Option<&str>,
+        hidden: bool,
+    ) -> ArtResult<String> {
         self.note_mutation();
-        let index_name = constraint_name
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
+        let base_name = constraint_name
             .map(|n| n.to_string())
             .unwrap_or_else(|| Self::fk_index_name(table, columns));
 
-        // Verify that the referenced table has a PK or unique constraint on ref_columns
-        // (This would be checked during DDL execution)
-
-        // sprinter 3f8e05a39baf: check-and-claim in ONE `indexes` critical
-        // section. The name is either the user's `CONSTRAINT` name or the
-        // derived `{table}_{cols}_fkey`, and either way a taken one is refused —
-        // the behaviour this arm already had, minus the window between the read
-        // and the write in which a concurrent DDL could take the key.
         let columns_owned = columns.to_vec();
         let index_name = self.register_index_entry(
-            &index_name,
-            IndexNamePolicy::Refuse,
+            &base_name,
+            IndexNamePolicy::MintFree,
             || format!("FOREIGN KEY index for {}({})", table, columns.join(", ")),
             |name| {
-                IndexEntry::new(AdaptiveRadixTree::new(
-                    name,
-                    table,
-                    columns_owned,
-                    ArtIndexType::ForeignKey,
-                ))
+                if hidden {
+                    self.hide_index(name);
+                }
+                let tree = AdaptiveRadixTree::new(name, table, columns_owned, ArtIndexType::ForeignKey);
+                let label = constraint_name.filter(|l| *l != name).map(str::to_string);
+                IndexEntry::with_label(tree, label)
             },
         )?;
 
-        // Create FK info
+        // Create FK info (keep `name` as the constraint name, distinct from `index_name`).
         let fk_info = ForeignKeyInfo {
-            name: index_name.clone(),
+            name: constraint_name.unwrap_or(&index_name).to_string(),
             table: table.to_string(),
             columns: columns.to_vec(),
             ref_table: ref_table.to_string(),
@@ -1413,14 +1443,72 @@ impl ArtIndexManager {
         }
 
         {
+            let uid = self.next_fk_uid.fetch_add(1, Ordering::AcqRel) + 1;
             let mut fk_info_map = self.fk_info.write().unwrap_or_else(|e| e.into_inner());
-            fk_info_map.insert(index_name.clone(), fk_info);
+            fk_info_map.insert(index_name.clone(), FkInfoRecord { info: fk_info, uid });
         }
 
         self.table_index_add(table, &index_name);
         self.stats.add_index(ArtIndexType::ForeignKey);
 
         Ok(index_name)
+    }
+
+    /// Whether `table` already owns a live (non-retired) FK ART index matching
+    /// `(constraint_name, columns, ref_table, ref_columns)`.
+    pub fn has_fk_index(
+        &self,
+        table: &str,
+        constraint_name: &str,
+        columns: &[String],
+        ref_table: &str,
+        ref_columns: &[String],
+    ) -> bool {
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
+        let names: Vec<String> = {
+            let fk_indexes = self.fk_indexes.read().unwrap_or_else(|e| e.into_inner());
+            fk_indexes.get(table).cloned().unwrap_or_default()
+        };
+        if names.is_empty() {
+            return false;
+        }
+        let infos = self.fk_info.read().unwrap_or_else(|e| e.into_inner());
+        names.into_iter().any(|name| {
+            !Self::is_retired_for_caller(&name)
+                && infos.get(&name).is_some_and(|rec| {
+                    let info = &rec.info;
+                    info.table == table
+                        && info.name.eq_ignore_ascii_case(constraint_name)
+                        && info.columns == columns
+                        && info.ref_table == ref_table
+                        && info.ref_columns == ref_columns
+                })
+        })
+    }
+
+    /// Registry keys of live (non-retired) FK ART indexes on `table` belonging
+    /// to `constraint_name` (case-insensitive).
+    pub fn fk_indexes_for_constraint(&self, table: &str, constraint_name: &str) -> Vec<String> {
+        let resolved = super::ddl_journal::resolve_unique_art_table(table);
+        let table = resolved.as_ref();
+        let names: Vec<String> = {
+            let fk_indexes = self.fk_indexes.read().unwrap_or_else(|e| e.into_inner());
+            fk_indexes.get(table).cloned().unwrap_or_default()
+        };
+        if names.is_empty() {
+            return Vec::new();
+        }
+        let infos = self.fk_info.read().unwrap_or_else(|e| e.into_inner());
+        names
+            .into_iter()
+            .filter(|name| {
+                !Self::is_retired_for_caller(name)
+                    && infos.get(name).is_some_and(|rec| {
+                        rec.info.table == table && rec.info.name.eq_ignore_ascii_case(constraint_name)
+                    })
+            })
+            .collect()
     }
 
     /// Register a UNIQUE index under the caller's OWN name — the RELATION
@@ -1438,6 +1526,8 @@ impl ArtIndexManager {
         constraint_name: Option<&str>,
     ) -> ArtResult<String> {
         self.note_mutation();
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
         let index_name = constraint_name
             .map(|n| n.to_string())
             .unwrap_or_else(|| Self::unique_index_name(table, columns));
@@ -1532,6 +1622,8 @@ impl ArtIndexManager {
         hidden: bool,
     ) -> ArtResult<String> {
         self.note_mutation();
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
         let base = Self::unique_index_name(table, columns);
 
         // sprinter 3f8e05a39baf: the free-key mint now lives in
@@ -1586,7 +1678,7 @@ impl ArtIndexManager {
     /// called `ux`. PRIMARY KEY indexes are excluded BY KIND, so a retirement
     /// can never take the PK index with it.
     pub fn unique_indexes_on_columns(&self, table: &str, columns: &[String]) -> Vec<String> {
-        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let resolved = super::ddl_journal::resolve_unique_art_table(table);
         let table = resolved.as_ref();
         // Leaf lock first and released (rule #4), so `indexes` is never taken
         // while `unique_indexes` is held.
@@ -1630,6 +1722,8 @@ impl ArtIndexManager {
     /// lists the form's key parts as the index's columns.
     pub fn create_form_index(&self, name: &str, table: &str, unique: bool, form: Arc<IndexForm>) -> ArtResult<String> {
         self.note_mutation();
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
         let index_type = if unique {
             ArtIndexType::Unique
         } else {
@@ -1827,6 +1921,8 @@ impl ArtIndexManager {
     /// Create a manual index (via CREATE INDEX ... USING ART)
     pub fn create_manual_index(&self, name: &str, table: &str, columns: &[String]) -> ArtResult<String> {
         self.note_mutation();
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
         // sprinter 3f8e05a39baf: check-and-claim in ONE `indexes` critical
         // section. RELATION namespace — the user named this index, so a taken
         // name is refused, exactly as before.
@@ -2105,7 +2201,83 @@ impl ArtIndexManager {
     /// the owner batch deleted this table's marker, while another table's
     /// next mutation must still invalidate its own previously clean dump.
     pub(crate) fn retire_fk_index_ram_only(&self, fk: &crate::sql::ForeignKeyConstraint) -> bool {
-        self.retire_owned_index_ram_only(&fk.name, &fk.table_name, Some(fk))
+        let resolved = super::ddl_journal::resolve_private_art_table(&fk.table_name);
+        let table = resolved.as_ref();
+        let candidate_names: Vec<String> = {
+            let fk_indexes = self.fk_indexes.read().unwrap_or_else(|e| e.into_inner());
+            fk_indexes.get(table).cloned().unwrap_or_default()
+        };
+        let matched: Vec<String> = {
+            let infos = self.fk_info.read().unwrap_or_else(|e| e.into_inner());
+            candidate_names
+                .into_iter()
+                .filter(|name| {
+                    infos.get(name).is_some_and(|rec| {
+                        let info = &rec.info;
+                        let ref_matches =
+                            (&info.ref_table, &info.ref_columns) == (&fk.references_table, &fk.references_columns);
+                        info.table == table
+                            && info.name.eq_ignore_ascii_case(&fk.name)
+                            && info.columns == fk.columns
+                            && ref_matches
+                    })
+                })
+                .collect()
+        };
+        if matched.is_empty() {
+            return self.retire_owned_index_ram_only(&fk.name, table, Some(fk));
+        }
+        let mut any = false;
+        for name in matched {
+            any |= self.retire_owned_index_ram_only(&name, table, Some(fk));
+        }
+        any
+    }
+
+    pub(crate) fn fk_index_uids_for_constraint(&self, table: &str, fk: &crate::sql::ForeignKeyConstraint) -> Vec<u64> {
+        let art_table = super::ddl_journal::registered_art_table(table);
+        let ref_targets = super::ddl_journal::fk_ref_targets(&fk.references_table);
+        let candidate_names: Vec<String> = {
+            let fk_indexes = self.fk_indexes.read().unwrap_or_else(|e| e.into_inner());
+            fk_indexes.get(&art_table).cloned().unwrap_or_default()
+        };
+        if candidate_names.is_empty() {
+            return Vec::new();
+        }
+        let infos = self.fk_info.read().unwrap_or_else(|e| e.into_inner());
+        candidate_names
+            .into_iter()
+            .filter_map(|name| {
+                if Self::is_retired_for_caller(&name) {
+                    return None;
+                }
+                infos.get(&name).and_then(|rec| {
+                    let info = &rec.info;
+                    let ref_matches = ref_targets.iter().any(|(ref_tbl, min_uid, max_uid)| {
+                        info.ref_table == *ref_tbl && rec.uid >= *min_uid && rec.uid <= *max_uid
+                    }) && info.ref_columns == fk.references_columns;
+                    (info.table == art_table
+                        && info.name.eq_ignore_ascii_case(&fk.name)
+                        && info.columns == fk.columns
+                        && ref_matches)
+                        .then_some(rec.uid)
+                })
+            })
+            .collect()
+    }
+
+    pub(crate) fn retire_fk_index_by_uid(&self, uid: u64) -> bool {
+        let found = {
+            let infos = self.fk_info.read().unwrap_or_else(|e| e.into_inner());
+            infos
+                .iter()
+                .find(|(_, rec)| rec.uid == uid)
+                .map(|(name, rec)| (name.clone(), rec.info.table.clone()))
+        };
+        let Some((index_name, table)) = found else {
+            return false;
+        };
+        self.retire_owned_index_ram_only(&index_name, &table, None)
     }
 
     /// A fenced table's RAM indexes are unusable. The caller publishes its
@@ -2138,7 +2310,8 @@ impl ArtIndexManager {
                     return false;
                 }
                 let infos = self.fk_info.read().unwrap_or_else(|error| error.into_inner());
-                if !infos.get(name).is_some_and(|info| {
+                if !infos.get(name).is_some_and(|rec| {
+                    let info = &rec.info;
                     info.table == table
                         && info.columns == fk.columns
                         && info.ref_table == fk.references_table
@@ -2173,7 +2346,7 @@ impl ArtIndexManager {
                 let mut infos = self.fk_info.write().unwrap_or_else(|error| error.into_inner());
                 if infos
                     .get(name)
-                    .is_some_and(|info| info.table == table && info.columns == entry.columns)
+                    .is_some_and(|rec| rec.info.table == table && rec.info.columns == entry.columns)
                 {
                     infos.remove(name);
                 }
@@ -2247,8 +2420,11 @@ impl ArtIndexManager {
                 .collect();
 
             for old_name in matching {
-                // An index with a durable definition record keeps its name.
-                let mut new_name = if preserve.contains(&old_name) {
+                let keep_name = preserve.contains(&old_name)
+                    || Self::is_retired_for_caller(&old_name)
+                    || super::ddl_journal::is_settling_retired(&old_name);
+                // An index with a durable definition record (or retired in this txn) keeps its name.
+                let mut new_name = if keep_name {
                     old_name.clone()
                 } else {
                     // Generate new index name by replacing table name
@@ -2266,9 +2442,9 @@ impl ArtIndexManager {
                 // the ORIGINAL name then cannot register its own constraint
                 // index (and `Catalog::create_table` now fails closed rather
                 // than shipping an unenforced constraint). Auto-generated
-                // constraint indexes only — anything in `preserve` was skipped
-                // above and must not reach here.
-                let is_generated_constraint_index = !preserve.contains(&old_name)
+                // constraint indexes only — anything in `preserve` or retired
+                // was skipped above and must not reach here.
+                let is_generated_constraint_index = !keep_name
                     && indexes
                         .get(&old_name)
                         .is_some_and(|entry| entry.index_type != ArtIndexType::Manual);
@@ -2276,6 +2452,15 @@ impl ArtIndexManager {
                     if let Some(rest) = old_name.strip_prefix(&format!("{}_", old_table)) {
                         new_name = format!("{}_{}", new_table, rest);
                     }
+                }
+
+                if new_name != old_name && !keep_name && indexes.contains_key(&new_name) {
+                    let base = new_name.clone();
+                    let mut suffix = 2u32;
+                    while indexes.contains_key(&format!("{base}_{suffix}")) {
+                        suffix += 1;
+                    }
+                    new_name = format!("{base}_{suffix}");
                 }
 
                 if let Some(mut entry) = indexes.remove(&old_name) {
@@ -2353,13 +2538,12 @@ impl ArtIndexManager {
         {
             let mut fk_info = self.fk_info.write().unwrap_or_else(|e| e.into_inner());
             for (old_name, new_name) in &renames {
-                if let Some(mut info) = fk_info.remove(old_name) {
-                    info.name = new_name.clone();
-                    info.index_name = new_name.clone();
-                    if info.table == old_table {
-                        info.table = new_table.to_string();
+                if let Some(mut rec) = fk_info.remove(old_name) {
+                    rec.info.index_name = new_name.clone();
+                    if rec.info.table == old_table {
+                        rec.info.table = new_table.to_string();
                     }
-                    fk_info.insert(new_name.clone(), info);
+                    fk_info.insert(new_name.clone(), rec);
                 }
             }
         }
@@ -2367,6 +2551,23 @@ impl ArtIndexManager {
         self.stats.index_renames.fetch_add(1, Ordering::Relaxed);
 
         Ok(())
+    }
+
+    #[inline]
+    pub(crate) fn current_fk_uid(&self) -> u64 {
+        self.next_fk_uid.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn rename_fk_ref_table_up_to(&self, old_ref: &str, new_ref: &str, max_uid: u64) {
+        if old_ref == new_ref {
+            return;
+        }
+        let mut fk_info = self.fk_info.write().unwrap_or_else(|e| e.into_inner());
+        for rec in fk_info.values_mut() {
+            if rec.uid <= max_uid && rec.info.ref_table == old_ref {
+                rec.info.ref_table = new_ref.to_string();
+            }
+        }
     }
 
     /// Repoint every live index of `table` from column `old` to column `new`
@@ -2397,6 +2598,17 @@ impl ArtIndexManager {
     /// the next open the mint derives `t_u2_key` from the new schema, which is
     /// the same index under the name it would have been created with.
     pub fn rename_column_in_indexes(&self, table: &str, old: &str, new: &str) -> Vec<String> {
+        let targets = [(table.to_string(), 0, u64::MAX)];
+        self.rename_column_in_indexes_with_refs(table, &targets, old, new)
+    }
+
+    pub(crate) fn rename_column_in_indexes_with_refs(
+        &self,
+        art_table: &str,
+        ref_targets: &[(String, u64, u64)],
+        old: &str,
+        new: &str,
+    ) -> Vec<String> {
         if old.eq_ignore_ascii_case(new) {
             return Vec::new();
         }
@@ -2407,7 +2619,7 @@ impl ArtIndexManager {
         for (name, entry) in indexes.iter_mut() {
             // A partial or expression index keeps SQL text over the column
             // names; ALTER TABLE refuses to rename a column one reads.
-            if entry.table != table
+            if entry.table != art_table
                 || entry.form.is_some()
                 || !entry.columns.iter().any(|c| c.eq_ignore_ascii_case(old))
             {
@@ -2431,16 +2643,18 @@ impl ArtIndexManager {
         // nothing on a renamed column while the tree itself was correct.
         {
             let mut fk_info = self.fk_info.write().unwrap_or_else(|e| e.into_inner());
-            for info in fk_info.values_mut() {
-                if info.table == table {
-                    for col in info.columns.iter_mut() {
+            for rec in fk_info.values_mut() {
+                if rec.info.table == art_table {
+                    for col in rec.info.columns.iter_mut() {
                         if col.eq_ignore_ascii_case(old) {
                             *col = new.to_string();
                         }
                     }
                 }
-                if info.ref_table == table {
-                    for col in info.ref_columns.iter_mut() {
+                if ref_targets.iter().any(|(tbl, min_uid, max_uid)| {
+                    rec.info.ref_table == *tbl && rec.uid >= *min_uid && rec.uid <= *max_uid
+                }) {
+                    for col in rec.info.ref_columns.iter_mut() {
                         if col.eq_ignore_ascii_case(old) {
                             *col = new.to_string();
                         }
@@ -2559,7 +2773,7 @@ impl ArtIndexManager {
     /// Get FK info by index name
     pub fn get_fk_info(&self, index_name: &str) -> Option<ForeignKeyInfo> {
         let fk_info = self.fk_info.read().unwrap_or_else(|e| e.into_inner());
-        fk_info.get(index_name).cloned()
+        fk_info.get(index_name).map(|rec| rec.info.clone())
     }
 
     /// List all indexes
@@ -2567,6 +2781,7 @@ impl ArtIndexManager {
         let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
         indexes
             .iter()
+            .filter(|(name, entry)| !entry.table.contains('\x01') && !self.is_index_hidden(name))
             .map(|(name, entry)| {
                 (
                     name.clone(),
@@ -3345,7 +3560,13 @@ impl ArtIndexManager {
     /// List indexes for a specific table
     pub fn list_table_indexes(&self, table: &str) -> Vec<(String, ArtIndexType, Vec<String>)> {
         let resolved = super::ddl_journal::resolve_private_art_table(table);
-        let table = resolved.as_ref();
+        self.list_registered_table_indexes(resolved.as_ref())
+    }
+
+    /// List indexes registered under `table` without re-applying `resolve_private_art_table`.
+    /// Callers passing [`super::ddl_journal::registered_art_table`] must use this so a
+    /// renamed stored table is not redirected into a recreated table's private namespace.
+    pub fn list_registered_table_indexes(&self, table: &str) -> Vec<(String, ArtIndexType, Vec<String>)> {
         let owned_names: Vec<String> = {
             let table_indexes = self.table_indexes.read().unwrap_or_else(|e| e.into_inner());
             let Some(names) = table_indexes.get(table) else {
@@ -4590,18 +4811,18 @@ impl ArtIndexManager {
     /// without ever holding both. Returns empty — with no allocation — for a
     /// table that has neither, which is the common miss.
     fn unique_index_names(&self, table: &str) -> Vec<String> {
-        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let resolved = super::ddl_journal::resolve_unique_art_table(table);
         let table = resolved.as_ref();
         let pk_name = {
             let pk_indexes = self.pk_indexes.read().unwrap_or_else(|e| e.into_inner());
             pk_indexes.get(table).cloned()
         }
-        .filter(|n| !Self::is_retired_for_caller(n));
+        .filter(|n| !self.is_index_hidden(n));
         let mut unique_names: Vec<String> = {
             let unique_indexes = self.unique_indexes.read().unwrap_or_else(|e| e.into_inner());
             unique_indexes.get(table).cloned().unwrap_or_default()
         };
-        unique_names.retain(|n| !Self::is_retired_for_caller(n));
+        unique_names.retain(|n| !self.is_index_hidden(n));
         if pk_name.is_none() && unique_names.is_empty() {
             return Vec::new();
         }
@@ -4788,7 +5009,7 @@ impl ArtIndexManager {
                 let fk_info_map = self.fk_info.read().unwrap_or_else(|e| e.into_inner());
                 fk_names
                     .iter()
-                    .filter_map(|name| fk_info_map.get(name).cloned())
+                    .filter_map(|name| fk_info_map.get(name).map(|rec| rec.info.clone()))
                     .collect()
             };
 
@@ -4878,7 +5099,7 @@ impl ArtIndexManager {
     /// the ART. `RowState` is what separates the two cases; this entry point has
     /// no `NotStored` caller, so it is fixed at the maintenance rule.
     pub fn on_insert(&self, table: &str, row_id: RowId, column_values: &HashMap<String, Value>) -> ArtResult<()> {
-        self.on_insert_filtered(table, row_id, column_values, None, false)
+        self.on_insert_internal(table, row_id, column_values, None, true, true, false)
     }
 
     /// [`Self::on_insert`] for a row an earlier process stored, when the indexes
@@ -4890,21 +5111,37 @@ impl ArtIndexManager {
         row_id: RowId,
         column_values: &HashMap<String, Value>,
     ) -> ArtResult<()> {
-        self.on_insert_filtered(table, row_id, column_values, None, true)
+        self.on_insert_internal(table, row_id, column_values, None, true, true, true)
     }
 
-    fn on_insert_filtered(
+    pub(crate) fn on_insert_for_undo(
+        &self,
+        table: &str,
+        row_id: RowId,
+        column_values: &HashMap<String, Value>,
+    ) -> ArtResult<()> {
+        self.on_insert_internal(table, row_id, column_values, None, false, false, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_insert_internal(
         &self,
         table: &str,
         row_id: RowId,
         column_values: &HashMap<String, Value>,
         only_indexes: Option<&[String]>,
+        resolve_table: bool,
+        filter_retired: bool,
         stored: bool,
     ) -> ArtResult<()> {
         if matches!(only_indexes, Some([])) {
             return Ok(());
         }
-        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let resolved = if resolve_table {
+            super::ddl_journal::resolve_private_art_table(table)
+        } else {
+            std::borrow::Cow::Borrowed(table)
+        };
         let table = resolved.as_ref();
         self.note_mutation();
         // W3.4 §3.2: resolve the table's own indexes from the per-table entry
@@ -4920,7 +5157,9 @@ impl ArtIndexManager {
                 }
             }
         };
-        names.retain(|n| !Self::is_retired_for_caller(n));
+        if filter_retired {
+            names.retain(|n| !Self::is_retired_for_caller(n));
+        }
         if names.is_empty() {
             return Ok(());
         }
@@ -4928,7 +5167,7 @@ impl ArtIndexManager {
         let mut first_error: Option<ArtIndexError> = None;
 
         for name in &names {
-            if Self::is_retired_for_caller(name) {
+            if filter_retired && Self::is_retired_for_caller(name) {
                 continue;
             }
             let Some(entry) = indexes.get(name) else {
@@ -5711,21 +5950,37 @@ impl ArtIndexManager {
         column_values: &HashMap<String, Value>,
         holder: Option<u64>,
     ) -> ArtResult<()> {
-        self.on_delete_filtered(table, row_id, column_values, holder, None)
+        self.on_delete_internal(table, row_id, column_values, holder, None, true, true)
     }
 
-    fn on_delete_filtered(
+    pub(crate) fn on_delete_for_undo(
+        &self,
+        table: &str,
+        row_id: RowId,
+        column_values: &HashMap<String, Value>,
+    ) -> ArtResult<()> {
+        self.on_delete_internal(table, row_id, column_values, None, None, false, false)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn on_delete_internal(
         &self,
         table: &str,
         row_id: RowId,
         column_values: &HashMap<String, Value>,
         holder: Option<u64>,
         only_indexes: Option<&[String]>,
+        resolve_table: bool,
+        filter_retired: bool,
     ) -> ArtResult<()> {
         if matches!(only_indexes, Some([])) {
             return Ok(());
         }
-        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let resolved = if resolve_table {
+            super::ddl_journal::resolve_private_art_table(table)
+        } else {
+            std::borrow::Cow::Borrowed(table)
+        };
         let table = resolved.as_ref();
         self.note_mutation();
         // W3.4 §3.2: resolve the table's own indexes (leaf lock, cloned+released).
@@ -5739,7 +5994,9 @@ impl ArtIndexManager {
                 }
             }
         };
-        names.retain(|n| !Self::is_retired_for_caller(n));
+        if filter_retired {
+            names.retain(|n| !Self::is_retired_for_caller(n));
+        }
         if names.is_empty() {
             return Ok(());
         }
@@ -5750,7 +6007,7 @@ impl ArtIndexManager {
         let mut first_error: Option<ArtIndexError> = None;
 
         for name in &names {
-            if Self::is_retired_for_caller(name) {
+            if filter_retired && Self::is_retired_for_caller(name) {
                 continue;
             }
             let Some(entry) = indexes.get(name) else {
@@ -5776,7 +6033,10 @@ impl ArtIndexManager {
                 let mut index = entry.tree.write().unwrap_or_else(|e| e.into_inner());
                 match entry.index_type {
                     ArtIndexType::PrimaryKey | ArtIndexType::Unique => {
-                        // Unique indexes: remove entire key entry
+                        // Unique indexes: remove only when this row_id still owns the key.
+                        if index.get(&key) != Some(row_id) {
+                            continue;
+                        }
                         match index.remove(&key) {
                             Ok(previous) => {
                                 if let (Some(owner), Some(previous_row)) = (holder, previous) {
@@ -6000,23 +6260,28 @@ impl ArtIndexManager {
             };
             let mut index = entry.tree.write().unwrap_or_else(|e| e.into_inner());
             match entry.index_type {
-                ArtIndexType::PrimaryKey | ArtIndexType::Unique => match index.remove(&key) {
-                    Ok(previous) => {
-                        if previous.is_some()
-                            && entry.index_type == ArtIndexType::PrimaryKey
-                            && entry.columns.len() == 1
-                        {
-                            if let Some((value, _)) = resolved.first().and_then(|(_, v)| Self::int_value_width(v)) {
-                                index.record_dense_int_delete(value);
+                ArtIndexType::PrimaryKey | ArtIndexType::Unique => {
+                    if index.get(&key) != Some(row_id) {
+                        continue;
+                    }
+                    match index.remove(&key) {
+                        Ok(previous) => {
+                            if previous.is_some()
+                                && entry.index_type == ArtIndexType::PrimaryKey
+                                && entry.columns.len() == 1
+                            {
+                                if let Some((value, _)) = resolved.first().and_then(|(_, v)| Self::int_value_width(v)) {
+                                    index.record_dense_int_delete(value);
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if first_error.is_none() {
+                                first_error = Some(e);
                             }
                         }
                     }
-                    Err(e) => {
-                        if first_error.is_none() {
-                            first_error = Some(e);
-                        }
-                    }
-                },
+                }
                 ArtIndexType::ForeignKey | ArtIndexType::Manual => {
                     let _ = index.remove_value(&key, row_id);
                 }
@@ -6242,7 +6507,17 @@ impl ArtIndexManager {
         column_values: &HashMap<String, Value>,
         only_indexes: &[String],
     ) -> ArtResult<()> {
-        self.on_delete_filtered(table, row_id, column_values, None, Some(only_indexes))
+        self.on_delete_internal(table, row_id, column_values, None, Some(only_indexes), true, true)
+    }
+
+    pub(crate) fn on_delete_named_indexes_for_undo(
+        &self,
+        table: &str,
+        row_id: RowId,
+        column_values: &HashMap<String, Value>,
+        only_indexes: &[String],
+    ) -> ArtResult<()> {
+        self.on_delete_internal(table, row_id, column_values, None, Some(only_indexes), false, false)
     }
 
     /// Insert `(row_id, column_values)` only into `only_indexes` (selective rollback).
@@ -6253,7 +6528,17 @@ impl ArtIndexManager {
         column_values: &HashMap<String, Value>,
         only_indexes: &[String],
     ) -> ArtResult<()> {
-        self.on_insert_filtered(table, row_id, column_values, Some(only_indexes), false)
+        self.on_insert_internal(table, row_id, column_values, Some(only_indexes), true, true, false)
+    }
+
+    pub(crate) fn on_insert_named_indexes_for_undo(
+        &self,
+        table: &str,
+        row_id: RowId,
+        column_values: &HashMap<String, Value>,
+        only_indexes: &[String],
+    ) -> ArtResult<()> {
+        self.on_insert_internal(table, row_id, column_values, Some(only_indexes), false, false, false)
     }
 
     /// Remove one single-column primary-key entry when the caller already has
@@ -8731,6 +9016,61 @@ mod tests {
         assert!(message.contains("row 9"), "{message}");
         assert!(message.contains("stored anyway"), "{message}");
         assert!(message.contains("v = 1"), "{message}");
+    }
+
+    #[test]
+    fn fk_indexes_and_unique_indexes_resolve_moved_table_under_rename_create() {
+        use super::super::ddl_journal::{self, DdlJournal, StatementRecord};
+        use super::super::table_moves::{StagedRename, TableChange};
+        use super::super::StorageEngine;
+
+        let engine = StorageEngine::open_in_memory(&crate::Config::in_memory()).unwrap();
+        let manager = ArtIndexManager::new();
+        let uq_old = manager
+            .create_constraint_unique_index("c", &["code".into()], Some("c_uq"))
+            .unwrap();
+        let fk_old = manager
+            .create_fk_index("c", &["pid".into()], "p", &["id".into()], Some("c_fk"))
+            .unwrap();
+
+        let journal = Arc::new(DdlJournal::new(1));
+        let staged = StagedRename::prepare(&engine, &journal, "c", "c2").unwrap();
+        journal
+            .record_statement(
+                &engine,
+                StatementRecord {
+                    table_changes: vec![TableChange::Renamed(staged)],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let created_priv = journal.private_art_name("c");
+        let uq_new = manager
+            .create_constraint_unique_index(&created_priv, &["code".into()], Some("c_uq"))
+            .unwrap();
+        let fk_new = manager
+            .create_fk_index(&created_priv, &["pid".into()], "p", &["id".into()], Some("c_fk"))
+            .unwrap();
+        journal
+            .record_statement(
+                &engine,
+                StatementRecord {
+                    table_changes: vec![TableChange::Created {
+                        table: "c".to_string(),
+                        art: created_priv,
+                        fk_uid_start: 0,
+                    }],
+                    ..Default::default()
+                },
+            )
+            .unwrap();
+
+        let _guard = ddl_journal::bind(journal);
+        assert_eq!(manager.fk_indexes_for_constraint("c2", "c_fk"), vec![fk_old]);
+        assert_eq!(manager.unique_indexes_on_columns("c2", &["code".into()]), vec![uq_old]);
+        assert_eq!(manager.fk_indexes_for_constraint("c", "c_fk"), vec![fk_new]);
+        assert_eq!(manager.unique_indexes_on_columns("c", &["code".into()]), vec![uq_new]);
     }
 }
 

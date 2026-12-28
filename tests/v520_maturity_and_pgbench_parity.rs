@@ -1144,3 +1144,951 @@ fn track5_workload_profiles_wire_behavior() {
         });
     }
 }
+
+async fn copy_and_assert_tag(
+    client: &tokio_postgres::Client,
+    copy_sql: &str,
+    row: &str,
+    commit_first: bool,
+    query_sql: &str,
+    expected: &str,
+) {
+    let cnt = pgwire_copy_in(client, copy_sql, row).await.expect("copy_in");
+    assert_eq!(cnt, 1);
+    if commit_first {
+        client.simple_query("COMMIT").await.unwrap();
+    }
+    assert_eq!(
+        first_simple_scalar(&client.simple_query(query_sql).await.unwrap()),
+        Some(expected)
+    );
+}
+
+fn open_pgwire_copy_db(path: std::path::PathBuf) -> Arc<EmbeddedDatabase> {
+    let mut cfg = Config::default();
+    cfg.storage.path = Some(path);
+    cfg.storage.memory_only = false;
+    cfg.storage.durable_commit = true;
+    cfg.performance.result_cache_max_bytes = 0;
+    Arc::new(EmbeddedDatabase::with_config(cfg).expect("open db"))
+}
+
+#[test]
+fn track5_pgwire_copy_from_stdin_with_in_txn_triggers_and_binary_ddl() {
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let dir = TempTestDir::new("track5_pgwire_copy_ddl");
+    let db = open_pgwire_copy_db(dir.0.clone());
+
+    for sql in [
+        "CREATE TABLE t_copy (id INT PRIMARY KEY, tag TEXT);",
+        "CREATE FUNCTION tr_fn() RETURNS TRIGGER LANGUAGE plpgsql AS $$ \
+         BEGIN NEW.tag = 'from-trg'; RETURN NEW; END; $$",
+        "CREATE FUNCTION tr_fn2() RETURNS TRIGGER LANGUAGE plpgsql AS $$ \
+         BEGIN NEW.tag = 'from-new-trg'; RETURN NEW; END; $$",
+    ] {
+        db.execute(sql).expect("setup copy trigger sql");
+    }
+
+    rt.block_on(async {
+        let (port, srv_handle) = spawn_pg_server(Arc::clone(&db)).await;
+        let (client, conn) = tokio_postgres::connect(
+            &format!("host=127.0.0.1 port={port} user=postgres dbname=postgres"),
+            tokio_postgres::NoTls,
+        )
+        .await
+        .expect("pgwire connect");
+        let conn_handle = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        // Case 1: BEGIN; CREATE TRIGGER ...; COPY t_copy FROM STDIN; COMMIT;
+        client.simple_query("BEGIN").await.unwrap();
+        client
+            .simple_query("CREATE TRIGGER tr_copy BEFORE INSERT ON t_copy FOR EACH ROW EXECUTE FUNCTION tr_fn()")
+            .await
+            .unwrap();
+        copy_and_assert_tag(
+            &client,
+            "COPY t_copy (id, tag) FROM STDIN",
+            "1\torig\n",
+            true,
+            "SELECT tag FROM t_copy WHERE id = 1",
+            "from-trg",
+        )
+        .await;
+
+        // Case 2: BEGIN; RENAME + CREATE + CREATE TRIGGER + COPY; COMMIT;
+        client.simple_query("BEGIN").await.unwrap();
+        client
+            .simple_query("ALTER TABLE t_copy RENAME TO t_copy_old")
+            .await
+            .unwrap();
+        client
+            .simple_query("CREATE TABLE t_copy (id INT PRIMARY KEY, tag TEXT)")
+            .await
+            .unwrap();
+        client
+            .simple_query("CREATE TRIGGER tr_new BEFORE INSERT ON t_copy FOR EACH ROW EXECUTE FUNCTION tr_fn2()")
+            .await
+            .unwrap();
+        copy_and_assert_tag(
+            &client,
+            "COPY t_copy (id, tag) FROM STDIN",
+            "2\torig\n",
+            true,
+            "SELECT tag FROM t_copy WHERE id = 2",
+            "from-new-trg",
+        )
+        .await;
+        copy_and_assert_tag(
+            &client,
+            "COPY t_copy_old (id, tag) FROM STDIN",
+            "20\torig\n",
+            false,
+            "SELECT tag FROM t_copy_old WHERE id = 20",
+            "from-trg",
+        )
+        .await;
+
+        // Case 3: BEGIN; DROP TRIGGER + COPY; SELECT -> 'orig'; ROLLBACK; subsequent COPY still fires trigger
+        client.simple_query("BEGIN").await.unwrap();
+        client.simple_query("DROP TRIGGER tr_new ON t_copy").await.unwrap();
+        copy_and_assert_tag(
+            &client,
+            "COPY t_copy (id, tag) FROM STDIN",
+            "3\torig\n",
+            false,
+            "SELECT tag FROM t_copy WHERE id = 3",
+            "orig",
+        )
+        .await;
+        client.simple_query("ROLLBACK").await.unwrap();
+        copy_and_assert_tag(
+            &client,
+            "COPY t_copy (id, tag) FROM STDIN",
+            "4\torig\n",
+            false,
+            "SELECT tag FROM t_copy WHERE id = 4",
+            "from-new-trg",
+        )
+        .await;
+
+        drop(client);
+        let _ = conn_handle.await;
+        srv_handle.abort();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    });
+}
+
+#[test]
+fn track5_pgwire_binary_copy_from_stdin_in_txn_create_table() {
+    use futures::SinkExt as _;
+
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let dir = TempTestDir::new("track5_pgwire_bin_copy_ddl");
+    let mut cfg = Config::default();
+    cfg.storage.path = Some(dir.0.clone());
+    cfg.storage.memory_only = false;
+    cfg.storage.durable_commit = true;
+    cfg.performance.result_cache_max_bytes = 0;
+    let db = Arc::new(EmbeddedDatabase::with_config(cfg).expect("open db"));
+
+    rt.block_on(async {
+        let (port, srv_handle) = spawn_pg_server(Arc::clone(&db)).await;
+        let (client, conn) = tokio_postgres::connect(
+            &format!("host=127.0.0.1 port={port} user=postgres dbname=postgres"),
+            tokio_postgres::NoTls,
+        )
+        .await
+        .expect("pgwire connect");
+        let conn_handle = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        client.simple_query("BEGIN").await.unwrap();
+        client
+            .simple_query("CREATE TABLE t_bin (id INT PRIMARY KEY, v TEXT)")
+            .await
+            .unwrap();
+        let mut bin_payload = Vec::new();
+        bin_payload.extend_from_slice(b"PGCOPY\n\xff\r\n\0");
+        bin_payload.extend_from_slice(&0i32.to_be_bytes());
+        bin_payload.extend_from_slice(&0i32.to_be_bytes());
+        bin_payload.extend_from_slice(&2i16.to_be_bytes());
+        bin_payload.extend_from_slice(&4i32.to_be_bytes());
+        bin_payload.extend_from_slice(&7i32.to_be_bytes());
+        bin_payload.extend_from_slice(&6i32.to_be_bytes());
+        bin_payload.extend_from_slice(b"bin-ok");
+        bin_payload.extend_from_slice(&(-1i16).to_be_bytes());
+        let sink = client
+            .copy_in("COPY t_bin FROM STDIN WITH (FORMAT binary)")
+            .await
+            .expect("binary copy_in on in-txn table");
+        let mut sink = std::pin::pin!(sink);
+        sink.send(bytes::Bytes::from(bin_payload)).await.unwrap();
+        let bin_cnt = sink.finish().await.expect("binary copy finish");
+        assert_eq!(bin_cnt, 1);
+        client.simple_query("COMMIT").await.unwrap();
+        assert_eq!(
+            first_simple_scalar(&client.simple_query("SELECT v FROM t_bin WHERE id = 7").await.unwrap()),
+            Some("bin-ok")
+        );
+
+        drop(client);
+        let _ = conn_handle.await;
+        srv_handle.abort();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    });
+}
+
+async fn pgwire_binary_copy_int_row(
+    client: &tokio_postgres::Client,
+    copy_sql: &str,
+    val: i32,
+) -> std::result::Result<u64, tokio_postgres::Error> {
+    use futures::SinkExt as _;
+
+    let mut payload = Vec::new();
+    payload.extend_from_slice(b"PGCOPY\n\xff\r\n\0");
+    payload.extend_from_slice(&0i32.to_be_bytes());
+    payload.extend_from_slice(&0i32.to_be_bytes());
+    payload.extend_from_slice(&1i16.to_be_bytes());
+    payload.extend_from_slice(&4i32.to_be_bytes());
+    payload.extend_from_slice(&val.to_be_bytes());
+    payload.extend_from_slice(&(-1i16).to_be_bytes());
+    let sink = client.copy_in(copy_sql).await?;
+    let mut sink = std::pin::pin!(sink);
+    sink.send(bytes::Bytes::from(payload)).await?;
+    sink.finish().await
+}
+
+#[test]
+fn track5_pgwire_copy_from_stdin_schema_qualified_ddl_and_trigger() {
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let dir = TempTestDir::new("track5_pgwire_copy_schema");
+    let db = open_pgwire_copy_db(dir.0.clone());
+
+    for sql in [
+        "CREATE SCHEMA s1;",
+        "CREATE TABLE public.p_tbl (id INT PRIMARY KEY, v TEXT);",
+        "CREATE TABLE s1.p_tbl (id INT PRIMARY KEY, v TEXT);",
+        "CREATE FUNCTION s1_tr_fn() RETURNS TRIGGER LANGUAGE plpgsql AS $$ \
+         BEGIN NEW.v = 'trg-' || NEW.v; RETURN NEW; END; $$",
+    ] {
+        db.execute(sql).expect("setup schema copy sql");
+    }
+
+    rt.block_on(async {
+        let (port, srv_handle) = spawn_pg_server(Arc::clone(&db)).await;
+        let (client, conn) = tokio_postgres::connect(
+            &format!("host=127.0.0.1 port={port} user=postgres dbname=postgres"),
+            tokio_postgres::NoTls,
+        )
+        .await
+        .expect("pgwire connect");
+        let conn_handle = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        // (a) DDL transaction forcing generic fallback must preserve s1 schema.
+        client.simple_query("BEGIN").await.unwrap();
+        client
+            .simple_query("ALTER TABLE s1.p_tbl ADD COLUMN extra TEXT")
+            .await
+            .unwrap();
+        assert_eq!(
+            pgwire_copy_in(&client, "COPY s1.p_tbl (id, v) FROM STDIN", "1\thello\n")
+                .await
+                .expect("ddl-txn copy into s1.p_tbl"),
+            1
+        );
+        client.simple_query("COMMIT").await.unwrap();
+        assert_eq!(
+            first_simple_scalar(&client.simple_query("SELECT count(*) FROM public.p_tbl").await.unwrap()),
+            Some("0")
+        );
+        assert_eq!(
+            first_simple_scalar(
+                &client
+                    .simple_query("SELECT v FROM s1.p_tbl WHERE id = 1")
+                    .await
+                    .unwrap()
+            ),
+            Some("hello")
+        );
+
+        // (b) Trigger table COPY on s1.p_tbl must target s1.p_tbl and fire its trigger.
+        client
+            .simple_query("CREATE TRIGGER tr_s1 BEFORE INSERT ON s1.p_tbl FOR EACH ROW EXECUTE FUNCTION s1_tr_fn()")
+            .await
+            .unwrap();
+        assert_eq!(
+            pgwire_copy_in(&client, "COPY s1.p_tbl (id, v) FROM STDIN", "2\tworld\n")
+                .await
+                .expect("trigger copy into s1.p_tbl"),
+            1
+        );
+        assert_eq!(
+            first_simple_scalar(&client.simple_query("SELECT count(*) FROM public.p_tbl").await.unwrap()),
+            Some("0")
+        );
+        assert_eq!(
+            first_simple_scalar(
+                &client
+                    .simple_query("SELECT v FROM s1.p_tbl WHERE id = 2")
+                    .await
+                    .unwrap()
+            ),
+            Some("trg-world")
+        );
+
+        drop(client);
+        let _ = conn_handle.await;
+        srv_handle.abort();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    });
+}
+
+#[test]
+fn track5_pgwire_copy_from_stdin_temp_binary_shadowing_and_search_path() {
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let dir = TempTestDir::new("track5_pgwire_copy_temp_sp");
+    let db = open_pgwire_copy_db(dir.0.clone());
+
+    for sql in [
+        "CREATE SCHEMA s2;",
+        "CREATE TABLE public.shad_t (id INT PRIMARY KEY);",
+        "CREATE TABLE public.sp_t (id INT PRIMARY KEY);",
+        "CREATE TABLE s2.sp_t (id INT PRIMARY KEY);",
+    ] {
+        db.execute(sql).expect("setup temp/search_path copy sql");
+    }
+
+    rt.block_on(async {
+        let (port, srv_handle) = spawn_pg_server(Arc::clone(&db)).await;
+        let (client, conn) = tokio_postgres::connect(
+            &format!("host=127.0.0.1 port={port} user=postgres dbname=postgres"),
+            tokio_postgres::NoTls,
+        )
+        .await
+        .expect("pgwire connect");
+        let conn_handle = tokio::spawn(async move {
+            let _ = conn.await;
+        });
+
+        // (c) Binary COPY into a TEMP table.
+        client.simple_query("CREATE TEMP TABLE tmp_bin (id INT)").await.unwrap();
+        let bin_rows = pgwire_binary_copy_int_row(&client, "COPY tmp_bin FROM STDIN (FORMAT binary)", 42)
+            .await
+            .expect("binary copy into temp table");
+        assert_eq!(bin_rows, 1);
+        assert_eq!(
+            first_simple_scalar(&client.simple_query("SELECT id FROM tmp_bin").await.unwrap()),
+            Some("42")
+        );
+
+        // (d) Text COPY into a TEMP table shadowing public.shad_t.
+        client
+            .simple_query("CREATE TEMP TABLE shad_t (id INT PRIMARY KEY)")
+            .await
+            .unwrap();
+        assert_eq!(
+            pgwire_copy_in(&client, "COPY shad_t FROM STDIN", "10\n")
+                .await
+                .expect("text copy into temp shadowing table"),
+            1
+        );
+        assert_eq!(
+            first_simple_scalar(&client.simple_query("SELECT count(*) FROM public.shad_t").await.unwrap()),
+            Some("0")
+        );
+        assert_eq!(
+            first_simple_scalar(&client.simple_query("SELECT id FROM shad_t").await.unwrap()),
+            Some("10")
+        );
+
+        // (e) Text COPY honoring session search_path.
+        client.simple_query("SET search_path TO s2").await.unwrap();
+        assert_eq!(
+            pgwire_copy_in(&client, "COPY sp_t FROM STDIN", "77\n")
+                .await
+                .expect("text copy honoring search_path"),
+            1
+        );
+        assert_eq!(
+            first_simple_scalar(&client.simple_query("SELECT count(*) FROM public.sp_t").await.unwrap()),
+            Some("0")
+        );
+        assert_eq!(
+            first_simple_scalar(&client.simple_query("SELECT id FROM s2.sp_t").await.unwrap()),
+            Some("77")
+        );
+
+        drop(client);
+        let _ = conn_handle.await;
+        srv_handle.abort();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    });
+}
+
+async fn pgwire_copy_out_str(
+    client: &tokio_postgres::Client,
+    stmt: &str,
+) -> std::result::Result<String, tokio_postgres::Error> {
+    use futures::StreamExt as _;
+
+    let stream = client.copy_out(stmt).await?;
+    let mut stream = std::pin::pin!(stream);
+    let mut out = Vec::new();
+    while let Some(chunk) = stream.next().await {
+        out.extend_from_slice(&chunk?);
+    }
+    Ok(String::from_utf8_lossy(&out).into_owned())
+}
+
+async fn pgwire_binary_copy_int_text_row(
+    client: &tokio_postgres::Client,
+    copy_sql: &str,
+    id: i32,
+    val: &str,
+) -> std::result::Result<u64, tokio_postgres::Error> {
+    use futures::SinkExt as _;
+
+    let mut payload = Vec::new();
+    payload.extend_from_slice(b"PGCOPY\n\xff\r\n\0");
+    payload.extend_from_slice(&0i32.to_be_bytes());
+    payload.extend_from_slice(&0i32.to_be_bytes());
+    payload.extend_from_slice(&2i16.to_be_bytes());
+    payload.extend_from_slice(&4i32.to_be_bytes());
+    payload.extend_from_slice(&id.to_be_bytes());
+    let val_bytes = val.as_bytes();
+    payload.extend_from_slice(&(i32::try_from(val_bytes.len()).expect("len")).to_be_bytes());
+    payload.extend_from_slice(val_bytes);
+    payload.extend_from_slice(&(-1i16).to_be_bytes());
+    let sink = client.copy_in(copy_sql).await?;
+    let mut sink = std::pin::pin!(sink);
+    sink.send(bytes::Bytes::from(payload)).await?;
+    sink.finish().await
+}
+
+async fn connect_pgwire_copy_client(port: u16) -> (tokio_postgres::Client, tokio::task::JoinHandle<()>) {
+    let (client, conn) = tokio_postgres::connect(
+        &format!("host=127.0.0.1 port={port} user=postgres dbname=postgres"),
+        tokio_postgres::NoTls,
+    )
+    .await
+    .expect("pgwire connect");
+    let conn_handle = tokio::spawn(async move {
+        let _ = conn.await;
+    });
+    (client, conn_handle)
+}
+
+#[test]
+fn track5_pgwire_copy_quoted_public_and_pg_temp_isolation() {
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let dir = TempTestDir::new("track5_pgwire_copy_quoted_schemas");
+    let db = open_pgwire_copy_db(dir.0.clone());
+    for sql in [
+        "CREATE SCHEMA \"Public\";",
+        "CREATE SCHEMA \"PG_TEMP\";",
+        "CREATE TABLE public.q_tbl (id INT PRIMARY KEY, v TEXT);",
+        "CREATE TABLE \"Public\".q_tbl (id INT PRIMARY KEY, v TEXT);",
+        "CREATE TABLE \"PG_TEMP\".qt (id INT PRIMARY KEY, v TEXT);",
+    ] {
+        db.execute(sql).expect("setup quoted schema copy sql");
+    }
+
+    rt.block_on(async {
+        let (port, srv_handle) = spawn_pg_server(Arc::clone(&db)).await;
+        let (client, conn_handle) = connect_pgwire_copy_client(port).await;
+
+        assert_eq!(
+            pgwire_copy_in(&client, "COPY \"Public\".q_tbl FROM STDIN", "1\tquoted-txt\n")
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            pgwire_binary_copy_int_text_row(
+                &client,
+                "COPY \"Public\".q_tbl FROM STDIN (FORMAT binary)",
+                2,
+                "quoted-bin"
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        client.simple_query("BEGIN").await.unwrap();
+        client
+            .simple_query("ALTER TABLE \"Public\".q_tbl ADD COLUMN extra TEXT")
+            .await
+            .unwrap();
+        assert_eq!(
+            pgwire_copy_in(&client, "COPY \"Public\".q_tbl (id, v) FROM STDIN", "3\tquoted-ddl\n")
+                .await
+                .unwrap(),
+            1
+        );
+        client.simple_query("COMMIT").await.unwrap();
+        assert_eq!(
+            first_simple_scalar(&client.simple_query("SELECT count(*) FROM public.q_tbl").await.unwrap()),
+            Some("0")
+        );
+        let pub_out = pgwire_copy_out_str(&client, "COPY \"Public\".q_tbl (id, v) TO STDOUT")
+            .await
+            .unwrap();
+        assert!(
+            pub_out.contains("1\tquoted-txt") && pub_out.contains("2\tquoted-bin") && pub_out.contains("3\tquoted-ddl")
+        );
+
+        client
+            .simple_query("CREATE TEMP TABLE qt (id INT PRIMARY KEY, v TEXT)")
+            .await
+            .unwrap();
+        assert_eq!(
+            pgwire_copy_in(&client, "COPY \"PG_TEMP\".qt FROM STDIN", "10\tlit-pgtemp\n")
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            pgwire_binary_copy_int_text_row(&client, "COPY \"PG_TEMP\".qt FROM STDIN (FORMAT binary)", 11, "lit-bin")
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            pgwire_copy_in(&client, "COPY pg_temp.qt FROM STDIN", "20\tsess-temp\n")
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            first_simple_scalar(&client.simple_query("SELECT count(*) FROM pg_temp.qt").await.unwrap()),
+            Some("1")
+        );
+        let pg_temp_out = pgwire_copy_out_str(&client, "COPY \"PG_TEMP\".qt TO STDOUT")
+            .await
+            .unwrap();
+        assert!(
+            !pg_temp_out.contains("sess-temp")
+                && pg_temp_out.contains("10\tlit-pgtemp")
+                && pg_temp_out.contains("11\tlit-bin")
+        );
+
+        drop(client);
+        let _ = conn_handle.await;
+        srv_handle.abort();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    });
+}
+
+async fn assert_pgwire_copy_err_code(port: u16, stmt: &str, binary: bool, expected_code: &str) {
+    let (err_client, err_conn_handle) = connect_pgwire_copy_client(port).await;
+    let err = if binary {
+        pgwire_binary_copy_int_row(&err_client, stmt, 5).await.unwrap_err()
+    } else {
+        pgwire_copy_in(&err_client, stmt, "5\n").await.unwrap_err()
+    };
+    assert_eq!(
+        err.as_db_error().map(|d| d.code().code()),
+        Some(expected_code),
+        "err={err:?}"
+    );
+    drop(err_client);
+    let _ = err_conn_handle.await;
+}
+
+#[test]
+fn track5_pgwire_copy_unquoted_case_and_quoted_special_columns() {
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let dir = TempTestDir::new("track5_pgwire_copy_ident_case");
+    let db = open_pgwire_copy_db(dir.0.clone());
+    for sql in [
+        "CREATE SCHEMA s1;",
+        "CREATE TABLE s1.p_tbl (id INT PRIMARY KEY, v TEXT);",
+        "CREATE SCHEMA \"s\"\"1\";",
+        "CREATE TABLE \"s\"\"1\".\"p\"\"tbl\" (\"id\"\"col\" INT PRIMARY KEY, \"v,col)x\" TEXT);",
+        "CREATE TABLE c_case (\"id\" INT, \"ID\" INT, \"Mixed\" INT);",
+    ] {
+        db.execute(sql).expect("setup ident case copy sql");
+    }
+
+    rt.block_on(async {
+        let (port, srv_handle) = spawn_pg_server(Arc::clone(&db)).await;
+        let (client, conn_handle) = connect_pgwire_copy_client(port).await;
+
+        assert_eq!(
+            pgwire_copy_in(&client, "COPY S1.P_Tbl (ID, V) FROM STDIN", "1\tlower-txt\n")
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            pgwire_binary_copy_int_text_row(
+                &client,
+                "COPY S1.P_Tbl (ID, V) FROM STDIN (FORMAT binary)",
+                2,
+                "lower-bin"
+            )
+            .await
+            .unwrap(),
+            1
+        );
+        let s1_out = pgwire_copy_out_str(&client, "COPY S1.P_Tbl (ID, V) TO STDOUT")
+            .await
+            .unwrap();
+        assert!(s1_out.contains("1\tlower-txt") && s1_out.contains("2\tlower-bin"));
+
+        let q_stmt = "COPY \"s\"\"1\".\"p\"\"tbl\" (\"id\"\"col\", \"v,col)x\") FROM STDIN";
+        assert_eq!(pgwire_copy_in(&client, q_stmt, "7\tspec-txt\n").await.unwrap(), 1);
+        let q_bin = "COPY \"s\"\"1\".\"p\"\"tbl\" (\"id\"\"col\", \"v,col)x\") FROM STDIN (FORMAT binary)";
+        assert_eq!(
+            pgwire_binary_copy_int_text_row(&client, q_bin, 8, "spec-bin")
+                .await
+                .unwrap(),
+            1
+        );
+        let q_out = pgwire_copy_out_str(
+            &client,
+            "COPY \"s\"\"1\".\"p\"\"tbl\" (\"id\"\"col\", \"v,col)x\") TO STDOUT WITH (FORMAT csv, HEADER true)",
+        )
+        .await
+        .unwrap();
+        assert!(
+            q_out.contains("\"id\"\"col\",\"v,col)x\"") && q_out.contains("7,spec-txt") && q_out.contains("8,spec-bin")
+        );
+
+        assert_eq!(
+            pgwire_binary_copy_int_row(&client, "COPY c_case (\"ID\") FROM STDIN (FORMAT binary)", 99)
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            first_simple_scalar(&client.simple_query("SELECT \"ID\" FROM c_case").await.unwrap()),
+            Some("99")
+        );
+        assert_eq!(
+            first_simple_scalar(
+                &client
+                    .simple_query("SELECT COALESCE(\"id\", -1) FROM c_case")
+                    .await
+                    .unwrap()
+            ),
+            Some("-1")
+        );
+        assert_eq!(
+            first_simple_scalar(&client.simple_query("SELECT COUNT(*) FROM c_case").await.unwrap()),
+            Some("1")
+        );
+
+        assert_pgwire_copy_err_code(port, "COPY c_case (mixed) FROM STDIN (FORMAT binary)", true, "42703").await;
+        assert_pgwire_copy_err_code(port, "COPY c_case (mixed) FROM STDIN", false, "42703").await;
+
+        drop(client);
+        let _ = conn_handle.await;
+        srv_handle.abort();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    });
+}
+
+#[test]
+fn track5_pgwire_result_cache_isolates_temp_tables() {
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let dir = TempTestDir::new("track5_pgwire_rc_temp");
+    let mut cfg = Config::default();
+    cfg.storage.path = Some(dir.0.clone());
+    cfg.storage.memory_only = false;
+    cfg.storage.durable_commit = true;
+    cfg.performance.result_cache_max_bytes = 16 * 1024 * 1024;
+    cfg.performance.result_cache_max_entry_bytes = 1024 * 1024;
+    let db = Arc::new(EmbeddedDatabase::with_config(cfg).expect("open rc db"));
+
+    db.execute("CREATE TABLE rc_t (id INT PRIMARY KEY, v INT)").unwrap();
+    db.execute("INSERT INTO rc_t VALUES (1, 100)").unwrap();
+
+    rt.block_on(async {
+        let (port, srv_handle) = spawn_pg_server(Arc::clone(&db)).await;
+        let (c1, h1) = connect_pgwire_copy_client(port).await;
+        let (c2, h2) = connect_pgwire_copy_client(port).await;
+
+        let q = "SELECT v FROM rc_t ORDER BY id";
+        assert_eq!(first_simple_scalar(&c1.simple_query(q).await.unwrap()), Some("100"));
+        assert_eq!(first_simple_scalar(&c1.simple_query(q).await.unwrap()), Some("100"));
+
+        c2.simple_query("CREATE TEMP TABLE rc_t (id INT PRIMARY KEY, v INT)")
+            .await
+            .unwrap();
+        c2.simple_query("INSERT INTO rc_t VALUES (1, 777)").await.unwrap();
+        assert_eq!(
+            first_simple_scalar(&c2.simple_query(q).await.unwrap()),
+            Some("777"),
+            "temp-table owning session must not read public.rc_t from result cache"
+        );
+        assert_eq!(
+            first_simple_scalar(&c1.simple_query(q).await.unwrap()),
+            Some("100"),
+            "clean session must still observe public.rc_t"
+        );
+
+        drop(c1);
+        drop(c2);
+        let _ = h1.await;
+        let _ = h2.await;
+        srv_handle.abort();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    });
+}
+
+fn pg_frame(tag: u8, body: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(5 + body.len());
+    out.push(tag);
+    out.extend_from_slice(&(i32::try_from(body.len() + 4).unwrap()).to_be_bytes());
+    out.extend_from_slice(body);
+    out
+}
+
+async fn read_until_ready(stream: &mut tokio::net::TcpStream) -> Vec<(u8, Vec<u8>)> {
+    use tokio::io::AsyncReadExt as _;
+
+    let mut msgs = Vec::new();
+    loop {
+        let mut hdr = [0u8; 5];
+        stream.read_exact(&mut hdr).await.unwrap();
+        let tag = hdr[0];
+        let len = usize::try_from(u32::from_be_bytes([hdr[1], hdr[2], hdr[3], hdr[4]])).unwrap();
+        let mut body = vec![0u8; len - 4];
+        stream.read_exact(&mut body).await.unwrap();
+        msgs.push((tag, body));
+        if tag == b'Z' {
+            break;
+        }
+    }
+    msgs
+}
+
+async fn verify_track6_extended_and_savepoint(client: &tokio_postgres::Client) {
+    // Warm shared plan cache for both tables before any DDL transaction.
+    let warm1 = client.query_one("SELECT * FROM ext_ddl", &[]).await.unwrap();
+    assert_eq!(warm1.get::<_, i32>(1), 10);
+    let pre_stmt = client.prepare("SELECT * FROM ext_ddl2").await.unwrap();
+    let warm2 = client.query_one(&pre_stmt, &[]).await.unwrap();
+    assert_eq!(warm2.get::<_, i32>(1), 20);
+
+    // 1. Fresh Extended Query inside BEGIN; DROP+CREATE with width change (2->3 cols) & param + RETURNING.
+    client.simple_query("BEGIN").await.unwrap();
+    client.simple_query("DROP TABLE ext_ddl").await.unwrap();
+    client
+        .simple_query("CREATE TABLE ext_ddl (id INT PRIMARY KEY, label TEXT, extra INT)")
+        .await
+        .unwrap();
+    let ins_ret = client
+        .query_one(
+            "INSERT INTO ext_ddl VALUES ($1, $2, $3) RETURNING *",
+            &[&1i32, &"hello", &42i32],
+        )
+        .await
+        .expect("parameterized INSERT ... RETURNING * on in-txn table");
+    assert_eq!(ins_ret.get::<_, i32>(0), 1);
+    assert_eq!(ins_ret.get::<_, &str>(1), "hello");
+    assert_eq!(ins_ret.get::<_, i32>(2), 42);
+    let sel_rows = client
+        .query("SELECT * FROM ext_ddl WHERE label = $1", &[&"hello"])
+        .await
+        .expect("fresh extended query after in-txn width change must succeed");
+    assert_eq!(sel_rows.len(), 1);
+    assert_eq!(sel_rows[0].get::<_, i32>(2), 42);
+    client.simple_query("ROLLBACK").await.unwrap();
+
+    // 2. Pre-prepared same-width INT->TEXT before BEGIN; DROP+CREATE must refuse with 0A000 (not 22P03).
+    client.simple_query("BEGIN").await.unwrap();
+    client.simple_query("DROP TABLE ext_ddl2").await.unwrap();
+    client
+        .simple_query("CREATE TABLE ext_ddl2 (id INT PRIMARY KEY, label TEXT)")
+        .await
+        .unwrap();
+    client
+        .simple_query("INSERT INTO ext_ddl2 VALUES (1, 'hello')")
+        .await
+        .unwrap();
+    let pre_err = client
+        .query(&pre_stmt, &[])
+        .await
+        .expect_err("pre-prepared INT->TEXT must fail with 0A000 after DROP+CREATE");
+    assert_eq!(
+        pre_err.as_db_error().map(|d| d.code().code()),
+        Some("0A000"),
+        "expected 0A000, got {pre_err:?}"
+    );
+    client.simple_query("ROLLBACK").await.unwrap();
+
+    // 3. Same-width INT->TEXT in fresh extended query (after ROLLBACK, no pre-prepare).
+    client.simple_query("BEGIN").await.unwrap();
+    client.simple_query("DROP TABLE ext_ddl2").await.unwrap();
+    client
+        .simple_query("CREATE TABLE ext_ddl2 (id INT PRIMARY KEY, label TEXT)")
+        .await
+        .unwrap();
+    client
+        .simple_query("INSERT INTO ext_ddl2 VALUES (1, 'world')")
+        .await
+        .unwrap();
+    let fresh_2 = client
+        .query_one("SELECT * FROM ext_ddl2", &[])
+        .await
+        .expect("fresh extended query on same-width INT->TEXT must succeed");
+    assert_eq!(fresh_2.get::<_, &str>(1), "world");
+    client.simple_query("ROLLBACK").await.unwrap();
+
+    // 4. SAVEPOINT + CREATE + Parse/Describe + ROLLBACK TO + CREATE (same len=1, diff revision) must refuse 0A000.
+    client.simple_query("BEGIN").await.unwrap();
+    client.simple_query("SAVEPOINT s1").await.unwrap();
+    client
+        .simple_query("CREATE TABLE t_sp (id INT PRIMARY KEY, v INT)")
+        .await
+        .unwrap();
+    let sp_stmt = client.prepare("SELECT * FROM t_sp").await.unwrap();
+    client.simple_query("ROLLBACK TO SAVEPOINT s1").await.unwrap();
+    client
+        .simple_query("CREATE TABLE t_sp (id INT PRIMARY KEY, label TEXT)")
+        .await
+        .unwrap();
+    client
+        .simple_query("INSERT INTO t_sp VALUES (1, 'rev2')")
+        .await
+        .unwrap();
+    let sp_err = client
+        .query(&sp_stmt, &[])
+        .await
+        .expect_err("SAVEPOINT+ROLLBACK TO+CREATE must detect DDL revision bump and return 0A000");
+    assert_eq!(
+        sp_err.as_db_error().map(|d| d.code().code()),
+        Some("0A000"),
+        "expected 0A000, got {sp_err:?}"
+    );
+    client.simple_query("ROLLBACK").await.unwrap();
+}
+
+async fn verify_track6_merge_returning(client: &tokio_postgres::Client) {
+    // 5. MERGE INTO ... RETURNING * inside DDL txn over PGWire simple query.
+    client.simple_query("BEGIN").await.unwrap();
+    client
+        .simple_query("ALTER TABLE m_tgt ADD COLUMN extra INT")
+        .await
+        .unwrap();
+    let m_msgs = client
+        .simple_query(
+            "MERGE INTO m_tgt USING m_src ON m_tgt.id = m_src.id \
+             WHEN MATCHED THEN UPDATE SET v = m_src.v, extra = 77 RETURNING *",
+        )
+        .await
+        .expect("MERGE RETURNING * inside DDL txn must see new column");
+    let mut saw_extra = false;
+    for msg in m_msgs {
+        if let tokio_postgres::SimpleQueryMessage::Row(row) = msg {
+            assert_eq!(row.len(), 5);
+            assert_eq!(row.get(4), Some("77"));
+            saw_extra = true;
+        }
+    }
+    assert!(saw_extra, "expected MERGE RETURNING row");
+    client.simple_query("ROLLBACK").await.unwrap();
+}
+
+async fn verify_track6_undescribed_parse(port: u16) {
+    use tokio::io::AsyncWriteExt as _;
+
+    // 6. Raw PGWire Parse (without Describe) -> BEGIN; DROP+CREATE (INT->TEXT); -> Bind+Execute adopts fresh schema.
+    let mut stream = tokio::net::TcpStream::connect(("127.0.0.1", port)).await.unwrap();
+    let mut startup_body = Vec::new();
+    startup_body.extend_from_slice(&196_608_i32.to_be_bytes());
+    startup_body.extend_from_slice(b"user\0postgres\0database\0postgres\0\0");
+    let mut startup = Vec::new();
+    startup.extend_from_slice(&(i32::try_from(startup_body.len() + 4).unwrap()).to_be_bytes());
+    startup.extend_from_slice(&startup_body);
+    stream.write_all(&startup).await.unwrap();
+    let _ = read_until_ready(&mut stream).await;
+
+    let mut parse_body = Vec::new();
+    parse_body.extend_from_slice(b"s_undesc\0SELECT * FROM ext_pre\0");
+    parse_body.extend_from_slice(&0i16.to_be_bytes());
+    let mut wire_buf = pg_frame(b'P', &parse_body);
+    wire_buf.extend_from_slice(&pg_frame(b'S', &[]));
+    stream.write_all(&wire_buf).await.unwrap();
+    let msgs = read_until_ready(&mut stream).await;
+    assert!(msgs.iter().any(|(t, _)| *t == b'1'), "expected ParseComplete");
+
+    for sql in [
+        "BEGIN",
+        "DROP TABLE ext_pre",
+        "CREATE TABLE ext_pre (id INT PRIMARY KEY, label TEXT)",
+        "INSERT INTO ext_pre VALUES (1, 'adopted')",
+    ] {
+        let mut q = sql.as_bytes().to_vec();
+        q.push(0);
+        stream.write_all(&pg_frame(b'Q', &q)).await.unwrap();
+        let q_msgs = read_until_ready(&mut stream).await;
+        assert!(
+            !q_msgs.iter().any(|(t, _)| *t == b'E'),
+            "DDL `{sql}` failed: {q_msgs:?}"
+        );
+    }
+
+    let mut bind_body = Vec::new();
+    bind_body.extend_from_slice(b"\0s_undesc\0");
+    bind_body.extend_from_slice(&0i16.to_be_bytes());
+    bind_body.extend_from_slice(&0i16.to_be_bytes());
+    bind_body.extend_from_slice(&0i16.to_be_bytes());
+    let mut exec_body = Vec::new();
+    exec_body.push(0);
+    exec_body.extend_from_slice(&0i32.to_be_bytes());
+    let mut run_buf = pg_frame(b'B', &bind_body);
+    run_buf.extend_from_slice(&pg_frame(b'E', &exec_body));
+    run_buf.extend_from_slice(&pg_frame(b'S', &[]));
+    stream.write_all(&run_buf).await.unwrap();
+    let run_msgs = read_until_ready(&mut stream).await;
+    assert!(
+        !run_msgs.iter().any(|(t, _)| *t == b'E'),
+        "undescribed pre-parsed query must adopt fresh TEXT schema cleanly: {run_msgs:?}"
+    );
+    let data_row = run_msgs.iter().find(|(t, _)| *t == b'D').expect("expected DataRow");
+    assert!(String::from_utf8_lossy(&data_row.1).contains("adopted"));
+    stream.write_all(&pg_frame(b'X', &[])).await.unwrap();
+}
+
+#[test]
+fn track6_pgwire_extended_query_ddl_journal_and_merge_returning() {
+    let rt = tokio::runtime::Runtime::new().expect("tokio runtime");
+    let dir = TempTestDir::new("track6_pgwire_ext_ddl");
+    let db = open_pgwire_copy_db(dir.0.clone());
+
+    for sql in [
+        "CREATE TABLE ext_ddl (id INT PRIMARY KEY, v INT);",
+        "INSERT INTO ext_ddl VALUES (1, 10);",
+        "CREATE TABLE ext_ddl2 (id INT PRIMARY KEY, v INT);",
+        "INSERT INTO ext_ddl2 VALUES (1, 20);",
+        "CREATE TABLE ext_pre (id INT PRIMARY KEY, v INT);",
+        "INSERT INTO ext_pre VALUES (1, 30);",
+        "CREATE TABLE m_tgt (id INT PRIMARY KEY, v INT);",
+        "CREATE TABLE m_src (id INT PRIMARY KEY, v INT);",
+        "INSERT INTO m_tgt VALUES (1, 10);",
+        "INSERT INTO m_src VALUES (1, 99);",
+    ] {
+        db.execute(sql).unwrap();
+    }
+
+    rt.block_on(async {
+        let (port, srv_handle) = spawn_pg_server(Arc::clone(&db)).await;
+        let (client, conn_handle) = connect_pgwire_copy_client(port).await;
+        verify_track6_extended_and_savepoint(&client).await;
+        verify_track6_merge_returning(&client).await;
+        drop(client);
+        let _ = conn_handle.await;
+        verify_track6_undescribed_parse(port).await;
+        srv_handle.abort();
+        tokio::time::sleep(Duration::from_millis(40)).await;
+    });
+}

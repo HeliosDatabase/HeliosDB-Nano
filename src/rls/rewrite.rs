@@ -245,6 +245,7 @@ pub(crate) fn plan_policy_expr(storage: &StorageEngine, table: &str, text: &str)
 /// | DELETE | filters: an invisible row is silently not deleted | n/a: no new row |
 pub(crate) struct RlsWriteGuard<'a> {
     db: &'a EmbeddedDatabase,
+    txn: Option<&'a crate::storage::Transaction>,
     /// The table, for the error message and for binding a row into a subquery.
     table_name: String,
     schema: Schema,
@@ -281,7 +282,7 @@ impl RlsWriteGuard<'_> {
                     &self.schema,
                     &self.table_name,
                     &[],
-                    None,
+                    self.txn,
                 )?;
                 self.evaluator.evaluate(&bound, tuple)?
             }
@@ -483,35 +484,38 @@ impl EmbeddedDatabase {
     /// A subquery in a policy reads committed data. One that does not refer
     /// to the row being checked is run once, when the guard is built; one
     /// that does is run for each row.
-    pub(crate) fn build_rls_write_guard(
-        &self,
+    pub(crate) fn build_rls_write_guard<'a>(
+        &'a self,
         table_name: &str,
         cmd: &str,
         schema: &Schema,
-    ) -> Result<Option<RlsWriteGuard<'_>>> {
-        self.rls_write_guard(table_name, cmd, schema, false)
+        txn: Option<&'a crate::storage::Transaction>,
+    ) -> Result<Option<RlsWriteGuard<'a>>> {
+        self.rls_write_guard(table_name, cmd, schema, false, txn)
     }
 
     /// [`Self::build_rls_write_guard`] for an INSERT. With `returning`, the
     /// statement reads back the rows it wrote, so on a table with row security
     /// enabled each must pass the SELECT policies too: a row the role could
     /// not read is refused, as PostgreSQL does, never returned.
-    pub(crate) fn build_rls_insert_guard(
-        &self,
+    pub(crate) fn build_rls_insert_guard<'a>(
+        &'a self,
         table_name: &str,
         schema: &Schema,
         returning: bool,
-    ) -> Result<Option<RlsWriteGuard<'_>>> {
-        self.rls_write_guard(table_name, "INSERT", schema, returning)
+        txn: Option<&'a crate::storage::Transaction>,
+    ) -> Result<Option<RlsWriteGuard<'a>>> {
+        self.rls_write_guard(table_name, "INSERT", schema, returning, txn)
     }
 
-    fn rls_write_guard(
-        &self,
+    fn rls_write_guard<'a>(
+        &'a self,
         table_name: &str,
         cmd: &str,
         schema: &Schema,
         reads_back: bool,
-    ) -> Result<Option<RlsWriteGuard<'_>>> {
+        txn: Option<&'a crate::storage::Transaction>,
+    ) -> Result<Option<RlsWriteGuard<'a>>> {
         if !self.has_effective_tenant_context() {
             return Ok(None);
         }
@@ -566,12 +570,13 @@ impl EmbeddedDatabase {
                 return Ok(GuardExpr::PerRow(expr));
             }
             let probe = Tuple::new(vec![Value::Null; schema.columns.len()]);
-            self.materialize_scalar_subqueries_for_row(&expr, &probe, schema, table_name, &[], None)
+            self.materialize_scalar_subqueries_for_row(&expr, &probe, schema, effective_table, &[], txn)
                 .map(GuardExpr::Ready)
         };
         Ok(Some(RlsWriteGuard {
             db: self,
-            table_name: table_name.to_string(),
+            txn,
+            table_name: effective_table.to_string(),
             schema: schema.clone(),
             using: using.map(&prepare).transpose()?,
             with_check: with_check.map(&prepare).transpose()?,

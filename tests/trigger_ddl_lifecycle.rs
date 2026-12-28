@@ -351,3 +351,56 @@ fn renaming_or_dropping_the_table_takes_its_triggers_along() {
     // The function is no longer used by any trigger.
     db.execute("DROP FUNCTION stamp").unwrap();
 }
+
+#[test]
+fn txn_trigger_overlay_colon_in_trigger_name() {
+    let dir = scratch_dir("colon_overlay");
+    {
+        let db = EmbeddedDatabase::new(&dir).expect("open");
+        tables(&db);
+        stamp(&db, "fn_c", "fired");
+
+        db.execute("BEGIN").unwrap();
+        db.execute("CREATE TRIGGER \"a:b\" BEFORE INSERT ON items FOR EACH ROW EXECUTE FUNCTION fn_c()")
+            .unwrap();
+        db.execute("INSERT INTO items VALUES (1, 'orig')").unwrap();
+        assert_eq!(rows(&db, "SELECT note FROM items WHERE id = 1"), vec!["fired"]);
+
+        db.execute("ALTER TRIGGER \"a:b\" ON items RENAME TO \"c:d\"").unwrap();
+        db.execute("INSERT INTO items VALUES (2, 'orig')").unwrap();
+        assert_eq!(rows(&db, "SELECT note FROM items WHERE id = 2"), vec!["fired"]);
+
+        db.execute("SAVEPOINT sp").unwrap();
+        db.execute("DROP TRIGGER \"c:d\" ON items").unwrap();
+        db.execute("INSERT INTO items VALUES (3, 'orig')").unwrap();
+        assert_eq!(rows(&db, "SELECT note FROM items WHERE id = 3"), vec!["orig"]);
+
+        db.execute("ROLLBACK TO SAVEPOINT sp").unwrap();
+        db.execute("INSERT INTO items VALUES (4, 'orig')").unwrap();
+        assert_eq!(rows(&db, "SELECT note FROM items WHERE id = 4"), vec!["fired"]);
+        db.execute("COMMIT").unwrap();
+    }
+    {
+        let db = EmbeddedDatabase::new(&dir).expect("reopen");
+        db.execute("INSERT INTO items VALUES (5, 'orig')").unwrap();
+        assert_eq!(rows(&db, "SELECT note FROM items WHERE id = 5"), vec!["fired"]);
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn in_txn_drop_committed_colon_trigger_and_rollback() {
+    let db = db_with_tables();
+    stamp(&db, "fn_c", "fired");
+    db.execute("CREATE TRIGGER \"x:y:z\" BEFORE INSERT ON items FOR EACH ROW EXECUTE FUNCTION fn_c()")
+        .unwrap();
+
+    db.execute("BEGIN").unwrap();
+    db.execute("DROP TRIGGER \"x:y:z\" ON items").unwrap();
+    db.execute("INSERT INTO items VALUES (1, 'orig')").unwrap();
+    assert_eq!(rows(&db, "SELECT note FROM items WHERE id = 1"), vec!["orig"]);
+    db.execute("ROLLBACK").unwrap();
+
+    db.execute("INSERT INTO items VALUES (2, 'orig')").unwrap();
+    assert_eq!(rows(&db, "SELECT note FROM items WHERE id = 2"), vec!["fired"]);
+}

@@ -1363,12 +1363,26 @@ impl PhysicalApplier {
                     work.rederive.insert(table.clone());
                 }
                 (Some(pre), Some(post)) => match classify_schema_change(&pre, &post) {
+                    // A same-schema replacement/swap writes `meta:table:` along
+                    // with `counter:`, `data:`, or `meta:table_shape:` even when
+                    // `time_travel_enabled == false` (no `meta:table_incarnation:`).
+                    SchemaChange::Unchanged
+                        if touched.counters.contains(table)
+                            || touched.data.contains_key(table)
+                            || touched.overflow_tables.contains(table)
+                            || touched.table_shape_tables.contains(table) =>
+                    {
+                        work.rederive.insert(table.clone());
+                    }
                     SchemaChange::Unchanged | SchemaChange::Appended { unique_added: false } => {}
                     SchemaChange::Renamed { old, new } => {
                         // What `alter_table_rename_column` does to the
                         // primary's live indexes: entries are keyed by
                         // column NAME, so they follow the rename.
                         art.rename_column_in_indexes(table, &old, &new);
+                        if !old.eq_ignore_ascii_case(&new) {
+                            work.renamed_columns.insert(table.clone(), (old, new));
+                        }
                     }
                     SchemaChange::Appended { unique_added: true } => {
                         work.appended_unique.insert(table.clone(), post);
@@ -1595,7 +1609,9 @@ impl PhysicalApplier {
             // Spec P4.1d: a constraint set more than one batch of the run
             // wrote is re-derived: a constraint dropped and added again under
             // its name in between is invisible to the net comparison.
-            if touched.redefined_tables.contains(table) || constraints_were_removed(pre, post.as_ref()) {
+            if touched.redefined_tables.contains(table)
+                || constraints_were_removed(pre, post.as_ref(), table, &work.renamed_columns)
+            {
                 work.rederive.insert(table.clone());
                 continue;
             }
@@ -1621,6 +1637,15 @@ impl PhysicalApplier {
                 continue;
             }
             for fk in post.foreign_keys.iter().filter(|fk| fk.table_name == *table) {
+                if art.has_fk_index(
+                    &fk.table_name,
+                    &fk.name,
+                    &fk.columns,
+                    &fk.references_table,
+                    &fk.references_columns,
+                ) {
+                    continue;
+                }
                 if let Err(e) = art.create_fk_index(
                     &fk.table_name,
                     &fk.columns,
@@ -1664,13 +1689,27 @@ impl PhysicalApplier {
             match crate::storage::index_form::definition_family(&definition) {
                 Some(IndexFamily::Art) => {
                     let table = definition.table_name.clone();
-                    if work.rederive.contains(&table)
-                        || work.register.contains(&table)
-                        || work.dropped.contains(&table)
-                        || art.index_exists(&name)
-                    {
-                        // Re-derived from the durable records, gone, or this
-                        // definition is already registered.
+                    if work.dropped.contains(&table) {
+                        continue;
+                    }
+                    if let Some((kind, owner)) = art.index_kind_and_table(&name) {
+                        if owner == table {
+                            // This definition is already registered on its table.
+                            continue;
+                        }
+                        // `meta:index:{name}` moved from `owner` to `table` in a single
+                        // batch (e.g. rename/swap). Drop the stale registration on `owner`
+                        // before re-deriving `table` or registering directly below so
+                        // `table` never hits `IndexAlreadyExists`.
+                        if let Err(e) = art.drop_index(&name) {
+                            debug!("physical applier: dropping relocated index '{}': {}", name, e);
+                        }
+                        if kind != ArtIndexType::Manual && !work.dropped.contains(&owner) {
+                            work.rederive.insert(owner);
+                        }
+                    }
+                    if work.rederive.contains(&table) || work.register.contains(&table) {
+                        // Re-derived from the durable records in step 5.
                         continue;
                     }
                     if !matches!(self.durable_schema(&table), Ok(Some(_))) {
@@ -1988,6 +2027,19 @@ impl PhysicalApplier {
         fallback: &BTreeSet<String>,
         state: &mut ApplierState,
     ) -> Vec<String> {
+        let art = self.engine.art_indexes();
+        let _hold = (!tables.is_empty()).then(|| {
+            let held: Vec<String> = tables.iter().cloned().collect();
+            self.engine.write_census().hold_for_replay(held, false)
+        });
+        // Drop ART registrations for every table in `tables` upfront before
+        // re-registering any of them: a multi-table swap/rename may move an
+        // index name from `"live"` to `"fresh"` where `"fresh"` sorts first.
+        for table in &tables {
+            if let Err(e) = art.drop_table_indexes(table) {
+                debug!("physical applier: dropping the indexes of '{}': {}", table, e);
+            }
+        }
         let mut queue: Vec<String> = tables.into_iter().rev().collect();
         let mut done: BTreeMap<String, usize> = BTreeMap::new();
         let mut rebuilt = Vec::new();
@@ -2246,6 +2298,10 @@ struct BatchWork {
     pre_constraints: BTreeMap<String, Option<TableConstraints>>,
     index_puts: BTreeSet<String>,
     appended_unique: BTreeMap<String, Schema>,
+    /// Pure column `(old, new)` renames published in `publish_meta_tables`,
+    /// keyed by table name, so `publish_constraints` maps pre-batch
+    /// constraint column lists before comparing against `post`.
+    renamed_columns: BTreeMap<String, (String, String)>,
     /// Tables the batch created: registered and backfilled in step 5.
     register: BTreeSet<String>,
     /// Tables whose derived state falls back to a re-derivation in step 5.
@@ -2289,6 +2345,7 @@ struct Touched {
     branch_registry: bool,
     /// A table's shape record (`meta:table_shape:`): its time moves the clock.
     table_shapes: bool,
+    table_shape_tables: BTreeSet<String>,
     dictionaries: bool,
     column_storage_tables: BTreeSet<String>,
     statistics_tables: BTreeSet<String>,
@@ -2489,7 +2546,12 @@ impl Touched {
             // So is a table's shape record: only creating a branch reads it. Its
             // time is the clock's, though, and a promoted standby's clock must be past
             // it (merged-tree review, M12): `publish_time_travel`.
-            KeyClass::MetaTableShape => self.table_shapes = true,
+            KeyClass::MetaTableShape => {
+                self.table_shapes = true;
+                if let Some(table) = suffix(key, b"meta:table_shape:") {
+                    self.table_shape_tables.insert(table);
+                }
+            }
             // Spec R5.5: a table's layout record, which a read of a version older than
             // a DROP COLUMN takes it through. The serving engine's loaded records are
             // forgotten with the missing values (`clear_missing_values`), at the same
@@ -2633,26 +2695,78 @@ fn classify_schema_change(pre: &Schema, post: &Schema) -> SchemaChange {
     SchemaChange::Rederive
 }
 
+fn map_renamed_columns<'a>(cols: &'a [String], rename: Option<&'a (String, String)>) -> Vec<&'a str> {
+    match rename {
+        Some((old, new)) if !old.eq_ignore_ascii_case(new) => cols
+            .iter()
+            .map(|c| {
+                if c.eq_ignore_ascii_case(old) {
+                    new.as_str()
+                } else {
+                    c.as_str()
+                }
+            })
+            .collect(),
+        _ => cols.iter().map(String::as_str).collect(),
+    }
+}
+
 /// Whether a UNIQUE (non-PK) or FOREIGN KEY constraint of `pre` is gone from
-/// `post`, by name. Adding is published in place; removing re-derives (the
-/// index a removed constraint owned must go, and only a re-derivation knows
-/// which tree is whose).
-fn constraints_were_removed(pre: Option<&TableConstraints>, post: Option<&TableConstraints>) -> bool {
+/// `post`, by name and definition (accounting for in-batch column renames in
+/// `renamed_columns`). Adding is published in place; removing re-derives
+/// (the index a removed constraint owned must go, and only a re-derivation
+/// knows which tree is whose).
+fn constraints_were_removed(
+    pre: Option<&TableConstraints>,
+    post: Option<&TableConstraints>,
+    table: &str,
+    renamed_columns: &BTreeMap<String, (String, String)>,
+) -> bool {
     let Some(pre) = pre else {
         return false;
     };
-    let unique = |c: &TableConstraints| -> BTreeSet<String> {
-        c.unique_constraints
-            .iter()
-            .filter(|u| !u.is_primary_key)
-            .map(|u| u.name.clone())
-            .collect()
-    };
-    let foreign =
-        |c: &TableConstraints| -> BTreeSet<String> { c.foreign_keys.iter().map(|f| f.name.clone()).collect() };
+    let table_rename = renamed_columns.get(table);
+    let pre_unique: BTreeSet<(&str, Vec<&str>)> = pre
+        .unique_constraints
+        .iter()
+        .filter(|u| !u.is_primary_key)
+        .map(|u| (u.name.as_str(), map_renamed_columns(&u.columns, table_rename)))
+        .collect();
+    let pre_foreign: BTreeSet<(&str, Vec<&str>, &str, Vec<&str>)> = pre
+        .foreign_keys
+        .iter()
+        .map(|f| {
+            (
+                f.name.as_str(),
+                map_renamed_columns(&f.columns, table_rename),
+                f.references_table.as_str(),
+                map_renamed_columns(&f.references_columns, renamed_columns.get(&f.references_table)),
+            )
+        })
+        .collect();
     match post {
-        None => !unique(pre).is_empty() || !foreign(pre).is_empty(),
-        Some(post) => !unique(pre).is_subset(&unique(post)) || !foreign(pre).is_subset(&foreign(post)),
+        None => !pre_unique.is_empty() || !pre_foreign.is_empty(),
+        Some(post) => {
+            let post_unique: BTreeSet<(&str, Vec<&str>)> = post
+                .unique_constraints
+                .iter()
+                .filter(|u| !u.is_primary_key)
+                .map(|u| (u.name.as_str(), map_renamed_columns(&u.columns, None)))
+                .collect();
+            let post_foreign: BTreeSet<(&str, Vec<&str>, &str, Vec<&str>)> = post
+                .foreign_keys
+                .iter()
+                .map(|f| {
+                    (
+                        f.name.as_str(),
+                        map_renamed_columns(&f.columns, None),
+                        f.references_table.as_str(),
+                        map_renamed_columns(&f.references_columns, None),
+                    )
+                })
+                .collect();
+            !pre_unique.is_subset(&post_unique) || !pre_foreign.is_subset(&post_foreign)
+        }
     }
 }
 
@@ -2821,6 +2935,70 @@ mod tests {
         });
         let base = Schema::new(new_pk.columns[..2].to_vec());
         assert_eq!(classify_schema_change(&base, &new_pk), SchemaChange::Rederive);
+    }
+
+    #[test]
+    fn constraints_were_removed_accounts_for_in_batch_column_renames() {
+        use crate::sql::{ForeignKeyConstraint, UniqueConstraint};
+
+        let mut pre = TableConstraints::new();
+        pre.unique_constraints.push(UniqueConstraint::new(
+            "accounts_username_key".into(),
+            "accounts".into(),
+            vec!["username".into()],
+            false,
+        ));
+        pre.foreign_keys.push(ForeignKeyConstraint::new(
+            "accounts_org_fk".into(),
+            "accounts".into(),
+            vec!["org_id".into()],
+            "orgs".into(),
+            vec!["id".into()],
+        ));
+
+        // 1. Renaming the UNIQUE column on `accounts` in the same batch is NOT removal.
+        let mut post_unique_renamed = pre.clone();
+        post_unique_renamed.unique_constraints[0].columns = vec!["login".into()];
+        let renamed_self = BTreeMap::from([("accounts".to_string(), ("username".to_string(), "login".to_string()))]);
+        assert!(!constraints_were_removed(
+            Some(&pre),
+            Some(&post_unique_renamed),
+            "accounts",
+            &renamed_self,
+        ));
+
+        // 2. Renaming the referenced column on `orgs` in the same batch is NOT removal.
+        let mut post_ref_renamed = pre.clone();
+        post_ref_renamed.foreign_keys[0].references_columns = vec!["org_pk".into()];
+        let renamed_parent = BTreeMap::from([("orgs".to_string(), ("id".to_string(), "org_pk".to_string()))]);
+        assert!(!constraints_were_removed(
+            Some(&pre),
+            Some(&post_ref_renamed),
+            "accounts",
+            &renamed_parent,
+        ));
+
+        // 3. Case-only rename does not rewrite constraint column names; still NOT removal.
+        let renamed_case = BTreeMap::from([("accounts".to_string(), ("username".to_string(), "Username".to_string()))]);
+        assert!(!constraints_were_removed(
+            Some(&pre),
+            Some(&pre),
+            "accounts",
+            &renamed_case,
+        ));
+
+        // 4. Same constraint name re-added on a DIFFERENT column IS removal -> must re-derive.
+        let mut post_rebound = post_unique_renamed.clone();
+        post_rebound.unique_constraints[0].columns = vec!["score".into()];
+        assert!(constraints_were_removed(
+            Some(&pre),
+            Some(&post_rebound),
+            "accounts",
+            &renamed_self,
+        ));
+
+        // 5. Dropping constraints altogether (`post = None`) IS removal.
+        assert!(constraints_were_removed(Some(&pre), None, "accounts", &renamed_self));
     }
 
     #[test]
@@ -3436,6 +3614,214 @@ mod tests {
             let stats = standby.applier.stats();
             assert_eq!(stats.pending_tables, 0, "{stats:?}");
             assert!(!stats.derived_state_suspect, "{stats:?}");
+        }
+
+        /// A transactional table swap where `"fresh"` sorts before `"live"` and
+        /// `time_travel_enabled = false` must still drop `"live"`'s stale ART
+        /// registrations before `"fresh"` re-registers `"fresh_grp"`.
+        #[test]
+        fn a_transactional_swap_with_time_travel_off_relocates_art_indexes() {
+            let root = tempfile::tempdir().unwrap();
+            let mut cfg = primary_config(&root.path().join("primary"));
+            cfg.storage.time_travel_enabled = false;
+            let database = EmbeddedDatabase::with_config(cfg.clone()).unwrap();
+            let raw = database.storage.db();
+            let primary = Primary {
+                history: load_or_create_primary_history(raw.path()).unwrap(),
+                raw,
+                database,
+                root,
+            };
+            primary.run(&[
+                "CREATE TABLE live (id INT PRIMARY KEY, grp INT)",
+                "INSERT INTO live VALUES (1, 10), (2, 20)",
+                "CREATE INDEX live_grp ON live (grp)",
+                "CREATE TABLE fresh (id INT PRIMARY KEY, grp INT)",
+                "INSERT INTO fresh VALUES (101, 10), (102, 20)",
+                "CREATE INDEX fresh_grp ON fresh (grp)",
+            ]);
+
+            let export_root = primary.root.path();
+            let limits = TransferLimits::default();
+            let export = OnlineCheckpointExport::create(&primary.raw, primary.history, export_root, limits).unwrap();
+            let mut receiver = ReceiverStaging::begin(
+                &export_root.join("standby"),
+                &export.manifest_bytes().unwrap(),
+                primary.history,
+                limits,
+            )
+            .unwrap();
+            for (index, file) in export.manifest().files.iter().enumerate() {
+                let mut offset = 0;
+                while offset < file.size {
+                    let bytes = export.read_chunk(index as u32, offset, 64 * 1024).unwrap();
+                    receiver.append_chunk(index as u32, offset, &bytes).unwrap();
+                    offset += bytes.len() as u64;
+                }
+            }
+            let stage = receiver.finish_download(&cfg).unwrap().open(&cfg).unwrap();
+            let path = stage.staging_path().to_path_buf();
+            let mut standby_cfg = primary_config(&path);
+            standby_cfg.storage.time_travel_enabled = false;
+            let engine = Arc::new(
+                StorageEngine::open_physical_standby(
+                    &path,
+                    &standby_cfg,
+                    Arc::clone(stage.writer()),
+                    WriteGate::closed("physical standby"),
+                )
+                .unwrap(),
+            );
+            let applier = PhysicalApplier::new(
+                Arc::clone(&engine),
+                Arc::clone(stage.writer()),
+                Arc::new(NoopDerivedStateListener),
+            )
+            .unwrap();
+            applier.hydrate().unwrap();
+            let standby = Standby {
+                applier,
+                engine,
+                _stage: stage,
+            };
+
+            primary.run(&["ALTER TABLE live RENAME TO old", "ALTER TABLE fresh RENAME TO live"]);
+            for batch in primary.groups_after(standby.cursor()) {
+                standby.applier.apply(&batch).unwrap();
+            }
+
+            primary.run(&[
+                "BEGIN",
+                "ALTER TABLE live RENAME TO spare",
+                "ALTER TABLE old RENAME TO live",
+                "ALTER TABLE spare RENAME TO fresh",
+                "COMMIT",
+            ]);
+            for batch in primary.groups_after(standby.cursor()) {
+                standby.applier.apply(&batch).unwrap();
+            }
+
+            let art = standby.engine.art_indexes();
+            assert_eq!(
+                art.index_kind_and_table("fresh_grp"),
+                Some((ArtIndexType::Manual, "fresh".to_string()))
+            );
+            assert_eq!(
+                art.index_kind_and_table("live_grp"),
+                Some((ArtIndexType::Manual, "live".to_string()))
+            );
+            assert_eq!(art.find_column_index("fresh", "grp").as_deref(), Some("fresh_grp"));
+            assert_eq!(art.find_column_index("live", "grp").as_deref(), Some("live_grp"));
+            assert_eq!(art.index_entry_count("fresh_grp"), Some(2));
+            assert_eq!(art.index_entry_count("live_grp"), Some(2));
+            assert!(standby
+                .engine
+                .get_row_by_pk("fresh", &Value::Int4(101))
+                .unwrap()
+                .is_some());
+            assert!(standby
+                .engine
+                .get_row_by_pk("fresh", &Value::Int4(1))
+                .unwrap()
+                .is_none());
+            assert!(standby.engine.get_row_by_pk("live", &Value::Int4(1)).unwrap().is_some());
+            assert!(standby
+                .engine
+                .get_row_by_pk("live", &Value::Int4(101))
+                .unwrap()
+                .is_none());
+
+            // Also verify a single-batch same-schema replacement WITHOUT
+            // `meta:table_incarnation:` triggers re-derivation on standby.
+            let live_schema = primary.database.storage.catalog().get_table_schema("live").unwrap();
+            let raw_schema = crate::storage::tde::seal(
+                primary.database.storage.key_manager_ref(),
+                &bincode::serialize(&live_schema).unwrap(),
+            )
+            .unwrap()
+            .into_owned();
+            let raw_counter = crate::storage::tde::seal(
+                primary.database.storage.key_manager_ref(),
+                &bincode::serialize(&10u64).unwrap(),
+            )
+            .unwrap()
+            .into_owned();
+            let new_tuple = bincode::serialize(&crate::Tuple::new(vec![Value::Int4(999), Value::Int4(77)])).unwrap();
+            let mut batch = WriteBatch::default();
+            batch.put(b"meta:table:live", &raw_schema);
+            batch.put(b"counter:live", &raw_counter);
+            batch.delete(b"data:live:1");
+            batch.delete(b"data:live:2");
+            batch.put(b"data:live:10", &new_tuple);
+            let _allowed =
+                crate::storage::table_locks::allow_unlocked_row_writes("a test planting a primary replacement batch");
+            primary
+                .database
+                .storage
+                .write_gate()
+                .write(&primary.raw, batch, None)
+                .unwrap();
+            for batch in primary.groups_after(standby.cursor()) {
+                standby.applier.apply(&batch).unwrap();
+            }
+            assert_eq!(art.pk_index_len("live"), Some(1));
+            assert!(standby
+                .engine
+                .get_row_by_pk("live", &Value::Int4(999))
+                .unwrap()
+                .is_some());
+            assert!(standby.engine.get_row_by_pk("live", &Value::Int4(1)).unwrap().is_none());
+            assert_eq!(art.index_entry_count("live_grp"), Some(1));
+        }
+
+        /// If a single batch moves `meta:index:{name}` from `owner` to `table`
+        /// without either table being dropped/re-derived, `publish_index_puts`
+        /// drops the stale registration on `owner` and backfills it on `table`.
+        #[test]
+        fn publish_index_puts_relocates_art_index_moved_between_existing_tables_in_one_batch() {
+            let primary = Primary::new(&[
+                "CREATE TABLE alpha (id INT PRIMARY KEY, v TEXT)",
+                "INSERT INTO alpha VALUES (1, 'a1'), (2, 'a2'), (3, 'a3')",
+                "CREATE TABLE beta (id INT PRIMARY KEY, v TEXT)",
+                "INSERT INTO beta VALUES (10, 'b1')",
+                "CREATE INDEX reloc_idx ON beta (v)",
+            ]);
+            let standby = primary.standby("standby", None);
+            assert_eq!(
+                standby.engine.art_indexes().index_kind_and_table("reloc_idx"),
+                Some((ArtIndexType::Manual, "beta".to_string()))
+            );
+
+            let mut def = primary
+                .database
+                .storage
+                .catalog()
+                .get_index_definition("reloc_idx")
+                .unwrap()
+                .unwrap();
+            def.table_name = "alpha".to_string();
+            let plain = bincode::serialize(&def).unwrap();
+            let sealed = crate::storage::tde::seal(primary.database.storage.key_manager_ref(), &plain).unwrap();
+            let mut batch = WriteBatch::default();
+            batch.put(b"meta:index:reloc_idx", sealed.as_ref());
+            primary
+                .database
+                .storage
+                .write_gate()
+                .write(&primary.raw, batch, None)
+                .unwrap();
+
+            for b in primary.groups_after(standby.cursor()) {
+                standby.applier.apply(&b).unwrap();
+            }
+            let art = standby.engine.art_indexes();
+            assert_eq!(
+                art.index_kind_and_table("reloc_idx"),
+                Some((ArtIndexType::Manual, "alpha".to_string()))
+            );
+            assert_eq!(art.index_entry_count("reloc_idx"), Some(3));
+            assert_eq!(art.find_column_index("alpha", "v").as_deref(), Some("reloc_idx"));
+            assert!(art.find_column_index("beta", "v").is_none());
         }
     }
 }

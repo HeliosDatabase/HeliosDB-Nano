@@ -488,18 +488,7 @@ pub fn execute_with_storage(storage: &StorageEngine, plan: &PgUtilityDdlPlan) ->
                 }
                 let mut opts = catalog.get_table_options(tbl)?;
                 if let Some(idx) = index_name {
-                    if !catalog.index_definition_exists(idx)?
-                        && !storage
-                            .art_indexes()
-                            .list_table_indexes(tbl)
-                            .iter()
-                            .any(|(n, _, _)| n.eq_ignore_ascii_case(idx))
-                    {
-                        return Err(Error::sql_state(
-                            "42704",
-                            format!("index \"{idx}\" for table \"{tbl}\" does not exist"),
-                        ));
-                    }
+                    verify_table_index_exists(storage, &catalog, tbl, idx)?;
                     opts.clustered_index = Some(idx.clone());
                     catalog.save_table_options(tbl, &opts)?;
                 }
@@ -735,14 +724,18 @@ fn verify_table_index_exists(
     table_name: &str,
     index_name: &str,
 ) -> Result<()> {
+    let art_table = crate::storage::ddl_journal::registered_art_table(table_name);
+    let retired =
+        crate::storage::ddl_journal::current_non_empty().is_some_and(|journal| journal.is_index_retired(index_name));
     if catalog
         .get_index_definition(index_name)?
         .is_some_and(|def| def.table_name.eq_ignore_ascii_case(table_name))
-        || storage
-            .art_indexes()
-            .list_table_indexes(table_name)
-            .iter()
-            .any(|(n, _, _)| n.eq_ignore_ascii_case(index_name))
+        || (!retired
+            && storage
+                .art_indexes()
+                .list_registered_table_indexes(&art_table)
+                .iter()
+                .any(|(n, _, _)| n.eq_ignore_ascii_case(index_name)))
     {
         return Ok(());
     }

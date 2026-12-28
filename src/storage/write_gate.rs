@@ -2054,6 +2054,12 @@ impl WriteGate {
         res
     }
 
+    /// `table` names another table from here on, or none: what this process persisted of
+    /// the counter under the name says nothing about it.
+    pub(super) fn forget_applied_counter(&self, table: &str) {
+        self.counter_apply_tracks.remove(table);
+    }
+
     #[inline]
     fn counter_completion_epoch(&self, table: &str) -> u64 {
         self.counter_apply_tracks

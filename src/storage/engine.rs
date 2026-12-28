@@ -4636,6 +4636,9 @@ impl StorageEngine {
     /// name instead of walking all of them, whose deleted keys a store churning
     /// tables accumulates.
     pub(crate) fn foreign_key_owners(&self) -> Option<Vec<String>> {
+        if super::ddl_journal::current_non_empty().is_some() {
+            return None;
+        }
         self.gate.foreign_key_owners()
     }
 
@@ -4643,18 +4646,27 @@ impl StorageEngine {
     /// under `stamp` (`WriteGate::constraint_write_stamp`), unless a constraint
     /// write has started since.
     pub(crate) fn remember_foreign_key_owners(&self, stamp: u64, owners: Vec<String>) {
+        if super::ddl_journal::current_non_empty().is_some() {
+            return;
+        }
         self.gate.remember_foreign_key_owners(stamp, owners);
     }
 
     /// The names of the index-definition records that name `table`, when the
     /// write gate's map of them is current (`WriteGate::index_definitions_of_table`).
     pub(crate) fn index_definitions_of_table(&self, table: &str) -> Option<Vec<String>> {
+        if super::ddl_journal::current_non_empty().is_some() {
+            return None;
+        }
         self.gate.index_definitions_of_table(table)
     }
 
     /// Keep `(index, table)` pairs listed by a walk of every index-definition
     /// record that began under `stamp`, unless such a write has started since.
     pub(crate) fn remember_index_definition_tables(&self, stamp: u64, pairs: Vec<(String, String)>) {
+        if super::ddl_journal::current_non_empty().is_some() {
+            return;
+        }
         self.gate.remember_index_definition_tables(stamp, pairs);
     }
 
@@ -9076,7 +9088,9 @@ impl StorageEngine {
         columns: Option<&[usize]>,
         predicates: &[AnalyzedPredicate],
     ) -> Result<Option<Vec<Tuple>>> {
-        self.check_table_readable(table_name)?;
+        if self.check_table_readable_with_ceiling(table_name)?.is_some() {
+            return Ok(None);
+        }
         if self.is_branch_active() {
             return Ok(None);
         }
@@ -9222,7 +9236,9 @@ impl StorageEngine {
         projection: &[usize],
         predicates: &[AnalyzedPredicate],
     ) -> Result<Option<Vec<Tuple>>> {
-        self.check_table_readable(table_name)?;
+        if self.check_table_readable_with_ceiling(table_name)?.is_some() {
+            return Ok(None);
+        }
         if projection.is_empty() {
             return Ok(None);
         }
@@ -9730,6 +9746,7 @@ impl StorageEngine {
         Ok(Some(tuples))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn scan_table_topk_single_int_projected_columns(
         &self,
         table_name: &str,
@@ -9738,6 +9755,7 @@ impl StorageEngine {
         sort_column: usize,
         asc: bool,
         k: usize,
+        hidden_ceiling: Option<u64>,
     ) -> Result<Option<Vec<Tuple>>> {
         let mut output_decode_columns: Vec<usize> = output_columns
             .iter()
@@ -9795,6 +9813,10 @@ impl StorageEngine {
             if !key.starts_with(prefix_bytes) {
                 break;
             }
+            let parsed_rid = Self::parse_row_id_after_prefix(&key, prefix_bytes.len());
+            if hidden_ceiling.is_some_and(|mask| parsed_rid.is_some_and(|rid| rid <= mask)) {
+                continue;
+            }
 
             let stored = self.decode_stored_ref(&key, &raw_value)?;
             let sort_value =
@@ -9820,7 +9842,7 @@ impl StorageEngine {
                 heap.push(RowIntTopKEntry {
                     key: sort_key,
                     raw_value,
-                    row_id: Self::parse_row_id_after_prefix(&key, prefix_bytes.len()),
+                    row_id: parsed_rid,
                     asc,
                 });
             }
@@ -9873,7 +9895,7 @@ impl StorageEngine {
         asc: &[bool],
         k: usize,
     ) -> Result<Option<Vec<Tuple>>> {
-        self.check_table_readable(table_name)?;
+        let hidden_ceiling = self.check_table_readable_with_ceiling(table_name)?;
         if k == 0 {
             return Ok(Some(Vec::new()));
         }
@@ -9913,6 +9935,7 @@ impl StorageEngine {
                 sort_columns[0],
                 asc[0],
                 k,
+                hidden_ceiling,
             )? {
                 return Ok(Some(tuples));
             }
@@ -9955,6 +9978,11 @@ impl StorageEngine {
             let (key, raw_value) = item.map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
             if !key.starts_with(prefix_bytes) {
                 break;
+            }
+            if hidden_ceiling.is_some_and(|mask| {
+                Self::parse_row_id_after_prefix(&key, prefix_bytes.len()).is_some_and(|rid| rid <= mask)
+            }) {
+                continue;
             }
 
             self.decode_rowstore_column_values_into(
@@ -10125,7 +10153,9 @@ impl StorageEngine {
         asc: &[bool],
         k: usize,
     ) -> Result<Option<Vec<Tuple>>> {
-        self.check_table_readable(table_name)?;
+        if self.check_table_readable_with_ceiling(table_name)?.is_some() {
+            return Ok(None);
+        }
         if k == 0 {
             return Ok(Some(Vec::new()));
         }
@@ -10280,7 +10310,9 @@ impl StorageEngine {
         projection: &[usize],
         predicates: &[AnalyzedPredicate],
     ) -> Result<Option<Vec<Tuple>>> {
-        self.check_table_readable(table_name)?;
+        if self.check_table_readable_with_ceiling(table_name)?.is_some() {
+            return Ok(None);
+        }
         if projection.is_empty() {
             return Ok(None);
         }
@@ -10431,7 +10463,7 @@ impl StorageEngine {
         columns: &[usize],
         predicates: &[AnalyzedPredicate],
     ) -> Result<Vec<Tuple>> {
-        self.check_table_readable(table_name)?;
+        let hidden_ceiling = self.check_table_readable_with_ceiling(table_name)?;
         let scan_start = std::time::Instant::now();
         let mut requested: Vec<usize> = columns.to_vec();
         requested.sort_unstable();
@@ -10485,7 +10517,11 @@ impl StorageEngine {
         };
         // R3.3: liveness from the presence sidecar; fall back to the
         // `data:{table}:` row-keyspace walk when unavailable.
-        if let Some(presence) = self.columnar_live_presence(table_name) {
+        if let Some(presence) = hidden_ceiling
+            .is_none()
+            .then(|| self.columnar_live_presence(table_name))
+            .flatten()
+        {
             // R3.4: prune (skip) → presence (mask init) → predicate kernels
             // (per-lane scalar fallback on v1 batches) → emit selected lanes.
             let compiled = tk::compile_predicates(&filter_predicates);
@@ -10528,6 +10564,9 @@ impl StorageEngine {
                 let Some(row_id) = Self::parse_row_id_after_prefix(&key, prefix_bytes.len()) else {
                     continue;
                 };
+                if hidden_ceiling.is_some_and(|mask| row_id <= mask) {
+                    continue;
+                }
                 let batch_id = row_id / BATCH_SIZE as u64;
                 let offset = (row_id % BATCH_SIZE as u64) as usize;
                 emit_row(batch_id, offset);
@@ -10558,7 +10597,7 @@ impl StorageEngine {
         aggregates: &[ColumnarAggregateSpec],
         predicates: &[AnalyzedPredicate],
     ) -> Result<Vec<Tuple>> {
-        self.check_table_readable(table_name)?;
+        let hidden_ceiling = self.check_table_readable_with_ceiling(table_name)?;
         let scan_start = std::time::Instant::now();
         let mut requested: Vec<usize> = group_by_columns.to_vec();
         requested.extend(aggregates.iter().filter_map(|aggregate| aggregate.column_index));
@@ -10600,25 +10639,27 @@ impl StorageEngine {
             );
         }
 
-        if let Some(tuples) = self.try_aggregate_columnar_group_count_sum_int(
-            table_name,
-            schema,
-            group_by_columns,
-            aggregates,
-            &filter_predicates,
-            &column_batches,
-            &pruned,
-        )? {
-            tracing::debug!(
-                phase = "storage_columnar_aggregate",
-                table = table_name,
-                rows = tuples.len(),
-                columns = requested.len(),
-                predicates = filter_predicates.len(),
-                duration_us = scan_start.elapsed().as_micros() as u64,
-                "Columnar grouped count/sum aggregate complete"
-            );
-            return Ok(tuples);
+        if hidden_ceiling.is_none() {
+            if let Some(tuples) = self.try_aggregate_columnar_group_count_sum_int(
+                table_name,
+                schema,
+                group_by_columns,
+                aggregates,
+                &filter_predicates,
+                &column_batches,
+                &pruned,
+            )? {
+                tracing::debug!(
+                    phase = "storage_columnar_aggregate",
+                    table = table_name,
+                    rows = tuples.len(),
+                    columns = requested.len(),
+                    predicates = filter_predicates.len(),
+                    duration_us = scan_start.elapsed().as_micros() as u64,
+                    "Columnar grouped count/sum aggregate complete"
+                );
+                return Ok(tuples);
+            }
         }
 
         // R3.2 gate: chunked parallel partial aggregation for the columnar
@@ -10630,7 +10671,7 @@ impl StorageEngine {
         // Whole columnar batches per rayon task (batches hold up to BATCH_SIZE rows).
         let batches_per_chunk = (AGG_PARALLEL_CHUNK / BATCH_SIZE).max(1);
 
-        if group_by_columns.is_empty() && filter_predicates.is_empty() {
+        if hidden_ceiling.is_none() && group_by_columns.is_empty() && filter_predicates.is_empty() {
             let mut values = Vec::with_capacity(aggregates.len());
             for aggregate in aggregates {
                 if matches!(aggregate.op, ColumnarAggregateOp::CountStar) {
@@ -10691,7 +10732,11 @@ impl StorageEngine {
             return Ok(tuples);
         }
 
-        if let Some(driver_predicate) = null_rejecting_filter_predicate(&filter_predicates) {
+        if let Some(driver_predicate) = hidden_ceiling
+            .is_none()
+            .then(|| null_rejecting_filter_predicate(&filter_predicates))
+            .flatten()
+        {
             if let Some(driver_batches) = column_batches.get(&driver_predicate.column_index) {
                 let ordered_driver = driver_batches.ordered_batches();
                 let driver_rows: usize = ordered_driver.iter().map(|(_, batch)| batch.slot_count()).sum();
@@ -10832,7 +10877,10 @@ impl StorageEngine {
             // R3.3: presence-sidecar liveness replaces the row walk in BOTH
             // the serial and parallel paths; pruned batches are skipped
             // before their presence is even iterated.
-            let presence = self.columnar_live_presence(table_name);
+            let presence = hidden_ceiling
+                .is_none()
+                .then(|| self.columnar_live_presence(table_name))
+                .flatten();
             if let Some(presence) = &presence {
                 let live = presence_live_view(presence, &pruned);
                 // R3.4: prune first (presence_live_view), then presence
@@ -10865,7 +10913,7 @@ impl StorageEngine {
                 } else {
                     states = fold_chunk(&live)?;
                 }
-            } else if parallel {
+            } else if parallel && hidden_ceiling.is_none() {
                 let partials: Vec<Vec<ColumnarAggregateState>> = self.par_prefix_shard_results(&prefix, |iter| {
                     let mut states: Vec<ColumnarAggregateState> = aggregates
                         .iter()
@@ -10911,6 +10959,9 @@ impl StorageEngine {
                     let Some(row_id) = Self::parse_row_id_after_prefix(&key, prefix_bytes.len()) else {
                         continue;
                     };
+                    if hidden_ceiling.is_some_and(|mask| row_id <= mask) {
+                        continue;
+                    }
 
                     let batch_id = row_id / BATCH_SIZE as u64;
                     let offset = (row_id % BATCH_SIZE as u64) as usize;
@@ -10961,7 +11012,10 @@ impl StorageEngine {
         // serial and parallel paths (groups merge through the same hash map
         // the parallel walk used; output order is unaffected — grouped
         // results are sorted below either way).
-        let presence = self.columnar_live_presence(table_name);
+        let presence = hidden_ceiling
+            .is_none()
+            .then(|| self.columnar_live_presence(table_name))
+            .flatten();
         if let Some(presence) = &presence {
             let live = presence_live_view(presence, &pruned);
             // R3.4: prune → presence mask → predicate kernels → grouped
@@ -10999,7 +11053,7 @@ impl StorageEngine {
             } else {
                 hash_groups = Some(fold_chunk(&live)?);
             }
-        } else if parallel {
+        } else if parallel && hidden_ceiling.is_none() {
             let partials: Vec<HashMap<Vec<Value>, Vec<ColumnarAggregateState>>> =
                 self.par_prefix_shard_results(&prefix, |iter| {
                     let mut groups: HashMap<Vec<Value>, Vec<ColumnarAggregateState>> = HashMap::new();
@@ -11047,6 +11101,9 @@ impl StorageEngine {
                 let Some(row_id) = Self::parse_row_id_after_prefix(&key, prefix_bytes.len()) else {
                     continue;
                 };
+                if hidden_ceiling.is_some_and(|mask| row_id <= mask) {
+                    continue;
+                }
 
                 let batch_id = row_id / BATCH_SIZE as u64;
                 let offset = (row_id % BATCH_SIZE as u64) as usize;
@@ -13487,7 +13544,9 @@ impl StorageEngine {
         if self.is_branch_active() {
             return Ok(None);
         }
-        self.check_table_readable(table_name)?;
+        if self.check_table_readable_with_ceiling(table_name)?.is_some() {
+            return Ok(None);
+        }
         let scan_start = std::time::Instant::now();
         let mut requested: Vec<usize> = group_by_columns.to_vec();
         requested.extend(aggregates.iter().filter_map(|aggregate| aggregate.column_index));
@@ -14119,7 +14178,7 @@ impl StorageEngine {
         decode_hint: RowDecodeHint<'_>,
         missing: Option<&super::row_shape::MissingValues>,
     ) -> Result<Vec<Tuple>> {
-        self.check_table_readable(table_name)?;
+        let hidden_ceiling = self.check_table_readable_with_ceiling(table_name)?;
         let scan_start = std::time::Instant::now();
         let prefix = format!("data:{}:", table_name);
         let prefix_bytes = prefix.as_bytes();
@@ -14192,6 +14251,11 @@ impl StorageEngine {
                 if !key.starts_with(prefix_bytes) {
                     break; // past the prefix range
                 }
+                if hidden_ceiling.is_some_and(|mask| {
+                    Self::parse_row_id_after_prefix(&key, prefix_bytes.len()).is_some_and(|rid| rid <= mask)
+                }) {
+                    continue;
+                }
                 raw_rows.push((key, raw_value));
             }
             use rayon::prelude::*;
@@ -14205,6 +14269,11 @@ impl StorageEngine {
                 let (key, raw_value) = item.map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
                 if !key.starts_with(prefix_bytes) {
                     break; // past the prefix range
+                }
+                if hidden_ceiling.is_some_and(|mask| {
+                    Self::parse_row_id_after_prefix(&key, prefix_bytes.len()).is_some_and(|rid| rid <= mask)
+                }) {
+                    continue;
                 }
                 tuples.push(decode(&key, &raw_value)?);
             }
@@ -14224,7 +14293,7 @@ impl StorageEngine {
     /// Count rows in a table without deserializing tuples (fast COUNT(*) path).
     /// Only counts key prefixes matching `data:{table_name}:` — no deserialization.
     pub fn count_table_rows(&self, table_name: &str) -> Result<usize> {
-        self.check_table_readable(table_name)?;
+        let hidden_ceiling = self.check_table_readable_with_ceiling(table_name)?;
         // sprinter 6bc4a4040eb7 (B1 fix pass): on a branch the count is the
         // number of rows the BRANCH sees — main's rows it inherits, its own
         // rows, minus its tombstones. Every shortcut below (the PK index, the
@@ -14257,7 +14326,7 @@ impl StorageEngine {
         // (`txn_forces_slow_reads_for_table`), so read-your-own-writes still
         // comes from the write-set merge path.
         let count_epoch = self.cardinality_read_epoch(table_name);
-        if !has_user_branches {
+        if !has_user_branches && hidden_ceiling.is_none() {
             if let Some(count) = count_epoch.and_then(|epoch| {
                 let count = self.art_index_manager.pk_index_len(table_name)?;
                 #[cfg(test)]
@@ -14279,7 +14348,10 @@ impl StorageEngine {
         // maintained in lockstep with) the `data:{table}:` walk below. No
         // lazy backfill here: this path also serves non-columnar tables,
         // which must never grow presence sidecars.
-        if columnar_presence_enabled() && ColumnarStore::presence_manifest_complete(&self.db, table_name) {
+        if hidden_ceiling.is_none()
+            && columnar_presence_enabled()
+            && ColumnarStore::presence_manifest_complete(&self.db, table_name)
+        {
             let count: usize = ColumnarStore::load_presence_map(&self.db, table_name)?
                 .iter()
                 .map(|(_, presence)| presence.live_count as usize)
@@ -14304,6 +14376,11 @@ impl StorageEngine {
         for item in iter {
             let (key, _) = item.map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
             if key.starts_with(prefix_bytes) {
+                if hidden_ceiling.is_some_and(|mask| {
+                    Self::parse_row_id_after_prefix(&key, prefix_bytes.len()).is_some_and(|rid| rid <= mask)
+                }) {
+                    continue;
+                }
                 count += 1;
             } else {
                 break;
@@ -14328,7 +14405,9 @@ impl StorageEngine {
         lower: Option<(i64, bool)>,
         upper: Option<(i64, bool)>,
     ) -> Result<Option<usize>> {
-        self.check_table_readable(table_name)?;
+        if self.check_table_readable_with_ceiling(table_name)?.is_some() {
+            return Ok(None);
+        }
         if self.is_branch_active() {
             return Ok(None);
         }
@@ -14368,14 +14447,18 @@ impl StorageEngine {
     /// use keyset pagination (WHERE id > $last) which routes through
     /// `scan_table_pk_range`.
     pub fn scan_table_with_offset_limit(&self, table_name: &str, offset: usize, limit: usize) -> Result<Vec<Tuple>> {
-        self.check_table_readable(table_name)?;
+        let hidden_ceiling = self.check_table_readable_with_ceiling(table_name)?;
         if limit == 0 {
             return Ok(Vec::new());
         }
         let catalog = Catalog::new(self);
         let schema = catalog.get_table_schema(table_name)?;
 
-        if offset >= 32 && !self.is_branch_active() && !self.has_uncommitted_writes_for_table(table_name) {
+        if hidden_ceiling.is_none()
+            && offset >= 32
+            && !self.is_branch_active()
+            && !self.has_uncommitted_writes_for_table(table_name)
+        {
             let pk_single = schema.columns.iter().filter(|c| c.primary_key).count() == 1;
             if pk_single {
                 if let Some(epoch) = self.cardinality_read_epoch(table_name) {
@@ -14437,9 +14520,10 @@ impl StorageEngine {
             }
             let (key, raw_value) = item.map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
             if !key.starts_with(prefix_bytes) {
-                if !tuples.is_empty() || skipped > 0 {
-                    break;
-                }
+                break;
+            }
+            let parsed_rid = Self::parse_row_id_after_prefix(&key, prefix_bytes.len());
+            if hidden_ceiling.is_some_and(|mask| parsed_rid.is_some_and(|rid| rid <= mask)) {
                 continue;
             }
             if skipped < offset {
@@ -14451,7 +14535,7 @@ impl StorageEngine {
             let mut tuple: Tuple = bincode::deserialize(&stored)
                 .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {}", e)))?;
             self.shape_row(table_name, schema.columns.len(), &mut tuple)?;
-            if let Some(rid) = Self::parse_row_id_after_prefix(&key, prefix_bytes.len()) {
+            if let Some(rid) = parsed_rid {
                 tuple.row_id = Some(rid);
             }
             // Resolve per-column storage references
@@ -14542,6 +14626,7 @@ impl StorageEngine {
     /// Scan table with a row limit (for LIMIT pushdown).
     /// Returns at most `limit` rows, avoiding full table materialization.
     pub fn scan_table_with_limit(&self, table_name: &str, limit: usize) -> Result<Vec<Tuple>> {
+        let hidden_ceiling = self.check_table_readable_with_ceiling(table_name)?;
         let prefix = format!("data:{}:", table_name);
         let prefix_bytes = prefix.as_bytes();
         let catalog = Catalog::new(self);
@@ -14560,11 +14645,15 @@ impl StorageEngine {
             }
             let (key, raw_value) = item.map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
             if key.starts_with(prefix_bytes) {
+                let parsed_rid = Self::parse_row_id_after_prefix(&key, prefix_bytes.len());
+                if hidden_ceiling.is_some_and(|mask| parsed_rid.is_some_and(|rid| rid <= mask)) {
+                    continue;
+                }
                 let stored = self.decode_stored_ref(&key, &raw_value)?;
                 let mut tuple: Tuple = bincode::deserialize(&stored)
                     .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {}", e)))?;
                 self.shape_row(table_name, schema.columns.len(), &mut tuple)?;
-                if let Some(rid) = Self::parse_row_id_after_prefix(&key, prefix_bytes.len()) {
+                if let Some(rid) = parsed_rid {
                     tuple.row_id = Some(rid);
                 }
                 // Resolve per-column storage references
@@ -14607,7 +14696,7 @@ impl StorageEngine {
                     }
                 }
                 tuples.push(tuple);
-            } else if !tuples.is_empty() {
+            } else {
                 break;
             }
         }
@@ -14698,7 +14787,7 @@ impl StorageEngine {
         schema: &crate::Schema,
         fill_cache: bool,
     ) -> Result<Option<Tuple>> {
-        self.check_table_readable(table_name)?;
+        let hidden_ceiling = self.check_table_readable_with_ceiling(table_name)?;
         if self.is_branch_active() {
             return Ok(None);
         }
@@ -14706,6 +14795,9 @@ impl StorageEngine {
         let Some(row_id) = self.art_index_manager.pk_index_lookup(table_name, &key) else {
             return Ok(None);
         };
+        if hidden_ceiling.is_some_and(|mask| row_id <= mask) {
+            return Ok(None);
+        }
         if let Some(cached_arc) = self.row_cache.get_arc(table_name, row_id) {
             let shaped = self.shaped_row_arc(table_name, schema.columns.len(), cached_arc)?;
             return Ok(Some((*shaped).clone()));
@@ -14725,7 +14817,7 @@ impl StorageEngine {
         pk_values: &[crate::Value],
         schema: &crate::Schema,
     ) -> Result<Option<Tuple>> {
-        self.check_table_readable(table_name)?;
+        let hidden_ceiling = self.check_table_readable_with_ceiling(table_name)?;
         let key = super::art_manager::ArtIndexManager::encode_key(pk_values);
         let row_id = match self.art_index_manager.pk_index_lookup(table_name, &key) {
             Some(rid) => rid,
@@ -14737,6 +14829,9 @@ impl StorageEngine {
             }
             None => return Ok(None),
         };
+        if hidden_ceiling.is_some_and(|mask| row_id <= mask) {
+            return Ok(None);
+        }
         self.get_row_by_id_for_write(table_name, row_id, schema)
     }
 
@@ -14757,7 +14852,12 @@ impl StorageEngine {
         row_id: u64,
         schema: &crate::Schema,
     ) -> Result<Option<std::sync::Arc<Tuple>>> {
-        self.check_table_readable(table_name)?;
+        if self
+            .check_table_readable_with_ceiling(table_name)?
+            .is_some_and(|mask| row_id <= mask)
+        {
+            return Ok(None);
+        }
         // sprinter 6bc4a4040eb7 (B2): on a branch the row is the one the
         // BRANCH sees — the nearest level of its chain, then main — read
         // through the branch view. Reading `bdata:{branch}:` alone (what the
@@ -14874,7 +14974,12 @@ impl StorageEngine {
         if self.is_branch_active() {
             return self.get_row_by_id(table_name, row_id, schema);
         }
-        self.check_table_readable(table_name)?;
+        if self
+            .check_table_readable_with_ceiling(table_name)?
+            .is_some_and(|mask| row_id <= mask)
+        {
+            return Ok(None);
+        }
 
         // If the full row is already in `row_cache`, borrow via `get_arc` and
         // clone only the requested columns when none use side storage.
@@ -15021,7 +15126,12 @@ impl StorageEngine {
         row_id: u64,
         schema: &crate::Schema,
     ) -> Result<Option<(Tuple, Vec<u8>)>> {
-        self.check_table_readable(table_name)?;
+        if self
+            .check_table_readable_with_ceiling(table_name)?
+            .is_some_and(|mask| row_id <= mask)
+        {
+            return Ok(None);
+        }
         let storage_key = super::transaction::escrow_data_key(table_name, row_id);
         let Some(raw_value) = self.get_committed_bypass_journal(&storage_key)? else {
             return Ok(None);
@@ -15086,7 +15196,12 @@ impl StorageEngine {
         col_idx: usize,
         is_int4: bool,
     ) -> Result<Option<(Option<Tuple>, Vec<u8>, Option<i64>, Option<usize>)>> {
-        self.check_table_readable(table_name)?;
+        if self
+            .check_table_readable_with_ceiling(table_name)?
+            .is_some_and(|mask| row_id <= mask)
+        {
+            return Ok(None);
+        }
         if self.key_manager.is_none() && !schema_uses_column_storage(schema) {
             let storage_key_buf = StackDataKey::build(table_name, row_id);
             let storage_key = storage_key_buf.as_slice();
@@ -15218,7 +15333,7 @@ impl StorageEngine {
             }
             return Ok(out);
         }
-        self.check_table_readable(table_name)?;
+        let hidden_ceiling = self.check_table_readable_with_ceiling(table_name)?;
         let width = schema.columns.len();
         let partial_cols = columns.filter(|c| c.len() < width);
 
@@ -15231,6 +15346,9 @@ impl StorageEngine {
         let use_row_cache = !schema_uses_column_storage(schema) && !self.has_uncommitted_writes_for_table(table_name);
         if use_row_cache {
             for (pos, &rid) in row_ids.iter().enumerate() {
+                if hidden_ceiling.is_some_and(|mask| rid <= mask) {
+                    continue;
+                }
                 if let Some(cached) = self.row_cache.get_arc(table_name, rid) {
                     let shaped = self.shaped_row_arc(table_name, width, cached)?;
                     let tuple = if let Some(cols) = partial_cols {
@@ -15260,7 +15378,13 @@ impl StorageEngine {
                 pending.push((pos, rid));
             }
         } else {
-            pending.extend(row_ids.iter().copied().enumerate());
+            pending.extend(
+                row_ids
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .filter(|&(_, rid)| hidden_ceiling.is_none_or(|mask| rid > mask)),
+            );
         }
 
         if pending.is_empty() {
@@ -15596,7 +15720,7 @@ impl StorageEngine {
         // Coerce the PK value to match the actual PK column type so that the ART
         // key encoding is identical to the one produced at INSERT time.  Without
         // this, e.g. Int4(1) encodes as 4 bytes while the stored Int8(1) uses 8.
-        self.check_table_readable(table_name)?;
+        let hidden_ceiling = self.check_table_readable_with_ceiling(table_name)?;
         let pk_column =
             schema.and_then(|schema| schema.columns.iter().enumerate().find(|(_, column)| column.primary_key));
         let coerced: crate::Value;
@@ -15671,6 +15795,9 @@ impl StorageEngine {
                 return Ok(None);
             }
         };
+        if hidden_ceiling.is_some_and(|mask| row_id <= mask) {
+            return Ok(None);
+        }
 
         // sprinter 6bc4a4040eb7 (B1): a branch session neither reads nor fills
         // the branch-blind row cache (see `get_row_by_id_arc`). Spec R5.4 (review
@@ -16119,6 +16246,24 @@ impl StorageEngine {
     /// plans also test the fence in their existing layout-epoch load.
     #[inline]
     pub(crate) fn check_table_readable(&self, table: &str) -> Result<()> {
+        self.check_table_available(table)?;
+        super::ddl_journal::refuse_rows_of_renamed(table)
+    }
+
+    /// [`Self::check_table_readable`] combined with [`super::ddl_journal::DdlJournal::hidden_row_ceiling`]
+    /// using a single relaxed atomic load when no DDL journal is active.
+    #[inline]
+    pub(crate) fn check_table_readable_with_ceiling(&self, table: &str) -> Result<Option<u64>> {
+        self.check_table_available(table)?;
+        match super::ddl_journal::current_non_empty() {
+            Some(journal) => journal.check_readable_and_hidden_row_ceiling(table),
+            None => Ok(None),
+        }
+    }
+
+    /// [`Self::check_table_readable`] for a reader of the table's definition alone.
+    #[inline]
+    pub(crate) fn check_table_available(&self, table: &str) -> Result<()> {
         if self.gate.has_quarantined_tables() {
             self.layout_epochs().check_available(table)?;
         }
@@ -23911,7 +24056,9 @@ impl StorageEngine {
     /// rollback/savepoints discard it with the rest of the write set. Rebuild
     /// uses current rows under the stats lock, rather than an early stale scan.
     fn stage_columnar_presence_writes_active(&self, table_name: &str, txn: &Transaction) -> Result<bool> {
-        if ColumnarStore::presence_manifest_complete(&self.db, table_name) {
+        if !ColumnarStore::table_recreated_in_txn(txn, table_name)
+            && ColumnarStore::presence_manifest_complete(&self.db, table_name)
+        {
             return Ok(true);
         }
         if !columnar_presence_enabled() {
@@ -24065,7 +24212,10 @@ impl StorageEngine {
         // A missing manifest may have stale/corrupt derived records. The
         // staged cold marker rebuilds from final rows at commit, so do not
         // read-modify-write those incomplete records in the meantime.
-        if maintain_presence && ColumnarStore::presence_manifest_complete(&self.db, table_name) {
+        if maintain_presence
+            && !ColumnarStore::table_recreated_in_txn(txn, table_name)
+            && ColumnarStore::presence_manifest_complete(&self.db, table_name)
+        {
             for (batch_id, set) in group_row_ids_by_batch(rows.iter().map(|(row_id, _)| *row_id)) {
                 ColumnarStore::stage_presence_updates_in_transaction(&self.db, txn, table_name, batch_id, &set, &[])?;
             }
@@ -24108,7 +24258,10 @@ impl StorageEngine {
         // A missing manifest may have stale/corrupt derived records. The
         // staged cold marker rebuilds from final rows at commit, so do not
         // read-modify-write those incomplete records in the meantime.
-        if maintain_presence && ColumnarStore::presence_manifest_complete(&self.db, table_name) {
+        if maintain_presence
+            && !ColumnarStore::table_recreated_in_txn(txn, table_name)
+            && ColumnarStore::presence_manifest_complete(&self.db, table_name)
+        {
             for (batch_id, clear) in &by_batch {
                 ColumnarStore::stage_presence_updates_in_transaction(&self.db, txn, table_name, *batch_id, &[], clear)?;
             }
@@ -24529,6 +24682,7 @@ impl StorageEngine {
                                         table_name,
                                         &[(row_id, false)],
                                         &[],
+                                        false,
                                     )?;
                                 }
                             }
@@ -24563,7 +24717,7 @@ impl StorageEngine {
             if let Some(publication) = publication.as_deref_mut() {
                 publication
                     .plan
-                    .stage(key, image.map(|(_, logical)| logical), None, &mut batch)?;
+                    .stage(key, image.map(|(_, logical)| logical), None, None, &mut batch)?;
                 publication.plan.write_call_started();
             }
             let trusted_disk_fast_write = publication.is_none()
@@ -25489,6 +25643,7 @@ impl StorageEngine {
         &self,
         table_name: &str,
         snapshot_ts: u64,
+        hidden_ceiling: Option<u64>,
         mut read: impl FnMut(u64) -> Result<bool>,
     ) -> Result<()> {
         let prefix = format!("data:{}:", table_name);
@@ -25509,7 +25664,7 @@ impl StorageEngine {
             if let Some(row_id) = Self::parse_row_id_after_prefix(&key, prefix_bytes.len()) {
                 #[cfg(test)]
                 SNAPSHOT_ROWS_READ.with(|count| count.set(count.get() + 1));
-                if seen_rows.insert(row_id) && !read(row_id)? {
+                if hidden_ceiling.is_none_or(|mask| row_id > mask) && seen_rows.insert(row_id) && !read(row_id)? {
                     return Ok(());
                 }
             }
@@ -25517,16 +25672,26 @@ impl StorageEngine {
         let mut deleted = self.snapshot_manager.rows_deleted_after(table_name, snapshot_ts)?;
         deleted.sort_unstable();
         for row_id in deleted {
-            if seen_rows.insert(row_id) && !read(row_id)? {
+            if hidden_ceiling.is_none_or(|mask| row_id > mask) && seen_rows.insert(row_id) && !read(row_id)? {
                 return Ok(());
             }
         }
         Ok(())
     }
 
+    pub(crate) fn scan_versions_between_tuples(
+        &self,
+        table_name: &str,
+        start_ts: u64,
+        end_ts: u64,
+        target_width: usize,
+    ) -> Result<Vec<Tuple>> {
+        super::rename_lineage::scan_versions_between_tuples(self, table_name, start_ts, end_ts, target_width)
+    }
+
     /// `most` ends the scan after that many rows, as in [`Self::scan_snapshot`].
     fn scan_snapshot_versioned(&self, table_name: &str, snapshot_ts: u64, most: usize) -> Result<Vec<Tuple>> {
-        self.check_table_readable(table_name)?;
+        let hidden_ceiling = self.check_table_readable_with_ceiling(table_name)?;
         if let Some((_, epoch_idx, epochs)) =
             super::rename_lineage::find_epoch_for_as_of(self, table_name, snapshot_ts)?
         {
@@ -25543,7 +25708,7 @@ impl StorageEngine {
             .missing_values_as_of(table_name, snapshot_ts, &hist_schema)?;
 
         let mut tuples = Vec::new();
-        self.each_row_of_snapshot(table_name, snapshot_ts, |row_id| {
+        self.each_row_of_snapshot(table_name, snapshot_ts, hidden_ceiling, |row_id| {
             if let Some(layout) = layout.as_deref() {
                 self.snapshot_manager
                     .refuse_lost_history(layout, table_name, row_id, snapshot_ts)?;
@@ -25600,7 +25765,12 @@ impl StorageEngine {
     /// Reconstruct and shape a single row's `Tuple` at `snapshot_ts` for `SERIALIZABLE`
     /// predicate validation and `H1` snapshot-validated index probes.
     pub(crate) fn read_row_version(&self, table_name: &str, row_id: u64, snapshot_ts: u64) -> Result<Option<Tuple>> {
-        self.check_table_readable(table_name)?;
+        if self
+            .check_table_readable_with_ceiling(table_name)?
+            .is_some_and(|mask| row_id <= mask)
+        {
+            return Ok(None);
+        }
         if !self.config.storage.time_travel_enabled {
             let schema = self.catalog().get_table_schema(table_name)?;
             return self.get_row_by_id(table_name, row_id, &schema);
@@ -25633,7 +25803,7 @@ impl StorageEngine {
     }
 
     fn scan_snapshot(&self, table_name: &str, snapshot_ts: u64, most: usize) -> Result<Vec<Tuple>> {
-        self.check_table_readable(table_name)?;
+        let hidden_ceiling = self.check_table_readable_with_ceiling(table_name)?;
         // P0#1 read-side gate: when versioning is disabled (time_travel_enabled=false),
         // the commit path stops writing v:/v_idx:, so any pre-existing version
         // history is stale (older than the advanced `data:` value). Mirror the
@@ -25669,7 +25839,7 @@ impl StorageEngine {
         // This implements MVCC snapshot isolation: we see the most recent
         // version <= snapshot_ts
         let mut tuples = Vec::new();
-        self.each_row_of_snapshot(table_name, snapshot_ts, |row_id| {
+        self.each_row_of_snapshot(table_name, snapshot_ts, hidden_ceiling, |row_id| {
             // Spec R5.5: a row a rename moved here without its history, which existed at
             // the snapshot and changed since, has nothing right to read there: refused
             // (phase B4's rule for an anchor). Asked before the read, whatever it finds
@@ -25944,6 +26114,8 @@ impl StorageEngine {
     /// re-persists it every 64 rows) to the new name and drops the stale old
     /// entry. No-op when the old table never allocated a row id this session.
     pub fn rename_row_counter(&self, old_name: &str, new_name: &str) {
+        self.gate.forget_applied_counter(old_name);
+        self.gate.forget_applied_counter(new_name);
         if let Some((_, counter)) = self.row_counters.remove(old_name) {
             // `new_name` is guaranteed free by the rename precondition, so this
             // is a plain move of the exact high-water mark.
@@ -25952,6 +26124,21 @@ impl StorageEngine {
             self.gate.bump_counter_change_epoch(new_name);
         }
         self.move_identity_restart(old_name, new_name);
+    }
+
+    /// The commit of a transaction that renamed tables: `table`'s counter is the one the
+    /// table of that name brought with it, or `None` for a name it left.
+    pub(super) fn set_row_counter(&self, table: &str, value: Option<u64>) {
+        self.gate.forget_applied_counter(table);
+        match value {
+            Some(value) => {
+                self.row_counters.insert(table.to_string(), AtomicU64::new(value));
+            }
+            None => {
+                self.row_counters.remove(table);
+            }
+        }
+        self.gate.bump_counter_change_epoch(table);
     }
 
     /// Stage a row counter update in an active transaction.

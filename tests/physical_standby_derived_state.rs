@@ -832,6 +832,44 @@ fn rename_column_repoints_the_live_indexes() {
     assert_no_fallback(&pair);
 }
 
+#[test]
+fn rename_column_on_fk_parent_and_child_repoints_without_rebuild() {
+    let mut pair = Pair::new(&[
+        "CREATE TABLE parents (id INT PRIMARY KEY, code TEXT UNIQUE)",
+        "INSERT INTO parents VALUES (1, 'p1'), (2, 'p2')",
+        "CREATE TABLE children (id INT PRIMARY KEY, pcode TEXT REFERENCES parents(code))",
+        "INSERT INTO children VALUES (10, 'p1'), (20, 'p2')",
+    ]);
+
+    pair.run(&["ALTER TABLE children RENAME COLUMN pcode TO parent_code"]);
+    let reference = pair.settle();
+    assert_same(&pair, &reference, &["parents", "children"], true);
+    assert_no_fallback(&pair);
+
+    pair.run(&["ALTER TABLE parents RENAME COLUMN code TO p_code"]);
+    let reference = pair.settle();
+    assert_same(&pair, &reference, &["parents", "children"], true);
+    assert_no_fallback(&pair);
+
+    pair.run(&[
+        "BEGIN",
+        "ALTER TABLE parents RENAME COLUMN p_code TO key_code",
+        "ALTER TABLE children RENAME COLUMN parent_code TO ref_code",
+        "COMMIT",
+    ]);
+    let reference = pair.settle();
+    assert_same(&pair, &reference, &["parents", "children"], true);
+    assert_no_fallback(&pair);
+
+    pair.run(&[
+        "INSERT INTO parents VALUES (3, 'p3')",
+        "INSERT INTO children VALUES (30, 'p3')",
+    ]);
+    let reference = pair.settle();
+    assert_same(&pair, &reference, &["parents", "children"], true);
+    assert_no_fallback(&pair);
+}
+
 // ---------------------------------------------------------------------------
 // TRUNCATE, range deletions, DROP TABLE
 // ---------------------------------------------------------------------------

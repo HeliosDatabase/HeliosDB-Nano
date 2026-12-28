@@ -211,7 +211,20 @@ applies the primary's write groups one by one), a branch fork and a crash all se
   the table's and the column's name: `RENAME TO` and `RENAME COLUMN` move them in their group, under the zone-stats
   lock from the scan to the write (a columnar read's lazy backfill writes under it), and the dictionary cache lets go of
   both names after the write (the next use loads the moved dictionary). A dropped column's dictionary is not deleted, so `RENAME COLUMN` deletes whatever is stored under
-  the target name first. The live trigger registry follows a `RENAME TO` after its write too.
+  the target name first.
+- **What the engine keeps in memory by table name follows a `RENAME TO` or `SET SCHEMA` in one publication**
+  (`Catalog::publish_rename`), after the write and before a reader may use either name again: the ART and vector
+  index registries, triggers, the row-id counter, and the schema, statistics, row and version caches. A vector
+  index is in its registry under its own name with its table's name beside it; a rename that leaves the second
+  behind searches the table that takes the name through another table's graph.
+- **In a transaction a rename moves nothing before the commit** (`storage::table_moves`). Its statement stages the
+  catalog records and notes which stored table has which name; the commit moves the rows, the version history, the
+  dictionaries, the columnar side data and the row-id counter once, from the name each is stored under to its last
+  one, in the transaction's own write group, and then publishes. So names can be swapped, passed around in a ring,
+  given back, and taken by a new table in one transaction, other sessions see the old names until the commit, and
+  `ROLLBACK` has nothing in memory to undo. Until the commit the rows of a renamed table are out of its own
+  transaction's reach: a statement that reads or writes them is refused `0A000`. `ADD COLUMN`, `RENAME COLUMN`,
+  `DROP NOT NULL`, `SET`/`DROP DEFAULT` and a further rename need the definition alone and run.
 - **`pg_indexes`** reads the user indexes from their durable definitions (which change in the same group as the
   table), not from the in-memory registry a `RENAME TO` or `DROP TABLE` changes after its group, and is built again
   until two builds agree: a reader sees a table's index set whole or not at all.
@@ -263,7 +276,8 @@ statement"; it is.
   its legacy layout record remains readable and is not a table-wide history cut. `AS OF`, a transaction's snapshot
   scan and its point reads, and `VERSIONS BETWEEN` take a version
   through the drops made after it, so each value reads under its own column; a read from before a cut is refused `0A000`
-  (the marker of a branch anchor refused for the same reason), except by the transaction whose own `RENAME TO` made it.
+  (the marker of a branch anchor refused for the same reason). The transaction whose own `RENAME TO` made the cut reads
+  the table from its commit on.
   Past a rename, a row it moved with no version at the snapshot and a change since is refused too (B4's rule). A rename
   and a refresh that replaced a view's data table write their own `snapshot:` record, so `AS OF` a time after them
   resolves after them. `CREATE BRANCH … AS OF` reads a table that has the record by it (`materialize_branch_anchor`), so

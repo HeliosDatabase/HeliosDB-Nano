@@ -225,6 +225,7 @@ impl StorageEngine {
         rewrite: &mut RowRewrite<'_>,
         limit: &RewriteLimit<'_>,
     ) -> Result<(u64, usize)> {
+        super::ddl_journal::refuse_rows_of_renamed(table)?;
         txn.copy_insert_log_for_savepoints();
         let old_schema = self.catalog().get_table_schema(table)?;
         let hidden_ceiling = super::ddl_journal::current_non_empty().and_then(|j| j.hidden_row_ceiling(table));

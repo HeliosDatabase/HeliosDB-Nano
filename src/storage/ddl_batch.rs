@@ -355,6 +355,7 @@ pub struct DdlBatch<'e> {
     after_write_engine: Vec<super::ddl_journal::SettleCallback>,
     at_commit: Vec<super::ddl_journal::AtCommitGenerator>,
     row_mask: Option<(String, u64)>,
+    table_changes: Vec<super::table_moves::TableChange>,
     retired_indexes: Vec<String>,
     sequence_seed: Option<(String, i64)>,
     rewrite_bytes: usize,
@@ -391,6 +392,7 @@ impl<'e> DdlBatch<'e> {
             after_write_engine: Vec::new(),
             at_commit: Vec::new(),
             row_mask: None,
+            table_changes: Vec::new(),
             retired_indexes: Vec::new(),
             sequence_seed: None,
             rewrite_bytes: 0,
@@ -535,6 +537,11 @@ impl<'e> DdlBatch<'e> {
         self.row_mask = Some((table.to_string(), max_hidden_row_id));
     }
 
+    /// Tell the active transaction's DDL journal of a table created, dropped or renamed.
+    pub(crate) fn note_table_change(&mut self, change: super::table_moves::TableChange) {
+        self.table_changes.push(change);
+    }
+
     /// Mark `index_name` as retired inside the active transaction's DDL journal.
     pub fn retire_index(&mut self, index_name: &str) {
         self.retired_indexes.push(index_name.to_string());
@@ -585,6 +592,13 @@ impl<'e> DdlBatch<'e> {
     /// table in this batch still holds a graph write lease.
     pub(crate) fn after_write_before_publication(&mut self, settle: impl FnOnce(bool) + 'e) {
         self.after_write.push(Box::new(settle));
+    }
+
+    /// Like [`Self::after_write_before_publication`], for `'static` settlements
+    /// that must wait until a journalled transaction actually writes to storage
+    /// (instead of settling when the statement records into `DdlJournal`).
+    pub(crate) fn after_write_engine_before_publication(&mut self, settle: impl FnOnce(bool) + Send + 'static) {
+        self.after_write_engine.push(Box::new(settle));
     }
 
     /// On a reported write error, determine whether this atomic group applied.
@@ -703,6 +717,7 @@ impl<'e> DdlBatch<'e> {
         let after_write_engine = std::mem::take(&mut self.after_write_engine);
         let at_commit = std::mem::take(&mut self.at_commit);
         let row_mask = self.row_mask.take();
+        let table_changes = std::mem::take(&mut self.table_changes);
         let retired_indexes = std::mem::take(&mut self.retired_indexes);
         let sequence_seed = self.sequence_seed.take();
         let rewrite_bytes = self.rewrite_bytes;
@@ -767,6 +782,7 @@ impl<'e> DdlBatch<'e> {
                 after_write: after_write_engine,
                 affected_tables: std::mem::take(&mut self.affected_tables),
                 row_mask,
+                table_changes,
                 retired_indexes,
                 sequence_seed,
                 rewrite_bytes,

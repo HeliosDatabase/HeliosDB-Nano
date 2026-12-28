@@ -4831,16 +4831,17 @@ impl SnapshotManager {
 
             if let Ok(key_str) = std::str::from_utf8(&key) {
                 // Parse key: v:{table}:{row_id}:{timestamp}
-                let parts: Vec<&str> = key_str.split(':').collect();
-                if let (Some(p2), Some(p3)) = (parts.get(2), parts.get(3)) {
-                    if let (Ok(row_id), Ok(ts)) = (p2.parse::<u64>(), p3.parse::<u64>()) {
-                        // Check if timestamp is within range
-                        if ts >= start_ts && ts <= end_ts {
-                            // VERSIONS BETWEEN hands these straight to
-                            // `bincode::deserialize` in the executor, so decode
-                            // here — this is a `v:` value like any other.
-                            let decoded = tde::open_owned(self.key_manager.as_deref(), &key, value.to_vec())?;
-                            versions.push((row_id, ts, decoded));
+                if let Some(rest) = key_str.strip_prefix(&prefix) {
+                    if let Some((row_str, ts_str)) = rest.split_once(':') {
+                        if let (Ok(row_id), Ok(ts)) = (row_str.parse::<u64>(), ts_str.parse::<u64>()) {
+                            // Check if timestamp is within range
+                            if ts >= start_ts && ts <= end_ts {
+                                // VERSIONS BETWEEN hands these straight to
+                                // `bincode::deserialize` in the executor, so decode
+                                // here — this is a `v:` value like any other.
+                                let decoded = tde::open_owned(self.key_manager.as_deref(), &key, value.to_vec())?;
+                                versions.push((row_id, ts, decoded));
+                            }
                         }
                     }
                 }

@@ -44,10 +44,7 @@ pub(crate) struct CopyStatement {
 impl CopyStatement {
     /// SQL-quoted relation reference (`"table"` or `"schema"."table"`).
     pub(crate) fn quoted_relation(&self) -> String {
-        match &self.schema {
-            Some(s) => format!("{}.{}", quote_ident(s), quote_ident(&self.table)),
-            None => quote_ident(&self.table),
-        }
+        quote_relation(self.schema.as_deref(), &self.table)
     }
 
     /// Catalog lookup key (`table` or `schema.table`).
@@ -119,7 +116,7 @@ pub(crate) fn parse_copy(sql: &str) -> Option<CopyStatement> {
 
     // table name (optionally schema-qualified)
     let (first_ident, mut rest) = take_ident(rest)?;
-    let (schema, table) = if let Some(after_dot) = rest.strip_prefix('.') {
+    let (schema, table) = if let Some(after_dot) = rest.trim_start().strip_prefix('.') {
         let (second_ident, after_second) = take_ident(after_dot)?;
         rest = after_second;
         (Some(first_ident), second_ident)
@@ -131,16 +128,18 @@ pub(crate) fn parse_copy(sql: &str) -> Option<CopyStatement> {
     // optional column list
     let mut columns = Vec::new();
     if let Some(after_paren) = rest.strip_prefix('(') {
-        let close = after_paren.find(')')?;
-        let cols = &after_paren[..close];
-        for c in cols.split(',') {
-            let c = c.trim().trim_matches('"').trim();
-            if c.is_empty() {
-                return None;
+        let mut col_rest = after_paren.trim_start();
+        loop {
+            let (col, after_col) = take_ident(col_rest)?;
+            columns.push(col);
+            col_rest = after_col.trim_start();
+            if let Some(after_comma) = col_rest.strip_prefix(',') {
+                col_rest = after_comma.trim_start();
+            } else {
+                rest = col_rest.strip_prefix(')')?.trim_start();
+                break;
             }
-            columns.push(c.to_string());
         }
-        rest = after_paren[close + 1..].trim_start();
     }
 
     // direction
@@ -289,6 +288,7 @@ fn strip_kw<'a>(s: &'a str, kw: &str) -> Option<&'a str> {
 }
 
 /// Take a (possibly quoted) identifier from the front; returns (ident, rest).
+/// Unquoted identifiers fold to lowercase to match `Planner::normalize_ident`.
 fn take_ident(s: &str) -> Option<(String, &str)> {
     let s = s.trim_start();
     if let Some(after_q) = s.strip_prefix('"') {
@@ -302,6 +302,9 @@ fn take_ident(s: &str) -> Option<(String, &str)> {
                     i += 2;
                     continue;
                 }
+                if out.is_empty() {
+                    return None;
+                }
                 return Some((out, after_q.get(i + 1..)?));
             }
             let ch = after_q.get(i..)?.chars().next()?;
@@ -311,12 +314,12 @@ fn take_ident(s: &str) -> Option<(String, &str)> {
         return None;
     }
     let end = s
-        .find(|c: char| c.is_whitespace() || c == '(' || c == '.')
+        .find(|c: char| c.is_whitespace() || matches!(c, '(' | ')' | ',' | '.' | ';' | '"'))
         .unwrap_or(s.len());
     if end == 0 {
         return None;
     }
-    Some((s[..end].to_string(), &s[end..]))
+    Some((s[..end].to_lowercase(), &s[end..]))
 }
 
 // ── COPY-text row decoding (item 2c) ────────────────────────────────────────
@@ -382,6 +385,14 @@ fn quote_ident(id: &str) -> String {
     format!("\"{}\"", id.replace('"', "\"\""))
 }
 
+/// SQL-quoted relation reference (`"table"` or `"schema"."table"`).
+pub(super) fn quote_relation(schema: Option<&str>, table: &str) -> String {
+    match schema {
+        Some(s) => format!("{}.{}", quote_ident(s), quote_ident(table)),
+        None => quote_ident(table),
+    }
+}
+
 /// Render one field as a SQL literal: NULL, or a single-quoted, `'`-escaped
 /// string. All COPY-text values arrive as text and are inserted as string
 /// literals; the engine coerces to the column type.
@@ -392,9 +403,14 @@ fn sql_value(v: &Option<String>) -> String {
     }
 }
 
-/// Build an injection-safe multi-row INSERT for a batch of COPY rows.
-/// `None` if the batch is empty.
-pub(crate) fn build_insert_sql(table: &str, columns: &[String], rows: &[Vec<Option<String>>]) -> Option<String> {
+/// Build an injection-safe multi-row INSERT for a batch of COPY rows targeting
+/// an optionally schema-qualified relation. `None` if the batch is empty.
+pub(super) fn build_insert_sql_for_relation(
+    schema: Option<&str>,
+    table: &str,
+    columns: &[String],
+    rows: &[Vec<Option<String>>],
+) -> Option<String> {
     if rows.is_empty() {
         return None;
     }
@@ -413,10 +429,16 @@ pub(crate) fn build_insert_sql(table: &str, columns: &[String], rows: &[Vec<Opti
         .collect();
     Some(format!(
         "INSERT INTO {}{} VALUES {}",
-        quote_ident(table),
+        quote_relation(schema, table),
         cols_clause,
         values.join(", ")
     ))
+}
+
+/// Build an injection-safe multi-row INSERT for a batch of COPY rows.
+/// `None` if the batch is empty.
+pub(crate) fn build_insert_sql(table: &str, columns: &[String], rows: &[Vec<Option<String>>]) -> Option<String> {
+    build_insert_sql_for_relation(None, table, columns, rows)
 }
 
 /// Encode one field for COPY-text OUTPUT (inverse of `decode_text_field`):
@@ -1019,6 +1041,14 @@ mod tests {
         assert!(s2.contains("VALUES (NULL, 'a')"));
         // identifier with a quote is escaped
         assert_eq!(super::quote_ident("we\"ird"), "\"we\"\"ird\"");
+        let qualified = build_insert_sql_for_relation(
+            Some("s\"1"),
+            "p\"tbl",
+            &["id".to_string()],
+            &[vec![Some("7".to_string())]],
+        )
+        .unwrap();
+        assert_eq!(qualified, "INSERT INTO \"s\"\"1\".\"p\"\"tbl\" (\"id\") VALUES ('7')");
     }
 
     #[test]
@@ -1245,5 +1275,47 @@ mod tests {
         }
         assert!(!many.overflowed(), "per-record cap resets at each record boundary");
         assert_eq!(many.finish().len(), 100);
+    }
+
+    #[test]
+    fn parse_copy_normalizes_unquoted_and_preserves_quoted_identifiers() {
+        let c = parse_copy("COPY S1.P_Tbl (ID, V) FROM STDIN").unwrap();
+        assert_eq!(c.schema.as_deref(), Some("s1"));
+        assert_eq!(c.table, "p_tbl");
+        assert_eq!(c.columns, vec!["id", "v"]);
+        assert!(!c.to_stdout);
+
+        let c_out = parse_copy("COPY S1.P_Tbl (ID, V) TO STDOUT").unwrap();
+        assert_eq!(c_out.schema.as_deref(), Some("s1"));
+        assert_eq!(c_out.table, "p_tbl");
+        assert_eq!(c_out.columns, vec!["id", "v"]);
+        assert!(c_out.to_stdout);
+
+        let q = parse_copy("COPY \"Public\" . Q_Tbl (\"ID\", v) FROM STDIN").unwrap();
+        assert_eq!(q.schema.as_deref(), Some("Public"));
+        assert_eq!(q.table, "q_tbl");
+        assert_eq!(q.columns, vec!["ID", "v"]);
+    }
+
+    #[test]
+    fn parse_copy_quoted_special_chars_and_syntax_rejections() {
+        let c = parse_copy("COPY \"s\"\"1\".\"p\"\"tbl\" (\"id\"\"col\", \"v,col)x\", \"(a)\") FROM STDIN").unwrap();
+        assert_eq!(c.schema.as_deref(), Some("s\"1"));
+        assert_eq!(c.table, "p\"tbl");
+        assert_eq!(c.columns, vec!["id\"col", "v,col)x", "(a)"]);
+
+        for bad in [
+            "COPY t () FROM STDIN",
+            "COPY t (a,) FROM STDIN",
+            "COPY t (,a) FROM STDIN",
+            "COPY t (a,,b) FROM STDIN",
+            "COPY t (\"\") FROM STDIN",
+            "COPY t (\"unclosed) FROM STDIN",
+            "COPY t (a b) FROM STDIN",
+            "COPY t (a\"b) FROM STDIN",
+            "COPY t (\"a\"b) FROM STDIN",
+        ] {
+            assert!(parse_copy(bad).is_none(), "expected None for malformed COPY: {bad}");
+        }
     }
 }

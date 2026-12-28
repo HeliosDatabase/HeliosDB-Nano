@@ -73,10 +73,20 @@ impl VectorRowPlan {
         if !self.context.manager.table_has_indexes(table) {
             return;
         }
+        self.capture_unchecked(table, row);
+    }
+    fn capture_unchecked(&mut self, table: &str, row: u64) {
         self.rows.insert((table.to_string(), row));
         self.faults
             .entry(table.to_string())
             .or_insert_with(|| self.context.manager.hook_error_generation(table));
+    }
+    /// Resample `hook_error_generation` baselines after `DdlJournal::settle_commit`
+    /// may have moved or dropped `hook_faults` entries across renamed tables.
+    pub(crate) fn refresh_fault_baseline(&mut self) {
+        for (table, baseline) in &mut self.faults {
+            *baseline = self.context.manager.hook_error_generation(table);
+        }
     }
     /// Input values are transaction plaintext; sidecars may be pending in the
     /// same batch. Decode current logical vectors, including attmissing values.
@@ -85,6 +95,7 @@ impl VectorRowPlan {
         key: &[u8],
         plain: Option<&[u8]>,
         pending: Option<&PendingHistoryRead<'_>>,
+        journal: Option<&super::ddl_journal::DdlJournal>,
         batch: &mut WriteBatch,
     ) -> Result<()> {
         let Some(rest) = key.strip_prefix(b"data:") else {
@@ -96,19 +107,20 @@ impl VectorRowPlan {
         let Some(row) = row.parse::<u64>().ok() else {
             return Ok(());
         };
-        if !self.context.manager.table_has_indexes(table) {
+        if !self.context.manager.table_has_indexes_with_journal(table, journal) {
             return Ok(());
         }
-        self.capture(table, row);
+        self.capture_unchecked(table, row);
         if !cfg!(feature = "vector-persist") {
             // Only marker invalidation is compiled in this mode; its manager
             // explicitly ignores schema/tuple. Avoid new heap/schema reads,
             // decryption and tuple copies for ordinary HNSW transactions.
-            return self.context.manager.stage_row_images(
+            return self.context.manager.stage_row_images_with_journal(
                 table,
                 row,
                 &Schema { columns: Vec::new() },
                 None,
+                journal,
                 batch,
                 self.context.gate.write_group_ceiling(),
             );
@@ -161,11 +173,12 @@ impl VectorRowPlan {
                 Ok(tuple)
             })
             .transpose()?;
-        self.context.manager.stage_row_images(
+        self.context.manager.stage_row_images_with_journal(
             table,
             row,
             schema,
             tuple.as_ref(),
+            journal,
             batch,
             self.context.gate.write_group_ceiling(),
         )

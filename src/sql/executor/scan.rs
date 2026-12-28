@@ -808,6 +808,8 @@ pub(super) fn try_index_point_lookup_for_scan(
         ) else {
             return Ok(None);
         };
+        let live_schema = storage.catalog().get_table_schema(table_name)?;
+        refuse_plan_of_another_layout(storage, table_name, table_name, schema.as_ref(), &live_schema)?;
         if matches!(lookup_value, Value::Null) {
             return Ok(None);
         }
@@ -860,6 +862,8 @@ pub(super) fn try_index_point_lookup_for_scan(
     ) else {
         return Ok(None);
     };
+    let live_schema = storage.catalog().get_table_schema(table_name)?;
+    refuse_plan_of_another_layout(storage, table_name, table_name, schema.as_ref(), &live_schema)?;
 
     let key = crate::storage::ArtIndexManager::encode_key_from_values(std::iter::once(&lookup_value));
     let row_ids = storage.art_indexes().index_get_all(&index_name, &key);
@@ -1011,6 +1015,8 @@ pub(super) fn try_index_in_list_for_scan(
         ) else {
             return Ok(None);
         };
+        let live_schema = storage.catalog().get_table_schema(table_name)?;
+        refuse_plan_of_another_layout(storage, table_name, table_name, schema.as_ref(), &live_schema)?;
         let mut seen = std::collections::HashSet::new();
         let mut tuples = Vec::new();
         for value in &lookup_values {
@@ -1076,6 +1082,8 @@ pub(super) fn try_index_in_list_for_scan(
     ) else {
         return Ok(None);
     };
+    let live_schema = storage.catalog().get_table_schema(table_name)?;
+    refuse_plan_of_another_layout(storage, table_name, table_name, schema.as_ref(), &live_schema)?;
 
     // Probe once per value; union the row ids (dedup handles duplicate values
     // and the arity-padding repeat), preserving first-seen order.
@@ -1660,6 +1668,8 @@ pub(super) fn try_index_range_scan_for_scan_with_output_cols(
     {
         return Ok(None);
     }
+    let live_schema = storage.catalog().get_table_schema(table_name)?;
+    refuse_plan_of_another_layout(storage, table_name, table_name, schema.as_ref(), &live_schema)?;
 
     let source_name = alias.as_ref().unwrap_or(table_name);
     let (materialized_predicate, actual_schema) =
@@ -2380,10 +2390,14 @@ fn collect_single_table_column_indices(plan: &LogicalPlan) -> Option<(String, Ve
 }
 
 fn resolve_col_index(schema: &Schema, name: &str) -> Option<usize> {
-    // Match the bare column (after any "table."/"alias." qualifier), case-insensitively
-    // so a base-column reference is never mistaken for a derived one.
+    // Match the bare column (after any "table."/"alias." qualifier), preferring
+    // exact case before case-insensitive fallback so `"id"` and `"ID"` do not collide.
     let bare = name.rsplit('.').next().unwrap_or(name);
-    schema.columns.iter().position(|c| c.name.eq_ignore_ascii_case(bare))
+    schema
+        .columns
+        .iter()
+        .position(|c| c.name == bare)
+        .or_else(|| schema.columns.iter().position(|c| c.name.eq_ignore_ascii_case(bare)))
 }
 
 fn should_use_prefix_decode(prefix_len: usize, total_columns: usize) -> bool {
@@ -3479,46 +3493,19 @@ pub(super) fn handle_scan(executor: &Executor, plan: &LogicalPlan) -> Result<Box
                     // inside the range while it is being scanned.
                     let _gc_pin = storage.pin_historical_snapshot(start_ts)?;
 
-                    // Scan all versions in range
-                    let versions = snapshot_mgr.scan_versions_between(&actual_table_name, start_ts, end_ts)?;
+                    // Scan all versions in range (including pre-rename epochs in `meta:table_lineage:`).
+                    let tuples = storage.scan_versions_between_tuples(
+                        &actual_table_name,
+                        start_ts,
+                        end_ts,
+                        schema.columns.len(),
+                    )?;
 
                     tracing::debug!(
                         "VERSIONS BETWEEN scan returned {} versions from table '{}'",
-                        versions.len(),
+                        tuples.len(),
                         table_name
                     );
-
-                    // Convert raw version bytes to tuples (RocksDB handles decompression at block level)
-                    let mut tuples = Vec::with_capacity(versions.len());
-                    for (row_id, timestamp, value_bytes) in versions {
-                        // Deserialize tuple directly (RocksDB LZ4 handles decompression)
-                        match bincode::deserialize::<crate::Tuple>(&value_bytes) {
-                            Ok(mut tuple) => {
-                                tuple.row_id = Some(row_id);
-                                // Spec R5.5: a version older than a DROP COLUMN in
-                                // today's layout, refused across a cut.
-                                snapshot_mgr.bring_version_forward(
-                                    &actual_table_name,
-                                    row_id,
-                                    crate::storage::time_travel::ImageSource::Version(timestamp),
-                                    &mut tuple,
-                                )?;
-                                // Spec R5.2: a version older than a column reads
-                                // its missing value, under the version rule.
-                                storage.shape_version_row(&actual_table_name, schema.columns.len(), &mut tuple)?;
-                                tuples.push(tuple);
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    "Failed to deserialize version at row_id={}, timestamp={}: {} (data len={})",
-                                    row_id,
-                                    timestamp,
-                                    e,
-                                    value_bytes.len()
-                                );
-                            }
-                        }
-                    }
 
                     ScanTuples::Owned(tuples)
                 } else {
@@ -4047,48 +4034,32 @@ pub(super) fn handle_filtered_scan(executor: &Executor, plan: &LogicalPlan) -> R
                 // Scan at historical snapshot (or across the version range),
                 // then apply filtering.
                 let base_tuples = if let Some((start_ts, end_ts)) = versions_range {
-                    let versions = snapshot_mgr.scan_versions_between(&actual_table_name, start_ts, end_ts)?;
-                    let mut version_tuples = Vec::with_capacity(versions.len());
-                    for (row_id, timestamp, value_bytes) in versions {
-                        match bincode::deserialize::<crate::Tuple>(&value_bytes) {
-                            Ok(mut tuple) => {
-                                tuple.row_id = Some(row_id);
-                                // Spec R5.5 and R5.2: as in `handle_scan`.
-                                snapshot_mgr.bring_version_forward(
-                                    &actual_table_name,
-                                    row_id,
-                                    crate::storage::time_travel::ImageSource::Version(timestamp),
-                                    &mut tuple,
-                                )?;
-                                storage.shape_version_row(&actual_table_name, schema.columns.len(), &mut tuple)?;
-                                version_tuples.push(tuple);
-                            }
-                            Err(e) => {
-                                tracing::warn!(
-                                    "Failed to deserialize version at row_id={}, timestamp={}: {} (data len={})",
-                                    row_id,
-                                    timestamp,
-                                    e,
-                                    value_bytes.len()
-                                );
-                            }
-                        }
-                    }
-                    version_tuples
+                    storage.scan_versions_between_tuples(&actual_table_name, start_ts, end_ts, schema.columns.len())?
                 } else if let Some(view) = storage.branch_view()? {
                     view.scan_at_snapshot(&actual_table_name, &schema, pin_ts)?
                 } else {
                     storage.scan_table_at_snapshot(&actual_table_name, pin_ts)?
                 };
 
-                // Apply storage-level filtering
-                storage.predicate_pushdown().scan_with_pushdown(
-                    &actual_table_name,
-                    base_tuples,
-                    pushed_predicates,
-                    &schema,
-                    None, // No limit at storage level
-                )
+                // Apply storage-level filtering. For VERSIONS BETWEEN, avoid
+                // current-table bloom/zone-map pruning which can drop older row values.
+                if versions_range.is_some() {
+                    storage.predicate_pushdown().filter_without_pruning(
+                        &actual_table_name,
+                        base_tuples,
+                        pushed_predicates,
+                        &schema,
+                        None,
+                    )
+                } else {
+                    storage.predicate_pushdown().scan_with_pushdown(
+                        &actual_table_name,
+                        base_tuples,
+                        pushed_predicates,
+                        &schema,
+                        None, // No limit at storage level
+                    )
+                }
             } else {
                 // Normal filtered scan (current data) with branch isolation
                 let decode_hint = executor.scan_decode_hint_for(table_name);

@@ -3485,6 +3485,7 @@ impl ImplicitSmfiManager {
         if engine.is_branch_active()
             || engine.has_uncommitted_writes_for_table(table_name)
             || engine.row_locks().has_in_flight_mutation(table_name)
+            || super::ddl_journal::current_non_empty().is_some_and(|j| j.touched_table(table_name))
         {
             return None;
         }

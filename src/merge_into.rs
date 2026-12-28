@@ -1226,6 +1226,16 @@ impl EmbeddedDatabase {
         Ok(self.compile_merge(&syntax)?.returning.map(|r| r.output))
     }
 
+    pub(crate) fn merge_returning_schema_for_session(
+        &self,
+        session_id: crate::session::SessionId,
+        sql: &str,
+    ) -> Result<Option<Schema>> {
+        let _session = self.session_statement_context_guard(session_id)?;
+        let _schema = self.session_schema_override_guard(session_id);
+        self.merge_returning_schema(sql)
+    }
+
     /// [`Self::merge_returning_schema`] for a statement that may be something
     /// else: `None` unless it is a carried one with a RETURNING list.
     pub(crate) fn merge_returning_schema_if_merge(&self, sql: &str) -> Result<Option<Schema>> {
@@ -1300,8 +1310,8 @@ impl EmbeddedDatabase {
                         &probe,
                         &m.target_schema,
                         &m.target,
-                        &[],
-                        None,
+                        params,
+                        Some(txn),
                     )?)
                 } else {
                     None
@@ -1316,8 +1326,8 @@ impl EmbeddedDatabase {
                             &row,
                             &m.target_schema,
                             &m.target,
-                            &[],
-                            None,
+                            params,
+                            Some(txn),
                         )?;
                         truthy(&target_eval.evaluate(&bound, &row)?)
                     } else {

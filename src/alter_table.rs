@@ -157,6 +157,14 @@ pub struct AlterStatement<'e> {
     publish_after: Vec<Box<dyn FnOnce(&storage::StorageEngine) + Send + 'static>>,
     /// Per-transaction ART undo entries for staged rows backfilled into a new constraint index.
     staged_art_undos: Vec<crate::ArtUndoOp>,
+    /// Chronological ART column-rename undo records pushed on statement completion.
+    art_column_rename_undos: Vec<(
+        String,
+        Vec<(String, u64, u64)>,
+        String,
+        String,
+        std::sync::Arc<std::sync::atomic::AtomicBool>,
+    )>,
     /// The transaction this runs in has staged rows of the table.
     own_rows: bool,
     /// Live branches that copy main's rows of the table as they change (phase B4).
@@ -229,6 +237,30 @@ fn clause_table(plan: &sql::LogicalPlan) -> Option<&str> {
     }
 }
 
+/// Can `clause` run on a table its own transaction renamed? Until the commit the table's
+/// rows, dictionaries and indexes are under its old name, so a clause that looks at them
+/// cannot (what it would find is none). One that looks at rows only in some cases is
+/// refused where it does.
+fn changes_only_the_definition(clause: &sql::LogicalPlan, schema: &crate::Schema) -> bool {
+    use sql::logical_plan::AlterColumnAction;
+    use sql::LogicalPlan as P;
+    match clause {
+        P::AlterTableAddColumn { column_def, .. } => !column_def.primary_key && !column_def.unique,
+        P::AlterTableRenameColumn { old_column_name, .. } => schema
+            .columns
+            .iter()
+            .all(|c| !c.name.eq_ignore_ascii_case(old_column_name) || c.storage_mode == ColumnStorageMode::Default),
+        P::AlterTableAlterColumnNullability { nullable, .. } => *nullable,
+        P::AlterTableAlterColumn { action, .. } => {
+            matches!(
+                action,
+                AlterColumnAction::SetDefault(_) | AlterColumnAction::DropDefault
+            )
+        }
+        _ => false,
+    }
+}
+
 impl EmbeddedDatabase {
     /// Spec R5.5: run `clauses`, one `ALTER TABLE` statement on main's table, as ONE
     /// write group (see the module docs). Returns the rows rewritten.
@@ -278,6 +310,9 @@ impl EmbeddedDatabase {
         });
         let mut statement = self.begin_alter(table, txn, touches_inbound)?;
         for clause in clauses {
+            if !changes_only_the_definition(clause, &statement.schema) {
+                storage::ddl_journal::refuse_rows_of_renamed(table)?;
+            }
             self.alter_clause(&mut statement, clause)?;
         }
         self.finish_alter(statement)
@@ -295,6 +330,11 @@ impl EmbeddedDatabase {
         let guard = self.storage.main_catalog_write(&[table], "ALTER TABLE")?;
         if !catalog.main_table_exists(table)? {
             return Err(Error::query_execution(format!("Table '{}' does not exist", table)));
+        }
+        if let Some(txn) = txn {
+            if txn.has_staged_delta_for_table(table) {
+                txn.promote_escrow_for_table(table)?;
+            }
         }
         // The plan guard takes known neighbours in sorted order. Recheck under the
         // parent lock as well: an FK may have been added between plan inspection
@@ -353,6 +393,7 @@ impl EmbeddedDatabase {
             publish_first: Vec::new(),
             publish_after: Vec::new(),
             staged_art_undos: Vec::new(),
+            art_column_rename_undos: Vec::new(),
             own_rows: txn.is_some_and(|txn| txn.has_staged_rows(table)),
             copies: self.storage.branches_copying_main_rows(table)?,
             statistics_targets: None,
@@ -546,6 +587,7 @@ impl EmbeddedDatabase {
         not_null: bool,
         fill: &ColumnFill,
     ) -> Result<()> {
+        storage::ddl_journal::refuse_rows_of_renamed(&st.table)?;
         let max_bytes = self.storage.config().storage.max_atomic_rewrite_bytes;
         let prefix = format!("data:{}:", st.table);
         let mut read_opts = rocksdb::ReadOptions::default();
@@ -822,13 +864,22 @@ impl EmbeddedDatabase {
         let art = std::sync::Arc::clone(self.storage.art_indexes());
         let (old, new) = (old.to_string(), new.to_string());
         if st.ddl.is_journalled() {
-            let _ = art.rename_column_in_indexes(&table, &old, &new);
+            let art_table = storage::ddl_journal::registered_art_table(&table);
+            let ref_targets = storage::ddl_journal::fk_ref_targets(&table);
+            let _ = art.rename_column_in_indexes_with_refs(&art_table, &ref_targets, &old, &new);
+            let reverted = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let undo_reverted = std::sync::Arc::clone(&reverted);
             let undo_art = std::sync::Arc::clone(&art);
-            let undo_table = table.clone();
+            let undo_table = art_table.clone();
+            let undo_refs = ref_targets.clone();
             let (undo_old, undo_new) = (old.clone(), new.clone());
             st.ddl.on_abort_engine(move |_| {
-                let _ = undo_art.rename_column_in_indexes(&undo_table, &undo_new, &undo_old);
+                if !undo_reverted.load(std::sync::atomic::Ordering::Acquire) {
+                    let _ = undo_art.rename_column_in_indexes_with_refs(&undo_table, &undo_refs, &undo_new, &undo_old);
+                }
             });
+            st.art_column_rename_undos
+                .push((art_table, ref_targets, new, old, reverted));
         } else {
             st.publish_first.push(Box::new(move |_| {
                 let repointed = art.rename_column_in_indexes(&table, &old, &new);
@@ -1159,6 +1210,8 @@ impl EmbeddedDatabase {
                 .filter_map(|p| sorted_pos.binary_search(p).ok())
                 .collect();
             let missing = self.storage.missing_values(&st.table)?;
+            let hidden_ceiling =
+                storage::ddl_journal::current_non_empty().and_then(|j| j.hidden_row_ceiling(&st.table));
             let prefix = format!("data:{}:", st.table);
             let total_cols = st.schema.columns.len();
             let shard_batches: Vec<Vec<(u64, Vec<u8>)>> = self.storage.par_prefix_shard_results(&prefix, |iter| {
@@ -1170,6 +1223,9 @@ impl EmbeddedDatabase {
                         .ok()
                         .and_then(|s| s.parse().ok())
                         .ok_or_else(|| Error::storage("invalid row key during PRIMARY KEY backfill"))?;
+                    if hidden_ceiling.is_some_and(|mask| row_id <= mask) {
+                        continue;
+                    }
                     self.storage.decode_rowstore_column_values_into(
                         &raw_val,
                         &sorted_pos,
@@ -1377,6 +1433,12 @@ impl EmbeddedDatabase {
         let catalog = self.storage.catalog();
         let constraints = st.constraints_mut(&catalog)?;
         let before = constraint_count(constraints);
+        let retired_fks: Vec<sql::ForeignKeyConstraint> = constraints
+            .foreign_keys
+            .iter()
+            .filter(|c| c.name.eq_ignore_ascii_case(constraint_name))
+            .cloned()
+            .collect();
         constraints
             .foreign_keys
             .retain(|c| !c.name.eq_ignore_ascii_case(constraint_name));
@@ -1403,6 +1465,16 @@ impl EmbeddedDatabase {
         }
         st.constraints_changed = true;
         st.retired_uniques.extend(retired);
+        if !retired_fks.is_empty() {
+            let art = self.storage.art_indexes();
+            for fk in &retired_fks {
+                for name in art.fk_indexes_for_constraint(&st.table, &fk.name) {
+                    if !st.indexes_to_drop.contains(&name) {
+                        st.indexes_to_drop.push(name);
+                    }
+                }
+            }
+        }
         Ok(())
     }
 
@@ -1498,11 +1570,44 @@ impl EmbeddedDatabase {
         fk = fk.with_enforcement(*enforcement);
         // The rows the table holds must satisfy it (`alter_fk_rows`).
         self.alter_validate_foreign_key_rows(st, &fk)?;
-        st.constraints_mut(&catalog)?.add_foreign_key(fk.clone());
+        let art = std::sync::Arc::clone(self.storage.art_indexes());
+        match art.create_fk_index_hidden(
+            &st.table,
+            &fk.columns,
+            &fk.references_table,
+            &fk.references_columns,
+            Some(&fk.name),
+        ) {
+            Ok(index_name) => {
+                let dropped = std::sync::Arc::clone(&art);
+                let unwritten = index_name.clone();
+                st.ddl.on_abort_engine(move |_| {
+                    let _ = dropped.drop_index(&unwritten);
+                    dropped.reveal_index(&unwritten);
+                });
+                let shown = std::sync::Arc::clone(&art);
+                let hidden = index_name.clone();
+                st.publish_after.push(Box::new(move |_| shown.reveal_index(&hidden)));
+                st.created_indexes.push(index_name.clone());
+                let rows = self.alter_current_rows(st)?;
+                if !rows.is_empty() {
+                    if let Err(e) = art.backfill_fk_index(&index_name, &st.schema, &rows) {
+                        tracing::warn!(
+                            "Failed to backfill FK ART index '{}' on '{}': {}",
+                            index_name,
+                            st.table,
+                            e
+                        );
+                    }
+                }
+                self.alter_index_own_inserted_rows(st, &index_name, &fk.name)?;
+            }
+            Err(e) => {
+                tracing::warn!("Failed to create FK ART index for constraint '{}': {}", fk.name, e);
+            }
+        }
+        st.constraints_mut(&catalog)?.add_foreign_key(fk);
         st.constraints_changed = true;
-        st.publish_after.push(Box::new(move |storage| {
-            Catalog::new(storage).register_foreign_key_index(&fk)
-        }));
         Ok(())
     }
 
@@ -1724,6 +1829,7 @@ impl EmbeddedDatabase {
             publish_first,
             publish_after,
             staged_art_undos,
+            art_column_rename_undos,
             own_rows,
             statistics_targets,
             statistics_changed,
@@ -1817,6 +1923,7 @@ impl EmbeddedDatabase {
         };
         let needs_row_witness = crate::sql::temp_tables::is_temp_key(&table) && change.schema == change.base;
         let mut rewritten_witness = None;
+        let mut pre_rewrite_staged: Option<std::collections::HashSet<Vec<u8>>> = None;
         let (staged, rewritten) = if rewrites {
             let mut rewrite = |row_id: u64, stored: &mut Tuple, logical: &mut Tuple| {
                 // The volatile values in per_row were evaluated exactly once.
@@ -1834,6 +1941,7 @@ impl EmbeddedDatabase {
                 Ok(())
             };
             if let (true, Some(txn_ref)) = (is_journalled, txn) {
+                pre_rewrite_staged = Some(txn_ref.staged_image_keys(&table).into_iter().collect());
                 let (rows_cnt, bytes_cnt) =
                     self.storage
                         .stage_rewritten_rows_in_txn(&table, &base_shape, txn_ref, &mut rewrite, &limit)?;
@@ -1883,9 +1991,22 @@ impl EmbeddedDatabase {
             ddl.on_commit_engine(publish);
         }
         if !net_renames.is_empty() {
-            let table = table.clone();
-            let renamed = net_renames.clone();
-            ddl.on_commit_engine(move |storage| storage.vector_indexes().relabel_table_columns(&table, &renamed));
+            let vector_indexes: Vec<String> = catalog
+                .table_index_definitions(&table)?
+                .into_iter()
+                .filter(|(_, def)| {
+                    storage::index_family(def.index_type.as_deref()) == Some(storage::IndexFamily::Vector)
+                })
+                .map(|(name, _)| name)
+                .collect();
+            if !vector_indexes.is_empty() {
+                let renamed = net_renames.clone();
+                ddl.on_commit_engine(move |storage| {
+                    storage
+                        .vector_indexes()
+                        .relabel_index_columns(&vector_indexes, &renamed);
+                });
+            }
         }
         catalog.stage_altered_table(&change, &mut ddl)?;
         if constraints_changed {
@@ -1994,11 +2115,30 @@ impl EmbeddedDatabase {
             applied.load(std::sync::atomic::Ordering::Acquire) || (is_journalled && written.is_ok());
         if let Some(txn) = txn.filter(|_| statement_succeeded) {
             for undo_op in staged_art_undos {
-                self.push_art_undo_first(txn, undo_op);
+                if is_journalled {
+                    self.push_art_undo(txn, undo_op);
+                } else {
+                    self.push_art_undo_first(txn, undo_op);
+                }
+            }
+            for (table_name, ref_targets, from_col, to_col, reverted) in art_column_rename_undos {
+                self.push_art_undo(
+                    txn,
+                    crate::ArtUndoOp::UndoColumnRename {
+                        table_name,
+                        ref_targets,
+                        from_col,
+                        to_col,
+                        reverted,
+                    },
+                );
             }
             if own_rows && !steps.is_empty() {
                 txn.copy_insert_log_for_savepoints();
                 txn.restage_table_rows(&table, |key, tuple| {
+                    if pre_rewrite_staged.as_ref().is_some_and(|keys| !keys.contains(key)) {
+                        return Ok(());
+                    }
                     base_shape.apply(tuple);
                     apply_steps(&steps, tuple, own_per_row.get(key))
                 })?;
@@ -2031,7 +2171,14 @@ impl EmbeddedDatabase {
         storage_mode: ColumnStorageMode,
         txn: Option<&Transaction>,
     ) -> Result<u64> {
+        storage::ddl_journal::refuse_rows_of_renamed(table_name)?;
         let catalog = self.storage.catalog();
+        let guard = self
+            .storage
+            .main_catalog_write(&[table_name], "ALTER TABLE … SET STORAGE")?;
+        if !catalog.main_table_exists(table_name)? {
+            return Err(Error::query_execution(format!("Table '{}' does not exist", table_name)));
+        }
         let mut schema = catalog.get_table_schema(table_name)?;
         let position = schema
             .columns
@@ -2049,12 +2196,11 @@ impl EmbeddedDatabase {
             return Ok(0);
         }
         Self::refuse_ddl_over_staged_rows(txn, "ALTER TABLE … SET STORAGE", table_name)?;
-
-        let guard = self
-            .storage
-            .main_catalog_write(&[table_name], "ALTER TABLE … SET STORAGE")?;
-        if !catalog.main_table_exists(table_name)? {
-            return Err(Error::query_execution(format!("Table '{}' does not exist", table_name)));
+        if storage::ddl_journal::current().is_some() {
+            return Err(crate::ddl_txn::refuse(
+                "ALTER TABLE … ALTER COLUMN … SET STORAGE",
+                "storage migration cannot run inside a transaction block",
+            ));
         }
         let mut ddl = DdlBatch::new(&self.storage);
         ddl.hold_until_published(guard);
