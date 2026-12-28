@@ -698,6 +698,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
     pub(super) async fn resolve_variables(
         &mut self,
         sql: &str,
+        binary: bool,
     ) -> Result<std::result::Result<Option<String>, VarError>> {
         let mut text = sql.to_string();
         // `SELECT @a := expr`: assignments are carried out left to right, each
@@ -776,7 +777,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
                 columns.push(name);
                 cells.push(values.get(index).cloned().unwrap_or(Value::Null));
             }
-            self.send_result_set(&columns, &[Tuple::new(cells)]).await?;
+            if binary {
+                self.send_binary_result_set(&columns, &[Tuple::new(cells)]).await?;
+            } else {
+                self.send_result_set(&columns, &[Tuple::new(cells)]).await?;
+            }
             return Ok(Ok(None));
         }
         let mut out = String::with_capacity(text.len());

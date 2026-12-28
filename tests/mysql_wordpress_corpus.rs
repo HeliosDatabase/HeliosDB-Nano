@@ -220,7 +220,7 @@ async fn wordpress_core_corpus_replays() {
     assert!(entries.len() >= 100, "the corpus was cut down to {}", entries.len());
 }
 
-/// WordPress reads `$post->ID` and `$comment->comment_ID` with the declared
+/// `WordPress` reads `$post->ID` and `$comment->comment_ID` with the declared
 /// column casing rather than lower-case identifiers.
 #[tokio::test]
 async fn select_star_sends_declared_case_column_names() {

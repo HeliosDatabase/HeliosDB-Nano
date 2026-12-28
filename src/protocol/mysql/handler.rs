@@ -1036,8 +1036,11 @@ fn decode_binary_param(payload: &mut Bytes, mysql_type: u8, unsigned: bool) -> R
                 Ok(Value::Bytes(bytes))
             }
         }
-        TYPE_VARCHAR | TYPE_VAR_STRING | TYPE_STRING | TYPE_TINY_BLOB | TYPE_MEDIUM_BLOB | TYPE_LONG_BLOB
-        | TYPE_BLOB => {
+        TYPE_TINY_BLOB | TYPE_MEDIUM_BLOB | TYPE_LONG_BLOB | TYPE_BLOB => {
+            let bytes = read_lenenc_bytes(payload)?;
+            Ok(Value::Bytes(bytes))
+        }
+        TYPE_VARCHAR | TYPE_VAR_STRING | TYPE_STRING => {
             let bytes = read_lenenc_bytes(payload)?;
             match String::from_utf8(bytes) {
                 Ok(s) => Ok(Value::String(s)),
@@ -1146,11 +1149,12 @@ fn split_sql_respecting_quotes(sql: &str) -> Vec<String> {
     let mut current = String::new();
     let mut in_single_quote = false;
     let mut in_double_quote = false;
+    let mut in_backtick = false;
     let mut chars = sql.chars().peekable();
 
     while let Some(ch) = chars.next() {
         match ch {
-            '\'' if !in_single_quote && !in_double_quote => {
+            '\'' if !in_single_quote && !in_double_quote && !in_backtick => {
                 in_single_quote = true;
                 current.push(ch);
             }
@@ -1163,7 +1167,7 @@ fn split_sql_respecting_quotes(sql: &str) -> Vec<String> {
                     in_single_quote = false;
                 }
             }
-            '"' if !in_single_quote && !in_double_quote => {
+            '"' if !in_single_quote && !in_double_quote && !in_backtick => {
                 in_double_quote = true;
                 current.push(ch);
             }
@@ -1176,6 +1180,18 @@ fn split_sql_respecting_quotes(sql: &str) -> Vec<String> {
                     in_double_quote = false;
                 }
             }
+            '`' if !in_single_quote && !in_double_quote && !in_backtick => {
+                in_backtick = true;
+                current.push(ch);
+            }
+            '`' if in_backtick => {
+                current.push(ch);
+                if chars.peek() == Some(&'`') {
+                    current.push(chars.next().unwrap_or('`'));
+                } else {
+                    in_backtick = false;
+                }
+            }
             '\\' if in_single_quote => {
                 // Backslash escape inside string — push both chars
                 current.push(ch);
@@ -1183,9 +1199,9 @@ fn split_sql_respecting_quotes(sql: &str) -> Vec<String> {
                     current.push(next);
                 }
             }
-            // A comment is text too: a `;` inside `/* ... */` or after `-- `
+            // A comment is text too: a `;` inside `/* ... */`, `# ...`, or after `-- `
             // ends nothing.
-            '/' if !in_single_quote && !in_double_quote && chars.peek() == Some(&'*') => {
+            '/' if !in_single_quote && !in_double_quote && !in_backtick && chars.peek() == Some(&'*') => {
                 current.push(ch);
                 if let Some(star) = chars.next() {
                     current.push(star);
@@ -1201,6 +1217,7 @@ fn split_sql_respecting_quotes(sql: &str) -> Vec<String> {
             }
             '-' if !in_single_quote
                 && !in_double_quote
+                && !in_backtick
                 && current.ends_with('-')
                 && chars
                     .peek()
@@ -1211,7 +1228,18 @@ fn split_sql_respecting_quotes(sql: &str) -> Vec<String> {
                     current.push(inner);
                 }
             }
-            ';' if !in_single_quote && !in_double_quote => {
+            '#' if !in_single_quote
+                && !in_double_quote
+                && !in_backtick
+                && !matches!(chars.peek(), Some(&'>' | &'-'))
+                && !current.ends_with('<') =>
+            {
+                current.push(ch);
+                while let Some(inner) = chars.next_if(|inner| *inner != '\n') {
+                    current.push(inner);
+                }
+            }
+            ';' if !in_single_quote && !in_double_quote && !in_backtick => {
                 push_split_statement(&mut statements, &current);
                 current.clear();
             }
@@ -2183,6 +2211,21 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
                                 info!("MySQL connection {} closed", connection_id);
                                 break;
                             }
+                            MySqlError::PacketTooLarge(last_seq) => {
+                                self.seq = last_seq.wrapping_add(1);
+                                let _ = self
+                                    .send_error(
+                                        1153,
+                                        "08S01",
+                                        "Got a packet bigger than 'max_allowed_packet' bytes",
+                                    )
+                                    .await;
+                                info!(
+                                    "MySQL connection {} closed: packet exceeded max_allowed_packet ({} bytes)",
+                                    connection_id, MAX_ALLOWED_PACKET
+                                );
+                                break;
+                            }
                             _ => {
                                 error!("Command error: {}", e);
                                 let _ = self.send_statement_error(&e.to_string()).await;
@@ -2376,9 +2419,8 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
     fn resolve_catalog_table_key(&self, table_name: &str) -> String {
         if !table_name.contains('.') {
             if let Some(schema) = self.active_schema_name() {
-                let qualified = format!("{}.{}", schema.to_ascii_lowercase(), table_name.to_ascii_lowercase());
-                if self.database.storage.catalog().get_table_schema(&qualified).is_ok() {
-                    return qualified;
+                if !schema.eq_ignore_ascii_case("public") {
+                    return format!("{}.{}", schema.to_ascii_lowercase(), table_name.to_ascii_lowercase());
                 }
             }
         }
@@ -2388,39 +2430,48 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
     /// Switch the active database / schema for both `COM_INIT_DB` and SQL `USE <db>`.
     async fn switch_database(&mut self, db_name: &str) -> Result<()> {
         let db_name = db_name.trim();
+        let is_default_db = db_name.eq_ignore_ascii_case("heliosdb") || db_name.eq_ignore_ascii_case("public");
+        let (matched_schema, db_exists) = if is_default_db {
+            (Some("public".to_string()), true)
+        } else {
+            let catalog = self.database.storage.catalog();
+            let exact_schema = catalog.schema_exists(db_name).unwrap_or(false);
+            let lower = db_name.to_ascii_lowercase();
+            let lower_schema = !exact_schema && lower != db_name && catalog.schema_exists(&lower).unwrap_or(false);
+            let schema_name = if exact_schema {
+                Some(db_name.to_string())
+            } else if lower_schema {
+                Some(lower)
+            } else {
+                None
+            };
+            let de = schema_name.is_none() && catalog.database_exists(db_name).unwrap_or(false);
+            (schema_name, de)
+        };
+
+        if !is_default_db && matched_schema.is_none() && !db_exists {
+            return self
+                .send_error(1049, "42000", &format!("Unknown database '{db_name}'"))
+                .await;
+        }
+
         let _ = self.database.set_session_database_name(self.session_id, db_name);
         self.current_database = Some(db_name.to_string());
         self.bind_current_database_tenant().await?;
 
-        if db_name.eq_ignore_ascii_case("heliosdb") || db_name.eq_ignore_ascii_case("public") {
+        if is_default_db {
             let _ = self
                 .database
                 .set_session_search_path(self.session_id, vec!["public".to_string()]);
         } else {
-            let (schema_exists, db_exists) = {
-                let catalog = self.database.storage.catalog();
-                let se = catalog.schema_exists(db_name).unwrap_or(false);
-                let de = !se && catalog.database_exists(db_name).unwrap_or(false);
-                (se, de)
-            };
-            let schema_ident = if db_exists {
-                db_name.to_ascii_lowercase()
-            } else {
-                db_name.to_string()
-            };
+            let schema_ident = matched_schema.unwrap_or_else(|| db_name.to_ascii_lowercase());
             if db_exists {
                 let create_schema = format!("CREATE SCHEMA IF NOT EXISTS {}", quote_sql_ident(&schema_ident));
                 let _ = self.database.execute_for_session(self.session_id, &create_schema);
             }
-            if schema_exists || db_exists {
-                let _ = self
-                    .database
-                    .set_session_search_path(self.session_id, vec![schema_ident, "public".to_string()]);
-            } else {
-                let _ = self
-                    .database
-                    .set_session_search_path(self.session_id, vec!["public".to_string()]);
-            }
+            let _ = self
+                .database
+                .set_session_search_path(self.session_id, vec![schema_ident]);
         }
         self.send_ok(0, 0).await
     }
@@ -2760,7 +2811,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         // statement runs. An unknown system variable is error 1193.
         let resolved;
         let (trimmed, view) = if view.contains('@') {
-            match self.resolve_variables(trimmed).await? {
+            match self.resolve_variables(trimmed, false).await? {
                 Ok(None) => return Ok(()),
                 Ok(Some(text)) => {
                     resolved = text;
@@ -2796,7 +2847,10 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
 
         // ---- INFORMATION_SCHEMA queries — intercept before SQL parser ----
         if view_reads_information_schema(trimmed, &view) {
-            return self.handle_information_schema(trimmed).await;
+            let limit = self.select_row_limit(&view);
+            return self
+                .handle_information_schema(trimmed, &[], limit, calc_found_rows, false)
+                .await;
         }
 
         // Spec R5.1: MySQL commits the open transaction before a statement that defines
@@ -3601,7 +3655,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
 
         // Materialize candidate rows (cols_for_row, values_for_row) inside the
         // session before modifying the table.
-        let candidate_rows: Vec<(Vec<String>, Vec<Value>)> = match insert.source.as_deref() {
+        let mut candidate_rows: Vec<(Vec<String>, Vec<Value>)> = match insert.source.as_deref() {
             None => vec![(Vec::new(), Vec::new())],
             Some(query) => {
                 let is_plain_values = matches!(&*query.body, SetExpr::Values(_))
@@ -3679,6 +3733,44 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
                 }
             }
         };
+
+        // Materialize non-NULL defaults for any omitted / DEFAULT PK or UNIQUE columns
+        // so the conflict DELETE removes existing rows colliding on default keys.
+        let unique_key_cols: std::collections::HashSet<String> = unique_key_sets
+            .iter()
+            .flat_map(|cols| cols.iter().map(|c| c.to_ascii_lowercase()))
+            .collect();
+        if !unique_key_cols.is_empty() {
+            let evaluator = crate::sql::Evaluator::new(Arc::new(crate::Schema { columns: vec![] }));
+            let empty_tuple = Tuple::new(vec![]);
+            for (row_cols, row_vals) in &mut candidate_rows {
+                for col in &schema.columns {
+                    let col_lower = col.name.to_ascii_lowercase();
+                    if !unique_key_cols.contains(&col_lower)
+                        || row_cols.iter().any(|c| c.eq_ignore_ascii_case(&col.name))
+                    {
+                        continue;
+                    }
+                    let Some(ref json) = col.default_expr else {
+                        continue;
+                    };
+                    let Ok(default_logical) = serde_json::from_str::<crate::sql::LogicalExpr>(json) else {
+                        continue;
+                    };
+                    if let Ok(mut val) = evaluator.evaluate(&default_logical, &empty_tuple) {
+                        if val.data_type() != col.data_type {
+                            if let Ok(casted) = evaluator.cast_value(val.clone(), &col.data_type) {
+                                val = casted;
+                            }
+                        }
+                        if !matches!(val, Value::Null) {
+                            row_cols.push(col.name.clone());
+                            row_vals.push(val);
+                        }
+                    }
+                }
+            }
+        }
 
         let started_txn = if !self.in_transaction {
             if let Err(e) = self.database.begin_transaction_for_session(self.session_id) {
@@ -3808,7 +3900,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
                 }
                 .map_err(|e| e.to_string()),
             ),
-            compat_rewrite::UpdateChangedPlan::SnapshotByPk { table_name, selection } => {
+            compat_rewrite::UpdateChangedPlan::SnapshotByPk {
+                table_name,
+                table_alias,
+                joins_sql,
+                from_sql,
+                selection,
+            } => {
                 let resolved_table = self.resolve_catalog_table_key(&table_name);
                 let (all_cols, pk_cols) = {
                     let catalog = self.database.storage.catalog();
@@ -3839,10 +3937,37 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
 
                 let quoted_table = quote_table_ref(&resolved_table);
                 let col_list = all_cols.iter().map(|c| quote_sql_ident(c)).collect::<Vec<_>>().join(", ");
+                let bare_table = resolved_table.rsplit('.').next().unwrap_or(&resolved_table);
+                let snap_col_list = all_cols
+                    .iter()
+                    .map(|c| {
+                        let qc = quote_sql_ident(c);
+                        if let Some(ref al) = table_alias {
+                            format!("{}.{qc}", quote_sql_ident(al))
+                        } else if from_sql.is_some() || joins_sql.is_some() {
+                            format!("{}.{qc}", quote_sql_ident(bare_table))
+                        } else {
+                            qc
+                        }
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                let mut from_clause = quoted_table.clone();
+                if let Some(ref al) = table_alias {
+                    from_clause.push_str(&format!(" AS {}", quote_sql_ident(al)));
+                }
+                if let Some(ref js) = joins_sql {
+                    from_clause.push(' ');
+                    from_clause.push_str(js);
+                }
+                if let Some(ref fs) = from_sql {
+                    from_clause.push_str(", ");
+                    from_clause.push_str(fs);
+                }
                 let outcome = (|| -> std::result::Result<u64, String> {
                     let snap_sql = match selection {
-                        Some(ref pred) => format!("SELECT {col_list} FROM {quoted_table} WHERE {pred}"),
-                        None => format!("SELECT {col_list} FROM {quoted_table}"),
+                        Some(ref pred) => format!("SELECT {snap_col_list} FROM {from_clause} WHERE {pred}"),
+                        None => format!("SELECT {snap_col_list} FROM {from_clause}"),
                     };
                     let (before_rows, _) = if params.is_empty() {
                         self.database.query_with_schema_for_session(self.session_id, &snap_sql)
@@ -3903,9 +4028,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
                         .map(|r| (row_pk_key(r), r.values.as_slice()))
                         .collect();
 
+                    let mut seen_pks = std::collections::HashSet::new();
                     let mut changed = 0u64;
                     for b in &before_rows {
                         let key = row_pk_key(b);
+                        if !seen_pks.insert(key.clone()) {
+                            continue;
+                        }
                         if after_map.get(&key).is_some_and(|after_vals| *after_vals != b.values.as_slice()) {
                             changed += 1;
                         }
@@ -4614,7 +4743,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
     /// These are routed through the PG catalog handler which already
     /// supports both views.  If the catalog handler doesn't recognize
     /// the query, we fall back to the normal SQL path.
-    async fn handle_information_schema(&mut self, sql: &str) -> Result<()> {
+    async fn handle_information_schema(
+        &mut self,
+        sql: &str,
+        params: &[Value],
+        limit: Option<usize>,
+        calc_found_rows: bool,
+        binary: bool,
+    ) -> Result<()> {
         use crate::protocol::postgres::catalog::PgCatalog;
 
         let catalog = PgCatalog::with_database(Arc::clone(&self.database));
@@ -4623,7 +4759,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         // around the SYNCHRONOUS call (the guard is `!Send`). Sprinter
         // ccebc95977f1: off the async worker (`runtime_offload`) when the
         // interceptor may answer it.
-        let intercepted = if PgCatalog::may_intercept(sql) {
+        let intercepted = if params.is_empty() && PgCatalog::may_intercept(sql) {
             crate::runtime_offload::offload_statement(|| {
                 let _temp_ns = self.temp_namespace_guard();
                 catalog.handle_query(sql)
@@ -4632,18 +4768,29 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             Ok(None)
         };
         match intercepted {
-            Ok(Some((schema, rows))) => {
+            Ok(Some((schema, mut rows))) => {
+                if let Some(lim) = limit {
+                    rows.truncate(lim);
+                }
+                self.found_rows = rows.len() as u64;
+                self.last_row_count = rows.len() as u64;
                 let col_names: Vec<String> = schema.columns.iter().map(|c| c.name.clone()).collect();
-                self.send_result_set(&col_names, &rows).await
+                if binary {
+                    self.send_binary_result_set_with_schema(Some(&schema), &col_names, &rows)
+                        .await
+                } else {
+                    self.send_result_set_with_schema(Some(&schema), &col_names, &rows)
+                        .await
+                }
             }
             Ok(None) => {
                 // Catalog handler didn't recognize it — try normal SQL
-                self.execute_query(sql).await
+                self.run_mysql_select(sql, params, limit, calc_found_rows, binary).await
             }
             Err(e) => {
                 // Catalog handler errored — try normal SQL as fallback
                 debug!("information_schema catalog handler error: {}, falling back to SQL", e);
-                self.execute_query(sql).await
+                self.run_mysql_select(sql, params, limit, calc_found_rows, binary).await
             }
         }
     }
@@ -4980,17 +5127,16 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
                     const TYPE_MEDIUM_BLOB: u8 = 0xfa;
                     const TYPE_LONG_BLOB: u8 = 0xfb;
                     const TYPE_BLOB: u8 = 0xfc;
-                    let val = match String::from_utf8(bytes) {
-                        Ok(s)
-                            if matches!(
-                                ty,
-                                TYPE_BLOB | TYPE_TINY_BLOB | TYPE_MEDIUM_BLOB | TYPE_LONG_BLOB
-                            ) && (s.trim().starts_with("0x") || s.trim().starts_with("\\x")) =>
-                        {
-                            Value::Bytes(s.into_bytes())
+                    let val = if matches!(
+                        ty,
+                        TYPE_BLOB | TYPE_TINY_BLOB | TYPE_MEDIUM_BLOB | TYPE_LONG_BLOB
+                    ) {
+                        Value::Bytes(bytes)
+                    } else {
+                        match String::from_utf8(bytes) {
+                            Ok(s) => Value::String(s),
+                            Err(e) => Value::Bytes(e.into_bytes()),
                         }
-                        Ok(s) => Value::String(s),
-                        Err(e) => Value::Bytes(e.into_bytes()),
                     };
                     params.push(val);
                 } else {
@@ -5011,26 +5157,32 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             || trimmed.starts_with('(')
             || crate::repl::pipe_syntax::looks_like_pipe_query(trimmed);
 
-        // Statements the text dispatcher intercepts before reaching the
-        // engine (SHOW / SET / BEGIN / @@vars / FOUND_ROWS() / …) keep the
-        // COM_QUERY replay route when they carry no parameters. Engine-bound
-        // SELECTs go through the binary result-set path below so
-        // binary-protocol clients receive protocol-correct rows.
+        // Non-row-returning statements (SHOW / SET / BEGIN / DML without params / …)
+        // keep the COM_QUERY replay route when they carry no parameters.
+        // Row-returning SELECTs (including session calls, @vars, and
+        // information_schema.*) always go through the binary result-set path below.
         let exec_view = super::translator::code_view(trimmed);
         let exec_calls = find_session_calls(&exec_view);
         let has_variables = exec_view.contains('@') && !super::vars::find_var_refs(trimmed, &exec_view).is_empty();
-        let needs_text_dispatch = !is_row_returning
-            || !exec_calls.is_empty()
-            || has_variables
-            || view_reads_information_schema(trimmed, &exec_view);
+        let needs_text_dispatch = !is_row_returning;
 
         if params.is_empty() && needs_text_dispatch {
             let sql_bytes = Bytes::from(stmt.sql.clone());
             return self.handle_com_query(sql_bytes).await;
         }
 
-        // A statement that carries parameters goes to the engine, so a session
-        // function in its code is replaced by the session value here.
+        if !exec_calls.is_empty() {
+            if let Some((kind, column)) = exact_session_select(trimmed, &exec_view, &exec_calls) {
+                let value = self.session_fn_value(kind);
+                self.found_rows = 1;
+                self.last_row_count = 1;
+                return self
+                    .send_binary_result_set(&[column], &[Tuple::new(vec![value])])
+                    .await;
+            }
+        }
+
+        // Replace session function calls with their session values for binary/engine execution.
         let bound_sql;
         let trimmed = if exec_calls.is_empty() {
             trimmed
@@ -5038,6 +5190,37 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
             bound_sql = self.substitute_session_calls(trimmed, &exec_calls);
             bound_sql.trim()
         };
+        let after_calls_view = super::translator::code_view(trimmed);
+
+        if params.is_empty() {
+            if let Some((inner_sql, alias)) = compat_rewrite::try_extract_last_insert_id_arg(trimmed, &after_calls_view)
+            {
+                let eval_sql = format!("SELECT ({inner_sql}) AS {}", quote_sql_ident(&alias));
+                match self.database.query_with_schema_for_session(self.session_id, &eval_sql) {
+                    Ok((rows, schema)) => {
+                        let val = rows
+                            .first()
+                            .and_then(|r| r.values.first())
+                            .cloned()
+                            .unwrap_or(Value::Int8(0));
+                        let new_id = match &val {
+                            Value::Int2(n) => (*n).max(0) as u64,
+                            Value::Int4(n) => (*n).max(0) as u64,
+                            Value::Int8(n) => (*n).max(0) as u64,
+                            Value::Numeric(s) | Value::String(s) => s.trim().parse::<u64>().unwrap_or(0),
+                            _ => 0,
+                        };
+                        self.last_insert_id = new_id;
+                        self.found_rows = 1;
+                        self.last_row_count = 1;
+                        return self
+                            .send_binary_result_set_with_schema(Some(&schema), &[alias], &[Tuple::new(vec![val])])
+                            .await;
+                    }
+                    Err(e) => return self.send_statement_error(&e.to_string()).await,
+                }
+            }
+        }
 
         let call_uvar_slots = if is_call_keyword(trimmed) {
             extract_call_uvar_slots(trimmed)
@@ -5051,7 +5234,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         // `autocommit = 0` the statement opens the transaction it runs in.
         let resolved_sql;
         let trimmed = if has_variables {
-            match self.resolve_variables(trimmed).await? {
+            match self.resolve_variables(trimmed, true).await? {
                 Ok(None) => return Ok(()),
                 Ok(Some(text)) => {
                     resolved_sql = text;
@@ -5065,6 +5248,12 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         let bound_view = super::translator::code_view(trimmed);
         if let Some(refusal) = self.statement_refusal(&bound_view) {
             return self.send_var_error(&refusal).await;
+        }
+        if is_row_returning && view_reads_information_schema(trimmed, &bound_view) {
+            let limit = self.select_row_limit(&bound_view);
+            return self
+                .handle_information_schema(trimmed, &params, limit, stmt.calc_found_rows, true)
+                .await;
         }
         if causes_implicit_commit(trimmed) {
             self.implicit_commit()?;
@@ -5263,9 +5452,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         let chunk = payload.chunk();
         let buf = entry.long_data.entry(param_id).or_default();
         if buf.len().saturating_add(chunk.len()) > MAX_ALLOWED_PACKET {
-            return Err(MySqlError::Protocol(
-                "Got a packet bigger than 'max_allowed_packet' bytes".into(),
-            ));
+            return Err(MySqlError::PacketTooLarge(self.seq.wrapping_sub(1)));
         }
         buf.extend_from_slice(chunk);
         Ok(())

@@ -1930,8 +1930,13 @@ fn separate_non_comment_double_dashes(masked: &str) -> String {
             break;
         }
         if rest.starts_with("--") {
-            out.push_str("- ");
-            i += 1;
+            let count = rest.bytes().take_while(|&b| b == b'-').count();
+            if count % 2 == 1 {
+                out.push('-');
+            } else {
+                out.push_str("- -");
+            }
+            i += count;
         } else if let Some(ch) = rest.chars().next() {
             out.push(ch);
             i += ch.len_utf8();
@@ -1956,6 +1961,7 @@ fn translate_integer_div(masked: &str, regions: &[String]) -> String {
         Number,
         Quoted,
         IdentPlaceholder,
+        Param,
         Comment,
         LParen,
         RParen,
@@ -2032,7 +2038,12 @@ fn translate_integer_div(masked: &str, regions: &[String]) -> String {
 
     fn is_value_end(tok: &Tok) -> bool {
         match &tok.kind {
-            TokKind::Number | TokKind::Quoted | TokKind::IdentPlaceholder | TokKind::RParen | TokKind::RBracket => true,
+            TokKind::Number
+            | TokKind::Quoted
+            | TokKind::IdentPlaceholder
+            | TokKind::Param
+            | TokKind::RParen
+            | TokKind::RBracket => true,
             TokKind::Word(w) => !is_non_value_keyword(w),
             _ => false,
         }
@@ -2126,6 +2137,19 @@ fn translate_integer_div(masked: &str, regions: &[String]) -> String {
                 i += len;
                 continue;
             }
+            if ch == '$' && rest.as_bytes().get(1).is_some_and(u8::is_ascii_digit) {
+                let mut len = 2usize;
+                while rest.as_bytes().get(len).is_some_and(u8::is_ascii_digit) {
+                    len += 1;
+                }
+                toks.push(Tok {
+                    start: i,
+                    end: i + len,
+                    kind: TokKind::Param,
+                });
+                i += len;
+                continue;
+            }
             if ch.is_alphabetic() || ch == '_' || ch == '$' {
                 let mut len = ch.len_utf8();
                 while let Some(sub) = rest.get(len..) {
@@ -2159,6 +2183,7 @@ fn translate_integer_div(masked: &str, regions: &[String]) -> String {
                 ':' if rest.starts_with("::") => (TokKind::DoubleColon, 2),
                 '*' | '/' | '%' => (TokKind::MulOp, 1),
                 '+' | '-' => (TokKind::PlusMinus, 1),
+                '?' => (TokKind::Param, 1),
                 _ => (TokKind::OtherOp, ch.len_utf8()),
             };
             toks.push(Tok {
@@ -2236,7 +2261,12 @@ fn translate_integer_div(masked: &str, regions: &[String]) -> String {
                 _ if case_depth > 0 => {
                     lhs_tok_idx = j;
                 }
-                TokKind::Number | TokKind::Quoted | TokKind::IdentPlaceholder | TokKind::Dot | TokKind::DoubleColon
+                TokKind::Number
+                | TokKind::Quoted
+                | TokKind::IdentPlaceholder
+                | TokKind::Param
+                | TokKind::Dot
+                | TokKind::DoubleColon
                 | TokKind::MulOp => {
                     lhs_tok_idx = j;
                 }
@@ -2314,7 +2344,11 @@ fn translate_integer_div(masked: &str, regions: &[String]) -> String {
                     }
                     rhs_end_tok = k;
                 }
-                TokKind::Number | TokKind::Quoted | TokKind::IdentPlaceholder | TokKind::Word(_) => {
+                TokKind::Number
+                | TokKind::Quoted
+                | TokKind::IdentPlaceholder
+                | TokKind::Param
+                | TokKind::Word(_) => {
                     k += 1;
                     rhs_end_tok = k;
                 }

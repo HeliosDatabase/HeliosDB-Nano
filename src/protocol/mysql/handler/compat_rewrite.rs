@@ -261,6 +261,65 @@ fn is_aggregate_function_name(name: &ObjectName) -> bool {
     )
 }
 
+fn expr_has_outer_aggregate(expr: &Expr) -> bool {
+    match expr {
+        Expr::Function(f) => {
+            if is_aggregate_function_name(&f.name) && f.over.is_none() {
+                return true;
+            }
+            if let FunctionArguments::List(list) = &f.args {
+                for arg in &list.args {
+                    if let FunctionArg::Unnamed(FunctionArgExpr::Expr(inner))
+                    | FunctionArg::Named {
+                        arg: FunctionArgExpr::Expr(inner),
+                        ..
+                    } = arg
+                    {
+                        if expr_has_outer_aggregate(inner) {
+                            return true;
+                        }
+                    }
+                }
+            }
+            false
+        }
+        Expr::Subquery(_) | Expr::InSubquery { .. } | Expr::Exists { .. } => false,
+        Expr::BinaryOp { left, right, .. } => {
+            expr_has_outer_aggregate(left) || expr_has_outer_aggregate(right)
+        }
+        Expr::UnaryOp { expr: inner, .. }
+        | Expr::Nested(inner)
+        | Expr::Cast { expr: inner, .. }
+        | Expr::IsNull(inner)
+        | Expr::IsNotNull(inner) => expr_has_outer_aggregate(inner),
+        Expr::IsDistinctFrom(l, r) | Expr::IsNotDistinctFrom(l, r) => {
+            expr_has_outer_aggregate(l) || expr_has_outer_aggregate(r)
+        }
+        Expr::InList { expr: inner, list, .. } => {
+            expr_has_outer_aggregate(inner) || list.iter().any(expr_has_outer_aggregate)
+        }
+        Expr::Between { expr: inner, low, high, .. } => {
+            expr_has_outer_aggregate(inner) || expr_has_outer_aggregate(low) || expr_has_outer_aggregate(high)
+        }
+        Expr::Case {
+            operand,
+            conditions,
+            results,
+            else_result,
+        } => {
+            operand.as_deref().is_some_and(expr_has_outer_aggregate)
+                || conditions.iter().any(expr_has_outer_aggregate)
+                || results.iter().any(expr_has_outer_aggregate)
+                || else_result.as_deref().is_some_and(expr_has_outer_aggregate)
+        }
+        Expr::Like { expr: l, pattern: r, .. } | Expr::ILike { expr: l, pattern: r, .. } => {
+            expr_has_outer_aggregate(l) || expr_has_outer_aggregate(r)
+        }
+        Expr::Tuple(items) => items.iter().any(expr_has_outer_aggregate),
+        _ => false,
+    }
+}
+
 fn expr_contains_aggregate(expr: &Expr) -> bool {
     let mut found = false;
     let _ = sqlparser::ast::visit_expressions(expr, |sub| {
@@ -341,7 +400,7 @@ fn derived_col_alias(expr: &Expr) -> Ident {
             .last()
             .cloned()
             .unwrap_or_else(|| Ident::new("column")),
-        other => Ident::new(other.to_string()),
+        other => Ident::with_quote('"', other.to_string()),
     }
 }
 
@@ -508,7 +567,30 @@ pub(super) fn prepare_select_for_mysql(
         return Ok(PreparedSelectPlan::passthrough(sql));
     };
     let SetExpr::Select(ref mut select) = *query.body else {
-        return Ok(PreparedSelectPlan::passthrough(sql));
+        let count_sql = if calc_found_rows
+            && matches!(
+                &*query.body,
+                SetExpr::SetOperation { .. } | SetExpr::Query(_) | SetExpr::Values(_)
+            )
+            && (query.limit.is_some() || query.offset.is_some() || has_session_limit)
+        {
+            let mut count_q = query.clone();
+            count_q.limit = None;
+            count_q.offset = None;
+            Some(format!("SELECT COUNT(*) FROM ({count_q}) AS _hdb_fr"))
+        } else {
+            None
+        };
+        return Ok(PreparedSelectPlan {
+            sql: sql.to_string(),
+            count_sql,
+            distinct_dedupe_len: None,
+            saved_limit: None,
+            saved_offset: None,
+            strip_ob_cols: 0,
+            has_wildcards: false,
+            from_tables: Vec::new(),
+        });
     };
 
     let has_wildcards = select
@@ -538,9 +620,18 @@ pub(super) fn prepare_select_for_mysql(
     let mut saved_limit = None;
     let mut saved_offset = None;
 
-    // 1. GROUP BY handling (`ONLY_FULL_GROUP_BY`)
+    // 1. GROUP BY / implicit-aggregate handling (`ONLY_FULL_GROUP_BY`)
     if let GroupByExpr::Expressions(ref gb_exprs, _) = select.group_by {
-        if !gb_exprs.is_empty() {
+        let has_implicit_agg = gb_exprs.is_empty()
+            && (select.projection.iter().any(|item| match item {
+                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => expr_has_outer_aggregate(e),
+                _ => false,
+            }) || select.having.as_ref().is_some_and(expr_has_outer_aggregate)
+                || query
+                    .order_by
+                    .as_ref()
+                    .is_some_and(|ob| ob.exprs.iter().any(|o| expr_has_outer_aggregate(&o.expr))));
+        if !gb_exprs.is_empty() || has_implicit_agg {
             // Resolve ordinals and projection aliases in GROUP BY.
             let mut resolved_gb: Vec<Expr> = Vec::with_capacity(gb_exprs.len());
             for g in gb_exprs {
@@ -635,6 +726,20 @@ pub(super) fn prepare_select_for_mysql(
                                     ),
                                 ));
                             }
+                        }
+                    }
+                }
+                if let Some(ref having) = select.having {
+                    if let Some(bad_col) = find_non_grouped_col(having, &resolved_gb, &empty_aliases) {
+                        if is_known_from_col(&bad_col) {
+                            return Err((
+                                1055,
+                                "42000",
+                                format!(
+                                    "Expression #1 of HAVING clause is not in GROUP BY clause and contains nonaggregated column '{}' which is not functionally dependent on columns in GROUP BY clause; this is incompatible with sql_mode=only_full_group_by",
+                                    bad_col
+                                ),
+                            ));
                         }
                     }
                 }
@@ -816,6 +921,9 @@ pub(super) enum UpdateChangedPlan {
     RewrittenSql(String),
     SnapshotByPk {
         table_name: String,
+        table_alias: Option<String>,
+        joins_sql: Option<String>,
+        from_sql: Option<String>,
         selection: Option<Expr>,
     },
     ZeroRows,
@@ -855,7 +963,7 @@ pub(super) fn plan_update_changed_rows(
     let table_name = normalize_table_key(name, schema_prefix);
 
     let mut assigned_cols = Vec::new();
-    let mut has_complex = has_triggers || from.is_some();
+    let mut has_complex = has_triggers || from.is_some() || !table.joins.is_empty();
     let mut col_pairs: Vec<(Expr, Expr)> = Vec::new();
 
     for a in assignments {
@@ -896,8 +1004,21 @@ pub(super) fn plan_update_changed_rows(
     }
 
     if has_complex {
+        let table_alias = alias.as_ref().map(|a| a.name.value.clone());
+        let joins_sql = (!table.joins.is_empty()).then(|| {
+            table
+                .joins
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" ")
+        });
+        let from_sql = from.as_ref().map(ToString::to_string);
         return Some(UpdateChangedPlan::SnapshotByPk {
             table_name,
+            table_alias,
+            joins_sql,
+            from_sql,
             selection: selection.clone(),
         });
     }

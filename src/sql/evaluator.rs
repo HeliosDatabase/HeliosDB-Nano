@@ -5624,7 +5624,10 @@ impl Evaluator {
         if r.is_zero() {
             return Err(Error::sql_state("22012", "Division by zero"));
         }
-        let q = (l / r).trunc();
+        let q = l
+            .checked_div(r)
+            .ok_or_else(|| Error::query_execution("Numeric division overflow"))?
+            .trunc();
         if let Some(i) = q.to_i64() {
             Ok(Value::Int8(i))
         } else {
@@ -6396,6 +6399,9 @@ impl Evaluator {
         // itself; timestamps retain the existing UTC microsecond text format.
         match value {
             Value::String(s) | Value::Json(s) => s,
+            Value::Bytes(b) if crate::sql::params::sql_dialect_name() == "mysql" => {
+                String::from_utf8_lossy(&b).into_owned()
+            }
             Value::Uuid(u) => u.to_string(),
             Value::Timestamp(ts) => ts.format("%Y-%m-%d %H:%M:%S%.6f+00").to_string(),
             Value::Date(date) => date.format("%Y-%m-%d").to_string(),

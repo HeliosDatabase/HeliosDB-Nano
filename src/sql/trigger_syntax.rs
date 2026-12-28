@@ -304,6 +304,10 @@ fn skip_leading_comments(text: &str) -> &str {
             rest = rest.find('\n').map_or("", |i| rest.get(i + 1..).unwrap_or(""));
         } else if rest.starts_with("/*") {
             rest = rest.find("*/").map_or("", |i| rest.get(i + 2..).unwrap_or(""));
+        } else if rest.starts_with('#')
+            && !matches!(rest.as_bytes().get(1), Some(b'>' | b'-'))
+        {
+            rest = rest.find('\n').map_or("", |i| rest.get(i + 1..).unwrap_or(""));
         } else {
             return rest;
         }
@@ -392,12 +396,13 @@ fn opens_inline_block(piece: &str) -> Option<Closer> {
             }
         }
     }
-    // MySQL `CREATE [OR REPLACE] [DEFINER = ...] PROCEDURE | FUNCTION ... BEGIN ...` (no `AS`).
-    if (head.as_bytes().windows(9).any(|w| w.eq_ignore_ascii_case(b"PROCEDURE"))
-        || head.as_bytes().windows(8).any(|w| w.eq_ignore_ascii_case(b"FUNCTION")))
-        && !toks.iter().any(|t| t.is_word("AS"))
-    {
-        if let Some(begin_idx) = toks.iter().position(|t| t.is_word("BEGIN")) {
+    // MySQL `CREATE [OR REPLACE] [DEFINER = ...] PROCEDURE | FUNCTION ... BEGIN ...` (no `AS` before `BEGIN`).
+    if let Some(begin_idx) = toks.iter().position(|t| t.is_word("BEGIN")) {
+        let header = toks.get(..begin_idx).unwrap_or(&[]);
+        let is_proc_or_fn = header
+            .iter()
+            .any(|t| t.is_word("PROCEDURE") || t.is_word("FUNCTION"));
+        if is_proc_or_fn && !header.iter().any(|t| t.is_word("AS")) {
             let depth = compound_begin_depth(&toks, begin_idx);
             return (depth > 0).then_some(Closer::CompoundBegin(depth));
         }

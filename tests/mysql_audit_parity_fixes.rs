@@ -827,3 +827,330 @@ async fn t4_stmt_send_long_data_reset_set_option_and_call_out_params() {
     let trailing_ok = decode_ok(&c.read_packet().await);
     assert!(trailing_ok.is_ok());
 }
+
+#[tokio::test]
+async fn r2_1_eval_mysql_int_div_overflow_returns_error_not_panic() {
+    let db = test_db();
+    let mut c = trust_session(&db, CAPS).await;
+    let (code, msg) = c.err("SELECT 9999999999999999999999999999 DIV 0.001").await;
+    assert_ne!(code, 0, "expected SQL error on overflow, got code=0 msg={msg}");
+    assert_eq!(c.scalar("SELECT 1").await, "1");
+}
+
+#[tokio::test]
+async fn r2_2_derived_col_alias_quotes_expressions_under_permissive_sql_mode() {
+    let db = test_db();
+    let mut c = trust_session(&db, CAPS).await;
+    c.ok("CREATE TABLE items_r2 (id INT PRIMARY KEY, grp TEXT, name TEXT, sort_k INT)")
+        .await;
+    c.ok("INSERT INTO items_r2 VALUES (1, 'a', 'Alpha', 10), (2, 'b', 'Beta', 20)")
+        .await;
+    c.ok("SET SESSION sql_mode = ''").await;
+
+    let ans = c
+        .query("SELECT grp, sort_k + 1 FROM items_r2 GROUP BY grp ORDER BY grp")
+        .await;
+    assert_eq!(ans.rows(), [["a", "11"], ["b", "21"]]);
+
+    let ans2 = c
+        .query("SELECT grp, UPPER(name) FROM items_r2 GROUP BY grp ORDER BY grp")
+        .await;
+    assert_eq!(ans2.rows(), [["a", "ALPHA"], ["b", "BETA"]]);
+}
+
+#[tokio::test]
+async fn r2_3_update_changed_rows_preserves_alias_and_from_in_snapshot() {
+    let db = test_db();
+    let mut c = trust_session(&db, CAPS).await;
+    c.ok("CREATE TABLE u_alias (id INT PRIMARY KEY, a INT, b INT)").await;
+    c.ok("CREATE TABLE u_src (id INT PRIMARY KEY, v INT)").await;
+    c.ok("INSERT INTO u_alias VALUES (1, 10, 20), (2, 30, 30)").await;
+    c.ok("INSERT INTO u_src VALUES (1, 99)").await;
+
+    // Self-dependent assignment forces SnapshotByPk with table alias.
+    assert_eq!(
+        c.affected("UPDATE u_alias AS ua SET a = b, b = a WHERE ua.id = 1")
+            .await,
+        1
+    );
+    assert_eq!(
+        c.affected("UPDATE u_alias AS ua SET a = b, b = a WHERE ua.id = 2")
+            .await,
+        0
+    );
+
+    // Multi-table UPDATE ... FROM forces SnapshotByPk with FROM clause.
+    assert_eq!(
+        c.affected("UPDATE u_alias SET a = 99 FROM u_src WHERE u_alias.id = 1")
+            .await,
+        1
+    );
+    assert_eq!(
+        c.affected("UPDATE u_alias SET a = 99 FROM u_src WHERE u_alias.id = 1")
+            .await,
+        0
+    );
+}
+
+#[tokio::test]
+async fn c1_1_zero_param_prepared_session_calls_vars_and_info_schema_use_binary_protocol() {
+    let db = test_db();
+    let mut c = trust_session(&db, CAPS).await;
+    c.ok("CREATE TABLE h9_tbl (id INT AUTO_INCREMENT PRIMARY KEY, v INT)")
+        .await;
+    c.ok("INSERT INTO h9_tbl (v) VALUES (10)").await;
+    c.ok("SET @h9_v = 123").await;
+
+    for sql in [
+        "SELECT LAST_INSERT_ID()",
+        "SELECT LAST_INSERT_ID(42)",
+        "SELECT VERSION()",
+        "SELECT CONNECTION_ID()",
+        "SELECT FOUND_ROWS()",
+        "SELECT @h9_v",
+        "SELECT @@sql_mode",
+        "SELECT table_name FROM information_schema.tables WHERE table_name = 'h9_tbl'",
+    ] {
+        let (sid, n) = stmt_prepare(&mut c, sql).await;
+        assert_eq!(n, 0, "expected 0 params for {sql}");
+        c.write_packet(0, &build_execute_payload(sid, &[])).await;
+        let (cols, rows, _) = read_binary_result_set(&mut c).await;
+        assert_eq!(cols.len(), 1, "sql={sql}");
+        assert_eq!(rows.len(), 1, "sql={sql}");
+    }
+}
+
+#[tokio::test]
+async fn c1_2_type_blob_param_preserves_raw_bytes_and_charset63() {
+    let db = test_db();
+    let mut c = trust_session(&db, CAPS).await;
+    c.ok("CREATE TABLE t_h10_blob (id INT PRIMARY KEY, payload BLOB)")
+        .await;
+
+    let (ins_id, _) = stmt_prepare(&mut c, "INSERT INTO t_h10_blob VALUES (?, ?)").await;
+    for (id, raw) in [(1, b"0xdeadbeef".to_vec()), (2, b"\\xdeadbeef".to_vec())] {
+        c.write_packet(
+            0,
+            &build_execute_payload(ins_id, &[PsVal::I32(id), PsVal::Bytes(TYPE_BLOB, raw.clone())]),
+        )
+        .await;
+        assert!(decode_ok(&c.read_packet().await).is_ok());
+    }
+
+    send_com_query_bytes(&mut c, b"SELECT payload FROM t_h10_blob ORDER BY id").await;
+    let (_, rows) = read_text_result_with_meta(&mut c).await;
+    assert_eq!(rows[0][0].as_deref(), Some(b"0xdeadbeef".as_slice()));
+    assert_eq!(rows[1][0].as_deref(), Some(b"\\xdeadbeef".as_slice()));
+
+    let (echo_id, _) = stmt_prepare(&mut c, "SELECT ? AS raw_echo").await;
+    c.write_packet(
+        0,
+        &build_execute_payload(echo_id, &[PsVal::Bytes(TYPE_BLOB, b"A\x00B".to_vec())]),
+    )
+    .await;
+    let (cols, bin_rows, _) = read_binary_result_set(&mut c).await;
+    assert_eq!(cols[0].col_type, TYPE_BLOB);
+    assert_eq!(cols[0].charset, 63);
+    assert_ne!(cols[0].flags & 0x0080, 0);
+    assert!(matches!(&bin_rows[0][0], BinField::Bytes(b) if b == b"A\x00B"));
+
+    // Also via COM_STMT_SEND_LONG_DATA
+    let mut ld = vec![COM_STMT_SEND_LONG_DATA];
+    ld.extend_from_slice(&echo_id.to_le_bytes());
+    ld.extend_from_slice(&0u16.to_le_bytes());
+    ld.extend_from_slice(b"A\x00B");
+    c.write_packet(0, &ld).await;
+    c.write_packet(0, &build_execute_payload(echo_id, &[PsVal::LongDataOmitted(TYPE_BLOB)]))
+        .await;
+    let (ld_cols, ld_rows, _) = read_binary_result_set(&mut c).await;
+    assert_eq!(ld_cols[0].col_type, TYPE_BLOB);
+    assert_eq!(ld_cols[0].charset, 63);
+    assert!(matches!(&ld_rows[0][0], BinField::Bytes(b) if b == b"A\x00B"));
+}
+
+#[tokio::test]
+async fn c1_3_create_procedure_and_function_rejoin_without_multi_statements() {
+    let db = test_db();
+    // Connection WITHOUT CLIENT_MULTI_STATEMENTS
+    let mut c = trust_session(&db, CAPS).await;
+    c.ok("CREATE PROCEDURE p_rs_out(IN x INT, OUT total INT) BEGIN SELECT x AS val; SET total = x + 5; END")
+        .await;
+    c.ok("CREATE FUNCTION fn_c13(x INT) RETURNS INT DETERMINISTIC NO SQL BEGIN DECLARE y INT DEFAULT 1; SET y = x + y; RETURN y; END")
+        .await;
+    assert_eq!(c.scalar("SELECT fn_c13(4)").await, "5");
+
+    let (call_id, _) = stmt_prepare(&mut c, "CALL p_rs_out(?, ?)").await;
+    c.write_packet(0, &build_execute_payload(call_id, &[PsVal::I32(10), PsVal::Null]))
+        .await;
+    let (rs_cols, rs_rows, rs_status) = read_binary_result_set(&mut c).await;
+    assert_ne!(rs_status & SERVER_MORE_RESULTS_EXISTS, 0);
+    assert_eq!(rs_cols[0].name, "val");
+    match rs_rows[0][0] {
+        BinField::I32(10) | BinField::I64(10) => {}
+        ref other => panic!("expected 10, got {other:?}"),
+    }
+    let (out_cols, out_rows, out_status) = read_binary_result_set(&mut c).await;
+    assert_ne!(out_status & SERVER_PS_OUT_PARAMS, 0);
+    assert_ne!(out_status & SERVER_MORE_RESULTS_EXISTS, 0);
+    assert_eq!(out_cols[0].name, "total");
+    match out_rows[0][0] {
+        BinField::I32(15) | BinField::I64(15) => {}
+        ref other => panic!("expected 15, got {other:?}"),
+    }
+    assert!(decode_ok(&c.read_packet().await).is_ok());
+}
+
+#[tokio::test]
+async fn c1_4_send_long_data_overflow_emits_err_1153() {
+    let db = test_db();
+    let mut c = trust_session(&db, CAPS).await;
+    c.ok("CREATE TABLE ld_ovf (id INT PRIMARY KEY, b BLOB)").await;
+    let (sid, _) = stmt_prepare(&mut c, "INSERT INTO ld_ovf VALUES (?, ?)").await;
+
+    let half = 33 * 1024 * 1024;
+    let mut pkt1 = Vec::with_capacity(7 + half);
+    pkt1.push(COM_STMT_SEND_LONG_DATA);
+    pkt1.extend_from_slice(&sid.to_le_bytes());
+    pkt1.extend_from_slice(&1u16.to_le_bytes());
+    pkt1.resize(7 + half, b'a');
+    write_logical_packet(&mut c.stream, 0, &pkt1).await;
+
+    // Second chunk pushes buffered long_data > MAX_ALLOWED_PACKET (64 MiB);
+    // each COM_STMT_SEND_LONG_DATA command starts at sequence id 0.
+    let mut pkt2 = Vec::with_capacity(7 + half);
+    pkt2.push(COM_STMT_SEND_LONG_DATA);
+    pkt2.extend_from_slice(&sid.to_le_bytes());
+    pkt2.extend_from_slice(&1u16.to_le_bytes());
+    pkt2.resize(7 + half, b'b');
+    let _ = write_logical_packet(&mut c.stream, 0, &pkt2).await;
+
+    let (_, resp) = read_logical_packet(&mut c).await;
+    let ans = decode_err(&resp);
+    assert_eq!(ans.err_code(), Some(1153), "expected ER_NET_PACKET_TOO_LARGE (1153), got {ans:?}");
+    assert!(c.try_read_packet().await.is_none(), "connection must close after 1153");
+}
+
+#[tokio::test]
+async fn c2_1_c2_2_multi_dash_runs_and_prepared_div_placeholders() {
+    let db = test_db();
+    let mut c = trust_session(&db, CAPS).await;
+
+    assert_eq!(c.scalar("SELECT 5--1").await, "6");
+    assert_eq!(c.scalar("SELECT 5---1").await, "4");
+    assert_eq!(c.scalar("SELECT 5----1").await, "6");
+    assert_eq!(c.scalar("SELECT '5---1'").await, "5---1");
+    assert_eq!(c.scalar("SELECT 5 -- comment\n + 1").await, "6");
+
+    for (sql, params, expected) in [
+        ("SELECT ? DIV 2", vec![PsVal::I32(5)], 2i64),
+        ("SELECT 5 DIV ?", vec![PsVal::I32(2)], 2i64),
+        ("SELECT ? DIV ?", vec![PsVal::I32(-7), PsVal::I32(2)], -3i64),
+    ] {
+        let (sid, n) = stmt_prepare(&mut c, sql).await;
+        assert_eq!(n as usize, params.len(), "sql={sql}");
+        c.write_packet(0, &build_execute_payload(sid, &params)).await;
+        let (_, rows, _) = read_binary_result_set(&mut c).await;
+        match rows[0][0] {
+            BinField::I32(v) => assert_eq!(i64::from(v), expected, "sql={sql}"),
+            BinField::I64(v) => assert_eq!(v, expected, "sql={sql}"),
+            ref other => panic!("sql={sql}: unexpected {other:?}"),
+        }
+    }
+}
+
+#[tokio::test]
+async fn c2_3_replace_into_default_and_omitted_unique_remove_conflicts() {
+    let db = test_db();
+    let mut c = trust_session(&db, CAPS).await;
+    c.ok("CREATE TABLE t_rep_defuq (id INT PRIMARY KEY, u VARCHAR(20) UNIQUE DEFAULT 'same', note TEXT DEFAULT 'def')")
+        .await;
+    c.ok("INSERT INTO t_rep_defuq VALUES (1, 'same', 'first')").await;
+
+    assert_eq!(
+        c.affected("REPLACE INTO t_rep_defuq (id, u) VALUES (2, DEFAULT)").await,
+        2
+    );
+    assert_eq!(
+        c.rows("SELECT id, u, note FROM t_rep_defuq ORDER BY id").await,
+        [["2", "same", "def"]]
+    );
+
+    assert_eq!(
+        c.affected("REPLACE INTO t_rep_defuq (id) VALUES (3)").await,
+        2
+    );
+    assert_eq!(
+        c.rows("SELECT id, u, note FROM t_rep_defuq ORDER BY id").await,
+        [["3", "same", "def"]]
+    );
+}
+
+#[tokio::test]
+async fn c2_4_sql_calc_found_rows_on_union() {
+    let db = test_db();
+    let mut c = trust_session(&db, CAPS).await;
+    c.ok("CREATE TABLE u_fr (id INT PRIMARY KEY)").await;
+    c.ok("INSERT INTO u_fr VALUES (1), (2), (3), (4)").await;
+
+    let ans = c
+        .query("SELECT SQL_CALC_FOUND_ROWS id FROM u_fr UNION ALL SELECT id FROM u_fr LIMIT 2")
+        .await;
+    assert_eq!(ans.rows().len(), 2);
+    assert_eq!(c.scalar("SELECT FOUND_ROWS()").await, "8");
+
+    let ans2 = c
+        .query("SELECT SQL_CALC_FOUND_ROWS id FROM u_fr UNION SELECT id FROM u_fr LIMIT 2")
+        .await;
+    assert_eq!(ans2.rows().len(), 2);
+    assert_eq!(c.scalar("SELECT FOUND_ROWS()").await, "4");
+}
+
+#[tokio::test]
+async fn c2_5_use_database_isolation_and_unknown_1049() {
+    let db = test_db();
+    let mut c = trust_session(&db, CAPS).await;
+    c.ok("CREATE TABLE pub_only_tbl (k INT PRIMARY KEY)").await;
+    c.ok("INSERT INTO pub_only_tbl VALUES (1)").await;
+
+    let (code, _) = c.err("USE no_such_db_xyz").await;
+    assert_eq!(code, 1049);
+
+    c.ok("CREATE DATABASE iso_db2").await;
+    c.ok("USE iso_db2").await;
+    let (miss_code, _) = c.err("SELECT * FROM pub_only_tbl").await;
+    assert_eq!(miss_code, 1146);
+
+    c.ok("USE public").await;
+    assert_eq!(c.rows("SELECT k FROM pub_only_tbl").await, [["1"]]);
+}
+
+#[tokio::test]
+async fn c2_6_only_full_group_by_implicit_aggregate_and_having() {
+    let db = test_db();
+    let mut c = trust_session(&db, CAPS).await;
+    c.ok("CREATE TABLE grp_c26 (id INT PRIMARY KEY, grp TEXT, sort_k INT)")
+        .await;
+    c.ok("INSERT INTO grp_c26 VALUES (1, 'a', 10), (2, 'a', 20), (3, 'b', 5)")
+        .await;
+
+    let (code1, _) = c.err("SELECT id, COUNT(*) FROM grp_c26").await;
+    assert_eq!(code1, 1055);
+    let (code2, _) = c
+        .err("SELECT grp, COUNT(*) FROM grp_c26 GROUP BY grp HAVING sort_k > 0")
+        .await;
+    assert_eq!(code2, 1055);
+    // Scalar subquery with aggregate must NOT trigger outer implicit aggregate check.
+    assert_eq!(
+        c.rows("SELECT id, (SELECT COUNT(*) FROM grp_c26) FROM grp_c26 ORDER BY id LIMIT 1")
+            .await,
+        [["1", "3"]]
+    );
+
+    c.ok("SET SESSION sql_mode = ''").await;
+    let r1 = c.query("SELECT id, COUNT(*) FROM grp_c26").await;
+    assert_eq!(r1.rows().len(), 1);
+    let r2 = c
+        .query("SELECT grp, COUNT(*) FROM grp_c26 GROUP BY grp HAVING sort_k > 0 ORDER BY grp")
+        .await;
+    assert_eq!(r2.rows(), [["a", "2"], ["b", "1"]]);
+}
