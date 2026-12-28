@@ -86,6 +86,47 @@ const SHARDS: usize = 256;
 /// How many change epochs the tables are spread over.
 const EPOCH_SLOTS: usize = 1024;
 
+/// How many table buckets and thread stripes track in-flight table mutations.
+const IN_FLIGHT_BUCKETS: usize = 64;
+const IN_FLIGHT_STRIPES: usize = 8;
+
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct PaddedAtomicU64(AtomicU64);
+
+/// RAII guard keeping a table's in-flight mutation stripe non-zero while a writer
+/// is publishing RocksDB, row-cache, SMFI, and ART state before advancing epochs.
+#[derive(Debug)]
+pub struct InFlightTableMutationGuard<'a> {
+    slot: Option<&'a AtomicU64>,
+}
+
+impl Drop for InFlightTableMutationGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot {
+            slot.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Owned variant of [`InFlightTableMutationGuard`] for commit paths that cross
+/// async `.await` points or move across preparation/finish structs.
+#[derive(Debug)]
+pub struct OwnedInFlightTableMutationGuard {
+    locks: Arc<RowLocks>,
+    slot_idx: usize,
+}
+
+impl Drop for OwnedInFlightTableMutationGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(slot) = self.locks.in_flight_mutations.get(self.slot_idx) {
+            slot.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
 /// The longest a waiter sleeps before it looks at its deadlines and the cancel flag.
 const WAIT_TICK: Duration = Duration::from_millis(50);
 
@@ -759,6 +800,9 @@ pub struct RowLocks {
     /// for itself.
     thread_bound: Mutex<HashMap<u64, u64>>,
     has_thread_bound: AtomicUsize,
+    /// Per-table-bucket, thread-striped in-flight mutation counters fenced around
+    /// RocksDB write -> row_cache.invalidate -> SMFI update -> epoch advance.
+    in_flight_mutations: Box<[PaddedAtomicU64]>,
 }
 
 impl Default for RowLocks {
@@ -781,6 +825,9 @@ impl RowLocks {
             deadlocks: AtomicU64::new(0),
             thread_bound: Mutex::new(HashMap::new()),
             has_thread_bound: AtomicUsize::new(0),
+            in_flight_mutations: (0..(IN_FLIGHT_BUCKETS * IN_FLIGHT_STRIPES))
+                .map(|_| PaddedAtomicU64::default())
+                .collect(),
         }
     }
 
@@ -916,6 +963,49 @@ impl RowLocks {
     #[inline]
     pub fn non_escrow_table_epoch(&self, table: &str) -> u64 {
         self.non_escrow_epoch_slot_of(table_hash(table)).load(Ordering::SeqCst)
+    }
+
+    #[inline]
+    fn in_flight_slot_idx(table: &str) -> usize {
+        let bucket = (table_hash(table) as usize) % IN_FLIGHT_BUCKETS;
+        let stripe = (current_thread_token() as usize) & (IN_FLIGHT_STRIPES - 1);
+        bucket * IN_FLIGHT_STRIPES + stripe
+    }
+
+    /// Mark a table mutation in flight until the returned guard drops after
+    /// RocksDB write, row-cache invalidation, SMFI/ART update, and epoch bump.
+    #[inline]
+    pub fn begin_table_mutation(&self, table: &str) -> InFlightTableMutationGuard<'_> {
+        let idx = Self::in_flight_slot_idx(table);
+        let slot = self.in_flight_mutations.get(idx).map(|entry| {
+            entry.0.fetch_add(1, Ordering::SeqCst);
+            &entry.0
+        });
+        InFlightTableMutationGuard { slot }
+    }
+
+    /// Owned variant of [`Self::begin_table_mutation`].
+    #[inline]
+    pub fn begin_table_mutation_owned(self: &Arc<Self>, table: &str) -> OwnedInFlightTableMutationGuard {
+        let idx = Self::in_flight_slot_idx(table);
+        if let Some(entry) = self.in_flight_mutations.get(idx) {
+            entry.0.fetch_add(1, Ordering::SeqCst);
+        }
+        OwnedInFlightTableMutationGuard {
+            locks: Arc::clone(self),
+            slot_idx: idx,
+        }
+    }
+
+    /// Returns `true` if any thread currently has an in-flight mutation fence
+    /// on `table`'s bucket.
+    #[inline]
+    pub fn has_in_flight_mutation(&self, table: &str) -> bool {
+        let bucket = (table_hash(table) as usize) % IN_FLIGHT_BUCKETS;
+        let base = bucket * IN_FLIGHT_STRIPES;
+        self.in_flight_mutations
+            .get(base..base + IN_FLIGHT_STRIPES)
+            .is_some_and(|slots| slots.iter().any(|slot| slot.0.load(Ordering::SeqCst) != 0))
     }
 
     #[inline]
@@ -2533,5 +2623,20 @@ mod tests {
             assert!(locks.holder("t", 3).is_some());
         }
         assert_eq!(locks.holder("t", 3), None);
+    }
+
+    #[test]
+    fn in_flight_mutation_guard_fences_concurrent_threads_until_drop() {
+        let locks = Arc::new(RowLocks::new());
+        assert!(!locks.has_in_flight_mutation("t"));
+        {
+            let _g1 = locks.begin_table_mutation("t");
+            assert!(locks.has_in_flight_mutation("t"));
+            let _g2 = locks.begin_table_mutation_owned("t");
+            assert!(locks.has_in_flight_mutation("t"));
+            drop(_g1);
+            assert!(locks.has_in_flight_mutation("t"));
+        }
+        assert!(!locks.has_in_flight_mutation("t"));
     }
 }

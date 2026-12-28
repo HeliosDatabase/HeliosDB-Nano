@@ -6946,6 +6946,7 @@ impl EmbeddedDatabase {
 
         for table in &targets {
             let schema = catalog.get_table_schema(table)?;
+            self.storage.implicit_smfi().forget_fruitless_scans(table);
             let row_count = match self.storage.art_indexes().pk_index_len(table) {
                 Some(n) => n as u64,
                 None => self.storage.count_table_rows(table)? as u64,
@@ -26124,7 +26125,7 @@ impl EmbeddedDatabase {
         else {
             return Ok(None);
         };
-        let (sort_col_expr, ascending, nulls_first, had_mismatch_null_dir) =
+        let (sort_col_expr, ascending, nulls_first, _had_mismatch_null_dir) =
             match (sort_exprs.as_slice(), sort_asc.as_slice()) {
                 ([col_expr], [asc]) => (col_expr, *asc, *asc, false),
                 (
@@ -26241,6 +26242,15 @@ impl EmbeddedDatabase {
             return Ok(None);
         }
 
+        let ddl_gen = self.storage.smfi_table_ddl_generation(table_name);
+        let art = self.storage.art_indexes();
+        let registry_epoch_before = art.registry_epoch();
+        let Some(before_stamp) =
+            storage::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(&self.storage, table_name)
+        else {
+            return Ok(None);
+        };
+
         let mut same_col_bounds: Option<(Option<(Vec<u8>, bool)>, Option<(Vec<u8>, bool)>, String)> = None;
         if let Some(pred) = filter_pred {
             let Some(range_spec) = sql::executor::scan::exact_indexed_range_for_topk(
@@ -26281,6 +26291,14 @@ impl EmbeddedDatabase {
                 else {
                     return Ok(None);
                 };
+                if self.storage.smfi_table_ddl_generation(table_name) != ddl_gen
+                    || art.registry_epoch() != registry_epoch_before
+                    || self.storage.has_uncommitted_writes_for_table(table_name)
+                    || storage::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(&self.storage, table_name)
+                        != Some(before_stamp)
+                {
+                    return Ok(None);
+                }
                 for t in &mut tuples {
                     t.row_id = None;
                 }
@@ -26300,7 +26318,6 @@ impl EmbeddedDatabase {
             return Ok(None);
         }
 
-        let art = self.storage.art_indexes();
         let (index_name, lower_bound, upper_bound) = match same_col_bounds {
             Some((lower, upper, idx_name)) => (idx_name, lower, upper),
             None => {
@@ -26323,40 +26340,57 @@ impl EmbeddedDatabase {
         };
 
         let sort_col_nullable = sort_col.nullable && !sort_col.primary_key;
-        let null_key_absent = !sort_col_nullable
-            || (matches!(
-                sort_col.data_type,
-                DataType::Int2
-                    | DataType::Int4
-                    | DataType::Int8
-                    | DataType::Float4
-                    | DataType::Float8
-                    | DataType::Date
-                    | DataType::Time
-                    | DataType::Timestamp
-                    | DataType::Timestamptz
-                    | DataType::Uuid
-            ) && !art.index_has_key(&index_name, &[0u8]));
-        if had_mismatch_null_dir && !null_key_absent {
+        let is_zero_key_null_type = matches!(
+            sort_col.data_type,
+            DataType::Int2
+                | DataType::Int4
+                | DataType::Int8
+                | DataType::Float4
+                | DataType::Float8
+                | DataType::Date
+                | DataType::Time
+                | DataType::Timestamp
+                | DataType::Timestamptz
+                | DataType::Uuid
+        );
+        if sort_col_nullable && (filter_pred.is_some() || !is_zero_key_null_type) {
             return Ok(None);
         }
-        if !null_key_absent {
-            return Ok(None);
-        }
+        let check_null_key = filter_pred.is_none() && sort_col_nullable;
 
         let mut unique_cols = proj_col_indices.clone();
         unique_cols.sort_unstable();
         unique_cols.dedup();
         let decode_cols = (unique_cols.len() < scan_schema.columns.len()).then_some(unique_cols.as_slice());
 
-        let row_ids = art.index_range_scan_row_ids_offset_limit(
-            &index_name,
-            lower_bound.as_ref().map(|(k, inc)| (k.as_slice(), *inc)),
-            upper_bound.as_ref().map(|(k, inc)| (k.as_slice(), *inc)),
-            ascending,
-            0,
-            eff_limit,
-        );
+        let Some((index_epoch_arc, index_epoch_before, has_null, row_ids)) =
+            art.index_range_scan_row_ids_offset_limit_with_epoch(
+                &index_name,
+                lower_bound.as_ref().map(|(k, inc)| (k.as_slice(), *inc)),
+                upper_bound.as_ref().map(|(k, inc)| (k.as_slice(), *inc)),
+                ascending,
+                0,
+                eff_limit,
+                check_null_key,
+                check_null_key,
+            )
+        else {
+            return Ok(None);
+        };
+        if has_null
+            || index_epoch_arc.load(std::sync::atomic::Ordering::Acquire) != index_epoch_before
+            || art.registry_epoch() != registry_epoch_before
+            || self.storage.smfi_table_ddl_generation(table_name) != ddl_gen
+            || self.storage.has_uncommitted_writes_for_table(table_name)
+            || storage::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(&self.storage, table_name)
+                != Some(before_stamp)
+        {
+            return Ok(None);
+        }
+        if row_ids.is_empty() {
+            let schema_opt = need_schema.then(|| plan.schema());
+            return Ok(Some((Vec::new(), schema_opt)));
+        }
         let batch_tuples = self.storage.get_rows_by_ids_projected_batch(
             table_name,
             &row_ids,
@@ -26364,7 +26398,15 @@ impl EmbeddedDatabase {
             decode_cols,
             None,
         )?;
-        if batch_tuples.len() != row_ids.len() || batch_tuples.iter().any(Option::is_none) {
+        if batch_tuples.len() != row_ids.len()
+            || batch_tuples.iter().any(Option::is_none)
+            || index_epoch_arc.load(std::sync::atomic::Ordering::Acquire) != index_epoch_before
+            || art.registry_epoch() != registry_epoch_before
+            || self.storage.smfi_table_ddl_generation(table_name) != ddl_gen
+            || self.storage.has_uncommitted_writes_for_table(table_name)
+            || storage::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(&self.storage, table_name)
+                != Some(before_stamp)
+        {
             return Ok(None);
         }
 

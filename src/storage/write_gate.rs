@@ -4005,6 +4005,7 @@ impl WriteGate {
         let affected_manual_indexes = Arc::clone(&first_item.affected_manual_indexes);
 
         let row_key = super::row_locks::RowKey::new(table_name, row_id);
+        let _in_flight = esc.locks.begin_table_mutation_owned(table_name);
         let expected_epoch = esc.locks.non_escrow_table_epoch(table_name);
         let bounds = esc.table_locks.row_lock_bounds();
         let cached = match esc.locks.acquire_escrow_commit(
@@ -5796,6 +5797,7 @@ impl WriteGate {
         }
         drop(wal_counters);
 
+        let cohort_in_flight = Self::begin_cohort_in_flight(prepared_escrow.as_ref(), &payloads);
         let cohort_attempt = WriteAttempt::default();
         let raw_applied =
             match self.verify_and_guard_sharded_combiner(payloads.iter().map(|p| p.expected_shard_gen), &combined) {
@@ -5807,6 +5809,7 @@ impl WriteGate {
         if let Some(p) = prepared_escrow {
             Self::settle_prepared_cohort(p, &mut payloads, raw_applied.is_ok());
         }
+        drop(cohort_in_flight);
         if raw_applied.is_ok() {
             let mut skipped_wal: Option<(Arc<parking_lot::RwLock<super::wal::WriteAheadLog>>, u64)> = None;
             for p in &payloads {
@@ -6423,6 +6426,34 @@ impl WriteGate {
         })
     }
 
+    fn begin_cohort_in_flight(
+        prepared: Option<&PreparedCohortEscrow>,
+        payloads: &[CombinePayload],
+    ) -> Vec<super::row_locks::OwnedInFlightTableMutationGuard> {
+        let Some(p) = prepared else {
+            return Vec::new();
+        };
+        let Some(ref locks) = p.locks else {
+            return Vec::new();
+        };
+        let mut seen: Vec<&str> = Vec::with_capacity(4);
+        for row in &p.locked_rows {
+            if let Some(tbl) = payloads
+                .get(row.first_ticket_idx)
+                .and_then(|pl| pl.escrow.as_ref())
+                .and_then(|e| e.items.get(row.first_item_idx))
+                .map(|it| it.table_name.as_str())
+            {
+                if !seen.contains(&tbl) {
+                    seen.push(tbl);
+                }
+            }
+        }
+        seen.into_iter()
+            .map(|tbl| locks.begin_table_mutation_owned(tbl))
+            .collect()
+    }
+
     fn settle_prepared_cohort(mut prepared: PreparedCohortEscrow, payloads: &mut [CombinePayload], applied_ok: bool) {
         fn note_table<'a>(table_smfi: &mut Vec<(&'a str, bool)>, tbl: &'a str, ok: bool) {
             if let Some((_, existing)) = table_smfi.iter_mut().find(|(t, _)| *t == tbl) {
@@ -6703,6 +6734,7 @@ impl WriteGate {
                 return Err(e);
             }
         }
+        let cohort_in_flight = Self::begin_cohort_in_flight(Some(&prepared), &payloads);
         let applied = match self.guard_sharded_fallback(&batch) {
             Ok(_shard_guard) => match attempt {
                 Some(a) => self.write_observed(db, batch, None, a),
@@ -6713,6 +6745,7 @@ impl WriteGate {
         drop(_guards);
         Self::resolve_payload_wals(&mut payloads, extra_staged_wals, applied.is_ok(), &mut checkpoints);
         Self::settle_prepared_cohort(prepared, &mut payloads, applied.is_ok());
+        drop(cohort_in_flight);
         if applied.is_ok() {
             Self::publish_payload_snapshots(&mut payloads, &mut checkpoints);
         }

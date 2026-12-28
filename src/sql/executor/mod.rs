@@ -1760,6 +1760,22 @@ impl<'a> Executor<'a> {
             _ => return Ok(None),
         };
 
+        let ddl_gen = storage.smfi_table_ddl_generation(&spec.table_name);
+        let Some(before_stamp) =
+            crate::storage::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(storage, &spec.table_name)
+        else {
+            return Ok(None);
+        };
+        let fence_still_clean = || -> bool {
+            !storage.is_branch_active()
+                && !storage.has_uncommitted_writes_for_table(&spec.table_name)
+                && storage.smfi_table_ddl_generation(&spec.table_name) == ddl_gen
+                && crate::storage::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(
+                    storage,
+                    &spec.table_name,
+                ) == Some(before_stamp)
+        };
+
         if let Some(pred) = range_predicate {
             let Some(c1) = col1 else {
                 return Ok(None);
@@ -1828,6 +1844,9 @@ impl<'a> Executor<'a> {
             else {
                 return Ok(None);
             };
+            if !fence_still_clean() {
+                return Ok(None);
+            }
             let tuples_opt = if uniform_asc {
                 let start_base = match eff_op {
                     BinaryOperator::Gt => entries.partition_point(|e| (e.key0, e.key1) <= (v0, v1)),
@@ -1845,6 +1864,7 @@ impl<'a> Executor<'a> {
                     start,
                     limit,
                     false,
+                    before_stamp,
                 )?
             } else {
                 let bound_end = match eff_op {
@@ -1865,11 +1885,15 @@ impl<'a> Executor<'a> {
                     lo,
                     take,
                     true,
+                    before_stamp,
                 )?
             };
             let Some(tuples) = tuples_opt else {
                 return Ok(None);
             };
+            if !fence_still_clean() {
+                return Ok(None);
+            }
             let input: Box<dyn PhysicalOperator> =
                 Box::new(MaterializedOperator::new(tuples, Arc::clone(&spec.output_schema)));
             return Ok(Some(Box::new(
@@ -1889,6 +1913,9 @@ impl<'a> Executor<'a> {
         else {
             return Ok(None);
         };
+        if !fence_still_clean() {
+            return Ok(None);
+        }
         let tuples_opt = if uniform_asc {
             storage.materialize_order_perm_tuples(
                 &spec.table_name,
@@ -1900,6 +1927,7 @@ impl<'a> Executor<'a> {
                 offset,
                 limit,
                 false,
+                before_stamp,
             )?
         } else if offset >= entries.len() {
             Some(Vec::new())
@@ -1917,11 +1945,15 @@ impl<'a> Executor<'a> {
                 lo,
                 take,
                 true,
+                before_stamp,
             )?
         };
         let Some(tuples) = tuples_opt else {
             return Ok(None);
         };
+        if !fence_still_clean() {
+            return Ok(None);
+        }
         let input: Box<dyn PhysicalOperator> =
             Box::new(MaterializedOperator::new(tuples, Arc::clone(&spec.output_schema)));
         Ok(Some(Box::new(
@@ -2158,7 +2190,7 @@ impl<'a> Executor<'a> {
             col_idx,
             column_name,
             index_name,
-            entry_count,
+            entry_count: _,
             ascending,
             nulls_last,
             lower,
@@ -2286,81 +2318,98 @@ impl<'a> Executor<'a> {
         } else {
             owned_merged_caller_hint.as_ref().or(owned_proj_hint.as_ref())
         };
+        let ddl_gen = storage.smfi_table_ddl_generation(table_name);
+        let registry_epoch_before = art.registry_epoch();
+        let Some(before_stamp) =
+            crate::storage::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(storage, table_name)
+        else {
+            return Ok(None);
+        };
+        let is_fence_valid = |locked_epoch: Option<&(Arc<std::sync::atomic::AtomicU64>, u64)>| -> bool {
+            storage.smfi_table_ddl_generation(table_name) == ddl_gen
+                && art.registry_epoch() == registry_epoch_before
+                && !storage.has_uncommitted_writes_for_table(table_name)
+                && locked_epoch.is_none_or(|(arc, expected)| {
+                    arc.load(std::sync::atomic::Ordering::Acquire) == *expected
+                })
+                && crate::storage::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(storage, table_name)
+                    == Some(before_stamp)
+        };
+        let (hint_prefix, hint_cols) = match decode_hint {
+            Some(scan::ScanDecodeHint::Columns(cols)) => (None, Some(cols.as_slice())),
+            Some(scan::ScanDecodeHint::Prefix(plen)) => (Some(*plen), None),
+            None => (None, None),
+        };
         let sort_col_nullable = schema.columns.get(col_idx).is_none_or(|c| c.nullable && !c.primary_key);
-        let null_key_absent = self.transaction().is_none()
-            && !storage.is_branch_active()
-            && schema.columns.get(col_idx).is_some_and(|c| {
-                matches!(
-                    c.data_type,
-                    crate::DataType::Int2
-                        | crate::DataType::Int4
-                        | crate::DataType::Int8
-                        | crate::DataType::Float4
-                        | crate::DataType::Float8
-                        | crate::DataType::Date
-                        | crate::DataType::Time
-                        | crate::DataType::Timestamp
-                        | crate::DataType::Timestamptz
-                        | crate::DataType::Uuid
-                )
-            })
-            && !art.index_has_key(&index_name, &[0u8]);
-        let effective_nullable = sort_col_nullable && !null_key_absent;
-        let can_batch_row_fetch =
-            self.transaction().is_none() && !storage.is_branch_active() && storage.key_manager_ref().is_none();
+        let is_null_zero_key_type = schema.columns.get(col_idx).is_some_and(|c| {
+            matches!(
+                c.data_type,
+                crate::DataType::Int2
+                    | crate::DataType::Int4
+                    | crate::DataType::Int8
+                    | crate::DataType::Float4
+                    | crate::DataType::Float8
+                    | crate::DataType::Date
+                    | crate::DataType::Time
+                    | crate::DataType::Timestamp
+                    | crate::DataType::Timestamptz
+                    | crate::DataType::Uuid
+            )
+        });
+        let mut locked_index_epoch: Option<(Arc<std::sync::atomic::AtomicU64>, u64)> = None;
+        let effective_nullable = sort_col_nullable;
 
-        if residual.is_none() && !effective_nullable && limit != usize::MAX {
-            let row_ids = art.index_range_scan_row_ids_offset_limit(
-                &index_name,
-                lower.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
-                upper.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
-                ascending,
-                offset,
-                limit,
-            );
-            let mut ordered: Option<Vec<Tuple>> = None;
-            if can_batch_row_fetch {
-                let batch_cols_opt = match decode_hint {
-                    Some(scan::ScanDecodeHint::Columns(cols)) => Some(std::borrow::Cow::Borrowed(cols.as_slice())),
-                    Some(scan::ScanDecodeHint::Prefix(plen)) if *plen < schema.columns.len() => {
-                        Some(std::borrow::Cow::Owned((0..*plen).collect::<Vec<usize>>()))
-                    }
-                    _ => None,
-                };
-                let batch_tuples = storage.get_rows_by_ids_projected_batch(
-                    table_name,
-                    &row_ids,
-                    schema.as_ref(),
-                    batch_cols_opt.as_deref(),
-                    None,
-                )?;
-                let mut collected = Vec::with_capacity(row_ids.len());
-                for t_opt in batch_tuples {
-                    if let Some(t) = t_opt {
-                        collected.push(t);
-                    }
-                }
-                if collected.len() == row_ids.len() {
-                    ordered = Some(collected);
-                }
-            } else {
-                let mut collected = Vec::with_capacity(row_ids.len());
-                for &rid in &row_ids {
-                    let tuple_opt = match decode_hint {
-                        Some(hint) => {
-                            scan::fetch_row_with_decode_hint(storage, table_name, rid, schema.as_ref(), Some(hint))?
-                        }
-                        None => storage.get_row_by_id(table_name, rid, schema.as_ref())?,
-                    };
-                    if let Some(t) = tuple_opt {
-                        collected.push(t);
-                    }
-                }
-                if collected.len() == row_ids.len() {
-                    ordered = Some(collected);
-                }
+        if residual.is_none() && limit != usize::MAX && (!sort_col_nullable || is_null_zero_key_type) {
+            let check_null_key = sort_col_nullable && is_null_zero_key_type;
+            let Some((ep_arc, ep_before, has_null, row_ids)) =
+                art.index_range_scan_row_ids_offset_limit_with_epoch(
+                    &index_name,
+                    lower.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
+                    upper.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
+                    ascending,
+                    offset,
+                    limit,
+                    check_null_key,
+                    check_null_key,
+                )
+            else {
+                return Ok(None);
+            };
+            locked_index_epoch = Some((ep_arc, ep_before));
+            if !is_fence_valid(locked_index_epoch.as_ref()) {
+                return Ok(None);
             }
-            if let Some(ordered_rows) = ordered {
+            if !has_null {
+                let ordered_rows = if row_ids.is_empty() {
+                    Vec::new()
+                } else {
+                    let snapshot = storage.db.snapshot();
+                    if !is_fence_valid(locked_index_epoch.as_ref()) {
+                        return Ok(None);
+                    }
+                    let fetched = storage.get_rows_by_ids_snapshot_projected(
+                        &snapshot,
+                        table_name,
+                        &row_ids,
+                        schema.as_ref(),
+                        hint_prefix,
+                        hint_cols,
+                    )?;
+                    drop(snapshot);
+                    if !is_fence_valid(locked_index_epoch.as_ref()) {
+                        return Ok(None);
+                    }
+                    let mut collected = Vec::with_capacity(row_ids.len());
+                    for t_opt in fetched {
+                        if let Some(t) = t_opt {
+                            collected.push(t);
+                        }
+                    }
+                    if collected.len() != row_ids.len() {
+                        return Ok(None);
+                    }
+                    collected
+                };
                 let scan_op: Box<dyn PhysicalOperator> = Box::new(
                     scan::ScanOperator::new(
                         table_name.clone(),
@@ -2384,6 +2433,9 @@ impl<'a> Executor<'a> {
                     }
                     None => scan_op,
                 };
+                if !is_fence_valid(locked_index_epoch.as_ref()) {
+                    return Ok(None);
+                }
                 return Ok(Some(Box::new(
                     LimitOperator::new(after_project, limit, 0).with_timeout(self.timeout_ctx.clone()),
                 )));
@@ -2391,7 +2443,14 @@ impl<'a> Executor<'a> {
         }
 
         let k_target = limit.saturating_add(offset);
-        let total = entry_count as usize;
+        let Some(fresh_entry_count) = art.index_entry_count(&index_name) else {
+            return Ok(None);
+        };
+        let total = fresh_entry_count as usize;
+        let snapshot = storage.db.snapshot();
+        if !is_fence_valid(locked_index_epoch.as_ref()) {
+            return Ok(None);
+        }
         let tight_index_bound = materialized_predicate.is_none()
             || (pred_cols_exact && (lower.is_some() || upper.is_some()) && pred_cols.as_slice() == [col_idx]);
         let mut fetch_k = if tight_index_bound {
@@ -2437,214 +2496,145 @@ impl<'a> Executor<'a> {
             let mut asc_nullable_pairs: Option<Vec<(Vec<u8>, crate::storage::RowId)>> = None;
             let mut row_ids_only: Vec<crate::storage::RowId> = Vec::new();
             let exhausted: bool;
+            let ep_arc: Arc<std::sync::atomic::AtomicU64>;
+            let ep_before: u64;
 
             if ascending && effective_nullable {
-                let pairs = art.index_range_scan(
+                let Some((arc, ep, pairs)) = art.index_range_scan_with_epoch(
                     &index_name,
                     lower.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
                     upper.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
                     Some(fetch_k),
-                );
+                ) else {
+                    return Ok(None);
+                };
+                ep_arc = arc;
+                ep_before = ep;
                 exhausted = pairs.len() < fetch_k;
                 asc_nullable_pairs = Some(pairs);
             } else if ascending {
                 nulls_complete = true;
-                row_ids_only = art.index_range_scan_row_ids(
+                let Some((arc, ep, rids)) = art.index_range_scan_row_ids_with_epoch(
                     &index_name,
                     lower.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
                     upper.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
                     true,
                     Some(fetch_k),
-                );
+                ) else {
+                    return Ok(None);
+                };
+                ep_arc = arc;
+                ep_before = ep;
+                row_ids_only = rids;
                 exhausted = row_ids_only.len() < fetch_k;
             } else if !effective_nullable {
                 nulls_complete = true;
-                row_ids_only = art.index_range_scan_row_ids(
+                let Some((arc, ep, rids)) = art.index_range_scan_row_ids_with_epoch(
                     &index_name,
                     lower.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
                     upper.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
                     false,
                     Some(fetch_k),
-                );
+                ) else {
+                    return Ok(None);
+                };
+                ep_arc = arc;
+                ep_before = ep;
+                row_ids_only = rids;
                 exhausted = row_ids_only.len() < fetch_k;
-            } else if !nulls_last {
-                // DESC NULLS FIRST on nullable numeric/date/time/uuid: `[0x00]` NULLs first,
-                // then non-NULLs descending strictly above `[0x00]`.
-                let mut combined = if zero_in_bounds {
-                    art.index_range_scan_row_ids(
-                        &index_name,
-                        Some((zero_key, true)),
-                        Some((zero_key, true)),
-                        true,
-                        Some(fetch_k),
-                    )
-                } else {
-                    Vec::new()
-                };
-                let null_exhausted = combined.len() < fetch_k;
-                nulls_complete = true;
-                let rev = art.index_range_scan_row_ids(
-                    &index_name,
-                    lower_above_zero
-                        .as_ref()
-                        .map(|(key, inclusive)| (key.as_slice(), *inclusive)),
-                    upper.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
-                    false,
-                    Some(fetch_k),
-                );
-                exhausted = rev.len() < fetch_k && null_exhausted;
-                combined.extend(rev);
-                row_ids_only = combined;
             } else {
-                // DESC NULLS LAST: non-NULLs descending first, append `[0x00]` NULLs if short
-                // (or when a residual filter may discard non-NULL candidates).
-                let mut combined = art.index_range_scan_row_ids(
+                nulls_complete = true;
+                let Some((arc, ep, rids, is_exhausted)) = art.index_range_scan_desc_split_nulls_with_epoch(
                     &index_name,
                     lower_above_zero
                         .as_ref()
                         .map(|(key, inclusive)| (key.as_slice(), *inclusive)),
                     upper.as_ref().map(|(key, inclusive)| (key.as_slice(), *inclusive)),
-                    false,
-                    Some(fetch_k),
-                );
-                let rev_exhausted = combined.len() < fetch_k;
-                nulls_complete = true;
-                let null_exhausted = if !zero_in_bounds {
-                    true
-                } else if residual.is_some() || combined.len() < k_target {
-                    let nulls = art.index_range_scan_row_ids(
-                        &index_name,
-                        Some((zero_key, true)),
-                        Some((zero_key, true)),
-                        true,
-                        Some(fetch_k),
-                    );
-                    let exhausted_nulls = nulls.len() < fetch_k;
-                    combined.extend(nulls);
-                    exhausted_nulls
-                } else {
-                    false
+                    fetch_k,
+                    k_target,
+                    nulls_last,
+                    zero_in_bounds,
+                    residual.is_some(),
+                ) else {
+                    return Ok(None);
                 };
-                exhausted = rev_exhausted && null_exhausted;
-                row_ids_only = combined;
+                ep_arc = arc;
+                ep_before = ep;
+                row_ids_only = rids;
+                exhausted = is_exhausted;
+            }
+
+            match &locked_index_epoch {
+                Some((prev_arc, prev_ep)) => {
+                    if !Arc::ptr_eq(prev_arc, &ep_arc) || ep_before != *prev_ep {
+                        return Ok(None);
+                    }
+                }
+                None => {
+                    locked_index_epoch = Some((ep_arc, ep_before));
+                }
+            }
+            if !is_fence_valid(locked_index_epoch.as_ref()) {
+                return Ok(None);
             }
 
             let candidate_len = asc_nullable_pairs.as_ref().map_or(row_ids_only.len(), Vec::len);
-            if asc_nullable_pairs.is_none() && can_batch_row_fetch {
-                let owned_prefix_cols = match decode_hint {
-                    Some(scan::ScanDecodeHint::Prefix(n)) if *n < schema.columns.len() => {
-                        Some((0..*n).collect::<Vec<usize>>())
-                    }
-                    _ => None,
-                };
-                let batch_cols = match decode_hint {
-                    Some(scan::ScanDecodeHint::Columns(cols)) => Some(cols.as_slice()),
-                    Some(scan::ScanDecodeHint::Prefix(_)) => owned_prefix_cols.as_deref(),
-                    _ => None,
-                };
-                let mut chunk_start = 0usize;
-                'batch_outer: while chunk_start < candidate_len {
-                    if fetched >= ABORT_MIN_FETCHES && budget_started.elapsed() > ABORT_BUDGET {
-                        tracing::debug!(
-                            "ordered index top-k aborted after {} fetches in {:?} (cold storage); \
-                             falling back to generic sort for '{}' on {}.{}",
-                            fetched,
-                            budget_started.elapsed(),
-                            index_name,
-                            table_name,
-                            column_name,
-                        );
-                        return Ok(None);
-                    }
-                    let rem = if nulls_last {
-                        k_target.saturating_sub(non_null.len())
-                    } else {
-                        k_target.saturating_sub(null_head.len() + non_null.len())
-                    }
-                    .max(1);
-                    let max_chunk = if residual.is_none() { rem.min(64) } else { 64 };
-                    let chunk_end = (chunk_start + max_chunk).min(candidate_len);
-                    let Some(chunk_ids) = row_ids_only.get(chunk_start..chunk_end) else {
+            let mut chunk_start = 0usize;
+            'batch_outer: while chunk_start < candidate_len {
+                if fetched >= ABORT_MIN_FETCHES && budget_started.elapsed() > ABORT_BUDGET {
+                    tracing::debug!(
+                        "ordered index top-k aborted after {} fetches in {:?} (cold storage); \
+                         falling back to generic sort for '{}' on {}.{}",
+                        fetched,
+                        budget_started.elapsed(),
+                        index_name,
+                        table_name,
+                        column_name,
+                    );
+                    return Ok(None);
+                }
+                let rem = if nulls_last {
+                    k_target.saturating_sub(non_null.len())
+                } else {
+                    k_target.saturating_sub(null_head.len() + non_null.len())
+                }
+                .max(1);
+                let max_chunk = if residual.is_none() { rem.min(64) } else { 64 };
+                let chunk_end = (chunk_start + max_chunk).min(candidate_len);
+
+                let (chunk_pairs_opt, chunk_ids_cow) = if let Some(pairs) = &asc_nullable_pairs {
+                    let Some(pairs_slice) = pairs.get(chunk_start..chunk_end) else {
                         break;
                     };
-                    fetched += chunk_ids.len();
-                    let batch_tuples = storage.get_rows_by_ids_projected_batch(
-                        table_name,
-                        chunk_ids,
-                        schema.as_ref(),
-                        batch_cols,
-                        None,
-                    )?;
-                    for tuple_opt in batch_tuples {
-                        let Some(tuple) = tuple_opt else {
-                            continue;
-                        };
-                        if let Some((evaluator, pred)) = &residual {
-                            match evaluator.evaluate(pred, &tuple)? {
-                                crate::Value::Boolean(true) => {}
-                                crate::Value::Boolean(false) | crate::Value::Null => continue,
-                                other => {
-                                    return Err(Error::query_execution(format!(
-                                        "Filter predicate must evaluate to boolean, got: {:?}",
-                                        other
-                                    )));
-                                }
+                    let ids: Vec<crate::storage::RowId> = pairs_slice.iter().map(|(_, rid)| *rid).collect();
+                    (Some(pairs_slice), std::borrow::Cow::Owned(ids))
+                } else {
+                    let Some(ids_slice) = row_ids_only.get(chunk_start..chunk_end) else {
+                        break;
+                    };
+                    (None, std::borrow::Cow::Borrowed(ids_slice))
+                };
+                fetched += chunk_ids_cow.len();
+                let batch_tuples = storage.get_rows_by_ids_snapshot_projected(
+                    &snapshot,
+                    table_name,
+                    chunk_ids_cow.as_ref(),
+                    schema.as_ref(),
+                    hint_prefix,
+                    hint_cols,
+                )?;
+                for (idx_in_chunk, tuple_opt) in batch_tuples.into_iter().enumerate() {
+                    if let Some(pairs_slice) = chunk_pairs_opt {
+                        if let Some((key, _)) = pairs_slice.get(idx_in_chunk) {
+                            if key.as_slice() > zero_key {
+                                nulls_complete = true;
                             }
-                        }
-                        if matches!(tuple.values.get(col_idx), Some(crate::Value::Null) | None) {
-                            null_head.push(tuple);
-                            if !nulls_last && null_head.len() >= k_target {
-                                break 'batch_outer;
-                            }
-                            continue;
-                        }
-                        non_null.push(tuple);
-                        if nulls_last {
-                            if non_null.len() >= k_target {
-                                break 'batch_outer;
-                            }
-                        } else if nulls_complete && null_head.len() + non_null.len() >= k_target {
-                            break 'batch_outer;
                         }
                     }
-                    chunk_start = chunk_end;
-                }
-            } else {
-                for cand_idx in 0..candidate_len {
-                    let row_id = if let Some(pairs) = &asc_nullable_pairs {
-                        let Some((key, rid)) = pairs.get(cand_idx) else {
-                            continue;
-                        };
-                        if key.as_slice() > [0u8].as_slice() {
-                            nulls_complete = true;
-                        }
-                        *rid
-                    } else {
-                        let Some(&rid) = row_ids_only.get(cand_idx) else {
-                            continue;
-                        };
-                        rid
-                    };
-                    fetched += 1;
-                    if fetched >= ABORT_MIN_FETCHES && fetched & 0x3F == 0 && budget_started.elapsed() > ABORT_BUDGET {
-                        tracing::debug!(
-                            "ordered index top-k aborted after {} fetches in {:?} (cold storage); \
-                             falling back to generic sort for '{}' on {}.{}",
-                            fetched,
-                            budget_started.elapsed(),
-                            index_name,
-                            table_name,
-                            column_name,
-                        );
-                        return Ok(None);
-                    }
-                    let tuple_opt = match decode_hint {
-                        Some(hint) => {
-                            scan::fetch_row_with_decode_hint(storage, table_name, row_id, schema.as_ref(), Some(hint))?
-                        }
-                        None => storage.get_row_by_id(table_name, row_id, schema.as_ref())?,
-                    };
                     let Some(tuple) = tuple_opt else {
+                        if !is_fence_valid(locked_index_epoch.as_ref()) {
+                            return Ok(None);
+                        }
                         continue;
                     };
                     if let Some((evaluator, pred)) = &residual {
@@ -2662,19 +2652,20 @@ impl<'a> Executor<'a> {
                     if matches!(tuple.values.get(col_idx), Some(crate::Value::Null) | None) {
                         null_head.push(tuple);
                         if !nulls_last && null_head.len() >= k_target {
-                            break;
+                            break 'batch_outer;
                         }
                         continue;
                     }
                     non_null.push(tuple);
                     if nulls_last {
                         if non_null.len() >= k_target {
-                            break;
+                            break 'batch_outer;
                         }
                     } else if nulls_complete && null_head.len() + non_null.len() >= k_target {
-                        break;
+                        break 'batch_outer;
                     }
                 }
+                chunk_start = chunk_end;
             }
             if exhausted
                 || fetch_k >= total
@@ -2687,6 +2678,11 @@ impl<'a> Executor<'a> {
             }
             fetch_k = fetch_k.saturating_mul(4).max(k_target.saturating_add(8)).min(total);
         }
+        drop(snapshot);
+        if !is_fence_valid(locked_index_epoch.as_ref()) {
+            return Ok(None);
+        }
+
         let mut ordered = if nulls_last {
             let mut out = non_null;
             if out.len() < k_target {
@@ -2732,6 +2728,9 @@ impl<'a> Executor<'a> {
             }
             None => scan_op,
         };
+        if !is_fence_valid(locked_index_epoch.as_ref()) {
+            return Ok(None);
+        }
         Ok(Some(Box::new(
             LimitOperator::new(after_project, limit, offset).with_timeout(self.timeout_ctx.clone()),
         )))

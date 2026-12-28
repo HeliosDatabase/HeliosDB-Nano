@@ -240,21 +240,79 @@ impl DenseIntRowMap {
     }
 }
 
+/// Test surface: what the calling thread spent on walking trees to build dense maps.
+#[cfg(test)]
+pub(crate) mod dense_map_work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static WALKS: Cell<u64> = const { Cell::new(0) };
+        static ENTRIES: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn note_walk() {
+        WALKS.set(WALKS.get() + 1);
+    }
+
+    pub(super) fn note_entry() {
+        ENTRIES.set(ENTRIES.get() + 1);
+    }
+
+    /// `(walks, entries visited)` since the last call.
+    pub(crate) fn take() -> (u64, u64) {
+        (WALKS.take(), ENTRIES.take())
+    }
+}
+
+/// Lookups that come before a dense map on any table, however small.
+const DENSE_MAP_WARMUP_LOOKUPS: u64 = 16;
+
+/// Tree entries that a rebuild of the dense map may visit for each lookup made since the
+/// last write. A walk takes 15 to 35 ns per entry, so at worst, with a write after every
+/// rebuild, it adds one or two microseconds to each lookup.
+const DENSE_MAP_ENTRIES_PER_LOOKUP: u64 = 64;
+
+/// Who asks for the dense map. It takes a walk of the whole tree and lasts until the next
+/// write, so a rebuild waits until the reads since that write have cost about as much.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DenseMapDemand {
+    /// A point lookup.
+    Lookup,
+    /// A range, Top-K or OFFSET query. The entries it steps over in the tree when there is
+    /// no map count towards one ([`AdaptiveRadixTree::credit_dense_map`]).
+    Range,
+    /// ANALYZE, which reads the table anyway.
+    Now,
+}
+
 #[derive(Debug, Default)]
 enum DenseMapCacheState {
     #[default]
     Empty,
-    Warming {
+    /// One reader builds the map of `epoch`; the others use the tree meanwhile.
+    Building {
         epoch: u64,
-        hits: u64,
     },
     Ready {
         epoch: u64,
         map: Arc<DenseIntRowMap>,
     },
+    /// These keys have no dense map. `walked`: it took a walk to find out, so the verdict
+    /// stands until a good part of the keys has changed, not only until the next write.
     Ineligible {
         epoch: u64,
+        walked: bool,
     },
+}
+
+/// The outer bounds of a single-column integer key set that a dense map can cover.
+#[derive(Debug, Clone, Copy)]
+struct DenseKeySpan {
+    key_width: usize,
+    min_key: i64,
+    max_key: i64,
+    min_key_row_id: RowId,
+    len: usize,
 }
 
 /// Adaptive Radix Tree Index
@@ -280,6 +338,10 @@ pub struct AdaptiveRadixTree {
     mutation_epoch: Arc<AtomicU64>,
     /// Lazily materialized dense array for hot single-column integer PK lookups.
     dense_row_map: Arc<parking_lot::RwLock<DenseMapCacheState>>,
+    /// Tree entries that reads without a dense map have paid for since the last write.
+    dense_map_credit: AtomicU64,
+    /// Number of keys at the last walk for a dense map; 0 before the first.
+    dense_map_walked_len: AtomicU64,
 }
 
 impl Clone for AdaptiveRadixTree {
@@ -295,6 +357,8 @@ impl Clone for AdaptiveRadixTree {
             dense_int_stats: self.dense_int_stats.clone(),
             mutation_epoch: Arc::new(AtomicU64::new(1)),
             dense_row_map: Arc::new(parking_lot::RwLock::new(DenseMapCacheState::Empty)),
+            dense_map_credit: AtomicU64::new(0),
+            dense_map_walked_len: AtomicU64::new(0),
         }
     }
 }
@@ -350,6 +414,8 @@ impl AdaptiveRadixTree {
             dense_int_stats: None,
             mutation_epoch: Arc::new(AtomicU64::new(1)),
             dense_row_map: Arc::new(parking_lot::RwLock::new(DenseMapCacheState::Empty)),
+            dense_map_credit: AtomicU64::new(0),
+            dense_map_walked_len: AtomicU64::new(0),
         }
     }
 
@@ -375,7 +441,7 @@ impl AdaptiveRadixTree {
 
     /// Rename this index (for table rename operations)
     pub fn rename(&mut self, new_table: String, new_name: String) {
-        self.mutation_epoch.fetch_add(1, Ordering::AcqRel);
+        self.bump_mutation_epoch();
         self.table = new_table;
         self.name = new_name;
     }
@@ -401,7 +467,7 @@ impl AdaptiveRadixTree {
             }
         }
         if changed {
-            self.mutation_epoch.fetch_add(1, Ordering::AcqRel);
+            self.bump_mutation_epoch();
         }
         changed
     }
@@ -440,6 +506,8 @@ impl AdaptiveRadixTree {
     where
         F: FnMut(i64, RowId) -> bool,
     {
+        #[cfg(test)]
+        dense_map_work::note_walk();
         let Some(root) = &self.root else {
             return self.size == 0;
         };
@@ -463,6 +531,8 @@ impl AdaptiveRadixTree {
                     let Some(iv) = Self::decode_signed_be_int(&leaf.key) else {
                         return false;
                     };
+                    #[cfg(test)]
+                    dense_map_work::note_entry();
                     if !visit(iv, leaf.primary) {
                         return false;
                     }
@@ -510,6 +580,8 @@ impl AdaptiveRadixTree {
                         let Some(iv) = Self::decode_signed_be_int(key_slice) else {
                             return false;
                         };
+                        #[cfg(test)]
+                        dense_map_work::note_entry();
                         if !visit(iv, rid) {
                             return false;
                         }
@@ -533,75 +605,75 @@ impl AdaptiveRadixTree {
         true
     }
 
-    fn build_dense_int_map(&self, cur_ep: u64) -> Option<Arc<DenseIntRowMap>> {
-        if self.index_type != ArtIndexType::PrimaryKey
-            || self.columns.len() != 1
-            || !(8..=2_000_000).contains(&self.size)
-        {
+    /// Whether this index can have a dense map at all, before looking at its keys.
+    #[inline]
+    fn may_have_dense_int_map(&self) -> bool {
+        self.index_type == ArtIndexType::PrimaryKey && self.columns.len() == 1 && (8..=2_000_000).contains(&self.size)
+    }
+
+    /// The span of the keys, read off the two ends of the tree, or `None` when they are
+    /// not integers or lie too far apart for a dense map.
+    fn dense_key_span(&self) -> Option<DenseKeySpan> {
+        let (min_bytes, min_key_row_id) = self.range_scan(None, None, Some(1)).into_iter().next()?;
+        let (max_bytes, _) = self.range_scan_rev(None, None, Some(1)).into_iter().next()?;
+        if min_bytes.len() != max_bytes.len() {
             return None;
         }
-        let mut key_width = 0usize;
-        let mut min_key = i64::MAX;
-        let mut max_key = i64::MIN;
-        let mut min_key_row_id = 0u64;
-        let mut count = 0u64;
-        let mut is_affine = true;
-        let mut affine_delta: i128 = 0;
-        if !self.visit_single_int_pk_entries(&mut key_width, |iv, row_id| {
-            if count == 0 {
-                min_key = iv;
-                max_key = iv;
-                min_key_row_id = row_id;
-                affine_delta = i128::from(row_id) - i128::from(iv);
-            } else {
-                if iv < min_key {
-                    min_key = iv;
-                    min_key_row_id = row_id;
-                }
-                if iv > max_key {
-                    max_key = iv;
-                }
-                if is_affine && i128::from(row_id) - i128::from(iv) != affine_delta {
-                    is_affine = false;
-                }
-            }
-            count += 1;
-            true
-        }) {
+        let min_key = Self::decode_signed_be_int(&min_bytes)?;
+        let max_key = Self::decode_signed_be_int(&max_bytes)?;
+        let len = u64::try_from(i128::from(max_key) - i128::from(min_key) + 1).ok()?;
+        let budget = self.size.saturating_mul(8).max(4_096);
+        if len < self.size || len > 4_194_304 || len > budget {
             return None;
         }
-        if count == 0 || key_width == 0 || count != self.size {
-            return None;
-        }
-        let span_i128 = i128::from(max_key) - i128::from(min_key) + 1;
-        let budget = (i128::from(self.size)).saturating_mul(8).max(4_096);
-        if span_i128 <= 0 || span_i128 > 4_194_304 || span_i128 > budget {
-            return None;
-        }
-        if is_affine
-            && span_i128 == i128::from(count)
+        Some(DenseKeySpan {
+            key_width: min_bytes.len(),
+            min_key,
+            max_key,
+            min_key_row_id,
+            len: usize::try_from(len).ok()?,
+        })
+    }
+
+    fn build_dense_int_map(&self, cur_ep: u64, span: DenseKeySpan) -> Option<Arc<DenseIntRowMap>> {
+        let DenseKeySpan {
+            key_width,
+            min_key,
+            max_key,
+            min_key_row_id,
+            len,
+        } = span;
+        let last_offset = u64::try_from(len).ok()?.checked_sub(1)?;
+        // Keys without a gap whose row ids follow them need no array. The walk that checks
+        // this ends at the first row id that does not follow.
+        if u64::try_from(len).ok()? == self.size
             && min_key_row_id != 0
-            && u64::try_from(span_i128 - 1)
-                .ok()
-                .and_then(|off| min_key_row_id.checked_add(off))
-                .is_some()
+            && min_key_row_id.checked_add(last_offset).is_some()
         {
-            if self.mutation_epoch.load(Ordering::Acquire) != cur_ep {
-                return None;
+            let delta = i128::from(min_key_row_id) - i128::from(min_key);
+            let mut width = 0usize;
+            let mut count = 0u64;
+            let affine = self.visit_single_int_pk_entries(&mut width, |iv, row_id| {
+                count += 1;
+                i128::from(row_id) - i128::from(iv) == delta
+            });
+            if affine && count == self.size && width == key_width {
+                return (self.mutation_epoch.load(Ordering::Acquire) == cur_ep).then(|| {
+                    Arc::new(DenseIntRowMap {
+                        built_epoch: cur_ep,
+                        key_width,
+                        min_key,
+                        max_key,
+                        affine_base_row_id: Some(min_key_row_id),
+                        row_ids: Box::new([]),
+                    })
+                });
             }
-            return Some(Arc::new(DenseIntRowMap {
-                built_epoch: cur_ep,
-                key_width,
-                min_key,
-                max_key,
-                affine_base_row_id: Some(min_key_row_id),
-                row_ids: Box::new([]),
-            }));
         }
-        let span = usize::try_from(span_i128).ok()?;
-        let mut row_ids = vec![0u64; span].into_boxed_slice();
-        let mut key_width2 = 0usize;
-        if !self.visit_single_int_pk_entries(&mut key_width2, |iv, row_id| {
+        let mut row_ids = vec![0u64; len].into_boxed_slice();
+        let mut width = 0usize;
+        let mut count = 0u64;
+        if !self.visit_single_int_pk_entries(&mut width, |iv, row_id| {
             let Some(idx) = usize::try_from(i128::from(iv) - i128::from(min_key)).ok() else {
                 return false;
             };
@@ -612,11 +684,12 @@ impl AdaptiveRadixTree {
                 return false;
             }
             *slot = row_id;
+            count += 1;
             true
         }) {
             return None;
         }
-        if key_width2 != key_width || self.mutation_epoch.load(Ordering::Acquire) != cur_ep {
+        if width != key_width || count != self.size || self.mutation_epoch.load(Ordering::Acquire) != cur_ep {
             return None;
         }
         Some(Arc::new(DenseIntRowMap {
@@ -629,72 +702,134 @@ impl AdaptiveRadixTree {
         }))
     }
 
+    /// The dense map for a point lookup, once enough lookups have been made to pay for it.
     pub fn lookup_or_build_dense_int_map(&self) -> Option<(Arc<AtomicU64>, Arc<DenseIntRowMap>)> {
-        self.lookup_or_build_dense_int_map_with_warmup(16)
+        self.dense_int_map_for(DenseMapDemand::Lookup)
     }
 
-    /// Build or fetch `DenseIntRowMap` immediately without warmup gating (used for deep `OFFSET` jumps).
+    /// Build or fetch the dense map whatever it costs (`ANALYZE`).
     pub fn lookup_or_build_dense_int_map_eager(&self) -> Option<(Arc<AtomicU64>, Arc<DenseIntRowMap>)> {
-        self.lookup_or_build_dense_int_map_with_warmup(1)
+        self.dense_int_map_for(DenseMapDemand::Now)
     }
 
-    fn lookup_or_build_dense_int_map_with_warmup(
-        &self,
-        warmup_threshold: u64,
-    ) -> Option<(Arc<AtomicU64>, Arc<DenseIntRowMap>)> {
-        if self.index_type != ArtIndexType::PrimaryKey
-            || self.columns.len() != 1
-            || !(8..=2_000_000).contains(&self.size)
-        {
+    /// What `state` says about `cur_ep`: a map, `Some(None)` for no map, or `None` when
+    /// nobody has looked yet.
+    #[allow(clippy::option_option)]
+    fn settled_dense_int_map(&self, state: &DenseMapCacheState, cur_ep: u64) -> Option<Option<Arc<DenseIntRowMap>>> {
+        match state {
+            DenseMapCacheState::Ready { epoch, map } if *epoch == cur_ep => Some(Some(Arc::clone(map))),
+            DenseMapCacheState::Building { epoch } if *epoch == cur_ep => Some(None),
+            DenseMapCacheState::Ineligible { epoch, walked } => {
+                let changed = cur_ep.saturating_sub(*epoch);
+                (changed == 0 || (*walked && changed < self.size / 2)).then_some(None)
+            }
+            _ => None,
+        }
+    }
+
+    /// Whether the reads made since the last write pay for a walk of the tree.
+    fn dense_map_is_due(&self, demand: DenseMapDemand) -> bool {
+        // A new table, or one that has doubled: its own inserts pay for the walk, and a
+        // table that is loaded and then only read has its map from the start.
+        let grown = || self.size / 2 >= self.dense_map_walked_len.load(Ordering::Relaxed);
+        match demand {
+            DenseMapDemand::Lookup => {
+                let credit = self
+                    .dense_map_credit
+                    .fetch_add(DENSE_MAP_ENTRIES_PER_LOOKUP, Ordering::Relaxed)
+                    .saturating_add(DENSE_MAP_ENTRIES_PER_LOOKUP);
+                credit >= DENSE_MAP_WARMUP_LOOKUPS * DENSE_MAP_ENTRIES_PER_LOOKUP && (credit >= self.size || grown())
+            }
+            DenseMapDemand::Range => self.dense_map_credit.load(Ordering::Relaxed) >= self.size || grown(),
+            DenseMapDemand::Now => true,
+        }
+    }
+
+    /// Count `entries` read from the tree in key order for want of a dense map.
+    #[inline]
+    fn credit_dense_map(&self, entries: usize) {
+        if self.may_have_dense_int_map() {
+            self.dense_map_credit.fetch_add(
+                (entries as u64).saturating_add(DENSE_MAP_ENTRIES_PER_LOOKUP),
+                Ordering::Relaxed,
+            );
+        }
+    }
+
+    /// The dense map if it is there and current, without asking for one.
+    fn ready_dense_int_map(&self) -> Option<(Arc<AtomicU64>, Arc<DenseIntRowMap>)> {
+        if !self.may_have_dense_int_map() {
             return None;
         }
         let cur_ep = self.mutation_epoch.load(Ordering::Acquire);
-        {
-            let guard = self.dense_row_map.read();
-            match &*guard {
-                DenseMapCacheState::Ready { epoch, map } if *epoch == cur_ep => {
-                    return Some((Arc::clone(&self.mutation_epoch), Arc::clone(map)));
-                }
-                DenseMapCacheState::Ineligible { epoch } if *epoch == cur_ep => {
-                    return None;
-                }
-                _ => {}
-            }
-        }
-        let mut guard = self.dense_row_map.write();
-        match &mut *guard {
+        match &*self.dense_row_map.read() {
             DenseMapCacheState::Ready { epoch, map } if *epoch == cur_ep => {
-                return Some((Arc::clone(&self.mutation_epoch), Arc::clone(map)));
+                Some((Arc::clone(&self.mutation_epoch), Arc::clone(map)))
             }
-            DenseMapCacheState::Ineligible { epoch } if *epoch == cur_ep => {
-                return None;
-            }
-            DenseMapCacheState::Warming { epoch, hits } if *epoch == cur_ep => {
-                *hits = hits.saturating_add(1);
-                if *hits < warmup_threshold {
-                    return None;
-                }
-            }
-            _ => {
-                if warmup_threshold > 1 {
-                    *guard = DenseMapCacheState::Warming { epoch: cur_ep, hits: 1 };
-                    return None;
-                }
-            }
+            _ => None,
         }
-        match self.build_dense_int_map(cur_ep) {
-            Some(map) => {
-                *guard = DenseMapCacheState::Ready {
-                    epoch: cur_ep,
-                    map: Arc::clone(&map),
-                };
-                Some((Arc::clone(&self.mutation_epoch), map))
+    }
+
+    /// Free the map of an earlier epoch. No reader can use it any more, and on a table that
+    /// keeps being written the map that would replace it may never be built.
+    fn release_outdated_dense_map(&self, cur_ep: u64) {
+        let outdated = match self.dense_row_map.try_write() {
+            Some(mut state) if matches!(&*state, DenseMapCacheState::Ready { epoch, .. } if *epoch != cur_ep) => {
+                std::mem::take(&mut *state)
             }
-            None => {
-                *guard = DenseMapCacheState::Ineligible { epoch: cur_ep };
-                None
-            }
+            _ => return,
+        };
+        // Up to 32 MB, freed after the lock.
+        drop(outdated);
+    }
+
+    /// Whether the keys can have a dense map, be it there or not.
+    pub(crate) fn suits_dense_int_map(&self) -> bool {
+        self.may_have_dense_int_map() && self.dense_key_span().is_some()
+    }
+
+    fn dense_int_map_for(&self, demand: DenseMapDemand) -> Option<(Arc<AtomicU64>, Arc<DenseIntRowMap>)> {
+        if !self.may_have_dense_int_map() {
+            return None;
         }
+        let cur_ep = self.mutation_epoch.load(Ordering::Acquire);
+        let (settled, outdated) = {
+            let state = self.dense_row_map.read();
+            let outdated = matches!(&*state, DenseMapCacheState::Ready { epoch, .. } if *epoch != cur_ep);
+            (self.settled_dense_int_map(&state, cur_ep), outdated)
+        };
+        if let Some(verdict) = settled {
+            return verdict.map(|map| (Arc::clone(&self.mutation_epoch), map));
+        }
+        if !self.dense_map_is_due(demand) {
+            if outdated {
+                self.release_outdated_dense_map(cur_ep);
+            }
+            return None;
+        }
+        {
+            let mut state = self.dense_row_map.write();
+            if let Some(verdict) = self.settled_dense_int_map(&state, cur_ep) {
+                return verdict.map(|map| (Arc::clone(&self.mutation_epoch), map));
+            }
+            *state = DenseMapCacheState::Building { epoch: cur_ep };
+        }
+        let span = self.dense_key_span();
+        let map = span.and_then(|span| {
+            self.dense_map_walked_len.store(self.size, Ordering::Relaxed);
+            self.build_dense_int_map(cur_ep, span)
+        });
+        *self.dense_row_map.write() = match &map {
+            Some(map) => DenseMapCacheState::Ready {
+                epoch: cur_ep,
+                map: Arc::clone(map),
+            },
+            None => DenseMapCacheState::Ineligible {
+                epoch: cur_ep,
+                walked: span.is_some(),
+            },
+        };
+        map.map(|map| (Arc::clone(&self.mutation_epoch), map))
     }
 
     /// Get the number of keys
@@ -774,7 +909,7 @@ impl AdaptiveRadixTree {
             }
         }
 
-        self.mutation_epoch.fetch_add(1, Ordering::AcqRel);
+        self.bump_mutation_epoch();
 
         // Perform the insert
         if self.root.is_none() {
@@ -1154,7 +1289,7 @@ impl AdaptiveRadixTree {
             return Ok(None);
         }
 
-        self.mutation_epoch.fetch_add(1, Ordering::AcqRel);
+        self.bump_mutation_epoch();
 
         let removed = self.remove_from_tree(key, None);
         if let Some((_, count)) = removed {
@@ -1266,9 +1401,21 @@ impl AdaptiveRadixTree {
     }
 
     /// Bump the monotonic mutation epoch once (for batched mutations under one lock).
+    /// The dense map of the old epoch is stale, and reads made before count no more
+    /// towards the next one: only a table left alone for a while is worth a map.
     #[inline]
     pub fn bump_mutation_epoch(&self) {
         self.mutation_epoch.fetch_add(1, Ordering::AcqRel);
+        self.dense_map_credit.store(0, Ordering::Relaxed);
+    }
+
+    /// Snapshot the tree's monotonic `mutation_epoch` handle and current value.
+    #[inline]
+    pub(crate) fn mutation_epoch_snapshot(&self) -> (Arc<AtomicU64>, u64) {
+        (
+            Arc::clone(&self.mutation_epoch),
+            self.mutation_epoch.load(Ordering::Acquire),
+        )
     }
 
     /// Remove a `row_id` from a multi-value leaf or inner node in place without taking ownership
@@ -1425,7 +1572,7 @@ impl AdaptiveRadixTree {
             return Ok(false);
         }
 
-        self.mutation_epoch.fetch_add(1, Ordering::AcqRel);
+        self.bump_mutation_epoch();
 
         let removed = self.remove_from_tree(key, Some(row_id)).is_some();
 
@@ -1552,28 +1699,11 @@ impl AdaptiveRadixTree {
         limit: Option<usize>,
         offset: usize,
     ) -> Option<Vec<RowId>> {
-        if self.index_type != ArtIndexType::PrimaryKey
-            || self.columns.len() != 1
-            || !(8..=2_000_000).contains(&self.size)
-        {
-            return None;
-        }
-        let cur_ep = self.mutation_epoch.load(Ordering::Acquire);
-        let ready = {
-            let guard = self.dense_row_map.read();
-            match &*guard {
-                DenseMapCacheState::Ready { epoch, map } if *epoch == cur_ep => {
-                    Some((Arc::clone(&self.mutation_epoch), Arc::clone(map)))
-                }
-                DenseMapCacheState::Ineligible { epoch } if *epoch == cur_ep => return None,
-                _ => None,
-            }
-        };
-        let (ep_arc, map) = match ready {
-            Some(pair) => pair,
-            None if offset >= 32 => self.lookup_or_build_dense_int_map_eager()?,
-            None if limit.is_none() && self.size >= 4_096 => self.lookup_or_build_dense_int_map()?,
-            None => return None,
+        let (ep_arc, map) = if offset >= 32 || (limit.is_none() && self.size >= 4_096) {
+            self.dense_int_map_for(DenseMapDemand::Range)?
+        } else {
+            // Too short a scan to ask for a map, but one that exists serves it as well.
+            self.ready_dense_int_map()?
         };
 
         let mut lo = map.min_key;
@@ -1702,75 +1832,55 @@ impl AdaptiveRadixTree {
     /// Resolve all live `RowId`s in `[lower, upper]` (both inclusive) for a single-column integer
     /// primary-key index, returning an `O(1)` contiguous span whenever `affine_base_row_id` holds.
     pub fn resolve_pk_int_range_row_ids(&self, lower: Option<&[u8]>, upper: Option<&[u8]>) -> Option<PkIntRangeRowIds> {
-        if self.index_type == ArtIndexType::PrimaryKey
-            && self.columns.len() == 1
-            && (8..=2_000_000).contains(&self.size)
-        {
-            let cur_ep = self.mutation_epoch.load(Ordering::Acquire);
-            let ready = {
-                let guard = self.dense_row_map.read();
-                match &*guard {
-                    DenseMapCacheState::Ready { epoch, map } if *epoch == cur_ep => {
-                        Some((Arc::clone(&self.mutation_epoch), Arc::clone(map)))
-                    }
-                    DenseMapCacheState::Ineligible { epoch } if *epoch == cur_ep => None,
-                    _ => None,
-                }
-            };
-            let map_pair = match ready {
-                Some(pair) => Some(pair),
-                None => self.lookup_or_build_dense_int_map_eager(),
-            };
-            if let Some((ep_arc, map)) = map_pair {
-                let mut lo = map.min_key;
-                if let Some(k) = lower {
-                    if k.len() == map.key_width {
-                        if let Some(bound) = Self::decode_signed_be_int(k) {
-                            lo = lo.max(bound);
-                        }
+        if let Some((ep_arc, map)) = self.dense_int_map_for(DenseMapDemand::Range) {
+            let mut lo = map.min_key;
+            if let Some(k) = lower {
+                if k.len() == map.key_width {
+                    if let Some(bound) = Self::decode_signed_be_int(k) {
+                        lo = lo.max(bound);
                     }
                 }
-                let mut hi = map.max_key;
-                if let Some(k) = upper {
-                    if k.len() == map.key_width {
-                        if let Some(bound) = Self::decode_signed_be_int(k) {
-                            hi = hi.min(bound);
-                        }
+            }
+            let mut hi = map.max_key;
+            if let Some(k) = upper {
+                if k.len() == map.key_width {
+                    if let Some(bound) = Self::decode_signed_be_int(k) {
+                        hi = hi.min(bound);
                     }
                 }
-                if lo > hi {
+            }
+            if lo > hi {
+                if ep_arc.load(Ordering::Acquire) == map.built_epoch {
+                    return Some(PkIntRangeRowIds::Empty);
+                }
+                return None;
+            }
+            let start_u64 = u64::try_from(i128::from(lo) - i128::from(map.min_key)).ok();
+            let end_u64 = u64::try_from(i128::from(hi) - i128::from(map.min_key)).ok();
+            if let (Some(base), Some(su), Some(eu)) = (map.affine_base_row_id, start_u64, end_u64) {
+                if let (Some(start_row_id), Some(end_row_id)) = (base.checked_add(su), base.checked_add(eu)) {
                     if ep_arc.load(Ordering::Acquire) == map.built_epoch {
-                        return Some(PkIntRangeRowIds::Empty);
+                        return Some(PkIntRangeRowIds::Contiguous {
+                            start_row_id,
+                            end_row_id,
+                        });
                     }
                     return None;
                 }
-                let start_u64 = u64::try_from(i128::from(lo) - i128::from(map.min_key)).ok();
-                let end_u64 = u64::try_from(i128::from(hi) - i128::from(map.min_key)).ok();
-                if let (Some(base), Some(su), Some(eu)) = (map.affine_base_row_id, start_u64, end_u64) {
-                    if let (Some(start_row_id), Some(end_row_id)) = (base.checked_add(su), base.checked_add(eu)) {
+            }
+            if let (Some(su), Some(eu)) = (start_u64, end_u64) {
+                if let (Ok(si), Ok(ei)) = (usize::try_from(su), usize::try_from(eu)) {
+                    if si <= ei && ei < map.row_ids.len() {
+                        let has_holes = u64::try_from(map.row_ids.len()).ok() != Some(self.size);
                         if ep_arc.load(Ordering::Acquire) == map.built_epoch {
-                            return Some(PkIntRangeRowIds::Contiguous {
-                                start_row_id,
-                                end_row_id,
+                            return Some(PkIntRangeRowIds::DenseMapSlice {
+                                map,
+                                start_idx: si,
+                                end_idx: ei,
+                                has_holes,
                             });
                         }
                         return None;
-                    }
-                }
-                if let (Some(su), Some(eu)) = (start_u64, end_u64) {
-                    if let (Ok(si), Ok(ei)) = (usize::try_from(su), usize::try_from(eu)) {
-                        if si <= ei && ei < map.row_ids.len() {
-                            let has_holes = u64::try_from(map.row_ids.len()).ok() != Some(self.size);
-                            if ep_arc.load(Ordering::Acquire) == map.built_epoch {
-                                return Some(PkIntRangeRowIds::DenseMapSlice {
-                                    map,
-                                    start_idx: si,
-                                    end_idx: ei,
-                                    has_holes,
-                                });
-                            }
-                            return None;
-                        }
                     }
                 }
             }
@@ -1790,13 +1900,7 @@ impl AdaptiveRadixTree {
         lower: Option<(&[u8], bool)>,
         upper: Option<(&[u8], bool)>,
     ) -> Option<DensePkIntRangeForTopK> {
-        if self.index_type != ArtIndexType::PrimaryKey
-            || self.columns.len() != 1
-            || !(8..=2_000_000).contains(&self.size)
-        {
-            return None;
-        }
-        let (ep_arc, map) = self.lookup_or_build_dense_int_map_eager()?;
+        let (ep_arc, map) = self.dense_int_map_for(DenseMapDemand::Range)?;
         let mut lo = map.min_key;
         if let Some((k, inclusive)) = lower {
             if k.len() != map.key_width {
@@ -1893,6 +1997,7 @@ impl AdaptiveRadixTree {
         self.scan_dir_inner(lower, upper, ascending, limit, false, |_, row_id| {
             out.push(row_id);
         });
+        self.credit_dense_map(out.len());
         out
     }
 
@@ -1921,6 +2026,7 @@ impl AdaptiveRadixTree {
                 out.push(row_id);
             }
         });
+        self.credit_dense_map(skipped.saturating_add(out.len()));
         out
     }
 
@@ -2767,11 +2873,12 @@ impl AdaptiveRadixTree {
 
     /// Clear all entries from the index
     pub fn clear(&mut self) {
-        self.mutation_epoch.fetch_add(1, Ordering::AcqRel);
+        self.bump_mutation_epoch();
         self.root = None;
         self.size = 0;
         self.stats = ArtIndexStats::default();
         self.dense_int_stats = None;
+        self.dense_map_walked_len.store(0, Ordering::Relaxed);
     }
 
     /// Aggregate a complete single-column `Int2`/`Int4`/`Int8` (encoding v2) ART tree in RAM,
@@ -3805,6 +3912,347 @@ mod tests {
                 assert_eq!(tree.get(b"different-key-after-clear"), Some(999));
                 assert_eq!(tree.remove(b"different-key-after-clear").unwrap(), Some(999));
                 assert_node_statistics(&tree);
+            }
+        }
+    }
+
+    fn int_key(v: i32) -> [u8; 4] {
+        ((v as u32) ^ 0x8000_0000).to_be_bytes()
+    }
+
+    /// The index of `id INT PRIMARY KEY` over `(id, row id)` pairs.
+    fn int_pk(rows: impl IntoIterator<Item = (i32, RowId)>) -> AdaptiveRadixTree {
+        let mut tree = AdaptiveRadixTree::new("t_pkey", "t", vec!["id".into()], ArtIndexType::PrimaryKey);
+        for (id, row_id) in rows {
+            tree.insert(&int_key(id), row_id).unwrap();
+        }
+        tree
+    }
+
+    /// A point lookup, by the map when there is one and by the tree otherwise.
+    fn look_up(tree: &AdaptiveRadixTree, id: i32) -> Option<RowId> {
+        match tree.lookup_or_build_dense_int_map() {
+            Some((_, map)) => map.get(i64::from(id)),
+            None => tree.get(&int_key(id)),
+        }
+    }
+
+    fn range_row_ids(tree: &AdaptiveRadixTree, lo: i32, hi: i32) -> Vec<RowId> {
+        match tree
+            .resolve_pk_int_range_row_ids(Some(&int_key(lo)), Some(&int_key(hi)))
+            .unwrap()
+        {
+            PkIntRangeRowIds::Empty => Vec::new(),
+            PkIntRangeRowIds::Contiguous {
+                start_row_id,
+                end_row_id,
+            } => (start_row_id..=end_row_id).collect(),
+            PkIntRangeRowIds::DenseMapSlice {
+                map,
+                start_idx,
+                end_idx,
+                ..
+            } => map.row_ids[start_idx..=end_idx]
+                .iter()
+                .copied()
+                .filter(|&r| r != 0)
+                .collect(),
+            PkIntRangeRowIds::RowIds(ids) => ids,
+        }
+    }
+
+    /// The rows a Top-K over `lo..=hi` looks at, with the caller's fallback when there is no map.
+    fn topk_row_ids(tree: &AdaptiveRadixTree, lo: i32, hi: i32) -> Vec<RowId> {
+        let (lo, hi) = (int_key(lo), int_key(hi));
+        let (lower, upper) = (Some((lo.as_slice(), true)), Some((hi.as_slice(), true)));
+        match tree.try_resolve_dense_pk_int_range_for_topk(lower, upper) {
+            Some(DensePkIntRangeForTopK::Empty) => Vec::new(),
+            Some(DensePkIntRangeForTopK::Affine {
+                start_row_id, count, ..
+            }) => (start_row_id..start_row_id + count as u64).collect(),
+            Some(DensePkIntRangeForTopK::Mapped {
+                map,
+                start_idx,
+                end_idx,
+                ..
+            }) => map.row_ids[start_idx..=end_idx]
+                .iter()
+                .copied()
+                .filter(|&r| r != 0)
+                .collect(),
+            None => tree.range_scan_row_ids(lower, upper, true, None),
+        }
+    }
+
+    /// 95 % lookups, 5 % appends: the map cannot live long enough to pay for itself, so
+    /// whatever the table size, at most the first one is built.
+    #[test]
+    fn lookups_between_appends_do_not_rebuild_the_dense_map() {
+        for (rows, step) in [(20_000, 1), (20_000, 2), (100_000, 2)] {
+            let mut tree = int_pk((1..=rows).map(|i| (i * step, i as RowId)));
+            dense_map_work::take();
+            for round in 1..=300 {
+                let i = rows + round;
+                tree.insert(&int_key(i * step), i as RowId).unwrap();
+                for n in 0..19 {
+                    let j = 1 + (round * 7_919 + n * 104_729) % i;
+                    assert_eq!(look_up(&tree, j * step), Some(j as RowId));
+                }
+            }
+            let (walks, _) = dense_map_work::take();
+            assert!(walks <= 2, "{rows} rows, step {step}: {walks} walks for 300 appends");
+        }
+    }
+
+    /// Keys too far apart for a map never get one, and finding that out takes no walk.
+    #[test]
+    fn sparse_keys_cost_no_walk() {
+        let mut tree = int_pk((1..=20_000).map(|i| (i * 1_000, i as RowId)));
+        dense_map_work::take();
+        for round in 1..=50 {
+            let i = 20_000 + round;
+            tree.insert(&int_key(i * 1_000), i as RowId).unwrap();
+            for n in 0..40 {
+                let j = 1 + (round * 7_919 + n * 104_729) % i;
+                assert_eq!(look_up(&tree, j * 1_000), Some(j as RowId));
+            }
+            assert_eq!(range_row_ids(&tree, 1_000, 5_500), vec![1, 2, 3, 4, 5]);
+            assert_eq!(topk_row_ids(&tree, 1_500, 3_000), vec![2, 3]);
+            let page = tree.range_scan_row_ids_offset_limit(None, None, true, 50, 2);
+            assert_eq!(page, vec![51, 52]);
+        }
+        assert_eq!(dense_map_work::take(), (0, 0));
+    }
+
+    /// Keys of mixed length show only in a walk that they have no map. That holds for the
+    /// next writes too, until about half of the keys may be others.
+    #[test]
+    fn keys_found_unsuitable_by_a_walk_are_not_walked_after_every_write() {
+        let mut tree = AdaptiveRadixTree::new("t_pkey", "t", vec!["code".into()], ArtIndexType::PrimaryKey);
+        // Between the first and the last key, and the others with gaps: the two ends of the
+        // tree do not give it away.
+        tree.insert(b"CCCC", 1).unwrap();
+        for i in 0..2_000_u16 {
+            tree.insert(&(0x4100 + i * 2).to_be_bytes(), RowId::from(i) + 2)
+                .unwrap();
+        }
+        dense_map_work::take();
+        for i in 2_000..2_900_u16 {
+            tree.insert(&(0x4100 + i * 2).to_be_bytes(), RowId::from(i) + 2)
+                .unwrap();
+            for _ in 0..40 {
+                assert!(tree.lookup_or_build_dense_int_map().is_none());
+            }
+            assert_eq!(tree.range_scan_row_ids(None, None, true, Some(2)), vec![2, 3]);
+        }
+        let (walks, _) = dense_map_work::take();
+        assert_eq!(walks, 1);
+
+        tree.remove(b"CCCC").unwrap();
+        for i in 2_900..6_000_u16 {
+            tree.insert(&(0x4100 + i * 2).to_be_bytes(), RowId::from(i) + 2)
+                .unwrap();
+        }
+        assert!((0..200).any(|_| tree.lookup_or_build_dense_int_map().is_some()));
+    }
+
+    /// While one reader builds the map the others read the tree. They neither wait nor
+    /// build one of their own.
+    #[test]
+    fn readers_use_the_tree_while_another_builds_the_map() {
+        let mut tree = int_pk((1..=2_000).map(|i| (i, i as RowId)));
+        let epoch = tree.mutation_epoch.load(Ordering::Acquire);
+        *tree.dense_row_map.write() = DenseMapCacheState::Building { epoch };
+        dense_map_work::take();
+        for i in 1..=2_000 {
+            assert_eq!(look_up(&tree, i), Some(i as RowId));
+        }
+        assert_eq!(range_row_ids(&tree, 5, 9), vec![5, 6, 7, 8, 9]);
+        assert_eq!(dense_map_work::take(), (0, 0));
+        // A builder that never finished holds up nobody after the next write.
+        tree.insert(&int_key(2_001), 2_001).unwrap();
+        assert!((0..100).any(|_| tree.lookup_or_build_dense_int_map().is_some()));
+    }
+
+    /// One range, Top-K or deep OFFSET query after each write reads its rows from the
+    /// tree: a map for that one query would cost a walk of the whole table.
+    #[test]
+    fn one_ordered_query_after_each_write_does_not_rebuild_the_dense_map() {
+        type Query = fn(&AdaptiveRadixTree, i32) -> Vec<RowId>;
+        let queries: [(&str, Query); 5] = [
+            ("range", |tree, _| range_row_ids(tree, 101, 110)),
+            ("wide range", |tree, rows| range_row_ids(tree, 1, rows)),
+            ("top-k", |tree, _| topk_row_ids(tree, 101, 110)),
+            ("offset", |tree, _| {
+                tree.range_scan_row_ids_offset_limit(None, None, true, 100, 10)
+            }),
+            ("deep offset", |tree, rows| {
+                tree.range_scan_row_ids_offset_limit(None, None, true, rows as usize - 10, 10)
+            }),
+        ];
+        for (name, query) in queries {
+            let mut tree = int_pk((1..=20_000).map(|i| (i, i as RowId)));
+            dense_map_work::take();
+            for i in 20_001..=20_100 {
+                tree.insert(&int_key(i), i as RowId).unwrap();
+                let got = query(&tree, i);
+                let want: Vec<RowId> = match name {
+                    "wide range" => (1..=i as RowId).collect(),
+                    "deep offset" => (i as RowId - 9..=i as RowId).collect(),
+                    _ => (101..=110).collect(),
+                };
+                assert_eq!(got, want, "{name}");
+            }
+            let (walks, _) = dense_map_work::take();
+            assert!(walks <= 2, "{name}: {walks} walks for 100 writes");
+        }
+    }
+
+    /// A table nobody writes to has its map after 16 lookups, or at the first ordered
+    /// query, and keeps it.
+    #[test]
+    fn a_table_that_is_only_read_gets_its_map_at_once() {
+        for rows in [1_000, 20_000] {
+            let tree = int_pk((1..=rows).map(|i| (i, i as RowId)));
+            dense_map_work::take();
+            for _ in 0..15 {
+                assert!(tree.lookup_or_build_dense_int_map().is_none());
+            }
+            assert!(tree.lookup_or_build_dense_int_map().is_some());
+            for i in 1..=rows {
+                assert_eq!(look_up(&tree, i), Some(i as RowId));
+            }
+            assert_eq!(dense_map_work::take(), (1, rows as u64), "{rows} rows");
+
+            for first_query in 0..3 {
+                let tree = int_pk((1..=rows).map(|i| (i, i as RowId)));
+                dense_map_work::take();
+                for _ in 0..100 {
+                    match first_query {
+                        0 => assert!(matches!(
+                            tree.resolve_pk_int_range_row_ids(Some(&int_key(5)), Some(&int_key(9))),
+                            Some(PkIntRangeRowIds::Contiguous {
+                                start_row_id: 5,
+                                end_row_id: 9
+                            })
+                        )),
+                        1 => assert!(matches!(
+                            tree.try_resolve_dense_pk_int_range_for_topk(None, None),
+                            Some(DensePkIntRangeForTopK::Affine { .. })
+                        )),
+                        _ => assert_eq!(
+                            tree.range_scan_row_ids_offset_limit(None, None, true, 900, 2),
+                            vec![901, 902]
+                        ),
+                    }
+                }
+                assert_eq!(
+                    dense_map_work::take(),
+                    (1, rows as u64),
+                    "{rows} rows, query {first_query}"
+                );
+            }
+        }
+    }
+
+    /// A map that a write made useless is not kept until the next one is due, which may be
+    /// never. A map in use stays.
+    #[test]
+    fn an_outdated_dense_map_does_not_stay_in_memory() {
+        let queries: [fn(&AdaptiveRadixTree); 2] = [
+            |tree| assert_eq!(look_up(tree, 7), Some(7)),
+            |tree| assert_eq!(range_row_ids(tree, 7, 8), vec![7, 8]),
+        ];
+        for query in queries {
+            let mut tree = int_pk((1..=5_000).map(|i| (i, i as RowId)));
+            let map = Arc::downgrade(&tree.lookup_or_build_dense_int_map_eager().unwrap().1);
+            query(&tree);
+            assert!(map.upgrade().is_some());
+            tree.insert(&int_key(5_001), 5_001).unwrap();
+            query(&tree);
+            assert!(map.upgrade().is_none());
+        }
+    }
+
+    /// Once the writes stop the map comes back, after lookups or rows worth one walk.
+    #[test]
+    fn the_dense_map_comes_back_when_the_writes_stop() {
+        let rows = 20_000;
+        let mut tree = int_pk((1..=rows).map(|i| (i * 2, i as RowId)));
+        for i in rows + 1..=rows + 20 {
+            tree.insert(&int_key(i * 2), i as RowId).unwrap();
+            for id in 1..=20 {
+                assert_eq!(look_up(&tree, id * 2), Some(id as RowId));
+            }
+        }
+        dense_map_work::take();
+        let lookups = (1..=rows)
+            .find(|_| tree.lookup_or_build_dense_int_map().is_some())
+            .unwrap();
+        assert!(lookups <= rows / 64 + 1, "{lookups} lookups");
+
+        tree.insert(&int_key(1), 900_000).unwrap();
+        let queries = (1..=rows)
+            .find(|_| {
+                let ids = tree.resolve_pk_int_range_row_ids(Some(&int_key(2)), Some(&int_key(2_000)));
+                matches!(ids, Some(PkIntRangeRowIds::DenseMapSlice { .. }))
+            })
+            .unwrap();
+        assert!(queries <= rows / 1_000 + 1, "{queries} ranges of 1,000 rows");
+        let (_, entries) = dense_map_work::take();
+        assert!(entries <= 2 * 2 * (rows as u64 + 21), "{entries} entries for two maps");
+    }
+
+    /// Whatever mix of maps and tree walks answers them, lookups, ranges and OFFSET
+    /// return what a plain scan of the same rows returns.
+    #[test]
+    fn mixed_writes_and_reads_match_a_plain_scan() {
+        let mut seed = 0x9E37_79B9_7F4A_7C15_u64;
+        let mut random = move |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        // Dense, with gaps, and too sparse for a map.
+        for step in [1, 3, 5_000] {
+            let mut plain: std::collections::BTreeMap<i32, RowId> =
+                (1..=5_000).map(|i| (i * step, i as RowId)).collect();
+            let mut tree = int_pk(plain.iter().map(|(&id, &row_id)| (id, row_id)));
+            let mut next_row_id = 5_001;
+            for op in 0..6_000 {
+                let id = (1 + random(5_200) as i32) * step;
+                let hi = id + random(400) as i32 * step;
+                let between = |lo: i32, hi: i32| plain.range(lo..=hi).map(|(_, &r)| r).collect::<Vec<_>>();
+                // Runs of reads between the writes, so that maps are built, used and dropped.
+                let writes = (op / 500) % 2 == 1;
+                match random(if writes { 10 } else { 7 }) {
+                    0..=2 => assert_eq!(look_up(&tree, id), plain.get(&id).copied(), "step {step}, id {id}"),
+                    3 => assert_eq!(
+                        range_row_ids(&tree, id, hi),
+                        between(id, hi),
+                        "step {step}, {id}..={hi}"
+                    ),
+                    4 => assert_eq!(topk_row_ids(&tree, id, hi), between(id, hi), "step {step}, {id}..={hi}"),
+                    n @ (5 | 6) => {
+                        let (offset, limit) = (random(5_500) as usize, 1 + random(50) as usize);
+                        let got = tree.range_scan_row_ids_offset_limit(None, None, n == 5, offset, limit);
+                        let want: Vec<RowId> = if n == 5 {
+                            plain.values().copied().skip(offset).take(limit).collect()
+                        } else {
+                            plain.values().rev().copied().skip(offset).take(limit).collect()
+                        };
+                        assert_eq!(got, want, "step {step}, offset {offset}, limit {limit}");
+                    }
+                    7 | 8 => {
+                        if !plain.contains_key(&id) {
+                            tree.insert(&int_key(id), next_row_id).unwrap();
+                            plain.insert(id, next_row_id);
+                            next_row_id += 1;
+                        }
+                    }
+                    _ => assert_eq!(tree.remove(&int_key(id)).unwrap(), plain.remove(&id)),
+                }
             }
         }
     }

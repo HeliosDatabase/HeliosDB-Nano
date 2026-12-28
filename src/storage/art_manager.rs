@@ -885,6 +885,17 @@ fn tls_lookup_dense_pk_map(
     })
 }
 
+/// Free this thread's map of `table`, for a caller that found it outdated and got no other.
+fn tls_release_dense_pk_map(manager_id: u64, table: &str) {
+    TLS_DENSE_PK_MAP.with(|cell| {
+        if let Ok(mut cache) = cell.try_borrow_mut() {
+            cache
+                .1
+                .retain(|slot| slot.manager_id != manager_id || slot.table != table);
+        }
+    });
+}
+
 fn tls_store_dense_pk_map(
     manager_id: u64,
     registry_epoch: u64,
@@ -2717,6 +2728,118 @@ impl ArtIndexManager {
         }
     }
 
+    /// Zero-key-clone directional range scan returning the scanned tree's
+    /// `(mutation_epoch_arc, epoch_at_scan, row_ids)`, or `None` if `index_name` is missing.
+    pub(crate) fn index_range_scan_row_ids_with_epoch(
+        &self,
+        index_name: &str,
+        lower: Option<(&[u8], bool)>,
+        upper: Option<(&[u8], bool)>,
+        ascending: bool,
+        limit: Option<usize>,
+    ) -> Option<(Arc<AtomicU64>, u64, Vec<RowId>)> {
+        let tree = self.resolve_index_tree_cached(index_name)?;
+        let guard = tree.read().unwrap_or_else(|e| e.into_inner());
+        let (epoch_arc, epoch_before) = guard.mutation_epoch_snapshot();
+        let row_ids = guard.range_scan_row_ids(lower, upper, ascending, limit);
+        Some((epoch_arc, epoch_before, row_ids))
+    }
+
+    /// Bounded ascending range scan returning `(mutation_epoch_arc, epoch_at_scan, pairs)`,
+    /// or `None` if `index_name` is missing.
+    pub(crate) fn index_range_scan_with_epoch(
+        &self,
+        index_name: &str,
+        lower: Option<(&[u8], bool)>,
+        upper: Option<(&[u8], bool)>,
+        limit: Option<usize>,
+    ) -> Option<(Arc<AtomicU64>, u64, Vec<(Vec<u8>, RowId)>)> {
+        let tree = self.resolve_index_tree_cached(index_name)?;
+        let guard = tree.read().unwrap_or_else(|e| e.into_inner());
+        let (epoch_arc, epoch_before) = guard.mutation_epoch_snapshot();
+        let pairs = guard.range_scan(lower, upper, limit);
+        Some((epoch_arc, epoch_before, pairs))
+    }
+
+    /// Zero-key-clone directional range scan skipping `offset` entries and returning at most
+    /// `limit` `RowId`s together with `(mutation_epoch_arc, epoch_at_scan, has_null_key)`.
+    /// When `abort_if_null_present` is `true` and `[0u8]` exists in the tree, skips the scan
+    /// and returns `has_null_key = true` with an empty `Vec`.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn index_range_scan_row_ids_offset_limit_with_epoch(
+        &self,
+        index_name: &str,
+        lower: Option<(&[u8], bool)>,
+        upper: Option<(&[u8], bool)>,
+        ascending: bool,
+        offset: usize,
+        limit: usize,
+        check_null_key: bool,
+        abort_if_null_present: bool,
+    ) -> Option<(Arc<AtomicU64>, u64, bool, Vec<RowId>)> {
+        let tree = self.resolve_index_tree_cached(index_name)?;
+        let guard = tree.read().unwrap_or_else(|e| e.into_inner());
+        let (epoch_arc, epoch_before) = guard.mutation_epoch_snapshot();
+        let has_null = check_null_key && guard.contains(&[0u8]);
+        if limit == 0 || (abort_if_null_present && has_null) {
+            return Some((epoch_arc, epoch_before, has_null, Vec::new()));
+        }
+        let row_ids = guard.range_scan_row_ids_offset_limit(lower, upper, ascending, offset, limit);
+        Some((epoch_arc, epoch_before, has_null, row_ids))
+    }
+
+    /// Atomic split NULL + descending non-NULL ART scan under a single `tree.read()` lock.
+    /// Returns `(mutation_epoch_arc, epoch_at_scan, row_ids, exhausted)`, or `None` if missing.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn index_range_scan_desc_split_nulls_with_epoch(
+        &self,
+        index_name: &str,
+        lower_above_zero: Option<(&[u8], bool)>,
+        upper: Option<(&[u8], bool)>,
+        fetch_k: usize,
+        k_target: usize,
+        nulls_last: bool,
+        zero_in_bounds: bool,
+        has_residual: bool,
+    ) -> Option<(Arc<AtomicU64>, u64, Vec<RowId>, bool)> {
+        const ZERO_KEY: &[u8] = &[0u8];
+        let tree = self.resolve_index_tree_cached(index_name)?;
+        let guard = tree.read().unwrap_or_else(|e| e.into_inner());
+        let (epoch_arc, epoch_before) = guard.mutation_epoch_snapshot();
+        let (combined, exhausted) = if !nulls_last {
+            let mut combined = if zero_in_bounds {
+                guard.range_scan_row_ids(Some((ZERO_KEY, true)), Some((ZERO_KEY, true)), true, Some(fetch_k))
+            } else {
+                Vec::new()
+            };
+            let null_exhausted = combined.len() < fetch_k;
+            let rev = guard.range_scan_row_ids(lower_above_zero, upper, false, Some(fetch_k));
+            let exhausted = rev.len() < fetch_k && null_exhausted;
+            combined.extend(rev);
+            (combined, exhausted)
+        } else {
+            let mut combined = guard.range_scan_row_ids(lower_above_zero, upper, false, Some(fetch_k));
+            let rev_exhausted = combined.len() < fetch_k;
+            let null_exhausted = if !zero_in_bounds {
+                true
+            } else if has_residual || combined.len() < k_target {
+                let nulls = guard.range_scan_row_ids(
+                    Some((ZERO_KEY, true)),
+                    Some((ZERO_KEY, true)),
+                    true,
+                    Some(fetch_k),
+                );
+                let exhausted_nulls = nulls.len() < fetch_k;
+                combined.extend(nulls);
+                exhausted_nulls
+            } else {
+                false
+            };
+            (combined, rev_exhausted && null_exhausted)
+        };
+        Some((epoch_arc, epoch_before, combined, exhausted))
+    }
+
     /// Zero-key-clone directional range scan skipping `offset` entries and returning at most `limit` `RowId`s.
     pub fn index_range_scan_row_ids_offset_limit(
         &self,
@@ -2866,6 +2989,8 @@ impl ArtIndexManager {
                 tls_store_dense_pk_map(self.manager_id, reg_ep, table_ref, mut_ep, map);
                 return hit;
             }
+        } else {
+            tls_release_dense_pk_map(self.manager_id, table_ref);
         }
         match pk_value {
             Value::Int2(v) => {
@@ -3179,6 +3304,28 @@ impl ArtIndexManager {
         lower: Option<(&[u8], bool)>,
         upper: Option<(&[u8], bool)>,
     ) -> Option<super::art_index::DensePkIntRangeForTopK> {
+        self.with_single_column_pk_tree(table, index_name, |tree| {
+            tree.try_resolve_dense_pk_int_range_for_topk(lower, upper)
+        })
+        .flatten()
+    }
+
+    /// Whether `index_name` is the PRIMARY KEY index of `table` and its keys can have a dense
+    /// map, so that [`Self::try_resolve_table_pk_int_range_for_topk`] answers once enough
+    /// reads have paid for one.
+    pub(crate) fn pk_range_suits_dense_map(&self, table: &str, index_name: &str) -> bool {
+        self.with_single_column_pk_tree(table, index_name, AdaptiveRadixTree::suits_dense_int_map)
+            .unwrap_or(false)
+    }
+
+    /// Run `f` on the tree of `index_name`, if that is the PRIMARY KEY index of `table` over
+    /// one column.
+    fn with_single_column_pk_tree<R>(
+        &self,
+        table: &str,
+        index_name: &str,
+        f: impl FnOnce(&AdaptiveRadixTree) -> R,
+    ) -> Option<R> {
         let resolved = super::ddl_journal::resolve_private_art_table(table);
         let table = resolved.as_ref();
         let pk_indexes = self.pk_indexes.read().unwrap_or_else(|e| e.into_inner());
@@ -3192,7 +3339,7 @@ impl ArtIndexManager {
             return None;
         }
         let tree = entry.tree.read().unwrap_or_else(|e| e.into_inner());
-        tree.try_resolve_dense_pk_int_range_for_topk(lower, upper)
+        Some(f(&tree))
     }
 
     /// List indexes for a specific table
@@ -6745,7 +6892,8 @@ impl ArtIndexManager {
 
     /// Put `tree` ([`Self::build_index_tree`]) in the place of index `name`'s tree,
     /// in one step under the tree's write lock: a reader sees the old entries or
-    /// the new ones, never an empty index.
+    /// the new ones, never an empty index. The dense key maps that threads keep of the
+    /// old tree go out of date with it.
     pub(crate) fn install_index_tree(&self, name: &str, tree: AdaptiveRadixTree) -> ArtResult<()> {
         self.note_mutation();
         let entry = {
@@ -6756,6 +6904,9 @@ impl ArtIndexManager {
                 .ok_or_else(|| ArtIndexError::IndexNotFound(name.to_string()))?
         };
         let mut current = entry.tree.write().unwrap_or_else(|e| e.into_inner());
+        // The new tree counts its own epochs. A map of the old tree is checked against the
+        // old tree's, which nothing would raise from here on.
+        current.bump_mutation_epoch();
         *current = tree;
         Ok(())
     }
@@ -7028,6 +7179,71 @@ impl ArtIndexManager {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    /// `t(id INT PRIMARY KEY)` with ids `1..=rows`, row id = id.
+    fn int_pk_table(rows: i32) -> (ArtIndexManager, Schema, Vec<Tuple>) {
+        let manager = ArtIndexManager::new();
+        manager.create_pk_index("t", &["id".into()]).unwrap();
+        let schema = Schema::new(vec![crate::Column::new("id", DataType::Int4).primary_key()]);
+        let rows: Vec<Tuple> = (1..=rows)
+            .map(|id| Tuple::with_row_id(vec![Value::Int4(id)], id as RowId))
+            .collect();
+        for row in &rows {
+            manager.on_insert_tuple("t", row.row_id.unwrap(), &schema, row).unwrap();
+        }
+        (manager, schema, rows)
+    }
+
+    fn look_up(manager: &ArtIndexManager, id: i32) -> Option<RowId> {
+        manager.pk_index_lookup_value("t", &Value::Int4(id))
+    }
+
+    /// A handle on the map of the keys that this thread has kept.
+    fn kept_dense_map(manager: &ArtIndexManager) -> std::sync::Weak<super::super::art_index::DenseIntRowMap> {
+        TLS_DENSE_PK_MAP.with(|cell| {
+            let cache = cell.borrow();
+            let slot = cache.1.iter().find(|slot| slot.manager_id == manager.manager_id);
+            Arc::downgrade(&slot.unwrap().map)
+        })
+    }
+
+    /// The new tree counts its changes on its own: what a thread kept of the old one is out
+    /// of date the moment the new one is in its place.
+    #[test]
+    fn a_replaced_index_leaves_no_thread_with_the_old_keys() {
+        let (manager, schema, mut rows) = int_pk_table(50);
+        for id in 1..=50 {
+            assert_eq!(look_up(&manager, id), Some(id as RowId));
+        }
+        assert!(kept_dense_map(&manager).upgrade().is_some());
+        let name = manager.pk_indexes_read().get("t").cloned().unwrap();
+        rows.retain(|row| row.row_id != Some(20));
+        let tree = manager.build_index_tree(&name, &schema, &rows).unwrap();
+        manager.install_index_tree(&name, tree).unwrap();
+        let new = Tuple::with_row_id(vec![Value::Int4(51)], 51);
+        manager.on_insert_tuple("t", 51, &schema, &new).unwrap();
+        for _ in 0..40 {
+            assert_eq!(look_up(&manager, 20), None);
+            assert_eq!(look_up(&manager, 21), Some(21));
+            assert_eq!(look_up(&manager, 51), Some(51));
+        }
+    }
+
+    /// The first lookup after a write frees the map of the keys before it, in the index and
+    /// in the thread. On a table that keeps being written no other map takes its place.
+    #[test]
+    fn an_outdated_key_map_is_freed_by_the_next_lookup() {
+        let (manager, schema, _) = int_pk_table(5_000);
+        for id in 1..=40 {
+            assert_eq!(look_up(&manager, id), Some(id as RowId));
+        }
+        let map = kept_dense_map(&manager);
+        assert!(map.upgrade().is_some());
+        let new = Tuple::with_row_id(vec![Value::Int4(5_001)], 5_001);
+        manager.on_insert_tuple("t", 5_001, &schema, &new).unwrap();
+        assert_eq!(look_up(&manager, 5_001), Some(5_001));
+        assert!(map.upgrade().is_none());
+    }
 
     #[test]
     fn live_replay_memberships_are_idempotent_and_reversible() {

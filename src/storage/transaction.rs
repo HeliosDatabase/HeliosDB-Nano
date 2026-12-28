@@ -540,6 +540,7 @@ struct CommitPostGateCtx {
     handed_snapshot_to_gate: bool,
     pending_commit_events: Vec<super::commit_bus::CommittedRowEvent>,
     group_fsync: bool,
+    in_flight_guards: Vec<super::row_locks::OwnedInFlightTableMutationGuard>,
 }
 
 enum CommitPrepareOutcome {
@@ -4985,6 +4986,21 @@ impl Transaction {
             && !has_materialized_escrow
             && self.ddl_journal.get().is_none_or(|j| j.is_empty());
 
+        let in_flight_guards: Vec<super::row_locks::OwnedInFlightTableMutationGuard> =
+            if wrote && !self.is_on_branch() {
+                self.row_locks
+                    .as_ref()
+                    .map(|set| {
+                        self.written_tables
+                            .read_guard()
+                            .iter()
+                            .map(|tbl| set.locks.begin_table_mutation_owned(tbl))
+                            .collect()
+                    })
+                    .unwrap_or_default()
+            } else {
+                Vec::new()
+            };
         let mut handed_snapshot_to_gate = false;
         macro_rules! post_ctx {
             ($sw:expr, $ss:expr, $h:expr) => {
@@ -5005,6 +5021,7 @@ impl Transaction {
                     handed_snapshot_to_gate: $h,
                     pending_commit_events,
                     group_fsync,
+                    in_flight_guards,
                 }
             };
         }
@@ -5562,6 +5579,7 @@ impl Transaction {
             handed_snapshot_to_gate,
             pending_commit_events,
             group_fsync,
+            in_flight_guards,
         } = ctx;
 
         if result.is_ok() && wrote {
@@ -5887,6 +5905,7 @@ impl Transaction {
                 set.locks.note_rows_changed_on_level(*level, table);
             }
         }
+        drop(in_flight_guards);
 
         if let Some((wal, staged)) = staged_wal {
             let wal = wal.read();

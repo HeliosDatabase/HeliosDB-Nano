@@ -211,6 +211,30 @@ fn a_type_change_rewrites_the_rows_and_the_columns_indexes() {
     }
 }
 
+/// New keys of the same type: a thread that looked rows up by the old keys often enough to
+/// keep a map of them finds the rows by the new ones, and nothing by the old.
+#[test]
+fn rows_are_found_by_the_keys_a_type_change_gave_them() {
+    for family in FAMILIES {
+        let db = setup(&["CREATE TABLE m (id INT PRIMARY KEY, label TEXT)"]);
+        for id in 1..=50 {
+            ok(&db, family, &format!("INSERT INTO m VALUES ({id}, 'row{id}')"));
+        }
+        let look_up = |id: i32| text_rows(&db, &format!("SELECT label FROM m WHERE id = {id}"));
+        for id in 1..=50 {
+            assert_eq!(look_up(id), vec![vec![format!("row{id}")]]);
+        }
+        ok(&db, family, "ALTER TABLE m ALTER COLUMN id TYPE INT USING id + 100");
+        for id in 1..=50 {
+            assert_eq!(look_up(id + 100), vec![vec![format!("row{id}")]], "{family:?}");
+            assert!(look_up(id).is_empty(), "{family:?}: old key {id}");
+        }
+        let update = "UPDATE m SET label = 'changed' WHERE id = 150";
+        assert_eq!(ok(&db, family, update), 1, "{family:?}");
+        assert_eq!(look_up(150), vec![vec!["changed"]], "{family:?}");
+    }
+}
+
 #[test]
 fn a_value_that_cannot_be_cast_names_its_row_and_nothing_is_written() {
     for family in FAMILIES {
