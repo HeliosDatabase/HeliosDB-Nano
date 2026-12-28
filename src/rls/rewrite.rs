@@ -598,13 +598,13 @@ impl EmbeddedDatabase {
                 return Ok(GuardExpr::PerRow(expr));
             }
             let probe = Tuple::new(vec![Value::Null; schema.columns.len()]);
-            self.materialize_scalar_subqueries_for_row(&expr, &probe, schema, effective_table, &[], txn)
+            self.materialize_scalar_subqueries_for_row(&expr, &probe, schema, table_name, &[], txn)
                 .map(GuardExpr::Ready)
         };
         Ok(Some(RlsWriteGuard {
             db: self,
             txn,
-            table_name: effective_table.to_string(),
+            table_name: table_name.to_string(),
             schema: schema.clone(),
             using: using.map(&prepare).transpose()?,
             with_check: with_check.map(&prepare).transpose()?,
