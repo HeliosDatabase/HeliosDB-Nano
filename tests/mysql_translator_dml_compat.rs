@@ -4,6 +4,7 @@
 //! * v02.6 - SQLite conflict clauses come from the parser; `REPLACE INTO`
 //! * v02.7 - `INSERT ... SELECT` honours `ON CONFLICT` (MySQL spellings)
 //! * multi-table `DELETE` decides the rows of every named table once
+//! * `--` starts a comment only before whitespace
 //!
 //! The client below is the raw-packet text-protocol client of
 //! `tests/mysql_wire_hygiene_batch_d.rs`, extended with `err`.
@@ -460,4 +461,88 @@ async fn multi_table_delete_failure_leaves_both_tables_untouched() {
     let (_code, _msg) = c.err("DELETE t1, t3 FROM t1 JOIN t3 ON t1.id = t3.x").await;
     assert_eq!(c.rows("SELECT id FROM t1").await, ["1", "2", "3", "4"]);
     assert_eq!(c.rows("SELECT x FROM t3").await, ["1"]);
+}
+
+// ===========================================================================
+// ORDER BY and LIMIT of UPDATE and DELETE choose the rows that are changed
+// ===========================================================================
+
+#[tokio::test]
+async fn update_and_delete_keep_to_their_order_and_limit() {
+    let db = test_db();
+    let mut c = MySqlTestClient::login(Arc::clone(&db)).await;
+    // No primary key: the rows are told apart all the same.
+    c.ok("CREATE TABLE jobs (id INT, prio INT, state VARCHAR(10))").await;
+    c.ok("INSERT INTO jobs VALUES (1, 30, 'new'), (2, 10, 'new'), (3, 20, 'new'), (4, 10, 'done'), (5, 40, 'new')")
+        .await;
+
+    let (affected, _) = c
+        .ok_insert("UPDATE jobs SET state = 'taken' WHERE state = 'new' ORDER BY prio LIMIT 2")
+        .await;
+    assert_eq!(affected, 2);
+    assert_eq!(c.rows("SELECT id FROM jobs WHERE state = 'taken'").await, ["2", "3"]);
+
+    let (affected, _) = c
+        .ok_insert("DELETE FROM jobs WHERE state = 'new' ORDER BY prio DESC LIMIT 1")
+        .await;
+    assert_eq!(affected, 1);
+    assert_eq!(c.rows("SELECT id FROM jobs").await, ["1", "2", "3", "4"]);
+
+    let (affected, _) = c.ok_insert("DELETE FROM `jobs` LIMIT 0").await;
+    assert_eq!(affected, 0);
+    let (affected, _) = c.ok_insert("DELETE FROM `jobs` WHERE prio < 100 LIMIT 3;").await;
+    assert_eq!(affected, 3);
+    assert_eq!(c.rows("SELECT id FROM jobs").await.len(), 1);
+    // More than there are.
+    let (affected, _) = c.ok_insert("DELETE FROM jobs ORDER BY id LIMIT 10").await;
+    assert_eq!(affected, 1);
+
+    // The LIMIT of these statements is one number in MySQL.
+    c.ok("INSERT INTO jobs VALUES (1, 1, 'new'), (2, 2, 'new')").await;
+    c.err("DELETE FROM jobs LIMIT 1, 1").await;
+    c.err("DELETE FROM jobs LIMIT -1").await;
+    // The statements of two tables have no such clauses, and an UPDATE of two
+    // tables is not supported at all.
+    c.err("UPDATE jobs, jobs AS other SET jobs.state = 'x' LIMIT 1").await;
+    c.err("UPDATE jobs JOIN jobs AS other ON jobs.id = other.id SET jobs.state = 'x'")
+        .await;
+    assert_eq!(c.rows("SELECT id, state FROM jobs").await, ["1|new", "2|new"]);
+}
+
+#[tokio::test]
+async fn a_limited_delete_in_a_transaction_is_rolled_back() {
+    let mut c = MySqlTestClient::login(test_db()).await;
+    c.ok("CREATE TABLE q (id INT PRIMARY KEY)").await;
+    c.ok("INSERT INTO q VALUES (1), (2), (3)").await;
+    c.ok("START TRANSACTION").await;
+    c.ok("INSERT INTO q VALUES (0)").await;
+    // A row of the transaction itself is picked too.
+    let (affected, _) = c.ok_insert("DELETE FROM q ORDER BY id LIMIT 2").await;
+    assert_eq!(affected, 2);
+    assert_eq!(c.rows("SELECT id FROM q").await, ["2", "3"]);
+    c.ok("ROLLBACK").await;
+    assert_eq!(c.rows("SELECT id FROM q").await, ["1", "2", "3"]);
+}
+
+// ===========================================================================
+// `--` starts a comment only when whitespace follows it: `5--1` is 5 - -1
+// ===========================================================================
+
+#[tokio::test]
+async fn double_dash_without_a_space_is_two_minus_signs() {
+    let mut c = MySqlTestClient::login(test_db()).await;
+    c.ok("CREATE TABLE acct (id INT PRIMARY KEY, credit INT)").await;
+    c.ok("INSERT INTO acct VALUES (1, 10), (2, 12), (3, 10)").await;
+    assert_eq!(c.scalar("SELECT 5--1").await, "6");
+    assert_eq!(c.scalar("SELECT 5 -- 1").await, "5");
+    assert_eq!(c.scalar("SELECT '5--1'").await, "5--1");
+
+    let (affected, _) = c.ok_insert("UPDATE acct SET credit=5--1 WHERE id=1").await;
+    assert_eq!(affected, 1);
+    assert_eq!(c.rows("SELECT * FROM acct").await, ["1|6", "2|12", "3|10"]);
+    let (affected, _) = c.ok_insert("DELETE FROM acct WHERE credit=12--2 AND id=3").await;
+    assert_eq!(affected, 0);
+    let (affected, _) = c.ok_insert("DELETE FROM acct WHERE credit=9--1 AND id=3").await;
+    assert_eq!(affected, 1);
+    assert_eq!(c.rows("SELECT id FROM acct").await, ["1", "2"]);
 }

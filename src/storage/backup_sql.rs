@@ -465,6 +465,12 @@ fn handle_rotate_kek(db: &EmbeddedDatabase, rest: &str) -> Result<(Schema, Vec<T
         ));
     };
     let (to_source, tail) = parse_key_source_spec(after_to)?;
+    if matches!(to_source, ParsedKeySpec::Passphrase(_)) {
+        return Err(Error::encryption(
+            "ROTATE KEY ENCRYPTION KEY TO PASSPHRASE refused: [encryption] key_source cannot name a passphrase, so \
+             neither this database nor a backup of it could be opened again; use TO FILE '<path>' or TO ENV '<var>'",
+        ));
+    }
     let check_tail = strip_kw_prefix(tail, "CHECK").is_some();
     let to_km = to_source.load_manager()?;
     let from_km = match &from_source {

@@ -37,13 +37,6 @@
 //!
 //! ## Deliberately not covered
 //!
-//! * **INTERVAL columns.** `Evaluator::cast_value` has no `DataType::Interval`
-//!   arm and the INSERT coercion gate casts every value whose variant is not on
-//!   its short identity list, so INSERT into an INTERVAL column fails whatever
-//!   literal is written — a pre-existing engine gap, asserted as such by
-//!   `tests/value_rendering_tests.rs::interval_round_trips_as_an_expression`.
-//!   The serializer's `INTERVAL '<n> microseconds'` rendering is covered by the
-//!   unit tests in `src/storage/dump/sql_text.rs`.
 //! * **Nested arrays.** The engine has no input syntax for them at all: the
 //!   `ARRAY[…]` planner arm rejects a non-literal element, and
 //!   `parse_pg_array_text_literal` splits `,` at one brace level only.
@@ -448,24 +441,31 @@ fn hdb005_temporal_types() {
     assert_eq!(source[0].values[0], restored[0].values[0]);
 }
 
-/// The INTERVAL gap, pinned so a future `cast_value` arm turns this test red
-/// and the exclusion above can be removed. The serializer renders the literal
-/// correctly; the engine cannot store it in a column.
+/// `INTERVAL` columns round-trip through SQL dump and restore (`DataType::Interval`
+/// in `Evaluator::cast_value`, serialized as `INTERVAL '<micros> microseconds'`).
 #[test]
-fn hdb005_interval_literal_is_still_column_less() {
-    let db = EmbeddedDatabase::new_in_memory().unwrap();
-    // The expression form works — this is the rendering `sql_text` emits.
-    let rows = db.query("SELECT INTERVAL '5 microseconds'", &[]).unwrap();
-    assert_eq!(rows[0].values[0], Value::Interval(5));
+fn hdb005_interval_round_trip() {
+    let rt = round_trip(&[
+        "CREATE TABLE hdb005_iv (id INT PRIMARY KEY, iv INTERVAL)",
+        "INSERT INTO hdb005_iv VALUES (1, INTERVAL '5 microseconds')",
+        "INSERT INTO hdb005_iv VALUES (2, INTERVAL '2 hours 3 minutes 4 seconds')",
+        "INSERT INTO hdb005_iv VALUES (3, INTERVAL '0 seconds')",
+        "INSERT INTO hdb005_iv VALUES (4, INTERVAL '-5 microseconds')",
+        "INSERT INTO hdb005_iv VALUES (5, NULL)",
+    ]);
 
-    // The column form does not, on any input spelling.
-    db.execute("CREATE TABLE hdb005_iv (id INT PRIMARY KEY, iv INTERVAL)")
-        .unwrap();
-    assert!(
-        db.execute("INSERT INTO hdb005_iv VALUES (1, INTERVAL '5 microseconds')")
-            .is_err(),
-        "INTERVAL columns became writable — remove the exclusion in hdb005_temporal_types"
+    let source_rows = rows_of(&rt.source, "SELECT iv FROM hdb005_iv ORDER BY id", "source");
+    assert_eq!(source_rows[0].values[0], Value::Interval(5));
+    assert_eq!(
+        source_rows[1].values[0],
+        Value::Interval((2 * 3600 + 3 * 60 + 4) * 1_000_000)
     );
+    assert_eq!(source_rows[2].values[0], Value::Interval(0));
+    assert_eq!(source_rows[3].values[0], Value::Interval(-5));
+    assert_eq!(source_rows[4].values[0], Value::Null);
+
+    assert_rows_match(&rt, "SELECT * FROM hdb005_iv ORDER BY id");
+    assert_columns_match(&rt, "hdb005_iv");
 }
 
 // ===========================================================================

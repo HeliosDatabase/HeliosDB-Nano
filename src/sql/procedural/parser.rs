@@ -127,6 +127,8 @@ pub struct ProceduralParser {
     line: usize,
     /// Current column number
     col: usize,
+    /// Statement lists that are open around the current position
+    nesting: usize,
 }
 
 impl ProceduralParser {
@@ -138,6 +140,7 @@ impl ProceduralParser {
             pos: 0,
             line: 1,
             col: 1,
+            nesting: 0,
         }
     }
 
@@ -642,6 +645,7 @@ impl ProceduralParser {
     fn parse_nested_block(&mut self) -> Result<ProceduralStatement> {
         let mut nested_parser = ProceduralParser::new(self.rest());
         nested_parser.dialect = self.dialect;
+        nested_parser.nesting = self.nesting;
         let block = nested_parser.parse_block()?;
         let consumed = nested_parser.pos;
         self.advance_bytes(consumed);
@@ -1326,8 +1330,19 @@ impl ProceduralParser {
 
     // === Helper Methods ===
 
-    /// Parse statements until one of the keywords
+    /// Parse statements until one of the keywords. A body that nests deeper than
+    /// the running thread can read and run it is refused (54001).
     fn parse_statements_until(&mut self, keywords: &[&str]) -> Result<Vec<ProceduralStatement>> {
+        if self.nesting >= crate::sql::stmt_depth::levels_left() {
+            return Err(crate::stack_guard::too_deep());
+        }
+        self.nesting += 1;
+        let statements = self.parse_statement_list(keywords);
+        self.nesting -= 1;
+        statements
+    }
+
+    fn parse_statement_list(&mut self, keywords: &[&str]) -> Result<Vec<ProceduralStatement>> {
         let mut statements = Vec::new();
 
         loop {

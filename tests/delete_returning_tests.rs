@@ -476,3 +476,42 @@ fn a_malformed_delete_reports_its_original_diagnostic() {
     // Nothing above may have touched the data.
     assert_eq!(surviving_ids(&db, "t"), vec![1, 2, 3]);
 }
+
+#[test]
+fn bare_delete_returning_with_column_named_returning_and_fail_closed() {
+    let seed_r_col = || {
+        let db = EmbeddedDatabase::new_in_memory().unwrap();
+        db.execute("CREATE TABLE r_col (id INT PRIMARY KEY, returning INT)")
+            .unwrap();
+        db.execute("INSERT INTO r_col VALUES (1, 10), (2, 20)").unwrap();
+        db
+    };
+
+    for (sql, expected_vals) in [
+        ("DELETE FROM r_col RETURNING returning", vec![10_i64, 20]),
+        ("DELETE FROM r_col RETURNING returning + 1", vec![11_i64, 21]),
+        ("DELETE FROM r_col RETURNING returning - 1", vec![9_i64, 19]),
+        ("DELETE FROM r_col AS returning RETURNING -1", vec![-1_i64, -1]),
+        ("DELETE FROM r_col returning RETURNING returning - 1", vec![9_i64, 19]),
+    ] {
+        let db = seed_r_col();
+        let (count, rows) = db.execute_returning(sql).unwrap();
+        assert_eq!(count, 2, "{sql}");
+        assert_eq!(ints(&rows, 0), expected_vals, "{sql}");
+        assert_eq!(surviving_ids(&db, "r_col"), Vec::<i64>::new(), "{sql}");
+    }
+
+    // Fail-closed 42703 on a table without column `returning`.
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    db.execute("CREATE TABLE no_ret (id INT PRIMARY KEY)").unwrap();
+    db.execute("INSERT INTO no_ret VALUES (1)").unwrap();
+    let err = db
+        .execute_returning("DELETE FROM no_ret RETURNING returning - 1")
+        .unwrap_err();
+    assert_eq!(
+        heliosdb_nano::protocol::postgres::handler::sqlstate_for_error(&err),
+        "42703",
+        "unexpected error for missing column `returning`: {err}"
+    );
+    assert_eq!(surviving_ids(&db, "no_ret"), vec![1]);
+}

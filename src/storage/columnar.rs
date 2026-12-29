@@ -549,6 +549,11 @@ impl ColumnarStore {
         db.get(Self::presence_marker_key(table)).ok().flatten().is_some()
     }
 
+    pub(crate) fn table_recreated_in_txn(txn: &Transaction, table: &str) -> bool {
+        txn.existing_ddl_journal()
+            .is_some_and(|j| j.is_created_in_journal(table) || j.hidden_row_ceiling(table).is_some())
+    }
+
     /// Complete a transaction's cold presence manifest in its owning batch.
     /// The caller holds `stats_write_lock` until the batch is applied: scan the
     /// CURRENT committed rows, then apply this transaction's final row changes.
@@ -559,25 +564,28 @@ impl ColumnarStore {
         table: &str,
         row_changes: &[(u64, bool)],
         pending_presence_keys: &[Vec<u8>],
+        skip_committed_rows: bool,
     ) -> Result<()> {
-        let prefix = format!("data:{table}:").into_bytes();
-        let mut options = rocksdb::ReadOptions::default();
-        options.set_total_order_seek(true);
         let mut rows = std::collections::BTreeSet::new();
-        for item in db.iterator_opt(
-            rocksdb::IteratorMode::From(&prefix, rocksdb::Direction::Forward),
-            options,
-        ) {
-            let (key, _) = item.map_err(|error| Error::storage(format!("Presence row scan failed: {error}")))?;
-            if !key.starts_with(&prefix) {
-                break;
-            }
-            if let Some(row_id) = key
-                .get(prefix.len()..)
-                .and_then(|digits| std::str::from_utf8(digits).ok())
-                .and_then(|digits| digits.parse::<u64>().ok())
-            {
-                rows.insert(row_id);
+        if !skip_committed_rows {
+            let prefix = format!("data:{table}:").into_bytes();
+            let mut options = rocksdb::ReadOptions::default();
+            options.set_total_order_seek(true);
+            for item in db.iterator_opt(
+                rocksdb::IteratorMode::From(&prefix, rocksdb::Direction::Forward),
+                options,
+            ) {
+                let (key, _) = item.map_err(|error| Error::storage(format!("Presence row scan failed: {error}")))?;
+                if !key.starts_with(&prefix) {
+                    break;
+                }
+                if let Some(row_id) = key
+                    .get(prefix.len()..)
+                    .and_then(|digits| std::str::from_utf8(digits).ok())
+                    .and_then(|digits| digits.parse::<u64>().ok())
+                {
+                    rows.insert(row_id);
+                }
             }
         }
         for &(row_id, present) in row_changes {
@@ -629,12 +637,18 @@ impl ColumnarStore {
     ) -> Result<BatchPresence> {
         let key = Self::presence_key(table, batch_id);
         let raw = match txn {
-            Some(txn) => match txn.get(&key)? {
-                Some(data) => Some(data),
-                None => db
-                    .get(&key)
-                    .map_err(|e| Error::storage(format!("Columnar presence load failed: {}", e)))?,
-            },
+            Some(txn) => {
+                if Self::table_recreated_in_txn(txn, table) {
+                    txn.get_staged_only(&key)?
+                } else {
+                    match txn.get(&key)? {
+                        Some(data) => Some(data),
+                        None => db
+                            .get(&key)
+                            .map_err(|e| Error::storage(format!("Columnar presence load failed: {}", e)))?,
+                    }
+                }
+            }
             None => db
                 .get(&key)
                 .map_err(|e| Error::storage(format!("Columnar presence load failed: {}", e)))?,
@@ -971,16 +985,35 @@ impl ColumnarStore {
         renames: &[(String, String)],
         batch: &mut rocksdb::WriteBatch,
     ) -> Result<()> {
+        let journal = super::ddl_journal::current_non_empty();
         let mut removed = std::collections::BTreeSet::new();
         let mut moved = Vec::new();
         for (old, new) in renames {
             for family in ["col", "colz"] {
                 let old_prefix = format!("{family}:{table}:{old}:");
                 let new_prefix = format!("{family}:{table}:{new}:");
-                for (key, value) in Self::entries_under(db, old_prefix.as_bytes())? {
-                    if Self::parse_batch_id(&key, old_prefix.len()).is_none() {
-                        continue;
+
+                let mut effective_old: std::collections::BTreeMap<Vec<u8>, Vec<u8>> =
+                    Self::entries_under(db, old_prefix.as_bytes())?
+                        .into_iter()
+                        .filter(|(k, _)| Self::parse_batch_id(k, old_prefix.len()).is_some())
+                        .collect();
+                if let Some(j) = journal.as_ref() {
+                    for (k, op) in j.scan_overlay_prefix(old_prefix.as_bytes()) {
+                        if Self::parse_batch_id(&k, old_prefix.len()).is_none() {
+                            continue;
+                        }
+                        match op {
+                            super::ddl_journal::StagedCatalogOp::Put(val) => {
+                                effective_old.insert(k, val);
+                            }
+                            super::ddl_journal::StagedCatalogOp::Deleted => {
+                                effective_old.remove(&k);
+                            }
+                        }
                     }
+                }
+                for (key, value) in effective_old {
                     let mut destination = new_prefix.as_bytes().to_vec();
                     let suffix = key
                         .get(old_prefix.len()..)
@@ -989,19 +1022,57 @@ impl ColumnarStore {
                     removed.insert(key);
                     moved.push((destination, value));
                 }
-                for (key, _) in Self::entries_under(db, new_prefix.as_bytes())? {
-                    if Self::parse_batch_id(&key, new_prefix.len()).is_some() {
-                        removed.insert(key);
+
+                let mut effective_new: std::collections::BTreeSet<Vec<u8>> =
+                    Self::entries_under(db, new_prefix.as_bytes())?
+                        .into_iter()
+                        .filter(|(k, _)| Self::parse_batch_id(k, new_prefix.len()).is_some())
+                        .map(|(k, _)| k)
+                        .collect();
+                if let Some(j) = journal.as_ref() {
+                    for (k, op) in j.scan_overlay_prefix(new_prefix.as_bytes()) {
+                        if Self::parse_batch_id(&k, new_prefix.len()).is_none() {
+                            continue;
+                        }
+                        match op {
+                            super::ddl_journal::StagedCatalogOp::Put(_) => {
+                                effective_new.insert(k);
+                            }
+                            super::ddl_journal::StagedCatalogOp::Deleted => {
+                                effective_new.remove(&k);
+                            }
+                        }
                     }
                 }
+                for key in effective_new {
+                    removed.insert(key);
+                }
             }
+
             let old_marker = Self::stats_marker_key(table, old);
             let new_marker = Self::stats_marker_key(table, new);
-            if let Some(value) = db.get(&old_marker)? {
+            let (old_value, old_present) = match journal.as_ref().and_then(|j| j.read_overlay(&old_marker)) {
+                Some(super::ddl_journal::StagedCatalogOp::Put(val)) => (Some(val), true),
+                Some(super::ddl_journal::StagedCatalogOp::Deleted) => (None, false),
+                None => match db.get(&old_marker)? {
+                    Some(val) => (Some(val), true),
+                    None => (None, false),
+                },
+            };
+            if let Some(value) = old_value {
                 moved.push((new_marker.clone(), value));
             }
-            removed.insert(old_marker);
-            removed.insert(new_marker);
+            if old_present {
+                removed.insert(old_marker);
+            }
+            let new_present = match journal.as_ref().and_then(|j| j.read_overlay(&new_marker)) {
+                Some(super::ddl_journal::StagedCatalogOp::Put(_)) => true,
+                Some(super::ddl_journal::StagedCatalogOp::Deleted) => false,
+                None => db.get_pinned(&new_marker)?.is_some(),
+            };
+            if new_present {
+                removed.insert(new_marker);
+            }
         }
         for key in removed {
             batch.delete(key);
@@ -1036,14 +1107,24 @@ impl ColumnarStore {
     /// from this call until the batch is written.
     pub(crate) fn stage_presence_purge(db: &DB, table: &str, write_batch: &mut rocksdb::WriteBatch) -> Result<()> {
         let prefix = Self::presence_prefix(table);
+        let mut any_deleted = false;
         for item in db.prefix_iterator(&prefix) {
             let (key, _) = item.map_err(|e| Error::storage(format!("Columnar presence iterator error: {}", e)))?;
             if !key.starts_with(&prefix) {
                 break;
             }
             write_batch.delete(&key);
+            any_deleted = true;
         }
-        write_batch.delete(Self::presence_marker_key(table));
+        let marker_key = Self::presence_marker_key(table);
+        let has_marker = any_deleted
+            || db
+                .get_pinned(&marker_key)
+                .map_err(|e| Error::storage(format!("Columnar presence marker check error: {}", e)))?
+                .is_some();
+        if has_marker {
+            write_batch.delete(marker_key);
+        }
         Ok(())
     }
 
@@ -1058,6 +1139,7 @@ impl ColumnarStore {
         write_batch: &mut rocksdb::WriteBatch,
     ) -> Result<usize> {
         let mut batches = 0;
+        let mut any_deleted = false;
         for (prefix, counted) in [
             (Self::column_prefix(table, column), true),
             (Self::stats_prefix(table, column), false),
@@ -1073,12 +1155,40 @@ impl ColumnarStore {
                     continue;
                 }
                 write_batch.delete(&key);
+                any_deleted = true;
                 if counted {
                     batches += 1;
                 }
             }
         }
-        write_batch.delete(Self::stats_marker_key(table, column));
+        let marker_key = Self::stats_marker_key(table, column);
+        if let Some(j) = super::ddl_journal::current_non_empty() {
+            for family in ["col", "colz"] {
+                let pfx = format!("{family}:{table}:{column}:");
+                for (k, op) in j.scan_overlay_prefix(pfx.as_bytes()) {
+                    if Self::parse_batch_id(&k, pfx.len()).is_some()
+                        && matches!(op, super::ddl_journal::StagedCatalogOp::Put(_))
+                    {
+                        write_batch.delete(&k);
+                        any_deleted = true;
+                    }
+                }
+            }
+            if matches!(
+                j.read_overlay(&marker_key),
+                Some(super::ddl_journal::StagedCatalogOp::Put(_))
+            ) {
+                any_deleted = true;
+            }
+        }
+        let has_marker = any_deleted
+            || db
+                .get_pinned(&marker_key)
+                .map_err(|e| Error::storage(format!("Columnar marker check error: {}", e)))?
+                .is_some();
+        if has_marker {
+            write_batch.delete(marker_key);
+        }
         Ok(batches)
     }
 
@@ -1196,21 +1306,22 @@ impl ColumnarStore {
         values: &[(u64, Value)],
     ) -> Result<()> {
         let key = Self::batch_key(table, column, batch_id);
-        let mut batch = match txn.get(&key)? {
+        let raw = if Self::table_recreated_in_txn(txn, table) {
+            txn.get_staged_only(&key)?
+        } else {
+            match txn.get(&key)? {
+                Some(data) => Some(data),
+                None => db
+                    .get(&key)
+                    .map_err(|e| Error::storage(format!("Columnar load failed: {}", e)))?,
+            }
+        };
+        let mut batch = match raw {
             Some(data) => {
                 let plain = super::tde::open_db_ref(db, &key, &data)?;
                 super::typed_batch::decode_column_batch(&plain)?
             }
-            None => match db
-                .get(&key)
-                .map_err(|e| Error::storage(format!("Columnar load failed: {}", e)))?
-            {
-                Some(data) => {
-                    let plain = super::tde::open_db_ref(db, &key, &data)?;
-                    super::typed_batch::decode_column_batch(&plain)?
-                }
-                None => ColumnBatch::new(column, batch_id * BATCH_SIZE as u64),
-            },
+            None => ColumnBatch::new(column, batch_id * BATCH_SIZE as u64),
         };
 
         for (row_id, value) in values {

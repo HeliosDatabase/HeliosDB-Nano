@@ -6,7 +6,7 @@ pub mod branch_handler;
 pub mod cancellation_handler;
 pub mod chat_handler;
 pub mod data_handler;
-mod data_trigger_route;
+mod data_insert;
 pub mod document_handler;
 pub mod dynamodb_handler;
 pub mod graphql_handler;

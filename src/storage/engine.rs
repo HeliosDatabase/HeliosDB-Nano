@@ -12,6 +12,7 @@ use super::columnar::{BatchPresence, BatchStats, ColumnBatch, ColumnarStore, BAT
 use super::content_addr::ContentAddressedStore;
 use super::dictionary::DictionaryManager;
 use super::filter_index_delta::{FilterIndexConfig, FilterIndexDeltaTracker};
+use super::identity_restart::highest_generated_key;
 use super::mv_scheduler::CpuMonitor;
 use super::parallel_filter::{ParallelFilterConfig, ParallelFilterEngine};
 use super::predicate_pushdown::{AnalyzedPredicate, PredicatePushdownManager, PushdownConfig};
@@ -59,6 +60,12 @@ use super::branch_view::BranchView;
 // Thread-local buffer for key generation to avoid per-row allocations
 thread_local! {
     static KEY_BUFFER: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(256));
+}
+
+#[cfg(test)]
+thread_local! {
+    /// The keys of rows that scans of a snapshot went over on this thread.
+    pub(crate) static SNAPSHOT_ROWS_READ: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
 }
 
 #[cfg(feature = "internal-tests")]
@@ -3359,7 +3366,9 @@ pub struct StorageEngine {
     /// Temporary directory for in-memory mode (kept alive for RocksDB)
     _temp_dir: Option<tempfile::TempDir>,
     /// In-memory atomic counters for row IDs (table_name -> counter)
-    row_counters: Arc<dashmap::DashMap<String, std::sync::atomic::AtomicU64>>,
+    pub(super) row_counters: Arc<dashmap::DashMap<String, std::sync::atomic::AtomicU64>>,
+    /// Where the generated keys of a table count from (`storage::identity_restart`).
+    pub(super) identity_restarts: Arc<super::identity_restart::IdentityRestarts>,
     /// Bulk load mode flag - when enabled, skips per-row metrics and tracking
     /// for improved INSERT performance. Enable with SET bulk_load_mode = true;
     bulk_load_mode: Arc<AtomicBool>,
@@ -3872,6 +3881,14 @@ impl StorageEngine {
     /// Open a storage engine
     pub fn open(path: impl AsRef<Path>, config: &Config) -> Result<Self> {
         Self::open_with_mode(path, config, OpenMode::Primary)
+    }
+
+    pub(crate) fn open_with_key_manager(
+        path: impl AsRef<Path>,
+        config: &Config,
+        key_manager: Option<Arc<KeyManager>>,
+    ) -> Result<Self> {
+        Self::open_with_mode_and_key_manager(path, config, OpenMode::Primary, key_manager)
     }
 
     /// Explicit offline migration: retain the complete local state and WAL
@@ -4397,8 +4414,10 @@ impl StorageEngine {
                 "encryption key rotation refused: this store is not encrypted ([encryption] enabled = false)",
             ));
         };
-        let manifest = km.rotate_kek(expected_from, new_kek, &standing)?;
-        super::tde::persist_envelope_manifest(&self.db, &self.gate, km, &manifest)
+        km.rotate_kek_stored(expected_from, new_kek, &standing, |manifest| {
+            super::tde::persist_envelope_manifest(&self.db, &self.gate, km, manifest)
+        })?;
+        Ok(())
     }
 
     /// Mint and activate a new data encryption key (`ALTER SYSTEM ROTATE DATA KEY`), persisting
@@ -4416,8 +4435,10 @@ impl StorageEngine {
                 "data key rotation refused: this store is not encrypted ([encryption] enabled = false)",
             ));
         };
-        let (new_key_id, manifest) = km.rotate_data_key(&crate::crypto::KeyRotationStanding::unreplicated())?;
-        super::tde::persist_envelope_manifest(&self.db, &self.gate, km, &manifest)?;
+        let standing = crate::crypto::KeyRotationStanding::unreplicated();
+        let (new_key_id, _) = km.rotate_data_key_stored(&standing, |manifest| {
+            super::tde::persist_envelope_manifest(&self.db, &self.gate, km, manifest)
+        })?;
         for _ in 0..max_steps {
             if self.reencrypt_sealed_values_step(128)? {
                 break;
@@ -4487,8 +4508,9 @@ impl StorageEngine {
         } else {
             None
         };
-        let updated = km.update_reencrypt_progress(next_cursor, done, total, disk_counts.as_ref())?;
-        super::tde::persist_envelope_manifest(&self.db, &self.gate, km, &updated)?;
+        km.update_reencrypt_progress_stored(next_cursor, done, total, disk_counts.as_ref(), |manifest| {
+            super::tde::persist_envelope_manifest(&self.db, &self.gate, km, manifest)
+        })?;
         Ok(finished)
     }
 
@@ -4640,6 +4662,9 @@ impl StorageEngine {
     /// name instead of walking all of them, whose deleted keys a store churning
     /// tables accumulates.
     pub(crate) fn foreign_key_owners(&self) -> Option<Vec<String>> {
+        if super::ddl_journal::current_non_empty().is_some() {
+            return None;
+        }
         self.gate.foreign_key_owners()
     }
 
@@ -4647,18 +4672,27 @@ impl StorageEngine {
     /// under `stamp` (`WriteGate::constraint_write_stamp`), unless a constraint
     /// write has started since.
     pub(crate) fn remember_foreign_key_owners(&self, stamp: u64, owners: Vec<String>) {
+        if super::ddl_journal::current_non_empty().is_some() {
+            return;
+        }
         self.gate.remember_foreign_key_owners(stamp, owners);
     }
 
     /// The names of the index-definition records that name `table`, when the
     /// write gate's map of them is current (`WriteGate::index_definitions_of_table`).
     pub(crate) fn index_definitions_of_table(&self, table: &str) -> Option<Vec<String>> {
+        if super::ddl_journal::current_non_empty().is_some() {
+            return None;
+        }
         self.gate.index_definitions_of_table(table)
     }
 
     /// Keep `(index, table)` pairs listed by a walk of every index-definition
     /// record that began under `stamp`, unless such a write has started since.
     pub(crate) fn remember_index_definition_tables(&self, stamp: u64, pairs: Vec<(String, String)>) {
+        if super::ddl_journal::current_non_empty().is_some() {
+            return;
+        }
         self.gate.remember_index_definition_tables(stamp, pairs);
     }
 
@@ -5352,7 +5386,7 @@ impl StorageEngine {
     /// non-file `CURRENT`, a `CURRENT`-less directory that still holds a
     /// recognizable RocksDB remnant, or a lookup error that is not `NotFound`)
     /// is an error the caller must surface rather than paper over.
-    fn is_existing_store(db_path: &Path) -> Result<bool> {
+    pub(crate) fn is_existing_store(db_path: &Path) -> Result<bool> {
         match std::fs::symlink_metadata(db_path.join("CURRENT")) {
             Ok(metadata) if metadata.file_type().is_file() => Ok(true),
             Ok(_) => Err(Error::storage(format!(
@@ -5410,6 +5444,29 @@ impl StorageEngine {
         }
     }
 
+    /// Unlock `km` with the keyring of the store in `dir`, or refuse a key that is not that store's.
+    /// Nothing is written to `dir`.
+    pub(crate) fn unlock_directory(dir: &Path, config: &Config, km: &KeyManager) -> Result<()> {
+        if !Self::is_existing_store(dir)? {
+            return Err(Error::storage(format!("{} holds no database", dir.display())));
+        }
+        let (opts, _) = Self::db_options_inner(config, false, false)?;
+        Self::preflight_existing_store(dir, &opts, Some(km), None)
+    }
+
+    /// The keys of the backups of the database in `dir`, unlocked with the key `config` names: what opens
+    /// its backups of releases up to 5.5.0. Stop its server first; nothing is written to `dir`.
+    pub fn backup_keys_of_directory(dir: &Path, config: &Config) -> Result<crate::crypto::BackupKeyring> {
+        if !config.encryption.enabled {
+            return Err(Error::config(
+                "the keyring of a source directory opens with its key: a configuration with [encryption] is needed",
+            ));
+        }
+        let km = KeyManager::from_source(&config.encryption.key_source)?;
+        Self::unlock_directory(dir, config, &km)?;
+        Ok(km.backup_keyring())
+    }
+
     /// Preflight an EXISTING store through a READ-ONLY handle before the
     /// writable open takes one.
     ///
@@ -5433,7 +5490,12 @@ impl StorageEngine {
     /// replaces the store between the preflight and the writable open
     /// (TOCTOU); the window is bounded to the two opens, and this process never
     /// writes inside it.
-    fn preflight_existing_store(db_path: &Path, opts: &Options, key_manager: Option<&KeyManager>) -> Result<()> {
+    fn preflight_existing_store(
+        db_path: &Path,
+        opts: &Options,
+        key_manager: Option<&KeyManager>,
+        redo_scan: Option<&super::redo_scan::RedoScan>,
+    ) -> Result<()> {
         if !Self::is_existing_store(db_path)? {
             return Ok(());
         }
@@ -5452,13 +5514,22 @@ impl StorageEngine {
                 "Failed to open RocksDB read-only for the encryption preflight: {e}"
             ))
         })?;
-        let check = super::tde::verify_key_check_without_install(&probe, key_manager);
+        let check = super::tde::verify_key_check_without_install_with_redo(&probe, key_manager, redo_scan);
         drop(probe);
         drop(probe_log_dir);
         check
     }
 
     fn open_with_mode(path: impl AsRef<Path>, config: &Config, mode: OpenMode) -> Result<Self> {
+        Self::open_with_mode_and_key_manager(path, config, mode, None)
+    }
+
+    fn open_with_mode_and_key_manager(
+        path: impl AsRef<Path>,
+        config: &Config,
+        mode: OpenMode,
+        provided_key_manager: Option<Arc<KeyManager>>,
+    ) -> Result<Self> {
         let db_path = path.as_ref().to_path_buf();
         // Decided here, once, and handed to every component below that holds
         // the raw handle: only a primary may write.
@@ -5539,10 +5610,25 @@ impl StorageEngine {
         // `KeyManager::from_source` only proves a key could be LOADED, and the
         // check that it is the key this data was sealed with follows the open.
         let key_manager = if config.encryption.enabled {
-            let km = KeyManager::from_source(&config.encryption.key_source)?;
-            Some(Arc::new(km))
+            match provided_key_manager {
+                Some(km) => Some(km),
+                None => Some(Arc::new(KeyManager::from_source(&config.encryption.key_source)?)),
+            }
         } else {
             None
+        };
+
+        // The direct redo log of an earlier run, whatever this run writes through: read
+        // before RocksDB opens anything, so that a refusal leaves the directory as it is.
+        // A standby's store is a copy of its primary's and has no log of its own.
+        // Uses `mode.engine_may_write()` rather than `writes` so a fenced primary with
+        // uncheckpointed standalone redo commits replays them before serving reads (while
+        // `writes` still blocks new redo/WAL/bookkeeping mutations afterward). HA physical
+        // primaries disable `DirectRedoLgwr` and have no `<data-dir>/redo` directory.
+        let redo_scan = if config.storage.memory_only || matches!(mode, OpenMode::PhysicalStandby { .. }) {
+            None
+        } else {
+            super::redo_scan::RedoScan::for_open(&db_path, mode.engine_may_write(), config.storage.accept_redo_loss)?
         };
 
         let (db, read_only_log_dir) = match &mode {
@@ -5595,7 +5681,7 @@ impl StorageEngine {
                     };
                     (Arc::new(db), Some(log_dir))
                 } else {
-                    Self::preflight_existing_store(&db_path, &opts, key_manager.as_deref())?;
+                    Self::preflight_existing_store(&db_path, &opts, key_manager.as_deref(), redo_scan.as_ref())?;
                     let db = match DB::open_cf_descriptors(&opts, path_ref, column_families) {
                         Ok(db) => db,
                         Err(e) if allow_direct_io && Self::is_direct_io_open_error(&e) => {
@@ -5609,6 +5695,13 @@ impl StorageEngine {
                     (Arc::new(db), None)
                 }
             }
+        };
+
+        // Bring the tables up to date before anything reads or changes them. After this
+        // the log is empty, so nothing replays it again over what this run writes.
+        let redo_resume = match redo_scan.filter(|_| mode.engine_may_write()) {
+            Some(scan) => Some(scan.recover(&db, config.replication.physical.enabled)?),
+            None => None,
         };
 
         // Spec P5.1: the replication epoch is the STORE's (`repl:epoch`,
@@ -5677,9 +5770,10 @@ impl StorageEngine {
             && !config.replication.physical.enabled
             && config.storage.direct_redo_lgwr.unwrap_or(config.storage.durable_commit);
         let direct_redo = if direct_redo_active {
-            let redo = super::redo_lgwr::DirectRedoLgwr::open_and_recover_with_options(
+            let redo = super::redo_lgwr::DirectRedoLgwr::start(
                 &db_path,
                 &db,
+                redo_resume,
                 None,
                 std::time::Duration::from_micros(config.storage.group_commit_window_us),
                 config.storage.durable_commit,
@@ -5708,7 +5802,11 @@ impl StorageEngine {
                     crate::crypto::DEFAULT_INVOCATION_WARN_FRACTION,
                 );
             }
-            let mut sm = SnapshotManager::new(Arc::clone(&db), Arc::clone(&gate));
+            let gc_config = super::time_travel::GcConfig {
+                max_snapshots: config.storage.snapshot_max_in_memory,
+                ..Default::default()
+            };
+            let mut sm = SnapshotManager::with_gc_config(Arc::clone(&db), Arc::clone(&gate), gc_config);
             sm.set_key_manager(key_manager.clone());
             sm.set_current_row_history_codec(Arc::new(EngineCurrentRowHistoryCodec {
                 db: Arc::downgrade(&db),
@@ -6003,6 +6101,7 @@ impl StorageEngine {
             cpu_monitor,
             _temp_dir: None,
             row_counters,
+            identity_restarts: Arc::default(),
             bulk_load_mode: Arc::new(AtomicBool::new(false)),
             temp_tables_present: Arc::new(AtomicBool::new(false)),
             lockfree_engine: Arc::new(RwLock::new(None)),
@@ -6235,7 +6334,11 @@ impl StorageEngine {
                     crate::crypto::DEFAULT_INVOCATION_WARN_FRACTION,
                 );
             }
-            let mut sm = SnapshotManager::new_non_durable(Arc::clone(&db), Arc::clone(&gate));
+            let gc_config = super::time_travel::GcConfig {
+                max_snapshots: config.storage.snapshot_max_in_memory,
+                ..Default::default()
+            };
+            let mut sm = SnapshotManager::with_gc_config_non_durable(Arc::clone(&db), Arc::clone(&gate), gc_config);
             sm.set_key_manager(key_manager.clone());
             sm.set_current_row_history_codec(Arc::new(EngineCurrentRowHistoryCodec {
                 db: Arc::downgrade(&db),
@@ -6433,6 +6536,7 @@ impl StorageEngine {
             cpu_monitor,
             _temp_dir: Some(temp_dir),
             row_counters,
+            identity_restarts: Arc::default(),
             bulk_load_mode: Arc::new(AtomicBool::new(false)),
             temp_tables_present: Arc::new(AtomicBool::new(false)),
             lockfree_engine: Arc::new(RwLock::new(None)),
@@ -7525,9 +7629,11 @@ impl StorageEngine {
         key: &Key,
         value: &[u8],
     ) -> Result<()> {
-        let Some(mut publication) = self.vector_row_write(table, [row]) else {
+        let Some(publication) = self.vector_row_write(table, [row]) else {
             return self.put(key, value);
         };
+        let _in_flight = self.row_locks.begin_table_mutation(table);
+        let mut publication = publication;
         self.check_direct_write_budget(key.len() + value.len())?;
         let mut batch = WriteBatch::default();
         let sealed = super::tde::seal(self.key_manager.as_deref(), value)?;
@@ -7598,6 +7704,10 @@ impl StorageEngine {
         // encryption off `seal` borrows the caller's slice and the `put` below
         // is byte-for-byte the call this function made before.
         let stored = super::tde::seal(self.key_manager.as_deref(), value)?;
+        let data_table = key.starts_with(b"data:").then(|| Self::extract_table_from_key(key));
+        let _in_flight = data_table
+            .as_deref()
+            .map(|tbl| self.row_locks.begin_table_mutation(tbl));
         let res = match attempt {
             Some(attempt) => {
                 let mut batch = WriteBatch::default();
@@ -7612,9 +7722,10 @@ impl StorageEngine {
                 .put(&self.db, key, stored.as_ref(), self.memory_write_options.as_ref())
                 .map_err(|e| Error::storage(format!("Put failed: {}", e))),
         };
-        if res.is_ok() && key.starts_with(b"data:") {
-            let table_name = Self::extract_table_from_key(key);
-            self.row_locks.note_rows_changed(&table_name);
+        if res.is_ok() {
+            if let Some(ref table_name) = data_table {
+                self.row_locks.note_rows_changed(table_name);
+            }
         }
         res
     }
@@ -7627,12 +7738,14 @@ impl StorageEngine {
         // and other metadata) are represented by their owning DDL operation.
         // Emitting Delete(table="unknown") for those keys made a real RENAME
         // stream fail strict live-row replay, which correctly accepts data: only.
+        let data_table = key.starts_with(b"data:").then(|| Self::extract_table_from_key(key));
+        let _in_flight = data_table
+            .as_deref()
+            .map(|tbl| self.row_locks.begin_table_mutation(tbl));
         if !self.is_replaying.load(Ordering::Acquire) {
-            if key.starts_with(b"data:") {
+            if let Some(ref table_name) = data_table {
                 if self.wal.is_some() {
-                    // Extract table name from key for proper WAL logging
-                    let table_name = Self::extract_table_from_key(key);
-                    let _locks = self.lock_main_table_for_write(&table_name)?;
+                    let _locks = self.lock_main_table_for_write(table_name)?;
                     // The delete and its history entry are ONE write: the entry exists
                     // exactly when the row is gone (it used to be logged first).
                     let mut batch = WriteBatch::default();
@@ -7646,7 +7759,7 @@ impl StorageEngine {
                         self.memory_write_options.as_ref(),
                     )?;
                     Self::wait_for_direct_replication(barrier);
-                    self.row_locks.note_rows_changed(&table_name);
+                    self.row_locks.note_rows_changed(table_name);
                     return Ok(());
                 }
             }
@@ -7656,9 +7769,8 @@ impl StorageEngine {
         self.gate
             .delete(&self.db, key, self.memory_write_options.as_ref())
             .map_err(|e| Error::storage(format!("Delete failed: {}", e)))?;
-        if key.starts_with(b"data:") {
-            let table_name = Self::extract_table_from_key(key);
-            self.row_locks.note_rows_changed(&table_name);
+        if let Some(ref table_name) = data_table {
+            self.row_locks.note_rows_changed(table_name);
         }
         Ok(())
     }
@@ -8474,6 +8586,7 @@ impl StorageEngine {
 
     /// Ensure the in-memory row counter for `table_name` is at least `floor`.
     pub(crate) fn ensure_row_counter_at_least(&self, table_name: &str, floor: u64) {
+        let floor = floor.max(self.identity_floor(table_name));
         self.row_counters
             .entry(table_name.to_string())
             .or_insert_with(|| AtomicU64::new(floor))
@@ -9159,7 +9272,9 @@ impl StorageEngine {
         columns: Option<&[usize]>,
         predicates: &[AnalyzedPredicate],
     ) -> Result<Option<Vec<Tuple>>> {
-        self.check_table_readable(table_name)?;
+        if self.check_table_readable_with_ceiling(table_name)?.is_some() {
+            return Ok(None);
+        }
         if self.is_branch_active() {
             return Ok(None);
         }
@@ -9305,7 +9420,9 @@ impl StorageEngine {
         projection: &[usize],
         predicates: &[AnalyzedPredicate],
     ) -> Result<Option<Vec<Tuple>>> {
-        self.check_table_readable(table_name)?;
+        if self.check_table_readable_with_ceiling(table_name)?.is_some() {
+            return Ok(None);
+        }
         if projection.is_empty() {
             return Ok(None);
         }
@@ -9813,6 +9930,7 @@ impl StorageEngine {
         Ok(Some(tuples))
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn scan_table_topk_single_int_projected_columns(
         &self,
         table_name: &str,
@@ -9821,6 +9939,7 @@ impl StorageEngine {
         sort_column: usize,
         asc: bool,
         k: usize,
+        hidden_ceiling: Option<u64>,
     ) -> Result<Option<Vec<Tuple>>> {
         let mut output_decode_columns: Vec<usize> = output_columns
             .iter()
@@ -9871,11 +9990,16 @@ impl StorageEngine {
             .db
             .iterator_opt(IteratorMode::From(prefix_bytes, rocksdb::Direction::Forward), read_opts);
 
-        let mut heap = std::collections::BinaryHeap::with_capacity(k.saturating_add(1));
+        // `k` comes from the statement: it bounds the heap, it does not size it.
+        let mut heap = std::collections::BinaryHeap::with_capacity(k.saturating_add(1).min(1024));
         for item in iter {
             let (key, raw_value) = item.map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
             if !key.starts_with(prefix_bytes) {
                 break;
+            }
+            let parsed_rid = Self::parse_row_id_after_prefix(&key, prefix_bytes.len());
+            if hidden_ceiling.is_some_and(|mask| parsed_rid.is_some_and(|rid| rid <= mask)) {
+                continue;
             }
 
             let stored = self.decode_stored_ref(&key, &raw_value)?;
@@ -9902,7 +10026,7 @@ impl StorageEngine {
                 heap.push(RowIntTopKEntry {
                     key: sort_key,
                     raw_value,
-                    row_id: Self::parse_row_id_after_prefix(&key, prefix_bytes.len()),
+                    row_id: parsed_rid,
                     asc,
                 });
             }
@@ -9955,7 +10079,7 @@ impl StorageEngine {
         asc: &[bool],
         k: usize,
     ) -> Result<Option<Vec<Tuple>>> {
-        self.check_table_readable(table_name)?;
+        let hidden_ceiling = self.check_table_readable_with_ceiling(table_name)?;
         if k == 0 {
             return Ok(Some(Vec::new()));
         }
@@ -9995,6 +10119,7 @@ impl StorageEngine {
                 sort_columns[0],
                 asc[0],
                 k,
+                hidden_ceiling,
             )? {
                 return Ok(Some(tuples));
             }
@@ -10030,12 +10155,18 @@ impl StorageEngine {
             .db
             .iterator_opt(IteratorMode::From(prefix_bytes, rocksdb::Direction::Forward), read_opts);
 
-        let mut heap = std::collections::BinaryHeap::with_capacity(k.saturating_add(1));
+        // `k` comes from the statement: it bounds the heap, it does not size it.
+        let mut heap = std::collections::BinaryHeap::with_capacity(k.saturating_add(1).min(1024));
         let mut values = Vec::with_capacity(requested.len());
         for item in iter {
             let (key, raw_value) = item.map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
             if !key.starts_with(prefix_bytes) {
                 break;
+            }
+            if hidden_ceiling.is_some_and(|mask| {
+                Self::parse_row_id_after_prefix(&key, prefix_bytes.len()).is_some_and(|rid| rid <= mask)
+            }) {
+                continue;
             }
 
             self.decode_rowstore_column_values_into(
@@ -10075,6 +10206,9 @@ impl StorageEngine {
     /// Materialize projected output tuples from a pre-sorted SMFI [`OrderPermEntry`] slice
     /// without touching RocksDB when all output columns are covered by `(col0, col1)`, or
     /// fetching only the selected `RowId`s when wider columns are requested.
+    ///
+    /// Returns `Ok(None)` if any write, uncommitted transaction, branch, or DDL overlaps
+    /// `expected_stamp` before or during row materialization.
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn materialize_order_perm_tuples(
         &self,
@@ -10087,14 +10221,22 @@ impl StorageEngine {
         start: usize,
         limit: usize,
         reverse: bool,
+        expected_stamp: (u64, u64),
     ) -> Result<Option<Vec<Tuple>>> {
+        let stamp_still_clean = || -> bool {
+            !self.is_branch_active()
+                && !self.has_uncommitted_writes_for_table(table_name)
+                && super::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(self, table_name)
+                    == Some(expected_stamp)
+        };
+
         if limit == 0 || start >= entries.len() {
-            return Ok(Some(Vec::new()));
+            return Ok(stamp_still_clean().then(Vec::new));
         }
         let end = entries.len().min(start.saturating_add(limit));
         let count = end.saturating_sub(start);
         if count == 0 {
-            return Ok(Some(Vec::new()));
+            return Ok(stamp_still_clean().then(Vec::new));
         }
 
         let mut can_reconstruct = true;
@@ -10149,9 +10291,15 @@ impl StorageEngine {
                 t.row_id = Some(entry.row_id);
                 tuples.push(t);
             }
+            if !stamp_still_clean() {
+                return Ok(None);
+            }
             return Ok(Some(tuples));
         }
 
+        if !stamp_still_clean() {
+            return Ok(None);
+        }
         let mut tuples = Vec::with_capacity(count);
         for idx in 0..count {
             let entry_idx = if reverse { end - 1 - idx } else { start + idx };
@@ -10171,6 +10319,9 @@ impl StorageEngine {
             t.row_id = Some(entry.row_id);
             tuples.push(t);
         }
+        if !stamp_still_clean() {
+            return Ok(None);
+        }
         Ok(Some(tuples))
     }
 
@@ -10186,7 +10337,9 @@ impl StorageEngine {
         asc: &[bool],
         k: usize,
     ) -> Result<Option<Vec<Tuple>>> {
-        self.check_table_readable(table_name)?;
+        if self.check_table_readable_with_ceiling(table_name)?.is_some() {
+            return Ok(None);
+        }
         if k == 0 {
             return Ok(Some(Vec::new()));
         }
@@ -10240,7 +10393,8 @@ impl StorageEngine {
             .collect::<Result<Vec<_>>>()?;
         let asc = Arc::new(asc.to_vec());
 
-        let mut heap = std::collections::BinaryHeap::with_capacity(k.saturating_add(1));
+        // `k` comes from the statement: it bounds the heap, it does not size it.
+        let mut heap = std::collections::BinaryHeap::with_capacity(k.saturating_add(1).min(1024));
         let mut values = Vec::with_capacity(requested.len());
         let mut consider_row = |batch_id: u64, offset: usize| {
             values.clear();
@@ -10340,7 +10494,9 @@ impl StorageEngine {
         projection: &[usize],
         predicates: &[AnalyzedPredicate],
     ) -> Result<Option<Vec<Tuple>>> {
-        self.check_table_readable(table_name)?;
+        if self.check_table_readable_with_ceiling(table_name)?.is_some() {
+            return Ok(None);
+        }
         if projection.is_empty() {
             return Ok(None);
         }
@@ -10491,7 +10647,7 @@ impl StorageEngine {
         columns: &[usize],
         predicates: &[AnalyzedPredicate],
     ) -> Result<Vec<Tuple>> {
-        self.check_table_readable(table_name)?;
+        let hidden_ceiling = self.check_table_readable_with_ceiling(table_name)?;
         let scan_start = std::time::Instant::now();
         let mut requested: Vec<usize> = columns.to_vec();
         requested.sort_unstable();
@@ -10545,7 +10701,11 @@ impl StorageEngine {
         };
         // R3.3: liveness from the presence sidecar; fall back to the
         // `data:{table}:` row-keyspace walk when unavailable.
-        if let Some(presence) = self.columnar_live_presence(table_name) {
+        if let Some(presence) = hidden_ceiling
+            .is_none()
+            .then(|| self.columnar_live_presence(table_name))
+            .flatten()
+        {
             // R3.4: prune (skip) → presence (mask init) → predicate kernels
             // (per-lane scalar fallback on v1 batches) → emit selected lanes.
             let compiled = tk::compile_predicates(&filter_predicates);
@@ -10588,6 +10748,9 @@ impl StorageEngine {
                 let Some(row_id) = Self::parse_row_id_after_prefix(&key, prefix_bytes.len()) else {
                     continue;
                 };
+                if hidden_ceiling.is_some_and(|mask| row_id <= mask) {
+                    continue;
+                }
                 let batch_id = row_id / BATCH_SIZE as u64;
                 let offset = (row_id % BATCH_SIZE as u64) as usize;
                 emit_row(batch_id, offset);
@@ -10618,7 +10781,7 @@ impl StorageEngine {
         aggregates: &[ColumnarAggregateSpec],
         predicates: &[AnalyzedPredicate],
     ) -> Result<Vec<Tuple>> {
-        self.check_table_readable(table_name)?;
+        let hidden_ceiling = self.check_table_readable_with_ceiling(table_name)?;
         let scan_start = std::time::Instant::now();
         let mut requested: Vec<usize> = group_by_columns.to_vec();
         requested.extend(aggregates.iter().filter_map(|aggregate| aggregate.column_index));
@@ -10660,25 +10823,27 @@ impl StorageEngine {
             );
         }
 
-        if let Some(tuples) = self.try_aggregate_columnar_group_count_sum_int(
-            table_name,
-            schema,
-            group_by_columns,
-            aggregates,
-            &filter_predicates,
-            &column_batches,
-            &pruned,
-        )? {
-            tracing::debug!(
-                phase = "storage_columnar_aggregate",
-                table = table_name,
-                rows = tuples.len(),
-                columns = requested.len(),
-                predicates = filter_predicates.len(),
-                duration_us = scan_start.elapsed().as_micros() as u64,
-                "Columnar grouped count/sum aggregate complete"
-            );
-            return Ok(tuples);
+        if hidden_ceiling.is_none() {
+            if let Some(tuples) = self.try_aggregate_columnar_group_count_sum_int(
+                table_name,
+                schema,
+                group_by_columns,
+                aggregates,
+                &filter_predicates,
+                &column_batches,
+                &pruned,
+            )? {
+                tracing::debug!(
+                    phase = "storage_columnar_aggregate",
+                    table = table_name,
+                    rows = tuples.len(),
+                    columns = requested.len(),
+                    predicates = filter_predicates.len(),
+                    duration_us = scan_start.elapsed().as_micros() as u64,
+                    "Columnar grouped count/sum aggregate complete"
+                );
+                return Ok(tuples);
+            }
         }
 
         // R3.2 gate: chunked parallel partial aggregation for the columnar
@@ -10690,7 +10855,7 @@ impl StorageEngine {
         // Whole columnar batches per rayon task (batches hold up to BATCH_SIZE rows).
         let batches_per_chunk = (AGG_PARALLEL_CHUNK / BATCH_SIZE).max(1);
 
-        if group_by_columns.is_empty() && filter_predicates.is_empty() {
+        if hidden_ceiling.is_none() && group_by_columns.is_empty() && filter_predicates.is_empty() {
             let mut values = Vec::with_capacity(aggregates.len());
             for aggregate in aggregates {
                 if matches!(aggregate.op, ColumnarAggregateOp::CountStar) {
@@ -10751,7 +10916,11 @@ impl StorageEngine {
             return Ok(tuples);
         }
 
-        if let Some(driver_predicate) = null_rejecting_filter_predicate(&filter_predicates) {
+        if let Some(driver_predicate) = hidden_ceiling
+            .is_none()
+            .then(|| null_rejecting_filter_predicate(&filter_predicates))
+            .flatten()
+        {
             if let Some(driver_batches) = column_batches.get(&driver_predicate.column_index) {
                 let ordered_driver = driver_batches.ordered_batches();
                 let driver_rows: usize = ordered_driver.iter().map(|(_, batch)| batch.slot_count()).sum();
@@ -10892,7 +11061,10 @@ impl StorageEngine {
             // R3.3: presence-sidecar liveness replaces the row walk in BOTH
             // the serial and parallel paths; pruned batches are skipped
             // before their presence is even iterated.
-            let presence = self.columnar_live_presence(table_name);
+            let presence = hidden_ceiling
+                .is_none()
+                .then(|| self.columnar_live_presence(table_name))
+                .flatten();
             if let Some(presence) = &presence {
                 let live = presence_live_view(presence, &pruned);
                 // R3.4: prune first (presence_live_view), then presence
@@ -10925,7 +11097,7 @@ impl StorageEngine {
                 } else {
                     states = fold_chunk(&live)?;
                 }
-            } else if parallel {
+            } else if parallel && hidden_ceiling.is_none() {
                 let partials: Vec<Vec<ColumnarAggregateState>> = self.par_prefix_shard_results(&prefix, |iter| {
                     let mut states: Vec<ColumnarAggregateState> = aggregates
                         .iter()
@@ -10971,6 +11143,9 @@ impl StorageEngine {
                     let Some(row_id) = Self::parse_row_id_after_prefix(&key, prefix_bytes.len()) else {
                         continue;
                     };
+                    if hidden_ceiling.is_some_and(|mask| row_id <= mask) {
+                        continue;
+                    }
 
                     let batch_id = row_id / BATCH_SIZE as u64;
                     let offset = (row_id % BATCH_SIZE as u64) as usize;
@@ -11021,7 +11196,10 @@ impl StorageEngine {
         // serial and parallel paths (groups merge through the same hash map
         // the parallel walk used; output order is unaffected — grouped
         // results are sorted below either way).
-        let presence = self.columnar_live_presence(table_name);
+        let presence = hidden_ceiling
+            .is_none()
+            .then(|| self.columnar_live_presence(table_name))
+            .flatten();
         if let Some(presence) = &presence {
             let live = presence_live_view(presence, &pruned);
             // R3.4: prune → presence mask → predicate kernels → grouped
@@ -11059,7 +11237,7 @@ impl StorageEngine {
             } else {
                 hash_groups = Some(fold_chunk(&live)?);
             }
-        } else if parallel {
+        } else if parallel && hidden_ceiling.is_none() {
             let partials: Vec<HashMap<Vec<Value>, Vec<ColumnarAggregateState>>> =
                 self.par_prefix_shard_results(&prefix, |iter| {
                     let mut groups: HashMap<Vec<Value>, Vec<ColumnarAggregateState>> = HashMap::new();
@@ -11107,6 +11285,9 @@ impl StorageEngine {
                 let Some(row_id) = Self::parse_row_id_after_prefix(&key, prefix_bytes.len()) else {
                     continue;
                 };
+                if hidden_ceiling.is_some_and(|mask| row_id <= mask) {
+                    continue;
+                }
 
                 let batch_id = row_id / BATCH_SIZE as u64;
                 let offset = (row_id % BATCH_SIZE as u64) as usize;
@@ -13547,7 +13728,9 @@ impl StorageEngine {
         if self.is_branch_active() {
             return Ok(None);
         }
-        self.check_table_readable(table_name)?;
+        if self.check_table_readable_with_ceiling(table_name)?.is_some() {
+            return Ok(None);
+        }
         let scan_start = std::time::Instant::now();
         let mut requested: Vec<usize> = group_by_columns.to_vec();
         requested.extend(aggregates.iter().filter_map(|aggregate| aggregate.column_index));
@@ -14179,7 +14362,7 @@ impl StorageEngine {
         decode_hint: RowDecodeHint<'_>,
         missing: Option<&super::row_shape::MissingValues>,
     ) -> Result<Vec<Tuple>> {
-        self.check_table_readable(table_name)?;
+        let hidden_ceiling = self.check_table_readable_with_ceiling(table_name)?;
         let scan_start = std::time::Instant::now();
         let prefix = format!("data:{}:", table_name);
         let prefix_bytes = prefix.as_bytes();
@@ -14256,6 +14439,12 @@ impl StorageEngine {
                 if !key.starts_with(prefix_bytes) {
                     break; // past the prefix range
                 }
+                if hidden_ceiling.is_some_and(|mask| {
+                    Self::parse_row_id_after_prefix(key, prefix_bytes.len()).is_some_and(|rid| rid <= mask)
+                }) {
+                    iter.next();
+                    continue;
+                }
                 let Some(raw_value) = iter.value() else { break };
                 raw_rows.push((key.to_vec(), raw_value.to_vec()));
                 iter.next();
@@ -14273,6 +14462,12 @@ impl StorageEngine {
                 let Some(key) = iter.key() else { break };
                 if !key.starts_with(prefix_bytes) {
                     break; // past the prefix range
+                }
+                if hidden_ceiling.is_some_and(|mask| {
+                    Self::parse_row_id_after_prefix(key, prefix_bytes.len()).is_some_and(|rid| rid <= mask)
+                }) {
+                    iter.next();
+                    continue;
                 }
                 let Some(raw_value) = iter.value() else { break };
                 tuples.push(decode(key, raw_value)?);
@@ -14494,7 +14689,7 @@ impl StorageEngine {
     /// Count rows in a table without deserializing tuples (fast COUNT(*) path).
     /// Only counts key prefixes matching `data:{table_name}:` — no deserialization.
     pub fn count_table_rows(&self, table_name: &str) -> Result<usize> {
-        self.check_table_readable(table_name)?;
+        let hidden_ceiling = self.check_table_readable_with_ceiling(table_name)?;
         // sprinter 6bc4a4040eb7 (B1 fix pass): on a branch the count is the
         // number of rows the BRANCH sees — main's rows it inherits, its own
         // rows, minus its tombstones. Every shortcut below (the PK index, the
@@ -14527,7 +14722,7 @@ impl StorageEngine {
         // (`txn_forces_slow_reads_for_table`), so read-your-own-writes still
         // comes from the write-set merge path.
         let count_epoch = self.cardinality_read_epoch(table_name);
-        if !has_user_branches {
+        if !has_user_branches && hidden_ceiling.is_none() {
             if let Some(count) = count_epoch.and_then(|epoch| {
                 let count = self.art_index_manager.pk_index_len(table_name)?;
                 #[cfg(test)]
@@ -14549,7 +14744,10 @@ impl StorageEngine {
         // maintained in lockstep with) the `data:{table}:` walk below. No
         // lazy backfill here: this path also serves non-columnar tables,
         // which must never grow presence sidecars.
-        if columnar_presence_enabled() && ColumnarStore::presence_manifest_complete(&self.db, table_name) {
+        if hidden_ceiling.is_none()
+            && columnar_presence_enabled()
+            && ColumnarStore::presence_manifest_complete(&self.db, table_name)
+        {
             let count: usize = ColumnarStore::load_presence_map(&self.db, table_name)?
                 .iter()
                 .map(|(_, presence)| presence.live_count as usize)
@@ -14574,6 +14772,11 @@ impl StorageEngine {
         for item in iter {
             let (key, _) = item.map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
             if key.starts_with(prefix_bytes) {
+                if hidden_ceiling.is_some_and(|mask| {
+                    Self::parse_row_id_after_prefix(&key, prefix_bytes.len()).is_some_and(|rid| rid <= mask)
+                }) {
+                    continue;
+                }
                 count += 1;
             } else {
                 break;
@@ -14598,7 +14801,9 @@ impl StorageEngine {
         lower: Option<(i64, bool)>,
         upper: Option<(i64, bool)>,
     ) -> Result<Option<usize>> {
-        self.check_table_readable(table_name)?;
+        if self.check_table_readable_with_ceiling(table_name)?.is_some() {
+            return Ok(None);
+        }
         if self.is_branch_active() {
             return Ok(None);
         }
@@ -14638,14 +14843,18 @@ impl StorageEngine {
     /// use keyset pagination (WHERE id > $last) which routes through
     /// `scan_table_pk_range`.
     pub fn scan_table_with_offset_limit(&self, table_name: &str, offset: usize, limit: usize) -> Result<Vec<Tuple>> {
-        self.check_table_readable(table_name)?;
+        let hidden_ceiling = self.check_table_readable_with_ceiling(table_name)?;
         if limit == 0 {
             return Ok(Vec::new());
         }
         let catalog = Catalog::new(self);
         let schema = catalog.get_table_schema(table_name)?;
 
-        if offset >= 32 && !self.is_branch_active() && !self.has_uncommitted_writes_for_table(table_name) {
+        if hidden_ceiling.is_none()
+            && offset >= 32
+            && !self.is_branch_active()
+            && !self.has_uncommitted_writes_for_table(table_name)
+        {
             let pk_single = schema.columns.iter().filter(|c| c.primary_key).count() == 1;
             if pk_single {
                 if let Some(epoch) = self.cardinality_read_epoch(table_name) {
@@ -14692,7 +14901,8 @@ impl StorageEngine {
 
         let prefix = format!("data:{}:", table_name);
         let prefix_bytes = prefix.as_bytes();
-        let mut tuples = Vec::with_capacity(limit);
+        // `limit` comes from the statement and can be larger than any table.
+        let mut tuples = Vec::with_capacity(limit.min(1024));
 
         let mut read_opts = ReadOptions::default();
         read_opts.set_total_order_seek(true);
@@ -14706,9 +14916,10 @@ impl StorageEngine {
             }
             let (key, raw_value) = item.map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
             if !key.starts_with(prefix_bytes) {
-                if !tuples.is_empty() || skipped > 0 {
-                    break;
-                }
+                break;
+            }
+            let parsed_rid = Self::parse_row_id_after_prefix(&key, prefix_bytes.len());
+            if hidden_ceiling.is_some_and(|mask| parsed_rid.is_some_and(|rid| rid <= mask)) {
                 continue;
             }
             if skipped < offset {
@@ -14720,7 +14931,7 @@ impl StorageEngine {
             let mut tuple: Tuple = bincode::deserialize(&stored)
                 .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {}", e)))?;
             self.shape_row(table_name, schema.columns.len(), &mut tuple)?;
-            if let Some(rid) = Self::parse_row_id_after_prefix(&key, prefix_bytes.len()) {
+            if let Some(rid) = parsed_rid {
                 tuple.row_id = Some(rid);
             }
             // Resolve per-column storage references
@@ -14811,11 +15022,13 @@ impl StorageEngine {
     /// Scan table with a row limit (for LIMIT pushdown).
     /// Returns at most `limit` rows, avoiding full table materialization.
     pub fn scan_table_with_limit(&self, table_name: &str, limit: usize) -> Result<Vec<Tuple>> {
+        let hidden_ceiling = self.check_table_readable_with_ceiling(table_name)?;
         let prefix = format!("data:{}:", table_name);
         let prefix_bytes = prefix.as_bytes();
         let catalog = Catalog::new(self);
         let schema = catalog.get_table_schema(table_name)?;
-        let mut tuples = Vec::with_capacity(limit);
+        // `limit` comes from the statement and can be larger than any table.
+        let mut tuples = Vec::with_capacity(limit.min(1024));
 
         let mut read_opts = ReadOptions::default();
         read_opts.set_total_order_seek(true);
@@ -14828,11 +15041,15 @@ impl StorageEngine {
             }
             let (key, raw_value) = item.map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
             if key.starts_with(prefix_bytes) {
+                let parsed_rid = Self::parse_row_id_after_prefix(&key, prefix_bytes.len());
+                if hidden_ceiling.is_some_and(|mask| parsed_rid.is_some_and(|rid| rid <= mask)) {
+                    continue;
+                }
                 let stored = self.decode_stored_ref(&key, &raw_value)?;
                 let mut tuple: Tuple = bincode::deserialize(&stored)
                     .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {}", e)))?;
                 self.shape_row(table_name, schema.columns.len(), &mut tuple)?;
-                if let Some(rid) = Self::parse_row_id_after_prefix(&key, prefix_bytes.len()) {
+                if let Some(rid) = parsed_rid {
                     tuple.row_id = Some(rid);
                 }
                 // Resolve per-column storage references
@@ -14875,7 +15092,7 @@ impl StorageEngine {
                     }
                 }
                 tuples.push(tuple);
-            } else if !tuples.is_empty() {
+            } else {
                 break;
             }
         }
@@ -14966,7 +15183,7 @@ impl StorageEngine {
         schema: &crate::Schema,
         fill_cache: bool,
     ) -> Result<Option<Tuple>> {
-        self.check_table_readable(table_name)?;
+        let hidden_ceiling = self.check_table_readable_with_ceiling(table_name)?;
         if self.is_branch_active() {
             return Ok(None);
         }
@@ -14974,6 +15191,9 @@ impl StorageEngine {
         let Some(row_id) = self.art_index_manager.pk_index_lookup(table_name, &key) else {
             return Ok(None);
         };
+        if hidden_ceiling.is_some_and(|mask| row_id <= mask) {
+            return Ok(None);
+        }
         if let Some(cached_arc) = self.row_cache.get_arc(table_name, row_id) {
             let shaped = self.shaped_row_arc(table_name, schema.columns.len(), cached_arc)?;
             return Ok(Some((*shaped).clone()));
@@ -14993,7 +15213,7 @@ impl StorageEngine {
         pk_values: &[crate::Value],
         schema: &crate::Schema,
     ) -> Result<Option<Tuple>> {
-        self.check_table_readable(table_name)?;
+        let hidden_ceiling = self.check_table_readable_with_ceiling(table_name)?;
         let key = super::art_manager::ArtIndexManager::encode_key(pk_values);
         let row_id = match self.art_index_manager.pk_index_lookup(table_name, &key) {
             Some(rid) => rid,
@@ -15005,6 +15225,9 @@ impl StorageEngine {
             }
             None => return Ok(None),
         };
+        if hidden_ceiling.is_some_and(|mask| row_id <= mask) {
+            return Ok(None);
+        }
         self.get_row_by_id_for_write(table_name, row_id, schema)
     }
 
@@ -15025,7 +15248,12 @@ impl StorageEngine {
         row_id: u64,
         schema: &crate::Schema,
     ) -> Result<Option<std::sync::Arc<Tuple>>> {
-        self.check_table_readable(table_name)?;
+        if self
+            .check_table_readable_with_ceiling(table_name)?
+            .is_some_and(|mask| row_id <= mask)
+        {
+            return Ok(None);
+        }
         // sprinter 6bc4a4040eb7 (B2): on a branch the row is the one the
         // BRANCH sees — the nearest level of its chain, then main — read
         // through the branch view. Reading `bdata:{branch}:` alone (what the
@@ -15142,7 +15370,12 @@ impl StorageEngine {
         if self.is_branch_active() {
             return self.get_row_by_id(table_name, row_id, schema);
         }
-        self.check_table_readable(table_name)?;
+        if self
+            .check_table_readable_with_ceiling(table_name)?
+            .is_some_and(|mask| row_id <= mask)
+        {
+            return Ok(None);
+        }
 
         // If the full row is already in `row_cache`, borrow via `get_arc` and
         // clone only the requested columns when none use side storage.
@@ -15292,7 +15525,12 @@ impl StorageEngine {
         row_id: u64,
         schema: &crate::Schema,
     ) -> Result<Option<(Tuple, Vec<u8>)>> {
-        self.check_table_readable(table_name)?;
+        if self
+            .check_table_readable_with_ceiling(table_name)?
+            .is_some_and(|mask| row_id <= mask)
+        {
+            return Ok(None);
+        }
         let storage_key_buf = StackDataKey::build(table_name, row_id);
         let storage_key = storage_key_buf.as_slice();
         let Some(pinned) = self
@@ -15364,7 +15602,12 @@ impl StorageEngine {
         col_idx: usize,
         is_int4: bool,
     ) -> Result<Option<(Option<Tuple>, Vec<u8>, Option<i64>, Option<usize>)>> {
-        self.check_table_readable(table_name)?;
+        if self
+            .check_table_readable_with_ceiling(table_name)?
+            .is_some_and(|mask| row_id <= mask)
+        {
+            return Ok(None);
+        }
         if self.key_manager.is_none() && !schema_uses_column_storage(schema) {
             let storage_key_buf = StackDataKey::build(table_name, row_id);
             let storage_key = storage_key_buf.as_slice();
@@ -15462,6 +15705,30 @@ impl StorageEngine {
         known_index_col: Option<(usize, &[crate::Value])>,
         known_const_col: Option<(usize, crate::Value)>,
     ) -> Result<Vec<Option<Tuple>>> {
+        self.get_rows_by_ids_projected_batch_uncounted(
+            table_name,
+            row_ids,
+            schema,
+            columns,
+            known_index_col,
+            known_const_col,
+            None,
+        )
+    }
+
+    /// [`Self::get_rows_by_ids_projected_batch_with_const`], except that rows read for the
+    /// sake of `uncounted_col` do not count towards a scan that puts this column in memory.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn get_rows_by_ids_projected_batch_uncounted(
+        &self,
+        table_name: &str,
+        row_ids: &[u64],
+        schema: &crate::Schema,
+        columns: Option<&[usize]>,
+        known_index_col: Option<(usize, &[crate::Value])>,
+        known_const_col: Option<(usize, crate::Value)>,
+        uncounted_col: Option<usize>,
+    ) -> Result<Vec<Option<Tuple>>> {
         if row_ids.is_empty() {
             return Ok(Vec::new());
         }
@@ -15472,7 +15739,7 @@ impl StorageEngine {
             }
             return Ok(out);
         }
-        self.check_table_readable(table_name)?;
+        let hidden_ceiling = self.check_table_readable_with_ceiling(table_name)?;
         let width = schema.columns.len();
         let partial_cols = columns.filter(|c| c.len() < width);
 
@@ -15485,6 +15752,9 @@ impl StorageEngine {
         let use_row_cache = !schema_uses_column_storage(schema) && !self.has_uncommitted_writes_for_table(table_name);
         if use_row_cache {
             for (pos, &rid) in row_ids.iter().enumerate() {
+                if hidden_ceiling.is_some_and(|mask| rid <= mask) {
+                    continue;
+                }
                 if let Some(cached) = self.row_cache.get_arc(table_name, rid) {
                     let shaped = self.shaped_row_arc(table_name, width, cached)?;
                     let tuple = if let Some(cols) = partial_cols {
@@ -15514,7 +15784,13 @@ impl StorageEngine {
                 pending.push((pos, rid));
             }
         } else {
-            pending.extend(row_ids.iter().copied().enumerate());
+            pending.extend(
+                row_ids
+                    .iter()
+                    .copied()
+                    .enumerate()
+                    .filter(|&(_, rid)| hidden_ceiling.is_none_or(|mask| rid > mask)),
+            );
         }
 
         if pending.is_empty() {
@@ -15542,7 +15818,7 @@ impl StorageEngine {
                 self,
                 table_name,
                 schema,
-                known_col_idx,
+                known_col_idx.or(uncounted_col),
                 cols,
                 misses.len(),
             );
@@ -15703,6 +15979,160 @@ impl StorageEngine {
         Ok(results)
     }
 
+    /// Fetch rows by `row_ids` from a caller-supplied RocksDB `snapshot` (bypassing
+    /// `row_cache` and SMFI so concurrent writes cannot tear across rows), applying
+    /// optional `prefix_len` or `columns` partial decoding and resolving side storage.
+    pub(crate) fn get_rows_by_ids_snapshot_projected(
+        &self,
+        snapshot: &rocksdb::SnapshotWithThreadMode<'_, DB>,
+        table_name: &str,
+        row_ids: &[u64],
+        schema: &crate::Schema,
+        prefix_len: Option<usize>,
+        columns: Option<&[usize]>,
+    ) -> Result<Vec<Option<Tuple>>> {
+        if row_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        self.check_table_readable(table_name)?;
+        if self.is_branch_active() {
+            return Ok(vec![None; row_ids.len()]);
+        }
+
+        let width = schema.columns.len();
+        let partial_prefix = prefix_len.filter(|&p| p < width);
+        let partial_cols = columns.filter(|c| c.len() < width);
+        let missing = self.missing_values(table_name)?;
+        let missing_ref = missing.as_deref();
+        let has_side_storage = match partial_cols {
+            Some(cols) => cols.iter().any(|&idx| {
+                schema
+                    .columns
+                    .get(idx)
+                    .is_some_and(|c| c.storage_mode != ColumnStorageMode::Default)
+            }),
+            None => match partial_prefix {
+                Some(plen) => (0..plen.min(width)).any(|idx| {
+                    schema
+                        .columns
+                        .get(idx)
+                        .is_some_and(|c| c.storage_mode != ColumnStorageMode::Default)
+                }),
+                None => schema_uses_column_storage(schema),
+            },
+        };
+
+        let mut fetch_order: Vec<usize> = (0..row_ids.len()).collect();
+        fetch_order.sort_unstable_by_key(|&i| row_ids.get(i).copied().unwrap_or(0));
+
+        let mut read_opts = ReadOptions::default();
+        read_opts.set_snapshot(snapshot);
+        let mut iter = self.db.raw_iterator_opt(read_opts);
+        let mut results: Vec<Option<Tuple>> = vec![None; row_ids.len()];
+
+        for idx in fetch_order {
+            let Some(&row_id) = row_ids.get(idx) else {
+                continue;
+            };
+            let key = StackDataKey::build(table_name, row_id);
+            iter.seek(key.as_slice());
+            if !iter.valid() || iter.key() != Some(key.as_slice()) {
+                continue;
+            }
+            let Some(raw_value) = iter.value() else {
+                continue;
+            };
+            let stored = self.decode_stored_ref(key.as_slice(), raw_value)?;
+            let mut tuple = if let Some(cols) = partial_cols {
+                match super::prefix_decode::decode_tuple_columns(&stored, cols, width, missing_ref) {
+                    Ok(t) => t,
+                    Err(_) => {
+                        let mut full: Tuple = bincode::deserialize(&stored)
+                            .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                        self.shape_row(table_name, width, &mut full)?;
+                        full
+                    }
+                }
+            } else if let Some(plen) = partial_prefix {
+                match super::prefix_decode::decode_tuple_prefix(&stored, plen, width, missing_ref) {
+                    Ok(t) => t,
+                    Err(_) => {
+                        let mut full: Tuple = bincode::deserialize(&stored)
+                            .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                        self.shape_row(table_name, width, &mut full)?;
+                        full
+                    }
+                }
+            } else {
+                let mut full: Tuple = bincode::deserialize(&stored)
+                    .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                self.shape_row(table_name, width, &mut full)?;
+                full
+            };
+            tuple.row_id = Some(row_id);
+            tuple.branch_id = None;
+
+            if has_side_storage {
+                let tuple_len = tuple.values.len();
+                let mut resolve_one = |col_idx: usize| -> Result<()> {
+                    let Some(column) = schema.columns.get(col_idx) else {
+                        return Ok(());
+                    };
+                    match column.storage_mode {
+                        ColumnStorageMode::Dictionary => {
+                            if let Some(crate::Value::DictRef { dict_id }) = tuple.values.get(col_idx) {
+                                let dict_id = *dict_id;
+                                let s = self.dict_manager.decode(&self.db, table_name, &column.name, dict_id)?;
+                                if let Some(val) = tuple.values.get_mut(col_idx) {
+                                    *val = crate::Value::String(s);
+                                }
+                            }
+                        }
+                        ColumnStorageMode::ContentAddressed => {
+                            if let Some(crate::Value::CasRef { hash }) = tuple.values.get(col_idx) {
+                                let hash = *hash;
+                                let resolved = ContentAddressedStore::resolve(&self.db, &hash, &column.data_type)?;
+                                if let Some(val) = tuple.values.get_mut(col_idx) {
+                                    *val = resolved;
+                                }
+                            }
+                        }
+                        ColumnStorageMode::Columnar => {
+                            if matches!(tuple.values.get(col_idx), Some(crate::Value::ColumnarRef)) {
+                                if let Some(val) = ColumnarStore::get(&self.db, table_name, &column.name, row_id)? {
+                                    if let Some(slot) = tuple.values.get_mut(col_idx) {
+                                        *slot = val;
+                                    }
+                                }
+                            }
+                        }
+                        ColumnStorageMode::Default => {}
+                    }
+                    Ok(())
+                };
+                if let Some(cols) = partial_cols {
+                    for &col_idx in cols {
+                        resolve_one(col_idx)?;
+                    }
+                } else if let Some(plen) = partial_prefix {
+                    for col_idx in 0..plen.min(tuple_len) {
+                        resolve_one(col_idx)?;
+                    }
+                } else {
+                    for col_idx in 0..tuple_len {
+                        resolve_one(col_idx)?;
+                    }
+                }
+            }
+
+            if let Some(slot) = results.get_mut(idx) {
+                *slot = Some(tuple);
+            }
+        }
+
+        Ok(results)
+    }
+
     fn get_row_by_pk_inner(
         &self,
         table_name: &str,
@@ -15718,7 +16148,7 @@ impl StorageEngine {
         // Coerce the PK value to match the actual PK column type so that the ART
         // key encoding is identical to the one produced at INSERT time.  Without
         // this, e.g. Int4(1) encodes as 4 bytes while the stored Int8(1) uses 8.
-        self.check_table_readable(table_name)?;
+        let hidden_ceiling = self.check_table_readable_with_ceiling(table_name)?;
         let pk_column =
             schema.and_then(|schema| schema.columns.iter().enumerate().find(|(_, column)| column.primary_key));
         let coerced: crate::Value;
@@ -15793,6 +16223,9 @@ impl StorageEngine {
                 return Ok(None);
             }
         };
+        if hidden_ceiling.is_some_and(|mask| row_id <= mask) {
+            return Ok(None);
+        }
 
         // sprinter 6bc4a4040eb7 (B1): a branch session neither reads nor fills
         // the branch-blind row cache (see `get_row_by_id_arc`). Spec R5.4 (review
@@ -16241,6 +16674,24 @@ impl StorageEngine {
     /// plans also test the fence in their existing layout-epoch load.
     #[inline]
     pub(crate) fn check_table_readable(&self, table: &str) -> Result<()> {
+        self.check_table_available(table)?;
+        super::ddl_journal::refuse_rows_of_renamed(table)
+    }
+
+    /// [`Self::check_table_readable`] combined with [`super::ddl_journal::DdlJournal::hidden_row_ceiling`]
+    /// using a single relaxed atomic load when no DDL journal is active.
+    #[inline]
+    pub(crate) fn check_table_readable_with_ceiling(&self, table: &str) -> Result<Option<u64>> {
+        self.check_table_available(table)?;
+        match super::ddl_journal::current_non_empty() {
+            Some(journal) => journal.check_readable_and_hidden_row_ceiling(table),
+            None => Ok(None),
+        }
+    }
+
+    /// [`Self::check_table_readable`] for a reader of the table's definition alone.
+    #[inline]
+    pub(crate) fn check_table_available(&self, table: &str) -> Result<()> {
         if self.gate.has_quarantined_tables() {
             self.layout_epochs().check_available(table)?;
         }
@@ -16825,6 +17276,12 @@ impl StorageEngine {
         self.stop_branch_bg_worker();
         // RocksDB will be dropped and closed automatically
         Ok(())
+    }
+
+    /// The direct redo log, while this engine writes through one.
+    #[cfg(any(test, feature = "internal-tests"))]
+    pub(crate) fn direct_redo(&self) -> Option<&Arc<super::redo_lgwr::DirectRedoLgwr>> {
+        self.direct_redo.as_ref()
     }
 
     /// Flush to disk
@@ -17847,7 +18304,13 @@ impl StorageEngine {
         // sprinter 6bc4a4040eb7 (B1): the manager bumps the registry
         // generation, so a session bound to the dropped branch re-validates on
         // its next statement and fails closed (3D000).
-        mgr.drop_branch(name, if_exists)
+        let branch_id = mgr.get_branch_by_name(name).ok().map(|meta| meta.branch_id);
+        mgr.drop_branch(name, if_exists)?;
+        if let Some(Err(error)) = branch_id.map(|id| self.forget_branch_identity_restarts(id)) {
+            // Small records of an id no branch will have again.
+            tracing::warn!("DROP BRANCH '{}': its identity restarts were left: {}", name, error);
+        }
+        Ok(())
     }
 
     /// Reset an active non-main branch's overlay deltas in `O(delta)` time while
@@ -17886,6 +18349,7 @@ impl StorageEngine {
         };
 
         let meta = mgr.reset_branch_inner(name, keep_snapshot, refresh)?;
+        self.forget_branch_identity_restarts(meta.branch_id)?;
         self.bump_schema_generation();
         Ok(meta)
     }
@@ -18600,6 +19064,8 @@ impl StorageEngine {
             }
             let copies = self.branch_frozen_row_ids(ends.source_id, table_name)?;
             let tombstones = self.branch_tombstone_row_ids(ends.source_id, table_name)?;
+            let key_columns = self.merged_key_columns(table_name, ends.source_id, ends.target_id, ends.target_chain)?;
+            let mut highest_key = 0;
 
             // The source's deletions.
             for row_id in &tombstones {
@@ -18637,12 +19103,18 @@ impl StorageEngine {
                 // across as bytes. Both directions go through the one rule in `tde`,
                 // and both are a no-op with encryption disabled.
                 let plain = super::tde::open_ref(self.key_manager.as_deref(), &key, &value)?;
+                if !key_columns.is_empty() {
+                    let row: Tuple = bincode::deserialize(plain.as_ref())
+                        .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {}", e)))?;
+                    highest_key = highest_generated_key(&key_columns, &row).max(highest_key);
+                }
                 view.apply_merged_row(table_name, row_id, Some(plain.as_ref()))?;
                 // The row cache is keyed (table, row_id) with NO branch dimension:
                 // evict any cached entry.
                 self.row_cache.invalidate(table_name, row_id);
                 merged_keys += 1;
             }
+            self.pass_merged_key(table_name, ends.target_id, highest_key)?;
         }
         Ok(merged_keys)
     }
@@ -18698,6 +19170,18 @@ impl StorageEngine {
             });
         }
         Ok(rows)
+    }
+
+    /// The next key generated for main's `table` is above those of `rows`, which branch
+    /// `source_id` brings.
+    fn pass_merged_rows_keys(&self, table: &str, source_id: u64, rows: &[LandingRow]) -> Result<()> {
+        let key_columns = self.merged_key_columns(table, source_id, MAIN_LEVEL, &[])?;
+        let highest = rows
+            .iter()
+            .filter_map(|row| row.new.as_ref())
+            .map(|row| highest_generated_key(&key_columns, row))
+            .max();
+        self.pass_merged_key(table, MAIN_LEVEL, highest.unwrap_or(0))
     }
 
     /// sprinter 6bc4a4040eb7 (B3 fourth fix pass): one table's rows land on main as
@@ -20284,6 +20768,10 @@ impl StorageEngine {
                 // before the table existed, or before a rerun.
                 if let Some(highest) = self.branch_changed_row_ids(source_id, table)?.into_iter().max() {
                     self.raise_row_counter_to(table, highest);
+                    if !self.merged_key_columns(table, source_id, MAIN_LEVEL, &[])?.is_empty() {
+                        let rows = self.merged_table_rows(source_id, table, &definition.schema)?;
+                        self.pass_merged_rows_keys(table, source_id, &rows)?;
+                    }
                     self.flush_row_counter(table)?;
                 }
             }
@@ -21449,7 +21937,8 @@ impl StorageEngine {
             | WalOperation::AlterTableSchema { table, .. }
             | WalOperation::SetColumnMissing { table, .. } => vec![table.as_str()],
             WalOperation::DropTrigger { table, .. } => table.as_deref().into_iter().collect(),
-            WalOperation::UpdateCounter { table_name, .. } => vec![table_name.as_str()],
+            // The counters of a `RESTART IDENTITY` are the table's too (`{table}\0…`).
+            WalOperation::UpdateCounter { table_name, .. } => table_name.split('\0').take(1).collect(),
             WalOperation::RenameTable { old_table, new_table } => vec![old_table.as_str(), new_table.as_str()],
             _ => Vec::new(),
         }
@@ -21802,6 +22291,7 @@ impl StorageEngine {
             .or_insert_with(|| AtomicU64::new(value))
             .fetch_max(value, Ordering::Release);
         self.gate.bump_counter_change_epoch(table);
+        self.note_restart_counter(table, value);
     }
 
     fn apply_live_replicated_counter(&self, table: &str, value: u64) -> Result<()> {
@@ -22647,6 +23137,7 @@ impl StorageEngine {
                 let target = counter.fetch_max(new_value, Ordering::AcqRel).max(new_value);
                 drop(counter);
                 self.gate.bump_counter_change_epoch(&table_name);
+                self.note_restart_counter(&table_name, target);
 
                 // Persist the effective maximum, including earlier replayed
                 // entries and the counter recovered from this store.
@@ -22895,6 +23386,7 @@ impl StorageEngine {
                 let target = counter.fetch_max(*new_value, Ordering::AcqRel).max(*new_value);
                 drop(counter);
                 self.gate.bump_counter_change_epoch(&table_name);
+                self.note_restart_counter(table_name, target);
 
                 // Persist the counter, sealed like every other `counter:` write
                 // (`put_internal`, the fast batch, the transaction commit batch)
@@ -23022,7 +23514,7 @@ impl StorageEngine {
             for (i, col) in schema.columns.iter().enumerate() {
                 crate::note_explicit_identity_pk(self, table_name, col, tuple.values.get(i));
                 if col.primary_key && matches!(tuple.values.get(i), Some(crate::Value::Null)) {
-                    let filled = crate::pk_autofill_value(table_name, col, row_id)?;
+                    let filled = crate::pk_autofill_value(self, table_name, col, row_id)?;
                     if let Some(slot) = tuple.values.get_mut(i) {
                         *slot = filled;
                         generated_identity = true;
@@ -23038,7 +23530,7 @@ impl StorageEngine {
             // supplies the id explicitly does not define `lastval` in PostgreSQL
             // either. No-op when no session backend is installed.
             if generated_identity {
-                crate::note_session_lastval(row_id as i64);
+                crate::note_generated_lastval(self, table_name, row_id);
             }
         }
 
@@ -23090,6 +23582,7 @@ impl StorageEngine {
         // entry. Each of them used to be a write group of its own (about eight per
         // row), the row visible before its version, its counter and its entry.
         let key = Self::build_data_key(table_name, row_id);
+        let _in_flight = self.row_locks.begin_table_mutation(table_name);
         let counter_lock = self.gate.counter_lock(table_name);
         let counter_guard = counter_lock.lock();
         let written = (|| -> Result<(Option<super::time_travel::StagedVersion>, Option<u64>)> {
@@ -23266,7 +23759,7 @@ impl StorageEngine {
         for (i, col) in schema.columns.iter().enumerate() {
             crate::note_explicit_identity_pk(self, table_name, col, tuple.values.get(i));
             if col.primary_key && matches!(tuple.values.get(i), Some(crate::Value::Null)) {
-                let filled = crate::pk_autofill_value(table_name, col, row_id)?;
+                let filled = crate::pk_autofill_value(self, table_name, col, row_id)?;
                 if let Some(slot) = tuple.values.get_mut(i) {
                     *slot = filled;
                     generated_identity = true;
@@ -23282,7 +23775,7 @@ impl StorageEngine {
         // supplies the id explicitly does not define `lastval` in PostgreSQL
         // either. No-op when no session backend is installed.
         if generated_identity {
-            crate::note_session_lastval(row_id as i64);
+            crate::note_generated_lastval(self, table_name, row_id);
         }
 
         // sprinter 5a78b8288153: CLAIM the PK/UNIQUE keys instead of merely
@@ -23311,6 +23804,7 @@ impl StorageEngine {
             None
         };
         let counter_lock = self.gate.counter_lock(table_name);
+        let _in_flight = self.row_locks.begin_table_mutation(table_name);
         let counter_guard = counter_lock.lock();
         let written = (|| -> Result<(Option<super::time_travel::StagedVersion>, Option<u64>)> {
             let mut batch = WriteBatch::default();
@@ -23702,6 +24196,7 @@ impl StorageEngine {
             && !self.commit_bus.has_table_subscribers(table_name)
             && (commit_ts.is_none() || copy_vrange_enabled());
         if sst_candidate {
+            let _in_flight = self.row_locks.begin_table_mutation(table_name);
             let final_row_id = prepared.iter().map(|(rid, _)| *rid).max().unwrap_or(0);
             let serializable_ids = self
                 .serializable_registry
@@ -23727,6 +24222,10 @@ impl StorageEngine {
                 None
             };
 
+            // Earlier rows of the table may have had the same row ids. The batch below
+            // touches none of the file's keys, so it may stay in the log.
+            self.gate.checkpoint_redo_before_ingest(&self.db)?;
+
             let counter_lock = self.gate.counter_lock(table_name);
             let counter_guard = counter_lock.lock();
             if final_row_id > 0 {
@@ -23750,11 +24249,19 @@ impl StorageEngine {
             };
             drop(counter_guard);
             self.fence_uncertain_row_write(table_name, &batch_claim.attempt, &result);
+            if let Err(e) = result {
+                self.row_locks.note_rows_changed(table_name);
+                self.implicit_smfi.invalidate_table(table_name);
+                self.smfi_slab_cache.invalidate_table(table_name);
+                return Err(Error::storage(format!("Fast batch SST metadata commit failed: {}", e)));
+            }
+            #[cfg(test)]
+            sst_bulk_copy_fence_tests::run_before_ingest_hook();
+            let ingest_result = super::sst_bulk_copy::ingest_sst_file(&self.db, &mut sst_file);
             self.row_locks.note_rows_changed(table_name);
             self.implicit_smfi.invalidate_table(table_name);
             self.smfi_slab_cache.invalidate_table(table_name);
-            result.map_err(|e| Error::storage(format!("Fast batch SST metadata commit failed: {}", e)))?;
-            super::sst_bulk_copy::ingest_sst_file(&self.db, &mut sst_file)?;
+            ingest_result?;
             exit_after_ddl_write("row_batch", table_name);
             batch_claim.rows_are_durable();
             drop(_cps_cm);
@@ -23967,6 +24474,7 @@ impl StorageEngine {
         }
 
         let counter_lock = self.gate.counter_lock(table_name);
+        let _in_flight = self.row_locks.begin_table_mutation(table_name);
         let counter_guard = counter_lock.lock();
         if final_row_id > 0 {
             self.raise_row_counter_to(table_name, final_row_id);
@@ -24320,7 +24828,9 @@ impl StorageEngine {
     /// rollback/savepoints discard it with the rest of the write set. Rebuild
     /// uses current rows under the stats lock, rather than an early stale scan.
     fn stage_columnar_presence_writes_active(&self, table_name: &str, txn: &Transaction) -> Result<bool> {
-        if ColumnarStore::presence_manifest_complete(&self.db, table_name) {
+        if !ColumnarStore::table_recreated_in_txn(txn, table_name)
+            && ColumnarStore::presence_manifest_complete(&self.db, table_name)
+        {
             return Ok(true);
         }
         if !columnar_presence_enabled() {
@@ -24474,7 +24984,10 @@ impl StorageEngine {
         // A missing manifest may have stale/corrupt derived records. The
         // staged cold marker rebuilds from final rows at commit, so do not
         // read-modify-write those incomplete records in the meantime.
-        if maintain_presence && ColumnarStore::presence_manifest_complete(&self.db, table_name) {
+        if maintain_presence
+            && !ColumnarStore::table_recreated_in_txn(txn, table_name)
+            && ColumnarStore::presence_manifest_complete(&self.db, table_name)
+        {
             for (batch_id, set) in group_row_ids_by_batch(rows.iter().map(|(row_id, _)| *row_id)) {
                 ColumnarStore::stage_presence_updates_in_transaction(&self.db, txn, table_name, batch_id, &set, &[])?;
             }
@@ -24517,7 +25030,10 @@ impl StorageEngine {
         // A missing manifest may have stale/corrupt derived records. The
         // staged cold marker rebuilds from final rows at commit, so do not
         // read-modify-write those incomplete records in the meantime.
-        if maintain_presence && ColumnarStore::presence_manifest_complete(&self.db, table_name) {
+        if maintain_presence
+            && !ColumnarStore::table_recreated_in_txn(txn, table_name)
+            && ColumnarStore::presence_manifest_complete(&self.db, table_name)
+        {
             for (batch_id, clear) in &by_batch {
                 ColumnarStore::stage_presence_updates_in_transaction(&self.db, txn, table_name, *batch_id, &[], clear)?;
             }
@@ -24587,6 +25103,7 @@ impl StorageEngine {
         self.refuse_main_only_write_on_branch("the fast UPDATE path")?;
         // A partial or expression index whose key raises for the new image refuses it.
         super::index_form::check_row_keys(self, table_name, schema, &new_tuple)?;
+        let _in_flight = self.row_locks.begin_table_mutation(table_name);
         let mut _vector_write = self.vector_row_write(table_name, [row_id]);
         let mut cache_publication = DirectRowCachePublication {
             engine: self,
@@ -24676,6 +25193,7 @@ impl StorageEngine {
     ) -> Result<u64> {
         // sprinter 6bc4a4040eb7 (B2): main-only writer — refused on a branch.
         self.refuse_main_only_write_on_branch("the fast UPDATE path")?;
+        let _in_flight = self.row_locks.begin_table_mutation(table_name);
         let mut _vector_write = self.vector_row_write(table_name, [row_id]);
         let mut cache_publication = DirectRowCachePublication {
             engine: self,
@@ -24806,6 +25324,7 @@ impl StorageEngine {
         #[cfg(all(test, feature = "vector-search"))]
         crate::sql::executor::ann_publication_tests::run_hook("writer_timestamp_allocated");
         let mut replication_barrier = None;
+        let _in_flight = self.row_locks.begin_table_mutation(table_name);
         let written = (|| -> Result<(Option<super::time_travel::SnapshotMetadata>, bool)> {
             let mut batch = WriteBatch::default();
             let mut side_write = None;
@@ -24935,6 +25454,7 @@ impl StorageEngine {
                                         table_name,
                                         &[(row_id, false)],
                                         &[],
+                                        false,
                                     )?;
                                 }
                             }
@@ -24969,7 +25489,7 @@ impl StorageEngine {
             if let Some(publication) = publication.as_deref_mut() {
                 publication
                     .plan
-                    .stage(key, image.map(|(_, logical)| logical), None, &mut batch)?;
+                    .stage(key, image.map(|(_, logical)| logical), None, None, &mut batch)?;
                 publication.plan.write_call_started();
             }
             let trusted_disk_fast_write = publication.is_none()
@@ -25399,6 +25919,7 @@ impl StorageEngine {
             seq: commit_seq,
         };
         let attempt = super::write_outcome::WriteAttempt::default();
+        let _in_flight = self.row_locks.begin_table_mutation(table_name);
 
         enum WriteLaunch {
             Done(Result<()>),
@@ -25630,6 +26151,7 @@ impl StorageEngine {
         // current `data:`, which no longer has it: raise the table's watermark before
         // the delete is visible, as a commit does (W2.5).
         let table_name = Self::extract_table_from_key(key);
+        let _in_flight = self.row_locks.begin_table_mutation(&table_name);
         self.note_committed_write(&table_name, timestamp);
         let mut batch = WriteBatch::default();
         batch.delete(key);
@@ -25694,6 +26216,7 @@ impl StorageEngine {
         let _locks = self.lock_main_table_for_write(table_name)?;
         // sprinter 6bc4a4040eb7 (B2): main-only writer — refused on a branch.
         self.refuse_main_only_write_on_branch("the fast DELETE path")?;
+        let _in_flight = self.row_locks.begin_table_mutation(table_name);
         let mut _vector_write = self.vector_row_write(table_name, [row_id]);
         let mut cache_publication = DirectRowCachePublication {
             engine: self,
@@ -25757,6 +26280,7 @@ impl StorageEngine {
         let _locks = self.lock_main_table_for_write(table_name)?;
         // sprinter 6bc4a4040eb7 (B2): main-only writer — refused on a branch.
         self.refuse_main_only_write_on_branch("the fast DELETE path")?;
+        let _in_flight = self.row_locks.begin_table_mutation(table_name);
         let mut _vector_write = self.vector_row_write(table_name, [row_id]);
         let mut cache_publication = DirectRowCachePublication {
             engine: self,
@@ -25867,18 +26391,79 @@ impl StorageEngine {
     /// Logical history crosses DROP COLUMN and storage representation changes.
     /// Renames and replacing refreshes remain explicit history cuts.
     pub fn scan_table_at_snapshot(&self, table_name: &str, snapshot_ts: u64) -> Result<Vec<Tuple>> {
+        self.scan_first_at_snapshot(table_name, snapshot_ts, usize::MAX)
+    }
+
+    /// The first `most` rows (at least one) of [`Self::scan_table_at_snapshot`],
+    /// without reading the rows after them.
+    pub(crate) fn scan_first_at_snapshot(&self, table_name: &str, snapshot_ts: u64, most: usize) -> Result<Vec<Tuple>> {
         if self.config.storage.time_travel_enabled
             && self.versioned_snapshot_schema()
             && super::catalog_history::read_catalog_history_since(self)?.is_some_and(|since| snapshot_ts >= since)
         {
-            return self.scan_snapshot_versioned(table_name, snapshot_ts);
+            return self.scan_snapshot_versioned(table_name, snapshot_ts, most);
         }
         self.refuse_history_before_cuts(table_name, snapshot_ts)?;
-        self.scan_snapshot(table_name, snapshot_ts)
+        self.scan_snapshot(table_name, snapshot_ts, most)
     }
 
-    fn scan_snapshot_versioned(&self, table_name: &str, snapshot_ts: u64) -> Result<Vec<Tuple>> {
-        self.check_table_readable(table_name)?;
+    /// Call `read` with every row of `table_name` that may have an image at
+    /// `snapshot_ts`, until it answers `false`: the rows of now in the order of
+    /// their keys, then the rows deleted since. The order is the same each time, so
+    /// the pages of `LIMIT … OFFSET …` fit together.
+    fn each_row_of_snapshot(
+        &self,
+        table_name: &str,
+        snapshot_ts: u64,
+        hidden_ceiling: Option<u64>,
+        mut read: impl FnMut(u64) -> Result<bool>,
+    ) -> Result<()> {
+        let prefix = format!("data:{}:", table_name);
+        let prefix_bytes = prefix.as_bytes();
+        let mut seen_rows = std::collections::HashSet::new();
+        let mut read_opts = ReadOptions::default();
+        read_opts.set_total_order_seek(true);
+        // W2.2(a): seek straight to the `data:{table}:` prefix and stop at the first
+        // key past it, instead of walking the whole keyspace.
+        let iter = self
+            .db
+            .iterator_opt(IteratorMode::From(prefix_bytes, rocksdb::Direction::Forward), read_opts);
+        for item in iter {
+            let (key, _) = item.map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
+            if !key.starts_with(prefix_bytes) {
+                break;
+            }
+            if let Some(row_id) = Self::parse_row_id_after_prefix(&key, prefix_bytes.len()) {
+                #[cfg(test)]
+                SNAPSHOT_ROWS_READ.with(|count| count.set(count.get() + 1));
+                if hidden_ceiling.is_none_or(|mask| row_id > mask) && seen_rows.insert(row_id) && !read(row_id)? {
+                    return Ok(());
+                }
+            }
+        }
+        let mut deleted = self.snapshot_manager.rows_deleted_after(table_name, snapshot_ts)?;
+        deleted.sort_unstable();
+        for row_id in deleted {
+            if hidden_ceiling.is_none_or(|mask| row_id > mask) && seen_rows.insert(row_id) && !read(row_id)? {
+                return Ok(());
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn scan_versions_between_tuples(
+        &self,
+        table_name: &str,
+        start_ts: u64,
+        end_ts: u64,
+        target_width: usize,
+    ) -> Result<Vec<Tuple>> {
+        super::rename_lineage::scan_versions_between_tuples(self, table_name, start_ts, end_ts, target_width)
+    }
+
+    /// `most` ends the scan after that many rows, as in [`Self::scan_snapshot`].
+    fn scan_snapshot_versioned(&self, table_name: &str, snapshot_ts: u64, most: usize) -> Result<Vec<Tuple>> {
+        let hidden_ceiling = self.check_table_readable_with_ceiling(table_name)?;
         if let Some((_, epoch_idx, epochs)) =
             super::rename_lineage::find_epoch_for_as_of(self, table_name, snapshot_ts)?
         {
@@ -25894,33 +26479,8 @@ impl StorageEngine {
             .catalog()
             .missing_values_as_of(table_name, snapshot_ts, &hist_schema)?;
 
-        let prefix = format!("data:{}:", table_name);
-        let prefix_bytes = prefix.as_bytes();
-        let mut seen_rows = std::collections::HashSet::new();
-        let readahead_bytes = if self.config.storage.memory_only {
-            0
-        } else {
-            2 * 1024 * 1024
-        };
-        let read_opts = Self::prefix_scan_read_opts(prefix_bytes, false, readahead_bytes);
-        let mut iter = self.db.raw_iterator_opt(read_opts);
-        iter.seek(prefix_bytes);
-        while iter.valid() {
-            let Some(key) = iter.key() else { break };
-            if !key.starts_with(prefix_bytes) {
-                break;
-            }
-            if let Some(row_id) = Self::parse_row_id_after_prefix(key, prefix_bytes.len()) {
-                seen_rows.insert(row_id);
-            }
-            iter.next();
-        }
-        iter.status()
-            .map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
-        seen_rows.extend(self.snapshot_manager.rows_deleted_after(table_name, snapshot_ts)?);
-
-        let mut tuples = Vec::with_capacity(seen_rows.len());
-        for row_id in seen_rows {
+        let mut tuples = Vec::new();
+        self.each_row_of_snapshot(table_name, snapshot_ts, hidden_ceiling, |row_id| {
             if let Some(layout) = layout.as_deref() {
                 self.snapshot_manager
                     .refuse_lost_history(layout, table_name, row_id, snapshot_ts)?;
@@ -25946,7 +26506,8 @@ impl StorageEngine {
                 super::row_shape::shape_tuple(&mut tuple, target_width, missing.as_ref());
                 tuples.push(tuple);
             }
-        }
+            Ok(tuples.len() < most)
+        })?;
         Ok(tuples)
     }
 
@@ -25958,7 +26519,19 @@ impl StorageEngine {
     /// storage, not this scan, and a write to a row deleted since conflicts as any
     /// write to a row changed since does.
     pub(crate) fn scan_table_at_transaction_snapshot(&self, table_name: &str, snapshot_ts: u64) -> Result<Vec<Tuple>> {
-        self.scan_snapshot(table_name, snapshot_ts)
+        self.scan_snapshot(table_name, snapshot_ts, usize::MAX)
+    }
+
+    /// The first `most` rows (at least one) of
+    /// [`Self::scan_table_at_transaction_snapshot`], without reading the rows after
+    /// them. Fewer than `most` are all there are.
+    pub(crate) fn scan_first_at_transaction_snapshot(
+        &self,
+        table_name: &str,
+        snapshot_ts: u64,
+        most: usize,
+    ) -> Result<Vec<Tuple>> {
+        self.scan_snapshot(table_name, snapshot_ts, most)
     }
 
     /// [`Self::scan_table_at_transaction_snapshot`] on a physical standby: the rows of
@@ -26016,7 +26589,12 @@ impl StorageEngine {
     /// Reconstruct and shape a single row's `Tuple` at `snapshot_ts` for `SERIALIZABLE`
     /// predicate validation and `H1` snapshot-validated index probes.
     pub(crate) fn read_row_version(&self, table_name: &str, row_id: u64, snapshot_ts: u64) -> Result<Option<Tuple>> {
-        self.check_table_readable(table_name)?;
+        if self
+            .check_table_readable_with_ceiling(table_name)?
+            .is_some_and(|mask| row_id <= mask)
+        {
+            return Ok(None);
+        }
         if !self.config.storage.time_travel_enabled {
             let schema = self.catalog().get_table_schema(table_name)?;
             return self.get_row_by_id(table_name, row_id, &schema);
@@ -26048,51 +26626,18 @@ impl StorageEngine {
         }
     }
 
-    fn scan_snapshot(&self, table_name: &str, snapshot_ts: u64) -> Result<Vec<Tuple>> {
-        self.check_table_readable(table_name)?;
+    fn scan_snapshot(&self, table_name: &str, snapshot_ts: u64, most: usize) -> Result<Vec<Tuple>> {
+        let hidden_ceiling = self.check_table_readable_with_ceiling(table_name)?;
         // P0#1 read-side gate: when versioning is disabled (time_travel_enabled=false),
         // the commit path stops writing v:/v_idx:, so any pre-existing version
         // history is stale (older than the advanced `data:` value). Mirror the
         // write-gate and return the current committed state instead of stale versions.
         if !self.config.storage.time_travel_enabled {
-            return self.scan_table_branch_aware(table_name);
-        }
-        let prefix = format!("data:{}:", table_name);
-        let prefix_bytes = prefix.as_bytes();
-
-        let mut tuples = Vec::new();
-        let mut seen_rows = std::collections::HashSet::new();
-
-        // First, scan current data to discover all row IDs
-        // This gives us the universe of rows that might have versions
-        let readahead_bytes = if self.config.storage.memory_only {
-            0
-        } else {
-            2 * 1024 * 1024
-        };
-        let read_opts = Self::prefix_scan_read_opts(prefix_bytes, false, readahead_bytes);
-        // W2.2(a): seek straight to the `data:{table}:` prefix instead of
-        // walking the whole keyspace from the start, and stop at the first key
-        // past the prefix. A single-table recovery/AS-OF scan no longer pays
-        // for every earlier key in sort order (mirrors the prefix-seek idiom in
-        // materialize_copy_markers_for_table above).
-        let mut iter = self.db.raw_iterator_opt(read_opts);
-        iter.seek(prefix_bytes);
-        while iter.valid() {
-            let Some(key) = iter.key() else { break };
-            if !key.starts_with(prefix_bytes) {
-                // Past the prefix range — every remaining key sorts higher.
-                break;
+            if most == usize::MAX {
+                return self.scan_table_branch_aware(table_name);
             }
-            // Parse row ID from key: data:{table}:{row_id}
-            if let Some(row_id) = Self::parse_row_id_after_prefix(key, prefix_bytes.len()) {
-                seen_rows.insert(row_id);
-            }
-            iter.next();
+            return self.scan_table_with_offset_limit(table_name, 0, most);
         }
-        iter.status()
-            .map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
-        seen_rows.extend(self.snapshot_manager.rows_deleted_after(table_name, snapshot_ts)?);
 
         // W3.5 Stage 1 + spec R5.2: the query plan is built against the CURRENT
         // catalog, so a resolved version written under an older schema is shaped
@@ -26117,7 +26662,8 @@ impl StorageEngine {
         // For each row, read the version at the snapshot timestamp
         // This implements MVCC snapshot isolation: we see the most recent
         // version <= snapshot_ts
-        for row_id in seen_rows {
+        let mut tuples = Vec::new();
+        self.each_row_of_snapshot(table_name, snapshot_ts, hidden_ceiling, |row_id| {
             // Spec R5.5: a row a rename moved here without its history, which existed at
             // the snapshot and changed since, has nothing right to read there: refused
             // (phase B4's rule for an anchor). Asked before the read, whatever it finds
@@ -26158,7 +26704,8 @@ impl StorageEngine {
             }
             // If read_at_snapshot returns None, the row didn't exist at snapshot_ts
             // (it was created after the snapshot), so we skip it.
-        }
+            Ok(tuples.len() < most)
+        })?;
 
         Ok(tuples)
     }
@@ -26220,6 +26767,7 @@ impl StorageEngine {
                 break;
             }
         }
+        self.note_loaded_restart_counters();
         Ok(())
     }
 
@@ -26232,10 +26780,11 @@ impl StorageEngine {
         let next = if let Some(counter) = self.row_counters.get(table_name) {
             counter.fetch_add(1, Ordering::Relaxed) + 1
         } else {
+            let start = self.identity_floor(table_name);
             let counter = self
                 .row_counters
                 .entry(table_name.to_string())
-                .or_insert_with(|| std::sync::atomic::AtomicU64::new(0));
+                .or_insert_with(|| std::sync::atomic::AtomicU64::new(start));
             counter.fetch_add(1, Ordering::Relaxed) + 1
         };
         self.gate.bump_counter_change_epoch(table_name);
@@ -26283,10 +26832,11 @@ impl StorageEngine {
         let _table_scope = self.lock_table_for_write(table_name)?;
         let allocation_lock = self.gate.counter_lock(table_name);
         let _allocation = allocation_lock.lock();
+        let start = self.identity_floor(table_name);
         let current = self
             .row_counters
             .entry(table_name.to_string())
-            .or_insert_with(|| std::sync::atomic::AtomicU64::new(0))
+            .or_insert_with(|| std::sync::atomic::AtomicU64::new(start))
             .fetch_max(value, Ordering::Relaxed)
             .max(value);
         self.gate.bump_counter_change_epoch(table_name);
@@ -26315,11 +26865,13 @@ impl StorageEngine {
             self.gate.bump_counter_change_epoch(table_name);
             return;
         }
+        let start = self.identity_floor(table_name);
         self.row_counters
             .entry(table_name.to_string())
-            .or_insert_with(|| std::sync::atomic::AtomicU64::new(0))
+            .or_insert_with(|| std::sync::atomic::AtomicU64::new(start))
             .fetch_max(value, Ordering::Relaxed);
         self.gate.bump_counter_change_epoch(table_name);
+        self.note_restart_counter(table_name, value);
     }
 
     /// The in-memory row-id high-water mark of `table_name` — the last id
@@ -26340,10 +26892,11 @@ impl StorageEngine {
             return val;
         }
 
+        let start = self.identity_floor(table_name);
         let counter = self
             .row_counters
             .entry(table_name.to_string())
-            .or_insert_with(|| std::sync::atomic::AtomicU64::new(0));
+            .or_insert_with(|| std::sync::atomic::AtomicU64::new(start));
         let val = counter.fetch_add(1, Ordering::Relaxed) + 1;
         drop(counter);
         self.gate.bump_counter_change_epoch(table_name);
@@ -26358,10 +26911,11 @@ impl StorageEngine {
         let first = if let Some(counter) = self.row_counters.get(table_name) {
             counter.fetch_add(count, Ordering::Relaxed) + 1
         } else {
+            let start = self.identity_floor(table_name);
             let counter = self
                 .row_counters
                 .entry(table_name.to_string())
-                .or_insert_with(|| std::sync::atomic::AtomicU64::new(0));
+                .or_insert_with(|| std::sync::atomic::AtomicU64::new(start));
             let f = counter.fetch_add(count, Ordering::Relaxed) + 1;
             drop(counter);
             f
@@ -26384,6 +26938,8 @@ impl StorageEngine {
     /// re-persists it every 64 rows) to the new name and drops the stale old
     /// entry. No-op when the old table never allocated a row id this session.
     pub fn rename_row_counter(&self, old_name: &str, new_name: &str) {
+        self.gate.forget_applied_counter(old_name);
+        self.gate.forget_applied_counter(new_name);
         if let Some((_, counter)) = self.row_counters.remove(old_name) {
             // `new_name` is guaranteed free by the rename precondition, so this
             // is a plain move of the exact high-water mark.
@@ -26391,6 +26947,22 @@ impl StorageEngine {
             self.gate.bump_counter_change_epoch(old_name);
             self.gate.bump_counter_change_epoch(new_name);
         }
+        self.move_identity_restart(old_name, new_name);
+    }
+
+    /// The commit of a transaction that renamed tables: `table`'s counter is the one the
+    /// table of that name brought with it, or `None` for a name it left.
+    pub(super) fn set_row_counter(&self, table: &str, value: Option<u64>) {
+        self.gate.forget_applied_counter(table);
+        match value {
+            Some(value) => {
+                self.row_counters.insert(table.to_string(), AtomicU64::new(value));
+            }
+            None => {
+                self.row_counters.remove(table);
+            }
+        }
+        self.gate.bump_counter_change_epoch(table);
     }
 
     /// Stage a row counter update in an active transaction.
@@ -26424,10 +26996,11 @@ impl StorageEngine {
         let current = if let Some(counter) = self.row_counters.get(table_name) {
             counter.load(Ordering::Relaxed)
         } else {
+            let start = self.identity_floor(table_name);
             let counter = self
                 .row_counters
                 .entry(table_name.to_string())
-                .or_insert_with(|| std::sync::atomic::AtomicU64::new(0));
+                .or_insert_with(|| std::sync::atomic::AtomicU64::new(start));
             counter.load(Ordering::Relaxed)
         };
 
@@ -26579,6 +27152,20 @@ mod tests {
         let engine = StorageEngine::open_in_memory(&config).expect("open encrypted in-memory engine");
         assert!(engine.is_encrypted(), "test engine must have a key manager");
         engine
+    }
+
+    /// A replay skips what was logged for a table before it was dropped, truncated or
+    /// renamed away. Where the numbering of its keys began goes with it: the table that
+    /// has the name now would generate keys it already has.
+    #[test]
+    fn a_replay_fences_a_restarted_numbering_with_its_table() {
+        for name in ["t", "t\0identity_base", "t\0identity_since@7"] {
+            let logged = WalOperation::UpdateCounter {
+                table_name: name.to_string(),
+                new_value: 40,
+            };
+            assert_eq!(StorageEngine::wal_operation_tables(&logged), vec!["t"]);
+        }
     }
 
     /// Spec R1 §3: key rotation through the store's one entry point, from
@@ -28624,7 +29211,7 @@ impl StorageEngine {
         for (i, col) in schema.columns.iter().enumerate() {
             crate::note_explicit_identity_pk(self, table_name, col, tuple.values.get(i));
             if col.primary_key && matches!(tuple.values.get(i), Some(crate::Value::Null)) {
-                let filled = crate::pk_autofill_value(table_name, col, row_id)?;
+                let filled = crate::pk_autofill_value(self, table_name, col, row_id)?;
                 if let Some(slot) = tuple.values.get_mut(i) {
                     *slot = filled;
                     generated_identity = true;
@@ -28640,7 +29227,7 @@ impl StorageEngine {
         // supplies the id explicitly does not define `lastval` in PostgreSQL
         // either. No-op when no session backend is installed.
         if generated_identity {
-            crate::note_session_lastval(row_id as i64);
+            crate::note_generated_lastval(self, table_name, row_id);
         }
 
         // sprinter 6bc4a4040eb7 (phase B2): through the branch view —
@@ -29550,5 +30137,195 @@ mod art_checkpoint_serialization_tests {
         );
         assert_eq!(db.storage.db.latest_sequence_number(), before);
         eprintln!("art-checkpoint-receipt existing_owner_skip=1");
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+mod sst_bulk_copy_fence_tests {
+    use super::*;
+    use std::cell::RefCell;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
+    thread_local! {
+        static BEFORE_SST_INGEST: RefCell<Option<Box<dyn FnOnce()>>> = const { RefCell::new(None) };
+    }
+
+    pub(super) fn run_before_ingest_hook() {
+        if let Some(hook) = BEFORE_SST_INGEST.with(|cell| cell.borrow_mut().take()) {
+            hook();
+        }
+    }
+
+    fn arm_before_ingest_hook<F: FnOnce() + 'static>(hook: F) {
+        BEFORE_SST_INGEST.with(|cell| {
+            *cell.borrow_mut() = Some(Box::new(hook));
+        });
+    }
+
+    struct Resume(Option<mpsc::Sender<()>>);
+    impl Resume {
+        fn release(&mut self) {
+            if let Some(send) = self.0.take() {
+                let _ = send.send(());
+            }
+        }
+    }
+    impl Drop for Resume {
+        fn drop(&mut self) {
+            self.release();
+        }
+    }
+
+    #[test]
+    fn sst_bulk_copy_in_flight_fence_and_post_ingest_smfi_invalidation() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut cfg = Config::default();
+        cfg.storage.path = Some(dir.path().to_path_buf());
+        cfg.storage.memory_only = false;
+        cfg.storage.wal_enabled = false;
+        let db = Arc::new(crate::EmbeddedDatabase::with_config(cfg).unwrap());
+
+        db.execute("CREATE TABLE t_sst (id INT PRIMARY KEY, score INT NOT NULL, tag TEXT)")
+            .unwrap();
+        let seed_values: Vec<String> = (1..=100)
+            .map(|id| format!("({id}, {}, 'seed_{id}')", 1000 + id))
+            .collect();
+        db.execute(&format!("INSERT INTO t_sst VALUES {}", seed_values.join(", ")))
+            .unwrap();
+
+        let schema = db.storage.catalog().get_table_schema("t_sst").unwrap();
+        for _ in 0..3 {
+            let rows = db
+                .query(
+                    "SELECT id, score, tag FROM t_sst WHERE id >= 1 AND id <= 20000 ORDER BY score ASC LIMIT 5",
+                    &[],
+                )
+                .unwrap();
+            assert_eq!(rows.len(), 5);
+        }
+        let _ = db
+            .storage
+            .implicit_smfi()
+            .get_or_build_order_perm(&db.storage, "t_sst", &schema, 1, None, true)
+            .unwrap();
+        assert!(
+            crate::storage::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(&db.storage, "t_sst").is_some(),
+            "warm table should have a clean SMFI stamp before SST bulk batch"
+        );
+        let pre_epoch = db.storage.row_locks().table_epoch("t_sst");
+
+        let min_rows = crate::storage::sst_bulk_copy::SST_BULK_COPY_MIN_ROWS;
+        let first_row_id = db.storage.reserve_contiguous_row_ids("t_sst", min_rows as u64);
+        let prepared: Vec<(u64, Tuple)> = (0..min_rows)
+            .map(|i| {
+                let id = 101 + i as i32;
+                let score = -500 + i as i32;
+                let tag = format!("sst_{id}");
+                (
+                    first_row_id + i as u64,
+                    Tuple::new(vec![Value::Int4(id), Value::Int4(score), Value::String(tag)]),
+                )
+            })
+            .collect();
+
+        let (entered_send, entered_recv) = mpsc::channel();
+        let (allow_send, allow_recv) = mpsc::channel();
+        let mut allow_ingest = Resume(Some(allow_send));
+        let writer_storage = Arc::clone(&db.storage);
+        let writer_schema = schema.clone();
+        let writer = std::thread::spawn(move || {
+            arm_before_ingest_hook(move || {
+                entered_send.send(()).unwrap();
+                allow_recv.recv_timeout(Duration::from_secs(60)).unwrap();
+            });
+            writer_storage.insert_prepared_tuples_fast_batch("t_sst", prepared, &writer_schema)
+        });
+
+        entered_recv.recv_timeout(Duration::from_secs(60)).unwrap();
+        assert!(
+            db.storage.row_locks().has_in_flight_mutation("t_sst"),
+            "sst_candidate must hold begin_table_mutation across ingest_sst_file"
+        );
+        assert!(
+            crate::storage::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(&db.storage, "t_sst").is_none(),
+            "clean stamp must be None while sst_candidate holds in-flight fence"
+        );
+        assert!(
+            db.storage
+                .implicit_smfi()
+                .get_or_prepare_dense_int_for_topk_with_proj(&db.storage, "t_sst", &schema, 1, &[2])
+                .is_none(),
+            "SMFI must not populate a stale pre-ingest slice during sst_candidate ingest window"
+        );
+
+        // Concurrent Range-TopK during the ingest pause window must fall back cleanly to consistent seed rows.
+        let during_rows = db
+            .query(
+                "SELECT id, score, tag FROM t_sst WHERE id >= 1 AND id <= 20000 ORDER BY score ASC LIMIT 5",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(during_rows.len(), 5);
+        for (idx, row) in during_rows.iter().enumerate() {
+            let expected_id = 1 + idx as i32;
+            assert_eq!(
+                row.values,
+                vec![
+                    Value::Int4(expected_id),
+                    Value::Int4(1000 + expected_id),
+                    Value::String(format!("seed_{expected_id}")),
+                ]
+            );
+        }
+
+        let mid_epoch = db.storage.row_locks().table_epoch("t_sst");
+        allow_ingest.release();
+
+        let inserted = writer.join().unwrap().unwrap();
+        assert_eq!(inserted, min_rows as u64);
+
+        assert!(
+            !db.storage.row_locks().has_in_flight_mutation("t_sst"),
+            "in-flight mutation fence must release after insert_prepared_tuples_fast_batch"
+        );
+        let post_epoch = db.storage.row_locks().table_epoch("t_sst");
+        assert!(
+            post_epoch > mid_epoch && post_epoch > pre_epoch,
+            "table_epoch must advance after ingest_sst_file (pre={pre_epoch}, mid={mid_epoch}, post={post_epoch})"
+        );
+        assert!(
+            crate::storage::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(&db.storage, "t_sst").is_some(),
+            "clean stamp should resume once sst_candidate completes"
+        );
+
+        let count_rows = db.query("SELECT COUNT(*) FROM t_sst", &[]).unwrap();
+        let count_val = match count_rows[0].values[0] {
+            Value::Int8(n) => n,
+            Value::Int4(n) => i64::from(n),
+            ref other => panic!("unexpected COUNT(*) value: {other:?}"),
+        };
+        assert_eq!(count_val, 100 + min_rows as i64);
+
+        let top_rows = db
+            .query(
+                "SELECT id, score, tag FROM t_sst WHERE id >= 1 AND id <= 20000 ORDER BY score ASC LIMIT 5",
+                &[],
+            )
+            .unwrap();
+        assert_eq!(top_rows.len(), 5);
+        for (idx, row) in top_rows.iter().enumerate() {
+            let expected_id = 101 + idx as i32;
+            let expected_score = -500 + idx as i32;
+            assert_eq!(
+                row.values,
+                vec![
+                    Value::Int4(expected_id),
+                    Value::Int4(expected_score),
+                    Value::String(format!("sst_{expected_id}")),
+                ]
+            );
+        }
     }
 }

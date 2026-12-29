@@ -132,20 +132,39 @@ fn planned_predicate(plan: &LogicalPlan) -> Option<LogicalExpr> {
 /// the table may be known by an alias.
 fn unqualify(expr: LogicalExpr, table: &str) -> LogicalExpr {
     let (_, bare) = sql::Planner::split_schema_key(table);
-    map_columns(expr, &|qualifier, name| LogicalExpr::Column {
-        table: qualifier.filter(|q| q != table && *q != bare),
-        name,
+    map_terms(expr, &|term| match term {
+        LogicalExpr::Column { table: qualifier, name } => LogicalExpr::Column {
+            table: qualifier.filter(|q| q != table && *q != bare),
+            name,
+        },
+        other => other,
     })
 }
 
-/// Rebuild `expr` with every column reference outside a subquery replaced by
-/// `column(qualifier, name)`.
-fn map_columns(expr: LogicalExpr, column: &dyn Fn(Option<String>, String) -> LogicalExpr) -> LogicalExpr {
+/// Is this the function `current_user`, by any of its names?
+fn is_current_user(fun: &str) -> bool {
+    ["current_user", "current_role", "user"]
+        .iter()
+        .any(|name| fun.eq_ignore_ascii_case(name))
+}
+
+/// `expr` with `current_user`, outside its subqueries, replaced by `user`.
+fn bind_current_user(expr: LogicalExpr, user: &Value) -> LogicalExpr {
+    map_terms(expr, &|term| match term {
+        LogicalExpr::ScalarFunction { fun, .. } if is_current_user(&fun) => LogicalExpr::Literal(user.clone()),
+        other => other,
+    })
+}
+
+/// Rebuild `expr` with every column reference and every call without arguments
+/// that is outside a subquery replaced by `term` of it.
+fn map_terms(expr: LogicalExpr, term: &dyn Fn(LogicalExpr) -> LogicalExpr) -> LogicalExpr {
     use LogicalExpr as E;
-    let boxed = |e: Box<LogicalExpr>| Box::new(map_columns(*e, column));
-    let each = |es: Vec<LogicalExpr>| es.into_iter().map(|e| map_columns(e, column)).collect::<Vec<_>>();
+    let boxed = |e: Box<LogicalExpr>| Box::new(map_terms(*e, term));
+    let each = |es: Vec<LogicalExpr>| es.into_iter().map(|e| map_terms(e, term)).collect::<Vec<_>>();
     match expr {
-        E::Column { table, name } => column(table, name),
+        E::Column { .. } => term(expr),
+        E::ScalarFunction { ref args, .. } if args.is_empty() => term(expr),
         E::InSubquery {
             expr,
             subquery,
@@ -175,7 +194,7 @@ fn map_columns(expr: LogicalExpr, column: &dyn Fn(Option<String>, String) -> Log
             expr: expr.map(boxed),
             when_then: when_then
                 .into_iter()
-                .map(|(w, t)| (map_columns(w, column), map_columns(t, column)))
+                .map(|(w, t)| (map_terms(w, term), map_terms(t, term)))
                 .collect(),
             else_result: else_result.map(boxed),
         },
@@ -223,10 +242,7 @@ fn map_columns(expr: LogicalExpr, column: &dyn Fn(Option<String>, String) -> Log
             fun,
             args: each(args),
             partition_by: each(partition_by),
-            order_by: order_by
-                .into_iter()
-                .map(|(e, asc)| (map_columns(e, column), asc))
-                .collect(),
+            order_by: order_by.into_iter().map(|(e, asc)| (map_terms(e, term), asc)).collect(),
             frame,
         },
         other @ (E::ScalarSubquery { .. }
@@ -288,6 +304,7 @@ pub(crate) fn plan_policy_expr(storage: &StorageEngine, table: &str, text: &str)
 /// | DELETE | filters: an invisible row is silently not deleted | n/a: no new row |
 pub(crate) struct RlsWriteGuard<'a> {
     db: &'a EmbeddedDatabase,
+    txn: Option<&'a crate::storage::Transaction>,
     /// The table, for the error message and for binding a row into a subquery.
     table_name: String,
     schema: Schema,
@@ -324,7 +341,7 @@ impl RlsWriteGuard<'_> {
                     &self.schema,
                     &self.table_name,
                     &[],
-                    None,
+                    self.txn,
                 )?;
                 self.evaluator.evaluate(&bound, tuple)?
             }
@@ -373,6 +390,12 @@ impl EmbeddedDatabase {
     /// outside a plan rewrite, such as UPDATE … SET.
     pub(crate) fn apply_rls_to_expr(&self, expr: LogicalExpr) -> Result<LogicalExpr> {
         Rewriter::new(self).apply_rls_to_expr(expr)
+    }
+
+    /// The policy predicate `expr` of `table` with the read policies applied to
+    /// the tables its subqueries read.
+    pub(crate) fn rls_expanded_policy(&self, table: &str, expr: LogicalExpr) -> Result<LogicalExpr> {
+        Rewriter::new(self).expanded(table, expr)
     }
 
     /// v05.6: an UPDATE / DELETE predicate with a subquery, with the read
@@ -458,6 +481,9 @@ impl EmbeddedDatabase {
         for policy in &applicable.restrictive {
             expr = and(expr, compile(policy)?);
         }
+        if let Some(user) = self.tenant_manager.policy_current_user() {
+            expr = bind_current_user(expr, &user);
+        }
         Ok(Some(TablePredicate {
             expr,
             policies: applicable.policy_names(),
@@ -510,6 +536,9 @@ impl EmbeddedDatabase {
         for policy in &applicable.restrictive {
             expr = and(expr, compile(policy)?);
         }
+        if let Some(user) = tm.policy_current_user() {
+            expr = bind_current_user(expr, &user);
+        }
         Ok(Some(expr))
     }
 
@@ -526,35 +555,38 @@ impl EmbeddedDatabase {
     /// A subquery in a policy reads committed data. One that does not refer
     /// to the row being checked is run once, when the guard is built; one
     /// that does is run for each row.
-    pub(crate) fn build_rls_write_guard(
-        &self,
+    pub(crate) fn build_rls_write_guard<'a>(
+        &'a self,
         table_name: &str,
         cmd: &str,
         schema: &Schema,
-    ) -> Result<Option<RlsWriteGuard<'_>>> {
-        self.rls_write_guard(table_name, cmd, schema, false)
+        txn: Option<&'a crate::storage::Transaction>,
+    ) -> Result<Option<RlsWriteGuard<'a>>> {
+        self.rls_write_guard(table_name, cmd, schema, false, txn)
     }
 
     /// [`Self::build_rls_write_guard`] for an INSERT. With `returning`, the
     /// statement reads back the rows it wrote, so on a table with row security
     /// enabled each must pass the SELECT policies too: a row the role could
     /// not read is refused, as PostgreSQL does, never returned.
-    pub(crate) fn build_rls_insert_guard(
-        &self,
+    pub(crate) fn build_rls_insert_guard<'a>(
+        &'a self,
         table_name: &str,
         schema: &Schema,
         returning: bool,
-    ) -> Result<Option<RlsWriteGuard<'_>>> {
-        self.rls_write_guard(table_name, "INSERT", schema, returning)
+        txn: Option<&'a crate::storage::Transaction>,
+    ) -> Result<Option<RlsWriteGuard<'a>>> {
+        self.rls_write_guard(table_name, "INSERT", schema, returning, txn)
     }
 
-    fn rls_write_guard(
-        &self,
+    fn rls_write_guard<'a>(
+        &'a self,
         table_name: &str,
         cmd: &str,
         schema: &Schema,
         reads_back: bool,
-    ) -> Result<Option<RlsWriteGuard<'_>>> {
+        txn: Option<&'a crate::storage::Transaction>,
+    ) -> Result<Option<RlsWriteGuard<'a>>> {
         if !self.has_effective_tenant_context() {
             return Ok(None);
         }
@@ -629,11 +661,12 @@ impl EmbeddedDatabase {
                 return Ok(GuardExpr::PerRow(expr));
             }
             let probe = Tuple::new(vec![Value::Null; schema.columns.len()]);
-            self.materialize_scalar_subqueries_for_row(&expr, &probe, schema, effective_table, &[], None)
+            self.materialize_scalar_subqueries_for_row(&expr, &probe, schema, effective_table, &[], txn)
                 .map(GuardExpr::Ready)
         };
         Ok(Some(RlsWriteGuard {
             db: self,
+            txn,
             table_name: effective_table.to_string(),
             schema: schema.clone(),
             using: using.map(&prepare).transpose()?,
@@ -701,6 +734,8 @@ impl EmbeddedDatabase {
 pub(crate) struct Rewriter<'a> {
     db: &'a EmbeddedDatabase,
     identity: RlsIdentity,
+    /// `current_user` in the policies, when the request's token says it.
+    current_user: Option<Value>,
     /// The tables whose policies are being expanded, outermost first: a
     /// policy whose subquery reads its own table would never end.
     expanding: RefCell<Vec<String>>,
@@ -715,6 +750,7 @@ impl<'a> Rewriter<'a> {
         Self {
             db,
             identity,
+            current_user: db.tenant_manager.policy_current_user(),
             expanding: RefCell::new(Vec::new()),
         }
     }
@@ -735,6 +771,7 @@ impl<'a> Rewriter<'a> {
                 tenant: self.identity.tenant.clone(),
                 tenant_rls: self.identity.tenant_rls,
             },
+            current_user: self.current_user.clone(),
             expanding: RefCell::new(self.expanding.borrow().clone()),
         }
     }
@@ -927,6 +964,7 @@ impl<'a> Rewriter<'a> {
 
     /// Recursively apply RLS to all Scan operators in a plan
     pub(crate) fn apply_rls_to_plan_recursive(&self, plan: sql::LogicalPlan) -> Result<sql::LogicalPlan> {
+        crate::stack_guard::check()?;
         if matches!(
             plan,
             sql::LogicalPlan::Union { .. } | sql::LogicalPlan::Intersect { .. } | sql::LogicalPlan::Except { .. }
@@ -1300,6 +1338,7 @@ impl<'a> Rewriter<'a> {
     /// expressions are evaluated outside the plan rewrite.
     pub(crate) fn apply_rls_to_expr(&self, expr: sql::LogicalExpr) -> Result<sql::LogicalExpr> {
         use sql::LogicalExpr as E;
+        crate::stack_guard::check()?;
         Ok(match expr {
             E::ScalarSubquery { subquery } => E::ScalarSubquery {
                 subquery: Box::new(self.apply_rls_to_plan_recursive(*subquery)?),
@@ -1331,6 +1370,15 @@ impl<'a> Rewriter<'a> {
                 args: self.apply_rls_to_exprs(args)?,
                 distinct,
             },
+            // In a subquery of a policy, not in the statement itself.
+            E::ScalarFunction { fun, args }
+                if args.is_empty() && is_current_user(&fun) && !self.expanding.borrow().is_empty() =>
+            {
+                match &self.current_user {
+                    Some(user) => E::Literal(user.clone()),
+                    None => E::ScalarFunction { fun, args },
+                }
+            }
             E::ScalarFunction { fun, args } => E::ScalarFunction {
                 fun,
                 args: self.apply_rls_to_exprs(args)?,

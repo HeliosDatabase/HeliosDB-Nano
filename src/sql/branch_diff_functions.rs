@@ -8,6 +8,7 @@
 
 use std::sync::Arc;
 
+use crate::rls::withheld_from_app_user;
 use crate::sql::logical_plan::{ConflictResolution, MergeOption};
 use crate::sql::LogicalExpr;
 use crate::storage::branch_diff::{self, BranchComparison};
@@ -245,6 +246,7 @@ pub fn rows(storage: &StorageEngine, name: &str, args: &[LogicalExpr], params: &
             let entries = storage.generate_branch_patch(source, target, texts.get(2).map(String::as_str))?;
             Ok(entries
                 .into_iter()
+                .filter(|e| !withheld_from_app_user(storage, &e.table))
                 .map(|e| {
                     Tuple::new(vec![
                         Value::Int8(i64::try_from(e.seq).unwrap_or(i64::MAX)),
@@ -263,6 +265,7 @@ pub fn rows(storage: &StorageEngine, name: &str, args: &[LogicalExpr], params: &
             let rows = storage.branch_conflicts(source, target)?;
             Ok(rows
                 .into_iter()
+                .filter(|r| !withheld_from_app_user(storage, &r.table_name))
                 .map(|r| {
                     Tuple::new(vec![
                         Value::String(r.table_name),
@@ -276,14 +279,29 @@ pub fn rows(storage: &StorageEngine, name: &str, args: &[LogicalExpr], params: &
                 .collect())
         }
         SUMMARY => {
-            let comparison = storage.compare_branches(source, target, None)?;
+            let comparison = readable_comparison(storage, source, target, None)?;
             Ok(summary_rows(&comparison))
         }
         _ => {
-            let comparison = storage.compare_branches(source, target, texts.get(2).map(String::as_str))?;
+            let comparison = readable_comparison(storage, source, target, texts.get(2).map(String::as_str))?;
             Ok(diff_rows(&comparison))
         }
     }
+}
+
+/// The comparison without the tables whose rows a policy keeps from the app
+/// user of the running request.
+fn readable_comparison(
+    storage: &StorageEngine,
+    source: &str,
+    target: &str,
+    table: Option<&str>,
+) -> Result<BranchComparison> {
+    let mut comparison = storage.compare_branches(source, target, table)?;
+    comparison
+        .tables
+        .retain(|diff| !withheld_from_app_user(storage, &diff.table));
+    Ok(comparison)
 }
 
 fn summary_rows(comparison: &BranchComparison) -> Vec<Tuple> {
@@ -402,7 +420,7 @@ pub fn parse_dry_run(sql: &str) -> Option<(String, String)> {
 /// What `MERGE BRANCH source INTO target WITH (dry_run = true)` returns.
 pub fn dry_run(storage: &StorageEngine, source: &str, target: &str) -> Result<(Arc<Schema>, Vec<Tuple>)> {
     refuse_unless_superuser(storage, "merge a branch")?;
-    let comparison = storage.compare_branches(source, target, None)?;
+    let comparison = readable_comparison(storage, source, target, None)?;
     Ok((Arc::new(diff_schema(None)), diff_rows(&comparison)))
 }
 

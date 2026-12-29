@@ -40,10 +40,12 @@ pub fn parsed_block(body: &str) -> std::result::Result<Arc<ProceduralBlock>, Str
     }
     PARSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // Parse outside the lock: a long body must not hold up other sessions.
-    let parsed = ProceduralParser::new(body)
-        .parse_block()
-        .map(Arc::new)
-        .map_err(|e| e.to_string());
+    let parsed = match ProceduralParser::new(body).parse_block() {
+        Ok(block) => Ok(Arc::new(block)),
+        // Too deep for this thread: one with a larger stack may read it.
+        Err(error) if error.raised_sqlstate() == Some("54001") => return Err(error.to_string()),
+        Err(error) => Err(error.to_string()),
+    };
     let mut blocks = BLOCKS.lock();
     if blocks.len() >= CAPACITY {
         blocks.clear();

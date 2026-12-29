@@ -115,7 +115,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
             self.send_command_complete(&outcome.tag).await?;
             return self.send_ready_for_query().await;
         }
-        let schema = super::run_guarded(|| db.merge_returning_schema(query))?;
+        let schema = super::run_guarded(|| db.merge_returning_schema_for_session(sid, query))?;
         let (affected, rows) = super::run_guarded(|| db.execute_returning_for_session(sid, query))?;
         if let Some(schema) = schema {
             let plan = crate::protocol::postgres::codec::wire_plan(&schema, &[]);
@@ -144,13 +144,13 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
         // What the statement itself says about its parameters (a cast, a
         // comparison with a column), where the SQL parser can read it: a
         // cursor's query, or the MERGE as written.
-        let count = Self::count_parameters(query).max(param_types.len());
+        let count = Self::prepared_parameter_count(query)?.max(param_types.len());
         let inferred: Vec<i32> = if count == 0 {
             Vec::new()
         } else {
             let text = crate::cursor::declared_query(query).unwrap_or_else(|| query.to_string());
-            let dialect = sqlparser::dialect::PostgreSqlDialect {};
-            match sqlparser::parser::Parser::parse_sql(&dialect, &text) {
+            let dialect = crate::sql::pg_dialect::PgDialect;
+            match crate::sql::stmt_depth::parse_sql(&dialect, &text) {
                 Ok(statements) => match statements.as_slice() {
                     [statement] => self.infer_param_types(statement, count),
                     _ => Vec::new(),
@@ -171,7 +171,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
             // open now; Execute checks it is still that cursor.
             super::run_guarded(|| db.describe_cursor_statement_for_session(sid, query))?.flatten()
         } else {
-            super::run_guarded(|| db.merge_returning_schema(query))?
+            super::run_guarded(|| db.merge_returning_schema_for_session(sid, query))?
         };
         Ok(Some(PreparedStatement {
             name: name.to_string(),

@@ -220,6 +220,7 @@ fn rewrite_opt(expr: Option<LogicalExpr>, stack: &[Ctx]) -> Result<Option<Logica
 /// The exhaustive expression walk (no wildcard arm: a new `LogicalExpr`
 /// variant must be classified here before this compiles).
 fn rewrite_expr(expr: LogicalExpr, stack: &[Ctx]) -> Result<LogicalExpr> {
+    crate::stack_guard::check()?;
     Ok(match expr {
         LogicalExpr::Column { table, name } => rewrite_ref(stack, table, name)?,
         LogicalExpr::Literal(value) => LogicalExpr::Literal(value),

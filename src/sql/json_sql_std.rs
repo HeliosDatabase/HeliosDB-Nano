@@ -1952,6 +1952,10 @@ struct PathParser<'a> {
     src: &'a str,
     bytes: &'a [u8],
     pos: usize,
+    /// Brackets of a filter that may still be read. Each is tried as a path and
+    /// then as a condition, so with filters inside filters the work can double
+    /// at every level.
+    brackets_left: usize,
 }
 
 impl<'a> PathParser<'a> {
@@ -1960,7 +1964,35 @@ impl<'a> PathParser<'a> {
             src,
             bytes: src.as_bytes(),
             pos: 0,
+            brackets_left: 100_000,
         }
+    }
+
+    /// Refuse a path that could make a tree of more levels than the running
+    /// thread can go down (54001): no tree has more levels than the path has
+    /// operators and brackets, names and strings aside.
+    fn check_depth(&self) -> Result<()> {
+        let mut quote = None;
+        let mut levels = 0usize;
+        let mut bytes = self.bytes.iter();
+        while let Some(&byte) = bytes.next() {
+            match quote {
+                Some(_) if byte == b'\\' => {
+                    bytes.next();
+                }
+                Some(open) if byte == open => quote = None,
+                Some(_) => {}
+                None => match byte {
+                    b'"' | b'\'' => quote = Some(byte),
+                    b'+' | b'-' | b'*' | b'/' | b'%' | b'!' | b'(' | b'&' | b'|' => levels += 1,
+                    _ => {}
+                },
+            }
+        }
+        if levels > super::stmt_depth::levels_left() {
+            return Err(crate::stack_guard::too_deep());
+        }
+        Ok(())
     }
 
     fn skip_ws(&mut self) {
@@ -2266,6 +2298,7 @@ impl<'a> PathParser<'a> {
     }
 
     fn parse_path_unary(&mut self) -> Result<JsonPathExpr> {
+        crate::stack_guard::check()?;
         self.skip_ws();
         match self.peek() {
             Some(b'+') => {
@@ -2520,6 +2553,7 @@ impl<'a> PathParser<'a> {
     }
 
     fn parse_filter_not(&mut self) -> Result<FilterExpr> {
+        crate::stack_guard::check()?;
         self.skip_ws();
         if self.peek() == Some(b'!') && self.src.get(self.pos..self.pos + 2) != Some("!=") {
             self.pos += 1;
@@ -2627,6 +2661,10 @@ impl<'a> PathParser<'a> {
     fn parse_filter_primary(&mut self) -> Result<FilterExpr> {
         self.skip_ws();
         if self.peek() == Some(b'(') {
+            self.brackets_left = self
+                .brackets_left
+                .checked_sub(1)
+                .ok_or_else(crate::stack_guard::too_deep)?;
             let saved = self.pos;
             if let Ok(left) = self.parse_path_expr() {
                 if let Some(pred) = self.try_parse_filter_predicate_tail(&left)? {
@@ -2663,7 +2701,9 @@ impl<'a> PathParser<'a> {
 }
 
 fn parse_json_path(path_str: &str) -> Result<JsonPathProgram> {
-    PathParser::new(path_str).parse_program()
+    let mut parser = PathParser::new(path_str);
+    parser.check_depth()?;
+    parser.parse_program()
 }
 
 /// Internal syntax check called by `crate::sql::jsonpath::validate_jsonpath_syntax`.
@@ -3004,6 +3044,7 @@ fn eval_filter(
     passing: &HashMap<String, JsonValue>,
     mode: PathMode,
 ) -> Result<Option<bool>> {
+    crate::stack_guard::check()?;
     match filter {
         FilterExpr::Or(l, r) => {
             let lv = eval_filter(l, root, current, passing, mode)?;
@@ -3098,6 +3139,7 @@ fn eval_path_expr(
     passing: &HashMap<String, JsonValue>,
     mode: PathMode,
 ) -> Result<Vec<JsonValue>> {
+    crate::stack_guard::check()?;
     let mut items = match &expr.root {
         PathRoot::Root => vec![root.clone()],
         PathRoot::Current => vec![current.clone()],
@@ -3555,11 +3597,7 @@ fn cast_sql_value(val: Value, target: &DataType) -> Result<Value> {
             Value::Int2(i) => Ok(Value::Boolean(i != 0)),
             Value::Int4(i) => Ok(Value::Boolean(i != 0)),
             Value::Int8(i) => Ok(Value::Boolean(i != 0)),
-            Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
-                "true" | "t" | "yes" | "y" | "1" => Ok(Value::Boolean(true)),
-                "false" | "f" | "no" | "n" | "0" => Ok(Value::Boolean(false)),
-                _ => Err(Error::query_execution(format!("Cannot cast '{s}' to BOOLEAN"))),
-            },
+            Value::String(s) => crate::bool_text::parse(&s).map(Value::Boolean),
             other => Err(Error::query_execution(format!("Cannot cast {other:?} to BOOLEAN"))),
         },
         DataType::Int2 => {

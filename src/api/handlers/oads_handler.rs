@@ -163,7 +163,7 @@ pub async fn toolddl_create(
         .db
         .oads_runtime
         .toolddl
-        .create_tool(&state.db.storage, req)
+        .create_tool(&state.db, req)
         .map(Json)
         .map_err(|e| ApiError::from(Error::from(e)))
 }

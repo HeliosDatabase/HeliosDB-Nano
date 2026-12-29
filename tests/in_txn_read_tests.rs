@@ -249,6 +249,62 @@ fn rr_txn_does_not_see_later_commits() {
     assert_eq!(db.query("SELECT * FROM t WHERE id = 999", &[]).unwrap().len(), 1);
 }
 
+/// `SELECT … LIMIT n` without ORDER BY or WHERE reads the rows of the
+/// transaction like every other read: what it staged is in, what it deleted is
+/// out, and a REPEATABLE READ snapshot holds.
+#[test]
+fn limit_on_a_plain_scan_reads_the_rows_of_the_transaction() {
+    fn count(db: &EmbeddedDatabase, session: heliosdb_nano::session::SessionId, sql: &str) -> usize {
+        let (rows, _) = db.query_with_columns_for_session(session, sql).unwrap();
+        let (bound, _) = db.query_params_with_columns_for_session(session, sql, &[]).unwrap();
+        assert_eq!(sorted_debug(&rows), sorted_debug(&bound), "{sql}");
+        for row in &rows {
+            if let Some(Value::Int4(id)) = row.get(0) {
+                assert!(*id >= 98, "{sql} answered with the deleted row {id}");
+            }
+        }
+        rows.len()
+    }
+
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    setup_rows(&db, 100);
+
+    // READ COMMITTED, with writes of its own.
+    let a = db.create_wire_session("a").unwrap();
+    db.execute_for_session(a, "BEGIN").unwrap();
+    db.execute_for_session(a, "DELETE FROM t WHERE id < 98").unwrap();
+    db.execute_for_session(a, "INSERT INTO t VALUES (1000, 'staged')")
+        .unwrap();
+    for (sql, rows) in [
+        ("SELECT id FROM t LIMIT 10", 4),
+        ("SELECT * FROM t LIMIT 10", 4),
+        ("SELECT id FROM t LIMIT 2", 2),
+        ("SELECT id FROM t LIMIT 10 OFFSET 1", 3),
+        ("SELECT id FROM t OFFSET 3", 1),
+        ("SELECT s.id FROM (SELECT id FROM t LIMIT 10) s", 4),
+        ("WITH c AS (SELECT id FROM t LIMIT 10) SELECT id FROM c", 4),
+    ] {
+        assert_eq!(count(&db, a, sql), rows, "{sql}");
+    }
+    db.execute_for_session(a, "ROLLBACK").unwrap();
+    db.destroy_session(a).unwrap();
+
+    // REPEATABLE READ, with commits of others after its snapshot.
+    let s = db.create_session("rr", IsolationLevel::RepeatableRead).unwrap();
+    db.begin_transaction_for_session(s).unwrap();
+    let (rows, _) = db.query_with_columns_for_session(s, "SELECT * FROM t").unwrap();
+    assert_eq!(rows.len(), 100);
+    db.execute("INSERT INTO t VALUES (2000, 'later')").unwrap();
+    for sql in ["SELECT id FROM t LIMIT 1000", "SELECT * FROM t LIMIT 1000 OFFSET 0"] {
+        let (rows, _) = db.query_with_columns_for_session(s, sql).unwrap();
+        assert_eq!(rows.len(), 100, "{sql}");
+        assert!(rows.iter().all(|r| r.get(0) != Some(&Value::Int4(2000))), "{sql}");
+    }
+    db.rollback_transaction_for_session(s).unwrap();
+    db.destroy_session(s).unwrap();
+    assert_eq!(db.query("SELECT id FROM t LIMIT 1000", &[]).unwrap().len(), 101);
+}
+
 // ---------------------------------------------------------------------------
 // (d) HAVING: identical results in and out of transactions
 // ---------------------------------------------------------------------------
@@ -497,5 +553,70 @@ fn run_in_txn_read_ab() {
     println!(
         "  speedup (slow path / R2.3 path)  : {:>10.1}x",
         per(with_write) / per(no_writes)
+    );
+}
+
+/// The same LIMIT in the other kinds of transaction, on a materialized view, and as
+/// of now. Pages follow each other without a gap, and the rows the transaction added
+/// come last.
+#[test]
+fn pages_of_limit_and_offset_fit_together_in_a_transaction() {
+    fn ids(rows: &[Tuple]) -> Vec<i32> {
+        rows.iter()
+            .map(|row| match row.get(0) {
+                Some(Value::Int4(id)) => *id,
+                other => panic!("{other:?}"),
+            })
+            .collect()
+    }
+
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    setup_rows(&db, 100);
+    db.execute("CREATE MATERIALIZED VIEW m AS SELECT id FROM t").unwrap();
+
+    let writes = [
+        "DELETE FROM t WHERE id < 40",
+        "UPDATE t SET v = 'changed' WHERE id = 50",
+        "INSERT INTO t VALUES (1000, 'staged'), (1001, 'staged')",
+    ];
+    let check = |read: &dyn Fn(&str) -> Vec<i32>| {
+        let mut paged = Vec::new();
+        for page in 0..10 {
+            paged.extend(read(&format!("SELECT id FROM t LIMIT 7 OFFSET {}", page * 7)));
+        }
+        let expected = read("SELECT id FROM t ORDER BY id");
+        assert_eq!(expected.len(), paged.len(), "{paged:?}");
+        assert_eq!(
+            paged.iter().rev().take(2).filter(|id| **id >= 1000).count(),
+            2,
+            "{paged:?}"
+        );
+        paged.sort_unstable();
+        assert_eq!(paged, expected);
+        assert_eq!(read("SELECT id FROM m LIMIT 7").len(), 7);
+        assert_eq!(read("SELECT DISTINCT id FROM t LIMIT 7").len(), 7);
+    };
+
+    db.execute("BEGIN").unwrap();
+    for sql in writes {
+        db.execute(sql).unwrap();
+    }
+    check(&|sql| ids(&db.query(sql, &[]).unwrap()));
+    db.execute("ROLLBACK").unwrap();
+
+    for isolation in [IsolationLevel::ReadCommitted, IsolationLevel::Serializable] {
+        let session = db.create_session("pages", isolation).unwrap();
+        db.begin_transaction_for_session(session).unwrap();
+        for sql in writes {
+            db.execute_for_session(session, sql).unwrap();
+        }
+        check(&|sql| ids(&db.query_with_columns_for_session(session, sql).unwrap().0));
+        db.rollback_transaction_for_session(session).unwrap();
+        db.destroy_session(session).unwrap();
+    }
+
+    assert_eq!(
+        ids(&db.query("SELECT id FROM t AS OF NOW LIMIT 7", &[]).unwrap()).len(),
+        7
     );
 }

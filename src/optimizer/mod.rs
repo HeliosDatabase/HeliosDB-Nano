@@ -338,6 +338,7 @@ impl Optimizer {
         let mut out: Vec<LogicalPlan> = Vec::new();
 
         while let Some(task) = work.pop() {
+            crate::stack_guard::check()?;
             match task {
                 OptTask::Visit { plan, rewrite_pass } => {
                     if let Some(leaf) = Self::decompose_for_visit(plan, rewrite_pass, &mut work) {
@@ -883,6 +884,7 @@ impl Optimizer {
 
     /// Recursively optimize subquery plans inside uncorrelated expressions.
     fn optimize_expr_subqueries(&self, expr: LogicalExpr, depth: usize) -> Result<LogicalExpr> {
+        crate::stack_guard::check()?;
         match expr {
             LogicalExpr::ScalarSubquery { subquery } => Ok(LogicalExpr::ScalarSubquery {
                 subquery: Box::new(self.optimize_iterative(*subquery, depth)?),

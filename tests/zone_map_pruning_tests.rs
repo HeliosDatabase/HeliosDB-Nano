@@ -269,3 +269,98 @@ mod zone_map_pruning {
         );
     }
 }
+
+/// A comparison written with the constant first (`20 < x`) answers what the
+/// same comparison written with the column first (`x > 20`) answers. Each
+/// statement runs several times: the first run and the later ones take
+/// different read paths.
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+mod constant_on_the_left {
+    use heliosdb_nano::{EmbeddedDatabase, Value};
+
+    const COLUMN_TYPES: [&str; 6] = ["INT", "BIGINT", "TEXT", "DOUBLE PRECISION", "NUMERIC(10,2)", "DATE"];
+
+    /// The value of row `n` as a literal of `ty`; the order of the literals is
+    /// the order of `n` for every type.
+    fn literal(ty: &str, n: i64) -> String {
+        match ty {
+            "TEXT" => format!("'v{n:02}'"),
+            "DATE" => format!("DATE '2026-01-{n:02}'"),
+            _ => n.to_string(),
+        }
+    }
+
+    fn ids(db: &EmbeddedDatabase, sql: &str) -> Vec<i64> {
+        db.query(sql, &[])
+            .unwrap_or_else(|e| panic!("{sql}: {e}"))
+            .iter()
+            .map(|t| match &t.values[0] {
+                Value::Int2(n) => i64::from(*n),
+                Value::Int4(n) => i64::from(*n),
+                Value::Int8(n) => *n,
+                other => panic!("{sql}: not an integer: {other:?}"),
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_type_and_operator_repeated() {
+        let db = EmbeddedDatabase::new_in_memory().unwrap();
+        for (i, ty) in COLUMN_TYPES.iter().enumerate() {
+            let table = format!("cl{i}");
+            db.execute(&format!("CREATE TABLE {table} (id INT PRIMARY KEY, x {ty})"))
+                .unwrap();
+            for n in 1..=6 {
+                db.execute(&format!("INSERT INTO {table} VALUES ({n}, {})", literal(ty, n)))
+                    .unwrap();
+            }
+            let three = literal(ty, 3);
+            for (op, expected) in [
+                ("<", vec![4, 5, 6]),
+                ("<=", vec![3, 4, 5, 6]),
+                (">", vec![1, 2]),
+                (">=", vec![1, 2, 3]),
+                ("=", vec![3]),
+                ("<>", vec![1, 2, 4, 5, 6]),
+            ] {
+                let sql = format!("SELECT id FROM {table} WHERE {three} {op} x ORDER BY id");
+                for run in 1..=3 {
+                    assert_eq!(ids(&db, &sql), expected, "{ty}, run {run}: {sql}");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn parameters_aggregates_joins_and_stored_results() {
+        let db = EmbeddedDatabase::new_in_memory().unwrap();
+        db.execute("CREATE TABLE o0 (id INT PRIMARY KEY, x INT)").unwrap();
+        db.execute("INSERT INTO o0 SELECT g, g * 10 FROM generate_series(1, 6) g")
+            .unwrap();
+        for run in 1..=3 {
+            let bound = db
+                .query_params("SELECT id FROM o0 WHERE $1 < x ORDER BY id", &[Value::Int4(20)])
+                .unwrap();
+            assert_eq!(bound.len(), 4, "bound parameter, run {run}");
+            for (sql, expected) in [
+                ("SELECT count(*) FROM o0 WHERE 20 < x AND 50 > x", 2),
+                ("SELECT sum(x) FROM o0 WHERE 20 < x", 180),
+                ("SELECT count(*) FROM (SELECT x FROM o0 WHERE 20 < x) q", 4),
+                ("SELECT count(*) FROM o0 a JOIN o0 b ON a.id = b.id WHERE 20 < b.x", 4),
+                (
+                    "SELECT count(*) FROM o0 WHERE id IN (SELECT id FROM o0 WHERE 20 < x)",
+                    4,
+                ),
+            ] {
+                assert_eq!(ids(&db, sql), vec![expected], "run {run}: {sql}");
+            }
+            db.execute(&format!("CREATE TABLE kept{run} AS SELECT id FROM o0 WHERE 20 < x"))
+                .unwrap();
+            assert_eq!(
+                ids(&db, &format!("SELECT id FROM kept{run} ORDER BY id")),
+                vec![3, 4, 5, 6],
+                "run {run}"
+            );
+        }
+    }
+}

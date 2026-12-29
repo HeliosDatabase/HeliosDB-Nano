@@ -40,6 +40,16 @@ pub use decide::{Decision, RlsIdentity};
 pub use record::{PolicyCommand, PolicyRecord, TableSecurity};
 pub use store::PolicyStore;
 
+/// Does a policy decide which rows of `table` the app user of the running
+/// request may read? A path that hands out stored rows without a statement
+/// (branch comparisons) leaves such a table out.
+pub(crate) fn withheld_from_app_user(storage: &crate::storage::StorageEngine, table: &str) -> bool {
+    crate::privileges::request::row_user().is_some()
+        && storage
+            .tenant_manager()
+            .is_none_or(|tenants| tenants.should_apply_rls(table, "SELECT"))
+}
+
 /// The SQLSTATE of an error this module raises as `Error::QueryExecution`,
 /// by its wording. (`42501` errors are `Error::ConstraintViolation` with
 /// "row-level security" in the text, which the wire already maps.)

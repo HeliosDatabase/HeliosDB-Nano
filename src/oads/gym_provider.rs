@@ -164,12 +164,15 @@ impl BranchGymCoordinator {
             });
         }
         let chunk_size = req.steps.len().div_ceil(MAX_PARALLEL_WORKERS.min(req.steps.len()));
+        // The rows of a request's app user hold on the worker threads as well.
+        let user = &crate::privileges::request::token_user();
         let mut outcomes: Vec<StepOutcome> = std::thread::scope(|scope| {
             let handles: Vec<_> = req
                 .steps
                 .chunks(chunk_size.max(1))
                 .map(|chunk| {
                     scope.spawn(move || {
+                        let _user = crate::privileges::request::act_for(user.clone());
                         chunk
                             .iter()
                             .map(|item| run_single_step(db, &item.branch, &item.sql, req.step_timeout_ms))
@@ -215,12 +218,14 @@ impl BranchGymCoordinator {
             .branches
             .len()
             .div_ceil(MAX_PARALLEL_WORKERS.min(req.branches.len()));
+        let user = &crate::privileges::request::token_user();
         let mut outcomes: Vec<RewardOutcome> = std::thread::scope(|scope| {
             let handles: Vec<_> = req
                 .branches
                 .chunks(chunk_size.max(1))
                 .map(|chunk| {
                     scope.spawn(move || {
+                        let _user = crate::privileges::request::act_for(user.clone());
                         chunk
                             .iter()
                             .map(|branch| run_single_verify(db, branch, req))
@@ -318,6 +323,17 @@ impl Drop for SessionDrop<'_> {
 
 fn run_single_step(db: &EmbeddedDatabase, branch: &str, sql: &str, timeout_ms: u64) -> StepOutcome {
     let start = Instant::now();
+    if let Err(e) = super::util::ensure_sql_no_private_tables(db, branch, sql, false) {
+        return StepOutcome {
+            branch: branch.to_string(),
+            ok: false,
+            affected_rows: 0,
+            rows: Vec::new(),
+            sqlstate: Some("42501".to_string()),
+            error: Some(e.to_string()),
+            elapsed_us: u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX),
+        };
+    }
     let sid = match db.create_session("heliosdb", IsolationLevel::ReadCommitted) {
         Ok(s) => s,
         Err(e) => {
@@ -416,6 +432,17 @@ fn run_single_step(db: &EmbeddedDatabase, branch: &str, sql: &str, timeout_ms: u
 
 fn run_single_verify(db: &EmbeddedDatabase, branch: &str, req: &VerifyBatchRequest) -> RewardOutcome {
     let start = Instant::now();
+    if let Err(e) = super::util::ensure_sql_no_private_tables(db, branch, &req.verifier_sql, true) {
+        return RewardOutcome {
+            branch: branch.to_string(),
+            ok: false,
+            reward: 0.0,
+            advantage: 0.0,
+            diff_hash: None,
+            error: Some(e.to_string()),
+            elapsed_us: u64::try_from(start.elapsed().as_micros()).unwrap_or(u64::MAX),
+        };
+    }
     let sid = match db.create_session("heliosdb", IsolationLevel::ReadCommitted) {
         Ok(s) => s,
         Err(e) => {
@@ -478,6 +505,9 @@ fn run_single_verify(db: &EmbeddedDatabase, branch: &str, req: &VerifyBatchReque
             .map(|cmp| {
                 let mut entries: Vec<String> = Vec::new();
                 for tbl in &cmp.tables {
+                    if crate::api::internal_tables::is_hidden_table(&tbl.table) {
+                        continue;
+                    }
                     for row in &tbl.rows {
                         let ref_img = row.source.as_ref().or(row.target.as_ref()).or(row.base.as_ref());
                         let pk = ref_img

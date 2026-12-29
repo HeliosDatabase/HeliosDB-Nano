@@ -469,35 +469,62 @@ impl DictionaryManager {
         renames: &[(String, String)],
         batch: &mut rocksdb::WriteBatch,
     ) -> Result<Vec<String>> {
+        let journal = super::ddl_journal::current_non_empty();
         let _writer = self.writers.lock();
         let mut moves = Vec::with_capacity(renames.len());
         let mut dirty = Vec::new();
         {
             let cache = self.cache.read();
             for (old, new) in renames {
-                let value =
-                    match cache.get(&(table.to_string(), old.clone())) {
+                let old_key = Self::dict_key(table, old);
+                let new_key = Self::dict_key(table, new);
+                let (value, old_exists) = match journal.as_ref().and_then(|j| j.read_overlay(&old_key)) {
+                    Some(super::ddl_journal::StagedCatalogOp::Put(bytes)) => (Some(bytes), true),
+                    Some(super::ddl_journal::StagedCatalogOp::Deleted) => (None, false),
+                    None => match cache.get(&(table.to_string(), old.clone())) {
                         Some(entry) => {
                             if entry.dirty {
                                 dirty.push(old.clone());
                             }
-                            Some(bincode::serialize(&entry.dict).map_err(|e| {
+                            let bytes = bincode::serialize(&entry.dict).map_err(|e| {
                                 Error::storage(format!("Failed to serialize a renamed dictionary: {e}"))
-                            })?)
+                            })?;
+                            let db_exists = db
+                                .get_pinned(&old_key)
+                                .map_err(|e| Error::storage(format!("Failed to read a renamed dictionary: {e}")))?
+                                .is_some();
+                            (Some(bytes), db_exists)
                         }
-                        None => db
-                            .get(Self::dict_key(table, old))
-                            .map_err(|e| Error::storage(format!("Failed to read a renamed dictionary: {e}")))?,
-                    };
-                moves.push((Self::dict_key(table, old), Self::dict_key(table, new), value));
+                        None => match db
+                            .get(&old_key)
+                            .map_err(|e| Error::storage(format!("Failed to read a renamed dictionary: {e}")))?
+                        {
+                            Some(bytes) => (Some(bytes), true),
+                            None => (None, false),
+                        },
+                    },
+                };
+                let new_exists = match journal.as_ref().and_then(|j| j.read_overlay(&new_key)) {
+                    Some(super::ddl_journal::StagedCatalogOp::Put(_)) => true,
+                    Some(super::ddl_journal::StagedCatalogOp::Deleted) => false,
+                    None => db
+                        .get_pinned(&new_key)
+                        .map_err(|e| Error::storage(format!("Failed to check a renamed dictionary target: {e}")))?
+                        .is_some(),
+                };
+                moves.push((old_key, new_key, value, old_exists, new_exists));
             }
         }
         // A swap must not delete a destination that an earlier move populated.
-        for (old, new, _) in &moves {
-            batch.delete(old);
-            batch.delete(new);
+        for (old, new, _, old_exists, new_exists) in &moves {
+            if *old_exists {
+                batch.delete(old);
+            }
+            if *new_exists {
+                batch.delete(new);
+            }
         }
-        for (_, new, value) in &moves {
+        for (_, new, value, _, _) in &moves {
             if let Some(value) = value {
                 batch.put(new, value);
             }

@@ -21,6 +21,7 @@
 //! Anything this module does not recognise is returned unchanged, so the
 //! parser reports it as it always did.
 
+use super::sql_scan;
 use super::trigger_exec::{quoted_span, INLINE_TRIGGER_FUNCTION, TRIGGER_ADMIN_PROCEDURE, TRIGGER_UNSUPPORTED_MARKER};
 use crate::{Error, Result};
 use std::borrow::Cow;
@@ -788,7 +789,7 @@ pub(crate) fn preprocess(sql: &str) -> Result<Cow<'_, str>> {
     let header_end = toks
         .get(shape.after_table.saturating_sub(1))
         .map_or(sql.len(), |t| t.end);
-    let mut out = head_until(header_end).replace('`', "\"");
+    let mut out = sql_scan::rewrite_code(&head_until(header_end), |code| code.replace('`', "\""));
     out.push_str(" FOR EACH ");
     out.push_str(shape.level.unwrap_or("ROW"));
     if let Some((from, to)) = shape.when {
@@ -814,7 +815,7 @@ fn drop_without_table(sql: &str, toks: &[Tok<'_>]) -> Option<String> {
     if !last.is_name() {
         return None;
     }
-    let head = sql.get(..last.end)?.replace('`', "\"");
+    let head = sql_scan::rewrite_code(sql.get(..last.end)?, |code| code.replace('`', "\""));
     Some(format!("{head} ON {ANY_TABLE}"))
 }
 

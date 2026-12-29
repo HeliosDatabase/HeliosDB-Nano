@@ -19,6 +19,7 @@
 
 mod ddl_forms_support;
 use ddl_forms_support::*;
+use heliosdb_nano::Value;
 
 const FIXTURE: &[&str] = &[
     "CREATE TABLE t (id INT PRIMARY KEY, v TEXT, n INT UNIQUE)",
@@ -78,6 +79,53 @@ fn reindex_of_an_index_a_table_a_schema_and_the_database_succeeds_and_rows_stay_
         );
         ok(&db, family, "INSERT INTO t VALUES (4, 'z', 40)");
         assert_eq!(text_rows(&db, "SELECT id FROM t WHERE n = 40"), vec![vec!["4"]]);
+    }
+}
+
+/// A thread keeps a map of the keys it looked up often. The map of the old index goes with
+/// the old index: rows inserted after `REINDEX` are found, changed and deleted by key. A table
+/// of a few rows, like the one above, never has such a map.
+#[test]
+fn rows_inserted_after_a_reindex_are_found_by_key() {
+    for family in FAMILIES {
+        let db = setup(&["CREATE TABLE t (id INT PRIMARY KEY, v TEXT)"]);
+        for id in 1..=50 {
+            ok(&db, family, &format!("INSERT INTO t VALUES ({id}, 'v{id}')"));
+        }
+        let look_up = |id: i32| {
+            let by_literal = text_rows(&db, &format!("SELECT v FROM t WHERE id = {id}"));
+            let by_parameter = db
+                .query_params("SELECT v FROM t WHERE id = $1", &[Value::Int4(id)])
+                .unwrap();
+            let by_parameter: Vec<Vec<String>> = by_parameter
+                .iter()
+                .map(|row| row.values.iter().map(text).collect())
+                .collect();
+            assert_eq!(by_literal, by_parameter, "{family:?}: id {id}");
+            by_literal
+        };
+        for id in 1..=50 {
+            assert_eq!(look_up(id), vec![vec![format!("v{id}")]]);
+        }
+        for (id, statement) in [(51, "REINDEX TABLE t"), (52, "REINDEX INDEX t_pkey")] {
+            ok(&db, family, statement);
+            ok(&db, family, &format!("INSERT INTO t VALUES ({id}, 'new')"));
+            assert_eq!(look_up(id), vec![vec!["new"]], "{family:?}: {statement}");
+            let update = format!("UPDATE t SET v = 'changed' WHERE id = {id}");
+            assert_eq!(ok(&db, family, &update), 1, "{family:?}: {statement}");
+            let update = db.execute_params(
+                "UPDATE t SET v = $1 WHERE id = $2",
+                &[Value::String("again".into()), Value::Int4(id)],
+            );
+            assert_eq!(update.unwrap(), 1, "{family:?}: {statement}");
+            for _ in 0..40 {
+                assert_eq!(look_up(id), vec![vec!["again"]], "{family:?}: {statement}");
+            }
+            ok(&db, family, "DELETE FROM t WHERE id = 7");
+            assert!(look_up(7).is_empty(), "{family:?}: {statement}");
+            ok(&db, family, "INSERT INTO t VALUES (7, 'v7')");
+            assert_eq!(look_up(7), vec![vec!["v7"]], "{family:?}: {statement}");
+        }
     }
 }
 

@@ -203,22 +203,31 @@ pub(crate) fn active_search_path_schemas() -> Vec<String> {
 
 /// Candidate base keys ordered by resolution precedence (`search_path` for bare names).
 fn candidate_routine_bases(raw_name: &str) -> Vec<String> {
-    let norm = canonical_routine_key(raw_name);
+    candidate_routine_bases_in_schemas(raw_name, &active_search_path_schemas())
+}
+
+fn candidate_routine_bases_in_schemas(raw_name: &str, search_schemas: &[String]) -> Vec<String> {
+    let trimmed_unquoted = raw_name.trim().replace('"', "");
+    let has_explicit_qualifier = trimmed_unquoted.contains('.');
+    let norm = canonical_routine_key(&trimmed_unquoted);
     let mut cands = Vec::new();
-    if norm.contains('.') {
+    if has_explicit_qualifier {
         cands.push(norm.clone());
-        if let Some((_, bare)) = norm.rsplit_once('.') {
-            if !cands.iter().any(|c| c == bare) {
-                cands.push(bare.to_string());
+        if norm.contains('.') {
+            if let Some((_, bare)) = norm.rsplit_once('.') {
+                if !cands.iter().any(|c| c == bare) {
+                    cands.push(bare.to_string());
+                }
             }
         }
         return cands;
     }
-    for s in active_search_path_schemas() {
-        let cand = if s == "public" || s == "pg_catalog" {
+    for s in search_schemas {
+        let low = s.to_ascii_lowercase();
+        let cand = if low == "public" || low == "pg_catalog" {
             norm.clone()
         } else {
-            format!("{s}.{norm}")
+            format!("{low}.{norm}")
         };
         if !cands.contains(&cand) {
             cands.push(cand);
@@ -228,6 +237,71 @@ fn candidate_routine_bases(raw_name: &str) -> Vec<String> {
         cands.push(norm);
     }
     cands
+}
+
+fn lookup_entries_for_candidates<'a, T>(
+    entries: &'a HashMap<String, T>,
+    has_ol: bool,
+    raw_name: &str,
+    candidates: Vec<String>,
+) -> Vec<(&'a String, &'a T)> {
+    for cand in candidates {
+        let mut found = Vec::new();
+        if let Some((k, v)) = entries.get_key_value(&cand) {
+            found.push((k, v));
+        }
+        if has_ol {
+            let prefix = format!("{cand}@@");
+            for (k, v) in entries.iter() {
+                if k.starts_with(&prefix) {
+                    found.push((k, v));
+                }
+            }
+        }
+        if !found.is_empty() {
+            return found;
+        }
+    }
+    // Unambiguous suffix fallback when a non-qualified routine in another schema is invoked.
+    let trimmed_unquoted = raw_name.trim().replace('"', "");
+    if !trimmed_unquoted.contains('.') {
+        let norm = canonical_routine_key(&trimmed_unquoted);
+        let suffix = format!(".{norm}");
+        let mut by_schema: HashMap<&str, Vec<(&String, &T)>> = HashMap::new();
+        for (k, v) in entries.iter() {
+            let base = routine_key_base(k);
+            if base.ends_with(&suffix) {
+                by_schema.entry(base).or_default().push((k, v));
+            }
+        }
+        if by_schema.len() == 1 {
+            if let Some(only) = by_schema.into_values().next() {
+                return only;
+            }
+        }
+    }
+    Vec::new()
+}
+
+fn lookup_all_entries_matching<'a, T>(
+    entries: &'a HashMap<String, T>,
+    has_ol: bool,
+    raw_name: &str,
+) -> Vec<(&'a String, &'a T)> {
+    let trimmed_unquoted = raw_name.trim().replace('"', "");
+    if trimmed_unquoted.contains('.') {
+        let cands = candidate_routine_bases_in_schemas(raw_name, &[]);
+        return lookup_entries_for_candidates(entries, has_ol, raw_name, cands);
+    }
+    let norm = canonical_routine_key(&trimmed_unquoted);
+    let suffix = format!(".{norm}");
+    entries
+        .iter()
+        .filter(|(k, _)| {
+            let base = routine_key_base(k);
+            base == norm || base.ends_with(&suffix)
+        })
+        .collect()
 }
 
 fn datatype_sig_tag(dt: &DataType) -> String {
@@ -316,10 +390,7 @@ fn score_value_for_param(arg: &Value, param_dt: &DataType, is_poly: Option<&str>
         (Value::Json(_), DataType::Text | DataType::Varchar(_)) => Some(35),
         (Value::Array(_), DataType::Array(_)) => Some(100),
         (Value::Vector(_), DataType::Vector(_)) => Some(100),
-        (Value::String(s), DataType::Boolean) => {
-            let low = s.trim().to_ascii_lowercase();
-            matches!(low.as_str(), "t" | "f" | "true" | "false" | "1" | "0" | "yes" | "no").then_some(20)
-        }
+        (Value::String(s), DataType::Boolean) => crate::bool_text::read(s).map(|_| 20),
         (Value::String(s), DataType::Int2 | DataType::Int4 | DataType::Int8) => {
             s.trim().parse::<i64>().is_ok().then_some(20)
         }
@@ -833,41 +904,7 @@ impl FunctionRegistry {
         raw_name: &str,
     ) -> Vec<(&'a String, &'a StoredFunction)> {
         let has_ol = self.has_function_overloads.load(std::sync::atomic::Ordering::Acquire);
-        for cand in candidate_routine_bases(raw_name) {
-            let mut found = Vec::new();
-            if let Some((k, v)) = functions.get_key_value(&cand) {
-                found.push((k, v));
-            }
-            if has_ol {
-                let prefix = format!("{cand}@@");
-                for (k, v) in functions.iter() {
-                    if k.starts_with(&prefix) {
-                        found.push((k, v));
-                    }
-                }
-            }
-            if !found.is_empty() {
-                return found;
-            }
-        }
-        // Unambiguous suffix fallback when a non-qualified routine in another schema is invoked.
-        let norm = canonical_routine_key(raw_name);
-        if !norm.contains('.') {
-            let suffix = format!(".{norm}");
-            let mut by_schema: HashMap<&str, Vec<(&String, &StoredFunction)>> = HashMap::new();
-            for (k, v) in functions.iter() {
-                let base = routine_key_base(k);
-                if base.ends_with(&suffix) {
-                    by_schema.entry(base).or_default().push((k, v));
-                }
-            }
-            if by_schema.len() == 1 {
-                if let Some(only) = by_schema.into_values().next() {
-                    return only;
-                }
-            }
-        }
-        Vec::new()
+        lookup_entries_for_candidates(functions, has_ol, raw_name, candidate_routine_bases(raw_name))
     }
 
     fn lookup_procedure_entries_locked<'a>(
@@ -876,40 +913,7 @@ impl FunctionRegistry {
         raw_name: &str,
     ) -> Vec<(&'a String, &'a StoredProcedure)> {
         let has_ol = self.has_procedure_overloads.load(std::sync::atomic::Ordering::Acquire);
-        for cand in candidate_routine_bases(raw_name) {
-            let mut found = Vec::new();
-            if let Some((k, v)) = procedures.get_key_value(&cand) {
-                found.push((k, v));
-            }
-            if has_ol {
-                let prefix = format!("{cand}@@");
-                for (k, v) in procedures.iter() {
-                    if k.starts_with(&prefix) {
-                        found.push((k, v));
-                    }
-                }
-            }
-            if !found.is_empty() {
-                return found;
-            }
-        }
-        let norm = canonical_routine_key(raw_name);
-        if !norm.contains('.') {
-            let suffix = format!(".{norm}");
-            let mut by_schema: HashMap<&str, Vec<(&String, &StoredProcedure)>> = HashMap::new();
-            for (k, v) in procedures.iter() {
-                let base = routine_key_base(k);
-                if base.ends_with(&suffix) {
-                    by_schema.entry(base).or_default().push((k, v));
-                }
-            }
-            if by_schema.len() == 1 {
-                if let Some(only) = by_schema.into_values().next() {
-                    return only;
-                }
-            }
-        }
-        Vec::new()
+        lookup_entries_for_candidates(procedures, has_ol, raw_name, candidate_routine_bases(raw_name))
     }
 
     /// Get a function together with its parsed [`super::procedural::meta::RoutineMeta`],
@@ -924,6 +928,100 @@ impl FunctionRegistry {
             .clone();
         let (_, meta) = super::procedural::meta::unpack_body(&stored.body);
         Some((stored, meta))
+    }
+
+    /// Return all registered function overloads matching `name`, preserving
+    /// raw metadata headers in [`StoredFunction::body`].
+    pub(crate) fn get_function_overloads(&self, name: &str) -> Result<Vec<StoredFunction>> {
+        let functions = self
+            .functions
+            .read()
+            .map_err(|e| Error::internal(format!("Failed to acquire function lock: {e}")))?;
+        Ok(self
+            .lookup_function_entries_locked(&functions, name)
+            .into_iter()
+            .map(|(_, f)| f.clone())
+            .collect())
+    }
+
+    /// Return function overloads matching `name` resolved against an explicit
+    /// ordered `search_schemas` list (stopping at the first matching schema).
+    pub(crate) fn get_function_overloads_in_schemas(
+        &self,
+        name: &str,
+        search_schemas: &[String],
+    ) -> Result<Vec<StoredFunction>> {
+        let functions = self
+            .functions
+            .read()
+            .map_err(|e| Error::internal(format!("Failed to acquire function lock: {e}")))?;
+        let has_ol = self.has_function_overloads.load(std::sync::atomic::Ordering::Acquire);
+        let cands = candidate_routine_bases_in_schemas(name, search_schemas);
+        Ok(lookup_entries_for_candidates(&functions, has_ol, name, cands)
+            .into_iter()
+            .map(|(_, f)| f.clone())
+            .collect())
+    }
+
+    /// Return all registered function overloads matching bare `name` across every
+    /// schema (used when a stored plan's creator `search_path` is unknown).
+    pub(crate) fn get_all_function_overloads_matching(&self, name: &str) -> Result<Vec<StoredFunction>> {
+        let functions = self
+            .functions
+            .read()
+            .map_err(|e| Error::internal(format!("Failed to acquire function lock: {e}")))?;
+        let has_ol = self.has_function_overloads.load(std::sync::atomic::Ordering::Acquire);
+        Ok(lookup_all_entries_matching(&functions, has_ol, name)
+            .into_iter()
+            .map(|(_, f)| f.clone())
+            .collect())
+    }
+
+    /// Return all registered procedure overloads matching `name`, preserving
+    /// raw metadata headers in [`StoredProcedure::body`].
+    pub(crate) fn get_procedure_overloads(&self, name: &str) -> Result<Vec<StoredProcedure>> {
+        let procedures = self
+            .procedures
+            .read()
+            .map_err(|e| Error::internal(format!("Failed to acquire procedure lock: {e}")))?;
+        Ok(self
+            .lookup_procedure_entries_locked(&procedures, name)
+            .into_iter()
+            .map(|(_, p)| p.clone())
+            .collect())
+    }
+
+    /// Return procedure overloads matching `name` resolved against an explicit
+    /// ordered `search_schemas` list (stopping at the first matching schema).
+    pub(crate) fn get_procedure_overloads_in_schemas(
+        &self,
+        name: &str,
+        search_schemas: &[String],
+    ) -> Result<Vec<StoredProcedure>> {
+        let procedures = self
+            .procedures
+            .read()
+            .map_err(|e| Error::internal(format!("Failed to acquire procedure lock: {e}")))?;
+        let has_ol = self.has_procedure_overloads.load(std::sync::atomic::Ordering::Acquire);
+        let cands = candidate_routine_bases_in_schemas(name, search_schemas);
+        Ok(lookup_entries_for_candidates(&procedures, has_ol, name, cands)
+            .into_iter()
+            .map(|(_, p)| p.clone())
+            .collect())
+    }
+
+    /// Return all registered procedure overloads matching bare `name` across every
+    /// schema (used when a stored plan's creator `search_path` is unknown).
+    pub(crate) fn get_all_procedure_overloads_matching(&self, name: &str) -> Result<Vec<StoredProcedure>> {
+        let procedures = self
+            .procedures
+            .read()
+            .map_err(|e| Error::internal(format!("Failed to acquire procedure lock: {e}")))?;
+        let has_ol = self.has_procedure_overloads.load(std::sync::atomic::Ordering::Acquire);
+        Ok(lookup_all_entries_matching(&procedures, has_ol, name)
+            .into_iter()
+            .map(|(_, p)| p.clone())
+            .collect())
     }
 
     /// Resolve the best matching function overload for `args` (`O(1)` when unique).

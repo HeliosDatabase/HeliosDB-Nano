@@ -20,6 +20,7 @@ use tower_http::{compression::CompressionLayer, cors::CorsLayer, trace::TraceLay
 use tracing::info;
 
 use super::auth_bridge::AuthBridge;
+use super::caller::{name_caller, verify_caller};
 use super::change_notifier::ChangeNotifier;
 use super::middleware::{rate_limit_middleware, AuthMiddleware, RateLimitMiddleware};
 use super::oauth::OAuthRegistry;
@@ -178,7 +179,11 @@ impl ApiServer {
     pub fn from_config(addr: SocketAddr, db: Arc<EmbeddedDatabase>, api_config: &ApiConfig) -> (Self, Vec<String>) {
         let mut warnings = Vec::new();
 
-        let auth_bridge = Arc::new(AuthBridge::new(Arc::clone(&db), &api_config.jwt_secret));
+        let auth_bridge = Arc::new(
+            AuthBridge::new(Arc::clone(&db), &api_config.jwt_secret)
+                .with_api_keys(api_config.anon_key.clone(), api_config.service_role_key.clone())
+                .with_enforced_token_roles(api_config.enforce_token_roles),
+        );
         // `bootstrap` is idempotent (CREATE TABLE IF NOT EXISTS). Mounting the auth
         // routes without it just moves the failure from 404 to 500.
         if let Err(e) = auth_bridge.bootstrap() {
@@ -365,6 +370,8 @@ impl ApiServer {
                     let user_ctx = if let Some(token) = auth_header {
                         auth.authenticate_jwt(&token).await
                     } else if let Some(key) = api_key {
+                        // A key of this middleware, not the token of an app user.
+                        req.headers_mut().remove("x-api-key");
                         auth.authenticate_api_key(&key).await
                     } else {
                         Err(ApiError::unauthorized("Missing or invalid authentication credentials"))
@@ -442,19 +449,46 @@ impl ApiServer {
             .route("/auth/v1/callback", axum::routing::get(oauth_handler::callback));
 
         // Build router with public and protected routes
-        let router = Router::new()
-            .nest("/v1", v1_router)
+        // The token of an app user is verified before these routes run. The
+        // others that take one verify it themselves, to answer in the format of
+        // their protocol.
+        let verify = axum::middleware::from_fn_with_state(self.state.clone(), verify_caller);
+        let v1_routes = Router::new().nest("/v1", v1_router);
+        let v1_routes = if self.auth_middleware.is_some() {
+            // Its Bearer token and `x-api-key` belong to that middleware.
+            v1_routes
+        } else {
+            v1_routes.layer(verify.clone())
+        };
+        let table_routes = Router::new().nest("/rest/v1", rest_router).layer(verify.clone());
+        let protocol_routes = Router::new()
             .nest("/v2", v2_router)
             .nest("/v3", v3_router)
-            .nest("/rest/v1", rest_router)
             .nest("/graphql", gql_router)
             .merge(pinecone_router)
             .merge(ddb_router)
-            .merge(auth_router)
             .route(
                 "/realtime/v1/websocket",
                 axum::routing::get(super::handlers::ws_handler::ws_upgrade),
-            )
+            );
+        // The token decides about the rows on every route; with
+        // `enforce_token_roles` its role holds for all of the request, and a
+        // role that cannot be enforced is refused here.
+        let enforced = self
+            .state
+            .auth_bridge
+            .as_ref()
+            .is_some_and(|bridge| bridge.enforces_token_roles());
+        let protocol_routes = if enforced {
+            protocol_routes.layer(verify)
+        } else {
+            protocol_routes.layer(axum::middleware::from_fn_with_state(self.state.clone(), name_caller))
+        };
+        let router = Router::new()
+            .merge(v1_routes)
+            .merge(table_routes)
+            .merge(protocol_routes)
+            .merge(auth_router)
             .route("/health", axum::routing::get(health_check))
             .route("/version", axum::routing::get(version_info))
             .route("/docs", axum::routing::get(swagger_ui))
@@ -637,7 +671,7 @@ async fn openapi_json() -> std::result::Result<axum::Json<serde_json::Value>, St
 }
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
 

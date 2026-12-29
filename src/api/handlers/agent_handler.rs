@@ -2,7 +2,7 @@
 
 use axum::{
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     Json,
 };
 use serde::{Deserialize, Serialize};
@@ -14,6 +14,7 @@ use crate::api::app_store::{
     append_session_message, cosine_similarity, encode_metadata_map, estimate_tokens, list_visible_sessions,
     load_session, load_session_messages_raw, AppSession, StoredSession,
 };
+use crate::api::caller::Caller;
 use crate::api::models::ApiError;
 use crate::api::server::AppState;
 use crate::search::bm25::Bm25Index;
@@ -233,10 +234,10 @@ fn map_message(m: AgentMessage) -> MemoryMessage {
 /// List visible agent sessions (`GET /v1/agents/memory`).
 pub async fn list_sessions(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    caller: Caller,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<JsonValue>, ApiError> {
-    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let sess = AppSession::open_http(&state, &caller)?;
     let limit = params
         .get("limit")
         .and_then(|s| s.parse::<usize>().ok())
@@ -256,10 +257,10 @@ pub async fn list_sessions(
 /// Create a new agent session (`POST /v1/agents/memory`).
 pub async fn create_session(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    caller: Caller,
     Json(req): Json<CreateSessionRequest>,
 ) -> Result<(StatusCode, Json<SessionInfo>), ApiError> {
-    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let sess = AppSession::open_http(&state, &caller)?;
     let session_id = req
         .session_id
         .filter(|s| !s.trim().is_empty())
@@ -273,7 +274,7 @@ pub async fn create_session(
          VALUES ($1, $2, $3, $4, NULL, $5, $6, $7)",
         &[
             Value::String(session_id.clone()),
-            Value::String(sess.owner().to_string()),
+            sess.new_owner().map_err(ApiError::from)?,
             req.token_limit.map_or(Value::Null, |n| Value::Int4(n as i32)),
             req.summarization
                 .as_deref()
@@ -301,10 +302,10 @@ pub async fn create_session(
 /// Get session metadata (`GET /v1/agents/memory/:session_id`).
 pub async fn get_session(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    caller: Caller,
     Path(session_id): Path<String>,
 ) -> Result<Json<SessionInfo>, ApiError> {
-    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let sess = AppSession::open_http(&state, &caller)?;
     let found = load_session(&sess, &session_id)
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::not_found(format!("Session '{session_id}' not found")))?;
@@ -314,11 +315,11 @@ pub async fn get_session(
 /// Update session settings (`PUT /v1/agents/memory/:session_id`).
 pub async fn update_session(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    caller: Caller,
     Path(session_id): Path<String>,
     Json(req): Json<UpdateSessionRequest>,
 ) -> Result<Json<SessionInfo>, ApiError> {
-    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let sess = AppSession::open_http(&state, &caller)?;
     let mut existing = load_session(&sess, &session_id)
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::not_found(format!("Session '{session_id}' not found")))?;
@@ -336,21 +337,25 @@ pub async fn update_session(
     }
     existing.updated_at = chrono::Utc::now().to_rfc3339();
 
+    let mut params = vec![
+        encode_metadata_map(&existing.metadata),
+        existing.token_limit.map_or(Value::Null, |n| Value::Int4(n as i32)),
+        existing
+            .summarization
+            .as_deref()
+            .map_or(Value::Null, |s| Value::String(s.to_string())),
+        Value::String(existing.updated_at.clone()),
+        Value::String(session_id.clone()),
+    ];
+    let own = sess.own_rows("AND", &mut params);
     let affected = sess
         .exec(
-            "UPDATE hdb_app.agent_sessions \
-             SET metadata = $1, token_limit = $2, summarization = $3, updated_at = $4 \
-             WHERE session_id = $5",
-            &[
-                encode_metadata_map(&existing.metadata),
-                existing.token_limit.map_or(Value::Null, |n| Value::Int4(n as i32)),
-                existing
-                    .summarization
-                    .as_deref()
-                    .map_or(Value::Null, |s| Value::String(s.to_string())),
-                Value::String(existing.updated_at.clone()),
-                Value::String(session_id.clone()),
-            ],
+            &format!(
+                "UPDATE hdb_app.agent_sessions \
+                 SET metadata = $1, token_limit = $2, summarization = $3, updated_at = $4 \
+                 WHERE session_id = $5{own}"
+            ),
+            &params,
         )
         .map_err(ApiError::from)?;
     if affected == 0 {
@@ -363,20 +368,22 @@ pub async fn update_session(
 /// Delete a session (`DELETE /v1/agents/memory/:session_id`).
 pub async fn delete_session(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    caller: Caller,
     Path(session_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let sess = AppSession::open_http(&state, &caller)?;
+    let mut params = vec![Value::String(session_id.clone())];
+    let own = sess.own_rows("AND", &mut params);
     let _ = sess
         .exec(
-            "DELETE FROM hdb_app.agent_messages WHERE session_id = $1",
-            &[Value::String(session_id.clone())],
+            &format!("DELETE FROM hdb_app.agent_messages WHERE session_id = $1{own}"),
+            &params,
         )
         .map_err(ApiError::from)?;
     let affected = sess
         .exec(
-            "DELETE FROM hdb_app.agent_sessions WHERE session_id = $1",
-            &[Value::String(session_id.clone())],
+            &format!("DELETE FROM hdb_app.agent_sessions WHERE session_id = $1{own}"),
+            &params,
         )
         .map_err(ApiError::from)?;
     if affected == 0 {
@@ -388,11 +395,11 @@ pub async fn delete_session(
 /// Append one message (`POST /v1/agents/memory/:session_id/add`).
 pub async fn add_message(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    caller: Caller,
     Path(session_id): Path<String>,
     Json(req): Json<AddMessageRequest>,
 ) -> Result<(StatusCode, Json<MemoryMessage>), ApiError> {
-    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let sess = AppSession::open_http(&state, &caller)?;
     if load_session(&sess, &session_id).map_err(ApiError::from)?.is_none() {
         return Err(ApiError::not_found(format!("Session '{session_id}' not found")));
     }
@@ -416,11 +423,11 @@ pub async fn add_message(
 /// Append batch of messages (`POST /v1/agents/memory/:session_id/messages/batch`).
 pub async fn add_messages(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    caller: Caller,
     Path(session_id): Path<String>,
     Json(req): Json<AddMessagesRequest>,
 ) -> Result<(StatusCode, Json<JsonValue>), ApiError> {
-    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let sess = AppSession::open_http(&state, &caller)?;
     if load_session(&sess, &session_id).map_err(ApiError::from)?.is_none() {
         return Err(ApiError::not_found(format!("Session '{session_id}' not found")));
     }
@@ -456,11 +463,11 @@ pub async fn add_messages(
 /// List messages in a session (`GET /v1/agents/memory/:session_id/messages`).
 pub async fn get_messages(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    caller: Caller,
     Path(session_id): Path<String>,
     Query(query): Query<GetMessagesQuery>,
 ) -> Result<Json<JsonValue>, ApiError> {
-    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let sess = AppSession::open_http(&state, &caller)?;
     if load_session(&sess, &session_id).map_err(ApiError::from)?.is_none() {
         return Err(ApiError::not_found(format!("Session '{session_id}' not found")));
     }
@@ -493,11 +500,11 @@ pub async fn get_messages(
 /// Search messages in a session (`POST /v1/agents/memory/:session_id/search`).
 pub async fn search_memory(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    caller: Caller,
     Path(session_id): Path<String>,
     Json(req): Json<SearchMemoryRequest>,
 ) -> Result<Json<JsonValue>, ApiError> {
-    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let sess = AppSession::open_http(&state, &caller)?;
     if load_session(&sess, &session_id).map_err(ApiError::from)?.is_none() {
         return Err(ApiError::not_found(format!("Session '{session_id}' not found")));
     }
@@ -553,11 +560,11 @@ pub async fn search_memory(
 /// Summarize session memory via configured chat provider (`POST /v1/agents/memory/:session_id/summarize`).
 pub async fn summarize_memory(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    caller: Caller,
     Path(session_id): Path<String>,
     Json(req): Json<SummarizeRequest>,
 ) -> Result<Json<SummaryResponse>, ApiError> {
-    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let sess = AppSession::open_http(&state, &caller)?;
     let existing = load_session(&sess, &session_id)
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::not_found(format!("Session '{session_id}' not found")))?;
@@ -590,13 +597,15 @@ pub async fn summarize_memory(
     drop(_pin);
 
     let now = chrono::Utc::now().to_rfc3339();
+    let mut params = vec![
+        Value::String(chat_res.content.clone()),
+        Value::String(now),
+        Value::String(existing.session_id),
+    ];
+    let own = sess.own_rows("AND", &mut params);
     sess.exec(
-        "UPDATE hdb_app.agent_sessions SET summary = $1, updated_at = $2 WHERE session_id = $3",
-        &[
-            Value::String(chat_res.content.clone()),
-            Value::String(now),
-            Value::String(existing.session_id),
-        ],
+        &format!("UPDATE hdb_app.agent_sessions SET summary = $1, updated_at = $2 WHERE session_id = $3{own}"),
+        &params,
     )
     .map_err(ApiError::from)?;
 
@@ -605,9 +614,11 @@ pub async fn summarize_memory(
         if items.len() > keep {
             let cut = items.len().saturating_sub(keep);
             if let Some((min_keep_idx, _, _)) = items.get(cut) {
+                let mut params = vec![Value::String(session_id), Value::Int4(*min_keep_idx as i32)];
+                let own = sess.own_rows("AND", &mut params);
                 sess.exec(
-                    "DELETE FROM hdb_app.agent_messages WHERE session_id = $1 AND msg_index < $2",
-                    &[Value::String(session_id), Value::Int4(*min_keep_idx as i32)],
+                    &format!("DELETE FROM hdb_app.agent_messages WHERE session_id = $1 AND msg_index < $2{own}"),
+                    &params,
                 )
                 .map_err(ApiError::from)?;
                 new_count = keep;
@@ -628,11 +639,11 @@ pub async fn summarize_memory(
 /// Assemble bounded context window (`POST /v1/agents/memory/:session_id/context`).
 pub async fn get_context(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    caller: Caller,
     Path(session_id): Path<String>,
     Json(req): Json<GetContextRequest>,
 ) -> Result<Json<ContextResponse>, ApiError> {
-    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let sess = AppSession::open_http(&state, &caller)?;
     let existing = load_session(&sess, &session_id)
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::not_found(format!("Session '{session_id}' not found")))?;
@@ -702,11 +713,11 @@ pub async fn get_context(
 /// Fork session history into a new session (`POST /v1/agents/memory/:session_id/fork`).
 pub async fn fork_session(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    caller: Caller,
     Path(session_id): Path<String>,
     Json(req): Json<ForkSessionRequest>,
 ) -> Result<(StatusCode, Json<SessionInfo>), ApiError> {
-    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let sess = AppSession::open_http(&state, &caller)?;
     let source = load_session(&sess, &session_id)
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::not_found(format!("Session '{session_id}' not found")))?;
@@ -732,7 +743,7 @@ pub async fn fork_session(
          VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
         &[
             Value::String(new_id.clone()),
-            Value::String(sess.owner().to_string()),
+            sess.new_owner().map_err(ApiError::from)?,
             source.token_limit.map_or(Value::Null, |n| Value::Int4(n as i32)),
             source
                 .summarization
@@ -788,11 +799,11 @@ pub async fn fork_session(
 /// Clear session messages (`POST /v1/agents/memory/:session_id/clear`).
 pub async fn clear_messages(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    caller: Caller,
     Path(session_id): Path<String>,
     Json(req): Json<ClearMessagesRequest>,
 ) -> Result<Json<JsonValue>, ApiError> {
-    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let sess = AppSession::open_http(&state, &caller)?;
     if load_session(&sess, &session_id).map_err(ApiError::from)?.is_none() {
         return Err(ApiError::not_found(format!("Session '{session_id}' not found")));
     }
@@ -805,10 +816,12 @@ pub async fn clear_messages(
     let delete_count = non_sys_indices.len().saturating_sub(keep_n);
     let mut deleted = 0u64;
     for idx in non_sys_indices.into_iter().take(delete_count) {
+        let mut params = vec![Value::String(session_id.clone()), Value::Int4(idx as i32)];
+        let own = sess.own_rows("AND", &mut params);
         deleted += sess
             .exec(
-                "DELETE FROM hdb_app.agent_messages WHERE session_id = $1 AND msg_index = $2",
-                &[Value::String(session_id.clone()), Value::Int4(idx as i32)],
+                &format!("DELETE FROM hdb_app.agent_messages WHERE session_id = $1 AND msg_index = $2{own}"),
+                &params,
             )
             .map_err(ApiError::from)?;
     }

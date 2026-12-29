@@ -11,14 +11,20 @@
 //! polls it. Work a request hands to another thread takes the account along
 //! with [`carry`].
 //!
+//! Beside the account a request may name the app user it acts for, by a
+//! verified token ([`TokenUser`]). The account decides what the request may do
+//! (endpoints, grants); the app user decides which rows row-level security
+//! lets it reach (`tenant::TenantManager::rls_identity`).
+//!
 //! Only the SQL endpoints of the HTTP API run everything they do through the
 //! statement gate. A role that is not a superuser may therefore reach those
 //! and nothing else ([`attach_role_gate`]): every other endpoint (branch
 //! management, the vector and document stores, agent memory, the application
 //! sign-up API, the MCP endpoint) answers 403 for it.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::future::Future;
+use std::marker::PhantomData;
 use std::sync::Arc;
 
 use axum::extract::Request;
@@ -92,6 +98,113 @@ impl Drop for PinnedGuard {
     fn drop(&mut self) {
         let previous = self.previous.take();
         PINNED.with(|slot| *slot.borrow_mut() = previous);
+    }
+}
+
+/// The app user a request acts for, as its verified token says.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TokenUser {
+    /// The database role the token names, whether or not it exists.
+    pub role: Option<Arc<str>>,
+    /// The user's id (`sub`); `None` for a token that names nobody.
+    pub id: Option<Arc<str>>,
+    /// The verified claims, as a JSON object.
+    pub claims: Arc<str>,
+}
+
+impl TokenUser {
+    /// A user no policy names: what a request is held to whose token could not
+    /// be read.
+    pub(crate) fn nobody() -> Self {
+        Self {
+            role: None,
+            id: None,
+            claims: Arc::from("{}"),
+        }
+    }
+
+    /// What `current_setting('request.jwt.<name>')` answers.
+    pub(crate) fn setting(&self, name: &str) -> Option<String> {
+        match name {
+            "claims" => Some(self.claims.to_string()),
+            "claim.sub" => self.id.as_deref().map(ToString::to_string),
+            "claim.role" => self.role.as_deref().map(ToString::to_string),
+            _ => None,
+        }
+    }
+}
+
+tokio::task_local! {
+    /// The app user the request of this task acts for.
+    static USER: Arc<TokenUser>;
+}
+
+thread_local! {
+    /// The same, on a thread outside the request's task.
+    static CARRIED_USER: RefCell<Option<Arc<TokenUser>>> = const { RefCell::new(None) };
+    /// How many [`OwnRights`] guards are alive on this thread.
+    static OWN_RIGHTS: Cell<u32> = const { Cell::new(0) };
+}
+
+/// Run one HTTP request for the app user `user`.
+pub(crate) async fn acting_for<F: Future>(user: Arc<TokenUser>, request: F) -> F::Output {
+    USER.scope(user, request).await
+}
+
+/// The app user the calling thread works for, if its request carries a token.
+pub fn token_user() -> Option<Arc<TokenUser>> {
+    USER.try_with(Arc::clone)
+        .ok()
+        .or_else(|| CARRIED_USER.with(|slot| slot.borrow().clone()))
+}
+
+/// The app user whose rows the running statement is held to: [`token_user`],
+/// except inside [`with_own_rights`].
+pub(crate) fn row_user() -> Option<Arc<TokenUser>> {
+    if OWN_RIGHTS.with(Cell::get) > 0 {
+        return None;
+    }
+    token_user()
+}
+
+/// Work for `user` on this thread until the guard drops, where the request's
+/// task cannot be read: a scoped thread, or the task of a WebSocket.
+pub(crate) fn act_for(user: Option<Arc<TokenUser>>) -> ActingGuard {
+    ActingGuard {
+        previous: CARRIED_USER.with(|slot| slot.replace(user)),
+    }
+}
+
+/// Restores the thread's previous app user on drop.
+#[derive(Debug)]
+pub(crate) struct ActingGuard {
+    previous: Option<Arc<TokenUser>>,
+}
+
+impl Drop for ActingGuard {
+    fn drop(&mut self) {
+        let previous = self.previous.take();
+        CARRIED_USER.with(|slot| *slot.borrow_mut() = previous);
+    }
+}
+
+/// Until the guard drops, statements on this thread are not held to the rows
+/// of the app user: the server's own lookups, and the body of a `SECURITY
+/// DEFINER` routine, which runs as its owner.
+pub(crate) fn with_own_rights() -> OwnRights {
+    OWN_RIGHTS.with(|depth| depth.set(depth.get().saturating_add(1)));
+    OwnRights { _thread: PhantomData }
+}
+
+/// See [`with_own_rights`]. Bound to its thread.
+#[derive(Debug)]
+pub(crate) struct OwnRights {
+    _thread: PhantomData<*const ()>,
+}
+
+impl Drop for OwnRights {
+    fn drop(&mut self) {
+        OWN_RIGHTS.with(|depth| depth.set(depth.get().saturating_sub(1)));
     }
 }
 
@@ -200,7 +313,9 @@ fn refusal(account: &str) -> Response {
     (StatusCode::FORBIDDEN, axum::Json(body)).into_response()
 }
 
-async fn role_gate(db: Arc<EmbeddedDatabase>, request: Request, next: Next) -> Response {
+/// Answer 403 when the request's account is a role that is not a superuser and
+/// the endpoint does not run through the statement gate; run it otherwise.
+pub(crate) async fn role_gate(db: Arc<EmbeddedDatabase>, request: Request, next: Next) -> Response {
     if let Some(account) = account() {
         if !is_statement_endpoint(request.method(), request.uri().path()) && is_restricted(&db, &account) {
             return refusal(&account);
@@ -269,6 +384,47 @@ mod tests {
         ] {
             assert!(!is_statement_endpoint(&method, path), "{method} {path}");
         }
+    }
+
+    fn user(role: &str) -> Arc<TokenUser> {
+        Arc::new(TokenUser {
+            role: Some(Arc::from(role)),
+            id: Some(Arc::from("u1")),
+            claims: Arc::from("{\"sub\":\"u1\"}"),
+        })
+    }
+
+    #[tokio::test]
+    async fn the_app_user_is_kept_beside_the_account_and_ends_with_the_request() {
+        assert!(token_user().is_none());
+        acting_for(user("web"), async {
+            let _pin = pin_account("postgres");
+            assert_eq!(row_user(), Some(user("web")), "a pin changes the account alone");
+            {
+                let _own = with_own_rights();
+                let _nested = with_own_rights();
+                assert_eq!(row_user(), None);
+                assert_eq!(token_user(), Some(user("web")), "the token can still be read");
+            }
+            assert_eq!(row_user(), Some(user("web")));
+        })
+        .await;
+        assert!(token_user().is_none());
+        {
+            let _acting = act_for(Some(user("web")));
+            assert_eq!(row_user(), Some(user("web")));
+        }
+        assert!(row_user().is_none());
+    }
+
+    #[test]
+    fn a_token_answers_for_the_settings_it_carries() {
+        let user = user("web");
+        assert_eq!(user.setting("claim.sub").as_deref(), Some("u1"));
+        assert_eq!(user.setting("claim.role").as_deref(), Some("web"));
+        assert_eq!(user.setting("claims").as_deref(), Some("{\"sub\":\"u1\"}"));
+        assert_eq!(user.setting("claim.email"), None);
+        assert_eq!(TokenUser::nobody().setting("claim.sub"), None);
     }
 
     #[test]

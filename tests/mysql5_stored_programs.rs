@@ -99,6 +99,50 @@ fn mysql_procedure_control_flow_cursor_handlers_and_outs() {
     assert_eq!(rows[0].values, vec![Value::Int4(86), Value::String("total=86".into())]);
 }
 
+/// The variables of a routine are seen in an UPDATE and a DELETE with ORDER BY
+/// and LIMIT, and as the row count.
+#[test]
+fn mysql_procedure_variables_in_limited_update_and_delete() {
+    let d = db();
+    d.execute("CREATE TABLE my5_jobs (id INT PRIMARY KEY, owner INT, state VARCHAR(10))")
+        .unwrap();
+    d.execute("INSERT INTO my5_jobs VALUES (1, 1, 'new'), (2, 2, 'new'), (3, 2, 'new'), (4, 2, 'new'), (5, 1, 'new')")
+        .unwrap();
+    for sql in [
+        "CREATE PROCEDURE my5_take(IN p_owner INT, IN p_state VARCHAR(10), IN p_n INT) MODIFIES SQL DATA \
+         BEGIN \
+           UPDATE my5_jobs SET state = p_state WHERE owner = p_owner ORDER BY id DESC LIMIT p_n; \
+         END",
+        "CREATE PROCEDURE my5_take_one(IN p_owner INT) MODIFIES SQL DATA \
+         BEGIN \
+           UPDATE my5_jobs SET state = 'one' WHERE owner = p_owner LIMIT 1; \
+         END",
+        "CREATE PROCEDURE my5_take_any(IN p_n INT) MODIFIES SQL DATA \
+         BEGIN \
+           UPDATE my5_jobs SET state = 'any' WHERE state = 'new' LIMIT p_n; \
+         END",
+        "CREATE PROCEDURE my5_drop(IN p_owner INT, IN p_n INT) MODIFIES SQL DATA \
+         BEGIN \
+           DELETE FROM my5_jobs WHERE owner = p_owner ORDER BY id LIMIT p_n; \
+         END",
+    ] {
+        d.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+    }
+    let count = |state: &str| scalar_i64(&d, &format!("SELECT count(*) FROM my5_jobs WHERE state = '{state}'"));
+
+    d.execute("CALL my5_take(2, 'taken', 2)").unwrap();
+    assert_eq!(count("taken"), 2);
+    assert_eq!(scalar_i64(&d, "SELECT min(id) FROM my5_jobs WHERE state = 'taken'"), 3);
+    d.execute("CALL my5_take_one(1)").unwrap();
+    assert_eq!(count("one"), 1);
+    d.execute("CALL my5_take_any(1)").unwrap();
+    assert_eq!(count("any"), 1);
+    assert_eq!(count("new"), 1);
+    d.execute("CALL my5_drop(2, 1)").unwrap();
+    assert_eq!(scalar_i64(&d, "SELECT count(*) FROM my5_jobs"), 4);
+    assert_eq!(scalar_i64(&d, "SELECT min(id) FROM my5_jobs WHERE owner = 2"), 3);
+}
+
 #[test]
 fn mysql_functions_deterministic_reads_sql_data_no_sql_and_signal() {
     let d = db();

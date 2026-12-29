@@ -19,8 +19,6 @@ use dashmap::DashMap;
 use sqlparser::ast::{
     BinaryOperator as SqlBinaryOp, Expr, SelectItem, SetExpr, Statement, UnaryOperator as SqlUnaryOp, Value as SqlValue,
 };
-use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::Parser as SqlParser;
 
 use super::ast::{PlExpr, ProceduralStatement};
 use super::runtime::{ExecutionContext, VariableScope};
@@ -332,8 +330,8 @@ impl LoopCompiler {
             return None;
         }
         let sql = format!("SELECT {text}");
-        let dialect = PostgreSqlDialect {};
-        let mut stmts = SqlParser::parse_sql(&dialect, &sql).ok()?;
+        let dialect = crate::sql::pg_dialect::PgDialect;
+        let mut stmts = crate::sql::stmt_depth::parse_sql(&dialect, &sql).ok()?;
         let stmt = stmts.pop()?;
         if !stmts.is_empty() {
             return None;
@@ -341,7 +339,7 @@ impl LoopCompiler {
         let Statement::Query(q) = stmt else {
             return None;
         };
-        if q.with.is_some() || q.order_by.is_some() || q.limit.is_some() || q.offset.is_some() {
+        if q.with.is_some() || q.order_by.is_some() || q.limit.is_some() || q.offset.is_some() || q.fetch.is_some() {
             return None;
         }
         let SetExpr::Select(sel) = *q.body else {
@@ -769,6 +767,7 @@ struct BoundSlot {
 
 #[inline]
 fn exec_reg_stmts(stmts: &[RegStmt], slots: &mut [RegVal], meta: &[BoundSlot], params: &[RegVal]) -> Result<StepFlow> {
+    crate::stack_guard::check()?;
     for stmt in stmts {
         match stmt {
             RegStmt::AddAssignConst { slot, delta } => {

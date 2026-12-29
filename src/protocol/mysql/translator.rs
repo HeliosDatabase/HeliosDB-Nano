@@ -335,7 +335,9 @@ fn first_char(rest: &str) -> char {
 ///
 /// `--` and `#` run to the end of the line (the newline is not part of the
 /// comment); `/* … */` runs through the closing `*/` (or to the end of input,
-/// for an unterminated comment).  A `#` is a comment marker only when it is
+/// for an unterminated comment).  A `--` is a comment marker only when
+/// whitespace, a control character or the end of the statement follows it:
+/// `5--1` is `5 - -1` in MySQL.  A `#` is a comment marker only when it is
 /// not the `#` of `<#>`, `#>`, `#>>` or `#-` — PostgreSQL operators (vector
 /// negative inner product and the JSON path operators) that Nano also accepts
 /// over the MySQL wire; `prev` is the character before `rest`, if any.
@@ -351,10 +353,18 @@ fn comment_len(rest: &str, prev: Option<char>) -> Option<usize> {
 
     let line_comment = match rest.strip_prefix('#') {
         Some(tail) => prev != Some('<') && !matches!(tail.chars().next(), Some('>' | '-')),
-        None => rest.starts_with("--"),
+        None => rest.strip_prefix("--").is_some_and(starts_dash_comment),
     };
 
     line_comment.then(|| rest.find('\n').unwrap_or(rest.len()))
+}
+
+/// Does the text after a `--` make that `--` the start of a comment?
+fn starts_dash_comment(after: &str) -> bool {
+    after
+        .chars()
+        .next()
+        .is_none_or(|c| c.is_ascii_whitespace() || c.is_ascii_control())
 }
 
 /// Skip the leading `/* … */`, `-- …` and `# …` comments of a statement so its
@@ -503,7 +513,7 @@ pub(crate) fn code_view(sql: &str) -> String {
 /// | string literal | `'` | `'` not followed by `'` |
 /// | quoted identifier | `"` | `"` not followed by `"` |
 /// | backtick identifier | `` ` `` | `` ` `` not followed by `` ` `` |
-/// | line comment | `--` or `#` | end of line |
+/// | line comment | `--` before whitespace, or `#` | end of line |
 /// | block comment | `/*` | `*/` |
 ///
 /// Comments are exactly what [`comment_len`] says they are — in particular a
@@ -558,9 +568,7 @@ fn mask_protected_regions(sql: &str) -> (String, Vec<String>) {
             // parser, which is broken SQL either way.
             rest[3..].find("*/").map_or(rest.len(), |end| 3 + end + 2)
         } else if let Some(len) = comment_len(rest, prev) {
-            // `/* … */` block comment, or a `-- …` / `# …` line comment (the
-            // downstream parser treats `--` as a comment whatever follows it,
-            // so we do too).
+            // `/* … */` block comment, or a `-- …` / `# …` line comment.
             push_masked_region(&mut out, &mut regions, &mut interned, None, None, &rest[..len]);
             len
         } else if ch == '`' {
@@ -585,6 +593,12 @@ fn mask_protected_regions(sql: &str) -> (String, Vec<String>) {
             let close = if closed { Some(ch) } else { None };
             push_masked_region(&mut out, &mut regions, &mut interned, Some(ch), close, interior);
             len
+        } else if rest.starts_with("--") {
+            // Two minus signs that start no comment (`5--1`).  The parser the
+            // statement goes to reads every `--` as a comment, so the signs
+            // are written apart.
+            out.push_str("- ");
+            ch.len_utf8()
         } else if is_placeholder_char(ch) {
             // A stray placeholder code point from the client.
             let len = ch.len_utf8();
@@ -2103,6 +2117,32 @@ mod tests {
         // translated, and the statement comes back byte-for-byte.
         let sql = "SELECT 1 # TINYINT(1) LIMIT 5, 10";
         assert_eq!(translate(sql), sql, "`#` comment text must survive verbatim");
+    }
+
+    #[test]
+    fn double_dash_needs_whitespace_to_start_a_comment() {
+        // Two minus signs: written apart, so the parser does not read a comment.
+        assert_eq!(translate("SELECT 5--1"), "SELECT 5- -1");
+        assert_eq!(
+            translate("UPDATE acct SET credit=5--1 WHERE id=1"),
+            "UPDATE acct SET credit=5- -1 WHERE id=1"
+        );
+        assert_eq!(translate("SELECT 5---1"), "SELECT 5- - -1");
+        // Whitespace, a control character or the end make it a comment.
+        for sql in [
+            "SELECT 1 -- TINYINT(1)",
+            "SELECT 1 --\tTINYINT(1)",
+            "SELECT 1 --\nLIMIT 1",
+            "SELECT 1 --",
+        ] {
+            assert_eq!(translate(sql), sql);
+        }
+        // Literals and quoted names keep their dashes.
+        assert_eq!(translate("SELECT 'a--b'"), "SELECT 'a--b'");
+        assert_eq!(translate("SELECT 1 AS `a--b`"), "SELECT 1 AS \"a--b\"");
+        assert_eq!(skip_leading_comments("-- c\nSELECT 1"), "SELECT 1");
+        assert_eq!(skip_leading_comments("--1"), "--1");
+        assert!(code_view("SELECT 5--1 FROM t").contains("FROM T"));
     }
 
     #[test]

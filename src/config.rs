@@ -1689,6 +1689,12 @@ pub struct StorageConfig {
     /// - `Some(false)`: keep Option 1 `"nano-lgwr"` WAL flusher only.
     #[serde(default)]
     pub direct_redo_lgwr: Option<bool>,
+    /// Open a database whose redo log lost acknowledged commits (it is damaged, or part
+    /// of it is gone) without them. By default such an open is refused and changes
+    /// nothing. Cannot be set in a configuration file, since it is a decision about one
+    /// open: `heliosdb-nano start --accept-redo-loss`, or this field when embedding.
+    #[serde(skip)]
+    pub accept_redo_loss: bool,
     /// R1.3: fsync the RocksDB WriteBatch at transaction COMMIT, making
     /// commits power-loss durable. RocksDB's leader/follower write groups
     /// amortize one fsync across concurrent committers, so durable-commit
@@ -1750,6 +1756,11 @@ pub struct StorageConfig {
     /// Default: 50_000.
     #[serde(default = "default_version_gc_max_per_cycle")]
     pub version_gc_max_per_cycle: usize,
+    /// Maximum number of snapshots kept in `SnapshotManager`'s in-memory map
+    /// (GC evicts oldest eligible entries past this cap while keeping their
+    /// on-disk `snapshot:` records for `AS OF` within retention).
+    #[serde(default = "default_snapshot_max_in_memory")]
+    pub snapshot_max_in_memory: usize,
     /// R1.3 phase 2: group-commit accumulation window in microseconds.
     ///
     /// Durable commits write their batch unsynced and enqueue on the
@@ -2008,9 +2019,18 @@ fn default_version_gc_max_per_cycle() -> usize {
     50_000
 }
 
+fn default_snapshot_max_in_memory() -> usize {
+    524_288
+}
+
 impl StorageConfig {
     /// Spec R5.2: the settings of this section that a typo could make harmful.
     pub fn validate(&self) -> crate::Result<()> {
+        if self.snapshot_max_in_memory == 0 {
+            return Err(crate::Error::config(
+                "storage.snapshot_max_in_memory must be at least 1, got 0",
+            ));
+        }
         const MIN: u64 = 1024 * 1024;
         if !(MIN..=MAX_ATOMIC_REWRITE_BYTES).contains(&self.max_atomic_rewrite_bytes) {
             return Err(crate::Error::config(format!(
@@ -2214,12 +2234,14 @@ impl Default for StorageConfig {
             wal_checkpoint_interval_secs: 120,
             wal_replay_destructive_ddl: DestructiveDdlReplay::Refuse,
             direct_redo_lgwr: None,
+            accept_redo_loss: false,
             durable_commit: false,
             snapshot_schema_evolution: SnapshotSchemaEvolution::Versioned,
             max_atomic_rewrite_bytes: default_max_atomic_rewrite_bytes(),
             version_retention: None,        // infinite retention: version GC disabled (R4.3)
             version_gc_interval_secs: None, // auto: 300s with a retention, 60s with a budget
             version_gc_max_per_cycle: default_version_gc_max_per_cycle(),
+            snapshot_max_in_memory: default_snapshot_max_in_memory(),
             group_commit_window_us: 1000,
             // Item 8: None = built-in RocksDB literals (no behavior change).
             rocksdb_write_buffer_size: None,
@@ -3819,6 +3841,11 @@ pub struct ApiConfig {
     pub anon_key: Option<String>,
     /// Service-role API key that grants full admin access (bypasses RLS).
     pub service_role_key: Option<String>,
+    /// Run a request that carries the token of an app user as the database role
+    /// the token names, on every HTTP endpoint: its grants apply (its row-level
+    /// security policies do without this setting too), a role that does not exist or that is a
+    /// superuser is refused. Off by default. See `docs/guides/baas.md`.
+    pub enforce_token_roles: bool,
     /// OAuth2 provider configurations (Google, GitHub, etc.).
     ///
     /// # Example (TOML)
@@ -3906,6 +3933,7 @@ impl std::fmt::Debug for ApiConfig {
             .field("jwt_secret_is_ephemeral", &self.jwt_secret_is_ephemeral)
             .field("anon_key", &redacted_opt(&self.anon_key))
             .field("service_role_key", &redacted_opt(&self.service_role_key))
+            .field("enforce_token_roles", &self.enforce_token_roles)
             // `OAuthProviderConfig` redacts its own secret, so nesting is safe.
             .field("oauth_providers", &self.oauth_providers)
             .field("http_auth_max_failures", &self.http_auth_max_failures)
@@ -3937,6 +3965,7 @@ impl Default for ApiConfig {
             jwt_secret_is_ephemeral: true,
             anon_key: None,
             service_role_key: None,
+            enforce_token_roles: false,
             oauth_providers: Vec::new(),
             http_auth_max_failures: crate::api::http_auth::MAX_FAILURES,
             http_auth_failure_window_secs: crate::api::http_auth::FAILURE_WINDOW.as_secs(),
@@ -4006,6 +4035,19 @@ mod tests {
         assert!(error.contains("authentication.passwrod"), "{error}");
         // warn-only by default
         assert!(Config::from_toml_str("[authentication]\npasswrod = \"x\"\n").is_ok());
+    }
+
+    #[test]
+    fn accept_redo_loss_cannot_be_set_in_toml_config() {
+        let toml = "[storage]\naccept_redo_loss = true\n";
+        let (config, warnings) = Config::load_report(toml).unwrap();
+        assert!(!config.storage.accept_redo_loss);
+        assert_eq!(warnings.len(), 1, "{warnings:#?}");
+        assert_eq!(warnings[0].kind, ConfigWarningKind::UnknownKey);
+        assert_eq!(warnings[0].path, "storage.accept_redo_loss");
+
+        let error = Config::from_toml_str_with(toml, true).unwrap_err().to_string();
+        assert!(error.contains("storage.accept_redo_loss"), "{error}");
     }
 
     #[test]

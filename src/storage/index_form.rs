@@ -79,6 +79,10 @@ pub struct IndexForm {
     /// or predicate raised): the tree has no entry for that row, so it no
     /// longer holds every row it should and no query reads through it.
     incomplete: AtomicBool,
+    /// Its text means something else than it did to versions before 5.5.1
+    /// (`crate::sql::pg_dialect::reads_anew`), so entries one of them wrote may
+    /// not be the entries this form gives.
+    reads_anew: bool,
 }
 
 /// What a durable index definition asks for, read from its options.
@@ -371,11 +375,10 @@ impl IndexDefinitionText {
 
 /// Parse one SQL expression.
 fn parse_expr(sql: &str) -> Result<sqlparser::ast::Expr> {
-    let dialect = sqlparser::dialect::PostgreSqlDialect {};
-    let mut parser = sqlparser::parser::Parser::new(&dialect)
-        .try_with_sql(sql)
+    let dialect = crate::sql::pg_dialect::PgDialect;
+    let mut parser = crate::sql::stmt_depth::parser(&dialect, sql)
         .map_err(|e| Error::query_execution(format!("index expression '{sql}' does not parse: {e}")))?;
-    let expr = parser
+    let mut expr = parser
         .parse_expr()
         .map_err(|e| Error::query_execution(format!("index expression '{sql}' does not parse: {e}")))?;
     if parser.peek_token().token != sqlparser::tokenizer::Token::EOF {
@@ -383,16 +386,16 @@ fn parse_expr(sql: &str) -> Result<sqlparser::ast::Expr> {
             "index expression '{sql}' does not parse: unexpected text after the expression"
         )));
     }
+    crate::sql::sqlite_compat::repair_stored_literals(&mut expr);
     Ok(expr)
 }
 
 /// Parse a comma-separated key list (`lower(email), (a + b), c`).
 fn parse_key_list(sql: &str) -> Result<Vec<sqlparser::ast::Expr>> {
-    let dialect = sqlparser::dialect::PostgreSqlDialect {};
-    let mut parser = sqlparser::parser::Parser::new(&dialect)
-        .try_with_sql(sql)
+    let dialect = crate::sql::pg_dialect::PgDialect;
+    let mut parser = crate::sql::stmt_depth::parser(&dialect, sql)
         .map_err(|e| Error::query_execution(format!("index key '{sql}' does not parse: {e}")))?;
-    let exprs = parser
+    let mut exprs = parser
         .parse_comma_separated(|parser| parser.parse_expr())
         .map_err(|e| Error::query_execution(format!("index key '{sql}' does not parse: {e}")))?;
     if parser.peek_token().token != sqlparser::tokenizer::Token::EOF {
@@ -400,6 +403,7 @@ fn parse_key_list(sql: &str) -> Result<Vec<sqlparser::ast::Expr>> {
             "index key '{sql}' does not parse: unexpected text after the key"
         )));
     }
+    crate::sql::sqlite_compat::repair_stored_literals(&mut exprs);
     Ok(exprs)
 }
 
@@ -855,6 +859,11 @@ impl IndexForm {
             referenced,
             schema: Arc::new(Schema::new(columns)),
             incomplete: AtomicBool::new(false),
+            reads_anew: shape
+                .predicate
+                .iter()
+                .chain(shape.parts.iter().filter(|_| shape.expression))
+                .any(|sql| crate::sql::pg_dialect::reads_anew(sql)),
         })
     }
 
@@ -970,6 +979,28 @@ impl IndexForm {
         self.incomplete.load(Ordering::Relaxed)
     }
 
+    /// Must the index be filled from the table's rows? What its expression
+    /// parts hold is learned by computing them, and a snapshot that an earlier
+    /// version wrote may hold the rows of another condition.
+    pub(crate) fn needs_rows(&self) -> bool {
+        self.has_expression_part() || self.reads_anew
+    }
+
+    /// Two stored rows have the same key in this UNIQUE index, `name`, so the
+    /// tree lacks one of them. An earlier version, which understood the
+    /// condition differently, could accept both: the index is then not read.
+    /// Returns whether that can be the reason.
+    pub(crate) fn note_duplicate_rows(&self, name: &str) -> bool {
+        if self.reads_anew && !self.incomplete.swap(true, Ordering::Relaxed) {
+            tracing::warn!(
+                "UNIQUE index '{name}': stored rows repeat a key. An earlier version read its IS DISTINCT FROM \
+                 condition differently and accepted them; no query reads the index. Remove the duplicates, drop the \
+                 index and create it again"
+            );
+        }
+        self.reads_anew
+    }
+
     /// The index was filled with keys this form did not compute (a snapshot):
     /// what its expression parts hold is unknown, so no query probes them.
     pub(crate) fn mark_classes_unknown(&self) {
@@ -999,6 +1030,15 @@ impl IndexForm {
 mod tests {
     #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
     use super::*;
+
+    /// Not PostgreSQL's SQL, but accepted without parentheses and stored so.
+    #[test]
+    fn a_stored_text_with_a_chained_is_still_compiles() {
+        let chained = parse_expr("a IS DISTINCT FROM b IS NULL").unwrap();
+        assert!(matches!(chained, sqlparser::ast::Expr::IsDistinctFrom(..)));
+        assert_eq!(parse_key_list("a IS DISTINCT FROM b IS NULL, c").unwrap().len(), 2);
+        assert!(parse_expr("a IS DISTINCT FROM").is_err());
+    }
 
     #[test]
     fn shape_reads_composite_partial_and_expression_definitions() {

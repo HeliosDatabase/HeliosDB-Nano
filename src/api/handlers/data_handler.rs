@@ -10,6 +10,7 @@ use axum::{
 use tracing::{error, info, warn};
 
 use crate::api::{
+    internal_tables::{check_typed_sql_fragment, is_hidden_table, view_reads_private_table, FragmentKind},
     models::{
         data::{
             json_to_value, tuple_to_map, ColumnInfo, DataQueryParams, DataQueryResponse, DeleteDataRequest,
@@ -20,7 +21,7 @@ use crate::api::{
     },
     server::AppState,
 };
-use crate::{Tuple, Value};
+use crate::{Error, Schema, Value};
 
 /// Validate that `branch_name` is an ACTIVE branch — sprinter 6bc4a4040eb7 (B1).
 ///
@@ -39,6 +40,41 @@ fn validate_branch(state: &AppState, branch_name: &str) -> Result<(), ApiError> 
         "branch_not_found",
         format!("Branch '{}' not found (or not active)", branch_name),
     ))
+}
+
+/// The definition of a table on the branch, whose catalog decides (sprinter
+/// 6bc4a4040eb7, B3 fix pass). A table of the server's own is not found.
+fn table_schema(state: &AppState, branch_name: &str, table_name: &str) -> Result<Schema, ApiError> {
+    state
+        .db
+        .with_request_branch_scope(branch_name, || {
+            if is_hidden_table(table_name) || view_reads_private_table(&state.db, table_name) {
+                return Err(Error::storage(format!("Table '{table_name}' does not exist")));
+            }
+            state.db.storage.catalog().get_table_schema(table_name)
+        })
+        .map_err(|e| {
+            warn!("Table '{}' not found: {}", table_name, e);
+            ApiError::from(e)
+        })
+}
+
+/// Refuse SQL a request adds to its statement when it escapes the clause or
+/// reads a table of the server's own ([`check_typed_sql_fragment`]).
+fn check_fragment(
+    state: &AppState,
+    branch_name: &str,
+    fragment: Option<&str>,
+    kind: FragmentKind,
+) -> Result<(), ApiError> {
+    let Some(fragment) = fragment else { return Ok(()) };
+    state
+        .db
+        .with_request_branch_scope(branch_name, || check_typed_sql_fragment(&state.db, fragment, kind))
+        .map_err(|e| match e {
+            Error::Raised { message, .. } => ApiError::bad_request(message),
+            other => ApiError::from(other),
+        })
 }
 
 /// List tables in a branch
@@ -74,6 +110,7 @@ pub async fn list_tables(
             let table_names = catalog.list_tables()?;
             Ok(table_names
                 .iter()
+                .filter(|name| !is_hidden_table(name))
                 .map(|name| {
                     let schema = catalog.get_table_schema(name).ok();
                     // Get row count from table statistics if available. They
@@ -156,17 +193,11 @@ pub async fn query_data(
         return Err(ApiError::bad_request("Limit must be between 1 and 1000"));
     }
 
-    // Get table schema
-    // On the branch: its catalog decides (sprinter 6bc4a4040eb7, B3 fix pass).
-    let schema = state
-        .db
-        .with_request_branch_scope(&branch_name, || {
-            state.db.storage.catalog().get_table_schema(&table_name)
-        })
-        .map_err(|e| {
-            warn!("Table '{}' not found: {}", table_name, e);
-            ApiError::from(e)
-        })?;
+    let schema = table_schema(&state, &branch_name, &table_name)?;
+
+    check_fragment(&state, &branch_name, params.columns.as_deref(), FragmentKind::Columns)?;
+    check_fragment(&state, &branch_name, params.filter.as_deref(), FragmentKind::Filter)?;
+    check_fragment(&state, &branch_name, params.order_by.as_deref(), FragmentKind::OrderBy)?;
 
     // Build SQL query
     let columns_clause = params.columns.as_ref().map(|c| c.as_str()).unwrap_or("*");
@@ -265,7 +296,9 @@ pub async fn query_data(
 ///
 /// POST /v1/branches/{name}/tables/{table}/data
 ///
-/// Inserts one or more rows into the specified table.
+/// Inserts one or more rows into the specified table, as one INSERT statement:
+/// a column a row leaves out gets its default, the table's constraints apply,
+/// and a row that is refused leaves none of the others behind.
 ///
 /// # Path Parameters
 ///
@@ -288,9 +321,7 @@ pub async fn insert_data(
     Path((branch_name, table_name)): Path<(String, String)>,
     Json(request): Json<InsertDataRequest>,
 ) -> Result<(StatusCode, Json<InsertDataResponse>), ApiError> {
-    // sprinter ccebc95977f1: the rows go straight to storage, through no
-    // statement entry point, so this request leaves the async worker itself
-    // (`runtime_offload`).
+    // Off the async worker as a whole (sprinter ccebc95977f1, `runtime_offload`).
     crate::runtime_offload::offload_statement(move || insert_data_rows(state, branch_name, table_name, request))
 }
 
@@ -316,136 +347,9 @@ fn insert_data_rows(
         return Err(ApiError::bad_request("No rows provided for insertion"));
     }
 
-    // Get table schema
-    // On the branch: its catalog decides (sprinter 6bc4a4040eb7, B3 fix pass).
-    let schema = state
-        .db
-        .with_request_branch_scope(&branch_name, || {
-            state.db.storage.catalog().get_table_schema(&table_name)
-        })
-        .map_err(|e| {
-            warn!("Table '{}' not found: {}", table_name, e);
-            ApiError::from(e)
-        })?;
+    let schema = table_schema(&state, &branch_name, &table_name)?;
 
-    // A table with an enabled trigger (or on a sharded node) leaves the raw
-    // storage route below so triggers, ShardGuard, and reference-table rules fire.
-    if state.db.table_fires_triggers(&table_name) || state.db.storage.shard_state().is_sharded_node() {
-        return super::data_trigger_route::insert_rows_as_statement(
-            &state,
-            &branch_name,
-            &table_name,
-            &schema,
-            &request,
-        );
-    }
-
-    // A partitioned table or a partition: the rows go through an INSERT
-    // statement, which stores each row in its partition and checks the bound
-    // of a partition written to directly.
-    if state.db.partition_involved(&table_name) {
-        if request.return_ids {
-            return Err(ApiError::bad_request(format!(
-                "row ids are not returned for '{}', which is a partitioned table or a partition: insert without \
-                 return_ids",
-                table_name
-            )));
-        }
-        let rows = request
-            .rows
-            .iter()
-            .map(|row| row_values(row, &schema))
-            .collect::<Result<Vec<_>, _>>()?;
-        let inserted = state
-            .db
-            .with_request_branch_scope(&branch_name, || {
-                state.db.partition_insert_values(&table_name, &schema, rows)
-            })
-            .map_err(|e| {
-                error!("Failed to insert data: {}", e);
-                ApiError::from(e)
-            })?;
-        info!("Inserted {} rows into table '{}'", inserted, table_name);
-        return Ok((
-            StatusCode::CREATED,
-            Json(InsertDataResponse {
-                inserted,
-                row_ids: None,
-                message: format!("Successfully inserted {} row(s)", inserted),
-            }),
-        ));
-    }
-
-    let mut inserted_count = 0u64;
-    let mut row_ids = Vec::new();
-
-    // Insert each row
-    for row in &request.rows {
-        let tuple = Tuple::new(row_values(row, &schema)?);
-
-        // Insert the tuple — on `:name` (request-scoped binding, B1): this
-        // storage call reads the session binding the scope installs. B1 second
-        // fix pass: it is a raw storage write, not a statement, so it takes
-        // the branch's statement drain hold itself (`enter_branch_statement`,
-        // what every SQL entry point's gate takes): a DROP / MERGE of the
-        // branch waits for it, one already closing refuses it (55006), and a
-        // branch dropped in between fails it closed (3D000) — instead of the
-        // row landing in an overlay that was just dropped or merged. The id it
-        // reports is the one the row got, from the counter the SQL insert uses (B3
-        // third fix pass: this route used to burn a second id of the durable
-        // counter, and report that one).
-        let row_id = state
-            .db
-            .with_request_branch_scope(&branch_name, || {
-                let _statement = state.db.enter_branch_statement()?;
-                state.db.storage.insert_tuple(&table_name, tuple)
-            })
-            .map_err(|e| {
-                error!("Failed to insert data: {}", e);
-                ApiError::from(e)
-            })?;
-
-        inserted_count += 1;
-
-        if request.return_ids {
-            row_ids.push(row_id);
-        }
-    }
-
-    let response = InsertDataResponse {
-        inserted: inserted_count,
-        row_ids: if request.return_ids { Some(row_ids) } else { None },
-        message: format!("Successfully inserted {} row(s)", inserted_count),
-    };
-
-    info!("Inserted {} rows into table '{}'", inserted_count, table_name);
-
-    Ok((StatusCode::CREATED, Json(response)))
-}
-
-/// The values of one REST row, in the order of `schema`'s columns: a missing
-/// nullable column is NULL, a missing required one is refused.
-fn row_values(
-    row: &std::collections::HashMap<String, serde_json::Value>,
-    schema: &crate::Schema,
-) -> Result<Vec<Value>, ApiError> {
-    let mut values = Vec::with_capacity(schema.columns.len());
-    for column in &schema.columns {
-        let value = if let Some(json_val) = row.get(&column.name) {
-            // Convert JSON value to our Value type
-            json_to_value(json_val, &column.data_type)
-                .map_err(|e| ApiError::bad_request(format!("Invalid value for column '{}': {}", column.name, e)))?
-        } else if column.nullable {
-            Value::Null
-        } else {
-            return Err(ApiError::bad_request(format!(
-                "Missing required column: {}",
-                column.name
-            )));
-        };
-        values.push(value);
-    }
-    Ok(values)
+    super::data_insert::insert_rows_as_statement(&state, &branch_name, &table_name, &schema, &request)
 }
 
 /// Update data in a table
@@ -484,17 +388,7 @@ pub async fn update_data(
         return Err(ApiError::bad_request("No values provided for update"));
     }
 
-    // Get table schema to validate columns
-    // On the branch: its catalog decides (sprinter 6bc4a4040eb7, B3 fix pass).
-    let schema = state
-        .db
-        .with_request_branch_scope(&branch_name, || {
-            state.db.storage.catalog().get_table_schema(&table_name)
-        })
-        .map_err(|e| {
-            warn!("Table '{}' not found: {}", table_name, e);
-            ApiError::from(e)
-        })?;
+    let schema = table_schema(&state, &branch_name, &table_name)?;
 
     // Validate that all update columns exist
     for col_name in request.values.keys() {
@@ -505,6 +399,8 @@ pub async fn update_data(
             )));
         }
     }
+
+    check_fragment(&state, &branch_name, request.filter.as_deref(), FragmentKind::Filter)?;
 
     // Build UPDATE SQL
     let set_clause: Vec<String> = request
@@ -586,16 +482,9 @@ pub async fn delete_data(
     // Validate branch exists
     validate_branch(&state, &branch_name)?;
 
-    // Validate table exists
-    let _schema = state
-        .db
-        .with_request_branch_scope(&branch_name, || {
-            state.db.storage.catalog().get_table_schema(&table_name)
-        })
-        .map_err(|e| {
-            warn!("Table '{}' not found: {}", table_name, e);
-            ApiError::from(e)
-        })?;
+    let schema = table_schema(&state, &branch_name, &table_name)?;
+
+    check_fragment(&state, &branch_name, request.filter.as_deref(), FragmentKind::Filter)?;
 
     // Build DELETE SQL
     let mut sql = format!("DELETE FROM {}", table_name);
@@ -720,7 +609,8 @@ mod tests {
             .with_request_branch_scope("b", || {
                 let view = state.db.storage.branch_view()?.expect("on b");
                 let schema = state.db.storage.catalog().get_table_schema("kept")?;
-                let row = view.get(None, "kept", row_ids[0], &schema)?;
+                let row_id = *row_ids.first().expect("row id");
+                let row = view.get(None, "kept", row_id, &schema)?;
                 assert_eq!(
                     row.map(|row| row.values.first().cloned()),
                     Some(Some(Value::Int4(5))),

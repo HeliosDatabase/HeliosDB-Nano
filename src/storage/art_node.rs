@@ -197,7 +197,8 @@ impl Node4 {
     pub fn with_prefix(prefix: &[u8]) -> Self {
         Self {
             header: NodeHeader::with_prefix(prefix),
-            ..Self::default()
+            keys: [0u8; 4],
+            children: [None, None, None, None],
         }
     }
 
@@ -265,7 +266,7 @@ impl Node4 {
         node16.header.values = std::mem::take(&mut self.header.values);
 
         for i in 0..4 {
-            if let Some(child) = self.children[i].clone() {
+            if let Some(child) = self.children[i].take() {
                 node16.keys[i] = self.keys[i];
                 node16.children[i] = Some(child);
             }
@@ -312,7 +313,8 @@ impl Node16 {
     pub fn with_prefix(prefix: &[u8]) -> Self {
         Self {
             header: NodeHeader::with_prefix(prefix),
-            ..Self::default()
+            keys: [0u8; 16],
+            children: std::array::from_fn(|_| None),
         }
     }
 
@@ -386,7 +388,7 @@ impl Node16 {
         node48.header.values = std::mem::take(&mut self.header.values);
 
         for i in 0..16 {
-            if let Some(child) = self.children[i].clone() {
+            if let Some(child) = self.children[i].take() {
                 let key = self.keys[i];
                 node48.child_index[key as usize] = i as u8;
                 node48.children[i] = Some(child);
@@ -406,7 +408,7 @@ impl Node16 {
 
         let mut idx = 0;
         for i in 0..16 {
-            if let Some(child) = self.children[i].clone() {
+            if let Some(child) = self.children[i].take() {
                 node4.keys[idx] = self.keys[i];
                 node4.children[idx] = Some(child);
                 idx += 1;
@@ -457,7 +459,8 @@ impl Node48 {
     pub fn with_prefix(prefix: &[u8]) -> Self {
         Self {
             header: NodeHeader::with_prefix(prefix),
-            ..Self::default()
+            child_index: [255u8; 256],
+            children: std::array::from_fn(|_| None),
         }
     }
 
@@ -539,8 +542,8 @@ impl Node48 {
         for key in 0..256u16 {
             let idx = self.child_index[key as usize];
             if idx != 255 {
-                if let Some(child) = &self.children[idx as usize] {
-                    node256.children[key as usize] = Some(child.clone());
+                if let Some(child) = self.children[idx as usize].take() {
+                    node256.children[key as usize] = Some(child);
                 }
             }
         }
@@ -560,9 +563,9 @@ impl Node48 {
         for key in 0..256u16 {
             let slot = self.child_index[key as usize];
             if slot != 255 {
-                if let Some(child) = &self.children[slot as usize] {
+                if let Some(child) = self.children[slot as usize].take() {
                     node16.keys[idx] = key as u8;
-                    node16.children[idx] = Some(child.clone());
+                    node16.children[idx] = Some(child);
                     idx += 1;
                     if idx >= 16 {
                         break;
@@ -616,7 +619,7 @@ impl Node256 {
     pub fn with_prefix(prefix: &[u8]) -> Self {
         Self {
             header: NodeHeader::with_prefix(prefix),
-            ..Self::default()
+            children: std::array::from_fn(|_| None),
         }
     }
 
@@ -663,9 +666,9 @@ impl Node256 {
 
         let mut slot = 0;
         for key in 0..256u16 {
-            if let Some(child) = &self.children[key as usize] {
+            if let Some(child) = self.children[key as usize].take() {
                 node48.child_index[key as usize] = slot as u8;
-                node48.children[slot] = Some(child.clone());
+                node48.children[slot] = Some(child);
                 slot += 1;
                 if slot >= 48 {
                     break;
@@ -679,6 +682,56 @@ impl Node256 {
     /// Iterate over all children
     pub fn iter_children(&self) -> impl Iterator<Item = (u8, &ArtNode)> + '_ {
         (0..256u16).filter_map(move |key| self.children[key as usize].as_ref().map(|c| (key as u8, c)))
+    }
+}
+
+/// Move the inner nodes among `children` to `below`.
+fn take_inner_nodes(children: &mut [Option<ArtNode>], below: &mut Vec<ArtNode>) {
+    for child in children {
+        if child.as_ref().is_some_and(|node| !node.is_leaf()) {
+            below.extend(child.take());
+        }
+    }
+}
+
+/// Release everything below a node in a loop. Keys that continue each other make
+/// a tree of thousands of levels, and nodes that release their children by
+/// themselves would go down one call per level.
+fn release(children: &mut [Option<ArtNode>]) {
+    let mut below = Vec::new();
+    take_inner_nodes(children, &mut below);
+    while let Some(mut node) = below.pop() {
+        match &mut node {
+            ArtNode::Node4(n) => take_inner_nodes(&mut n.children, &mut below),
+            ArtNode::Node16(n) => take_inner_nodes(&mut n.children, &mut below),
+            ArtNode::Node48(n) => take_inner_nodes(&mut n.children, &mut below),
+            ArtNode::Node256(n) => take_inner_nodes(&mut n.children, &mut below),
+            ArtNode::Leaf(_) => {}
+        }
+    }
+}
+
+impl Drop for Node4 {
+    fn drop(&mut self) {
+        release(&mut self.children);
+    }
+}
+
+impl Drop for Node16 {
+    fn drop(&mut self) {
+        release(&mut self.children);
+    }
+}
+
+impl Drop for Node48 {
+    fn drop(&mut self) {
+        release(&mut self.children);
+    }
+}
+
+impl Drop for Node256 {
+    fn drop(&mut self) {
+        release(&mut self.children);
     }
 }
 
@@ -773,6 +826,28 @@ impl ArtNode {
             ArtNode::Node16(n) => n.get_child_mut(key),
             ArtNode::Node48(n) => n.get_child_mut(key),
             ArtNode::Node256(n) => n.get_child_mut(key),
+            ArtNode::Leaf(_) => None,
+        }
+    }
+
+    /// The first child of an inner node
+    pub fn first_child(&self) -> Option<&ArtNode> {
+        match self {
+            ArtNode::Node4(n) => n.iter_children().next().map(|(_, child)| child),
+            ArtNode::Node16(n) => n.iter_children().next().map(|(_, child)| child),
+            ArtNode::Node48(n) => n.iter_children().next().map(|(_, child)| child),
+            ArtNode::Node256(n) => n.iter_children().next().map(|(_, child)| child),
+            ArtNode::Leaf(_) => None,
+        }
+    }
+
+    /// Remove a child by key byte
+    pub fn remove_child(&mut self, key: u8) -> Option<ArtNode> {
+        match self {
+            ArtNode::Node4(n) => n.remove_child(key),
+            ArtNode::Node16(n) => n.remove_child(key),
+            ArtNode::Node48(n) => n.remove_child(key),
+            ArtNode::Node256(n) => n.remove_child(key),
             ArtNode::Leaf(_) => None,
         }
     }

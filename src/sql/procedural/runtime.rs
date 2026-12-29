@@ -783,6 +783,7 @@ impl ProceduralExecutor {
     #[allow(clippy::indexing_slicing)]
     // SAFETY: All indexing is guarded by `.is_empty()` and `.len()` checks within each match arm
     pub fn execute_statement(stmt: &ProceduralStatement, ctx: &mut ExecutionContext<'_>) -> Result<()> {
+        crate::stack_guard::check()?;
         match stmt {
             ProceduralStatement::Assignment { target, value } => {
                 if let Some((rec_name, field_name)) = target.split_once('.') {
@@ -1689,68 +1690,24 @@ fn is_unbound_select_head(trimmed: &str) -> bool {
         || crate::starts_with_icase(trimmed, "VALUES")
 }
 
-/// Rewrite unquoted `?` parameter markers (MySQL `PREPARE ... EXECUTE ... USING`)
+/// Rewrite the `?` parameter markers in the code of a statement (MySQL `PREPARE ... EXECUTE ... USING`)
 /// sequentially into PostgreSQL `$1`, `$2`, ... placeholders.
 fn rewrite_question_placeholders(sql: &str) -> String {
-    let bytes = sql.as_bytes();
     let mut out = String::with_capacity(sql.len() + 8);
-    let mut i = 0usize;
+    let mut copied = 0usize;
     let mut param_idx = 0usize;
-    while i < bytes.len() {
-        let b = *bytes.get(i).unwrap_or(&0);
-        if b == b'\'' || b == b'"' {
-            let q = b;
-            let start = i;
-            i += 1;
-            while i < bytes.len() {
-                if bytes.get(i) == Some(&q) {
-                    if bytes.get(i + 1) == Some(&q) {
-                        i += 2;
-                        continue;
-                    }
-                    i += 1;
-                    break;
-                }
-                i += 1;
-            }
-            out.push_str(sql.get(start..i).unwrap_or(""));
+    for tok in crate::sql::sql_scan::tokens(sql) {
+        let rest = sql.get(tok.end..).unwrap_or("");
+        if !tok.is_punct(sql, '?') || rest.starts_with(['|', '&']) {
             continue;
         }
-        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
-            let start = i;
-            while i < bytes.len() && bytes.get(i) != Some(&b'\n') {
-                i += 1;
-            }
-            out.push_str(sql.get(start..i).unwrap_or(""));
-            continue;
-        }
-        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            let start = i;
-            i += 2;
-            while i < bytes.len() {
-                if bytes.get(i) == Some(&b'*') && bytes.get(i + 1) == Some(&b'/') {
-                    i += 2;
-                    break;
-                }
-                i += 1;
-            }
-            out.push_str(sql.get(start..i).unwrap_or(""));
-            continue;
-        }
-        if b == b'?' && !matches!(bytes.get(i + 1), Some(b'|' | b'&')) {
-            param_idx += 1;
-            out.push('$');
-            out.push_str(&param_idx.to_string());
-            i += 1;
-            continue;
-        }
-        if let Some(ch) = sql.get(i..).and_then(|s| s.chars().next()) {
-            out.push(ch);
-            i += ch.len_utf8();
-        } else {
-            i += 1;
-        }
+        param_idx += 1;
+        out.push_str(sql.get(copied..tok.start).unwrap_or(""));
+        out.push('$');
+        out.push_str(&param_idx.to_string());
+        copied = tok.end;
     }
+    out.push_str(sql.get(copied..).unwrap_or(""));
     out
 }
 
@@ -1827,6 +1784,16 @@ fn value_to_i64(value: &Value) -> Result<i64> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parameter_markers_stand_in_code_only() {
+        assert_eq!(
+            rewrite_question_placeholders(
+                "SELECT E'é\\'?', $$?$$, \"?\" /* ? */ FROM t WHERE a = ? AND b ?| c AND d = ?"
+            ),
+            "SELECT E'é\\'?', $$?$$, \"?\" /* ? */ FROM t WHERE a = $1 AND b ?| c AND d = $2"
+        );
+    }
 
     #[test]
     fn test_variable_scope() {

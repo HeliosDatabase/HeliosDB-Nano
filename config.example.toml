@@ -842,6 +842,13 @@ capture_custom_fields = false
 # Service-role API key. BYPASSES ROW-LEVEL SECURITY. Never ship it to a client.
 # service_role_key = "..."
 #
+# Run a request with the token of an app user as the database role the token
+# names, on every HTTP endpoint: the grants of that role apply. Its row-level
+# security policies apply without this setting too. A role that does not exist or that
+# is a superuser is refused.
+# Create the roles first (CREATE ROLE anon; CREATE ROLE authenticated; GRANT ...).
+# enforce_token_roles = false
+#
 # HTTP credential limiter (only active when the wire has a credential). It counts
 # FAILED Basic attempts per peer; valid requests never consume the budget, and a
 # peer over the limit gets HTTP 429 with Retry-After set to the window below.

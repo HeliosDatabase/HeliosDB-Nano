@@ -1026,7 +1026,7 @@ impl EmbeddedDatabase {
         let mut stored = tuple.clone();
         for (value, column) in stored.values.iter_mut().zip(&schema.columns) {
             if column.primary_key && matches!(value, Value::Null) {
-                *value = crate::pk_autofill_value(table, column, row_id)?;
+                *value = crate::pk_autofill_value(&self.storage, table, column, row_id)?;
             }
         }
         stored.row_id = Some(row_id);
@@ -1916,8 +1916,11 @@ impl EmbeddedDatabase {
             }
         };
 
-        let existing = self.trigger_registry.get_trigger(table_name, name)?;
-        let existing_exec = self.trigger_registry.exec_info(table_name, name);
+        storage::ddl_journal::refuse_rows_of_renamed(table_name)?;
+        let (existing, existing_exec) = (
+            self.trigger_registry.get_trigger(table_name, name)?,
+            self.trigger_registry.exec_info(table_name, name),
+        );
         if existing.is_some() {
             if target.if_not_exists {
                 return Ok(0);
@@ -1948,16 +1951,19 @@ impl EmbeddedDatabase {
 
         let registry = std::sync::Arc::clone(&self.trigger_registry);
         let mut ddl = storage::DdlBatch::new(&self.storage);
-        if existing.is_some() {
+        let had_existing = existing.is_some();
+        if had_existing {
             // OR REPLACE: the old trigger (and a rewrite recipe an older build
             // left for it) goes in the same write group the new one arrives in.
             storage::Catalog::stage_trigger_drop(table_name, name, &mut ddl);
-            registry.drop_trigger(table_name, name)?;
-            registry.drop_row_mutation(table_name, name);
         }
-        registry.register_trigger(definition.clone())?;
-        registry.register_exec(table_name, name, info.clone());
-        {
+        if !ddl.is_journalled() {
+            if had_existing {
+                registry.drop_trigger(table_name, name)?;
+                registry.drop_row_mutation(table_name, name);
+            }
+            registry.register_trigger(definition.clone())?;
+            registry.register_exec(table_name, name, info.clone());
             let table = table_name.to_string();
             let trigger = name.to_string();
             let undo_registry = std::sync::Arc::clone(&registry);
@@ -2047,9 +2053,14 @@ impl EmbeddedDatabase {
                 list.join(", ")
             )));
         }
-        for (table, trigger) in dependents {
-            self.execute_drop_trigger_plan(&trigger, &Some(table), true)?;
-        }
+        storage::ddl_journal::run_atomic_ddl(&self.storage, || {
+            for (table, trigger) in dependents {
+                if self.trigger_registry.get_trigger(&table, &trigger)?.is_some() {
+                    self.execute_drop_trigger_plan(&trigger, &Some(table), true)?;
+                }
+            }
+            Ok(())
+        })?;
         Ok(name)
     }
 
@@ -2090,22 +2101,8 @@ impl EmbeddedDatabase {
                 if changed.is_empty() {
                     return Ok(0);
                 }
-                let commit_registry = std::sync::Arc::clone(&self.trigger_registry);
-                if ddl.is_journalled() {
-                    let mut previous = Vec::with_capacity(changed.len());
-                    for definition in &changed {
-                        if let Ok(Some(old)) = commit_registry.get_trigger(&table, &definition.name) {
-                            previous.push(old);
-                        }
-                        let _ = commit_registry.replace_trigger(definition.clone());
-                    }
-                    let undo_registry = std::sync::Arc::clone(&commit_registry);
-                    ddl.on_abort_engine(move |_| {
-                        for old in previous {
-                            let _ = undo_registry.replace_trigger(old);
-                        }
-                    });
-                } else {
+                if !ddl.is_journalled() {
+                    let commit_registry = std::sync::Arc::clone(&self.trigger_registry);
                     ddl.on_commit_engine(move |_| {
                         for definition in changed {
                             let _ = commit_registry.replace_trigger(definition);
@@ -2132,19 +2129,21 @@ impl EmbeddedDatabase {
                 if let Some(exec) = &exec {
                     storage::Catalog::stage_trigger_exec(&table, &to, exec, &mut ddl)?;
                 }
-                let table_for_commit = table.clone();
-                let commit_registry = std::sync::Arc::clone(&self.trigger_registry);
-                ddl.on_commit_engine(move |_| {
-                    let _ = commit_registry.drop_trigger(&table_for_commit, &name);
-                    commit_registry.drop_row_mutation(&table_for_commit, &name);
-                    let _ = commit_registry.register_trigger(definition);
-                    if let Some(exec) = exec {
-                        commit_registry.register_exec(&table_for_commit, &to, (*exec).clone());
-                    }
-                    if let Some(recipe) = recipe {
-                        commit_registry.register_row_mutation(&table_for_commit, &to, recipe);
-                    }
-                });
+                if !ddl.is_journalled() {
+                    let table_for_commit = table.clone();
+                    let commit_registry = std::sync::Arc::clone(&self.trigger_registry);
+                    ddl.on_commit_engine(move |_| {
+                        let _ = commit_registry.drop_trigger(&table_for_commit, &name);
+                        commit_registry.drop_row_mutation(&table_for_commit, &name);
+                        let _ = commit_registry.register_trigger(definition);
+                        if let Some(exec) = exec {
+                            commit_registry.register_exec(&table_for_commit, &to, (*exec).clone());
+                        }
+                        if let Some(recipe) = recipe {
+                            commit_registry.register_row_mutation(&table_for_commit, &to, recipe);
+                        }
+                    });
+                }
                 ddl.commit()?.wait_replicated();
                 Ok(0)
             }
@@ -2164,6 +2163,7 @@ impl EmbeddedDatabase {
             Ok(records) => {
                 for (table, trigger, info) in records {
                     if matches!(registry.get_trigger(&table, &trigger), Ok(Some(_))) {
+                        self.reread_when_condition(&table, &trigger, &info);
                         registry.register_exec(&table, &trigger, info);
                     }
                 }
@@ -2205,6 +2205,36 @@ impl EmbeddedDatabase {
                 legacy.len(),
                 list.join("; ")
             );
+        }
+    }
+
+    /// A trigger's definition holds its `WHEN` condition as it was understood
+    /// when the trigger was created. Versions before 5.5.1 read
+    /// `a IS DISTINCT FROM b AND c` as `a IS DISTINCT FROM (b AND c)`: such a
+    /// condition is read again from its text. The stored definition stays.
+    fn reread_when_condition(&self, table: &str, name: &str, info: &TriggerExecInfo) {
+        let Some(text) = info
+            .when_source
+            .as_deref()
+            .filter(|text| crate::sql::pg_dialect::reads_anew(text))
+        else {
+            return;
+        };
+        let registry = &self.trigger_registry;
+        if !matches!(registry.get_trigger(table, name), Ok(Some(definition)) if definition.when_condition.is_some()) {
+            return;
+        }
+        let catalog = self.storage.catalog();
+        let condition = crate::sql::Planner::with_catalog(&catalog).parse_scalar_expr_sql(text);
+        match condition {
+            Ok(condition) => registry.set_when_condition(table, name, condition),
+            Err(e) => tracing::warn!(
+                "the WHEN condition of trigger '{}' on '{}' could not be read again ({}): IS DISTINCT FROM in it \
+                 still takes in the AND or OR that follows. Drop the trigger and create it again",
+                name,
+                table,
+                e
+            ),
         }
     }
 
@@ -2512,7 +2542,10 @@ impl EmbeddedDatabase {
             return;
         }
         match self.storage.catalog().load_trigger_exec(table, name) {
-            Ok(Some(info)) => registry.register_exec(table, name, info),
+            Ok(Some(info)) => {
+                self.reread_when_condition(table, name, &info);
+                registry.register_exec(table, name, info);
+            }
             Ok(None) => registry.drop_exec(table, name),
             Err(e) => {
                 tracing::warn!(
@@ -2793,6 +2826,41 @@ mod tests {
         assert_eq!(db.query("SELECT * FROM old_log", &[]).unwrap().len(), 1);
         drop(db);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// A trigger created before `IS DISTINCT FROM` ended at `AND` holds the
+    /// condition as it was read then; an open reads it again from its text.
+    #[test]
+    fn a_stored_when_condition_with_is_distinct_from_is_read_again() {
+        let dir = tempfile::TempDir::new().unwrap();
+        let logged = |db: &EmbeddedDatabase| db.query("SELECT id FROM seen", &[]).unwrap().len();
+        {
+            let db = EmbeddedDatabase::new(dir.path()).unwrap();
+            for sql in [
+                "CREATE TABLE acct (id INT PRIMARY KEY, tenant INT, active BOOLEAN, note TEXT)",
+                "CREATE TABLE seen (id INT)",
+                "INSERT INTO acct VALUES (1, 1, true, ''), (2, 2, true, '')",
+                "CREATE FUNCTION log_seen() RETURNS TRIGGER LANGUAGE plpgsql AS \
+                 $$ BEGIN INSERT INTO seen VALUES (NEW.id); RETURN NEW; END $$",
+                "CREATE TRIGGER acct_active AFTER UPDATE ON acct FOR EACH ROW \
+                 WHEN (OLD.active IS DISTINCT FROM NEW.active AND NEW.tenant = 1) EXECUTE FUNCTION log_seen()",
+            ] {
+                db.execute(sql).unwrap_or_else(|e| panic!("{sql}: {e}"));
+            }
+            // What 5.5.0 stored for it.
+            let catalog = db.storage.catalog();
+            let mut definition = db.trigger_registry.get_trigger("acct", "acct_active").unwrap().unwrap();
+            let misread = crate::sql::Planner::with_catalog(&catalog)
+                .parse_scalar_expr_sql("OLD.active IS DISTINCT FROM (NEW.active AND NEW.tenant = 1)")
+                .unwrap();
+            definition.when_condition = Some(Box::new(misread));
+            catalog.save_trigger(&definition).unwrap();
+        }
+        let db = EmbeddedDatabase::new(dir.path()).unwrap();
+        db.execute("UPDATE acct SET note = 'x' WHERE id = 2").unwrap();
+        assert_eq!(logged(&db), 0, "active is the same and the tenant is another");
+        db.execute("UPDATE acct SET active = false").unwrap();
+        assert_eq!(logged(&db), 1, "tenant 1 only");
     }
 
     #[test]

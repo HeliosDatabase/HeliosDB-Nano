@@ -15,10 +15,11 @@ const VIEW_METADATA_PREFIX: &str = "__view_metadata__";
 
 /// Metadata for a regular view
 ///
-/// `creator_schema` is declared LAST on purpose: bincode is positional and not
-/// self-describing, so appending the field keeps the layout append-compatible
-/// with views serialized before schema namespacing (the `LegacyViewMetadata`
-/// fallback in [`ViewCatalog::get_view`] reads those older blobs).
+/// `creator_schema` and `creator_search_path` are declared LAST on purpose: bincode
+/// is positional and not self-describing, so appending fields keeps the layout
+/// append-compatible with older serialized views (`LegacyViewMetadataV1` and
+/// `LegacyViewMetadataV0` fallbacks in [`ViewCatalog::get_view`] read those
+/// older blobs).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ViewMetadata {
     /// Unique view name
@@ -37,17 +38,14 @@ pub struct ViewMetadata {
     /// `public` (bare names in the body resolve as `public`), which also matches
     /// the pre-namespacing semantics of any view stored without this field.
     pub creator_schema: Option<String>,
+    /// Full ordered `search_path` captured at CREATE so multi-schema views
+    /// (`SET search_path = s1, s2`) preserve precedence for all schemas.
+    pub creator_search_path: Vec<String>,
 }
 
-/// Pre-namespacing on-disk layout of [`ViewMetadata`] (no `creator_schema`).
-///
-/// bincode encodes fields positionally with no length/tag framing, so a view
-/// written by an older build has no trailing `creator_schema` byte and fails to
-/// deserialize into the current struct (EOF). [`ViewCatalog::get_view`] falls
-/// back to this shape and treats the absent field as `None` (created under
-/// `public`), preserving those views' original resolution semantics.
+/// Pre-namespacing on-disk layout of [`ViewMetadata`] (no `creator_schema` or `creator_search_path`).
 #[derive(Deserialize)]
-struct LegacyViewMetadata {
+struct LegacyViewMetadataV0 {
     view_name: String,
     query_sql: String,
     schema: Schema,
@@ -55,8 +53,8 @@ struct LegacyViewMetadata {
     or_replace: bool,
 }
 
-impl From<LegacyViewMetadata> for ViewMetadata {
-    fn from(legacy: LegacyViewMetadata) -> Self {
+impl From<LegacyViewMetadataV0> for ViewMetadata {
+    fn from(legacy: LegacyViewMetadataV0) -> Self {
         Self {
             view_name: legacy.view_name,
             query_sql: legacy.query_sql,
@@ -64,6 +62,33 @@ impl From<LegacyViewMetadata> for ViewMetadata {
             created_at: legacy.created_at,
             or_replace: legacy.or_replace,
             creator_schema: None,
+            creator_search_path: Vec::new(),
+        }
+    }
+}
+
+/// Single-schema namespaced on-disk layout of [`ViewMetadata`] (no `creator_search_path`).
+#[derive(Deserialize)]
+struct LegacyViewMetadataV1 {
+    view_name: String,
+    query_sql: String,
+    schema: Schema,
+    created_at: DateTime<Utc>,
+    or_replace: bool,
+    creator_schema: Option<String>,
+}
+
+impl From<LegacyViewMetadataV1> for ViewMetadata {
+    fn from(legacy: LegacyViewMetadataV1) -> Self {
+        let creator_search_path = legacy.creator_schema.iter().cloned().collect();
+        Self {
+            view_name: legacy.view_name,
+            query_sql: legacy.query_sql,
+            schema: legacy.schema,
+            created_at: legacy.created_at,
+            or_replace: legacy.or_replace,
+            creator_schema: legacy.creator_schema,
+            creator_search_path,
         }
     }
 }
@@ -78,6 +103,7 @@ impl ViewMetadata {
             created_at: Utc::now(),
             or_replace: false,
             creator_schema: None,
+            creator_search_path: Vec::new(),
         }
     }
 
@@ -91,6 +117,12 @@ impl ViewMetadata {
     /// binds at CREATE, not per-reader. `None` = created under `public`.
     pub fn with_creator_schema(mut self, creator_schema: Option<String>) -> Self {
         self.creator_schema = creator_schema;
+        self
+    }
+
+    /// Set the creating session's full ordered `search_path`.
+    pub fn with_creator_search_path(mut self, creator_search_path: Vec<String>) -> Self {
+        self.creator_search_path = creator_search_path;
         self
     }
 }
@@ -160,15 +192,15 @@ impl<'a> ViewCatalog<'a> {
     pub fn get_view(&self, view_name: &str) -> Result<ViewMetadata> {
         let key = Self::view_key(view_name);
         match self.storage.get(&key)? {
-            // Try the current layout first; a view stored by a pre-namespacing
-            // build lacks the trailing `creator_schema` field (bincode is
-            // positional), so fall back to the legacy shape and default its
-            // `creator_schema` to `None` (created under `public`).
-            Some(data) => bincode::deserialize::<ViewMetadata>(&data).or_else(|_| {
-                bincode::deserialize::<LegacyViewMetadata>(&data)
-                    .map(ViewMetadata::from)
-                    .map_err(|e| Error::storage(format!("Failed to deserialize view metadata: {}", e)))
-            }),
+            // Try the current layout first, then V1 (with creator_schema only),
+            // then V0 (pre-namespacing).
+            Some(data) => bincode::deserialize::<ViewMetadata>(&data)
+                .or_else(|_| bincode::deserialize::<LegacyViewMetadataV1>(&data).map(ViewMetadata::from))
+                .or_else(|_| {
+                    bincode::deserialize::<LegacyViewMetadataV0>(&data)
+                        .map(ViewMetadata::from)
+                        .map_err(|e| Error::storage(format!("Failed to deserialize view metadata: {}", e)))
+                }),
             None => Err(Error::query_execution(format!("View '{}' does not exist", view_name))),
         }
     }
@@ -189,7 +221,14 @@ impl<'a> ViewCatalog<'a> {
                 bincode::DefaultOptions::new()
                     .with_fixint_encoding()
                     .reject_trailing_bytes()
-                    .deserialize::<LegacyViewMetadata>(&bytes)
+                    .deserialize::<LegacyViewMetadataV1>(&bytes)
+                    .map(ViewMetadata::from)
+            })
+            .or_else(|_| {
+                bincode::DefaultOptions::new()
+                    .with_fixint_encoding()
+                    .reject_trailing_bytes()
+                    .deserialize::<LegacyViewMetadataV0>(&bytes)
                     .map(ViewMetadata::from)
             })
             .map_err(|e| Error::storage(format!("physical snapshot view '{name}' cannot be decoded: {e}")))
@@ -384,5 +423,72 @@ mod tests {
         assert_eq!(got.view_name, "legacy_view");
         assert_eq!(got.query_sql, "SELECT id FROM t");
         assert_eq!(got.creator_schema, None, "absent field must default to None (public)");
+        assert!(
+            got.creator_search_path.is_empty(),
+            "absent creator_search_path must default to empty"
+        );
+    }
+
+    #[test]
+    fn test_creator_search_path_round_trips_and_v1_fallback() {
+        use serde::Serialize;
+
+        #[derive(Serialize)]
+        struct LegacyV1ViewMetadata {
+            view_name: String,
+            query_sql: String,
+            schema: Schema,
+            created_at: DateTime<Utc>,
+            or_replace: bool,
+            creator_schema: Option<String>,
+        }
+
+        let _dir = tempdir().unwrap();
+        let config = Config::in_memory();
+        let storage = StorageEngine::open_in_memory(&config).unwrap();
+        let catalog = ViewCatalog::new(&storage);
+
+        let schema = Schema::new(vec![Column::new("id", DataType::Int4)]);
+        let metadata = ViewMetadata::new(
+            "multi_sp_view".to_string(),
+            "SELECT id FROM t".to_string(),
+            schema.clone(),
+        )
+        .with_creator_schema(Some("s1".to_string()))
+        .with_creator_search_path(vec!["s1".to_string(), "s2".to_string(), "public".to_string()]);
+        catalog.create_view(metadata, false, false).unwrap();
+
+        let got = catalog.get_view("multi_sp_view").unwrap();
+        assert_eq!(got.creator_schema.as_deref(), Some("s1"));
+        assert_eq!(got.creator_search_path, vec!["s1", "s2", "public"]);
+
+        let got_snap = catalog.get_view_for_physical_snapshot("multi_sp_view").unwrap();
+        assert_eq!(got_snap.creator_search_path, vec!["s1", "s2", "public"]);
+
+        // Legacy V1 (creator_schema present, creator_search_path absent) must derive creator_search_path.
+        let v1 = LegacyV1ViewMetadata {
+            view_name: "legacy_v1_view".to_string(),
+            query_sql: "SELECT id FROM t".to_string(),
+            schema,
+            created_at: Utc::now(),
+            or_replace: false,
+            creator_schema: Some("s1".to_string()),
+        };
+        let bytes = bincode::serialize(&v1).unwrap();
+        storage.put(&ViewCatalog::view_key("legacy_v1_view"), &bytes).unwrap();
+
+        let got_v1 = catalog.get_view("legacy_v1_view").unwrap();
+        assert_eq!(got_v1.creator_schema.as_deref(), Some("s1"));
+        assert_eq!(got_v1.creator_search_path, vec!["s1"]);
+
+        let got_v1_snap = catalog.get_view_for_physical_snapshot("legacy_v1_view").unwrap();
+        assert_eq!(got_v1_snap.creator_schema.as_deref(), Some("s1"));
+        assert_eq!(got_v1_snap.creator_search_path, vec!["s1"]);
+
+        // Corrupt trailing bytes on a current-format blob must NOT silently fall back to V1/V0.
+        let mut corrupt = bincode::serialize(&got).unwrap();
+        corrupt.extend_from_slice(&[0xDE, 0xAD, 0xBE, 0xEF]);
+        storage.put(&ViewCatalog::view_key("corrupt_view"), &corrupt).unwrap();
+        assert!(catalog.get_view_for_physical_snapshot("corrupt_view").is_err());
     }
 }

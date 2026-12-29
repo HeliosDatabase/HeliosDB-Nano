@@ -6,70 +6,47 @@
 
 use axum::{
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     Json,
 };
 use std::collections::HashMap;
-use tracing::{debug, info, warn};
+use tracing::{info, warn};
 
-use crate::api::{models::ApiError, rest_executor::RestExecutor, server::AppState};
-
-/// Reserved query-string keys that are NOT filter columns.
-const RESERVED_KEYS: &[&str] = &["select", "order", "limit", "offset", "apikey"];
+use crate::api::{
+    caller::Caller,
+    models::ApiError,
+    rest_executor::{RestExecutor, TableQuery},
+    server::AppState,
+};
+use crate::Error;
 
 /// Convert a `crate::Value` to a `serde_json::Value`.
 fn value_to_json(val: &crate::Value) -> serde_json::Value {
     serde_json::Value::from(val)
 }
 
-/// Collect filter parameters from the query string.
-///
-/// Everything that is NOT a reserved key (`select`, `order`, `limit`, `offset`)
-/// is treated as a `column=operator.value` filter.
-fn collect_filters(params: &HashMap<String, String>) -> Vec<(String, String)> {
-    params
-        .iter()
-        .filter(|(k, _)| !RESERVED_KEYS.contains(&k.as_str()))
-        .map(|(k, v)| (k.clone(), v.clone()))
-        .collect()
-}
-
-// ── RLS helpers ──────────────────────────────────────────────────────────────
-
-/// Extract the user ID from the JWT in the `Authorization: Bearer <token>` header.
-///
-/// If an `AuthBridge` is configured in state, the token is decoded and
-/// `claims.sub` (the user ID) is returned.  Returns `None` when no header
-/// is present or the token is invalid.
-fn extract_user_from_headers(headers: &HeaderMap, state: &AppState) -> Option<String> {
-    let bridge = state.auth_bridge.as_ref()?;
-    let auth_header = headers.get("authorization")?.to_str().ok()?;
-    let token = auth_header.strip_prefix("Bearer ")?;
-    bridge.get_user(token).ok().map(|u| u.id)
-}
-
-/// Return `true` if the request carries a `service_role` API key.
-///
-/// The service-role key bypasses RLS.  We look for it in the `apikey`
-/// header (Supabase convention) or the `x-api-key` header.
-fn is_service_role(headers: &HeaderMap, state: &AppState) -> bool {
-    let bridge = match &state.auth_bridge {
-        Some(b) => b,
-        None => return false,
+/// The answer for a table request that failed. A refusal PostgREST answers with
+/// a status of its own gets that status, with the SQLSTATE as `code`; the rest
+/// is answered as on the other routes.
+fn table_error(operation: &str, table: &str, err: Error) -> ApiError {
+    warn!(table = %table, error = %err, "REST {operation} failed");
+    let answer = match &err {
+        Error::Raised { sqlstate, message, .. } => match sqlstate.as_str() {
+            "42501" => Some((ApiError::forbidden(message), sqlstate)),
+            "42P01" | "42883" => Some((ApiError::not_found(message), sqlstate)),
+            "22P02" | "42703" | "42804" => Some((ApiError::bad_request(message), sqlstate)),
+            "21000" if message.ends_with("requires a WHERE clause") => Some((ApiError::bad_request(message), sqlstate)),
+            _ => None,
+        },
+        _ => None,
     };
-
-    let key = headers
-        .get("apikey")
-        .or_else(|| headers.get("x-api-key"))
-        .and_then(|v| v.to_str().ok());
-
-    if let Some(key) = key {
-        // If the key can be decoded as a valid JWT with role=service_role, bypass.
-        if let Ok(user) = bridge.get_user(key) {
-            return user.role == "service_role";
-        }
+    match answer {
+        Some((answer, sqlstate)) => ApiError {
+            code: Some(sqlstate.clone()),
+            ..answer
+        },
+        None => ApiError::from(err),
     }
-    false
 }
 
 // ── Handlers ─────────────────────────────────────────────────────────────────
@@ -81,50 +58,34 @@ fn is_service_role(headers: &HeaderMap, state: &AppState) -> bool {
 /// - `order`  — e.g. `created_at.desc,name.asc`
 /// - `limit`  — maximum rows
 /// - `offset` — skip N rows
-/// - Any other key is a filter: `column=operator.value`
+/// - Any other key is a filter: `column=operator.value`. A row has to pass all
+///   of them, two on the same column included.
 ///
-/// RLS: when a valid JWT is present and the table has an `owner_id`/`user_id`
-/// column, only rows belonging to the authenticated user are returned.
-/// A `service_role` API key bypasses RLS.
+/// RLS: when the request carries the token of a user and the table has an
+/// `owner_id`/`user_id` column, only the rows of that user are returned. The
+/// policies of a table with row-level security apply to that user as well.
+/// A `service_role` key bypasses RLS.
 pub async fn rest_select(
     State(state): State<AppState>,
     Path(table): Path<String>,
-    Query(params): Query<HashMap<String, String>>,
-    headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
+    caller: Caller,
 ) -> Result<Json<Vec<serde_json::Value>>, ApiError> {
     info!(table = %table, "REST SELECT");
 
-    let executor = RestExecutor::new(state.db.clone());
-    let select = params.get("select").map(|s| s.as_str()).unwrap_or("*");
-    let order = params.get("order").map(|s| s.as_str());
-    let limit: Option<usize> = params.get("limit").and_then(|s| s.parse().ok());
-    let offset: Option<usize> = params.get("offset").and_then(|s| s.parse().ok());
-    let filters = collect_filters(&params);
+    let query = TableQuery::parse(params).map_err(|e| table_error("SELECT", &table, e))?;
 
-    // ── RLS ──────────────────────────────────────────────────────────
-    let bypass_rls = is_service_role(&headers, &state);
-    let user_id = if bypass_rls {
-        None
-    } else {
-        extract_user_from_headers(&headers, &state)
-    };
-    debug!(table = %table, ?user_id, bypass_rls, "RLS context");
-
-    let (tuples, columns) = if user_id.is_some() && !bypass_rls {
-        executor
-            .select_with_rls(&table, select, &filters, order, limit, offset, user_id.as_deref())
-            .map_err(|e| {
-                warn!(table = %table, error = %e, "REST SELECT (RLS) failed");
-                ApiError::from(e)
-            })?
-    } else {
-        executor
-            .select(&table, select, &filters, order, limit, offset)
-            .map_err(|e| {
-                warn!(table = %table, error = %e, "REST SELECT failed");
-                ApiError::from(e)
-            })?
-    };
+    let (tuples, columns) = RestExecutor::new(state.db.clone())
+        .select_with_rls(
+            &table,
+            query.select.as_deref().unwrap_or("*"),
+            &query.filters,
+            query.order.as_deref(),
+            query.limit,
+            query.offset,
+            caller.row_scope(),
+        )
+        .map_err(|e| table_error("SELECT", &table, e))?;
 
     let rows: Vec<serde_json::Value> = tuples
         .iter()
@@ -145,11 +106,14 @@ pub async fn rest_select(
 /// `POST /rest/v1/:table` — Insert rows into a table.
 ///
 /// Accepts a JSON object (single row) or a JSON array of objects (batch).
+/// RLS: in a table with an owner column the rows belong to the user of the
+/// request's token; a row that names another owner is refused.
 /// After a successful insert the change notifier is informed so that
 /// active WebSocket subscribers receive a realtime event.
 pub async fn rest_insert(
     State(state): State<AppState>,
     Path(table): Path<String>,
+    caller: Caller,
     Json(body): Json<serde_json::Value>,
 ) -> Result<(StatusCode, Json<serde_json::Value>), ApiError> {
     info!(table = %table, "REST INSERT");
@@ -157,7 +121,7 @@ pub async fn rest_insert(
     let executor = RestExecutor::new(state.db.clone());
 
     // Normalise: single object → array of one
-    let rows: Vec<serde_json::Value> = match body.clone() {
+    let rows: Vec<serde_json::Value> = match body {
         serde_json::Value::Array(arr) => arr,
         obj @ serde_json::Value::Object(_) => vec![obj],
         _ => {
@@ -167,10 +131,9 @@ pub async fn rest_insert(
         }
     };
 
-    let (affected, _, _) = executor.insert(&table, &rows).map_err(|e| {
-        warn!(table = %table, error = %e, "REST INSERT failed");
-        ApiError::from(e)
-    })?;
+    let (affected, _, _) = executor
+        .insert_with_rls(&table, &rows, caller.row_scope())
+        .map_err(|e| table_error("INSERT", &table, e))?;
 
     let response = serde_json::json!({
         "message": format!("{affected} row(s) inserted"),
@@ -183,42 +146,23 @@ pub async fn rest_insert(
 /// `PATCH /rest/v1/:table` — Update rows matching filter criteria.
 ///
 /// The request body is a JSON object with the columns/values to set.
-/// Filter criteria come from query-string parameters.
+/// Filter criteria come from query-string parameters; without one the request
+/// is refused.
 /// RLS: restricts updates to rows owned by the authenticated user (unless
 /// service_role).
 pub async fn rest_update(
     State(state): State<AppState>,
     Path(table): Path<String>,
-    Query(params): Query<HashMap<String, String>>,
-    headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
+    caller: Caller,
     Json(body): Json<serde_json::Value>,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     info!(table = %table, "REST UPDATE");
 
-    let executor = RestExecutor::new(state.db.clone());
-    let filters = collect_filters(&params);
-
-    // ── RLS ──────────────────────────────────────────────────────────
-    let bypass_rls = is_service_role(&headers, &state);
-    let user_id = if bypass_rls {
-        None
-    } else {
-        extract_user_from_headers(&headers, &state)
-    };
-
-    let affected = if user_id.is_some() && !bypass_rls {
-        executor
-            .update_with_rls(&table, &body, &filters, user_id.as_deref())
-            .map_err(|e| {
-                warn!(table = %table, error = %e, "REST UPDATE (RLS) failed");
-                ApiError::from(e)
-            })?
-    } else {
-        executor.update(&table, &body, &filters).map_err(|e| {
-            warn!(table = %table, error = %e, "REST UPDATE failed");
-            ApiError::from(e)
-        })?
-    };
+    let query = TableQuery::parse_for_write(params).map_err(|e| table_error("UPDATE", &table, e))?;
+    let affected = RestExecutor::new(state.db.clone())
+        .update_with_rls(&table, &body, &query.filters, caller.row_scope())
+        .map_err(|e| table_error("UPDATE", &table, e))?;
 
     Ok(Json(serde_json::json!({
         "message": format!("{affected} row(s) updated"),
@@ -228,41 +172,22 @@ pub async fn rest_update(
 
 /// `DELETE /rest/v1/:table` — Delete rows matching filter criteria.
 ///
-/// Filter criteria come from query-string parameters.
+/// Filter criteria come from query-string parameters; without one the request
+/// is refused.
 /// RLS: restricts deletes to rows owned by the authenticated user (unless
 /// service_role).
 pub async fn rest_delete(
     State(state): State<AppState>,
     Path(table): Path<String>,
-    Query(params): Query<HashMap<String, String>>,
-    headers: HeaderMap,
+    Query(params): Query<Vec<(String, String)>>,
+    caller: Caller,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     info!(table = %table, "REST DELETE");
 
-    let executor = RestExecutor::new(state.db.clone());
-    let filters = collect_filters(&params);
-
-    // ── RLS ──────────────────────────────────────────────────────────
-    let bypass_rls = is_service_role(&headers, &state);
-    let user_id = if bypass_rls {
-        None
-    } else {
-        extract_user_from_headers(&headers, &state)
-    };
-
-    let affected = if user_id.is_some() && !bypass_rls {
-        executor
-            .delete_with_rls(&table, &filters, user_id.as_deref())
-            .map_err(|e| {
-                warn!(table = %table, error = %e, "REST DELETE (RLS) failed");
-                ApiError::from(e)
-            })?
-    } else {
-        executor.delete(&table, &filters).map_err(|e| {
-            warn!(table = %table, error = %e, "REST DELETE failed");
-            ApiError::from(e)
-        })?
-    };
+    let query = TableQuery::parse_for_write(params).map_err(|e| table_error("DELETE", &table, e))?;
+    let affected = RestExecutor::new(state.db.clone())
+        .delete_with_rls(&table, &query.filters, caller.row_scope())
+        .map_err(|e| table_error("DELETE", &table, e))?;
 
     Ok(Json(serde_json::json!({
         "message": format!("{affected} row(s) deleted"),
@@ -270,36 +195,11 @@ pub async fn rest_delete(
     })))
 }
 
-/// Resolve the authenticated database role of a REST request from the HTTP
-/// listener identity (`privileges::request::account`) or a signed Bearer /
-/// `apikey` JWT when an `AuthBridge` is configured.
-fn extract_rpc_role(headers: &HeaderMap, state: &AppState) -> Result<Option<String>, ApiError> {
-    if is_service_role(headers, state) {
-        return Ok(Some("service_role".to_string()));
-    }
-    if let Some(account) = crate::privileges::request::account() {
-        return Ok(Some(account.to_string()));
-    }
-    let bearer_tok = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")));
-    if let Some(token) = bearer_tok {
-        if let Some(bridge) = &state.auth_bridge {
-            let claim = bridge
-                .decode_role_claim(token)
-                .map_err(|e| ApiError::unauthorized(e.to_string()))?;
-            return Ok(claim);
-        }
-    }
-    Ok(None)
-}
-
 /// `POST /rest/v1/rpc/:function` — Invoke a stored function or procedure with named JSON arguments.
 pub async fn rest_rpc(
     State(state): State<AppState>,
     Path(function): Path<String>,
-    headers: HeaderMap,
+    caller: Caller,
     body: axum::body::Bytes,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     info!(function = %function, "REST RPC POST");
@@ -319,7 +219,7 @@ pub async fn rest_rpc(
         }
     };
 
-    let role = extract_rpc_role(&headers, &state)?;
+    let role = caller.sql_role();
     let db = state.db.clone();
     let result = crate::runtime_offload::offload_statement(move || {
         crate::api::postgrest::execute_rpc(
@@ -338,12 +238,12 @@ pub async fn rest_rpc_get(
     State(state): State<AppState>,
     Path(function): Path<String>,
     Query(params): Query<HashMap<String, String>>,
-    headers: HeaderMap,
+    caller: Caller,
 ) -> Result<Json<serde_json::Value>, ApiError> {
     info!(function = %function, "REST RPC GET");
 
     let args = crate::api::postgrest::parse_rpc_query_args(&params);
-    let role = extract_rpc_role(&headers, &state)?;
+    let role = caller.sql_role();
     let db = state.db.clone();
     let result = crate::runtime_offload::offload_statement(move || {
         crate::api::postgrest::execute_rpc(
@@ -360,7 +260,7 @@ pub async fn rest_rpc_get(
 // ── Tests ────────────────────────────────────────────────────────────────────
 
 #[cfg(test)]
-#[allow(clippy::unwrap_used, clippy::expect_used)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::indexing_slicing)]
 mod tests {
     use super::*;
     use crate::compute::QueryRegistry;
@@ -391,16 +291,16 @@ mod tests {
         state
     }
 
-    fn empty_headers() -> HeaderMap {
-        HeaderMap::new()
+    fn params(params: &[(&str, &str)]) -> Vec<(String, String)> {
+        params.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect()
     }
 
     #[tokio::test]
     async fn test_rest_select_all() {
         let state = test_state_with_table();
-        let params = HashMap::new();
+        let params = Vec::new();
 
-        let result = rest_select(State(state), Path("users".to_string()), Query(params), empty_headers()).await;
+        let result = rest_select(State(state), Path("users".to_string()), Query(params), Caller::Direct).await;
 
         assert!(result.is_ok());
         let rows = result.unwrap().0;
@@ -410,10 +310,9 @@ mod tests {
     #[tokio::test]
     async fn test_rest_select_with_filter() {
         let state = test_state_with_table();
-        let mut params = HashMap::new();
-        params.insert("name".to_string(), "eq.Alice".to_string());
+        let params = params(&[("name", "eq.Alice")]);
 
-        let result = rest_select(State(state), Path("users".to_string()), Query(params), empty_headers()).await;
+        let result = rest_select(State(state), Path("users".to_string()), Query(params), Caller::Direct).await;
 
         assert!(result.is_ok());
         let rows = result.unwrap().0;
@@ -423,10 +322,9 @@ mod tests {
     #[tokio::test]
     async fn test_rest_select_with_limit() {
         let state = test_state_with_table();
-        let mut params = HashMap::new();
-        params.insert("limit".to_string(), "2".to_string());
+        let params = params(&[("limit", "2")]);
 
-        let result = rest_select(State(state), Path("users".to_string()), Query(params), empty_headers()).await;
+        let result = rest_select(State(state), Path("users".to_string()), Query(params), Caller::Direct).await;
 
         assert!(result.is_ok());
         let rows = result.unwrap().0;
@@ -440,7 +338,7 @@ mod tests {
 
         let body = serde_json::json!({"id": 1, "label": "test"});
 
-        let result = rest_insert(State(state), Path("items".to_string()), Json(body)).await;
+        let result = rest_insert(State(state), Path("items".to_string()), Caller::Direct, Json(body)).await;
 
         assert!(result.is_ok());
         let (status, json) = result.unwrap();
@@ -458,7 +356,7 @@ mod tests {
             {"id": 2, "label": "b"},
         ]);
 
-        let result = rest_insert(State(state), Path("items".to_string()), Json(body)).await;
+        let result = rest_insert(State(state), Path("items".to_string()), Caller::Direct, Json(body)).await;
 
         assert!(result.is_ok());
         let (_, json) = result.unwrap();
@@ -468,8 +366,7 @@ mod tests {
     #[tokio::test]
     async fn test_rest_update() {
         let state = test_state_with_table();
-        let mut params = HashMap::new();
-        params.insert("id".to_string(), "eq.1".to_string());
+        let params = params(&[("id", "eq.1")]);
 
         let body = serde_json::json!({"name": "Alicia"});
 
@@ -477,7 +374,7 @@ mod tests {
             State(state),
             Path("users".to_string()),
             Query(params),
-            empty_headers(),
+            Caller::Direct,
             Json(body),
         )
         .await;
@@ -490,14 +387,13 @@ mod tests {
     #[tokio::test]
     async fn test_rest_delete() {
         let state = test_state_with_table();
-        let mut params = HashMap::new();
-        params.insert("id".to_string(), "eq.2".to_string());
+        let params = params(&[("id", "eq.2")]);
 
         let result = rest_delete(
             State(state.clone()),
             Path("users".to_string()),
             Query(params),
-            empty_headers(),
+            Caller::Direct,
         )
         .await;
 
@@ -512,13 +408,13 @@ mod tests {
     #[tokio::test]
     async fn test_rest_select_nonexistent_table() {
         let state = test_state();
-        let params = HashMap::new();
+        let params = Vec::new();
 
         let result = rest_select(
             State(state),
             Path("nonexistent".to_string()),
             Query(params),
-            empty_headers(),
+            Caller::Direct,
         )
         .await;
 
@@ -532,7 +428,7 @@ mod tests {
 
         let body = serde_json::json!("not an object");
 
-        let result = rest_insert(State(state), Path("t".to_string()), Json(body)).await;
+        let result = rest_insert(State(state), Path("t".to_string()), Caller::Direct, Json(body)).await;
 
         assert!(result.is_err());
     }
@@ -558,8 +454,8 @@ mod tests {
         let result = rest_select(
             State(state),
             Path("users".to_string()),
-            Query(HashMap::new()),
-            empty_headers(),
+            Query(Vec::new()),
+            Caller::Direct,
         )
         .await;
 

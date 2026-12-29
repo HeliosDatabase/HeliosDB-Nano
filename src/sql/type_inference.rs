@@ -50,6 +50,7 @@ impl TypeInference for LogicalExpr {
     // SAFETY: All args[0] accesses are guarded by args.is_empty() checks.
     #[allow(clippy::indexing_slicing)]
     fn infer_type(&self, schema: &Schema) -> Result<DataType> {
+        crate::stack_guard::check()?;
         match self {
             // Column reference: look up in schema
             LogicalExpr::Column { name, .. } => schema

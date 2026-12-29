@@ -3,7 +3,7 @@
 //! This module implements storage and execution of prepared statements and portals
 //! for the PostgreSQL extended query protocol.
 
-use crate::sql::interpolate::value_to_sql_literal;
+use crate::sql::interpolate::{push_literal, value_to_sql_literal};
 use crate::sql::logical_plan::LogicalPlan;
 use crate::{Error, Result, Schema, Tuple, Value};
 use std::collections::{HashMap, VecDeque};
@@ -234,13 +234,13 @@ impl PreparedExecMeta {
         #[cfg(not(feature = "ha-tier1"))]
         let has_online_ha = false;
 
-        let is_select = super::handler::starts_with_icase(trimmed, "SELECT");
-        let is_with = super::handler::starts_with_icase(trimmed, "WITH");
-        let is_pipe = crate::repl::pipe_syntax::looks_like_pipe_query(trimmed);
-        let is_insert = super::handler::starts_with_icase(trimmed, "INSERT")
-            || super::handler::starts_with_icase(trimmed, "REPLACE");
-        let is_update = super::handler::starts_with_icase(trimmed, "UPDATE");
-        let is_delete = super::handler::starts_with_icase(trimmed, "DELETE");
+        let is_select = super::handler::starts_with_icase(comment_stripped, "SELECT");
+        let is_with = super::handler::starts_with_icase(comment_stripped, "WITH");
+        let is_pipe = crate::repl::pipe_syntax::looks_like_pipe_query(comment_stripped);
+        let is_insert = super::handler::starts_with_icase(comment_stripped, "INSERT")
+            || super::handler::starts_with_icase(comment_stripped, "REPLACE");
+        let is_update = super::handler::starts_with_icase(comment_stripped, "UPDATE");
+        let is_delete = super::handler::starts_with_icase(comment_stripped, "DELETE");
 
         let dml_kind = if is_insert {
             1
@@ -255,9 +255,9 @@ impl PreparedExecMeta {
         let is_sql_std = crate::merge_into::is_merge_into(query) || crate::cursor::is_cursor_statement(query);
         let is_row_returning = super::handler::is_row_returning_sql(trimmed);
         let is_explain = super::handler::is_explain_statement(query);
-        let can_wire_cache_shape = !super::handler::starts_with_cte(trimmed)
+        let can_wire_cache_shape = !super::handler::starts_with_cte(comment_stripped)
             && !is_explain
-            && !crate::sql::Parser::is_show_branches(trimmed);
+            && !crate::sql::Parser::is_show_branches(comment_stripped);
         let is_dml_returning = dml_kind != 0 && super::handler::has_top_level_returning_clause(trimmed);
         let is_pure_dml_or_query =
             (is_select || is_with || is_pipe || dml_kind != 0) && !has_promote && !has_online_ha && !is_sql_std;
@@ -853,8 +853,7 @@ fn decode_text_parameter(data: &[u8], type_oid: i32) -> Result<Value> {
     match type_oid {
         16 => {
             // Boolean
-            let val = text == "t" || text == "true" || text == "1";
-            Ok(Value::Boolean(val))
+            crate::bool_text::parse(text).map(Value::Boolean)
         }
         21 => {
             // Int2
@@ -1278,7 +1277,7 @@ pub fn substitute_parameters(sql: &str, params: &[Value]) -> Result<String> {
             let param_num: usize = sql[start..end].parse().unwrap_or(0);
             if param_num >= 1 && param_num <= params.len() {
                 #[allow(clippy::indexing_slicing)]
-                result.push_str(&value_to_sql_literal(&params[param_num - 1]));
+                push_literal(&mut result, &value_to_sql_literal(&params[param_num - 1]));
             } else {
                 // Unknown parameter — keep as-is
                 #[allow(clippy::indexing_slicing)]

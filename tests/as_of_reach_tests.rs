@@ -12,8 +12,15 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
-use heliosdb_nano::{EmbeddedDatabase, Value};
+use heliosdb_nano::{Config, EmbeddedDatabase, Value};
 use std::time::Duration;
+
+fn reach_config(path: &std::path::Path) -> Config {
+    let mut config = Config::default();
+    config.storage.path = Some(path.to_path_buf());
+    config.storage.snapshot_max_in_memory = 1000;
+    config
+}
 
 /// Explicit transactions after the first anchor: each registers a snapshot,
 /// and the in-memory map keeps between `IN_MEMORY` and twice that of them.
@@ -95,8 +102,7 @@ fn as_of_and_an_anchored_branch_reach_past_thousands_of_commits() {
     let dir = tempfile::tempdir().unwrap();
     let anchors;
     {
-        let db = EmbeddedDatabase::new(dir.path()).unwrap();
-        db.storage.snapshot_manager().debug_set_max_snapshots(IN_MEMORY);
+        let db = EmbeddedDatabase::with_config(reach_config(dir.path())).unwrap();
         db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)").unwrap();
         db.execute("BEGIN").unwrap();
         let seed: Vec<String> = (1..=10).map(|id| format!("({id}, 0)")).collect();
@@ -127,11 +133,16 @@ fn as_of_and_an_anchored_branch_reach_past_thousands_of_commits() {
         check(&db, &anchors, "before_restart_", &[]);
     }
 
-    // The open reads the records back under the default limit (that it holds no
-    // more than its limit is `recovery_loads_only_the_newest_records` in
-    // `storage::time_travel`); then the map lets go of all but the newest again.
-    let db = EmbeddedDatabase::new(dir.path()).unwrap();
+    let db = EmbeddedDatabase::with_config(reach_config(dir.path())).unwrap();
     let snapshots = db.storage.snapshot_manager();
+    assert!(
+        snapshots.snapshot_count() < 2100,
+        "recovery keeps the in-memory map bounded"
+    );
+    assert!(
+        snapshots.has_snapshots_beyond_memory(),
+        "recovery left older snapshots on disk beyond the in-memory window"
+    );
     let forked_before: Vec<(String, i64)> = anchors
         .iter()
         .enumerate()
@@ -147,4 +158,30 @@ fn as_of_and_an_anchored_branch_reach_past_thousands_of_commits() {
     );
     assert!(snapshots.has_snapshots_beyond_memory());
     check(&db, &anchors, "after_restart_beyond_memory_", &forked_before);
+}
+
+/// `AS OF` with a LIMIT and no ORDER BY reads the same past as without it.
+#[test]
+fn as_of_with_a_limit_reads_the_past() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    db.execute("CREATE TABLE t (id INT PRIMARY KEY, v INT)").unwrap();
+    db.execute("INSERT INTO t VALUES (1, 10), (2, 20), (3, 30)").unwrap();
+    let anchor = anchor_between_commits();
+    db.execute("UPDATE t SET v = v + 1000").unwrap();
+    db.execute("INSERT INTO t VALUES (4, 5000)").unwrap();
+
+    for source in [
+        format!("(SELECT v FROM t AS OF TIMESTAMP '{anchor}' LIMIT 10)"),
+        format!("(SELECT * FROM t AS OF TIMESTAMP '{anchor}' LIMIT 10)"),
+        format!("(SELECT v FROM t AS OF TIMESTAMP '{anchor}' OFFSET 0)"),
+    ] {
+        assert_eq!(
+            sum(&db, &format!("SELECT sum(v) FROM {source} AS past")),
+            60,
+            "{source}"
+        );
+    }
+    let sql = format!("SELECT v FROM t AS OF TIMESTAMP '{anchor}' LIMIT 1 OFFSET 2");
+    let rows = db.query(&sql, &[]).unwrap();
+    assert!([10, 20, 30].contains(&single_int(&rows, &sql)), "{rows:?}");
 }

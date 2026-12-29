@@ -276,6 +276,8 @@ impl EmbeddedDatabase {
         session_id: crate::session::SessionId,
         sql: &str,
     ) -> Result<SqlExecuteShape> {
+        let _ctx = self.session_statement_context_guard(session_id)?;
+        let _schema = self.session_schema_override_guard(session_id);
         let text = sql_scan::statement_text(sql);
         let toks = sql_scan::tokens(text);
         let name = toks
@@ -285,11 +287,17 @@ impl EmbeddedDatabase {
         let backend = self.session_cursor_scope(session_id)?.backend_pid();
         let key = (backend, name);
         let source = self.prepared_statement_sql.read().get(&key).cloned();
-        if let Some(fast) =
-            crate::lock_census::pl_rwlock_read(crate::lock_census::Site::StatementRegistry, &self.prepared_fast_selects)
-                .get(&key)
-        {
-            if fast.select.layout.is_current() {
+        let fast = crate::lock_census::pl_rwlock_read(
+            crate::lock_census::Site::StatementRegistry,
+            &self.prepared_fast_selects,
+        )
+        .get(&key)
+        .cloned();
+        if let Some(fast) = &fast {
+            if fast.select.layout.is_current()
+                && !self.session_on_branch(session_id)
+                && self.session_ddl_journal_len(session_id) == 0
+            {
                 return Ok(SqlExecuteShape {
                     reads: true,
                     schema: Arc::clone(&fast.select.schema),
@@ -297,10 +305,15 @@ impl EmbeddedDatabase {
                 });
             }
         }
-        let kept = self.prepared_statements.read().get(&key).cloned();
+        let kept =
+            if fast.is_some() && (self.session_on_branch(session_id) || self.session_ddl_journal_len(session_id) > 0) {
+                None
+            } else {
+                self.prepared_statements.read().get(&key).cloned()
+            };
         let plan = match (kept, &source) {
             (Some(plan), _) => plan,
-            (None, Some(source)) => (*self.parameterized_plan_cached(source)?).clone(),
+            (None, Some(_)) => self.prepared_plan_or_lazy_fast_plan(&key.1)?,
             (None, None) => return Err(Error::prepared_statement_missing(&key.1)),
         };
         // A write with RETURNING answers the columns of its RETURNING list,

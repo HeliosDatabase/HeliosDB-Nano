@@ -1102,26 +1102,26 @@ fn dml_unknown_column_is_refused_on_an_empty_table_on_both_families() {
 }
 
 // ===========================================================================
-// Candidate 2 — FIX 4a: `UPDATE … FROM` / `DELETE … USING` entries are in scope
+// `UPDATE … FROM` / `DELETE … USING` are refused
 // ===========================================================================
 
 #[test]
-fn update_from_and_delete_using_entries_are_in_scope() {
-    // Candidate 1 refused `s` with 42P01 (`missing FROM-clause entry`): the
-    // DML scope held the target only. The FROM / USING entries are now planned
-    // for their range entries, so the statement plans as in PostgreSQL. The
-    // DML executor evaluates against the target's row as it always did (no
-    // join support in the DML executor — unchanged from v4.31.1), which an
-    // EMPTY target never exercises.
+fn update_from_and_delete_using_are_refused() {
+    // The DML executor evaluates against the target's row and has no join. It
+    // once read the other table's columns from the target's row and changed
+    // the wrong rows; an empty target hid that, so both have rows here.
     let db = empty_t();
+    db.execute("INSERT INTO t VALUES (1, 'one'), (2, 'two')")
+        .expect("fill t");
     db.execute("CREATE TABLE s (id INT PRIMARY KEY, v TEXT)")
         .expect("create s");
+    db.execute("INSERT INTO s VALUES (2, 'gone')").expect("fill s");
     for (params_family, family) in FAMILIES {
-        let exec = |sql: &str| -> Result<u64, String> {
+        let exec = |sql: &str| {
             if params_family {
-                db.execute_params(sql, &[]).map_err(|e| e.to_string())
+                db.execute_params(sql, &[])
             } else {
-                db.execute(sql).map_err(|e| e.to_string())
+                db.execute(sql)
             }
         };
         for sql in [
@@ -1129,32 +1129,29 @@ fn update_from_and_delete_using_entries_are_in_scope() {
             "UPDATE t SET v = x.v FROM s AS x WHERE x.id = t.id",
             "DELETE FROM t USING s WHERE s.id = t.id",
             "DELETE FROM t USING s AS x WHERE x.id = t.id AND x.v = 'gone'",
-        ] {
-            assert_eq!(
-                exec(sql).unwrap_or_else(|e| panic!("[{family}] `{sql}` must plan: {e}")),
-                0,
-                "[{family}] {sql}"
-            );
-        }
-        // …and the extra entry is validated like any other range entry.
-        for (sql, needle) in [
-            ("UPDATE t SET v = s.nosuch FROM s WHERE s.id = t.id", UNDEFINED_COLUMN),
-            ("DELETE FROM t USING s WHERE s.nosuch = t.id", UNDEFINED_COLUMN),
-            ("UPDATE t SET v = s.v FROM s WHERE bogus.id = t.id", MISSING_FROM_CLAUSE),
-            (
-                "UPDATE t SET v = 'x' FROM nosuch_table WHERE nosuch_table.id = t.id",
-                "does not exist",
-            ),
+            "UPDATE t SET v = 'x' FROM nosuch_table WHERE nosuch_table.id = t.id",
         ] {
             match exec(sql) {
                 Ok(n) => panic!("[{family}] `{sql}` must be refused, got Ok({n})"),
-                Err(msg) => assert!(
-                    msg.contains(needle),
-                    "[{family}] `{sql}`: expected `{needle}`, got {msg}"
-                ),
+                Err(e) => assert_eq!(e.raised_sqlstate(), Some("0A000"), "[{family}] `{sql}`: {e}"),
             }
         }
+        // The same request written with a sub-select runs.
+        assert_eq!(
+            exec("UPDATE t SET v = (SELECT s.v FROM s WHERE s.id = t.id) WHERE id IN (SELECT id FROM s)")
+                .expect("sub-select"),
+            1,
+            "[{family}]"
+        );
     }
+    assert_eq!(
+        db.query("SELECT v FROM t ORDER BY id", &[])
+            .expect("rows")
+            .iter()
+            .map(|r| r.values[0].to_string())
+            .collect::<Vec<_>>(),
+        vec!["'one'", "'gone'"]
+    );
 }
 
 // ===========================================================================

@@ -381,11 +381,28 @@ fn format_duration(ms: u64) -> String {
 /// `heliosdb-nano dump verify <FILE>`: check a binary dump's recorded checksum
 /// and every section without restoring it.
 pub fn verify_dump_file(path: &std::path::Path) -> Result<()> {
-    let manager = DumpManager::new(
-        path.parent().unwrap_or(std::path::Path::new(".")).to_path_buf(),
-        DumpCompressionType::Zstd,
-    );
-    let tables = manager.verify_dump(path)?;
+    verify_dump_file_with_config(path, None, None)
+}
+
+/// [`verify_dump_file`], opening a sealed dump with the key `config` names and, for one of a release up to
+/// 5.5.0, with the keyring of the directory it was made from.
+pub fn verify_dump_file_with_config(
+    path: &std::path::Path,
+    config: Option<&std::path::Path>,
+    source_data_dir: Option<&std::path::Path>,
+) -> Result<()> {
+    let config = config.map(Config::from_file).transpose()?.unwrap_or_default();
+    let mut keys = if config.encryption.enabled {
+        Some(crate::crypto::KeyManager::from_source(&config.encryption.key_source)?.backup_keyring())
+    } else {
+        None
+    };
+    if let Some(dir) = source_data_dir {
+        let source = crate::storage::StorageEngine::backup_keys_of_directory(dir, &config)?;
+        keys = keys.map(|keys| keys.with_data_keys_of(&source));
+    }
+    let secret = keys.map(crate::storage::dump::DumpEncryptionSecret::Keyring);
+    let tables = crate::storage::dump::verify_dump_file_with_secret(path, secret.as_ref())?.tables;
     println!(
         "{} {} ({} tables: {})",
         "OK".green(),

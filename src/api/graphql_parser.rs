@@ -9,6 +9,10 @@
 
 use std::collections::HashMap;
 
+/// How deep selection sets, input values and types may nest, and how deep the
+/// answer to a document may, with its fragments filled in.
+pub const MAX_DEPTH: usize = 500;
+
 #[derive(Debug, Clone)]
 pub struct ParseError {
     pub message: String,
@@ -21,6 +25,10 @@ impl ParseError {
             message: msg.into(),
             unsupported: false,
         }
+    }
+
+    fn too_deep() -> Self {
+        Self::syntax("The document is nested too deeply")
     }
 
     fn unsupported(msg: impl Into<String>) -> Self {
@@ -301,6 +309,8 @@ fn tokenize(src: &str) -> Result<Vec<Tok>, ParseError> {
 struct Parser<'a> {
     toks: &'a [Tok],
     pos: usize,
+    /// Selection sets, lists, objects and list types that are open.
+    depth: usize,
 }
 
 impl<'a> Parser<'a> {
@@ -312,6 +322,17 @@ impl<'a> Parser<'a> {
         let t = self.toks.get(self.pos)?;
         self.pos += 1;
         Some(t)
+    }
+
+    /// Read something that can contain itself.
+    fn nested<T>(&mut self, read: impl FnOnce(&mut Self) -> Result<T, ParseError>) -> Result<T, ParseError> {
+        if self.depth >= MAX_DEPTH || crate::stack_guard::check().is_err() {
+            return Err(ParseError::too_deep());
+        }
+        self.depth += 1;
+        let result = read(self);
+        self.depth -= 1;
+        result
     }
 
     fn take_name(&mut self, ctx: &str) -> Result<String, ParseError> {
@@ -427,7 +448,7 @@ impl<'a> Parser<'a> {
         match self.next() {
             Some(Tok::Name(_)) => {}
             Some(Tok::LBracket) => {
-                self.skip_type_ref()?;
+                self.nested(Self::skip_type_ref)?;
                 self.expect(&Tok::RBracket)?;
             }
             other => return Err(ParseError::syntax(format!("Expected type reference, got {other:?}"))),
@@ -439,6 +460,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_selection_set(&mut self) -> Result<Vec<Selection>, ParseError> {
+        self.nested(Self::parse_selections)
+    }
+
+    fn parse_selections(&mut self) -> Result<Vec<Selection>, ParseError> {
         self.expect(&Tok::LBrace)?;
         let mut selections = Vec::new();
         while !matches!(self.peek(), Some(Tok::RBrace)) {
@@ -535,6 +560,10 @@ impl<'a> Parser<'a> {
     }
 
     fn parse_value(&mut self) -> Result<InputValue, ParseError> {
+        self.nested(Self::parse_one_value)
+    }
+
+    fn parse_one_value(&mut self) -> Result<InputValue, ParseError> {
         match self.next() {
             Some(Tok::Dollar) => Ok(InputValue::Variable(self.take_name("variable name")?)),
             Some(Tok::Int(n)) => Ok(InputValue::Int(*n)),
@@ -571,6 +600,10 @@ impl<'a> Parser<'a> {
 /// Parse a GraphQL document string.
 pub fn parse_document(source: &str) -> Result<Document, ParseError> {
     let toks = tokenize(source)?;
-    let mut parser = Parser { toks: &toks, pos: 0 };
+    let mut parser = Parser {
+        toks: &toks,
+        pos: 0,
+        depth: 0,
+    };
     parser.parse_doc()
 }

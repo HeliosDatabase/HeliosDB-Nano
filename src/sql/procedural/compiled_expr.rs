@@ -19,8 +19,6 @@ use sqlparser::ast::{
     FunctionArguments, GroupByExpr, SelectItem, SetExpr, Statement, Subscript, UnaryOperator as SqlUnaryOp,
     Value as SqlValue,
 };
-use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::Parser as SqlParser;
 use std::cmp::Ordering;
 
 /// A compiled scalar PL/pgSQL expression ready for repeated evaluation.
@@ -145,8 +143,8 @@ impl CompiledPlExpr {
 
         let norm = crate::sql::pg_frontend::lexer_norm::normalize_pg_tokens(trimmed);
         let sql = format!("SELECT {norm}");
-        let dialect = PostgreSqlDialect {};
-        let mut statements = SqlParser::parse_sql(&dialect, &sql).ok()?;
+        let dialect = crate::sql::pg_dialect::PgDialect;
+        let mut statements = crate::sql::stmt_depth::parse_sql(&dialect, &sql).ok()?;
         let stmt = statements.pop()?;
         if !statements.is_empty() {
             return None;
@@ -638,13 +636,10 @@ fn compile_sql_value(val: &SqlValue) -> Option<ExprNode> {
             }
             parse_number_literal(text).map(ExprNode::Literal)
         }
-        SqlValue::SingleQuotedString(s) => Some(ExprNode::Literal(Value::String(repair_sqlparser_string(s)))),
-        SqlValue::EscapedStringLiteral(s) | SqlValue::UnicodeStringLiteral(s) => {
+        SqlValue::SingleQuotedString(s) | SqlValue::EscapedStringLiteral(s) | SqlValue::UnicodeStringLiteral(s) => {
             Some(ExprNode::Literal(Value::String(s.clone())))
         }
-        SqlValue::DollarQuotedString(dqs) => {
-            Some(ExprNode::Literal(Value::String(repair_sqlparser_string(&dqs.value))))
-        }
+        SqlValue::DollarQuotedString(dqs) => Some(ExprNode::Literal(Value::String(dqs.value.clone()))),
         SqlValue::Placeholder(ph) => {
             let rest = ph.strip_prefix('$')?;
             if rest.is_empty() {
@@ -820,21 +815,6 @@ fn is_valid_ident_name(s: &str) -> bool {
         return false;
     };
     (first.is_alphabetic() || first == '_') && chars.all(|c| c.is_alphanumeric() || c == '_')
-}
-
-fn repair_sqlparser_string(s: &str) -> String {
-    let mut bytes = Vec::with_capacity(s.len());
-    for ch in s.chars() {
-        let code = ch as u32;
-        if code > u32::from(u8::MAX) {
-            return s.to_string();
-        }
-        bytes.push(code as u8);
-    }
-    match String::from_utf8(bytes) {
-        Ok(decoded) if decoded != s => decoded,
-        _ => s.to_string(),
-    }
 }
 
 enum EvalErr<'a> {
@@ -1738,11 +1718,7 @@ fn cast_value(value: Value, target: CastTarget) -> Result<Value> {
             Value::Int2(i) => Ok(Value::Boolean(i != 0)),
             Value::Int4(i) => Ok(Value::Boolean(i != 0)),
             Value::Int8(i) => Ok(Value::Boolean(i != 0)),
-            Value::String(s) => match s.trim().to_ascii_lowercase().as_str() {
-                "true" | "t" | "yes" | "y" | "1" | "on" => Ok(Value::Boolean(true)),
-                "false" | "f" | "no" | "n" | "0" | "off" => Ok(Value::Boolean(false)),
-                _ => Err(Error::query_execution(format!("Cannot cast '{}' to BOOLEAN", s))),
-            },
+            Value::String(s) => crate::bool_text::parse(&s).map(Value::Boolean),
             other => Err(Error::query_execution(format!(
                 "Cannot cast {} to BOOLEAN",
                 other.data_type()

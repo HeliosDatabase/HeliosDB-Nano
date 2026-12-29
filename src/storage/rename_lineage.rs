@@ -72,6 +72,18 @@ pub fn stage_append_lineage(
     Ok(())
 }
 
+/// A stored lineage with the epochs that ended at one of the times `from` ending at `to`.
+pub(super) fn restamp(value: &[u8], from: &HashSet<u64>, to: u64) -> Result<Vec<u8>> {
+    let mut epochs: Vec<RenameLineageEpoch> =
+        bincode::deserialize(value).map_err(|e| Error::storage(format!("corrupt rename lineage: {e}")))?;
+    for epoch in &mut epochs {
+        if from.contains(&epoch.renamed_at) {
+            epoch.renamed_at = to;
+        }
+    }
+    bincode::serialize(&epochs).map_err(|e| Error::storage(format!("failed to serialize rename lineage: {e}")))
+}
+
 /// Stage pre-rename `cath:` catalog history and `TableLayout` from `old_name` under
 /// `archive_table` inside `batch` BEFORE `old_name`'s layout is overwritten by the rename cut.
 pub fn stage_catalog_and_layout_archive(
@@ -503,4 +515,147 @@ fn baseline_at_rename(
     };
     cache.insert(row_id, val.clone());
     Ok(val)
+}
+
+/// Scan all versions of `table_name` in `[start_ts, end_ts]` across `meta:table_lineage:{inc}`
+/// epochs and the current table name, bringing each version forward to today's schema layout.
+pub fn scan_versions_between_tuples(
+    engine: &StorageEngine,
+    table_name: &str,
+    start_ts: u64,
+    end_ts: u64,
+    target_width: usize,
+) -> Result<Vec<Tuple>> {
+    engine.check_table_readable(table_name)?;
+    if super::ddl_journal::current_non_empty().is_some_and(|j| j.is_created_in_journal(table_name)) || end_ts < start_ts
+    {
+        return Ok(Vec::new());
+    }
+
+    let snapshot_mgr = engine.snapshot_manager();
+    let epochs = if engine.versioned_snapshot_schema() {
+        match engine.catalog().main_table_incarnation(table_name)? {
+            Some(inc) => load_lineage(engine, inc)?,
+            None => Vec::new(),
+        }
+    } else {
+        Vec::new()
+    };
+
+    if epochs.is_empty() {
+        let versions = snapshot_mgr.scan_versions_between(table_name, start_ts, end_ts)?;
+        let mut tuples = Vec::with_capacity(versions.len());
+        for (row_id, timestamp, value_bytes) in versions {
+            match bincode::deserialize::<Tuple>(&value_bytes) {
+                Ok(mut tuple) => {
+                    tuple.row_id = Some(row_id);
+                    snapshot_mgr.bring_version_forward(
+                        table_name,
+                        row_id,
+                        ImageSource::Version(timestamp),
+                        &mut tuple,
+                    )?;
+                    engine.shape_version_row(table_name, target_width, &mut tuple)?;
+                    tuples.push(tuple);
+                }
+                Err(e) => {
+                    tracing::warn!(
+                        "Failed to deserialize version at row_id={}, timestamp={}: {} (data len={})",
+                        row_id,
+                        timestamp,
+                        e,
+                        value_bytes.len()
+                    );
+                }
+            }
+        }
+        return Ok(tuples);
+    }
+
+    let last_renamed_at = epochs.last().map_or(0, |e| e.renamed_at);
+    let mut tagged_versions: Vec<(u64, u64, Option<usize>, Vec<u8>)> = Vec::new();
+    for (idx, epoch) in epochs.iter().enumerate() {
+        let epoch_start = idx
+            .checked_sub(1)
+            .and_then(|prev| epochs.get(prev))
+            .map_or(0, |e| e.renamed_at);
+        if start_ts < epoch.renamed_at && end_ts >= epoch_start {
+            for (row_id, ts, bytes) in snapshot_mgr.scan_versions_between(&epoch.archive_table, start_ts, end_ts)? {
+                tagged_versions.push((row_id, ts, Some(idx), bytes));
+            }
+        }
+    }
+    if end_ts >= last_renamed_at {
+        for (row_id, ts, bytes) in snapshot_mgr.scan_versions_between(table_name, start_ts, end_ts)? {
+            tagged_versions.push((row_id, ts, None, bytes));
+        }
+    }
+
+    tagged_versions.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| b.1.cmp(&a.1)));
+
+    let mut epoch_layouts: Vec<Option<std::sync::Arc<TableLayout>>> = Vec::with_capacity(epochs.len());
+    for epoch in &epochs {
+        epoch_layouts.push(snapshot_mgr.table_layout(&epoch.archive_table)?);
+    }
+    let current_layout = snapshot_mgr.table_layout(table_name)?;
+
+    let mut tuples = Vec::with_capacity(tagged_versions.len());
+    for (row_id, timestamp, epoch_idx_opt, value_bytes) in tagged_versions {
+        match bincode::deserialize::<Tuple>(&value_bytes) {
+            Ok(mut tuple) => {
+                tuple.row_id = Some(row_id);
+                let source_table = epoch_idx_opt
+                    .and_then(|idx| epochs.get(idx))
+                    .map_or(table_name, |e| e.archive_table.as_str());
+                let layout_time = snapshot_mgr.version_layout_time(source_table, row_id, timestamp)?;
+                if let Some(start_epoch) = epoch_idx_opt {
+                    if let Some(layout) = epoch_layouts.get(start_epoch).and_then(Option::as_deref) {
+                        if layout.changed_since(timestamp) {
+                            layout.bring_forward(table_name, layout_time, &mut tuple)?;
+                        }
+                    }
+                    for later_idx in (start_epoch + 1)..epochs.len() {
+                        let expected_cut = later_idx
+                            .checked_sub(1)
+                            .and_then(|prev| epochs.get(prev))
+                            .map(|e| e.renamed_at);
+                        if let Some(layout) = epoch_layouts.get(later_idx).and_then(Option::as_deref) {
+                            if layout.changed_since(timestamp) {
+                                layout.bring_forward_ignoring_cut(table_name, layout_time, expected_cut, &mut tuple)?;
+                            }
+                        }
+                    }
+                }
+                if let Some(layout) = current_layout.as_deref() {
+                    if layout.changed_since(timestamp) {
+                        layout.bring_forward_ignoring_cut(
+                            table_name,
+                            layout_time,
+                            Some(last_renamed_at),
+                            &mut tuple,
+                        )?;
+                    }
+                }
+                snapshot_mgr.normalize_snapshot_tuple(
+                    table_name,
+                    row_id,
+                    ImageSource::Version(timestamp),
+                    &mut tuple,
+                )?;
+                engine.shape_version_row(table_name, target_width, &mut tuple)?;
+                tuples.push(tuple);
+            }
+            Err(e) => {
+                tracing::warn!(
+                    "Failed to deserialize version at row_id={}, timestamp={}: {} (data len={})",
+                    row_id,
+                    timestamp,
+                    e,
+                    value_bytes.len()
+                );
+            }
+        }
+    }
+
+    Ok(tuples)
 }

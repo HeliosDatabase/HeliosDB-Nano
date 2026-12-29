@@ -1,15 +1,14 @@
 //! Schema inference, SQL DDL validation, and AST-based schema comparison handlers.
 
-use axum::{extract::State, http::HeaderMap, Json};
+use axum::{extract::State, Json};
 use serde::{Deserialize, Serialize};
 use sqlparser::ast::{ColumnDef, ColumnOption, DataType as AstDataType, Statement, TableConstraint};
-use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::Parser as SqlAstParser;
 use std::collections::{BTreeMap, HashSet};
 
-use crate::api::app_store::extract_http_role;
+use crate::api::caller::Caller;
 use crate::api::models::ApiError;
 use crate::api::server::AppState;
+use crate::sql::pg_dialect::PgDialect;
 
 /// Schema inference request.
 #[derive(Debug, Deserialize)]
@@ -384,10 +383,9 @@ fn infer_single_table(table_name: &str, samples: &[serde_json::Value], options: 
 /// Infer schema from JSON samples (`POST /v1/schema/infer`).
 pub async fn infer_schema(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _caller: Caller,
     Json(req): Json<InferSchemaRequest>,
 ) -> Result<Json<InferredSchema>, ApiError> {
-    let _role = extract_http_role(Some(&headers), &state)?;
     if req.samples.is_empty() {
         return Err(ApiError::bad_request("At least one sample is required"));
     }
@@ -399,10 +397,9 @@ pub async fn infer_schema(
 /// Batch infer schemas for multiple tables (`POST /v1/schema/infer/batch`).
 pub async fn batch_infer_schema(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _caller: Caller,
     Json(req): Json<BatchInferRequest>,
 ) -> Result<Json<BatchInferResponse>, ApiError> {
-    let _role = extract_http_role(Some(&headers), &state)?;
     if req.tables.is_empty() {
         return Err(ApiError::bad_request("At least one table is required"));
     }
@@ -490,7 +487,7 @@ fn parse_col_def(col: &ColumnDef) -> ParsedCol {
 }
 
 fn extract_tables_from_ddl(ddl: &str) -> std::result::Result<BTreeMap<String, ParsedTable>, String> {
-    let stmts = SqlAstParser::parse_sql(&PostgreSqlDialect {}, ddl).map_err(|e| e.to_string())?;
+    let stmts = crate::sql::stmt_depth::parse_sql(&PgDialect, ddl).map_err(|e| e.to_string())?;
     let mut tables = BTreeMap::new();
     for stmt in stmts {
         if let Statement::CreateTable(ct) = stmt {
@@ -533,10 +530,9 @@ fn extract_tables_from_ddl(ddl: &str) -> std::result::Result<BTreeMap<String, Pa
 /// Validate SQL schema DDL using the SQL AST parser (`POST /v1/schema/validate`).
 pub async fn validate_schema(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _caller: Caller,
     Json(req): Json<ValidateSchemaRequest>,
 ) -> Result<Json<SchemaValidationResponse>, ApiError> {
-    let _role = extract_http_role(Some(&headers), &state)?;
     let trimmed = req.ddl.trim();
     if trimmed.is_empty() {
         return Ok(Json(SchemaValidationResponse {
@@ -551,7 +547,7 @@ pub async fn validate_schema(
         }));
     }
 
-    let stmts = match SqlAstParser::parse_sql(&PostgreSqlDialect {}, trimmed) {
+    let stmts = match crate::sql::stmt_depth::parse_sql(&PgDialect, trimmed) {
         Ok(s) => s,
         Err(err) => {
             return Ok(Json(SchemaValidationResponse {
@@ -637,10 +633,9 @@ pub async fn validate_schema(
 /// Compare two SQL schema DDLs and produce forward/backward migrations (`POST /v1/schema/compare`).
 pub async fn compare_schemas(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _caller: Caller,
     Json(req): Json<CompareSchemaRequest>,
 ) -> Result<Json<SchemaComparisonResponse>, ApiError> {
-    let _role = extract_http_role(Some(&headers), &state)?;
     let src_tables =
         extract_tables_from_ddl(&req.source).map_err(|e| ApiError::bad_request(format!("Invalid source DDL: {e}")))?;
     let tgt_tables =

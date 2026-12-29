@@ -438,47 +438,16 @@ fn find_lsp_call(s: &str) -> Option<Hit> {
 
 fn split_args(s: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
-    let mut cur = String::new();
-    let mut depth = 0i32;
-    let mut in_str = false;
-    let bytes = s.as_bytes();
-    let mut i = 0;
-    while let Some(&b) = bytes.get(i) {
-        if in_str {
-            cur.push(b as char);
-            if b == b'\'' {
-                if bytes.get(i + 1) == Some(&b'\'') {
-                    cur.push('\'');
-                    i += 2;
-                    continue;
-                }
-                in_str = false;
-            }
-        } else {
-            match b {
-                b',' if depth == 0 => {
-                    out.push(cur.trim().to_string());
-                    cur.clear();
-                }
-                b'(' => {
-                    depth += 1;
-                    cur.push(b as char);
-                }
-                b')' => {
-                    depth -= 1;
-                    cur.push(b as char);
-                }
-                b'\'' => {
-                    in_str = true;
-                    cur.push(b as char);
-                }
-                _ => cur.push(b as char),
-            }
+    let mut start = 0usize;
+    for tok in crate::sql::sql_scan::tokens(s) {
+        if tok.depth == 0 && tok.is_punct(s, ',') {
+            out.push(s.get(start..tok.start).unwrap_or("").trim().to_string());
+            start = tok.end;
         }
-        i += 1;
     }
-    if !cur.trim().is_empty() {
-        out.push(cur.trim().to_string());
+    let last = s.get(start..).unwrap_or("").trim();
+    if !last.is_empty() {
+        out.push(last.to_string());
     }
     out
 }
@@ -568,6 +537,15 @@ fn expand_hover(args: &[String], as_of: Option<&str>) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn arguments_are_split_as_written() {
+        assert_eq!(
+            split_args(" 'añ, o''s', f(1, 2) , \"x,y\", $$a, b$$ "),
+            ["'añ, o''s'", "f(1, 2)", "\"x,y\"", "$$a, b$$"]
+        );
+        assert_eq!(split_args(" "), Vec::<String>::new());
+    }
 
     #[test]
     fn lsp_call_inside_string_literal_is_not_rewritten() {

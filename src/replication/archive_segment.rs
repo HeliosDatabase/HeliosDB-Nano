@@ -14,12 +14,15 @@
 //!
 //! ```text
 //! header, 132 bytes
-//!   magic "HSEG0001" | format u16 = 1 | flags u16 (bit 0: frames sealed with the dataset key)
+//!   magic "HSEG0001" | format u16 = 1
+//!   flags u16 (bit 0: frames sealed; bit 1: with a key of the segment's own)
 //!   history uuid | epoch u64 | first_sequence u64 | created_at i64 (unix seconds)
 //!   node_id uuid | key_check [u8; 32] | SHA-256 of the 100 bytes before it
 //! body: frames, each  length u32 | payload
 //!   payload = the NPHYS003 `Batch` payload: history(16) | first u64 | digest(32) | raw
-//!   (sealed segment: the payload sealed as one value with the dataset key)
+//!   (sealed segment: the segment's key wrapped under the key-encryption key, with that key's
+//!   fingerprint, then nonce | ciphertext | tag; without bit 1, releases up to 5.5.0: the payload
+//!   sealed as one value with the active data key)
 //! footer, 112 bytes
 //!   magic "HSEGEND1" | last_sequence u64 | batch_count u64
 //!   first_observed_at i64 | last_observed_at i64 | body_bytes u64
@@ -32,7 +35,8 @@
 //! The raw batch carries its keys in plaintext and its values exactly as the
 //! primary stored them — ciphertext for the sealed keyspaces of an encrypted
 //! dataset, plaintext for the rest — which is why an encrypted dataset's frames
-//! are sealed whole (`storage::tde::seal`, AES-256-GCM with the dataset key).
+//! are sealed whole (AES-256-GCM). The key is the segment's own, so that a node
+//! which has not applied a data key rotation yet can read the segments after it.
 //! `key_check` is the SHA-256 of the dataset's stored `meta:tde:keycheck`
 //! value (zeros when encryption is off): it names the dataset key a sealed
 //! segment needs without revealing it.
@@ -58,15 +62,21 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use sha2::{Digest, Sha256};
 use uuid::Uuid;
+use zeroize::Zeroizing;
 
 use super::physical::{PhysicalBatch, MAX_BATCH_BYTES};
-use crate::crypto::KeyManager;
+use crate::crypto::backup_keys::{unwrap_key, wrap_new_key, WRAPPED_KEY_LEN};
+use crate::crypto::{DecryptAttempt, EncryptionKey, KeyManager};
 
 pub const SEGMENT_MAGIC: [u8; 8] = *b"HSEG0001";
 pub const FOOTER_MAGIC: [u8; 8] = *b"HSEGEND1";
 pub const SEGMENT_FORMAT: u16 = 1;
-/// Header flag: every frame is sealed with the dataset key.
+/// Header flag: every frame is sealed.
 pub const FLAG_SEALED: u16 = 1;
+/// Header flag, with [`FLAG_SEALED`]: the frames are sealed with a key of the segment's own, which each
+/// of them carries wrapped under the key-encryption key. Without it, with the data key.
+pub const FLAG_OWN_KEY: u16 = 2;
+const SEGMENT_KEY_DOMAIN: &[u8] = b"heliosdb-segment-key-wrap-v1:";
 const HEADER_FIELDS_LEN: usize = 8 + 2 + 2 + 16 + 8 + 8 + 8 + 16 + 32;
 pub const HEADER_LEN: usize = HEADER_FIELDS_LEN + 32;
 const FOOTER_FIELDS_LEN: usize = 8 + 8 + 8 + 8 + 8 + 8 + 32;
@@ -74,12 +84,13 @@ pub const FOOTER_LEN: usize = FOOTER_FIELDS_LEN + 32;
 /// The wire `Batch` payload's metadata before the raw batch: history, first
 /// sequence, digest.
 pub const FRAME_META: usize = 16 + 8 + 32;
-/// The largest frame payload: the largest batch, plus the AES-GCM framing
-/// of a sealed one. Spec P4.1c: [`MAX_BATCH_BYTES`] is the most a `u32`
+/// The largest frame payload: the largest batch, plus the wrapped key and
+/// the AES-GCM framing of a sealed one. Spec P4.1c: [`MAX_BATCH_BYTES`] is the most a `u32`
 /// frame length can carry with these prefixes, so this still fits the
 /// length word; a reader allocates a frame only after checking its length
 /// against it and against the bytes the segment's body has left.
-pub const MAX_FRAME_LEN: usize = FRAME_META + MAX_BATCH_BYTES + crate::crypto::MIN_CIPHERTEXT_LEN;
+pub const MAX_FRAME_LEN: usize = FRAME_META + MAX_BATCH_BYTES + SEALED_FRAME_EXTRA;
+const SEALED_FRAME_EXTRA: usize = WRAPPED_KEY_LEN + crate::crypto::MIN_CIPHERTEXT_LEN;
 pub const SEGMENT_SUFFIX: &str = ".hseg";
 pub const PARTIAL_SUFFIX: &str = ".hseg.partial";
 /// An open segment that could not be repaired is renamed with this suffix:
@@ -185,9 +196,13 @@ pub struct SegmentHeader {
 }
 
 impl SegmentHeader {
-    /// Whether every frame is sealed with the dataset key.
+    /// Whether every frame is sealed, so that reading one needs the dataset key.
     pub fn sealed(&self) -> bool {
         self.flags & FLAG_SEALED != 0
+    }
+
+    fn own_key(&self) -> bool {
+        self.flags & FLAG_OWN_KEY != 0
     }
 
     pub fn encode(&self) -> Vec<u8> {
@@ -227,7 +242,7 @@ impl SegmentHeader {
             return Err(format!("unsupported segment format {format}"));
         }
         let flags = fields.u16()?;
-        if flags & !FLAG_SEALED != 0 {
+        if !matches!(flags, 0 | FLAG_SEALED) && flags != FLAG_SEALED | FLAG_OWN_KEY {
             return Err(format!("unknown header flags {flags:#06x}"));
         }
         let header = Self {
@@ -402,6 +417,30 @@ pub fn decode_batch_payload(mut payload: Vec<u8>) -> Result<PhysicalBatch, Strin
     PhysicalBatch::decode(history, first, raw, digest).map_err(|error| error.to_string())
 }
 
+/// The plaintext of a sealed frame of `header`'s segment.
+fn open_payload(header: &SegmentHeader, key: &KeyManager, payload: &[u8]) -> Result<Vec<u8>, String> {
+    if !header.own_key() {
+        return match key.try_open_value(payload) {
+            DecryptAttempt::Authenticated(plain) => Ok(plain),
+            DecryptAttempt::Unauthenticated => Err(format!(
+                "a release up to 5.5.0 sealed it with a data key that is not in the keyring at hand (configured key: \
+                 fingerprint {}), or it is damaged",
+                key.kek_fingerprint()
+            )),
+        };
+    }
+    let (wrapped, sealed) = payload.split_at(WRAPPED_KEY_LEN.min(payload.len()));
+    let own = unwrap_key(
+        &key.kek(),
+        SEGMENT_KEY_DOMAIN,
+        &header.encode(),
+        wrapped,
+        "this segment",
+    )
+    .map_err(|error| error.to_string())?;
+    crate::crypto::decrypt(&own, sealed).map_err(|error| error.to_string())
+}
+
 /// One frame of `header`'s segment, opened and verified: it must start at
 /// `expected_first` and belong to the segment's history.
 fn open_frame(
@@ -416,10 +455,10 @@ fn open_frame(
         // Strict: a frame that does not open with this key is refused, never
         // read as plaintext (the stored-value codec's tolerant open would
         // turn a wrong key into a misleading decode error).
-        crate::crypto::decrypt(key.key(), &payload).map_err(|_| {
+        open_payload(header, key, &payload).map_err(|reason| {
             refuse(
                 path,
-                format!("the frame at sequence {expected_first} does not open with this dataset key"),
+                format!("the frame at sequence {expected_first} does not open with this dataset key: {reason}"),
             )
         })?
     } else {
@@ -820,6 +859,8 @@ pub struct OpenSegment {
     last_observed_at: i64,
     unsynced_bytes: u64,
     failed: bool,
+    /// The segment's own key, and that key wrapped, from its first sealed frame on.
+    own_key: Option<(Zeroizing<EncryptionKey>, Vec<u8>)>,
 }
 
 impl OpenSegment {
@@ -860,6 +901,7 @@ impl OpenSegment {
             last_observed_at: created_at,
             unsynced_bytes: 0,
             failed: false,
+            own_key: None,
         })
     }
 
@@ -895,11 +937,7 @@ impl OpenSegment {
 
     /// The bytes `batch` adds to a segment: its length word and payload.
     pub fn frame_bytes(batch: &PhysicalBatch, sealed: bool) -> u64 {
-        let seal = if sealed {
-            crate::crypto::MIN_CIPHERTEXT_LEN as u64
-        } else {
-            0
-        };
+        let seal = if sealed { SEALED_FRAME_EXTRA as u64 } else { 0 };
         4 + FRAME_META as u64 + batch.data().len() as u64 + seal
     }
 
@@ -945,15 +983,16 @@ impl OpenSegment {
         let sealed = if self.header.sealed() {
             let key = key.ok_or_else(|| refuse(&self.path, SEALED_WITHOUT_KEY))?;
             Some(
-                crate::storage::tde::seal_owned(Some(key), encode_batch_payload(batch))
+                self.seal_payload(key, encode_batch_payload(batch))
                     .map_err(|error| refuse(&self.path, format!("cannot seal the frame: {error}")))?,
             )
         } else {
             None
         };
         let meta = batch_meta(batch);
+        let wrapped = self.own_key.as_ref().map_or(&[][..], |(_, wrapped)| wrapped);
         let parts: [&[u8]; 2] = match &sealed {
-            Some(payload) => [payload.as_slice(), &[]],
+            Some(payload) => [wrapped, payload.as_slice()],
             None => [&meta, batch.data()],
         };
         let payload_len: usize = parts.iter().map(|part| part.len()).sum();
@@ -989,6 +1028,17 @@ impl OpenSegment {
         self.last_sequence = batch.last_sequence();
         self.last_observed_at = self.last_observed_at.max(observed_at);
         Ok(added)
+    }
+
+    fn seal_payload(&mut self, key: &KeyManager, payload: Vec<u8>) -> crate::Result<Vec<u8>> {
+        if !self.header.own_key() {
+            return crate::storage::tde::seal_owned(Some(key), payload);
+        }
+        let (own, _) = match &mut self.own_key {
+            Some(own) => own,
+            none => none.insert(wrap_new_key(&key.kek(), SEGMENT_KEY_DOMAIN, &self.header.encode())?),
+        };
+        crate::crypto::encrypt(own, &payload)
     }
 
     /// fsync the frames appended since the last fsync.
@@ -1068,8 +1118,8 @@ fn remove_and_sync(path: &Path) -> SegmentResult<()> {
 /// seal it. Nothing valid is lost — every frame carries its own digest.
 ///
 /// `Ok(None)`: the partial held no complete frame (or not even a header) and
-/// was removed. `Err`: its header cannot be trusted, or it is sealed and no
-/// dataset key was given; the file is left as it is.
+/// was removed. `Err`: its header cannot be trusted, or it is sealed and the
+/// dataset key was not given or does not open it; the file is left as it is.
 pub fn repair_partial(path: &Path, key: Option<&KeyManager>) -> SegmentResult<Option<SegmentInfo>> {
     let metadata = std::fs::metadata(path).map_err(|error| io_refuse(path, "cannot inspect", &error))?;
     if metadata.len() < HEADER_LEN as u64 {
@@ -1127,8 +1177,11 @@ pub fn repair_partial(path: &Path, key: Option<&KeyManager>) -> SegmentResult<Op
             let mut candidate = hasher.clone();
             candidate.update(length);
             candidate.update(&payload);
-            let Ok(batch) = open_frame(path, payload, &header, key, next) else {
-                break;
+            let batch = match open_frame(path, payload, &header, key, next) {
+                Ok(batch) => batch,
+                // A first frame that is all there but does not open may only need another key: keep the file.
+                Err(error) if count == 0 && header.sealed() => return Err(error),
+                Err(_) => break,
             };
             hasher = candidate;
             body += 4 + u64::from(size);
@@ -1231,7 +1284,7 @@ pub(crate) mod tests {
 
     fn header(history: Uuid, first: u64, sealed: bool) -> SegmentHeader {
         SegmentHeader {
-            flags: if sealed { FLAG_SEALED } else { 0 },
+            flags: if sealed { FLAG_SEALED | FLAG_OWN_KEY } else { 0 },
             history,
             epoch: 1,
             first_sequence: first,

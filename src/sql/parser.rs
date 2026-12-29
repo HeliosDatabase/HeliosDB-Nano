@@ -1,13 +1,14 @@
 //! SQL parser using sqlparser-rs
 
+use super::pg_dialect::PgDialect;
+use super::sql_scan;
 use crate::{ColumnStorageMode, Error, Result};
 use sqlparser::ast::Statement;
-use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser as SqlParser;
 
 /// SQL parser
 pub struct Parser {
-    dialect: PostgreSqlDialect,
+    dialect: PgDialect,
 }
 
 /// Placeholder injected in place of an OMITTED referenced-column list on a
@@ -94,9 +95,7 @@ pub(crate) struct CreateSchemaElementsSpec {
 impl Parser {
     /// Create a new parser
     pub fn new() -> Self {
-        Self {
-            dialect: PostgreSqlDialect {},
-        }
+        Self { dialect: PgDialect }
     }
 
     /// Normalize `FOR NO KEY UPDATE` -> `FOR UPDATE`, `FOR KEY SHARE` -> `FOR SHARE`,
@@ -464,40 +463,17 @@ impl Parser {
         }
     }
 
-    /// Parse a SQL statement
-    pub fn parse(&self, sql: &str) -> Result<Vec<Statement>> {
-        // Strip SQL comments first
-        let sql_no_comments = Self::strip_sql_comments(sql);
-
-        // If the result is only whitespace (comment-only line), return empty vec
-        if sql_no_comments.trim().is_empty() {
-            return Ok(Vec::new());
-        }
-
-        // Wire Pipe SQL (`|>`, FROM-first) across all frontends (`EmbeddedDatabase`, PG wire,
-        // MySQL wire, REST). Fast byte check skips allocation for standard queries.
-        let sql_pipe_expanded = Self::preprocess_pipe_sql_if_needed(&sql_no_comments)?;
-
-        // SQLite-compat preprocessing: ?-placeholders, INSERT OR REPLACE/IGNORE,
-        // INTEGER PRIMARY KEY AUTOINCREMENT, DATETIME('now'). Runs before any
-        // other rewrite so downstream stages see canonical PostgreSQL syntax.
-        // Trigger statements the grammar cannot take as written (literal
-        // EXECUTE FUNCTION arguments, inline bodies, ALTER TRIGGER): see
-        // `trigger_syntax`. First, so no later rewrite reads a trigger body.
-        let sql_triggers = crate::sql::trigger_syntax::preprocess(&sql_pipe_expanded)?;
-        let sql_compat = crate::sql::sqlite_compat::translate(&sql_triggers)?;
-        let sql_pg_norm = crate::sql::pg_frontend::lexer_norm::normalize_pg_tokens(&sql_compat);
-
+    /// The rewrites of a statement that come first: `USER` to `ROLE`,
+    /// `DECIMAL`, `UNLOGGED`, row lock clauses and `IS JSON`.
+    /// `code` is the statement as [`sql_scan::rewrite_code`] shows it.
+    fn rewrite_statement_head(&self, code: &str) -> String {
         // HC4: `CREATE/ALTER/DROP USER` → `CREATE/ALTER/DROP ROLE`. sqlparser
         // 0.53 has no USER grammar in its CREATE/ALTER/DROP dispatch at all, so
         // the standard PostgreSQL spelling died at the parse stage
         // ("Expected: an object type after CREATE, found: USER") before the
         // planner ever saw it. PostgreSQL defines CREATE USER as CREATE ROLE …
         // LOGIN, which is exactly what this produces.
-        let sql_compat = Self::preprocess_user_to_role(sql_pg_norm.into_owned());
-
-        // Preprocess to remove time-travel syntax for parsing
-        let mut processed_sql = self.preprocess_time_travel_sql(&sql_compat);
+        let mut processed_sql = Self::preprocess_user_to_role(code.to_string());
 
         // Preprocess DECIMAL to NUMERIC for sqlparser compatibility
         processed_sql = Self::preprocess_decimal_to_numeric(&processed_sql);
@@ -518,30 +494,15 @@ impl Parser {
         // Oracle->HeliosDB migrate emitting `CHECK (mfa IS JSON)` otherwise
         // fails to parse before the planner is ever reached.
         processed_sql = Self::preprocess_is_json(&processed_sql);
-        if let std::borrow::Cow::Owned(rewritten) = super::json_sql_std::preprocess_sql_json_std(&processed_sql) {
-            processed_sql = rewritten;
-        }
+        processed_sql
+    }
 
-        // Preprocess: strip a trailing comma sitting immediately before the
-        // closing `)` of a CREATE TABLE column/constraint list. a2h's
-        // Oracle->HeliosDB export emits `... , PRIMARY KEY (id), )`; sqlparser
-        // 0.53 (like PostgreSQL) rejects the dangling comma. Scoped to CREATE
-        // TABLE and quote-aware so string literals / multi-row VALUES are safe.
-        processed_sql = Self::preprocess_strip_trailing_commas(&processed_sql);
-
-        // Preprocess SHOW CREATE PROCEDURE/FUNCTION, SHOW PROCEDURE/FUNCTION STATUS,
-        // CREATE/ALTER/DROP EVENT refusal, and LATERAL fn(...) WITH ORDINALITY.
-        if let std::borrow::Cow::Owned(rewritten) = super::procedural::routine_ddl::preprocess_sql(&processed_sql)? {
-            processed_sql = rewritten;
-        }
-
-        // SECURITY DEFINER on ALTER FUNCTION/PROCEDURE remains refused; CREATE
-        // FUNCTION/PROCEDURE handles SECURITY DEFINER via RoutineMeta.
-        if crate::starts_with_icase(processed_sql.trim_start(), "ALTER") {
-            crate::privileges::statement::refuse_security_definer(&processed_sql)?;
-        }
+    /// The rewrites of clauses the grammar does not have, and the index method
+    /// of a `CREATE INDEX ... USING`, which is taken out of the text. `code` is
+    /// the statement as [`sql_scan::rewrite_code`] shows it.
+    fn rewrite_statement_clauses(code: &str) -> (String, Option<String>) {
         // Preprocess to remove SECURITY INVOKER / DEFINER (not supported by sqlparser)
-        processed_sql = Self::preprocess_remove_security_clause(&processed_sql);
+        let mut processed_sql = Self::preprocess_remove_security_clause(code);
 
         // Preprocess to remove STORAGE clauses from column definitions (not supported by sqlparser)
         processed_sql = Self::preprocess_remove_storage_clauses(&processed_sql);
@@ -615,6 +576,73 @@ impl Parser {
                 processed_sql = rewritten;
             }
         }
+        (processed_sql, index_type_override)
+    }
+
+    /// Parse a SQL statement
+    pub fn parse(&self, sql: &str) -> Result<Vec<Statement>> {
+        // Strip SQL comments first
+        let sql_no_comments = Self::strip_sql_comments(sql);
+
+        // If the result is only whitespace (comment-only line), return empty vec
+        if sql_no_comments.trim().is_empty() {
+            return Ok(Vec::new());
+        }
+
+        // Wire Pipe SQL (`|>`, FROM-first) across all frontends (`EmbeddedDatabase`, PG wire,
+        // MySQL wire, REST). Fast byte check skips allocation for standard queries.
+        let sql_pipe_expanded = Self::preprocess_pipe_sql_if_needed(&sql_no_comments)?;
+
+        // SQLite-compat preprocessing: ?-placeholders, INSERT OR REPLACE/IGNORE,
+        // INTEGER PRIMARY KEY AUTOINCREMENT, DATETIME('now'). Runs before any
+        // other rewrite so downstream stages see canonical PostgreSQL syntax.
+        // Trigger statements the grammar cannot take as written (literal
+        // EXECUTE FUNCTION arguments, inline bodies, ALTER TRIGGER): see
+        // `trigger_syntax`. First, so no later rewrite reads a trigger body.
+        let sql_triggers = crate::sql::trigger_syntax::preprocess(&sql_pipe_expanded)?;
+        // `SELECT FROM t` (no columns). A function's body reaches this point
+        // when it runs, statement by statement.
+        let sql_projected = sql_scan::fill_empty_projection(&sql_triggers);
+        let sql_compat = crate::sql::sqlite_compat::translate(&sql_projected)?;
+        // Strip time-travel clauses (`AS OF ...`, `VERSIONS BETWEEN ...`) before
+        // `normalize_pg_tokens` so `TIMESTAMP '...'` operands (including after
+        // `BETWEEN` and `AND`) are not rewritten to `CAST('...' AS timestamp)`.
+        let sql_no_time_travel = self.preprocess_time_travel_sql(&sql_compat);
+        let sql_pg_norm = crate::sql::pg_frontend::lexer_norm::normalize_pg_tokens(&sql_no_time_travel);
+
+        // The rewrites below edit text. `rewrite_code` keeps what literals and
+        // quoted names hold out of their sight, so none of them can change data.
+        let mut processed_sql = sql_scan::rewrite_code(&sql_pg_norm, |code| self.rewrite_statement_head(code));
+        if let std::borrow::Cow::Owned(rewritten) = super::json_sql_std::preprocess_sql_json_std(&processed_sql) {
+            processed_sql = rewritten;
+        }
+
+        // Preprocess: strip a trailing comma sitting immediately before the
+        // closing `)` of a CREATE TABLE column/constraint list. a2h's
+        // Oracle->HeliosDB export emits `... , PRIMARY KEY (id), )`; sqlparser
+        // 0.53 (like PostgreSQL) rejects the dangling comma. Scoped to CREATE
+        // TABLE.
+        if crate::starts_with_icase(processed_sql.trim_start(), "CREATE TABLE") {
+            processed_sql = sql_scan::rewrite_code(&processed_sql, Self::preprocess_strip_trailing_commas);
+        }
+
+        // Preprocess SHOW CREATE PROCEDURE/FUNCTION, SHOW PROCEDURE/FUNCTION STATUS,
+        // CREATE/ALTER/DROP EVENT refusal, and LATERAL fn(...) WITH ORDINALITY.
+        if let std::borrow::Cow::Owned(rewritten) = super::procedural::routine_ddl::preprocess_sql(&processed_sql)? {
+            processed_sql = rewritten;
+        }
+
+        // SECURITY DEFINER on ALTER FUNCTION/PROCEDURE remains refused; CREATE
+        // FUNCTION/PROCEDURE handles SECURITY DEFINER via RoutineMeta.
+        if crate::starts_with_icase(processed_sql.trim_start(), "ALTER") {
+            crate::privileges::statement::refuse_security_definer(&processed_sql)?;
+        }
+        let mut index_type_override = None;
+        processed_sql = sql_scan::rewrite_code(&processed_sql, |code| {
+            let (rewritten, index_type) = Self::rewrite_statement_clauses(code);
+            index_type_override = index_type;
+            rewritten
+        });
 
         // `FROM ONLY t` / `JOIN ONLY t`: the grammar reads `ONLY` as the table
         // and `t` as its alias. Take the `ONLY` out and mark the reference, so
@@ -660,8 +688,19 @@ impl Parser {
                 processed_sql
             };
 
-        let mut statements = match SqlParser::parse_sql(&self.dialect, &processed_sql) {
-            Ok(statements) => statements,
+        let mut statements = match super::stmt_depth::parse_sql(&self.dialect, &processed_sql) {
+            Ok(statements) => {
+                if let Some(rewritten) = Self::rewrite_misbound_delete_returning(&processed_sql, &statements) {
+                    match super::stmt_depth::parse_sql(&self.dialect, &rewritten) {
+                        Ok(rewritten_stmts) => rewritten_stmts,
+                        Err(_) => statements,
+                    }
+                } else {
+                    statements
+                }
+            }
+            // Deeper than it can be read: no other spelling of it is less deep.
+            Err(sqlparser::parser::ParserError::RecursionLimitExceeded) => return Err(crate::stack_guard::too_deep()),
             Err(orig_err) => {
                 if let (_, Some(Err(shard_err))) = crate::shard::ddl::extract_create_shard_clause(&processed_sql) {
                     return Err(shard_err);
@@ -684,22 +723,25 @@ impl Parser {
                         None
                     }
                 };
-                let rewritten = Self::rewrite_partition_syntax(&processed_sql)
+                let rewritten = sql_scan::rewrite_code_if(&processed_sql, Self::rewrite_partition_syntax)
                     .or_else(|| Self::rewrite_delete_returning(&processed_sql))
                     .or_else(|| Self::rewrite_drop_index_on(&processed_sql))
                     .or_else(|| Self::rewrite_replace_into(&processed_sql))
-                    .or_else(|| crate::rls::command::rewrite_force_syntax(&processed_sql))
+                    .or_else(|| sql_scan::rewrite_code_if(&processed_sql, crate::rls::command::rewrite_force_syntax))
                     .or_else(|| crate::rls::command::rewrite_alter_view_owner(&processed_sql))
                     .or_else(|| super::alter_column_plan::rewrite_unparsed_forms(&processed_sql))
                     .or_else(|| crate::generated_columns::rewrite_virtual(&processed_sql))
-                    .or_else(|| super::quantified::rewrite_like_all(&processed_sql))
+                    .or_else(|| sql_scan::rewrite_code_if(&processed_sql, super::quantified::rewrite_like_all))
                     .or_else(|| super::table_func_args::rewrite_colon_assign_named_args(&processed_sql))
                     .or_else(pg_pratt_rewrite)
                     .map(|s| (s, false))
-                    .or_else(|| Self::rewrite_fk_default_referenced_columns(&processed_sql).map(|s| (s, true)));
+                    .or_else(|| {
+                        sql_scan::rewrite_code_if(&processed_sql, Self::rewrite_fk_default_referenced_columns)
+                            .map(|s| (s, true))
+                    });
                 match rewritten {
                     Some((rewritten, injected_fk_sentinel)) => {
-                        let mut stmts = SqlParser::parse_sql(&self.dialect, &rewritten)
+                        let mut stmts = super::stmt_depth::parse_sql(&self.dialect, &rewritten)
                             .map_err(|_| Error::sql_parse(orig_msg.clone()))?;
                         if injected_fk_sentinel {
                             stmts.iter_mut().for_each(Self::strip_fk_default_pk_sentinel);
@@ -2108,7 +2150,7 @@ impl Parser {
         {
             return Ok(None);
         }
-        let dialect = PostgreSqlDialect {};
+        let dialect = PgDialect;
         let mut parser = SqlParser::new(&dialect).try_with_sql(sql)?;
         if !parser.parse_keywords(&[Keyword::ALTER, Keyword::TABLE]) {
             return Ok(None);
@@ -2348,11 +2390,10 @@ impl Parser {
         let bytes = s.as_bytes();
         let mut i = 0;
         let mut in_quote = false;
-        while i < bytes.len() {
-            let c = bytes[i] as char;
-            if c == '"' {
+        while let Some(&c) = bytes.get(i) {
+            if c == b'"' {
                 in_quote = !in_quote;
-            } else if c.is_whitespace() && !in_quote {
+            } else if c.is_ascii_whitespace() && !in_quote {
                 break;
             }
             i += 1;
@@ -2667,7 +2708,7 @@ impl Parser {
     }
 
     pub fn preprocess_strip_identity_options(sql: &str) -> String {
-        let upper = sql.to_uppercase();
+        let upper = sql.to_ascii_uppercase();
         let bytes = sql.as_bytes();
         let mut result = String::with_capacity(sql.len());
         let mut i = 0;
@@ -2741,7 +2782,7 @@ impl Parser {
     }
 
     pub fn preprocess_remove_storage_clauses(sql: &str) -> String {
-        let upper = sql.to_uppercase();
+        let upper = sql.to_ascii_uppercase();
 
         // Only process CREATE TABLE statements
         if !upper.trim_start().starts_with("CREATE TABLE") {
@@ -2758,7 +2799,7 @@ impl Parser {
             "STORAGE DEFAULT",
         ] {
             loop {
-                let upper_result = result.to_uppercase();
+                let upper_result = result.to_ascii_uppercase();
                 if let Some(pos) = upper_result.find(mode) {
                     // Remove the STORAGE clause and any following whitespace
                     let end_pos = pos + mode.len();
@@ -2806,7 +2847,7 @@ impl Parser {
     /// PostgreSQL supports SECURITY DEFINER and SECURITY INVOKER clauses on functions,
     /// but sqlparser doesn't parse these. We remove them to allow parsing.
     fn preprocess_remove_security_clause(sql: &str) -> String {
-        let upper = sql.to_uppercase();
+        let upper = sql.to_ascii_uppercase();
 
         // Check if SECURITY clause exists
         if !upper.contains("SECURITY DEFINER") && !upper.contains("SECURITY INVOKER") {
@@ -2816,12 +2857,12 @@ impl Parser {
         let mut result = sql.to_string();
 
         // Remove SECURITY DEFINER (case-insensitive)
-        if let Some(pos) = result.to_uppercase().find("SECURITY DEFINER") {
+        if let Some(pos) = result.to_ascii_uppercase().find("SECURITY DEFINER") {
             result = format!("{}{}", &result[..pos].trim_end(), &result[pos + 16..]);
         }
 
         // Remove SECURITY INVOKER (case-insensitive)
-        if let Some(pos) = result.to_uppercase().find("SECURITY INVOKER") {
+        if let Some(pos) = result.to_ascii_uppercase().find("SECURITY INVOKER") {
             result = format!("{}{}", &result[..pos].trim_end(), &result[pos + 16..]);
         }
 
@@ -3039,8 +3080,15 @@ impl Parser {
 
     /// Check if SQL is a CREATE INDEX with USING clause
     pub fn is_create_index_using(sql: &str) -> bool {
-        let upper = sql.trim().to_uppercase();
-        upper.contains("CREATE INDEX") && upper.contains(" USING ")
+        Self::create_index_using_pos(&sql.to_ascii_uppercase()).is_some()
+    }
+
+    /// Where the `USING` of a `CREATE INDEX … USING …` stands in `upper`, the
+    /// upper-cased text: in the same statement, after its `CREATE INDEX`.
+    fn create_index_using_pos(upper: &str) -> Option<usize> {
+        let create = upper.find("CREATE INDEX")?;
+        let statement = upper.get(create..)?.split(';').next()?;
+        statement.find(" USING ").map(|at| create + at + 1)
     }
 
     /// Remove USING clause from CREATE INDEX statement for sqlparser compatibility
@@ -3053,22 +3101,15 @@ impl Parser {
     ///
     /// The index type is stored and can be extracted separately
     pub fn preprocess_create_index_using(sql: &str) -> (String, Option<String>) {
-        let upper = sql.to_uppercase();
-
-        if !upper.contains("USING") {
+        let Some(using_pos) = Self::create_index_using_pos(&sql.to_ascii_uppercase()) else {
             return (sql.to_string(), None);
-        }
-
-        let using_pos = match upper.find("USING") {
-            Some(pos) => pos,
-            None => return (sql.to_string(), None),
         };
 
         let before_using = sql[..using_pos].trim_end();
         let after_using = sql[using_pos + 5..].trim_start(); // Skip "USING"
 
         // Check if there's a parenthesis before USING (SQLite style: ON table(col) USING hnsw)
-        let has_paren_before = before_using.contains('(');
+        let has_paren_before = before_using.rsplit(';').next().unwrap_or("").contains('(');
 
         if has_paren_before {
             // SQLite style: CREATE INDEX idx ON table(col) USING hnsw
@@ -3078,14 +3119,25 @@ impl Parser {
                 .unwrap_or(after_using.len());
             let index_type = after_using[..index_type_end].trim().to_string();
             let remaining = after_using[index_type_end..].trim();
+            // What follows the statement stays.
+            let (tail, next) = remaining.split_once(';').unwrap_or((remaining, ""));
 
-            // Check for WITH clause
-            let cleaned_sql = if remaining.is_empty() || remaining == ";" {
-                format!("{};", before_using)
-            } else if remaining.to_uppercase().starts_with("WITH") {
-                format!("{} {};", before_using, remaining.trim_end_matches(';'))
+            // `WITH` and `WHERE` are the grammar's to read. Other clauses
+            // (`TABLESPACE`, MySQL's index options) are left out.
+            let kept = if crate::starts_with_icase(tail, "WITH") {
+                tail.trim_end()
             } else {
-                format!("{};", before_using)
+                sql_scan::tokens(tail)
+                    .iter()
+                    .find(|tok| tok.depth == 0 && tok.is_word(tail, "WHERE"))
+                    .and_then(|tok| tail.get(tok.start..))
+                    .unwrap_or("")
+                    .trim_end()
+            };
+            let cleaned_sql = if kept.is_empty() {
+                format!("{before_using};{next}")
+            } else {
+                format!("{before_using} {kept};{next}")
             };
 
             (cleaned_sql, Some(index_type))
@@ -3879,7 +3931,7 @@ impl Parser {
     /// statement string whose SECOND statement carries the bare
     /// `DELETE … RETURNING` still fails, and still reports its original
     /// diagnostic.
-    fn rewrite_delete_returning(sql: &str) -> Option<String> {
+    fn split_bare_delete_returning(sql: &str) -> Option<(String, &str)> {
         let after_delete = Self::strip_kw(sql, "DELETE")?;
         let after_from = Self::strip_kw(after_delete, "FROM")?;
         let (table, rest) = Self::read_object_name(after_from)?;
@@ -3889,9 +3941,94 @@ impl Parser {
         if !Self::starts_kw(rest, "RETURNING") {
             return None;
         }
+        Some((table, rest.trim_start()))
+    }
+
+    fn rewrite_delete_returning(sql: &str) -> Option<String> {
+        let (table, rest) = Self::split_bare_delete_returning(sql)?;
         // Everything from `RETURNING` onward is carried through VERBATIM —
         // including the projection list, a trailing `;` and anything after it.
-        Some(format!("DELETE FROM {table} WHERE TRUE {}", rest.trim_start()))
+        Some(format!("DELETE FROM {table} WHERE TRUE {rest}"))
+    }
+
+    /// Detects when `sqlparser 0.53` succeeded on `DELETE FROM <table> RETURNING ...`
+    /// only by binding `RETURNING` as a bare table alias (`alias = returning`).
+    ///
+    /// Rewrites two misbound shapes via [`Self::split_bare_delete_returning`]:
+    /// 1. `DELETE FROM t RETURNING (id)` / `RETURNING (returning)` / `RETURNING (a, b)`:
+    ///    `alias.columns` is non-empty and `delete.returning` is `None`.
+    /// 2. `DELETE FROM t RETURNING returning + 1` / `returning - 1` / `returning ~ ...` / `returning AS r`:
+    ///    `alias.columns` is empty, `delete.returning` is `Some(...)`, and the
+    ///    token immediately following the second `returning` is `AS` or a unary/infix
+    ///    punctuation operator (`+`, `-` excluding `->`, `~` excluding `~*`/`~=`).
+    ///
+    /// Preserves `DELETE FROM t returning RETURNING *`, `AS returning RETURNING ...`,
+    /// `"returning" RETURNING ...`, `returning RETURNING |/ 9`,
+    /// `returning RETURNING returning`, `returning RETURNING returning + 1`,
+    /// `returning RETURNING returning - 1`, `returning RETURNING returning AS r`,
+    /// `returning RETURNING (id)`, `returning WHERE ...`, and bare `returning`.
+    ///
+    /// # Precedence
+    ///
+    /// Because `DELETE FROM t RETURNING returning <op> ...` and
+    /// `DELETE FROM t returning RETURNING <op> ...` are lexically identical modulo
+    /// case and whitespace and PostgreSQL reserves `RETURNING`, `RETURNING returning <op> ...`
+    /// (`+`, `-`, `~`, `AS`) takes precedence over an unquoted bare table alias `returning`.
+    /// Callers pairing table alias `returning` with a unary `RETURNING` expression
+    /// (`-1`, `+1`, `~1`) must write `AS returning` or `"returning"`.
+    fn rewrite_misbound_delete_returning(processed_sql: &str, statements: &[Statement]) -> Option<String> {
+        let Some(Statement::Delete(delete)) = statements.first() else {
+            return None;
+        };
+        if !delete.tables.is_empty() || delete.using.is_some() || delete.selection.is_some() {
+            return None;
+        }
+        let from_tables = match &delete.from {
+            sqlparser::ast::FromTable::WithFromKeyword(t) | sqlparser::ast::FromTable::WithoutKeyword(t) => t,
+        };
+        let [table_with_joins] = from_tables.as_slice() else {
+            return None;
+        };
+        if !table_with_joins.joins.is_empty() {
+            return None;
+        }
+        let sqlparser::ast::TableFactor::Table { alias: Some(alias), .. } = &table_with_joins.relation else {
+            return None;
+        };
+        if alias.name.quote_style.is_some() || !alias.name.value.eq_ignore_ascii_case("returning") {
+            return None;
+        }
+
+        // Must match `DELETE FROM <plain_object_name> RETURNING ...` (rejects `AS returning`).
+        let (table, rest) = Self::split_bare_delete_returning(processed_sql)?;
+
+        let is_misbound_paren_returning = !alias.columns.is_empty() && delete.returning.is_none();
+        let is_misbound_col_returning = alias.columns.is_empty() && delete.returning.is_some() && {
+            let toks = sql_scan::tokens(rest);
+            let second_is_returning = toks.get(1).is_some_and(|t| t.is_word(rest, "RETURNING"));
+            let third_is_unary_op_or_as = toks.get(2).is_some_and(|t| {
+                if t.is_word(rest, "AS") {
+                    return true;
+                }
+                if t.kind != sql_scan::TokKind::Punct {
+                    return false;
+                }
+                let adj = rest.as_bytes().get(t.end).copied();
+                match t.text(rest).as_bytes().first().copied() {
+                    Some(b'+') => true,
+                    Some(b'-') => adj != Some(b'>'),
+                    Some(b'~') => !matches!(adj, Some(b'*' | b'=')),
+                    _ => false,
+                }
+            });
+            second_is_returning && third_is_unary_op_or_as
+        };
+
+        if is_misbound_paren_returning || is_misbound_col_returning {
+            Some(format!("DELETE FROM {table} WHERE TRUE {rest}"))
+        } else {
+            None
+        }
     }
 
     /// `REPLACE [INTO] t ...` -> `INSERT OR REPLACE INTO t ...`.
@@ -6048,6 +6185,59 @@ mod tests {
         }
     }
 
+    /// The method of `CREATE INDEX … USING …` is taken out of its own statement
+    /// only, and no other clause goes with it.
+    #[test]
+    fn create_index_using_leaves_the_rest_of_the_text() {
+        for (sql, text, method) in [
+            (
+                "CREATE INDEX i ON t(a) USING btree WHERE a > 0",
+                "CREATE INDEX i ON t(a) WHERE a > 0;",
+                "btree",
+            ),
+            (
+                "CREATE INDEX i ON t(a) USING btree; SELECT 1",
+                "CREATE INDEX i ON t(a); SELECT 1",
+                "btree",
+            ),
+            (
+                "CREATE INDEX i ON t(a) USING btree COMMENT 'x'",
+                "CREATE INDEX i ON t(a);",
+                "btree",
+            ),
+            (
+                "CREATE INDEX i ON t(a) USING btree TABLESPACE fast; SELECT 1",
+                "CREATE INDEX i ON t(a); SELECT 1",
+                "btree",
+            ),
+            (
+                "CREATE INDEX i ON t(a) USING btree TABLESPACE fast WHERE a > 0",
+                "CREATE INDEX i ON t(a) WHERE a > 0;",
+                "btree",
+            ),
+            (
+                "CREATE INDEX i ON t(a) USING hnsw WITH (m = 8)",
+                "CREATE INDEX i ON t(a) WITH (m = 8);",
+                "hnsw",
+            ),
+            (
+                "CREATE TABLE t (v INT); CREATE INDEX using_i ON t USING hnsw (v)",
+                "CREATE TABLE t (v INT); CREATE INDEX using_i ON t (v);",
+                "hnsw",
+            ),
+        ] {
+            assert!(Parser::is_create_index_using(sql), "{sql}");
+            assert_eq!(
+                Parser::preprocess_create_index_using(sql),
+                (text.to_string(), Some(method.to_string())),
+                "{sql}"
+            );
+        }
+        assert!(!Parser::is_create_index_using(
+            "CREATE INDEX i ON t(a); SELECT 1 FROM t JOIN u USING (a)"
+        ));
+    }
+
     #[test]
     fn test_parse_select() {
         let parser = Parser::new();
@@ -6956,7 +7146,7 @@ mod tests {
                 // is rejected at a different offset in the rewritten text.
                 "DELETE FROM t RETURNING id FROM",
             ] {
-                let direct = SqlParser::parse_sql(&PostgreSqlDialect {}, sql)
+                let direct = SqlParser::parse_sql(&PgDialect, sql)
                     .expect_err("fixture must be unparseable")
                     .to_string();
                 let err = parser.parse(sql).unwrap_err().to_string();
@@ -6966,6 +7156,206 @@ mod tests {
                 );
                 assert!(!err.contains("TRUE"), "the injected predicate leaked into {err:?}");
             }
+        }
+
+        #[test]
+        fn parse_fixes_bare_delete_returning_column_named_returning_and_parens() {
+            let parser = Parser::new();
+            for (sql, expect_where_true, expect_only) in [
+                ("DELETE FROM t RETURNING returning + 1", true, false),
+                ("DELETE FROM t RETURNING returning - 1", true, false),
+                ("DELETE FROM t RETURNING returning + 1 * 2", true, false),
+                ("DELETE FROM t RETURNING returning + 1 AS r", true, false),
+                ("DELETE FROM t RETURNING (returning)", true, false),
+                ("DELETE FROM t RETURNING (id)", true, false),
+                ("DELETE FROM t RETURNING (a, b)", true, false),
+                ("DELETE FROM t RETURNING returning", true, false),
+                ("DELETE FROM t RETURNING returning AS r", true, false),
+                ("DELETE FROM public.t RETURNING returning + 1", true, false),
+                ("DELETE FROM ONLY t RETURNING returning + 1", true, true),
+                ("DELETE FROM t WHERE id = 1 RETURNING returning + 1", false, false),
+            ] {
+                if expect_only {
+                    assert!(Parser::has_dml_only(sql), "expected ONLY flag on {sql:?}");
+                }
+                let stmt = parser
+                    .parse_one(sql)
+                    .unwrap_or_else(|e| panic!("{sql:?} failed to parse: {e}"));
+                let Statement::Delete(delete) = stmt else {
+                    panic!("{sql:?} did not parse as DELETE");
+                };
+                let table = match &delete.from {
+                    sqlparser::ast::FromTable::WithFromKeyword(t) | sqlparser::ast::FromTable::WithoutKeyword(t) => {
+                        t.first().unwrap()
+                    }
+                };
+                match &table.relation {
+                    sqlparser::ast::TableFactor::Table { alias, .. } => {
+                        assert!(alias.is_none(), "misbound alias for {sql:?}: {alias:?}");
+                    }
+                    other => panic!("unexpected relation for {sql:?}: {other:?}"),
+                }
+                if expect_where_true {
+                    assert_eq!(
+                        delete.selection,
+                        Some(sqlparser::ast::Expr::Value(sqlparser::ast::Value::Boolean(true))),
+                        "missing WHERE TRUE for {sql:?}"
+                    );
+                }
+                let ret = delete.returning.expect("missing RETURNING items");
+                assert!(!ret.is_empty(), "{sql:?}");
+                if sql.ends_with("RETURNING returning + 1") {
+                    match &ret[0] {
+                        sqlparser::ast::SelectItem::UnnamedExpr(sqlparser::ast::Expr::BinaryOp {
+                            left,
+                            op: sqlparser::ast::BinaryOperator::Plus,
+                            ..
+                        }) => match left.as_ref() {
+                            sqlparser::ast::Expr::Identifier(ident) => {
+                                assert_eq!(ident.value, "returning", "{sql:?}");
+                            }
+                            other => panic!("expected Identifier(returning) on LHS for {sql:?}, got {other:?}"),
+                        },
+                        other => panic!("expected BinaryOp(returning + 1) for {sql:?}, got {other:?}"),
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn parse_preserves_bare_table_alias_returning() {
+            let parser = Parser::new();
+            for (sql, expect_returning, expect_selection) in [
+                ("DELETE FROM t returning RETURNING *", true, false),
+                ("DELETE FROM t AS returning RETURNING *", true, false),
+                ("DELETE FROM t AS returning RETURNING -1", true, false),
+                ("DELETE FROM t \"returning\" RETURNING -1", true, false),
+                ("DELETE FROM t returning RETURNING |/ 9", true, false),
+                ("DELETE FROM t returning RETURNING returning", true, false),
+                ("DELETE FROM t returning RETURNING returning + 1", true, false),
+                ("DELETE FROM t returning RETURNING returning - 1", true, false),
+                ("DELETE FROM t returning RETURNING returning AS r", true, false),
+                ("DELETE FROM t returning RETURNING (id)", true, false),
+                ("DELETE FROM t returning WHERE id = 1", false, true),
+                ("DELETE FROM t returning", false, false),
+            ] {
+                let stmt = parser
+                    .parse_one(sql)
+                    .unwrap_or_else(|e| panic!("{sql:?} failed to parse: {e}"));
+                let Statement::Delete(delete) = stmt else {
+                    panic!("{sql:?} did not parse as DELETE");
+                };
+                let table = match &delete.from {
+                    sqlparser::ast::FromTable::WithFromKeyword(t) | sqlparser::ast::FromTable::WithoutKeyword(t) => {
+                        t.first().unwrap()
+                    }
+                };
+                match &table.relation {
+                    sqlparser::ast::TableFactor::Table { alias: Some(alias), .. } => {
+                        assert_eq!(alias.name.value, "returning", "{sql:?}");
+                        assert!(alias.columns.is_empty(), "{sql:?}");
+                    }
+                    other => panic!("expected alias `returning` for {sql:?}, got {other:?}"),
+                }
+                assert_eq!(delete.returning.is_some(), expect_returning, "{sql:?}");
+                assert_eq!(delete.selection.is_some(), expect_selection, "{sql:?}");
+
+                if let Some(ret) = &delete.returning {
+                    match sql {
+                        "DELETE FROM t AS returning RETURNING -1" | "DELETE FROM t \"returning\" RETURNING -1" => {
+                            assert!(
+                                matches!(
+                                    ret.as_slice(),
+                                    [sqlparser::ast::SelectItem::UnnamedExpr(sqlparser::ast::Expr::UnaryOp {
+                                        op: sqlparser::ast::UnaryOperator::Minus,
+                                        ..
+                                    })]
+                                ),
+                                "expected UnaryOp(-, 1) for {sql:?}, got {ret:?}"
+                            );
+                        }
+                        "DELETE FROM t returning RETURNING |/ 9" => {
+                            assert!(
+                                matches!(
+                                    ret.as_slice(),
+                                    [sqlparser::ast::SelectItem::UnnamedExpr(sqlparser::ast::Expr::UnaryOp {
+                                        op: sqlparser::ast::UnaryOperator::PGSquareRoot,
+                                        ..
+                                    })]
+                                ),
+                                "expected UnaryOp(PGSquareRoot, 9) for {sql:?}, got {ret:?}"
+                            );
+                        }
+                        "DELETE FROM t returning RETURNING returning - 1" => {
+                            assert!(
+                                matches!(
+                                    ret.as_slice(),
+                                    [sqlparser::ast::SelectItem::UnnamedExpr(
+                                        sqlparser::ast::Expr::BinaryOp {
+                                            op: sqlparser::ast::BinaryOperator::Minus,
+                                            ..
+                                        }
+                                    )]
+                                ),
+                                "expected BinaryOp(returning - 1) for {sql:?}, got {ret:?}"
+                            );
+                        }
+                        "DELETE FROM t returning RETURNING returning AS r" => {
+                            assert!(
+                                matches!(
+                                    ret.as_slice(),
+                                    [sqlparser::ast::SelectItem::ExprWithAlias { alias, .. }] if alias.value == "r"
+                                ),
+                                "expected ExprWithAlias(returning AS r) for {sql:?}, got {ret:?}"
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        #[test]
+        fn parse_pins_delete_returning_precedence_over_bare_alias() {
+            let parser = Parser::new();
+            let stmt = parser
+                .parse_one("DELETE FROM t returning RETURNING -1")
+                .expect("documented precedence form parses");
+            let Statement::Delete(delete) = stmt else {
+                panic!("expected DELETE");
+            };
+            let table = match &delete.from {
+                sqlparser::ast::FromTable::WithFromKeyword(t) | sqlparser::ast::FromTable::WithoutKeyword(t) => {
+                    t.first().unwrap()
+                }
+            };
+            match &table.relation {
+                sqlparser::ast::TableFactor::Table { alias, .. } => {
+                    assert!(alias.is_none(), "expected alias = None, got {alias:?}");
+                }
+                other => panic!("unexpected relation: {other:?}"),
+            }
+            assert_eq!(
+                delete.selection,
+                Some(sqlparser::ast::Expr::Value(sqlparser::ast::Value::Boolean(true)))
+            );
+            let ret = delete.returning.expect("missing RETURNING items");
+            assert!(
+                matches!(
+                    ret.as_slice(),
+                    [sqlparser::ast::SelectItem::UnnamedExpr(
+                        sqlparser::ast::Expr::BinaryOp {
+                            left,
+                            op: sqlparser::ast::BinaryOperator::Minus,
+                            ..
+                        }
+                    )] if matches!(
+                        left.as_ref(),
+                        sqlparser::ast::Expr::Identifier(ident) if ident.value.eq_ignore_ascii_case("returning")
+                    )
+                ),
+                "expected BinaryOp(Ident(RETURNING), Minus, 1), got {ret:?}"
+            );
         }
     }
 
@@ -7030,7 +7420,7 @@ mod tests {
             ] {
                 // The rewrite must be the reason it parses: sqlparser alone rejects it.
                 assert!(
-                    SqlParser::parse_sql(&PostgreSqlDialect {}, sql).is_err(),
+                    SqlParser::parse_sql(&PgDialect, sql).is_err(),
                     "fixture must need the rewrite: {sql}"
                 );
                 let stmt = parser
@@ -7078,7 +7468,7 @@ mod tests {
                 "ALTER TABLE c ADD FOREIGN KEY (p) REFERENCES par(id) ON DELETE SET NULL",
                 "CREATE TABLE c (p INT REFERENCES par)",
             ] {
-                assert!(SqlParser::parse_sql(&PostgreSqlDialect {}, sql).is_ok(), "{sql}");
+                assert!(SqlParser::parse_sql(&PgDialect, sql).is_ok(), "{sql}");
                 assert!(
                     Parser::rewrite_fk_default_referenced_columns(sql).is_none(),
                     "rewrite must decline `{sql}`"
@@ -7122,7 +7512,7 @@ mod tests {
                 "ALTER TABLE c ADD FOREIGN KEY (p) REFERENCES par ON DELETE",
                 "CREATE TABLE c (p INT, FOREIGN KEY (p) REFERENCES par, PRIMARY KEY)",
             ] {
-                let direct = SqlParser::parse_sql(&PostgreSqlDialect {}, sql)
+                let direct = SqlParser::parse_sql(&PgDialect, sql)
                     .expect_err("fixture must be unparseable")
                     .to_string();
                 let err = parser.parse(sql).unwrap_err().to_string();

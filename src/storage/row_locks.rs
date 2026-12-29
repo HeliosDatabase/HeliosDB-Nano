@@ -86,6 +86,47 @@ const SHARDS: usize = 256;
 /// How many change epochs the tables are spread over.
 const EPOCH_SLOTS: usize = 1024;
 
+/// How many table buckets and thread stripes track in-flight table mutations.
+const IN_FLIGHT_BUCKETS: usize = 64;
+const IN_FLIGHT_STRIPES: usize = 8;
+
+#[repr(align(64))]
+#[derive(Debug, Default)]
+struct PaddedAtomicU64(AtomicU64);
+
+/// RAII guard keeping a table's in-flight mutation stripe non-zero while a writer
+/// is publishing RocksDB, row-cache, SMFI, and ART state before advancing epochs.
+#[derive(Debug)]
+pub struct InFlightTableMutationGuard<'a> {
+    slot: Option<&'a AtomicU64>,
+}
+
+impl Drop for InFlightTableMutationGuard<'_> {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(slot) = self.slot {
+            slot.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
+/// Owned variant of [`InFlightTableMutationGuard`] for commit paths that cross
+/// async `.await` points or move across preparation/finish structs.
+#[derive(Debug)]
+pub struct OwnedInFlightTableMutationGuard {
+    locks: Arc<RowLocks>,
+    slot_idx: usize,
+}
+
+impl Drop for OwnedInFlightTableMutationGuard {
+    #[inline]
+    fn drop(&mut self) {
+        if let Some(slot) = self.locks.in_flight_mutations.get(self.slot_idx) {
+            slot.0.fetch_sub(1, Ordering::SeqCst);
+        }
+    }
+}
+
 /// The longest a waiter sleeps before it looks at its deadlines and the cancel flag.
 const WAIT_TICK: Duration = Duration::from_millis(50);
 
@@ -251,6 +292,44 @@ pub(crate) enum EscrowClaimOutcome {
 enum EscrowCommitTry {
     Busy,
     Acquired(Option<AcquiredEscrowCached>),
+}
+
+#[derive(Debug)]
+enum PrevEscrowPromoteLock {
+    AlreadyExclusive,
+    WasNone,
+    WasShared(i32),
+    WasEscrow(Box<EscrowHoldState>, Option<CachedEscrowRow>),
+}
+
+pub(crate) struct EscrowPromoteLockGuard<'a> {
+    locks: &'a RowLocks,
+    owner: u64,
+    key: RowKey,
+    prev: Option<PrevEscrowPromoteLock>,
+}
+
+impl EscrowPromoteLockGuard<'_> {
+    #[inline]
+    pub(crate) fn needs_held_rows_entry(&self) -> bool {
+        matches!(
+            self.prev,
+            Some(PrevEscrowPromoteLock::WasNone | PrevEscrowPromoteLock::WasEscrow(_, _))
+        )
+    }
+
+    #[inline]
+    pub(crate) fn commit(mut self) {
+        self.prev = None;
+    }
+}
+
+impl Drop for EscrowPromoteLockGuard<'_> {
+    fn drop(&mut self) {
+        if let Some(prev) = self.prev.take() {
+            self.locks.revert_escrow_promotion(self.owner, self.key, prev);
+        }
+    }
 }
 
 #[derive(Debug)]
@@ -764,6 +843,9 @@ pub struct RowLocks {
     /// The partitioned tables whose rows went to another partition, by table hash
     /// ([`RowsLanding`]).
     landings: Mutex<HashMap<u64, Landings>>,
+    /// Per-table-bucket, thread-striped in-flight mutation counters fenced around
+    /// RocksDB write -> row_cache.invalidate -> SMFI update -> epoch advance.
+    in_flight_mutations: Box<[PaddedAtomicU64]>,
 }
 
 /// Rows of one partition were stored again in another one.
@@ -884,6 +966,9 @@ impl RowLocks {
             has_thread_bound: AtomicUsize::new(0),
             left: Mutex::new(HashMap::new()),
             landings: Mutex::new(HashMap::new()),
+            in_flight_mutations: (0..(IN_FLIGHT_BUCKETS * IN_FLIGHT_STRIPES))
+                .map(|_| PaddedAtomicU64::default())
+                .collect(),
         }
     }
 
@@ -1056,6 +1141,49 @@ impl RowLocks {
     }
 
     #[inline]
+    fn in_flight_slot_idx(table: &str) -> usize {
+        let bucket = (table_hash(table) as usize) % IN_FLIGHT_BUCKETS;
+        let stripe = (current_thread_token() as usize) & (IN_FLIGHT_STRIPES - 1);
+        bucket * IN_FLIGHT_STRIPES + stripe
+    }
+
+    /// Mark a table mutation in flight until the returned guard drops after
+    /// RocksDB write, row-cache invalidation, SMFI/ART update, and epoch bump.
+    #[inline]
+    pub fn begin_table_mutation(&self, table: &str) -> InFlightTableMutationGuard<'_> {
+        let idx = Self::in_flight_slot_idx(table);
+        let slot = self.in_flight_mutations.get(idx).map(|entry| {
+            entry.0.fetch_add(1, Ordering::SeqCst);
+            &entry.0
+        });
+        InFlightTableMutationGuard { slot }
+    }
+
+    /// Owned variant of [`Self::begin_table_mutation`].
+    #[inline]
+    pub fn begin_table_mutation_owned(self: &Arc<Self>, table: &str) -> OwnedInFlightTableMutationGuard {
+        let idx = Self::in_flight_slot_idx(table);
+        if let Some(entry) = self.in_flight_mutations.get(idx) {
+            entry.0.fetch_add(1, Ordering::SeqCst);
+        }
+        OwnedInFlightTableMutationGuard {
+            locks: Arc::clone(self),
+            slot_idx: idx,
+        }
+    }
+
+    /// Returns `true` if any thread currently has an in-flight mutation fence
+    /// on `table`'s bucket.
+    #[inline]
+    pub fn has_in_flight_mutation(&self, table: &str) -> bool {
+        let bucket = (table_hash(table) as usize) % IN_FLIGHT_BUCKETS;
+        let base = bucket * IN_FLIGHT_STRIPES;
+        self.in_flight_mutations
+            .get(base..base + IN_FLIGHT_STRIPES)
+            .is_some_and(|slots| slots.iter().any(|slot| slot.0.load(Ordering::SeqCst) != 0))
+    }
+
+    #[inline]
     #[allow(clippy::indexing_slicing)]
     fn untracked_epoch_slot_of(&self, hash: u64) -> &AtomicU64 {
         &self.untracked_epochs[(hash % EPOCH_SLOTS as u64) as usize]
@@ -1152,6 +1280,124 @@ impl RowLocks {
             }
         }
         self.lock_contended_with_mode(owner, key, table, row_id, mode, bounds)
+    }
+
+    pub(crate) fn lock_for_escrow_promotion(
+        &self,
+        owner: u64,
+        table: &str,
+        row_id: u64,
+        bounds: RowLockBounds,
+    ) -> Result<EscrowPromoteLockGuard<'_>> {
+        let key = RowKey::new(table, row_id);
+        let prev = {
+            let mut state = self.shard(key).state.lock();
+            Self::try_acquire_for_escrow_promote_in_shard(&mut state, owner, key)
+        };
+        let prev = match prev {
+            Some(prev) => prev,
+            None => self.lock_contended_with_try(owner, key, table, row_id, RowLockMode::Update, bounds, |state| {
+                Self::try_acquire_for_escrow_promote_in_shard(state, owner, key)
+            })?,
+        };
+        Ok(EscrowPromoteLockGuard {
+            locks: self,
+            owner,
+            key,
+            prev: Some(prev),
+        })
+    }
+
+    #[inline]
+    fn try_acquire_for_escrow_promote_in_shard(
+        state: &mut ShardState,
+        owner: u64,
+        key: RowKey,
+    ) -> Option<PrevEscrowPromoteLock> {
+        let pid = current_backend_pid();
+        match state.rows.get_mut(&key) {
+            None => {
+                state.rows.insert(key, LockHolders::Exclusive { owner, pid });
+                Some(PrevEscrowPromoteLock::WasNone)
+            }
+            Some(LockHolders::Exclusive { owner: holder, .. }) => {
+                if *holder == owner {
+                    Some(PrevEscrowPromoteLock::AlreadyExclusive)
+                } else {
+                    None
+                }
+            }
+            Some(holders @ LockHolders::Shared(_)) => {
+                let sole_owner_pid = match holders {
+                    LockHolders::Shared(list) => match list.as_slice() {
+                        [(h, old_pid)] if *h == owner => Some(*old_pid),
+                        _ => None,
+                    },
+                    _ => None,
+                };
+                if let Some(old_pid) = sole_owner_pid {
+                    *holders = LockHolders::Exclusive { owner, pid };
+                    Some(PrevEscrowPromoteLock::WasShared(old_pid))
+                } else {
+                    None
+                }
+            }
+            Some(LockHolders::Escrow(_)) => {
+                let sole_owner = matches!(
+                    state.rows.get(&key),
+                    Some(LockHolders::Escrow(esc))
+                        if !esc.claims_iter().any(|(h, _)| h != owner)
+                            && esc.commit_holder.is_none_or(|(h, _)| h == owner)
+                );
+                if sole_owner {
+                    let prev_cached = state.escrow_cache.remove(&key);
+                    let Some(LockHolders::Escrow(prev_esc)) =
+                        state.rows.insert(key, LockHolders::Exclusive { owner, pid })
+                    else {
+                        unreachable!();
+                    };
+                    Some(PrevEscrowPromoteLock::WasEscrow(prev_esc, prev_cached))
+                } else {
+                    None
+                }
+            }
+        }
+    }
+
+    fn revert_escrow_promotion(&self, owner: u64, key: RowKey, prev: PrevEscrowPromoteLock) {
+        if matches!(prev, PrevEscrowPromoteLock::AlreadyExclusive) {
+            return;
+        }
+        let shard = self.shard(key);
+        let mut evicted_cache = None;
+        let mut state = shard.state.lock();
+        let still_mine = matches!(
+            state.rows.get(&key),
+            Some(LockHolders::Exclusive { owner: holder, .. }) if *holder == owner
+        );
+        if !still_mine {
+            return;
+        }
+        match prev {
+            PrevEscrowPromoteLock::AlreadyExclusive => return,
+            PrevEscrowPromoteLock::WasNone => {
+                state.rows.remove(&key);
+            }
+            PrevEscrowPromoteLock::WasShared(pid) => {
+                state.rows.insert(key, LockHolders::Shared(vec![(owner, pid)]));
+            }
+            PrevEscrowPromoteLock::WasEscrow(esc, cached_opt) => {
+                state.rows.insert(key, LockHolders::Escrow(esc));
+                if let Some(cached) = cached_opt {
+                    evicted_cache = Self::upsert_escrow_cache(&mut state, key, cached);
+                }
+            }
+        }
+        if state.waiting > 0 && state.waiters.iter().any(|w| w.key == key) {
+            shard.released.notify_all();
+        }
+        drop(state);
+        drop(evicted_cache);
     }
 
     #[inline]
@@ -1253,6 +1499,23 @@ impl RowLocks {
         mode: RowLockMode,
         bounds: RowLockBounds,
     ) -> Result<RowLockOutcome> {
+        self.lock_contended_with_try(owner, key, table, row_id, mode, bounds, |state| {
+            Self::try_acquire_in_shard(state, owner, key, mode)
+        })
+    }
+
+    #[cold]
+    #[allow(clippy::too_many_arguments)]
+    fn lock_contended_with_try<T: Send>(
+        &self,
+        owner: u64,
+        key: RowKey,
+        table: &str,
+        row_id: u64,
+        mode: RowLockMode,
+        bounds: RowLockBounds,
+        mut try_acquire: impl FnMut(&mut ShardState) -> Option<T> + Send,
+    ) -> Result<T> {
         self.contended.fetch_add(1, Ordering::Relaxed);
         let shard = self.shard(key);
         let started = Instant::now();
@@ -1274,7 +1537,7 @@ impl RowLocks {
             });
             let mut last_recorded_blocker: Option<u64> = None;
             let outcome = loop {
-                if let Some(acquired) = Self::try_acquire_in_shard(&mut state, owner, key, mode) {
+                if let Some(acquired) = try_acquire(&mut state) {
                     break Ok(acquired);
                 }
                 let blockers = Self::blockers_of(&state, key, owner);
@@ -2670,5 +2933,20 @@ mod tests {
             assert!(locks.holder("t", 3).is_some());
         }
         assert_eq!(locks.holder("t", 3), None);
+    }
+
+    #[test]
+    fn in_flight_mutation_guard_fences_concurrent_threads_until_drop() {
+        let locks = Arc::new(RowLocks::new());
+        assert!(!locks.has_in_flight_mutation("t"));
+        {
+            let _g1 = locks.begin_table_mutation("t");
+            assert!(locks.has_in_flight_mutation("t"));
+            let _g2 = locks.begin_table_mutation_owned("t");
+            assert!(locks.has_in_flight_mutation("t"));
+            drop(_g1);
+            assert!(locks.has_in_flight_mutation("t"));
+        }
+        assert!(!locks.has_in_flight_mutation("t"));
     }
 }

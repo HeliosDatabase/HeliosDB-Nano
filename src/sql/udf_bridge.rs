@@ -388,6 +388,8 @@ pub(crate) fn run_under_routine_scope<R>(
     struct RoleRestoreGuard {
         scoped: std::sync::Arc<crate::session::scoped::SessionScopedState>,
         prev_role: Option<std::sync::Arc<str>>,
+        /// The rows are the owner's as well, not those of a request's token.
+        _own_rights: crate::privileges::request::OwnRights,
     }
     impl Drop for RoleRestoreGuard {
         fn drop(&mut self) {
@@ -406,7 +408,11 @@ pub(crate) fn run_under_routine_scope<R>(
                 .to_string();
             let prev_role = scoped.access().role();
             scoped.access().set_role(Some(&owner));
-            Some(RoleRestoreGuard { scoped, prev_role })
+            Some(RoleRestoreGuard {
+                scoped,
+                prev_role,
+                _own_rights: crate::privileges::request::with_own_rights(),
+            })
         } else {
             None
         }

@@ -209,6 +209,11 @@ impl From<Error> for ApiError {
             Error::Protocol(msg) => ApiError::bad_request(msg),
             Error::BranchMerge(msg) => ApiError::unprocessable_entity(msg),
             Error::MergeConflict(msg) => ApiError::conflict(msg),
+            // A row the policies do not let the role write (42501, as on the wire).
+            Error::ConstraintViolation(msg) if msg.contains("row-level security") => ApiError {
+                code: Some("42501".to_string()),
+                ..ApiError::forbidden(msg)
+            },
             Error::ConstraintViolation(msg) => ApiError::conflict(msg),
             // Write-write or read-write serialization conflict — 409 Conflict; the
             // client retries the whole statement/transaction.

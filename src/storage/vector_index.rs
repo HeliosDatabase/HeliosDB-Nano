@@ -409,12 +409,54 @@ impl VectorIndexManager {
 
     /// Stage authoritative latest row images and invalidate every vector dump
     /// in the owning heap batch. No hook or mutation is executed here.
+    fn effective_target<'a>(
+        meta: &'a VectorIndexMetadata,
+        overrides: Option<&'a (
+            std::collections::HashSet<String>,
+            std::collections::HashMap<String, (String, String)>,
+        )>,
+    ) -> Option<(&'a str, &'a str)> {
+        if let Some((retired, owners)) = overrides {
+            if retired.contains(&meta.name) {
+                return None;
+            }
+            if let Some((table, column)) = owners.get(&meta.name) {
+                return Some((table.as_str(), column.as_str()));
+            }
+        }
+        Some((meta.table_name.as_str(), meta.column_name.as_str()))
+    }
+
+    fn effective_table_name<'a>(
+        meta: &'a VectorIndexMetadata,
+        overrides: Option<&'a (
+            std::collections::HashSet<String>,
+            std::collections::HashMap<String, (String, String)>,
+        )>,
+    ) -> Option<&'a str> {
+        Self::effective_target(meta, overrides).map(|(table, _)| table)
+    }
+
     pub(crate) fn stage_row_images(
         &self,
         table: &str,
         row: u64,
         schema: &crate::Schema,
         tuple: Option<&crate::Tuple>,
+        batch: &mut rocksdb::WriteBatch,
+        ceiling: usize,
+    ) -> Result<()> {
+        self.stage_row_images_with_journal(table, row, schema, tuple, None, batch, ceiling)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn stage_row_images_with_journal(
+        &self,
+        table: &str,
+        row: u64,
+        schema: &crate::Schema,
+        tuple: Option<&crate::Tuple>,
+        journal: Option<&super::ddl_journal::DdlJournal>,
         batch: &mut rocksdb::WriteBatch,
         ceiling: usize,
     ) -> Result<()> {
@@ -433,18 +475,24 @@ impl VectorIndexManager {
                 }
             }
         }
+        let overrides = journal.and_then(super::ddl_journal::DdlJournal::vector_index_overrides);
         let metadata: Vec<_> = self
             .metadata
             .read()
             .values()
-            .filter(|meta| meta.table_name == table)
-            .cloned()
+            .filter_map(|meta| {
+                Self::effective_target(meta, overrides.as_ref())
+                    .filter(|(t, _)| *t == table)
+                    .map(|(_, col)| (meta.clone(), col.to_string()))
+            })
             .collect();
-        for meta in metadata {
+        for (meta, column_name) in metadata {
+            #[cfg(not(feature = "vector-persist"))]
+            let _ = &column_name;
             batch.delete(super::index_snapshot::vec_snapshot_marker_key(&meta.name));
             #[cfg(feature = "vector-persist")]
             if let VectorIndexType::Persistent(config) = &meta.index_type {
-                let vector = tuple.and_then(|tuple| Self::tuple_vector_value(schema, tuple, &meta.column_name));
+                let vector = tuple.and_then(|tuple| Self::tuple_vector_value(schema, tuple, &column_name));
                 if vector.is_some_and(|vector| vector.len() != config.dimension) {
                     return Err(Error::query_execution(format!(
                         "vector dimension mismatch for index '{}'",
@@ -534,10 +582,11 @@ impl VectorIndexManager {
     }
 
     fn persistent_names_on_table(&self, table: &str) -> Vec<String> {
+        let overrides = super::ddl_journal::active_vector_index_overrides();
         self.metadata
             .read()
             .values()
-            .filter(|meta| meta.table_name == table)
+            .filter(|meta| Self::effective_table_name(meta, overrides.as_ref()) == Some(table))
             .filter(|meta| matches!(meta.index_type, VectorIndexType::Persistent(_)))
             .map(|meta| meta.name.clone())
             .collect()
@@ -655,6 +704,30 @@ impl VectorIndexManager {
             .any(|(index_name, _)| !self.follows_replicated_records(index_name))
     }
 
+    /// A rename gave the table of `indexes` the name `new_table`. By the indexes' names,
+    /// not by the old table name: at the commit of a transaction that name may already be
+    /// another table's, with indexes of its own.
+    pub(crate) fn move_to_table(&self, indexes: &std::collections::HashSet<String>, old_table: &str, new_table: &str) {
+        if self.has_any_index() {
+            let _registry_operation = self.registry_operation();
+            let _publication = self.begin_publication();
+            let mut metadata = self.metadata.write();
+            for name in indexes {
+                if let Some(meta) = metadata.get_mut(name) {
+                    meta.table_name = new_table.to_string();
+                }
+            }
+        }
+        match self.hook_faults.remove(old_table) {
+            Some((_, faults)) => {
+                self.hook_faults.insert(new_table.to_string(), faults);
+            }
+            None => {
+                self.hook_faults.remove(new_table);
+            }
+        }
+    }
+
     /// Relabel metadata once from ORIGINAL to final column names. Bulk mapping
     /// handles rename cycles without changing graph identity/config/records.
     /// Called only in ordinary publication after all owned write leases settle.
@@ -665,6 +738,28 @@ impl VectorIndexManager {
         for meta in metadata.values_mut().filter(|meta| meta.table_name == table) {
             if let Some((_, new)) = renames.iter().find(|(old, _)| old == &meta.column_name) {
                 meta.column_name.clone_from(new);
+            }
+        }
+    }
+
+    /// Relabel metadata for the named vector indexes from ORIGINAL to final column names.
+    /// Targeting by index name prevents hitting a newly recreated table's index when
+    /// `RENAME COLUMN` and `RENAME TO` + recreate occur in the same transaction.
+    pub(crate) fn relabel_index_columns(&self, index_names: &[String], renames: &[(String, String)]) {
+        if index_names.is_empty() || renames.is_empty() {
+            return;
+        }
+        let _registry_operation = self.registry_operation();
+        let _publication = self.begin_publication();
+        let mut metadata = self.metadata.write();
+        for name in index_names {
+            if let Some(meta) = metadata.get_mut(name) {
+                if let Some((_, new)) = renames
+                    .iter()
+                    .find(|(old, _)| old.eq_ignore_ascii_case(&meta.column_name))
+                {
+                    meta.column_name.clone_from(new);
+                }
             }
         }
     }
@@ -1568,7 +1663,7 @@ impl VectorIndexManager {
             #[cfg(feature = "vector-persist")]
             target,
         };
-        ddl.after_write_before_publication(move |success| purge.settle(success));
+        ddl.after_write_engine_before_publication(move |success| purge.settle(success));
         Ok(())
     }
 
@@ -2000,10 +2095,11 @@ impl VectorIndexManager {
 
     /// List all indexes for a table and column
     pub fn find_indexes(&self, table_name: &str, column_name: &str) -> Vec<String> {
+        let overrides = super::ddl_journal::active_vector_index_overrides();
         let metadata = self.metadata.read();
         metadata
             .values()
-            .filter(|meta| meta.table_name == table_name && meta.column_name == column_name)
+            .filter(|meta| Self::effective_target(meta, overrides.as_ref()) == Some((table_name, column_name)))
             .map(|meta| meta.name.clone())
             .collect()
     }
@@ -2028,11 +2124,14 @@ impl VectorIndexManager {
         if !self.has_any_index() {
             return Vec::new();
         }
+        let overrides = super::ddl_journal::active_vector_index_overrides();
         let metadata = self.metadata.read();
         let mut out = Vec::new();
         for meta in metadata.values() {
-            if meta.table_name == table_name {
-                out.push((meta.name.clone(), meta.column_name.clone()));
+            if let Some((table, column)) = Self::effective_target(meta, overrides.as_ref()) {
+                if table == table_name {
+                    out.push((meta.name.clone(), column.to_string()));
+                }
             }
         }
         out
@@ -2044,8 +2143,26 @@ impl VectorIndexManager {
         if !self.has_any_index() {
             return false;
         }
+        let overrides = super::ddl_journal::active_vector_index_overrides();
         let metadata = self.metadata.read();
-        metadata.values().any(|meta| meta.table_name == table_name)
+        metadata
+            .values()
+            .any(|meta| Self::effective_table_name(meta, overrides.as_ref()) == Some(table_name))
+    }
+
+    pub(crate) fn table_has_indexes_with_journal(
+        &self,
+        table_name: &str,
+        journal: Option<&super::ddl_journal::DdlJournal>,
+    ) -> bool {
+        if !self.has_any_index() {
+            return false;
+        }
+        let overrides = journal.and_then(super::ddl_journal::DdlJournal::vector_index_overrides);
+        let metadata = self.metadata.read();
+        metadata
+            .values()
+            .any(|meta| Self::effective_table_name(meta, overrides.as_ref()) == Some(table_name))
     }
 
     /// Physical (tombstone-inclusive) entry count for an index. Used by the
@@ -3190,7 +3307,7 @@ fn metadata_matches(
 /// returns the negated dot product. The dimension-mismatch guard stays here
 /// because the kernels assert equal lengths while exact scans historically
 /// rank mismatched records last via +INF.
-fn exact_distance(metric: DistanceMetric, a: &Vector, b: &Vector) -> f32 {
+pub fn exact_distance(metric: DistanceMetric, a: &Vector, b: &Vector) -> f32 {
     if a.len() != b.len() {
         return f32::INFINITY;
     }
@@ -3330,6 +3447,40 @@ mod tests {
         manager.mark_snapshot_clean();
         manager.insert_vector("u_vec", 2, &vec![0.0, 1.0]).unwrap();
         assert_eq!(calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn a_renamed_table_takes_its_own_indexes_and_no_other() {
+        let manager = VectorIndexManager::new();
+        for (index, table) in [("live_h", "live"), ("fresh_h", "fresh"), ("again_h", "live")] {
+            manager
+                .create_index(index.into(), table.into(), "v".into(), 2, DistanceMetric::L2)
+                .unwrap();
+        }
+        let schema = crate::Schema::new(vec![crate::Column::new("v", crate::DataType::Vector(2))]);
+        let wrong = crate::Tuple::new(vec![crate::Value::Vector(vec![1.0])]);
+        manager.on_row_insert("live", 1, &schema, &wrong);
+        let faults = manager.hook_error_generation("live");
+        assert_ne!(faults, Some(0));
+
+        // `again_h` belongs to a table that took the name since.
+        let names = |names: &[&str]| names.iter().map(|name| name.to_string()).collect();
+        manager.move_to_table(&names(&["live_h"]), "live", "old");
+        manager.move_to_table(&names(&["fresh_h"]), "fresh", "live");
+        let on = |table: &str| {
+            let mut indexes: Vec<String> = manager
+                .indexes_on_table(table)
+                .into_iter()
+                .map(|(name, _)| name)
+                .collect();
+            indexes.sort();
+            indexes
+        };
+        assert_eq!(on("old"), ["live_h"]);
+        assert_eq!(on("live"), ["again_h", "fresh_h"]);
+        assert!(on("fresh").is_empty());
+        assert_eq!(manager.hook_error_generation("old"), faults);
+        assert_eq!(manager.hook_error_generation("live"), Some(0));
     }
 
     #[test]

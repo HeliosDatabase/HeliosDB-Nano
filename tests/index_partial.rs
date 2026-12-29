@@ -791,3 +791,64 @@ async fn over_the_postgresql_wire() {
     );
     server.abort();
 }
+
+/// A condition that versions before 5.5.1 read differently.
+const LIVE: &str = "removed IS DISTINCT FROM true AND live";
+
+/// A database whose stored rows repeat a key of the UNIQUE index `index`, as an
+/// earlier version could leave it.
+fn with_repeated_keys(dir: &std::path::Path, index: &str, create: &str) -> heliosdb_nano::Config {
+    let mut config = heliosdb_nano::Config::default();
+    config.storage.path = Some(dir.to_path_buf());
+    config.storage.memory_only = false;
+    let db = EmbeddedDatabase::with_config(config.clone()).unwrap();
+    db.execute("CREATE TABLE people (id INT PRIMARY KEY, email TEXT, removed BOOLEAN, live BOOLEAN)")
+        .unwrap();
+    db.execute(&format!(
+        "CREATE UNIQUE INDEX people_live ON people (email, id) WHERE {LIVE}"
+    ))
+    .unwrap();
+    db.execute(create).unwrap();
+    let catalog = db.storage.catalog();
+    let definition = catalog.get_index_definition(index).unwrap().unwrap();
+    db.execute(&format!("DROP INDEX {index}")).unwrap();
+    db.execute("INSERT INTO people VALUES (1, 'a@x.io', false, true), (2, 'a@x.io', NULL, true)")
+        .unwrap();
+    catalog.save_index_definition(index, &definition).unwrap();
+    config
+}
+
+/// A UNIQUE index of an earlier version whose condition that version read
+/// differently (`a IS DISTINCT FROM b AND c`) can have accepted rows that
+/// repeat a key. The database opens, as a primary and from a sealed image, and
+/// every row is found.
+#[test]
+fn rows_an_earlier_reading_of_the_condition_accepted_stay_visible() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let create = format!("CREATE UNIQUE INDEX people_email ON people (email) WHERE {LIVE}");
+    let config = with_repeated_keys(dir.path(), "people_email", &create);
+    let query = format!("SELECT id FROM people WHERE email = 'a@x.io' AND {LIVE}");
+    {
+        let hydrated = EmbeddedDatabase::open_physical_snapshot(config.clone())
+            .unwrap_or_else(|e| panic!("hydrating the snapshot: {e}"));
+        for params in FAMILIES {
+            assert_eq!(id_set(&hydrated.database, &query, params), vec![1, 2]);
+        }
+    }
+    let db = EmbeddedDatabase::with_config(config).unwrap();
+    for params in FAMILIES {
+        assert_eq!(id_set(&db, &query, params), vec![1, 2]);
+    }
+}
+
+/// That is so for such an index only: rows that repeat a key of another UNIQUE
+/// index of the same table are damage, and a sealed image with them is refused.
+#[test]
+fn a_repeated_key_of_another_index_of_the_table_is_reported() {
+    let dir = tempfile::TempDir::new().unwrap();
+    let create = "CREATE UNIQUE INDEX people_email ON people (email) WHERE live";
+    let config = with_repeated_keys(dir.path(), "people_email", create);
+    let error = EmbeddedDatabase::open_physical_snapshot(config).err();
+    let text = error.expect("a repeated key must stop the hydration").to_string();
+    assert!(text.contains("Duplicate key"), "{text}");
+}

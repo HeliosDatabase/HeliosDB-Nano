@@ -418,11 +418,68 @@ impl TriggerRegistry {
         self.generation.fetch_add(1, AtomicOrdering::AcqRel);
     }
 
+    /// Apply a committed `DdlJournal::TriggerOverlay` atomically to the live registry.
+    pub fn apply_committed_overlay(&self, overlay: &crate::storage::ddl_journal::TriggerOverlay) {
+        if overlay.is_empty() {
+            return;
+        }
+        if let Ok(mut triggers) = self.triggers.write() {
+            for (k, v) in &overlay.defs {
+                match v {
+                    Some(def) => {
+                        triggers.insert((def.table_name.clone(), def.name.clone()), def.clone());
+                    }
+                    None => {
+                        triggers.remove(k);
+                    }
+                }
+            }
+            self.trigger_count.store(triggers.len(), AtomicOrdering::Release);
+            if let Ok(mut mutations) = self.row_mutations.write() {
+                for (k, v) in &overlay.row_mutations {
+                    match v {
+                        Some(m) => {
+                            mutations.insert(k.clone(), m.clone());
+                        }
+                        None => {
+                            mutations.remove(k);
+                        }
+                    }
+                }
+                self.row_mutation_count.store(mutations.len(), AtomicOrdering::Release);
+            }
+            if let Ok(mut exec) = self.exec_info.write() {
+                for (k, v) in &overlay.execs {
+                    match v {
+                        Some(info) => {
+                            exec.insert(k.clone(), Arc::clone(info));
+                        }
+                        None => {
+                            exec.remove(k);
+                        }
+                    }
+                }
+                self.exec_count.store(exec.len(), AtomicOrdering::Release);
+            }
+        }
+        self.changed();
+    }
+
     /// Record what a trigger runs.
     pub fn register_exec(&self, table_name: &str, trigger_name: &str, info: TriggerExecInfo) {
         if let Ok(mut guard) = self.exec_info.write() {
             guard.insert((table_name.to_string(), trigger_name.to_string()), Arc::new(info));
             self.exec_count.store(guard.len(), AtomicOrdering::Release);
+        }
+        self.changed();
+    }
+
+    /// Replace the `WHEN` condition of a registered trigger.
+    pub(crate) fn set_when_condition(&self, table_name: &str, trigger_name: &str, condition: LogicalExpr) {
+        if let Ok(mut triggers) = self.triggers.write() {
+            if let Some(definition) = triggers.get_mut(&(table_name.to_string(), trigger_name.to_string())) {
+                definition.when_condition = Some(Box::new(condition));
+            }
         }
         self.changed();
     }
@@ -436,17 +493,53 @@ impl TriggerRegistry {
         self.changed();
     }
 
+    /// Resolve a `trigger:{suffix}` / `trigger_rowmut:{suffix}` storage suffix back to
+    /// `(table_name, trigger_name)` without splitting on `:` (supports `:` in names).
+    pub fn find_by_storage_suffix(&self, suffix: &str) -> Option<(String, String)> {
+        let triggers = self.triggers.read().ok()?;
+        for (table, name) in triggers.keys() {
+            if suffix.len() == table.len() + 1 + name.len()
+                && suffix.starts_with(table.as_str())
+                && suffix.as_bytes().get(table.len()) == Some(&b':')
+                && suffix[table.len() + 1..] == *name
+            {
+                return Some((table.clone(), name.clone()));
+            }
+        }
+        None
+    }
+
     /// What a trigger runs, when that was recorded.
     pub fn exec_info(&self, table_name: &str, trigger_name: &str) -> Option<Arc<TriggerExecInfo>> {
-        self.exec_info
-            .read()
-            .ok()?
-            .get(&(table_name.to_string(), trigger_name.to_string()))
-            .cloned()
+        let key = (table_name.to_string(), trigger_name.to_string());
+        if let Some(overlay) = crate::storage::ddl_journal::current_trigger_overlay() {
+            if let Some(ov) = overlay.execs.get(&key) {
+                return ov.clone();
+            }
+        }
+        self.exec_info.read().ok()?.get(&key).cloned()
     }
 
     /// Every recorded `(table, trigger, what it runs)`.
     pub fn list_exec(&self) -> Vec<(String, String, Arc<TriggerExecInfo>)> {
+        if let Some(overlay) = crate::storage::ddl_journal::current_trigger_overlay() {
+            let mut merged: HashMap<(String, String), Arc<TriggerExecInfo>> =
+                self.exec_info.read().map(|g| g.clone()).unwrap_or_default();
+            for (k, v) in overlay.execs {
+                match v {
+                    Some(info) => {
+                        merged.insert(k, info);
+                    }
+                    None => {
+                        merged.remove(&k);
+                    }
+                }
+            }
+            return merged
+                .into_iter()
+                .map(|((table, trigger), info)| (table, trigger, info))
+                .collect();
+        }
         self.exec_info
             .read()
             .map(|guard| {
@@ -461,6 +554,17 @@ impl TriggerRegistry {
     /// Does any trigger of this database run a function? One atomic load.
     #[inline]
     pub fn has_exec_triggers(&self) -> bool {
+        if let Some(overlay) = crate::storage::ddl_journal::current_trigger_overlay() {
+            if overlay.execs.values().any(|v| v.is_some()) {
+                return true;
+            }
+            if self.exec_count.load(AtomicOrdering::Acquire) == 0 {
+                return false;
+            }
+            if let Ok(guard) = self.exec_info.read() {
+                return guard.keys().any(|k| !matches!(overlay.execs.get(k), Some(None)));
+            }
+        }
         self.exec_count.load(AtomicOrdering::Acquire) != 0
     }
 
@@ -472,6 +576,62 @@ impl TriggerRegistry {
     pub fn firing_triggers(&self, table_name: &str) -> Option<Arc<TableTriggers>> {
         if !self.has_exec_triggers() {
             return None;
+        }
+        if let Some(overlay) = crate::storage::ddl_journal::current_trigger_overlay() {
+            if overlay.touches_table(table_name) {
+                let mut merged_defs: HashMap<(String, String), TriggerDefinition> = HashMap::new();
+                if let Ok(triggers) = self.triggers.read() {
+                    for (k, def) in triggers.iter() {
+                        if k.0 == table_name {
+                            merged_defs.insert(k.clone(), def.clone());
+                        }
+                    }
+                }
+                for (k, v) in &overlay.defs {
+                    if k.0 == table_name {
+                        match v {
+                            Some(def) => {
+                                merged_defs.insert(k.clone(), def.clone());
+                            }
+                            None => {
+                                merged_defs.remove(k);
+                            }
+                        }
+                    }
+                }
+                let mut merged_exec: HashMap<(String, String), Arc<TriggerExecInfo>> = HashMap::new();
+                if let Ok(exec) = self.exec_info.read() {
+                    for (k, info) in exec.iter() {
+                        if k.0 == table_name {
+                            merged_exec.insert(k.clone(), Arc::clone(info));
+                        }
+                    }
+                }
+                for (k, v) in &overlay.execs {
+                    if k.0 == table_name {
+                        match v {
+                            Some(info) => {
+                                merged_exec.insert(k.clone(), Arc::clone(info));
+                            }
+                            None => {
+                                merged_exec.remove(k);
+                            }
+                        }
+                    }
+                }
+                let mut found: Vec<FiringTrigger> = merged_defs
+                    .into_iter()
+                    .filter(|(_, def)| def.enabled)
+                    .filter_map(|(k, definition)| {
+                        merged_exec.get(&k).map(|info| FiringTrigger {
+                            definition,
+                            exec: Arc::clone(info),
+                        })
+                    })
+                    .collect();
+                found.sort_by(|a, b| a.definition.name.cmp(&b.definition.name));
+                return (!found.is_empty()).then(|| Arc::new(TableTriggers { triggers: found }));
+            }
         }
         let generation = self.generation.load(AtomicOrdering::Acquire);
         if let Ok(cache) = self.firing_cache.read() {
@@ -522,6 +682,19 @@ impl TriggerRegistry {
 
     /// Does any trigger of this database have a rewrite recipe? One atomic load.
     pub fn has_any_row_mutation(&self) -> bool {
+        if let Some(overlay) = crate::storage::ddl_journal::current_trigger_overlay() {
+            if overlay.row_mutations.values().any(|v| v.is_some()) {
+                return true;
+            }
+            if self.row_mutation_count.load(AtomicOrdering::Acquire) == 0 {
+                return false;
+            }
+            if let Ok(guard) = self.row_mutations.read() {
+                return guard
+                    .keys()
+                    .any(|k| !matches!(overlay.row_mutations.get(k), Some(None)));
+            }
+        }
         self.row_mutation_count.load(AtomicOrdering::Acquire) != 0
     }
 
@@ -546,6 +719,26 @@ impl TriggerRegistry {
     /// Hoist this OUT of per-row loops: it is a per-statement gate, not a
     /// per-row one.
     pub fn has_row_mutations(&self, table_name: &str) -> bool {
+        if let Some(overlay) = crate::storage::ddl_journal::current_trigger_overlay() {
+            if overlay
+                .row_mutations
+                .iter()
+                .any(|((tbl, _), v)| tbl == table_name && v.is_some())
+            {
+                return true;
+            }
+            if self.row_mutation_count.load(AtomicOrdering::Acquire) == 0 {
+                return false;
+            }
+            return self
+                .row_mutations
+                .read()
+                .map(|g| {
+                    g.keys()
+                        .any(|k| k.0 == table_name && !matches!(overlay.row_mutations.get(k), Some(None)))
+                })
+                .unwrap_or(false);
+        }
         if self.row_mutation_count.load(AtomicOrdering::Acquire) == 0 {
             return false;
         }
@@ -593,25 +786,56 @@ impl TriggerRegistry {
         new_tuple: &mut Tuple,
         schema: Arc<Schema>,
     ) -> Result<bool> {
+        let overlay = crate::storage::ddl_journal::current_trigger_overlay();
         // Free when no recipe exists anywhere: one atomic load, no lock.
-        if self.row_mutation_count.load(AtomicOrdering::Acquire) == 0 {
+        if overlay.is_none() && self.row_mutation_count.load(AtomicOrdering::Acquire) == 0 {
             return Ok(true);
         }
 
-        let mut applicable: Vec<(String, TriggerRowMutation)> = match self.row_mutations.read() {
-            Ok(guard) => guard
-                .iter()
-                // Match by event kind, ignoring `Update`'s column-list payload
-                // (`Update(None)` at CREATE time vs `Update(Some(cols))` at fire time).
-                .filter(|((tbl, _), m)| {
-                    tbl == table_name
-                        && m.events
+        let mut applicable: Vec<(String, TriggerRowMutation)> = if let Some(ref ov) = overlay {
+            let mut merged: Vec<(String, TriggerRowMutation)> = match self.row_mutations.read() {
+                Ok(guard) => guard
+                    .iter()
+                    .filter(|(k, m)| {
+                        k.0 == table_name
+                            && !ov.row_mutations.contains_key(*k)
+                            && m.events
+                                .iter()
+                                .any(|e| std::mem::discriminant(e) == std::mem::discriminant(event))
+                    })
+                    .map(|((_, trigger), m)| (trigger.clone(), m.clone()))
+                    .collect(),
+                Err(_) => return Ok(true),
+            };
+            for ((tbl, trigger), val) in &ov.row_mutations {
+                if tbl == table_name {
+                    if let Some(m) = val {
+                        if m.events
                             .iter()
                             .any(|e| std::mem::discriminant(e) == std::mem::discriminant(event))
-                })
-                .map(|((_, trigger), m)| (trigger.clone(), m.clone()))
-                .collect(),
-            Err(_) => return Ok(true),
+                        {
+                            merged.push((trigger.clone(), m.clone()));
+                        }
+                    }
+                }
+            }
+            merged
+        } else {
+            match self.row_mutations.read() {
+                Ok(guard) => guard
+                    .iter()
+                    // Match by event kind, ignoring `Update`'s column-list payload
+                    // (`Update(None)` at CREATE time vs `Update(Some(cols))` at fire time).
+                    .filter(|((tbl, _), m)| {
+                        tbl == table_name
+                            && m.events
+                                .iter()
+                                .any(|e| std::mem::discriminant(e) == std::mem::discriminant(event))
+                    })
+                    .map(|((_, trigger), m)| (trigger.clone(), m.clone()))
+                    .collect(),
+                Err(_) => return Ok(true),
+            }
         };
         if applicable.is_empty() {
             return Ok(true);
@@ -620,14 +844,23 @@ impl TriggerRegistry {
 
         // `enabled` and `WHEN` live on the DEFINITION, not on the recipe —
         // resolved here so the two can never disagree.
-        let gates: HashMap<String, (bool, Option<Box<LogicalExpr>>)> = match self.triggers.read() {
+        let mut gates: HashMap<String, (bool, Option<Box<LogicalExpr>>)> = match self.triggers.read() {
             Ok(guard) => guard
                 .iter()
-                .filter(|((tbl, _), _)| tbl == table_name)
+                .filter(|(k, _)| k.0 == table_name && overlay.as_ref().is_none_or(|ov| !ov.defs.contains_key(*k)))
                 .map(|((_, trigger), def)| (trigger.clone(), (def.enabled, def.when_condition.clone())))
                 .collect(),
             Err(_) => return Ok(true),
         };
+        if let Some(ref ov) = overlay {
+            for ((tbl, trigger), val) in &ov.defs {
+                if tbl == table_name {
+                    if let Some(def) = val {
+                        gates.insert(trigger.clone(), (def.enabled, def.when_condition.clone()));
+                    }
+                }
+            }
+        }
 
         for (trigger_name, m) in &applicable {
             // A recipe whose definition is gone does not fire. (The two are
@@ -749,10 +982,15 @@ impl TriggerRegistry {
     ///
     /// Returns the trigger definition if found, None otherwise
     pub fn get_trigger(&self, table_name: &str, trigger_name: &str) -> Result<Option<TriggerDefinition>> {
+        let key = (table_name.to_string(), trigger_name.to_string());
+        if let Some(overlay) = crate::storage::ddl_journal::current_trigger_overlay() {
+            if let Some(ov) = overlay.defs.get(&key) {
+                return Ok(ov.clone());
+            }
+        }
         if self.trigger_count.load(AtomicOrdering::Acquire) == 0 {
             return Ok(None);
         }
-        let key = (table_name.to_string(), trigger_name.to_string());
 
         let triggers = self
             .triggers
@@ -772,6 +1010,27 @@ impl TriggerRegistry {
     ///
     /// Check if any triggers exist for a table (cheap check, no cloning)
     pub fn has_triggers_for_table(&self, table_name: &str) -> bool {
+        if let Some(overlay) = crate::storage::ddl_journal::current_trigger_overlay() {
+            if overlay
+                .defs
+                .iter()
+                .any(|((tbl, _), v)| tbl == table_name && v.is_some())
+            {
+                return true;
+            }
+            if self.trigger_count.load(AtomicOrdering::Acquire) == 0 {
+                return false;
+            }
+            return self
+                .triggers
+                .read()
+                .map(|triggers| {
+                    triggers
+                        .iter()
+                        .any(|(k, t)| t.table_name == table_name && !matches!(overlay.defs.get(k), Some(None)))
+                })
+                .unwrap_or(false);
+        }
         if self.trigger_count.load(AtomicOrdering::Acquire) == 0 {
             return false;
         }
@@ -784,6 +1043,33 @@ impl TriggerRegistry {
 
     /// Vector of all trigger definitions for the table
     pub fn get_triggers_for_table(&self, table_name: &str) -> Result<Vec<TriggerDefinition>> {
+        if let Some(overlay) = crate::storage::ddl_journal::current_trigger_overlay() {
+            let mut merged: HashMap<(String, String), TriggerDefinition> = HashMap::new();
+            if self.trigger_count.load(AtomicOrdering::Acquire) != 0 {
+                let triggers = self
+                    .triggers
+                    .read()
+                    .map_err(|e| Error::Generic(format!("Failed to acquire read lock: {}", e)))?;
+                for (k, t) in triggers.iter() {
+                    if t.table_name == table_name {
+                        merged.insert(k.clone(), t.clone());
+                    }
+                }
+            }
+            for (k, v) in overlay.defs {
+                if k.0 == table_name {
+                    match v {
+                        Some(def) => {
+                            merged.insert(k, def);
+                        }
+                        None => {
+                            merged.remove(&k);
+                        }
+                    }
+                }
+            }
+            return Ok(merged.into_values().collect());
+        }
         if self.trigger_count.load(AtomicOrdering::Acquire) == 0 {
             return Ok(Vec::new());
         }
@@ -816,6 +1102,15 @@ impl TriggerRegistry {
         event: &TriggerEvent,
         timing: &TriggerTiming,
     ) -> Result<Vec<TriggerDefinition>> {
+        if crate::storage::ddl_journal::has_trigger_overlay() {
+            let mut matching: Vec<_> = self
+                .get_triggers_for_table(table_name)?
+                .into_iter()
+                .filter(|t| t.enabled && t.matches_event(event) && t.matches_timing(timing))
+                .collect();
+            matching.sort_by_key(|t| t.created_at);
+            return Ok(matching);
+        }
         if self.trigger_count.load(AtomicOrdering::Acquire) == 0 {
             return Ok(Vec::new());
         }
@@ -902,6 +1197,28 @@ impl TriggerRegistry {
     ///
     /// Vector of all trigger definitions
     pub fn list_all_triggers(&self) -> Result<Vec<TriggerDefinition>> {
+        if let Some(overlay) = crate::storage::ddl_journal::current_trigger_overlay() {
+            let mut merged: HashMap<(String, String), TriggerDefinition> =
+                if self.trigger_count.load(AtomicOrdering::Acquire) != 0 {
+                    self.triggers
+                        .read()
+                        .map_err(|e| Error::Generic(format!("Failed to acquire read lock: {}", e)))?
+                        .clone()
+                } else {
+                    HashMap::new()
+                };
+            for (k, v) in overlay.defs {
+                match v {
+                    Some(def) => {
+                        merged.insert(k, def);
+                    }
+                    None => {
+                        merged.remove(&k);
+                    }
+                }
+            }
+            return Ok(merged.into_values().collect());
+        }
         if self.trigger_count.load(AtomicOrdering::Acquire) == 0 {
             return Ok(Vec::new());
         }
@@ -924,10 +1241,15 @@ impl TriggerRegistry {
     ///
     /// Returns true if the trigger exists
     pub fn trigger_exists(&self, table_name: &str, trigger_name: &str) -> Result<bool> {
+        let key = (table_name.to_string(), trigger_name.to_string());
+        if let Some(overlay) = crate::storage::ddl_journal::current_trigger_overlay() {
+            if let Some(ov) = overlay.defs.get(&key) {
+                return Ok(ov.is_some());
+            }
+        }
         if self.trigger_count.load(AtomicOrdering::Acquire) == 0 {
             return Ok(false);
         }
-        let key = (table_name.to_string(), trigger_name.to_string());
 
         let triggers = self
             .triggers

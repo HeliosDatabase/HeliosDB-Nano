@@ -11,11 +11,18 @@ use axum::{
 };
 use serde::{Deserialize, Serialize};
 
+use crate::api::internal_tables::{
+    check_sql_reads_no_private_tables, check_typed_sql_fragment, is_hidden_table, view_reads_private_table,
+    FragmentKind,
+};
 use crate::api::models::{data::value_to_json, ApiError, ExecuteRequest, ExecuteResponse, QueryRequest, QueryResponse};
 use crate::api::server::AppState;
-use crate::oads::core::spectx::{BeginProposalSpec, DataPrManifest, GuardSpec, ProposalRecord, RaceResult, SignMode};
+use crate::oads::core::spectx::{
+    BeginProposalSpec, DataPrManifest, GuardKind, GuardSpec, ProposalRecord, RaceResult, SignMode,
+};
 use crate::oads::core::traits::OadsReceiptSigner;
 use crate::oads::spectx_provider;
+use crate::rls::withheld_from_app_user;
 use crate::session::IsolationLevel;
 use crate::{Error, SessionScopedStateGuard};
 
@@ -118,7 +125,26 @@ fn with_http_role_scope<T, F>(
 where
     F: FnOnce(Option<crate::session::SessionId>) -> crate::Result<T>,
 {
-    let role = extract_role(headers);
+    let role = if state.auth_bridge.is_none() {
+        extract_role(headers)
+    } else {
+        None
+    };
+    if let Some(ref r) = role {
+        let is_reserved_super = r.eq_ignore_ascii_case("heliosdb")
+            || r.eq_ignore_ascii_case("postgres")
+            || crate::privileges::catalog::snapshot(&state.db.storage)
+                .map(|cat| {
+                    cat.is_superuser(&crate::privileges::Principal::Role {
+                        name: std::sync::Arc::from(r.as_str()),
+                        operator: false,
+                    })
+                })
+                .unwrap_or(true);
+        if is_reserved_super {
+            return Err(ApiError::forbidden("cannot assume superuser role via x-helios-role"));
+        }
+    }
     let sid_opt = if let Some(ref r) = role {
         let sid = state
             .db
@@ -207,6 +233,12 @@ pub async fn execute_in_proposal(
 ) -> Result<Json<ExecuteResponse>, ApiError> {
     let rec =
         spectx_provider::require_proposal(&state.db.oads_runtime, &id).map_err(|e| ApiError::from(Error::from(e)))?;
+    state
+        .db
+        .with_request_branch_scope(&rec.branch_name, || {
+            check_sql_reads_no_private_tables(&state.db, &req.sql, false)
+        })
+        .map_err(ApiError::from)?;
     let start = Instant::now();
     let affected_rows = with_http_role_scope(&state, &headers, Some(&rec.branch_name), |sid_opt| {
         if let Some(sid) = sid_opt {
@@ -244,6 +276,12 @@ pub async fn query_in_proposal(
 ) -> Result<Json<QueryResponse>, ApiError> {
     let rec =
         spectx_provider::require_proposal(&state.db.oads_runtime, &id).map_err(|e| ApiError::from(Error::from(e)))?;
+    state
+        .db
+        .with_request_branch_scope(&rec.branch_name, || {
+            check_sql_reads_no_private_tables(&state.db, &req.sql, true)
+        })
+        .map_err(ApiError::from)?;
     let start = Instant::now();
     let (tuples, cols) = with_http_role_scope(&state, &headers, Some(&rec.branch_name), |sid_opt| {
         if let Some(sid) = sid_opt {
@@ -289,21 +327,26 @@ pub async fn diff_proposal(
 ) -> Result<Json<serde_json::Value>, ApiError> {
     let rec =
         spectx_provider::require_proposal(&state.db.oads_runtime, &id).map_err(|e| ApiError::from(Error::from(e)))?;
-    let schema = state
+    let mut schema = state
         .db
         .storage
         .compare_branch_schemas(&rec.branch_name, &rec.parent_branch)
         .unwrap_or_default();
-    let rows = state
+    schema.retain(|change| !is_hidden_table(&change.object_name));
+    let mut rows = state
         .db
         .storage
         .generate_branch_patch(&rec.branch_name, &rec.parent_branch, None)
         .map_err(ApiError::from)?;
-    let conflicts = state
+    rows.retain(|entry| !is_hidden_table(&entry.table) && !withheld_from_app_user(&state.db.storage, &entry.table));
+    let mut conflicts = state
         .db
         .storage
         .branch_conflicts(&rec.branch_name, &rec.parent_branch)
         .map_err(ApiError::from)?;
+    conflicts.retain(|conflict| {
+        !is_hidden_table(&conflict.table_name) && !withheld_from_app_user(&state.db.storage, &conflict.table_name)
+    });
     Ok(Json(serde_json::json!({
         "proposal_id": rec.proposal_id,
         "name": rec.name,
@@ -402,6 +445,28 @@ pub async fn create_guard(
     State(state): State<AppState>,
     Json(spec): Json<GuardSpec>,
 ) -> Result<Json<GuardSpec>, ApiError> {
+    if let Some(ref tbl) = spec.target_table {
+        if is_hidden_table(tbl) || view_reads_private_table(&state.db, tbl) {
+            return Err(ApiError::forbidden("guard cannot target internal or private relation"));
+        }
+    }
+    match &spec.kind {
+        GuardKind::Check { table, expr_sql } => {
+            if is_hidden_table(table) || view_reads_private_table(&state.db, table) {
+                return Err(ApiError::forbidden("guard cannot target internal or private relation"));
+            }
+            check_typed_sql_fragment(&state.db, expr_sql, FragmentKind::Filter).map_err(ApiError::from)?;
+        }
+        GuardKind::AssertInvariant { query_sql, .. } => {
+            check_sql_reads_no_private_tables(&state.db, query_sql, true).map_err(ApiError::from)?;
+        }
+        GuardKind::MaxRowsAffected { table: Some(t), .. } | GuardKind::MaxDeleteRatio { table: t, .. } => {
+            if is_hidden_table(t) || view_reads_private_table(&state.db, t) {
+                return Err(ApiError::forbidden("guard cannot target internal or private relation"));
+            }
+        }
+        GuardKind::NoDdlDrop | GuardKind::NoTruncate | GuardKind::MaxRowsAffected { table: None, .. } => {}
+    }
     state
         .db
         .oads_runtime

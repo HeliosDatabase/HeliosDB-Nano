@@ -119,9 +119,11 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
         let stamp = self.result_schema_stamp();
         let reuse_allowed = statement_name.is_empty()
             && !pre_mark_described
+            && !query.as_bytes().contains(&b'?')
             && !self.database.shared_sql_cache_bypassed()
             && !self.database.session_holds_temp_tables(self.session_id)
-            && !self.database.session_null_ordering_is_legacy(self.session_id);
+            && !self.database.session_null_ordering_is_legacy(self.session_id)
+            && self.database.session_ddl_journal_len(self.session_id) == 0;
         let scope = if reuse_allowed { self.session_scope() } else { None };
         if reuse_allowed
             && self
@@ -275,6 +277,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
         // generic syntax gate. Planning is optional at Parse (as for ordinary
         // DDL): absent branches/targets may be created before Execute. Policy,
         // constraints and durable effects belong exclusively to Execute.
+        let _session_ctx = self.database.session_statement_context_guard(self.session_id)?;
         if crate::privileges::statement::is_access_statement(&query)
             || crate::EmbeddedDatabase::try_preparse_executor_ddl(&query)?.is_some()
             || crate::sql::Parser::try_parse_alter_column_storage(&query)?.is_some()
@@ -293,30 +296,57 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
                 Some((pinned, epoch)) => (Some(pinned.plan), epoch, pinned.layout),
                 None => (None, 0, crate::storage::LayoutStamp::empty()),
             };
-            // The grammar has no parameter positions. Preserve the client's
-            // declared vector, including unused typed parameters, as the normal
-            // Parse path does; unresolved OID0 uses its existing safe fallback.
-            let param_types = param_types
-                .into_iter()
-                .map(|oid| if oid == 0 { super::param_infer::UNKNOWN_OID } else { oid })
-                .collect();
+            let (param_types, result_schema) = if crate::limited_dml::is_limited(&query) {
+                let rewritten = crate::sql::sqlite_compat::rewrite_question_placeholders(&query)?;
+                let count = Self::prepared_parameter_count(&rewritten)?.max(param_types.len());
+                let inferred = if count == 0 {
+                    Vec::new()
+                } else {
+                    self.infer_limited_dml_param_types(&rewritten, count)
+                };
+                let resolved_params = (0..count)
+                    .map(|i| match param_types.get(i).copied() {
+                        Some(oid) if oid != 0 => oid,
+                        _ => inferred.get(i).copied().unwrap_or(super::param_infer::UNKNOWN_OID),
+                    })
+                    .collect();
+                let schema = super::handler::run_guarded(|| {
+                    let _temp_ns = self.temp_namespace_guard();
+                    let _engine_scope = crate::sql::sequences::EngineScope::enter(&self.database.storage);
+                    let _schema_override = self.database.session_schema_override_guard(self.session_id);
+                    self.database.limited_dml_returning_schema(&query)
+                })
+                .ok()
+                .flatten();
+                (resolved_params, schema)
+            } else {
+                // The grammar has no parameter positions. Preserve the client's
+                // declared vector, including unused typed parameters, as the normal
+                // Parse path does; unresolved OID0 uses its existing safe fallback.
+                let resolved_params = param_types
+                    .into_iter()
+                    .map(|oid| if oid == 0 { super::param_infer::UNKNOWN_OID } else { oid })
+                    .collect();
+                (resolved_params, None)
+            };
+            let has_schema = result_schema.is_some();
             self.prepared_statements.store_statement(PreparedStatement {
                 name: statement_name,
                 query,
                 normalized_sql: None,
                 normalized_params: Vec::new(),
                 param_types,
-                result_schema: None,
+                result_schema: result_schema.clone(),
                 cached_plan,
                 cached_plan_epoch,
                 cached_plan_layout,
                 is_catalog: Some(false),
                 result_shape: super::prepared::ResultShapeState {
-                    described: None,
+                    described: pre_mark_described.then_some(result_schema).flatten(),
                     stamp: self.result_schema_stamp(),
                     scope: self.session_scope(),
                     synthesised: false,
-                    described_verified: false,
+                    described_verified: pre_mark_described && has_schema,
                 },
             })?;
             return Ok(());
@@ -327,6 +357,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
         // optimized parameterized plan without re-running sqlparser/planner/optimizer.
         if param_types.is_empty()
             && !query.contains('$')
+            && !crate::sql::sqlite_compat::has_bare_question_mark(&query)
             && crate::EmbeddedDatabase::query_normalization_enabled()
             && !crate::EmbeddedDatabase::query_is_non_deterministic(&query)
             && !super::catalog::PgCatalog::may_intercept(&query)
@@ -335,6 +366,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
             && !self.database.session_on_branch(self.session_id)
             && !self.database.session_holds_temp_tables(self.session_id)
             && !self.database.session_null_ordering_is_legacy(self.session_id)
+            && self.database.session_ddl_journal_len(self.session_id) == 0
         {
             if let Some((nsql, bound_literals)) = crate::sql::normalize::normalize_select_literals(&query) {
                 if !bound_literals.is_empty() {
@@ -373,6 +405,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
         let leading_byte = query.trim_start().as_bytes().first().copied();
         if param_types.is_empty()
             && !query.contains('$')
+            && !crate::sql::sqlite_compat::has_bare_question_mark(&query)
             && matches!(leading_byte, Some(b'S' | b's' | b'W' | b'w' | b'('))
             && !super::catalog::PgCatalog::may_intercept(&query)
             && !crate::sql::Parser::is_show_branches(query.trim())
@@ -380,6 +413,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
             && !self.database.session_on_branch(self.session_id)
             && !self.database.session_holds_temp_tables(self.session_id)
             && !self.database.session_null_ordering_is_legacy(self.session_id)
+            && self.database.session_ddl_journal_len(self.session_id) == 0
         {
             if let Some((schema, pinned, epoch)) = self.database.try_cached_wire_parameterized_plan(&query) {
                 self.prepared_statements.store_statement(PreparedStatement {
@@ -430,7 +464,8 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
         // decline. Length is never changed: `handle_bind_extended` validates
         // the client's parameter count against it.
         let inferred_param_types = if param_types.is_empty() {
-            let param_count = Self::count_parameters(&query);
+            let rewritten = crate::sql::sqlite_compat::rewrite_question_placeholders(&query)?;
+            let param_count = Self::prepared_parameter_count(&rewritten)?;
             self.infer_param_types(&statement, param_count)
         } else if param_types.contains(&0) {
             let resolved = self.infer_param_types(&statement, param_types.len());
@@ -2472,7 +2507,10 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
         // Spec R5.4 (P11): and for a session holding temp tables, whose bare names
         // resolve to its temp schema first. Planned here, with no session
         // installed, `INSERT INTO t` named the permanent `t` (or none at all).
-        if database.session_holds_temp_tables(session_id) || database.session_null_ordering_is_legacy(session_id) {
+        if database.session_holds_temp_tables(session_id)
+            || database.session_null_ordering_is_legacy(session_id)
+            || database.session_ddl_journal_len(session_id) > 0
+        {
             return None;
         }
         // Spec R5.6: and while the layout epochs it was built under are current; a
@@ -2489,7 +2527,13 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
             }
         }
         let plan_sql = statement.normalized_sql.as_deref().unwrap_or(&statement.query);
-        let (pinned, epoch) = database.wire_parameterized_plan(plan_sql).ok()?;
+        let (pinned, epoch) = if plan_sql.as_bytes().contains(&b'?') && crate::session_scoped_state_tls().is_none() {
+            database
+                .wire_parameterized_plan_for_session(session_id, plan_sql)
+                .ok()?
+        } else {
+            database.wire_parameterized_plan(plan_sql).ok()?
+        };
         let _ = prepared_statements.set_cached_plan(
             &statement.name,
             std::sync::Arc::clone(&pinned.plan),
@@ -2550,10 +2594,12 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
         if self.database.session_on_branch(self.session_id) {
             return false;
         }
-        // Spec R5.4 (P11): likewise for a session holding temp tables, or when
-        // session `null_ordering = 'legacy'` diverges from shared cache default.
+        // Spec R5.4 (P11): likewise for a session holding temp tables, when
+        // session `null_ordering = 'legacy'` diverges from shared cache default,
+        // or when the session has uncommitted DDL in its transaction journal.
         if self.database.session_holds_temp_tables(self.session_id)
             || self.database.session_null_ordering_is_legacy(self.session_id)
+            || self.database.session_ddl_journal_len(self.session_id) > 0
         {
             return false;
         }
@@ -2716,7 +2762,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
         let on_branch = self.database.session_on_branch(self.session_id);
         // Spec R5.4 (P11): a temp table can shadow a permanent one of its name.
         let temp = self.database.session_holds_temp_tables(self.session_id);
-        let ddl_journal_len = self.database.session_ddl_journal_len(self.session_id);
+        let (ddl_journal_len, ddl_journal_rev) = self.database.session_ddl_journal_stamp(self.session_id);
         if !schema_active && !on_branch && !temp && ddl_journal_len == 0 {
             return None;
         }
@@ -2727,7 +2773,9 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
         } else {
             None
         };
-        Some(format!("{schema:?} {path:?} {branch:?} {temp} ddl:{ddl_journal_len}"))
+        Some(format!(
+            "{schema:?} {path:?} {branch:?} {temp} ddl:{ddl_journal_len}:{ddl_journal_rev}"
+        ))
     }
 
     /// `statement`'s result schema derived again, by the rule Parse used, when
@@ -2748,6 +2796,17 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
         let scope = self.session_scope();
         if statement.result_shape.stamp == stamp && statement.result_shape.scope == scope {
             return None;
+        }
+        let _session_ctx = self.database.session_statement_context_guard(self.session_id).ok()?;
+        if crate::limited_dml::is_limited(&statement.query) {
+            let fresh = super::handler::run_guarded(|| {
+                let _temp_ns = self.temp_namespace_guard();
+                let _engine_scope = crate::sql::sequences::EngineScope::enter(&self.database.storage);
+                let _schema_override = self.database.session_schema_override_guard(self.session_id);
+                self.database.limited_dml_returning_schema(&statement.query)
+            })
+            .ok()??;
+            return Some((fresh, stamp, scope));
         }
         let parsed = crate::sql::Parser::new().parse_one(&statement.query).ok()?;
         let parsed = crate::sql::ast_safety::SafeStatement::new(parsed);
@@ -2946,6 +3005,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
         // sprinter 6bc4a4040eb7 (phase B3): type the parameters from the
         // session's branch catalog when it is on a branch.
         let _branch_catalog = self.temp_namespace_guard();
+        let _ddl_journal = self.database.session_ddl_journal_bind_guard(self.session_id);
         let _engine_scope = crate::sql::sequences::EngineScope::enter(&self.database.storage);
         let current_schema = self.database.session_current_schema(self.session_id).unwrap_or(None);
         let current_search_path = self.database.session_search_path(self.session_id).unwrap_or_default();
@@ -2962,6 +3022,47 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
         };
         let oids = super::param_infer::infer_parameter_oids(statement, param_count, &lookup);
         tracing::debug!("Inferred {} parameter type OIDs: {:?}", oids.len(), oids);
+        oids
+    }
+
+    fn infer_limited_dml_param_types(&self, rewritten_sql: &str, count: usize) -> Vec<i32> {
+        if count == 0 {
+            return Vec::new();
+        }
+        let Ok(Some((dml_sql, tail_clauses))) = crate::limited_dml::split_dml_and_tail_for_parse(rewritten_sql) else {
+            return Vec::new();
+        };
+        let parser = crate::sql::Parser::new();
+        let Ok(dml_stmt) = parser.parse_one(&dml_sql) else {
+            return Vec::new();
+        };
+        let mut oids = self.infer_param_types(&dml_stmt, count);
+        if tail_clauses.is_empty() || !oids.contains(&super::param_infer::UNKNOWN_OID) {
+            return oids;
+        }
+        let from = match &dml_stmt {
+            sqlparser::ast::Statement::Update { table, .. } => vec![table.clone()],
+            sqlparser::ast::Statement::Delete(del) => match &del.from {
+                sqlparser::ast::FromTable::WithFromKeyword(from) | sqlparser::ast::FromTable::WithoutKeyword(from) => {
+                    from.clone()
+                }
+            },
+            _ => return oids,
+        };
+        let tail_query_sql = format!("SELECT * FROM t {tail_clauses}");
+        if let Ok(mut tail_stmt) = parser.parse_one(&tail_query_sql) {
+            if let sqlparser::ast::Statement::Query(ref mut q) = tail_stmt {
+                if let sqlparser::ast::SetExpr::Select(select) = q.body.as_mut() {
+                    select.from = from;
+                }
+            }
+            let tail_oids = self.infer_param_types(&tail_stmt, count);
+            for (slot, tail_oid) in oids.iter_mut().zip(tail_oids) {
+                if *slot == super::param_infer::UNKNOWN_OID && tail_oid != super::param_infer::UNKNOWN_OID {
+                    *slot = tail_oid;
+                }
+            }
+        }
         oids
     }
 
@@ -2982,6 +3083,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
         // will execute against — on a branch, its branch catalog's definition
         // (an ADD COLUMN on the branch widens the RowDescription there only).
         let _branch_catalog = self.temp_namespace_guard();
+        let _ddl_journal = self.database.session_ddl_journal_bind_guard(self.session_id);
         let _engine_scope = crate::sql::sequences::EngineScope::enter(&self.database.storage);
 
         // Resolve bare names against THIS session's `search_path` so Describe
@@ -3213,6 +3315,21 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
         }
     }
 
+    /// [`Self::count_parameters`] for a statement a client prepares. Bind counts
+    /// its values in 16 bits, so a statement that names a later parameter can
+    /// never run, and the number is only text of the client: it must not size
+    /// the list of types.
+    pub(super) fn prepared_parameter_count(query: &str) -> Result<usize> {
+        let count = Self::count_parameters(query);
+        if count > usize::from(u16::MAX) {
+            return Err(Error::sql_state(
+                "42P18",
+                format!("could not determine data type of parameter ${count}"),
+            ));
+        }
+        Ok(count)
+    }
+
     /// Count the number of $N placeholders in a SQL query
     /// Returns the highest parameter number found (e.g., "$7" means 7 parameters)
     ///
@@ -3343,6 +3460,20 @@ mod count_parameters_tests {
         assert_eq!(n("SELECT /* $8 /* $8 */ $8 */ 1"), 0);
         assert_eq!(n("SELECT a$1 FROM t"), 0);
         assert_eq!(n("INSERT INTO u VALUES ('$argon2id$v=19$m=65536', $1)"), 1);
+    }
+
+    /// Bind carries at most 65,535 values: a later parameter is refused when the
+    /// statement is prepared, before its number sizes anything.
+    #[test]
+    fn a_parameter_that_no_bind_can_carry_is_refused() {
+        let prepared = |sql: &str| PgConnectionHandler::<DuplexStream>::prepared_parameter_count(sql);
+        assert_eq!(prepared("SELECT $1, $65535").ok(), Some(65_535));
+        for sql in ["SELECT $65536", "SELECT $100000000000", "SELECT $18446744073709551615"] {
+            assert!(
+                matches!(prepared(sql), Err(crate::Error::Raised { sqlstate, .. }) if sqlstate == "42P18"),
+                "{sql}"
+            );
+        }
     }
 
     #[test]

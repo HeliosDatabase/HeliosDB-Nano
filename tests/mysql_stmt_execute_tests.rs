@@ -633,6 +633,34 @@ async fn update_and_delete_with_params() {
 }
 
 #[tokio::test]
+async fn prepared_update_and_delete_with_limit() {
+    let db = test_db();
+    db.execute("CREATE TABLE lim (id INT PRIMARY KEY, v TEXT)").unwrap();
+    db.execute("INSERT INTO lim VALUES (1, 'a'), (2, 'a'), (3, 'a'), (4, 'b')")
+        .unwrap();
+    let mut client = MySqlTestClient::connect(Arc::clone(&db)).await;
+
+    let (upd, n) = client
+        .prepare("UPDATE lim SET v = ? WHERE v = ? ORDER BY id DESC LIMIT ?")
+        .await;
+    assert_eq!(n, 3);
+    let params = [BinParam::Str("z"), BinParam::Str("a"), BinParam::LongLong(1)];
+    assert_eq!(client.execute_ok(upd, &params).await, 1);
+    let rows = db.query("SELECT id FROM lim WHERE v = 'z'", &[]).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].values[0], Value::Int4(3));
+
+    // One statement, another count each time.
+    let (del, _) = client.prepare("DELETE FROM lim ORDER BY id LIMIT ?").await;
+    assert_eq!(client.execute_ok(del, &[BinParam::Long(0)]).await, 0);
+    assert_eq!(client.execute_ok(del, &[BinParam::Long(2)]).await, 2);
+    assert_eq!(client.execute_ok(del, &[BinParam::Long(1)]).await, 1);
+    let rows = db.query("SELECT id FROM lim", &[]).unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].values[0], Value::Int4(4));
+}
+
+#[tokio::test]
 async fn zero_param_prepared_select_still_works() {
     let db = test_db();
     db.execute("CREATE TABLE z (id INT PRIMARY KEY)").unwrap();

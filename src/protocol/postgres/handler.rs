@@ -5640,16 +5640,17 @@ where
 
         // Execute query through database — unified row-returning classifier shared
         // with Extended Describe and Execute (`is_row_returning_sql`).
-        let is_show_branches = crate::sql::Parser::is_show_branches(trimmed);
+        let comment_stripped = pg_skip_leading_comments(trimmed).trim();
+        let is_show_branches = crate::sql::Parser::is_show_branches(comment_stripped);
         let is_explain = is_explain_statement(trimmed);
-        let cte = starts_with_cte(trimmed);
+        let cte = starts_with_cte(comment_stripped);
         let row_returning = is_row_returning_sql(trimmed);
         let is_shard_row_returning = !row_returning && crate::shard::statements::is_row_returning_shard_sql(trimmed);
         let is_dml_returning = !row_returning
-            && (starts_with_icase(trimmed, "INSERT")
-                || starts_with_icase(trimmed, "REPLACE")
-                || starts_with_icase(trimmed, "UPDATE")
-                || starts_with_icase(trimmed, "DELETE"))
+            && (starts_with_icase(comment_stripped, "INSERT")
+                || starts_with_icase(comment_stripped, "REPLACE")
+                || starts_with_icase(comment_stripped, "UPDATE")
+                || starts_with_icase(comment_stripped, "DELETE"))
             && has_top_level_returning_clause(trimmed);
 
         if row_returning && !cte && !is_explain {
@@ -5670,6 +5671,7 @@ where
             let cached_query = if is_show_branches
                 || self.database.session_in_transaction(self.session_id)
                 || self.database.session_schema_active(self.session_id)
+                || self.database.session_holds_temp_tables(self.session_id)
             {
                 None
             } else {
@@ -6256,7 +6258,10 @@ where
             return self.handle_copy_binary_from_stdin(copy).await;
         }
 
-        let rel_name = copy.relation_name();
+        let (_, rel_name, _, _) = match self.resolve_copy_target_columns(&copy) {
+            Ok(v) => v,
+            Err((code, msg)) => return self.send_error("ERROR", code, &msg, None, None).await,
+        };
         // Privileges: INSERT is asked before the client is told to send rows
         // (the same check the load makes; with no rows it changes nothing).
         if let Some(Err(e)) = self
@@ -6374,54 +6379,96 @@ where
         }
     }
 
-    /// Resolve the target table key and ordered `(column_name, DataType)` list for
-    /// `COPY <rel> [(cols)] FROM STDIN`.
+    /// Resolve `(effective_sql_schema, catalog_storage_key, Schema)` for
+    /// `COPY <rel> ... FROM STDIN`, checking `pg_temp_<pid>` ahead of
+    /// `session_search_path` when `copy.schema` is `None`.
+    fn resolve_copy_target_inner(
+        &self,
+        copy: &super::copy::CopyStatement,
+    ) -> Option<(Option<String>, String, crate::Schema)> {
+        let _temp_ns = self.temp_namespace_guard();
+        let _ddl_journal = self.database.session_ddl_journal_bind_guard(self.session_id);
+        let catalog = self.database.storage.catalog();
+        let mut candidates: Vec<(Option<String>, String)> = Vec::new();
+        let session_temp_schema = if self.database.session_holds_temp_tables(self.session_id) {
+            self.database
+                .session_backend_pid(self.session_id)
+                .ok()
+                .map(crate::sql::temp_tables::temp_schema_for)
+        } else {
+            None
+        };
+        if let Some(explicit_schema) = &copy.schema {
+            if explicit_schema == "pg_temp" {
+                if let Some(ts) = session_temp_schema {
+                    candidates.push((Some(ts.clone()), format!("{ts}.{}", copy.table)));
+                }
+            } else if explicit_schema == "public" {
+                candidates.push((Some("public".to_string()), copy.table.clone()));
+            } else {
+                candidates.push((
+                    Some(explicit_schema.clone()),
+                    format!("{explicit_schema}.{}", copy.table),
+                ));
+            }
+        } else {
+            if let Some(ref ts) = session_temp_schema {
+                candidates.push((Some(ts.clone()), format!("{ts}.{}", copy.table)));
+            }
+            for sp in self.database.session_search_path(self.session_id).unwrap_or_default() {
+                if sp == "pg_temp" {
+                    if let Some(ref ts) = session_temp_schema {
+                        candidates.push((Some(ts.clone()), format!("{ts}.{}", copy.table)));
+                    }
+                } else if sp == "public" {
+                    candidates.push((Some("public".to_string()), copy.table.clone()));
+                } else {
+                    candidates.push((Some(sp.clone()), format!("{sp}.{}", copy.table)));
+                }
+            }
+            candidates.push((Some("public".to_string()), copy.table.clone()));
+        }
+        for (sql_schema, storage_key) in candidates {
+            if let Ok(schema) = catalog.get_table_schema(&storage_key) {
+                return Some((sql_schema, storage_key, schema));
+            }
+        }
+        None
+    }
+
+    /// Resolve `(effective_sql_schema, catalog_storage_key)` for `COPY FROM STDIN`,
+    /// falling back to the statement's literal schema/table if not yet in catalog.
+    fn resolve_copy_target_relation(&self, copy: &super::copy::CopyStatement) -> (Option<String>, String) {
+        if let Some((sql_schema, storage_key, _)) = self.resolve_copy_target_inner(copy) {
+            return (sql_schema, storage_key);
+        }
+        let storage_key = match copy.schema.as_deref() {
+            Some(schema) if schema != "public" => copy.relation_name(),
+            _ => copy.table.clone(),
+        };
+        (copy.schema.clone(), storage_key)
+    }
+
+    /// Resolve the effective schema, target table key, and ordered
+    /// `(column_name, DataType)` list for `COPY <rel> [(cols)] FROM STDIN`.
     fn resolve_copy_target_columns(
         &self,
         copy: &super::copy::CopyStatement,
-    ) -> std::result::Result<(String, Vec<String>, Vec<crate::DataType>), (&'static str, String)> {
-        let catalog = self.database.storage.catalog();
-        let mut candidates = Vec::new();
-        if let Some(explicit_schema) = &copy.schema {
-            if explicit_schema.eq_ignore_ascii_case("public") {
-                candidates.push(copy.table.clone());
-            }
-            candidates.push(format!("{explicit_schema}.{}", copy.table));
-        } else {
-            for sp in self.database.session_search_path(self.session_id).unwrap_or_default() {
-                if sp.eq_ignore_ascii_case("public") {
-                    candidates.push(copy.table.clone());
-                } else {
-                    candidates.push(format!("{sp}.{}", copy.table));
-                }
-            }
-            candidates.push(copy.table.clone());
-        }
-        let mut found = None;
-        for cand in candidates {
-            if let Ok(schema) = catalog.get_table_schema(&cand) {
-                found = Some((cand, schema));
-                break;
-            }
-        }
-        let Some((resolved_key, table_schema)) = found else {
+    ) -> std::result::Result<(Option<String>, String, Vec<String>, Vec<crate::DataType>), (&'static str, String)> {
+        let Some((resolved_schema, resolved_key, table_schema)) = self.resolve_copy_target_inner(copy) else {
             return Err(("42P01", format!("relation \"{}\" does not exist", copy.relation_name())));
         };
 
         if copy.columns.is_empty() {
             let names = table_schema.columns.iter().map(|c| c.name.clone()).collect();
             let types = table_schema.columns.iter().map(|c| c.data_type.clone()).collect();
-            return Ok((resolved_key, names, types));
+            return Ok((resolved_schema, resolved_key, names, types));
         }
 
         let mut names = Vec::with_capacity(copy.columns.len());
         let mut types = Vec::with_capacity(copy.columns.len());
         for wanted in &copy.columns {
-            let Some(col) = table_schema
-                .columns
-                .iter()
-                .find(|c| c.name.eq_ignore_ascii_case(wanted))
-            else {
+            let Some(col) = table_schema.columns.iter().find(|c| c.name == *wanted) else {
                 return Err((
                     "42703",
                     format!(
@@ -6433,12 +6480,12 @@ where
             names.push(col.name.clone());
             types.push(col.data_type.clone());
         }
-        Ok((resolved_key, names, types))
+        Ok((resolved_schema, resolved_key, names, types))
     }
 
     /// `COPY ... FROM STDIN WITH (FORMAT binary)` wire state machine.
     async fn handle_copy_binary_from_stdin(&mut self, copy: super::copy::CopyStatement) -> Result<()> {
-        let (resolved_rel, col_names, col_types) = match self.resolve_copy_target_columns(&copy) {
+        let (resolved_schema, resolved_rel, col_names, col_types) = match self.resolve_copy_target_columns(&copy) {
             Ok(v) => v,
             Err((code, msg)) => return self.send_error("ERROR", code, &msg, None, None).await,
         };
@@ -6531,7 +6578,7 @@ where
             }
         };
 
-        let quoted_rel = copy.quoted_relation();
+        let quoted_rel = super::copy::quote_relation(resolved_schema.as_deref(), &copy.table);
         let applied = crate::runtime_offload::offload_statement(|| {
             self.apply_copy_binary_rows(&quoted_rel, &col_names, &decoded_rows)
         })?;
@@ -6630,10 +6677,7 @@ where
         // `pg_restore`); declines safely for shapes it does not cover, in which
         // case we fall through to the generic SQL path below with identical
         // semantics.
-        let fast_table = match copy.schema.as_deref() {
-            Some(schema) if !schema.eq_ignore_ascii_case("public") => copy.relation_name(),
-            _ => copy.table.clone(),
-        };
+        let (resolved_schema, fast_table) = self.resolve_copy_target_relation(copy);
         let rows = if !self.database.session_in_transaction(self.session_id) {
             // HDB-009: `_for_session`, so a `DEFAULT current_user` column this
             // path evaluates itself records THIS connection's login — the
@@ -6698,7 +6742,12 @@ where
             let _wv = crate::write_volume::stmt_scope(crate::write_volume::StmtClass::Copy);
             let mut err = None;
             for chunk in rows.chunks(BATCH) {
-                if let Some(sql) = super::copy::build_insert_sql(&copy.table, &copy.columns, chunk) {
+                if let Some(sql) = super::copy::build_insert_sql_for_relation(
+                    resolved_schema.as_deref(),
+                    &copy.table,
+                    &copy.columns,
+                    chunk,
+                ) {
                     if let Err(e) = self.database.execute_for_session(self.session_id, &sql) {
                         err = Some(e);
                         break;
@@ -7905,6 +7954,14 @@ where
 
     /// Derive schema for a DML statement with RETURNING clause
     fn derive_returning_schema(&self, sql: &str) -> Result<Schema> {
+        let _session_ctx = self.database.session_statement_context_guard(self.session_id)?;
+        let _schema_override = self.database.session_schema_override_guard(self.session_id);
+        if crate::limited_dml::is_limited(sql) {
+            return Ok(self
+                .database
+                .limited_dml_returning_schema(sql)?
+                .unwrap_or_else(|| Schema::new(vec![])));
+        }
         let catalog = self.database.storage.catalog();
         // Resolve the RETURNING table against THIS session's `search_path` so the
         // column metadata matches the schema the rows were actually written to.
@@ -7942,7 +7999,7 @@ where
 
     /// Get command tag for a query
     pub(super) fn get_command_tag(&self, query: &str, affected: u64) -> String {
-        let trimmed = query.trim();
+        let trimmed = pg_skip_leading_comments(query.trim()).trim();
         if starts_with_icase(trimmed, "INSERT") || starts_with_icase(trimmed, "REPLACE") {
             format!("INSERT 0 {}", affected)
         } else if starts_with_icase(trimmed, "UPDATE") {
@@ -8994,78 +9051,7 @@ pub(super) fn is_row_returning_sql(sql: &str) -> bool {
 /// Quote-, comment-, and parenthesis-aware check for a top-level `RETURNING`
 /// clause on an `INSERT` / `UPDATE` / `DELETE` statement.
 pub(super) fn has_top_level_returning_clause(sql: &str) -> bool {
-    let bytes = sql.as_bytes();
-    let len = bytes.len();
-    let mut i = 0usize;
-    let mut depth = 0usize;
-    let mut in_single = false;
-    let mut in_double = false;
-    while i < len {
-        let b = bytes.get(i).copied().unwrap_or(0);
-        if in_single {
-            if b == b'\'' {
-                if bytes.get(i + 1) == Some(&b'\'') {
-                    i += 2;
-                    continue;
-                }
-                in_single = false;
-            }
-            i += 1;
-            continue;
-        }
-        if in_double {
-            if b == b'"' {
-                if bytes.get(i + 1) == Some(&b'"') {
-                    i += 2;
-                    continue;
-                }
-                in_double = false;
-            }
-            i += 1;
-            continue;
-        }
-        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
-            while i < len && bytes.get(i) != Some(&b'\n') {
-                i += 1;
-            }
-            continue;
-        }
-        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
-            let skip = sql.get(i..).map_or(2, pg_block_comment_len);
-            i = i.saturating_add(skip.max(2));
-            continue;
-        }
-        match b {
-            b'\'' => {
-                in_single = true;
-                i += 1;
-            }
-            b'"' => {
-                in_double = true;
-                i += 1;
-            }
-            b'(' => {
-                depth += 1;
-                i += 1;
-            }
-            b')' => {
-                depth = depth.saturating_sub(1);
-                i += 1;
-            }
-            _ if depth == 0 && (b == b'r' || b == b'R') => {
-                let before_ok = i == 0 || bytes.get(i - 1).is_none_or(|p| !pg_is_identifier_byte(*p));
-                let after_ok = bytes.get(i + 9).is_none_or(|n| !pg_is_identifier_byte(*n));
-                if before_ok && after_ok && sql.get(i..i + 9).is_some_and(|w| w.eq_ignore_ascii_case("RETURNING")) {
-                    return true;
-                }
-                i += 1;
-            }
-            _ => {
-                i += 1;
-            }
-        }
-    }
-    false
+    crate::sql::sql_scan::top_level_returning_start(sql).is_some()
 }
 
 /// Split a SQL string on `;` while respecting single-quoted strings,
@@ -9084,9 +9070,7 @@ pub(super) fn has_top_level_returning_clause(sql: &str) -> bool {
 /// non-ASCII byte is copied through as the WHOLE character it starts:
 /// the loop used to do `current.push(b as char)` per byte, which
 /// Latin-1-expanded each UTF-8 continuation byte and turned `'café'`
-/// into `'cafÃ©'`. Single-quoted literals happened to survive that —
-/// `Planner::repair_sqlparser_string` re-decodes exactly this mangling —
-/// but identifiers and `E'…'` literals did not.
+/// into `'cafÃ©'`.
 pub(crate) fn pg_split_sql_respecting_quotes(sql: &str) -> Vec<String> {
     let mut statements = Vec::new();
     let mut current = String::new();
@@ -9642,50 +9626,21 @@ fn pg_looks_like_do_block(trimmed: &str) -> bool {
     upper.starts_with("DO $") || upper.starts_with("DO LANGUAGE ")
 }
 
+/// Rewrite PG's `SELECT FROM …` empty-projection shorthand to `SELECT 1 FROM …`
+/// so the SQL parser can read it. drizzle-kit's getColumnsInfoQuery uses the
+/// empty form inside `EXISTS (SELECT FROM pg_attrdef ad WHERE …)`. Only code is
+/// changed: text in a literal, a quoted name, a function body or a comment that
+/// holds these words stays as it is.
+pub(crate) fn pg_rewrite_empty_projection(query: &str) -> String {
+    crate::sql::sql_scan::fill_empty_projection(query).into_owned()
+}
+
 /// Split a DO-block body into its main BEGIN body and the list of
 /// exception names declared in the trailing `EXCEPTION` clause.
 ///
 /// drizzle-kit emits this exact shape and nothing else for the
 /// EXCEPTION case — we don't try to parse the THEN action since
 /// it's always `null` (a no-op).
-/// KanttBan #23 (v3.31.1 phase 2.2): rewrite PG's `SELECT FROM …`
-/// empty-projection shorthand to `SELECT 1 FROM …` so sqlparser-rs
-/// can parse it. drizzle-kit's getColumnsInfoQuery uses the empty
-/// form inside `EXISTS (SELECT FROM pg_attrdef ad WHERE …)` — valid
-/// in PG, rejected by our parser.
-///
-/// Scope: only matches `SELECT` followed by whitespace then `FROM`.
-/// `SELECT *` / `SELECT col` / `SELECT 1` are untouched. Comments and
-/// string literals containing `SELECT FROM` would be falsely rewritten
-/// — that's a known sharp edge but no real driver query has that
-/// shape inside a string. The substitution is idempotent and case-
-/// preserving on the matched tokens.
-pub(crate) fn pg_rewrite_empty_projection(query: &str) -> String {
-    let needle_lower = "select from ";
-    let mut out = String::with_capacity(query.len() + 16);
-    let mut remaining = query;
-    loop {
-        let lower = remaining.to_ascii_lowercase();
-        match lower.find(needle_lower) {
-            None => {
-                out.push_str(remaining);
-                break;
-            }
-            Some(idx) => {
-                let after = idx + needle_lower.len();
-                // Preserve the original case of "SELECT" / "select" / "FROM"
-                // by slicing remaining (the actual text) rather than `lower`.
-                out.push_str(&remaining[..idx]);
-                out.push_str(&remaining[idx..idx + 6]); // "SELECT" / "select"
-                out.push_str(" 1 ");
-                out.push_str(&remaining[idx + 7..after]); // "FROM " / "from "
-                remaining = &remaining[after..];
-            }
-        }
-    }
-    out
-}
-
 fn pg_split_exception(body: &str) -> (&str, Vec<String>) {
     let upper = body.to_ascii_uppercase();
     // KanttBan #14 (v3.30.1 smoke): the previous needle `" EXCEPTION "`
@@ -10262,6 +10217,12 @@ pub fn sqlstate_for_error(error: &Error) -> &'static str {
         // storage/lock_manager.rs): a retriable serialization failure, like the
         // string-sniffed first-committer-wins path below.
         Error::WriteConflict { .. } | Error::SerializationFailure { .. } => sqlstate::SERIALIZATION_FAILURE, // 40001
+        // A commit the direct redo log has no room for, wrapped by the statement.
+        Error::Transaction(message) | Error::Storage(message) | Error::QueryExecution(message)
+            if message.contains(crate::error::REDO_LOG_FULL_MARKER) =>
+        {
+            sqlstate::INSUFFICIENT_RESOURCES // 53000
+        }
         // Spec R5 decision 6: the write gate's ceiling (`Error::write_group_too_large`),
         // wrapped by a commit ("Commit failed: …") or a storage site on its way out.
         // Anchored on the emitter's const.
@@ -10744,6 +10705,7 @@ fn sqlstate_for_query_execution_message(message: &str) -> &'static str {
     // statement the transaction's own staged rows cannot follow.
     if message.contains(crate::error::ROW_DESCRIPTION_MISMATCH_MARKER)
         || message.contains(crate::error::DDL_OVER_STAGED_ROWS_MARKER)
+        || message.contains(crate::error::ROWS_OF_RENAMED_TABLE_MARKER)
         || message.contains(crate::error::EXPLAIN_ANALYZE_UNSUPPORTED_MARKER)
     {
         return sqlstate::FEATURE_NOT_SUPPORTED; // 0A000
@@ -13234,11 +13196,7 @@ pub(crate) fn parse_pg_promote(sql: &str) -> Option<std::result::Result<PgPromot
     fn literal_bool(expr: &Expr) -> Option<bool> {
         match expr {
             Expr::Value(SqlValue::Boolean(value)) => Some(*value),
-            Expr::Value(SqlValue::SingleQuotedString(text)) => match text.trim().to_ascii_lowercase().as_str() {
-                "t" | "true" | "on" | "yes" | "1" => Some(true),
-                "f" | "false" | "off" | "no" | "0" => Some(false),
-                _ => None,
-            },
+            Expr::Value(SqlValue::SingleQuotedString(text)) => crate::bool_text::read(text),
             Expr::Nested(inner) => literal_bool(inner),
             _ => None,
         }
@@ -13603,6 +13561,112 @@ mod guarded_standby_admission_tests {
                 matches!(super::parse_pg_promote(sql), Some(Ok(_))),
                 "pg_promote not answered by the session: {sql}"
             );
+        }
+    }
+
+    #[test]
+    fn sqlstate_53000_maps_redo_log_full_errors() {
+        use super::sqlstate_for_error;
+        use crate::error::{Error, REDO_LOG_FULL_MARKER};
+
+        let direct = Error::sql_state("53000", format!("the {REDO_LOG_FULL_MARKER}: timeout"));
+        assert_eq!(sqlstate_for_error(&direct), "53000");
+
+        let wrapped_txn = Error::Transaction(format!("Commit failed: the {REDO_LOG_FULL_MARKER}: timeout"));
+        let wrapped_storage = Error::Storage(format!("the {REDO_LOG_FULL_MARKER}: checkpoint failed"));
+        let wrapped_query = Error::QueryExecution(format!("statement refused: the {REDO_LOG_FULL_MARKER}"));
+        for err in [wrapped_txn, wrapped_storage, wrapped_query] {
+            assert_eq!(sqlstate_for_error(&err), "53000", "{err}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod returning_clause_tests {
+    use super::has_top_level_returning_clause;
+
+    #[test]
+    fn column_or_table_named_returning_is_not_a_returning_clause() {
+        for sql in [
+            "UPDATE t SET returning = 88 WHERE id = 1",
+            "UPDATE t SET v = 88 ORDER BY returning ASC LIMIT 1",
+            "DELETE FROM t WHERE returning = 1",
+            "DELETE FROM t returning",
+            "INSERT INTO t(returning) VALUES (1)",
+            "INSERT INTO t SELECT returning FROM u",
+            "UPDATE t SET v = $$RETURNING id$$",
+            "UPDATE t SET v = E'x\\'RETURNING id'",
+            "UPDATE ret_tbl SET v = 2 * returning + 1 WHERE id = 1",
+            "DELETE FROM ret_tbl WHERE 2 * returning - 1 = 999",
+            "UPDATE ret_tbl SET v = 2 * returning * 3 WHERE id = 1",
+            "ORDER BY 2 * returning + 1 LIMIT 1",
+            "UPDATE ret_json SET v = 99 WHERE payload ? returning::text",
+            "UPDATE ret_json SET v = 99 WHERE payload ? returning || 'x'",
+            "UPDATE ret_json SET v = 99 WHERE payload ? returning + 1",
+            "UPDATE ret_json SET v = 99 WHERE payload ? returning - 1",
+            "UPDATE ret_json SET v = 99 WHERE payload ? returning * 2",
+            "UPDATE ret_json SET v = 99 WHERE payload ? returning -> 'k'",
+            "UPDATE ret_json SET v = 99 WHERE payload @? returning + 1",
+            "INSERT INTO t (v) SELECT ALL returning + 1 FROM u",
+            "INSERT INTO t (v) SELECT DISTINCT ALL returning + 1 FROM u",
+            "INSERT INTO t (v) SELECT DISTINCT ON (id) returning + 1 FROM u",
+            "DELETE FROM t WHERE 5 BETWEEN SYMMETRIC returning + 1 AND 10",
+            "DELETE FROM t WHERE 5 BETWEEN ASYMMETRIC returning + 1 AND 10",
+            "UPDATE t SET v = ts AT TIME ZONE returning || 'x'",
+            "UPDATE t SET v = 2 OPERATOR(+) returning + 1 WHERE id = 1",
+            "INSERT INTO t (v) SELECT id FROM u returning WINDOW w AS (ORDER BY id)",
+            "INSERT INTO t (v) SELECT id FROM u returning QUALIFY row_number() OVER () = 1",
+            "INSERT INTO t (v) SELECT id FROM u returning QUALIFY NOT flag",
+            "INSERT INTO t (v) SELECT id FROM u returning QUALIFY ? = 1",
+            "INSERT INTO t (v) SELECT id FROM u returning QUALIFY @ -5 < 0",
+            "INSERT INTO t (v) SELECT id FROM u returning QUALIFY .5 > 0",
+            "INSERT INTO t (v) SELECT id FROM u returning QUALIFY order = 1",
+            "INSERT INTO t (v) SELECT id FROM u returning QUALIFY at = 1",
+            "DELETE FROM t returning LEFT JOIN u ON u.id = t.id",
+            "DELETE FROM t returning LEFT OUTER JOIN u ON u.id = t.id",
+            "DELETE FROM t returning RIGHT SEMI JOIN u ON u.id = t.id",
+            "DELETE FROM t returning RIGHT ANTI JOIN u ON u.id = t.id",
+            "UPDATE t SET v = 1 WHERE returning.col = 1",
+        ] {
+            assert!(!has_top_level_returning_clause(sql), "false positive for: {sql}");
+        }
+        for sql in [
+            "UPDATE t SET v = 1 RETURNING returning",
+            "UPDATE t SET returning = 1 RETURNING id",
+            "INSERT INTO t(id) VALUES (1) RETURNING *",
+            "INSERT INTO t VALUES (1) RETURNING *",
+            "INSERT INTO t DEFAULT VALUES RETURNING *",
+            "UPDATE t SET v = 1 RETURNING *, id",
+            "UPDATE t SET v = 1 WHERE id = ? RETURNING *",
+            "UPDATE t SET v = 1 WHERE id = ? RETURNING -1",
+            "ORDER BY id LIMIT ? RETURNING +1",
+            "UPDATE t SET v = 1 WHERE id = $1 RETURNING $2",
+            "DELETE FROM t WHERE id = ? ORDER BY returning LIMIT ? RETURNING returning",
+            "UPDATE t SET name = 'hello' RETURNING left(name, 2)",
+            "UPDATE t SET name = 'world' RETURNING right(name, 2)",
+            "UPDATE t SET v = 1 RETURNING ||/ 27",
+            "UPDATE t SET v = 1 RETURNING .5",
+            "DELETE FROM t LIMIT ALL RETURNING *",
+            "INSERT INTO t SELECT a FROM u FETCH FIRST 5 ROWS ONLY RETURNING *",
+            "INSERT INTO t SELECT a FROM u FOR UPDATE RETURNING *",
+            "DELETE FROM zone RETURNING *",
+            "DELETE FROM t returning RETURNING *",
+            "UPDATE t SET v = 1 RETURNING qualify",
+            "UPDATE t SET v = 1 RETURNING qualify + 1",
+            "UPDATE t SET v = 1 RETURNING qualify IS NOT NULL",
+            "UPDATE t SET v = 1 RETURNING qualify NOT IN (0)",
+            "UPDATE t SET v = 1 RETURNING qualify::text",
+            "UPDATE t SET v = 1 RETURNING prewhere IS NOT NULL",
+            "UPDATE t SET v = 1 RETURNING left, right",
+            "UPDATE t SET v = 1 RETURNING left",
+            "UPDATE t SET v = 1 RETURNING right + 1",
+            "UPDATE t SET v = 1 RETURNING left IS NOT NULL",
+            "DELETE FROM t RETURNING returning - 1",
+            "DELETE FROM t RETURNING (returning)",
+            "DELETE FROM t RETURNING (id)",
+            "/* c */ UPDATE t SET v = 1 RETURNING id",
+        ] {
+            assert!(has_top_level_returning_clause(sql), "missed RETURNING in: {sql}");
         }
     }
 }

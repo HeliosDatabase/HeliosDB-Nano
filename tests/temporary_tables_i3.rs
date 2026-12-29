@@ -624,3 +624,379 @@ fn a_leaked_temp_table_does_not_survive_a_restart() {
         "the permanent control table is unreadable after the restart sweep"
     );
 }
+
+fn scalar_i64(db: &EmbeddedDatabase, sql: &str) -> i64 {
+    let rows = db.query(sql, &[]).unwrap();
+    match &rows[0].values[0] {
+        heliosdb_nano::Value::Int2(n) => i64::from(*n),
+        heliosdb_nano::Value::Int4(n) => i64::from(*n),
+        heliosdb_nano::Value::Int8(n) => *n,
+        other => panic!("unexpected scalar: {other:?}"),
+    }
+}
+
+#[test]
+fn prepare_execute_dml_and_select_honor_search_path_and_temp_tables() {
+    use heliosdb_nano::session::IsolationLevel;
+
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    for sql in [
+        "CREATE SCHEMA s2",
+        "CREATE TABLE public.t (id INT PRIMARY KEY, v INT)",
+        "CREATE TABLE s2.t (id INT PRIMARY KEY, v INT)",
+        "CREATE TABLE public.td (id INT PRIMARY KEY, v INT)",
+        "CREATE TABLE s2.td (id INT PRIMARY KEY, v INT)",
+        "INSERT INTO public.t VALUES (1, 10)",
+        "INSERT INTO s2.t VALUES (1, 20)",
+        "INSERT INTO public.td VALUES (1, 100)",
+        "INSERT INTO s2.td VALUES (1, 200)",
+    ] {
+        db.execute(sql).unwrap();
+    }
+
+    let s1 = db.create_session("u1", IsolationLevel::ReadCommitted).unwrap();
+    let s2 = db.create_session("u2", IsolationLevel::ReadCommitted).unwrap();
+    let s3 = db.create_session("u3", IsolationLevel::ReadCommitted).unwrap();
+
+    // Session s1 warms shared fast_param_{update,delete}_cache and fast_select_cache on public.*
+    db.execute_params_for_session(
+        s1,
+        "UPDATE t SET v = $1 WHERE id = $2",
+        &[heliosdb_nano::Value::Int4(99), heliosdb_nano::Value::Int4(1)],
+    )
+    .unwrap();
+    db.execute_params_for_session(s1, "DELETE FROM td WHERE id = $1", &[heliosdb_nano::Value::Int4(999)])
+        .unwrap();
+    assert_eq!(scalar_i64(&db, "SELECT v FROM public.t WHERE id = 1"), 99);
+    db.query_with_columns_for_session(s1, "PREPARE sel_pub AS SELECT * FROM t WHERE id = $1")
+        .unwrap();
+    db.query_with_columns_for_session(s1, "EXECUTE sel_pub(1)").unwrap();
+
+    // Session s2 under SET search_path TO s2: PREPARE/EXECUTE DML & SELECT must target s2.*
+    db.execute_for_session(s2, "SET search_path TO s2").unwrap();
+    db.query_with_columns_for_session(s2, "PREPARE upd_s2 AS UPDATE t SET v = $1 WHERE id = $2")
+        .unwrap();
+    db.query_with_columns_for_session(s2, "EXECUTE upd_s2(777, 1)").unwrap();
+    assert_eq!(scalar_i64(&db, "SELECT v FROM s2.t WHERE id = 1"), 777);
+    assert_eq!(scalar_i64(&db, "SELECT v FROM public.t WHERE id = 1"), 99);
+
+    db.query_with_columns_for_session(s2, "PREPARE del_s2 AS DELETE FROM td WHERE id = $1")
+        .unwrap();
+    db.execute_params_for_session(s2, "EXECUTE del_s2(1)", &[]).unwrap();
+    assert_eq!(scalar_i64(&db, "SELECT count(*) FROM s2.td"), 0);
+    assert_eq!(scalar_i64(&db, "SELECT count(*) FROM public.td"), 1);
+
+    db.query_with_columns_for_session(s2, "PREPARE sel_s2 AS SELECT * FROM t WHERE id = $1")
+        .unwrap();
+    let (sel_rows, _) = db.query_with_columns_for_session(s2, "EXECUTE sel_s2(1)").unwrap();
+    assert_eq!(sel_rows[0].values[1], heliosdb_nano::Value::Int4(777));
+
+    // PREPARE under s2 then RESET search_path then EXECUTE must still respect PREPARE-time s2 binding
+    db.execute_for_session(s2, "RESET search_path").unwrap();
+    db.query_with_columns_for_session(s2, "EXECUTE upd_s2(888, 1)").unwrap();
+    assert_eq!(scalar_i64(&db, "SELECT v FROM s2.t WHERE id = 1"), 888);
+    assert_eq!(scalar_i64(&db, "SELECT v FROM public.t WHERE id = 1"), 99);
+    let (sel_after_reset, _) = db.query_with_columns_for_session(s2, "EXECUTE sel_s2(1)").unwrap();
+    assert_eq!(sel_after_reset[0].values[1], heliosdb_nano::Value::Int4(888));
+
+    // Session s3 with TEMP TABLE t and td: PREPARE/EXECUTE must target pg_temp, leaving public.* intact
+    db.execute_for_session(s3, "CREATE TEMP TABLE t (id INT PRIMARY KEY, v INT)")
+        .unwrap();
+    db.execute_for_session(s3, "INSERT INTO t VALUES (1, 30)").unwrap();
+    db.execute_for_session(s3, "CREATE TEMP TABLE td (id INT PRIMARY KEY, v INT)")
+        .unwrap();
+    db.execute_for_session(s3, "INSERT INTO td VALUES (1, 300)").unwrap();
+
+    db.query_with_columns_for_session(s3, "PREPARE upd_tmp AS UPDATE t SET v = $1 WHERE id = $2")
+        .unwrap();
+    db.query_with_columns_for_session(s3, "EXECUTE upd_tmp(555, 1)")
+        .unwrap();
+    let (tmp_rows, _) = db
+        .query_with_columns_for_session(s3, "SELECT v FROM t WHERE id = 1")
+        .unwrap();
+    assert_eq!(tmp_rows[0].values[0], heliosdb_nano::Value::Int4(555));
+    assert_eq!(scalar_i64(&db, "SELECT v FROM public.t WHERE id = 1"), 99);
+
+    db.query_with_columns_for_session(s3, "PREPARE del_tmp AS DELETE FROM td WHERE id = $1")
+        .unwrap();
+    db.query_with_columns_for_session(s3, "EXECUTE del_tmp(1)").unwrap();
+    let (tmp_cnt, _) = db
+        .query_with_columns_for_session(s3, "SELECT count(*) FROM td")
+        .unwrap();
+    assert_eq!(tmp_cnt[0].values[0], heliosdb_nano::Value::Int8(0));
+    assert_eq!(scalar_i64(&db, "SELECT count(*) FROM public.td"), 1);
+
+    db.query_with_columns_for_session(s3, "PREPARE sel_tmp AS SELECT * FROM t WHERE id = $1")
+        .unwrap();
+    let (sel_tmp_rows, _) = db.query_with_columns_for_session(s3, "EXECUTE sel_tmp(1)").unwrap();
+    assert_eq!(sel_tmp_rows[0].values[1], heliosdb_nano::Value::Int4(555));
+
+    db.destroy_session(s1).unwrap();
+    db.destroy_session(s2).unwrap();
+    db.destroy_session(s3).unwrap();
+}
+
+#[test]
+fn query_and_execute_in_session_honor_session_search_path() {
+    use heliosdb_nano::session::IsolationLevel;
+
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    db.execute("CREATE SCHEMA s2").unwrap();
+    db.execute("CREATE TABLE public.sp_sess (id INT PRIMARY KEY, v INT)")
+        .unwrap();
+    db.execute("CREATE TABLE s2.sp_sess (id INT PRIMARY KEY, v INT)")
+        .unwrap();
+    db.execute("INSERT INTO public.sp_sess VALUES (1, 10)").unwrap();
+    db.execute("INSERT INTO s2.sp_sess VALUES (1, 20)").unwrap();
+
+    let s2 = db.create_session("u_sess", IsolationLevel::ReadCommitted).unwrap();
+    db.execute_in_session(s2, "SET search_path TO s2").unwrap();
+    let rows = db
+        .query_in_session(s2, "SELECT v FROM sp_sess WHERE id = 1", &[])
+        .unwrap();
+    assert_eq!(rows[0].values[0], heliosdb_nano::Value::Int4(20));
+
+    db.execute_in_session(s2, "UPDATE sp_sess SET v = 222 WHERE id = 1")
+        .unwrap();
+    assert_eq!(scalar_i64(&db, "SELECT v FROM s2.sp_sess WHERE id = 1"), 222);
+    assert_eq!(scalar_i64(&db, "SELECT v FROM public.sp_sess WHERE id = 1"), 10);
+
+    db.destroy_session(s2).unwrap();
+}
+
+#[test]
+fn clean_prepare_fast_select_resists_search_path_temp_ddl_branch_and_overwrite() {
+    use heliosdb_nano::session::IsolationLevel;
+
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+    for sql in [
+        "CREATE SCHEMA s2",
+        "CREATE TABLE public.pt (id INT PRIMARY KEY, src TEXT)",
+        "CREATE TABLE s2.pt (id INT PRIMARY KEY, src TEXT)",
+        "CREATE TABLE public.other_t (id INT PRIMARY KEY, extra INT)",
+        "CREATE TABLE public.emp_t (id INT PRIMARY KEY, v INT)",
+        "INSERT INTO public.pt VALUES (1, 'public')",
+        "INSERT INTO s2.pt VALUES (1, 's2')",
+        "INSERT INTO public.other_t VALUES (1, 777)",
+        "INSERT INTO public.emp_t VALUES (1, 10)",
+    ] {
+        db.execute(sql).unwrap();
+    }
+
+    let sid = db.create_session("u_fast_prep", IsolationLevel::ReadCommitted).unwrap();
+    verify_clean_prepare_search_path_and_overwrite(&db, sid);
+    verify_clean_prepare_ddl_branch_and_many_params(&db, sid);
+    db.destroy_session(sid).unwrap();
+    verify_clean_prepare_pgwire_simple_parity();
+}
+
+fn verify_clean_prepare_search_path_and_overwrite(db: &EmbeddedDatabase, sid: heliosdb_nano::session::SessionId) {
+    // 1. Clean PREPARE -> SET search_path -> TEMP TABLE -> DROP TEMP -> RESET -> BEGIN..EXECUTE..COMMIT.
+    db.query_with_columns_for_session(sid, "PREPARE sel_clean AS SELECT * FROM pt WHERE id = $1")
+        .unwrap();
+    db.execute_for_session(sid, "SET search_path TO s2").unwrap();
+    let (r_sp, _) = db.query_with_columns_for_session(sid, "EXECUTE sel_clean(1)").unwrap();
+    assert_eq!(r_sp[0].values[1], heliosdb_nano::Value::String("public".to_string()));
+
+    db.execute_for_session(sid, "CREATE TEMP TABLE pt (id INT PRIMARY KEY, src TEXT)")
+        .unwrap();
+    db.execute_for_session(sid, "INSERT INTO pt VALUES (1, 'pg_temp')")
+        .unwrap();
+    let (r_tmp, _) = db.query_with_columns_for_session(sid, "EXECUTE sel_clean(1)").unwrap();
+    assert_eq!(r_tmp[0].values[1], heliosdb_nano::Value::String("public".to_string()));
+    db.execute_for_session(sid, "DROP TABLE pt").unwrap();
+    db.execute_for_session(sid, "RESET search_path").unwrap();
+
+    let (r_auto, _) = db.query_with_columns_for_session(sid, "EXECUTE sel_clean(1)").unwrap();
+    db.execute_for_session(sid, "BEGIN").unwrap();
+    let (r_txn, _) = db.query_with_columns_for_session(sid, "EXECUTE sel_clean(1)").unwrap();
+    db.execute_for_session(sid, "COMMIT").unwrap();
+    assert_eq!(r_auto[0].values[1], heliosdb_nano::Value::String("public".to_string()));
+    assert_eq!(r_txn[0].values[1], heliosdb_nano::Value::String("public".to_string()));
+
+    // 2. Same-name PREPARE overwrite: fast -> non-fast AND non-fast -> fast.
+    db.query_with_columns_for_session(sid, "PREPARE sel_clean AS SELECT id, extra FROM other_t WHERE id = $1")
+        .unwrap();
+    let (r_ov1_auto, _) = db.query_with_columns_for_session(sid, "EXECUTE sel_clean(1)").unwrap();
+    db.execute_for_session(sid, "BEGIN").unwrap();
+    let (r_ov1_txn, _) = db.query_with_columns_for_session(sid, "EXECUTE sel_clean(1)").unwrap();
+    db.execute_for_session(sid, "COMMIT").unwrap();
+    assert_eq!(r_ov1_auto[0].values[1], heliosdb_nano::Value::Int4(777));
+    assert_eq!(r_ov1_txn[0].values[1], heliosdb_nano::Value::Int4(777));
+
+    db.query_with_columns_for_session(sid, "PREPARE sel_clean AS SELECT * FROM pt WHERE id = $1")
+        .unwrap();
+    let (r_ov2_auto, _) = db.query_with_columns_for_session(sid, "EXECUTE sel_clean(1)").unwrap();
+    db.execute_for_session(sid, "BEGIN").unwrap();
+    let (r_ov2_txn, _) = db.query_with_columns_for_session(sid, "EXECUTE sel_clean(1)").unwrap();
+    db.execute_for_session(sid, "COMMIT").unwrap();
+    assert_eq!(
+        r_ov2_auto[0].values[1],
+        heliosdb_nano::Value::String("public".to_string())
+    );
+    assert_eq!(
+        r_ov2_txn[0].values[1],
+        heliosdb_nano::Value::String("public".to_string())
+    );
+}
+
+fn verify_clean_prepare_ddl_branch_and_many_params(db: &EmbeddedDatabase, sid: heliosdb_nano::session::SessionId) {
+    use heliosdb_nano::session::IsolationLevel;
+
+    // 3. In-txn DROP+CREATE -> 0A000; ROLLBACK -> original pt still works.
+    db.execute_for_session(sid, "BEGIN").unwrap();
+    db.execute_for_session(sid, "DROP TABLE pt").unwrap();
+    db.execute_for_session(sid, "CREATE TABLE pt (id INT PRIMARY KEY, label INT)")
+        .unwrap();
+    let err_in_txn = db
+        .query_with_columns_for_session(sid, "EXECUTE sel_clean(1)")
+        .unwrap_err();
+    assert!(
+        err_in_txn
+            .to_string()
+            .contains("cached plan must not change result type"),
+        "expected 0A000, got: {err_in_txn}"
+    );
+    db.execute_for_session(sid, "ROLLBACK").unwrap();
+    let (r_after_rb, _) = db.query_with_columns_for_session(sid, "EXECUTE sel_clean(1)").unwrap();
+    assert_eq!(
+        r_after_rb[0].values[1],
+        heliosdb_nano::Value::String("public".to_string())
+    );
+
+    // 4. Branch isolation & branch ADD COLUMN -> 0A000, RESET BRANCH -> main pt.
+    // Use a clean session without prior CREATE TEMP TABLE so PREPARE hits prepared_fast_selects.
+    let sid_br = db
+        .create_session("u_fast_prep_br", IsolationLevel::ReadCommitted)
+        .unwrap();
+    db.query_with_columns_for_session(sid_br, "PREPARE sel_clean_br AS SELECT * FROM pt WHERE id = $1")
+        .unwrap();
+    db.execute_for_session(sid_br, "CREATE BRANCH b_prep").unwrap();
+    db.execute_for_session(sid_br, "USE BRANCH b_prep").unwrap();
+    db.execute_for_session(sid_br, "UPDATE pt SET src = 'branch' WHERE id = 1")
+        .unwrap();
+    let (r_br, _) = db
+        .query_with_columns_for_session(sid_br, "EXECUTE sel_clean_br(1)")
+        .unwrap();
+    assert_eq!(r_br[0].values[1], heliosdb_nano::Value::String("branch".to_string()));
+    db.execute_for_session(sid_br, "ALTER TABLE pt ADD COLUMN z INT")
+        .unwrap();
+    let err_br = db
+        .query_with_columns_for_session(sid_br, "EXECUTE sel_clean_br(1)")
+        .unwrap_err();
+    assert!(
+        err_br.to_string().contains("cached plan must not change result type"),
+        "expected 0A000 on branch ADD COLUMN, got: {err_br}"
+    );
+    db.execute_for_session(sid_br, "USE BRANCH main").unwrap();
+    db.execute_for_session(sid_br, "BEGIN").unwrap();
+    let (r_main_after_br, _) = db
+        .query_with_columns_for_session(sid_br, "EXECUTE sel_clean_br(1)")
+        .unwrap();
+    db.execute_for_session(sid_br, "COMMIT").unwrap();
+    assert_eq!(
+        r_main_after_br[0].values[1],
+        heliosdb_nano::Value::String("public".to_string())
+    );
+    db.destroy_session(sid_br).unwrap();
+
+    // 5. Autocommit DROP+CREATE -> 0A000 on both prepared_fast_selects (clean session) and prepared_statements (sid).
+    let sid_drop = db
+        .create_session("u_fast_prep_drop", IsolationLevel::ReadCommitted)
+        .unwrap();
+    db.query_with_columns_for_session(sid_drop, "PREPARE sel_drop_fast AS SELECT * FROM pt WHERE id = $1")
+        .unwrap();
+    db.query_with_columns_for_session(sid, "PREPARE sel_drop AS SELECT * FROM pt WHERE id = $1")
+        .unwrap();
+    db.execute("DROP TABLE public.pt").unwrap();
+    db.execute("CREATE TABLE public.pt (id INT PRIMARY KEY, label INT)")
+        .unwrap();
+    let err_drop_fast = db
+        .query_with_columns_for_session(sid_drop, "EXECUTE sel_drop_fast(1)")
+        .unwrap_err();
+    assert!(
+        err_drop_fast
+            .to_string()
+            .contains("cached plan must not change result type"),
+        "expected 0A000 on fast-select after autocommit DROP+CREATE, got: {err_drop_fast}"
+    );
+    db.destroy_session(sid_drop).unwrap();
+    let err_drop = db
+        .query_with_columns_for_session(sid, "EXECUTE sel_drop(1)")
+        .unwrap_err();
+    assert!(
+        err_drop.to_string().contains("cached plan must not change result type"),
+        "expected 0A000 after autocommit DROP+CREATE, got: {err_drop}"
+    );
+
+    // 6. execute_many_params isolates TEMP TABLE without SET search_path.
+    db.execute("CREATE TEMP TABLE emp_t (id INT PRIMARY KEY, v INT)")
+        .unwrap();
+    db.execute_many_params(
+        "INSERT INTO emp_t VALUES ($1, $2)",
+        &[
+            vec![heliosdb_nano::Value::Int4(2), heliosdb_nano::Value::Int4(200)],
+            vec![heliosdb_nano::Value::Int4(3), heliosdb_nano::Value::Int4(300)],
+        ],
+    )
+    .unwrap();
+    let tmp_rows = db.query("SELECT id FROM emp_t ORDER BY id", &[]).unwrap();
+    assert_eq!(tmp_rows.len(), 2);
+    db.execute("DROP TABLE emp_t").unwrap();
+    let pub_rows = db.query("SELECT id FROM emp_t ORDER BY id", &[]).unwrap();
+    assert_eq!(pub_rows.len(), 1);
+    assert_eq!(pub_rows[0].values[0], heliosdb_nano::Value::Int4(1));
+}
+
+fn verify_clean_prepare_pgwire_simple_parity() {
+    // 7. PGWire simple protocol parity for clean PREPARE -> SET search_path -> RESET -> BEGIN..EXECUTE..COMMIT.
+    let db_wire = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+    for sql in [
+        "CREATE SCHEMA s2",
+        "CREATE TABLE public.pw_pt (id INT PRIMARY KEY, src TEXT)",
+        "CREATE TABLE s2.pw_pt (id INT PRIMARY KEY, src TEXT)",
+        "INSERT INTO public.pw_pt VALUES (1, 'public')",
+        "INSERT INTO s2.pw_pt VALUES (1, 's2')",
+    ] {
+        db_wire.execute(sql).unwrap();
+    }
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    rt.block_on(async {
+        let probe = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = probe.local_addr().unwrap();
+        drop(probe);
+        let server = PgServer::new(
+            PgServerConfig::with_address(addr).with_max_connections(8),
+            Arc::clone(&db_wire),
+        )
+        .unwrap();
+        let srv = tokio::spawn(async move {
+            let _ = server.serve().await;
+        });
+        tokio::time::sleep(Duration::from_millis(120)).await;
+        let (client, conn_task) = connect(addr.port()).await;
+        client
+            .simple_query("PREPARE pw_sel AS SELECT * FROM pw_pt WHERE id = $1")
+            .await
+            .unwrap();
+        client.simple_query("SET search_path TO s2").await.unwrap();
+        let msgs_s2 = client.simple_query("EXECUTE pw_sel(1)").await.unwrap();
+        let v_s2 = msgs_s2.into_iter().find_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(r) => r.get(1).map(str::to_string),
+            _ => None,
+        });
+        assert_eq!(v_s2.as_deref(), Some("public"));
+        client.simple_query("RESET search_path").await.unwrap();
+        client.simple_query("BEGIN").await.unwrap();
+        let msgs_txn = client.simple_query("EXECUTE pw_sel(1)").await.unwrap();
+        let v_txn = msgs_txn.into_iter().find_map(|m| match m {
+            tokio_postgres::SimpleQueryMessage::Row(r) => r.get(1).map(str::to_string),
+            _ => None,
+        });
+        assert_eq!(v_txn.as_deref(), Some("public"));
+        client.simple_query("COMMIT").await.unwrap();
+        drop(client);
+        let _ = conn_task.await;
+        srv.abort();
+    });
+}

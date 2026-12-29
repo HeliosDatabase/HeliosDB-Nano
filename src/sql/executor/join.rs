@@ -4344,7 +4344,7 @@ fn collect_and_terms(
 fn combine_with_and(parts: Vec<crate::sql::LogicalExpr>) -> Option<crate::sql::LogicalExpr> {
     use crate::sql::{BinaryOperator, LogicalExpr};
 
-    parts.into_iter().reduce(|left, right| LogicalExpr::BinaryExpr {
+    crate::sql::stmt_depth::join_chain(parts, |left, right| LogicalExpr::BinaryExpr {
         left: Box::new(left),
         op: BinaryOperator::And,
         right: Box::new(right),

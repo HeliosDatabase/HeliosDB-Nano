@@ -72,11 +72,13 @@
 //!
 //! See [`provider`] module for details.
 
+pub mod backup_keys;
 pub mod envelope;
 mod key_manager;
 pub mod provider;
 mod zero_knowledge;
 
+pub use backup_keys::BackupKeyring;
 pub use envelope::{
     derive_backup_key_from_dek, encrypt_envelope_frame, encrypt_with_nonce, is_sealed_backup_stream, key_fingerprint,
     open_backup_stream, seal_backup_stream, split_envelope_frame, try_decrypt_envelope_inner, unlock_manifest,

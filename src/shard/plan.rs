@@ -389,6 +389,7 @@ fn rewrite<'p>(plan: &'p LogicalPlan, above: &Above<'p>, ctx: &GuardCtx<'_>) -> 
 }
 
 fn rewrite_expr(expr: &LogicalExpr, ctx: &GuardCtx<'_>) -> Result<Option<LogicalExpr>> {
+    crate::stack_guard::check()?;
     match expr {
         LogicalExpr::ScalarSubquery { subquery } => {
             Ok(

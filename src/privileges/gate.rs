@@ -1010,6 +1010,17 @@ pub fn check_relation(storage: &StorageEngine, relation: &str, privilege: &str, 
     }
 }
 
+/// Check ownership of a relation (used for protocol metadata mutations).
+pub(crate) fn check_relation_owner(storage: &StorageEngine, relation: &str) -> Result<()> {
+    if super::access::current_is_unconditional_superuser(storage) {
+        return Ok(());
+    }
+    match Gate::current(storage)? {
+        Some(gate) => gate.require_relation_owner(relation),
+        None => Ok(()),
+    }
+}
+
 /// Check a sequence function call (`nextval` needs USAGE or UPDATE, `currval`
 /// USAGE or SELECT, `setval` UPDATE) for the statement running on this thread.
 pub fn check_sequence_call(function: &str, sequence: &str) -> Result<()> {

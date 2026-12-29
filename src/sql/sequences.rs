@@ -1223,9 +1223,9 @@ fn resolve_target_uncached(engine: &StorageEngine, raw: &str) -> Result<Sequence
 
 /// `setval` on a serial column's generator: the next generated key is
 /// `value + 1` (`value` itself when `is_called` is false). Persisted before it
-/// returns. The generator only moves up, because a generated key is the row's
-/// id and a lower one may belong to a stored row: a `value` below its position
-/// leaves it where it is.
+/// returns. The generator only moves up, because a generated key comes from the
+/// row's id and a lower one may belong to a stored row: a `value` below its
+/// position leaves it where it is.
 pub(crate) fn set_serial_generator(table: &str, value: i64, is_called: bool) -> Result<i64> {
     crate::storage::layout_epochs::note_side_effect("a sequence was set");
     let engine = persist_handle().ok_or_else(|| Error::query_execution("setval() needs a database"))?;
@@ -1240,7 +1240,7 @@ pub(crate) fn set_serial_generator(table: &str, value: i64, is_called: bool) -> 
             "setval: value {value} is out of bounds for the sequence of a serial column (1..{SERIAL_GENERATOR_MAX})"
         )));
     }
-    engine.set_row_counter_at_least(table, u64::try_from(position).unwrap_or(0))?;
+    engine.set_identity_position(table, u64::try_from(position).unwrap_or(0))?;
     Ok(value)
 }
 
@@ -1253,7 +1253,8 @@ pub(crate) fn next_serial_value(table: &str) -> Result<i64> {
             "nextval() on a serial column's sequence is not supported on a branch",
         ));
     }
-    i64::try_from(engine.next_row_id(table)?)
+    let row_id = engine.next_row_id(table)?;
+    i64::try_from(engine.generated_identity(table, row_id)?)
         .map_err(|_| Error::query_execution("nextval: the serial generator is out of range"))
 }
 

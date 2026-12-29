@@ -533,6 +533,15 @@ fn parse_timestamp_literal(
 impl Evaluator {
     /// Evaluate an expression against a tuple
     pub fn evaluate(&self, expr: &LogicalExpr, tuple: &Tuple) -> Result<Value> {
+        if !matches!(
+            expr,
+            LogicalExpr::BoundColumn { .. }
+                | LogicalExpr::Column { .. }
+                | LogicalExpr::Literal(_)
+                | LogicalExpr::Parameter { .. }
+        ) {
+            crate::stack_guard::check()?;
+        }
         match expr {
             LogicalExpr::Literal(value) => Ok(value.clone()),
 
@@ -4759,11 +4768,11 @@ impl Evaluator {
             }
             // Boolean-to-String coercion
             (Value::Boolean(a), Value::String(b)) => {
-                let b_bool = matches!(b.as_str(), "1" | "true" | "TRUE" | "t" | "yes");
+                let b_bool = crate::bool_text::parse(b)?;
                 a.cmp(&b_bool)
             }
             (Value::String(a), Value::Boolean(b)) => {
-                let a_bool = matches!(a.as_str(), "1" | "true" | "TRUE" | "t" | "yes");
+                let a_bool = crate::bool_text::parse(a)?;
                 a_bool.cmp(b)
             }
             // Boolean-to-Integer coercion
@@ -6340,14 +6349,7 @@ impl Evaluator {
                 Value::Boolean(b) => Ok(Value::Boolean(b)),
                 Value::Int4(i) => Ok(Value::Boolean(i != 0)),
                 Value::Int8(i) => Ok(Value::Boolean(i != 0)),
-                Value::String(s) => {
-                    let s_lower = s.to_lowercase();
-                    match s_lower.as_str() {
-                        "true" | "t" | "yes" | "y" | "1" => Ok(Value::Boolean(true)),
-                        "false" | "f" | "no" | "n" | "0" => Ok(Value::Boolean(false)),
-                        _ => Err(Error::query_execution(format!("Cannot cast '{}' to BOOLEAN", s))),
-                    }
-                }
+                Value::String(s) => crate::bool_text::parse(&s).map(Value::Boolean),
                 _ => Err(Error::query_execution(format!("Cannot cast {:?} to BOOLEAN", value))),
             },
 
@@ -7120,10 +7122,7 @@ impl Evaluator {
                 .is_ok_and(|parsed| (parsed.is_nan() && n.is_nan()) || (parsed - *n).abs() < f32::EPSILON),
             // String↔Bool coercion
             (Value::String(s), Value::Boolean(b)) | (Value::Boolean(b), Value::String(s)) => {
-                matches!(
-                    (s.as_str(), b),
-                    ("1" | "true" | "TRUE" | "t", true) | ("0" | "false" | "FALSE" | "f", false)
-                )
+                crate::bool_text::read(s) == Some(*b)
             }
 
             // Null comparisons (SQL: NULL = anything is false, not NULL)
@@ -9312,14 +9311,14 @@ fn sqlite_json_extract(args: &[Value]) -> Result<Value> {
     let mut results = Vec::with_capacity(args.len() - 1);
     for path_val in args.iter().skip(1) {
         let found = match path_val {
-            Value::String(s) => sqlite_walk_json_path(&doc, s).cloned().unwrap_or(serde_json::Value::Null),
+            Value::String(s) => sqlite_walk_json_path(&doc, s)
+                .cloned()
+                .unwrap_or(serde_json::Value::Null),
             _ => serde_json::Value::Null,
         };
         results.push(found);
     }
-    Ok(Value::Json(
-        serde_json::Value::Array(results).to_string(),
-    ))
+    Ok(Value::Json(serde_json::Value::Array(results).to_string()))
 }
 
 fn sqlite_walk_json_path<'a>(mut cur: &'a serde_json::Value, path: &str) -> Option<&'a serde_json::Value> {

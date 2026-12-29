@@ -82,6 +82,16 @@ const MAX_HASH_DIR_ROW_ENTRIES: usize = 16_777_216;
 /// for PK / index point projections (`pgbench -S` / `M12` / `M4-DESC`).
 const POINT_PROJ_WARMUP_MISSES: u64 = 16;
 
+/// Rows that a further scan for the same column may read for each lookup that missed it.
+/// A row read in a scan costs a fraction of a lookup, so this keeps scans a minor cost.
+const POINT_PROJ_ROWS_PER_MISS: u64 = 16;
+
+/// Keys written to the database for one changed row: the row, its history, the table's counter.
+const KEYS_PER_CHANGED_ROW: u64 = 4;
+
+/// Verdicts kept about scans that built nothing. Forgetting one costs a scan.
+const MAX_FRUITLESS_BUILDS: usize = 4_096;
+
 /// Adaptive index tier selected for an SMFI-managed column.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[repr(u8)]
@@ -2837,7 +2847,9 @@ pub struct ImplicitSmfiManager {
     workload: DashMap<(String, String), Arc<ColumnWorkloadStats>>,
     /// Internal workload counters for projection-only columns (only surfaced to
     /// `workload` if materialized as non-PK user accelerators).
-    proj_misses: DashMap<(String, usize), AtomicU64>,
+    proj_misses: DashMap<(String, usize), ProjectionDemand>,
+    /// Scans that found a table unsuitable for what they were to build.
+    fruitless: DashMap<(String, BuildKind), Verdict>,
     tables: DashMap<String, Arc<TableSmfiState>>,
     int_agg_slices: DashMap<String, IntAggSliceCache>,
     live_row_ids_slices: DashMap<String, LiveRowIdsCache>,
@@ -2904,6 +2916,156 @@ fn is_low_cardinality(distinct: usize, non_null_rows: usize) -> bool {
     distinct <= LOW_CARD_RATIO_MAX_DISTINCT && distinct.saturating_mul(50) <= non_null_rows
 }
 
+/// Test surface: the table scans the calling thread made to build accelerators.
+#[cfg(test)]
+pub(crate) mod scan_work {
+    use std::cell::Cell;
+
+    thread_local! {
+        static SCANS: Cell<u64> = const { Cell::new(0) };
+        static ROWS: Cell<u64> = const { Cell::new(0) };
+    }
+
+    pub(super) fn note_scan() {
+        SCANS.set(SCANS.get() + 1);
+    }
+
+    pub(super) fn note_row() {
+        ROWS.set(ROWS.get() + 1);
+    }
+
+    /// `(scans, rows read)` since the last call.
+    pub fn take() -> (u64, u64) {
+        (SCANS.take(), ROWS.take())
+    }
+}
+
+/// Lookups that did not find a column in memory since the last scan made to put it there.
+#[derive(Debug, Default)]
+struct ProjectionDemand {
+    misses: AtomicU64,
+    scanned: AtomicBool,
+}
+
+impl ProjectionDemand {
+    /// Count `misses` more. True for the caller whose miss makes them enough for a scan of
+    /// `rows` rows: a fixed few for the first scan, and in proportion to the table for the
+    /// next ones, which are needed when a write dropped what the last one had built.
+    fn note(&self, misses: u64, rows: u64) -> bool {
+        let due = if self.scanned.load(Ordering::Relaxed) {
+            (rows / POINT_PROJ_ROWS_PER_MISS).max(POINT_PROJ_WARMUP_MISSES)
+        } else {
+            POINT_PROJ_WARMUP_MISSES
+        };
+        let total = self.misses.fetch_add(misses, Ordering::Relaxed).saturating_add(misses);
+        let claimed = total >= due && self.misses.swap(0, Ordering::Relaxed) >= due;
+        if claimed {
+            self.scanned.store(true, Ordering::Relaxed);
+        }
+        claimed
+    }
+}
+
+/// What a table scan is for. A scan that finds its table unsuitable is remembered by it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+enum BuildKind {
+    /// The values of a column in memory (`PagedScalarColumn`, `PagedDictColumn`).
+    Slice(usize),
+    /// Any filter on a column.
+    Filter(usize),
+    /// Value bitmaps or a hash directory, for equality on a column.
+    Equality(usize),
+    /// The rows sorted by one or two columns.
+    OrderPerm(usize, usize),
+    LiveRowIds,
+}
+
+/// How far a table had come when a scan of it built nothing.
+#[derive(Debug, Clone, Copy)]
+struct TableMark {
+    ddl_generation: u64,
+    commits: u64,
+    row_ids: u64,
+    rows: u64,
+    sequence: u64,
+}
+
+impl TableMark {
+    fn of(engine: &StorageEngine, table_name: &str) -> Self {
+        let row_ids = engine.row_counter_high_water(table_name).unwrap_or(0);
+        Self {
+            ddl_generation: engine.smfi_table_ddl_generation(table_name),
+            commits: engine.row_locks().table_epoch(table_name),
+            row_ids,
+            rows: engine
+                .art_indexes()
+                .pk_index_len(table_name)
+                .map_or(row_ids, |n| n as u64),
+            sequence: engine.db().latest_sequence_number(),
+        }
+    }
+
+    /// Whether about half of the rows may have changed since, or the table was altered or
+    /// replaced. A table counts its commits and the row ids it hands out, but not the rows
+    /// that a large UPDATE changes. Those show in the keys written to the database beyond
+    /// what the counted rows take. Keys written for other tables are among them, which can
+    /// only bring the next scan forward.
+    fn is_outdated(&self, now: &Self) -> bool {
+        if now.ddl_generation != self.ddl_generation {
+            return true;
+        }
+        let commits = now.commits.saturating_sub(self.commits);
+        let counted = commits
+            .max(now.row_ids.abs_diff(self.row_ids))
+            .max(now.rows.abs_diff(self.rows));
+        let uncounted = if commits == 0 {
+            0
+        } else {
+            now.sequence
+                .saturating_sub(self.sequence)
+                .saturating_sub(counted.saturating_mul(KEYS_PER_CHANGED_ROW))
+        };
+        counted.max(uncounted) >= (self.rows / 2).max(1)
+    }
+}
+
+/// Why a scan built nothing.
+#[derive(Debug, Clone, Copy)]
+struct Verdict {
+    /// The table when the scan began.
+    mark: TableMark,
+    /// The row that was in the way, if it took no more than one: a NULL in a sort column, a
+    /// NaN. The verdict falls with it, however little else has changed.
+    row: Option<u64>,
+    /// Sequence number of the database when `row` was last known to be in the way.
+    row_seen_at: u64,
+}
+
+impl BuildKind {
+    /// Whether row `row_id`, which kept this from being built, still does.
+    fn is_blocked_by(self, engine: &StorageEngine, table_name: &str, row_id: u64) -> Result<bool> {
+        let key = format!("data:{table_name}:{row_id}");
+        let db = engine.db();
+        let Some(raw) = db
+            .get_pinned(key.as_bytes())
+            .map_err(|e| crate::Error::storage(format!("SMFI row check error: {e}")))?
+        else {
+            return Ok(false);
+        };
+        let stored = engine.decode_stored_ref(key.as_bytes(), &raw)?;
+        let missing = engine.missing_values(table_name)?;
+        let value = |col| super::prefix_decode::decode_tuple_numeric_column_value(&stored, col, missing.as_deref());
+        let sorts = |col| matches!(value(col), Some(DecodedNumericValue::Int(_)));
+        Ok(match self {
+            Self::OrderPerm(first, second) => !(sorts(first) && (second == usize::MAX || sorts(second))),
+            Self::Slice(col) | Self::Filter(col) | Self::Equality(col) => {
+                matches!(value(col), Some(DecodedNumericValue::Float(f)) if f.is_nan())
+            }
+            Self::LiveRowIds => false,
+        })
+    }
+}
+
 #[derive(Clone)]
 struct BuildTarget {
     col_idx: usize,
@@ -2920,6 +3082,7 @@ impl ImplicitSmfiManager {
             smfi_id: NEXT_SMFI_ID.fetch_add(1, Ordering::Relaxed),
             workload: DashMap::new(),
             proj_misses: DashMap::new(),
+            fruitless: DashMap::new(),
             tables: DashMap::new(),
             int_agg_slices: DashMap::new(),
             live_row_ids_slices: DashMap::new(),
@@ -2929,6 +3092,55 @@ impl ImplicitSmfiManager {
             table_bloom: AtomicU64::new(0),
             dir_lock: Mutex::new(()),
         }
+    }
+
+    /// Remember that a scan of `table_name`, begun at `mark`, could not build `kind`, and the
+    /// `row` that was in the way if it was a single one.
+    fn note_fruitless(&self, table_name: &str, kind: BuildKind, mark: TableMark, row: Option<u64>) {
+        if self.fruitless.len() >= MAX_FRUITLESS_BUILDS {
+            self.fruitless.clear();
+        }
+        let verdict = Verdict {
+            mark,
+            row,
+            row_seen_at: mark.sequence,
+        };
+        self.fruitless.insert((table_name.to_string(), kind), verdict);
+    }
+
+    /// Whether an earlier scan could not build `kind` and the table is still much the same.
+    fn is_fruitless(&self, engine: &StorageEngine, table_name: &str, kind: BuildKind) -> bool {
+        let key = (table_name.to_string(), kind);
+        let Some(verdict) = self.fruitless.get(&key).map(|verdict| *verdict) else {
+            return false;
+        };
+        let now = TableMark::of(engine, table_name);
+        if verdict.mark.is_outdated(&now) {
+            self.fruitless.remove(&key);
+            return false;
+        }
+        // Nothing was written since the row was last looked at, or no row is to blame.
+        let Some(row) = verdict.row.filter(|_| verdict.row_seen_at != now.sequence) else {
+            return true;
+        };
+        if kind.is_blocked_by(engine, table_name, row).unwrap_or(true) {
+            if let Some(mut latest) = self.fruitless.get_mut(&key) {
+                if latest.row == verdict.row {
+                    latest.row_seen_at = now.sequence;
+                }
+            }
+            return true;
+        }
+        self.fruitless.remove(&key);
+        false
+    }
+
+    /// Start over with `table_name`: forget what earlier scans could not build and which
+    /// columns they were for. `ANALYZE` does this, after changes too small to show by
+    /// themselves that a scan is worth another try.
+    pub fn forget_fruitless_scans(&self, table_name: &str) {
+        self.fruitless.retain(|(table, _), _| table != table_name);
+        self.proj_misses.retain(|(table, _), _| table != table_name);
     }
 
     #[inline]
@@ -3270,7 +3482,11 @@ impl ImplicitSmfiManager {
     #[inline]
     pub fn current_clean_stamp(engine: &StorageEngine, table_name: &str) -> Option<(u64, u64)> {
         let cardinality_ep = engine.cardinality_read_epoch(table_name)?;
-        if engine.is_branch_active() || engine.has_uncommitted_writes_for_table(table_name) {
+        if engine.is_branch_active()
+            || engine.has_uncommitted_writes_for_table(table_name)
+            || engine.row_locks().has_in_flight_mutation(table_name)
+            || super::ddl_journal::current_non_empty().is_some_and(|j| j.touched_table(table_name))
+        {
             return None;
         }
         let table_hash = super::write_gate::WriteGate::counter_table_hash(table_name);
@@ -3279,7 +3495,8 @@ impl ImplicitSmfiManager {
         let untracked_ep = engine.row_locks().untracked_table_epoch(table_name);
         let counter_ep = engine.counter_change_epoch_by_hash(table_hash);
         let row_cnt = engine.row_counter_high_water(table_name).unwrap_or(0);
-        if engine.has_uncommitted_writes_for_table(table_name) {
+        if engine.has_uncommitted_writes_for_table(table_name) || engine.row_locks().has_in_flight_mutation(table_name)
+        {
             return None;
         }
         let fingerprint = table_ep
@@ -3309,14 +3526,19 @@ impl ImplicitSmfiManager {
             }
         }
         let row_cnt = engine.row_counter_high_water(table_name).unwrap_or(0);
-        if row_cnt > MAX_LIVE_ROW_IDS_CACHE_ROWS {
+        if row_cnt > MAX_LIVE_ROW_IDS_CACHE_ROWS || self.is_fruitless(engine, table_name, BuildKind::LiveRowIds) {
             return Ok(None);
         }
+        let mark = TableMark::of(engine, table_name);
         let prefix = format!("data:{}:", table_name);
         let prefix_bytes = prefix.as_bytes();
+        #[cfg(test)]
+        scan_work::note_scan();
         let mut iter = engine.raw_prefix_iterator_for_smfi(prefix_bytes);
         let mut row_ids = Vec::with_capacity(usize::try_from(row_cnt.min(65_536)).unwrap_or(1024));
         while iter.valid() {
+            #[cfg(test)]
+            scan_work::note_row();
             let Some(key) = iter.key() else {
                 break;
             };
@@ -3329,6 +3551,7 @@ impl ImplicitSmfiManager {
             };
             if let Some(row_id) = parse_ascii_u64(row_id_bytes) {
                 if u64::try_from(row_ids.len()).unwrap_or(u64::MAX) >= MAX_LIVE_ROW_IDS_CACHE_ROWS {
+                    self.note_fruitless(table_name, BuildKind::LiveRowIds, mark, None);
                     return Ok(None);
                 }
                 row_ids.push(row_id);
@@ -3407,9 +3630,16 @@ impl ImplicitSmfiManager {
         }
 
         let row_cnt = engine.row_counter_high_water(table_name).unwrap_or(0);
-        if row_cnt > MAX_ORDER_PERM_ROWS {
+        let kind = BuildKind::OrderPerm(key.1, key.2);
+        if row_cnt > MAX_ORDER_PERM_ROWS || self.is_fruitless(engine, table_name, kind) {
             return Ok(None);
         }
+        let mark = TableMark::of(engine, table_name);
+        // A NULL (in `row`) or a row too many: the next query need not read up to it again.
+        let unsuitable = |row: Option<u64>| {
+            self.note_fruitless(table_name, kind, mark, row);
+            Ok(None)
+        };
 
         let missing = engine.missing_values(table_name)?;
         let missing_ref = missing.as_deref();
@@ -3422,10 +3652,14 @@ impl ImplicitSmfiManager {
 
         let prefix = format!("data:{}:", table_name);
         let prefix_bytes = prefix.as_bytes();
+        #[cfg(test)]
+        scan_work::note_scan();
         let mut iter = engine.raw_prefix_iterator_for_smfi(prefix_bytes);
         let mut decoded = Vec::with_capacity(cols_sorted.len());
         let mut entries = Vec::with_capacity(usize::try_from(row_cnt.min(65_536)).unwrap_or(1024));
         while iter.valid() {
+            #[cfg(test)]
+            scan_work::note_row();
             let Some(raw_key) = iter.key() else {
                 break;
             };
@@ -3453,22 +3687,22 @@ impl ImplicitSmfiManager {
             )
             .is_none()
             {
-                return Ok(None);
+                return unsuitable(Some(row_id));
             }
             let Some(DecodedNumericValue::Int(k0)) = decoded.get(pos0).copied() else {
-                return Ok(None);
+                return unsuitable(Some(row_id));
             };
             let k1 = match pos1 {
                 Some(p1) => {
                     let Some(DecodedNumericValue::Int(v1)) = decoded.get(p1).copied() else {
-                        return Ok(None);
+                        return unsuitable(Some(row_id));
                     };
                     v1
                 }
                 None => 0,
             };
             if u64::try_from(entries.len()).unwrap_or(u64::MAX) >= MAX_ORDER_PERM_ROWS {
-                return Ok(None);
+                return unsuitable(None);
             }
             entries.push(OrderPermEntry {
                 key0: k0,
@@ -3562,25 +3796,38 @@ impl ImplicitSmfiManager {
                 && (range_cnt >= 4 || stats.topk_queries.load(Ordering::Relaxed) >= 1);
 
             let mut existing_scalar = false;
-            let up_to_date = table_valid.as_ref().is_some_and(|t| {
+            let mut has_filter = false;
+            let mut has_eq_accel = false;
+            if let Some(t) = &table_valid {
                 let guard = t.columns.read();
-                let Some(acc) = guard.get(&col.name) else {
-                    return false;
-                };
-                existing_scalar = acc.dense_scalar.is_some();
-                if !acc.has_filter.load(Ordering::Acquire) {
-                    return false;
+                if let Some(acc) = guard.get(&col.name) {
+                    existing_scalar = acc.dense_scalar.is_some();
+                    if acc.has_filter.load(Ordering::Acquire) {
+                        if let Some(f) = acc.filter.read().as_ref() {
+                            has_filter = true;
+                            has_eq_accel = f.low_card.is_some()
+                                || f.point_index.is_some()
+                                || f.live_rows as usize > MAX_HASH_DIR_ROW_ENTRIES;
+                        }
+                    }
                 }
-                let f_guard = acc.filter.read();
-                let Some(f) = f_guard.as_ref() else {
-                    return false;
-                };
-                let has_eq_accel = f.low_card.is_some() || f.point_index.is_some();
-                (!want_point || has_eq_accel || f.live_rows as usize > MAX_HASH_DIR_ROW_ENTRIES)
-                    && (!want_scalar || existing_scalar)
-            });
+            }
+            let up_to_date = |want_point: bool, want_scalar: bool| {
+                has_filter && (!want_point || has_eq_accel) && (!want_scalar || existing_scalar)
+            };
+            if up_to_date(want_point, want_scalar) {
+                continue;
+            }
+            // Something is missing, but it may be what an earlier scan could not build.
+            if self.is_fruitless(engine, table_name, BuildKind::Filter(pred.column_index)) {
+                continue;
+            }
+            let want_point = want_point
+                && (has_eq_accel || !self.is_fruitless(engine, table_name, BuildKind::Equality(pred.column_index)));
+            let want_scalar = want_scalar
+                && (existing_scalar || !self.is_fruitless(engine, table_name, BuildKind::Slice(pred.column_index)));
 
-            if !up_to_date && !targets.iter().any(|b| b.col_idx == pred.column_index) {
+            if !up_to_date(want_point, want_scalar) && !targets.iter().any(|b| b.col_idx == pred.column_index) {
                 targets.push(BuildTarget {
                     col_idx: pred.column_index,
                     col_name: col.name.clone(),
@@ -3880,7 +4127,7 @@ impl ImplicitSmfiManager {
                     continue;
                 }
                 let has_slice = guard.get(&pcol.name).is_some_and(|a| a.dense_scalar.is_some());
-                if !has_slice {
+                if !has_slice && !self.is_fruitless(engine, table_name, BuildKind::Slice(proj_idx)) {
                     missing_targets.push(BuildTarget {
                         col_idx: proj_idx,
                         col_name: pcol.name.clone(),
@@ -3901,6 +4148,7 @@ impl ImplicitSmfiManager {
                 };
                 if pcol.storage_mode != ColumnStorageMode::Default
                     || ScalarKind::from_data_type(&pcol.data_type).is_none()
+                    || self.is_fruitless(engine, table_name, BuildKind::Slice(proj_idx))
                 {
                     continue;
                 }
@@ -3926,6 +4174,9 @@ impl ImplicitSmfiManager {
         }
 
         if sort_ready.is_none() {
+            if self.is_fruitless(engine, table_name, BuildKind::Slice(sort_column)) {
+                return None;
+            }
             missing_targets.push(BuildTarget {
                 col_idx: sort_column,
                 col_name: col.name.clone(),
@@ -4183,7 +4434,8 @@ impl ImplicitSmfiManager {
     }
 
     /// Record `miss_count` `RowCache` misses across `projected_indices`, immediately
-    /// triggering RAM projection slice build once cumulative misses reach `16`.
+    /// triggering RAM projection slice build once cumulative misses reach `16`, or a number
+    /// in proportion to the table when it was scanned for the column before.
     pub fn observe_projected_cache_misses(
         &self,
         engine: &StorageEngine,
@@ -4229,14 +4481,11 @@ impl ImplicitSmfiManager {
                 continue;
             }
             let key = (table_name.to_string(), col_idx);
-            let misses = match self.proj_misses.get(&key) {
-                Some(counter) => counter.fetch_add(delta, Ordering::Relaxed).saturating_add(delta),
-                None => {
-                    let entry = self.proj_misses.entry(key).or_insert_with(|| AtomicU64::new(0));
-                    entry.fetch_add(delta, Ordering::Relaxed).saturating_add(delta)
-                }
+            let due = match self.proj_misses.get(&key) {
+                Some(demand) => demand.note(delta, approx_rows as u64),
+                None => self.proj_misses.entry(key).or_default().note(delta, approx_rows as u64),
             };
-            if misses < POINT_PROJ_WARMUP_MISSES {
+            if !due {
                 continue;
             }
             let already_built = self.tables.get(table_name).is_some_and(|t| {
@@ -4247,7 +4496,7 @@ impl ImplicitSmfiManager {
                         .and_then(Option::as_ref)
                         .is_some_and(|acc| acc.has_projected_slice())
             });
-            if !already_built {
+            if !already_built && !self.is_fruitless(engine, table_name, BuildKind::Slice(col_idx)) {
                 let st = self.stats_for(table_name, &col.name);
                 st.point_proj_queries.fetch_add(delta, Ordering::Relaxed);
                 targets.push(BuildTarget {
@@ -4261,8 +4510,20 @@ impl ImplicitSmfiManager {
             }
         }
 
-        if !targets.is_empty() {
-            let _ = self.build_columns_for_table(engine, table_name, schema, &targets);
+        if targets.is_empty() {
+            return;
+        }
+        if matches!(
+            self.build_columns_for_table(engine, table_name, schema, &targets),
+            Ok(false)
+        ) {
+            // It did not come to a scan (another one is running, a transaction is open): ask
+            // again soon.
+            for target in targets {
+                if let Some(demand) = self.proj_misses.get(&(table_name.to_string(), target.col_idx)) {
+                    demand.scanned.store(false, Ordering::Relaxed);
+                }
+            }
         }
     }
 
@@ -4988,19 +5249,21 @@ impl ImplicitSmfiManager {
     }
 
     /// Build requested column accelerators in a single sequential pass over `data:{table}:`.
+    /// Returns whether it came to that pass. What the pass shows to be out of reach for a
+    /// column is kept in `fruitless`, for callers to look up before they ask again.
     fn build_columns_for_table(
         &self,
         engine: &StorageEngine,
         table_name: &str,
         schema: &Schema,
         targets: &[BuildTarget],
-    ) -> Result<()> {
+    ) -> Result<bool> {
         if engine.key_manager_ref().is_some()
             || targets.is_empty()
             || engine.is_branch_active()
             || engine.has_uncommitted_writes_for_table(table_name)
         {
-            return Ok(());
+            return Ok(false);
         }
         if self.active_table_count.load(Ordering::Acquire) >= MAX_ACCELERATED_TABLES {
             let _dir_guard = self.dir_lock.lock();
@@ -5014,7 +5277,7 @@ impl ImplicitSmfiManager {
                 });
                 self.refresh_table_directory_locked();
                 if self.active_table_count.load(Ordering::Relaxed) >= MAX_ACCELERATED_TABLES {
-                    return Ok(());
+                    return Ok(false);
                 }
             }
         }
@@ -5025,6 +5288,7 @@ impl ImplicitSmfiManager {
         let untracked_ep_before = engine.row_locks().untracked_table_epoch(table_name);
         let counter_ep_before = engine.counter_change_epoch_by_hash(table_hash);
         let row_cnt_before = engine.row_counter_high_water(table_name).unwrap_or(0);
+        let mark = TableMark::of(engine, table_name);
 
         // Prevent thundering-herd duplicate builds when 32 clients cross the warmup threshold simultaneously!
         let existing_table = self.tables.get(table_name).map(|e| Arc::clone(e.value()));
@@ -5034,7 +5298,7 @@ impl ImplicitSmfiManager {
                 .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
                 .is_err()
             {
-                return Ok(());
+                return Ok(false);
             }
         }
         struct BuildReset(Option<Arc<TableSmfiState>>);
@@ -5047,6 +5311,18 @@ impl ImplicitSmfiManager {
         }
         let _reset = BuildReset(existing_table.clone());
 
+        // A table keeps so many columns and no more: do not read it for one that has no place.
+        let full = existing_table
+            .as_ref()
+            .filter(|t| t.matches_engine(engine, table_name))
+            .is_some_and(|t| {
+                let cols = t.columns.read();
+                cols.len() >= MAX_ACCELERATED_COLS_PER_TABLE && !targets.iter().any(|b| cols.contains_key(&b.col_name))
+            });
+        if full {
+            return Ok(false);
+        }
+
         let approx_rows = engine.art_indexes().pk_index_len(table_name).unwrap_or(4_096);
         let missing = engine.missing_values(table_name)?;
         let missing_ref = missing.as_deref();
@@ -5055,7 +5331,8 @@ impl ImplicitSmfiManager {
             target: BuildTarget,
             fast_int: Option<FixedNumericColumnLayout>,
             scalar_kind: Option<ScalarKind>,
-            has_nan: bool,
+            /// The first row with a NaN, which rules out everything for the column.
+            nan_row: Option<u64>,
             table_bloom: CompactBloom,
             blocks: BTreeMap<u64, CompactBlockZone>,
             hll: HyperLogLog,
@@ -5066,6 +5343,19 @@ impl ImplicitSmfiManager {
             max_bucket_len: usize,
             row_count: usize,
             null_count: usize,
+        }
+        impl ColBuilder {
+            /// The values were wanted in memory and do not fit there.
+            fn lost_slice(&self) -> bool {
+                (self.target.want_scalar_slice || self.target.want_dict_slice)
+                    && self.dense_scalar.is_none()
+                    && self.paged_dict.is_none()
+            }
+
+            /// Nothing is left to build for the column.
+            fn is_spent(&self) -> bool {
+                self.nan_row.is_some() || (!self.target.want_filter && self.lost_slice())
+            }
         }
 
         let mut col_indices: Vec<usize> = targets.iter().map(|t| t.col_idx).collect();
@@ -5093,7 +5383,7 @@ impl ImplicitSmfiManager {
                 target: t.clone(),
                 fast_int: FixedNumericColumnLayout::for_column(schema, t.col_idx),
                 scalar_kind,
-                has_nan: false,
+                nan_row: None,
                 table_bloom: if t.want_filter {
                     CompactBloom::with_capacity(approx_rows.max(256))
                 } else {
@@ -5114,13 +5404,17 @@ impl ImplicitSmfiManager {
             });
         }
         if builders.is_empty() {
-            return Ok(());
+            return Ok(false);
         }
 
         let prefix_str = format!("data:{table_name}:");
         let prefix = prefix_str.as_bytes();
+        #[cfg(test)]
+        scan_work::note_scan();
         let mut iter = engine.raw_prefix_iterator_for_smfi(prefix);
         while iter.valid() {
+            #[cfg(test)]
+            scan_work::note_row();
             let Some(key) = iter.key() else {
                 break;
             };
@@ -5220,7 +5514,7 @@ impl ImplicitSmfiManager {
                         continue;
                     };
                     if value_has_nan(val) {
-                        b.has_nan = true;
+                        b.nan_row.get_or_insert(row_id);
                         b.low_card = None;
                         b.point_map = None;
                         b.blocks.clear();
@@ -5280,11 +5574,24 @@ impl ImplicitSmfiManager {
                     let block_id = row_id / SMFI_MICRO_BLOCK_ROWS;
                     b.blocks.entry(block_id).or_default().observe_upsert(row_id, val);
                 }
+                if builders.iter().all(ColBuilder::is_spent) {
+                    break;
+                }
             }
 
             iter.next();
         }
         drop(iter);
+
+        // True of the rows read, whatever has been written meanwhile.
+        for b in &builders {
+            if b.nan_row.is_some() {
+                self.note_fruitless(table_name, BuildKind::Filter(b.target.col_idx), mark, b.nan_row);
+            }
+            if b.nan_row.is_some() || b.lost_slice() {
+                self.note_fruitless(table_name, BuildKind::Slice(b.target.col_idx), mark, b.nan_row);
+            }
+        }
 
         // Verify zero concurrent mutations touched `table_name` while we scanned!
         if engine.is_branch_active()
@@ -5295,12 +5602,13 @@ impl ImplicitSmfiManager {
             || engine.counter_change_epoch_by_hash(table_hash) != counter_ep_before
             || engine.row_counter_high_water(table_name).unwrap_or(0) != row_cnt_before
         {
-            return Ok(());
+            return Ok(true);
         }
 
         // Preserve any already-materialized columns on `table_name` when `table_state` is still clean!
         let table_state = match existing_table.filter(|t| t.matches_engine(engine, table_name)) {
             Some(clean_existing) => clean_existing,
+            None if builders.iter().all(ColBuilder::is_spent) => return Ok(true),
             None => {
                 let fresh = Arc::new(TableSmfiState::new(
                     table_name,
@@ -5331,11 +5639,14 @@ impl ImplicitSmfiManager {
         }
 
         for b in builders {
-            if b.has_nan {
+            if b.nan_row.is_some() {
                 cols_guard.remove(&b.target.col_name);
                 if let Some(slot) = idx_guard.get_mut(b.target.col_idx) {
                     *slot = None;
                 }
+                continue;
+            }
+            if b.is_spent() {
                 continue;
             }
             if cols_guard.len() >= MAX_ACCELERATED_COLS_PER_TABLE && !cols_guard.contains_key(&b.target.col_name) {
@@ -5370,6 +5681,10 @@ impl ImplicitSmfiManager {
             } else {
                 None
             };
+
+            if b.target.want_point_dir && low_card.is_none() && point_index.is_none() {
+                self.note_fruitless(table_name, BuildKind::Equality(b.target.col_idx), mark, None);
+            }
 
             let merged_scalar = b
                 .dense_scalar
@@ -5451,7 +5766,7 @@ impl ImplicitSmfiManager {
         *table_state.col_by_idx_snap.write() = Arc::new(idx_guard.clone());
         table_state.col_snap_epoch.fetch_add(1, Ordering::Release);
 
-        Ok(())
+        Ok(true)
     }
 
     /// Build a `BloomFilterReport` for `EXPLAIN (STORAGE)` from active SMFI Bloom filters.
@@ -6467,4 +6782,508 @@ fn intersect_sorted(a: &[u64], b: &[u64]) -> Vec<u64> {
         }
     }
     out
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::super::art_index::dense_map_work;
+    use super::*;
+    use crate::EmbeddedDatabase;
+
+    /// `t(id INT PRIMARY KEY, <column>)` with ids `1..=rows` and `value(id)` as SQL text.
+    fn table(rows: i32, column: &str, value: impl Fn(i32) -> String) -> EmbeddedDatabase {
+        let db = EmbeddedDatabase::new_in_memory().unwrap();
+        create(&db, rows, column, value);
+        db
+    }
+
+    fn create(db: &EmbeddedDatabase, rows: i32, column: &str, value: impl Fn(i32) -> String) {
+        db.execute(&format!("CREATE TABLE t (id INT PRIMARY KEY, {column})"))
+            .unwrap();
+        insert(db, 1, rows, value);
+        scan_work::take();
+        dense_map_work::take();
+    }
+
+    fn insert(db: &EmbeddedDatabase, from: i32, to: i32, value: impl Fn(i32) -> String) {
+        let ids: Vec<i32> = (from..=to).collect();
+        for chunk in ids.chunks(1_000) {
+            let rows: Vec<String> = chunk.iter().map(|&id| format!("({id}, {})", value(id))).collect();
+            db.execute(&format!("INSERT INTO t VALUES {}", rows.join(", ")))
+                .unwrap();
+        }
+    }
+
+    fn select(db: &EmbeddedDatabase, column: &str, id: i32) -> Value {
+        let rows = db
+            .query(&format!("SELECT {column} FROM t WHERE id = {id}"), &[])
+            .unwrap();
+        assert_eq!(rows.len(), 1, "id {id}");
+        rows[0].values[0].clone()
+    }
+
+    fn has_slice(db: &EmbeddedDatabase, column: &str) -> bool {
+        let smfi = db.storage.implicit_smfi();
+        smfi.tables.get("t").is_some_and(|t| {
+            t.matches_engine_for_point_pk(&db.storage)
+                && t.columns.read().get(column).is_some_and(|c| c.has_projected_slice())
+        })
+    }
+
+    fn email(id: i32) -> String {
+        format!("user{id}@example.com")
+    }
+
+    fn quoted_email(id: i32) -> String {
+        format!("'{}'", email(id))
+    }
+
+    /// A text column with too many values for a dictionary: the lookups after the first
+    /// attempt know that, instead of reading the table again to find it out.
+    #[test]
+    fn a_text_column_with_many_values_is_tried_once() {
+        let db = table(5_000, "email TEXT", quoted_email);
+        for n in 0..200 {
+            let id = 1 + (n * 37) % 5_000;
+            assert_eq!(select(&db, "email", id), Value::String(email(id)));
+        }
+        let (scans, _) = scan_work::take();
+        assert_eq!(scans, 1, "200 lookups");
+    }
+
+    /// 95 % lookups, 5 % inserts by key on 20,000 rows, for a text column with many
+    /// values: neither the column nor the key map is built over and over.
+    #[test]
+    fn lookups_between_inserts_do_not_read_the_whole_table() {
+        let db = table(20_000, "email TEXT", quoted_email);
+        for round in 1..=25 {
+            let last = 20_000 + round;
+            db.execute(&format!("INSERT INTO t VALUES ({last}, {})", quoted_email(last)))
+                .unwrap();
+            for n in 0..19 {
+                let id = if n == 0 {
+                    last
+                } else {
+                    1 + (round * 7_919 + n * 1_009) % last
+                };
+                assert_eq!(select(&db, "email", id), Value::String(email(id)));
+            }
+        }
+        let (scans, _) = scan_work::take();
+        assert!(scans <= 1, "{scans} table scans for 25 inserts");
+        let (walks, _) = dense_map_work::take();
+        assert!(walks <= 2, "{walks} index walks for 25 inserts");
+    }
+
+    /// A few changed rows leave the verdict standing. Once the whole column has a handful
+    /// of values it gets its dictionary, which then answers.
+    #[test]
+    fn a_text_column_gets_its_dictionary_once_its_values_are_few() {
+        let db = table(5_000, "email TEXT", quoted_email);
+        for id in 1..=100 {
+            select(&db, "email", id);
+        }
+        scan_work::take();
+        for id in 1..=100 {
+            db.execute(&format!("UPDATE t SET email = 'changed' WHERE id = {id}"))
+                .unwrap();
+            for id in id..id + 10 {
+                select(&db, "email", id);
+            }
+        }
+        for round in 0..8 {
+            let from = 5_001 + round * 100;
+            insert(&db, from, from + 99, quoted_email);
+            for id in from..from + 100 {
+                select(&db, "email", id);
+            }
+        }
+        assert_eq!(scan_work::take(), (0, 0), "after 100 updates and 16 % more rows");
+        assert!(!has_slice(&db, "email"));
+
+        db.execute("UPDATE t SET email = 'group' || (id % 7)").unwrap();
+        for id in 1..=1_000 {
+            assert_eq!(select(&db, "email", id), Value::String(format!("group{}", id % 7)));
+        }
+        assert_eq!(scan_work::take().0, 1);
+        assert!(has_slice(&db, "email"));
+    }
+
+    /// DDL starts over: the new rows may be nothing like the old ones.
+    #[test]
+    fn a_replaced_table_is_tried_again() {
+        let db = table(5_000, "email TEXT", quoted_email);
+        let few = |id: i32| format!("'group{}'", id % 7);
+        let look_up = |id: i32| assert_eq!(select(&db, "email", id), Value::String(format!("group{}", id % 7)));
+        for id in 1..=100 {
+            select(&db, "email", id);
+        }
+        db.execute("DROP TABLE t").unwrap();
+        create(&db, 5_000, "email TEXT", few);
+        (1..=1_000).for_each(look_up);
+        assert!(has_slice(&db, "email"), "after DROP and CREATE");
+
+        db.execute("TRUNCATE TABLE t").unwrap();
+        insert(&db, 1, 5_000, quoted_email);
+        for id in 1..=1_000 {
+            assert_eq!(select(&db, "email", id), Value::String(email(id)));
+        }
+        assert!(!has_slice(&db, "email"));
+        db.execute("TRUNCATE TABLE t").unwrap();
+        insert(&db, 1, 5_000, few);
+        (1..=1_000).for_each(look_up);
+        assert!(has_slice(&db, "email"), "after TRUNCATE");
+    }
+
+    /// NaN keeps a float column out of memory: found out once, not at every lookup.
+    #[test]
+    fn a_float_column_with_a_nan_is_tried_once() {
+        let db = table(5_000, "f FLOAT8", |id| {
+            if id == 4_000 {
+                "'NaN'::float8".to_string()
+            } else {
+                format!("{id}.5")
+            }
+        });
+        for id in 1..=200 {
+            assert_eq!(select(&db, "f", id), Value::Float8(f64::from(id) + 0.5));
+        }
+        assert_eq!(scan_work::take().0, 1);
+    }
+
+    /// The same column among the output of a Top-K query, which reads it from the rows.
+    #[test]
+    fn a_top_k_query_does_not_scan_for_a_column_with_a_nan() {
+        let db = table(5_000, "score INT, f FLOAT8", |id| {
+            let f = if id == 4_000 { "'NaN'::float8" } else { "0.5" };
+            format!("{}, {f}", (id * 7) % 5_003)
+        });
+        for _ in 0..10 {
+            let rows = db
+                .query(
+                    "SELECT id, score, f FROM t WHERE id BETWEEN 10 AND 3000 ORDER BY score DESC LIMIT 3",
+                    &[],
+                )
+                .unwrap();
+            let mut want: Vec<i32> = (10..=3_000).map(|id| (id * 7) % 5_003).collect();
+            want.sort_unstable_by(|a, b| b.cmp(a));
+            let got: Vec<Value> = rows.iter().map(|row| row.values[1].clone()).collect();
+            assert_eq!(got, want.into_iter().take(3).map(Value::Int4).collect::<Vec<_>>());
+        }
+        let (scans, _) = scan_work::take();
+        assert!(scans <= 2, "{scans} scans for 10 queries");
+    }
+
+    /// A table keeps a fixed number of columns in memory; one more is not read for nothing.
+    #[test]
+    fn a_column_past_the_limit_is_not_scanned_for() {
+        let names: Vec<String> = (1..=MAX_ACCELERATED_COLS_PER_TABLE + 1)
+            .map(|n| format!("c{n}"))
+            .collect();
+        let columns: Vec<String> = names.iter().map(|name| format!("{name} INT")).collect();
+        let db = table(4_200, &columns.join(", "), |id| {
+            vec![id.to_string(); names.len()].join(", ")
+        });
+        for name in &names[..MAX_ACCELERATED_COLS_PER_TABLE] {
+            for id in 1..=20 {
+                assert_eq!(select(&db, name, id), Value::Int4(id));
+            }
+            assert!(has_slice(&db, name), "{name}");
+        }
+        scan_work::take();
+        for id in 1..=100 {
+            assert_eq!(select(&db, &names[MAX_ACCELERATED_COLS_PER_TABLE], id), Value::Int4(id));
+        }
+        assert_eq!(scan_work::take(), (0, 0));
+    }
+
+    /// Many values, one of them in a fifth of the rows: neither bitmaps nor a directory
+    /// suit the column, and equality queries on it stop asking for them.
+    #[test]
+    fn an_unsuitable_column_is_not_rebuilt_for_every_equality_query() {
+        let db = table(6_000, "city TEXT", |id| {
+            if id % 5 == 0 {
+                "'big'".to_string()
+            } else {
+                format!("'city{id}'")
+            }
+        });
+        for id in 1..=20 {
+            let id = if id % 5 == 0 { id + 1 } else { id };
+            let rows = db
+                .query(&format!("SELECT id FROM t WHERE city = 'city{id}'"), &[])
+                .unwrap();
+            assert_eq!(rows.len(), 1);
+            assert_eq!(rows[0].values[0], Value::Int4(id));
+        }
+        let (scans, _) = scan_work::take();
+        assert!((1..=2).contains(&scans), "{scans} scans for 20 queries");
+    }
+
+    /// A NULL keeps a sort column out of the order cache: found out once.
+    #[test]
+    fn a_sort_column_with_a_null_is_tried_once() {
+        let db = table(5_000, "score INT", |id| {
+            if id == 4_990 {
+                "NULL".to_string()
+            } else {
+                (10_000 - id).to_string()
+            }
+        });
+        for n in 0..10 {
+            let rows = db
+                .query(
+                    &format!("SELECT id, score FROM t ORDER BY score LIMIT 3 OFFSET {}", 40 + n),
+                    &[],
+                )
+                .unwrap();
+            let ids: Vec<Value> = rows.iter().map(|row| row.values[0].clone()).collect();
+            // Row 4,990 has no score and sorts last, so the ids above it are one place nearer.
+            let want: Vec<Value> = (0..3).map(|i| Value::Int4(4_959 - n - i)).collect();
+            assert_eq!(ids, want);
+        }
+        assert_eq!(scan_work::take().0, 1);
+    }
+
+    /// One NULL keeps the sort column out of the order cache as long as it is there, however
+    /// many other rows change. Once that row has a value, or is gone, the next query builds it.
+    #[test]
+    fn a_sort_column_gets_its_order_once_the_null_is_repaired() {
+        for repair in [
+            "UPDATE t SET score = 9000 WHERE id = 2500",
+            "DELETE FROM t WHERE id = 2500",
+        ] {
+            let db = table(5_000, "score INT, note TEXT", |id| {
+                let score = if id == 2_500 {
+                    "NULL".to_string()
+                } else {
+                    id.to_string()
+                };
+                format!("{score}, 'n'")
+            });
+            let scans_for_pages = |pages: usize| {
+                for _ in 0..pages {
+                    let rows = db
+                        .query("SELECT id, score FROM t ORDER BY score LIMIT 3 OFFSET 40", &[])
+                        .unwrap();
+                    let ids: Vec<Value> = rows.iter().map(|row| row.values[0].clone()).collect();
+                    assert_eq!(ids, [41, 42, 43].map(Value::Int4));
+                }
+                scan_work::take().0
+            };
+            assert_eq!(scans_for_pages(5), 1);
+            for change in [
+                "UPDATE t SET score = 9001 WHERE id = 4000",
+                "UPDATE t SET note = 'seen' WHERE id = 2500",
+                "DELETE FROM t WHERE id = 4001",
+            ] {
+                db.execute(change).unwrap();
+                assert_eq!(scans_for_pages(3), 0, "{change}");
+            }
+            db.execute(repair).unwrap();
+            assert!(scans_for_pages(5) >= 1, "{repair}");
+            let cached = db.storage.implicit_smfi().order_slices.iter().any(|entry| {
+                let slice = entry.value().slice.read();
+                entry.key().0 == "t" && slice.is_some()
+            });
+            assert!(cached, "{repair}");
+            assert_eq!(scans_for_pages(5), 0, "{repair}");
+        }
+    }
+
+    /// The same for a NaN and the filters on its column.
+    #[test]
+    fn a_float_column_gets_its_filter_once_the_nan_is_repaired() {
+        for repair in ["UPDATE t SET f = 0 WHERE id = 4000", "DELETE FROM t WHERE id = 4000"] {
+            let db = table(5_000, "f FLOAT8", |id| {
+                if id == 4_000 {
+                    "'NaN'::float8".to_string()
+                } else {
+                    format!("{id}.5")
+                }
+            });
+            let scans_for_filters = |queries: usize| {
+                for _ in 0..queries {
+                    let rows = db
+                        .query_params("SELECT id FROM t WHERE f = $1", &[Value::Float8(17.5)])
+                        .unwrap();
+                    // Without a filter the comparison itself takes a NaN for equal.
+                    assert!(rows.iter().any(|row| row.values[0] == Value::Int4(17)));
+                }
+                scan_work::take().0
+            };
+            let has_filter = || {
+                let tables = &db.storage.implicit_smfi().tables;
+                tables.get("t").is_some_and(|t| {
+                    let columns = t.columns.read();
+                    columns.get("f").is_some_and(|c| c.has_filter.load(Ordering::Acquire))
+                })
+            };
+            assert_eq!(scans_for_filters(6), 1);
+            db.execute("UPDATE t SET f = 1 WHERE id = 1").unwrap();
+            assert_eq!(scans_for_filters(3), 0);
+            assert!(!has_filter());
+            db.execute(repair).unwrap();
+            assert!(scans_for_filters(6) >= 1, "{repair}");
+            assert!(has_filter(), "{repair}");
+            assert_eq!(scans_for_filters(6), 0, "{repair}");
+        }
+    }
+
+    /// Changes too few to show by themselves that a column is worth another scan: `ANALYZE`
+    /// says so, on a small table and on one whose statistics it only estimates.
+    #[test]
+    fn analyze_gives_an_unsuitable_column_another_try() {
+        for rows in [5_000, 20_500] {
+            let db = table(rows, "city TEXT", |id| {
+                format!("'city{}'", if id <= 300 { id } else { 1 })
+            });
+            // Other rows each time, none of them in the row cache.
+            let scans_for_lookups = |from: i32| {
+                db.storage.row_cache().invalidate_table("t");
+                for id in from..from + 200 {
+                    assert_eq!(select(&db, "city", id), Value::String("city1".into()));
+                }
+                scan_work::take().0
+            };
+            assert_eq!(scans_for_lookups(1_000), 1, "{rows} rows");
+            assert!(!has_slice(&db, "city"));
+            db.execute("UPDATE t SET city = 'city1' WHERE id <= 200").unwrap();
+            scan_work::take();
+            assert_eq!(scans_for_lookups(2_000), 0, "{rows} rows");
+            db.execute("ANALYZE t").unwrap();
+            scan_work::take();
+            assert_eq!(scans_for_lookups(3_000), 1, "{rows} rows");
+            assert!(has_slice(&db, "city"), "{rows} rows");
+        }
+    }
+
+    /// Top-K by key range after every write. The keys of the winners are read from their rows
+    /// until there is a map again; the table is not scanned to put that column in memory.
+    #[test]
+    fn a_top_k_query_after_each_write_does_not_scan_for_the_key_column() {
+        let db = table(5_000, "score INT", |id| ((id * 7) % 5_003).to_string());
+        for round in 0..30 {
+            let last = 5_001 + round;
+            db.execute(&format!("INSERT INTO t VALUES ({last}, {})", (last * 7) % 5_003))
+                .unwrap();
+            let (from, to) = (100 + round * 50, 200 + round * 50);
+            let top = |columns: &str| -> Vec<Vec<Value>> {
+                // As on a table that does not fit in the row cache.
+                db.storage.row_cache().invalidate_table("t");
+                let sql = format!("SELECT {columns} FROM t WHERE id BETWEEN {from} AND {to} ORDER BY score LIMIT 10");
+                let rows = db.query(&sql, &[]).unwrap();
+                rows.into_iter().map(|row| row.values).collect()
+            };
+            // Whatever `score` itself needs is done after this one.
+            assert_eq!(top("score").len(), 10);
+            scan_work::take();
+            let mut want: Vec<(i32, i32)> = (from..=to).map(|id| ((id * 7) % 5_003, id)).collect();
+            want.sort_unstable();
+            let want: Vec<Vec<Value>> = want[..10]
+                .iter()
+                .map(|&(score, id)| vec![Value::Int4(id), Value::Int4(score)])
+                .collect();
+            assert_eq!(top("id, score"), want, "ids {from} to {to}");
+            assert_eq!(scan_work::take(), (0, 0), "round {round}");
+        }
+    }
+
+    /// Writes that drop a column's values from memory: they are read back in after
+    /// enough lookups to pay for it, not at the first lookup after each write.
+    #[test]
+    fn a_dropped_column_is_read_again_in_proportion_to_the_lookups() {
+        let db = table(8_000, "n INT", |id| id.to_string());
+        for id in 1..=20 {
+            assert_eq!(select(&db, "n", id), Value::Int4(id));
+        }
+        assert!(has_slice(&db, "n"));
+        scan_work::take();
+        for round in 0..20 {
+            let from = 8_001 + round * 100;
+            insert(&db, from, from + 99, |id| id.to_string());
+            assert!(!has_slice(&db, "n"), "an insert of 100 rows drops the column");
+            for id in from..from + 10 {
+                assert_eq!(select(&db, "n", id), Value::Int4(id));
+            }
+        }
+        let (scans, _) = scan_work::take();
+        assert!(scans <= 1, "{scans} scans for 20 inserts and 200 lookups");
+        for id in 1..=1_000 {
+            assert_eq!(select(&db, "n", id), Value::Int4(id));
+        }
+        assert!(has_slice(&db, "n"), "after the writes stopped");
+    }
+
+    /// Lookups, ranges and OFFSET through SQL against the same rows kept in the test.
+    #[test]
+    fn mixed_writes_and_reads_match_the_rows_written() {
+        let mut seed = 0x2545_F491_4F6C_DD1D_u64;
+        let mut random = move |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        let db = table(4_500, "name TEXT", |id| format!("'n{id}'"));
+        let mut plain: BTreeMap<i32, String> = (1..=4_500).map(|id| (id, format!("n{id}"))).collect();
+        for op in 0..1_500 {
+            let id = 1 + random(4_800) as i32;
+            match random(if op % 300 < 150 { 5 } else { 8 }) {
+                0..=2 => {
+                    let rows = db.query(&format!("SELECT name FROM t WHERE id = {id}"), &[]).unwrap();
+                    let got: Vec<Value> = rows.into_iter().flat_map(|row| row.values).collect();
+                    let want: Vec<Value> = plain.get(&id).map(|s| Value::String(s.clone())).into_iter().collect();
+                    assert_eq!(got, want, "id {id}");
+                }
+                3 => {
+                    let hi = id + random(300) as i32;
+                    let rows = db
+                        .query(
+                            &format!("SELECT count(*), sum(id) FROM t WHERE id BETWEEN {id} AND {hi}"),
+                            &[],
+                        )
+                        .unwrap();
+                    let ids: Vec<i64> = plain.range(id..=hi).map(|(&id, _)| i64::from(id)).collect();
+                    assert_eq!(rows[0].values[0], Value::Int8(ids.len() as i64));
+                    let sum = (!ids.is_empty()).then(|| ids.iter().sum::<i64>().to_string());
+                    let got = match &rows[0].values[1] {
+                        Value::Null => None,
+                        Value::Int8(n) => Some(n.to_string()),
+                        Value::Numeric(n) => Some(n.clone()),
+                        other => panic!("sum is {other:?}"),
+                    };
+                    assert_eq!(got, sum, "{id}..={hi}");
+                }
+                4 => {
+                    let offset = random(5_000);
+                    let rows = db
+                        .query(&format!("SELECT id FROM t ORDER BY id LIMIT 5 OFFSET {offset}"), &[])
+                        .unwrap();
+                    let got: Vec<Value> = rows.into_iter().flat_map(|row| row.values).collect();
+                    let want: Vec<Value> = plain
+                        .keys()
+                        .skip(offset as usize)
+                        .take(5)
+                        .map(|&id| Value::Int4(id))
+                        .collect();
+                    assert_eq!(got, want, "offset {offset}");
+                }
+                5 | 6 if !plain.contains_key(&id) => {
+                    db.execute(&format!("INSERT INTO t VALUES ({id}, 'x{op}')")).unwrap();
+                    plain.insert(id, format!("x{op}"));
+                }
+                5 | 6 => {
+                    db.execute(&format!("UPDATE t SET name = 'y{op}' WHERE id = {id}"))
+                        .unwrap();
+                    plain.insert(id, format!("y{op}"));
+                }
+                _ => {
+                    db.execute(&format!("DELETE FROM t WHERE id = {id}")).unwrap();
+                    plain.remove(&id);
+                }
+            }
+        }
+    }
 }

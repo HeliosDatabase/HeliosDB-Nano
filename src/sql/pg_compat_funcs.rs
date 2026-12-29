@@ -3165,10 +3165,7 @@ fn check_pg_input_validity(input: &str, raw_type_name: &str) -> Result<Option<(S
 
     let err = match lower_owned.as_str() {
         "bool" | "boolean" => {
-            if matches!(
-                trimmed.to_ascii_lowercase().as_str(),
-                "true" | "t" | "yes" | "y" | "on" | "1" | "false" | "f" | "no" | "n" | "off" | "0"
-            ) {
+            if crate::bool_text::read(input).is_some() {
                 None
             } else {
                 Some((format!("invalid input syntax for type boolean: \"{input}\""), "22P02"))

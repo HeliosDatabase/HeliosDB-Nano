@@ -634,6 +634,10 @@ impl DatabaseInterface for EmbeddedDatabase {
             .and_then(|km| km.active_data_key().ok().map(|(_, dek)| dek))
     }
 
+    fn backup_keys(&self) -> Option<crate::crypto::BackupKeyring> {
+        self.storage.key_manager_ref().map(|km| km.backup_keyring())
+    }
+
     fn get_extended_objects(
         &self,
         extra: &crate::storage::dump::DumpExtraOptions,
@@ -1610,6 +1614,10 @@ impl DatabaseRestoreInterface for EmbeddedDatabase {
         self.storage
             .key_manager_ref()
             .and_then(|km| km.active_data_key().ok().map(|(_, dek)| dek))
+    }
+
+    fn restore_keys(&self) -> Option<crate::crypto::BackupKeyring> {
+        self.storage.key_manager_ref().map(|km| km.backup_keyring())
     }
 
     fn restore_extended_pre_schema(&mut self, objects: &crate::storage::dump::ExtendedDumpObjects) -> Result<()> {

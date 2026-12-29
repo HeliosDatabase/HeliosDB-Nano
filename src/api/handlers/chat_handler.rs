@@ -2,7 +2,6 @@
 
 use axum::{
     extract::{Path, State},
-    http::HeaderMap,
     Json,
 };
 use serde::{Deserialize, Serialize};
@@ -10,9 +9,10 @@ use std::collections::HashMap;
 
 use crate::ai::{AiChatMessage, AiChatOptions};
 use crate::api::app_store::{
-    append_session_message, estimate_tokens, extract_http_role, load_session_messages_raw, search_visible_documents,
+    append_session_message, estimate_tokens, load_session, load_session_messages_raw, search_visible_documents,
     AppSession,
 };
+use crate::api::caller::Caller;
 use crate::api::models::ApiError;
 use crate::api::server::AppState;
 
@@ -208,14 +208,14 @@ pub struct EmbeddingUsage {
 /// Create chat completion (`POST /v1/chat/completions`).
 pub async fn create_chat_completion(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    caller: Caller,
     Json(req): Json<ChatCompletionRequest>,
 ) -> Result<Json<ChatCompletionResponse>, ApiError> {
-    let role = extract_http_role(Some(&headers), &state)?;
+    let role = caller.sql_role();
 
     // Assemble optional RAG context over visible `hdb_app.documents`.
     let retrieved_sources: Option<Vec<RagSource>> = if let Some(ref rag_cfg) = req.rag {
-        let sess = AppSession::open_http(&state, Some(&headers))?;
+        let sess = AppSession::open_http(&state, &caller)?;
         let user_query = req
             .messages
             .iter()
@@ -290,7 +290,10 @@ pub async fn create_chat_completion(
     }
 
     if let Some(ref session_id) = req.session_id {
-        let sess = AppSession::open_http(&state, Some(&headers))?;
+        let sess = AppSession::open_http(&state, &caller)?;
+        if load_session(&sess, session_id).map_err(ApiError::from)?.is_none() {
+            return Err(ApiError::not_found(format!("Session '{session_id}' not found")));
+        }
         let history = load_session_messages_raw(&sess, session_id).map_err(ApiError::from)?;
         for (_, hist_msg, _) in history {
             wire_messages.push(AiChatMessage {
@@ -332,7 +335,7 @@ pub async fn create_chat_completion(
     drop(_pin);
 
     if let Some(ref session_id) = req.session_id {
-        let sess = AppSession::open_http(&state, Some(&headers))?;
+        let sess = AppSession::open_http(&state, &caller)?;
         if let Some(user_msg) = req.messages.iter().rev().find(|m| m.role == "user") {
             let _ = append_session_message(
                 &sess,
@@ -388,8 +391,7 @@ pub async fn create_chat_completion(
 }
 
 /// List configured AI models (`GET /v1/chat/models`).
-pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> Result<Json<ModelsResponse>, ApiError> {
-    let _role = extract_http_role(Some(&headers), &state)?;
+pub async fn list_models(State(state): State<AppState>, _caller: Caller) -> Result<Json<ModelsResponse>, ApiError> {
     let models = state.db.ai_runtime.list_configured_models();
     let data = models
         .into_iter()
@@ -410,10 +412,9 @@ pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> R
 /// Get a configured AI model (`GET /v1/chat/models/:model_id`).
 pub async fn get_model(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    _caller: Caller,
     Path(model_id): Path<String>,
 ) -> Result<Json<ModelInfo>, ApiError> {
-    let _role = extract_http_role(Some(&headers), &state)?;
     let found = state
         .db
         .ai_runtime
@@ -433,10 +434,10 @@ pub async fn get_model(
 /// Generate embeddings via configured `[ai]` provider (`POST /v1/chat/embeddings`).
 pub async fn create_embeddings(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    caller: Caller,
     Json(req): Json<EmbeddingsRequest>,
 ) -> Result<Json<EmbeddingsResponse>, ApiError> {
-    let role = extract_http_role(Some(&headers), &state)?;
+    let role = caller.sql_role();
     let inputs = match req.input {
         EmbeddingInput::Single(s) => vec![s],
         EmbeddingInput::Multiple(v) => v,

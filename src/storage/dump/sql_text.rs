@@ -72,14 +72,14 @@
 //! statement in the file and therefore a dump that restored NOTHING. Failing
 //! the export, naming the constraint, is the only honest alternative.
 //!
-//! ## Known engine gap (NOT introduced here)
+//! ## Scoped exclusions (NOT introduced here)
 //!
-//! `Evaluator::cast_value` has no `DataType::Interval` arm, and the INSERT
-//! coercion gate casts every value whose variant is not on its short identity
-//! list — so INSERT into an INTERVAL **column** fails whatever literal is
-//! written (see `tests/value_rendering_tests.rs::interval_round_trips_as_an_expression`).
-//! `value_literal` therefore renders the correct `INTERVAL '…'` form and the
-//! round-trip test for it is scoped to the expression, not a column.
+//! Scalar `INTERVAL` columns round-trip through `Evaluator::cast_value`
+//! (covered by `tests/security_hdb_005.rs::hdb005_interval_round_trip`;
+//! expression rendering is also pinned by
+//! `tests/value_rendering_tests.rs::interval_round_trips_as_an_expression`).
+//! Only `INTERVAL[]` array elements remain excluded in `array_element_text`,
+//! alongside nested `ARRAY[]` and `VECTOR[]` elements.
 
 use crate::sql::{ConstraintEnforcement, ForeignKeyConstraint, LogicalExpr, ReferentialAction, TableConstraints};
 use crate::{Column, DataType, Error, Result, Schema, Tuple, Value};
@@ -151,12 +151,8 @@ pub fn quote_constraint_name(name: &str) -> String {
 
 /// True when `s` needs the `E'…'` escape form to stay on one line.
 fn needs_escape_string(s: &str) -> bool {
-    // Plain `'…'` for everything else — including non-ASCII text, which the
-    // `E'…'` path does NOT carry intact (the escape processor works on bytes
-    // and Latin-1-expands multi-byte characters). The plain form round-trips
-    // `日本語 café 🎉`; the residual mojibake-shaped input (`Ã©`) that the
-    // planner's `repair_sqlparser_string` heuristic rewrites is a filed,
-    // pre-existing planner issue, not something the exporter can route around.
+    // Plain `'…'` for everything else, non-ASCII text (`日本語 café 🎉`)
+    // included. Versions up to 5.5.0 read such text right in this form only.
     s.chars().any(|c| matches!(c, '\\' | '\n' | '\r' | '\t'))
 }
 
@@ -284,7 +280,7 @@ fn array_element_text(value: &Value, element_type: &DataType) -> Result<Option<S
         Value::Time(t) => t.format("%H:%M:%S%.9f").to_string(),
         Value::Json(j) => j.clone(),
         // No spelling exists: the array text parser splits on `,` at one level
-        // only, and `cast_value` has no Interval arm.
+        // only, and `INTERVAL[]` array elements are not supported by dump/restore.
         Value::Interval(_) | Value::Array(_) | Value::Vector(_) => {
             return Err(Error::storage(format!(
                 "array element of type {} cannot be represented in a SQL dump (declared element type {element_type})",

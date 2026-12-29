@@ -686,6 +686,7 @@ impl ExplainPlanner {
 
     /// Convert logical plan to plan node tree
     fn plan_to_node(&self, plan: &LogicalPlan) -> Result<PlanNode> {
+        crate::stack_guard::check()?;
         match plan {
             LogicalPlan::Scan {
                 table_name,
@@ -822,7 +823,7 @@ impl ExplainPlanner {
                 let build_cost = right_node.rows as f64 * 2.0;
                 let probe_cost = left_node.rows as f64 * 1.0;
                 let cost = left_node.cost + right_node.cost + build_cost + probe_cost;
-                let rows = left_node.rows * right_node.rows / 10; // Rough estimate
+                let rows = left_node.rows.saturating_mul(right_node.rows) / 10; // Rough estimate
 
                 let join_method = if *lateral { "NestedLoop" } else { "HashJoin" };
                 Ok(PlanNode {
@@ -2069,5 +2070,29 @@ mod tests {
             })
             .expect("spawn 2 MiB thread");
         handle.join().expect("2 MiB thread finished without overflow");
+    }
+
+    /// A plan that is deeper than the stack is refused (54001) instead of ending
+    /// the process.
+    #[test]
+    fn a_plan_deeper_than_the_stack_is_refused() {
+        let thread = std::thread::Builder::new().stack_size(4 * 1024 * 1024).spawn(|| {
+            let mut plan = LogicalPlan::DualScan;
+            for _ in 0..20_000 {
+                plan = LogicalPlan::Limit {
+                    input: Box::new(plan),
+                    limit: 1,
+                    offset: 0,
+                    limit_param: None,
+                    offset_param: None,
+                };
+            }
+            let refused = ExplainPlanner::new(ExplainMode::Standard, ExplainFormat::Text).explain(&plan);
+            // Releasing this plan would go down its levels as well.
+            std::mem::forget(plan);
+            let error = refused.unwrap_err();
+            assert_eq!(error.raised_sqlstate(), Some("54001"), "{error}");
+        });
+        thread.unwrap().join().unwrap();
     }
 }

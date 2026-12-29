@@ -41,7 +41,11 @@ mod dirty_tracker;
 pub(crate) mod disk;
 pub mod dump;
 mod engine;
+#[cfg(test)]
+pub(crate) use engine::SNAPSHOT_ROWS_READ;
 mod gin_index;
+// Where the generated keys of a table count from after `TRUNCATE … RESTART IDENTITY`.
+mod identity_restart;
 // The authoritative map of every key prefix in the default column family.
 pub mod internal_relations; // Which catalogued tables belong to the engine
 pub mod keyspace;
@@ -100,6 +104,7 @@ pub(crate) mod table_locks;
 // Spec R5.5: what a row version written before a table's layout changed needs to be
 // read under its definition now (`meta:table_layout:`).
 pub(crate) mod table_layout;
+pub(crate) mod table_moves;
 mod transaction;
 pub(crate) use transaction::{StagedEscrowDelta, StatementQueryReadGuard};
 mod vector_index;
@@ -133,6 +138,7 @@ pub mod dictionary;
 // R3.4 typed columnar batch format v2 + vectorized kernels
 pub mod group_commit;
 pub mod redo_lgwr;
+mod redo_scan;
 pub mod typed_batch;
 pub mod typed_kernels;
 
@@ -213,6 +219,7 @@ pub use transaction::debug_next_commit_stamped;
 pub use transaction::{
     RowLockHold, Transaction, TransactionSavepointSnapshot, UncommittedWriteCensus, UncommittedWriteHold,
 };
+pub(crate) use vector_index::exact_distance;
 pub use vector_index::{
     PersistentPolicy, StandardDumpState, StandardIndexDump, StoredVectorRecord, StoredVectorSearchResult,
     VectorIndexManager, VectorIndexMetadata, VectorIndexStats, VectorIndexType, VectorIndexUndoOp,

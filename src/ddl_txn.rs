@@ -19,6 +19,23 @@ pub fn check_plan_allowed_in_transaction_block(plan: &LogicalPlan) -> Result<()>
             "USE BRANCH",
             "switching branch cannot run inside an open transaction",
         )),
+        LogicalPlan::RefreshMaterializedView { concurrent, .. } => {
+            if *concurrent {
+                Err(refuse(
+                    "REFRESH MATERIALIZED VIEW CONCURRENTLY",
+                    "concurrent refresh commits in multiple steps",
+                ))
+            } else {
+                Err(refuse(
+                    "REFRESH MATERIALIZED VIEW",
+                    "materialized view refresh writes data outside transaction rollback",
+                ))
+            }
+        }
+        LogicalPlan::AlterMaterializedView { .. } => Err(refuse(
+            "ALTER MATERIALIZED VIEW",
+            "materialized view metadata updates commit on their own",
+        )),
         LogicalPlan::CreateIndex {
             index_type, options, ..
         } => {
@@ -153,6 +170,14 @@ pub fn check_sql_allowed_in_transaction_block(sql: &str) -> Result<()> {
         ("REFRESH", "MATERIALIZED") if t2 == "VIEW" && t3 == "CONCURRENTLY" => Err(refuse(
             "REFRESH MATERIALIZED VIEW CONCURRENTLY",
             "concurrent refresh commits in multiple steps",
+        )),
+        ("REFRESH", "MATERIALIZED") if t2 == "VIEW" => Err(refuse(
+            "REFRESH MATERIALIZED VIEW",
+            "materialized view refresh writes data outside transaction rollback",
+        )),
+        ("ALTER", "MATERIALIZED") if t2 == "VIEW" => Err(refuse(
+            "ALTER MATERIALIZED VIEW",
+            "materialized view metadata updates commit on their own",
         )),
         ("SWITCHOVER", _) | ("FENCE", _) | ("UNFENCE", _) | ("DEMOTE", _) => Err(refuse(
             t0,

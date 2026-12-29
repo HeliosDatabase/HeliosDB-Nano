@@ -2,7 +2,7 @@
 
 use axum::{
     extract::{Path, Query, State},
-    http::{HeaderMap, StatusCode},
+    http::StatusCode,
     Json,
 };
 use serde::{Deserialize, Serialize};
@@ -15,6 +15,7 @@ use crate::api::app_store::{
     load_document_chunks, parse_doc_row, rechunk_stored_document, search_visible_documents, AppSession, StoredChunk,
     StoredDocument,
 };
+use crate::api::caller::Caller;
 use crate::api::models::ApiError;
 use crate::api::server::AppState;
 use crate::search::bm25::Bm25Index;
@@ -235,10 +236,10 @@ fn map_doc(d: StoredDocument, chunks: Option<Vec<StoredChunk>>) -> Document {
 /// List visible documents with pagination (`GET /v1/documents/`).
 pub async fn list_documents(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    caller: Caller,
     Query(query): Query<ListDocumentsQuery>,
 ) -> Result<Json<JsonValue>, ApiError> {
-    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let sess = AppSession::open_http(&state, &caller)?;
     let limit = query.limit.unwrap_or(100).min(1_000);
     let offset = query.offset.unwrap_or(0);
     let desc = query.order.as_deref().is_some_and(|o| o.eq_ignore_ascii_case("desc"));
@@ -249,42 +250,27 @@ pub async fn list_documents(
         _ => "created_at",
     };
 
-    let (all_rows, paged_rows) = if let Some(ref coll) = query.collection {
-        let count_rows = sess
-            .query(
-                "SELECT id FROM hdb_app.documents WHERE collection = $1",
-                &[Value::String(coll.clone())],
-            )
-            .map_err(ApiError::from)?;
-        let sql = format!(
-            "SELECT id, collection, owner, content, metadata, created_at, updated_at \
-             FROM hdb_app.documents WHERE collection = $1 \
-             ORDER BY {sort_col} {dir}, id ASC LIMIT $2 OFFSET $3"
-        );
-        let rows = sess
-            .query(
-                &sql,
-                &[
-                    Value::String(coll.clone()),
-                    Value::Int8(limit as i64),
-                    Value::Int8(offset as i64),
-                ],
-            )
-            .map_err(ApiError::from)?;
-        (count_rows.len(), rows)
-    } else {
-        let count_rows = sess
-            .query("SELECT id FROM hdb_app.documents", &[])
-            .map_err(ApiError::from)?;
-        let sql = format!(
-            "SELECT id, collection, owner, content, metadata, created_at, updated_at \
-             FROM hdb_app.documents ORDER BY {sort_col} {dir}, id ASC LIMIT $1 OFFSET $2"
-        );
-        let rows = sess
-            .query(&sql, &[Value::Int8(limit as i64), Value::Int8(offset as i64)])
-            .map_err(ApiError::from)?;
-        (count_rows.len(), rows)
+    let mut params = Vec::new();
+    let condition = match query.collection {
+        Some(coll) => {
+            params.push(Value::String(coll));
+            format!(" WHERE collection = $1{}", sess.own_rows("AND", &mut params))
+        }
+        None => sess.own_rows("WHERE", &mut params),
     };
+    let all_rows = sess
+        .query(&format!("SELECT id FROM hdb_app.documents{condition}"), &params)
+        .map_err(ApiError::from)?
+        .len();
+    let page = params.len();
+    params.extend([Value::Int8(limit as i64), Value::Int8(offset as i64)]);
+    let sql = format!(
+        "SELECT id, collection, owner, content, metadata, created_at, updated_at \
+         FROM hdb_app.documents{condition} ORDER BY {sort_col} {dir}, id ASC LIMIT ${} OFFSET ${}",
+        page + 1,
+        page + 2
+    );
+    let paged_rows = sess.query(&sql, &params).map_err(ApiError::from)?;
 
     let documents: Vec<Document> = paged_rows.iter().map(|r| map_doc(parse_doc_row(r), None)).collect();
 
@@ -299,10 +285,10 @@ pub async fn list_documents(
 /// Create a document (`POST /v1/documents/`).
 pub async fn create_document(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    caller: Caller,
     Json(req): Json<CreateDocumentRequest>,
 ) -> Result<(StatusCode, Json<Document>), ApiError> {
-    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let sess = AppSession::open_http(&state, &caller)?;
     let id = req
         .id
         .filter(|s| !s.trim().is_empty())
@@ -329,10 +315,10 @@ pub async fn create_document(
 /// Batch create documents (`POST /v1/documents/batch`).
 pub async fn batch_create_documents(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    caller: Caller,
     Json(req): Json<BatchCreateRequest>,
 ) -> Result<(StatusCode, Json<JsonValue>), ApiError> {
-    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let sess = AppSession::open_http(&state, &caller)?;
     let mut ids = Vec::with_capacity(req.documents.len());
     for item in &req.documents {
         let id = item
@@ -360,11 +346,11 @@ pub async fn batch_create_documents(
 /// Get document by ID (`GET /v1/documents/:doc_id`).
 pub async fn get_document(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    caller: Caller,
     Path(doc_id): Path<String>,
     Query(params): Query<HashMap<String, String>>,
 ) -> Result<Json<Document>, ApiError> {
-    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let sess = AppSession::open_http(&state, &caller)?;
     let include_chunks = params.get("include_chunks").is_some_and(|s| s == "true");
     let doc = load_document(&sess, None, &doc_id)
         .map_err(ApiError::from)?
@@ -380,11 +366,11 @@ pub async fn get_document(
 /// Update document (`PUT /v1/documents/:doc_id`).
 pub async fn update_document(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    caller: Caller,
     Path(doc_id): Path<String>,
     Json(req): Json<UpdateDocumentRequest>,
 ) -> Result<Json<Document>, ApiError> {
-    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let sess = AppSession::open_http(&state, &caller)?;
     let mut existing = load_document(&sess, None, &doc_id)
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::not_found(format!("Document '{doc_id}' not found")))?;
@@ -399,15 +385,17 @@ pub async fn update_document(
     }
     existing.updated_at = chrono::Utc::now().to_rfc3339();
 
+    let mut params = vec![
+        Value::String(existing.content.clone()),
+        encode_metadata_map(&existing.metadata),
+        Value::String(existing.updated_at.clone()),
+        Value::String(doc_id.clone()),
+    ];
+    let own = sess.own_rows("AND", &mut params);
     let affected = sess
         .exec(
-            "UPDATE hdb_app.documents SET content = $1, metadata = $2, updated_at = $3 WHERE id = $4",
-            &[
-                Value::String(existing.content.clone()),
-                encode_metadata_map(&existing.metadata),
-                Value::String(existing.updated_at.clone()),
-                Value::String(doc_id.clone()),
-            ],
+            &format!("UPDATE hdb_app.documents SET content = $1, metadata = $2, updated_at = $3 WHERE id = $4{own}"),
+            &params,
         )
         .map_err(ApiError::from)?;
     if affected == 0 {
@@ -429,21 +417,20 @@ pub async fn update_document(
 /// Delete document (`DELETE /v1/documents/:doc_id`).
 pub async fn delete_document(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    caller: Caller,
     Path(doc_id): Path<String>,
 ) -> Result<StatusCode, ApiError> {
-    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let sess = AppSession::open_http(&state, &caller)?;
+    let mut params = vec![Value::String(doc_id.clone())];
+    let own = sess.own_rows("AND", &mut params);
     let _ = sess
         .exec(
-            "DELETE FROM hdb_app.document_chunks WHERE doc_id = $1",
-            &[Value::String(doc_id.clone())],
+            &format!("DELETE FROM hdb_app.document_chunks WHERE doc_id = $1{own}"),
+            &params,
         )
         .map_err(ApiError::from)?;
     let affected = sess
-        .exec(
-            "DELETE FROM hdb_app.documents WHERE id = $1",
-            &[Value::String(doc_id.clone())],
-        )
+        .exec(&format!("DELETE FROM hdb_app.documents WHERE id = $1{own}"), &params)
         .map_err(ApiError::from)?;
     if affected == 0 {
         return Err(ApiError::not_found(format!("Document '{doc_id}' not found")));
@@ -454,11 +441,11 @@ pub async fn delete_document(
 /// Search documents (`POST /v1/documents/search`).
 pub async fn search_documents(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    caller: Caller,
     Json(req): Json<SearchDocumentsRequest>,
 ) -> Result<Json<SearchResponse>, ApiError> {
     let start = Instant::now();
-    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let sess = AppSession::open_http(&state, &caller)?;
     let hits = search_visible_documents(
         &sess,
         req.collection.as_deref(),
@@ -519,10 +506,10 @@ pub async fn search_documents(
 /// Get document chunks (`GET /v1/documents/:doc_id/chunks`).
 pub async fn get_chunks(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    caller: Caller,
     Path(doc_id): Path<String>,
 ) -> Result<Json<JsonValue>, ApiError> {
-    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let sess = AppSession::open_http(&state, &caller)?;
     let _doc = load_document(&sess, None, &doc_id)
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::not_found(format!("Document '{doc_id}' not found")))?;
@@ -540,11 +527,11 @@ pub async fn get_chunks(
 /// Chunk or re-chunk a document (`POST /v1/documents/:doc_id/chunk`).
 pub async fn chunk_document(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    caller: Caller,
     Path(doc_id): Path<String>,
     Json(req): Json<ChunkDocumentRequest>,
 ) -> Result<Json<JsonValue>, ApiError> {
-    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let sess = AppSession::open_http(&state, &caller)?;
     let doc = load_document(&sess, None, &doc_id)
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::not_found(format!("Document '{doc_id}' not found")))?;
@@ -571,22 +558,26 @@ pub async fn chunk_document(
 /// Find similar documents (`POST /v1/documents/:doc_id/similar`).
 pub async fn similar_documents(
     State(state): State<AppState>,
-    headers: HeaderMap,
+    caller: Caller,
     Path(doc_id): Path<String>,
     Json(req): Json<SimilarDocumentsRequest>,
 ) -> Result<Json<JsonValue>, ApiError> {
-    let sess = AppSession::open_http(&state, Some(&headers))?;
+    let sess = AppSession::open_http(&state, &caller)?;
     let anchor = load_document(&sess, None, &doc_id)
         .map_err(ApiError::from)?
         .ok_or_else(|| ApiError::not_found(format!("Document '{doc_id}' not found")))?;
     let anchor_chunks = load_document_chunks(&sess, &doc_id).map_err(ApiError::from)?;
     let anchor_emb = anchor_chunks.into_iter().find_map(|c| c.embedding);
 
+    let mut params = vec![Value::String(doc_id.clone())];
+    let own = sess.own_rows("AND", &mut params);
     let rows = sess
         .query(
-            "SELECT id, collection, owner, content, metadata, created_at, updated_at \
-             FROM hdb_app.documents WHERE id <> $1",
-            &[Value::String(doc_id.clone())],
+            &format!(
+                "SELECT id, collection, owner, content, metadata, created_at, updated_at \
+                 FROM hdb_app.documents WHERE id <> $1{own}"
+            ),
+            &params,
         )
         .map_err(ApiError::from)?;
     let candidates: Vec<StoredDocument> = rows.iter().map(parse_doc_row).collect();

@@ -445,7 +445,7 @@ impl HttpAuthPolicy {
 /// `subtle`'s `ConstantTimeEq` uses constant-time byte comparison for
 /// equal-length slices and rejects differing lengths early. No broader claim is
 /// made.
-fn constant_time_bytes_eq(a: &[u8], b: &[u8]) -> bool {
+pub(crate) fn constant_time_bytes_eq(a: &[u8], b: &[u8]) -> bool {
     bool::from(a.ct_eq(b))
 }
 

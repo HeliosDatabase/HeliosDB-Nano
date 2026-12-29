@@ -18,7 +18,7 @@ use std::collections::HashMap;
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
 
-use crate::api::{models::ApiError, server::AppState};
+use crate::api::{caller::Caller, models::ApiError, server::AppState};
 use crate::session::{IsolationLevel, SessionId};
 use crate::{DataType, Error, Value};
 
@@ -31,6 +31,8 @@ struct BatonSession {
     sid: SessionId,
     pid: i32,
     owner_role: Option<String>,
+    /// Whom the token of the request that opened the stream names.
+    caller: Caller,
     catalog_role: Option<String>,
     stored_sql: HashMap<i32, String>,
     last_used: Instant,
@@ -228,25 +230,6 @@ pub struct HranaDescribeResult {
     pub is_readonly: bool,
 }
 
-fn extract_caller_role(headers: &HeaderMap, state: &AppState) -> Result<Option<String>, ApiError> {
-    if let Some(account) = crate::privileges::request::account() {
-        return Ok(Some(account.to_string()));
-    }
-    let bearer_tok = headers
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")));
-    if let Some(token) = bearer_tok {
-        if let Some(bridge) = &state.auth_bridge {
-            let claim = bridge
-                .decode_role_claim(token)
-                .map_err(|e| ApiError::unauthorized(e.to_string()))?;
-            return Ok(claim);
-        }
-    }
-    Ok(None)
-}
-
 fn resolve_branch(headers: &HeaderMap, db: &crate::EmbeddedDatabase) -> Result<String, ApiError> {
     if let Some(name) = crate::api::protocol_common::extract_branch_header(headers)? {
         if name != "main" && !db.storage.active_branch_exists(&name) {
@@ -261,6 +244,7 @@ fn open_baton_session(
     db: &Arc<crate::EmbeddedDatabase>,
     branch_name: &str,
     role: Option<&str>,
+    caller: Caller,
 ) -> Result<BatonSession, ApiError> {
     let catalog_role = match role {
         Some("service_role") | None => None,
@@ -277,8 +261,13 @@ fn open_baton_session(
             .map_err(ApiError::from)?;
         created
     } else {
-        db.create_session(role.unwrap_or("heliosdb"), IsolationLevel::ReadCommitted)
-            .map_err(ApiError::from)?
+        let created = db
+            .create_session(role.unwrap_or("heliosdb"), IsolationLevel::ReadCommitted)
+            .map_err(ApiError::from)?;
+        if role.is_some() {
+            db.set_session_login_user(created, None).map_err(ApiError::from)?;
+        }
+        created
     };
     let _ = db.set_session_surface_override(sid, "http", "hrana");
     let _ = db.set_session_database_name(sid, "heliosdb");
@@ -296,6 +285,7 @@ fn open_baton_session(
         sid,
         pid,
         owner_role: role.map(ToOwned::to_owned),
+        caller,
         catalog_role,
         stored_sql: HashMap::new(),
         last_used: Instant::now(),
@@ -634,6 +624,9 @@ fn run_one_hrana_stmt(
                 Ok(Vec::new())
             } else {
                 db.with_request_branch_scope(branch, || {
+                    if catalog_role.is_some() {
+                        crate::privileges::gate::check_relation(&db.storage, &table, "SELECT", &[])?;
+                    }
                     let catalog = db.storage.catalog();
                     let schema = catalog.get_table_schema(&table)?;
                     let mut out_rows = Vec::with_capacity(schema.columns.len());
@@ -800,7 +793,12 @@ fn eval_batch_cond(
     }
 }
 
-fn describe_hrana_sql(db: &crate::EmbeddedDatabase, raw_sql: &str) -> Result<HranaDescribeResult, HranaError> {
+fn describe_hrana_sql(
+    db: &crate::EmbeddedDatabase,
+    branch: &str,
+    catalog_role: Option<&str>,
+    raw_sql: &str,
+) -> Result<HranaDescribeResult, HranaError> {
     let trimmed = crate::protocol::mysql::translator::skip_leading_comments(raw_sql).trim();
     let upper = trimmed.to_ascii_uppercase();
     let is_explain = upper.starts_with("EXPLAIN");
@@ -938,15 +936,22 @@ fn describe_hrana_sql(db: &crate::EmbeddedDatabase, raw_sql: &str) -> Result<Hra
         }
     }
 
-    let cols = match crate::sql::Parser::new().parse(&rewritten).and_then(|stmts| {
+    let _pin = catalog_role.map(crate::privileges::request::pin_account);
+    let plan_res = db.with_request_branch_scope(branch, || {
+        let stmts = crate::sql::Parser::new().parse(&rewritten)?;
         let stmt = stmts
             .into_iter()
             .next()
             .ok_or_else(|| Error::sql_parse("empty SQL statement"))?;
         let catalog = db.storage.catalog();
         let planner = crate::sql::planner::Planner::with_catalog(&catalog);
-        planner.statement_to_plan(stmt).map(|p| (*p.schema()).clone())
-    }) {
+        let plan = planner.statement_to_plan(stmt)?;
+        if catalog_role.is_some() {
+            crate::privileges::gate::check_plan(&db.storage, &plan)?;
+        }
+        Ok((*plan.schema()).clone())
+    });
+    let cols = match plan_res {
         Ok(schema) => schema
             .columns
             .into_iter()
@@ -955,6 +960,9 @@ fn describe_hrana_sql(db: &crate::EmbeddedDatabase, raw_sql: &str) -> Result<Hra
                 decltype: Some(decltype_for(&c.data_type).to_string()),
             })
             .collect(),
+        Err(ref e) if crate::protocol::postgres::handler::sqlstate_for_error(e) == "42501" => {
+            return Err(hrana_error_from_engine(e));
+        }
         Err(_) => Vec::new(),
     };
 
@@ -969,11 +977,12 @@ fn describe_hrana_sql(db: &crate::EmbeddedDatabase, raw_sql: &str) -> Result<Hra
 /// `POST /v2/pipeline` — Execute a pipeline of Hrana requests on an optional stateful baton stream.
 pub async fn execute_pipeline(
     State(state): State<AppState>,
+    caller: Caller,
     headers: HeaderMap,
     Json(payload): Json<PipelineRequest>,
 ) -> Result<Json<PipelineResponse>, ApiError> {
     reap_expired_batons();
-    let caller_role = extract_caller_role(&headers, &state)?;
+    let caller_role = caller.sql_role();
     let branch_name = resolve_branch(&headers, &state.db)?;
 
     let session_arc: Arc<Mutex<BatonSession>> = if let Some(ref baton_tok) = payload.baton {
@@ -984,7 +993,10 @@ pub async fn execute_pipeline(
         };
         {
             let mut guard = found.lock();
-            if guard.db_instance_id != state.db.storage.instance_id() || guard.owner_role != caller_role {
+            if guard.db_instance_id != state.db.storage.instance_id()
+                || guard.owner_role != caller_role
+                || !guard.caller.is_same(&caller)
+            {
                 return Err(ApiError::forbidden(
                     "Hrana baton belongs to a different session or role",
                 ));
@@ -993,7 +1005,7 @@ pub async fn execute_pipeline(
         }
         found
     } else {
-        let opened = open_baton_session(&state.db, &branch_name, caller_role.as_deref())?;
+        let opened = open_baton_session(&state.db, &branch_name, caller_role.as_deref(), caller)?;
         Arc::new(Mutex::new(opened))
     };
 
@@ -1156,7 +1168,7 @@ pub async fn execute_pipeline(
                     }
                     StreamRequest::Describe { sql, sql_id } => {
                         match resolve_stmt_sql(sql.as_deref(), sql_id, &guard.stored_sql)
-                            .and_then(|s| describe_hrana_sql(&db, s))
+                            .and_then(|s| describe_hrana_sql(&db, &branch_for_work, catalog_role.as_deref(), s))
                         {
                             Ok(result) => out.push(StreamResult::Ok {
                                 response: StreamResponse::Describe { result },

@@ -219,10 +219,9 @@ fn cases() -> Vec<Case> {
 /// expression (`interval_round_trips_as_an_expression`).
 fn uncolumned_cases() -> Vec<(&'static str, Value, String)> {
     vec![
-        // `CAST(… AS INTERVAL)` is unimplemented in the evaluator (`cast_value` has no
-        // `DataType::Interval` arm), and INSERT casts every value to its column type, so
-        // an INTERVAL column cannot be written at all. That is an engine gap, not a
-        // rendering gap — the literal below parses and evaluates correctly.
+        // Scalar `INTERVAL` column round-trips are covered by `tests/security_hdb_005.rs`;
+        // this entry pins the `INTERVAL '5 microseconds'` literal rendering here while
+        // `interval_round_trips_as_an_expression` verifies its expression evaluation.
         ("interval", Value::Interval(5), "INTERVAL '5 microseconds'".to_string()),
         // Storage-internal references. These are meant to be resolved before a value
         // reaches the renderer; the renderings are best-effort markers, and are pinned
@@ -447,10 +446,8 @@ fn date_time_and_uuid_parameters_survive_substitute_parameters() {
 
 #[test]
 fn interval_round_trips_as_an_expression() {
-    // No INTERVAL column round-trip is possible — `cast_value` has no `DataType::Interval`
-    // arm, so INSERT into an INTERVAL column fails regardless of rendering. The literal
-    // itself parses and evaluates back to the same microsecond count, which is the part
-    // this suite owns.
+    // Pins the `INTERVAL '5 microseconds'` expression literal rendering and evaluation
+    // (scalar `INTERVAL` column round-trips are tested in `tests/security_hdb_005.rs`).
     let db = db();
     let literal = value_to_sql_literal(&Value::Interval(5));
     assert_eq!(literal, "INTERVAL '5 microseconds'");

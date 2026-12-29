@@ -44,6 +44,9 @@ pub struct MaterializedViewMetadata {
 }
 
 impl MaterializedViewMetadata {
+    /// Metadata key storing the creator's JSON-encoded `search_path` schemas.
+    pub const CREATOR_SEARCH_PATH_KEY: &str = "creator_search_path";
+
     /// Create a new materialized view metadata
     pub fn new(
         view_name: String,
@@ -131,6 +134,14 @@ impl MaterializedViewMetadata {
         self.last_refresh = Some(Utc::now());
         self.row_count = Some(row_count);
     }
+
+    /// Ordered `search_path` schemas captured when this materialized view was created,
+    /// if recorded (`None` for legacy views created before this metadata was stored).
+    pub(crate) fn creator_search_path(&self) -> Option<Vec<String>> {
+        self.metadata
+            .get(Self::CREATOR_SEARCH_PATH_KEY)
+            .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+    }
 }
 
 /// Materialized view catalog manager
@@ -212,15 +223,27 @@ impl<'a> MaterializedViewCatalog<'a> {
         }
     }
 
-    /// Update materialized view metadata (for refresh tracking)
-    pub fn update_view(&self, metadata: &MaterializedViewMetadata) -> Result<()> {
-        tracing::debug!("Updating metadata for materialized view '{}'", metadata.view_name);
-
+    /// Update materialized view metadata while caller already holds `__mv_<name>` lock.
+    pub(crate) fn update_view_locked(&self, metadata: &MaterializedViewMetadata) -> Result<()> {
         let key = Self::mv_metadata_key(&metadata.view_name);
         let value = bincode::serialize(metadata)
             .map_err(|e| Error::storage(format!("Failed to serialize MV metadata: {}", e)))?;
 
-        self.storage.put(&key, &value)
+        let mut ddl = super::DdlBatch::new(self.storage);
+        ddl.put(&key, &value)?;
+        ddl.commit()?.wait_replicated();
+        Ok(())
+    }
+
+    /// Update materialized view metadata (for refresh tracking and ALTER MATERIALIZED VIEW)
+    pub fn update_view(&self, metadata: &MaterializedViewMetadata) -> Result<()> {
+        tracing::debug!("Updating metadata for materialized view '{}'", metadata.view_name);
+
+        let table = Self::mv_data_table_name(&metadata.view_name);
+        let _ddl = self
+            .storage
+            .main_catalog_write(&[table.as_str()], "ALTER MATERIALIZED VIEW")?;
+        self.update_view_locked(metadata)
     }
 
     /// A no-row refresh still makes its refreshed record and logical entry
@@ -1149,22 +1172,38 @@ impl<'a> MaterializedViewCatalog<'a> {
                 validate_columns(&unique.columns)?;
             }
             catalog.register_unique_constraint_indexes(table, &constraints)?;
+            let mut created_fk_indexes: Vec<String> = Vec::with_capacity(constraints.foreign_keys.len());
             for foreign in &constraints.foreign_keys {
                 validate_columns(&foreign.columns)?;
                 if foreign.table_name != table || foreign.columns.len() != foreign.references_columns.len() {
+                    for idx_name in &created_fk_indexes {
+                        art.reveal_index(idx_name);
+                    }
                     return Err(Error::storage("MV actual foreign key has inconsistent owner/arity"));
                 }
-                art.create_fk_index(
+                match art.create_fk_index_hidden(
                     table,
                     &foreign.columns,
                     &foreign.references_table,
                     &foreign.references_columns,
                     Some(&foreign.name),
-                )
-                .map_err(|error| Error::storage(format!("MV actual foreign-key index: {error}")))?;
+                ) {
+                    Ok(idx_name) => created_fk_indexes.push(idx_name),
+                    Err(error) => {
+                        for idx_name in &created_fk_indexes {
+                            art.reveal_index(idx_name);
+                        }
+                        return Err(Error::storage(format!("MV actual foreign-key index: {error}")));
+                    }
+                }
             }
-            art.on_insert_tuples(table, &schema, &rows)
-                .map_err(|error| Error::storage(format!("MV actual index backfill: {error}")))?;
+            let backfill_res = art
+                .on_insert_tuples(table, &schema, &rows)
+                .map_err(|error| Error::storage(format!("MV actual index backfill: {error}")));
+            for idx_name in &created_fk_indexes {
+                art.reveal_index(idx_name);
+            }
+            backfill_res?;
             // Applied-then-error skipped the ordinary snapshot publication.
             // Only publish the exact record if it actually survived the group.
             let key = format!("snapshot:{timestamp}");

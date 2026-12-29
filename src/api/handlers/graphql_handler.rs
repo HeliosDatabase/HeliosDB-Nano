@@ -18,17 +18,17 @@ use axum::{
 use base64::{engine::general_purpose::STANDARD as BASE64, Engine as _};
 use serde::Deserialize;
 use serde_json::{json, Map, Value as JsonValue};
+use std::cell::Cell;
+use std::collections::HashSet;
 use std::sync::Arc;
 
+use crate::api::caller::{Caller, RowScope};
 use crate::api::graphql_parser::{
-    parse_document, Directive, Document, Field, InputValue, Operation, OperationKind, Selection,
+    parse_document, Directive, Document, Field, InputValue, Operation, OperationKind, Selection, MAX_DEPTH,
 };
-use crate::api::graphql_schema::{
-    build_introspection_schema, reflect_catalog, ReflectedSchema, TableMeta,
-};
+use crate::api::graphql_schema::{build_introspection_schema, reflect_catalog, ReflectedSchema, TableMeta};
 use crate::api::protocol_common::{
-    extract_baas_user_id, extract_branch_header, extract_caller_role, open_protocol_session,
-    quote_sql_ident, run_as_role, ProtocolSessionGuard,
+    extract_branch_header, open_protocol_session, quote_sql_ident, run_as_role, ProtocolSessionGuard,
 };
 use crate::api::server::AppState;
 use crate::search::Bm25Index;
@@ -94,8 +94,74 @@ struct ExecCtx<'a> {
     schema: &'a ReflectedSchema,
     doc: &'a Document,
     vars: &'a Map<String, JsonValue>,
-    baas_user_id: Option<&'a str>,
-    bypass_rls: bool,
+    /// Rows, relations and fragments the answer is inside of at the moment.
+    levels: Cell<usize>,
+    row_scope: RowScope<'a>,
+}
+
+/// Read something one level further down. A fragment may contain itself: then the
+/// data ends it (the children of a leaf), or this does.
+fn one_level_down<T>(ctx: &ExecCtx<'_>, read: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let levels = ctx.levels.get();
+    if levels >= MAX_DEPTH || crate::stack_guard::check().is_err() {
+        return Err("The answer is nested too deeply".to_string());
+    }
+    ctx.levels.set(levels + 1);
+    let result = read();
+    ctx.levels.set(levels);
+    result
+}
+
+/// How many values the defaults of all variables of an operation may hold. A default
+/// can repeat the variable before it several times, so a few can ask for any amount.
+const MOST_DEFAULT_VALUES: usize = 1_000_000;
+
+/// The levels of `value` with its variables filled in, after its values were taken
+/// off `left`. `None` when that is too much.
+fn levels_of_default(value: &InputValue, vars: &Map<String, JsonValue>, left: &mut usize) -> Option<usize> {
+    crate::stack_guard::check().ok()?;
+    let mut below = 0;
+    match value {
+        InputValue::Variable(name) => {
+            return match vars.get(name) {
+                Some(filled_in) => levels_of_json(filled_in, left).filter(|levels| *levels <= MAX_DEPTH),
+                None => Some(1),
+            };
+        }
+        InputValue::List(items) => {
+            for item in items {
+                below = levels_of_default(item, vars, left)?.max(below);
+            }
+        }
+        InputValue::Object(entries) => {
+            for (_, item) in entries {
+                below = levels_of_default(item, vars, left)?.max(below);
+            }
+        }
+        _ => {}
+    }
+    *left = left.checked_sub(1)?;
+    Some(below + 1)
+}
+
+fn levels_of_json(value: &JsonValue, left: &mut usize) -> Option<usize> {
+    crate::stack_guard::check().ok()?;
+    let mut below = 0;
+    match value {
+        JsonValue::Array(items) => {
+            for item in items {
+                below = levels_of_json(item, left)?.max(below);
+            }
+        }
+        JsonValue::Object(entries) => {
+            for item in entries.values() {
+                below = levels_of_json(item, left)?.max(below);
+            }
+        }
+        _ => {}
+    }
+    *left = left.checked_sub(1)?;
+    Some(below + 1)
 }
 
 fn execute_graphql(
@@ -128,15 +194,15 @@ fn execute_graphql(
         );
     }
 
-    let role = match extract_caller_role(headers, state) {
-        Ok(r) => r,
+    let caller = match Caller::resolve(state, headers, &[], None) {
+        Ok(caller) => caller,
         Err(e) => return gql_err_resp(e.status, e.message),
     };
     let branch = match extract_branch_header(headers) {
         Ok(b) => b,
         Err(e) => return gql_err_resp(e.status, e.message),
     };
-    let (baas_user_id, bypass_rls) = extract_baas_user_id(headers, state);
+    let role = caller.sql_role();
     let db = Arc::clone(&state.db);
     let guard = match open_protocol_session(&db, role.as_deref(), branch.as_deref(), "graphql") {
         Ok(g) => g,
@@ -145,9 +211,16 @@ fn execute_graphql(
 
     // Merge declared variable defaults with provided variables
     let mut vars = raw_vars.clone();
+    let mut left = MOST_DEFAULT_VALUES;
     for vdef in &op.variables {
         if !vars.contains_key(&vdef.name) {
             if let Some(ref dv) = vdef.default_value {
+                if levels_of_default(dv, &vars, &mut left).is_none() {
+                    return gql_err_resp(
+                        StatusCode::BAD_REQUEST,
+                        "The default values of the variables are too large",
+                    );
+                }
                 if let Ok(resolved) = input_to_json(dv, &vars) {
                     vars.insert(vdef.name.clone(), resolved);
                 }
@@ -168,11 +241,29 @@ fn execute_graphql(
         schema: &schema,
         doc: &doc,
         vars: &vars,
-        baas_user_id: if guard.catalog_role().is_some() { None } else { baas_user_id.as_deref() },
-        bypass_rls,
+        levels: Cell::new(0),
+        // The grants and policies of a catalog role the token names decide what
+        // it reaches. The account of the listener is shared by the users of an
+        // application, so there the owner column still counts.
+        row_scope: if guard.catalog_role().is_some() && !crate::privileges::request::account_is_set() {
+            RowScope::All
+        } else {
+            caller.row_scope()
+        },
     };
 
-    let fields = collect_fields(&ctx, &op.selection_set, if op.kind == OperationKind::Query { "Query" } else { "Mutation" });
+    let fields = match collect_fields(
+        &ctx,
+        &op.selection_set,
+        if op.kind == OperationKind::Query {
+            "Query"
+        } else {
+            "Mutation"
+        },
+    ) {
+        Ok(fields) => fields,
+        Err(msg) => return gql_err_resp(StatusCode::BAD_REQUEST, msg),
+    };
     let mut data = Map::new();
     let mut errors: Vec<JsonValue> = Vec::new();
     for f in fields {
@@ -232,8 +323,21 @@ fn should_include(dirs: &[Directive], vars: &Map<String, JsonValue>) -> bool {
     true
 }
 
-fn collect_fields<'a>(ctx: &ExecCtx<'a>, sels: &'a [Selection], runtime_type: &str) -> Vec<&'a Field> {
+fn collect_fields<'a>(ctx: &ExecCtx<'a>, sels: &'a [Selection], runtime_type: &str) -> Result<Vec<&'a Field>, String> {
     let mut out = Vec::new();
+    collect_fields_into(ctx, sels, runtime_type, &mut HashSet::new(), &mut out)?;
+    Ok(out)
+}
+
+/// Every fragment counts once per selection set, however often it is spread
+/// there (GraphQL, 6.3.2).
+fn collect_fields_into<'a>(
+    ctx: &ExecCtx<'a>,
+    sels: &'a [Selection],
+    runtime_type: &str,
+    visited: &mut HashSet<&'a str>,
+    out: &mut Vec<&'a Field>,
+) -> Result<(), String> {
     for sel in sels {
         match sel {
             Selection::Field(f) => {
@@ -253,25 +357,33 @@ fn collect_fields<'a>(ctx: &ExecCtx<'a>, sels: &'a [Selection], runtime_type: &s
                     .as_deref()
                     .is_none_or(|tc| tc == runtime_type)
                 {
-                    out.extend(collect_fields(ctx, selection_set, runtime_type));
+                    one_level_down(ctx, || {
+                        collect_fields_into(ctx, selection_set, runtime_type, visited, out)
+                    })?;
                 }
             }
             Selection::FragmentSpread { name, directives } => {
                 if !should_include(directives, ctx.vars) {
                     continue;
                 }
+                if !visited.insert(name) {
+                    continue;
+                }
                 if let Some(frag) = ctx.doc.fragments.get(name) {
                     if frag.type_condition == runtime_type {
-                        out.extend(collect_fields(ctx, &frag.selection_set, runtime_type));
+                        one_level_down(ctx, || {
+                            collect_fields_into(ctx, &frag.selection_set, runtime_type, visited, out)
+                        })?;
                     }
                 }
             }
         }
     }
-    out
+    Ok(())
 }
 
 fn input_to_json(val: &InputValue, vars: &Map<String, JsonValue>) -> Result<JsonValue, String> {
+    crate::stack_guard::check().map_err(|e| e.to_string())?;
     match val {
         InputValue::Variable(name) => Ok(vars.get(name).cloned().unwrap_or(JsonValue::Null)),
         InputValue::Int(i) => Ok(json!(i)),
@@ -360,6 +472,49 @@ fn baas_rls_col(tm: &TableMeta) -> Option<&str> {
     }
 }
 
+/// The condition that limits a request to the rows its caller owns.
+fn owner_condition(tm: &TableMeta, ctx: &ExecCtx<'_>, params: &mut Vec<Value>) -> Result<Option<String>, String> {
+    let Some(rcol) = baas_rls_col(tm) else {
+        return Ok(None);
+    };
+    match ctx.row_scope {
+        RowScope::All => Ok(None),
+        RowScope::Nobody => Ok(Some("1 = 0".to_string())),
+        RowScope::Owner(uid) => {
+            let qcol = quote_sql_ident(rcol).map_err(|e| e.message)?;
+            params.push(Value::String(uid.to_string()));
+            Ok(Some(format!("{qcol} = ${}", params.len())))
+        }
+    }
+}
+
+/// Refuse values that make a row somebody else's. A new row without an owner
+/// gets the caller, so it is refused only for a caller who is nobody.
+fn require_own_row(
+    tm: &TableMeta,
+    ctx: &ExecCtx<'_>,
+    values: &Map<String, JsonValue>,
+    is_new: bool,
+) -> Result<(), String> {
+    let Some(rcol) = baas_rls_col(tm) else {
+        return Ok(());
+    };
+    let own = match (ctx.row_scope, values.get(rcol)) {
+        (RowScope::All, _) => true,
+        (RowScope::Nobody, given) => given.is_none() && !is_new,
+        (RowScope::Owner(_), None) => true,
+        (RowScope::Owner(uid), Some(given)) => given.as_str() == Some(uid),
+    };
+    if own {
+        Ok(())
+    } else {
+        Err(format!(
+            "new row violates row-level security policy for table \"{}\"",
+            tm.name
+        ))
+    }
+}
+
 fn col_type<'a>(tm: &'a TableMeta, col_name: &str) -> Option<&'a DataType> {
     tm.columns.iter().find(|c| c.name == col_name).map(|c| &c.data_type)
 }
@@ -377,13 +532,7 @@ fn build_where_clause(
             clauses.push(compiled);
         }
     }
-    if !ctx.bypass_rls {
-        if let (Some(uid), Some(rcol)) = (ctx.baas_user_id, baas_rls_col(tm)) {
-            let qcol = quote_sql_ident(rcol).map_err(|e| e.message)?;
-            params.push(Value::String(uid.to_string()));
-            clauses.push(format!("{qcol} = ${}", params.len()));
-        }
-    }
+    clauses.extend(owner_condition(tm, ctx, params)?);
     if clauses.is_empty() {
         Ok(String::new())
     } else {
@@ -392,6 +541,7 @@ fn build_where_clause(
 }
 
 fn compile_bool_exp(tm: &TableMeta, expr: &JsonValue, params: &mut Vec<Value>) -> Result<String, String> {
+    crate::stack_guard::check().map_err(|e| e.to_string())?;
     let JsonValue::Object(map) = expr else {
         return Err("where expression must be an object".to_string());
     };
@@ -522,7 +672,7 @@ fn resolve_query_field(ctx: &ExecCtx<'_>, field: &Field) -> Result<JsonValue, St
         "__typename" => return Ok(JsonValue::String("Query".to_string())),
         "__schema" => {
             let schema_json = build_introspection_schema(ctx.schema);
-            return Ok(project_json(ctx, &schema_json, &field.selection_set, "__Schema"));
+            return project_json(ctx, &schema_json, &field.selection_set, "__Schema");
         }
         "__type" => {
             let want = get_arg_json(ctx, field, "name")?
@@ -533,10 +683,10 @@ fn resolve_query_field(ctx: &ExecCtx<'_>, field: &Field) -> Result<JsonValue, St
                 .get("types")
                 .and_then(JsonValue::as_array)
                 .and_then(|arr| arr.iter().find(|t| t.get("name").and_then(JsonValue::as_str) == Some(want.as_str())));
-            return Ok(match found {
+            return match found {
                 Some(t) => project_json(ctx, t, &field.selection_set, "__Type"),
-                None => JsonValue::Null,
-            });
+                None => Ok(JsonValue::Null),
+            };
         }
         _ => {}
     }
@@ -559,13 +709,7 @@ fn resolve_query_field(ctx: &ExecCtx<'_>, field: &Field) -> Result<JsonValue, St
             params.push(json_to_sql_value(&val, col_type(tm, pk)));
             conds.push(format!("{qcol} = ${}", params.len()));
         }
-        if !ctx.bypass_rls {
-            if let (Some(uid), Some(rcol)) = (ctx.baas_user_id, baas_rls_col(tm)) {
-                let qcol = quote_sql_ident(rcol).map_err(|e| e.message)?;
-                params.push(Value::String(uid.to_string()));
-                conds.push(format!("{qcol} = ${}", params.len()));
-            }
-        }
+        conds.extend(owner_condition(tm, ctx, &mut params)?);
         let qtable = quote_sql_ident(&tm.name).map_err(|e| e.message)?;
         let sql = format!("SELECT * FROM {qtable} WHERE {} LIMIT 1", conds.join(" AND "));
         let rows = query_rows_as_maps(ctx, tm, &sql, &params)?;
@@ -603,7 +747,7 @@ fn resolve_query_field(ctx: &ExecCtx<'_>, field: &Field) -> Result<JsonValue, St
                 _ => 0,
             });
         let full = json!({ "aggregate": { "count": count } });
-        return Ok(project_json(ctx, &full, &field.selection_set, &field.name));
+        return project_json(ctx, &full, &field.selection_set, &field.name);
     }
 
     let tm = ctx
@@ -798,7 +942,7 @@ fn project_row(
     row: &Map<String, JsonValue>,
     selection_set: &[Selection],
 ) -> Result<JsonValue, String> {
-    let fields = collect_fields(ctx, selection_set, &tm.name);
+    let fields = collect_fields(ctx, selection_set, &tm.name)?;
     let mut obj = Map::new();
     for f in fields {
         if f.name == "__typename" {
@@ -833,7 +977,7 @@ fn project_row(
                 let sql = format!("SELECT * FROM {qtable} WHERE {where_sql} LIMIT 1");
                 let rows = query_rows_as_maps(ctx, target_tm, &sql, &params)?;
                 let nested = match rows.first() {
-                    Some(parent) => project_row(ctx, target_tm, parent, &f.selection_set)?,
+                    Some(parent) => one_level_down(ctx, || project_row(ctx, target_tm, parent, &f.selection_set))?,
                     None => JsonValue::Null,
                 };
                 obj.insert(f.response_key().to_string(), nested);
@@ -851,19 +995,21 @@ fn project_row(
                 let limit = get_arg_json(ctx, f, "limit")?.and_then(|v| v.as_u64()).map(|n| n as usize);
                 let offset = get_arg_json(ctx, f, "offset")?.and_then(|v| v.as_u64()).map(|n| n as usize);
                 let extra_val = json_to_sql_value(local_val, col_type(child_tm, &fk.child_col));
-                let list = resolve_table_list(
-                    ctx,
-                    child_tm,
-                    where_j.as_ref(),
-                    order_j.as_ref(),
-                    limit,
-                    offset,
-                    None,
-                    None,
-                    None,
-                    Some((&fk.child_col, extra_val)),
-                    &f.selection_set,
-                )?;
+                let list = one_level_down(ctx, || {
+                    resolve_table_list(
+                        ctx,
+                        child_tm,
+                        where_j.as_ref(),
+                        order_j.as_ref(),
+                        limit,
+                        offset,
+                        None,
+                        None,
+                        None,
+                        Some((&fk.child_col, extra_val)),
+                        &f.selection_set,
+                    )
+                })?;
                 obj.insert(f.response_key().to_string(), list);
                 continue;
             }
@@ -873,18 +1019,23 @@ fn project_row(
     Ok(JsonValue::Object(obj))
 }
 
-fn project_json(ctx: &ExecCtx<'_>, val: &JsonValue, selection_set: &[Selection], runtime_type: &str) -> JsonValue {
+fn project_json(
+    ctx: &ExecCtx<'_>,
+    val: &JsonValue,
+    selection_set: &[Selection],
+    runtime_type: &str,
+) -> Result<JsonValue, String> {
     if selection_set.is_empty() {
-        return val.clone();
+        return Ok(val.clone());
     }
-    match val {
+    Ok(match val {
         JsonValue::Array(arr) => JsonValue::Array(
             arr.iter()
                 .map(|el| project_json(ctx, el, selection_set, runtime_type))
-                .collect(),
+                .collect::<Result<Vec<_>, _>>()?,
         ),
         JsonValue::Object(map) => {
-            let fields = collect_fields(ctx, selection_set, runtime_type);
+            let fields = collect_fields(ctx, selection_set, runtime_type)?;
             let mut out = Map::new();
             for f in fields {
                 if f.name == "__typename" {
@@ -892,7 +1043,7 @@ fn project_json(ctx: &ExecCtx<'_>, val: &JsonValue, selection_set: &[Selection],
                 } else if let Some(inner) = map.get(&f.name) {
                     out.insert(
                         f.response_key().to_string(),
-                        project_json(ctx, inner, &f.selection_set, &f.name),
+                        one_level_down(ctx, || project_json(ctx, inner, &f.selection_set, &f.name))?,
                     );
                 } else {
                     out.insert(f.response_key().to_string(), JsonValue::Null);
@@ -901,7 +1052,7 @@ fn project_json(ctx: &ExecCtx<'_>, val: &JsonValue, selection_set: &[Selection],
             JsonValue::Object(out)
         }
         other => other.clone(),
-    }
+    })
 }
 
 // ── Mutation resolvers ───────────────────────────────────────────────────────
@@ -989,32 +1140,60 @@ fn exec_insert(
     tm: &TableMeta,
     objects: &[Map<String, JsonValue>],
 ) -> Result<Vec<Map<String, JsonValue>>, String> {
+    for obj in objects {
+        require_own_row(tm, ctx, obj, true)?;
+    }
     let qtable = quote_sql_ident(&tm.name).map_err(|e| e.message)?;
     let mut returned = Vec::with_capacity(objects.len());
-    for obj in objects {
-        let mut cols = Vec::new();
-        let mut phs = Vec::new();
-        let mut params = Vec::new();
-        for (k, v) in obj {
-            let cty = col_type(tm, k).ok_or_else(|| format!("Unknown column '{k}' on table '{}'", tm.name))?;
-            cols.push(quote_sql_ident(k).map_err(|e| e.message)?);
-            params.push(json_to_sql_value(v, Some(cty)));
-            phs.push(format!("${}", params.len()));
-        }
-        // Automatically enforce BaaS owner_id/user_id on insert when authenticated via BaaS JWT.
-        if !ctx.bypass_rls {
-            if let (Some(uid), Some(rcol)) = (ctx.baas_user_id, baas_rls_col(tm)) {
-                if !obj.contains_key(rcol) {
-                    cols.push(quote_sql_ident(rcol).map_err(|e| e.message)?);
-                    params.push(Value::String(uid.to_string()));
-                    phs.push(format!("${}", params.len()));
-                }
+    // The owner of a row is the user who inserts it.
+    let owner = match (ctx.row_scope, baas_rls_col(tm)) {
+        (RowScope::Owner(uid), Some(rcol)) => Some((rcol, uid)),
+        _ => None,
+    };
+    // Rows that a policy checks are written by one statement: a refused row
+    // leaves none of the others behind.
+    let checked = crate::privileges::request::token_user().is_some()
+        && ctx.db.tenant_manager.should_apply_rls(&tm.name, "INSERT");
+    for chunk in objects.chunks(if checked { objects.len().max(1) } else { 1 }) {
+        let mut names: Vec<&str> = Vec::new();
+        for name in chunk.iter().flat_map(Map::keys).map(String::as_str) {
+            if !names.contains(&name) {
+                names.push(name);
             }
         }
+        if let Some((rcol, _)) = owner.filter(|(rcol, _)| !names.contains(rcol)) {
+            names.push(rcol);
+        }
+        let mut params = Vec::new();
+        let mut tuples = Vec::with_capacity(chunk.len());
+        for obj in chunk {
+            let mut terms = Vec::with_capacity(names.len());
+            for name in &names {
+                let value = match (obj.get(*name), owner) {
+                    (Some(given), _) => {
+                        let cty = col_type(tm, name)
+                            .ok_or_else(|| format!("Unknown column '{name}' on table '{}'", tm.name))?;
+                        json_to_sql_value(given, Some(cty))
+                    }
+                    (None, Some((rcol, uid))) if rcol == *name => Value::String(uid.to_string()),
+                    (None, _) => {
+                        terms.push("DEFAULT".to_string());
+                        continue;
+                    }
+                };
+                params.push(value);
+                terms.push(format!("${}", params.len()));
+            }
+            tuples.push(format!("({})", terms.join(", ")));
+        }
+        let cols = names
+            .iter()
+            .map(|name| quote_sql_ident(name).map_err(|e| e.message))
+            .collect::<Result<Vec<_>, _>>()?;
         let sql = format!(
-            "INSERT INTO {qtable} ({}) VALUES ({}) RETURNING *",
+            "INSERT INTO {qtable} ({}) VALUES {} RETURNING *",
             cols.join(", "),
-            phs.join(", ")
+            tuples.join(", ")
         );
         let rows = query_rows_as_maps(ctx, tm, &sql, &params)?;
         returned.extend(rows);
@@ -1032,6 +1211,7 @@ fn exec_update(
     if set_obj.is_empty() {
         return Err("_set must contain at least one column".to_string());
     }
+    require_own_row(tm, ctx, set_obj, false)?;
     let qtable = quote_sql_ident(&tm.name).map_err(|e| e.message)?;
     let mut params = Vec::new();
     let mut sets = Vec::new();
@@ -1099,7 +1279,7 @@ fn project_mutation_response(
     rows: &[Map<String, JsonValue>],
     selection_set: &[Selection],
 ) -> Result<JsonValue, String> {
-    let fields = collect_fields(ctx, selection_set, &format!("{}_mutation_response", tm.name));
+    let fields = collect_fields(ctx, selection_set, &format!("{}_mutation_response", tm.name))?;
     let mut obj = Map::new();
     for f in fields {
         match f.name.as_str() {

@@ -288,3 +288,37 @@ fn wave3_jsonpath_rfc9535_subqueries_and_icu_collations() {
         .unwrap_err();
     assert_eq!(mismatch.raised_sqlstate(), Some("42P21"));
 }
+
+/// The conditions, sums and brackets of a path are levels of a tree. A path with
+/// more of them than the running thread can go down is refused with 54001, as in
+/// PostgreSQL 18, and one of a usual length works.
+#[test]
+fn a_path_deeper_than_the_stack_is_refused() {
+    let thread = std::thread::Builder::new().stack_size(16 * 1024 * 1024).spawn(|| {
+        let db = EmbeddedDatabase::new_in_memory().unwrap();
+        let exists = |path: String| {
+            db.query(&format!("SELECT jsonb_path_exists('{{\"a\":1}}', '{path}')"), &[])
+                .map(|rows| rows[0].values[0].clone())
+        };
+        for path in [
+            format!("$ ? (@.a == 1{})", " && @.a == 1".repeat(20)),
+            format!("$ ? (@.a == 41{})", " - 1".repeat(40)),
+            format!("$ ? ({}@.a == 1{})", "(".repeat(20), ")".repeat(20)),
+        ] {
+            assert_eq!(exists(path.clone()).unwrap(), Value::Boolean(true), "{path}");
+        }
+        for path in [
+            format!("$ ? (@.a == 1{})", " && @.a == 1".repeat(50_000)),
+            format!("$ ? (@.a == 1{})", " + 1".repeat(50_000)),
+            format!("$ ? ({}@.a == 1{})", "(".repeat(50_000), ")".repeat(50_000)),
+            format!("$ ? ({}(@.a == 1))", "!".repeat(50_000)),
+            format!("{}$.a", "-".repeat(50_000)),
+        ] {
+            let start: String = path.chars().take(30).collect();
+            let error = exists(path).unwrap_err();
+            assert_eq!(error.raised_sqlstate(), Some("54001"), "{start}: {error}");
+        }
+        assert_eq!(exists("$.a".to_string()).unwrap(), Value::Boolean(true));
+    });
+    thread.unwrap().join().unwrap();
+}

@@ -325,6 +325,10 @@ pub const BRANCH_MERGE_KEY_CLAIMED_MARKER: &str = "another transaction holds the
 /// ([`Error::branch_materialize_too_large`]). SQLSTATE 54000.
 pub const BRANCH_MATERIALIZE_TOO_LARGE_MARKER: &str = "too large for one atomic write";
 
+/// In the refusal of a commit that finds no room in the direct redo log (53000), also
+/// where a statement wraps it. Nothing was written.
+pub const REDO_LOG_FULL_MARKER: &str = "redo log is full";
+
 /// An owning row group succeeded, but its derived vector publication failed.
 /// This is a system/storage error, never a pre-write refusal or retryable
 /// serialization error, even when its original derived cause carries one.
@@ -347,6 +351,10 @@ pub const RESULT_TYPE_REFUSED_BEFORE_RUN_MARKER: &str = "the statement did not r
 /// it runs in has staged rows of the table it would change
 /// ([`Error::ddl_over_staged_rows`]). SQLSTATE 0A000.
 pub const DDL_OVER_STAGED_ROWS_MARKER: &str = "after writing it in the same transaction is not supported";
+
+/// The marker of a statement on the rows of a table its own transaction renamed
+/// ([`Error::rows_of_renamed_table`]). SQLSTATE 0A000.
+pub const ROWS_OF_RENAMED_TABLE_MARKER: &str = "after renaming it in the same transaction is not supported";
 
 /// Spec R5.3 (review F17): the marker of a `CREATE` / `ALTER SEQUENCE` parameter out
 /// of range ([`Error::sequence_parameter_invalid`]). SQLSTATE 22023, PostgreSQL's
@@ -884,6 +892,15 @@ impl Error {
              transaction (the PostgreSQL wire, the embedded API), its writes are discarded, a COMMIT included: \
              commit the rows in a transaction of their own, then run the statement. A restore in one \
              transaction (psql -1) has to be split there"
+        ))
+    }
+
+    /// A statement that reads or writes rows of `table`, which its transaction renamed:
+    /// they take the new name with the commit. Nothing was read or written. SQLSTATE 0A000.
+    pub fn rows_of_renamed_table(table: &str) -> Self {
+        Error::QueryExecution(format!(
+            "reading or writing rows of table \"{table}\" {ROWS_OF_RENAMED_TABLE_MARKER}: commit the rename first, \
+             or run the statement before it"
         ))
     }
 
@@ -1485,7 +1502,11 @@ impl From<rocksdb::Error> for Error {
 
 impl From<sqlparser::parser::ParserError> for Error {
     fn from(err: sqlparser::parser::ParserError) -> Self {
-        Error::SqlParse(err.to_string())
+        match err {
+            // A statement nested deeper than it can be read is not a syntax error.
+            sqlparser::parser::ParserError::RecursionLimitExceeded => crate::stack_guard::too_deep(),
+            err => Error::SqlParse(err.to_string()),
+        }
     }
 }
 

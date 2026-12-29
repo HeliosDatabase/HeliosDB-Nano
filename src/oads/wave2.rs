@@ -11,9 +11,12 @@ use serde::{Deserialize, Serialize};
 use super::core::error::OadsError;
 use super::signer::DprSigner;
 use super::util::{
-    current_unix_secs, execute_on_branch, hmac_sha256_hex, is_read_only_sql, is_safe_ident, json_rows_from_tuples,
-    kv_delete, kv_load_prefix_json, kv_put_json, oci_digest, query_on_branch, table_matches, tokenize_ascii,
+    current_unix_secs, ensure_relation_not_private, ensure_sql_no_private_tables, execute_on_branch, hmac_sha256_hex,
+    is_read_only_sql, is_safe_ident, json_rows_from_tuples, kv_delete, kv_load_prefix_json, kv_put_json, oci_digest,
+    query_on_branch, table_matches, tokenize_ascii,
 };
+use crate::api::internal_tables::{collect_sql_non_cte_relations, is_hidden_table, view_reads_private_table};
+use crate::storage::dump::sql_text::quote_table_name;
 use crate::storage::{BranchOptions, StorageEngine};
 use crate::EmbeddedDatabase;
 
@@ -111,7 +114,8 @@ impl ToolDdlStore {
         Ok(())
     }
 
-    pub fn create_tool(&self, storage: &StorageEngine, req: CreateToolRequest) -> Result<AgentToolRecord, OadsError> {
+    pub fn create_tool(&self, db: &EmbeddedDatabase, req: CreateToolRequest) -> Result<AgentToolRecord, OadsError> {
+        ensure_relation_not_private(db, "main", &req.source_object)?;
         if !is_safe_ident(&req.name) || !is_safe_ident(&req.source_object) {
             return Err(OadsError::ToolPolicyViolation(
                 "invalid tool name or source_object".into(),
@@ -119,6 +123,9 @@ impl ToolDdlStore {
         }
         if req.max_rows == 0 {
             return Err(OadsError::ToolPolicyViolation("max_rows must be >= 1".into()));
+        }
+        if let Some(ref tpl) = req.sql_template {
+            ensure_sql_no_private_tables(db, "main", tpl, req.read_only)?;
         }
         let rec = AgentToolRecord {
             name: req.name,
@@ -130,7 +137,7 @@ impl ToolDdlStore {
             sql_template: req.sql_template,
             created_at_secs: current_unix_secs(),
         };
-        kv_put_json(storage, &format!("{TOOL_PREFIX}{}", rec.name), &rec)?;
+        kv_put_json(&db.storage, &format!("{TOOL_PREFIX}{}", rec.name), &rec)?;
         self.tools.insert(rec.name.clone(), rec.clone());
         Ok(rec)
     }
@@ -179,12 +186,14 @@ impl ToolDdlStore {
         let tool = self
             .get(name)
             .ok_or_else(|| OadsError::ToolPolicyViolation(format!("agent tool '{name}' not found")))?;
+        ensure_relation_not_private(db, &req.branch, &tool.source_object)?;
         let eff_limit = req.limit.unwrap_or(tool.max_rows).min(tool.max_rows);
         let sql = req.sql.or_else(|| tool.sql_template.clone()).unwrap_or_else(|| {
             if tool.source_object.eq_ignore_ascii_case("dual") {
                 "SELECT 1 AS ok".to_string()
             } else {
-                format!("SELECT * FROM \"{}\" LIMIT {eff_limit}", tool.source_object)
+                let qtbl = quote_table_name(&tool.source_object);
+                format!("SELECT * FROM {qtbl} LIMIT {eff_limit}")
             }
         });
         if tool.read_only && !is_read_only_sql(&sql) {
@@ -192,6 +201,7 @@ impl ToolDdlStore {
                 "read-only agent tool '{name}' rejected mutating SQL"
             )));
         }
+        ensure_sql_no_private_tables(db, &req.branch, &sql, tool.read_only)?;
         let (cols, rows) = query_on_branch(db, &req.branch, &sql, tool.read_only)
             .map_err(|e| OadsError::ToolPolicyViolation(e.to_string()))?;
         let truncated = rows.len() as u64 > eff_limit;
@@ -281,6 +291,7 @@ impl LiveBindStore {
                 "livebind query_sql must be read-only".into(),
             ));
         }
+        ensure_sql_no_private_tables(db, &req.branch, &req.query_sql, true)?;
         let (_, rows) = query_on_branch(db, &req.branch, &req.query_sql, true)
             .map_err(|e| OadsError::LiveBindingError(format!("baseline query failed: {e}")))?;
         let rec = LiveBindingRecord {
@@ -312,6 +323,7 @@ impl LiveBindStore {
             .get(name)
             .map(|r| r.value().clone())
             .ok_or_else(|| OadsError::LiveBindingError(format!("live binding '{name}' not found")))?;
+        ensure_sql_no_private_tables(db, &rec.branch, &rec.query_sql, true)?;
         let (_, rows) = query_on_branch(db, &rec.branch, &rec.query_sql, true)
             .map_err(|e| OadsError::LiveBindingError(format!("poll query failed: {e}")))?;
         let next_rows = json_rows_from_tuples(&rows);
@@ -520,11 +532,15 @@ impl GhostBranchStore {
     }
 
     pub fn query(&self, db: &EmbeddedDatabase, name: &str, sql: &str) -> Result<serde_json::Value, OadsError> {
+        if !is_read_only_sql(sql) {
+            return Err(OadsError::MaskPolicyError("ghostbranch query must be read-only".into()));
+        }
         let rec = self
             .branches
             .get(name)
             .map(|r| r.value().clone())
             .ok_or_else(|| OadsError::MaskPolicyError(format!("ghost branch '{name}' not found")))?;
+        ensure_sql_no_private_tables(db, &rec.name, sql, true)?;
         let (cols, rows) =
             query_on_branch(db, &rec.name, sql, true).map_err(|e| OadsError::MaskPolicyError(e.to_string()))?;
         let mut json_rows = json_rows_from_tuples(&rows);
@@ -547,10 +563,12 @@ impl GhostBranchStore {
 
     /// Export a deterministic masked `.ghost` slice for `table` with SHA-256 digest.
     pub fn export_slice(&self, db: &EmbeddedDatabase, name: &str, table: &str) -> Result<serde_json::Value, OadsError> {
+        ensure_relation_not_private(db, name, table)?;
         if !is_safe_ident(table) {
             return Err(OadsError::MaskPolicyError(format!("invalid table '{table}'")));
         }
-        let sql = format!("SELECT * FROM \"{table}\" LIMIT 1000");
+        let qtbl = quote_table_name(table);
+        let sql = format!("SELECT * FROM {qtbl} LIMIT 1000");
         let masked = self.query(db, name, &sql)?;
         let digest = oci_digest(masked.to_string().as_bytes());
         Ok(serde_json::json!({
@@ -965,9 +983,11 @@ impl ContractSqlStore {
         db: &EmbeddedDatabase,
         req: &ValidateDdlRequest,
     ) -> Result<serde_json::Value, OadsError> {
+        ensure_relation_not_private(db, "main", &req.table)?;
         if !is_safe_ident(&req.table) {
             return Err(OadsError::ContractViolation(format!("invalid table '{}'", req.table)));
         }
+        ensure_sql_no_private_tables(db, "main", &req.ddl_sql, false)?;
         let pre_cols: Vec<String> = db
             .storage
             .catalog()
@@ -1002,7 +1022,7 @@ impl ContractSqlStore {
                 let (cols, _) = query_on_branch(
                     db,
                     &temp_branch,
-                    &format!("SELECT * FROM \"{}\" LIMIT 0", req.table),
+                    &format!("SELECT * FROM {} LIMIT 0", quote_table_name(&req.table)),
                     true,
                 )
                 .map_err(|e| OadsError::ContractViolation(format!("post-DDL schema inspect failed: {e}")))?;
@@ -1182,6 +1202,13 @@ impl DataLeaseStore {
                 "lease requires valid lease_id, principal, and non-empty tables".into(),
             ));
         }
+        for t in &req.tables {
+            if t.trim() == "*" || is_hidden_table(t) {
+                return Err(OadsError::LeaseDenied(format!(
+                    "lease cannot include wildcard or internal table '{t}'"
+                )));
+            }
+        }
         if req.max_rows == 0 || req.ttl_secs == 0 {
             return Err(OadsError::LeaseDenied("max_rows and ttl_secs must be > 0".into()));
         }
@@ -1285,12 +1312,32 @@ impl DataLeaseStore {
                 "leased execute supports read-only SQL only".into(),
             ));
         }
+        ensure_relation_not_private(db, &req.branch, &req.table)?;
+        ensure_sql_no_private_tables(db, &req.branch, &req.sql, true)?;
         let _ = self.check(&CheckLeaseRequest {
             lease_id: lease_id.to_string(),
             table: req.table.clone(),
             requested_rows: 1,
             presented_key_hash: req.presented_key_hash.clone(),
         })?;
+        let lease = self
+            .leases
+            .get(lease_id)
+            .map(|r| r.value().clone())
+            .ok_or_else(|| OadsError::LeaseDenied(format!("lease '{lease_id}' not found")))?;
+        let rels = collect_sql_non_cte_relations(&req.sql).map_err(|e| OadsError::LeaseDenied(e.to_string()))?;
+        for rel in &rels {
+            let is_priv = is_hidden_table(rel)
+                || db
+                    .with_request_branch_scope(&req.branch, || Ok(view_reads_private_table(db, rel)))
+                    .unwrap_or(true);
+            if is_priv || !table_matches(&lease.tables, rel) {
+                return Err(OadsError::LeaseDenied(format!(
+                    "lease '{}' does not permit relation '{rel}'",
+                    lease.lease_id
+                )));
+            }
+        }
         let (cols, rows) =
             query_on_branch(db, &req.branch, &req.sql, true).map_err(|e| OadsError::LeaseDenied(e.to_string()))?;
         let _ = self.check(&CheckLeaseRequest {

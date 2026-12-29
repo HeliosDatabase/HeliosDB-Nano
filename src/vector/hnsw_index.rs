@@ -679,8 +679,15 @@ fn graph_search<D>(
 where
     D: GraphMetric,
 {
+    // The graph sizes its result heap by both numbers before it looks at a
+    // point, and `k` is the LIMIT of a statement: no search needs more of
+    // either than the graph has points.
+    let points = id_mapping.len();
+    if points == 0 {
+        return Vec::new();
+    }
     index
-        .search(query, k, ef_search)
+        .search(query, k.min(points), ef_search.min(points.max(1024)))
         .into_iter()
         .filter_map(|neighbor| {
             let hnsw_id = neighbor.d_id;

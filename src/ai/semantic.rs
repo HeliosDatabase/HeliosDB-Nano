@@ -777,7 +777,7 @@ impl SemanticSearch {
             for store in stores {
                 for vector in vectors {
                     let store_name = format!("{}_vectors", store);
-                    if let Ok(results) = index.search(&store_name, vector, request.top_k * 2) {
+                    if let Ok(results) = index.search(&store_name, vector, request.top_k.saturating_mul(2)) {
                         for (row_id, distance) in results {
                             // Convert distance to similarity score
                             let score = match self.config.metric {
@@ -857,7 +857,7 @@ impl SemanticSearch {
 
         for query in queries {
             if let SearchQuery::Text(text) = query {
-                let results = bm25.search(text, request.top_k * 2);
+                let results = bm25.search(text, request.top_k.saturating_mul(2));
 
                 for (id, score, content) in results {
                     let doc_store = self.document_store.read();

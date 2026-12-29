@@ -103,7 +103,7 @@ pub enum DataKeyState {
     Active,
     /// Draining via background re-encryption; used for decrypting existing frames only.
     Retiring,
-    /// All frames migrated; key material zeroized and retired.
+    /// All frames migrated; kept, wrapped like the others, for the backups made while it was active.
     Retired,
 }
 
@@ -122,7 +122,7 @@ impl DataKeyState {
 pub struct WrappedDataKeyRecord {
     pub key_id: u16,
     pub state: DataKeyState,
-    /// `encrypt(kek, &dek)` (`None` once `state == DataKeyState::Retired`).
+    /// `encrypt(kek, &dek)`; `None` for a key that a release up to 5.5.0 retired, which erased it.
     pub wrapped_key: Option<Vec<u8>>,
     /// Short SHA-256 fingerprint of the plaintext DEK (never the key itself).
     pub fingerprint: String,
@@ -319,6 +319,7 @@ pub fn derive_backup_key_from_dek(dek: &EncryptionKey, salt: &[u8; 16]) -> Encry
 
 /// Seal an arbitrary backup payload into chunked authenticated `HBAK0001` format using `dek` (with
 /// `key_id` recorded in the header) or a passphrase (`key_id = u16::MAX`, Argon2id-derived key).
+/// A database's own backups are sealed by [`super::BackupKeyring::seal`].
 pub fn seal_backup_stream(
     plaintext: &[u8],
     dek: Option<(u16, &EncryptionKey)>,
@@ -338,15 +339,25 @@ pub fn seal_backup_stream(
         }
     };
 
-    let cipher = Aes256Gcm::new((*stream_key).as_slice().into());
-    let nonces = CounterNonceGenerator::new(0);
     let mut out = Vec::with_capacity(plaintext.len() + 128);
     // Header (27 bytes): magic(8) || mode(1) || key_id(2 LE) || salt(16)
     out.extend_from_slice(BACKUP_STREAM_MAGIC);
     out.push(mode_tag);
     out.extend_from_slice(&key_id.to_le_bytes());
     out.extend_from_slice(&salt);
+    seal_chunks(&stream_key, mode_tag, key_id, plaintext, out)
+}
 
+/// Append the chunks of `plaintext` and the terminal tag to the header in `out`.
+pub(super) fn seal_chunks(
+    stream_key: &EncryptionKey,
+    mode_tag: u8,
+    key_id: u16,
+    plaintext: &[u8],
+    mut out: Vec<u8>,
+) -> Result<Vec<u8>> {
+    let cipher = Aes256Gcm::new(stream_key.into());
+    let nonces = CounterNonceGenerator::new(0);
     let mut chunk_index = 0u64;
     for chunk in plaintext.chunks(BACKUP_CHUNK_SIZE) {
         let (nonce_bytes, _) = nonces.next_nonce();
@@ -433,13 +444,27 @@ pub fn open_backup_stream<'a>(
             })?;
             Zeroizing::new(derive_key_from_password(pw, &salt)?)
         }
+        super::backup_keys::MODE_WRAPPED_KEY => {
+            return Err(Error::encryption(
+                "Encrypted backup is sealed under a key-encryption key, not a passphrase; open it with that key",
+            ));
+        }
         other => {
             return Err(Error::encryption(format!("Unsupported sealed backup key mode {other}")));
         }
     };
+    open_chunks(sealed, 27, &stream_key, mode_tag, key_id)
+}
 
-    let cipher = Aes256Gcm::new((*stream_key).as_slice().into());
-    let mut pos = 27usize;
+/// Open the chunks that follow the first `pos` bytes of `sealed`, its header.
+pub(super) fn open_chunks(
+    sealed: &[u8],
+    mut pos: usize,
+    stream_key: &EncryptionKey,
+    mode_tag: u8,
+    key_id: u16,
+) -> Result<Vec<u8>> {
+    let cipher = Aes256Gcm::new(stream_key.into());
     let mut chunk_index = 0u64;
     let mut out = Vec::new();
     let mut saw_eof = false;
@@ -538,8 +563,8 @@ pub fn unlock_manifest(kek: &EncryptionKey, manifest: &EnvelopeManifest) -> Resu
     let mut out = BTreeMap::new();
     for rec in &manifest.keys {
         let unlocked = match (&rec.state, &rec.wrapped_key) {
-            (DataKeyState::Retired, _) => None,
             (_, Some(wrapped)) => Some(Zeroizing::new(unwrap_dek(kek, rec.key_id, wrapped)?)),
+            (DataKeyState::Retired, None) => None,
             (_, None) => {
                 return Err(Error::encryption(format!(
                     "Active/retiring data key {} is missing wrapped key bytes in manifest",

@@ -238,10 +238,11 @@ fn replace_word(text: &str, old: &str, new: &str) -> (String, usize) {
                 continue;
             }
         }
-        if let Some(&b) = bytes.get(i) {
-            out.push(b as char);
-        }
-        i += 1;
+        let Some(ch) = text.get(i..).and_then(|rest| rest.chars().next()) else {
+            break;
+        };
+        out.push(ch);
+        i += ch.len_utf8();
     }
     (out, count)
 }
@@ -259,6 +260,8 @@ mod tests {
         let (out, n) = replace_word("foo bar foo_bar foobar", "foo", "qux");
         assert_eq!(n, 1);
         assert_eq!(out, "qux bar foo_bar foobar");
+        let (out, n) = replace_word("// el año de foo", "foo", "qux");
+        assert_eq!((out.as_str(), n), ("// el año de qux", 1));
     }
 
     #[test]

@@ -154,6 +154,8 @@ pub struct Planner<'a> {
     /// through its OWN `table_factor_to_plan` before this branch sets its own,
     /// so nothing can leak outward.
     written_select_list_of_last_factor: Cell<bool>,
+    /// When true, unqualified table lookup ignores session temp tables (`pg_temp`).
+    ignore_temp_tables: bool,
 }
 
 impl<'a> Planner<'a> {
@@ -171,6 +173,7 @@ impl<'a> Planner<'a> {
             view_expansion_stack: Vec::new(),
             scopes: RefCell::new(super::scope::ScopeStack::default()),
             written_select_list_of_last_factor: Cell::new(false),
+            ignore_temp_tables: false,
         }
     }
 
@@ -188,6 +191,7 @@ impl<'a> Planner<'a> {
             view_expansion_stack: Vec::new(),
             scopes: RefCell::new(super::scope::ScopeStack::default()),
             written_select_list_of_last_factor: Cell::new(false),
+            ignore_temp_tables: false,
         }
     }
 
@@ -222,6 +226,12 @@ impl<'a> Planner<'a> {
     /// per statement alongside `with_current_schema`.
     pub fn with_search_path(mut self, search_path: Vec<String>) -> Self {
         self.search_path = search_path;
+        self
+    }
+
+    /// Ignore session temp tables when resolving unqualified table names.
+    pub fn with_ignore_temp_tables(mut self, ignore: bool) -> Self {
+        self.ignore_temp_tables = ignore;
         self
     }
 
@@ -1746,7 +1756,7 @@ impl<'a> Planner<'a> {
         // connection — this item's leak reached through the cache. One
         // predicate for both, so they cannot drift. A session that has never
         // created a temp table pays one relaxed atomic load and no probe.
-        if super::temp_tables::caller_holds_temp_tables() {
+        if !self.ignore_temp_tables && super::temp_tables::caller_holds_temp_tables() {
             if let Some(catalog) = self.catalog {
                 if let Some(namespace) = super::temp_tables::current_temp_namespace() {
                     let private = format!("{namespace}.{base}");
@@ -2314,8 +2324,11 @@ impl<'a> Planner<'a> {
                 from,
                 selection,
                 returning,
-                ..
+                // `UPDATE OR IGNORE` and its variants run as an `UPDATE`: a
+                // conflict is an error, and then no row is changed.
+                or: _,
             } => {
+                super::clause_checks::update(&table, from.as_ref())?;
                 // Extract RETURNING clause if present (GH#29: qualifiers must
                 // name the target — alias, key or bare component).
                 let update_target = self.dml_target_names(&table.relation);
@@ -2323,7 +2336,7 @@ impl<'a> Planner<'a> {
                     .as_ref()
                     .map(|ret_items| self.convert_returning(ret_items, update_target.as_deref()))
                     .transpose()?;
-                self.update_to_plan(table, assignments, from.as_ref(), selection, returning_items)
+                self.update_to_plan(table, assignments, selection, returning_items)
             }
             Statement::Delete(delete_stmt) => {
                 // MySQL's `DELETE a, b FROM ...` names the tables to delete from
@@ -2354,6 +2367,7 @@ impl<'a> Planner<'a> {
                             .clone()
                     }
                 };
+                super::clause_checks::delete(&delete_stmt, &table)?;
                 // Extract RETURNING clause if present (GH#29: qualifiers must
                 // name the target — alias, key or bare component).
                 let delete_target = self.dml_target_names(&table.relation);
@@ -2362,12 +2376,7 @@ impl<'a> Planner<'a> {
                     .as_ref()
                     .map(|ret_items| self.convert_returning(ret_items, delete_target.as_deref()))
                     .transpose()?;
-                self.delete_to_plan(
-                    table,
-                    delete_stmt.using.as_deref(),
-                    delete_stmt.selection.clone(),
-                    returning,
-                )
+                self.delete_to_plan(table, delete_stmt.selection.clone(), returning)
             }
             Statement::CreateIndex(create_index) => {
                 // Extract table name (the index NAME below stays a plain
@@ -3588,21 +3597,13 @@ impl<'a> Planner<'a> {
 
         let body = match cf.function_body {
             Some(sqlparser::ast::CreateFunctionBody::AsBeforeOptions(expr)) => match expr {
-                sqlparser::ast::Expr::Value(sqlparser::ast::Value::DollarQuotedString(dqs)) => {
-                    Self::repair_sqlparser_string(&dqs.value)
-                }
-                sqlparser::ast::Expr::Value(sqlparser::ast::Value::SingleQuotedString(s)) => {
-                    Self::repair_sqlparser_string(&s)
-                }
+                sqlparser::ast::Expr::Value(sqlparser::ast::Value::DollarQuotedString(dqs)) => dqs.value,
+                sqlparser::ast::Expr::Value(sqlparser::ast::Value::SingleQuotedString(s)) => s,
                 other => format!("{}", other),
             },
             Some(sqlparser::ast::CreateFunctionBody::AsAfterOptions(expr)) => match expr {
-                sqlparser::ast::Expr::Value(sqlparser::ast::Value::DollarQuotedString(dqs)) => {
-                    Self::repair_sqlparser_string(&dqs.value)
-                }
-                sqlparser::ast::Expr::Value(sqlparser::ast::Value::SingleQuotedString(s)) => {
-                    Self::repair_sqlparser_string(&s)
-                }
+                sqlparser::ast::Expr::Value(sqlparser::ast::Value::DollarQuotedString(dqs)) => dqs.value,
+                sqlparser::ast::Expr::Value(sqlparser::ast::Value::SingleQuotedString(s)) => s,
                 other => format!("{}", other),
             },
             Some(sqlparser::ast::CreateFunctionBody::Return(expr)) => format!("RETURN {}", expr),
@@ -3733,6 +3734,8 @@ impl<'a> Planner<'a> {
 
     /// Convert a Query to a logical plan
     pub(crate) fn query_to_plan(&self, mut query: Query) -> Result<LogicalPlan> {
+        crate::stack_guard::check()?;
+        super::clause_checks::query(&query)?;
         // GH#29: one range-table level per query level. Pushed HERE rather
         // than in `select_to_plan` because ORDER BY is planned below, after
         // the set expression, and must see the same FROM scope.
@@ -4002,11 +4005,16 @@ impl<'a> Planner<'a> {
             plan = self.apply_row_lock_clauses(plan, &query.locks, &cte_plans)?;
         }
 
-        // Handle LIMIT and OFFSET
-        if query.limit.is_some() || query.offset.is_some() {
-            let (limit, limit_param) = match query.limit {
-                Some(expr) => self.expr_to_limit_bound(&expr)?,
-                None => (usize::MAX, None),
+        // Handle LIMIT (or its standard spelling, FETCH FIRST) and OFFSET
+        if query.limit.is_some() || query.offset.is_some() || query.fetch.is_some() {
+            let (limit, limit_param) = match (query.limit, query.fetch) {
+                (Some(expr), _) => self.expr_to_limit_bound(&expr)?,
+                (None, Some(fetch)) => match fetch.quantity {
+                    Some(expr) => self.expr_to_limit_bound(&expr)?,
+                    // `FETCH FIRST ROW ONLY` is one row.
+                    None => (1, None),
+                },
+                (None, None) => (usize::MAX, None),
             };
             let (offset, offset_param) = match &query.offset {
                 Some(offset) => self.expr_to_limit_bound(&offset.value)?,
@@ -4197,6 +4205,7 @@ impl<'a> Planner<'a> {
         use super::ast_safety::MAX_UNBALANCED_SET_OP_DEPTH;
         use sqlparser::ast::{SetOperator, SetQuantifier};
 
+        crate::stack_guard::check()?;
         enum SetExprTask {
             Visit { expr: SetExpr, depth: usize },
             BuildSetOp { op: SetOperator, all: bool },
@@ -4408,6 +4417,15 @@ impl<'a> Planner<'a> {
 
     /// Convert a SELECT to a logical plan
     fn select_to_plan(&self, select: Select) -> Result<LogicalPlan> {
+        // Each relation of FROM is a level of the plan, below the one after it.
+        let relations = select
+            .from
+            .iter()
+            .fold(select.from.len(), |count, item| count.saturating_add(item.joins.len()));
+        if relations > super::stmt_depth::levels_left() {
+            return Err(crate::stack_guard::too_deep());
+        }
+        super::clause_checks::select(&select)?;
         // GH#29: each side of a set operation resolves against its own FROM.
         self.reset_top_scope();
         // Start with FROM clause
@@ -5502,6 +5520,7 @@ impl<'a> Planner<'a> {
     /// The wrapper runs after whichever return path of the inner function
     /// produced the plan, so every FROM shape is recorded in one place.
     fn table_factor_to_plan(&self, table_factor: &TableFactor) -> Result<LogicalPlan> {
+        crate::stack_guard::check()?;
         let plan = self.table_factor_to_plan_inner(table_factor)?;
         // TAKE, never peek: the flag is cleared here so the next FROM item of
         // the same clause cannot inherit it (GH#29 c12, M1/M2/M3).
@@ -5709,6 +5728,7 @@ impl<'a> Planner<'a> {
                         next_stack.push(view_key.clone());
                         let view_planner = Planner::with_catalog(catalog)
                             .with_current_schema(view_metadata.creator_schema.clone())
+                            .with_search_path(view_metadata.creator_search_path.clone())
                             .with_view_expansion_stack(next_stack);
                         // GH#29 (c12, M1/M3): read the view BODY's select-list
                         // shape before the statement is consumed.
@@ -6280,12 +6300,8 @@ impl<'a> Planner<'a> {
             // Literal values: use the value representation
             Expr::Value(val) => match val {
                 sqlparser::ast::Value::Number(n, _) => n.clone(),
-                sqlparser::ast::Value::SingleQuotedString(s) => {
-                    format!("'{}'", Self::repair_sqlparser_string(s))
-                }
-                sqlparser::ast::Value::DoubleQuotedString(s) => {
-                    format!("\"{}\"", Self::repair_sqlparser_string(s))
-                }
+                sqlparser::ast::Value::SingleQuotedString(s) => format!("'{s}'"),
+                sqlparser::ast::Value::DoubleQuotedString(s) => format!("\"{s}\""),
                 sqlparser::ast::Value::Boolean(b) => b.to_string(),
                 sqlparser::ast::Value::Null => "NULL".to_string(),
                 _ => "?column?".to_string(),
@@ -6431,7 +6447,13 @@ impl<'a> Planner<'a> {
                 source_alias,
             } if !*distinct || distinct_on.is_some() => {
                 let input_schema = Self::runtime_stamped_schema(input);
-                if Self::order_by_resolves_against_schema(&exprs, &input_schema) {
+                if Self::order_by_resolves_against_schema(&exprs, &input_schema)
+                    || (!matches!(**input, LogicalPlan::Aggregate { .. })
+                        && distinct_on.is_none()
+                        && !exprs
+                            .iter()
+                            .any(|k| Self::order_by_uses_project_alias(k, aliases, &input_schema)))
+                {
                     return LogicalPlan::Project {
                         input: Box::new(LogicalPlan::Sort {
                             input: Box::new(input.take()),
@@ -6607,6 +6629,59 @@ impl<'a> Planner<'a> {
         exprs
             .iter()
             .all(|expr| Self::expr_resolves_against_schema(expr, schema))
+    }
+
+    fn order_by_uses_project_alias(expr: &LogicalExpr, aliases: &[String], input_schema: &Schema) -> bool {
+        match expr {
+            LogicalExpr::Column { table: None, name } => {
+                input_schema.get_column_index(name).is_none() && aliases.iter().any(|a| a.eq_ignore_ascii_case(name))
+            }
+            LogicalExpr::BinaryExpr { left, right, .. } => {
+                Self::order_by_uses_project_alias(left, aliases, input_schema)
+                    || Self::order_by_uses_project_alias(right, aliases, input_schema)
+            }
+            LogicalExpr::UnaryExpr { expr, .. }
+            | LogicalExpr::Cast { expr, .. }
+            | LogicalExpr::IsNull { expr, .. }
+            | LogicalExpr::InSet { expr, .. } => Self::order_by_uses_project_alias(expr, aliases, input_schema),
+            LogicalExpr::Between { expr, low, high, .. } => {
+                Self::order_by_uses_project_alias(expr, aliases, input_schema)
+                    || Self::order_by_uses_project_alias(low, aliases, input_schema)
+                    || Self::order_by_uses_project_alias(high, aliases, input_schema)
+            }
+            LogicalExpr::InList { expr, list, .. } => {
+                Self::order_by_uses_project_alias(expr, aliases, input_schema)
+                    || list
+                        .iter()
+                        .any(|e| Self::order_by_uses_project_alias(e, aliases, input_schema))
+            }
+            LogicalExpr::ScalarFunction { args, .. } | LogicalExpr::AggregateFunction { args, .. } => args
+                .iter()
+                .any(|e| Self::order_by_uses_project_alias(e, aliases, input_schema)),
+            LogicalExpr::Case {
+                expr,
+                when_then,
+                else_result,
+            } => {
+                expr.as_deref()
+                    .is_some_and(|e| Self::order_by_uses_project_alias(e, aliases, input_schema))
+                    || when_then.iter().any(|(w, t)| {
+                        Self::order_by_uses_project_alias(w, aliases, input_schema)
+                            || Self::order_by_uses_project_alias(t, aliases, input_schema)
+                    })
+                    || else_result
+                        .as_deref()
+                        .is_some_and(|e| Self::order_by_uses_project_alias(e, aliases, input_schema))
+            }
+            LogicalExpr::ArraySubscript { array, index } => {
+                Self::order_by_uses_project_alias(array, aliases, input_schema)
+                    || Self::order_by_uses_project_alias(index, aliases, input_schema)
+            }
+            LogicalExpr::Tuple { items } => items
+                .iter()
+                .any(|e| Self::order_by_uses_project_alias(e, aliases, input_schema)),
+            _ => false,
+        }
     }
 
     fn expr_resolves_against_schema(expr: &LogicalExpr, schema: &Schema) -> bool {
@@ -7349,7 +7424,7 @@ impl<'a> Planner<'a> {
                 expr: inner, data_type, ..
             } => {
                 let s = match inner.as_ref() {
-                    SqlExpr::Value(SqlValue::SingleQuotedString(s)) => Self::repair_sqlparser_string(s),
+                    SqlExpr::Value(SqlValue::SingleQuotedString(s)) => s.clone(),
                     _ => {
                         return Err(Error::query_execution(format!(
                             "ANY(array): only literal-array cast supported, got {:?}",
@@ -7632,6 +7707,7 @@ impl<'a> Planner<'a> {
     }
 
     pub(crate) fn expr_to_logical(&self, expr: &Expr) -> Result<LogicalExpr> {
+        crate::stack_guard::check()?;
         match expr {
             // HDB-009: `SELECT current_role` is PostgreSQL's own spelling and
             // the only one the auth guide shows, but it is the ONE identity
@@ -8237,7 +8313,7 @@ impl<'a> Planner<'a> {
                                 }
                             }
                             Expr::Value(sqlparser::ast::Value::SingleQuotedString(s)) => {
-                                literal_elems.push(Value::String(Self::repair_sqlparser_string(s)));
+                                literal_elems.push(Value::String(s.clone()));
                             }
                             Expr::Value(sqlparser::ast::Value::Boolean(b)) => literal_elems.push(Value::Boolean(*b)),
                             Expr::Value(sqlparser::ast::Value::Null) => literal_elems.push(Value::Null),
@@ -8808,29 +8884,9 @@ impl<'a> Planner<'a> {
         }
     }
 
-    /// sqlparser currently returns non-ASCII string literals as UTF-8 bytes
-    /// widened through Latin-1 in some paths (for example `a—b` becomes
-    /// `aâ\u{80}\u{94}b`). Collapse that representation back to UTF-8 when
-    /// it is present, while leaving already-correct Unicode and plain ASCII
-    /// untouched.
-    fn repair_sqlparser_string(s: &str) -> String {
-        let mut bytes = Vec::with_capacity(s.len());
-        for ch in s.chars() {
-            let code = ch as u32;
-            if code > u8::MAX as u32 {
-                return s.to_string();
-            }
-            bytes.push(code as u8);
-        }
-        match String::from_utf8(bytes) {
-            Ok(decoded) if decoded != s => decoded,
-            _ => s.to_string(),
-        }
-    }
-
     fn interval_to_micros(interval: &sqlparser::ast::Interval) -> Result<i64> {
         let value = match interval.value.as_ref() {
-            Expr::Value(sqlparser::ast::Value::SingleQuotedString(s)) => Self::repair_sqlparser_string(s),
+            Expr::Value(sqlparser::ast::Value::SingleQuotedString(s)) => s.clone(),
             Expr::Value(sqlparser::ast::Value::Number(n, _)) => n.clone(),
             other => {
                 return Err(Error::query_execution(format!(
@@ -8852,21 +8908,99 @@ impl<'a> Planner<'a> {
 
     pub(crate) fn parse_interval_text(value: &str) -> Result<i64> {
         let tokens: Vec<&str> = value.split_whitespace().collect();
-        if tokens.is_empty() || tokens.len() % 2 != 0 {
+        if tokens.is_empty() {
             return Err(Error::query_execution(format!(
                 "Unsupported interval literal '{value}'. Expected '<number> <unit>' pairs"
             )));
         }
 
         let mut micros = 0f64;
-        for pair in tokens.chunks_exact(2) {
-            let amount = pair[0]
+        let mut idx = 0;
+        while let Some(&tok) = tokens.get(idx) {
+            if tok.contains(':') {
+                micros += Self::parse_interval_hms(tok, value)? as f64;
+                idx += 1;
+                continue;
+            }
+            let Some(&unit) = tokens.get(idx + 1) else {
+                return Err(Error::query_execution(format!(
+                    "Unsupported interval literal '{value}'. Expected '<number> <unit>' pairs"
+                )));
+            };
+            let amount = tok
                 .parse::<f64>()
-                .map_err(|e| Error::query_execution(format!("Invalid interval amount '{}': {e}", pair[0])))?;
-            micros += Self::interval_unit_name_to_micros(amount, pair[1])? as f64;
+                .map_err(|e| Error::query_execution(format!("Invalid interval amount '{tok}': {e}")))?;
+            if !amount.is_finite() {
+                return Err(Error::query_execution(format!("Invalid interval amount '{tok}'")));
+            }
+            micros += Self::interval_unit_name_to_micros(amount, unit)? as f64;
+            idx += 2;
         }
 
+        if !micros.is_finite() {
+            return Err(Error::query_execution(format!("Interval '{value}' out of range")));
+        }
         Ok(micros.round() as i64)
+    }
+
+    fn parse_interval_hms(tok: &str, full_value: &str) -> Result<i64> {
+        let (sign, rest) = if let Some(s) = tok.strip_prefix('-') {
+            (-1_i64, s)
+        } else if let Some(s) = tok.strip_prefix('+') {
+            (1_i64, s)
+        } else {
+            (1_i64, tok)
+        };
+        let parts: Vec<&str> = rest.split(':').collect();
+        if parts.len() != 2 && parts.len() != 3 {
+            return Err(Error::query_execution(format!(
+                "Invalid interval syntax '{full_value}'"
+            )));
+        }
+        let parse_digits = |part: &str| -> Option<i64> {
+            (!part.is_empty() && part.bytes().all(|b| b.is_ascii_digit()))
+                .then(|| part.parse::<i64>().ok())
+                .flatten()
+        };
+        let hours = parse_digits(parts.first().copied().unwrap_or_default())
+            .ok_or_else(|| Error::query_execution(format!("Invalid interval syntax '{full_value}'")))?;
+        let mins = parse_digits(parts.get(1).copied().unwrap_or_default())
+            .filter(|&m| m < 60)
+            .ok_or_else(|| Error::query_execution(format!("Invalid interval syntax '{full_value}'")))?;
+        let sec_us = match parts.get(2).copied() {
+            Some(sec_str) => {
+                let valid_sec = match sec_str.split_once('.') {
+                    Some((whole, frac)) => {
+                        !whole.is_empty()
+                            && whole.bytes().all(|b| b.is_ascii_digit())
+                            && !frac.is_empty()
+                            && frac.bytes().all(|b| b.is_ascii_digit())
+                    }
+                    None => !sec_str.is_empty() && sec_str.bytes().all(|b| b.is_ascii_digit()),
+                };
+                if !valid_sec {
+                    return Err(Error::query_execution(format!(
+                        "Invalid interval syntax '{full_value}'"
+                    )));
+                }
+                let secs: f64 = sec_str
+                    .parse()
+                    .map_err(|_| Error::query_execution(format!("Invalid interval syntax '{full_value}'")))?;
+                if !secs.is_finite() || !(0.0..60.0).contains(&secs) {
+                    return Err(Error::query_execution(format!(
+                        "Invalid interval syntax '{full_value}'"
+                    )));
+                }
+                (secs * 1_000_000.0).round() as i64
+            }
+            None => 0,
+        };
+        hours
+            .checked_mul(3_600_000_000)
+            .and_then(|h| mins.checked_mul(60_000_000).and_then(|m| h.checked_add(m)))
+            .and_then(|hm| hm.checked_add(sec_us))
+            .and_then(|t| t.checked_mul(sign))
+            .ok_or_else(|| Error::query_execution(format!("Interval '{full_value}' out of range")))
     }
 
     fn interval_unit_to_micros(amount: f64, field: &sqlparser::ast::DateTimeField) -> Result<i64> {
@@ -8949,7 +9083,7 @@ impl<'a> Planner<'a> {
     /// Wrap already-unquoted single-quoted-string content into a `Value`,
     /// exactly as `sql_value_to_value` does. Shared with the query-normalizer.
     pub(crate) fn single_quoted_content_to_value(content: &str) -> Value {
-        Value::String(Self::repair_sqlparser_string(content))
+        Value::String(content.to_string())
     }
 
     fn sql_value_to_value(&self, value: &sqlparser::ast::Value) -> Result<Value> {
@@ -8958,8 +9092,7 @@ impl<'a> Planner<'a> {
             sqlparser::ast::Value::SingleQuotedString(s) => Ok(Self::single_quoted_content_to_value(s)),
             // C-style escaped string `E'...'` and unicode string `U&'...'`.
             // sqlparser has already processed their escape sequences, so the
-            // stored content is the final text — lift it straight to a String
-            // (no `repair_sqlparser_string`, which is for doubled `''` quotes).
+            // stored content is the final text — lift it straight to a String.
             // Needed because psycopg renders bytea parameters as escaped
             // literals (e.g. `E'\\x89504e470001'`), which the CDC replicat's
             // INSERT ... ON CONFLICT upsert emits — previously rejected with
@@ -8971,9 +9104,7 @@ impl<'a> Planner<'a> {
             // content is already safely delimited by the parser, so we
             // just lift it to a plain String value — the tag is
             // discarded.
-            sqlparser::ast::Value::DollarQuotedString(dqs) => {
-                Ok(Value::String(Self::repair_sqlparser_string(&dqs.value)))
-            }
+            sqlparser::ast::Value::DollarQuotedString(dqs) => Ok(Value::String(dqs.value.clone())),
             sqlparser::ast::Value::Boolean(b) => Ok(Value::Boolean(*b)),
             sqlparser::ast::Value::Null => Ok(Value::Null),
             _ => Err(Error::query_execution(format!(
@@ -10859,20 +10990,13 @@ impl<'a> Planner<'a> {
         Ok(options)
     }
 
-    /// Convert UPDATE statement to logical plan.
-    ///
-    /// GH#29 (c2): `from` is the statement's `FROM` list (`UPDATE t SET v =
-    /// s.v FROM s WHERE s.id = t.id`). Its entries are planned for their
-    /// range entries only — they are in scope for `SET` and `WHERE` exactly
-    /// as in PostgreSQL — while the DML executor keeps evaluating against the
-    /// target's row as it always did (no join support in the DML executor;
-    /// unchanged from v4.31.1). Without this, candidate 1 refused the
-    /// statement at plan time with `42P01` for `s`.
+    /// Convert UPDATE statement to logical plan. The target is its only table:
+    /// `UPDATE ... FROM` was refused before (`clause_checks::update`), for the
+    /// DML executor evaluates against the target's row and has no join.
     fn update_to_plan(
         &self,
         table: sqlparser::ast::TableWithJoins,
         assignments: Vec<sqlparser::ast::Assignment>,
-        from: Option<&TableWithJoins>,
         selection: Option<Expr>,
         returning: Option<Vec<ReturningItem>>,
     ) -> Result<LogicalPlan> {
@@ -10890,9 +11014,6 @@ impl<'a> Planner<'a> {
         // may reference; popped when this function returns.
         let _scope = self.push_scope();
         self.record_dml_target(&table.relation, &table_name);
-        if let Some(from) = from {
-            self.table_with_joins_to_plan(from)?;
-        }
 
         // Convert assignments to (column_name, value_expr) pairs
         let assignments: Result<Vec<_>> = assignments
@@ -11502,15 +11623,11 @@ impl<'a> Planner<'a> {
         }
     }
 
-    /// Convert DELETE statement to logical plan.
-    ///
-    /// GH#29 (c2): `using` is the statement's `USING` list (`DELETE FROM t
-    /// USING s WHERE s.id = t.id`), in scope for `WHERE` like `UPDATE … FROM`
+    /// Convert DELETE statement to logical plan. The target is its only table
     /// (see [`Self::update_to_plan`]).
     fn delete_to_plan(
         &self,
         table: sqlparser::ast::TableWithJoins,
-        using: Option<&[TableWithJoins]>,
         selection: Option<Expr>,
         returning: Option<Vec<ReturningItem>>,
     ) -> Result<LogicalPlan> {
@@ -11527,9 +11644,6 @@ impl<'a> Planner<'a> {
         // scope for the WHERE clause and its correlated subqueries.
         let _scope = self.push_scope();
         self.record_dml_target(&table.relation, &table_name);
-        for item in using.unwrap_or(&[]) {
-            self.table_with_joins_to_plan(item)?;
-        }
 
         // Convert WHERE clause if present
         let selection = if let Some(expr) = selection {
@@ -12000,7 +12114,7 @@ impl Planner<'_> {
         Ok(LogicalPlan::PgUtilityDdl(pg_plan))
     }
 
-    fn parse_scalar_expr_sql(&self, expr_sql: &str) -> Result<LogicalExpr> {
+    pub(crate) fn parse_scalar_expr_sql(&self, expr_sql: &str) -> Result<LogicalExpr> {
         let probe = format!("SELECT {expr_sql}");
         let stmt = super::Parser::new().parse_one(&probe)?;
         let Statement::Query(query) = stmt else {

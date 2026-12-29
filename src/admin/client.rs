@@ -568,7 +568,7 @@ pub struct ServerStatus {
     pub connections: Option<u64>,
 }
 
-/// The version inside a `server_version` such as `16.0 (HeliosDB Nano 5.0.0)`.
+/// The version inside a `server_version` such as `18.0 (PG Wire Protocol v3.0; HeliosDB Nano 5.5.1)`.
 pub fn product_version(server_version: &str) -> String {
     server_version
         .rsplit_once("Nano ")
@@ -796,6 +796,10 @@ mod tests {
     #[test]
     fn the_product_version_is_read_out_of_the_server_version() {
         assert_eq!(product_version("16.0 (HeliosDB Nano 5.0.0)"), "5.0.0");
+        assert_eq!(
+            product_version("18.0 (PG Wire Protocol v3.0; HeliosDB Nano 5.5.1)"),
+            "5.5.1"
+        );
         assert_eq!(product_version("16.0"), "16.0");
     }
 

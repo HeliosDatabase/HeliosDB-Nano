@@ -385,10 +385,14 @@ impl VersionGc {
         key.extend_from_slice(TABLE_RETENTION_PREFIX);
         key.extend_from_slice(table.as_bytes());
         match retention_secs {
-            Some(secs) => self
-                .gate
-                .put(&self.db, &key, secs.to_be_bytes(), None)
-                .map_err(|e| Error::storage(format!("version-gc: failed to persist table retention: {e}")))?,
+            Some(secs) => {
+                let raw = secs.to_be_bytes();
+                let km = super::tde::key_manager_for_db(&self.db);
+                let stored = super::tde::seal(km.as_deref(), &raw)?;
+                self.gate
+                    .put(&self.db, &key, stored.as_ref(), None)
+                    .map_err(|e| Error::storage(format!("version-gc: failed to persist table retention: {e}")))?;
+            }
             None => self
                 .gate
                 .delete(&self.db, &key, None)
@@ -409,10 +413,8 @@ impl VersionGc {
         else {
             return Ok(None);
         };
-        Ok(raw
-            .get(0..8)
-            .and_then(|b| <[u8; 8]>::try_from(b).ok())
-            .map(u64::from_be_bytes))
+        let decoded = super::tde::open_db_ref(&self.db, &key, &raw)?;
+        Ok(<[u8; 8]>::try_from(decoded.as_ref()).ok().map(u64::from_be_bytes))
     }
 
     /// Compact RocksDB SST files covering `v:` and `v_idx:` (for one table or all history).
@@ -621,6 +623,7 @@ impl VersionGc {
         opts.set_readahead_size(2 * 1024 * 1024);
         let mut iter = self.db.raw_iterator_opt(opts);
         iter.seek(TABLE_RETENTION_PREFIX);
+        let km = super::tde::key_manager_for_db(&self.db);
         let mut overrides: Vec<(String, u64)> = Vec::new();
         while iter.valid() {
             let Some(key) = iter.key() else { break };
@@ -631,10 +634,8 @@ impl VersionGc {
             let tbl = key
                 .get(TABLE_RETENTION_PREFIX.len()..)
                 .and_then(|b| std::str::from_utf8(b).ok());
-            let secs = val
-                .get(0..8)
-                .and_then(|b| <[u8; 8]>::try_from(b).ok())
-                .map(u64::from_be_bytes);
+            let decoded = super::tde::open_ref(km.as_deref(), key, val)?;
+            let secs = <[u8; 8]>::try_from(decoded.as_ref()).ok().map(u64::from_be_bytes);
             if let (Some(tbl), Some(secs)) = (tbl, secs) {
                 overrides.push((tbl.to_string(), secs));
             }

@@ -613,7 +613,7 @@ fn field_index(schema: &Schema, record: &str, column: &str) -> Result<usize> {
 /// text are copied through; a name that follows a `.` (a qualified column
 /// such as `t.new`) or is called as a function is left alone.
 pub(crate) fn substitute(call: &TriggerCall<'_>, sql: &str) -> Result<String> {
-    use crate::sql::interpolate::value_to_sql_literal;
+    use crate::sql::interpolate::{push_literal, value_to_sql_literal};
 
     let mut out = String::with_capacity(sql.len() + 16);
     let mut rest = sql;
@@ -664,7 +664,7 @@ pub(crate) fn substitute(call: &TriggerCall<'_>, sql: &str) -> Result<String> {
                     // A record the event does not have (OLD on INSERT, NEW on
                     // DELETE, either in a statement-level trigger) reads as NULL.
                     match values.and_then(|values| values.get(index)) {
-                        Some(value) => out.push_str(&typed_literal(value, call.schema.columns.get(index))),
+                        Some(value) => push_literal(&mut out, &typed_literal(value, call.schema.columns.get(index))),
                         None => out.push_str("NULL"),
                     }
                     rest = remaining;

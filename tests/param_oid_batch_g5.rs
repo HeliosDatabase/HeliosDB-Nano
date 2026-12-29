@@ -815,3 +815,431 @@ async fn g5_typeinfo_row_is_not_pg_typed_so_vector_cannot_leave_text() {
     assert_eq!(rows[0].get::<_, i32>(1), 16385, "`vector` keeps its user-band OID");
     assert_eq!(rows[0].get::<_, i32>(2), 16386, "`_vector` follows it");
 }
+
+// ===========================================================================
+// Text-format booleans
+// ===========================================================================
+
+/// The messages of one statement, unnamed: Parse, Bind (text), Execute, Sync.
+fn text_statement(sql: &str, param_types: &[i32], params: &[&[u8]]) -> [BytesMut; 4] {
+    [
+        parse_message("", sql, param_types),
+        bind_message("", "", &[], params),
+        execute_message(""),
+        sync_message(),
+    ]
+}
+
+/// A boolean parameter in text format is read as PostgreSQL 18.4 reads it, and
+/// a text that is no boolean is an error (22P02), never a stored FALSE.
+#[tokio::test]
+async fn text_format_booleans_are_read_like_postgresql() {
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().expect("db"));
+    db.execute("CREATE TABLE flags (id INT PRIMARY KEY, b BOOLEAN)")
+        .expect("create");
+    let (addr, _, _server) = serve(Arc::clone(&db)).await;
+    let mut stream = raw_session(addr).await;
+
+    let yes = [
+        "t", "true", "TRUE", "True", "tr", "yes", "y", "on", "1", " true ", "\tON\n",
+    ];
+    let no = ["f", "false", "FALSE", "fal", "no", "N", "off", "of", "0", " 0 "];
+    let accepted: Vec<(&str, &str)> = yes
+        .iter()
+        .map(|text| (*text, "t"))
+        .chain(no.iter().map(|text| (*text, "f")))
+        .collect();
+
+    let mut id = 0;
+    // Declared as boolean (16), and left to the server (0 parameters declared).
+    for declared in [&[23, 16][..], &[][..]] {
+        for (text, expected) in &accepted {
+            id += 1;
+            let key = id.to_string();
+            let messages = text_statement(
+                "INSERT INTO flags VALUES ($1, $2)",
+                declared,
+                &[key.as_bytes(), text.as_bytes()],
+            );
+            write_frames(&mut stream, &messages).await;
+            let frames = read_until_ready(&mut stream).await;
+            assert_eq!(error_sqlstates(&frames), Vec::<String>::new(), "{text:?}, {declared:?}");
+
+            let messages = text_statement("SELECT b FROM flags WHERE id = $1", &[23], &[key.as_bytes()]);
+            write_frames(&mut stream, &messages).await;
+            let frames = read_until_ready(&mut stream).await;
+            assert_eq!(
+                data_row_cells(&frames),
+                vec![vec![Some((*expected).to_string())]],
+                "{text:?} stored, {declared:?}"
+            );
+        }
+        for text in ["", " ", "o", "2", "01", "truee", "maybe"] {
+            let messages = text_statement(
+                "INSERT INTO flags VALUES ($1, $2)",
+                declared,
+                &[b"9999", text.as_bytes()],
+            );
+            write_frames(&mut stream, &messages).await;
+            let frames = read_until_ready(&mut stream).await;
+            assert_eq!(
+                error_sqlstates(&frames),
+                vec!["22P02".to_string()],
+                "{text:?}, {declared:?}"
+            );
+        }
+    }
+    let rows = db
+        .query("SELECT COUNT(*) FROM flags WHERE id = 9999", &[])
+        .expect("count");
+    assert_eq!(
+        rows[0].values[0],
+        heliosdb_nano::Value::Int8(0),
+        "a refused text stores nothing"
+    );
+
+    // A named statement run with different texts: the parameters are read on
+    // every run, not only on the first.
+    write_frames(
+        &mut stream,
+        &[parse_message("named", "SELECT $1::bool", &[16]), sync_message()],
+    )
+    .await;
+    read_until_ready(&mut stream).await;
+    for (text, expected) in [("TRUE", "t"), ("no", "f"), ("Yes", "t")] {
+        write_frames(
+            &mut stream,
+            &[
+                bind_message("", "named", &[0], &[text.as_bytes()]),
+                execute_message(""),
+                sync_message(),
+            ],
+        )
+        .await;
+        let frames = read_until_ready(&mut stream).await;
+        assert_eq!(
+            data_row_cells(&frames),
+            vec![vec![Some(expected.to_string())]],
+            "{text:?}"
+        );
+    }
+
+    // The elements of an array follow the same rules.
+    for (text, expected) in [
+        ("{TRUE,yes,t,f}", Some("{t,t,t,f}")),
+        ("{on, of ,\"No\"}", Some("{t,f,f}")),
+        ("{t,x}", None),
+    ] {
+        let messages = text_statement("SELECT $1::bool[]", &[1000], &[text.as_bytes()]);
+        write_frames(&mut stream, &messages).await;
+        let frames = read_until_ready(&mut stream).await;
+        match expected {
+            Some(array) => assert_eq!(data_row_cells(&frames), vec![vec![Some(array.to_string())]], "{text:?}"),
+            None => assert_eq!(error_sqlstates(&frames), vec!["22P02".to_string()], "{text:?}"),
+        }
+    }
+}
+
+/// The same texts as literals: in a cast, in an array, in VALUES (with and
+/// without a primary key, whose statements take a shorter path), in SET, in a
+/// comparison, and in COPY.
+#[tokio::test]
+async fn boolean_literals_are_read_like_postgresql() {
+    use heliosdb_nano::Value;
+    let db = EmbeddedDatabase::new_in_memory().expect("db");
+    let one = |sql: &str| -> Value {
+        let rows = db.query(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        rows[0].values[0].clone()
+    };
+    for (text, expected) in [
+        ("on", true),
+        (" TRUE ", true),
+        ("tr", true),
+        ("of", false),
+        ("OFF", false),
+        ("n", false),
+    ] {
+        assert_eq!(
+            one(&format!("SELECT '{text}'::boolean")),
+            Value::Boolean(expected),
+            "{text:?}"
+        );
+    }
+    assert_eq!(
+        one("SELECT '{TRUE,on,of}'::boolean[]"),
+        Value::Array(vec![Value::Boolean(true), Value::Boolean(true), Value::Boolean(false)])
+    );
+    db.execute("CREATE TABLE heap_flags (id INT, b BOOLEAN)")
+        .expect("create");
+    db.execute("CREATE TABLE key_flags (id INT PRIMARY KEY, b BOOLEAN)")
+        .expect("create");
+    for table in ["heap_flags", "key_flags"] {
+        db.execute(&format!("INSERT INTO {table} VALUES (1, 'on')"))
+            .expect("insert");
+        db.execute(&format!("INSERT INTO {table} VALUES (2, 'Y')"))
+            .expect("insert");
+        db.execute(&format!("INSERT INTO {table} VALUES (3, 'off')"))
+            .expect("insert");
+        for (id, expected) in [(1, true), (2, true), (3, false)] {
+            assert_eq!(
+                one(&format!("SELECT b FROM {table} WHERE id = {id}")),
+                Value::Boolean(expected),
+                "{table} {id}"
+            );
+        }
+        db.execute(&format!("UPDATE {table} SET b = 'True' WHERE id = 3"))
+            .expect("update");
+        assert_eq!(
+            one(&format!("SELECT b FROM {table} WHERE id = 3")),
+            Value::Boolean(true),
+            "{table}"
+        );
+        assert_eq!(
+            one(&format!("SELECT COUNT(*) FROM {table} WHERE b = 'on'")),
+            Value::Int8(3),
+            "{table}"
+        );
+        for refused in [
+            format!("INSERT INTO {table} VALUES (4, 'maybe')"),
+            format!("INSERT INTO {table} VALUES (4, 'o')"),
+            format!("UPDATE {table} SET b = 'maybe' WHERE id = 1"),
+        ] {
+            let error = db.execute(&refused).expect_err(&refused);
+            assert_eq!(error.raised_sqlstate(), Some("22P02"), "{refused}: {error}");
+        }
+        assert_eq!(
+            one(&format!("SELECT COUNT(*) FROM {table} WHERE b = 'on'")),
+            Value::Int8(3),
+            "{table}"
+        );
+        // Bound as text, through the embedded API.
+        db.execute_params(
+            &format!("INSERT INTO {table} VALUES ($1, $2)"),
+            &[Value::Int4(5), Value::String(" Yes ".to_string())],
+        )
+        .expect("insert");
+        assert_eq!(
+            one(&format!("SELECT b FROM {table} WHERE id = 5")),
+            Value::Boolean(true),
+            "{table}"
+        );
+    }
+
+    assert_boolean_comparisons(&db);
+}
+
+fn assert_boolean_comparisons(db: &EmbeddedDatabase) {
+    use heliosdb_nano::Value;
+    let one = |sql: &str| -> Value {
+        let rows = db.query(sql, &[]).unwrap_or_else(|e| panic!("{sql}: {e}"));
+        rows[0].values[0].clone()
+    };
+    // Direct comparisons: valid boolean texts and integers succeed, while
+    // non-boolean text raises 22P02 across all comparison operators.
+    for valid_cmp in [
+        "SELECT false = 'off'",
+        "SELECT 'off' = false",
+        "SELECT true = 'on'",
+        "SELECT 'on' = true",
+        "SELECT true = 1",
+        "SELECT 1 = true",
+        "SELECT false = 0",
+        "SELECT 0 = false",
+    ] {
+        assert_eq!(one(valid_cmp), Value::Boolean(true), "{valid_cmp}");
+    }
+    for invalid_cmp in [
+        "SELECT false = 'maybe'",
+        "SELECT 'maybe' = false",
+        "SELECT false <= 'maybe'",
+        "SELECT true > 'maybe'",
+        "SELECT false < '10'",
+        "SELECT false BETWEEN 'maybe' AND 'true'",
+        "SELECT id FROM heap_flags WHERE b = 'maybe'",
+    ] {
+        let error = db.query(invalid_cmp, &[]).expect_err(invalid_cmp);
+        assert_eq!(error.raised_sqlstate(), Some("22P02"), "{invalid_cmp}: {error}");
+    }
+}
+
+/// Bug 1 regression: `?` placeholders in `sqlite` dialect must not poison
+/// `plan_cache` / `try_cached_wire_parameterized_plan` with `param_types = []`,
+/// mix `$N` and `?` in `normalize_select_literals`, or cross-contaminate
+/// `postgres` dialect / `unnamed_parse_cache` / post-DDL `resolve_pinned_plan`.
+#[tokio::test]
+async fn g5_qmark_sqlite_cache_isolation_and_repeated_parse_across_sessions() {
+    let db = users_db();
+    db.execute("CREATE SCHEMA alt").expect("create schema");
+    db.execute("CREATE TABLE alt.alt_items (id INT PRIMARY KEY, label TEXT)")
+        .expect("create alt table");
+    db.execute("INSERT INTO alt.alt_items VALUES (10, 'alt_ten')")
+        .expect("seed alt");
+
+    let (addr, conn_string, _server) = serve(Arc::clone(&db)).await;
+
+    // Raw wire Client 1 (`sqlite` dialect): Parse + Describe `s1`, then `s2`, then unnamed `""`
+    // for the same `?` query. Every Parse must infer `[23]`, never cached `[]`.
+    let mut raw1 = raw_session(addr).await;
+    write_frames(
+        &mut raw1,
+        &[
+            parse_message("set_sq", "SET sql_dialect = 'sqlite'", &[]),
+            bind_message("", "set_sq", &[], &[]),
+            execute_message(""),
+            sync_message(),
+        ],
+    )
+    .await;
+    let setup_frames = read_until_ready(&mut raw1).await;
+    assert!(error_sqlstates(&setup_frames).is_empty(), "{setup_frames:?}");
+
+    let q_sql = "SELECT name FROM g5_users WHERE id = ?";
+    for stmt_name in ["q_s1", "q_s2", ""] {
+        let oids = described_param_oids(&mut raw1, stmt_name, q_sql).await;
+        assert_eq!(oids, vec![23], "Parse `{stmt_name}` returned {oids:?}");
+    }
+
+    // Mixed `?` + string literal (`SELECT id FROM g5_users WHERE id = ? AND name = 'alice'`)
+    // must bail cleanly from `normalize_select_literals` and infer `[23]` repeatedly.
+    let mixed_sql = "SELECT id FROM g5_users WHERE id = ? AND name = 'alice'";
+    for stmt_name in ["mix_1", "mix_2"] {
+        let oids = described_param_oids(&mut raw1, stmt_name, mixed_sql).await;
+        assert_eq!(oids, vec![23], "mixed `{stmt_name}` returned {oids:?}");
+    }
+
+    // Literal `'?'` (no bare placeholder) keeps `param_oids: []` and executes cleanly across repeats.
+    for lit_sql in [
+        "SELECT '?' FROM g5_users WHERE id = 1",
+        "SELECT '?' FROM g5_users WHERE id = 1",
+        "SELECT '?' FROM g5_users",
+    ] {
+        let oids = described_param_oids(&mut raw1, "", lit_sql).await;
+        assert!(oids.is_empty(), "literal `{lit_sql}` returned {oids:?}");
+        write_frames(
+            &mut raw1,
+            &[bind_message("", "", &[], &[]), execute_message(""), sync_message()],
+        )
+        .await;
+        let frames = read_until_ready(&mut raw1).await;
+        assert!(error_sqlstates(&frames).is_empty(), "{lit_sql}: {frames:?}");
+        let cells = data_row_cells(&frames);
+        assert_ne!(cells.len(), 0, "{lit_sql} returned 0 rows");
+        assert_eq!(cells[0], vec![Some("?".to_string())]);
+    }
+
+    // Non-empty explicit param_types (`[23]`) followed by empty `param_types` (`[]`) in Client 2.
+    write_frames(
+        &mut raw1,
+        &[
+            parse_message("explicit_q", q_sql, &[23]),
+            describe_message(b'S', "explicit_q"),
+            sync_message(),
+        ],
+    )
+    .await;
+    let exp_frames = read_until_ready(&mut raw1).await;
+    assert_eq!(error_sqlstates(&exp_frames), Vec::<String>::new(), "{exp_frames:?}");
+
+    // Client 2 via tokio_postgres (`sqlite` dialect): repeated `?` queries & mixed `?` + literal.
+    let (client2, _task2) = connect_client(&conn_string).await;
+    timeout(FRAME_TIMEOUT, client2.batch_execute("SET sql_dialect = 'sqlite'"))
+        .await
+        .expect("set dialect timeout")
+        .expect("set dialect");
+
+    let rows = timeout(FRAME_TIMEOUT, client2.query(q_sql, &[&1_i32]))
+        .await
+        .expect("client2 query timeout")
+        .expect("client2 query with ? must succeed (no Parameters(1, 0))");
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0].get::<_, String>(0), "alice");
+
+    let rows_mixed = timeout(FRAME_TIMEOUT, client2.query(mixed_sql, &[&1_i32]))
+        .await
+        .expect("client2 mixed timeout")
+        .expect("client2 mixed ? + literal query must succeed");
+    assert_eq!(rows_mixed.len(), 1);
+    assert_eq!(rows_mixed[0].get::<_, i32>(0), 1);
+
+    // Non-public search_path (`SET search_path TO alt`) with repeated `?` Parse.
+    timeout(FRAME_TIMEOUT, client2.batch_execute("SET search_path TO alt"))
+        .await
+        .expect("search_path timeout")
+        .expect("search_path");
+    for _ in 0..2 {
+        let rows_alt = timeout(
+            FRAME_TIMEOUT,
+            client2.query("SELECT label FROM alt_items WHERE id = ?", &[&10_i32]),
+        )
+        .await
+        .expect("alt query timeout")
+        .expect("alt query");
+        assert_eq!(rows_alt.len(), 1);
+        assert_eq!(rows_alt[0].get::<_, String>(0), "alt_ten");
+    }
+}
+
+#[tokio::test]
+async fn g5_qmark_ddl_replan_and_dialect_switch_no_cache_reuse() {
+    let db = users_db();
+    let (addr, conn_string, _server) = serve(Arc::clone(&db)).await;
+    let q_sql = "SELECT name FROM g5_users WHERE id = ?";
+
+    let (client, _task) = connect_client(&conn_string).await;
+    timeout(FRAME_TIMEOUT, client.batch_execute("SET sql_dialect = 'sqlite'"))
+        .await
+        .expect("set dialect timeout")
+        .expect("set dialect");
+
+    // DDL invalidation between Client Parse (pinned `?` plan) and Execute / Client 2 Parse.
+    let pinned_stmt = timeout(FRAME_TIMEOUT, client.prepare(q_sql))
+        .await
+        .expect("prepare before ddl")
+        .expect("prepare");
+    db.execute("ALTER TABLE g5_users ADD COLUMN extra TEXT DEFAULT 'ok'")
+        .expect("alter table");
+    let after_ddl_rows = timeout(FRAME_TIMEOUT, client.query(&pinned_stmt, &[&2_i32]))
+        .await
+        .expect("execute pinned after ddl")
+        .expect("pinned ? statement must replan cleanly in sqlite dialect after DDL");
+    assert_eq!(after_ddl_rows.len(), 1);
+    assert_eq!(after_ddl_rows[0].get::<_, String>(0), "bob");
+
+    let mut raw = raw_session(addr).await;
+    write_frames(
+        &mut raw,
+        &[
+            parse_message("set_sq2", "SET sql_dialect = 'sqlite'", &[]),
+            bind_message("", "set_sq2", &[], &[]),
+            execute_message(""),
+            sync_message(),
+        ],
+    )
+    .await;
+    assert_eq!(error_sqlstates(&read_until_ready(&mut raw).await), Vec::<String>::new());
+    assert_eq!(described_param_oids(&mut raw, "", q_sql).await, vec![23]);
+
+    // Dialect switch on same connection (`sqlite` -> `postgres`) must NOT reuse unnamed `?` cache.
+    write_frames(&mut raw, &[parse_message("", q_sql, &[]), sync_message()]).await;
+    assert_eq!(error_sqlstates(&read_until_ready(&mut raw).await), Vec::<String>::new());
+
+    write_frames(
+        &mut raw,
+        &[
+            parse_message("set_pg", "SET sql_dialect = 'postgres'", &[]),
+            bind_message("", "set_pg", &[], &[]),
+            execute_message(""),
+            sync_message(),
+        ],
+    )
+    .await;
+    assert_eq!(error_sqlstates(&read_until_ready(&mut raw).await), Vec::<String>::new());
+
+    write_frames(&mut raw, &[parse_message("", q_sql, &[]), sync_message()]).await;
+    let pg_frames = read_until_ready(&mut raw).await;
+    assert_ne!(
+        error_sqlstates(&pg_frames).len(),
+        0,
+        "postgres dialect must reject bare `?` placeholder rather than reusing unnamed sqlite cache"
+    );
+}

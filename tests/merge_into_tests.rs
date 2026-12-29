@@ -818,3 +818,176 @@ fn many_rows_merge_in_reasonable_time() {
         started.elapsed()
     );
 }
+
+#[test]
+fn merge_into_select_rls_subquery_sees_uncommitted_txn_writes() {
+    use heliosdb_nano::session::IsolationLevel;
+
+    let db = db();
+    db.execute("CREATE ROLE app_user LOGIN").unwrap();
+    db.execute("CREATE TABLE allowed_tenants (tid INT PRIMARY KEY, owner TEXT)")
+        .unwrap();
+    db.execute("CREATE TABLE protected_uncorr (id INT PRIMARY KEY, tid INT, val TEXT)")
+        .unwrap();
+    db.execute("CREATE TABLE protected_corr (id INT PRIMARY KEY, tid INT, val TEXT)")
+        .unwrap();
+    db.execute("CREATE TABLE src_m (id INT, tid INT, val TEXT)").unwrap();
+    db.execute("INSERT INTO protected_uncorr VALUES (1, 10, 'old1'), (2, 20, 'old2')")
+        .unwrap();
+    db.execute("INSERT INTO protected_corr VALUES (1, 10, 'old1'), (2, 20, 'old2')")
+        .unwrap();
+    db.execute("INSERT INTO src_m VALUES (1, 10, 'new1'), (2, 20, 'new2')")
+        .unwrap();
+    db.execute("GRANT ALL ON allowed_tenants, protected_uncorr, protected_corr, src_m TO PUBLIC")
+        .unwrap();
+    db.execute("ALTER TABLE protected_uncorr ENABLE ROW LEVEL SECURITY")
+        .unwrap();
+    db.execute("ALTER TABLE protected_corr ENABLE ROW LEVEL SECURITY")
+        .unwrap();
+    db.execute(
+        "CREATE POLICY p_uncorr ON protected_uncorr FOR SELECT \
+         USING (tid IN (SELECT tid FROM allowed_tenants WHERE owner = current_user))",
+    )
+    .unwrap();
+    db.execute("CREATE POLICY p_uncorr_upd ON protected_uncorr FOR UPDATE USING (true) WITH CHECK (true)")
+        .unwrap();
+    db.execute(
+        "CREATE POLICY p_corr ON protected_corr FOR SELECT \
+         USING (EXISTS (SELECT 1 FROM allowed_tenants a WHERE a.tid = protected_corr.tid AND a.owner = current_user))",
+    )
+    .unwrap();
+    db.execute("CREATE POLICY p_corr_upd ON protected_corr FOR UPDATE USING (true) WITH CHECK (true)")
+        .unwrap();
+
+    let sid = db.create_session("app_user", IsolationLevel::ReadCommitted).unwrap();
+    db.execute_for_session(sid, "BEGIN").unwrap();
+    // Uncommitted write in the same txn granting access to tid = 10 only.
+    db.execute_for_session(sid, "INSERT INTO allowed_tenants VALUES (10, 'app_user')")
+        .unwrap();
+    db.execute_for_session(
+        sid,
+        "MERGE INTO protected_uncorr USING src_m ON protected_uncorr.id = src_m.id \
+         WHEN MATCHED THEN UPDATE SET val = src_m.val",
+    )
+    .unwrap();
+    db.execute_for_session(
+        sid,
+        "MERGE INTO protected_corr USING src_m ON protected_corr.id = src_m.id \
+         WHEN MATCHED THEN UPDATE SET val = src_m.val",
+    )
+    .unwrap();
+    db.execute_for_session(sid, "COMMIT").unwrap();
+    db.destroy_session(sid).unwrap();
+
+    let expected = vec![
+        vec![Value::Int4(1), Value::String("new1".to_string())],
+        vec![Value::Int4(2), Value::String("old2".to_string())],
+    ];
+    assert_eq!(
+        rows(&db, "SELECT id, val FROM protected_uncorr ORDER BY id"),
+        expected,
+        "uncorrelated SELECT RLS subquery in MERGE INTO must observe uncommitted txn writes"
+    );
+    assert_eq!(
+        rows(&db, "SELECT id, val FROM protected_corr ORDER BY id"),
+        expected,
+        "correlated SELECT RLS subquery in MERGE INTO must observe uncommitted txn writes"
+    );
+}
+
+#[test]
+fn tuple_array_subscript_subquery_in_merge_and_rls_write_guard() {
+    use heliosdb_nano::session::IsolationLevel;
+
+    let db = db();
+    db.execute("CREATE ROLE app_u LOGIN").unwrap();
+    db.execute("CREATE TABLE arr_idx (tid INT PRIMARY KEY, pos INT, owner TEXT)")
+        .unwrap();
+    db.execute("INSERT INTO arr_idx VALUES (10, 2, 'app_u'), (20, 1, 'other')")
+        .unwrap();
+
+    db.execute("CREATE TABLE rls_arr_t (id INT PRIMARY KEY, tid INT, arr INT[], v TEXT)")
+        .unwrap();
+    db.execute("INSERT INTO rls_arr_t VALUES (1, 10, ARRAY[100, 200], 'a'), (2, 20, ARRAY[300, 400], 'b')")
+        .unwrap();
+    db.execute("CREATE TABLE m_src_arr (id INT PRIMARY KEY, v TEXT)")
+        .unwrap();
+    db.execute("INSERT INTO m_src_arr VALUES (1, 'a2'), (2, 'b2')").unwrap();
+
+    db.execute("GRANT ALL ON arr_idx, rls_arr_t, m_src_arr TO PUBLIC")
+        .unwrap();
+    db.execute("ALTER TABLE rls_arr_t ENABLE ROW LEVEL SECURITY").unwrap();
+    // SELECT policy uses Tuple + ArraySubscript + correlated ScalarSubquery.
+    db.execute(
+        "CREATE POLICY p_sel ON rls_arr_t FOR SELECT \
+         USING ((tid, arr[(SELECT a.pos FROM arr_idx a WHERE a.tid = rls_arr_t.tid AND a.owner = current_user)]) = (10, 200))",
+    )
+    .unwrap();
+    // UPDATE/DELETE policies use Tuple + ArraySubscript + correlated/uncorrelated ScalarSubquery.
+    db.execute(
+        "CREATE POLICY p_upd ON rls_arr_t FOR UPDATE \
+         USING ((id, arr[(SELECT max(pos) FROM arr_idx WHERE owner = current_user)]) = (1, 200)) \
+         WITH CHECK ((id, arr[(SELECT a.pos FROM arr_idx a WHERE a.tid = rls_arr_t.tid)]) = (1, 200))",
+    )
+    .unwrap();
+    db.execute(
+        "CREATE POLICY p_del ON rls_arr_t FOR DELETE \
+         USING ((id, arr[(SELECT a.pos FROM arr_idx a WHERE a.tid = rls_arr_t.tid AND a.owner = current_user)]) = (1, 200))",
+    )
+    .unwrap();
+
+    // MERGE INTO refuses subqueries inside Tuple/ArraySubscript in SET or ON cleanly with 0A000.
+    let err_on = db
+        .execute(
+            "MERGE INTO rls_arr_t USING m_src_arr ON (rls_arr_t.arr[(SELECT 1)], rls_arr_t.id) = (100, m_src_arr.id) \
+             WHEN MATCHED THEN UPDATE SET v = m_src_arr.v",
+        )
+        .unwrap_err();
+    assert_eq!(
+        heliosdb_nano::protocol::postgres::handler::sqlstate_for_error(&err_on),
+        "0A000"
+    );
+    let err_set = db
+        .execute(
+            "MERGE INTO rls_arr_t USING m_src_arr ON rls_arr_t.id = m_src_arr.id \
+             WHEN MATCHED THEN UPDATE SET arr = ARRAY[rls_arr_t.arr[(SELECT 1)]]",
+        )
+        .unwrap_err();
+    assert_eq!(
+        heliosdb_nano::protocol::postgres::handler::sqlstate_for_error(&err_set),
+        "0A000"
+    );
+
+    let sid = db.create_session("app_u", IsolationLevel::ReadCommitted).unwrap();
+    db.execute_for_session(sid, "BEGIN").unwrap();
+    // Uncommitted txn mutation visible to SELECT RLS + RlsWriteGuard.
+    db.execute_for_session(sid, "UPDATE arr_idx SET owner = 'app_u' WHERE tid = 10")
+        .unwrap();
+    db.execute_for_session(
+        sid,
+        "MERGE INTO rls_arr_t USING m_src_arr ON rls_arr_t.id = m_src_arr.id \
+         WHEN MATCHED THEN UPDATE SET v = m_src_arr.v",
+    )
+    .unwrap();
+    db.execute_for_session(sid, "UPDATE rls_arr_t SET v = 'upd_ok' WHERE id = 1")
+        .unwrap();
+    db.execute_for_session(sid, "COMMIT").unwrap();
+    db.destroy_session(sid).unwrap();
+
+    assert_eq!(
+        rows(&db, "SELECT id, v FROM rls_arr_t ORDER BY id"),
+        vec![
+            vec![Value::Int4(1), Value::String("upd_ok".to_string())],
+            vec![Value::Int4(2), Value::String("b".to_string())],
+        ]
+    );
+
+    let sid2 = db.create_session("app_u", IsolationLevel::ReadCommitted).unwrap();
+    db.execute_for_session(sid2, "DELETE FROM rls_arr_t WHERE id = 1 OR id = 2")
+        .unwrap();
+    db.destroy_session(sid2).unwrap();
+    assert_eq!(
+        rows(&db, "SELECT id FROM rls_arr_t ORDER BY id"),
+        vec![vec![Value::Int4(2)]]
+    );
+}

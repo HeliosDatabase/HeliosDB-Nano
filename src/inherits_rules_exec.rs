@@ -542,7 +542,7 @@ fn substitute_rule_row_refs(sql: &str, schema: &Schema, old_row: Option<&Tuple>,
                         old_row.and_then(|t| t.values.get(col_idx)).unwrap_or(&Value::Null)
                     };
                     out.push_str(sql.get(copied..i).unwrap_or_default());
-                    out.push_str(&sql_literal_for_value(val));
+                    crate::sql::interpolate::push_literal(&mut out, &sql_literal_for_value(val));
                     copied = after_col;
                     i = after_col;
                     continue;

@@ -194,3 +194,106 @@ fn a10_distinct_from_stress_count() -> Result<()> {
     eprintln!("A10 stress: COUNT over 300 rows with IS DISTINCT FROM in {:?}", elapsed);
     Ok(())
 }
+
+fn sessions() -> Result<EmbeddedDatabase> {
+    let db = EmbeddedDatabase::new_in_memory()?;
+    db.execute("CREATE TABLE sess (id INT PRIMARY KEY, user_id INT, active BOOLEAN)")?;
+    db.execute(
+        "INSERT INTO sess VALUES (1, 5, true), (2, 5, false), (3, 5, NULL), \
+         (4, 7, true), (5, 7, false), (6, 8, true)",
+    )?;
+    Ok(db)
+}
+
+fn ids(db: &EmbeddedDatabase, sql: &str) -> Result<Vec<i64>> {
+    Ok(db.query(sql, &[])?.iter().map(|t| int_at(&t.values, 0)).collect())
+}
+
+/// The condition after `IS [NOT] DISTINCT FROM x` is a condition of its own.
+#[test]
+fn a10_and_or_after_distinct_from() -> Result<()> {
+    let db = sessions()?;
+    for (condition, expected) in [
+        ("active IS DISTINCT FROM true AND user_id = 5", vec![2, 3]),
+        ("user_id = 5 AND active IS DISTINCT FROM true", vec![2, 3]),
+        ("active IS NOT DISTINCT FROM true AND user_id = 7", vec![4]),
+        ("active IS NOT DISTINCT FROM NULL OR user_id = 8", vec![3, 6]),
+        ("NOT active IS DISTINCT FROM true AND user_id = 5", vec![1]),
+        ("user_id IS DISTINCT FROM 5 AND active", vec![4, 6]),
+        ("id IS NOT DISTINCT FROM 1 AND active IS NOT NULL", vec![1]),
+        ("active IS DISTINCT FROM true AND user_id IS DISTINCT FROM 5", vec![5]),
+    ] {
+        let sql = format!("SELECT id FROM sess WHERE {condition} ORDER BY id");
+        assert_eq!(ids(&db, &sql)?, expected, "{condition}");
+    }
+    let bound = db.query_params(
+        "SELECT id FROM sess WHERE active IS DISTINCT FROM $1 AND user_id = $2 ORDER BY id",
+        &[Value::Boolean(true), Value::Int4(5)],
+    )?;
+    assert_eq!(bound.len(), 2);
+    Ok(())
+}
+
+#[test]
+fn a10_and_after_distinct_from_in_writes_views_checks_and_routines() -> Result<()> {
+    let db = sessions()?;
+    assert_eq!(
+        db.execute("UPDATE sess SET active = false WHERE active IS DISTINCT FROM true AND id = 3")?,
+        1
+    );
+    db.execute("CREATE VIEW idle AS SELECT id FROM sess WHERE active IS DISTINCT FROM true AND user_id = 7")?;
+    assert_eq!(ids(&db, "SELECT id FROM idle")?, vec![5]);
+    assert_eq!(
+        db.execute("DELETE FROM sess WHERE active IS DISTINCT FROM true AND user_id = 5")?,
+        2
+    );
+    assert_eq!(ids(&db, "SELECT id FROM sess ORDER BY id")?, vec![1, 4, 5, 6]);
+
+    db.execute(
+        "CREATE TABLE flags (a BOOLEAN, b BOOLEAN, \
+         CHECK (a IS DISTINCT FROM true AND b IS DISTINCT FROM true))",
+    )?;
+    db.execute("INSERT INTO flags VALUES (false, NULL)")?;
+    for row in ["(true, true)", "(false, true)"] {
+        let err = db
+            .execute(&format!("INSERT INTO flags VALUES {row}"))
+            .expect_err("the CHECK refuses the row");
+        assert!(err.to_string().to_lowercase().contains("check"), "{row}: {err}");
+    }
+
+    db.execute(
+        "CREATE FUNCTION both_differ(x INT, y INT) RETURNS TEXT LANGUAGE plpgsql AS $$ \
+         BEGIN IF x IS DISTINCT FROM 1 AND y IS DISTINCT FROM 1 THEN RETURN 'yes'; END IF; RETURN 'no'; END $$",
+    )?;
+    let rows = db.query("SELECT both_differ(2, 1), both_differ(2, 2)", &[])?;
+    assert_eq!(
+        rows[0].values,
+        vec![Value::String("no".to_string()), Value::String("yes".to_string())]
+    );
+    Ok(())
+}
+
+/// PostgreSQL has no chain of `IS` tests (42601). Here the second one belongs
+/// to the operand, as it always did, so that stored texts keep working.
+#[test]
+fn a10_is_after_distinct_from_belongs_to_the_operand() -> Result<()> {
+    let db = sessions()?;
+    for (condition, expected) in [
+        ("active IS DISTINCT FROM true IS NULL", vec![1, 3, 4, 6]),
+        ("active IS DISTINCT FROM (true IS NULL)", vec![1, 3, 4, 6]),
+        ("active IS NOT DISTINCT FROM true IS NOT NULL AND user_id = 5", vec![1]),
+    ] {
+        let sql = format!("SELECT id FROM sess WHERE {condition} ORDER BY id");
+        assert_eq!(ids(&db, &sql)?, expected, "{condition}");
+    }
+    db.execute("CREATE VIEW chained AS SELECT id FROM sess WHERE active IS DISTINCT FROM true IS NULL")?;
+    assert_eq!(ids(&db, "SELECT id FROM chained ORDER BY id")?, vec![1, 3, 4, 6]);
+    db.execute("CREATE TABLE chained_check (a BOOLEAN, CHECK (a IS DISTINCT FROM true IS NULL))")?;
+    db.execute("INSERT INTO chained_check VALUES (true)")?;
+    assert!(db.execute("INSERT INTO chained_check VALUES (false)").is_err());
+    assert_eq!(
+        ids(&db, "SELECT id FROM sess WHERE (active IS DISTINCT FROM true) IS NULL")?,
+        Vec::<i64>::new()
+    );
+    Ok(())
+}

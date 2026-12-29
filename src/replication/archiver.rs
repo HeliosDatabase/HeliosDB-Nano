@@ -66,8 +66,8 @@ use super::archive_catalog::{
 };
 use super::archive_segment::{
     create_private_dir, parse_partial_name, repair_partial, segment_dir, set_aside_corrupt, sync_dir, unix_now,
-    OpenSegment, SegmentError, SegmentHeader, SegmentInfo, SegmentResult, FLAG_SEALED, FOOTER_LEN, FRAME_META,
-    HEADER_LEN, KEY_CHECK_KEY,
+    OpenSegment, SegmentError, SegmentHeader, SegmentInfo, SegmentResult, FLAG_OWN_KEY, FLAG_SEALED, FOOTER_LEN,
+    FRAME_META, HEADER_LEN, KEY_CHECK_KEY,
 };
 use super::physical::{self, PhysicalBatch, PhysicalError};
 use crate::config::{ArchiveConfig, DiskReserve};
@@ -297,7 +297,11 @@ impl SegmentWriter {
         }
         if self.open.is_none() {
             let header = SegmentHeader {
-                flags: if self.sealed_frames() { FLAG_SEALED } else { 0 },
+                flags: if self.sealed_frames() {
+                    FLAG_SEALED | FLAG_OWN_KEY
+                } else {
+                    0
+                },
                 history: self.history,
                 epoch: self.epoch,
                 first_sequence: batch.first_sequence(),

@@ -1006,7 +1006,9 @@ fn split_sql_respecting_quotes(sql: &str) -> Vec<String> {
             '-' if !in_single_quote
                 && !in_double_quote
                 && current.ends_with('-')
-                && chars.peek().is_none_or(|next| next.is_whitespace()) =>
+                && chars
+                    .peek()
+                    .is_none_or(|next| next.is_ascii_whitespace() || next.is_ascii_control()) =>
             {
                 current.push(ch);
                 while let Some(inner) = chars.next_if(|inner| *inner != '\n') {
@@ -2849,7 +2851,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         if starts_with_icase(after, "FROM") && !super::translator::code_view(trimmed).contains("USING") {
             return None;
         }
-        let parsed = sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, stmt).ok()?;
+        let parsed = crate::sql::stmt_depth::parse_sql(&crate::sql::pg_dialect::PgDialect, stmt).ok()?;
         let [Statement::Delete(delete)] = parsed.as_slice() else {
             return None;
         };
@@ -4793,6 +4795,7 @@ pub(super) fn map_error_code(err_msg: &str) -> (u16, &'static str) {
         // statement the transaction's own staged rows cannot follow.
         || err_msg.contains(crate::error::ROW_DESCRIPTION_MISMATCH_MARKER)
         || err_msg.contains(crate::error::DDL_OVER_STAGED_ROWS_MARKER)
+        || err_msg.contains(crate::error::ROWS_OF_RENAMED_TABLE_MARKER)
     {
         return (1235, "0A000"); // ER_NOT_SUPPORTED_YET
     }
@@ -4898,12 +4901,15 @@ pub(super) fn map_error_code(err_msg: &str) -> (u16, &'static str) {
         // transaction N", storage/lock_manager.rs). MySQL reports SQLSTATE
         // 40001 for deadlocks (no 40P01 in MySQL).
         (1213, "40001")
-    } else if lower.contains("no primary key for referenced table") || lower.contains("for foreign key disagree") {
-        // GH#27: DDL-time foreign-key defaulting / arity rejection
+    } else if lower.contains("no primary key for referenced table")
+        || lower.contains("for foreign key disagree")
+        || lower.contains("no unique constraint matching given keys")
+    {
+        // GH#27: DDL-time foreign-key defaulting / arity / uniqueness rejection
         // (`EmbeddedDatabase::validate_fk_reference`). MySQL reports
         // ER_CANNOT_ADD_FOREIGN for a foreign key it cannot create; without
         // this arm the arity text hit the `foreign key` arm below and reported
-        // the DML code 1452 for a DDL error.
+        // the DML code 1452 for a DDL error, and the uniqueness text hit 1062.
         (1215, "HY000") // ER_CANNOT_ADD_FOREIGN
     } else if lower.contains("duplicate") || lower.contains("unique") || lower.contains("already exists") {
         (1062, "23000") // ER_DUP_ENTRY
@@ -4912,6 +4918,8 @@ pub(super) fn map_error_code(err_msg: &str) -> (u16, &'static str) {
         || lower.contains("cannot determine edge columns")
     {
         (1054, "42S22") // ER_BAD_FIELD_ERROR
+    } else if lower.contains("constraint \"") && lower.contains("does not exist") {
+        (1091, "42000") // ER_CANT_DROP_FIELD_OR_KEY
     } else if lower.contains("does not exist") || lower.contains("not found") || lower.contains("doesn't exist") {
         (1146, "42S02") // ER_NO_SUCH_TABLE
     } else if lower.contains("syntax") || lower.contains("parse") {
@@ -5321,11 +5329,19 @@ mod tests {
         for msg in [
             "there is no primary key for referenced table \"parent\"",
             "number of referencing and referenced columns for foreign key disagree",
+            "there is no unique constraint matching given keys for referenced table \"parent\"",
         ] {
             let (code, state) = map_error_code(msg);
             assert_eq!(code, 1215, "{msg}");
             assert_eq!(state, "HY000", "{msg}");
         }
+    }
+
+    #[test]
+    fn test_map_error_code_cant_drop_missing_constraint() {
+        let (code, state) = map_error_code("constraint \"fk_x\" of relation \"c\" does not exist");
+        assert_eq!(code, 1091);
+        assert_eq!(state, "42000");
     }
 
     #[test]

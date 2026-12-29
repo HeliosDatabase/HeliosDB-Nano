@@ -19,13 +19,14 @@ use serde_json::{json, Map, Value as JsonValue};
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
+use crate::api::caller::Caller;
 use crate::api::dynamodb_expr::{
-    apply_projection, apply_update_expression, encode_key_attr, eval_condition,
-    parse_decimal, ExprError, ItemMap,
+    apply_projection, apply_update_expression, encode_key_attr, eval_condition, parse_decimal, ExprError, ItemMap,
 };
+use crate::api::internal_tables::is_hidden_table;
 use crate::api::protocol_common::{
-    extract_branch_header, extract_caller_role, open_protocol_session, quote_sql_ident,
-    run_as_role, sanitize_table_ident, ProtocolSessionGuard,
+    extract_branch_header, open_protocol_session, quote_sql_ident, run_as_role, run_server_meta, sanitize_table_ident,
+    ProtocolSessionGuard,
 };
 use crate::api::server::AppState;
 use crate::types::Value;
@@ -107,7 +108,6 @@ fn encode_ddb_key(pk_val: &str, sk_val: Option<&str>) -> String {
 }
 
 fn chosen_sql_table_name(table_name: &str) -> String {
-    let lower = table_name.to_ascii_lowercase();
     let is_safe_ident = !table_name.is_empty()
         && table_name.len() <= 60
         && table_name
@@ -117,9 +117,7 @@ fn chosen_sql_table_name(table_name: &str) -> String {
         && table_name
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || c == '_')
-        && !lower.starts_with("_hdb_")
-        && !lower.starts_with("_auth_")
-        && !lower.starts_with("pg_");
+        && !is_hidden_table(table_name);
     if is_safe_ident {
         table_name.to_string()
     } else {
@@ -178,10 +176,12 @@ fn ensure_meta_table(db: &EmbeddedDatabase, guard: &ProtocolSessionGuard) -> Res
             created_at DOUBLE PRECISION NOT NULL\
         )"
     );
-    run_as_role(guard.catalog_role(), || {
-        db.execute_for_session(guard.session_id(), &sql)
+    run_server_meta(db, guard.branch(), || {
+        if db.storage.catalog().table_exists(META_TABLE).unwrap_or(false) {
+            return Ok(());
+        }
+        db.execute(&sql).map(|_| ())
     })
-    .map(|_| ())
     .map_err(|e| e.to_string())
 }
 
@@ -251,15 +251,14 @@ fn get_table_meta(
                 key_schema, attr_defs, gsis, lsis, ttl_attr, ttl_enabled, created_at \
          FROM {META_TABLE} WHERE table_name = $1"
     );
-    let rows = run_as_role(guard.catalog_role(), || {
-        db.query_params_for_session(
-            guard.session_id(),
-            &sql,
-            &[Value::String(table_name.to_string())],
-        )
+    let rows = run_server_meta(db, guard.branch(), || {
+        db.query_params(&sql, &[Value::String(table_name.to_string())])
     })
     .map_err(|e| e.to_string())?;
-    Ok(rows.first().and_then(|t| parse_meta_row(&t.values)))
+    Ok(rows
+        .first()
+        .and_then(|t| parse_meta_row(&t.values))
+        .filter(|meta| !is_hidden_table(&meta.sql_table_name)))
 }
 
 fn table_description(meta: &TableMeta, item_count: usize) -> JsonValue {
@@ -646,8 +645,8 @@ pub async fn dispatch(
     };
     let action = target.strip_prefix(TARGET_PREFIX).unwrap_or(target);
 
-    let role = match extract_caller_role(&headers, &state) {
-        Ok(r) => r,
+    let role = match Caller::resolve(&state, &headers, &[], None) {
+        Ok(caller) => caller.sql_role(),
         Err(e) => return ddb_err(e.status, "UnrecognizedClientException", e.message),
     };
     let branch = match extract_branch_header(&headers) {
@@ -760,18 +759,25 @@ fn handle_create_table(db: &EmbeddedDatabase, guard: &ProtocolSessionGuard, body
             let idx_sql = format!("CREATE INDEX IF NOT EXISTS {q_idx} ON {q_table} ({q_pk})");
             let _ = db.execute_for_session(guard.session_id(), &idx_sql);
         }
-        let ins_sql = format!(
-            "INSERT INTO {META_TABLE} \
-             (table_name, sql_table_name, pk_name, pk_type, sk_name, sk_type, \
-              key_schema, attr_defs, gsis, lsis, ttl_attr, ttl_enabled, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULL, FALSE, $11)"
-        );
-        let (sk_name_v, sk_type_v) = match &sk {
-            Some(s) => (Value::String(s.name.clone()), Value::String(s.attr_type.clone())),
-            None => (Value::Null, Value::Null),
-        };
-        db.execute_params_for_session(
-            guard.session_id(),
+        Ok(())
+    });
+
+    if let Err(e) = ddl_res {
+        return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e);
+    }
+
+    let ins_sql = format!(
+        "INSERT INTO {META_TABLE} \
+         (table_name, sql_table_name, pk_name, pk_type, sk_name, sk_type, \
+          key_schema, attr_defs, gsis, lsis, ttl_attr, ttl_enabled, created_at) \
+         VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, NULL, FALSE, $11)"
+    );
+    let (sk_name_v, sk_type_v) = match &sk {
+        Some(s) => (Value::String(s.name.clone()), Value::String(s.attr_type.clone())),
+        None => (Value::Null, Value::Null),
+    };
+    if let Err(e) = run_server_meta(db, guard.branch(), || {
+        db.execute_params(
             &ins_sql,
             &[
                 Value::String(table_name.to_string()),
@@ -787,12 +793,8 @@ fn handle_create_table(db: &EmbeddedDatabase, guard: &ProtocolSessionGuard, body
                 Value::Float8(created_at),
             ],
         )
-        .map_err(|e| e.to_string())?;
-        Ok(())
-    });
-
-    if let Err(e) = ddl_res {
-        return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e);
+    }) {
+        return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e.to_string());
     }
 
     let meta = TableMeta {
@@ -834,17 +836,16 @@ fn handle_delete_table(db: &EmbeddedDatabase, guard: &ProtocolSessionGuard, body
         let drop_sql = format!("DROP TABLE IF EXISTS {q_table}");
         db.execute_for_session(guard.session_id(), &drop_sql)
             .map_err(|e| e.to_string())?;
-        let del_sql = format!("DELETE FROM {META_TABLE} WHERE table_name = $1");
-        db.execute_params_for_session(
-            guard.session_id(),
-            &del_sql,
-            &[Value::String(table_name.to_string())],
-        )
-        .map_err(|e| e.to_string())?;
         Ok(())
     });
     if let Err(e) = res {
         return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e);
+    }
+    let del_sql = format!("DELETE FROM {META_TABLE} WHERE table_name = $1");
+    if let Err(e) = run_server_meta(db, guard.branch(), || {
+        db.execute_params(&del_sql, &[Value::String(table_name.to_string())])
+    }) {
+        return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e.to_string());
     }
     let mut desc = table_description(&meta, 0);
     if let Some(obj) = desc.as_object_mut() {
@@ -883,9 +884,7 @@ fn handle_list_tables(db: &EmbeddedDatabase, guard: &ProtocolSessionGuard, body:
         return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e);
     }
     let sql = format!("SELECT table_name FROM {META_TABLE} ORDER BY table_name");
-    let rows = match run_as_role(guard.catalog_role(), || {
-        db.query_params_for_session(guard.session_id(), &sql, &[])
-    }) {
+    let rows = match run_server_meta(db, guard.branch(), || db.query_params(&sql, &[])) {
         Ok(r) => r,
         Err(e) => return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e.to_string()),
     };
@@ -1629,10 +1628,17 @@ fn handle_update_ttl(db: &EmbeddedDatabase, guard: &ProtocolSessionGuard, body: 
     meta.ttl_enabled = enabled;
     meta.ttl_attr = attr_name.clone();
 
+    if let Err(e) = run_as_role(guard.catalog_role(), || {
+        db.with_request_branch_scope(guard.branch(), || {
+            crate::privileges::gate::check_relation_owner(&db.storage, &meta.sql_table_name)
+        })
+    }) {
+        return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e.to_string());
+    }
+
     let upd_sql = format!("UPDATE {META_TABLE} SET ttl_attr = $1, ttl_enabled = $2 WHERE table_name = $3");
-    let res = run_as_role(guard.catalog_role(), || -> Result<(), String> {
-        db.execute_params_for_session(
-            guard.session_id(),
+    if let Err(e) = run_server_meta(db, guard.branch(), || {
+        db.execute_params(
             &upd_sql,
             &[
                 attr_name.clone().map_or(Value::Null, Value::String),
@@ -1640,7 +1646,10 @@ fn handle_update_ttl(db: &EmbeddedDatabase, guard: &ProtocolSessionGuard, body: 
                 Value::String(table_name.to_string()),
             ],
         )
-        .map_err(|e| e.to_string())?;
+    }) {
+        return ddb_err(StatusCode::INTERNAL_SERVER_ERROR, "InternalServerError", e.to_string());
+    }
+    let res = run_as_role(guard.catalog_role(), || -> Result<(), String> {
         // Backfill _ttl_epoch on existing rows so SQL queries can inspect/filter TTL too.
         let q_table = quote_sql_ident(&meta.sql_table_name).map_err(|e| e.message)?;
         let rows = load_all_items(db, guard, &meta)?;

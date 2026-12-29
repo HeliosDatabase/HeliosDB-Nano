@@ -118,6 +118,16 @@ where
     out
 }
 
+/// Append the literal of a value to SQL text. A negative number that follows a
+/// minus sign is kept apart from it: `q-$1` with -1 is `q- -1`, and `q--1`
+/// would turn the rest of the line into a comment.
+pub(crate) fn push_literal(out: &mut String, literal: &str) {
+    if literal.starts_with('-') && out.ends_with('-') {
+        out.push(' ');
+    }
+    out.push_str(literal);
+}
+
 /// Handle a `$` seen in interpolatable text. Returns the byte offset to resume from.
 fn interpolate_at_dollar<'s, F>(sql: &'s str, start: usize, out: &mut String, resolve: &mut F) -> usize
 where
@@ -138,7 +148,7 @@ where
                 .ok()
                 .and_then(|n| resolve(Placeholder::Positional(n)));
             match resolved {
-                Some(text) => out.push_str(&text),
+                Some(text) => push_literal(out, &text),
                 None => out.push_str(&sql[start..end]),
             }
             end
@@ -151,7 +161,7 @@ where
                 copy_dollar_quoted(sql, start, out, end + 1 - start)
             } else {
                 match resolve(Placeholder::Named(&sql[after..end])) {
-                    Some(text) => out.push_str(&text),
+                    Some(text) => push_literal(out, &text),
                     None => out.push_str(&sql[start..end]),
                 }
                 end

@@ -13,9 +13,9 @@ use crate::crypto::envelope::{
     unlock_manifest, wrap_dek, CounterNonceGenerator, DataKeyState, EncryptionKeyStatus, EnvelopeManifest,
     RuntimeDataKey, WrappedDataKeyRecord, DEFAULT_INVOCATION_WARN_FRACTION, GCM_INVOCATION_BOUND,
 };
-use crate::crypto::{derive_key_from_password, try_decrypt, DecryptAttempt, EncryptionKey};
+use crate::crypto::{derive_key_from_password, try_decrypt, BackupKeyring, DecryptAttempt, EncryptionKey};
 use crate::{Error, Result};
-use parking_lot::RwLock;
+use parking_lot::{Mutex, RwLock};
 use std::collections::BTreeMap;
 use std::path::Path;
 use zeroize::Zeroizing;
@@ -184,11 +184,16 @@ impl EnvelopeRuntime {
     }
 
     fn export_manifest(&self) -> Result<EnvelopeManifest> {
+        self.export_manifest_under(&self.kek, self.kek_rotated_at_secs)
+    }
+
+    /// The manifest with every data key wrapped under `kek`.
+    fn export_manifest_under(&self, kek: &EncryptionKey, rotated_at: Option<u64>) -> Result<EnvelopeManifest> {
         let mut recs = Vec::with_capacity(self.keys.len());
         for (&id, rt) in &self.keys {
             let wrapped = match (&rt.state, &rt.key) {
-                (DataKeyState::Retired, _) => None,
-                (_, Some(dek)) => Some(wrap_dek(&self.kek, id, dek)?),
+                (_, Some(dek)) => Some(wrap_dek(kek, id, dek)?),
+                (DataKeyState::Retired, None) => None,
                 (_, None) => {
                     return Err(Error::encryption(format!(
                         "Cannot export envelope manifest: non-retired key_id {id} has no key material"
@@ -208,8 +213,8 @@ impl EnvelopeRuntime {
         Ok(EnvelopeManifest {
             format_version: 1,
             active_key_id: self.active_key_id,
-            kek_fingerprint: key_fingerprint(&self.kek),
-            kek_rotated_at_secs: self.kek_rotated_at_secs,
+            kek_fingerprint: key_fingerprint(kek),
+            kek_rotated_at_secs: rotated_at,
             kek_salt: self.kek_salt.clone(),
             keys: recs,
             reencrypt_cursor: self.reencrypt_cursor.clone(),
@@ -238,6 +243,8 @@ pub struct KeyManager {
     rotation_metadata: Option<KeyRotationMetadata>,
     /// Envelope keyring (KEK + versioned DEKs + collision-free counter nonces)
     envelope: RwLock<EnvelopeRuntime>,
+    /// Held from the export of a changed manifest until it is stored, so that no older one follows it.
+    storing: Mutex<()>,
 }
 
 impl KeyManager {
@@ -251,7 +258,20 @@ impl KeyManager {
             source: source.clone(),
             rotation_metadata: None,
             envelope: RwLock::new(EnvelopeRuntime::new_initial(key)),
+            storing: Mutex::new(()),
         })
+    }
+
+    /// The manager of a database whose configured key is `key`.
+    pub(crate) fn from_key(key: &EncryptionKey) -> Self {
+        Self {
+            key: Zeroizing::new(*key),
+            previous_key: None,
+            source: KeySource::Environment("current key".to_string()),
+            rotation_metadata: None,
+            envelope: RwLock::new(EnvelopeRuntime::new_initial(*key)),
+            storing: Mutex::new(()),
+        }
     }
 
     /// Load a raw 256-bit key from any `KeySource` (used by `ALTER SYSTEM ROTATE KEY ENCRYPTION KEY`).
@@ -345,6 +365,7 @@ impl KeyManager {
             source: KeySource::Environment("password-derived".to_string()),
             rotation_metadata: None,
             envelope: RwLock::new(rt),
+            storing: Mutex::new(()),
         })
     }
 
@@ -380,6 +401,21 @@ impl KeyManager {
             .get(&key_id)
             .and_then(|rt| rt.key.as_ref().map(|z| **z))
             .or_else(|| (key_id == 0).then_some(*self.key))
+    }
+
+    /// The key-encryption key in use now, which a rotation may have changed since the start.
+    pub(crate) fn kek(&self) -> Zeroizing<EncryptionKey> {
+        self.envelope.read().kek.clone()
+    }
+
+    /// The keys this database's backups are sealed with, and backups are opened with here.
+    pub fn backup_keyring(&self) -> BackupKeyring {
+        let guard = self.envelope.read();
+        let mut data_keys: Vec<_> = guard.keys.values().rev().filter_map(|rt| rt.key.clone()).collect();
+        let erased = guard.keys.len().saturating_sub(data_keys.len());
+        // The data key before the first rotation, also when a release up to 5.5.0 has erased it since.
+        data_keys.push(self.key.clone());
+        BackupKeyring::new(guard.kek.clone(), data_keys, erased)
     }
 
     /// Seal `plaintext` using the active DEK and collision-free `CounterNonceGenerator`.
@@ -548,52 +584,105 @@ impl KeyManager {
         new_kek: EncryptionKey,
         standing: &KeyRotationStanding,
     ) -> Result<EnvelopeManifest> {
+        self.rotate_kek_stored(expected_from, new_kek, standing, |_| Ok(()))
+    }
+
+    /// [`Self::rotate_kek`], where `store` makes the new manifest durable: the new key is in use only once
+    /// it has, and a failure leaves the old one.
+    pub(crate) fn rotate_kek_stored(
+        &self,
+        expected_from: Option<&EncryptionKey>,
+        new_kek: EncryptionKey,
+        standing: &KeyRotationStanding,
+        store: impl FnOnce(&EnvelopeManifest) -> Result<()>,
+    ) -> Result<EnvelopeManifest> {
         if let Some(reason) = standing.refusal() {
             return Err(Error::encryption(reason));
         }
-        let mut guard = self.envelope.write();
-        if let Some(expected) = expected_from {
-            if *guard.kek != *expected {
+        let new_kek = Zeroizing::new(new_kek);
+        let rotated_at = Some(now_unix_secs());
+        let _storing = self.storing.lock();
+        let manifest = {
+            let guard = self.envelope.read();
+            if expected_from.is_some_and(|expected| *guard.kek != *expected) {
                 return Err(Error::encryption(
                     "ROTATE KEY ENCRYPTION KEY FROM source does not match the active key-encryption key",
                 ));
             }
-        }
-        guard.kek = Zeroizing::new(new_kek);
-        guard.kek_rotated_at_secs = Some(now_unix_secs());
+            guard.export_manifest_under(&new_kek, rotated_at)?
+        };
+        store(&manifest)?;
+        let mut guard = self.envelope.write();
+        guard.kek = new_kek;
+        guard.kek_rotated_at_secs = rotated_at;
         guard.envelope_enabled = true;
-        guard.export_manifest()
+        Ok(manifest)
     }
 
     /// Mint and activate a new random 256-bit DEK (`ALTER SYSTEM ROTATE DATA KEY`), transitioning
     /// prior active DEKs to `Retiring` and resetting the resumable background re-encryption cursor.
     pub fn rotate_data_key(&self, standing: &KeyRotationStanding) -> Result<(u16, EnvelopeManifest)> {
+        self.rotate_data_key_stored(standing, |_| Ok(()))
+    }
+
+    /// [`Self::rotate_data_key`], where `store` makes the new manifest durable: nothing is sealed under the
+    /// new key before it has, and a failure leaves the old one active.
+    pub(crate) fn rotate_data_key_stored(
+        &self,
+        standing: &KeyRotationStanding,
+        store: impl FnOnce(&EnvelopeManifest) -> Result<()>,
+    ) -> Result<(u16, EnvelopeManifest)> {
         if let Some(reason) = standing.refusal_for_data_key() {
             return Err(Error::encryption(reason));
         }
+        let new_dek: Zeroizing<EncryptionKey> = Zeroizing::new(rand::random());
+        let now = now_unix_secs();
+        let fp = key_fingerprint(&new_dek);
+        let _storing = self.storing.lock();
+        let (next_id, manifest) = {
+            let guard = self.envelope.read();
+            let next_id = guard
+                .keys
+                .keys()
+                .copied()
+                .max()
+                .unwrap_or(0)
+                .checked_add(1)
+                .ok_or_else(|| Error::encryption("Maximum data key ID (65535) reached"))?;
+            let mut manifest = guard.export_manifest()?;
+            for rec in &mut manifest.keys {
+                if rec.state == DataKeyState::Active {
+                    rec.state = DataKeyState::Retiring;
+                }
+            }
+            manifest.keys.push(WrappedDataKeyRecord {
+                key_id: next_id,
+                state: DataKeyState::Active,
+                wrapped_key: Some(wrap_dek(&guard.kek, next_id, &new_dek)?),
+                fingerprint: fp.clone(),
+                created_at_secs: now,
+                retired_at_secs: None,
+                invocations: 0,
+            });
+            manifest.active_key_id = next_id;
+            manifest.reencrypt_cursor = Some(Vec::new());
+            manifest.reencrypt_values_done = 0;
+            manifest.reencrypt_values_total = 0;
+            (next_id, manifest)
+        };
+        store(&manifest)?;
         let mut guard = self.envelope.write();
-        let next_id = guard
-            .keys
-            .keys()
-            .copied()
-            .max()
-            .unwrap_or(0)
-            .checked_add(1)
-            .ok_or_else(|| Error::encryption("Maximum data key ID (65535) reached"))?;
         for rt in guard.keys.values_mut() {
             if rt.state == DataKeyState::Active {
                 rt.state = DataKeyState::Retiring;
             }
         }
-        let new_dek: EncryptionKey = rand::random();
-        let now = now_unix_secs();
-        let fp = key_fingerprint(&new_dek);
         guard.keys.insert(
             next_id,
             RuntimeDataKey {
                 key_id: next_id,
                 state: DataKeyState::Active,
-                key: Some(Zeroizing::new(new_dek)),
+                key: Some(new_dek),
                 fingerprint: fp,
                 created_at_secs: now,
                 retired_at_secs: None,
@@ -605,7 +694,6 @@ impl KeyManager {
         guard.reencrypt_cursor = Some(Vec::new());
         guard.reencrypt_values_done = 0;
         guard.reencrypt_values_total = 0;
-        let manifest = guard.export_manifest()?;
         Ok((next_id, manifest))
     }
 
@@ -618,6 +706,19 @@ impl KeyManager {
         total: u64,
         on_disk_counts: Option<&BTreeMap<u16, u64>>,
     ) -> Result<EnvelopeManifest> {
+        self.update_reencrypt_progress_stored(cursor, done, total, on_disk_counts, |_| Ok(()))
+    }
+
+    /// [`Self::update_reencrypt_progress`], where `store` makes the manifest durable.
+    pub(crate) fn update_reencrypt_progress_stored(
+        &self,
+        cursor: Option<Vec<u8>>,
+        done: u64,
+        total: u64,
+        on_disk_counts: Option<&BTreeMap<u16, u64>>,
+        store: impl FnOnce(&EnvelopeManifest) -> Result<()>,
+    ) -> Result<EnvelopeManifest> {
+        let _storing = self.storing.lock();
         let mut guard = self.envelope.write();
         guard.reencrypt_cursor = cursor.clone();
         guard.reencrypt_values_done = done;
@@ -627,14 +728,17 @@ impl KeyManager {
                 let now = now_unix_secs();
                 for (&id, rt) in &mut guard.keys {
                     if rt.state == DataKeyState::Retiring && counts.get(&id).copied().unwrap_or(0) == 0 {
+                        // The key stays: backups of releases up to 5.5.0 are sealed under it.
                         rt.state = DataKeyState::Retired;
-                        rt.key = None;
                         rt.retired_at_secs = Some(now);
                     }
                 }
             }
         }
-        guard.export_manifest()
+        let manifest = guard.export_manifest()?;
+        drop(guard);
+        store(&manifest)?;
+        Ok(manifest)
     }
 
     /// Read current resumable re-encryption cursor (`Some(cursor)` while re-encryption is active).
@@ -697,6 +801,7 @@ impl KeyManager {
             source: KeySource::Environment("generated".to_string()),
             rotation_metadata: None,
             envelope: RwLock::new(EnvelopeRuntime::new_initial(key)),
+            storing: Mutex::new(()),
         }
     }
 
@@ -860,6 +965,50 @@ mod tests {
         km.rotate(new_key, &KeyRotationStanding::unreplicated()).unwrap();
         assert_eq!(*km.key(), new_key);
         assert_eq!(km.previous_key(), Some(&before));
+    }
+
+    /// A rotation whose manifest cannot be stored changes no key in use.
+    #[test]
+    fn a_rotation_that_is_not_stored_changes_nothing() {
+        let km = KeyManager::from_key(&[1; 32]);
+        let standing = KeyRotationStanding::unreplicated();
+        let full = |_: &EnvelopeManifest| Err(Error::storage("disk full"));
+        let before = (km.kek_fingerprint(), km.active_data_key().unwrap());
+        km.rotate_kek_stored(None, [2; 32], &standing, full).unwrap_err();
+        km.rotate_data_key_stored(&standing, full).unwrap_err();
+        assert_eq!((km.kek_fingerprint(), km.active_data_key().unwrap()), before);
+        assert!(!km.envelope_enabled());
+        assert!(km.reencrypt_cursor().is_none());
+
+        // Stored, both are in use, and the manifest opens with the new key.
+        km.rotate_kek_stored(None, [2; 32], &standing, |_| Ok(())).unwrap();
+        let (id, manifest) = km.rotate_data_key_stored(&standing, |_| Ok(())).unwrap();
+        assert_eq!((id, km.active_key_id()), (1, 1));
+        let reopened = KeyManager::from_key(&[2; 32]);
+        reopened.load_envelope_manifest(manifest).unwrap();
+        assert_eq!(reopened.active_data_key().unwrap(), km.active_data_key().unwrap());
+        assert_eq!(reopened.data_key_by_id(0), Some([1; 32]));
+    }
+
+    /// A data key without values left is retired, and still in the manifest for older backups.
+    #[test]
+    fn a_retired_data_key_stays_in_the_keyring() {
+        let km = KeyManager::from_key(&[1; 32]);
+        let standing = KeyRotationStanding::unreplicated();
+        km.rotate_data_key(&standing).unwrap();
+        let (_, first) = km.active_data_key().unwrap();
+        km.rotate_data_key(&standing).unwrap();
+        let manifest = km
+            .update_reencrypt_progress(None, 0, 0, Some(&BTreeMap::new()))
+            .unwrap();
+        let states: Vec<_> = manifest.keys.iter().map(|key| key.state).collect();
+        assert_eq!(
+            states,
+            [DataKeyState::Retired, DataKeyState::Retired, DataKeyState::Active]
+        );
+        let reopened = KeyManager::from_key(&[1; 32]);
+        reopened.load_envelope_manifest(manifest).unwrap();
+        assert_eq!(reopened.data_key_by_id(1), Some(first));
     }
 
     #[test]

@@ -4233,12 +4233,15 @@ pub(crate) fn pg_table_name_for_oid(storage: &StorageEngine, oid: i64) -> Option
 const PG_INDEXES_READ_ATTEMPTS: usize = 3;
 
 pub(crate) fn sorted_art_indexes(storage: &StorageEngine) -> Vec<(String, String, ArtIndexType, Vec<String>)> {
-    let mut indexes = storage.art_indexes().list_indexes();
+    let art = storage.art_indexes();
+    let mut indexes = art.list_indexes();
     // sprinter 6bc4a4040eb7 (B3 fix pass): main's index of a table the session's
     // branch defined or dropped does not serve the branch's rows (a definition's
     // PRIMARY KEY / UNIQUE rows come from its schema, in the callers).
     let catalog = storage.catalog();
-    indexes.retain(|(_, table, _, _)| !catalog.branch_overrides(table));
+    indexes.retain(|(name, table, _, _)| {
+        !table.contains('\x01') && !art.is_index_hidden(name) && !catalog.branch_overrides(table)
+    });
     indexes.sort_by(|left, right| left.1.cmp(&right.1).then(left.0.cmp(&right.0)));
     indexes
 }

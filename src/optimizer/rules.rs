@@ -39,6 +39,14 @@ pub trait OptimizationRule: Send + Sync {
 pub struct SelectionPushdownRule;
 
 impl SelectionPushdownRule {
+    /// The longest `AND` list that becomes one filter per part. Every part is a
+    /// level of the plan then, and the passes that merge and split the filters again
+    /// double their work with each one. A longer list stays one filter: it goes
+    /// through projections and joins like that, a scan reads its parts itself, and
+    /// the executor evaluates the parts without a subquery first
+    /// (`executor::scan::LongCondition`).
+    pub(crate) const MOST_PARTS: usize = 8;
+
     /// Create a new selection pushdown rule
     pub fn new() -> Self {
         Self
@@ -329,7 +337,8 @@ impl SelectionPushdownRule {
         }
     }
 
-    /// Split AND predicates and push each part down separately
+    /// Split AND predicates and push each part down separately, up to
+    /// [`Self::MOST_PARTS`]
     fn split_and_push_conjuncts(
         &self,
         mut input: Box<LogicalPlan>,
@@ -337,7 +346,7 @@ impl SelectionPushdownRule {
     ) -> Result<Option<LogicalPlan>> {
         let conjuncts = Self::extract_conjuncts(&predicate);
 
-        if conjuncts.len() <= 1 {
+        if conjuncts.len() <= 1 || conjuncts.len() > Self::MOST_PARTS {
             return Ok(None); // Nothing to split
         }
 
@@ -401,6 +410,8 @@ impl SelectionPushdownRule {
                 let touches_left = refs.iter().any(|r| left_tables.contains(r));
                 let touches_right = refs.iter().any(|r| right_tables.contains(r));
 
+                // Above the join a correlated subquery runs for each joined
+                // row. Below it, or in ON, the row it names is not there.
                 if Self::subquery_needs_joined_row(&conjunct, left, right, touches_left, touches_right) {
                     remaining_preds.push(conjunct);
                     continue;
@@ -706,20 +717,10 @@ impl SelectionPushdownRule {
     }
 
     /// Combine conjuncts with AND
-    pub(crate) fn combine_conjuncts(mut conjuncts: Vec<LogicalExpr>) -> LogicalExpr {
+    pub(crate) fn combine_conjuncts(conjuncts: Vec<LogicalExpr>) -> LogicalExpr {
         debug_assert!(!conjuncts.is_empty());
-        if conjuncts.len() == 1 {
-            return conjuncts.remove(0);
-        }
-        let mut result = conjuncts.remove(0);
-        for conjunct in conjuncts {
-            result = LogicalExpr::BinaryExpr {
-                left: Box::new(result),
-                op: BinaryOperator::And,
-                right: Box::new(conjunct),
-            };
-        }
-        result
+        StorageFilterPushdownRule::combine_predicates(conjuncts)
+            .unwrap_or(LogicalExpr::Literal(crate::Value::Boolean(true)))
     }
 
     /// Extract AND conjuncts from a predicate
@@ -1312,6 +1313,7 @@ impl ConstantFoldingRule {
 
     /// Try to fold an expression to a constant, returning `(folded, changed)`.
     fn fold_expr_tracked(expr: LogicalExpr) -> Result<(LogicalExpr, bool)> {
+        crate::stack_guard::check()?;
         match expr {
             LogicalExpr::BinaryExpr { left, op, right } => {
                 // Recursively fold children
@@ -1700,18 +1702,11 @@ impl StorageFilterPushdownRule {
 
     /// Combine predicates with AND
     fn combine_predicates(predicates: Vec<LogicalExpr>) -> Option<LogicalExpr> {
-        if predicates.is_empty() {
-            return None;
-        }
-
-        let mut iter = predicates.into_iter();
-        let first = iter.next()?;
-
-        Some(iter.fold(first, |acc, p| LogicalExpr::BinaryExpr {
-            left: Box::new(acc),
+        crate::sql::stmt_depth::join_chain(predicates, |left, right| LogicalExpr::BinaryExpr {
+            left: Box::new(left),
             op: BinaryOperator::And,
-            right: Box::new(p),
-        }))
+            right: Box::new(right),
+        })
     }
 }
 

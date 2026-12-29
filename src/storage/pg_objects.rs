@@ -200,7 +200,7 @@ pub enum EnumAddValuePosition {
     After(String),
 }
 
-fn normalize_pg_object_name(name: &str) -> String {
+pub(super) fn normalize_pg_object_name(name: &str) -> String {
     let trimmed = name.trim().to_ascii_lowercase();
     trimmed.strip_prefix("public.").unwrap_or(&trimmed).to_string()
 }
@@ -248,7 +248,7 @@ impl Catalog<'_> {
         format!("meta:domain:{}", normalize_pg_object_name(name)).into_bytes()
     }
 
-    fn rule_key(table_name: &str, rule_name: &str) -> Vec<u8> {
+    pub(super) fn rule_key(table_name: &str, rule_name: &str) -> Vec<u8> {
         format!(
             "meta:rule:{}:{}",
             normalize_pg_object_name(table_name),
@@ -269,11 +269,11 @@ impl Catalog<'_> {
         format!("meta:collation:{}", normalize_pg_object_name(name)).into_bytes()
     }
 
-    fn inherits_key(child_table: &str) -> Vec<u8> {
+    pub(super) fn inherits_key(child_table: &str) -> Vec<u8> {
         format!("meta:inherits:{}", normalize_pg_object_name(child_table)).into_bytes()
     }
 
-    fn table_options_key(table_name: &str) -> Vec<u8> {
+    pub(super) fn table_options_key(table_name: &str) -> Vec<u8> {
         format!("meta:table_options:{}", normalize_pg_object_name(table_name)).into_bytes()
     }
 

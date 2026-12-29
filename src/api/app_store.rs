@@ -5,12 +5,12 @@
 //! session so catalog `GRANT`s, `current_user`, row-level security policies,
 //! and `audit::sink` apply identically to SQL wire connections.
 
-use axum::http::HeaderMap;
 use chrono::Utc;
 use serde_json::{json, Value as JsonValue};
 use std::collections::HashMap;
 use std::sync::Arc;
 
+use crate::api::caller::{Caller, RowScope};
 use crate::api::models::ApiError;
 use crate::api::server::AppState;
 use crate::search::bm25::Bm25Index;
@@ -77,6 +77,7 @@ pub fn ensure_app_schema(db: &EmbeddedDatabase) -> Result<()> {
     }
     db.with_request_branch_scope("main", || {
         let _super_guard = crate::privileges::request::pin_account("postgres");
+        let _rows = crate::privileges::request::with_own_rights();
         db.execute("CREATE SCHEMA IF NOT EXISTS hdb_app")?;
         db.execute(
             "CREATE TABLE IF NOT EXISTS hdb_app.documents (\
@@ -135,32 +136,6 @@ pub fn ensure_app_schema(db: &EmbeddedDatabase) -> Result<()> {
     })
 }
 
-/// Extract caller role from HTTP request scope or `Authorization: Bearer <jwt>`.
-pub fn extract_http_role(
-    headers: Option<&HeaderMap>,
-    state: &AppState,
-) -> std::result::Result<Option<String>, ApiError> {
-    if let Some(account) = crate::privileges::request::account() {
-        return Ok(Some(account.to_string()));
-    }
-    let Some(hdrs) = headers else {
-        return Ok(None);
-    };
-    let bearer_tok = hdrs
-        .get("authorization")
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer ").or_else(|| s.strip_prefix("bearer ")));
-    if let Some(token) = bearer_tok {
-        if let Some(bridge) = &state.auth_bridge {
-            let claim = bridge
-                .decode_role_claim(token)
-                .map_err(|e| ApiError::unauthorized(e.to_string()))?;
-            return Ok(claim);
-        }
-    }
-    Ok(None)
-}
-
 fn record_http_audit(session: u64, role: Option<&str>, sql: &str, outcome: &str, rows: u64) {
     if crate::audit::sink::active().is_none() {
         return;
@@ -175,12 +150,27 @@ fn record_http_audit(session: u64, role: Option<&str>, sql: &str, outcome: &str,
     let _ = crate::audit::sink::record_statement(&ctx, sql, outcome, rows);
 }
 
+/// Whose rows of `hdb_app` a session reaches, on top of what the grants and
+/// policies of its role allow.
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum OwnRows {
+    /// Every row: an account of the server, a service key, the embedded API.
+    All,
+    /// The rows of this app user.
+    Of(String),
+    /// None: a token that names no user.
+    Nobody,
+}
+
 /// Role-scoped database session for `hdb_app.*` SQL queries and DML.
 pub struct AppSession<'a> {
     pub db: &'a EmbeddedDatabase,
     sid: SessionId,
     catalog_role: Option<String>,
+    server_rights: bool,
+    ai_role: Option<String>,
     owner: String,
+    own_rows: OwnRows,
     audit_http: bool,
 }
 
@@ -191,10 +181,50 @@ impl Drop for AppSession<'_> {
 }
 
 impl<'a> AppSession<'a> {
-    /// Open an `AppSession` for HTTP handlers.
-    pub fn open_http(state: &'a AppState, headers: Option<&HeaderMap>) -> std::result::Result<Self, ApiError> {
-        let role = extract_http_role(headers, state)?;
-        Self::open_internal(&state.db, role.as_deref(), true).map_err(ApiError::from)
+    /// Open an `AppSession` for HTTP handlers. An app user reaches the rows
+    /// they own, and owns the rows they create.
+    pub fn open_http(state: &'a AppState, caller: &Caller) -> std::result::Result<Self, ApiError> {
+        let enforce = state
+            .auth_bridge
+            .as_ref()
+            .is_some_and(|bridge| bridge.enforces_token_roles());
+        let listener_account = crate::privileges::request::account();
+        let use_server_rights = matches!(caller, Caller::User { .. })
+            && (enforce
+                || match listener_account.as_deref() {
+                    None => true,
+                    Some(acc) => {
+                        crate::storage::is_reserved_role_name(acc)
+                            || crate::privileges::catalog::snapshot(&state.db.storage)
+                                .map_err(ApiError::from)?
+                                .role(acc)
+                                .is_none_or(|r| r.rolsuper)
+                    }
+                });
+        let mut session = if use_server_rights {
+            let mut s = Self::open_internal(&state.db, Some("postgres"), true).map_err(ApiError::from)?;
+            s.server_rights = true;
+            s.ai_role = match caller.sql_role().as_deref() {
+                Some("service_role") | None => None,
+                Some(candidate) => crate::privileges::catalog::snapshot(&state.db.storage)
+                    .map_err(ApiError::from)?
+                    .role(candidate)
+                    .map(|_| candidate.to_string()),
+            };
+            s
+        } else {
+            let role = caller.sql_role();
+            Self::open_internal(&state.db, role.as_deref(), true).map_err(ApiError::from)?
+        };
+        match caller.row_scope() {
+            RowScope::All => {}
+            RowScope::Owner(user) => {
+                session.owner = user.to_string();
+                session.own_rows = OwnRows::Of(user.to_string());
+            }
+            RowScope::Nobody => session.own_rows = OwnRows::Nobody,
+        }
+        Ok(session)
     }
 
     /// Open an `AppSession` for embedded/REPL callers (uses active request/session role if any).
@@ -211,7 +241,7 @@ impl<'a> AppSession<'a> {
     fn open_internal(db: &'a EmbeddedDatabase, role: Option<&str>, audit_http: bool) -> Result<Self> {
         ensure_app_schema(db)?;
         let catalog_role = match role {
-            Some("service_role") | None => None,
+            Some("service_role") | Some("postgres") | Some("helios") | None => None,
             Some(candidate) => {
                 let snap = crate::privileges::catalog::snapshot(&db.storage)?;
                 snap.role(candidate).map(|_| candidate.to_string())
@@ -222,7 +252,11 @@ impl<'a> AppSession<'a> {
             db.set_session_login_user(created, Some(r.clone()))?;
             created
         } else {
-            db.create_session(role.unwrap_or("heliosdb"), IsolationLevel::ReadCommitted)?
+            let created = db.create_session(role.unwrap_or("heliosdb"), IsolationLevel::ReadCommitted)?;
+            if role.is_some() {
+                db.set_session_login_user(created, None)?;
+            }
+            created
         };
         if audit_http {
             let _ = db.set_session_surface_override(sid, "http", "token");
@@ -240,7 +274,10 @@ impl<'a> AppSession<'a> {
             db,
             sid,
             catalog_role,
+            server_rights: false,
+            ai_role: None,
             owner,
+            own_rows: OwnRows::All,
             audit_http,
         })
     }
@@ -249,22 +286,56 @@ impl<'a> AppSession<'a> {
         &self.owner
     }
 
+    /// The owner of a row this session creates.
+    ///
+    /// # Errors
+    ///
+    /// 42501 for a token that names no user.
+    pub fn new_owner(&self) -> Result<Value> {
+        if self.own_rows == OwnRows::Nobody {
+            return Err(Error::sql_state(
+                "42501",
+                "the token names no user who could own the row",
+            ));
+        }
+        Ok(Value::String(self.owner.clone()))
+    }
+
+    /// The condition that keeps a statement on an `hdb_app` table to the rows
+    /// of the session's user, written after `keyword` (`WHERE` or `AND`); its
+    /// parameter is added to `params`. Every statement that reads, changes or
+    /// deletes rows for an HTTP request carries it.
+    pub fn own_rows(&self, keyword: &str, params: &mut Vec<Value>) -> String {
+        match &self.own_rows {
+            OwnRows::All => String::new(),
+            OwnRows::Of(user) => {
+                params.push(Value::String(user.clone()));
+                format!(" {keyword} owner = ${}", params.len())
+            }
+            OwnRows::Nobody => format!(" {keyword} 1 = 0"),
+        }
+    }
+
     pub fn role_for_ai(&self) -> Option<&str> {
-        self.catalog_role.as_deref()
+        self.ai_role.as_deref().or(self.catalog_role.as_deref())
     }
 
     pub fn query(&self, sql: &str, params: &[Value]) -> Result<Vec<Tuple>> {
-        let _pin = self
-            .catalog_role
-            .as_deref()
-            .map(crate::privileges::request::pin_account);
+        let _pin = if self.server_rights {
+            Some(crate::privileges::request::pin_account("postgres"))
+        } else {
+            self.catalog_role
+                .as_deref()
+                .map(crate::privileges::request::pin_account)
+        };
+        let _own_rights = self.server_rights.then(crate::privileges::request::with_own_rights);
         let res = self.db.query_params_for_session(self.sid, sql, params);
         if self.audit_http {
             match &res {
-                Ok(rows) => record_http_audit(self.sid.0, self.catalog_role.as_deref(), sql, "ok", rows.len() as u64),
+                Ok(rows) => record_http_audit(self.sid.0, self.role_for_ai(), sql, "ok", rows.len() as u64),
                 Err(err) => {
                     let code = crate::protocol::postgres::handler::sqlstate_for_error(err);
-                    record_http_audit(self.sid.0, self.catalog_role.as_deref(), sql, code, 0);
+                    record_http_audit(self.sid.0, self.role_for_ai(), sql, code, 0);
                 }
             }
         }
@@ -272,17 +343,21 @@ impl<'a> AppSession<'a> {
     }
 
     pub fn exec(&self, sql: &str, params: &[Value]) -> Result<u64> {
-        let _pin = self
-            .catalog_role
-            .as_deref()
-            .map(crate::privileges::request::pin_account);
+        let _pin = if self.server_rights {
+            Some(crate::privileges::request::pin_account("postgres"))
+        } else {
+            self.catalog_role
+                .as_deref()
+                .map(crate::privileges::request::pin_account)
+        };
+        let _own_rights = self.server_rights.then(crate::privileges::request::with_own_rights);
         let res = self.db.execute_params_for_session(self.sid, sql, params);
         if self.audit_http {
             match &res {
-                Ok(affected) => record_http_audit(self.sid.0, self.catalog_role.as_deref(), sql, "ok", *affected),
+                Ok(affected) => record_http_audit(self.sid.0, self.role_for_ai(), sql, "ok", *affected),
                 Err(err) => {
                     let code = crate::protocol::postgres::handler::sqlstate_for_error(err);
-                    record_http_audit(self.sid.0, self.catalog_role.as_deref(), sql, code, 0);
+                    record_http_audit(self.sid.0, self.role_for_ai(), sql, code, 0);
                 }
             }
         }
@@ -567,6 +642,7 @@ pub fn insert_document_and_chunks(
     chunk_spec: Option<(&str, usize, usize, Option<usize>)>,
     embed: bool,
 ) -> Result<(StoredDocument, Option<Vec<StoredChunk>>)> {
+    let owner = sess.new_owner()?;
     let now = Utc::now().to_rfc3339();
     // Pre-compute embeddings if requested BEFORE mutating rows so an unconfigured
     // provider fails cleanly with 0A000 (HTTP 422) without leaving partial rows!
@@ -594,7 +670,7 @@ pub fn insert_document_and_chunks(
         &[
             Value::String(id.to_string()),
             Value::String(collection.to_string()),
-            Value::String(sess.owner().to_string()),
+            owner.clone(),
             Value::String(content.to_string()),
             encode_metadata_map(metadata),
             Value::String(now.clone()),
@@ -615,7 +691,7 @@ pub fn insert_document_and_chunks(
                     Value::String(cid.clone()),
                     Value::String(id.to_string()),
                     Value::String(collection.to_string()),
-                    Value::String(sess.owner().to_string()),
+                    owner.clone(),
                     Value::Int4(idx as i32),
                     Value::Int4(start_off as i32),
                     Value::Int4(end_off as i32),
@@ -649,7 +725,7 @@ pub fn insert_document_and_chunks(
                     Value::String(cid),
                     Value::String(id.to_string()),
                     Value::String(collection.to_string()),
-                    Value::String(sess.owner().to_string()),
+                    owner.clone(),
                     Value::Int4(char_len as i32),
                     Value::String(content.to_string()),
                     encode_vec_f32(Some(&vec)),
@@ -676,26 +752,34 @@ pub fn insert_document_and_chunks(
 }
 
 pub fn load_document(sess: &AppSession<'_>, collection: Option<&str>, doc_id: &str) -> Result<Option<StoredDocument>> {
-    let rows = match collection {
-        Some(coll) => sess.query(
-            "SELECT id, collection, owner, content, metadata, created_at, updated_at \
-             FROM hdb_app.documents WHERE id = $1 AND collection = $2",
-            &[Value::String(doc_id.to_string()), Value::String(coll.to_string())],
-        )?,
-        None => sess.query(
-            "SELECT id, collection, owner, content, metadata, created_at, updated_at \
-             FROM hdb_app.documents WHERE id = $1",
-            &[Value::String(doc_id.to_string())],
-        )?,
+    let mut params = vec![Value::String(doc_id.to_string())];
+    let in_collection = match collection {
+        Some(coll) => {
+            params.push(Value::String(coll.to_string()));
+            " AND collection = $2"
+        }
+        None => "",
     };
+    let own = sess.own_rows("AND", &mut params);
+    let rows = sess.query(
+        &format!(
+            "SELECT id, collection, owner, content, metadata, created_at, updated_at \
+             FROM hdb_app.documents WHERE id = $1{in_collection}{own}"
+        ),
+        &params,
+    )?;
     Ok(rows.first().map(parse_doc_row))
 }
 
 pub fn load_document_chunks(sess: &AppSession<'_>, doc_id: &str) -> Result<Vec<StoredChunk>> {
+    let mut params = vec![Value::String(doc_id.to_string())];
+    let own = sess.own_rows("AND", &mut params);
     let rows = sess.query(
-        "SELECT chunk_id, doc_id, chunk_index, start_offset, end_offset, content, embedding, metadata \
-         FROM hdb_app.document_chunks WHERE doc_id = $1 ORDER BY chunk_index ASC",
-        &[Value::String(doc_id.to_string())],
+        &format!(
+            "SELECT chunk_id, doc_id, chunk_index, start_offset, end_offset, content, embedding, metadata \
+             FROM hdb_app.document_chunks WHERE doc_id = $1{own} ORDER BY chunk_index ASC"
+        ),
+        &params,
     )?;
     Ok(rows.iter().map(parse_chunk_row).collect())
 }
@@ -718,9 +802,11 @@ pub fn rechunk_stored_document(
         None
     };
 
+    let mut params = vec![Value::String(doc.id.clone())];
+    let own = sess.own_rows("AND", &mut params);
     sess.exec(
-        "DELETE FROM hdb_app.document_chunks WHERE doc_id = $1",
-        &[Value::String(doc.id.clone())],
+        &format!("DELETE FROM hdb_app.document_chunks WHERE doc_id = $1{own}"),
+        &params,
     )?;
 
     let mut out = Vec::with_capacity(parts.len());
@@ -768,18 +854,21 @@ pub fn search_visible_documents(
     if limit == 0 || query.trim().is_empty() {
         return Ok(Vec::new());
     }
-    let rows = match collection {
-        Some(coll) => sess.query(
-            "SELECT id, collection, owner, content, metadata, created_at, updated_at \
-             FROM hdb_app.documents WHERE collection = $1 ORDER BY created_at ASC, id ASC",
-            &[Value::String(coll.to_string())],
-        )?,
-        None => sess.query(
-            "SELECT id, collection, owner, content, metadata, created_at, updated_at \
-             FROM hdb_app.documents ORDER BY created_at ASC, id ASC",
-            &[],
-        )?,
+    let mut params = Vec::new();
+    let condition = match collection {
+        Some(coll) => {
+            params.push(Value::String(coll.to_string()));
+            format!(" WHERE collection = $1{}", sess.own_rows("AND", &mut params))
+        }
+        None => sess.own_rows("WHERE", &mut params),
     };
+    let rows = sess.query(
+        &format!(
+            "SELECT id, collection, owner, content, metadata, created_at, updated_at \
+             FROM hdb_app.documents{condition} ORDER BY created_at ASC, id ASC"
+        ),
+        &params,
+    )?;
     let docs: Vec<StoredDocument> = rows
         .iter()
         .map(parse_doc_row)
@@ -861,17 +950,21 @@ pub fn search_visible_documents(
 // ── Agent Session Operations ─────────────────────────────────────────────────
 
 pub fn load_session(sess: &AppSession<'_>, session_id: &str) -> Result<Option<StoredSession>> {
+    let mut params = vec![Value::String(session_id.to_string())];
+    let own = sess.own_rows("AND", &mut params);
     let rows = sess.query(
-        "SELECT session_id, owner, token_limit, summarization, summary, metadata, created_at, updated_at \
-         FROM hdb_app.agent_sessions WHERE session_id = $1",
-        &[Value::String(session_id.to_string())],
+        &format!(
+            "SELECT session_id, owner, token_limit, summarization, summary, metadata, created_at, updated_at \
+             FROM hdb_app.agent_sessions WHERE session_id = $1{own}"
+        ),
+        &params,
     )?;
     let Some(row) = rows.first() else {
         return Ok(None);
     };
     let msg_rows = sess.query(
-        "SELECT content FROM hdb_app.agent_messages WHERE session_id = $1",
-        &[Value::String(session_id.to_string())],
+        &format!("SELECT content FROM hdb_app.agent_messages WHERE session_id = $1{own}"),
+        &params,
     )?;
     let message_count = msg_rows.len();
     let token_count: usize = msg_rows.iter().map(|r| estimate_tokens(&val_str(r, 0))).sum();
@@ -894,18 +987,24 @@ pub fn list_visible_sessions(
     limit: usize,
     offset: usize,
 ) -> Result<(Vec<StoredSession>, usize)> {
+    let mut params = Vec::new();
+    let own = sess.own_rows("WHERE", &mut params);
     let all_rows = sess.query(
-        "SELECT session_id, owner, token_limit, summarization, summary, metadata, created_at, updated_at \
-         FROM hdb_app.agent_sessions ORDER BY created_at DESC, session_id ASC",
-        &[],
+        &format!(
+            "SELECT session_id, owner, token_limit, summarization, summary, metadata, created_at, updated_at \
+             FROM hdb_app.agent_sessions{own} ORDER BY created_at DESC, session_id ASC"
+        ),
+        &params,
     )?;
     let total = all_rows.len();
     let mut out = Vec::new();
     for row in all_rows.into_iter().skip(offset).take(limit) {
         let sid = val_str(&row, 0);
+        let mut params = vec![Value::String(sid.clone())];
+        let own = sess.own_rows("AND", &mut params);
         let msg_rows = sess.query(
-            "SELECT content FROM hdb_app.agent_messages WHERE session_id = $1",
-            &[Value::String(sid.clone())],
+            &format!("SELECT content FROM hdb_app.agent_messages WHERE session_id = $1{own}"),
+            &params,
         )?;
         let message_count = msg_rows.len();
         let token_count: usize = msg_rows.iter().map(|r| estimate_tokens(&val_str(r, 0))).sum();
@@ -974,9 +1073,11 @@ pub fn append_session_message(
             Value::String(now.clone()),
         ],
     )?;
+    let mut params = vec![Value::String(now.clone()), Value::String(session_id.to_string())];
+    let own = sess.own_rows("AND", &mut params);
     sess.exec(
-        "UPDATE hdb_app.agent_sessions SET updated_at = $1 WHERE session_id = $2",
-        &[Value::String(now.clone()), Value::String(session_id.to_string())],
+        &format!("UPDATE hdb_app.agent_sessions SET updated_at = $1 WHERE session_id = $2{own}"),
+        &params,
     )?;
 
     let meta_json = metadata.map_or_else(
@@ -1003,10 +1104,14 @@ pub fn load_session_messages_raw(
     sess: &AppSession<'_>,
     session_id: &str,
 ) -> Result<Vec<(usize, AgentMessage, Option<Vec<f32>>)>> {
+    let mut params = vec![Value::String(session_id.to_string())];
+    let own = sess.own_rows("AND", &mut params);
     let rows = sess.query(
-        "SELECT msg_id, msg_index, role, content, name, function_call, tool_calls, embedding, metadata, created_at \
-         FROM hdb_app.agent_messages WHERE session_id = $1 ORDER BY msg_index ASC",
-        &[Value::String(session_id.to_string())],
+        &format!(
+            "SELECT msg_id, msg_index, role, content, name, function_call, tool_calls, embedding, metadata, \
+             created_at FROM hdb_app.agent_messages WHERE session_id = $1{own} ORDER BY msg_index ASC"
+        ),
+        &params,
     )?;
     let mut out = Vec::with_capacity(rows.len());
     for r in &rows {

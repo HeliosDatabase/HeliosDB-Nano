@@ -1708,6 +1708,18 @@ impl StorageEngine {
         }
     }
 
+    pub(crate) fn apply_committed_trigger_overlay(&self, overlay: &super::ddl_journal::TriggerOverlay) {
+        if overlay.is_empty() {
+            return;
+        }
+        let registry = LIVE_TRIGGER_REGISTRIES
+            .get(&self.instance_id())
+            .and_then(|registry| registry.upgrade());
+        if let Some(registry) = registry {
+            registry.apply_committed_overlay(overlay);
+        }
+    }
+
     /// sprinter 6bc4a4040eb7 (B3 fix pass): fail the MERGE at the n-th tick of
     /// `site` on this engine (`0`: the first tick), once. For the
     /// crash-consistency tests.

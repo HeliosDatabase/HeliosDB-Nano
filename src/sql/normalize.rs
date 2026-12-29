@@ -118,6 +118,11 @@ pub(crate) fn normalize_select_literals(sql: &str) -> Option<(String, Vec<Value>
         if b == b'$' {
             return None;
         }
+        // Bare `?` placeholder (SQLite / MySQL / polyglot) or JSON `?`
+        // operator outside literals/identifiers/comments: never mix with `$N`.
+        if b == b'?' {
+            return None;
+        }
 
         // --- string literal ---
         if b == b'\'' {
@@ -354,7 +359,13 @@ pub(crate) fn normalize_select_literals(sql: &str) -> Option<(String, Vec<Value>
             break;
         }
 
-        // Default: copy this byte through. (ASCII operators, commas, spaces.)
+        // A name with characters outside ASCII: the word reader above takes
+        // ASCII letters only and would split it. Leave it to the parser.
+        if !b.is_ascii() {
+            return None;
+        }
+
+        // Default: copy this byte through. (Operators, commas, spaces.)
         out.push(b as char);
         i += 1;
     }
@@ -629,6 +640,14 @@ mod tests {
         let (s, p) = norm("SELECT x FROM t WHERE name = 'O''Brien'").unwrap();
         assert_eq!(s, "SELECT x FROM t WHERE name = $1");
         assert_eq!(p, vec![Value::String("O'Brien".to_string())]);
+    }
+
+    #[test]
+    fn a_name_outside_ascii_is_left_to_the_parser() {
+        assert_eq!(norm("SELECT x FROM t WHERE ñ2 = 1"), None);
+        let (s, p) = norm("SELECT x FROM t WHERE \"ñ2\" = 'ñ'").unwrap();
+        assert_eq!(s, "SELECT x FROM t WHERE \"ñ2\" = $1");
+        assert_eq!(p, vec![Value::String("ñ".to_string())]);
     }
 
     #[test]
@@ -1199,5 +1218,27 @@ mod differential {
             normalized_count >= 250,
             "fuzz corpus should mostly normalize, got {normalized_count}/300"
         );
+    }
+
+    #[test]
+    fn bails_on_bare_question_mark_but_normalizes_quoted_question_mark() {
+        use crate::Value;
+        assert_eq!(normalize_select_literals("SELECT id FROM pub_items WHERE id = ?"), None);
+        assert_eq!(
+            normalize_select_literals("SELECT id FROM pub_items WHERE id = ? AND k = 'abc'"),
+            None
+        );
+
+        let (nsql, params) = normalize_select_literals("SELECT '?' FROM pub_items WHERE id = 1").unwrap();
+        assert_eq!(nsql, "SELECT '?' FROM pub_items WHERE id = $1");
+        assert_eq!(params, vec![Value::Int4(1)]);
+
+        let (nsql, params) = normalize_select_literals("SELECT id FROM pub_items WHERE k = '?' AND id = 1").unwrap();
+        assert_eq!(nsql, "SELECT id FROM pub_items WHERE k = $1 AND id = $2");
+        assert_eq!(params, vec![Value::String("?".into()), Value::Int4(1)]);
+
+        let (nsql, params) = normalize_select_literals(r#"SELECT "q?" FROM pub_items WHERE id = 1"#).unwrap();
+        assert_eq!(nsql, r#"SELECT "q?" FROM pub_items WHERE id = $1"#);
+        assert_eq!(params, vec![Value::Int4(1)]);
     }
 }

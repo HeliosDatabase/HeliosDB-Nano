@@ -13,26 +13,35 @@
 //! - Dedicated `"nano-lgwr"` OS thread combining a high-frequency 200 us
 //!   heartbeat (or 128 KiB dirty-byte watermark) with 0 us instant demand
 //!   beats for `durable_commit = true` commits.
+//!
+//! What a crash may rely on:
+//! - A record is admitted before it is staged ([`DirectRedoLgwr::admit`]): its blocks are
+//!   set aside, so the writer never reaches a block the last checkpoint still needs. A
+//!   commit that finds no room waits for a checkpoint, or is refused with nothing written.
+//! - A checkpoint takes its position while no commit is between its record and its rows,
+//!   and only at the end of a record.
+//! - Every write marks its blocks with the block it began at, which lets recovery
+//!   (`super::redo_scan`) tell the end of the log from a hole in it.
 
 use crate::{Error, Result};
-use parking_lot::{Condvar, Mutex};
-use rocksdb::{WriteBatch, WriteOptions, DB};
+use parking_lot::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWriteGuard};
+use rocksdb::DB;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
-use tracing::{debug, info, warn};
+use tracing::{debug, warn};
 
-const REDO_DIR_NAME: &str = "redo";
-const META_FILE_NAME: &str = "redo.meta";
-const NUM_SEGMENTS: usize = 4;
+pub(super) const REDO_DIR_NAME: &str = "redo";
+pub(super) const META_FILE_NAME: &str = "redo.meta";
+pub(super) const NUM_SEGMENTS: usize = 4;
 
 #[cfg(not(test))]
-const DEFAULT_SEGMENT_BYTES: u64 = 16 * 1024 * 1024;
+pub(super) const DEFAULT_SEGMENT_BYTES: u64 = 16 * 1024 * 1024;
 #[cfg(test)]
-const DEFAULT_SEGMENT_BYTES: u64 = 2 * 1024 * 1024;
+pub(super) const DEFAULT_SEGMENT_BYTES: u64 = 2 * 1024 * 1024;
 
 #[cfg(not(test))]
 const DEFAULT_RING_BYTES: usize = 16 * 1024 * 1024;
@@ -40,18 +49,26 @@ const DEFAULT_RING_BYTES: usize = 16 * 1024 * 1024;
 const DEFAULT_RING_BYTES: usize = 2 * 1024 * 1024;
 
 const IO_BUF_BYTES: usize = 2 * 1024 * 1024;
-const SECTOR_BYTES: usize = 4096;
-const SECTOR_HDR_BYTES: usize = 24;
+pub(super) const SECTOR_BYTES: usize = 4096;
+pub(super) const SECTOR_HDR_BYTES: usize = 24;
 const SECTOR_PAYLOAD_BYTES: usize = SECTOR_BYTES - SECTOR_HDR_BYTES; // 4072
-const SLOT_BYTES: usize = 64;
-const REC_HDR_BYTES: usize = 24;
+pub(super) const SLOT_BYTES: usize = 64;
+pub(super) const REC_HDR_BYTES: usize = 24;
 
-const REC_MAGIC: u32 = 0x4844_5243; // "HDRC"
+pub(super) const REC_MAGIC: u32 = 0x4844_5243; // "HDRC"
 const SECTOR_MAGIC: u32 = 0x4844_524C; // "HDRL"
 const META_MAGIC: u32 = 0x4844_524D; // "HDRM"
 
+#[cfg(test)]
 const SECTOR_FLAG_PARTIAL: u16 = 1;
-const SECTOR_FLAG_SEALED: u16 = 2;
+pub(super) const SECTOR_FLAG_SEALED: u16 = 2;
+/// `overwrite_gen` counts the blocks back to the first one of the same write.
+const SECTOR_FLAG_WRITE_START: u16 = 4;
+
+/// The most one write of the log takes from the ring.
+const MAX_WRITE_BYTES: usize = IO_BUF_BYTES / 2;
+/// How long a commit waits for room while no checkpoint finishes.
+const ROOM_PATIENCE: Duration = Duration::from_secs(60);
 
 const DIRTY_WATERMARK_BYTES: u64 = 131_072; // 128 KiB
 const HEARTBEAT_US: u64 = 200;
@@ -61,7 +78,7 @@ const EARLY_FLUSH_WAITERS: u64 = 8;
 const LGWR_PARKED: u8 = 0;
 const LGWR_AWAKE: u8 = 1;
 
-const INITIAL_STREAM_SEQ: u64 = 64;
+pub(super) const INITIAL_STREAM_SEQ: u64 = 64;
 
 #[repr(C, align(64))]
 struct CacheAlignedU64 {
@@ -187,6 +204,8 @@ struct AlignedRedoRing {
     wake_target_waiters: AtomicU64,
     durable_next_block: AtomicU64,
     checkpoint_start_block: AtomicU64,
+    /// No record admitted so far can make the log reach this block.
+    admitted_end_block: AtomicU64,
     base_window_us: u64,
     non_durable_heartbeat_us: u64,
     lgwr: CacheAlignedState,
@@ -194,6 +213,8 @@ struct AlignedRedoRing {
     space_cv: Condvar,
     doorbell_mu: Mutex<()>,
     doorbell_cv: Condvar,
+    /// The end of the last durable record (its LSN and the block after it): where a
+    /// checkpoint may let recovery start.
     durable_mu: Mutex<(u64, u64)>,
     durable_cv: Condvar,
     durable_notify_async: tokio::sync::Notify,
@@ -229,6 +250,7 @@ impl AlignedRedoRing {
             wake_target_waiters: AtomicU64::new(EARLY_FLUSH_WAITERS),
             durable_next_block: AtomicU64::new(initial_next_block),
             checkpoint_start_block: AtomicU64::new(initial_next_block),
+            admitted_end_block: AtomicU64::new(initial_next_block),
             base_window_us,
             non_durable_heartbeat_us: if durable_commit {
                 DURABLE_HEARTBEAT_US
@@ -394,18 +416,7 @@ impl AlignedRedoRing {
 
     fn stage_point_op(&self, is_put: bool, key: &[u8], value: Option<&[u8]>) -> Result<u64> {
         let val_slice = value.unwrap_or(&[]);
-        let k_var = varint32_len(key.len() as u32);
-        let v_var = if is_put {
-            varint32_len(val_slice.len() as u32)
-        } else {
-            0
-        };
-        let batch_len = 12usize
-            .saturating_add(1)
-            .saturating_add(k_var)
-            .saturating_add(key.len())
-            .saturating_add(v_var)
-            .saturating_add(if is_put { val_slice.len() } else { 0 });
+        let batch_len = point_batch_len(is_put, key, val_slice);
 
         let mut stack_buf = [0u8; 512];
         if let Some(buf) = stack_buf.get_mut(..batch_len) {
@@ -640,7 +651,7 @@ impl SegmentPool {
         }
     }
 
-    #[inline]
+    #[cfg(test)]
     fn locate(&self, phys_block: u64) -> Option<(&File, usize, u64)> {
         let wrapped = phys_block % self.total_blocks;
         let seg_idx = (wrapped / self.blocks_per_seg) as usize;
@@ -677,6 +688,7 @@ impl SegmentPool {
         Ok(())
     }
 
+    #[cfg(test)]
     fn read_sector(&self, phys_block: u64, sector_buf: &mut AlignedRedoBuf) -> Result<()> {
         let (file, _, offset) = self
             .locate(phys_block)
@@ -697,6 +709,27 @@ impl SegmentPool {
             out.copy_from_slice(src);
         }
         Ok(out)
+    }
+
+    #[cfg(test)]
+    fn try_read_sector_for_test(&self, phys_block: u64) -> Result<Option<[u8; SECTOR_BYTES]>> {
+        let (file, seg_idx, offset) = self
+            .locate(phys_block)
+            .ok_or_else(|| Error::internal("redo physical block locate failed"))?;
+        let initialized = self
+            .seg_initialized
+            .get(seg_idx)
+            .is_some_and(|f| f.load(Ordering::Acquire));
+        if !initialized {
+            let file_len = file
+                .metadata()
+                .map_err(|e| Error::storage(format!("redo segment metadata failed: {e}")))?
+                .len();
+            if file_len < offset + SECTOR_BYTES as u64 {
+                return Ok(None);
+            }
+        }
+        self.read_sector_for_test(phys_block).map(Some)
     }
 }
 
@@ -828,7 +861,7 @@ fn preallocate_and_zero_file(path: &Path, current_len: u64, size_bytes: u64) -> 
 }
 
 #[cfg(unix)]
-fn sync_dir(dir: &Path) -> Result<()> {
+pub(super) fn sync_dir(dir: &Path) -> Result<()> {
     let f = OpenOptions::new()
         .read(true)
         .open(dir)
@@ -838,7 +871,7 @@ fn sync_dir(dir: &Path) -> Result<()> {
 }
 
 #[cfg(not(unix))]
-fn sync_dir(_dir: &Path) -> Result<()> {
+pub(super) fn sync_dir(_dir: &Path) -> Result<()> {
     Ok(())
 }
 
@@ -932,14 +965,23 @@ fn pread_exact_at(file: &File, dst: &mut [u8], offset: u64) -> Result<()> {
 }
 
 #[derive(Debug, Clone, Copy)]
-struct DecodedSector {
-    logical_block: u64,
-    overwrite_gen: u32,
-    valid_len: usize,
-    flags: u16,
+pub(super) struct DecodedSector {
+    pub(super) logical_block: u64,
+    pub(super) overwrite_gen: u32,
+    pub(super) valid_len: usize,
+    pub(super) flags: u16,
 }
 
-fn decode_sector(raw: &[u8]) -> Option<DecodedSector> {
+impl DecodedSector {
+    /// The first block of the write this block belongs to. Everything before it was
+    /// durable when the write began. `None` in the logs of earlier releases.
+    pub(super) fn write_start(&self) -> Option<u64> {
+        (self.flags & SECTOR_FLAG_WRITE_START != 0)
+            .then(|| self.logical_block.saturating_sub(u64::from(self.overwrite_gen)))
+    }
+}
+
+pub(super) fn decode_sector(raw: &[u8]) -> Option<DecodedSector> {
     if raw.len() < SECTOR_BYTES {
         return None;
     }
@@ -1000,13 +1042,15 @@ fn stamp_sector_header(sector: &mut [u8], logical_block: u64, overwrite_gen: u32
 }
 
 #[derive(Debug, Clone, Copy)]
-struct MetaSuperblock {
-    meta_epoch: u64,
-    checkpoint_lsn: u64,
-    start_logical_block: u64,
-    start_block_stream_base: u64,
-    segment_bytes: u64,
-    num_segments: u32,
+pub(super) struct MetaSuperblock {
+    pub(super) meta_epoch: u64,
+    pub(super) checkpoint_lsn: u64,
+    pub(super) start_logical_block: u64,
+    pub(super) start_block_stream_base: u64,
+    pub(super) segment_bytes: u64,
+    pub(super) num_segments: u32,
+    /// The log was durable up to here when this was written; 0 from earlier releases.
+    pub(super) durable_block: u64,
 }
 
 impl MetaSuperblock {
@@ -1033,6 +1077,9 @@ impl MetaSuperblock {
         if let Some(s) = buf.get_mut(48..52) {
             s.copy_from_slice(&self.num_segments.to_le_bytes());
         }
+        if let Some(s) = buf.get_mut(52..60) {
+            s.copy_from_slice(&self.durable_block.to_le_bytes());
+        }
         let crc = buf.get(8..64).map_or(0, crc32fast::hash);
         if let Some(s) = buf.get_mut(4..8) {
             s.copy_from_slice(&crc.to_le_bytes());
@@ -1058,6 +1105,7 @@ impl MetaSuperblock {
         let start_block_stream_base = u64::from_le_bytes(raw.get(32..40)?.try_into().ok()?);
         let segment_bytes = u64::from_le_bytes(raw.get(40..48)?.try_into().ok()?);
         let num_segments = u32::from_le_bytes(raw.get(48..52)?.try_into().ok()?);
+        let durable_block = u64::from_le_bytes(raw.get(52..60)?.try_into().ok()?);
         Some(Self {
             meta_epoch,
             checkpoint_lsn,
@@ -1065,11 +1113,12 @@ impl MetaSuperblock {
             start_block_stream_base,
             segment_bytes,
             num_segments,
+            durable_block,
         })
     }
 }
 
-fn read_meta_superblock(redo_dir: &Path) -> Result<Option<MetaSuperblock>> {
+pub(super) fn read_meta_superblock(redo_dir: &Path) -> Result<Option<MetaSuperblock>> {
     let path = redo_dir.join(META_FILE_NAME);
     if !path.exists() {
         return Ok(None);
@@ -1100,7 +1149,7 @@ fn read_meta_superblock(redo_dir: &Path) -> Result<Option<MetaSuperblock>> {
     Ok(best)
 }
 
-fn write_meta_superblock(redo_dir: &Path, sb: &MetaSuperblock) -> Result<()> {
+pub(super) fn write_meta_superblock(redo_dir: &Path, sb: &MetaSuperblock) -> Result<()> {
     let path = redo_dir.join(META_FILE_NAME);
     let existed = path.exists();
     let file = OpenOptions::new()
@@ -1157,6 +1206,33 @@ struct LgwrTailState {
     ewma_flush_us: u64,
     ewma_durable_cohort_x16: u64,
     last_multi_client_at: Option<Instant>,
+    /// What is left of a record that is larger than one write, and what it was admitted for.
+    open_record: (usize, u64),
+    /// Blocks written for records whose admission is not given back yet.
+    unsettled_blocks: u64,
+}
+
+/// The blocks a record of `padded` bytes is admitted for. Records written together share
+/// blocks, and one larger than a write rounds up once per write, so this is never too few.
+fn blocks_of_record(padded: usize) -> u64 {
+    (padded.div_ceil(SECTOR_PAYLOAD_BYTES) + padded.saturating_sub(1) / MAX_WRITE_BYTES) as u64
+}
+
+fn padded_record_len(payload_len: usize) -> usize {
+    REC_HDR_BYTES.saturating_add(payload_len).next_multiple_of(SLOT_BYTES)
+}
+
+/// The length of the single-operation batch `encode_point_write_batch` makes.
+fn point_batch_len(is_put: bool, key: &[u8], value: &[u8]) -> usize {
+    let value_len = if is_put {
+        varint32_len(value.len() as u32).saturating_add(value.len())
+    } else {
+        0
+    };
+    13usize
+        .saturating_add(varint32_len(key.len() as u32))
+        .saturating_add(key.len())
+        .saturating_add(value_len)
 }
 
 impl LgwrTailState {
@@ -1168,7 +1244,149 @@ impl LgwrTailState {
             ewma_flush_us: 0,
             ewma_durable_cohort_x16: 16,
             last_multi_client_at: None,
+            open_record: (0, 0),
+            unsettled_blocks: 0,
         })
+    }
+}
+
+/// Where a test holds, fails or observes the log, so that a crash test does not depend on
+/// timing.
+#[cfg(any(test, feature = "internal-tests"))]
+#[derive(Default)]
+pub(crate) struct RedoTestHooks {
+    /// In a checkpoint, before RocksDB's flush. An error fails the checkpoint.
+    before_flush: Mutex<Option<RedoTestHook>>,
+    /// In a write, after its record is staged and before its rows are applied.
+    after_stage: Mutex<Option<RedoTestHook>>,
+    /// In the log writer, before it takes what is staged. An error is ignored.
+    before_log_write: Mutex<Option<RedoTestHook>>,
+    /// In a write that bypasses the ring, before RocksDB's own log takes it.
+    before_native_write: Mutex<Option<RedoTestHook>>,
+    /// Records that are still admitted before one is refused; 0 is off.
+    refuse_countdown: AtomicU64,
+    /// How long a write waits for a checkpoint that does not finish, in milliseconds; 0 is
+    /// the default.
+    patience_ms: AtomicU64,
+}
+
+#[cfg(any(test, feature = "internal-tests"))]
+type RedoTestHook = Arc<dyn Fn() -> Result<()> + Send + Sync>;
+
+#[cfg(any(test, feature = "internal-tests"))]
+impl RedoTestHooks {
+    pub(crate) fn set_before_flush(&self, hook: Option<RedoTestHook>) {
+        *self.before_flush.lock() = hook;
+    }
+
+    pub(crate) fn set_after_stage(&self, hook: Option<RedoTestHook>) {
+        *self.after_stage.lock() = hook;
+    }
+
+    pub(crate) fn set_before_log_write(&self, hook: Option<RedoTestHook>) {
+        *self.before_log_write.lock() = hook;
+    }
+
+    pub(crate) fn set_before_native_write(&self, hook: Option<RedoTestHook>) {
+        *self.before_native_write.lock() = hook;
+    }
+
+    pub(crate) fn set_patience(&self, patience: Duration) {
+        self.patience_ms.store(patience.as_millis() as u64, Ordering::SeqCst);
+    }
+
+    fn patience(&self) -> Option<Duration> {
+        match self.patience_ms.load(Ordering::SeqCst) {
+            0 => None,
+            ms => Some(Duration::from_millis(ms)),
+        }
+    }
+
+    /// Refuse the `nth` record from now on (1 is the next one), once.
+    pub(crate) fn refuse_nth_record(&self, nth: u64) {
+        self.refuse_countdown.store(nth, Ordering::SeqCst);
+    }
+
+    /// Whether the refusal asked for has not happened yet.
+    pub(crate) fn refusal_is_pending(&self) -> bool {
+        self.refuse_countdown.load(Ordering::SeqCst) != 0
+    }
+
+    fn refuses_this_record(&self) -> bool {
+        self.refuse_countdown
+            .fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| left.checked_sub(1))
+            == Ok(1)
+    }
+
+    fn run(hook: &Mutex<Option<RedoTestHook>>) -> Result<()> {
+        let hook = hook.lock().clone();
+        hook.map_or(Ok(()), |hook| hook())
+    }
+
+    pub(super) fn run_after_stage(&self) -> Result<()> {
+        Self::run(&self.after_stage)
+    }
+
+    pub(super) fn run_before_native_write(&self) -> Result<()> {
+        Self::run(&self.before_native_write)
+    }
+}
+
+/// The right to stage one record and apply its rows. No checkpoint takes its position
+/// while one is held: drop it once the rows are in the memtable, before waiting for
+/// anything else.
+pub(super) struct RedoTicket<'a> {
+    redo: &'a DirectRedoLgwr,
+    /// Blocks set aside for the record, until it is staged.
+    blocks: u64,
+    _applying: RwLockReadGuard<'a, ()>,
+}
+
+impl RedoTicket<'_> {
+    /// Stage the batch the ticket was taken for.
+    pub(super) fn stage(&mut self, raw_batch: &[u8]) -> Result<u64> {
+        let lsn = self.redo.ring.stage_bytes(raw_batch)?;
+        self.staged(raw_batch.len());
+        Ok(lsn)
+    }
+
+    /// Stage the single Put or Delete the ticket was taken for, without a `WriteBatch`.
+    pub(super) fn stage_point_op(&mut self, is_put: bool, key: &[u8], value: Option<&[u8]>) -> Result<u64> {
+        let lsn = self.redo.ring.stage_point_op(is_put, key, value)?;
+        self.staged(point_batch_len(is_put, key, value.unwrap_or(&[])));
+        Ok(lsn)
+    }
+
+    /// From here on the log writer gives the blocks back.
+    fn staged(&mut self, payload_len: usize) {
+        debug_assert_eq!(self.blocks, blocks_of_record(padded_record_len(payload_len)));
+        self.blocks = 0;
+    }
+}
+
+impl Drop for RedoTicket<'_> {
+    fn drop(&mut self) {
+        if self.blocks > 0 {
+            self.redo
+                .ring
+                .admitted_end_block
+                .fetch_sub(self.blocks, Ordering::AcqRel);
+        }
+    }
+}
+
+/// Keeps every other commit out while a batch that is too large for the log goes through
+/// RocksDB's own.
+pub(super) struct BypassGuard<'a> {
+    _applying: RwLockWriteGuard<'a, ()>,
+    _checkpoint: MutexGuard<'a, ()>,
+}
+
+fn off_worker<T>(f: impl FnOnce() -> T) -> T {
+    if crate::runtime_offload::in_worker_write() {
+        crate::runtime_offload::off_worker(f)
+    } else {
+        f()
     }
 }
 
@@ -1182,8 +1400,14 @@ pub struct DirectRedoLgwr {
     meta_epoch: AtomicU64,
     checkpoint_in_progress: AtomicBool,
     ckpt_mu: Mutex<()>,
-    oversized_mu: Mutex<()>,
+    /// Held shared from a record's staging until its rows are in the memtable, and
+    /// exclusively by a checkpoint while it reads its position. Taken after `ckpt_mu`.
+    applying: RwLock<()>,
+    failed_checkpoints: AtomicU64,
+    last_checkpoint_error: Mutex<String>,
     thread_handle: Mutex<Option<JoinHandle<()>>>,
+    #[cfg(any(test, feature = "internal-tests"))]
+    hooks: RedoTestHooks,
 }
 
 impl std::fmt::Debug for DirectRedoLgwr {
@@ -1212,63 +1436,47 @@ impl DirectRedoLgwr {
         group_commit_window: Duration,
         durable_commit: bool,
     ) -> Result<Arc<Self>> {
+        let resume = match super::redo_scan::RedoScan::for_open(db_path, true, false)? {
+            Some(scan) => Some(scan.recover(db, false)?),
+            None => None,
+        };
+        Self::start(db_path, db, resume, segment_bytes, group_commit_window, durable_commit)
+    }
+
+    /// Start the log writer after recovery, or on a new log.
+    pub(super) fn start(
+        db_path: &Path,
+        db: &Arc<DB>,
+        resume: Option<super::redo_scan::RedoResume>,
+        segment_bytes: Option<u64>,
+        group_commit_window: Duration,
+        durable_commit: bool,
+    ) -> Result<Arc<Self>> {
         let redo_dir = db_path.join(REDO_DIR_NAME);
-        let existing_meta = read_meta_superblock(&redo_dir)?;
-        let seg_bytes = segment_bytes
-            .or_else(|| existing_meta.map(|m| m.segment_bytes))
+        let seg_bytes = resume
+            .map(|r| r.meta.segment_bytes)
+            .or(segment_bytes)
             .unwrap_or(DEFAULT_SEGMENT_BYTES);
-
-        let initial_logical_block = existing_meta.map_or(0, |m| m.start_logical_block);
-        let pool = Arc::new(SegmentPool::open_or_create(
-            &redo_dir,
-            seg_bytes,
-            initial_logical_block,
-        )?);
-        let mut meta = existing_meta.unwrap_or(MetaSuperblock {
-            meta_epoch: 0,
-            checkpoint_lsn: INITIAL_STREAM_SEQ,
-            start_logical_block: 0,
-            start_block_stream_base: INITIAL_STREAM_SEQ,
-            segment_bytes: pool.seg_bytes,
-            num_segments: NUM_SEGMENTS as u32,
-        });
-
-        let mut next_block = meta.start_logical_block;
-        let (replayed, max_end_seq) = Self::recover_sectors_into_db_with_seq(&pool, db, &meta, &mut next_block)?;
-        let fresh_stream_seq = max_end_seq
-            .max(meta.checkpoint_lsn)
-            .max(INITIAL_STREAM_SEQ)
-            .next_multiple_of(SLOT_BYTES as u64);
-
-        if replayed > 0 || (meta.meta_epoch > 0 && next_block != meta.start_logical_block) {
-            if replayed > 0 {
-                db.flush()
-                    .map_err(|e| Error::storage(format!("DirectRedoLgwr recovery memtable flush failed: {e}")))?;
-            }
-            meta.meta_epoch = meta.meta_epoch.saturating_add(1);
-            meta.checkpoint_lsn = fresh_stream_seq;
-            meta.start_logical_block = next_block;
-            meta.start_block_stream_base = fresh_stream_seq;
-            meta.segment_bytes = pool.seg_bytes;
-            meta.num_segments = NUM_SEGMENTS as u32;
-            write_meta_superblock(&redo_dir, &meta)?;
-            if replayed > 0 {
-                info!(
-                    replayed_batches = replayed,
-                    next_logical_block = next_block,
-                    direct_io = pool.direct_io_active,
-                    "DirectRedoLgwr crash recovery replayed batches"
-                );
-            }
-        } else if meta.meta_epoch == 0 && !redo_dir.join(META_FILE_NAME).exists() {
-            meta.meta_epoch = 1;
-            meta.checkpoint_lsn = fresh_stream_seq;
-            meta.start_logical_block = next_block;
-            meta.start_block_stream_base = fresh_stream_seq;
-            meta.segment_bytes = pool.seg_bytes;
-            meta.num_segments = NUM_SEGMENTS as u32;
-            write_meta_superblock(&redo_dir, &meta)?;
-        }
+        let next_block = resume.map_or(0, |r| r.next_block);
+        let fresh_stream_seq = resume.map_or(INITIAL_STREAM_SEQ, |r| r.stream_seq);
+        let pool = Arc::new(SegmentPool::open_or_create(&redo_dir, seg_bytes, next_block)?);
+        let meta_epoch = if let Some(resume) = resume {
+            resume.meta.meta_epoch
+        } else {
+            write_meta_superblock(
+                &redo_dir,
+                &MetaSuperblock {
+                    meta_epoch: 1,
+                    checkpoint_lsn: fresh_stream_seq,
+                    start_logical_block: next_block,
+                    start_block_stream_base: fresh_stream_seq,
+                    segment_bytes: pool.seg_bytes,
+                    num_segments: NUM_SEGMENTS as u32,
+                    durable_block: next_block,
+                },
+            )?;
+            1
+        };
 
         let base_window_us = group_commit_window.as_micros().min(u128::from(u64::MAX)) as u64;
         let ring = Arc::new(AlignedRedoRing::new(
@@ -1284,11 +1492,15 @@ impl DirectRedoLgwr {
             pool: Arc::clone(&pool),
             db_ref: Arc::downgrade(db),
             self_weak: std::sync::OnceLock::new(),
-            meta_epoch: AtomicU64::new(meta.meta_epoch),
+            meta_epoch: AtomicU64::new(meta_epoch),
             checkpoint_in_progress: AtomicBool::new(false),
             ckpt_mu: Mutex::new(()),
-            oversized_mu: Mutex::new(()),
+            applying: RwLock::new(()),
+            failed_checkpoints: AtomicU64::new(0),
+            last_checkpoint_error: Mutex::new(String::new()),
             thread_handle: Mutex::new(None),
+            #[cfg(any(test, feature = "internal-tests"))]
+            hooks: RedoTestHooks::default(),
         });
         let _ = engine.self_weak.set(Arc::downgrade(&engine));
 
@@ -1313,137 +1525,23 @@ impl DirectRedoLgwr {
         Ok(engine)
     }
 
-    #[cfg_attr(not(test), allow(dead_code))]
-    fn recover_sectors_into_db(
-        pool: &SegmentPool,
-        db: &DB,
-        meta: &MetaSuperblock,
-        next_block_out: &mut u64,
-    ) -> Result<usize> {
-        let (replayed, _) = Self::recover_sectors_into_db_with_seq(pool, db, meta, next_block_out)?;
-        Ok(replayed)
-    }
-
-    fn recover_sectors_into_db_with_seq(
-        pool: &SegmentPool,
-        db: &DB,
-        meta: &MetaSuperblock,
-        next_block_out: &mut u64,
-    ) -> Result<(usize, u64)> {
-        let mut cur_l = meta.start_logical_block;
-        let mut byte_stream: Vec<u8> = Vec::new();
-        let mut sec_a = AlignedRedoBuf::new_zeroed(SECTOR_BYTES)?;
-        let mut sec_b = AlignedRedoBuf::new_zeroed(SECTOR_BYTES)?;
-        let max_blocks = pool.total_blocks;
-
-        for _ in 0..max_blocks {
-            let phys_a = cur_l % pool.total_blocks;
-            let phys_b = (cur_l + 1) % pool.total_blocks;
-
-            let dec_a = if pool.read_sector(phys_a, &mut sec_a).is_ok() {
-                decode_sector(sec_a.as_slice()).filter(|d| d.logical_block == cur_l)
-            } else {
-                None
-            };
-            let dec_b = if dec_a.is_none_or(|a| (a.flags & SECTOR_FLAG_SEALED) == 0)
-                && pool.read_sector(phys_b, &mut sec_b).is_ok()
-            {
-                decode_sector(sec_b.as_slice()).filter(|d| d.logical_block == cur_l)
-            } else {
-                None
-            };
-
-            let (chosen, chosen_buf) = match (dec_a, dec_b) {
-                (Some(a), Some(b)) => {
-                    if (a.flags & SECTOR_FLAG_SEALED) != 0 && (b.flags & SECTOR_FLAG_SEALED) == 0 {
-                        (a, &sec_a)
-                    } else if (b.flags & SECTOR_FLAG_SEALED) != 0 && (a.flags & SECTOR_FLAG_SEALED) == 0 {
-                        (b, &sec_b)
-                    } else if b.overwrite_gen > a.overwrite_gen {
-                        (b, &sec_b)
-                    } else {
-                        (a, &sec_a)
-                    }
-                }
-                (Some(a), None) => (a, &sec_a),
-                (None, Some(b)) => (b, &sec_b),
-                (None, None) => break,
-            };
-
-            let end = SECTOR_HDR_BYTES + chosen.valid_len;
-            if let Some(payload) = chosen_buf.as_slice().get(SECTOR_HDR_BYTES..end) {
-                byte_stream.extend_from_slice(payload);
-            }
-            cur_l = cur_l.saturating_add(1);
-            if (chosen.flags & SECTOR_FLAG_SEALED) == 0 {
-                break;
-            }
-        }
-
-        *next_block_out = cur_l;
-        let skip = meta.checkpoint_lsn.saturating_sub(meta.start_block_stream_base) as usize;
-        let Some(mut scan) = byte_stream.get(skip..) else {
-            return Ok((0, meta.checkpoint_lsn));
-        };
-
-        let mut opts = WriteOptions::default();
-        opts.disable_wal(true);
-        let mut replayed = 0usize;
-        let mut max_end_seq = meta.checkpoint_lsn;
-
-        while scan.len() >= REC_HDR_BYTES {
-            let magic = u32::from_le_bytes(
-                scan.get(0..4)
-                    .and_then(|s| s.try_into().ok())
-                    .ok_or_else(|| Error::internal("redo scan slice failed"))?,
-            );
-            if magic != REC_MAGIC {
-                break;
-            }
-            let payload_len = u32::from_le_bytes(
-                scan.get(4..8)
-                    .and_then(|s| s.try_into().ok())
-                    .ok_or_else(|| Error::internal("redo payload len slice failed"))?,
-            ) as usize;
-            let end_seq = u64::from_le_bytes(
-                scan.get(8..16)
-                    .and_then(|s| s.try_into().ok())
-                    .ok_or_else(|| Error::internal("redo end_seq slice failed"))?,
-            );
-            let stored_crc = u32::from_le_bytes(
-                scan.get(16..20)
-                    .and_then(|s| s.try_into().ok())
-                    .ok_or_else(|| Error::internal("redo crc slice failed"))?,
-            );
-            let total_raw = REC_HDR_BYTES.saturating_add(payload_len);
-            let padded_len = total_raw.next_multiple_of(SLOT_BYTES);
-            if scan.len() < padded_len {
-                break;
-            }
-            let Some(payload) = scan.get(REC_HDR_BYTES..total_raw) else {
-                break;
-            };
-            if crc32fast::hash(payload) != stored_crc {
-                break;
-            }
-            max_end_seq = max_end_seq.max(end_seq);
-            if end_seq > meta.checkpoint_lsn && !payload.is_empty() {
-                let batch = WriteBatch::from_data(payload);
-                db.write_opt(batch, &opts)
-                    .map_err(|e| Error::storage(format!("redo replay apply failed: {e}")))?;
-                replayed += 1;
-            }
-            let Some(next_scan) = scan.get(padded_len..) else {
-                break;
-            };
-            scan = next_scan;
-        }
-
-        Ok((replayed, max_end_seq))
-    }
-
     pub fn direct_io_active(&self) -> bool {
         self.pool.direct_io_active
+    }
+
+    /// Wait for a running checkpoint and let no later one flush, so that a test can copy
+    /// the directory file by file and still get the state of one moment.
+    #[cfg(test)]
+    pub(super) fn stop_checkpoints(&self, db: &DB) {
+        self.hooks
+            .set_before_flush(Some(Arc::new(|| Err(Error::storage("stopped by the test")))));
+        // It takes its turn after the running one, and fails at the hook.
+        let _ = self.checkpoint(db);
+    }
+
+    #[cfg(any(test, feature = "internal-tests"))]
+    pub(crate) fn test_hooks(&self) -> &RedoTestHooks {
+        &self.hooks
     }
 
     #[inline]
@@ -1456,85 +1554,149 @@ impl DirectRedoLgwr {
         self.ring.durable_lsn.val.load(Ordering::Acquire)
     }
 
-    /// Returns `true` when `raw_batch_len` fits as one bounded record inside the
-    /// fixed L3-friendly lock-free redo ring (`<= ring_cap - SECTOR_BYTES`).
+    /// Whether a batch of `raw_batch_len` bytes can go through the log at all: it must fit
+    /// in the ring in memory and in half of the pool on disk.
     #[inline]
     pub fn fits_in_ring(&self, raw_batch_len: usize) -> bool {
-        let max_ring_rec = self.ring.buf.len().saturating_sub(SECTOR_BYTES);
-        REC_HDR_BYTES.saturating_add(raw_batch_len).next_multiple_of(SLOT_BYTES) <= max_ring_rec
+        let padded = padded_record_len(raw_batch_len);
+        padded <= self.ring.buf.len().saturating_sub(SECTOR_BYTES)
+            && blocks_of_record(padded) <= self.pool.total_blocks / 2
     }
 
-    /// Prepare an oversized batch (`!fits_in_ring`) to bypass the fixed 16 MiB
-    /// redo ring via RocksDB's native WAL while preserving recovery order:
-    /// flush prior ring commits into SSTs and hold `oversized_mu` across the
-    /// native write so concurrent OLTP ring writers remain unobstructed.
-    pub fn prepare_oversized_native_wal(&self, db: &DB) -> Result<parking_lot::MutexGuard<'_, ()>> {
-        let guard = self.oversized_mu.lock();
+    /// Let a batch the log cannot take (`!fits_in_ring`) go through RocksDB's own log.
+    ///
+    /// Recovery replays this log after RocksDB's. Therefore no record may be left in it
+    /// from before the batch, and none may join until the batch is applied: the first
+    /// checkpoint does most of the work beside other commits, the second is short.
+    pub(super) fn bypass(&self, db: &DB) -> Result<BypassGuard<'_>> {
         self.checkpoint(db)?;
-        Ok(guard)
+        let checkpoint = self.ckpt_mu.lock();
+        let applying = self.applying.write();
+        self.sync_latest()?;
+        if self.recovery_point().0 != self.ring.checkpoint_lsn.val.load(Ordering::Acquire) {
+            let point = self.recovery_point();
+            self.checkpoint_at(db, point)?;
+        }
+        Ok(BypassGuard {
+            _applying: applying,
+            _checkpoint: checkpoint,
+        })
     }
 
-    /// Stage a RocksDB `WriteBatch` into the lock-free redo ring before
-    /// applying to RocksDB memtable with `disable_wal(true)`.
-    pub fn stage_batch(&self, raw_batch: &[u8]) -> Result<u64> {
-        if raw_batch.is_empty() {
-            return Ok(self.durable_lsn());
+    /// Set room in the log aside for a batch of `payload_len` bytes and enter the stretch
+    /// between staging and applying it. Waits for a checkpoint when there is no room.
+    /// After an error nothing is staged: the commit may be reported as not made.
+    pub(super) fn admit(&self, payload_len: usize) -> Result<RedoTicket<'_>> {
+        #[cfg(any(test, feature = "internal-tests"))]
+        if self.hooks.refuses_this_record() {
+            return Err(Self::log_is_full("injected"));
         }
-        if !self.fits_in_ring(raw_batch.len()) {
-            return self.stage_oversized_batch(raw_batch);
-        }
+        self.admit_within(payload_len, self.pool.total_blocks - self.reserved_blocks())
+    }
+
+    /// As [`Self::admit`] for a Put or a Delete of one key.
+    pub(super) fn admit_point_op(&self, is_put: bool, key: &[u8], value: Option<&[u8]>) -> Result<RedoTicket<'_>> {
+        self.admit(point_batch_len(is_put, key, value.unwrap_or(&[])))
+    }
+
+    /// Admit the small record that completes a statement whose rows are already applied.
+    /// It may use the last blocks, which other records leave free for it.
+    pub(super) fn admit_follow_up(&self, key: &[u8], value: &[u8]) -> Result<RedoTicket<'_>> {
+        self.admit_within(point_batch_len(true, key, value), self.pool.total_blocks)
+    }
+
+    fn reserved_blocks(&self) -> u64 {
+        (self.pool.total_blocks / 16).min(64)
+    }
+
+    fn admit_within(&self, payload_len: usize, capacity: u64) -> Result<RedoTicket<'_>> {
+        self.ring.check_error()?;
+        let blocks = blocks_of_record(padded_record_len(payload_len));
         self.maybe_trigger_async_checkpoint();
-        self.ensure_checkpoint_headroom()?;
-        self.ring.stage_bytes(raw_batch)
+        if !self.set_blocks_aside(blocks, capacity) {
+            off_worker(|| self.wait_for_room(blocks, capacity))?;
+        }
+        // Only now: a commit that waits for a checkpoint must not hold it up.
+        let applying = self
+            .applying
+            .try_read()
+            .unwrap_or_else(|| off_worker(|| self.applying.read()));
+        Ok(RedoTicket {
+            redo: self,
+            blocks,
+            _applying: applying,
+        })
     }
 
-    /// Stage a single CF0 Put/Delete into the lock-free redo ring without
-    /// allocating an intermediate C++ `WriteBatch`.
-    pub fn stage_point_op(&self, is_put: bool, key: &[u8], value: Option<&[u8]>) -> Result<u64> {
-        let val_len = value.map_or(0, <[u8]>::len);
-        let approx = REC_HDR_BYTES + 24 + key.len() + val_len;
-        if approx.next_multiple_of(SLOT_BYTES) > self.ring.buf.len().saturating_sub(SECTOR_BYTES) {
-            let mut batch = WriteBatch::default();
-            if is_put {
-                batch.put(key, value.unwrap_or(&[]));
-            } else {
-                batch.delete(key);
+    fn set_blocks_aside(&self, blocks: u64, capacity: u64) -> bool {
+        let limit = self.ring.checkpoint_start_block.load(Ordering::Acquire) + capacity;
+        self.ring
+            .admitted_end_block
+            .fetch_update(Ordering::AcqRel, Ordering::Relaxed, |end| {
+                end.checked_add(blocks).filter(|&end| end <= limit)
+            })
+            .is_ok()
+    }
+
+    fn log_is_full(why: &str) -> Error {
+        Error::sql_state(
+            "53000",
+            format!(
+                "the {}: {why}. Nothing of this commit was written; try again",
+                crate::error::REDO_LOG_FULL_MARKER
+            ),
+        )
+    }
+
+    /// Wait until `blocks` fit, as long as checkpoints finish. A checkpoint that fails, or
+    /// none that finishes for a while, refuses the commit.
+    fn wait_for_room(&self, blocks: u64, capacity: u64) -> Result<()> {
+        #[cfg(not(any(test, feature = "internal-tests")))]
+        let patience = ROOM_PATIENCE;
+        #[cfg(any(test, feature = "internal-tests"))]
+        let patience = self.hooks.patience().unwrap_or(ROOM_PATIENCE);
+        let failures = self.failed_checkpoints.load(Ordering::Acquire);
+        let mut start = self.ring.checkpoint_start_block.load(Ordering::Acquire);
+        let mut deadline = Instant::now() + patience;
+        loop {
+            if self.set_blocks_aside(blocks, capacity) {
+                return Ok(());
             }
-            return self.stage_oversized_batch(batch.data());
+            self.ring.check_error()?;
+            if self.ring.lgwr.stop.load(Ordering::Acquire) || self.db_ref.strong_count() == 0 {
+                return Err(Error::storage("the redo log is shut down"));
+            }
+            if self.failed_checkpoints.load(Ordering::Acquire) != failures {
+                let error = self.last_checkpoint_error.lock().clone();
+                return Err(Self::log_is_full(&format!(
+                    "the checkpoint that would make room failed ({error})"
+                )));
+            }
+            let now_at = self.ring.checkpoint_start_block.load(Ordering::Acquire);
+            if now_at != start {
+                start = now_at;
+                deadline = Instant::now() + patience;
+            }
+            if Instant::now() >= deadline {
+                return Err(Self::log_is_full(&format!(
+                    "no checkpoint finished within {} s",
+                    patience.as_secs_f32()
+                )));
+            }
+            if self.recovery_point().1 > start {
+                self.start_async_checkpoint();
+            }
+            // Records just written give back what they did not need, and say so here.
+            self.ring.wake_lgwr();
+            let mut guard = self.ring.space_mu.lock();
+            self.ring.space_cv.wait_for(&mut guard, Duration::from_millis(1));
         }
-        self.maybe_trigger_async_checkpoint();
-        self.ensure_checkpoint_headroom()?;
-        self.ring.stage_point_op(is_put, key, value)
     }
 
-    fn stage_oversized_batch(&self, raw_batch: &[u8]) -> Result<u64> {
-        // Chunk large single batches (`> ~16 MiB` ring size) only shouldn't occur
-        // in OLTP, yet bulk DDL/COPY can create multi-megabyte batches. Force a
-        // clean checkpoint first if needed, then serialize if we can or split?
-        // Actually `WriteBatch` is atomic, so if `raw_batch` exceeds `ring_cap - 4KiB`,
-        // we serialize under `oversized_mu`, drain the ring completely, checkpoint,
-        // and write one large contiguous stream into `pool`? No: even simpler —
-        // re-read `pool`: writing directly while `nano-lgwr` is idle would require
-        // transferring `LgwrTailState`. Instead checkpoint & allow temporary ring resize
-        // only at compile time, OR serialize up to `16 MiB` in ring and return an
-        // informative storage error above `64 MiB` (max COPY batch is << 4 MiB).
-        let _guard = self.oversized_mu.lock();
-        if let Some(db) = self.db_ref.upgrade() {
-            let _ = self.checkpoint(&db);
-        }
-        let max_ring_rec = self.ring.buf.len().saturating_sub(SECTOR_BYTES);
-        if REC_HDR_BYTES
-            .saturating_add(raw_batch.len())
-            .next_multiple_of(SLOT_BYTES)
-            <= max_ring_rec
-        {
-            return self.ring.stage_bytes(raw_batch);
-        }
-        Err(Error::storage(format!(
-            "redo batch size {} exceeds in-memory redo ring max record {} bytes",
-            raw_batch.len(),
-            max_ring_rec
-        )))
+    /// Stage a batch without applying it.
+    #[cfg(test)]
+    fn stage_batch(&self, raw_batch: &[u8]) -> Result<u64> {
+        self.admit(raw_batch.len())?.stage(raw_batch)
     }
 
     fn maybe_trigger_async_checkpoint(&self) {
@@ -1551,6 +1713,11 @@ impl DirectRedoLgwr {
         if durable.saturating_sub(ckpt) < half_pool_payload && blocks_used < half_blocks {
             return;
         }
+        self.start_async_checkpoint();
+    }
+
+    /// Checkpoint on a thread of its own, unless one is running.
+    fn start_async_checkpoint(&self) {
         if self
             .checkpoint_in_progress
             .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
@@ -1574,53 +1741,9 @@ impl DirectRedoLgwr {
                     engine.checkpoint_in_progress.store(false, Ordering::Release);
                 }
             });
-        if spawned.is_err() {
+        if let Err(e) = spawned {
+            self.checkpoint_failed(&Error::storage(format!("no thread for a checkpoint: {e}")));
             self.checkpoint_in_progress.store(false, Ordering::Release);
-        }
-    }
-
-    /// Backpressure writers when uncheckpointed redo blocks reach 7/8 of pool capacity.
-    fn ensure_checkpoint_headroom(&self) -> Result<()> {
-        if self.self_weak.get().is_none() || self.db_ref.upgrade().is_none() {
-            return Ok(());
-        }
-        let total = self.pool.total_blocks;
-        if total == 0 {
-            return Ok(());
-        }
-        let threshold = (total.saturating_mul(7) / 8).max(1);
-        let used = self
-            .ring
-            .durable_next_block
-            .load(Ordering::Acquire)
-            .saturating_sub(self.ring.checkpoint_start_block.load(Ordering::Acquire));
-        if used < threshold {
-            return Ok(());
-        }
-        self.maybe_trigger_async_checkpoint();
-        let deadline = std::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            self.ring.check_error()?;
-            if self.ring.lgwr.stop.load(Ordering::Acquire) {
-                return Ok(());
-            }
-            let cur_used = self
-                .ring
-                .durable_next_block
-                .load(Ordering::Acquire)
-                .saturating_sub(self.ring.checkpoint_start_block.load(Ordering::Acquire));
-            if cur_used < threshold {
-                return Ok(());
-            }
-            if std::time::Instant::now() >= deadline {
-                if cur_used >= total.saturating_sub(4) {
-                    return Err(Error::storage(format!(
-                        "DirectRedoLgwr checkpoint headroom exhausted ({cur_used}/{total} blocks used after 10s)"
-                    )));
-                }
-                return Ok(());
-            }
-            thread::sleep(Duration::from_millis(1));
         }
     }
 
@@ -1707,39 +1830,109 @@ impl DirectRedoLgwr {
         Ok(target)
     }
 
-    /// Checkpoint RocksDB memtables and advance `redo.meta` superblock.
+    fn checkpoint_failed(&self, error: &Error) {
+        *self.last_checkpoint_error.lock() = error.to_string();
+        self.failed_checkpoints.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// The end of the last durable record: its LSN and the block after it.
+    fn recovery_point(&self) -> (u64, u64) {
+        *self.ring.durable_mu.lock()
+    }
+
+    /// Checkpoint RocksDB memtables and advance `redo.meta` superblock. Afterwards no
+    /// commit made before this call is replayed by a recovery.
     pub fn checkpoint(&self, db: &DB) -> Result<()> {
         let _guard = self.ckpt_mu.lock();
-        let _ = self.sync_latest()?;
-        let (pre_lsn, start_logical_block) = *self.ring.durable_mu.lock();
+        self.sync_latest()?;
+        // While no commit is between its record and its rows, every durable record is in
+        // a memtable. Later ones may join while the flush runs; they stay in the log.
+        let point = {
+            let _all_applied = self.applying.write();
+            self.recovery_point()
+        };
+        self.checkpoint_at(db, point)
+    }
+
+    /// Flush, then let recovery start at `point`. Needs `ckpt_mu`.
+    fn checkpoint_at(&self, db: &DB, point: (u64, u64)) -> Result<()> {
+        let done = self.flush_and_move_start(db, point);
+        if let Err(e) = &done {
+            self.checkpoint_failed(e);
+        }
+        done
+    }
+
+    fn flush_and_move_start(&self, db: &DB, (lsn, start_logical_block): (u64, u64)) -> Result<()> {
+        #[cfg(any(test, feature = "internal-tests"))]
+        RedoTestHooks::run(&self.hooks.before_flush)?;
         db.flush()
             .map_err(|e| Error::storage(format!("DirectRedoLgwr checkpoint db.flush failed: {e}")))?;
-        let _ = self.sync_latest()?;
 
-        let next_epoch = self.meta_epoch.fetch_add(1, Ordering::AcqRel).saturating_add(1);
+        // The epoch chooses the slot. It moves on only after a write that succeeded, so a
+        // failed one is repeated in its slot and the other keeps the last good superblock.
+        let next_epoch = self.meta_epoch.load(Ordering::Acquire).saturating_add(1);
         let sb = MetaSuperblock {
             meta_epoch: next_epoch,
-            checkpoint_lsn: pre_lsn,
+            checkpoint_lsn: lsn,
             start_logical_block,
-            start_block_stream_base: pre_lsn,
+            start_block_stream_base: lsn,
             segment_bytes: self.pool.seg_bytes,
             num_segments: NUM_SEGMENTS as u32,
+            durable_block: self.ring.durable_next_block.load(Ordering::Acquire),
         };
         write_meta_superblock(&self.redo_dir, &sb)?;
+        self.meta_epoch.store(next_epoch, Ordering::Release);
         self.ring
             .checkpoint_start_block
             .store(start_logical_block, Ordering::Release);
-        self.ring.checkpoint_lsn.val.store(pre_lsn, Ordering::Release);
+        self.ring.checkpoint_lsn.val.store(lsn, Ordering::Release);
         Ok(())
     }
 
+    /// Choose where a write of `avail` ready bytes ends, and what the records completed by
+    /// it were admitted for. A write ends with a record unless it begins inside or with
+    /// one that is larger than a write.
+    fn end_of_write(ring: &AlignedRedoRing, start_seq: u64, avail: usize, tail: &mut LgwrTailState) -> (usize, u64) {
+        let (mut pos, mut settled) = (0, 0);
+        let (left, admitted) = tail.open_record;
+        if left > avail {
+            tail.open_record = (left - avail, admitted);
+            return (avail, 0);
+        }
+        if left > 0 {
+            (pos, settled) = (left, admitted);
+            tail.open_record = (0, 0);
+        }
+        while pos < avail {
+            let mut len = [0u8; 4];
+            ring.copy_ready_range(start_seq + pos as u64 + 4, &mut len);
+            let padded = padded_record_len(u32::from_le_bytes(len) as usize);
+            let blocks = blocks_of_record(padded);
+            if pos + padded > avail {
+                if pos == 0 {
+                    tail.open_record = (padded - avail, blocks);
+                    return (avail, 0);
+                }
+                break;
+            }
+            pos += padded;
+            settled += blocks;
+        }
+        (pos, settled)
+    }
+
     fn drain_and_flush_once(ring: &AlignedRedoRing, pool: &Arc<SegmentPool>, tail: &mut LgwrTailState) -> bool {
+        // After a failed write the place of the next one is uncertain, and so is what a
+        // later one would vouch for. The log stays as it is; commits get the error.
+        if ring.last_error.lock().is_some() {
+            return false;
+        }
         let mut cursor = ring.flushed_lsn.val.load(Ordering::Relaxed);
         let reserve = ring.reserve_lsn.val.load(Ordering::Acquire);
         let mut avail = 0u64;
-        let max_drain = IO_BUF_BYTES / 2;
 
-        while cursor < reserve && (avail as usize) < max_drain {
+        while cursor < reserve && (avail as usize) < MAX_WRITE_BYTES {
             let idx = ring.slot_index(cursor);
             let ready = ring.slot_ready.get(idx).map_or(0, |s| s.load(Ordering::Acquire));
             if ready != cursor {
@@ -1754,7 +1947,9 @@ impl DirectRedoLgwr {
         }
 
         let start_seq = ring.flushed_lsn.val.load(Ordering::Relaxed);
-        let avail_usize = avail as usize;
+        let (avail_usize, settled) = Self::end_of_write(ring, start_seq, avail as usize, tail);
+        let avail = avail_usize as u64;
+        let first_block = tail.logical_block;
         tail.staging.resize(avail_usize, 0);
         ring.copy_ready_range(start_seq, &mut tail.staging);
 
@@ -1766,6 +1961,12 @@ impl DirectRedoLgwr {
         let io_start = Instant::now();
 
         let flush_res = (|| -> Result<()> {
+            let past = first_block + avail_usize.div_ceil(SECTOR_PAYLOAD_BYTES) as u64;
+            if past > ring.checkpoint_start_block.load(Ordering::Acquire) + pool.total_blocks {
+                return Err(Error::internal(
+                    "the redo log would overwrite blocks no checkpoint covers",
+                ));
+            }
             while !remaining.is_empty() {
                 if sectors_in_io * SECTOR_BYTES >= tail.io_buf.len() {
                     let slice = tail
@@ -1795,7 +1996,13 @@ impl DirectRedoLgwr {
                 ) {
                     dst.copy_from_slice(src);
                 }
-                stamp_sector_header(sec, tail.logical_block, 0, take, SECTOR_FLAG_SEALED);
+                stamp_sector_header(
+                    sec,
+                    tail.logical_block,
+                    (tail.logical_block - first_block) as u32,
+                    take,
+                    SECTOR_FLAG_SEALED | SECTOR_FLAG_WRITE_START,
+                );
                 tail.logical_block = tail.logical_block.saturating_add(1);
                 sectors_in_io += 1;
                 remaining = remaining.get(take..).unwrap_or(&[]);
@@ -1845,9 +2052,17 @@ impl DirectRedoLgwr {
                 ring.durable_lsn.val.store(end_seq, Ordering::Release);
                 {
                     let mut g = ring.durable_mu.lock();
-                    *g = (end_seq, tail.logical_block);
+                    if tail.open_record.0 == 0 {
+                        *g = (end_seq, tail.logical_block);
+                    }
                     ring.durable_cv.notify_all();
                 }
+                tail.unsettled_blocks += tail.logical_block - first_block;
+                if settled > tail.unsettled_blocks {
+                    ring.admitted_end_block
+                        .fetch_sub(settled - tail.unsettled_blocks, Ordering::AcqRel);
+                }
+                tail.unsettled_blocks = tail.unsettled_blocks.saturating_sub(settled);
                 ring.durable_notify_async.notify_waiters();
                 {
                     let _g = ring.space_mu.lock();
@@ -1988,7 +2203,20 @@ impl DirectRedoLgwr {
         loop {
             ring.lgwr.state.store(LGWR_AWAKE, Ordering::Release);
             Self::maybe_coalesce_before_flush(&ring, tail, just_flushed);
+            #[cfg(any(test, feature = "internal-tests"))]
+            if ring.reserve_lsn.val.load(Ordering::Acquire) > ring.flushed_lsn.val.load(Ordering::Relaxed) {
+                if let Some(engine) = weak_self.upgrade() {
+                    let _ = RedoTestHooks::run(&engine.hooks.before_log_write);
+                }
+            }
             let did_work = Self::drain_and_flush_once(&ring, &pool, tail);
+            if ring.last_error.lock().is_some() {
+                let mut g = ring.doorbell_mu.lock();
+                while !ring.lgwr.stop.load(Ordering::Acquire) {
+                    ring.doorbell_cv.wait_for(&mut g, Duration::from_secs(1));
+                }
+                break;
+            }
             just_flushed = did_work;
 
             let reserve = ring.reserve_lsn.val.load(Ordering::Acquire);
@@ -2066,6 +2294,7 @@ impl Drop for DirectRedoLgwr {
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 mod tests {
     use super::*;
+    use rocksdb::{WriteBatch, WriteOptions};
 
     #[test]
     fn direct_redo_recovers_committed_batches_without_flush() {
@@ -2119,6 +2348,7 @@ mod tests {
             start_block_stream_base: INITIAL_STREAM_SEQ,
             segment_bytes: pool.seg_bytes,
             num_segments: NUM_SEGMENTS as u32,
+            durable_block: 0,
         };
         write_meta_superblock(&redo_dir, &meta).unwrap();
 
@@ -2151,9 +2381,10 @@ mod tests {
         let mut opts = rocksdb::Options::default();
         opts.create_if_missing(true);
         let db = DB::open(&opts, dir.path()).unwrap();
-        let mut next_block = 0;
-        let replayed = DirectRedoLgwr::recover_sectors_into_db(&pool, &db, &meta, &mut next_block).unwrap();
-        assert_eq!(replayed, 1);
+        let scan = crate::storage::redo_scan::RedoScan::for_open(dir.path(), true, false)
+            .unwrap()
+            .unwrap();
+        assert_eq!(scan.recover(&db, false).unwrap().next_block, 1);
         assert_eq!(db.get(b"k1").unwrap().as_deref(), Some(b"v1".as_slice()));
         let _ = pool.read_sector_for_test(0).unwrap();
     }
@@ -2368,55 +2599,286 @@ mod tests {
         drop(redo);
     }
 
+    /// The directory as a crash at this moment would leave it.
+    fn crashed_copy(from: &Path) -> tempfile::TempDir {
+        fn copy(from: &Path, to: &Path) {
+            std::fs::create_dir_all(to).unwrap();
+            for entry in std::fs::read_dir(from).unwrap() {
+                let entry = entry.unwrap();
+                let target = to.join(entry.file_name());
+                if entry.file_type().unwrap().is_dir() {
+                    copy(&entry.path(), &target);
+                } else {
+                    std::fs::copy(entry.path(), &target).unwrap();
+                }
+            }
+        }
+        let crashed = tempfile::tempdir().unwrap();
+        copy(from, crashed.path());
+        crashed
+    }
+
+    /// One write of the log takes at most 1 MiB. Here it ends inside the second record,
+    /// while a checkpoint that waited for the first one takes its position.
     #[test]
-    fn ensure_checkpoint_headroom_fast_path_and_backpressure_release() {
+    fn a_checkpoint_after_part_of_a_record_starts_where_a_record_does() {
         let dir = tempfile::tempdir().unwrap();
-        let seg_bytes = 512 * 1024;
         let mut opts = rocksdb::Options::default();
         opts.create_if_missing(true);
         let db = Arc::new(DB::open(&opts, dir.path()).unwrap());
-        let redo = DirectRedoLgwr::open_and_recover(dir.path(), &db, Some(seg_bytes)).unwrap();
+        let redo = DirectRedoLgwr::open_and_recover(dir.path(), &db, None).unwrap();
+        let commit = |key: &str, len: usize| {
+            let mut wopts = WriteOptions::default();
+            wopts.disable_wal(true);
+            let mut batch = WriteBatch::default();
+            batch.put(key, vec![0x7A; len]);
+            let mut ticket = redo.admit(batch.data().len()).unwrap();
+            let lsn = ticket.stage(batch.data()).unwrap();
+            db.write_opt(batch, &wopts).unwrap();
+            lsn
+        };
 
-        // Fast path: empty/healthy pool returns immediately.
-        redo.ensure_checkpoint_headroom().unwrap();
+        // The log writer makes as many writes as it is allowed to.
+        let allowed = Arc::new((Mutex::new(0_u64), Condvar::new()));
+        let allow = |writes: u64| {
+            let allowed = Arc::clone(&allowed);
+            move || {
+                *allowed.0.lock() = writes;
+                allowed.1.notify_all();
+            }
+        };
+        let waits = Arc::clone(&allowed);
+        redo.test_hooks().set_before_log_write(Some(Arc::new(move || {
+            let mut left = waits.0.lock();
+            while *left == 0 {
+                waits.1.wait(&mut left);
+            }
+            *left -= 1;
+            Ok(())
+        })));
+        let go_on = allow(u64::MAX);
+        redo.test_hooks().set_before_flush(Some(Arc::new(move || {
+            go_on();
+            Ok(())
+        })));
 
-        let total = redo.pool.total_blocks;
-        assert!(total >= 8);
-        let orig_next = redo.ring.durable_next_block.load(Ordering::Acquire);
-        let orig_ckpt = redo.ring.checkpoint_start_block.load(Ordering::Acquire);
-        // Simulate near-full uncheckpointed pool while holding off background ckpt thread.
-        redo.checkpoint_in_progress.store(true, Ordering::Release);
-        redo.ring
-            .durable_next_block
-            .store(orig_ckpt + total - 2, Ordering::Release);
+        commit("first", 300_000);
+        let checkpoint = {
+            let (redo, db) = (Arc::clone(&redo), Arc::clone(&db));
+            thread::spawn(move || redo.checkpoint(&db))
+        };
+        while redo.ring.active_waiters.val.load(Ordering::SeqCst) == 0 {
+            thread::sleep(Duration::from_millis(1));
+        }
+        let second = commit("second", 1_200_000);
+        allow(1)();
+        checkpoint.join().unwrap().unwrap();
+        redo.request_and_wait_durable(second).unwrap();
+        // Its rows are in no table file, only in the log.
+        let third = commit("third", 1_000);
+        redo.request_and_wait_durable(third).unwrap();
+        redo.test_hooks().set_before_log_write(None);
+        redo.test_hooks().set_before_flush(None);
 
-        let released = Arc::new(AtomicBool::new(false));
-        let finished = Arc::new(AtomicBool::new(false));
-        let redo_bg = Arc::clone(&redo);
-        let released_bg = Arc::clone(&released);
-        let finished_bg = Arc::clone(&finished);
-        let releaser = thread::spawn(move || {
-            thread::sleep(Duration::from_millis(25));
-            assert!(
-                !finished_bg.load(Ordering::Acquire),
-                "ensure_checkpoint_headroom returned prematurely under full pool"
-            );
-            released_bg.store(true, Ordering::Release);
-            redo_bg
-                .ring
-                .checkpoint_start_block
-                .store(orig_ckpt + total - 4, Ordering::Release);
-        });
+        let crashed = crashed_copy(dir.path());
+        let db = Arc::new(DB::open(&opts, crashed.path()).unwrap());
+        let _redo = DirectRedoLgwr::open_and_recover(crashed.path(), &db, None).unwrap();
+        for (key, len) in [("first", 300_000), ("second", 1_200_000), ("third", 1_000)] {
+            let found = db.get(key).unwrap().map(|value| value.len());
+            assert_eq!(found, Some(len), "the acknowledged commit '{key}' after a crash");
+        }
+    }
 
-        redo.ensure_checkpoint_headroom().unwrap();
-        finished.store(true, Ordering::Release);
-        assert!(released.load(Ordering::Acquire));
-        releaser.join().unwrap();
+    #[test]
+    fn a_checkpoint_beside_large_writes_never_starts_inside_a_record() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = rocksdb::Options::default();
+        opts.create_if_missing(true);
+        // The copy below takes one file after the other; no table file may change meanwhile.
+        opts.set_disable_auto_compactions(true);
+        let db = Arc::new(DB::open(&opts, dir.path()).unwrap());
+        let redo = DirectRedoLgwr::open_and_recover(dir.path(), &db, None).unwrap();
+        let done = Arc::new(AtomicBool::new(false));
+        // Together they keep more in the ring than the log writer takes in one write.
+        let writers: Vec<_> = (0..6_u32)
+            .map(|writer| {
+                let (redo, db, done) = (Arc::clone(&redo), Arc::clone(&db), Arc::clone(&done));
+                thread::spawn(move || {
+                    let mut wopts = WriteOptions::default();
+                    wopts.disable_wal(true);
+                    let mut written = 0_u32;
+                    while !done.load(Ordering::SeqCst) {
+                        let mut batch = WriteBatch::default();
+                        batch.put(format!("w{writer}:last"), written.to_le_bytes());
+                        batch.put(format!("w{writer}:body"), vec![0x7A; 300_000]);
+                        let mut ticket = redo.admit(batch.data().len()).unwrap();
+                        let lsn = ticket.stage(batch.data()).unwrap();
+                        db.write_opt(batch, &wopts).unwrap();
+                        drop(ticket);
+                        redo.request_and_wait_durable(lsn).unwrap();
+                        written += 1;
+                    }
+                    written
+                })
+            })
+            .collect();
+        let mut inside = Vec::new();
+        for _ in 0..40 {
+            redo.checkpoint(&db).unwrap();
+            let meta = read_meta_superblock(&redo.redo_dir).unwrap().unwrap();
+            thread::sleep(Duration::from_millis(3));
+            let Some(raw) = redo
+                .pool
+                .try_read_sector_for_test(meta.start_logical_block % redo.pool.total_blocks)
+                .unwrap()
+            else {
+                continue;
+            };
+            let skip = (meta.checkpoint_lsn - meta.start_block_stream_base) as usize;
+            if decode_sector(&raw).is_some_and(|sector| sector.logical_block == meta.start_logical_block)
+                && raw[SECTOR_HDR_BYTES + skip..][..4] != REC_MAGIC.to_le_bytes()
+            {
+                inside.push(meta.start_logical_block);
+            }
+        }
+        done.store(true, Ordering::SeqCst);
+        let written: Vec<u32> = writers.into_iter().map(|w| w.join().unwrap()).collect();
+        assert!(inside.is_empty(), "checkpoints that start inside a record: {inside:?}");
 
-        // Restore original counters cleanly before drop.
-        redo.ring.durable_next_block.store(orig_next, Ordering::Release);
-        redo.ring.checkpoint_start_block.store(orig_ckpt, Ordering::Release);
-        redo.checkpoint_in_progress.store(false, Ordering::Release);
+        redo.stop_checkpoints(&db);
+        let crashed = crashed_copy(dir.path());
+        let db = Arc::new(DB::open(&opts, crashed.path()).unwrap());
+        let _redo = DirectRedoLgwr::open_and_recover(crashed.path(), &db, None).unwrap();
+        for (writer, count) in written.iter().enumerate() {
+            let last = db.get(format!("w{writer}:last")).unwrap().unwrap();
+            assert_eq!(u32::from_le_bytes(last.as_slice().try_into().unwrap()) + 1, *count);
+        }
+    }
+
+    #[test]
+    fn records_staged_together_count_against_the_room_in_the_log() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = rocksdb::Options::default();
+        opts.create_if_missing(true);
+        let db = Arc::new(DB::open(&opts, dir.path()).unwrap());
+        // 256 blocks: five of the twelve records below.
+        let redo = DirectRedoLgwr::open_and_recover(dir.path(), &db, Some(256 * 1024)).unwrap();
+        redo.test_hooks().set_patience(Duration::from_millis(200));
+        let release = Arc::new((Mutex::new(false), Condvar::new()));
+        let held = Arc::clone(&release);
+        redo.test_hooks().set_before_flush(Some(Arc::new(move || {
+            let mut open = held.0.lock();
+            while !*open {
+                held.1.wait(&mut open);
+            }
+            Ok(())
+        })));
+
+        let start = Arc::new(std::sync::Barrier::new(12));
+        let writers: Vec<_> = (0..12_u32)
+            .map(|id| {
+                let (redo, db, start) = (Arc::clone(&redo), Arc::clone(&db), Arc::clone(&start));
+                thread::spawn(move || {
+                    let mut wopts = WriteOptions::default();
+                    wopts.disable_wal(true);
+                    let mut batch = WriteBatch::default();
+                    batch.put(format!("k{id}"), vec![id as u8; 180_000]);
+                    start.wait();
+                    let mut ticket = redo.admit(batch.data().len()).ok()?;
+                    let lsn = ticket.stage(batch.data()).ok()?;
+                    db.write_opt(batch, &wopts).unwrap();
+                    drop(ticket);
+                    redo.request_and_wait_durable(lsn).ok()?;
+                    Some(id)
+                })
+            })
+            .collect();
+        let acknowledged: Vec<u32> = writers.into_iter().filter_map(|w| w.join().unwrap()).collect();
+        let crashed = crashed_copy(dir.path());
+        redo.test_hooks().set_before_flush(None);
+        *release.0.lock() = true;
+        release.1.notify_all();
         drop(redo);
+
+        let db = Arc::new(DB::open(&opts, crashed.path()).unwrap());
+        let _redo = DirectRedoLgwr::open_and_recover(crashed.path(), &db, None).unwrap();
+        let lost: Vec<u32> = acknowledged
+            .iter()
+            .copied()
+            .filter(|id| db.get(format!("k{id}")).unwrap().is_none())
+            .collect();
+        assert!(lost.is_empty(), "acknowledged {acknowledged:?}, lost {lost:?}");
+        assert!((1..=5).contains(&acknowledged.len()), "acknowledged {acknowledged:?}");
+    }
+
+    #[test]
+    fn a_full_log_waits_for_a_checkpoint_and_refuses_when_it_fails() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = rocksdb::Options::default();
+        opts.create_if_missing(true);
+        let db = Arc::new(DB::open(&opts, dir.path()).unwrap());
+        // 256 blocks.
+        let redo = DirectRedoLgwr::open_and_recover(dir.path(), &db, Some(256 * 1024)).unwrap();
+        let write = |id: u32| -> Result<()> {
+            let mut wopts = WriteOptions::default();
+            wopts.disable_wal(true);
+            let mut batch = WriteBatch::default();
+            batch.put(format!("k{id}"), vec![id as u8; 180_000]);
+            let mut ticket = redo.admit(batch.data().len())?;
+            let lsn = ticket.stage(batch.data())?;
+            db.write_opt(batch, &wopts)?;
+            drop(ticket);
+            redo.request_and_wait_durable(lsn)
+        };
+        // Many times the size of the log, without a refusal.
+        for id in 0..60 {
+            write(id).unwrap();
+        }
+        redo.checkpoint(&db).unwrap();
+
+        redo.test_hooks()
+            .set_before_flush(Some(Arc::new(|| Err(Error::storage("no space left")))));
+        let started = Instant::now();
+        let refused = (100..120).map(write).find_map(Result::err).expect("the log is full");
+        assert!(refused.to_string().contains("no space left"), "{refused}");
+        assert!(
+            started.elapsed() < Duration::from_secs(20),
+            "a failure is reported at once"
+        );
+        assert!(write(120).is_err());
+
+        redo.test_hooks().set_before_flush(None);
+        write(121).unwrap();
+        assert!(db.get("k120").unwrap().is_none());
+        assert_eq!(
+            redo.ring.admitted_end_block.load(Ordering::SeqCst),
+            redo.ring.durable_next_block.load(Ordering::SeqCst),
+            "every block set aside was used or given back"
+        );
+    }
+
+    #[test]
+    fn blocks_set_aside_match_what_mixed_records_use() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut opts = rocksdb::Options::default();
+        opts.create_if_missing(true);
+        let db = Arc::new(DB::open(&opts, dir.path()).unwrap());
+        let redo = DirectRedoLgwr::open_and_recover(dir.path(), &db, None).unwrap();
+        let sizes = [
+            10, 4_000, 4_100, 1_048_500, 1_048_576, 1_100_000, 100, 1_900_000, 70_000,
+        ];
+        for round in 0..4 {
+            for size in sizes {
+                redo.stage_batch(&vec![0; size + round]).unwrap();
+            }
+        }
+        let end = redo.sync_latest().unwrap();
+        // The writer reports a write before it settles the blocks of it.
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while redo.ring.admitted_end_block.load(Ordering::SeqCst) != redo.recovery_point().1 {
+            assert!(Instant::now() < deadline, "blocks set aside are never given back");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(redo.recovery_point().0, end);
     }
 }

@@ -171,9 +171,8 @@ Full recipes: `.claude/skills/heliosdb-nano-mcp/SKILL.md` and `docs/guides/agent
   names (`FROM t JOIN (SELECT id FROM t) s ON s.id = t.id`, `SELECT s.* FROM
   (…) s JOIN t …`), and a column-alias list renames the output (`FROM (…) AS
   s(a, b)`, `(VALUES …) AS v(id, name)`; a list longer than the output is
-  `42P10`). `UPDATE … FROM s` / `DELETE … USING s` entries are in scope for
-  `SET` / `WHERE`, though the DML executor still evaluates against the target
-  row only. `UPDATE … SET col = DEFAULT` applies the column's declared default
+  `42P10`). `UPDATE … FROM s` and `DELETE … USING s` are refused (`0A000`):
+  write them with a sub-select or as `MERGE INTO`. `UPDATE … SET col = DEFAULT` applies the column's declared default
   (NULL when none); `GROUP BY <output alias>` groups by that item's
   expression (a FROM column of the same name wins), while `HAVING` never
   accepts an output alias (`42703`). A materialized view may reference a
@@ -324,6 +323,12 @@ heliosdb-nano start … --dump-schedule "0 */6 * * *"            # periodic dump
 Library: `db.dump_full(path)` / `db.restore_from_dump(path)` /
 `db.restore_tables(path, [t…])`.
 
+A backup of an encrypted database needs the key-encryption key that was
+configured when it was made (`restore --config FILE`), and nothing else. Keep a
+retired key as long as backups made under it. For a backup made by a release up
+to 5.5.0 after a key rotation, keep the source directory and add
+`--source-data-dir DIR`.
+
 Binary dump format v2 (v4.35+) carries each table's FOREIGN KEY, CHECK and
 table-level UNIQUE constraints alongside its schema, indexes and rows. Restore
 creates and populates every table first, then registers the whole constraint
@@ -442,7 +447,7 @@ Verb lookup (every CLI flag / REPL command / Rust API / MCP tool):
 - examples/starters/ — zero-friction AI-builder & Docker starters (Next.js/Drizzle, BaaS REST/Auth, AI Agent Branch Sandbox, FastAPI Hybrid Vector+BM25).
 - server.json, smithery.yaml, glama.json — MCP server discovery manifests.
 - config.example.toml — every config key, annotated.
-- docs/guides/ — auth, upgrades, HA tutorial, SQLite drop-in, audit, branching modes, BaaS.
+- docs/guides/ — auth, upgrades, HA tutorial, crash recovery & redo log (crash-recovery.md), SQLite drop-in, audit, branching modes, BaaS.
 - docs/release-notes/v5.2.1.md — latest release (`v5.2.1`): `15/15` durable
   `de_bench_1m` wins vs. PostgreSQL 18.4, `13/14` durable `pgbench -s 10`
   matrix wins (`13/13` live queries, up to `8.25x` tuned PG 18.4 / `14.93x`

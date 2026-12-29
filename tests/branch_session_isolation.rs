@@ -940,15 +940,14 @@ async fn rest_write_through_a_branch_route_lands_on_the_branch_only() {
         params: None,
         timeout_ms: None,
     };
-    heliosdb_nano::api::handlers::query_handler::execute_statement(
+    let _res = heliosdb_nano::api::handlers::query_handler::execute_statement(
         State(state.clone()),
         Path("b".to_string()),
         axum::http::HeaderMap::new(),
         Json(request),
     )
     .await
-    .ok()
-    .expect("the branch write must succeed");
+    .unwrap_or_else(|_| panic!("the branch write must succeed"));
 
     assert_eq!(
         handle_v(&db, 20),
@@ -1515,15 +1514,14 @@ async fn rest_merge_route_copies_the_branch_rows_into_main() {
             params: None,
             timeout_ms: None,
         };
-        let _ = execute_statement(
+        let _res = execute_statement(
             State(state.clone()),
             Path("rm".to_string()),
             axum::http::HeaderMap::new(),
             Json(request),
         )
         .await
-        .ok()
-        .unwrap_or_else(|| panic!("REST write on rm: {sql}"));
+        .unwrap_or_else(|_| panic!("REST write on rm: {sql}"));
     }
     assert_eq!(handle_v(&db, 70), None, "not on main before the merge");
 

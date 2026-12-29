@@ -1,10 +1,13 @@
 //! Restore command implementation
 
-use crate::storage::{DumpCompressionType, DumpManager, RestoreExisting, RestoreOptions};
+use crate::crypto::{BackupKeyring, KeyManager};
+use crate::storage::backup::physical_backup_key;
+use crate::storage::dump::{DatabaseInterface, DumpEncryptionSecret};
+use crate::storage::{DumpCompressionType, DumpManager, RestoreExisting, RestoreOptions, StorageEngine};
 use crate::{Config, EmbeddedDatabase, Error, Result};
 use colored::Colorize;
 use indicatif::{ProgressBar, ProgressStyle};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 /// Restore command
 pub struct RestoreCommand {
@@ -48,6 +51,12 @@ pub struct RestoreCommand {
 impl RestoreCommand {
     /// Execute the restore command
     pub fn execute(&self) -> Result<()> {
+        self.execute_with_source(None)
+    }
+
+    /// [`Self::execute`], opening a backup of a release up to 5.5.0 also with the keyring of the
+    /// directory it was made from (`--source-data-dir`).
+    pub fn execute_with_source(&self, source_data_dir: Option<&Path>) -> Result<()> {
         if self.verbose {
             println!("{}", "HeliosDB Restore Utility".bold());
             println!();
@@ -72,6 +81,13 @@ impl RestoreCommand {
             return Err(Error::io(format!("Dump file not found: {}", self.input.display())));
         }
 
+        if source_data_dir.is_some() && (self.connection.is_some() || self.input.is_dir()) {
+            return Err(Error::config(
+                "--source-data-dir is for a dump file restored offline: a server opens a backup with its own keys, \
+                 and a physical backup holds its keyring",
+            ));
+        }
+
         if let Some(ref conn) = self.connection {
             return self.execute_remote(conn);
         }
@@ -82,10 +98,44 @@ impl RestoreCommand {
             .clone()
             .unwrap_or_else(|| PathBuf::from("./heliosdb-data-restored"));
 
+        let config = self.config.as_ref().map(Config::from_file).transpose()?;
+        let encrypted = config.as_ref().filter(|config| config.encryption.enabled);
+
         if self.input.is_dir() {
+            // A copy that the configured key does not open is refused before it is copied.
+            if let Some(config) = encrypted {
+                StorageEngine::backup_keys_of_directory(&self.input, config)?;
+            }
             crate::storage::backup::restore_physical_backup_to_dir(&self.input, &target_dir)?;
             println!("Physical checkpoint backup restored to: {}", target_dir.display());
+            if let (None, Some(fingerprint)) = (encrypted, physical_backup_key(&self.input)) {
+                println!("It opens with the key-encryption key with fingerprint {fingerprint}");
+            }
             return Ok(());
+        }
+
+        // An empty target knows the configured key only, so whether the backup opens is known before the
+        // target exists. An existing one may hold more data keys: it is opened first.
+        let source_keys = match source_data_dir {
+            Some(dir) => Some(StorageEngine::backup_keys_of_directory(
+                dir,
+                config.as_ref().unwrap_or(&Config::default()),
+            )?),
+            None => None,
+        };
+        let with_source = |keys: BackupKeyring| match &source_keys {
+            Some(source) => keys.with_data_keys_of(source),
+            None => keys,
+        };
+        if !target_dir.join("CURRENT").exists() {
+            let keys = match encrypted {
+                Some(config) => {
+                    let key = KeyManager::from_source(&config.encryption.key_source)?;
+                    Some(with_source(key.backup_keyring()))
+                }
+                None => None,
+            };
+            crate::storage::dump::read_dump_head(&self.input, keys.as_ref())?;
         }
 
         if self.verbose {
@@ -105,9 +155,8 @@ impl RestoreCommand {
             if self.verbose {
                 println!("{}", "Opening target database...".dimmed());
             }
-            match self.config {
-                Some(ref path) => {
-                    let mut config = Config::from_file(path)?;
+            match config {
+                Some(mut config) => {
                     config.storage.memory_only = false;
                     config.storage.path = Some(target_dir.clone());
                     EmbeddedDatabase::with_config(config)?
@@ -160,7 +209,11 @@ impl RestoreCommand {
         };
 
         // Perform restore
-        let report = match dump_manager.restore(&options, &mut db) {
+        let secret = source_keys
+            .as_ref()
+            .and(db.backup_keys())
+            .map(|keys| DumpEncryptionSecret::Keyring(with_source(keys)));
+        let report = match dump_manager.restore_with_secret(&options, &mut db, secret.as_ref()) {
             Ok(report) => report,
             Err(e) => {
                 if let Some(pb) = progress.take() {

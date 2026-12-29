@@ -6,7 +6,7 @@ pub mod dump;
 pub mod restore;
 pub mod shard;
 
-pub use dump::{verify_dump_file, DumpCommand};
+pub use dump::{verify_dump_file, verify_dump_file_with_config, DumpCommand};
 pub use restore::RestoreCommand;
 
 /// An encrypted data directory opened without a configuration fails with a

@@ -12,6 +12,7 @@ pub(crate) mod alter_column_plan; // ALTER TABLE … ALTER COLUMN forms and the 
 pub mod ast_safety;
 pub mod branch_diff_functions; // hdb_branch_diff / _summary and MERGE BRANCH strategies
 pub mod classifier; // Single-pass zero-alloc SQL head keyword classifier
+pub(crate) mod clause_checks; // Clauses the parser reads and the planner refuses
 pub mod collation; // Pure-Rust PG 18 / icu4x multi-level collations
 pub mod compiled; // RAG-native compiled query plan cache (idea 4)
 pub mod constraints;
@@ -41,6 +42,7 @@ pub mod partition; // Declarative partitioning: key, bounds, routing, hash, prun
 pub mod partition_plan; // Scans of partitioned tables and partition pruning
 pub mod partition_transform; // day(ts), bucket(k, N) … in a partition key
 pub mod pg_compat_funcs; // PG 18 arrays, regex, formatting, math, GUC & temporal series
+pub(crate) mod pg_dialect; // The dialect statements are parsed with
 pub(crate) mod pg_format;
 pub mod planner;
 pub mod procedural;
@@ -54,6 +56,7 @@ pub mod sequences;
 pub mod settings;
 pub(crate) mod sql_scan; // Words and literals of a statement, for the grammars the SQL parser lacks
 pub mod sqlite_compat;
+pub(crate) mod stmt_depth; // Long operator chains: one parse for all, balanced or refused
 pub mod system_tables;
 pub(crate) mod table_func_args;
 pub mod temp_tables; // sprinter 1703dba8e82d: session-private CREATE TEMPORARY TABLE

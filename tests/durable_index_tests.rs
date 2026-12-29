@@ -805,3 +805,34 @@ fn a_legacy_out_of_range_m_is_clamped_at_open_not_refused() {
         .unwrap();
     assert_eq!(rows[0].values.first(), Some(&Value::Int4(42)));
 }
+
+/// Versions before 5.5.1 read `a IS DISTINCT FROM b AND c` as
+/// `a IS DISTINCT FROM (b AND c)`. The entries that one of them left for such a
+/// partial index are those of the other condition, so they are made again.
+#[test]
+fn an_index_whose_condition_is_read_anew_is_filled_from_the_rows() {
+    for (condition, from_snapshot) in [("a IS DISTINCT FROM true", 1), ("a IS DISTINCT FROM true AND b", 0)] {
+        let temp = TempDir::new().unwrap();
+        {
+            let db = EmbeddedDatabase::new(temp.path()).unwrap();
+            db.execute("CREATE TABLE d_flags (id INT PRIMARY KEY, a BOOLEAN, b BOOLEAN)")
+                .unwrap();
+            db.execute(&format!("CREATE INDEX d_flags_i ON d_flags (id) WHERE {condition}"))
+                .unwrap();
+            db.execute("INSERT INTO d_flags VALUES (1, false, true), (2, true, false), (3, NULL, true)")
+                .unwrap();
+        }
+        let db = EmbeddedDatabase::new(temp.path()).unwrap();
+        let report = db.storage.last_index_open_report().unwrap();
+        assert_eq!(report.tables_from_snapshot, from_snapshot, "{condition}: {report:?}");
+        assert_eq!(report.tables_scanned, 1 - from_snapshot, "{condition}: {report:?}");
+        assert_eq!(
+            count_rows(
+                &db,
+                &format!("SELECT count(*) FROM d_flags WHERE id > 0 AND {condition}")
+            ),
+            2,
+            "{condition}"
+        );
+    }
+}

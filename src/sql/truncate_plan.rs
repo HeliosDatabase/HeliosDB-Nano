@@ -2,7 +2,7 @@
 
 use crate::sql::constraints::ForeignKeyConstraint;
 use crate::sql::LogicalExpr;
-use crate::storage::{partition_catalog, StorageEngine};
+use crate::storage::{partition_catalog, StorageEngine, Transaction};
 use crate::{Error, Result};
 use std::collections::HashSet;
 
@@ -133,7 +133,16 @@ fn emptied_along(
 
 /// Reset identity/serial row-id counters and any named sequences referenced in
 /// `DEFAULT nextval(...)` for `table_name` (`TRUNCATE ... RESTART IDENTITY`).
-pub fn restart_table_identities(storage: &StorageEngine, table_name: &str) -> Result<()> {
+
+/// Start the generated keys of `table_name` and the sequences its defaults draw from
+/// over (`TRUNCATE … RESTART IDENTITY`). The caller holds the table exclusively and has
+/// truncated it.
+///
+/// The generated keys start over with `txn` when there is one, so a rollback brings the
+/// old numbering back, and only on the branch the statement runs on. A named sequence
+/// is not transactional and belongs to all branches: it starts over at once and for
+/// good, as with `setval`, and a rollback leaves it so.
+pub fn restart_table_identities(storage: &StorageEngine, txn: Option<&Transaction>, table_name: &str) -> Result<()> {
     let catalog = storage.catalog();
     let schema = catalog.get_table_schema(table_name)?;
 
@@ -143,8 +152,7 @@ pub fn restart_table_identities(storage: &StorageEngine, table_name: &str) -> Re
             .iter()
             .any(|c| c.primary_key && crate::is_identity_pk_type(&c.data_type));
     if has_identity {
-        storage.rename_row_counter(table_name, "__hdb_discarded_counter");
-        storage.flush_row_counter(table_name)?;
+        storage.restart_generated_keys(txn, table_name)?;
     }
 
     for col in &schema.columns {

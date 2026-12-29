@@ -269,6 +269,16 @@ pub fn scanned_tables(plan: &LogicalPlan) -> Vec<String> {
     tables
 }
 
+/// As [`scanned_tables`], with a partition under its own name, for a locking query too.
+pub fn scan_targets(plan: &LogicalPlan) -> Vec<String> {
+    if let LogicalPlan::LockRows { input, .. } = plan {
+        return scan_targets(input);
+    }
+    let mut tables = Vec::new();
+    visit_scans(plan, &mut |table_name, _| tables.push(table_name.to_string()));
+    tables
+}
+
 fn collect_tables(plan: &LogicalPlan, tables: &mut Vec<String>) {
     let mut stack = vec![plan];
     while let Some(cur) = stack.pop() {

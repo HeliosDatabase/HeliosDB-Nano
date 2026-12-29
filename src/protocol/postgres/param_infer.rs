@@ -528,6 +528,24 @@ struct ExprScan<'a, 'b> {
 impl Visitor for ExprScan<'_, '_> {
     type Break = ();
 
+    fn pre_visit_query(&mut self, query: &sqlparser::ast::Query) -> ControlFlow<()> {
+        if let Some(limit) = query.limit.as_ref().and_then(placeholder_index) {
+            set_oid(self.oids, limit, 20);
+        }
+        if let Some(offset) = query.offset.as_ref().and_then(|o| placeholder_index(&o.value)) {
+            set_oid(self.oids, offset, 20);
+        }
+        if let Some(quantity) = query
+            .fetch
+            .as_ref()
+            .and_then(|f| f.quantity.as_ref())
+            .and_then(placeholder_index)
+        {
+            set_oid(self.oids, quantity, 20);
+        }
+        ControlFlow::Continue(())
+    }
+
     fn pre_visit_expr(&mut self, expr: &Expr) -> ControlFlow<()> {
         self.scope.apply_expr(expr, self.oids);
         ControlFlow::Continue(())
@@ -989,6 +1007,22 @@ mod tests {
             infer("SELECT id FROM users WHERE id = $1", 3),
             vec![23, UNKNOWN_OID, UNKNOWN_OID],
             "parameters the statement never mentions still get a resolvable OID"
+        );
+    }
+
+    #[test]
+    fn limit_offset_and_fetch_infer_int8() {
+        assert_eq!(
+            infer("SELECT id FROM users ORDER BY id LIMIT $1 OFFSET $2", 2),
+            vec![20, 20]
+        );
+        assert_eq!(
+            infer("SELECT id FROM users ORDER BY id FETCH FIRST $1 ROWS ONLY", 1),
+            vec![20]
+        );
+        assert_eq!(
+            infer("SELECT id FROM users WHERE id = $1 LIMIT $2 OFFSET $3", 3),
+            vec![23, 20, 20]
         );
     }
 

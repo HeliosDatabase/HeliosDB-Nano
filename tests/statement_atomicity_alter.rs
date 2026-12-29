@@ -11,8 +11,9 @@
 
 #![allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 
+use heliosdb_nano::config::SnapshotSchemaEvolution;
 use heliosdb_nano::session::IsolationLevel;
-use heliosdb_nano::{Config, EmbeddedDatabase, Value, BRANCH_ANCHOR_UNREADABLE_MARKER};
+use heliosdb_nano::{Config, EmbeddedDatabase, Value, BRANCH_ANCHOR_UNREADABLE_MARKER, ROWS_OF_RENAMED_TABLE_MARKER};
 use rocksdb::WriteBatchIterator;
 use std::path::Path;
 use std::time::Duration;
@@ -691,59 +692,74 @@ fn drop_column_above_the_cap_is_refused_and_writes_nothing() {
 
 /// Review P3. A version written before a `DROP COLUMN` keeps the dropped value in place;
 /// read by position under today's schema it showed that value under the next column's
-/// name, in `AS OF` and in every transaction whose snapshot was older. It is read under
-/// the layout it was written with now, then shown in today's columns.
+/// name, in `AS OF` and in every transaction whose snapshot was older. Under 5.0's default
+/// `Versioned` catalog history, `AS OF` resolves the historical columns; under `NullPad`,
+/// it is read under the layout it was written with now, then shown in today's columns.
 #[test]
 fn as_of_before_a_drop_column_reads_each_value_under_its_own_column() {
-    let db = EmbeddedDatabase::new_in_memory().unwrap();
-    db.execute("CREATE TABLE p (id INT PRIMARY KEY, x INT, y INT)").unwrap();
-    db.execute("INSERT INTO p VALUES (1, 10, 20), (2, 11, 21)").unwrap();
-    db.execute("CREATE TABLE q (id INT PRIMARY KEY, secret TEXT)").unwrap();
-    db.execute("INSERT INTO q VALUES (1, 's1')").unwrap();
-    let before = mark();
-    db.execute("ALTER TABLE p DROP COLUMN x").unwrap();
-    db.execute("UPDATE p SET y = 22 WHERE id = 1").unwrap();
-    db.execute("ALTER TABLE q DROP COLUMN secret").unwrap();
-    db.execute("ALTER TABLE q ADD COLUMN pub TEXT DEFAULT 'public'")
-        .unwrap();
-    let after = mark();
+    for schema_evolution in [SnapshotSchemaEvolution::Versioned, SnapshotSchemaEvolution::NullPad] {
+        let mut cfg = Config::in_memory();
+        cfg.storage.snapshot_schema_evolution = schema_evolution;
+        let db = EmbeddedDatabase::with_config(cfg).unwrap();
+        db.execute("CREATE TABLE p (id INT PRIMARY KEY, x INT, y INT)").unwrap();
+        db.execute("INSERT INTO p VALUES (1, 10, 20), (2, 11, 21)").unwrap();
+        db.execute("CREATE TABLE q (id INT PRIMARY KEY, secret TEXT)").unwrap();
+        db.execute("INSERT INTO q VALUES (1, 's1')").unwrap();
+        let before = mark();
+        db.execute("ALTER TABLE p DROP COLUMN x").unwrap();
+        db.execute("UPDATE p SET y = 22 WHERE id = 1").unwrap();
+        db.execute("ALTER TABLE q DROP COLUMN secret").unwrap();
+        db.execute("ALTER TABLE q ADD COLUMN pub TEXT DEFAULT 'public'")
+            .unwrap();
+        let after = mark();
 
-    let sorted = |sql: String| {
-        let mut read = ints(&rows(&db, &sql));
-        read.sort();
-        read
-    };
-    assert_eq!(
-        sorted(format!("SELECT * FROM p AS OF TIMESTAMP '{before}'")),
-        vec![vec![1, 20], vec![2, 21]],
-        "before the DROP: y reads y's value, never x's"
-    );
-    assert_eq!(
-        sorted(format!("SELECT y FROM p AS OF TIMESTAMP '{before}' WHERE id = 2")),
-        vec![vec![21]]
-    );
-    assert_eq!(
-        sorted(format!("SELECT * FROM p AS OF TIMESTAMP '{after}'")),
-        vec![vec![1, 22], vec![2, 21]]
-    );
-    // The dropped column's value is never read under a later column's name.
-    assert_eq!(
-        rows(&db, &format!("SELECT * FROM q AS OF TIMESTAMP '{before}'")),
-        vec![vec![Value::Int4(1), s("public")]],
-        "a version older than `pub` reads its missing value, not the dropped secret"
-    );
-
-    // Every version, each in today's layout.
-    let versions = rows(
-        &db,
-        &format!("SELECT * FROM p VERSIONS BETWEEN TIMESTAMP '{before}' AND TIMESTAMP '{after}'"),
-    );
-    for version in &versions {
-        assert_eq!(version.len(), 2, "{versions:?}");
-        assert!(
-            [20, 21, 22].contains(&int(&version[1])),
-            "a shifted version: {versions:?}"
+        let sorted = |sql: String| {
+            let mut read = ints(&rows(&db, &sql));
+            read.sort();
+            read
+        };
+        let p_before_rows = match schema_evolution {
+            SnapshotSchemaEvolution::Versioned => vec![vec![1, 10, 20], vec![2, 11, 21]],
+            SnapshotSchemaEvolution::NullPad => vec![vec![1, 20], vec![2, 21]],
+            SnapshotSchemaEvolution::Strict => unreachable!(),
+        };
+        assert_eq!(
+            sorted(format!("SELECT * FROM p AS OF TIMESTAMP '{before}'")),
+            p_before_rows,
+            "{schema_evolution:?}: before the DROP: y reads y's value, never x's"
         );
+        assert_eq!(
+            sorted(format!("SELECT y FROM p AS OF TIMESTAMP '{before}' WHERE id = 2")),
+            vec![vec![21]]
+        );
+        assert_eq!(
+            sorted(format!("SELECT * FROM p AS OF TIMESTAMP '{after}'")),
+            vec![vec![1, 22], vec![2, 21]]
+        );
+        // The dropped column's value is never read under a later column's name.
+        let q_before_rows = match schema_evolution {
+            SnapshotSchemaEvolution::Versioned => vec![vec![Value::Int4(1), s("s1")]],
+            SnapshotSchemaEvolution::NullPad => vec![vec![Value::Int4(1), s("public")]],
+            SnapshotSchemaEvolution::Strict => unreachable!(),
+        };
+        assert_eq!(
+            rows(&db, &format!("SELECT * FROM q AS OF TIMESTAMP '{before}'")),
+            q_before_rows,
+            "{schema_evolution:?}: a version older than `pub` reads its historical/missing value, not the dropped secret under `pub`"
+        );
+
+        // Every version, each in today's layout.
+        let versions = rows(
+            &db,
+            &format!("SELECT * FROM p VERSIONS BETWEEN TIMESTAMP '{before}' AND TIMESTAMP '{after}'"),
+        );
+        for version in &versions {
+            assert_eq!(version.len(), 2, "{versions:?}");
+            assert!(
+                [20, 21, 22].contains(&int(&version[1])),
+                "a shifted version: {versions:?}"
+            );
+        }
     }
 }
 
@@ -810,87 +826,127 @@ fn a_transaction_reads_its_own_drop_column_right() {
     assert_eq!(ints(&rows(&db, "SELECT * FROM o ORDER BY id")), want);
 }
 
-/// `RENAME COLUMN` moves no position: a version older than it reads the value under the
-/// column's new name.
+/// `RENAME COLUMN` moves no position: under `NullPad`, `AS OF` reads under the new name
+/// (`w`); under 5.0's default `Versioned` catalog history, `AS OF` resolves the historical
+/// column name (`y`) while a `REPEATABLE READ` session reads under today's name (`w`).
 #[test]
 fn as_of_before_a_rename_column_reads_the_value_under_its_new_name() {
-    let db = EmbeddedDatabase::new_in_memory().unwrap();
-    db.execute("CREATE TABLE rc (id INT PRIMARY KEY, y INT, z INT)")
-        .unwrap();
-    db.execute("INSERT INTO rc VALUES (1, 20, 30)").unwrap();
-    let session = db.create_session("rr", IsolationLevel::RepeatableRead).unwrap();
-    db.begin_transaction_for_session(session).unwrap();
-    assert_eq!(db.query_in_session(session, "SELECT * FROM rc", &[]).unwrap().len(), 1);
-    let before = mark();
-    db.execute("ALTER TABLE rc RENAME COLUMN y TO w").unwrap();
-    db.execute("UPDATE rc SET w = 21 WHERE id = 1").unwrap();
-    pause();
-    assert_eq!(
-        ints(&rows(&db, &format!("SELECT w, z FROM rc AS OF TIMESTAMP '{before}'"))),
-        vec![vec![20, 30]]
-    );
-    let read: Vec<Vec<Value>> = db
-        .query_in_session(session, "SELECT w, z FROM rc WHERE id = 1", &[])
-        .unwrap()
-        .into_iter()
-        .map(|t| t.values)
-        .collect();
-    assert_eq!(
-        ints(&read),
-        vec![vec![20, 30]],
-        "REPEATABLE READ begun before the rename"
-    );
-    db.commit_transaction_for_session(session).unwrap();
-    db.destroy_session(session).unwrap();
+    for schema_evolution in [SnapshotSchemaEvolution::Versioned, SnapshotSchemaEvolution::NullPad] {
+        let mut cfg = Config::in_memory();
+        cfg.storage.snapshot_schema_evolution = schema_evolution;
+        let db = EmbeddedDatabase::with_config(cfg).unwrap();
+        db.execute("CREATE TABLE rc (id INT PRIMARY KEY, y INT, z INT)")
+            .unwrap();
+        db.execute("INSERT INTO rc VALUES (1, 20, 30)").unwrap();
+        let session = db.create_session("rr", IsolationLevel::RepeatableRead).unwrap();
+        db.begin_transaction_for_session(session).unwrap();
+        assert_eq!(db.query_in_session(session, "SELECT * FROM rc", &[]).unwrap().len(), 1);
+        let before = mark();
+        db.execute("ALTER TABLE rc RENAME COLUMN y TO w").unwrap();
+        db.execute("UPDATE rc SET w = 21 WHERE id = 1").unwrap();
+        pause();
+        let as_of_col = match schema_evolution {
+            SnapshotSchemaEvolution::Versioned => "y",
+            SnapshotSchemaEvolution::NullPad => "w",
+            SnapshotSchemaEvolution::Strict => unreachable!(),
+        };
+        assert_eq!(
+            ints(&rows(
+                &db,
+                &format!("SELECT {as_of_col}, z FROM rc AS OF TIMESTAMP '{before}'")
+            )),
+            vec![vec![20, 30]]
+        );
+        let read: Vec<Vec<Value>> = db
+            .query_in_session(session, "SELECT w, z FROM rc WHERE id = 1", &[])
+            .unwrap()
+            .into_iter()
+            .map(|t| t.values)
+            .collect();
+        assert_eq!(
+            ints(&read),
+            vec![vec![20, 30]],
+            "{schema_evolution:?}: REPEATABLE READ begun before the rename"
+        );
+        db.commit_transaction_for_session(session).unwrap();
+        db.destroy_session(session).unwrap();
+    }
 }
 
-/// A renamed table's history stayed with its old name, which purges it: before the
-/// rename the new name holds nothing right to read. Refused (0A000), for `AS OF` and for
-/// a transaction whose snapshot is older; the transaction that renamed it reads it.
+/// Under `NullPad`, a renamed table's history stayed with its old name, so `AS OF` before
+/// the rename is refused (0A000); under 5.0's default `Versioned` lineage, `AS OF` follows
+/// `meta:table_lineage:`. In both modes, a `REPEATABLE READ` transaction whose snapshot is
+/// older than the rename is refused (0A000), and the transaction that renamed it is
+/// refused (`ROWS_OF_RENAMED_TABLE_MARKER`) until its commit.
 #[test]
-fn a_read_before_a_rename_to_is_refused_unless_the_transaction_renamed_it() {
-    let db = EmbeddedDatabase::new_in_memory().unwrap();
-    db.execute("CREATE TABLE ra (id INT PRIMARY KEY, v INT)").unwrap();
-    db.execute("INSERT INTO ra VALUES (1, 10), (2, 20)").unwrap();
-    let session = db.create_session("rr", IsolationLevel::RepeatableRead).unwrap();
-    db.begin_transaction_for_session(session).unwrap();
-    assert_eq!(db.query_in_session(session, "SELECT * FROM ra", &[]).unwrap().len(), 2);
-    let before = mark();
-    db.execute("ALTER TABLE ra RENAME TO rb").unwrap();
-    // Nothing commits after the rename: `after` reads at the rename's own `snapshot:`
-    // record. Without one it read at the INSERT's, before the rename, and was refused.
-    let after = mark();
+fn a_read_before_a_rename_to_is_refused() {
+    for schema_evolution in [SnapshotSchemaEvolution::Versioned, SnapshotSchemaEvolution::NullPad] {
+        let mut cfg = Config::in_memory();
+        cfg.storage.snapshot_schema_evolution = schema_evolution;
+        let db = EmbeddedDatabase::with_config(cfg).unwrap();
+        db.execute("CREATE TABLE ra (id INT PRIMARY KEY, v INT)").unwrap();
+        db.execute("INSERT INTO ra VALUES (1, 10), (2, 20)").unwrap();
+        let session = db.create_session("rr", IsolationLevel::RepeatableRead).unwrap();
+        db.begin_transaction_for_session(session).unwrap();
+        assert_eq!(db.query_in_session(session, "SELECT * FROM ra", &[]).unwrap().len(), 2);
+        let before = mark();
+        db.execute("ALTER TABLE ra RENAME TO rb").unwrap();
+        // Nothing commits after the rename: `after` reads at the rename's own `snapshot:`
+        // record. Without one it read at the INSERT's, before the rename, and was refused.
+        let after = mark();
 
-    let err = db
-        .query(&format!("SELECT * FROM rb AS OF TIMESTAMP '{before}'"), &[])
-        .expect_err("refused")
-        .to_string();
-    assert!(err.contains(BRANCH_ANCHOR_UNREADABLE_MARKER), "{err}");
-    assert!(err.contains("rb"), "names the table: {err}");
-    assert_eq!(
-        ints(&rows(
-            &db,
-            &format!("SELECT * FROM rb AS OF TIMESTAMP '{after}' ORDER BY id")
-        )),
-        vec![vec![1, 10], vec![2, 20]]
-    );
+        match schema_evolution {
+            SnapshotSchemaEvolution::Versioned => {
+                assert_eq!(
+                    ints(&rows(
+                        &db,
+                        &format!("SELECT * FROM rb AS OF TIMESTAMP '{before}' ORDER BY id")
+                    )),
+                    vec![vec![1, 10], vec![2, 20]]
+                );
+            }
+            SnapshotSchemaEvolution::NullPad => {
+                let err = db
+                    .query(&format!("SELECT * FROM rb AS OF TIMESTAMP '{before}'"), &[])
+                    .expect_err("refused")
+                    .to_string();
+                assert!(err.contains(BRANCH_ANCHOR_UNREADABLE_MARKER), "{err}");
+                assert!(err.contains("rb"), "names the table: {err}");
+            }
+            SnapshotSchemaEvolution::Strict => unreachable!(),
+        }
+        assert_eq!(
+            ints(&rows(
+                &db,
+                &format!("SELECT * FROM rb AS OF TIMESTAMP '{after}' ORDER BY id")
+            )),
+            vec![vec![1, 10], vec![2, 20]]
+        );
 
-    let err = db
-        .query_in_session(session, "SELECT * FROM rb", &[])
-        .expect_err("its snapshot is older than the rename")
-        .to_string();
-    assert!(err.contains(BRANCH_ANCHOR_UNREADABLE_MARKER), "{err}");
-    db.rollback_transaction_for_session(session).ok();
-    db.destroy_session(session).unwrap();
+        let err = db
+            .query_in_session(session, "SELECT * FROM rb", &[])
+            .expect_err("its snapshot is older than the rename")
+            .to_string();
+        assert!(err.contains(BRANCH_ANCHOR_UNREADABLE_MARKER), "{err}");
+        db.rollback_transaction_for_session(session).ok();
+        db.destroy_session(session).unwrap();
 
-    // Its own rename: the transaction reads what it renamed.
-    db.execute("BEGIN").unwrap();
-    db.execute("ALTER TABLE rb RENAME TO rc").unwrap();
-    assert_eq!(
-        ints(&rows(&db, "SELECT * FROM rc ORDER BY id")),
-        vec![vec![1, 10], vec![2, 20]]
-    );
-    db.execute("COMMIT").unwrap();
+        // Its own rename: the rows take the new name with the commit, and before it a read
+        // says so instead of finding none. Because the refused read aborts the transaction
+        // (HDB-008), roll back and re-run without the refused read to verify commit.
+        db.execute("BEGIN").unwrap();
+        db.execute("ALTER TABLE rb RENAME TO rc").unwrap();
+        let err = db.query("SELECT * FROM rc ORDER BY id", &[]).expect_err("refused");
+        assert!(err.to_string().contains(ROWS_OF_RENAMED_TABLE_MARKER), "{err}");
+        db.execute("ROLLBACK").unwrap();
+        db.execute("BEGIN").unwrap();
+        db.execute("ALTER TABLE rb RENAME TO rc").unwrap();
+        db.execute("COMMIT").unwrap();
+        assert_eq!(
+            ints(&rows(&db, "SELECT * FROM rc ORDER BY id")),
+            vec![vec![1, 10], vec![2, 20]]
+        );
+    }
 }
 
 /// A refresh replaces a view's rows. Read at a time before it, the view is what it was,

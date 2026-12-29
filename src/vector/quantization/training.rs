@@ -7,8 +7,8 @@
 
 use super::{Codebook, PqError, PqResult, ProductQuantizerConfig};
 use crate::vector::Vector;
-use rand::seq::SliceRandom;
-use rand::thread_rng;
+use rand::rngs::StdRng;
+use rand::{Rng, SeedableRng};
 
 /// Train a codebook from training vectors using k-means
 ///
@@ -113,9 +113,10 @@ fn kmeans(data: &[Vector], k: usize, max_iterations: usize) -> PqResult<Vec<Vect
     }
 
     let dimension = data[0].len();
+    let mut rng = StdRng::seed_from_u64(deterministic_training_seed(data, k, dimension));
 
     // Initialize centroids using k-means++ for better convergence
-    let mut centroids = kmeans_plus_plus_init(data, k, dimension)?;
+    let mut centroids = kmeans_plus_plus_init(data, k, dimension, &mut rng)?;
 
     // K-means iterations
     for _iteration in 0..max_iterations {
@@ -131,17 +132,9 @@ fn kmeans(data: &[Vector], k: usize, max_iterations: usize) -> PqResult<Vec<Vect
         let mut converged = true;
         for (cluster_idx, cluster_points) in clusters.iter().enumerate() {
             if cluster_points.is_empty() {
-                // Empty cluster: reinitialize with a random point
-                let mut rng = thread_rng();
-                if let Some(&random_point_idx) = data
-                    .iter()
-                    .enumerate()
-                    .map(|(idx, _)| idx)
-                    .collect::<Vec<_>>()
-                    .choose(&mut rng)
-                {
-                    centroids[cluster_idx] = data[random_point_idx].clone();
-                }
+                // Empty cluster: reinitialize with a deterministic random point
+                let random_point_idx = rng.gen_range(0..data.len());
+                centroids[cluster_idx] = data[random_point_idx].clone();
                 converged = false;
                 continue;
             }
@@ -185,6 +178,30 @@ fn kmeans(data: &[Vector], k: usize, max_iterations: usize) -> PqResult<Vec<Vect
     Ok(centroids)
 }
 
+/// Deterministic FNV-1a seed from training subvectors so k-means++ initialization
+/// and empty-cluster recovery are reproducible across runs.
+fn deterministic_training_seed(data: &[Vector], k: usize, dimension: usize) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mix = |h: &mut u64, bytes: &[u8]| {
+        for &b in bytes {
+            *h ^= u64::from(b);
+            *h = h.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    mix(
+        &mut hash,
+        &(u64::try_from(data.len()).unwrap_or(u64::MAX)).to_le_bytes(),
+    );
+    mix(&mut hash, &(u64::try_from(k).unwrap_or(u64::MAX)).to_le_bytes());
+    mix(&mut hash, &(u64::try_from(dimension).unwrap_or(u64::MAX)).to_le_bytes());
+    for vec in data {
+        for &val in vec {
+            mix(&mut hash, &val.to_bits().to_le_bytes());
+        }
+    }
+    hash
+}
+
 /// K-means++ initialization for better centroid seeding
 ///
 /// Algorithm:
@@ -194,16 +211,15 @@ fn kmeans(data: &[Vector], k: usize, max_iterations: usize) -> PqResult<Vec<Vect
 // SAFETY: All indices into `data` are bounded by data.len() which is validated non-empty.
 // Centroid indices are bounded by the centroids vec length which grows up to k.
 #[allow(clippy::indexing_slicing)]
-fn kmeans_plus_plus_init(data: &[Vector], k: usize, dimension: usize) -> PqResult<Vec<Vector>> {
-    let mut rng = thread_rng();
+fn kmeans_plus_plus_init(data: &[Vector], k: usize, dimension: usize, rng: &mut StdRng) -> PqResult<Vec<Vector>> {
     let mut centroids = Vec::with_capacity(k);
 
-    // Choose first centroid randomly
-    let indices: Vec<usize> = (0..data.len()).collect();
-    let first_idx = indices
-        .choose(&mut rng)
-        .ok_or_else(|| PqError::TrainingError("No data points".to_string()))?;
-    centroids.push(data[*first_idx].clone());
+    // Choose first centroid deterministically via seeded RNG
+    if data.is_empty() {
+        return Err(PqError::TrainingError("No data points".to_string()));
+    }
+    let first_idx = rng.gen_range(0..data.len());
+    centroids.push(data[first_idx].clone());
 
     // Choose remaining centroids
     for centroid_idx in 1..k {
@@ -224,15 +240,14 @@ fn kmeans_plus_plus_init(data: &[Vector], k: usize, dimension: usize) -> PqResul
             let mut attempts = 0;
             let max_attempts = data.len() * 2;
             loop {
-                if let Some(&idx) = (0..data.len()).collect::<Vec<_>>().choose(&mut rng) {
-                    // Check if this point is already a centroid
-                    let is_duplicate = centroids
-                        .iter()
-                        .any(|c| c.iter().zip(data[idx].iter()).all(|(a, b)| (a - b).abs() < 1e-9));
-                    if !is_duplicate || attempts > max_attempts {
-                        centroids.push(data[idx].clone());
-                        break;
-                    }
+                let idx = rng.gen_range(0..data.len());
+                // Check if this point is already a centroid
+                let is_duplicate = centroids
+                    .iter()
+                    .any(|c| c.iter().zip(data[idx].iter()).all(|(a, b)| (a - b).abs() < 1e-9));
+                if !is_duplicate || attempts > max_attempts {
+                    centroids.push(data[idx].clone());
+                    break;
                 }
                 attempts += 1;
                 if attempts > max_attempts {
@@ -251,7 +266,7 @@ fn kmeans_plus_plus_init(data: &[Vector], k: usize, dimension: usize) -> PqResul
 
         // Choose next centroid based on probability distribution
         let mut cumulative = 0.0;
-        let rand_val: f32 = rand::random();
+        let rand_val: f32 = rng.gen();
         let mut selected = false;
 
         for (idx, &prob) in distances.iter().enumerate() {

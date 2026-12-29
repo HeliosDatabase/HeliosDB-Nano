@@ -923,6 +923,41 @@ mod tests {
         assert!(m.analyze_predicate(&mixed, &schema, &params).is_empty());
     }
 
+    /// `5 < age` is `age > 5`: with the constant first, the predicate handed to
+    /// the scan has the mirrored operator.
+    #[test]
+    fn a_constant_on_the_left_mirrors_the_operator() {
+        let schema = create_test_schema();
+        let m = PredicatePushdownManager::with_defaults();
+        let params = vec![Value::Int4(20)];
+        for (written, pushed) in [
+            (BinaryOperator::Lt, PredicateOp::Gt),
+            (BinaryOperator::LtEq, PredicateOp::GtEq),
+            (BinaryOperator::Gt, PredicateOp::Lt),
+            (BinaryOperator::GtEq, PredicateOp::LtEq),
+            (BinaryOperator::Eq, PredicateOp::Eq),
+            (BinaryOperator::NotEq, PredicateOp::NotEq),
+        ] {
+            for constant in [
+                LogicalExpr::Literal(Value::Int4(20)),
+                LogicalExpr::Parameter { index: 1 },
+            ] {
+                let expr = LogicalExpr::BinaryExpr {
+                    left: Box::new(constant),
+                    op: written,
+                    right: Box::new(col("age")),
+                };
+                let p = m.analyze_predicate(&expr, &schema, &params);
+                assert_eq!(p.len(), 1);
+                assert_eq!(
+                    p.first().map(|first| (first.op.clone(), first.value.clone())),
+                    Some((pushed, Value::Int4(20))),
+                    "20 {written:?} age"
+                );
+            }
+        }
+    }
+
     #[test]
     fn test_and_predicates() {
         let schema = create_test_schema();

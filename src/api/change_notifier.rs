@@ -18,6 +18,7 @@ use std::sync::Arc;
 use parking_lot::RwLock;
 use tokio::sync::{mpsc, Notify};
 
+use crate::api::internal_tables::is_hidden_table;
 use crate::storage::commit_bus::{CommitListener, CommittedRowEvent};
 use crate::EmbeddedDatabase;
 
@@ -174,11 +175,7 @@ impl ChangeNotifier {
         new_record: Option<serde_json::Value>,
         old_record: Option<serde_json::Value>,
     ) {
-        let is_sub = {
-            let subs = self.subscriptions.read();
-            subs.contains_key(table) || subs.contains_key("*")
-        };
-        if !is_sub {
+        if !self.is_table_subscribed(table) {
             return;
         }
         let event = ChangeEvent {
@@ -245,8 +242,12 @@ impl ChangeNotifier {
 
 impl CommitListener for ChangeNotifier {
     fn is_table_subscribed(&self, table: &str) -> bool {
-        let subs = self.subscriptions.read();
-        subs.contains_key(table) || subs.contains_key("*")
+        let subscribed = {
+            let subs = self.subscriptions.read();
+            subs.contains_key(table) || subs.contains_key("*")
+        };
+        // The server's own tables send no events, whatever was subscribed to.
+        subscribed && !is_hidden_table(table)
     }
 
     fn on_committed_rows(&self, events: &[CommittedRowEvent]) {
