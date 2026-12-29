@@ -487,6 +487,7 @@ pub struct PartitionCreate<'a> {
     /// the implicit constraint.
     pub(crate) plan: LogicalPlan,
     key: Option<PartitionKeyRecord>,
+    parent_reference_spec: Option<partition::ReferencePartitionSpec>,
     partition_of: Option<(String, String)>,
     /// Inherited foreign keys to link in `meta:partfk:` on commit: `(child_fk, parent_table, parent_fk)`.
     inherited_fks: Vec<(String, String, String)>,
@@ -512,7 +513,10 @@ impl PartitionCreate<'_> {
     }
 
     pub(crate) fn reference_spec(&self) -> Option<&partition::ReferencePartitionSpec> {
-        self.key.as_ref().and_then(|k| k.reference_spec.as_ref())
+        self.key
+            .as_ref()
+            .and_then(|k| k.reference_spec.as_ref())
+            .or(self.parent_reference_spec.as_ref())
     }
 
     /// How the new table itself is partitioned.
@@ -2402,6 +2406,7 @@ impl EmbeddedDatabase {
         let mut new_constraints = constraints.clone();
         let mut inherited_fks: Vec<(String, String, String)> = Vec::new();
         let mut parent_lock = None;
+        let mut parent_reference_spec = None;
         let partition_of = if let Some(spec) = &spec {
             let parent = self.partition_planner_name(&spec.parent);
             if let Some(gate) = crate::privileges::gate::Gate::current(&self.storage)? {
@@ -2420,6 +2425,7 @@ impl EmbeddedDatabase {
                     display_name(&parent)
                 )));
             };
+            parent_reference_spec = table.reference_spec.clone();
             let bound = parse_bound(&spec.bound, &table.key, &table.key_types)?;
             if table.makes_its_partitions() && !INTERNAL_PARTITION.with(Cell::get) {
                 return Err(partition::wrong_object(format!(
@@ -2684,6 +2690,7 @@ impl EmbeddedDatabase {
                 constraints: new_constraints,
             },
             key: key_record,
+            parent_reference_spec,
             partition_of,
             inherited_fks,
             _parent_lock: parent_lock,

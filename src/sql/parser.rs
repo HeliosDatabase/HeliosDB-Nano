@@ -731,7 +731,7 @@ impl Parser {
                         None
                     }
                 };
-                let rewritten = sql_scan::rewrite_code_if(&processed_sql, Self::rewrite_partition_syntax)
+                let rewritten = Self::rewrite_partition_syntax(&processed_sql)
                     .or_else(|| Self::rewrite_delete_returning(&processed_sql))
                     .or_else(|| Self::rewrite_drop_index_on(&processed_sql))
                     .or_else(|| Self::rewrite_replace_into(&processed_sql))

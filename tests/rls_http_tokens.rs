@@ -573,8 +573,8 @@ async fn views_partitions_and_owner_columns_keep_their_rules() {
         }
         let row = Some(json!({"id": 13, "org": "other"}));
         let (status, answer) = send(&app, &headers, "POST", "/rest/v1/parts", row).await;
-        // v5.5.x refuses DML through partitioned tables while RLS applies (0A000 -> 422).
-        assert_eq!(status, StatusCode::UNPROCESSABLE_ENTITY, "{answer}");
+        // v5.6.0+ enforces RLS on partitioned DML; a policy-violating row returns 42501 -> 403.
+        assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
         assert_eq!(ids(&graphql(&app, &headers, "{ owned { id } }").await), vec![1]);
     }
 }

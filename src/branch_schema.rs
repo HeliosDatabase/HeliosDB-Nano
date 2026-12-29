@@ -1064,6 +1064,8 @@ impl EmbeddedDatabase {
             None
         };
 
+        let new_sequences =
+            crate::serial_columns::plan_new_table(&self.storage, name, &mut new_columns, by_clause.is_some())?;
         let schema = Schema::new(Self::create_table_schema_columns(&new_columns));
         let key_record = if let Some(clause) = &by_clause {
             let record = Self::build_partition_key_record(clause, &schema)?;
@@ -1107,7 +1109,6 @@ impl EmbeddedDatabase {
             None
         };
 
-        let new_sequences = crate::serial_columns::plan_new_table(&self.storage, name, &mut new_columns, partition_of.is_some())?;
         // FOREIGN KEY targets first, as main does (42P01 / 42703 / 42704 /
         // 42830) — through the branch's catalog.
         Self::validate_create_table_fk_targets(&catalog, name, &new_columns, &new_constraints, None)?;

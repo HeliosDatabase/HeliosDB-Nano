@@ -30638,13 +30638,11 @@ impl EmbeddedDatabase {
                         None => true,
                     })
                 };
-                // A MERGE action names the one row this statement is for.
-                let merge_row_gate = merge_into::take_row_gate(table_name);
                 let leaving = crate::partition_exec::LeavingRows::to_find();
                 // Rows that stay, but whose new unique key another row still has.
                 let mut waiting: Vec<(u64, Tuple, Tuple)> = Vec::new();
-                for tuple in merge_into::in_gate_order(merge_row_gate.as_ref(), tuples) {
-                    if !merge_into::row_gate_admits(merge_row_gate.as_ref(), tuple.row_id) {
+                for tuple in merge_into::in_gate_order(row_gate.as_ref(), tuples) {
+                    if !merge_into::row_gate_admits(row_gate.as_ref(), tuple.row_id) {
                         continue;
                     }
                     let mut matches = row_matches(&tuple)?;
