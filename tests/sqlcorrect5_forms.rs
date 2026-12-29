@@ -24,9 +24,19 @@ async fn pg_connect() -> tokio_postgres::Client {
     drop(listener);
     let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
     let server = PgServer::new(PgServerConfig::with_address(addr), db).unwrap();
-    tokio::spawn(async move {
-        let _ = server.serve().await;
-    });
+    std::thread::Builder::new()
+        .name("pg-sqlcorrect5".into())
+        .stack_size(16 * 1024 * 1024)
+        .spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let _ = server.serve().await;
+            });
+        })
+        .unwrap();
     tokio::time::sleep(Duration::from_millis(120)).await;
     let (client, conn) = tokio_postgres::connect(
         &format!(

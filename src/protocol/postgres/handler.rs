@@ -4722,7 +4722,7 @@ where
         // `DO $$ … $$` / `DO LANGUAGE … $$ … $$` blocks: see
         // `handle_do_block` (plain SQL here, control flow in the engine).
         if pg_looks_like_do_block(query.trim()) {
-            return self.handle_do_block(query).await;
+            return Box::pin(self.handle_do_block(query)).await;
         }
 
         // KanttBan #23 (v3.31.1 phase 2.2): rewrite PG's
