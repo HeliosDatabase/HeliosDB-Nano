@@ -5,7 +5,7 @@ All notable changes to HeliosDB Nano will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [5.5.1] - 2026-12-25
+## [5.5.1] - 2026-12-29
 
 ### Security
 - **Internal tables and views hidden from HTTP table APIs:** `_auth_*`, `_hdb_*`, `hdb_app.*`, `helios_*`, `__mv_*`, `pg_*`, `information_schema.*`, system dictionary views (`hdb_*`, `sqlite_*`, `heliosdb_*`, `hdb.*`, `mysql.*`, `performance_schema.*`), and views or materialized views reading them now return `404` (`42P01`) on `/rest/v1`, `/v1/branches/:branch/tables`, `/v1/branches/:branch/tables/:table/data`, and GraphQL, keep an isolated `ddb_*` namespace in the DynamoDB API, are excluded from branch diff/patch/conflicts and `hdb_branch_diff*` RPCs, and emit no realtime events. Use SQL for administration.

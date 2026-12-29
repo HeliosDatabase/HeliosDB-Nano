@@ -1,0 +1,47 @@
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "SoftwareApplication",
+      "@id": "https://github.com/HeliosDatabase/HeliosDB-Nano#software",
+      "name": "HeliosDB-Nano",
+      "applicationCategory": "DatabaseApplication",
+      "operatingSystem": "Linux (x86_64, aarch64), macOS (Apple Silicon), Windows (x86_64)",
+      "softwareVersion": "5.5.1",
+      "datePublished": "2026-12-29",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "url": "https://www.heliosdb.com",
+      "codeRepository": "https://github.com/HeliosDatabase/HeliosDB-Nano",
+      "releaseNotes": "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/release/nano-5.5.1/docs/release-notes/v5.5.1.md",
+      "description": "Single-binary or embeddable Rust ACID database unifying PostgreSQL 18 (~99% practical PG app and PL/pgSQL compatibility), MySQL, HTTP/BaaS (/auth/v1, /rest/v1, /realtime/v1, GraphQL, Pinecone, DynamoDB, Hrana), and OADS v0.1 with 0.45 ms zero-tax branching, persistent PQ-HNSW vector search, BM25/Hybrid-RRF, AES-256-GCM TDE, physical HA standbys, 16,384-slot sharding, and role-governed MCP."
+    },
+    {
+      "@type": "TechArticle",
+      "@id": "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/release/nano-5.5.1/docs/release-notes/v5.5.1.md",
+      "headline": "HeliosDB-Nano 5.5.1 release notes: security, RLS token enforcement, fail-closed redo recovery, TDE rotation backups, rename indexes, and PostgreSQL 18.0 version reporting",
+      "datePublished": "2026-12-29",
+      "about": {
+        "@id": "https://github.com/HeliosDatabase/HeliosDB-Nano#software"
+      },
+      "isBasedOn": [
+        "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/release/nano-5.5.1/CHANGELOG.md",
+        "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/release/nano-5.5.1/docs/guides/crash-recovery.md",
+        "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/release/nano-5.5.1/docs/guides/encryption-at-rest.md",
+        "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/release/nano-5.5.1/docs/guides/baas.md"
+      ]
+    },
+    {
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "What is new in HeliosDB-Nano v5.5.1?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "HeliosDB-Nano v5.5.1 is a security, durability, and correctness release off v5.5.0. It hides internal tables and views from HTTP table APIs, enforces PostgreSQL RLS policies for JWT user tokens over HTTP by default, hardens token verification and user-scoped documents/agent memory, refuses to open databases with damaged direct redo logs by default (opt-in --accept-redo-loss), fixes sealed backups and live online restores across DEK/KEK rotations, makes transactional table/index renames atomic including physical standby replay, fixes ART/SMFI snapshot fencing and key lookup consistency, updates PostgreSQL server_version/version() to report 18.0 (PG Wire Protocol v3.0; HeliosDB Nano 5.5.1) with server_version_num = 180000, and documents a tested workaround for non-PK/composite/partitioned SERIAL and IDENTITY columns (scheduled for full support in v5.6.0)."
+          }
+        }
+      ]
+    }
+  ]
+}
