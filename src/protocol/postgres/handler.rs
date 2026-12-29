@@ -6486,7 +6486,7 @@ where
     /// Do the rows of this COPY give a `GENERATED ALWAYS` column its value? COPY
     /// stores it; the INSERT a COPY falls back to has to say so.
     fn copy_gives_always_column(&self, copy: &super::copy::CopyStatement) -> bool {
-        let Ok((table, names, _)) = self.resolve_copy_target_columns(copy) else {
+        let Ok((_, table, names, _)) = self.resolve_copy_target_columns(copy) else {
             return false;
         };
         let catalog = self.database.storage.catalog();

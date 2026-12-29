@@ -295,7 +295,7 @@ pub(super) fn first_rows_of_view(
     let Some(as_of) = as_of else {
         return storage.scan_table_with_offset_limit(&actual_table_name, offset, limit);
     };
-    let as_of = evaluate_as_of_anchor(executor, as_of)?;
+    let as_of = evaluate_as_of_anchor(as_of, &executor.parameters)?;
     if !storage.time_travel_enabled() {
         return Err(Error::query_execution(
             "AS OF / time-travel queries require time_travel_enabled = true",

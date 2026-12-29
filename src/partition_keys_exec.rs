@@ -830,7 +830,7 @@ impl EmbeddedDatabase {
                     counted = true;
                 }
                 let id = self.storage.next_row_id_volatile(table);
-                *cell = LogicalExpr::Literal(crate::pk_autofill_value(table, column, id)?);
+                *cell = LogicalExpr::Literal(crate::pk_autofill_value(&self.storage, table, &schema.columns, column, id)?);
                 last = Some(id);
             }
             if let Some(id) = last {

@@ -1743,7 +1743,7 @@ impl EmbeddedDatabase {
             None => (false, added),
         };
         let mut identity_columns = base.identity_columns;
-        identity_columns.extend(new_identities);
+        identity_columns.extend(new_identities.iter().cloned());
         let record = BranchTableRecord {
             state: BranchTableState::Defined(BranchTableDefinition {
                 schema,

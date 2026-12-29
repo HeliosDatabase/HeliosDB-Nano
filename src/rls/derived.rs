@@ -275,7 +275,23 @@ pub fn scan_targets(plan: &LogicalPlan) -> Vec<String> {
         return scan_targets(input);
     }
     let mut tables = Vec::new();
-    visit_scans(plan, &mut |table_name, _| tables.push(table_name.to_string()));
+    let mut stack = vec![plan];
+    while let Some(cur) = stack.pop() {
+        if let LogicalPlan::Scan { table_name, .. } | LogicalPlan::FilteredScan { table_name, .. } = cur {
+            tables.push(table_name.clone());
+        }
+        let Some((inputs, exprs)) = parts(cur) else { continue };
+        for expr in exprs.into_iter().rev() {
+            let (mut flat, mut subqueries) = (Vec::new(), Vec::new());
+            flatten(expr, &mut flat, &mut subqueries);
+            for subquery in subqueries.into_iter().rev() {
+                stack.push(subquery);
+            }
+        }
+        for input in inputs.into_iter().rev() {
+            stack.push(input);
+        }
+    }
     tables
 }
 

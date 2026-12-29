@@ -1136,11 +1136,6 @@ impl Drop for SessionScopedStateGuard {
     }
 }
 
-thread_local! {
-    /// How many transactions procedures and `DO` blocks have ended with `COMMIT` on this thread.
-    static CALL_BATCHES_COMMITTED: std::cell::Cell<u64> = const { std::cell::Cell::new(0) };
-}
-
 /// The statement on this thread runs again: until this drops its attempts count as one
 /// statement, which began with the first.
 struct RunsAgain;
@@ -26389,7 +26384,7 @@ impl EmbeddedDatabase {
     fn parameterized_plan_stamped_inner(
         &self,
         sql: &str,
-        pre_parsed: Option<&sqlparser::ast::Statement>,
+        pre_parsed: Option<sqlparser::ast::Statement>,
         public_namespace_only: bool,
     ) -> Result<StampedPlan> {
         // Wrap pre_parsed so any early return or error drops it iteratively.

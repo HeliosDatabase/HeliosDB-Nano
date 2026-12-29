@@ -1222,7 +1222,7 @@ fn table_names_in_plan(plan: &LogicalPlan, out: &mut Vec<String>) {
                 sql::logical_plan::AlterColumnAction::SetDataType { using: Some(e), .. } => table_names_in_expr(e, out),
                 sql::logical_plan::AlterColumnAction::DropDefault
                 | sql::logical_plan::AlterColumnAction::SetDataType { using: None, .. }
-                | sql::logical_plan::AlterColumnAction::AddIdentity
+                | sql::logical_plan::AlterColumnAction::AddIdentity(_)
                 | sql::logical_plan::AlterColumnAction::DropIdentity { .. }
                 | sql::logical_plan::AlterColumnAction::SetStatistics(_) => {}
             }
@@ -1533,136 +1533,83 @@ fn requalify_expr(expr: LogicalExpr, from: &str, to: &str) -> LogicalExpr {
     }
 }
 
-fn requalify_subquery(plan: LogicalPlan, from: &str, to: &str) -> LogicalPlan {
-    match plan {
-        LogicalPlan::Union { left, right, all } => LogicalPlan::Union {
-            left: Box::new(requalify_subquery(*left, from, to)),
-            right: Box::new(requalify_subquery(*right, from, to)),
-            all,
-        },
-        LogicalPlan::Intersect { left, right, all } => LogicalPlan::Intersect {
-            left: Box::new(requalify_subquery(*left, from, to)),
-            right: Box::new(requalify_subquery(*right, from, to)),
-            all,
-        },
-        LogicalPlan::Except { left, right, all } => LogicalPlan::Except {
-            left: Box::new(requalify_subquery(*left, from, to)),
-            right: Box::new(requalify_subquery(*right, from, to)),
-            all,
-        },
+fn requalify_subquery(mut plan: LogicalPlan, from: &str, to: &str) -> LogicalPlan {
+    match &mut plan {
+        LogicalPlan::Union { left, right, .. }
+        | LogicalPlan::Intersect { left, right, .. }
+        | LogicalPlan::Except { left, right, .. } => {
+            **left = requalify_subquery(left.take(), from, to);
+            **right = requalify_subquery(right.take(), from, to);
+        }
         LogicalPlan::With { ctes, query, recursive } => {
             let query_shadowed = ctes.iter().any(|(n, _, _)| relation_matches(n, from));
-            let ctes = ctes
-                .into_iter()
-                .map(|(cte_name, cte_plan, cols)| {
-                    let cte_plan = if recursive && relation_matches(&cte_name, from) {
-                        cte_plan
-                    } else {
-                        Box::new(requalify_subquery(*cte_plan, from, to))
-                    };
-                    (cte_name, cte_plan, cols)
-                })
-                .collect();
-            let query = if query_shadowed {
-                query
-            } else {
-                Box::new(requalify_subquery(*query, from, to))
-            };
-            LogicalPlan::With { ctes, query, recursive }
+            for (cte_name, cte_plan, _) in ctes.iter_mut() {
+                if !(*recursive && relation_matches(cte_name, from)) {
+                    **cte_plan = requalify_subquery(cte_plan.take(), from, to);
+                }
+            }
+            if !query_shadowed {
+                **query = requalify_subquery(query.take(), from, to);
+            }
         }
         LogicalPlan::Join {
             left,
             right,
-            join_type,
             on,
             lateral,
+            ..
         } => {
-            let left_shadows = EmbeddedDatabase::subquery_has_relation_named(&left, from);
-            let right_shadows = EmbeddedDatabase::subquery_has_relation_named(&right, from);
-            let on = if left_shadows || right_shadows {
-                on
-            } else {
-                on.map(|e| requalify_expr(e, from, to))
-            };
-            let left = if left_shadows {
-                left
-            } else {
-                Box::new(requalify_subquery(*left, from, to))
-            };
-            let right = if right_shadows || (lateral && left_shadows) {
-                right
-            } else {
-                Box::new(requalify_subquery(*right, from, to))
-            };
-            LogicalPlan::Join {
-                left,
-                right,
-                join_type,
-                on,
-                lateral,
+            let left_shadows = EmbeddedDatabase::subquery_has_relation_named(left, from);
+            let right_shadows = EmbeddedDatabase::subquery_has_relation_named(right, from);
+            if !(left_shadows || right_shadows) {
+                if let Some(expr) = on.take() {
+                    *on = Some(requalify_expr(expr, from, to));
+                }
+            }
+            if !left_shadows {
+                **left = requalify_subquery(left.take(), from, to);
+            }
+            if !(right_shadows || (*lateral && left_shadows)) {
+                **right = requalify_subquery(right.take(), from, to);
             }
         }
         LogicalPlan::FilteredScan {
             table_name,
             alias,
-            schema,
-            projection,
             predicate,
-            as_of,
+            ..
         } => {
-            let shadowed = relation_matches(alias.as_deref().unwrap_or(&table_name), from);
-            let predicate = if shadowed {
-                predicate
-            } else {
-                predicate.map(|p| requalify_expr(p, from, to))
-            };
-            LogicalPlan::FilteredScan {
-                table_name,
-                alias,
-                schema,
-                projection,
-                predicate,
-                as_of,
+            let shadowed = relation_matches(alias.as_deref().unwrap_or(table_name), from);
+            if !shadowed {
+                if let Some(pred) = predicate.take() {
+                    *predicate = Some(requalify_expr(pred, from, to));
+                }
             }
         }
         LogicalPlan::Filter { input, predicate } => {
-            let predicate = if EmbeddedDatabase::subquery_has_relation_named(&input, from) {
-                predicate
-            } else {
-                requalify_expr(predicate, from, to)
-            };
-            LogicalPlan::Filter {
-                input: Box::new(requalify_subquery(*input, from, to)),
-                predicate,
+            if !EmbeddedDatabase::subquery_has_relation_named(input, from) {
+                let expr = std::mem::replace(predicate, LogicalExpr::DefaultValue);
+                *predicate = requalify_expr(expr, from, to);
             }
+            **input = requalify_subquery(input.take(), from, to);
         }
         LogicalPlan::Project {
             input,
             exprs,
-            aliases,
-            distinct,
             distinct_on,
-            source_alias,
+            ..
         } => {
-            let shadowed = EmbeddedDatabase::subquery_has_relation_named(&input, from);
-            let exprs = if shadowed {
-                exprs
-            } else {
-                exprs.into_iter().map(|e| requalify_expr(e, from, to)).collect()
-            };
-            let distinct_on = if shadowed {
-                distinct_on
-            } else {
-                distinct_on.map(|es| es.into_iter().map(|e| requalify_expr(e, from, to)).collect())
-            };
-            LogicalPlan::Project {
-                input: Box::new(requalify_subquery(*input, from, to)),
-                exprs,
-                aliases,
-                distinct,
-                distinct_on,
-                source_alias,
+            let shadowed = EmbeddedDatabase::subquery_has_relation_named(input, from);
+            if !shadowed {
+                *exprs = std::mem::take(exprs)
+                    .into_iter()
+                    .map(|e| requalify_expr(e, from, to))
+                    .collect();
+                *distinct_on = distinct_on
+                    .take()
+                    .map(|es| es.into_iter().map(|e| requalify_expr(e, from, to)).collect());
             }
+            **input = requalify_subquery(input.take(), from, to);
         }
         LogicalPlan::Aggregate {
             input,
@@ -1670,239 +1617,101 @@ fn requalify_subquery(plan: LogicalPlan, from: &str, to: &str) -> LogicalPlan {
             aggr_exprs,
             having,
         } => {
-            let shadowed = EmbeddedDatabase::subquery_has_relation_named(&input, from);
-            let (group_by, aggr_exprs, having) = if shadowed {
-                (group_by, aggr_exprs, having)
-            } else {
-                (
-                    group_by.into_iter().map(|e| requalify_expr(e, from, to)).collect(),
-                    aggr_exprs.into_iter().map(|e| requalify_expr(e, from, to)).collect(),
-                    having.map(|e| requalify_expr(e, from, to)),
-                )
-            };
-            LogicalPlan::Aggregate {
-                input: Box::new(requalify_subquery(*input, from, to)),
-                group_by,
-                aggr_exprs,
-                having,
+            let shadowed = EmbeddedDatabase::subquery_has_relation_named(input, from);
+            if !shadowed {
+                *group_by = std::mem::take(group_by)
+                    .into_iter()
+                    .map(|e| requalify_expr(e, from, to))
+                    .collect();
+                *aggr_exprs = std::mem::take(aggr_exprs)
+                    .into_iter()
+                    .map(|e| requalify_expr(e, from, to))
+                    .collect();
+                *having = having.take().map(|e| requalify_expr(e, from, to));
             }
+            **input = requalify_subquery(input.take(), from, to);
         }
-        LogicalPlan::Sort { input, exprs, asc } => {
-            let exprs = if EmbeddedDatabase::subquery_has_relation_named(&input, from) {
-                exprs
-            } else {
-                exprs.into_iter().map(|e| requalify_expr(e, from, to)).collect()
-            };
-            LogicalPlan::Sort {
-                input: Box::new(requalify_subquery(*input, from, to)),
-                exprs,
-                asc,
+        LogicalPlan::Sort { input, exprs, .. } => {
+            if !EmbeddedDatabase::subquery_has_relation_named(input, from) {
+                *exprs = std::mem::take(exprs)
+                    .into_iter()
+                    .map(|e| requalify_expr(e, from, to))
+                    .collect();
             }
+            **input = requalify_subquery(input.take(), from, to);
         }
-        LogicalPlan::Limit {
-            input,
-            limit,
-            offset,
-            limit_param,
-            offset_param,
-        } => LogicalPlan::Limit {
-            input: Box::new(requalify_subquery(*input, from, to)),
-            limit,
-            offset,
-            limit_param,
-            offset_param,
-        },
-        LogicalPlan::LockRows {
-            input,
-            tables,
-            mode,
-            wait_policy,
-        } => LogicalPlan::LockRows {
-            input: Box::new(requalify_subquery(*input, from, to)),
-            tables,
-            mode,
-            wait_policy,
-        },
-        LogicalPlan::ViewAsOwner { input, view, owner } => LogicalPlan::ViewAsOwner {
-            input: Box::new(requalify_subquery(*input, from, to)),
-            view,
-            owner,
-        },
-        LogicalPlan::Explain { input, options } => LogicalPlan::Explain {
-            input: Box::new(requalify_subquery(*input, from, to)),
-            options,
-        },
-        LogicalPlan::TableFunction {
-            function_name,
-            args,
-            alias,
-            column_alias,
-        } => LogicalPlan::TableFunction {
-            function_name,
-            args: args.into_iter().map(|e| requalify_expr(e, from, to)).collect(),
-            alias,
-            column_alias,
-        },
-        other @ (LogicalPlan::Scan { .. }
-        | LogicalPlan::DualScan
-        | LogicalPlan::Insert { .. }
-        | LogicalPlan::InsertSelect { .. }
-        | LogicalPlan::CreateTable { .. }
-        | LogicalPlan::DropTable { .. }
-        | LogicalPlan::DropMulti { .. }
-        | LogicalPlan::Truncate { .. }
-        | LogicalPlan::Update { .. }
-        | LogicalPlan::Delete { .. }
-        | LogicalPlan::CreateIndex { .. }
-        | LogicalPlan::CreateSequence { .. }
-        | LogicalPlan::AlterSequence(_)
-        | LogicalPlan::DropSequence { .. }
-        | LogicalPlan::CreateEnumType { .. }
-        | LogicalPlan::DropEnumType { .. }
-        | LogicalPlan::PgUtilityDdl(_)
-        | LogicalPlan::CreateSchema { .. }
-        | LogicalPlan::DropSchema { .. }
-        | LogicalPlan::CreateExtension { .. }
-        | LogicalPlan::CreateDatabase { .. }
-        | LogicalPlan::DropDatabase { .. }
-        | LogicalPlan::DropExtension { .. }
-        | LogicalPlan::AlterColumnStorage { .. }
-        | LogicalPlan::AlterTableAddColumn { .. }
-        | LogicalPlan::AlterTableDropColumn { .. }
-        | LogicalPlan::AlterTableRenameColumn { .. }
-        | LogicalPlan::AlterTableAlterColumnNullability { .. }
-        | LogicalPlan::AlterTableRename { .. }
-        | LogicalPlan::AlterTableSetSchema { .. }
-        | LogicalPlan::AlterTableAddForeignKey { .. }
-        | LogicalPlan::AlterTableAlterConstraintEnforcement { .. }
-        | LogicalPlan::AlterTableDropConstraint { .. }
-        | LogicalPlan::AlterTableAddUnique { .. }
-        | LogicalPlan::AlterTableAddPrimaryKey { .. }
-        | LogicalPlan::AlterTableAddCheck { .. }
-        | LogicalPlan::AlterTableAlterColumn { .. }
-        | LogicalPlan::AlterTableMulti { .. }
-        | LogicalPlan::CreateBranch { .. }
-        | LogicalPlan::DropBranch { .. }
-        | LogicalPlan::AlterBranch { .. }
-        | LogicalPlan::ResetBranch { .. }
-        | LogicalPlan::MergeBranch { .. }
-        | LogicalPlan::UseBranch { .. }
-        | LogicalPlan::ShowBranches
-        | LogicalPlan::CreateMaterializedView { .. }
-        | LogicalPlan::RefreshMaterializedView { .. }
-        | LogicalPlan::DropMaterializedView { .. }
-        | LogicalPlan::AlterMaterializedView { .. }
-        | LogicalPlan::CreateView { .. }
-        | LogicalPlan::DropView { .. }
-        | LogicalPlan::SystemView { .. }
-        | LogicalPlan::CreateTrigger { .. }
-        | LogicalPlan::DropTrigger { .. }
-        | LogicalPlan::StartTransaction
-        | LogicalPlan::Commit
-        | LogicalPlan::Rollback
-        | LogicalPlan::Savepoint { .. }
-        | LogicalPlan::ReleaseSavepoint { .. }
-        | LogicalPlan::RollbackToSavepoint { .. }
-        | LogicalPlan::Prepare { .. }
-        | LogicalPlan::Execute { .. }
-        | LogicalPlan::Deallocate { .. }
-        | LogicalPlan::SetConstraints { .. }
-        | LogicalPlan::CreateFunction { .. }
-        | LogicalPlan::CreateProcedure { .. }
-        | LogicalPlan::DropFunction { .. }
-        | LogicalPlan::DropProcedure { .. }
-        | LogicalPlan::Call { .. }
-        | LogicalPlan::Noop
-        | LogicalPlan::CreateTableAs { .. }
-        | LogicalPlan::DropRole { .. }
-        | LogicalPlan::CreateRole { .. }
-        | LogicalPlan::AlterRole { .. }
-        | LogicalPlan::GrantPrivileges { .. }
-        | LogicalPlan::RevokePrivileges { .. }
-        | LogicalPlan::DropIndex { .. }
-        | LogicalPlan::DropTableCascade { .. }
-        | LogicalPlan::Notification(_)
-        | LogicalPlan::RowSecurity(_)
-        | LogicalPlan::AccessControl(_)
-        | LogicalPlan::MergeInto { .. }
-        | LogicalPlan::Do { .. }
-        | LogicalPlan::TruncateTables { .. }
-        | LogicalPlan::CopyFile { .. }) => other,
-        #[cfg(feature = "ha-tier1")]
-        other @ (LogicalPlan::Switchover { .. }
-        | LogicalPlan::SwitchoverCheck { .. }
-        | LogicalPlan::ClusterStatus
-        | LogicalPlan::SetNodeAlias { .. }
-        | LogicalPlan::ShowTopology) => other,
+        LogicalPlan::Limit { input, .. }
+        | LogicalPlan::LockRows { input, .. }
+        | LogicalPlan::ViewAsOwner { input, .. }
+        | LogicalPlan::Explain { input, .. } => {
+            **input = requalify_subquery(input.take(), from, to);
+        }
+        LogicalPlan::TableFunction { args, .. } => {
+            *args = std::mem::take(args)
+                .into_iter()
+                .map(|e| requalify_expr(e, from, to))
+                .collect();
+        }
+        _ => {}
     }
+    plan
 }
 
 /// Replace the qualifier `from` of column references by `to`, in every
 /// expression of `plan` that refers to the statement's own table: a subquery
 /// with a relation of its own named `from` keeps its references.
-fn requalify(plan: LogicalPlan, from: &str, to: &str) -> LogicalPlan {
+fn requalify(mut plan: LogicalPlan, from: &str, to: &str) -> LogicalPlan {
     if from == to {
         return plan;
     }
-    match plan {
+    match &mut plan {
         LogicalPlan::Update {
-            table_name,
             assignments,
             selection,
             returning,
-            only,
-        } => LogicalPlan::Update {
-            table_name,
-            assignments: assignments
+            ..
+        } => {
+            *assignments = std::mem::take(assignments)
                 .into_iter()
                 .map(|(col, expr)| (col, requalify_expr(expr, from, to)))
-                .collect(),
-            selection: selection.map(|e| requalify_expr(e, from, to)),
-            returning: returning.map(|items| requalify_returning(items, from, to)),
-            only,
-        },
+                .collect();
+            *selection = selection.take().map(|e| requalify_expr(e, from, to));
+            *returning = returning.take().map(|items| requalify_returning(items, from, to));
+        }
         LogicalPlan::Delete {
-            table_name,
             selection,
             returning,
-            only,
-        } => LogicalPlan::Delete {
-            table_name,
-            selection: selection.map(|e| requalify_expr(e, from, to)),
-            returning: returning.map(|items| requalify_returning(items, from, to)),
-            only,
-        },
+            ..
+        } => {
+            *selection = selection.take().map(|e| requalify_expr(e, from, to));
+            *returning = returning.take().map(|items| requalify_returning(items, from, to));
+        }
         LogicalPlan::Insert {
-            table_name,
-            columns,
             values,
             returning,
             on_conflict,
-        } => LogicalPlan::Insert {
-            table_name,
-            columns,
-            values: values
+            ..
+        } => {
+            *values = std::mem::take(values)
                 .into_iter()
                 .map(|row| row.into_iter().map(|e| requalify_expr(e, from, to)).collect())
-                .collect(),
-            returning: returning.map(|items| requalify_returning(items, from, to)),
-            on_conflict: on_conflict.map(|oc| requalify_on_conflict(oc, from, to)),
-        },
+                .collect();
+            *returning = returning.take().map(|items| requalify_returning(items, from, to));
+            *on_conflict = on_conflict.take().map(|oc| requalify_on_conflict(oc, from, to));
+        }
         LogicalPlan::InsertSelect {
-            table_name,
-            columns,
             source,
             returning,
             on_conflict,
-        } => LogicalPlan::InsertSelect {
-            table_name,
-            columns,
-            source: Box::new(requalify_subquery(*source, from, to)),
-            returning: returning.map(|items| requalify_returning(items, from, to)),
-            on_conflict: on_conflict.map(|oc| requalify_on_conflict(oc, from, to)),
-        },
-        other => requalify_subquery(other, from, to),
+            ..
+        } => {
+            **source = requalify_subquery(source.take(), from, to);
+            *returning = returning.take().map(|items| requalify_returning(items, from, to));
+            *on_conflict = on_conflict.take().map(|oc| requalify_on_conflict(oc, from, to));
+        }
+        _ => return requalify_subquery(plan, from, to),
     }
+    plan
 }
 
 /// What follows the partition's name in `ALTER TABLE … ATTACH | DETACH
@@ -4825,7 +4634,7 @@ impl EmbeddedDatabase {
                     _ => "DELETE",
                 };
                 if REDISTRIBUTE.with(|r| r.replace(false)) {
-                    return self.partition_move_own_rows(&table, params, active_txn).map(Some);
+                    return self.partition_move_own_rows(&table, params, txn).map(Some);
                 }
                 if matches!(
                     plan,
@@ -4876,7 +4685,7 @@ impl EmbeddedDatabase {
                             returning,
                             on_conflict,
                             params,
-                            active_txn,
+                            txn,
                         )
                         .map(Some),
                     LogicalPlan::InsertSelect {
@@ -4895,7 +4704,7 @@ impl EmbeddedDatabase {
                         let mut executor = sql::Executor::with_storage(&self.storage)
                             .with_timeout(self.effective_statement_timeout_ms())
                             .with_parameters(params.to_vec());
-                        if let Some(t) = active_txn {
+                        if let Some(t) = txn {
                             executor = executor.with_transaction(t);
                         }
                         let values: Vec<Vec<LogicalExpr>> = executor
@@ -4910,15 +4719,15 @@ impl EmbeddedDatabase {
                             returning,
                             on_conflict,
                             params,
-                            active_txn,
+                            txn,
                         )
                         .map(Some)
                     }
                     LogicalPlan::Update { .. } | LogicalPlan::Delete { .. } => self
-                        .partition_update_or_delete(&table, plan, params, active_txn)
+                        .partition_update_or_delete(&table, plan, params, txn)
                         .map(Some),
                     _ => self
-                        .partition_each_source(&table, plan, None, params, active_txn)
+                        .partition_each_source(&table, plan, None, params, txn)
                         .map(Some),
                 }
             }
@@ -6046,13 +5855,6 @@ impl EmbeddedDatabase {
                 match added.iter_mut().find(|(id, _)| *id == cluster) {
                     Some((_, rows)) => *rows += 1,
                     None => added.push((cluster, 1)),
-                }
-            }
-            for (slot, next) in &drawn {
-                if let Some(cell) = row.get_mut(*slot) {
-                    if matches!(cell, LogicalExpr::DefaultValue) {
-                        *cell = LogicalExpr::Literal(evaluator.evaluate(next, &empty)?);
-                    }
                 }
             }
         }
@@ -7646,7 +7448,7 @@ impl EmbeddedDatabase {
                             below.sort();
                             below.dedup();
                             for partition_name in below {
-                                let on_partition = plan_with_table_name(clause, &partition_name)?;
+                                let on_partition = plan_with_table_name(clause, &partition_name);
                                 self.partition_run(&on_partition, params, txn)?;
                             }
                         }
@@ -7663,7 +7465,7 @@ impl EmbeddedDatabase {
                         below.sort();
                         below.dedup();
                         for partition_name in below {
-                            let on_partition = plan_with_table_name(other, &partition_name)?;
+                            let on_partition = plan_with_table_name(other, &partition_name);
                             self.partition_run(&on_partition, params, txn)?;
                         }
                     }
@@ -7686,7 +7488,7 @@ impl EmbeddedDatabase {
             if let LogicalPlan::CreateTrigger { name: trig_name, .. } = statement {
                 // Gap G: clone row trigger definition/exec/recipe and link meta:parttrig:.
                 let _ = (trig_name,);
-                let on_partition = plan_with_table_name(statement, &partition_name)?;
+                let on_partition = plan_with_table_name(statement, &partition_name);
                 self.partition_run(&on_partition, params, txn)?;
                 let mut ddl = storage::DdlBatch::new(&self.storage);
                 catalog::stage_trigger_parent(&partition_name, trig_name, target, trig_name, &mut ddl)?;

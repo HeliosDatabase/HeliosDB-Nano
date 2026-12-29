@@ -500,7 +500,7 @@ impl Parser {
     /// The rewrites of clauses the grammar does not have, and the index method
     /// of a `CREATE INDEX ... USING`, which is taken out of the text. `code` is
     /// the statement as [`sql_scan::rewrite_code`] shows it.
-    fn rewrite_statement_clauses(code: &str) -> (String, Option<String>) {
+    fn rewrite_statement_clauses(code: &str) -> Result<(String, Option<String>)> {
         // Preprocess to remove SECURITY INVOKER / DEFINER (not supported by sqlparser)
         let mut processed_sql = Self::preprocess_remove_security_clause(code);
 
@@ -573,7 +573,7 @@ impl Parser {
                 processed_sql = rewritten;
             }
         }
-        (processed_sql, index_type_override)
+        Ok((processed_sql, index_type_override))
     }
 
     /// Parse a SQL statement
@@ -635,11 +635,22 @@ impl Parser {
             crate::privileges::statement::refuse_security_definer(&processed_sql)?;
         }
         let mut index_type_override = None;
+        let mut rewrite_err = None;
         processed_sql = sql_scan::rewrite_code(&processed_sql, |code| {
-            let (rewritten, index_type) = Self::rewrite_statement_clauses(code);
-            index_type_override = index_type;
-            rewritten
+            match Self::rewrite_statement_clauses(code) {
+                Ok((rewritten, index_type)) => {
+                    index_type_override = index_type;
+                    rewritten
+                }
+                Err(err) => {
+                    rewrite_err = Some(err);
+                    code.to_string()
+                }
+            }
         });
+        if let Some(err) = rewrite_err {
+            return Err(err);
+        }
 
         // `FROM ONLY t` / `JOIN ONLY t`: the grammar reads `ONLY` as the table
         // and `t` as its alias. Take the `ONLY` out and mark the reference, so

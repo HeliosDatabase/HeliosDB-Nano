@@ -1541,13 +1541,13 @@ pub(crate) fn finish_insert_plan(
         }
         Ok(())
     };
-    match plan {
+    let mut plan = plan;
+    match &mut plan {
         LogicalPlan::Insert {
-            table_name,
             columns,
-            mut values,
-            returning,
+            values,
             on_conflict,
+            ..
         } => {
             check_conflict(on_conflict.as_ref())?;
             let listed = target_columns(&schema, columns.as_deref(), values.first().map_or(0, Vec::len));
@@ -1555,7 +1555,7 @@ pub(crate) fn finish_insert_plan(
                 let Some(kind) = kind_in(&record, name) else {
                     continue;
                 };
-                for row in &mut values {
+                for row in values.iter_mut() {
                     let Some(value) = row.get_mut(position) else {
                         continue;
                     };
@@ -1570,20 +1570,12 @@ pub(crate) fn finish_insert_plan(
                     }
                 }
             }
-            Ok(LogicalPlan::Insert {
-                table_name,
-                columns,
-                values,
-                returning,
-                on_conflict,
-            })
         }
         LogicalPlan::InsertSelect {
-            table_name,
             columns,
             source,
-            returning,
             on_conflict,
+            ..
         } => {
             check_conflict(on_conflict.as_ref())?;
             let source_names: Vec<String> = source.schema().columns.iter().map(|c| c.name.clone()).collect();
@@ -1594,43 +1586,34 @@ pub(crate) fn finish_insert_plan(
                     return Err(value_for_always(name));
                 }
             }
-            if overriding != Overriding::User || !listed.iter().any(|name| given(name).is_some()) {
-                return Ok(LogicalPlan::InsertSelect {
-                    table_name,
-                    columns,
-                    source,
-                    returning,
-                    on_conflict,
+            if overriding == Overriding::User && listed.iter().any(|name| given(name).is_some()) {
+                // OVERRIDING USER VALUE: the source without the columns it replaces.
+                let named_apart = source_names.iter().enumerate().all(|(index, name)| {
+                    !name.is_empty()
+                        && name != "?column?"
+                        && !source_names
+                            .iter()
+                            .skip(index + 1)
+                            .any(|other| other.eq_ignore_ascii_case(name))
                 });
-            }
-            // OVERRIDING USER VALUE: the source without the columns it replaces.
-            let named_apart = source_names.iter().enumerate().all(|(index, name)| {
-                !name.is_empty()
-                    && name != "?column?"
-                    && !source_names
-                        .iter()
-                        .skip(index + 1)
-                        .any(|other| other.eq_ignore_ascii_case(name))
-            });
-            let kept: Vec<(String, String)> = listed
-                .iter()
-                .zip(&source_names)
-                .filter(|(target, _)| given(target).is_none())
-                .map(|(target, output)| (target.clone(), output.clone()))
-                .collect();
-            if !named_apart || listed.len() != source_names.len() || kept.is_empty() {
-                return Err(Error::query_execution(format!(
-                    "INSERT … OVERRIDING USER VALUE into \"{table}\" from a query whose output columns are not all \
-                     named differently, or that gives only identity columns, {UNSUPPORTED_STATEMENT_KIND_MARKER}: \
-                     leave the identity columns out of the statement"
-                )));
-            }
-            let (targets, outputs): (Vec<String>, Vec<String>) = kept.into_iter().unzip();
-            Ok(LogicalPlan::InsertSelect {
-                table_name,
-                columns: Some(targets),
-                source: Box::new(LogicalPlan::Project {
-                    input: source,
+                let kept: Vec<(String, String)> = listed
+                    .iter()
+                    .zip(&source_names)
+                    .filter(|(target, _)| given(target).is_none())
+                    .map(|(target, output)| (target.clone(), output.clone()))
+                    .collect();
+                if !named_apart || listed.len() != source_names.len() || kept.is_empty() {
+                    return Err(Error::query_execution(format!(
+                        "INSERT … OVERRIDING USER VALUE into \"{table}\" from a query whose output columns are not all \
+                         named differently, or that gives only identity columns, {UNSUPPORTED_STATEMENT_KIND_MARKER}: \
+                         leave the identity columns out of the statement"
+                    )));
+                }
+                let (targets, outputs): (Vec<String>, Vec<String>) = kept.into_iter().unzip();
+                *columns = Some(targets);
+                let orig_source = source.take();
+                **source = LogicalPlan::Project {
+                    input: Box::new(orig_source),
                     exprs: outputs
                         .iter()
                         .map(|name| LogicalExpr::Column {
@@ -1642,13 +1625,12 @@ pub(crate) fn finish_insert_plan(
                     distinct: false,
                     distinct_on: None,
                     source_alias: None,
-                }),
-                returning,
-                on_conflict,
-            })
+                };
+            }
         }
-        other => Ok(other),
+        _ => {}
     }
+    Ok(plan)
 }
 
 /// The columns an INSERT gives values to, in order: the ones it lists, or the first
