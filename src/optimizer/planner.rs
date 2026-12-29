@@ -114,21 +114,54 @@ fn empty_physical_plan() -> PhysicalPlan {
     }
 }
 
+fn has_as_of_timestamp_expr(as_of: Option<&AsOfClause>) -> bool {
+    let Some(first) = as_of else {
+        return false;
+    };
+    let mut stack = vec![first];
+    while let Some(clause) = stack.pop() {
+        match clause {
+            AsOfClause::TimestampExpr(_) => return true,
+            AsOfClause::VersionsBetween { start, end } => {
+                stack.push(start);
+                stack.push(end);
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn push_as_of_expr(as_of: AsOfClause, exprs: &mut Vec<LogicalExpr>) {
+    let mut stack = vec![as_of];
+    while let Some(clause) = stack.pop() {
+        match clause {
+            AsOfClause::TimestampExpr(e) => exprs.push(*e),
+            AsOfClause::VersionsBetween { start, end } => {
+                stack.push(*start);
+                stack.push(*end);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_plain_table_scan(plan: &PhysicalPlan) -> bool {
+    matches!(plan, PhysicalPlan::TableScan { as_of, .. } if !has_as_of_timestamp_expr(as_of.as_ref()))
+}
+
 fn is_physical_leaf_or_single_hop(plan: &PhysicalPlan) -> bool {
     match plan {
-        PhysicalPlan::TableScan { .. } => true,
+        PhysicalPlan::TableScan { as_of, .. } => !has_as_of_timestamp_expr(as_of.as_ref()),
         PhysicalPlan::Filter { input, predicate } => {
-            matches!(**input, PhysicalPlan::TableScan { .. }) && matches!(predicate, LogicalExpr::DefaultValue)
+            is_plain_table_scan(input) && matches!(predicate, LogicalExpr::DefaultValue)
         }
-        PhysicalPlan::Limit { input, .. } => matches!(**input, PhysicalPlan::TableScan { .. }),
-        PhysicalPlan::Projection { input, exprs, .. }
-        | PhysicalPlan::Sort { input, exprs, .. } => {
-            matches!(**input, PhysicalPlan::TableScan { .. }) && exprs.is_empty()
+        PhysicalPlan::Limit { input, .. } => is_plain_table_scan(input),
+        PhysicalPlan::Projection { input, exprs, .. } | PhysicalPlan::Sort { input, exprs, .. } => {
+            is_plain_table_scan(input) && exprs.is_empty()
         }
         PhysicalPlan::HashJoin { left, right, on, .. } | PhysicalPlan::NestedLoopJoin { left, right, on, .. } => {
-            matches!(**left, PhysicalPlan::TableScan { .. })
-                && matches!(**right, PhysicalPlan::TableScan { .. })
-                && on.is_none()
+            is_plain_table_scan(left) && is_plain_table_scan(right) && on.is_none()
         }
         PhysicalPlan::HashAggregate {
             input,
@@ -136,10 +169,7 @@ fn is_physical_leaf_or_single_hop(plan: &PhysicalPlan) -> bool {
             aggr_exprs,
             having,
         } => {
-            matches!(**input, PhysicalPlan::TableScan { .. })
-                && group_by.is_empty()
-                && aggr_exprs.is_empty()
-                && having.is_none()
+            is_plain_table_scan(input) && group_by.is_empty() && aggr_exprs.is_empty() && having.is_none()
         }
     }
 }
@@ -153,9 +183,13 @@ impl Drop for PhysicalPlan {
         let mut exprs = Vec::new();
         while let Some(mut node) = stack.pop() {
             match &mut node {
-                PhysicalPlan::TableScan { .. } => {}
+                PhysicalPlan::TableScan { as_of, .. } => {
+                    if let Some(a) = as_of.take() {
+                        push_as_of_expr(a, &mut exprs);
+                    }
+                }
                 PhysicalPlan::Filter { input, predicate } => {
-                    if !matches!(**input, PhysicalPlan::TableScan { .. }) {
+                    if !is_plain_table_scan(input) {
                         stack.push(std::mem::replace(&mut **input, empty_physical_plan()));
                     }
                     exprs.push(std::mem::replace(predicate, LogicalExpr::DefaultValue));
@@ -163,17 +197,17 @@ impl Drop for PhysicalPlan {
                 PhysicalPlan::Projection {
                     input, exprs: p_exprs, ..
                 } => {
-                    if !matches!(**input, PhysicalPlan::TableScan { .. }) {
+                    if !is_plain_table_scan(input) {
                         stack.push(std::mem::replace(&mut **input, empty_physical_plan()));
                     }
                     exprs.extend(std::mem::take(p_exprs));
                 }
                 PhysicalPlan::HashJoin { left, right, on, .. }
                 | PhysicalPlan::NestedLoopJoin { left, right, on, .. } => {
-                    if !matches!(**left, PhysicalPlan::TableScan { .. }) {
+                    if !is_plain_table_scan(left) {
                         stack.push(std::mem::replace(&mut **left, empty_physical_plan()));
                     }
-                    if !matches!(**right, PhysicalPlan::TableScan { .. }) {
+                    if !is_plain_table_scan(right) {
                         stack.push(std::mem::replace(&mut **right, empty_physical_plan()));
                     }
                     if let Some(e) = on.take() {
@@ -186,7 +220,7 @@ impl Drop for PhysicalPlan {
                     aggr_exprs,
                     having,
                 } => {
-                    if !matches!(**input, PhysicalPlan::TableScan { .. }) {
+                    if !is_plain_table_scan(input) {
                         stack.push(std::mem::replace(&mut **input, empty_physical_plan()));
                     }
                     exprs.extend(std::mem::take(group_by));
@@ -198,13 +232,13 @@ impl Drop for PhysicalPlan {
                 PhysicalPlan::Sort {
                     input, exprs: s_exprs, ..
                 } => {
-                    if !matches!(**input, PhysicalPlan::TableScan { .. }) {
+                    if !is_plain_table_scan(input) {
                         stack.push(std::mem::replace(&mut **input, empty_physical_plan()));
                     }
                     exprs.extend(std::mem::take(s_exprs));
                 }
                 PhysicalPlan::Limit { input, .. } => {
-                    if !matches!(**input, PhysicalPlan::TableScan { .. }) {
+                    if !is_plain_table_scan(input) {
                         stack.push(std::mem::replace(&mut **input, empty_physical_plan()));
                     }
                 }

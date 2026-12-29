@@ -4206,68 +4206,95 @@ impl<'a> Executor<'a> {
     }
 
     fn plan_references_cte_name(plan: &LogicalPlan, cte_name: &str) -> bool {
-        match plan {
-            LogicalPlan::Scan { table_name, .. } => table_name == cte_name,
-            LogicalPlan::FilteredScan {
-                table_name, predicate, ..
-            } => {
-                table_name == cte_name
-                    || predicate
-                        .as_ref()
-                        .is_some_and(|p| Self::expr_references_cte_name(p, cte_name))
+        let mut stack = vec![plan];
+        while let Some(node) = stack.pop() {
+            match node {
+                LogicalPlan::Scan { table_name, .. } => {
+                    if table_name == cte_name {
+                        return true;
+                    }
+                }
+                LogicalPlan::FilteredScan {
+                    table_name, predicate, ..
+                } => {
+                    if table_name == cte_name
+                        || predicate
+                            .as_ref()
+                            .is_some_and(|p| Self::expr_references_cte_name(p, cte_name))
+                    {
+                        return true;
+                    }
+                }
+                LogicalPlan::DualScan | LogicalPlan::SystemView { .. } => {}
+                LogicalPlan::Filter { input, predicate } => {
+                    if Self::expr_references_cte_name(predicate, cte_name) {
+                        return true;
+                    }
+                    stack.push(input);
+                }
+                LogicalPlan::Project {
+                    input,
+                    exprs,
+                    distinct_on,
+                    ..
+                } => {
+                    if exprs.iter().any(|e| Self::expr_references_cte_name(e, cte_name))
+                        || distinct_on
+                            .as_ref()
+                            .is_some_and(|es| es.iter().any(|e| Self::expr_references_cte_name(e, cte_name)))
+                    {
+                        return true;
+                    }
+                    stack.push(input);
+                }
+                LogicalPlan::Aggregate {
+                    input,
+                    group_by,
+                    aggr_exprs,
+                    having,
+                } => {
+                    if group_by.iter().any(|e| Self::expr_references_cte_name(e, cte_name))
+                        || aggr_exprs.iter().any(|e| Self::expr_references_cte_name(e, cte_name))
+                        || having
+                            .as_ref()
+                            .is_some_and(|e| Self::expr_references_cte_name(e, cte_name))
+                    {
+                        return true;
+                    }
+                    stack.push(input);
+                }
+                LogicalPlan::Sort { input, exprs, .. } => {
+                    if exprs.iter().any(|e| Self::expr_references_cte_name(e, cte_name)) {
+                        return true;
+                    }
+                    stack.push(input);
+                }
+                LogicalPlan::Limit { input, .. } | LogicalPlan::LockRows { input, .. } => {
+                    stack.push(input);
+                }
+                LogicalPlan::Join { left, right, on, .. } => {
+                    if on.as_ref().is_some_and(|e| Self::expr_references_cte_name(e, cte_name)) {
+                        return true;
+                    }
+                    stack.push(left);
+                    stack.push(right);
+                }
+                LogicalPlan::Union { left, right, .. }
+                | LogicalPlan::Intersect { left, right, .. }
+                | LogicalPlan::Except { left, right, .. } => {
+                    stack.push(left);
+                    stack.push(right);
+                }
+                LogicalPlan::With { ctes, query, .. } => {
+                    stack.push(query);
+                    for (_, p, _) in ctes {
+                        stack.push(p);
+                    }
+                }
+                _ => return true,
             }
-            LogicalPlan::DualScan | LogicalPlan::SystemView { .. } => false,
-            LogicalPlan::Filter { input, predicate } => {
-                Self::plan_references_cte_name(input, cte_name) || Self::expr_references_cte_name(predicate, cte_name)
-            }
-            LogicalPlan::Project {
-                input,
-                exprs,
-                distinct_on,
-                ..
-            } => {
-                Self::plan_references_cte_name(input, cte_name)
-                    || exprs.iter().any(|e| Self::expr_references_cte_name(e, cte_name))
-                    || distinct_on
-                        .as_ref()
-                        .is_some_and(|es| es.iter().any(|e| Self::expr_references_cte_name(e, cte_name)))
-            }
-            LogicalPlan::Aggregate {
-                input,
-                group_by,
-                aggr_exprs,
-                having,
-            } => {
-                Self::plan_references_cte_name(input, cte_name)
-                    || group_by.iter().any(|e| Self::expr_references_cte_name(e, cte_name))
-                    || aggr_exprs.iter().any(|e| Self::expr_references_cte_name(e, cte_name))
-                    || having
-                        .as_ref()
-                        .is_some_and(|e| Self::expr_references_cte_name(e, cte_name))
-            }
-            LogicalPlan::Sort { input, exprs, .. } => {
-                Self::plan_references_cte_name(input, cte_name)
-                    || exprs.iter().any(|e| Self::expr_references_cte_name(e, cte_name))
-            }
-            LogicalPlan::Limit { input, .. } | LogicalPlan::LockRows { input, .. } => {
-                Self::plan_references_cte_name(input, cte_name)
-            }
-            LogicalPlan::Join { left, right, on, .. } => {
-                Self::plan_references_cte_name(left, cte_name)
-                    || Self::plan_references_cte_name(right, cte_name)
-                    || on.as_ref().is_some_and(|e| Self::expr_references_cte_name(e, cte_name))
-            }
-            LogicalPlan::Union { left, right, .. }
-            | LogicalPlan::Intersect { left, right, .. }
-            | LogicalPlan::Except { left, right, .. } => {
-                Self::plan_references_cte_name(left, cte_name) || Self::plan_references_cte_name(right, cte_name)
-            }
-            LogicalPlan::With { ctes, query, .. } => {
-                Self::plan_references_cte_name(query, cte_name)
-                    || ctes.iter().any(|(_, p, _)| Self::plan_references_cte_name(p, cte_name))
-            }
-            _ => true,
         }
+        false
     }
 
     /// True if `expr` contains a correlated subquery (vs the predicate's `outer` schema).
@@ -6345,42 +6372,14 @@ impl<'a> Executor<'a> {
 
     /// The body of [`Self::plan_to_operator`] (every recursive call goes
     /// through the wrapper, so nested stamped projections are re-tagged too).
+    #[inline(never)]
     fn plan_to_operator_inner(&mut self, plan: &LogicalPlan) -> Result<Box<dyn PhysicalOperator>> {
         match plan {
             LogicalPlan::Scan { .. } => scan::handle_scan(self, plan),
             LogicalPlan::FilteredScan {
-                table_name,
-                alias,
-                schema,
-                projection,
                 predicate: Some(predicate),
-                as_of,
-            } => {
-                let scan_plan = LogicalPlan::Scan {
-                    table_name: table_name.clone(),
-                    alias: alias.clone(),
-                    schema: schema.clone(),
-                    projection: projection.clone(),
-                    as_of: as_of.clone(),
-                };
-                if let Some(result) = scan::try_index_point_lookup_for_scan(self, &scan_plan, predicate)? {
-                    return Ok(result);
-                }
-                // `col IN (…)` on an indexed column → N index probes unioned.
-                if let Some(result) = scan::try_index_in_list_for_scan(self, &scan_plan, predicate)? {
-                    return Ok(result);
-                }
-                // R4.4: range predicates on an indexed column become an
-                // ordered bounded index scan instead of scan + filter.
-                if let Some(result) = scan::try_index_range_scan_for_scan(self, &scan_plan, predicate)? {
-                    return Ok(result);
-                }
-                // Multi-column, partial and expression indexes.
-                if let Some(result) = index_form_scan::try_form_index_for_scan(self, &scan_plan, predicate)? {
-                    return Ok(result);
-                }
-                scan::handle_filtered_scan(self, plan)
-            }
+                ..
+            } => self.handle_filtered_scan_with_pred_plan(plan, predicate),
             LogicalPlan::FilteredScan { .. } => scan::handle_filtered_scan(self, plan),
             LogicalPlan::TableFunction { .. } => scan::handle_table_function(self, plan),
             LogicalPlan::Filter { input, predicate } => self.handle_filter_plan(input, predicate),
@@ -6397,536 +6396,21 @@ impl<'a> Executor<'a> {
                 tables,
                 mode,
                 wait_policy,
-            } => lock_rows::execute_lock_rows(self, input, tables, *mode, *wait_policy, None),
+            } => self.handle_lock_rows_plan(input, tables, *mode, *wait_policy),
             LogicalPlan::Limit {
                 input,
                 limit,
                 offset,
                 limit_param,
                 offset_param,
-            } => {
-                // Resolve `LIMIT $N` / `OFFSET $N` from the bound
-                // parameter list if the planner left a placeholder
-                // sentinel in place. Accepts integer, integer-castable
-                // string, and NULL (treated as no bound / zero).
-                let resolve = |sentinel: usize, param_idx: &Option<usize>| -> Result<usize> {
-                    match param_idx {
-                        None => Ok(sentinel),
-                        Some(idx) => {
-                            let value = self.parameters.get(idx.saturating_sub(1)).ok_or_else(|| {
-                                Error::query_execution(format!(
-                                    "LIMIT/OFFSET parameter ${} not provided (have {} parameters)",
-                                    idx,
-                                    self.parameters.len(),
-                                ))
-                            })?;
-                            match value {
-                                crate::Value::Int2(n) => Ok((*n).max(0) as usize),
-                                crate::Value::Int4(n) => Ok((*n).max(0) as usize),
-                                crate::Value::Int8(n) => Ok((*n).max(0) as usize),
-                                crate::Value::String(s) => s.parse::<usize>().map_err(|_| {
-                                    Error::query_execution(format!(
-                                        "LIMIT/OFFSET parameter ${} is not an integer: {:?}",
-                                        idx, s,
-                                    ))
-                                }),
-                                crate::Value::Null => Ok(sentinel),
-                                other => Err(Error::query_execution(format!(
-                                    "LIMIT/OFFSET parameter ${} must be integer or integer-string, got {:?}",
-                                    idx, other,
-                                ))),
-                            }
-                        }
-                    }
-                };
-                let limit = resolve(*limit, limit_param)?;
-                let offset = resolve(*offset, offset_param)?;
-                if let LogicalPlan::LockRows {
-                    input: lock_input,
-                    tables,
-                    mode,
-                    wait_policy,
-                } = input.as_ref()
-                {
-                    return lock_rows::execute_lock_rows(
-                        self,
-                        lock_input,
-                        tables,
-                        *mode,
-                        *wait_policy,
-                        Some((offset, limit)),
-                    );
-                }
-                // A partitioned table is read partition by partition.
-                if let Some(rows) = self.try_partitioned_limit(input, limit, offset)? {
-                    return Ok(rows);
-                }
-                let limit = &limit;
-                let offset = &offset;
-                // LIMIT pushdown: detect Scan or Project(Scan) with no filter/sort
-                let scan_info = match input.as_ref() {
-                    LogicalPlan::Scan {
-                        table_name,
-                        alias,
-                        schema,
-                        projection,
-                        as_of,
-                    } if as_of.is_none() => Some((table_name, alias.as_ref(), schema, projection, None)),
-                    LogicalPlan::Project {
-                        input: inner, exprs, ..
-                    } => {
-                        if let LogicalPlan::Scan {
-                            table_name,
-                            alias,
-                            schema,
-                            projection,
-                            as_of,
-                        } = inner.as_ref()
-                        {
-                            if as_of.is_none() {
-                                Some((table_name, alias.as_ref(), schema, projection, Some(exprs.as_slice())))
-                            } else {
-                                None
-                            }
-                        } else {
-                            None
-                        }
-                    }
-                    _ => None,
-                };
-                if let Some((table_name, alias, schema, projection, proj_exprs)) = scan_info {
-                    let source_name = alias.unwrap_or(table_name);
-                    let actual_schema = scan::schema_with_source(schema.as_ref(), source_name, table_name);
-                    let correlated_project = proj_exprs.is_some_and(|exprs| {
-                        exprs
-                            .iter()
-                            .any(|e| self.expr_has_correlated_subquery(e, &actual_schema))
-                    });
-                    if let Some(storage) = self.storage {
-                        // sprinter 6bc4a4040eb7 (B3 fourth fix pass): this pushdown
-                        // walks main's `data:` keys. On a branch the rows are the
-                        // view's: its own, its deletions and what it inherits, so
-                        // `SELECT … LIMIT n` there takes the generic path below. It
-                        // used to answer with main's rows.
-                        if !correlated_project
-                            && self.snapshot_of.is_none()
-                            && self.get_cte(table_name).is_none()
-                            && !storage.is_branch_active()
-                            && !Self::is_registry_backed_system_view(table_name)
-                        {
-                            // Storage-level OFFSET pushdown: skip the first
-                            // `offset` rows without deserialising them, then
-                            // fetch the next `limit` fully. Cheaper than the
-                            // old "fetch limit+offset, discard offset" path.
-                            let tuples = storage.scan_table_with_offset_limit(table_name, *offset, *limit)?;
-                            let scan_op = Box::new(
-                                ScanOperator::new(
-                                    table_name.clone(),
-                                    schema.clone(),
-                                    projection.clone(),
-                                    tuples,
-                                    self.parameters.clone(),
-                                )
-                                .with_timeout(self.timeout_ctx.clone()),
-                            );
-                            // If original input was Project(Scan), wrap with ProjectOperator
-                            let final_input: Box<dyn PhysicalOperator> = if let LogicalPlan::Project {
-                                exprs,
-                                aliases,
-                                distinct,
-                                distinct_on,
-                                ..
-                            } = input.as_ref()
-                            {
-                                let materialized_exprs: Vec<crate::sql::LogicalExpr> = exprs
-                                    .iter()
-                                    .map(|e| self.materialize_subqueries(e))
-                                    .collect::<Result<Vec<_>>>()?;
-                                Box::new(
-                                    ProjectOperator::new_with_distinct_on(
-                                        scan_op,
-                                        materialized_exprs,
-                                        aliases.clone(),
-                                        *distinct,
-                                        distinct_on.clone(),
-                                        self.parameters.clone(),
-                                    )
-                                    .with_timeout(self.timeout_ctx.clone()),
-                                )
-                            } else {
-                                scan_op
-                            };
-                            // Storage already applied the offset, so the outer
-                            // LimitOperator gets offset=0 and just caps at `limit`.
-                            return Ok(Box::new(
-                                LimitOperator::new(final_input, *limit, 0).with_timeout(self.timeout_ctx.clone()),
-                            ));
-                        }
-                    }
-                }
-                // Top-K fast path: Limit over Sort (optionally under Project)
-                // uses a bounded heap (O(N log k)) instead of a full sort.
-                // `k = limit + offset`; the outer LimitOperator still applies
-                // the offset skip on the already-sorted k-row window.
-                //
-                // Only engages when limit is a real bound (not usize::MAX),
-                // otherwise there's no benefit over the generic Sort path.
-                let k = limit.saturating_add(*offset);
-                let real_bound = *limit != usize::MAX;
-                if real_bound {
-                    // Vector kNN fast path: `ORDER BY col <=>/<->/<#> $const`
-                    // backed by an HNSW index. Tried first because it's the
-                    // most specific shape; falls through (returns None) for
-                    // any non-indexed or non-kNN query so nothing regresses.
-                    if let Some(knn) = self.try_vector_knn_topk(input, *limit, *offset)? {
-                        return Ok(knn);
-                    }
-                    // R4.4: ORDER BY indexed_col ASC LIMIT k via ordered
-                    // index iteration (no sort, no full scan).
-                    if let Some(ordered) = self.try_index_ordered_topk(input, *limit, *offset)? {
-                        return Ok(ordered);
-                    }
-                    // The same over a multi-column or expression index.
-                    if let Some(ordered) = index_form_scan::try_ordered_topk(self, input, *limit, *offset)? {
-                        return Ok(ordered);
-                    }
-                    if let Some(topk) = self.try_storage_direct_topk(input, *limit, *offset)? {
-                        return Ok(topk);
-                    }
-                    if let Some(smfi_limit) = self.try_smfi_limit_scan(input, *limit, *offset)? {
-                        return Ok(smfi_limit);
-                    }
-                    if let Some((sort_exprs, sort_asc, sort_input, project_wrap)) = Self::extract_sort_for_topk(input) {
-                        Self::refuse_as_of_vector_sort(&sort_exprs, sort_input)?;
-                        let sort_input_op = self.plan_to_operator(sort_input)?;
-                        let sort_schema = sort_input_op.schema();
-                        let correlated_project = project_wrap.as_ref().is_some_and(|(exprs, ..)| {
-                            exprs.iter().any(|e| self.expr_has_correlated_subquery(e, &sort_schema))
-                        });
-                        if !correlated_project {
-                            let topk: Box<dyn PhysicalOperator> = Box::new(TopKOperator::new(
-                                sort_input_op,
-                                sort_exprs,
-                                sort_asc,
-                                k,
-                                self.parameters.clone(),
-                                self.timeout_ctx.clone(),
-                            )?);
-                            // Re-wrap with the Project on top, if we stripped one.
-                            let after_project: Box<dyn PhysicalOperator> = match project_wrap {
-                                Some((exprs, aliases, distinct, distinct_on)) => {
-                                    let materialised: Vec<crate::sql::LogicalExpr> = exprs
-                                        .iter()
-                                        .map(|e| self.materialize_subqueries(e))
-                                        .collect::<Result<Vec<_>>>()?;
-                                    Box::new(
-                                        ProjectOperator::new_with_distinct_on(
-                                            topk,
-                                            materialised,
-                                            aliases,
-                                            distinct,
-                                            distinct_on,
-                                            self.parameters.clone(),
-                                        )
-                                        .with_timeout(self.timeout_ctx.clone()),
-                                    )
-                                }
-                                None => topk,
-                            };
-                            return Ok(Box::new(
-                                LimitOperator::new(after_project, *limit, *offset)
-                                    .with_timeout(self.timeout_ctx.clone()),
-                            ));
-                        }
-                    }
-                }
-                let input_op = self.plan_to_operator(input)?;
-                Ok(Box::new(
-                    LimitOperator::new(input_op, *limit, *offset).with_timeout(self.timeout_ctx.clone()),
-                ))
-            }
-            LogicalPlan::Sort { input, exprs, asc } => {
-                Self::refuse_as_of_vector_sort(exprs, input)?;
-                let input_op = self.plan_to_operator(input)?;
-                Ok(Box::new(SortOperator::new(
-                    input_op,
-                    exprs.clone(),
-                    asc.clone(),
-                    self.parameters.clone(),
-                    self.timeout_ctx.clone(),
-                )?))
-            }
+            } => self.handle_limit_plan(input, *limit, *offset, limit_param, offset_param),
+            LogicalPlan::Sort { input, exprs, asc } => self.handle_sort_plan(input, exprs, asc),
             LogicalPlan::Aggregate {
                 input,
                 group_by,
                 aggr_exprs,
                 having,
-            } => {
-                if let Some(op) = self.try_count_pk_cardinality(input, group_by, aggr_exprs, having)? {
-                    return Ok(op);
-                }
-                if let Some(op) = self.try_columnar_aggregate(input, group_by, aggr_exprs, having)? {
-                    return Ok(op);
-                }
-                // Fast path: COUNT(*) with no GROUP BY, no HAVING, plain Scan input
-                #[allow(clippy::indexing_slicing)] // Safety: aggr_exprs.len() == 1 checked in condition
-                if group_by.is_empty() && having.is_none() && aggr_exprs.len() == 1 {
-                    if let crate::sql::LogicalExpr::AggregateFunction {
-                        fun: crate::sql::logical_plan::AggregateFunction::Count,
-                        distinct: false,
-                        args,
-                        ..
-                    } = &aggr_exprs[0]
-                    {
-                        // Only use fast path for COUNT(*), not COUNT(col)
-                        // COUNT(col) needs to evaluate per-row to skip NULLs
-                        let is_count_star = args
-                            .first()
-                            .is_some_and(|a| matches!(a, crate::sql::LogicalExpr::Wildcard));
-                        if is_count_star {
-                            if let Some(op) = self.try_count_star_pk_cardinality(input.as_ref())? {
-                                return Ok(op);
-                            }
-
-                            // `AS OF`: the row-counter knows now only. Declined like every
-                            // sibling (`try_count_pk_cardinality`, …), so the generic
-                            // aggregate answers on main and the scan refuses on a branch.
-                            let scan_table = match input.as_ref() {
-                                LogicalPlan::Scan {
-                                    table_name,
-                                    as_of: None,
-                                    ..
-                                } => Some(table_name.as_str()),
-                                LogicalPlan::Project { input: inner, .. } => {
-                                    if let LogicalPlan::Scan {
-                                        table_name,
-                                        as_of: None,
-                                        ..
-                                    } = inner.as_ref()
-                                    {
-                                        Some(table_name.as_str())
-                                    } else {
-                                        None
-                                    }
-                                }
-                                _ => None,
-                            };
-                            // The storage row-counter answers for PHYSICAL
-                            // tables only. A registry-backed system view has
-                            // none, and `count_table_rows` reports 0 for an
-                            // unknown table rather than erroring — which is
-                            // how `SELECT count(*) FROM
-                            // information_schema.tables` told every ORM the
-                            // database had no tables. Fall through to the
-                            // generic aggregate over the registry rows.
-                            if let Some(table_name) = scan_table {
-                                if self.get_cte(table_name).is_none()
-                                    && !Self::is_registry_backed_system_view(table_name)
-                                {
-                                    if let Some(storage) = self.storage {
-                                        let count_table_name = self.fast_path_storage_table_name(table_name)?;
-                                        // R2.3 gate — the ONE storage-aggregate fast
-                                        // path in this file that never had it. Every
-                                        // sibling (`try_count_pk_cardinality`,
-                                        // `try_count_star_pk_cardinality`,
-                                        // `try_columnar_aggregate`,
-                                        // `try_rowstore_aggregate`) declines when the
-                                        // caller's own transaction has staged writes
-                                        // for the table, so read-your-own-writes comes
-                                        // from the write-set-merging scan. This one
-                                        // asked storage regardless, and got away with
-                                        // it only because `count_table_rows` answered
-                                        // from the eagerly-maintained PK ART index —
-                                        // which is the ASKING transaction's dirty view
-                                        // (its staged inserts added, its staged deletes
-                                        // stripped) and simultaneously every other
-                                        // session's. Right for the owner by accident,
-                                        // wrong for everyone else. Now that
-                                        // `count_table_rows` answers committed-only
-                                        // while any transaction holds staged writes,
-                                        // the owner must decline to the generic
-                                        // aggregate or it loses sight of its own write.
-                                        if !self.txn_forces_slow_reads_for_table(table_name)
-                                            && !self.txn_forces_slow_reads_for_table(&count_table_name)
-                                        {
-                                            let count = storage.count_table_rows(&count_table_name)?;
-                                            let result_tuple =
-                                                crate::Tuple::new(vec![crate::Value::Int8(count as i64)]);
-                                            return Ok(Box::new(MaterializedOperator::new(
-                                                vec![result_tuple],
-                                                count_star_schema(),
-                                            )));
-                                        }
-                                    }
-                                }
-                            }
-
-                            // Fast path: COUNT(*) with Filter(Scan) — scan + filter + count without materializing
-                            if let LogicalPlan::Filter {
-                                input: filter_input,
-                                predicate,
-                            } = input.as_ref()
-                            {
-                                if let Some(mut point_op) =
-                                    scan::try_index_point_lookup_for_scan(self, filter_input, predicate)?
-                                {
-                                    let mut count: i64 = 0;
-                                    while let Some(_tuple) = point_op.next()? {
-                                        count += 1;
-                                    }
-                                    return Ok(Self::count_star_schema_operator(count));
-                                }
-                                if let Some(range_count) = self.try_count_star_pk_range(input.as_ref())? {
-                                    return Ok(range_count);
-                                }
-                                if let Some(smfi_count) = self.try_count_star_smfi(input.as_ref())? {
-                                    return Ok(smfi_count);
-                                }
-
-                                let scan_table_filtered = match filter_input.as_ref() {
-                                    LogicalPlan::Scan { table_name, .. } => {
-                                        Some((table_name.as_str(), filter_input.as_ref()))
-                                    }
-                                    LogicalPlan::Project { input: inner, .. } => {
-                                        if let LogicalPlan::Scan { table_name, .. } = inner.as_ref() {
-                                            Some((table_name.as_str(), filter_input.as_ref()))
-                                        } else {
-                                            None
-                                        }
-                                    }
-                                    _ => None,
-                                };
-                                if let Some((table_name, scan_plan)) = scan_table_filtered {
-                                    if self.get_cte(table_name).is_none() {
-                                        if let Some(_storage) = self.storage {
-                                            // Build scan operator to get schema, then iterate + filter + count
-                                            let mut scan_op = self.plan_to_operator(&Box::new(scan_plan.clone()))?;
-                                            let schema = scan_op.schema();
-                                            let correlated = self.expr_has_correlated_subquery(predicate, &schema);
-                                            let materialized = if correlated {
-                                                None
-                                            } else {
-                                                Some(self.materialize_subqueries(predicate)?)
-                                            };
-                                            let evaluator = crate::sql::Evaluator::with_parameters(
-                                                schema.clone(),
-                                                self.parameters.clone(),
-                                            );
-                                            let _ = table_name; // used for debug context
-                                            let mut count: i64 = 0;
-                                            while let Some(tuple) = scan_op.next()? {
-                                                if let Some(ref ctx) = self.timeout_ctx {
-                                                    ctx.check_timeout()?;
-                                                }
-                                                let bound;
-                                                let predicate = match &materialized {
-                                                    Some(predicate) => predicate,
-                                                    None => {
-                                                        bound = self.materialize_subqueries_with_outer(
-                                                            predicate, &schema, &tuple,
-                                                        )?;
-                                                        &bound
-                                                    }
-                                                };
-                                                let result = evaluator.evaluate(predicate, &tuple)?;
-                                                if matches!(result, crate::Value::Boolean(true)) {
-                                                    count += 1;
-                                                }
-                                            }
-                                            let result_tuple = crate::Tuple::new(vec![crate::Value::Int8(count)]);
-                                            return Ok(Box::new(MaterializedOperator::new(
-                                                vec![result_tuple],
-                                                count_star_schema(),
-                                            )));
-                                        }
-                                    }
-                                }
-                            }
-                            if let LogicalPlan::FilteredScan {
-                                table_name,
-                                alias,
-                                schema,
-                                projection,
-                                predicate: Some(predicate),
-                                as_of,
-                            } = input.as_ref()
-                            {
-                                let scan_plan = LogicalPlan::Scan {
-                                    table_name: table_name.clone(),
-                                    alias: alias.clone(),
-                                    schema: schema.clone(),
-                                    projection: projection.clone(),
-                                    as_of: as_of.clone(),
-                                };
-                                if let Some(mut point_op) =
-                                    scan::try_index_point_lookup_for_scan(self, &scan_plan, predicate)?
-                                {
-                                    let mut count: i64 = 0;
-                                    while let Some(_tuple) = point_op.next()? {
-                                        count += 1;
-                                    }
-                                    return Ok(Self::count_star_schema_operator(count));
-                                }
-                                if let Some(range_count) = self.try_count_star_pk_range(input.as_ref())? {
-                                    return Ok(range_count);
-                                }
-                                if let Some(smfi_count) = self.try_count_star_smfi(input.as_ref())? {
-                                    return Ok(smfi_count);
-                                }
-                            }
-                        } // end if is_count_star
-                    }
-                }
-                if let Some(op) = self.try_rowstore_aggregate(input, group_by, aggr_exprs, having)? {
-                    return Ok(op);
-                }
-                let input_op = self.plan_to_operator(input)?;
-                let input_schema = input_op.schema();
-                let output_schema = AggregateOperator::output_schema(group_by, aggr_exprs, &input_schema);
-                let having_outer_schema = Self::aggregate_having_outer_schema(&input_schema, group_by, &output_schema);
-                if let Some(having_expr) = having {
-                    if self.expr_has_correlated_subquery(having_expr, &having_outer_schema) {
-                        let mut agg_op = AggregateOperator::new(
-                            input_op,
-                            group_by.clone(),
-                            aggr_exprs.clone(),
-                            None,
-                            self.parameters.clone(),
-                            self.timeout_ctx.clone(),
-                        )?;
-                        let having_evaluator = crate::sql::Evaluator::with_parameters(
-                            Arc::new(having_outer_schema.clone()),
-                            self.parameters.clone(),
-                        );
-                        let mut kept = Vec::new();
-                        while let Some(tuple) = agg_op.next()? {
-                            if let Some(ref ctx) = self.timeout_ctx {
-                                ctx.check_timeout()?;
-                            }
-                            let bound =
-                                self.materialize_subqueries_with_outer(having_expr, &having_outer_schema, &tuple)?;
-                            let rewritten = AggregateOperator::rewrite_having_expr(&bound, aggr_exprs);
-                            if matches!(
-                                having_evaluator.evaluate(&rewritten, &tuple)?,
-                                crate::Value::Boolean(true)
-                            ) {
-                                kept.push(tuple);
-                            }
-                        }
-                        return Ok(Box::new(scan::MaterializedOperator::new(kept, output_schema)));
-                    }
-                }
-                // Materialize any uncorrelated subqueries in the HAVING expression.
-                let having = having.as_ref().map(|h| self.materialize_subqueries(h)).transpose()?;
-                Ok(Box::new(AggregateOperator::new(
-                    input_op,
-                    group_by.clone(),
-                    aggr_exprs.clone(),
-                    having,
-                    self.parameters.clone(),
-                    self.timeout_ctx.clone(),
-                )?))
-            }
+            } => self.handle_aggregate_plan(input, group_by, aggr_exprs, having),
             LogicalPlan::Join {
                 left,
                 right,
@@ -6982,26 +6466,532 @@ impl<'a> Executor<'a> {
             | LogicalPlan::SystemView { .. } => phase3::handle_phase3_operation(self, plan),
             LogicalPlan::With { ctes, query, recursive } => self.handle_with_plan(ctes, query, *recursive),
             LogicalPlan::Explain { input, options } => explain::handle_explain(self, input, options),
-            LogicalPlan::DualScan => {
-                // DualScan returns a single row with no columns
-                // Used as input for SELECT without FROM (e.g., SELECT 1+1)
-                Ok(Box::new(DualScanOperator::new()))
+            LogicalPlan::DualScan => Ok(Box::new(DualScanOperator::new())),
+            #[cfg(feature = "ha-tier1")]
+            LogicalPlan::Switchover { target_node } => ddl::handle_switchover(self, target_node),
+            #[cfg(feature = "ha-tier1")]
+            LogicalPlan::SwitchoverCheck { target_node } => ddl::handle_switchover_check(self, target_node),
+            #[cfg(feature = "ha-tier1")]
+            LogicalPlan::ClusterStatus => ddl::handle_cluster_status(self),
+            #[cfg(feature = "ha-tier1")]
+            LogicalPlan::SetNodeAlias { node_id, alias } => ddl::handle_set_node_alias(self, node_id, alias),
+            #[cfg(feature = "ha-tier1")]
+            LogicalPlan::ShowTopology => ddl::handle_show_topology(self),
+            other => Self::handle_unexecutable_plan_error(other),
+        }
+    }
+
+    #[inline(never)]
+    fn handle_filtered_scan_with_pred_plan(
+        &mut self,
+        plan: &LogicalPlan,
+        predicate: &crate::sql::LogicalExpr,
+    ) -> Result<Box<dyn PhysicalOperator>> {
+        let LogicalPlan::FilteredScan {
+            table_name,
+            alias,
+            schema,
+            projection,
+            as_of,
+            ..
+        } = plan
+        else {
+            return scan::handle_filtered_scan(self, plan);
+        };
+        let scan_plan = LogicalPlan::Scan {
+            table_name: table_name.clone(),
+            alias: alias.clone(),
+            schema: schema.clone(),
+            projection: projection.clone(),
+            as_of: as_of.clone(),
+        };
+        if let Some(result) = scan::try_index_point_lookup_for_scan(self, &scan_plan, predicate)? {
+            return Ok(result);
+        }
+        if let Some(result) = scan::try_index_in_list_for_scan(self, &scan_plan, predicate)? {
+            return Ok(result);
+        }
+        if let Some(result) = scan::try_index_range_scan_for_scan(self, &scan_plan, predicate)? {
+            return Ok(result);
+        }
+        if let Some(result) = index_form_scan::try_form_index_for_scan(self, &scan_plan, predicate)? {
+            return Ok(result);
+        }
+        scan::handle_filtered_scan(self, plan)
+    }
+
+    #[inline(never)]
+    fn handle_lock_rows_plan(
+        &mut self,
+        input: &LogicalPlan,
+        tables: &[String],
+        mode: crate::storage::row_locks::RowLockMode,
+        wait_policy: crate::storage::row_locks::RowLockWaitPolicy,
+    ) -> Result<Box<dyn PhysicalOperator>> {
+        lock_rows::execute_lock_rows(self, input, tables, mode, wait_policy, None)
+    }
+
+    #[inline(never)]
+    fn handle_limit_plan(
+        &mut self,
+        input: &LogicalPlan,
+        limit: usize,
+        offset: usize,
+        limit_param: &Option<usize>,
+        offset_param: &Option<usize>,
+    ) -> Result<Box<dyn PhysicalOperator>> {
+        let resolve = |sentinel: usize, param_idx: &Option<usize>| -> Result<usize> {
+            match param_idx {
+                None => Ok(sentinel),
+                Some(idx) => {
+                    let value = self.parameters.get(idx.saturating_sub(1)).ok_or_else(|| {
+                        Error::query_execution(format!(
+                            "LIMIT/OFFSET parameter ${} not provided (have {} parameters)",
+                            idx,
+                            self.parameters.len(),
+                        ))
+                    })?;
+                    match value {
+                        crate::Value::Int2(n) => Ok((*n).max(0) as usize),
+                        crate::Value::Int4(n) => Ok((*n).max(0) as usize),
+                        crate::Value::Int8(n) => Ok((*n).max(0) as usize),
+                        crate::Value::String(s) => s.parse::<usize>().map_err(|_| {
+                            Error::query_execution(format!(
+                                "LIMIT/OFFSET parameter ${} is not an integer: {:?}",
+                                idx, s,
+                            ))
+                        }),
+                        crate::Value::Null => Ok(sentinel),
+                        other => Err(Error::query_execution(format!(
+                            "LIMIT/OFFSET parameter ${} must be integer or integer-string, got {:?}",
+                            idx, other,
+                        ))),
+                    }
+                }
             }
-            // Procedural SQL statements
-            // An `Executor` holds no `FunctionRegistry` handle, so it cannot create or
-            // drop a routine — only `EmbeddedDatabase`'s four shared helpers
-            // (`execute_create_function_plan` and friends) can, and BOTH DML executor
-            // families now dispatch these four plans there before reaching this operator
-            // builder. Anything still landing here must FAIL.
-            //
-            // These four used to return `StatusMessageOperator::new("Function 'x'
-            // created")` — a success that registered nothing, persisted nothing and
-            // counted its own status line as one affected row. That was the whole of
-            // CREATE FUNCTION / CREATE PROCEDURE for the params family, i.e. for every
-            // extended-protocol client (psycopg server-side bind, JDBC, sqlx, Drizzle,
-            // node-postgres). A loud error cannot be mistaken for the routine existing.
-            // Same shape and same rationale as the `Call` arm directly below — see the
-            // v4.12.0 precedent.
+        };
+        let limit = resolve(limit, limit_param)?;
+        let offset = resolve(offset, offset_param)?;
+        if let LogicalPlan::LockRows {
+            input: lock_input,
+            tables,
+            mode,
+            wait_policy,
+        } = input
+        {
+            return lock_rows::execute_lock_rows(self, lock_input, tables, *mode, *wait_policy, Some((offset, limit)));
+        }
+        if let Some(rows) = self.try_partitioned_limit(input, limit, offset)? {
+            return Ok(rows);
+        }
+        let limit = &limit;
+        let offset = &offset;
+        let scan_info = match input {
+            LogicalPlan::Scan {
+                table_name,
+                alias,
+                schema,
+                projection,
+                as_of,
+            } if as_of.is_none() => Some((table_name, alias.as_ref(), schema, projection, None)),
+            LogicalPlan::Project {
+                input: inner, exprs, ..
+            } => {
+                if let LogicalPlan::Scan {
+                    table_name,
+                    alias,
+                    schema,
+                    projection,
+                    as_of,
+                } = inner.as_ref()
+                {
+                    if as_of.is_none() {
+                        Some((table_name, alias.as_ref(), schema, projection, Some(exprs.as_slice())))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
+        if let Some((table_name, alias, schema, projection, proj_exprs)) = scan_info {
+            let source_name = alias.unwrap_or(table_name);
+            let actual_schema = scan::schema_with_source(schema.as_ref(), source_name, table_name);
+            let correlated_project = proj_exprs.is_some_and(|exprs| {
+                exprs
+                    .iter()
+                    .any(|e| self.expr_has_correlated_subquery(e, &actual_schema))
+            });
+            if let Some(storage) = self.storage {
+                if !correlated_project
+                    && self.snapshot_of.is_none()
+                    && self.get_cte(table_name).is_none()
+                    && !storage.is_branch_active()
+                    && !Self::is_registry_backed_system_view(table_name)
+                {
+                    let tuples = storage.scan_table_with_offset_limit(table_name, *offset, *limit)?;
+                    let scan_op = Box::new(
+                        ScanOperator::new(
+                            table_name.clone(),
+                            schema.clone(),
+                            projection.clone(),
+                            tuples,
+                            self.parameters.clone(),
+                        )
+                        .with_timeout(self.timeout_ctx.clone()),
+                    );
+                    let final_input: Box<dyn PhysicalOperator> = if let LogicalPlan::Project {
+                        exprs,
+                        aliases,
+                        distinct,
+                        distinct_on,
+                        ..
+                    } = input
+                    {
+                        let materialized_exprs: Vec<crate::sql::LogicalExpr> = exprs
+                            .iter()
+                            .map(|e| self.materialize_subqueries(e))
+                            .collect::<Result<Vec<_>>>()?;
+                        Box::new(
+                            ProjectOperator::new_with_distinct_on(
+                                scan_op,
+                                materialized_exprs,
+                                aliases.clone(),
+                                *distinct,
+                                distinct_on.clone(),
+                                self.parameters.clone(),
+                            )
+                            .with_timeout(self.timeout_ctx.clone()),
+                        )
+                    } else {
+                        scan_op
+                    };
+                    return Ok(Box::new(
+                        LimitOperator::new(final_input, *limit, 0).with_timeout(self.timeout_ctx.clone()),
+                    ));
+                }
+            }
+        }
+        let k = limit.saturating_add(*offset);
+        let real_bound = *limit != usize::MAX;
+        if real_bound {
+            if let Some(knn) = self.try_vector_knn_topk(input, *limit, *offset)? {
+                return Ok(knn);
+            }
+            if let Some(ordered) = self.try_index_ordered_topk(input, *limit, *offset)? {
+                return Ok(ordered);
+            }
+            if let Some(ordered) = index_form_scan::try_ordered_topk(self, input, *limit, *offset)? {
+                return Ok(ordered);
+            }
+            if let Some(topk) = self.try_storage_direct_topk(input, *limit, *offset)? {
+                return Ok(topk);
+            }
+            if let Some(smfi_limit) = self.try_smfi_limit_scan(input, *limit, *offset)? {
+                return Ok(smfi_limit);
+            }
+            if let Some((sort_exprs, sort_asc, sort_input, project_wrap)) = Self::extract_sort_for_topk(input) {
+                Self::refuse_as_of_vector_sort(&sort_exprs, sort_input)?;
+                let sort_input_op = self.plan_to_operator(sort_input)?;
+                let sort_schema = sort_input_op.schema();
+                let correlated_project = project_wrap.as_ref().is_some_and(|(exprs, ..)| {
+                    exprs.iter().any(|e| self.expr_has_correlated_subquery(e, &sort_schema))
+                });
+                if !correlated_project {
+                    let topk: Box<dyn PhysicalOperator> = Box::new(TopKOperator::new(
+                        sort_input_op,
+                        sort_exprs,
+                        sort_asc,
+                        k,
+                        self.parameters.clone(),
+                        self.timeout_ctx.clone(),
+                    )?);
+                    let after_project: Box<dyn PhysicalOperator> = match project_wrap {
+                        Some((exprs, aliases, distinct, distinct_on)) => {
+                            let materialised: Vec<crate::sql::LogicalExpr> = exprs
+                                .iter()
+                                .map(|e| self.materialize_subqueries(e))
+                                .collect::<Result<Vec<_>>>()?;
+                            Box::new(
+                                ProjectOperator::new_with_distinct_on(
+                                    topk,
+                                    materialised,
+                                    aliases,
+                                    distinct,
+                                    distinct_on,
+                                    self.parameters.clone(),
+                                )
+                                .with_timeout(self.timeout_ctx.clone()),
+                            )
+                        }
+                        None => topk,
+                    };
+                    return Ok(Box::new(
+                        LimitOperator::new(after_project, *limit, *offset).with_timeout(self.timeout_ctx.clone()),
+                    ));
+                }
+            }
+        }
+        let input_op = self.plan_to_operator(input)?;
+        Ok(Box::new(
+            LimitOperator::new(input_op, *limit, *offset).with_timeout(self.timeout_ctx.clone()),
+        ))
+    }
+
+    #[inline(never)]
+    fn handle_sort_plan(
+        &mut self,
+        input: &LogicalPlan,
+        exprs: &[crate::sql::LogicalExpr],
+        asc: &[bool],
+    ) -> Result<Box<dyn PhysicalOperator>> {
+        Self::refuse_as_of_vector_sort(exprs, input)?;
+        let input_op = self.plan_to_operator(input)?;
+        Ok(Box::new(SortOperator::new(
+            input_op,
+            exprs.to_vec(),
+            asc.to_vec(),
+            self.parameters.clone(),
+            self.timeout_ctx.clone(),
+        )?))
+    }
+
+    #[inline(never)]
+    fn handle_aggregate_plan(
+        &mut self,
+        input: &LogicalPlan,
+        group_by: &[crate::sql::LogicalExpr],
+        aggr_exprs: &[crate::sql::LogicalExpr],
+        having: &Option<crate::sql::LogicalExpr>,
+    ) -> Result<Box<dyn PhysicalOperator>> {
+        if let Some(op) = self.try_count_pk_cardinality(input, group_by, aggr_exprs, having)? {
+            return Ok(op);
+        }
+        if let Some(op) = self.try_columnar_aggregate(input, group_by, aggr_exprs, having)? {
+            return Ok(op);
+        }
+        #[allow(clippy::indexing_slicing)]
+        if group_by.is_empty() && having.is_none() && aggr_exprs.len() == 1 {
+            if let crate::sql::LogicalExpr::AggregateFunction {
+                fun: crate::sql::logical_plan::AggregateFunction::Count,
+                distinct: false,
+                args,
+                ..
+            } = &aggr_exprs[0]
+            {
+                let is_count_star = args
+                    .first()
+                    .is_some_and(|a| matches!(a, crate::sql::LogicalExpr::Wildcard));
+                if is_count_star {
+                    if let Some(op) = self.try_count_star_pk_cardinality(input)? {
+                        return Ok(op);
+                    }
+                    let scan_table = match input {
+                        LogicalPlan::Scan {
+                            table_name,
+                            as_of: None,
+                            ..
+                        } => Some(table_name.as_str()),
+                        LogicalPlan::Project { input: inner, .. } => {
+                            if let LogicalPlan::Scan {
+                                table_name,
+                                as_of: None,
+                                ..
+                            } = inner.as_ref()
+                            {
+                                Some(table_name.as_str())
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(table_name) = scan_table {
+                        if self.get_cte(table_name).is_none() && !Self::is_registry_backed_system_view(table_name) {
+                            if let Some(storage) = self.storage {
+                                let count_table_name = self.fast_path_storage_table_name(table_name)?;
+                                if !self.txn_forces_slow_reads_for_table(table_name)
+                                    && !self.txn_forces_slow_reads_for_table(&count_table_name)
+                                {
+                                    let count = storage.count_table_rows(&count_table_name)?;
+                                    let result_tuple = crate::Tuple::new(vec![crate::Value::Int8(count as i64)]);
+                                    return Ok(Box::new(MaterializedOperator::new(
+                                        vec![result_tuple],
+                                        count_star_schema(),
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                    if let LogicalPlan::Filter {
+                        input: filter_input,
+                        predicate,
+                    } = input
+                    {
+                        if let Some(mut point_op) =
+                            scan::try_index_point_lookup_for_scan(self, filter_input, predicate)?
+                        {
+                            let mut count: i64 = 0;
+                            while let Some(_tuple) = point_op.next()? {
+                                count += 1;
+                            }
+                            return Ok(Self::count_star_schema_operator(count));
+                        }
+                        if let Some(range_count) = self.try_count_star_pk_range(input)? {
+                            return Ok(range_count);
+                        }
+                        if let Some(smfi_count) = self.try_count_star_smfi(input)? {
+                            return Ok(smfi_count);
+                        }
+
+                        let scan_table_filtered = match filter_input.as_ref() {
+                            LogicalPlan::Scan { table_name, .. } => {
+                                Some((table_name.as_str(), filter_input.as_ref()))
+                            }
+                            LogicalPlan::Project { input: inner, .. } => {
+                                if let LogicalPlan::Scan { table_name, .. } = inner.as_ref() {
+                                    Some((table_name.as_str(), filter_input.as_ref()))
+                                } else {
+                                    None
+                                }
+                            }
+                            _ => None,
+                        };
+                        if let Some((table_name, scan_plan)) = scan_table_filtered {
+                            if self.get_cte(table_name).is_none() {
+                                if let Some(_storage) = self.storage {
+                                    let mut scan_op = self.plan_to_operator(scan_plan)?;
+                                    let schema = scan_op.schema();
+                                    let correlated = self.expr_has_correlated_subquery(predicate, &schema);
+                                    let materialized = if correlated {
+                                        None
+                                    } else {
+                                        Some(self.materialize_subqueries(predicate)?)
+                                    };
+                                    let evaluator = crate::sql::Evaluator::with_parameters(
+                                        schema.clone(),
+                                        self.parameters.clone(),
+                                    );
+                                    let _ = table_name;
+                                    let mut count: i64 = 0;
+                                    while let Some(tuple) = scan_op.next()? {
+                                        if let Some(ref ctx) = self.timeout_ctx {
+                                            ctx.check_timeout()?;
+                                        }
+                                        let bound;
+                                        let predicate = match &materialized {
+                                            Some(predicate) => predicate,
+                                            None => {
+                                                bound = self.materialize_subqueries_with_outer(
+                                                    predicate, &schema, &tuple,
+                                                )?;
+                                                &bound
+                                            }
+                                        };
+                                        let result = evaluator.evaluate(predicate, &tuple)?;
+                                        if matches!(result, crate::Value::Boolean(true)) {
+                                            count += 1;
+                                        }
+                                    }
+                                    let result_tuple = crate::Tuple::new(vec![crate::Value::Int8(count)]);
+                                    return Ok(Box::new(MaterializedOperator::new(
+                                        vec![result_tuple],
+                                        count_star_schema(),
+                                    )));
+                                }
+                            }
+                        }
+                    }
+                    if let LogicalPlan::FilteredScan {
+                        table_name,
+                        alias,
+                        schema,
+                        projection,
+                        predicate: Some(predicate),
+                        as_of,
+                    } = input
+                    {
+                        let scan_plan = LogicalPlan::Scan {
+                            table_name: table_name.clone(),
+                            alias: alias.clone(),
+                            schema: schema.clone(),
+                            projection: projection.clone(),
+                            as_of: as_of.clone(),
+                        };
+                        if let Some(mut point_op) =
+                            scan::try_index_point_lookup_for_scan(self, &scan_plan, predicate)?
+                        {
+                            let mut count: i64 = 0;
+                            while let Some(_tuple) = point_op.next()? {
+                                count += 1;
+                            }
+                            return Ok(Self::count_star_schema_operator(count));
+                        }
+                        if let Some(range_count) = self.try_count_star_pk_range(input)? {
+                            return Ok(range_count);
+                        }
+                        if let Some(smfi_count) = self.try_count_star_smfi(input)? {
+                            return Ok(smfi_count);
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(op) = self.try_rowstore_aggregate(input, group_by, aggr_exprs, having)? {
+            return Ok(op);
+        }
+        let input_op = self.plan_to_operator(input)?;
+        let input_schema = input_op.schema();
+        let output_schema = AggregateOperator::output_schema(group_by, aggr_exprs, &input_schema);
+        let having_outer_schema = Self::aggregate_having_outer_schema(&input_schema, group_by, &output_schema);
+        if let Some(having_expr) = having {
+            if self.expr_has_correlated_subquery(having_expr, &having_outer_schema) {
+                let mut agg_op = AggregateOperator::new(
+                    input_op,
+                    group_by.to_vec(),
+                    aggr_exprs.to_vec(),
+                    None,
+                    self.parameters.clone(),
+                    self.timeout_ctx.clone(),
+                )?;
+                let having_evaluator = crate::sql::Evaluator::with_parameters(
+                    Arc::new(having_outer_schema.clone()),
+                    self.parameters.clone(),
+                );
+                let mut kept = Vec::new();
+                while let Some(tuple) = agg_op.next()? {
+                    if let Some(ref ctx) = self.timeout_ctx {
+                        ctx.check_timeout()?;
+                    }
+                    let bound =
+                        self.materialize_subqueries_with_outer(having_expr, &having_outer_schema, &tuple)?;
+                    let rewritten = AggregateOperator::rewrite_having_expr(&bound, aggr_exprs);
+                    if matches!(
+                        having_evaluator.evaluate(&rewritten, &tuple)?,
+                        crate::Value::Boolean(true)
+                    ) {
+                        kept.push(tuple);
+                    }
+                }
+                return Ok(Box::new(scan::MaterializedOperator::new(kept, output_schema)));
+            }
+        }
+        let having = having.as_ref().map(|h| self.materialize_subqueries(h)).transpose()?;
+        Ok(Box::new(AggregateOperator::new(
+            input_op,
+            group_by.to_vec(),
+            aggr_exprs.to_vec(),
+            having,
+            self.parameters.clone(),
+            self.timeout_ctx.clone(),
+        )?))
+    }
+
+    #[inline(never)]
+    fn handle_unexecutable_plan_error(plan: &LogicalPlan) -> Result<Box<dyn PhysicalOperator>> {
+        match plan {
             LogicalPlan::CreateFunction { name, .. } => Err(Error::query_execution(format!(
                 "Function '{}' was NOT created: this execution path cannot register functions. \
                  Issue CREATE FUNCTION through execute() or execute_params() (it is DDL, not a query).",
@@ -7026,49 +7016,19 @@ impl<'a> Executor<'a> {
                 "MERGE was NOT executed: this execution path cannot run it. Issue MERGE through \
                  execute() or execute_params() (it changes rows, it is not a query).",
             )),
-            LogicalPlan::Call { name, .. } => {
-                // An `Executor` holds no `FunctionRegistry` handle, so it cannot run a
-                // procedure body — only `EmbeddedDatabase::execute_call_plan` can, and both
-                // DML executor families now dispatch `Call` there before reaching this
-                // operator builder. Anything that still lands here (e.g. `query("CALL …")`,
-                // which plans a statement and hands it straight to the executor) must FAIL.
-                //
-                // This used to return `StatusMessageOperator::new("Procedure '<name>' called
-                // with N arguments")` — a success that ran nothing, checked nothing, and
-                // counted its own status line as one affected row. That silent no-op was the
-                // whole of `CALL` for the params family. A loud error is strictly better: it
-                // cannot be mistaken for the body having run.
-                Err(Error::query_execution(format!(
-                    "Procedure '{}' was NOT executed: this execution path cannot run procedure \
-                     bodies. Invoke the procedure with a CALL statement through execute() or \
-                     execute_params() (CALL returns no rows, so it is not a query).",
-                    name
-                )))
-            }
-            LogicalPlan::Do { .. } => {
-                // Same reason as `Call`: only `EmbeddedDatabase::execute_do_plan` runs a
-                // block, and both executor families dispatch `Do` there first.
-                Err(Error::query_execution(
-                    "the DO block was NOT executed: this execution path cannot run it. Issue DO \
-                     through execute() or execute_params() (DO returns no rows, so it is not a query).",
-                ))
-            }
+            LogicalPlan::Call { name, .. } => Err(Error::query_execution(format!(
+                "Procedure '{}' was NOT executed: this execution path cannot run procedure \
+                 bodies. Invoke the procedure with a CALL statement through execute() or \
+                 execute_params() (CALL returns no rows, so it is not a query).",
+                name
+            ))),
+            LogicalPlan::Do { .. } => Err(Error::query_execution(
+                "the DO block was NOT executed: this execution path cannot run it. Issue DO \
+                 through execute() or execute_params() (DO returns no rows, so it is not a query).",
+            )),
             LogicalPlan::CopyFile { .. } => Err(Error::query_execution(
                 "COPY file plans must be executed through EmbeddedDatabase::execute() or execute_params()",
             )),
-
-            // HA Operations (ha-tier1 feature)
-            #[cfg(feature = "ha-tier1")]
-            LogicalPlan::Switchover { target_node } => ddl::handle_switchover(self, target_node),
-            #[cfg(feature = "ha-tier1")]
-            LogicalPlan::SwitchoverCheck { target_node } => ddl::handle_switchover_check(self, target_node),
-            #[cfg(feature = "ha-tier1")]
-            LogicalPlan::ClusterStatus => ddl::handle_cluster_status(self),
-            #[cfg(feature = "ha-tier1")]
-            LogicalPlan::SetNodeAlias { node_id, alias } => ddl::handle_set_node_alias(self, node_id, alias),
-            #[cfg(feature = "ha-tier1")]
-            LogicalPlan::ShowTopology => ddl::handle_show_topology(self),
-
             _ => Err(Error::query_execution(format!(
                 "Operator not yet implemented: {:?}",
                 plan

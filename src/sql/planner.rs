@@ -3807,6 +3807,7 @@ impl<'a> Planner<'a> {
     }
 
     /// Convert a Query to a logical plan
+    #[inline(never)]
     pub(crate) fn query_to_plan(&self, query: Query) -> Result<LogicalPlan> {
         // GH#29: one range-table level per query level. Pushed HERE rather
         // than in `select_to_plan` because ORDER BY is planned below, after
@@ -4243,47 +4244,83 @@ impl<'a> Planner<'a> {
         })
     }
 
-    /// Convert a SetExpr to a logical plan
+    /// Convert a SetExpr to a logical plan (iterative across SetOperation chains).
+    #[inline(never)]
     fn set_expr_to_plan(&self, set_expr: SetExpr) -> Result<LogicalPlan> {
+        use crate::sql::logical_plan::SafeLogicalPlan;
         use sqlparser::ast::{SetOperator, SetQuantifier};
 
-        match set_expr {
-            SetExpr::Select(select) => self.select_to_plan(*select),
-            SetExpr::SetOperation {
-                op,
-                set_quantifier,
-                left,
-                right,
-            } => {
-                self.record_plan_set_ops(1)?;
-                let left_plan = self.set_expr_to_plan(*left)?;
-                let right_plan = self.set_expr_to_plan(*right)?;
+        enum Step {
+            Visit(SetExpr),
+            Combine {
+                op: SetOperator,
+                all: bool,
+            },
+        }
 
-                // ALL keyword means keep duplicates
-                let all = matches!(set_quantifier, SetQuantifier::All | SetQuantifier::AllByName);
+        let mut work = vec![Step::Visit(set_expr)];
+        let mut out: Vec<SafeLogicalPlan> = Vec::new();
 
-                match op {
-                    SetOperator::Union => Ok(LogicalPlan::Union {
-                        left: Box::new(left_plan),
-                        right: Box::new(right_plan),
-                        all,
-                    }),
-                    SetOperator::Intersect => Ok(LogicalPlan::Intersect {
-                        left: Box::new(left_plan),
-                        right: Box::new(right_plan),
-                        all,
-                    }),
-                    SetOperator::Except => Ok(LogicalPlan::Except {
-                        left: Box::new(left_plan),
-                        right: Box::new(right_plan),
-                        all,
-                    }),
+        while let Some(step) = work.pop() {
+            match step {
+                Step::Visit(node) => match node {
+                    SetExpr::SetOperation {
+                        op,
+                        set_quantifier,
+                        left,
+                        right,
+                    } => {
+                        self.record_plan_set_ops(1)?;
+                        let all = matches!(set_quantifier, SetQuantifier::All | SetQuantifier::AllByName);
+                        work.push(Step::Combine { op, all });
+                        work.push(Step::Visit(*right));
+                        work.push(Step::Visit(*left));
+                    }
+                    SetExpr::Select(select) => {
+                        out.push(SafeLogicalPlan::new(self.select_to_plan(*select)?));
+                    }
+                    SetExpr::Query(query) => {
+                        out.push(SafeLogicalPlan::new(self.query_to_plan(*query)?));
+                    }
+                    SetExpr::Values(values) => {
+                        out.push(SafeLogicalPlan::new(self.values_to_plan(&values)?));
+                    }
+                    _ => return Err(Error::query_execution("Unsupported set expression")),
+                },
+                Step::Combine { op, all } => {
+                    let right_plan = out
+                        .pop()
+                        .map(SafeLogicalPlan::into_inner)
+                        .unwrap_or(LogicalPlan::DualScan);
+                    let left_plan = out
+                        .pop()
+                        .map(SafeLogicalPlan::into_inner)
+                        .unwrap_or(LogicalPlan::DualScan);
+                    let combined = match op {
+                        SetOperator::Union => LogicalPlan::Union {
+                            left: Box::new(left_plan),
+                            right: Box::new(right_plan),
+                            all,
+                        },
+                        SetOperator::Intersect => LogicalPlan::Intersect {
+                            left: Box::new(left_plan),
+                            right: Box::new(right_plan),
+                            all,
+                        },
+                        SetOperator::Except => LogicalPlan::Except {
+                            left: Box::new(left_plan),
+                            right: Box::new(right_plan),
+                            all,
+                        },
+                    };
+                    out.push(SafeLogicalPlan::new(combined));
                 }
             }
-            SetExpr::Query(query) => self.query_to_plan(*query),
-            SetExpr::Values(values) => self.values_to_plan(&values),
-            _ => Err(Error::query_execution("Unsupported set expression")),
         }
+
+        out.pop()
+            .map(SafeLogicalPlan::into_inner)
+            .ok_or_else(|| Error::query_execution("Unsupported set expression"))
     }
 
     /// Plan a `VALUES (…), (…)` relation — top-level (`VALUES (1),(2)`) or as
@@ -4292,6 +4329,7 @@ impl<'a> Planner<'a> {
     /// union operators. Columns are named `column1`, `column2`, … (PostgreSQL's
     /// convention for a bare VALUES); a CTE column-alias list renames them
     /// downstream via the normal CTE aliasing path.
+    #[inline(never)]
     fn values_to_plan(&self, values: &sqlparser::ast::Values) -> Result<LogicalPlan> {
         let first = values
             .rows
@@ -4342,6 +4380,7 @@ impl<'a> Planner<'a> {
     }
 
     /// Convert a SELECT to a logical plan
+    #[inline(never)]
     fn select_to_plan(&self, select: Select) -> Result<LogicalPlan> {
         // GH#29: each side of a set operation resolves against its own FROM.
         self.reset_top_scope();
@@ -4622,6 +4661,7 @@ impl<'a> Planner<'a> {
     }
 
     /// Convert TableWithJoins to a plan
+    #[inline(never)]
     fn table_with_joins_to_plan(&self, table_with_joins: &TableWithJoins) -> Result<LogicalPlan> {
         if table_with_joins.joins.len() > MAX_PLAN_JOIN_DEPTH {
             return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
@@ -5325,44 +5365,47 @@ impl<'a> Planner<'a> {
     }
 
     fn collect_plan_qualifiers_for_lateral(plan: &LogicalPlan, quals: &mut std::collections::HashSet<String>) {
-        match plan {
-            LogicalPlan::Scan { table_name, alias, .. } | LogicalPlan::FilteredScan { table_name, alias, .. } => {
-                quals.insert(table_name.to_ascii_lowercase());
-                if let Some((_, bare)) = table_name.rsplit_once('.') {
-                    quals.insert(bare.to_ascii_lowercase());
+        let mut stack = vec![plan];
+        while let Some(node) = stack.pop() {
+            match node {
+                LogicalPlan::Scan { table_name, alias, .. } | LogicalPlan::FilteredScan { table_name, alias, .. } => {
+                    quals.insert(table_name.to_ascii_lowercase());
+                    if let Some((_, bare)) = table_name.rsplit_once('.') {
+                        quals.insert(bare.to_ascii_lowercase());
+                    }
+                    if let Some(a) = alias {
+                        quals.insert(a.to_ascii_lowercase());
+                    }
                 }
-                if let Some(a) = alias {
-                    quals.insert(a.to_ascii_lowercase());
+                LogicalPlan::TableFunction {
+                    function_name, alias, ..
+                } => {
+                    quals.insert(function_name.to_ascii_lowercase());
+                    if let Some(a) = alias {
+                        quals.insert(a.to_ascii_lowercase());
+                    }
                 }
-            }
-            LogicalPlan::TableFunction {
-                function_name, alias, ..
-            } => {
-                quals.insert(function_name.to_ascii_lowercase());
-                if let Some(a) = alias {
-                    quals.insert(a.to_ascii_lowercase());
+                LogicalPlan::Project {
+                    input, source_alias, ..
+                } => {
+                    if let Some(a) = source_alias {
+                        quals.insert(a.to_ascii_lowercase());
+                    }
+                    stack.push(input);
                 }
-            }
-            LogicalPlan::Project {
-                input, source_alias, ..
-            } => {
-                if let Some(a) = source_alias {
-                    quals.insert(a.to_ascii_lowercase());
+                LogicalPlan::Filter { input, .. }
+                | LogicalPlan::Aggregate { input, .. }
+                | LogicalPlan::Sort { input, .. }
+                | LogicalPlan::Limit { input, .. }
+                | LogicalPlan::LockRows { input, .. } => {
+                    stack.push(input);
                 }
-                Self::collect_plan_qualifiers_for_lateral(input, quals);
+                LogicalPlan::Join { left, right, .. } => {
+                    stack.push(left);
+                    stack.push(right);
+                }
+                _ => {}
             }
-            LogicalPlan::Filter { input, .. }
-            | LogicalPlan::Aggregate { input, .. }
-            | LogicalPlan::Sort { input, .. }
-            | LogicalPlan::Limit { input, .. }
-            | LogicalPlan::LockRows { input, .. } => {
-                Self::collect_plan_qualifiers_for_lateral(input, quals);
-            }
-            LogicalPlan::Join { left, right, .. } => {
-                Self::collect_plan_qualifiers_for_lateral(left, quals);
-                Self::collect_plan_qualifiers_for_lateral(right, quals);
-            }
-            _ => {}
         }
     }
 

@@ -62,6 +62,85 @@ impl OptimizerConfig {
     }
 }
 
+enum OptFrame {
+    Filter {
+        predicate: LogicalExpr,
+    },
+    Project {
+        exprs: Vec<LogicalExpr>,
+        aliases: Vec<String>,
+        distinct: bool,
+        distinct_on: Option<Vec<LogicalExpr>>,
+        source_alias: Option<String>,
+    },
+    Join {
+        join_type: crate::sql::logical_plan::JoinType,
+        on: Option<LogicalExpr>,
+        lateral: bool,
+    },
+    Aggregate {
+        group_by: Vec<LogicalExpr>,
+        aggr_exprs: Vec<LogicalExpr>,
+        having: Option<LogicalExpr>,
+    },
+    Sort {
+        exprs: Vec<LogicalExpr>,
+        asc: Vec<bool>,
+    },
+    Limit {
+        limit: usize,
+        offset: usize,
+        limit_param: Option<usize>,
+        offset_param: Option<usize>,
+    },
+    LockRows {
+        tables: Vec<String>,
+        mode: crate::storage::row_locks::RowLockMode,
+        wait_policy: crate::storage::row_locks::RowLockWaitPolicy,
+    },
+    InsertSelect {
+        table_name: String,
+        columns: Option<Vec<String>>,
+        returning: Option<Vec<crate::sql::logical_plan::ReturningItem>>,
+        on_conflict: Option<crate::sql::logical_plan::OnConflictAction>,
+    },
+    CreateTableAs {
+        name: String,
+        column_names: Vec<String>,
+        if_not_exists: bool,
+        with_data: bool,
+    },
+    Union {
+        all: bool,
+    },
+    Intersect {
+        all: bool,
+    },
+    Except {
+        all: bool,
+    },
+    With {
+        recursive: bool,
+        cte_meta: Vec<(String, Option<crate::sql::logical_plan::SafeLogicalPlan>, Option<Vec<String>>)>,
+    },
+    Explain {
+        options: crate::sql::ExplainOptions,
+    },
+}
+
+enum OptTask {
+    Visit {
+        plan: crate::sql::logical_plan::SafeLogicalPlan,
+        tree_depth: usize,
+        pass_depth: usize,
+    },
+    Rebuild {
+        frame: OptFrame,
+        tree_depth: usize,
+        pass_depth: usize,
+    },
+}
+
 /// Query optimizer
 ///
 /// Applies optimization rules to logical plans to improve query performance.
@@ -232,29 +311,36 @@ impl Optimizer {
         self.optimize_recursive_inner(plan, 0, 0)
     }
 
-    fn optimize_recursive_inner(
+    #[inline(never)]
+    fn push_opt_visit(
         &self,
-        plan: LogicalPlan,
+        plan: crate::sql::logical_plan::SafeLogicalPlan,
         tree_depth: usize,
         pass_depth: usize,
-    ) -> Result<LogicalPlan> {
+        work: &mut Vec<OptTask>,
+        out: &mut Vec<crate::sql::logical_plan::SafeLogicalPlan>,
+    ) -> Result<()> {
         const MAX_OPT_TREE_DEPTH: usize = 96;
         if tree_depth > MAX_OPT_TREE_DEPTH {
-            let mut plan = plan;
-            crate::sql::logical_plan::iterative_drop_logical_plan(&mut plan);
+            drop(plan);
             return Err(crate::Error::sql_state(
                 "54001",
                 "query plan exceeds maximum nesting depth",
             ));
         }
         let next_tree = tree_depth + 1;
-        let optimized = match plan {
+        match plan.into_inner() {
             LogicalPlan::Filter { input, predicate } => {
-                let optimized_input = self.optimize_recursive_inner(*input, next_tree, pass_depth)?;
-                LogicalPlan::Filter {
-                    input: Box::new(optimized_input),
-                    predicate,
-                }
+                work.push(OptTask::Rebuild {
+                    frame: OptFrame::Filter { predicate },
+                    tree_depth,
+                    pass_depth,
+                });
+                work.push(OptTask::Visit {
+                    plan: crate::sql::logical_plan::SafeLogicalPlan::new(*input),
+                    tree_depth: next_tree,
+                    pass_depth,
+                });
             }
             LogicalPlan::Project {
                 input,
@@ -264,9 +350,304 @@ impl Optimizer {
                 distinct_on,
                 source_alias,
             } => {
-                let optimized_input = self.optimize_recursive_inner(*input, next_tree, pass_depth)?;
+                work.push(OptTask::Rebuild {
+                    frame: OptFrame::Project {
+                        exprs,
+                        aliases,
+                        distinct,
+                        distinct_on,
+                        source_alias,
+                    },
+                    tree_depth,
+                    pass_depth,
+                });
+                work.push(OptTask::Visit {
+                    plan: crate::sql::logical_plan::SafeLogicalPlan::new(*input),
+                    tree_depth: next_tree,
+                    pass_depth,
+                });
+            }
+            LogicalPlan::Join {
+                left,
+                right,
+                join_type,
+                on,
+                lateral,
+            } => {
+                work.push(OptTask::Rebuild {
+                    frame: OptFrame::Join {
+                        join_type,
+                        on,
+                        lateral,
+                    },
+                    tree_depth,
+                    pass_depth,
+                });
+                work.push(OptTask::Visit {
+                    plan: crate::sql::logical_plan::SafeLogicalPlan::new(*right),
+                    tree_depth: next_tree,
+                    pass_depth,
+                });
+                work.push(OptTask::Visit {
+                    plan: crate::sql::logical_plan::SafeLogicalPlan::new(*left),
+                    tree_depth: next_tree,
+                    pass_depth,
+                });
+            }
+            LogicalPlan::Aggregate {
+                input,
+                group_by,
+                aggr_exprs,
+                having,
+            } => {
+                work.push(OptTask::Rebuild {
+                    frame: OptFrame::Aggregate {
+                        group_by,
+                        aggr_exprs,
+                        having,
+                    },
+                    tree_depth,
+                    pass_depth,
+                });
+                work.push(OptTask::Visit {
+                    plan: crate::sql::logical_plan::SafeLogicalPlan::new(*input),
+                    tree_depth: next_tree,
+                    pass_depth,
+                });
+            }
+            LogicalPlan::Sort { input, exprs, asc } => {
+                work.push(OptTask::Rebuild {
+                    frame: OptFrame::Sort { exprs, asc },
+                    tree_depth,
+                    pass_depth,
+                });
+                work.push(OptTask::Visit {
+                    plan: crate::sql::logical_plan::SafeLogicalPlan::new(*input),
+                    tree_depth: next_tree,
+                    pass_depth,
+                });
+            }
+            LogicalPlan::Limit {
+                input,
+                limit,
+                offset,
+                limit_param,
+                offset_param,
+            } => {
+                work.push(OptTask::Rebuild {
+                    frame: OptFrame::Limit {
+                        limit,
+                        offset,
+                        limit_param,
+                        offset_param,
+                    },
+                    tree_depth,
+                    pass_depth,
+                });
+                work.push(OptTask::Visit {
+                    plan: crate::sql::logical_plan::SafeLogicalPlan::new(*input),
+                    tree_depth: next_tree,
+                    pass_depth,
+                });
+            }
+            LogicalPlan::LockRows {
+                input,
+                tables,
+                mode,
+                wait_policy,
+            } => {
+                work.push(OptTask::Rebuild {
+                    frame: OptFrame::LockRows {
+                        tables,
+                        mode,
+                        wait_policy,
+                    },
+                    tree_depth,
+                    pass_depth,
+                });
+                work.push(OptTask::Visit {
+                    plan: crate::sql::logical_plan::SafeLogicalPlan::new(*input),
+                    tree_depth: next_tree,
+                    pass_depth,
+                });
+            }
+            LogicalPlan::InsertSelect {
+                table_name,
+                columns,
+                source,
+                returning,
+                on_conflict,
+            } => {
+                work.push(OptTask::Rebuild {
+                    frame: OptFrame::InsertSelect {
+                        table_name,
+                        columns,
+                        returning,
+                        on_conflict,
+                    },
+                    tree_depth,
+                    pass_depth,
+                });
+                work.push(OptTask::Visit {
+                    plan: crate::sql::logical_plan::SafeLogicalPlan::new(*source),
+                    tree_depth: next_tree,
+                    pass_depth,
+                });
+            }
+            LogicalPlan::CreateTableAs {
+                name,
+                column_names,
+                if_not_exists,
+                query,
+                with_data,
+            } => {
+                work.push(OptTask::Rebuild {
+                    frame: OptFrame::CreateTableAs {
+                        name,
+                        column_names,
+                        if_not_exists,
+                        with_data,
+                    },
+                    tree_depth,
+                    pass_depth,
+                });
+                work.push(OptTask::Visit {
+                    plan: crate::sql::logical_plan::SafeLogicalPlan::new(*query),
+                    tree_depth: next_tree,
+                    pass_depth,
+                });
+            }
+            LogicalPlan::Union { left, right, all } => {
+                work.push(OptTask::Rebuild {
+                    frame: OptFrame::Union { all },
+                    tree_depth,
+                    pass_depth,
+                });
+                work.push(OptTask::Visit {
+                    plan: crate::sql::logical_plan::SafeLogicalPlan::new(*right),
+                    tree_depth: next_tree,
+                    pass_depth,
+                });
+                work.push(OptTask::Visit {
+                    plan: crate::sql::logical_plan::SafeLogicalPlan::new(*left),
+                    tree_depth: next_tree,
+                    pass_depth,
+                });
+            }
+            LogicalPlan::Intersect { left, right, all } => {
+                work.push(OptTask::Rebuild {
+                    frame: OptFrame::Intersect { all },
+                    tree_depth,
+                    pass_depth,
+                });
+                work.push(OptTask::Visit {
+                    plan: crate::sql::logical_plan::SafeLogicalPlan::new(*right),
+                    tree_depth: next_tree,
+                    pass_depth,
+                });
+                work.push(OptTask::Visit {
+                    plan: crate::sql::logical_plan::SafeLogicalPlan::new(*left),
+                    tree_depth: next_tree,
+                    pass_depth,
+                });
+            }
+            LogicalPlan::Except { left, right, all } => {
+                work.push(OptTask::Rebuild {
+                    frame: OptFrame::Except { all },
+                    tree_depth,
+                    pass_depth,
+                });
+                work.push(OptTask::Visit {
+                    plan: crate::sql::logical_plan::SafeLogicalPlan::new(*right),
+                    tree_depth: next_tree,
+                    pass_depth,
+                });
+                work.push(OptTask::Visit {
+                    plan: crate::sql::logical_plan::SafeLogicalPlan::new(*left),
+                    tree_depth: next_tree,
+                    pass_depth,
+                });
+            }
+            LogicalPlan::With { ctes, query, recursive } => {
+                let mut cte_meta = Vec::with_capacity(ctes.len());
+                let mut cte_visits = Vec::new();
+                for (name, cte_plan, col_aliases) in ctes {
+                    if recursive {
+                        cte_meta.push((name, Some(crate::sql::logical_plan::SafeLogicalPlan::new(*cte_plan)), col_aliases));
+                    } else {
+                        cte_meta.push((name, None, col_aliases));
+                        cte_visits.push(crate::sql::logical_plan::SafeLogicalPlan::new(*cte_plan));
+                    }
+                }
+                work.push(OptTask::Rebuild {
+                    frame: OptFrame::With { recursive, cte_meta },
+                    tree_depth,
+                    pass_depth,
+                });
+                work.push(OptTask::Visit {
+                    plan: crate::sql::logical_plan::SafeLogicalPlan::new(*query),
+                    tree_depth: next_tree,
+                    pass_depth,
+                });
+                for cte_plan in cte_visits.into_iter().rev() {
+                    work.push(OptTask::Visit {
+                        plan: cte_plan,
+                        tree_depth: next_tree,
+                        pass_depth,
+                    });
+                }
+            }
+            LogicalPlan::Explain { input, options } => {
+                work.push(OptTask::Rebuild {
+                    frame: OptFrame::Explain { options },
+                    tree_depth,
+                    pass_depth,
+                });
+                work.push(OptTask::Visit {
+                    plan: crate::sql::logical_plan::SafeLogicalPlan::new(*input),
+                    tree_depth: next_tree,
+                    pass_depth,
+                });
+            }
+            leaf => {
+                let node = crate::sql::logical_plan::SafeLogicalPlan::new(leaf);
+                self.finish_opt_node(node, tree_depth, pass_depth, work, out)?;
+            }
+        }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn rebuild_opt_frame(
+        &self,
+        frame: OptFrame,
+        tree_depth: usize,
+        pass_depth: usize,
+        work: &mut Vec<OptTask>,
+        out: &mut Vec<crate::sql::logical_plan::SafeLogicalPlan>,
+    ) -> Result<()> {
+        let next_tree = tree_depth + 1;
+        let pop_out = |out: &mut Vec<crate::sql::logical_plan::SafeLogicalPlan>| -> LogicalPlan {
+            out.pop()
+                .map(crate::sql::logical_plan::SafeLogicalPlan::into_inner)
+                .unwrap_or(LogicalPlan::DualScan)
+        };
+        let optimized = match frame {
+            OptFrame::Filter { predicate } => LogicalPlan::Filter {
+                input: Box::new(pop_out(out)),
+                predicate,
+            },
+            OptFrame::Project {
+                exprs,
+                aliases,
+                distinct,
+                distinct_on,
+                source_alias,
+            } => {
+                let optimized_input = pop_out(out);
                 let opt_exprs =
-                    if matches!(&optimized_input, LogicalPlan::DualScan) && exprs.iter().any(Self::expr_has_subquery) {
+                    if matches!(&optimized_input, LogicalPlan::DualScan) && exprs.iter().any(Self::expr_has_subquery)
+                    {
                         exprs
                             .into_iter()
                             .map(|e| self.optimize_expr_subqueries(e, next_tree, pass_depth))
@@ -283,15 +664,13 @@ impl Optimizer {
                     source_alias,
                 }
             }
-            LogicalPlan::Join {
-                left,
-                right,
+            OptFrame::Join {
                 join_type,
                 on,
                 lateral,
             } => {
-                let optimized_left = self.optimize_recursive_inner(*left, next_tree, pass_depth)?;
-                let optimized_right = self.optimize_recursive_inner(*right, next_tree, pass_depth)?;
+                let optimized_right = pop_out(out);
+                let optimized_left = pop_out(out);
                 LogicalPlan::Join {
                     left: Box::new(optimized_left),
                     right: Box::new(optimized_right),
@@ -300,161 +679,187 @@ impl Optimizer {
                     lateral,
                 }
             }
-            LogicalPlan::Aggregate {
-                input,
+            OptFrame::Aggregate {
                 group_by,
                 aggr_exprs,
                 having,
-            } => {
-                let optimized_input = self.optimize_recursive_inner(*input, next_tree, pass_depth)?;
-                LogicalPlan::Aggregate {
-                    input: Box::new(optimized_input),
-                    group_by,
-                    aggr_exprs,
-                    having,
-                }
-            }
-            LogicalPlan::Sort { input, exprs, asc } => {
-                let optimized_input = self.optimize_recursive_inner(*input, next_tree, pass_depth)?;
-                LogicalPlan::Sort {
-                    input: Box::new(optimized_input),
-                    exprs,
-                    asc,
-                }
-            }
-            LogicalPlan::Limit {
-                input,
+            } => LogicalPlan::Aggregate {
+                input: Box::new(pop_out(out)),
+                group_by,
+                aggr_exprs,
+                having,
+            },
+            OptFrame::Sort { exprs, asc } => LogicalPlan::Sort {
+                input: Box::new(pop_out(out)),
+                exprs,
+                asc,
+            },
+            OptFrame::Limit {
                 limit,
                 offset,
                 limit_param,
                 offset_param,
-            } => {
-                let optimized_input = self.optimize_recursive_inner(*input, next_tree, pass_depth)?;
-                LogicalPlan::Limit {
-                    input: Box::new(optimized_input),
-                    limit,
-                    offset,
-                    limit_param,
-                    offset_param,
-                }
-            }
-            LogicalPlan::LockRows {
-                input,
+            } => LogicalPlan::Limit {
+                input: Box::new(pop_out(out)),
+                limit,
+                offset,
+                limit_param,
+                offset_param,
+            },
+            OptFrame::LockRows {
                 tables,
                 mode,
                 wait_policy,
-            } => {
-                let optimized_input = self.optimize_recursive_inner(*input, next_tree, pass_depth)?;
-                LogicalPlan::LockRows {
-                    input: Box::new(optimized_input),
-                    tables,
-                    mode,
-                    wait_policy,
-                }
-            }
-            // InsertSelect - optimize the source sub-plan
-            LogicalPlan::InsertSelect {
+            } => LogicalPlan::LockRows {
+                input: Box::new(pop_out(out)),
+                tables,
+                mode,
+                wait_policy,
+            },
+            OptFrame::InsertSelect {
                 table_name,
                 columns,
-                source,
                 returning,
                 on_conflict,
-            } => {
-                let optimized_source = self.optimize_recursive_inner(*source, next_tree, pass_depth)?;
-                LogicalPlan::InsertSelect {
-                    table_name,
-                    columns,
-                    source: Box::new(optimized_source),
-                    returning,
-                    on_conflict,
-                }
-            }
-            // CTAS - optimize the source sub-plan, exactly as InsertSelect
-            // above: the population runs through the InsertSelect executor, and
-            // an UNOPTIMIZED aggregate source undercounts at scale (issue #2 /
-            // Quirk J). Projection pruning keeps the outer `Project` (and hence
-            // the user's aliases), so the derived column names are unaffected.
-            LogicalPlan::CreateTableAs {
+            } => LogicalPlan::InsertSelect {
+                table_name,
+                columns,
+                source: Box::new(pop_out(out)),
+                returning,
+                on_conflict,
+            },
+            OptFrame::CreateTableAs {
                 name,
                 column_names,
                 if_not_exists,
-                query,
                 with_data,
-            } => {
-                let optimized_query = self.optimize_recursive_inner(*query, next_tree, pass_depth)?;
-                LogicalPlan::CreateTableAs {
-                    name,
-                    column_names,
-                    if_not_exists,
-                    query: Box::new(optimized_query),
-                    with_data,
-                }
-            }
-            LogicalPlan::Union { left, right, all } => {
-                let optimized_left = self.optimize_recursive_inner(*left, next_tree, pass_depth)?;
-                let optimized_right = self.optimize_recursive_inner(*right, next_tree, pass_depth)?;
+            } => LogicalPlan::CreateTableAs {
+                name,
+                column_names,
+                if_not_exists,
+                query: Box::new(pop_out(out)),
+                with_data,
+            },
+            OptFrame::Union { all } => {
+                let optimized_right = pop_out(out);
+                let optimized_left = pop_out(out);
                 LogicalPlan::Union {
                     left: Box::new(optimized_left),
                     right: Box::new(optimized_right),
                     all,
                 }
             }
-            LogicalPlan::Intersect { left, right, all } => {
-                let optimized_left = self.optimize_recursive_inner(*left, next_tree, pass_depth)?;
-                let optimized_right = self.optimize_recursive_inner(*right, next_tree, pass_depth)?;
+            OptFrame::Intersect { all } => {
+                let optimized_right = pop_out(out);
+                let optimized_left = pop_out(out);
                 LogicalPlan::Intersect {
                     left: Box::new(optimized_left),
                     right: Box::new(optimized_right),
                     all,
                 }
             }
-            LogicalPlan::Except { left, right, all } => {
-                let optimized_left = self.optimize_recursive_inner(*left, next_tree, pass_depth)?;
-                let optimized_right = self.optimize_recursive_inner(*right, next_tree, pass_depth)?;
+            OptFrame::Except { all } => {
+                let optimized_right = pop_out(out);
+                let optimized_left = pop_out(out);
                 LogicalPlan::Except {
                     left: Box::new(optimized_left),
                     right: Box::new(optimized_right),
                     all,
                 }
             }
-            LogicalPlan::With { ctes, query, recursive } => {
-                let mut optimized_ctes = Vec::with_capacity(ctes.len());
-                for (name, cte_plan, col_aliases) in ctes {
-                    // Recursive CTEs carry self-references that must not be rewritten around a dummy scan.
-                    let opt_cte = if recursive {
-                        *cte_plan
-                    } else {
-                        self.optimize_recursive_inner(*cte_plan, next_tree, pass_depth)?
-                    };
-                    optimized_ctes.push((name, Box::new(opt_cte), col_aliases));
+            OptFrame::With { recursive, cte_meta } => {
+                let optimized_query = pop_out(out);
+                let mut optimized_ctes = Vec::with_capacity(cte_meta.len());
+                if recursive {
+                    for (name, opt_cte, col_aliases) in cte_meta {
+                        let cte = opt_cte
+                            .map(crate::sql::logical_plan::SafeLogicalPlan::into_inner)
+                            .unwrap_or(LogicalPlan::DualScan);
+                        optimized_ctes.push((name, Box::new(cte), col_aliases));
+                    }
+                } else {
+                    for (name, _, col_aliases) in cte_meta.into_iter().rev() {
+                        let cte = pop_out(out);
+                        optimized_ctes.push((name, Box::new(cte), col_aliases));
+                    }
+                    optimized_ctes.reverse();
                 }
-                let optimized_query = self.optimize_recursive_inner(*query, next_tree, pass_depth)?;
                 LogicalPlan::With {
                     ctes: optimized_ctes,
                     query: Box::new(optimized_query),
                     recursive,
                 }
             }
-            LogicalPlan::Explain { input, options } => LogicalPlan::Explain {
-                input: Box::new(self.optimize_recursive_inner(*input, next_tree, pass_depth)?),
+            OptFrame::Explain { options } => LogicalPlan::Explain {
+                input: Box::new(pop_out(out)),
                 options,
             },
-            // Leaf nodes - no recursion needed
-            other => other,
         };
+        self.finish_opt_node(
+            crate::sql::logical_plan::SafeLogicalPlan::new(optimized),
+            tree_depth,
+            pass_depth,
+            work,
+            out,
+        )
+    }
 
-        // Apply optimization rules to this node. Some rewrites create new
-        // optimizable descendants, such as Filter(Join) -> Join(Filter(Scan)).
-        // Re-enter changed subtrees so those descendants can reach storage-level
-        // pushdown in the same optimization call.
-        let optimized = crate::sql::logical_plan::SafeLogicalPlan::new(optimized);
+    #[inline(never)]
+    fn finish_opt_node(
+        &self,
+        optimized: crate::sql::logical_plan::SafeLogicalPlan,
+        tree_depth: usize,
+        pass_depth: usize,
+        work: &mut Vec<OptTask>,
+        out: &mut Vec<crate::sql::logical_plan::SafeLogicalPlan>,
+    ) -> Result<()> {
         let rewritten = crate::sql::logical_plan::SafeLogicalPlan::new(self.optimize((*optimized).clone())?);
         if *rewritten != *optimized && pass_depth + 1 < self.config.max_passes {
             drop(optimized);
-            self.optimize_recursive_inner(rewritten.into_inner(), tree_depth, pass_depth + 1)
+            work.push(OptTask::Visit {
+                plan: rewritten,
+                tree_depth,
+                pass_depth: pass_depth + 1,
+            });
         } else {
-            Ok(rewritten.into_inner())
+            out.push(rewritten);
         }
+        Ok(())
+    }
+
+    #[inline(never)]
+    fn optimize_recursive_inner(
+        &self,
+        plan: LogicalPlan,
+        tree_depth: usize,
+        pass_depth: usize,
+    ) -> Result<LogicalPlan> {
+        let mut work = vec![OptTask::Visit {
+            plan: crate::sql::logical_plan::SafeLogicalPlan::new(plan),
+            tree_depth,
+            pass_depth,
+        }];
+        let mut out: Vec<crate::sql::logical_plan::SafeLogicalPlan> = Vec::new();
+
+        while let Some(task) = work.pop() {
+            match task {
+                OptTask::Visit {
+                    plan,
+                    tree_depth,
+                    pass_depth,
+                } => self.push_opt_visit(plan, tree_depth, pass_depth, &mut work, &mut out)?,
+                OptTask::Rebuild {
+                    frame,
+                    tree_depth,
+                    pass_depth,
+                } => self.rebuild_opt_frame(frame, tree_depth, pass_depth, &mut work, &mut out)?,
+            }
+        }
+
+        Ok(out
+            .pop()
+            .map(crate::sql::logical_plan::SafeLogicalPlan::into_inner)
+            .unwrap_or(LogicalPlan::DualScan))
     }
 
     /// Zero-alloc predicate returning whether `expr` contains a subquery plan node.
@@ -518,6 +923,7 @@ impl Optimizer {
         self.optimize_expr_subqueries_inner(expr, tree_depth, pass_depth, 0)
     }
 
+    #[inline(never)]
     fn optimize_expr_subqueries_inner(
         &self,
         expr: LogicalExpr,

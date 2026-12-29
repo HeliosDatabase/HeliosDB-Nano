@@ -548,44 +548,44 @@ impl SelectionPushdownRule {
     }
 
     fn collect_table_refs_inner(plan: &LogicalPlan, refs: &mut HashSet<String>) {
-        match plan {
-            LogicalPlan::Scan { table_name, alias, .. } | LogicalPlan::FilteredScan { table_name, alias, .. } => {
-                refs.insert(table_name.clone());
-                if let Some(a) = alias {
-                    refs.insert(a.clone());
+        let mut stack = vec![plan];
+        while let Some(node) = stack.pop() {
+            match node {
+                LogicalPlan::Scan { table_name, alias, .. } | LogicalPlan::FilteredScan { table_name, alias, .. } => {
+                    refs.insert(table_name.clone());
+                    if let Some(a) = alias {
+                        refs.insert(a.clone());
+                    }
                 }
-            }
-            LogicalPlan::TableFunction {
-                function_name, alias, ..
-            } => {
-                refs.insert(function_name.clone());
-                if let Some(a) = alias {
-                    refs.insert(a.clone());
+                LogicalPlan::TableFunction {
+                    function_name, alias, ..
+                } => {
+                    refs.insert(function_name.clone());
+                    if let Some(a) = alias {
+                        refs.insert(a.clone());
+                    }
                 }
-            }
-            LogicalPlan::Filter { input, .. } => Self::collect_table_refs_inner(input, refs),
-            LogicalPlan::Project {
-                input, source_alias, ..
-            } => {
-                // GH#29: a derived table / view is a range entry of its own,
-                // named by its alias, so `s.x = 1` can be pushed to its side of
-                // a join (and then through the projection, see
-                // `strip_source_alias_qualifier`).
-                if let Some(alias) = source_alias {
-                    refs.insert(alias.clone());
+                LogicalPlan::Project {
+                    input, source_alias, ..
+                } => {
+                    if let Some(alias) = source_alias {
+                        refs.insert(alias.clone());
+                    }
+                    stack.push(input);
                 }
-                Self::collect_table_refs_inner(input, refs);
+                LogicalPlan::Join { left, right, .. } => {
+                    stack.push(left);
+                    stack.push(right);
+                }
+                LogicalPlan::Filter { input, .. }
+                | LogicalPlan::Sort { input, .. }
+                | LogicalPlan::Limit { input, .. }
+                | LogicalPlan::LockRows { input, .. }
+                | LogicalPlan::Aggregate { input, .. } => {
+                    stack.push(input);
+                }
+                _ => {}
             }
-            LogicalPlan::Join { left, right, .. } => {
-                Self::collect_table_refs_inner(left, refs);
-                Self::collect_table_refs_inner(right, refs);
-            }
-            LogicalPlan::Sort { input, .. } => Self::collect_table_refs_inner(input, refs),
-            LogicalPlan::Limit { input, .. } | LogicalPlan::LockRows { input, .. } => {
-                Self::collect_table_refs_inner(input, refs)
-            }
-            LogicalPlan::Aggregate { input, .. } => Self::collect_table_refs_inner(input, refs),
-            _ => {}
         }
     }
 
@@ -1828,275 +1828,472 @@ impl JoinPredicatePushdownRule {
         Self
     }
 
-    /// Recursively rewrite any `Join` node in the tree to push pushable
-    /// ON conjuncts into Filter wrappers above the inputs.
-    fn rewrite(plan: LogicalPlan) -> LogicalPlan {
-        match plan {
-            LogicalPlan::Join {
+    #[inline(never)]
+    fn rewrite_join_node(
+        left: Box<LogicalPlan>,
+        right: Box<LogicalPlan>,
+        join_type: crate::sql::JoinType,
+        on: Option<LogicalExpr>,
+        lateral: bool,
+    ) -> LogicalPlan {
+        if lateral {
+            return LogicalPlan::Join {
                 left,
                 right,
                 join_type,
                 on,
                 lateral,
-            } => {
-                // Recurse into both sides first.
-                let left = Box::new(Self::rewrite(*left));
-                let right = Box::new(Self::rewrite(*right));
+            };
+        }
 
-                // LATERAL joins: don't try to push.
-                if lateral {
-                    return LogicalPlan::Join {
+        let Some(on_expr) = on else {
+            return LogicalPlan::Join {
+                left,
+                right,
+                join_type,
+                on: None,
+                lateral,
+            };
+        };
+
+        let conjuncts = SelectionPushdownRule::extract_conjuncts(&on_expr);
+        let left_tables = SelectionPushdownRule::collect_table_refs(&left);
+        let right_tables = SelectionPushdownRule::collect_table_refs(&right);
+
+        let mut left_preds = Vec::new();
+        let mut right_preds = Vec::new();
+        let mut keep_on = Vec::new();
+
+        for conjunct in conjuncts {
+            let refs = SelectionPushdownRule::extract_column_table_refs(&conjunct);
+
+            if refs.is_empty() {
+                keep_on.push(conjunct);
+                continue;
+            }
+
+            if SelectionPushdownRule::has_unqualified_column_ref(&conjunct) {
+                keep_on.push(conjunct);
+                continue;
+            }
+
+            let touches_left = refs.iter().any(|r| left_tables.contains(r));
+            let touches_right = refs.iter().any(|r| right_tables.contains(r));
+            let all_in_left = refs.iter().all(|r| left_tables.contains(r));
+            let all_in_right = refs.iter().all(|r| right_tables.contains(r));
+
+            if SelectionPushdownRule::subquery_needs_joined_row(
+                &conjunct,
+                &left,
+                &right,
+                touches_left,
+                touches_right,
+            ) {
+                keep_on.push(conjunct);
+                continue;
+            }
+
+            match (all_in_left && !touches_right, all_in_right && !touches_left) {
+                (true, false) => {
+                    if matches!(join_type, crate::sql::JoinType::Inner | crate::sql::JoinType::Right) {
+                        left_preds.push(conjunct);
+                    } else {
+                        keep_on.push(conjunct);
+                    }
+                }
+                (false, true) => {
+                    if matches!(join_type, crate::sql::JoinType::Inner | crate::sql::JoinType::Left) {
+                        right_preds.push(conjunct);
+                    } else {
+                        keep_on.push(conjunct);
+                    }
+                }
+                _ => keep_on.push(conjunct),
+            }
+        }
+
+        if left_preds.is_empty() && right_preds.is_empty() {
+            let new_on = if keep_on.is_empty() {
+                None
+            } else {
+                Some(SelectionPushdownRule::combine_conjuncts(keep_on))
+            };
+            return LogicalPlan::Join {
+                left,
+                right,
+                join_type,
+                on: new_on,
+                lateral,
+            };
+        }
+
+        let new_left = if left_preds.is_empty() {
+            left
+        } else {
+            Box::new(LogicalPlan::Filter {
+                input: left,
+                predicate: SelectionPushdownRule::combine_conjuncts(left_preds),
+            })
+        };
+        let new_right = if right_preds.is_empty() {
+            right
+        } else {
+            Box::new(LogicalPlan::Filter {
+                input: right,
+                predicate: SelectionPushdownRule::combine_conjuncts(right_preds),
+            })
+        };
+        let new_on = if keep_on.is_empty() {
+            None
+        } else {
+            Some(SelectionPushdownRule::combine_conjuncts(keep_on))
+        };
+
+        LogicalPlan::Join {
+            left: new_left,
+            right: new_right,
+            join_type,
+            on: new_on,
+            lateral,
+        }
+    }
+
+    /// Iteratively rewrite any `Join` node in the tree to push pushable
+    /// ON conjuncts into Filter wrappers above the inputs.
+    #[inline(never)]
+    fn rewrite(plan: LogicalPlan) -> LogicalPlan {
+        use crate::sql::logical_plan::SafeLogicalPlan;
+
+        enum Frame {
+            Join {
+                join_type: crate::sql::JoinType,
+                on: Option<LogicalExpr>,
+                lateral: bool,
+            },
+            Filter {
+                predicate: LogicalExpr,
+            },
+            Project {
+                exprs: Vec<LogicalExpr>,
+                aliases: Vec<String>,
+                distinct: bool,
+                distinct_on: Option<Vec<LogicalExpr>>,
+                source_alias: Option<String>,
+            },
+            Sort {
+                exprs: Vec<LogicalExpr>,
+                asc: Vec<bool>,
+            },
+            Limit {
+                limit: usize,
+                offset: usize,
+                limit_param: Option<usize>,
+                offset_param: Option<usize>,
+            },
+            LockRows {
+                tables: Vec<String>,
+                mode: crate::storage::row_locks::RowLockMode,
+                wait_policy: crate::storage::row_locks::RowLockWaitPolicy,
+            },
+            Aggregate {
+                group_by: Vec<LogicalExpr>,
+                aggr_exprs: Vec<LogicalExpr>,
+                having: Option<LogicalExpr>,
+            },
+            Union {
+                all: bool,
+            },
+            Intersect {
+                all: bool,
+            },
+            Except {
+                all: bool,
+            },
+            With {
+                cte_meta: Vec<(String, Option<Vec<String>>)>,
+                recursive: bool,
+            },
+            InsertSelect {
+                table_name: String,
+                columns: Option<Vec<String>>,
+                returning: Option<Vec<crate::sql::logical_plan::ReturningItem>>,
+                on_conflict: Option<crate::sql::logical_plan::OnConflictAction>,
+            },
+        }
+
+        enum Step {
+            Visit(LogicalPlan),
+            Build(Frame),
+        }
+
+        let mut work = vec![Step::Visit(plan)];
+        let mut out: Vec<SafeLogicalPlan> = Vec::new();
+
+        while let Some(step) = work.pop() {
+            match step {
+                Step::Visit(node) => match node {
+                    LogicalPlan::Join {
                         left,
                         right,
                         join_type,
                         on,
                         lateral,
-                    };
-                }
-
-                // Cross join (no ON): nothing to push.
-                let Some(on_expr) = on else {
-                    return LogicalPlan::Join {
-                        left,
-                        right,
-                        join_type,
-                        on: None,
-                        lateral,
-                    };
-                };
-
-                let conjuncts = SelectionPushdownRule::extract_conjuncts(&on_expr);
-                let left_tables = SelectionPushdownRule::collect_table_refs(&left);
-                let right_tables = SelectionPushdownRule::collect_table_refs(&right);
-
-                let mut left_preds = Vec::new();
-                let mut right_preds = Vec::new();
-                let mut keep_on = Vec::new();
-
-                for conjunct in conjuncts {
-                    let refs = SelectionPushdownRule::extract_column_table_refs(&conjunct);
-
-                    // Constants or unqualified-only refs: can't classify safely; keep on join.
-                    if refs.is_empty() {
-                        keep_on.push(conjunct);
-                        continue;
+                    } => {
+                        work.push(Step::Build(Frame::Join {
+                            join_type,
+                            on,
+                            lateral,
+                        }));
+                        work.push(Step::Visit(*right));
+                        work.push(Step::Visit(*left));
                     }
-
-                    // GH#29 (c7, M2b): a conjunct that MIXES a qualified ref
-                    // with a bare one cannot be classified either — and a
-                    // pushed conjunct is REMOVED from the ON clause, so
-                    // misclassifying one deletes a join predicate outright.
-                    // `extract_column_table_refs` sees qualified refs only, so
-                    // `ON id = b.id` looked right-only, was pushed whole into
-                    // `b` (where the bare `id` then resolved to b's own column,
-                    // a tautology), and the join was left with NO condition: a
-                    // cartesian product. A rule must move a term or leave it
-                    // alone, never drop it.
-                    //
-                    // The generated `NATURAL` / `USING` term is NOT this
-                    // shape: both of its operands are bare, so it is kept on
-                    // the join by the `refs.is_empty()` guard above. (Candidate
-                    // 6 qualified one operand and produced exactly the mixed
-                    // shape; candidate 10 removed that.) This guard is for the
-                    // HAND-WRITTEN mixed spelling, which is legal SQL.
-                    if SelectionPushdownRule::has_unqualified_column_ref(&conjunct) {
-                        keep_on.push(conjunct);
-                        continue;
+                    LogicalPlan::Filter { input, predicate } => {
+                        work.push(Step::Build(Frame::Filter { predicate }));
+                        work.push(Step::Visit(*input));
                     }
-
-                    let touches_left = refs.iter().any(|r| left_tables.contains(r));
-                    let touches_right = refs.iter().any(|r| right_tables.contains(r));
-                    let all_in_left = refs.iter().all(|r| left_tables.contains(r));
-                    let all_in_right = refs.iter().all(|r| right_tables.contains(r));
-
-                    // `b.x = (SELECT max(c.x) FROM c WHERE c.k = a.k)` names
-                    // only `b` outside the subquery. Pushed to `b`, the
-                    // subquery finds no `a.k` and the join silently loses its
-                    // rows; kept here, the join builder refuses it (0A000).
-                    if SelectionPushdownRule::subquery_needs_joined_row(
-                        &conjunct,
-                        &left,
-                        &right,
-                        touches_left,
-                        touches_right,
-                    ) {
-                        keep_on.push(conjunct);
-                        continue;
+                    LogicalPlan::Project {
+                        input,
+                        exprs,
+                        aliases,
+                        distinct,
+                        distinct_on,
+                        source_alias,
+                    } => {
+                        work.push(Step::Build(Frame::Project {
+                            exprs,
+                            aliases,
+                            distinct,
+                            distinct_on,
+                            source_alias,
+                        }));
+                        work.push(Step::Visit(*input));
                     }
-
-                    match (all_in_left && !touches_right, all_in_right && !touches_left) {
-                        (true, false) => {
-                            // Left-only. Pushing under LEFT/FULL would
-                            // change preservation semantics.
-                            if matches!(join_type, crate::sql::JoinType::Inner | crate::sql::JoinType::Right) {
-                                left_preds.push(conjunct);
-                            } else {
-                                keep_on.push(conjunct);
+                    LogicalPlan::Sort { input, exprs, asc } => {
+                        work.push(Step::Build(Frame::Sort { exprs, asc }));
+                        work.push(Step::Visit(*input));
+                    }
+                    LogicalPlan::Limit {
+                        input,
+                        limit,
+                        offset,
+                        limit_param,
+                        offset_param,
+                    } => {
+                        work.push(Step::Build(Frame::Limit {
+                            limit,
+                            offset,
+                            limit_param,
+                            offset_param,
+                        }));
+                        work.push(Step::Visit(*input));
+                    }
+                    LogicalPlan::LockRows {
+                        input,
+                        tables,
+                        mode,
+                        wait_policy,
+                    } => {
+                        work.push(Step::Build(Frame::LockRows {
+                            tables,
+                            mode,
+                            wait_policy,
+                        }));
+                        work.push(Step::Visit(*input));
+                    }
+                    LogicalPlan::Aggregate {
+                        input,
+                        group_by,
+                        aggr_exprs,
+                        having,
+                    } => {
+                        work.push(Step::Build(Frame::Aggregate {
+                            group_by,
+                            aggr_exprs,
+                            having,
+                        }));
+                        work.push(Step::Visit(*input));
+                    }
+                    LogicalPlan::Union { left, right, all } => {
+                        work.push(Step::Build(Frame::Union { all }));
+                        work.push(Step::Visit(*right));
+                        work.push(Step::Visit(*left));
+                    }
+                    LogicalPlan::Intersect { left, right, all } => {
+                        work.push(Step::Build(Frame::Intersect { all }));
+                        work.push(Step::Visit(*right));
+                        work.push(Step::Visit(*left));
+                    }
+                    LogicalPlan::Except { left, right, all } => {
+                        work.push(Step::Build(Frame::Except { all }));
+                        work.push(Step::Visit(*right));
+                        work.push(Step::Visit(*left));
+                    }
+                    LogicalPlan::With { ctes, query, recursive } => {
+                        let mut cte_meta = Vec::with_capacity(ctes.len());
+                        let mut cte_plans = Vec::with_capacity(ctes.len());
+                        for (name, p, aliases) in ctes {
+                            cte_meta.push((name, aliases));
+                            cte_plans.push(*p);
+                        }
+                        work.push(Step::Build(Frame::With { cte_meta, recursive }));
+                        work.push(Step::Visit(*query));
+                        for p in cte_plans.into_iter().rev() {
+                            work.push(Step::Visit(p));
+                        }
+                    }
+                    LogicalPlan::InsertSelect {
+                        table_name,
+                        columns,
+                        source,
+                        returning,
+                        on_conflict,
+                    } => {
+                        work.push(Step::Build(Frame::InsertSelect {
+                            table_name,
+                            columns,
+                            returning,
+                            on_conflict,
+                        }));
+                        work.push(Step::Visit(*source));
+                    }
+                    other => out.push(SafeLogicalPlan::new(other)),
+                },
+                Step::Build(frame) => {
+                    let built = match frame {
+                        Frame::Join { join_type, on, lateral } => {
+                            let right = out.pop().map(SafeLogicalPlan::into_inner).unwrap_or(LogicalPlan::DualScan);
+                            let left = out.pop().map(SafeLogicalPlan::into_inner).unwrap_or(LogicalPlan::DualScan);
+                            Self::rewrite_join_node(Box::new(left), Box::new(right), join_type, on, lateral)
+                        }
+                        Frame::Filter { predicate } => LogicalPlan::Filter {
+                            input: Box::new(
+                                out.pop().map(SafeLogicalPlan::into_inner).unwrap_or(LogicalPlan::DualScan),
+                            ),
+                            predicate,
+                        },
+                        Frame::Project {
+                            exprs,
+                            aliases,
+                            distinct,
+                            distinct_on,
+                            source_alias,
+                        } => LogicalPlan::Project {
+                            input: Box::new(
+                                out.pop().map(SafeLogicalPlan::into_inner).unwrap_or(LogicalPlan::DualScan),
+                            ),
+                            exprs,
+                            aliases,
+                            distinct,
+                            distinct_on,
+                            source_alias,
+                        },
+                        Frame::Sort { exprs, asc } => LogicalPlan::Sort {
+                            input: Box::new(
+                                out.pop().map(SafeLogicalPlan::into_inner).unwrap_or(LogicalPlan::DualScan),
+                            ),
+                            exprs,
+                            asc,
+                        },
+                        Frame::Limit {
+                            limit,
+                            offset,
+                            limit_param,
+                            offset_param,
+                        } => LogicalPlan::Limit {
+                            input: Box::new(
+                                out.pop().map(SafeLogicalPlan::into_inner).unwrap_or(LogicalPlan::DualScan),
+                            ),
+                            limit,
+                            offset,
+                            limit_param,
+                            offset_param,
+                        },
+                        Frame::LockRows {
+                            tables,
+                            mode,
+                            wait_policy,
+                        } => LogicalPlan::LockRows {
+                            input: Box::new(
+                                out.pop().map(SafeLogicalPlan::into_inner).unwrap_or(LogicalPlan::DualScan),
+                            ),
+                            tables,
+                            mode,
+                            wait_policy,
+                        },
+                        Frame::Aggregate {
+                            group_by,
+                            aggr_exprs,
+                            having,
+                        } => LogicalPlan::Aggregate {
+                            input: Box::new(
+                                out.pop().map(SafeLogicalPlan::into_inner).unwrap_or(LogicalPlan::DualScan),
+                            ),
+                            group_by,
+                            aggr_exprs,
+                            having,
+                        },
+                        Frame::Union { all } => {
+                            let right = out.pop().map(SafeLogicalPlan::into_inner).unwrap_or(LogicalPlan::DualScan);
+                            let left = out.pop().map(SafeLogicalPlan::into_inner).unwrap_or(LogicalPlan::DualScan);
+                            LogicalPlan::Union {
+                                left: Box::new(left),
+                                right: Box::new(right),
+                                all,
                             }
                         }
-                        (false, true) => {
-                            // Right-only. Pushing under RIGHT/FULL would
-                            // change preservation semantics.
-                            if matches!(join_type, crate::sql::JoinType::Inner | crate::sql::JoinType::Left) {
-                                right_preds.push(conjunct);
-                            } else {
-                                keep_on.push(conjunct);
+                        Frame::Intersect { all } => {
+                            let right = out.pop().map(SafeLogicalPlan::into_inner).unwrap_or(LogicalPlan::DualScan);
+                            let left = out.pop().map(SafeLogicalPlan::into_inner).unwrap_or(LogicalPlan::DualScan);
+                            LogicalPlan::Intersect {
+                                left: Box::new(left),
+                                right: Box::new(right),
+                                all,
                             }
                         }
-                        _ => keep_on.push(conjunct),
-                    }
-                }
-
-                // Nothing to push — reassemble unchanged. (Note: rebuilding
-                // `on` from `keep_on` is a no-op when `keep_on` is exactly
-                // the original conjunct list.)
-                if left_preds.is_empty() && right_preds.is_empty() {
-                    let new_on = if keep_on.is_empty() {
-                        None
-                    } else {
-                        Some(SelectionPushdownRule::combine_conjuncts(keep_on))
+                        Frame::Except { all } => {
+                            let right = out.pop().map(SafeLogicalPlan::into_inner).unwrap_or(LogicalPlan::DualScan);
+                            let left = out.pop().map(SafeLogicalPlan::into_inner).unwrap_or(LogicalPlan::DualScan);
+                            LogicalPlan::Except {
+                                left: Box::new(left),
+                                right: Box::new(right),
+                                all,
+                            }
+                        }
+                        Frame::With { cte_meta, recursive } => {
+                            let query = out.pop().map(SafeLogicalPlan::into_inner).unwrap_or(LogicalPlan::DualScan);
+                            let mut ctes_rev = Vec::with_capacity(cte_meta.len());
+                            for (name, aliases) in cte_meta.into_iter().rev() {
+                                let p = out.pop().map(SafeLogicalPlan::into_inner).unwrap_or(LogicalPlan::DualScan);
+                                ctes_rev.push((name, Box::new(p), aliases));
+                            }
+                            ctes_rev.reverse();
+                            LogicalPlan::With {
+                                ctes: ctes_rev,
+                                query: Box::new(query),
+                                recursive,
+                            }
+                        }
+                        Frame::InsertSelect {
+                            table_name,
+                            columns,
+                            returning,
+                            on_conflict,
+                        } => LogicalPlan::InsertSelect {
+                            table_name,
+                            columns,
+                            source: Box::new(
+                                out.pop().map(SafeLogicalPlan::into_inner).unwrap_or(LogicalPlan::DualScan),
+                            ),
+                            returning,
+                            on_conflict,
+                        },
                     };
-                    return LogicalPlan::Join {
-                        left,
-                        right,
-                        join_type,
-                        on: new_on,
-                        lateral,
-                    };
-                }
-
-                let new_left = if left_preds.is_empty() {
-                    left
-                } else {
-                    Box::new(LogicalPlan::Filter {
-                        input: left,
-                        predicate: SelectionPushdownRule::combine_conjuncts(left_preds),
-                    })
-                };
-                let new_right = if right_preds.is_empty() {
-                    right
-                } else {
-                    Box::new(LogicalPlan::Filter {
-                        input: right,
-                        predicate: SelectionPushdownRule::combine_conjuncts(right_preds),
-                    })
-                };
-                let new_on = if keep_on.is_empty() {
-                    None
-                } else {
-                    Some(SelectionPushdownRule::combine_conjuncts(keep_on))
-                };
-
-                LogicalPlan::Join {
-                    left: new_left,
-                    right: new_right,
-                    join_type,
-                    on: new_on,
-                    lateral,
+                    out.push(SafeLogicalPlan::new(built));
                 }
             }
-
-            // Pass-through recursion for plans that wrap a single child.
-            LogicalPlan::Filter { input, predicate } => LogicalPlan::Filter {
-                input: Box::new(Self::rewrite(*input)),
-                predicate,
-            },
-            LogicalPlan::Project {
-                input,
-                exprs,
-                aliases,
-                distinct,
-                distinct_on,
-                source_alias,
-            } => LogicalPlan::Project {
-                input: Box::new(Self::rewrite(*input)),
-                exprs,
-                aliases,
-                distinct,
-                distinct_on,
-                source_alias,
-            },
-            LogicalPlan::Sort { input, exprs, asc } => LogicalPlan::Sort {
-                input: Box::new(Self::rewrite(*input)),
-                exprs,
-                asc,
-            },
-            LogicalPlan::Limit {
-                input,
-                limit,
-                offset,
-                limit_param,
-                offset_param,
-            } => LogicalPlan::Limit {
-                input: Box::new(Self::rewrite(*input)),
-                limit,
-                offset,
-                limit_param,
-                offset_param,
-            },
-            LogicalPlan::LockRows {
-                input,
-                tables,
-                mode,
-                wait_policy,
-            } => LogicalPlan::LockRows {
-                input: Box::new(Self::rewrite(*input)),
-                tables,
-                mode,
-                wait_policy,
-            },
-            LogicalPlan::Aggregate {
-                input,
-                group_by,
-                aggr_exprs,
-                having,
-            } => LogicalPlan::Aggregate {
-                input: Box::new(Self::rewrite(*input)),
-                group_by,
-                aggr_exprs,
-                having,
-            },
-            LogicalPlan::Union { left, right, all } => LogicalPlan::Union {
-                left: Box::new(Self::rewrite(*left)),
-                right: Box::new(Self::rewrite(*right)),
-                all,
-            },
-            LogicalPlan::Intersect { left, right, all } => LogicalPlan::Intersect {
-                left: Box::new(Self::rewrite(*left)),
-                right: Box::new(Self::rewrite(*right)),
-                all,
-            },
-            LogicalPlan::Except { left, right, all } => LogicalPlan::Except {
-                left: Box::new(Self::rewrite(*left)),
-                right: Box::new(Self::rewrite(*right)),
-                all,
-            },
-            LogicalPlan::With { ctes, query, recursive } => LogicalPlan::With {
-                ctes: ctes
-                    .into_iter()
-                    .map(|(name, plan, aliases)| (name, Box::new(Self::rewrite(*plan)), aliases))
-                    .collect(),
-                query: Box::new(Self::rewrite(*query)),
-                recursive,
-            },
-            LogicalPlan::InsertSelect {
-                table_name,
-                columns,
-                source,
-                returning,
-                on_conflict,
-            } => LogicalPlan::InsertSelect {
-                table_name,
-                columns,
-                source: Box::new(Self::rewrite(*source)),
-                returning,
-                on_conflict,
-            },
-
-            // Leaves and other variants (Scan / FilteredScan / DDL / DML /
-            // misc.): no nested Join to rewrite.
-            other => other,
         }
+
+        out.pop().map(SafeLogicalPlan::into_inner).unwrap_or(LogicalPlan::DualScan)
     }
 }
 
@@ -2106,46 +2303,52 @@ impl OptimizationRule for JoinPredicatePushdownRule {
     }
 
     /// Cheap pre-filter: only run if the tree contains a Join with a
-    /// non-empty ON. Avoids the recursive walk on plans with no joins.
+    /// non-empty ON. Avoids the iterative walk on plans with no joins.
     fn is_applicable(&self, plan: &LogicalPlan) -> bool {
-        fn contains_join_with_on(plan: &LogicalPlan) -> bool {
-            match plan {
+        let mut stack = vec![plan];
+        while let Some(node) = stack.pop() {
+            match node {
                 LogicalPlan::Join {
                     on: Some(_),
                     lateral: false,
                     ..
-                } => true,
-                LogicalPlan::Join { left, right, .. } => contains_join_with_on(left) || contains_join_with_on(right),
+                } => return true,
+                LogicalPlan::Join { left, right, .. }
+                | LogicalPlan::Union { left, right, .. }
+                | LogicalPlan::Intersect { left, right, .. }
+                | LogicalPlan::Except { left, right, .. } => {
+                    stack.push(left);
+                    stack.push(right);
+                }
                 LogicalPlan::Filter { input, .. }
                 | LogicalPlan::Project { input, .. }
                 | LogicalPlan::Sort { input, .. }
                 | LogicalPlan::Limit { input, .. }
                 | LogicalPlan::LockRows { input, .. }
-                | LogicalPlan::Aggregate { input, .. } => contains_join_with_on(input),
-                LogicalPlan::Union { left, right, .. }
-                | LogicalPlan::Intersect { left, right, .. }
-                | LogicalPlan::Except { left, right, .. } => {
-                    contains_join_with_on(left) || contains_join_with_on(right)
-                }
+                | LogicalPlan::Aggregate { input, .. } => stack.push(input),
                 LogicalPlan::With { ctes, query, .. } => {
-                    contains_join_with_on(query) || ctes.iter().any(|(_, p, _)| contains_join_with_on(p))
+                    stack.push(query);
+                    for (_, p, _) in ctes {
+                        stack.push(p);
+                    }
                 }
-                LogicalPlan::InsertSelect { source, .. } => contains_join_with_on(source),
-                _ => false,
+                LogicalPlan::InsertSelect { source, .. } => stack.push(source),
+                _ => {}
             }
         }
-        contains_join_with_on(plan)
+        false
     }
 
     /// Apply the rewrite. Returns `Some` only when the plan actually
     /// changed — keeps the optimizer driver from spinning at fixed-point.
     fn apply(&self, plan: LogicalPlan, _cost_estimator: &CostEstimator) -> Result<Option<LogicalPlan>> {
-        let original = plan.clone();
-        let rewritten = Self::rewrite(plan);
-        if rewritten == original {
+        use crate::sql::logical_plan::SafeLogicalPlan;
+        let original = SafeLogicalPlan::new(plan.clone());
+        let rewritten = SafeLogicalPlan::new(Self::rewrite(plan));
+        if *rewritten == *original {
             Ok(None)
         } else {
-            Ok(Some(rewritten))
+            Ok(Some(rewritten.into_inner()))
         }
     }
 }

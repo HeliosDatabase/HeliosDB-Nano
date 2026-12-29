@@ -585,11 +585,12 @@ fn assert_2mib_dos_t_54001(queries: Vec<String>) {
 
 #[test]
 fn p3_t3_05_existing_table_join_chains_reject_54001_on_2mib_stack() {
+    use std::fmt::Write;
     let derived_200 = format!("(SELECT 1 FROM dos_t{})", ", dos_t".repeat(200));
-    let derived_10 = format!(
-        "SELECT 1 FROM {derived_200} AS s0{}",
-        (1..=9).map(|i| format!(", {derived_200} AS s{i}")).collect::<String>()
-    );
+    let mut derived_10 = format!("SELECT 1 FROM {derived_200} AS s0");
+    for i in 1..=9 {
+        let _ = write!(derived_10, ", {derived_200} AS s{i}");
+    }
     assert_2mib_dos_t_54001(vec![
         format!("SELECT 1 FROM dos_t{}", " CROSS JOIN dos_t".repeat(65)),
         format!("SELECT 1 FROM dos_t{}", ", dos_t".repeat(65)),
@@ -630,6 +631,10 @@ fn p3_t3_05_within_cap_joins_unions_and_values_execute_on_2mib_stack() {
                 format!("SELECT 1 FROM dos_t{}", ", dos_t".repeat(32)),
                 format!("SELECT 1 FROM dos_t{}", " NATURAL JOIN dos_t".repeat(32)),
                 format!("SELECT id FROM dos_t{}", " UNION ALL SELECT id FROM dos_t".repeat(32)),
+                format!("SELECT 1 FROM dos_t{}", " CROSS JOIN dos_t".repeat(63)),
+                format!("SELECT 1 FROM dos_t{}", ", dos_t".repeat(63)),
+                format!("SELECT 1 FROM dos_t{}", " NATURAL JOIN dos_t".repeat(63)),
+                format!("SELECT id FROM dos_t{}", " UNION ALL SELECT id FROM dos_t".repeat(64)),
                 format!(
                     "WITH j AS (SELECT 1 FROM dos_t{}) SELECT 1 FROM j{}",
                     ", dos_t".repeat(16),
@@ -637,7 +642,7 @@ fn p3_t3_05_within_cap_joins_unions_and_values_execute_on_2mib_stack() {
                 ),
             ] {
                 let rows = db.query(&sql, &[]).expect("within-cap query must succeed on 2MiB stack");
-                assert!(rows.is_empty());
+                assert_eq!(rows.len(), 0, "empty dos_t query must return 0 rows");
             }
             let values_500 = (1..=500).map(|i| format!("({i})")).collect::<Vec<_>>().join(", ");
             let rows = db
@@ -708,4 +713,63 @@ fn p3_t3_05_deep_logical_and_physical_plans_drop_safely_on_2mib_stack() {
         })
         .expect("spawn 2MiB plan-drop thread");
     handle.join().expect("2MiB plan-drop thread must not overflow stack");
+}
+
+#[test]
+fn p3_t3_05_as_of_timestamp_expr_drops_safely_on_2mib_stack() {
+    use heliosdb_nano::optimizer::planner::PhysicalPlan;
+    use heliosdb_nano::sql::logical_plan::{AsOfClause, UnaryOperator};
+    use heliosdb_nano::sql::{LogicalExpr, LogicalPlan, SafeLogicalPlan};
+    use heliosdb_nano::{Column, DataType, Schema, Value};
+    use std::sync::Arc;
+
+    let handle = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let deep_as_of = || {
+                let mut expr = LogicalExpr::Literal(Value::Int4(1));
+                for _ in 0..2_000 {
+                    expr = LogicalExpr::UnaryExpr {
+                        op: UnaryOperator::Plus,
+                        expr: Box::new(expr),
+                    };
+                }
+                AsOfClause::TimestampExpr(Box::new(expr))
+            };
+            let schema = Arc::new(Schema::new(vec![Column::new("id", DataType::Int4)]));
+            drop(SafeLogicalPlan::new(LogicalPlan::Scan {
+                table_name: "dos_t".to_string(),
+                alias: None,
+                schema: Arc::clone(&schema),
+                projection: None,
+                as_of: Some(deep_as_of()),
+            }));
+            drop(SafeLogicalPlan::new(LogicalPlan::FilteredScan {
+                table_name: "dos_t".to_string(),
+                alias: None,
+                schema: Arc::clone(&schema),
+                projection: None,
+                predicate: None,
+                as_of: Some(deep_as_of()),
+            }));
+            drop(SafeLogicalPlan::new(LogicalPlan::CreateBranch {
+                branch_name: "b".to_string(),
+                if_not_exists: true,
+                parent: None,
+                as_of: deep_as_of(),
+                options: Vec::new(),
+            }));
+            drop(PhysicalPlan::Limit {
+                input: Box::new(PhysicalPlan::TableScan {
+                    table_name: "dos_t".to_string(),
+                    schema,
+                    projection: None,
+                    as_of: Some(deep_as_of()),
+                }),
+                limit: 1,
+                offset: 0,
+            });
+        })
+        .expect("spawn 2MiB as_of drop thread");
+    handle.join().expect("2MiB as_of drop thread must not overflow stack");
 }
