@@ -1983,7 +1983,7 @@ dependencies = [
 
 [[package]]
 name = "heliosdb-nano-py"
-version = "5.5.1"
+version = "5.6.0"
 dependencies = [
  "heliosdb-nano",
  "pyo3",
