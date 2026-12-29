@@ -4261,8 +4261,16 @@ impl<'a> Planner<'a> {
 
     /// Convert a SELECT to a logical plan
     fn select_to_plan(&self, select: Select) -> Result<LogicalPlan> {
+        const MAX_PLAN_JOIN_DEPTH: usize = 256;
         // GH#29: each side of a set operation resolves against its own FROM.
         self.reset_top_scope();
+        let from_and_joins: usize = select
+            .from
+            .len()
+            .saturating_add(select.from.iter().map(|t| t.joins.len()).sum());
+        if from_and_joins > MAX_PLAN_JOIN_DEPTH {
+            return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+        }
         // Start with FROM clause
         let mut plan = if select.from.is_empty() {
             // SELECT without FROM (like SELECT 1+1)
@@ -4533,6 +4541,10 @@ impl<'a> Planner<'a> {
 
     /// Convert TableWithJoins to a plan
     fn table_with_joins_to_plan(&self, table_with_joins: &TableWithJoins) -> Result<LogicalPlan> {
+        const MAX_PLAN_JOIN_DEPTH: usize = 256;
+        if table_with_joins.joins.len() > MAX_PLAN_JOIN_DEPTH {
+            return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+        }
         // Start with the main table
         let mut plan = self.table_factor_to_plan(&table_with_joins.relation)?;
 

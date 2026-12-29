@@ -12,6 +12,7 @@ pub(crate) const MAX_EXPR_DEPTH: usize = 256;
 const MAX_LEXICAL_PAREN_DEPTH: usize = 40;
 const MAX_LEXICAL_EXPR_OPS: usize = 1024;
 const MAX_LEXICAL_SET_OPS: usize = 256;
+const MAX_LEXICAL_JOIN_OPS: usize = 256;
 const MAX_LEXICAL_CLAUSE_RESETS: usize = 2048;
 
 pub(crate) fn check_sql_lexical_depth(sql: &str) -> Result<()> {
@@ -20,6 +21,7 @@ pub(crate) fn check_sql_lexical_depth(sql: &str) -> Result<()> {
     let mut i = 0usize;
     let mut ops_stack: Vec<usize> = vec![0];
     let mut set_ops: usize = 0;
+    let mut join_ops: usize = 0;
     let mut clause_resets: usize = 0;
     let mut after_dot = false;
     let mut after_double_colon = false;
@@ -203,14 +205,11 @@ pub(crate) fn check_sql_lexical_depth(sql: &str) -> Result<()> {
             continue;
         }
         if b == b'[' {
-            let was_after_dot = after_dot;
             after_dot = false;
             after_double_colon = false;
             expecting_rhs = false;
             prev_word_was_distinct = false;
-            if !was_after_dot {
-                bump_ops(&mut ops_stack)?;
-            }
+            bump_ops(&mut ops_stack)?;
             if ops_stack.len() > MAX_LEXICAL_PAREN_DEPTH {
                 return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
             }
@@ -233,6 +232,7 @@ pub(crate) fn check_sql_lexical_depth(sql: &str) -> Result<()> {
             ops_stack.clear();
             ops_stack.push(0);
             set_ops = 0;
+            join_ops = 0;
             clause_resets = 0;
             after_dot = false;
             after_double_colon = false;
@@ -272,7 +272,7 @@ pub(crate) fn check_sql_lexical_depth(sql: &str) -> Result<()> {
             expecting_rhs = false;
             prev_word_was_distinct = false;
 
-            if !was_after_dot && !was_after_double_colon {
+            if !was_after_double_colon {
                 if let Some(word) = bytes.get(start..i).and_then(|s| std::str::from_utf8(s).ok()) {
                     if word.eq_ignore_ascii_case("UNION")
                         || word.eq_ignore_ascii_case("INTERSECT")
@@ -283,6 +283,11 @@ pub(crate) fn check_sql_lexical_depth(sql: &str) -> Result<()> {
                             return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
                         }
                         bump_ops(&mut ops_stack)?;
+                    } else if !was_after_dot && word.eq_ignore_ascii_case("JOIN") {
+                        join_ops += 1;
+                        if join_ops > MAX_LEXICAL_JOIN_OPS {
+                            return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+                        }
                     } else if word.eq_ignore_ascii_case("AND")
                         || word.eq_ignore_ascii_case("OR")
                         || word.eq_ignore_ascii_case("NOT")
@@ -305,7 +310,8 @@ pub(crate) fn check_sql_lexical_depth(sql: &str) -> Result<()> {
                     {
                         bump_ops(&mut ops_stack)?;
                         expecting_rhs = true;
-                    } else if !was_expecting_rhs
+                    } else if !was_after_dot
+                        && !was_expecting_rhs
                         && ((!was_distinct && word.eq_ignore_ascii_case("FROM"))
                             || word.eq_ignore_ascii_case("WHERE")
                             || word.eq_ignore_ascii_case("GROUP")
@@ -361,7 +367,6 @@ pub(crate) fn check_sql_lexical_depth(sql: &str) -> Result<()> {
                 | b'#'
                 | b'?'
         ) {
-            let was_after_dot = after_dot;
             i += 1;
             while i < len
                 && matches!(
@@ -388,12 +393,8 @@ pub(crate) fn check_sql_lexical_depth(sql: &str) -> Result<()> {
             after_dot = false;
             after_double_colon = false;
             prev_word_was_distinct = false;
-            if !was_after_dot {
-                bump_ops(&mut ops_stack)?;
-                expecting_rhs = true;
-            } else {
-                expecting_rhs = false;
-            }
+            bump_ops(&mut ops_stack)?;
+            expecting_rhs = true;
             continue;
         }
         after_dot = false;
@@ -2623,12 +2624,12 @@ mod ast_guard {
                 let from_tables = match &del.from {
                     FromTable::WithFromKeyword(list) | FromTable::WithoutKeyword(list) => list,
                 };
-                for tbl in from_tables {
-                    stack.push(Walk::TableWithJoins(tbl, next));
+                for (idx, tbl) in from_tables.iter().enumerate() {
+                    stack.push(Walk::TableWithJoins(tbl, next.saturating_add(idx)));
                 }
                 if let Some(using) = &del.using {
-                    for tbl in using {
-                        stack.push(Walk::TableWithJoins(tbl, next));
+                    for (idx, tbl) in using.iter().enumerate() {
+                        stack.push(Walk::TableWithJoins(tbl, next.saturating_add(idx)));
                     }
                 }
                 if let Some(sel) = &del.selection {
@@ -3526,13 +3527,14 @@ mod ast_guard {
                     walk_push_stmt(stmt, depth, &mut stack);
                 }
                 Walk::TableWithJoins(twj, depth) => {
-                    if depth > MAX_EXPR_DEPTH {
+                    if depth.saturating_add(twj.joins.len()) > MAX_EXPR_DEPTH {
                         return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
                     }
                     let next = depth + 1;
                     stack.push(Walk::TableFactor(&twj.relation, next));
-                    for join in &twj.joins {
-                        stack.push(Walk::TableFactor(&join.relation, next));
+                    for (idx, join) in twj.joins.iter().enumerate() {
+                        let join_depth = next.saturating_add(idx);
+                        stack.push(Walk::TableFactor(&join.relation, join_depth));
                         match &join.join_operator {
                             JoinOperator::Inner(c)
                             | JoinOperator::LeftOuter(c)
@@ -3545,16 +3547,16 @@ mod ast_guard {
                             | JoinOperator::LeftAnti(c)
                             | JoinOperator::RightAnti(c) => {
                                 if let JoinConstraint::On(e) = c {
-                                    stack.push(Walk::Expr(e, next));
+                                    stack.push(Walk::Expr(e, join_depth));
                                 }
                             }
                             JoinOperator::AsOf {
                                 match_condition,
                                 constraint,
                             } => {
-                                stack.push(Walk::Expr(match_condition, next));
+                                stack.push(Walk::Expr(match_condition, join_depth));
                                 if let JoinConstraint::On(e) = constraint {
-                                    stack.push(Walk::Expr(e, next));
+                                    stack.push(Walk::Expr(e, join_depth));
                                 }
                             }
                             JoinOperator::CrossJoin | JoinOperator::CrossApply | JoinOperator::OuterApply => {}
@@ -3633,6 +3635,13 @@ mod ast_guard {
                     if depth > MAX_EXPR_DEPTH {
                         return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
                     }
+                    let from_and_joins = sel
+                        .from
+                        .len()
+                        .saturating_add(sel.from.iter().map(|t| t.joins.len()).sum());
+                    if depth.saturating_add(from_and_joins) > MAX_EXPR_DEPTH {
+                        return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+                    }
                     let next = depth + 1;
                     if let Some(Distinct::On(es)) = &sel.distinct {
                         for e in es {
@@ -3647,8 +3656,8 @@ mod ast_guard {
                     for item in &sel.projection {
                         walk_push_select_item(item, next, &mut stack);
                     }
-                    for tbl in &sel.from {
-                        stack.push(Walk::TableWithJoins(tbl, depth));
+                    for (idx, tbl) in sel.from.iter().enumerate() {
+                        stack.push(Walk::TableWithJoins(tbl, depth.saturating_add(idx)));
                     }
                     for lv in &sel.lateral_views {
                         stack.push(Walk::Expr(&lv.lateral_view, next));
@@ -11290,5 +11299,39 @@ mod tests {
                 .expect("spawn stack-bounded thread");
             handle.join().expect("thread must complete without stack overflow");
         }
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    fn trailing_dot_and_deep_join_chains_reject_54001_on_2mib_stack() {
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let parser = Parser::new();
+                for payload in [
+                    format!("SELECT 1.{} + (", " + 1.".repeat(200_000)),
+                    format!("SELECT 1.{} UNION ALL SELECT (", " UNION ALL SELECT 1.".repeat(150_000)),
+                    format!("SELECT 1 FROM dos_t{}", " CROSS JOIN dos_t".repeat(2_000)),
+                    format!("SELECT 1 FROM dos_t{}", ", dos_t".repeat(2_000)),
+                    format!("SELECT 1 FROM dos_t{}", " NATURAL JOIN dos_t".repeat(2_000)),
+                ] {
+                    let err = parser.parse(&payload).expect_err("payload must reject with 54001");
+                    assert_eq!(err.raised_sqlstate(), Some("54001"), "unexpected error: {err}");
+                }
+
+                // Positive controls: qualified wildcards, 10-way join, 200 cols, 300 rows, IN(20000).
+                assert!(parser.parse("SELECT t.*, u.* FROM t, u").is_ok());
+                assert!(parser.parse("SELECT t.*, u.* FROM t JOIN u ON t.id = u.id").is_ok());
+                let mut join_10 = String::from("SELECT 1 FROM t0");
+                for i in 1..=10 {
+                    use std::fmt::Write;
+                    let _ = write!(join_10, " JOIN t{i} ON t0.id = t{i}.id");
+                }
+                assert!(parser.parse(&join_10).is_ok());
+                let in_20k = (1..=20_000).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+                assert!(parser.parse(&format!("SELECT 1 WHERE 1 IN ({in_20k})")).is_ok());
+            })
+            .expect("spawn 2MiB parser thread");
+        handle.join().expect("2MiB parser thread completed without stack overflow");
     }
 }
