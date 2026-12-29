@@ -154,3 +154,27 @@ fn probe_insert_returning_omitted_column_returns_full_tuple() -> Result<()> {
     assert_eq!(rows[0].values.len(), 2, "returning tuple: {:?}", rows[0].values);
     Ok(())
 }
+
+#[test]
+fn f16_t2_04_deep_tsquery_within_60_matches_and_over_60_rejects_54001() -> Result<()> {
+    let db = EmbeddedDatabase::new_in_memory()?;
+    let rows = db.query(
+        "SELECT to_tsvector('english', 'a') @@ to_tsquery('english', 'a' || repeat(' & a', 55))",
+        &[],
+    )?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows.first().and_then(|r| r.values.first()),
+        Some(&Value::Boolean(true))
+    );
+
+    let res = db.query(
+        "SELECT to_tsvector('english', 'a') @@ to_tsquery('english', 'a' || repeat(' & a', 61))",
+        &[],
+    );
+    assert!(res.is_err(), "depth 61 tsquery must be rejected with 54001");
+    if let Err(err) = res {
+        assert_eq!(err.raised_sqlstate(), Some("54001"), "unexpected error: {err}");
+    }
+    Ok(())
+}

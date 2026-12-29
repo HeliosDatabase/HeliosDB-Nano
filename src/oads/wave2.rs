@@ -894,7 +894,7 @@ fn plan_ghost_query_masks(
     use sqlparser::ast::{Distinct, GroupByExpr, SelectItem, SetExpr, Statement, TableFactor};
     use sqlparser::dialect::PostgreSqlDialect;
 
-    let stmts = sqlparser::parser::Parser::parse_sql(&PostgreSqlDialect {}, sql)
+    let stmts = crate::sql::parser::parse_sql_checked(&PostgreSqlDialect {}, sql)
         .map_err(|e| OadsError::MaskPolicyError(format!("invalid SQL for ghost query: {e}")))?;
     let [Statement::Query(query)] = stmts.as_slice() else {
         return Err(OadsError::MaskPolicyError(

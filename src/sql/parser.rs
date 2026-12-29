@@ -6,15 +6,27 @@ use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser as SqlParser;
 
 pub(crate) const MAX_EXPR_DEPTH: usize = 256;
-const MAX_LEXICAL_PAREN_DEPTH: usize = 512;
+// Kept strictly below `sqlparser`'s `DEFAULT_REMAINING_DEPTH` (50) so deep
+// parenthesis nesting always rejects cleanly with SQLSTATE 54001 before
+// hitting `sqlparser`'s `RecursionLimitExceeded` (42601).
+const MAX_LEXICAL_PAREN_DEPTH: usize = 40;
 const MAX_LEXICAL_EXPR_OPS: usize = 1024;
 
 pub(crate) fn check_sql_lexical_depth(sql: &str) -> Result<()> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
-    let mut paren_depth = 0usize;
-    let mut expr_ops = 0usize;
+    let mut ops_stack: Vec<usize> = vec![0];
+
+    let bump_ops = |stack: &mut Vec<usize>| -> Result<()> {
+        if let Some(top) = stack.last_mut() {
+            *top += 1;
+            if *top > MAX_LEXICAL_EXPR_OPS {
+                return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+            }
+        }
+        Ok(())
+    };
 
     while i < len {
         let b = bytes.get(i).copied().unwrap_or(0);
@@ -43,9 +55,14 @@ pub(crate) fn check_sql_lexical_depth(sql: &str) -> Result<()> {
             }
             continue;
         }
-        // Single-quoted string (including E'...' escapes)
+        // Single-quoted string (including standalone E'...' escapes)
         if b == b'\'' {
-            let escaped_mode = i > 0 && matches!(bytes.get(i - 1), Some(b'e' | b'E'));
+            let escaped_mode = i > 0
+                && matches!(bytes.get(i - 1), Some(b'e' | b'E'))
+                && (i < 2
+                    || !bytes
+                        .get(i - 2)
+                        .is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80));
             i += 1;
             while i < len {
                 let c = bytes.get(i).copied().unwrap_or(0);
@@ -108,22 +125,31 @@ pub(crate) fn check_sql_lexical_depth(sql: &str) -> Result<()> {
             }
         }
         if b == b'(' {
-            paren_depth += 1;
-            if paren_depth > MAX_LEXICAL_PAREN_DEPTH {
+            // `ops_stack` always keeps at least 1 entry (depth 0), so `len()` equals the new paren depth.
+            if ops_stack.len() > MAX_LEXICAL_PAREN_DEPTH {
                 return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
             }
-            expr_ops = 0;
+            ops_stack.push(0);
             i += 1;
             continue;
         }
         if b == b')' {
-            paren_depth = paren_depth.saturating_sub(1);
-            expr_ops = 0;
+            if ops_stack.len() > 1 {
+                ops_stack.pop();
+            }
             i += 1;
             continue;
         }
-        if b == b';' || b == b',' {
-            expr_ops = 0;
+        if b == b';' {
+            ops_stack.clear();
+            ops_stack.push(0);
+            i += 1;
+            continue;
+        }
+        if b == b',' {
+            if let Some(top) = ops_stack.last_mut() {
+                *top = 0;
+            }
             i += 1;
             continue;
         }
@@ -143,10 +169,7 @@ pub(crate) fn check_sql_lexical_depth(sql: &str) -> Result<()> {
                     || word.eq_ignore_ascii_case("OR")
                     || word.eq_ignore_ascii_case("NOT")
                 {
-                    expr_ops += 1;
-                    if expr_ops > MAX_LEXICAL_EXPR_OPS {
-                        return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
-                    }
+                    bump_ops(&mut ops_stack)?;
                 } else if word.eq_ignore_ascii_case("SELECT")
                     || word.eq_ignore_ascii_case("FROM")
                     || word.eq_ignore_ascii_case("WHERE")
@@ -157,10 +180,6 @@ pub(crate) fn check_sql_lexical_depth(sql: &str) -> Result<()> {
                     || word.eq_ignore_ascii_case("SET")
                     || word.eq_ignore_ascii_case("ON")
                     || word.eq_ignore_ascii_case("USING")
-                    || word.eq_ignore_ascii_case("WHEN")
-                    || word.eq_ignore_ascii_case("THEN")
-                    || word.eq_ignore_ascii_case("ELSE")
-                    || word.eq_ignore_ascii_case("CASE")
                     || word.eq_ignore_ascii_case("BEGIN")
                     || word.eq_ignore_ascii_case("UNION")
                     || word.eq_ignore_ascii_case("INTERSECT")
@@ -169,9 +188,16 @@ pub(crate) fn check_sql_lexical_depth(sql: &str) -> Result<()> {
                     || word.eq_ignore_ascii_case("LIMIT")
                     || word.eq_ignore_ascii_case("OFFSET")
                 {
-                    expr_ops = 0;
+                    if let Some(top) = ops_stack.last_mut() {
+                        *top = 0;
+                    }
                 }
             }
+            continue;
+        }
+        if b == b':' && bytes.get(i + 1) == Some(&b':') {
+            i += 2;
+            bump_ops(&mut ops_stack)?;
             continue;
         }
         if matches!(
@@ -200,10 +226,7 @@ pub(crate) fn check_sql_lexical_depth(sql: &str) -> Result<()> {
             {
                 i += 1;
             }
-            expr_ops += 1;
-            if expr_ops > MAX_LEXICAL_EXPR_OPS {
-                return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
-            }
+            bump_ops(&mut ops_stack)?;
             continue;
         }
         i += 1;
@@ -213,15 +236,40 @@ pub(crate) fn check_sql_lexical_depth(sql: &str) -> Result<()> {
 
 pub(crate) fn check_statements_expr_depth(statements: &[Statement]) -> Result<()> {
     use sqlparser::ast::{
-        Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, JoinConstraint, JoinOperator, MapAccessKey,
-        OnInsert, Query, SelectItem, SetExpr, Subscript,
+        Expr, FromTable, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, JoinConstraint, JoinOperator,
+        MapAccessKey, MergeAction, MergeInsertKind, OnInsert, Query, SelectItem, SetExpr, Subscript, TableFactor,
+        TableWithJoins,
     };
 
     enum Walk<'a> {
         Stmt(&'a Statement),
         Query(&'a Query, usize),
         Set(&'a SetExpr, usize),
+        TableWithJoins(&'a TableWithJoins, usize),
+        TableFactor(&'a TableFactor, usize),
         Expr(&'a Expr, usize),
+    }
+
+    fn push_fn_arg<'a>(arg: &'a FunctionArg, depth: usize, stack: &mut Vec<Walk<'a>>) {
+        match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
+            | FunctionArg::Named {
+                arg: FunctionArgExpr::Expr(e),
+                ..
+            } => stack.push(Walk::Expr(e, depth)),
+            FunctionArg::ExprNamed {
+                name,
+                arg: FunctionArgExpr::Expr(e),
+                ..
+            } => {
+                stack.push(Walk::Expr(name, depth));
+                stack.push(Walk::Expr(e, depth));
+            }
+            FunctionArg::ExprNamed { name, .. } => {
+                stack.push(Walk::Expr(name, depth));
+            }
+            _ => {}
+        }
     }
 
     let mut stack: Vec<Walk<'_>> = statements.iter().map(Walk::Stmt).collect();
@@ -265,11 +313,17 @@ pub(crate) fn check_statements_expr_depth(statements: &[Statement]) -> Result<()
                     }
                 }
                 Statement::Update {
+                    table,
                     assignments,
+                    from,
                     selection,
                     returning,
                     ..
                 } => {
+                    stack.push(Walk::TableWithJoins(table, 1));
+                    if let Some(from_tbl) = from {
+                        stack.push(Walk::TableWithJoins(from_tbl, 1));
+                    }
                     for a in assignments {
                         stack.push(Walk::Expr(&a.value, 1));
                     }
@@ -288,6 +342,17 @@ pub(crate) fn check_statements_expr_depth(statements: &[Statement]) -> Result<()
                     }
                 }
                 Statement::Delete(del) => {
+                    let from_tables = match &del.from {
+                        FromTable::WithFromKeyword(list) | FromTable::WithoutKeyword(list) => list,
+                    };
+                    for tbl in from_tables {
+                        stack.push(Walk::TableWithJoins(tbl, 1));
+                    }
+                    if let Some(using) = &del.using {
+                        for tbl in using {
+                            stack.push(Walk::TableWithJoins(tbl, 1));
+                        }
+                    }
                     if let Some(sel) = &del.selection {
                         stack.push(Walk::Expr(sel, 1));
                     }
@@ -305,6 +370,39 @@ pub(crate) fn check_statements_expr_depth(statements: &[Statement]) -> Result<()
                         stack.push(Walk::Expr(lim, 1));
                     }
                 }
+                Statement::Merge {
+                    table,
+                    source,
+                    on,
+                    clauses,
+                    ..
+                } => {
+                    stack.push(Walk::TableFactor(table, 1));
+                    stack.push(Walk::TableFactor(source, 1));
+                    stack.push(Walk::Expr(on, 1));
+                    for clause in clauses {
+                        if let Some(pred) = &clause.predicate {
+                            stack.push(Walk::Expr(pred, 1));
+                        }
+                        match &clause.action {
+                            MergeAction::Update { assignments } => {
+                                for a in assignments {
+                                    stack.push(Walk::Expr(&a.value, 1));
+                                }
+                            }
+                            MergeAction::Insert(ins) => {
+                                if let MergeInsertKind::Values(vals) = &ins.kind {
+                                    for row in &vals.rows {
+                                        for e in row {
+                                            stack.push(Walk::Expr(e, 1));
+                                        }
+                                    }
+                                }
+                            }
+                            MergeAction::Delete => {}
+                        }
+                    }
+                }
                 Statement::Explain { statement, .. } => stack.push(Walk::Stmt(statement)),
                 Statement::CreateView { query, .. } => stack.push(Walk::Query(query, 0)),
                 Statement::CreateTable(ct) => {
@@ -314,6 +412,65 @@ pub(crate) fn check_statements_expr_depth(statements: &[Statement]) -> Result<()
                 }
                 _ => {}
             },
+            Walk::TableWithJoins(twj, depth) => {
+                if depth > MAX_EXPR_DEPTH {
+                    return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+                }
+                stack.push(Walk::TableFactor(&twj.relation, depth));
+                for join in &twj.joins {
+                    stack.push(Walk::TableFactor(&join.relation, depth));
+                    match &join.join_operator {
+                        JoinOperator::Inner(JoinConstraint::On(e))
+                        | JoinOperator::LeftOuter(JoinConstraint::On(e))
+                        | JoinOperator::RightOuter(JoinConstraint::On(e))
+                        | JoinOperator::FullOuter(JoinConstraint::On(e))
+                        | JoinOperator::LeftSemi(JoinConstraint::On(e))
+                        | JoinOperator::RightSemi(JoinConstraint::On(e))
+                        | JoinOperator::LeftAnti(JoinConstraint::On(e))
+                        | JoinOperator::RightAnti(JoinConstraint::On(e)) => {
+                            stack.push(Walk::Expr(e, depth + 1));
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            Walk::TableFactor(tf, depth) => {
+                if depth > MAX_EXPR_DEPTH {
+                    return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+                }
+                match tf {
+                    TableFactor::Table { args, with_hints, .. } => {
+                        if let Some(tfa) = args {
+                            for arg in &tfa.args {
+                                push_fn_arg(arg, depth + 1, &mut stack);
+                            }
+                        }
+                        for e in with_hints {
+                            stack.push(Walk::Expr(e, depth + 1));
+                        }
+                    }
+                    TableFactor::Derived { subquery, .. } => {
+                        stack.push(Walk::Query(subquery, depth + 1));
+                    }
+                    TableFactor::TableFunction { expr, .. } => {
+                        stack.push(Walk::Expr(expr, depth + 1));
+                    }
+                    TableFactor::Function { args, .. } => {
+                        for arg in args {
+                            push_fn_arg(arg, depth + 1, &mut stack);
+                        }
+                    }
+                    TableFactor::UNNEST { array_exprs, .. } => {
+                        for e in array_exprs {
+                            stack.push(Walk::Expr(e, depth + 1));
+                        }
+                    }
+                    TableFactor::NestedJoin { table_with_joins, .. } => {
+                        stack.push(Walk::TableWithJoins(table_with_joins, depth + 1));
+                    }
+                    _ => {}
+                }
+            }
             Walk::Query(q, depth) => {
                 if depth > MAX_EXPR_DEPTH {
                     return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
@@ -351,21 +508,7 @@ pub(crate) fn check_statements_expr_depth(statements: &[Statement]) -> Result<()
                             }
                         }
                         for tbl in &sel.from {
-                            for join in &tbl.joins {
-                                match &join.join_operator {
-                                    JoinOperator::Inner(JoinConstraint::On(e))
-                                    | JoinOperator::LeftOuter(JoinConstraint::On(e))
-                                    | JoinOperator::RightOuter(JoinConstraint::On(e))
-                                    | JoinOperator::FullOuter(JoinConstraint::On(e))
-                                    | JoinOperator::LeftSemi(JoinConstraint::On(e))
-                                    | JoinOperator::RightSemi(JoinConstraint::On(e))
-                                    | JoinOperator::LeftAnti(JoinConstraint::On(e))
-                                    | JoinOperator::RightAnti(JoinConstraint::On(e)) => {
-                                        stack.push(Walk::Expr(e, depth + 1));
-                                    }
-                                    _ => {}
-                                }
-                            }
+                            stack.push(Walk::TableWithJoins(tbl, depth));
                         }
                         if let Some(e) = &sel.selection {
                             stack.push(Walk::Expr(e, depth + 1));
@@ -7843,9 +7986,54 @@ mod tests {
                 assert!(parser.parse(&sql_80).is_ok());
 
                 // Multi-row INSERT VALUES must NOT trip the expression operator counter.
-                let rows = vec!["(1)".to_string(); 1500].join(", ");
+                let rows = vec!["(1, 2)".to_string(); 1500].join(", ");
                 let insert_sql = format!("INSERT INTO t VALUES {rows}");
                 assert!(parser.parse(&insert_sql).is_ok());
+
+                // Multi-column SELECT list must NOT trip the expression operator counter.
+                let cols = vec!["a + 1".to_string(); 1500].join(", ");
+                let select_cols_sql = format!("SELECT {cols} FROM t");
+                assert!(parser.parse(&select_cols_sql).is_ok());
+
+                // Bypass payloads must all reject lexically with SQLSTATE 54001 before AST construction.
+                for bypass in [
+                    format!("SELECT 1{}", " + (1)".repeat(50_000)),
+                    format!("SELECT 1{}", " + (1)".repeat(200_000)),
+                    format!("SELECT coalesce(1,1){}", " + coalesce(1,1)".repeat(50_000)),
+                    format!("SELECT 1{}", " + CASE WHEN 1=1 THEN 1 ELSE 0 END".repeat(50_000)),
+                ] {
+                    let lex_err = check_sql_lexical_depth(&bypass).expect_err("bypass must fail lexically");
+                    assert_eq!(lex_err.raised_sqlstate(), Some("54001"));
+                    let parse_err = parser.parse(&bypass).expect_err("bypass must fail parse");
+                    assert_eq!(parse_err.raised_sqlstate(), Some("54001"));
+                }
+
+                // Deep parentheses must return SQLSTATE 54001 (never 42601 recursion limit exceeded),
+                // while normal nesting (32 parens) still parses cleanly.
+                let parens_32 = format!("SELECT {}1{}", "(".repeat(32), ")".repeat(32));
+                assert!(parser.parse(&parens_32).is_ok());
+                for depth in [45usize, 300usize] {
+                    let parens = format!("SELECT {}1{}", "(".repeat(depth), ")".repeat(depth));
+                    let parens_err = parser.parse(&parens).expect_err("deep parens must reject with 54001");
+                    assert_eq!(parens_err.raised_sqlstate(), Some("54001"));
+                }
+
+                // Identifier ending in `e`/`E` followed by `'...'` must NOT enable E'...' backslash escapes.
+                let ident_quote_bypass = format!("SELECT name'foo\\'{}", " + (1)".repeat(2000));
+                let iq_err = check_sql_lexical_depth(&ident_quote_bypass)
+                    .expect_err("name'foo\\' + (1)... must not treat \\' as escaped");
+                assert_eq!(iq_err.raised_sqlstate(), Some("54001"));
+                // Genuine standalone E'...' DOES escape \' so operators inside the string are ignored.
+                let real_escape_str = format!("SELECT E'foo\\'{}'", " + (1)".repeat(2000));
+                assert!(check_sql_lexical_depth(&real_escape_str).is_ok());
+
+                // UPDATE.from derived subquery expression depth must be checked by check_statements_expr_depth.
+                let upd_from = format!(
+                    "UPDATE t SET a = 1 FROM (SELECT 1{} AS x) s WHERE t.a = s.x",
+                    " + 1".repeat(300)
+                );
+                let upd_err = parser.parse(&upd_from).expect_err("UPDATE.from deep expr must reject");
+                assert_eq!(upd_err.raised_sqlstate(), Some("54001"));
             })
             .expect("spawn 2MiB parser thread");
         handle.join().expect("2MiB parser thread completed without stack overflow");

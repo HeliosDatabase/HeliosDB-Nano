@@ -43690,13 +43690,12 @@ impl EmbeddedDatabase {
         } else {
             // Treat as SQL expression - parse it
             use sqlparser::dialect::PostgreSqlDialect;
-            use sqlparser::parser::Parser as SqlParser;
 
             // Parse the expression by wrapping it in a SELECT WHERE clause
             let sql = format!("SELECT * FROM dummy WHERE {}", expression);
             let dialect = PostgreSqlDialect {};
 
-            let mut statements = SqlParser::parse_sql(&dialect, &sql).map_err(|e| {
+            let mut statements = crate::sql::parser::parse_sql_checked(&dialect, &sql).map_err(|e| {
                 Error::query_execution(format!(
                     "Failed to parse CHECK constraint expression '{}': {}",
                     expression, e

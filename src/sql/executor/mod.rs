@@ -6413,6 +6413,30 @@ impl<'a> Executor<'a> {
                 if let Some(result) = scan::try_smfi_for_filter_scan(self, input, predicate)? {
                     return Ok(result);
                 }
+                // Route non-NOW AS OF Filter(Scan) through handle_filtered_scan so
+                // historical fallback scans stream-filter before materializing tuples.
+                if let LogicalPlan::Scan {
+                    table_name,
+                    alias,
+                    schema,
+                    projection,
+                    as_of: Some(as_of_clause),
+                } = input.as_ref()
+                {
+                    if !matches!(as_of_clause, crate::sql::logical_plan::AsOfClause::Now)
+                        && self.get_cte(table_name).is_none()
+                    {
+                        let filtered = LogicalPlan::FilteredScan {
+                            table_name: table_name.clone(),
+                            alias: alias.clone(),
+                            schema: schema.clone(),
+                            projection: projection.clone(),
+                            predicate: Some(predicate.clone()),
+                            as_of: Some(as_of_clause.clone()),
+                        };
+                        return scan::handle_filtered_scan(self, &filtered);
+                    }
+                }
                 let mut input_op = self.plan_to_operator(input)?;
                 let input_schema = input_op.schema();
                 // Correlated subquery in the predicate: evaluate per outer row (the

@@ -455,6 +455,31 @@ fn p3_t3_05_and_f16_t2_04_deep_expressions_survive_2mib_stack() {
 
             let ok = db.query("SELECT 1", &[]).expect("db remains responsive");
             assert_eq!(ok.len(), 1);
+
+            // Bypass regressions: (1) + (1), coalesce(1,1), CASE WHEN, and 300 parens must reject with 54001.
+            for payload in [
+                format!("SELECT 1{}", " + (1)".repeat(200_000)),
+                format!("SELECT coalesce(1,1){}", " + coalesce(1,1)".repeat(50_000)),
+                format!("SELECT 1{}", " + CASE WHEN 1=1 THEN 1 ELSE 0 END".repeat(50_000)),
+                format!("SELECT {}1{}", "(".repeat(300), ")".repeat(300)),
+            ] {
+                let err = db.query(&payload, &[]).expect_err("deep expression must return 54001");
+                assert_eq!(err.raised_sqlstate(), Some("54001"), "unexpected error: {err}");
+            }
+
+            // MERGE INTO deep ON / RETURNING expressions must reject cleanly with 54001 on 2 MiB stack.
+            db.execute("CREATE TABLE merge_tgt (id INT PRIMARY KEY, v INT)")
+                .expect("create merge_tgt");
+            db.execute("CREATE TABLE merge_src (id INT PRIMARY KEY, v INT)")
+                .expect("create merge_src");
+            let deep_merge = format!(
+                "MERGE INTO merge_tgt t USING merge_src s ON t.id = s.id AND (1{}) > 0 \
+                 WHEN MATCHED THEN UPDATE SET v = s.v \
+                 WHEN NOT MATCHED THEN INSERT (id, v) VALUES (s.id, s.v)",
+                " + (1)".repeat(2000)
+            );
+            let merge_err = db.execute(&deep_merge).expect_err("deep MERGE must reject");
+            assert_eq!(merge_err.raised_sqlstate(), Some("54001"), "unexpected MERGE error: {merge_err}");
         })
         .expect("spawn 2MiB test thread");
     handle.join().expect("2MiB thread must not overflow stack");

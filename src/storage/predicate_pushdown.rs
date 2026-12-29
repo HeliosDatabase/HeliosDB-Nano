@@ -612,6 +612,28 @@ impl PredicatePushdownManager {
         })
     }
 
+    /// Compile analyzed predicates into per-row `FilterPredicate`s for streaming evaluation.
+    pub fn compile_filter_predicates(predicates: &[AnalyzedPredicate]) -> Vec<FilterPredicate> {
+        predicates
+            .iter()
+            .filter_map(|p| {
+                let filter_op = p.op.to_filter_op()?;
+                Some(FilterPredicate {
+                    column_index: p.column_index,
+                    column_name: p.column_name.clone(),
+                    op: filter_op,
+                    value: p.value.clone(),
+                    value2: p.value2.clone(),
+                    value_list: p.value_list.clone(),
+                    pattern: match &p.value {
+                        Value::String(s) if p.op == PredicateOp::Like => Some(s.clone()),
+                        _ => None,
+                    },
+                })
+            })
+            .collect()
+    }
+
     /// Execute a filtered scan with pushdown
     pub fn scan_with_pushdown(
         &self,

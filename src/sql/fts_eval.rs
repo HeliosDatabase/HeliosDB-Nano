@@ -41,7 +41,9 @@ pub(crate) enum TsQueryNode {
     Or(Box<TsQueryNode>, Box<TsQueryNode>),
 }
 
-const MAX_TSQUERY_AST_DEPTH: usize = 128;
+/// Max AST depth is capped at 60 so `StoredTsQuery` JSON nesting (`1 + 2 * 60 + 3 = 124`)
+/// always stays strictly below `serde_json`'s default 128-level recursion limit.
+const MAX_TSQUERY_AST_DEPTH: usize = 60;
 const MAX_TSQUERY_PAREN_DEPTH: usize = 16_384;
 
 impl Drop for TsQueryNode {
@@ -1117,5 +1119,31 @@ mod tests {
             })
             .expect("spawn 2MiB thread");
         handle.join().expect("2MiB thread completed without stack overflow");
+    }
+
+    #[test]
+    fn tsquery_ast_depth_limit_60_roundtrips_json_and_rejects_61() {
+        let doc = Value::Json(r#"["a"]"#.to_string());
+
+        // Depth 55 (55 `&` operators) and boundary depth 60 must parse, JSON-roundtrip, and match `true`.
+        for ops in [55usize, 60usize] {
+            let q = format!("a{}", " & a".repeat(ops));
+            let parsed = parse_to_tsquery(&q).expect("depth <= 60 should parse");
+            let encoded = encode_query_node(parsed).expect("depth <= 60 should encode");
+            assert!(decode_query_node(&encoded).is_some(), "depth {ops} must decode from JSON");
+            let matched = evaluate_match(&doc, &encoded).expect("evaluate_match");
+            assert_eq!(matched, Value::Boolean(true), "depth {ops} @@ match must be true");
+        }
+
+        // Depth 61 (`&` and `!`) must reject cleanly with SQLSTATE 54001.
+        let over_and = format!("a{}", " & a".repeat(61));
+        let err_and = parse_to_tsquery(&over_and).expect_err("depth 61 AND must reject");
+        assert_eq!(err_and.raised_sqlstate(), Some("54001"));
+
+        let ok_not = format!("{}a", "!".repeat(60));
+        assert!(parse_to_tsquery(&ok_not).is_ok(), "depth 60 NOT must parse");
+        let over_not = format!("{}a", "!".repeat(61));
+        let err_not = parse_to_tsquery(&over_not).expect_err("depth 61 NOT must reject");
+        assert_eq!(err_not.raised_sqlstate(), Some("54001"));
     }
 }

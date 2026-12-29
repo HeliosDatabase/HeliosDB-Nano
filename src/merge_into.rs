@@ -203,6 +203,7 @@ fn unsupported(message: impl Into<String>) -> Error {
 /// parts it has not (`DO NOTHING`, `INSERT DEFAULT VALUES`, `RETURNING`, a
 /// leading `WITH`), and parse both.
 fn parse(sql: &str) -> Result<MergeSyntax> {
+    crate::sql::parser::check_sql_lexical_depth(sql)?;
     let sql = sql_scan::statement_text(sql);
     let toks = sql_scan::tokens(sql);
     let merge_at = leading_merge_token(sql, &toks).ok_or_else(|| syntax_error("not a MERGE INTO statement"))?;
@@ -299,8 +300,13 @@ fn parse(sql: &str) -> Result<MergeSyntax> {
     body.push_str(sql.get(cursor..body_end).unwrap_or(""));
 
     let dialect = sqlparser::dialect::PostgreSqlDialect {};
-    let mut statements =
-        sqlparser::parser::Parser::parse_sql(&dialect, &body).map_err(|e| syntax_error(format!("MERGE: {e}")))?;
+    let mut statements = crate::sql::parser::parse_sql_checked(&dialect, &body).map_err(|e| {
+        if e.raised_sqlstate() == Some("54001") {
+            e
+        } else {
+            syntax_error(format!("MERGE: {e}"))
+        }
+    })?;
     let statement = match (statements.pop(), statements.is_empty()) {
         (Some(statement), true) => statement,
         _ => return Err(syntax_error("MERGE: expected exactly one statement")),
@@ -405,8 +411,13 @@ fn parse(sql: &str) -> Result<MergeSyntax> {
         None => None,
         Some("") => return Err(syntax_error("MERGE: RETURNING needs a list")),
         Some(list) => {
-            let mut parsed = sqlparser::parser::Parser::parse_sql(&dialect, &format!("SELECT {list}"))
-                .map_err(|e| syntax_error(format!("MERGE … RETURNING: {e}")))?;
+            let mut parsed = crate::sql::parser::parse_sql_checked(&dialect, &format!("SELECT {list}")).map_err(|e| {
+                if e.raised_sqlstate() == Some("54001") {
+                    e
+                } else {
+                    syntax_error(format!("MERGE … RETURNING: {e}"))
+                }
+            })?;
             match (parsed.pop(), parsed.is_empty()) {
                 (Some(ast::Statement::Query(query)), true) => {
                     let ast::Query { body, order_by, .. } = *query;

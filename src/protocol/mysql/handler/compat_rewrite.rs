@@ -14,7 +14,6 @@ use sqlparser::ast::{
     SetExpr, Statement, TableFactor, With,
 };
 use sqlparser::dialect::{MySqlDialect, PostgreSqlDialect};
-use sqlparser::parser::Parser;
 use std::collections::{HashMap, HashSet};
 use std::ops::ControlFlow;
 use std::sync::OnceLock;
@@ -44,19 +43,14 @@ fn normalize_table_key(name: &ObjectName, schema_prefix: Option<&str>) -> String
 /// or `DROP TABLE` so `SELECT *`, `SHOW COLUMNS`, `DESCRIBE`, and `SHOW CREATE TABLE`
 /// preserve the original casing declared by the MySQL client.
 pub(super) fn record_table_column_case_from_ddl(instance_id: u64, schema_prefix: Option<&str>, sql: &str) {
-    if crate::sql::parser::check_sql_lexical_depth(sql).is_err() {
-        return;
-    }
-    let stmts = match Parser::parse_sql(&PostgreSqlDialect {}, sql) {
+    let stmts = match crate::sql::parser::parse_sql_checked(&PostgreSqlDialect {}, sql) {
         Ok(s) => s,
-        Err(_) => match Parser::parse_sql(&MySqlDialect {}, sql) {
+        Err(e) if e.raised_sqlstate() == Some("54001") => return,
+        Err(_) => match crate::sql::parser::parse_sql_checked(&MySqlDialect {}, sql) {
             Ok(s) => s,
             Err(_) => return,
         },
     };
-    if crate::sql::parser::check_statements_expr_depth(&stmts).is_err() {
-        return;
-    }
     let mut reg = case_registry().write();
     for stmt in stmts {
         match stmt {
@@ -1362,8 +1356,12 @@ pub(super) fn prepare_select_for_mysql(
     catalog: Option<&crate::storage::Catalog<'_>>,
     schema_prefix: Option<&str>,
 ) -> std::result::Result<PreparedSelectPlan, (u16, &'static str, String)> {
-    let Ok(mut stmts) = Parser::parse_sql(&PostgreSqlDialect {}, sql) else {
-        return Ok(PreparedSelectPlan::passthrough(sql));
+    let mut stmts = match crate::sql::parser::parse_sql_checked(&PostgreSqlDialect {}, sql) {
+        Ok(s) => s,
+        Err(e) if e.raised_sqlstate() == Some("54001") => {
+            return Err((1105, "HY000", e.to_string()));
+        }
+        Err(_) => return Ok(PreparedSelectPlan::passthrough(sql)),
     };
     let [Statement::Query(ref mut query)] = stmts.as_mut_slice() else {
         return Ok(PreparedSelectPlan::passthrough(sql));
@@ -1875,7 +1873,7 @@ pub(super) fn plan_update_changed_rows(
     if !super::starts_with_icase(stmt.trim_start(), "UPDATE") {
         return None;
     }
-    let mut stmts = Parser::parse_sql(&PostgreSqlDialect {}, stmt).ok()?;
+    let mut stmts = crate::sql::parser::parse_sql_checked(&PostgreSqlDialect {}, stmt).ok()?;
     let [Statement::Update {
         ref table,
         ref assignments,
@@ -2093,5 +2091,13 @@ mod tests {
             plan_update_changed_rows("UPDATE items SET val = $1 WHERE id = $2", true, None),
             Some(UpdateChangedPlan::SnapshotByPk { .. })
         ));
+
+        let deep_select = format!("SELECT 1{}", " + (1)".repeat(2000));
+        let err = prepare_select_for_mysql(&deep_select, false, false, false, None, None).unwrap_err();
+        assert_eq!(err.0, 1105);
+        assert_eq!(err.1, "HY000");
+
+        let deep_update = format!("UPDATE items SET val = 1{}", " + (1)".repeat(2000));
+        assert!(plan_update_changed_rows(&deep_update, false, None).is_none());
     }
 }

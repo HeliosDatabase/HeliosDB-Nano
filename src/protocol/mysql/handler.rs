@@ -3517,7 +3517,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         if starts_with_icase(after, "FROM") && !super::translator::code_view(trimmed).contains("USING") {
             return None;
         }
-        let parsed = sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, stmt).ok()?;
+        let parsed = match crate::sql::parser::parse_sql_checked(&sqlparser::dialect::PostgreSqlDialect {}, stmt) {
+            Ok(s) => s,
+            Err(e) if e.raised_sqlstate() == Some("54001") => return Some(Err(e.to_string())),
+            Err(_) => return None,
+        };
         let [Statement::Delete(delete)] = parsed.as_slice() else {
             return None;
         };
@@ -3704,8 +3708,11 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         if !view.contains("REPLACE") {
             return None;
         }
-        let mut parsed =
-            sqlparser::parser::Parser::parse_sql(&sqlparser::dialect::PostgreSqlDialect {}, stmt).ok()?;
+        let mut parsed = match crate::sql::parser::parse_sql_checked(&sqlparser::dialect::PostgreSqlDialect {}, stmt) {
+            Ok(s) => s,
+            Err(e) if e.raised_sqlstate() == Some("54001") => return Some(Err(e.to_string())),
+            Err(_) => return None,
+        };
         let [Statement::Insert(ref mut insert)] = parsed.as_mut_slice() else {
             return None;
         };

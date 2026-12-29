@@ -26962,22 +26962,46 @@ impl StorageEngine {
     }
 
     pub fn scan_table_at_snapshot(&self, table_name: &str, snapshot_ts: u64) -> Result<Vec<Tuple>> {
+        self.scan_table_at_snapshot_filtered(table_name, snapshot_ts, None)
+    }
+
+    pub(crate) fn scan_table_at_snapshot_filtered(
+        &self,
+        table_name: &str,
+        snapshot_ts: u64,
+        predicate: Option<&mut dyn FnMut(&Tuple) -> Result<bool>>,
+    ) -> Result<Vec<Tuple>> {
         if self.config.storage.time_travel_enabled
             && self.versioned_snapshot_schema()
             && super::catalog_history::read_catalog_history_since(self)?.is_some_and(|since| snapshot_ts >= since)
         {
-            return self.scan_snapshot_versioned(table_name, snapshot_ts);
+            return self.scan_snapshot_versioned_filtered(table_name, snapshot_ts, predicate);
         }
         self.refuse_history_before_cuts(table_name, snapshot_ts)?;
-        self.scan_snapshot(table_name, snapshot_ts)
+        self.scan_snapshot_filtered(table_name, snapshot_ts, predicate)
     }
 
-    fn scan_snapshot_versioned(&self, table_name: &str, snapshot_ts: u64) -> Result<Vec<Tuple>> {
+    fn scan_snapshot_versioned_filtered(
+        &self,
+        table_name: &str,
+        snapshot_ts: u64,
+        mut predicate: Option<&mut dyn FnMut(&Tuple) -> Result<bool>>,
+    ) -> Result<Vec<Tuple>> {
         self.check_table_readable(table_name)?;
         if let Some((_, epoch_idx, epochs)) =
             super::rename_lineage::find_epoch_for_as_of(self, table_name, snapshot_ts)?
         {
-            return super::rename_lineage::scan_renamed_table_as_of(self, table_name, epoch_idx, &epochs, snapshot_ts);
+            let rows = super::rename_lineage::scan_renamed_table_as_of(self, table_name, epoch_idx, &epochs, snapshot_ts)?;
+            if let Some(pred) = predicate.as_deref_mut() {
+                let mut filtered = Vec::new();
+                for tuple in rows {
+                    if pred(&tuple)? {
+                        filtered.push(tuple);
+                    }
+                }
+                return Ok(filtered);
+            }
+            return Ok(rows);
         }
         let hist_schema = self.catalog().table_schema_as_of(table_name, snapshot_ts)?;
         let target_width = hist_schema.columns.len();
@@ -27005,7 +27029,7 @@ impl StorageEngine {
         let read_opts = Self::prefix_scan_read_opts(prefix_bytes, false, readahead_bytes);
         let mut tuples = Vec::new();
 
-        let decode_versioned_row = |row_id: u64, preloaded: Option<&[u8]>, out: &mut Vec<Tuple>| -> Result<()> {
+        let mut decode_versioned_row = |row_id: u64, preloaded: Option<&[u8]>, out: &mut Vec<Tuple>| -> Result<()> {
             if let Some(layout) = layout.as_deref() {
                 self.snapshot_manager
                     .refuse_lost_history(layout, table_name, row_id, snapshot_ts)?;
@@ -27028,6 +27052,11 @@ impl StorageEngine {
                     &mut tuple,
                 )?;
                 super::row_shape::shape_tuple(&mut tuple, target_width, missing.as_ref());
+                if let Some(pred) = predicate.as_deref_mut() {
+                    if !pred(&tuple)? {
+                        return Ok(());
+                    }
+                }
                 out.push(tuple);
             }
             Ok(())
@@ -27063,7 +27092,7 @@ impl StorageEngine {
     /// storage, not this scan, and a write to a row deleted since conflicts as any
     /// write to a row changed since does.
     pub(crate) fn scan_table_at_transaction_snapshot(&self, table_name: &str, snapshot_ts: u64) -> Result<Vec<Tuple>> {
-        self.scan_snapshot(table_name, snapshot_ts)
+        self.scan_snapshot_filtered(table_name, snapshot_ts, None)
     }
 
     /// [`Self::scan_table_at_transaction_snapshot`] on a physical standby: the rows of
@@ -27153,10 +27182,25 @@ impl StorageEngine {
         }
     }
 
-    fn scan_snapshot(&self, table_name: &str, snapshot_ts: u64) -> Result<Vec<Tuple>> {
+    fn scan_snapshot_filtered(
+        &self,
+        table_name: &str,
+        snapshot_ts: u64,
+        mut predicate: Option<&mut dyn FnMut(&Tuple) -> Result<bool>>,
+    ) -> Result<Vec<Tuple>> {
         self.check_table_readable(table_name)?;
         if !self.config.storage.time_travel_enabled {
-            return self.scan_table_branch_aware(table_name);
+            let rows = self.scan_table_branch_aware(table_name)?;
+            if let Some(pred) = predicate.as_deref_mut() {
+                let mut filtered = Vec::new();
+                for tuple in rows {
+                    if pred(&tuple)? {
+                        filtered.push(tuple);
+                    }
+                }
+                return Ok(filtered);
+            }
+            return Ok(rows);
         }
         let prefix = format!("data:{}:", table_name);
         let prefix_bytes = prefix.as_bytes();
@@ -27178,7 +27222,7 @@ impl StorageEngine {
         };
         let layout = self.snapshot_manager.table_layout(table_name)?;
 
-        let decode_plain_row = |row_id: u64, preloaded: Option<&[u8]>, out: &mut Vec<Tuple>| -> Result<()> {
+        let mut decode_plain_row = |row_id: u64, preloaded: Option<&[u8]>, out: &mut Vec<Tuple>| -> Result<()> {
             if let Some(layout) = layout.as_deref() {
                 self.snapshot_manager
                     .refuse_lost_history(layout, table_name, row_id, snapshot_ts)?;
@@ -27199,6 +27243,11 @@ impl StorageEngine {
                     .normalize_snapshot_tuple(table_name, row_id, source, &mut tuple)?;
                 if let Some(width) = target_width {
                     self.shape_row(table_name, width, &mut tuple)?;
+                }
+                if let Some(pred) = predicate.as_deref_mut() {
+                    if !pred(&tuple)? {
+                        return Ok(());
+                    }
                 }
                 out.push(tuple);
             }

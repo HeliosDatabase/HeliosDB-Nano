@@ -1011,6 +1011,114 @@ fn f15_t1_03_as_of_point_lookup_uses_index_and_stays_correct() {
 }
 
 #[test]
+fn f15_t1_03_as_of_range_scan_uses_index_and_streams_fallback() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = Config::default();
+    cfg.storage.path = Some(dir.path().to_path_buf());
+    cfg.storage.memory_only = false;
+    cfg.storage.time_travel_enabled = true;
+    cfg.storage.version_gc_interval_secs = Some(0);
+    let db = EmbeddedDatabase::with_config(cfg).unwrap();
+
+    db.execute("CREATE TABLE asof_rng_t (id INT PRIMARY KEY, grp INT, payload TEXT, extra TEXT)")
+        .unwrap();
+    db.execute("BEGIN").unwrap();
+    for i in 1..=2000 {
+        db.execute(&format!(
+            "INSERT INTO asof_rng_t VALUES ({i}, {}, 'p_{i}', 'e_{i}')",
+            i % 10
+        ))
+        .unwrap();
+    }
+    db.execute("COMMIT").unwrap();
+
+    std::thread::sleep(Duration::from_millis(1100));
+    let snap_ts = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    std::thread::sleep(Duration::from_millis(1100));
+
+    // Exercise every range-boundary mutation shape after snap_ts:
+    // 1. In-range payload update (id = 42)
+    db.execute("UPDATE asof_rng_t SET payload = 'new_42' WHERE id = 42")
+        .unwrap();
+    // 2. Moved-out-of-range PK update (45 -> 9999)
+    db.execute("UPDATE asof_rng_t SET id = 9999 WHERE id = 45")
+        .unwrap();
+    // 3. Moved-into-range PK update (500 -> 45)
+    db.execute("UPDATE asof_rng_t SET id = 45 WHERE id = 500")
+        .unwrap();
+    // 4. Deleted in range (id = 47)
+    db.execute("DELETE FROM asof_rng_t WHERE id = 47").unwrap();
+    // 5. Inserted into range after snap_ts (id = 48 was absent -> wait: 48 existed, so test < 15 with id = 0 and >= 1995 with id = 2005)
+    db.execute("INSERT INTO asof_rng_t VALUES (0, 0, 'post_0', 'e_0'), (2005, 5, 'post_2005', 'e_2005')")
+        .unwrap();
+
+    let query_ids = |where_clause: &str| -> Vec<(i64, String)> {
+        let rows = db
+            .query(
+                &format!("SELECT id, payload FROM asof_rng_t AS OF TIMESTAMP '{snap_ts}' WHERE {where_clause} ORDER BY id"),
+                &[],
+            )
+            .unwrap();
+        rows.into_iter()
+            .map(|r| {
+                let id = as_i64(&r.values[0]);
+                let p = match &r.values[1] {
+                    Value::String(s) => s.clone(),
+                    other => panic!("expected string, got {other:?}"),
+                };
+                (id, p)
+            })
+            .collect()
+    };
+
+    // BETWEEN 40 AND 50
+    let between_rows = query_ids("id BETWEEN 40 AND 50");
+    let expected_between: Vec<(i64, String)> = (40..=50).map(|i| (i, format!("p_{i}"))).collect();
+    assert_eq!(between_rows, expected_between);
+
+    // >= 1995 (must exclude post-snapshot id = 2005)
+    let ge_rows = query_ids("id >= 1995");
+    let expected_ge: Vec<(i64, String)> = (1995..=2000).map(|i| (i, format!("p_{i}"))).collect();
+    assert_eq!(ge_rows, expected_ge);
+
+    // < 15 (must exclude post-snapshot id = 0)
+    let lt_rows = query_ids("id < 15");
+    let expected_lt: Vec<(i64, String)> = (1..=14).map(|i| (i, format!("p_{i}"))).collect();
+    assert_eq!(lt_rows, expected_lt);
+
+    // OR predicate (hits streaming Evaluator fallback path)
+    let or_rows = query_ids("id = 42 OR id = 1999");
+    assert_eq!(
+        or_rows,
+        vec![(42, "p_42".to_string()), (1999, "p_1999".to_string())]
+    );
+
+    // > 1024 modified rows triggers streaming scan_table_at_snapshot_filtered fallback while remaining exact.
+    db.execute("UPDATE asof_rng_t SET payload = 'bulk' WHERE id BETWEEN 600 AND 1800")
+        .unwrap();
+    assert_eq!(query_ids("id BETWEEN 40 AND 50"), expected_between);
+    assert_eq!(query_ids("id >= 1995"), expected_ge);
+    assert_eq!(query_ids("id < 15"), expected_lt);
+    assert_eq!(
+        query_ids("id = 42 OR id = 1000"),
+        vec![(42, "p_42".to_string()), (1000, "p_1000".to_string())]
+    );
+
+    // DROP COLUMN after snap_ts also routes cleanly through streaming fallback.
+    db.execute("ALTER TABLE asof_rng_t DROP COLUMN extra").unwrap();
+    let drop_col_rows = db
+        .query(
+            &format!(
+                "SELECT id, extra FROM asof_rng_t AS OF TIMESTAMP '{snap_ts}' WHERE id BETWEEN 40 AND 42 ORDER BY id"
+            ),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(drop_col_rows.len(), 3);
+    assert_eq!(drop_col_rows[2].values[1], Value::String("e_42".to_string()));
+}
+
+#[test]
 fn f15_t2_04_edge_profile_write_buffer_flushes_promptly() {
     let dir = TempDir::new().unwrap();
     let mut cfg = Config::default();
