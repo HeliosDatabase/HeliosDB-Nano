@@ -1432,6 +1432,7 @@ impl<'a> Executor<'a> {
             }
             crate::runtime_offload::off_worker(|| std::thread::sleep(std::time::Duration::from_millis(2)));
         }
+        Ok(())
     }
 
     /// See `DdlJournal::refuse_rows_of_renamed`: here for every table of the plan at
