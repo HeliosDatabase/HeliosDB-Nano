@@ -7139,27 +7139,48 @@ impl<'a> Executor<'a> {
                 alias,
                 schema,
                 projection,
-                ..
-            } => Some((table_name, alias.as_ref(), schema, projection, None)),
+                as_of,
+            } => Some((table_name, alias.as_ref(), schema, projection, as_of, None, false)),
             LogicalPlan::Project {
-                input: inner, exprs, ..
+                input: inner,
+                exprs,
+                distinct,
+                distinct_on,
+                ..
             } => {
-                if let LogicalPlan::Scan {
-                    table_name,
-                    alias,
-                    schema,
-                    projection,
-                    ..
-                } = inner.as_ref()
-                {
-                    Some((table_name, alias.as_ref(), schema, projection, Some(exprs.as_slice())))
-                } else {
-                    None
+                let distinct = *distinct || distinct_on.is_some();
+                // What DISTINCT reads twice has to be the same both times.
+                let columns_only = || {
+                    exprs.iter().chain(distinct_on.iter().flatten()).all(|expr| {
+                        matches!(
+                            expr,
+                            crate::sql::LogicalExpr::Column { .. } | crate::sql::LogicalExpr::BoundColumn { .. }
+                        )
+                    })
+                };
+                match inner.as_ref() {
+                    LogicalPlan::Scan {
+                        table_name,
+                        alias,
+                        schema,
+                        projection,
+                        as_of,
+                    } if !distinct || columns_only() => Some((
+                        table_name,
+                        alias.as_ref(),
+                        schema,
+                        projection,
+                        as_of,
+                        Some(exprs.as_slice()),
+                        distinct,
+                    )),
+                    _ => None,
                 }
             }
             _ => None,
         };
-        if let Some((table_name, alias, schema, projection, proj_exprs)) = scan_info {
+        if let Some((table_name, alias, schema, projection, as_of, proj_exprs, distinct)) = scan_info {
+            use crate::sql::logical_plan::AsOfClause;
             let source_name = alias.unwrap_or(table_name);
             let actual_schema = scan::schema_with_source(schema.as_ref(), source_name, table_name);
             let correlated_project = proj_exprs.is_some_and(|exprs| {
@@ -7171,18 +7192,39 @@ impl<'a> Executor<'a> {
                 if !correlated_project
                     && self.snapshot_of.is_none()
                     && self.get_cte(table_name).is_none()
+                    && !matches!(as_of, Some(AsOfClause::VersionsBetween { .. }))
                     && !storage.is_branch_active()
                     && !Self::is_registry_backed_system_view(table_name)
                 {
-                    let distinct = matches!(input, LogicalPlan::Project { distinct: true, .. });
-                    let most = limit.saturating_add(offset);
-                    let skip = if distinct { 0 } else { offset };
-                    let tuples = storage.scan_table_with_offset_limit(table_name, skip, if distinct { most } else { limit })?;
+                    let (skip, most) = if distinct {
+                        (0, offset.saturating_add(limit))
+                    } else {
+                        (offset, limit)
+                    };
+                    let storage_table_name = self.fast_path_storage_table_name(table_name)?;
+                    let rows_of_now = matches!(as_of, None | Some(AsOfClause::Now))
+                        && !self.txn_forces_slow_reads_for_table(table_name)
+                        && !self.txn_forces_slow_reads_for_table(&storage_table_name);
+                    let (tuples, scan_schema) = if rows_of_now {
+                        let tuples = storage.scan_table_with_offset_limit(&storage_table_name, skip, most)?;
+                        (tuples, Arc::new(actual_schema))
+                    } else {
+                        let tuples = scan::first_rows_of_view(
+                            self,
+                            storage,
+                            table_name,
+                            schema.as_ref(),
+                            as_of.as_ref(),
+                            skip,
+                            most,
+                        )?;
+                        (tuples, Arc::new(actual_schema))
+                    };
                     let whole_table = tuples.len() < most;
                     let scan_op = Box::new(
                         ScanOperator::new(
                             table_name.clone(),
-                            schema.clone(),
+                            scan_schema,
                             projection.clone(),
                             tuples,
                             self.parameters.clone(),
