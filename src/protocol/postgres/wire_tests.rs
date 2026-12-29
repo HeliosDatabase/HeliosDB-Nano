@@ -15719,6 +15719,7 @@ async fn simple_run(
     }
     out.extend_from_slice(&drain(client).await);
     out
+}
 
 #[tokio::test]
 #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
@@ -15886,7 +15887,10 @@ fn explain_analyze_and_json_yaml_3000_except_on_2mib_stack() {
         })
         .expect("spawn 2 MiB thread");
     handle.join().expect("2 MiB thread finished without overflow");
+}
 
+#[test]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
 fn simple_query_returning_arithmetic_and_json_qmark_wire_cleanly() {
     use super::messages::FrontendMessage;
 

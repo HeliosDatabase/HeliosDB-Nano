@@ -1431,6 +1431,8 @@ impl<'a> Executor<'a> {
                 TimeoutContext::check_abort()?;
             }
             crate::runtime_offload::off_worker(|| std::thread::sleep(std::time::Duration::from_millis(2)));
+        }
+    }
 
     /// See `DdlJournal::refuse_rows_of_renamed`: here for every table of the plan at
     /// once, as an answer can come from an index or a count without a row being read.
