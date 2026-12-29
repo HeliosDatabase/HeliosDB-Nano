@@ -565,32 +565,29 @@ async fn call_uses_postgresql_command_tag_on_both_protocol_families() {
         let simple = wire_query(&mut handler, &mut client, query).await;
         assert_eq!(command_tags(&simple), vec!["CALL".to_string()], "simple: {query:?}");
 
-        handler
-            .dispatch_message(FrontendMessage::Parse {
-                statement_name: "call_tag".into(),
-                query: query.into(),
-                param_types: vec![],
-            })
-            .await
-            .expect("parse CALL");
-        handler
-            .dispatch_message(FrontendMessage::Bind {
-                portal_name: "call_tag_portal".into(),
-                statement_name: "call_tag".into(),
-                param_formats: vec![],
-                params: vec![],
-                result_formats: vec![],
-            })
-            .await
-            .expect("bind CALL");
+        Box::pin(handler.dispatch_message(FrontendMessage::Parse {
+            statement_name: "call_tag".into(),
+            query: query.into(),
+            param_types: vec![],
+        }))
+        .await
+        .expect("parse CALL");
+        Box::pin(handler.dispatch_message(FrontendMessage::Bind {
+            portal_name: "call_tag_portal".into(),
+            statement_name: "call_tag".into(),
+            param_formats: vec![],
+            params: vec![],
+            result_formats: vec![],
+        }))
+        .await
+        .expect("bind CALL");
         let _ = drain(&mut client).await;
-        handler
-            .dispatch_message(FrontendMessage::Execute {
-                portal_name: "call_tag_portal".into(),
-                max_rows: 0,
-            })
-            .await
-            .expect("execute CALL");
+        Box::pin(handler.dispatch_message(FrontendMessage::Execute {
+            portal_name: "call_tag_portal".into(),
+            max_rows: 0,
+        }))
+        .await
+        .expect("execute CALL");
         let extended = drain(&mut client).await;
         assert_eq!(command_tags(&extended), vec!["CALL".to_string()], "extended: {query:?}");
     }
@@ -2542,8 +2539,7 @@ async fn wire_drop_index_tag_and_error_sqlstates() {
         "INSERT INTO docs (id, status) VALUES (1, 'open')",
         "CREATE INDEX docs_status_idx ON docs (status)",
     ] {
-        handler
-            .dispatch_message(FrontendMessage::Query { query: setup.into() })
+        Box::pin(handler.dispatch_message(FrontendMessage::Query { query: setup.into() }))
             .await
             .unwrap_or_else(|e| panic!("{setup}: {e}"));
         let out = drain(&mut client).await;
@@ -2555,12 +2551,11 @@ async fn wire_drop_index_tag_and_error_sqlstates() {
     }
 
     // Success: PostgreSQL's tag, not `OK 0`.
-    handler
-        .dispatch_message(FrontendMessage::Query {
-            query: "DROP INDEX docs_status_idx".into(),
-        })
-        .await
-        .unwrap();
+    Box::pin(handler.dispatch_message(FrontendMessage::Query {
+        query: "DROP INDEX docs_status_idx".into(),
+    }))
+    .await
+    .unwrap();
     let out = drain(&mut client).await;
     assert!(
         sqlstates(&out).is_empty(),
@@ -2574,12 +2569,11 @@ async fn wire_drop_index_tag_and_error_sqlstates() {
     );
 
     // IF EXISTS on the now-missing index is a genuine no-op success.
-    handler
-        .dispatch_message(FrontendMessage::Query {
-            query: "DROP INDEX IF EXISTS docs_status_idx".into(),
-        })
-        .await
-        .unwrap();
+    Box::pin(handler.dispatch_message(FrontendMessage::Query {
+        query: "DROP INDEX IF EXISTS docs_status_idx".into(),
+    }))
+    .await
+    .unwrap();
     let out = drain(&mut client).await;
     assert!(
         sqlstates(&out).is_empty(),
@@ -2595,8 +2589,7 @@ async fn wire_drop_index_tag_and_error_sqlstates() {
         // The PRIMARY KEY's backing index is refused, not dropped.
         ("DROP INDEX docs_pkey", "2BP01"),
     ] {
-        handler
-            .dispatch_message(FrontendMessage::Query { query: sql.into() })
+        Box::pin(handler.dispatch_message(FrontendMessage::Query { query: sql.into() }))
             .await
             .unwrap_or_else(|e| panic!("{sql}: {e}"));
         let out = drain(&mut client).await;
@@ -2613,12 +2606,11 @@ async fn wire_drop_index_tag_and_error_sqlstates() {
     }
 
     // The TABLE that shares a name with a failed `DROP INDEX` is untouched.
-    handler
-        .dispatch_message(FrontendMessage::Query {
-            query: "SELECT id FROM docs".into(),
-        })
-        .await
-        .unwrap();
+    Box::pin(handler.dispatch_message(FrontendMessage::Query {
+        query: "SELECT id FROM docs".into(),
+    }))
+    .await
+    .unwrap();
     let out = drain(&mut client).await;
     assert!(
         sqlstates(&out).is_empty(),

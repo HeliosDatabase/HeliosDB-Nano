@@ -3209,7 +3209,7 @@ where
                 if had_close {
                     self.send_message(BackendMessage::CloseComplete).await?;
                 }
-                self.handle_single_query_unaudited(&sql).await
+                Box::pin(self.handle_single_query_unaudited(&sql)).await
             }
             Err(e) => {
                 if had_close {
@@ -4580,7 +4580,7 @@ where
         let reported_before = class.map(|_| self.begin_audited_statement());
         // ONE await of the statement for both cases: a second call site would
         // put a second copy of its (large) future into this one.
-        let result = self.handle_single_query_unaudited(query).await;
+        let result = Box::pin(self.handle_single_query_unaudited(query)).await;
         if let Some(reported_before) = reported_before {
             self.finish_audited_statement(statement, &result, reported_before);
         }

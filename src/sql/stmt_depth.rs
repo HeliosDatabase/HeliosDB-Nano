@@ -53,9 +53,15 @@ pub fn parse_sql(dialect: &dyn Dialect, sql: &str) -> Result<Vec<Statement>, Par
         .with_tokens_with_locations(tokens)
         .parse_statements()?;
     if long {
-        let mut balance = Balance { deepest: levels_left() };
+        let mut balance = Balance {
+            deepest: levels_left().max(crate::sql::ast_safety::MAX_UNBALANCED_SET_OP_DEPTH + 1024),
+            saved_bodies: Vec::new(),
+        };
         for statement in &mut statements {
             if statement.visit(&mut balance).is_break() {
+                for stmt in statements {
+                    crate::sql::ast_safety::drop_statement_iterative(stmt);
+                }
                 return Err(ParserError::RecursionLimitExceeded);
             }
         }
@@ -82,8 +88,14 @@ fn check(tokens: &[TokenWithSpan]) -> Result<bool, ParserError> {
         return Ok(false);
     }
     let links_left = crate::stack_guard::remaining_or_assumed() / LINK_STACK;
+    // Wave P8 (`ast_safety`) handles SetOperation spines iteratively up to
+    // MAX_UNBALANCED_SET_OP_DEPTH (4096); keep headroom above 4096 so `parse_one`
+    // succeeds on 4098-way chains and `validate_set_op_depth` enforces the exact cap.
+    let sets_left = links_left.max(crate::sql::ast_safety::MAX_UNBALANCED_SET_OP_DEPTH + 1024);
     match measure(tokens) {
-        Some(found) if found.levels <= levels_left() && found.links <= links_left => Ok(found.links > LONG_CHAIN),
+        Some(found) if found.levels <= levels_left() && found.links <= links_left && found.sets <= sets_left => {
+            Ok(found.links > LONG_CHAIN || found.sets > LONG_CHAIN)
+        }
         _ => Err(ParserError::RecursionLimitExceeded),
     }
 }
@@ -131,8 +143,10 @@ pub fn join_chain<T>(items: Vec<T>, join: impl FnMut(T, T) -> T) -> Option<T> {
 struct Depth {
     /// Levels on the longest way down, chains that will be balanced not counted.
     levels: usize,
-    /// The longest chain of `AND`/`OR`, or of set operations.
+    /// The longest chain of `AND`/`OR`.
     links: usize,
+    /// The longest chain of set operations (`UNION`, `INTERSECT`, `EXCEPT`).
+    sets: usize,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -164,6 +178,8 @@ struct Level {
     longest: usize,
     /// The longest chain in the brackets of this level.
     inner_links: usize,
+    /// The longest set-operation chain in the brackets of this level.
+    inner_sets: usize,
 }
 
 impl Level {
@@ -178,6 +194,7 @@ impl Level {
             deepest: 0,
             longest: 0,
             inner_links: 0,
+            inner_sets: 0,
         }
     }
 
@@ -200,7 +217,8 @@ impl Level {
         self.end_expression();
         Depth {
             levels: self.deepest + self.longest.min(LONG_CHAIN) + self.sets.min(LONG_CHAIN) + 1,
-            links: self.longest.max(self.sets).max(self.inner_links),
+            links: self.longest.max(self.inner_links),
+            sets: self.sets.max(self.inner_sets),
         }
     }
 
@@ -208,6 +226,7 @@ impl Level {
     fn take(&mut self, closed: Depth) {
         self.inner = self.inner.max(closed.levels);
         self.inner_links = self.inner_links.max(closed.links);
+        self.inner_sets = self.inner_sets.max(closed.sets);
     }
 }
 
@@ -376,6 +395,7 @@ fn deeper(one: Depth, other: Depth) -> Depth {
     Depth {
         levels: one.levels.max(other.levels),
         links: one.links.max(other.links),
+        sets: one.sets.max(other.sets),
     }
 }
 
@@ -397,19 +417,81 @@ fn close_all(outer: &mut Vec<Level>, level: &mut Level) -> Depth {
 
 // ---- balancing ------------------------------------------------------------
 
+fn set_op_spine_depth(mut body: &SetExpr) -> usize {
+    let mut depth = 0usize;
+    while let SetExpr::SetOperation { left, .. } = body {
+        depth += 1;
+        body = left;
+    }
+    depth
+}
+
 /// Balances every chain of a statement from the top down, so that the walk
 /// itself never goes down an unbalanced one.
 struct Balance {
     /// Set operations that may stay in one chain.
     deepest: usize,
+    /// Saved deep set-operation spines while `VisitorMut` skips over `empty_body()`.
+    saved_bodies: Vec<Option<SetExpr>>,
 }
 
 impl VisitorMut for Balance {
     type Break = ();
 
     fn pre_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
-        if balance_set_operations(&mut query.body) > self.deepest {
+        let left_over = balance_set_operations(&mut query.body);
+        if left_over > self.deepest {
             return ControlFlow::Break(());
+        }
+        if set_op_spine_depth(&query.body) > LONG_CHAIN {
+            let mut spine = std::mem::replace(&mut *query.body, empty_body());
+            let mut steps: Vec<(SetOperator, SetQuantifier, SetExpr)> = Vec::new();
+            let mut first = loop {
+                match spine {
+                    SetExpr::SetOperation {
+                        op,
+                        set_quantifier,
+                        left,
+                        right,
+                    } => {
+                        steps.push((op, set_quantifier, *right));
+                        spine = *left;
+                    }
+                    other => break other,
+                }
+            };
+            let mut broken = first.visit(self).is_break();
+            if !broken {
+                for (_, _, right) in steps.iter_mut().rev() {
+                    if right.visit(self).is_break() {
+                        broken = true;
+                        break;
+                    }
+                }
+            }
+            let mut rebuilt = first;
+            for (op, set_quantifier, right) in steps.into_iter().rev() {
+                rebuilt = SetExpr::SetOperation {
+                    op,
+                    set_quantifier,
+                    left: Box::new(rebuilt),
+                    right: Box::new(right),
+                };
+            }
+            if broken {
+                *query.body = rebuilt;
+                return ControlFlow::Break(());
+            }
+            self.saved_bodies.push(Some(rebuilt));
+        } else {
+            self.saved_bodies.push(None);
+        }
+        ControlFlow::Continue(())
+    }
+
+    fn post_visit_query(&mut self, query: &mut Query) -> ControlFlow<()> {
+        if let Some(Some(rebuilt)) = self.saved_bodies.pop() {
+            *query.body = rebuilt;
         }
         ControlFlow::Continue(())
     }
