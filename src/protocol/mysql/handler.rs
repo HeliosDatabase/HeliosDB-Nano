@@ -3036,16 +3036,24 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
     ///
     /// After an INSERT into a table with a SERIAL/BIGSERIAL column, the
     /// auto-generated sequence value is the maximum PK value. This matches
-    /// MySQL's `LAST_INSERT_ID()` semantics for single-row inserts.
+    /// MySQL's `LAST_INSERT_ID()` semantics for single-row inserts. A column with
+    /// a sequence of its own answers with the value this connection drew last.
     fn query_last_serial_id(&self, table_name: &str) -> u64 {
-        // Find the PK column name from the catalog
-        let pk_col = match self.database.storage.catalog().get_table_schema(table_name) {
-            Ok(schema) => schema.columns.iter().find(|c| c.primary_key).map(|c| c.name.clone()),
-            Err(_) => None,
+        let Ok(schema) = self.database.storage.catalog().get_table_schema(table_name) else {
+            return 0;
         };
-
-        let pk_col = match pk_col {
-            Some(c) => c,
+        let own_sequence = if crate::serial_columns::row_counter_column(&schema).is_some() {
+            None
+        } else {
+            schema
+                .columns
+                .iter()
+                .find_map(|c| crate::serial_columns::sequence_in_default(c.default_expr.as_deref()))
+        };
+        // Find the PK column name from the catalog
+        let pk_col = match schema.columns.iter().find(|c| c.primary_key) {
+            Some(c) => c.name.clone(),
+            None if own_sequence.is_some() => String::new(),
             None => return 0,
         };
 
@@ -3065,11 +3073,14 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         // re-emitting it quoted round-trips both. The old comment claimed
         // double quotes "cause case-sensitive mismatch"; that is true only of
         // a name lifted from the client's SQL text, which this is not.
-        let query = format!(
-            "SELECT MAX({}) FROM {}",
-            quote_sql_ident(&pk_col),
-            quote_sql_ident(table_name)
-        );
+        let query = match &own_sequence {
+            Some(sequence) => format!("SELECT currval('{}')", sequence.replace('\'', "''")),
+            None => format!(
+                "SELECT MAX({}) FROM {}",
+                quote_sql_ident(&pk_col),
+                quote_sql_ident(table_name)
+            ),
+        };
         match self.database.query_with_columns_for_session(self.session_id, &query) {
             Ok((rows, _)) => {
                 let result = rows
@@ -3402,13 +3413,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
                     } else {
                         ""
                     };
-                    let default_str = c.default_expr.as_deref().unwrap_or("NULL");
-                    let extra = if c.primary_key && matches!(c.data_type, crate::DataType::Int4 | crate::DataType::Int8)
-                    {
-                        "auto_increment"
-                    } else {
-                        ""
-                    };
+                    let auto_increment = is_auto_increment(&schema, c);
+                    let default_str = c.default_expr.as_deref().filter(|_| !auto_increment).unwrap_or("NULL");
+                    let extra = if auto_increment { "auto_increment" } else { "" };
                     Tuple::new(vec![
                         Value::String(c.name.clone()),
                         Value::String(type_str),
@@ -3446,13 +3453,9 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
                     } else {
                         ""
                     };
-                    let default_str = c.default_expr.as_deref().unwrap_or("NULL");
-                    let extra = if c.primary_key && matches!(c.data_type, crate::DataType::Int4 | crate::DataType::Int8)
-                    {
-                        "auto_increment"
-                    } else {
-                        ""
-                    };
+                    let auto_increment = is_auto_increment(&schema, c);
+                    let default_str = c.default_expr.as_deref().filter(|_| !auto_increment).unwrap_or("NULL");
+                    let extra = if auto_increment { "auto_increment" } else { "" };
                     Tuple::new(vec![
                         Value::String(c.name.clone()),
                         Value::String(type_str),
@@ -3504,10 +3507,13 @@ impl<S: AsyncRead + AsyncWrite + Unpin + Send> MySqlHandler<S> {
         for col in &schema.columns {
             let mysql_type = datatype_to_mysql(&col.data_type);
             let nullable = if col.nullable { "" } else { " NOT NULL" };
-            let default = col
-                .default_expr
-                .as_ref()
-                .map_or(String::new(), |d| format!(" DEFAULT {}", d));
+            let default = if crate::serial_columns::sequence_in_default(col.default_expr.as_deref()).is_some() {
+                " AUTO_INCREMENT".to_string()
+            } else {
+                col.default_expr
+                    .as_ref()
+                    .map_or(String::new(), |d| format!(" DEFAULT {}", d))
+            };
             col_defs.push(format!("  `{}` {}{}{}", col.name, mysql_type, nullable, default));
             if col.primary_key {
                 pk_cols.push(format!("`{}`", col.name));
@@ -4965,6 +4971,13 @@ fn extract_like_pattern(sql: &str) -> Option<String> {
 // ============================================================================
 // DataType → MySQL type string
 // ============================================================================
+
+/// Is this column numbered when an INSERT leaves it out: the one integer key column
+/// of the table, or one with a sequence of its own?
+fn is_auto_increment(schema: &crate::Schema, column: &crate::Column) -> bool {
+    crate::serial_columns::row_counter_column(schema).is_some_and(|key| key.name == column.name)
+        || crate::serial_columns::sequence_in_default(column.default_expr.as_deref()).is_some()
+}
 
 /// Convert a Nano `DataType` to MySQL-compatible type string for DDL output.
 fn datatype_to_mysql(dt: &crate::DataType) -> String {

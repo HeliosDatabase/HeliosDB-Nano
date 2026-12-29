@@ -2093,6 +2093,7 @@ impl<'a> Planner<'a> {
             Statement::Insert(mut insert) => {
                 // Extract fields from Insert struct for v0.53 API
                 let table_name = self.resolve_table_ref(&insert.table_name);
+                let overriding = crate::serial_columns::overriding_of(insert.partitioned.as_deref());
                 let columns = std::mem::take(&mut insert.columns);
                 let mut source_guard = super::ast_safety::QueryDropGuard(insert.source.take());
                 let insert_target: Vec<String> = Self::table_reference_names(&insert.table_name, &table_name);
@@ -2124,7 +2125,9 @@ impl<'a> Planner<'a> {
                         on_conflict,
                     }),
                 }?;
-                // The target's generated columns, computed.
+                // What the target's identity columns allow, then its generated
+                // columns, computed.
+                let planned = crate::serial_columns::finish_insert_plan(self.catalog, planned, overriding)?;
                 crate::generated_columns::finish_insert_plan(self.catalog, planned)
             }
             Statement::CreateTable(mut create_table) => {
@@ -2216,10 +2219,24 @@ impl<'a> Planner<'a> {
                             name: Self::normalize_nontable_name(name),
                             if_exists,
                         },
-                        sqlparser::ast::ObjectType::Sequence => LogicalPlan::DropSequence {
-                            name: Self::normalize_nontable_name(name),
-                            if_exists,
-                        },
+                        sqlparser::ast::ObjectType::Sequence => {
+                            let name = Self::normalize_nontable_name(name);
+                            // CASCADE: a SERIAL column that draws from it goes
+                            // back to a plain one, which drops the sequence. In a
+                            // list, whose drops run one by one, it is refused.
+                            let column = self
+                                .catalog
+                                .filter(|_| cascade && names.len() == 1)
+                                .and_then(|catalog| crate::serial_columns::serial_column_of(catalog, &name));
+                            match column {
+                                Some((table_name, column_name)) => LogicalPlan::AlterTableAlterColumn {
+                                    table_name,
+                                    column_name,
+                                    action: super::logical_plan::AlterColumnAction::DropIdentity { if_exists: true },
+                                },
+                                None => LogicalPlan::DropSequence { name, if_exists },
+                            }
+                        }
                         // DATA-LOSS FIX. `DROP ROLE analyst` parses as
                         // `ObjectType::Role`, which used to fall through the
                         // now-deleted `_ =>` fallback and be executed as
@@ -9665,6 +9682,7 @@ impl<'a> Planner<'a> {
                 default: None,
                 storage_mode: col.storage_mode,
                 is_identity: false,
+                identity: None,
             })
             .collect();
         // Record the partition intent for Stage 1. The bound text is stored
@@ -10382,6 +10400,8 @@ impl<'a> Planner<'a> {
         // equivalent of SERIAL. Treat it the same: the column is
         // auto-generated if the user omits the value at INSERT time.
         let mut is_identity = false;
+        let mut identity: Option<IdentityClause> = None;
+        let mut identity_options: Option<IdentityClause> = None;
 
         for option in &col.options {
             match &option.option {
@@ -10395,7 +10415,11 @@ impl<'a> Planner<'a> {
                     }
                 }
                 ColumnOption::Default(expr) => {
-                    default = Some(self.expr_to_logical(expr)?);
+                    // The options of an identity clause travel as a default.
+                    match crate::serial_columns::clause_in_default(expr)? {
+                        Some(options) => identity_options = Some(options),
+                        None => default = Some(self.expr_to_logical(expr)?),
+                    }
                 }
                 // `GENERATED ALWAYS AS (expr) STORED`: the expression is the
                 // column's stored default, marked (`generated_columns`).
@@ -10412,10 +10436,15 @@ impl<'a> Planner<'a> {
                     )?);
                 }
                 ColumnOption::Generated {
-                    generated_as: sqlparser::ast::GeneratedAs::Always | sqlparser::ast::GeneratedAs::ByDefault,
+                    generated_as:
+                        generated_as @ (sqlparser::ast::GeneratedAs::Always | sqlparser::ast::GeneratedAs::ByDefault),
                     ..
                 } => {
                     is_identity = true;
+                    identity = Some(IdentityClause {
+                        always: matches!(generated_as, sqlparser::ast::GeneratedAs::Always),
+                        ..IdentityClause::default()
+                    });
                 }
                 // `ColumnOption::ForeignKey` is deliberately NOT handled here:
                 // `ColumnDef` carries no foreign key. Both callers recover it
@@ -10428,9 +10457,15 @@ impl<'a> Planner<'a> {
             }
         }
 
+        if identity.is_some() && identity_options.is_some() {
+            identity = identity_options;
+        }
+
         // SERIAL / IDENTITY columns auto-generate values: make them
         // nullable internally so omitted columns get NULL, then the
-        // INSERT path fills via `next_row_id`.
+        // INSERT path fills via `next_row_id`. A column that draws from a
+        // sequence of its own is settled when the table is created
+        // (`serial_columns::plan_new_table`).
         if (is_serial || is_identity) && default.is_none() {
             not_null = false;
         }
@@ -10456,6 +10491,7 @@ impl<'a> Planner<'a> {
             default,
             storage_mode: crate::ColumnStorageMode::Default, // Set via ALTER TABLE ALTER COLUMN SET STORAGE
             is_identity: is_identity || is_serial,
+            identity,
         })
     }
 
@@ -11015,6 +11051,15 @@ impl<'a> Planner<'a> {
         let _scope = self.push_scope();
         self.record_dml_target(&table.relation, &table_name);
 
+        // The target's GENERATED ALWAYS columns: `SET c = DEFAULT` is all they take.
+        let always = match self.catalog {
+            Some(catalog) => match catalog.get_table_schema(&table_name) {
+                Ok(schema) => crate::serial_columns::always_columns(catalog, &table_name, &schema)?,
+                Err(_) => Vec::new(),
+            },
+            None => Vec::new(),
+        };
+
         // Convert assignments to (column_name, value_expr) pairs
         let assignments: Result<Vec<_>> = assignments
             .iter()
@@ -11040,7 +11085,10 @@ impl<'a> Planner<'a> {
                     {
                         self.column_default_for_update(&table_name, &column_name)?
                     }
-                    other => self.expr_to_logical(other)?,
+                    other => {
+                        crate::serial_columns::refuse_assignment(&always, &column_name)?;
+                        self.expr_to_logical(other)?
+                    }
                 };
                 // GH#29 (c2, FIX 1): an unknown column in a SET value is 42703
                 // at plan time — on an EMPTY table too, where the executor

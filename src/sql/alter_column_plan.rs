@@ -12,7 +12,7 @@
 
 use sqlparser::ast::{AlterColumnOperation, AlterTableOperation, Ident};
 
-use super::logical_plan::{AlterColumnAction, LogicalPlan};
+use super::logical_plan::{AlterColumnAction, IdentityClause, LogicalPlan};
 use super::pieces::{pieces, Piece};
 use super::planner::Planner;
 use crate::error::UNSUPPORTED_STATEMENT_KIND_MARKER;
@@ -90,7 +90,9 @@ pub fn plan_alter_column(
         }
         AlterColumnOperation::SetDefault { value } => {
             let text = value.to_string();
-            if let Some(argument) = marker_argument(&text, DROP_IDENTITY_MARKER) {
+            if let Some(clause) = crate::serial_columns::clause_in_default(&value)? {
+                AlterColumnAction::AddIdentity(clause)
+            } else if let Some(argument) = marker_argument(&text, DROP_IDENTITY_MARKER) {
                 AlterColumnAction::DropIdentity {
                     if_exists: argument == "1",
                 }
@@ -118,7 +120,10 @@ pub fn plan_alter_column(
                 .map(|expr| planner.expr_to_logical(expr).map(Box::new))
                 .transpose()?,
         },
-        AlterColumnOperation::AddGenerated { .. } => AlterColumnAction::AddIdentity,
+        AlterColumnOperation::AddGenerated { generated_as, .. } => AlterColumnAction::AddIdentity(IdentityClause {
+            always: matches!(generated_as, Some(sqlparser::ast::GeneratedAs::Always)),
+            ..IdentityClause::default()
+        }),
     };
     Ok(LogicalPlan::AlterTableAlterColumn {
         table_name,

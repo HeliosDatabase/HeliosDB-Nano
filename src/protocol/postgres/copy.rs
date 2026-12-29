@@ -411,6 +411,45 @@ pub(super) fn build_insert_sql_for_relation(
     columns: &[String],
     rows: &[Vec<Option<String>>],
 ) -> Option<String> {
+    insert_sql_for_relation(schema, table, columns, "", rows)
+}
+
+/// [`build_insert_sql_for_relation`] for a table with a `GENERATED ALWAYS` column
+/// the rows give a value: COPY stores it, where a plain INSERT may not give one.
+pub(super) fn build_overriding_insert_sql_for_relation(
+    schema: Option<&str>,
+    table: &str,
+    columns: &[String],
+    rows: &[Vec<Option<String>>],
+) -> Option<String> {
+    let clause = format!(" {}", crate::serial_columns::overriding_system_clause());
+    insert_sql_for_relation(schema, table, columns, &clause, rows)
+}
+
+/// Build an injection-safe multi-row INSERT for a batch of COPY rows.
+/// `None` if the batch is empty.
+pub(crate) fn build_insert_sql(table: &str, columns: &[String], rows: &[Vec<Option<String>>]) -> Option<String> {
+    insert_sql_for_relation(None, table, columns, "", rows)
+}
+
+/// [`build_insert_sql`] for a table with a `GENERATED ALWAYS` column the rows give a
+/// value: COPY stores it, where a plain INSERT may not give one.
+pub(crate) fn build_overriding_insert_sql(
+    table: &str,
+    columns: &[String],
+    rows: &[Vec<Option<String>>],
+) -> Option<String> {
+    let clause = format!(" {}", crate::serial_columns::overriding_system_clause());
+    insert_sql_for_relation(None, table, columns, &clause, rows)
+}
+
+fn insert_sql_for_relation(
+    schema: Option<&str>,
+    table: &str,
+    columns: &[String],
+    clause: &str,
+    rows: &[Vec<Option<String>>],
+) -> Option<String> {
     if rows.is_empty() {
         return None;
     }
@@ -428,9 +467,10 @@ pub(super) fn build_insert_sql_for_relation(
         })
         .collect();
     Some(format!(
-        "INSERT INTO {}{} VALUES {}",
+        "INSERT INTO {}{}{} VALUES {}",
         quote_relation(schema, table),
         cols_clause,
+        clause,
         values.join(", ")
     ))
 }

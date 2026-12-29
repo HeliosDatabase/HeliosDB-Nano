@@ -282,6 +282,11 @@ fn create_table_with_a_quoted_column_name_keeps_the_identifier() {
         translate(r#"CREATE TABLE quoted_pk ("Id" INT AUTO_INCREMENT PRIMARY KEY, v INT)"#),
         r#"CREATE TABLE quoted_pk ("Id" SERIAL PRIMARY KEY, v INT)"#
     );
+    // The small types lost the AUTO_INCREMENT.
+    assert_eq!(
+        translate("CREATE TABLE small_pk (id SMALLINT AUTO_INCREMENT PRIMARY KEY, v INT)"),
+        "CREATE TABLE small_pk (id SMALLSERIAL PRIMARY KEY, v INT)"
+    );
     // …and an apostrophe in such a name is now opaque too.
     assert_eq!(
         translate(r#"CREATE TABLE t ("it's" INT, v INT)"#),

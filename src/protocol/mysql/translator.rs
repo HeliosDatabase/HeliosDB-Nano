@@ -859,6 +859,11 @@ fn translate_auto_increment(sql: &str) -> String {
     let re = INT_AI_RE.get_or_init(|| init_regex(r"(?i)\b(?:INT|INTEGER)\b([^,)]*?)\s+AUTO_INCREMENT\b"));
     s = re.replace_all(&s, "SERIAL$1").to_string();
 
+    // SMALLINT (and TINYINT, which is one by now) ... AUTO_INCREMENT  →  SMALLSERIAL
+    static SMALLINT_AI_RE: OnceLock<Regex> = OnceLock::new();
+    let re = SMALLINT_AI_RE.get_or_init(|| init_regex(r"(?i)\bSMALLINT\b([^,)]*?)\s+AUTO_INCREMENT\b"));
+    s = re.replace_all(&s, "SMALLSERIAL$1").to_string();
+
     // Catch any remaining standalone AUTO_INCREMENT (safety net)
     static LEFTOVER_AI_RE: OnceLock<Regex> = OnceLock::new();
     let re = LEFTOVER_AI_RE.get_or_init(|| init_regex(r"(?i)\s*AUTO_INCREMENT\b"));

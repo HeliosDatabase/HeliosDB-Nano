@@ -869,6 +869,24 @@ pub trait DatabaseRestoreInterface {
         Vec::new()
     }
 
+    /// Give the SERIAL and IDENTITY columns of a dump that has no sequences for
+    /// them, one of an earlier version, something to draw from. Called once the
+    /// tables, their rows and their partitions are in.
+    ///
+    /// Defaulted to a no-op.
+    fn number_restored_columns(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// The rows of `tables` were restored into tables that were there: the sequences of
+    /// their SERIAL and IDENTITY columns go on above them.
+    ///
+    /// Defaulted to a no-op.
+    fn raise_restored_sequences(&mut self, tables: &[String]) -> Result<()> {
+        let _ = tables;
+        Ok(())
+    }
+
     /// v10.12: recreate the dump's sequences, identity columns, indexes and
     /// views. Called after every table is populated and its constraints are
     /// registered, so a UNIQUE index validates the restored rows.
@@ -1195,8 +1213,10 @@ impl DumpManager {
              -- Generated: {}\n\
              -- Database: heliosdb-nano\n\
              -- Format: heliosdb-nano sql v2\n\
+             {}\n\
              -- Restore with EmbeddedDatabase::execute_sql_script, into an EMPTY database.\n",
-            chrono::Local::now().format("%Y-%m-%d %H:%M:%S")
+            chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+            crate::serial_columns::DUMP_WITH_SEQUENCES
         )
         .map_err(|e| Error::storage(format!("Failed to write header: {}", e)))?;
         if postgres {
@@ -1298,12 +1318,20 @@ impl DumpManager {
             .comments
             .retain(|c| !c.table.as_deref().is_some_and(within_its_table));
         if filtered {
-            if !objects.sequences.is_empty() || !objects.views.is_empty() {
-                objects
-                    .not_carried
-                    .push("sequences and views: not written by a dump restricted with --tables".to_string());
+            let mut drawn_from: HashSet<String> = HashSet::new();
+            for table in &tables {
+                drawn_from.extend(crate::serial_columns::sequences_drawn_from(
+                    &db.get_table_schema(table)?,
+                ));
             }
-            objects.sequences.clear();
+            let all_sequences = objects.sequences.len();
+            objects.sequences.retain(|seq| drawn_from.contains(&seq.name));
+            if objects.sequences.len() < all_sequences || !objects.views.is_empty() {
+                objects.not_carried.push(
+                    "sequences no dumped column draws from, and views: not written by a dump restricted with --tables"
+                        .to_string(),
+                );
+            }
             objects.views.clear();
             objects.indexes.retain(|i| in_dump(&i.table));
             objects.identity_columns.retain(|(t, _)| in_dump(t));
@@ -1435,16 +1463,38 @@ impl DumpManager {
             }
         }
 
-        if write_ddl && !objects.sequences.is_empty() {
+        // The sequences of SERIAL and IDENTITY columns. An IDENTITY column's is
+        // created by the column itself.
+        let column_sequences = sql_text::column_sequences(&objects, &schemas, postgres);
+        let made_by_column = |name: &str| column_sequences.iter().find(|own| own.identity && own.sequence == name);
+        if write_ddl && objects.sequences.iter().any(|seq| made_by_column(&seq.name).is_none()) {
             writeln!(writer, "-- Sequences").map_err(w)?;
             for seq in &objects.sequences {
-                writeln!(writer, "{}", sql_text::sequence_ddl(seq)).map_err(w)?;
+                if made_by_column(&seq.name).is_none() {
+                    writeln!(writer, "{}", sql_text::sequence_ddl(seq)).map_err(w)?;
+                }
             }
             writeln!(writer).map_err(w)?;
         }
 
         // Partitioned tables: PARTITION BY on the table, ATTACH PARTITION for
         // each partition once every table exists.
+        if postgres {
+            // PostgreSQL gives a partition the identity of its table when it is
+            // attached: a default of its own would draw from a sequence that is
+            // not there yet.
+            for (table, schema) in &mut schemas {
+                if !partitions.iter().any(|p| p.table == *table && p.parent.is_some()) {
+                    continue;
+                }
+                for column in &mut schema.columns {
+                    let drawn = crate::serial_columns::sequence_in_default(column.default_expr.as_deref());
+                    if drawn.is_some_and(|name| made_by_column(&name).is_some_and(|own| own.table != *table)) {
+                        column.default_expr = None;
+                    }
+                }
+            }
+        }
         let shard_tables = db.get_shard_tables()?;
         let mut attach_statements: Vec<String> = Vec::new();
         // Tables partitioned by REFERENCE, with their statement and the table they follow:
@@ -1498,7 +1548,14 @@ impl DumpManager {
             // it cannot spell: a dump whose first statement does not parse
             // restores nothing at all, so the export must stop here, naming
             // the constraint, instead of producing that file (HDB-005).
-            let mut ddl = sql_text::table_ddl_with_identity(table, schema, &constraints, objects.identity_for(table))?;
+            let mut ddl = sql_text::table_ddl_in_dump(
+                table,
+                schema,
+                &constraints,
+                objects.identity_for(table),
+                &objects.sequences,
+                postgres,
+            )?;
             if let Some(partition) = partitions.iter().find(|p| p.table == *table) {
                 let clause = match (&declaration, &partition.strategy) {
                     // How it is partitioned here says more than the strategy alone.
@@ -1617,7 +1674,18 @@ impl DumpManager {
                     .map_err(w)?;
                     followers.push((table.clone(), ddl, edges.to_string()));
                 }
-                None => writeln!(writer, "{}", ddl).map_err(w)?,
+                None => {
+                    writeln!(writer, "{}", ddl).map_err(w)?;
+                    // PostgreSQL wants a sequence in the schema of the table that owns it.
+                    for own in column_sequences
+                        .iter()
+                        .filter(|own| own.table == *table && !own.identity)
+                    {
+                        if !postgres || !table.contains('.') {
+                            writeln!(writer, "{}", sql_text::sequence_owner_ddl(own)).map_err(w)?;
+                        }
+                    }
+                }
             }
         }
         if write_ddl && !attach_statements.is_empty() {
@@ -1644,8 +1712,16 @@ impl DumpManager {
         }
         if !in_order.is_empty() {
             writeln!(writer, "\n-- Tables partitioned by REFERENCE").map_err(w)?;
-            for (_, ddl) in &in_order {
+            for (table, ddl) in &in_order {
                 writeln!(writer, "{ddl}").map_err(w)?;
+                for own in column_sequences
+                    .iter()
+                    .filter(|own| own.table == *table && !own.identity)
+                {
+                    if !postgres || !table.contains('.') {
+                        writeln!(writer, "{}", sql_text::sequence_owner_ddl(own)).map_err(w)?;
+                    }
+                }
             }
             let place = |table: &String| in_order.iter().position(|(name, _)| name == table);
             schemas.sort_by_key(|(table, _)| place(table));
@@ -1677,8 +1753,13 @@ impl DumpManager {
                 total_rows += rows.len() as u64;
                 writeln!(writer, "-- Data: {}", sql_text::sanitize_comment(table)).map_err(w)?;
                 let target = loaded_through.get(table).filter(|t| in_dump(t)).unwrap_or(table);
+                let clause = if sql_text::has_always_column(schema, objects.identity_for(target)) {
+                    "OVERRIDING SYSTEM VALUE "
+                } else {
+                    ""
+                };
                 for chunk in rows.chunks(sql_text::INSERT_BATCH_ROWS) {
-                    let statement = sql_text::insert_statement_batch(target, schema, chunk)?;
+                    let statement = sql_text::insert_statement_batch_with(target, schema, chunk, clause)?;
                     writeln!(writer, "{}", statement).map_err(w)?;
                 }
                 writeln!(writer).map_err(w)?;
@@ -1689,16 +1770,27 @@ impl DumpManager {
         // Phase 3 — sequence positions, now that the data is in.
         if write_data {
             for seq in &objects.sequences {
-                if let Some(statement) = sql_text::sequence_setval(seq) {
+                let statement = match made_by_column(&seq.name) {
+                    Some(own) if postgres => sql_text::postgres_identity_setval(own, seq),
+                    _ => sql_text::sequence_setval(seq),
+                };
+                if let Some(statement) = statement {
                     writeln!(writer, "{}", statement).map_err(w)?;
                 }
             }
             // PostgreSQL's SERIAL sequence does not move when a row brings its
             // own key: move it past the loaded keys.
             if postgres {
-                for (table, columns) in &objects.identity_columns {
+                for (table, schema) in &schemas {
+                    let columns = crate::serial_columns::column_names(objects.identity_for(table).to_vec());
                     for column in columns {
-                        writeln!(writer, "{}", sql_text::postgres_serial_catch_up(table, column)).map_err(w)?;
+                        let counted = schema
+                            .columns
+                            .iter()
+                            .any(|c| c.name.eq_ignore_ascii_case(&column) && c.default_expr.is_none());
+                        if counted {
+                            writeln!(writer, "{}", sql_text::postgres_serial_catch_up(table, &column)).map_err(w)?;
+                        }
                     }
                 }
             }
@@ -2042,10 +2134,18 @@ impl DumpManager {
         // Triggers and their functions: one TRGS section, only when there are any.
         let mut trigger_statements = db.get_trigger_statements()?;
         if narrows {
-            if !objects.sequences.is_empty() || !objects.views.is_empty() {
+            let mut drawn_from: HashSet<String> = HashSet::new();
+            for table in &tables {
+                drawn_from.extend(crate::serial_columns::sequences_drawn_from(
+                    &db.get_table_schema(table)?,
+                ));
+            }
+            let all_sequences = objects.sequences.len();
+            objects.sequences.retain(|seq| drawn_from.contains(&seq.name));
+            if objects.sequences.len() < all_sequences || !objects.views.is_empty() {
                 objects.not_carried.push(format!(
                     "{} sequence(s) and {} view(s): this dump holds selected tables only",
-                    objects.sequences.len(),
+                    all_sequences - objects.sequences.len(),
                     objects.views.len()
                 ));
             }
@@ -2069,7 +2169,6 @@ impl DumpManager {
                     .not_carried
                     .push("rules: this dump holds selected tables only".to_string());
             }
-            objects.sequences.clear();
             objects.views.clear();
             objects.identity_columns.retain(|(t, _)| selected(t));
             objects.indexes.retain(|i| selected(&i.table));
@@ -2849,6 +2948,8 @@ impl DumpManager {
         // Phase A collects these; phases B and C run after the end marker.
         let mut pending_constraints: Vec<(String, crate::sql::TableConstraints)> = Vec::new();
         let mut restored_tables: Vec<String> = Vec::new();
+        // The sequences the restored tables' defaults draw from.
+        let mut drawn_from: HashSet<String> = HashSet::new();
         // Format v3's SCHM section; replayed after phase B.
         let mut schema_objects: Option<SchemaObjects> = None;
         // The TRGS section; replayed last.
@@ -3054,6 +3155,7 @@ impl DumpManager {
             // `--schema-only` reads past the rows; `--data-only` creates nothing.
             let load_rows = restore_this && !selection.schema_only;
             if restore_this && !selection.data_only {
+                drawn_from.extend(crate::serial_columns::sequences_drawn_from(&schema));
                 db.create_table(&table, schema)?;
                 for index in indexes {
                     db.create_index(&table, &index)?;
@@ -3158,14 +3260,15 @@ impl DumpManager {
         // A data-only restore creates none of them: they exist in the target.
         if let Some(mut objects) = schema_objects.filter(|_| !selection.data_only) {
             if selection.narrows_tables() || !kept.is_empty() {
-                if !objects.sequences.is_empty() || !objects.views.is_empty() {
+                let all_sequences = objects.sequences.len();
+                objects.sequences.retain(|seq| drawn_from.contains(&seq.name));
+                if objects.sequences.len() < all_sequences || !objects.views.is_empty() {
                     restore_notes.push(format!(
                         "only part of the dump's tables was restored, so its {} sequence(s) and {} view(s) were not",
-                        objects.sequences.len(),
+                        all_sequences - objects.sequences.len(),
                         objects.views.len()
                     ));
                 }
-                objects.sequences.clear();
                 objects.views.clear();
                 objects.not_carried.clear();
                 objects.identity_columns.retain(|(t, _)| wanted(t.as_str()));
@@ -3191,6 +3294,11 @@ impl DumpManager {
             partition_records.retain(|r| wanted(&r.table));
             db.restore_partition_records(&partition_records)?;
             db.restore_partition_links(&partitions, &partition_records)?;
+        }
+        if selection.data_only {
+            db.raise_restored_sequences(&restored_tables)?;
+        } else {
+            db.number_restored_columns()?;
         }
         if !selection.data_only && !shard_tables.is_empty() {
             shard_tables.retain(|s| wanted(&s.table));

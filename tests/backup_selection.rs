@@ -11,7 +11,7 @@
 )]
 
 use heliosdb_nano::storage::{DumpOptions, RestoreExisting, RestoreOptions, RestoreReport};
-use heliosdb_nano::{EmbeddedDatabase, Result};
+use heliosdb_nano::{EmbeddedDatabase, Result, Value};
 use std::path::{Path, PathBuf};
 use tempfile::TempDir;
 
@@ -189,6 +189,34 @@ fn data_only_restore_loads_rows_into_existing_tables() {
     .unwrap_err()
     .to_string();
     assert!(err.contains("data-only"), "{err}");
+}
+
+/// The rows bring their numbers: the column's sequence, which was there and unused,
+/// goes on above them.
+#[test]
+fn data_only_restore_moves_the_sequences_above_the_rows() {
+    let dir = TempDir::new().unwrap();
+    let path = dir.path().join("lines.heliodump");
+    let table = "CREATE TABLE lines (k TEXT PRIMARY KEY, n SERIAL)";
+    let source = EmbeddedDatabase::new_in_memory().unwrap();
+    source.execute(table).unwrap();
+    source.execute("INSERT INTO lines (k) VALUES ('a'), ('b')").unwrap();
+    source.dump_full(&path).unwrap();
+
+    let mut target = EmbeddedDatabase::new_in_memory().unwrap();
+    target.execute(table).unwrap();
+    restore(
+        &mut target,
+        RestoreOptions {
+            data_only: true,
+            ..options(&path)
+        },
+    )
+    .unwrap();
+    target.execute("INSERT INTO lines (k) VALUES ('c')").unwrap();
+    let numbers = target.query("SELECT n FROM lines ORDER BY k", &[]).unwrap();
+    let numbers: Vec<Value> = numbers.into_iter().map(|row| row.values[0].clone()).collect();
+    assert_eq!(numbers, vec![Value::Int4(1), Value::Int4(2), Value::Int4(3)]);
 }
 
 #[test]

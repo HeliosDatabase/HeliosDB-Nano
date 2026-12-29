@@ -772,6 +772,11 @@ pub fn execute_online_restore(
                 let qtable = crate::storage::dump::sql_text::quote_table_name(&table);
                 db.execute(&format!("DELETE FROM {qtable}"))?;
             } else {
+                crate::serial_columns::copy_missing_sequences(
+                    &staged_db.storage.catalog(),
+                    &db.storage.catalog(),
+                    &schema,
+                )?;
                 let ddl = crate::storage::dump::sql_text::table_ddl(&table, &schema, &Default::default())?;
                 db.execute(&ddl)?;
             }

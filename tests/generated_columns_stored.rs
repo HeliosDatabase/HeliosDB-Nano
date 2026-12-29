@@ -510,11 +510,8 @@ fn a_volatile_source_value_never_leaves_an_inconsistent_row() {
             "{family:?}"
         );
 
-        // INSERT … SELECT that leaves the column to its default: a consistent row,
-        // or a refusal, never a stale value.
-        if let Err(e) = run(&db, family, "INSERT INTO draws (id) SELECT 7") {
-            assert!(e.to_string().contains("generated"), "{family:?}: {e}");
-        }
+        // INSERT … SELECT that leaves the column to its default: a consistent row.
+        ok(&db, family, "INSERT INTO draws (id) SELECT 7");
         assert!(text_rows(&db, STALE).is_empty(), "{family:?}: INSERT … SELECT");
 
         // An UPDATE assigns at plan time: a value that would be drawn twice is refused.
@@ -568,5 +565,82 @@ fn every_set_expression_reads_the_row_before_the_update() {
             vec![vec!["10", "12"]],
             "{family:?}"
         );
+    }
+}
+
+/// A generated column that reads a column the INSERT leaves out, whose default is
+/// not a constant (`now()`, `gen_random_uuid()`, a SERIAL's or a written
+/// `nextval`): the row is stored, in every form of the statement, and the
+/// generated column holds what the default gave. The expected rows are
+/// PostgreSQL 18's.
+#[test]
+fn a_default_that_is_not_constant_feeds_the_generated_column() {
+    for family in FAMILIES {
+        let db = setup(&[
+            "CREATE TABLE seen (n INT, at TIMESTAMP DEFAULT now(), \
+             shown TEXT GENERATED ALWAYS AS (CAST(at AS TEXT)) STORED NOT NULL)",
+            "CREATE TABLE keyed (n INT, token UUID DEFAULT gen_random_uuid(), \
+             shown TEXT GENERATED ALWAYS AS (CAST(token AS TEXT)) STORED)",
+            "CREATE TABLE numbered (id SERIAL, n INT, \
+             twice INT GENERATED ALWAYS AS (id * 2) STORED NOT NULL)",
+            "CREATE SEQUENCE tickets START 100",
+            "CREATE TABLE ticketed (n INT, id INT DEFAULT nextval('tickets'), \
+             twice INT GENERATED ALWAYS AS (id * 2) STORED)",
+            "CREATE TABLE feed (n INT)",
+            "INSERT INTO feed VALUES (4), (5)",
+        ]);
+        for table in ["seen", "keyed", "numbered", "ticketed"] {
+            for statement in [
+                format!("INSERT INTO {table} (n) VALUES (1)"),
+                format!("INSERT INTO {table} (n) VALUES (2), (3)"),
+                format!("INSERT INTO {table} (n) SELECT n FROM feed ORDER BY n"),
+            ] {
+                ok(&db, family, &statement);
+            }
+        }
+        for (table, source) in [("seen", "at"), ("keyed", "token")] {
+            assert_eq!(
+                text_rows(
+                    &db,
+                    &format!(
+                        "SELECT count(*) FROM {table} WHERE {source} IS NOT NULL AND shown = CAST({source} AS TEXT)"
+                    )
+                ),
+                vec![vec!["5"]],
+                "{family:?}: {table}"
+            );
+        }
+        // One number for each row: the generated column draws none of its own.
+        assert_eq!(
+            text_rows(&db, "SELECT n, id, twice FROM numbered ORDER BY n"),
+            (1..=5)
+                .map(|n| vec![n.to_string(), n.to_string(), (n * 2).to_string()])
+                .collect::<Vec<_>>(),
+            "{family:?}"
+        );
+        assert_eq!(
+            text_rows(&db, "SELECT n, id, twice FROM ticketed ORDER BY n"),
+            (1..=5)
+                .map(|n| vec![n.to_string(), (n + 99).to_string(), ((n + 99) * 2).to_string()])
+                .collect::<Vec<_>>(),
+            "{family:?}"
+        );
+    }
+}
+
+/// `NOT NULL` on a generated column is checked on the computed value.
+#[test]
+fn a_generated_column_that_computes_to_null_obeys_not_null() {
+    for family in FAMILIES {
+        let db = setup(&["CREATE TABLE strict (n INT, twice INT GENERATED ALWAYS AS (n * 2) STORED NOT NULL)"]);
+        ok(&db, family, "INSERT INTO strict (n) VALUES (1)");
+        for statement in [
+            "INSERT INTO strict (n) VALUES (NULL)",
+            "INSERT INTO strict (n) SELECT CAST(NULL AS INT) AS n",
+        ] {
+            let message = refused(&db, family, statement);
+            assert!(message.contains("'twice'"), "{family:?}: {statement}: {message}");
+        }
+        assert_eq!(text_rows(&db, "SELECT n, twice FROM strict"), vec![vec!["1", "2"]]);
     }
 }

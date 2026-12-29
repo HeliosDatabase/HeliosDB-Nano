@@ -116,6 +116,7 @@ fn column_to_inherited_def(col: &crate::Column) -> ColumnDef {
         default,
         storage_mode: col.storage_mode,
         is_identity: false,
+        identity: None,
     }
 }
 
@@ -151,6 +152,15 @@ pub fn merge_inherits_column_defs(
             ));
         }
         let parent_schema = catalog.get_table_schema(&parent_name)?;
+        // The key the parent's row counter numbers: the child, which has no key of its
+        // own, takes its values there too.
+        let counted = match crate::serial_columns::row_counter_column(&parent_schema) {
+            Some(key) if catalog.is_identity_column(&parent_name, &key.name)? => Some((
+                key.name.clone(),
+                crate::serial_columns::nextval_of(&format!("{parent_name}_{}_seq", key.name)),
+            )),
+            _ => None,
+        };
         resolved_parents.push(parent_name);
 
         for pcol in &parent_schema.columns {
@@ -172,7 +182,11 @@ pub fn merge_inherits_column_defs(
                         .and_then(|json| serde_json::from_str::<LogicalExpr>(json).ok());
                 }
             } else {
-                merged.push(column_to_inherited_def(pcol));
+                let mut inherited = column_to_inherited_def(pcol);
+                if let Some((_, default)) = counted.as_ref().filter(|(key, _)| *key == pcol.name) {
+                    inherited.default = Some(default.clone());
+                }
+                merged.push(inherited);
             }
         }
     }
@@ -192,8 +206,10 @@ pub fn merge_inherits_column_defs(
             existing.primary_key |= ccol.primary_key;
             existing.unique |= ccol.unique;
             existing.is_identity |= ccol.is_identity;
-            if ccol.default.is_some() {
+            if ccol.default.is_some() || ccol.is_identity {
+                // A SERIAL or IDENTITY column of the child's own is numbered apart.
                 existing.default = ccol.default;
+                existing.identity = ccol.identity;
             }
             if ccol.storage_mode != crate::ColumnStorageMode::Default {
                 existing.storage_mode = ccol.storage_mode;

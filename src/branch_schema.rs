@@ -1107,6 +1107,7 @@ impl EmbeddedDatabase {
             None
         };
 
+        let new_sequences = crate::serial_columns::plan_new_table(&self.storage, name, &mut new_columns, partition_of.is_some())?;
         // FOREIGN KEY targets first, as main does (42P01 / 42703 / 42704 /
         // 42830) — through the branch's catalog.
         Self::validate_create_table_fk_targets(&catalog, name, &new_columns, &new_constraints, None)?;
@@ -1116,11 +1117,7 @@ impl EmbeddedDatabase {
         let parent_fingerprint = self.branch_parent_fingerprint(view, previous.as_deref(), name)?;
         let parent_incarnation = self.branch_parent_incarnation(view, previous.as_deref(), name)?;
         let incarnation = fresh_table_incarnation();
-        let identity_columns: Vec<String> = new_columns
-            .iter()
-            .filter(|column| column.is_identity)
-            .map(|column| column.name.clone())
-            .collect();
+        let identity_columns = crate::serial_columns::record_for(&new_columns);
         let record = |set: sql::TableConstraints| BranchTableRecord {
             state: BranchTableState::Defined(BranchTableDefinition {
                 unique_rules: derive_unique_rules(name, &schema, &set),
@@ -1161,6 +1158,7 @@ impl EmbeddedDatabase {
             }
         });
         let commit_res = final_constraints.and_then(|set| {
+            crate::serial_columns::create_sequences_now(&catalog, &new_sequences)?;
             let mut batch = WriteBatch::default();
             let wrote_partition = key_record.is_some() || partition_of.is_some();
             if let Some(ref kr) = key_record {
@@ -1631,9 +1629,43 @@ impl EmbeddedDatabase {
             .into_iter()
             .map(|t| self.branch_ddl_preflight(view, txn, t, "ALTER TABLE … ADD COLUMN"))
             .collect::<Result<Vec<_>>>()?;
+        let mut definitions: Vec<(ColumnDef, bool)> = adds
+            .iter()
+            .map(|(definition, if_not_exists)| ((*definition).clone(), *if_not_exists))
+            .collect();
+        let existing = catalog.get_table_schema(table)?;
+        let mut new_sequences = Vec::new();
+        let mut new_identities = Vec::new();
+        for (definition, _) in &mut definitions {
+            if existing.columns.iter().any(|column| column.name == definition.name)
+                || !crate::serial_columns::wants_values(table, definition)?
+            {
+                continue;
+            }
+            let sequence = crate::serial_columns::new_sequence(
+                &self.storage,
+                table,
+                &definition.name,
+                &definition.data_type,
+                definition.identity.as_ref(),
+            )?;
+            definition.default = Some(crate::serial_columns::nextval_of(&sequence.definition.name));
+            definition.not_null = true;
+            new_identities.extend(crate::serial_columns::entries_for(
+                &definition.name,
+                definition.identity.as_ref(),
+            ));
+            new_sequences.push(sequence);
+        }
+        let adds_refs: Vec<(&ColumnDef, bool)> = definitions
+            .iter()
+            .map(|(definition, if_not_exists)| (definition, *if_not_exists))
+            .collect();
+        crate::serial_columns::create_sequences_now(&catalog, &new_sequences)?;
         let mut total_rewritten = 0u64;
-        for target in &targets {
-            total_rewritten += self.branch_add_columns_single(view, target, adds)?;
+        for (idx, target) in targets.iter().enumerate() {
+            let ids = if idx == 0 { new_identities.as_slice() } else { &[] };
+            total_rewritten += self.branch_add_columns_single(view, target, &adds_refs, ids)?;
         }
         Ok(total_rewritten)
     }
@@ -1643,6 +1675,7 @@ impl EmbeddedDatabase {
         view: &BranchView<'_>,
         table: &str,
         adds: &[(&ColumnDef, bool)],
+        new_identities: &[String],
     ) -> Result<u64> {
         let AddColumnsPlan {
             current,
@@ -1650,10 +1683,11 @@ impl EmbeddedDatabase {
             own,
             schema,
             mut added,
-        } = self.plan_branch_add_columns(view, table, adds)?;
+        } = self.plan_branch_add_columns(view, table, &adds)?;
         if added.is_empty() {
             return Ok(0);
         }
+
 
         // Spec R5.2: main's rule for what an existing row gets: a stable default
         // evaluated once (and that one value kept in the record, so a MERGE gives
@@ -1708,12 +1742,14 @@ impl EmbeddedDatabase {
             }
             None => (false, added),
         };
+        let mut identity_columns = base.identity_columns;
+        identity_columns.extend(new_identities);
         let record = BranchTableRecord {
             state: BranchTableState::Defined(BranchTableDefinition {
                 schema,
                 constraints: base.constraints,
                 unique_rules: base.unique_rules,
-                identity_columns: base.identity_columns,
+                identity_columns,
                 // The base's: it is the same table. A main table with no id yet
                 // (a failed backfill) still gets a real one: it salts the key
                 // index, and an unknown id compares as unknown either way.

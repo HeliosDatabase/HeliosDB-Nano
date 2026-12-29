@@ -481,3 +481,37 @@ fn column_and_constraint_changes_on_the_parent_reach_the_partitions() {
     db.execute("ALTER TABLE m DROP COLUMN extra").unwrap();
     assert_eq!(db.query("SELECT * FROM m_1", &[]).unwrap()[0].values.len(), 2);
 }
+
+#[test]
+fn a_serial_column_is_numbered_across_the_partitions() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    db.execute("CREATE TABLE e (id BIGSERIAL, k INT NOT NULL, v TEXT, PRIMARY KEY (id, k)) PARTITION BY RANGE (k)")
+        .unwrap();
+    db.execute("CREATE TABLE e_1 PARTITION OF e FOR VALUES FROM (0) TO (10)")
+        .unwrap();
+    db.execute("CREATE TABLE e_2 (id BIGINT NOT NULL, k INT NOT NULL, v TEXT, PRIMARY KEY (id, k))")
+        .unwrap();
+    db.execute("ALTER TABLE e ATTACH PARTITION e_2 FOR VALUES FROM (10) TO (20)")
+        .unwrap();
+    db.execute("INSERT INTO e (k, v) VALUES (1, 'a'), (11, 'b')").unwrap();
+    db.execute_params(
+        "INSERT INTO e (k, v) VALUES ($1, 'c'), ($2, 'd')",
+        &[Value::Int4(2), Value::Int4(12)],
+    )
+    .unwrap();
+    // One sequence for all of them, also for a row written to a partition itself.
+    assert_eq!(ints(&db, "SELECT id FROM e ORDER BY id"), vec![1, 2, 3, 4]);
+    db.execute("INSERT INTO e_1 (k, v) VALUES (3, 'e')").unwrap();
+    assert_eq!(ints(&db, "SELECT id FROM e_1 ORDER BY id"), vec![1, 3, 5]);
+
+    // The number decides on the partition.
+    db.execute("CREATE TABLE by_id (id BIGSERIAL PRIMARY KEY, v TEXT) PARTITION BY RANGE (id)")
+        .unwrap();
+    db.execute("CREATE TABLE by_id_1 PARTITION OF by_id FOR VALUES FROM (1) TO (3)")
+        .unwrap();
+    db.execute("CREATE TABLE by_id_2 PARTITION OF by_id FOR VALUES FROM (3) TO (100)")
+        .unwrap();
+    db.execute("INSERT INTO by_id (v) VALUES ('a'), ('b'), ('c')").unwrap();
+    assert_eq!(ints(&db, "SELECT id FROM by_id_1 ORDER BY id"), vec![1, 2]);
+    assert_eq!(ints(&db, "SELECT id FROM by_id_2"), vec![3]);
+}

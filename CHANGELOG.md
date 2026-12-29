@@ -5,23 +5,30 @@ All notable changes to HeliosDB Nano will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [5.6.0] - 2026-12-29
 
 ### Added
-- **Hidden transforms in a partition key:** `PARTITION BY RANGE | LIST | HASH` over
-  `day(ts)`, `month(ts)`, `year(ts)`, `hour(ts)`, `truncate(k, N)` and `bucket(k, N)`.
-  Conditions on the column itself choose the partitions, and a primary or unique key need
-  not contain the column. See [Partitioning](docs/compatibility/partitioning.md).
+- **Full PostgreSQL 18 declarative partitioning (Waves P1–P5):** Atomic partition DDL, OID/catalog parity, foreign keys on partitioned tables, 2-phase `DETACH PARTITION ... CONCURRENTLY` / `FINALIZE`, expression/collation/opclass partition keys, PostgreSQL `hash_any` + `satisfies_hash_partition`, MySQL inline `PARTITION BY` syntax, and branch-local partition DDL + `MERGE BRANCH` replay.
+- **AI-Native & Modern partitioning (Waves P6–P8):**
+  - `AUTO LIST` and `INTERVAL` automatic child partition creation with `LIFECYCLE` quantization tiers (`HOT` / `WARM` / `COLD` / `EXPIRE`).
+  - `PARTITION BY VECTOR` Voronoi centroid partitioning with `nprobe` pruning, online 2-means split, and O(1) partition drop.
+  - `PARTITION BY REFERENCE (fk)` colocated child-table partitioning mirroring parent placement.
+  - **Hidden transforms in a partition key:** `PARTITION BY RANGE | LIST | HASH` over `day(ts)`, `month(ts)`, `year(ts)`, `hour(ts)`, `truncate(k, N)`, and `bucket(k, N)`. Conditions on the column itself choose the partitions, and a primary or unique key need not contain the column. See [Partitioning](docs/compatibility/partitioning.md).
+  - **Multi-dimensional Liquid Clustering:** `PARTITION BY HILBERT` and `ZORDER` with auto-split growth, `hdb_curve_partitions`, box pruning, and `REBALANCE PARTITIONS` (`3.12×` / `2.55×` faster scaling).
+  - **Graph community partitioning:** `PARTITION BY COMMUNITY` with `LEIDEN` / `LABEL_PROPAGATION` rebalance (`-99.85%` cross-partition edge cut) and `= ANY($1)` local hop pruning.
+- **Full sequence-backed `SERIAL` / `BIGSERIAL` / `SMALLSERIAL` and `GENERATED ... AS IDENTITY` support:** Every `SERIAL` and `IDENTITY` column now gets its own `<table>_<column>_seq` sequence across non-PK, composite-PK, and partitioned tables, transactions, branches, `ON CONFLICT`, `COPY`, `MERGE`, `AUTO_INCREMENT` over MySQL wire, and dumps (resolving the `v5.5.1` Known Issue).
 
 ### Changed
-- `x >= 5 AND x <= 5` on a partition key now finds the partitions `x = 5` does, for `HASH`
-  and `LIST` as well. A `DATE` constant prunes the partitions of a timestamp key.
+- **RocksDB Phase 0 zero-breakage optimizations:** Zero-copy `get_pinned`, `raw_iterator_opt` scans with `readahead_size` / `fill_cache(false)`, coarse `RowCache` clock, and `SstFileWriter` Ribbon/2-level index options.
+- `x >= 5 AND x <= 5` on a partition key now finds the partitions `x = 5` does, for `HASH` and `LIST` as well. A `DATE` constant prunes the partitions of a timestamp key.
+- **All `v5.5.1` fixes carried forward:** Security/RLS token enforcement, fail-closed redo recovery (`--accept-redo-loss`), TDE rotation backups and live online restore, atomic table/index renames + standby replay, ART/SMFI snapshot fencing, `SELECT DISTINCT ... LIMIT` pushdown fix, window-function subquery materialization, and `server_version` / `SELECT version()` reporting `18.0 (PG Wire Protocol v3.0; HeliosDB Nano 5.6.0)` (`server_version_num = 180000`).
 
 ### Fixed
-- `=`, `<`, `<=`, `>`, `>=` and `BETWEEN` compare two `TIME` values. In conditions that are
-  evaluated row by row they failed with "Cannot compare".
-- A condition on a partition key no longer skips partitions with matching rows when the
-  constant is `NaN`, or a text that a comparison and a cast read as two different times.
+- `=`, `<`, `<=`, `>`, `>=`, and `BETWEEN` compare two `TIME` values in row-by-row conditions.
+- A condition on a partition key no longer skips partitions with matching rows when the constant is `NaN`, or a text that a comparison and a cast read as two different times.
+- **Every `SERIAL` and `IDENTITY` column is numbered (see `changelog.d/generated-columns-serial-identity.md` for full upgrade notes):**
+  - Preserves `(START WITH ... INCREMENT BY ...)` identity options; refuses given values on `GENERATED ALWAYS` (`428C9`) unless `OVERRIDING SYSTEM VALUE` / `OVERRIDING USER VALUE` is specified; refuses omitted non-serial composite-PK parts (`23502`); `ADD COLUMN ... SERIAL` backfills existing rows; `nextval` works on sequences created in the same transaction; generated columns/volatile defaults see the assigned identity value.
+  - **Upgrade notes:** Legacy `SERIAL`/`IDENTITY` columns receive sequences lazily on first writable open (existing `NULL`s stay `NULL` until backfilled); non-integer identity columns are now refused (`22023`); SQL dumps may emit `OVERRIDING SYSTEM VALUE` (unreadable by `5.5.0`); partitioned `ADD COLUMN ... SERIAL` and adding/dropping identity on partitioned tables are refused (`0A000`).
 
 ## [5.5.1] - 2026-12-29
 

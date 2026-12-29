@@ -6483,6 +6483,23 @@ where
         Ok((resolved_schema, resolved_key, names, types))
     }
 
+    /// Do the rows of this COPY give a `GENERATED ALWAYS` column its value? COPY
+    /// stores it; the INSERT a COPY falls back to has to say so.
+    fn copy_gives_always_column(&self, copy: &super::copy::CopyStatement) -> bool {
+        let Ok((table, names, _)) = self.resolve_copy_target_columns(copy) else {
+            return false;
+        };
+        let catalog = self.database.storage.catalog();
+        let Ok(schema) = catalog.get_table_schema(&table) else {
+            return false;
+        };
+        crate::serial_columns::always_columns(&catalog, &table, &schema).is_ok_and(|always| {
+            names
+                .iter()
+                .any(|name| always.iter().any(|column| column.eq_ignore_ascii_case(name)))
+        })
+    }
+
     /// `COPY ... FROM STDIN WITH (FORMAT binary)` wire state machine.
     async fn handle_copy_binary_from_stdin(&mut self, copy: super::copy::CopyStatement) -> Result<()> {
         let (resolved_schema, resolved_rel, col_names, col_types) = match self.resolve_copy_target_columns(&copy) {
@@ -6579,8 +6596,9 @@ where
         };
 
         let quoted_rel = super::copy::quote_relation(resolved_schema.as_deref(), &copy.table);
+        let overriding = self.copy_gives_always_column(&copy);
         let applied = crate::runtime_offload::offload_statement(|| {
-            self.apply_copy_binary_rows(&quoted_rel, &col_names, &decoded_rows)
+            self.apply_copy_binary_rows(&quoted_rel, &col_names, overriding, &decoded_rows)
         })?;
         match applied {
             Ok(total) => {
@@ -6603,6 +6621,7 @@ where
         &self,
         quoted_rel: &str,
         col_names: &[String],
+        overriding: bool,
         rows: &[Vec<Value>],
     ) -> Result<std::result::Result<usize, Error>> {
         let total = rows.len();
@@ -6619,7 +6638,7 @@ where
             let mut err = None;
             for chunk in rows.chunks(BIN_BATCH) {
                 if let Some((sql, params)) =
-                    super::copy_binary::build_parameterized_insert_batch(quoted_rel, col_names, chunk)
+                    super::copy_binary::build_parameterized_insert_batch(quoted_rel, col_names, overriding, chunk)
                 {
                     if let Err(e) = self.database.execute_params_for_session(self.session_id, &sql, &params) {
                         err = Some(e);
@@ -6738,11 +6757,16 @@ where
         // (`execute_for_session` does not await), so the guard is dropped before
         // any `.await` below — no cross-thread thread-local hazard; the error is
         // captured and reported after the guard drops.
+        let build_insert = if self.copy_gives_always_column(copy) {
+            super::copy::build_overriding_insert_sql_for_relation
+        } else {
+            super::copy::build_insert_sql_for_relation
+        };
         let mut copy_fallback_err = {
             let _wv = crate::write_volume::stmt_scope(crate::write_volume::StmtClass::Copy);
             let mut err = None;
             for chunk in rows.chunks(BATCH) {
-                if let Some(sql) = super::copy::build_insert_sql_for_relation(
+                if let Some(sql) = build_insert(
                     resolved_schema.as_deref(),
                     &copy.table,
                     &copy.columns,

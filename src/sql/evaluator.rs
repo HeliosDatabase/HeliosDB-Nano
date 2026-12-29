@@ -1963,31 +1963,37 @@ impl Evaluator {
                     (Some(t), Some(c)) => (t, c),
                     _ => return Ok(Value::Null),
                 };
-                // Strip an optional schema qualifier (and surrounding quotes)
-                // from the table argument: 'public.t' / '"public"."t"' -> 't'.
-                let table = table.rsplit('.').next().unwrap_or(&table).trim_matches('"').to_string();
+                // The table by the name the catalog keeps it under: 'public.t' and
+                // '"public"."t"' -> 't', 's.t' -> 's.t'; and by its own name alone.
+                let unquoted = table.replace('"', "");
+                let qualified = unquoted.strip_prefix("public.").unwrap_or(&unquoted).to_string();
+                let bare = table.rsplit('.').next().unwrap_or(&table).trim_matches('"').to_string();
                 let col = col.trim_matches('"').to_string();
 
                 match crate::sql::sequences::persist_handle() {
                     None => Ok(Value::Null), // storage-absent (pure in-mem eval)
                     Some(s) => {
                         let catalog = s.catalog();
-                        // (1) Real sequence explicitly OWNED BY this column.
-                        let owned = catalog.list_sequences()?.into_iter().find(|def| {
-                            def.owned_by_table
-                                .as_deref()
-                                .is_some_and(|t| t.eq_ignore_ascii_case(&table))
-                                && def
-                                    .owned_by_column
+                        let sequences = catalog.list_sequences()?;
+                        for table in [&qualified, &bare] {
+                            // (1) Real sequence explicitly OWNED BY this column.
+                            let owned = sequences.iter().find(|def| {
+                                def.owned_by_table
                                     .as_deref()
-                                    .is_some_and(|c| c.eq_ignore_ascii_case(&col))
-                        });
-                        if let Some(def) = owned {
-                            return Ok(Value::String(format!("public.{}", def.name)));
-                        }
-                        // (2) SERIAL/IDENTITY column -> synthetic owned sequence.
-                        if catalog.is_identity_column(&table, &col)? {
-                            return Ok(Value::String(format!("public.{table}_{col}_seq")));
+                                    .is_some_and(|t| t.eq_ignore_ascii_case(table))
+                                    && def
+                                        .owned_by_column
+                                        .as_deref()
+                                        .is_some_and(|c| c.eq_ignore_ascii_case(&col))
+                            });
+                            if let Some(def) = owned {
+                                return Ok(Value::String(format!("public.{}", def.name)));
+                            }
+                            // (2) SERIAL/IDENTITY column -> synthetic owned sequence.
+                            if catalog.is_identity_column(table, &col)? {
+                                let schema = if table.contains('.') { "" } else { "public." };
+                                return Ok(Value::String(format!("{schema}{table}_{col}_seq")));
+                            }
                         }
                         Ok(Value::Null)
                     }

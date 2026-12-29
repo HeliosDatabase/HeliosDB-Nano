@@ -38,7 +38,7 @@
 //! `RENAME TO` is a statement of its own: combined with other clauses it is refused
 //! (0A000), as PostgreSQL refuses the combination.
 
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 #[path = "alter_column.rs"]
 mod column_forms;
@@ -49,6 +49,7 @@ mod generated;
 #[path = "alter_staged.rs"]
 mod staged_rows;
 
+use crate::serial_columns::{NewSequence, SequenceChanges};
 use crate::storage::alter_batch::{AlteredTable, ColumnMigration, RewriteLimit};
 use crate::storage::row_shape::{ColumnFill, RowShape};
 use crate::storage::{self, Catalog, DdlBatch, Transaction};
@@ -131,8 +132,11 @@ pub struct AlterStatement<'e> {
     /// Other tables' constraint records a clause changed (foreign keys that reference
     /// a renamed or a dropped column), as changed.
     other_constraints: BTreeMap<String, sql::TableConstraints>,
+    /// The identity record, every entry of it (`serial_columns`).
     identity: Option<Vec<String>>,
     identity_changed: bool,
+    /// The sequences of its SERIAL / IDENTITY columns that come, change and go.
+    sequences: SequenceChanges,
     column_renames: Vec<(String, String)>,
     steps: Vec<RowStep>,
     /// The values of the `AppendPerRow` steps, by row id, in step order.
@@ -202,7 +206,7 @@ impl<'e> AlterStatement<'e> {
 
     fn identity_mut(&mut self, catalog: &Catalog<'_>) -> Result<&mut Vec<String>> {
         if self.identity.is_none() {
-            self.identity = Some(catalog.list_identity_columns(&self.table)?);
+            self.identity = Some(catalog.identity_record(&self.table)?);
         }
         self.identity
             .as_mut()
@@ -321,7 +325,14 @@ impl EmbeddedDatabase {
             }
             self.alter_clause(&mut statement, clause)?;
         }
-        self.finish_alter(statement)
+        let rows = self.finish_alter(statement)?;
+        if clauses
+            .iter()
+            .any(|clause| matches!(clause, sql::LogicalPlan::AlterTableRenameColumn { .. }))
+        {
+            self.number_columns_of_branches();
+        }
+        Ok(rows)
     }
 
     fn begin_alter<'e>(
@@ -386,6 +397,7 @@ impl EmbeddedDatabase {
             other_constraints: BTreeMap::new(),
             identity: None,
             identity_changed: false,
+            sequences: SequenceChanges::default(),
             column_renames: Vec::new(),
             steps: Vec::new(),
             per_row: HashMap::new(),
@@ -519,19 +531,40 @@ impl EmbeddedDatabase {
         if let Some(expr) = column_def.default.as_ref().and_then(crate::generated_columns::unwrap) {
             return self.alter_add_generated_column(st, column_def, expr);
         }
+        // A SERIAL / IDENTITY column numbers the rows that exist as well.
+        let mut numbered = if crate::serial_columns::wants_values(&st.table, column_def)? {
+            Some(crate::serial_columns::new_sequence(
+                &self.storage,
+                &st.table,
+                &column_def.name,
+                &column_def.data_type,
+                column_def.identity.as_ref(),
+            )?)
+        } else {
+            None
+        };
+        let default = match &numbered {
+            Some(sequence) => Some(crate::serial_columns::nextval_of(&sequence.definition.name)),
+            None => column_def.default.clone(),
+        };
         let new_column = Column {
             name: column_def.name.clone(),
             data_type: column_def.data_type.clone(),
-            nullable: !column_def.not_null,
+            nullable: !column_def.not_null && numbered.is_none(),
             primary_key: column_def.primary_key,
             source_table: None,
             source_table_name: Some(st.table.clone()),
-            default_expr: Self::serialize_default_expr(&column_def.default),
+            default_expr: Self::serialize_default_expr(&default),
             unique: column_def.unique,
             storage_mode: column_def.storage_mode,
         };
         let not_null = !new_column.nullable;
-        let fill = ColumnFill::for_default(column_def.default.as_ref(), &column_def.data_type)?;
+        let fill = if numbered.is_some() {
+            // A value to replace, per row: the sequence is not there yet.
+            ColumnFill::PerRow(sql::LogicalExpr::Literal(Value::Int8(0)))
+        } else {
+            ColumnFill::for_default(column_def.default.as_ref(), &column_def.data_type)?
+        };
 
         // The transaction's own staged rows, before anything else: they are rows of the
         // table as much as the committed ones.
@@ -578,6 +611,47 @@ impl EmbeddedDatabase {
             }
         }
         st.schema.columns.push(new_column);
+        if let Some(sequence) = &mut numbered {
+            Self::alter_number_rows(st, sequence, &column_def.data_type)?;
+        }
+        if let Some(sequence) = numbered {
+            let catalog = self.storage.catalog();
+            let entries = crate::serial_columns::entries_for(&column_def.name, column_def.identity.as_ref());
+            st.identity_mut(&catalog)?.extend(entries);
+            st.identity_changed = true;
+            st.sequences.create(sequence);
+        }
+        Ok(())
+    }
+
+    /// The new last value of every row, committed or staged by the transaction, from
+    /// `sequence`, in the order of the row ids.
+    fn alter_number_rows(
+        st: &mut AlterStatement<'_>,
+        sequence: &mut NewSequence,
+        data_type: &crate::DataType,
+    ) -> Result<()> {
+        let prefix_length = format!("data:{}:", st.table).len();
+        let staged_id = |key: &[u8]| storage::StorageEngine::parse_row_id_after_prefix(key, prefix_length);
+        let mut row_ids: BTreeSet<u64> = st.per_row.keys().copied().collect();
+        row_ids.extend(st.own_per_row.keys().filter_map(|key| staged_id(key)));
+        let values = sequence.number_rows(row_ids.len())?;
+        let mut by_row: HashMap<u64, Value> = HashMap::with_capacity(values.len());
+        for (row_id, value) in row_ids.into_iter().zip(values) {
+            let value = crate::serial_columns::typed_value(value, data_type, &sequence.definition.name)?;
+            by_row.insert(row_id, value);
+        }
+        for (row_id, row) in &mut st.per_row {
+            if let (Some(slot), Some(value)) = (row.last_mut(), by_row.get(row_id)) {
+                *slot = value.clone();
+            }
+        }
+        for (key, row) in &mut st.own_per_row {
+            let value = staged_id(key).and_then(|row_id| by_row.get(&row_id));
+            if let (Some(slot), Some(value)) = (row.last_mut(), value) {
+                *slot = value.clone();
+            }
+        }
         Ok(())
     }
 
@@ -778,10 +852,11 @@ impl EmbeddedDatabase {
         // The identity entry.
         let identity = st.identity_mut(&catalog)?;
         let before = identity.len();
-        identity.retain(|c| !c.eq_ignore_ascii_case(column_name));
+        identity.retain(|entry| !crate::serial_columns::entry_column(entry).eq_ignore_ascii_case(column_name));
         if identity.len() != before {
             st.identity_changed = true;
         }
+        st.sequences.column_let_go(&catalog, &table, &column)?;
 
         let width = st.schema.columns.len();
         st.schema.columns.remove(position);
@@ -831,6 +906,9 @@ impl EmbeddedDatabase {
             }
         }
         Catalog::validate_rename_column_in(&table, old, st.constraints_mut(&catalog)?)?;
+        if let Some(column) = st.schema.columns.get(position) {
+            st.sequences.column_renamed(&catalog, &table, column, new)?;
+        }
 
         st.schema
             .get_column_at_mut(position)
@@ -854,14 +932,7 @@ impl EmbeddedDatabase {
                     st.other_constraints.insert(other, constraints);
                 }
             }
-            let identity = st.identity_mut(&catalog)?;
-            let mut renamed = false;
-            for column in identity.iter_mut() {
-                if column.eq_ignore_ascii_case(old) {
-                    *column = new.to_string();
-                    renamed = true;
-                }
-            }
+            let renamed = crate::serial_columns::rename_entries(st.identity_mut(&catalog)?, old, new);
             st.identity_changed |= renamed;
         }
 
@@ -906,8 +977,8 @@ impl EmbeddedDatabase {
 
     /// `ALTER COLUMN … DROP NOT NULL` / `SET NOT NULL`. `SET NOT NULL` reads the
     /// rows as the statement has them first: a NULL in the column refuses it (23502),
-    /// nothing written. An identity key stays as `CREATE TABLE` left it (an omitted
-    /// value reaches the allocator as NULL): it never holds a NULL.
+    /// nothing written. A key the row counter numbers stays as `CREATE TABLE` left it
+    /// (an omitted value reaches the allocator as NULL): it never holds a NULL.
     fn alter_set_nullability(&self, st: &mut AlterStatement<'_>, column_name: &str, nullable: bool) -> Result<()> {
         let table = st.table.clone();
         let position = st
@@ -940,7 +1011,8 @@ impl EmbeddedDatabase {
                 return Ok(());
             }
             let catalog = self.storage.catalog();
-            if st.identity_mut(&catalog)?.iter().any(|c| c.eq_ignore_ascii_case(&name)) {
+            let counted = crate::serial_columns::row_counter_column(&st.schema).is_some_and(|key| key.name == name);
+            if counted && st.identity_mut(&catalog)?.iter().any(|c| c.eq_ignore_ascii_case(&name)) {
                 return Ok(());
             }
             self.alter_refuse_null_in_column(st, position)?;
@@ -1814,16 +1886,17 @@ impl EmbeddedDatabase {
             table,
             txn,
             mut ddl,
-            base,
+            mut base,
             base_shape,
             base_missing,
-            schema,
+            mut schema,
             missing,
             constraints,
             constraints_changed,
             other_constraints,
             identity,
             identity_changed,
+            sequences,
             column_renames,
             steps,
             per_row,
@@ -1842,6 +1915,8 @@ impl EmbeddedDatabase {
             type_changed,
             ..
         } = st;
+        crate::serial_columns::as_stored(&self.storage.catalog(), &table, &mut base)?;
+        crate::serial_columns::as_stored(&self.storage.catalog(), &table, &mut schema)?;
         let is_journalled = ddl.is_journalled();
         let change = AlteredTable {
             table: table.clone(),
@@ -1862,6 +1937,7 @@ impl EmbeddedDatabase {
             && !constraints_changed
             && other_constraints.is_empty()
             && !identity_changed
+            && sequences.is_empty()
             && !rewrites
             && indexes_to_drop.is_empty()
             && created_indexes.is_empty()
@@ -2035,6 +2111,7 @@ impl EmbeddedDatabase {
                 catalog.stage_identity_columns(&table, identity, &mut ddl)?;
             }
         }
+        sequences.stage(&catalog, &mut ddl)?;
         if statistics_changed {
             if let Some(targets) = &statistics_targets {
                 catalog.stage_column_statistics_targets(&table, targets, &mut ddl)?;
@@ -2228,6 +2305,7 @@ impl EmbeddedDatabase {
             .storage
             .stage_column_storage_migration(table_name, &migration, at, &limit, &mut ddl)?;
 
+        crate::serial_columns::as_stored(&catalog, table_name, &mut schema)?;
         let base = schema.clone();
         schema
             .get_column_at_mut(position)

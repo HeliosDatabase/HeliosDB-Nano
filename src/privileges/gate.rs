@@ -1046,10 +1046,17 @@ pub fn check_sequence_call(function: &str, sequence: &str) -> Result<()> {
         .iter()
         .any(|privilege| gate.has_object_privilege(SEQUENCE, key, privilege))
     {
-        Ok(())
-    } else {
-        Err(gate.deny("sequence", key))
+        return Ok(());
     }
+    // The sequence of a SERIAL / IDENTITY column: an INSERT draws from it, and it is
+    // the table's owner's.
+    if let Some(table) = crate::serial_columns::table_numbered_by(&storage, key) {
+        let inserts = function == "nextval" && gate.relation_privilege(&table, "INSERT", &RequiredColumns::AnyColumn);
+        if inserts || gate.require_relation_owner(&table).is_ok() {
+            return Ok(());
+        }
+    }
+    Err(gate.deny("sequence", key))
 }
 
 // ---------------------------------------------------------------------------

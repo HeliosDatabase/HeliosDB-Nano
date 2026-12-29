@@ -1879,12 +1879,27 @@ impl<'a> Catalog<'a> {
                             col.source_table_name = Some(table_name.to_string());
                         }
                     }
+                    crate::serial_columns::number_schema(self.storage, table_name, &mut schema, &|| {
+                        self.identity_record(table_name)
+                    })?;
                     return Ok(schema);
                 }
             }
         }
         main_layout.record();
-        self.main_table_schema(table_name)
+        self.numbered_main_schema(table_name)
+    }
+
+    /// [`Self::main_table_schema`] with what the SERIAL and IDENTITY columns of an
+    /// earlier version draw from (`serial_columns::number_schema`): the definition
+    /// statements work with. The one that is stored, which branches are compared by, is
+    /// [`Self::main_table_schema`].
+    pub(crate) fn numbered_main_schema(&self, table_name: &str) -> Result<Schema> {
+        let mut schema = self.main_table_schema(table_name)?;
+        crate::serial_columns::number_schema(self.storage, table_name, &mut schema, &|| {
+            self.main_identity_columns(table_name)
+        })?;
+        Ok(schema)
     }
 
     /// sprinter 1703dba8e82d: the temp-table visibility rule of
@@ -2100,6 +2115,9 @@ impl<'a> Catalog<'a> {
         }
 
         // Store updated schema
+        let mut stored = schema.clone();
+        crate::serial_columns::as_stored(self, table_name, &mut stored)?;
+        let schema = &stored;
         let key = Self::table_metadata_key(table_name);
         let value =
             bincode::serialize(schema).map_err(|e| Error::storage(format!("Failed to serialize schema: {}", e)))?;
@@ -3345,6 +3363,12 @@ impl<'a> Catalog<'a> {
             let art_table = super::ddl_journal::registered_art_table(table_name);
             for (idx_name, _, _) in self.storage.art_indexes().list_registered_table_indexes(&art_table) {
                 ddl.retire_index(&idx_name);
+            }
+        }
+        // The sequences its columns own go with it.
+        if let Ok(schema) = self.numbered_main_schema(table_name) {
+            for sequence in crate::serial_columns::sequences_dropped_with(self, table_name, &schema, dropping)? {
+                Self::stage_column_sequence_drop(&sequence, ddl);
             }
         }
         let children = self.stage_table_records_drop(table_name, dropping, ddl.batch_mut())?;
@@ -6377,12 +6401,20 @@ impl<'a> Catalog<'a> {
         self.stage_inbound_foreign_keys_move(old, new, batch, &mut constraint_tables)?;
 
         // IDENTITY-column side record.
-        let identity = self.list_identity_columns(old)?;
+        let identity = self.identity_record(old)?;
         if !identity.is_empty() {
             let value = bincode::serialize(&identity)
                 .map_err(|e| Error::query_execution(format!("identity serialize: {e}")))?;
             put(batch, Self::identity_key(new), value)?;
             batch.delete(Self::identity_key(old));
+        }
+        // The sequences its columns own: the same ones, of a table with another name.
+        if let Ok(schema) = self.numbered_main_schema(old) {
+            for mut sequence in crate::serial_columns::own_sequences(self, old, &schema)? {
+                sequence.owned_by_table = Some(new.to_string());
+                let value = Self::encode_sequence_def(&sequence)?;
+                put(batch, Self::sequence_def_key(&sequence.name), value)?;
+            }
         }
         // The columns' options (`SET STATISTICS`).
         if let Some(options) = self.storage.get(&Self::column_options_key(old))? {
@@ -6897,13 +6929,8 @@ impl<'a> Catalog<'a> {
         }
 
         // --- IDENTITY side record ----------------------------------------
-        let mut identity = self.list_identity_columns(table)?;
-        if identity.iter().any(|c| c.eq_ignore_ascii_case(old)) {
-            for col in identity.iter_mut() {
-                if col.eq_ignore_ascii_case(old) {
-                    *col = new.to_string();
-                }
-            }
+        let mut identity = self.identity_record(table)?;
+        if crate::serial_columns::rename_entries(&mut identity, old, new) {
             self.stage_identity_columns(table, &identity, ddl)?;
         }
 
@@ -7671,7 +7698,8 @@ impl<'a> Catalog<'a> {
     /// Record that the given column on the given table was declared
     /// with `GENERATED [ALWAYS | BY DEFAULT] AS IDENTITY`. Overwrites
     /// any previous list for that table — callers passing the full
-    /// post-CREATE-TABLE column set is the expected shape.
+    /// post-CREATE-TABLE column set is the expected shape. The entries are
+    /// those of [`Self::identity_record`].
     pub fn register_identity_columns(&self, table_name: &str, columns: &[String]) -> Result<()> {
         let key = Self::identity_key(table_name);
         if columns.is_empty() {
@@ -7705,10 +7733,16 @@ impl<'a> Catalog<'a> {
 
     /// List the identity columns recorded for a table. Returns an
     /// empty Vec when the table has none (or when no record exists).
+    pub fn list_identity_columns(&self, table_name: &str) -> Result<Vec<String>> {
+        Ok(crate::serial_columns::column_names(self.identity_record(table_name)?))
+    }
+
+    /// The identity record of a table with every entry it holds: the columns' names
+    /// and how they were declared (`serial_columns`).
     ///
     /// sprinter 6bc4a4040eb7 (phase B3): on a branch, a table a level of the
     /// chain defines (or dropped) answers from that level's record.
-    pub fn list_identity_columns(&self, table_name: &str) -> Result<Vec<String>> {
+    pub(crate) fn identity_record(&self, table_name: &str) -> Result<Vec<String>> {
         if let Some(resolution) = self.storage.session_branch_table(table_name)? {
             match resolution.exists() {
                 Some(true) => {
@@ -8123,28 +8157,51 @@ impl<'a> Catalog<'a> {
     /// Read the durable high-water state for a sequence (the resume point).
     pub fn get_sequence_state(&self, name: &str) -> Result<Option<PersistedSeqState>> {
         let key = Self::sequence_state_key(name);
-        match self.storage.get(&key)? {
-            Some(bytes) => {
-                // Tagged frame: magic + version + bincode.
-                if bytes.len() > SEQ_STATE_MAGIC.len() && bytes.starts_with(SEQ_STATE_MAGIC) {
-                    let version = bytes[SEQ_STATE_MAGIC.len()];
-                    let body = &bytes[SEQ_STATE_MAGIC.len() + 1..];
-                    if version == SEQ_STATE_FORMAT_VERSION {
-                        return Ok(bincode::deserialize::<PersistedSeqState>(body).ok());
-                    }
-                    tracing::warn!(
-                        "Sequence load: state for '{}' has unsupported version {} (this binary v{})",
-                        name,
-                        version,
-                        SEQ_STATE_FORMAT_VERSION
-                    );
-                    return Ok(None);
-                }
-                // Legacy untagged fallback.
-                Ok(bincode::deserialize::<PersistedSeqState>(&bytes).ok())
+        Ok(self
+            .storage
+            .get(&key)?
+            .and_then(|bytes| Self::decode_sequence_state(name, &bytes)))
+    }
+
+    /// A state record as [`Self::save_sequence_state`] writes it.
+    fn decode_sequence_state(name: &str, bytes: &[u8]) -> Option<PersistedSeqState> {
+        // Tagged frame: magic + version + bincode.
+        if bytes.len() > SEQ_STATE_MAGIC.len() && bytes.starts_with(SEQ_STATE_MAGIC) {
+            let version = bytes[SEQ_STATE_MAGIC.len()];
+            let body = &bytes[SEQ_STATE_MAGIC.len() + 1..];
+            if version == SEQ_STATE_FORMAT_VERSION {
+                return bincode::deserialize::<PersistedSeqState>(body).ok();
             }
-            None => Ok(None),
+            tracing::warn!(
+                "Sequence load: state for '{}' has unsupported version {} (this binary v{})",
+                name,
+                version,
+                SEQ_STATE_FORMAT_VERSION
+            );
+            return None;
         }
+        // Legacy untagged fallback.
+        bincode::deserialize::<PersistedSeqState>(bytes).ok()
+    }
+
+    /// The state of a sequence the running transaction created or restarted, moved by
+    /// `change`. The state is staged with that statement, so the transaction moves it
+    /// there: written to the store it would meet the transaction's own commit, which
+    /// refuses a record that changed meanwhile. `None`: the transaction staged no state
+    /// of the sequence.
+    pub(crate) fn change_staged_sequence_state(
+        name: &str,
+        change: impl FnOnce(PersistedSeqState) -> Result<PersistedSeqState>,
+    ) -> Result<Option<PersistedSeqState>> {
+        let Some(journal) = super::ddl_journal::current_non_empty() else {
+            return Ok(None);
+        };
+        journal.change_staged(&Self::sequence_state_key(name), |staged| {
+            let state = Self::decode_sequence_state(name, staged)
+                .ok_or_else(|| Error::storage(format!("the staged state of sequence '{name}' does not decode")))?;
+            let changed = change(state)?;
+            Ok((Self::encode_sequence_state(&changed)?, changed))
+        })
     }
 
     /// Persist the high-water state record. This performs the `put` only — it
@@ -8214,6 +8271,45 @@ impl<'a> Catalog<'a> {
             }
         });
         Ok(())
+    }
+
+    /// The sequence of a table's column, staged with the statement that creates or
+    /// changes the column. As [`Self::stage_sequence`], without a write witness of its
+    /// own: the statement's group has one already, for the table.
+    pub(crate) fn stage_column_sequence(
+        &self,
+        def: &PersistedSequence,
+        state: Option<&PersistedSeqState>,
+        alter: bool,
+        ddl: &mut super::DdlBatch<'_>,
+    ) -> Result<()> {
+        let definition = Self::encode_sequence_def(def)?;
+        ddl.put(Self::sequence_def_key(&def.name), &definition)?;
+        if let Some(state) = state {
+            ddl.put(
+                Self::sequence_state_key(&def.name),
+                &Self::encode_sequence_state(state)?,
+            )?;
+        }
+        let name = def.name.clone();
+        ddl.on_commit_engine(move |storage| crate::sql::sequences::invalidate_cache_on(storage, &name));
+        let name = def.name.clone();
+        ddl.log(if alter {
+            super::WalOperation::AlterSequence { name, definition }
+        } else {
+            super::WalOperation::CreateSequence { name, definition }
+        });
+        Ok(())
+    }
+
+    /// The sequence of a table's column goes with the statement that drops the column
+    /// or the table.
+    pub(crate) fn stage_column_sequence_drop(name: &str, ddl: &mut super::DdlBatch<'_>) {
+        ddl.delete(Self::sequence_def_key(name));
+        ddl.delete(Self::sequence_state_key(name));
+        let dropped = name.to_string();
+        ddl.on_commit_engine(move |storage| crate::sql::sequences::invalidate_cache_on(storage, &dropped));
+        ddl.log(super::WalOperation::DropSequence { name: name.to_string() });
     }
 
     /// Spec R5.3: a `DROP SEQUENCE`'s two deletes and its logical-WAL entry, staged

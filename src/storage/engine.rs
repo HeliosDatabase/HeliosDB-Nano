@@ -9211,6 +9211,41 @@ impl StorageEngine {
         Ok(removed)
     }
 
+    /// The largest integer the rows of main's `table` hold in the column at `position`,
+    /// read row by row.
+    pub(crate) fn largest_integer(&self, table: &str, schema: &crate::Schema, position: usize) -> Result<Option<i64>> {
+        let by_row = schema
+            .columns
+            .get(position)
+            .is_some_and(|column| column.storage_mode == ColumnStorageMode::Default);
+        if !by_row {
+            let rows = self.scan_table_with_schema_columns(table, schema, &[position])?;
+            return Ok(rows
+                .iter()
+                .filter_map(|row| row.values.get(position).and_then(crate::serial_columns::integer_in))
+                .max());
+        }
+        let missing = self.missing_values(table)?;
+        let prefix = format!("data:{table}:");
+        let mut read_opts = ReadOptions::default();
+        read_opts.set_total_order_seek(true);
+        let iter = self.db.iterator_opt(
+            IteratorMode::From(prefix.as_bytes(), rocksdb::Direction::Forward),
+            read_opts,
+        );
+        let mut largest: Option<i64> = None;
+        for item in iter {
+            let (key, raw) = item.map_err(|e| Error::storage(format!("Iterator error: {e}")))?;
+            if !key.starts_with(prefix.as_bytes()) {
+                break;
+            }
+            let values =
+                self.decode_rowstore_column_values(&raw, &[position], schema.columns.len(), missing.as_deref())?;
+            largest = largest.max(values.first().and_then(crate::serial_columns::integer_in));
+        }
+        Ok(largest)
+    }
+
     /// Scan all tuples in a table
     ///
     /// Returns a vector of tuples. In the future, this should return an iterator
@@ -23514,7 +23549,7 @@ impl StorageEngine {
             for (i, col) in schema.columns.iter().enumerate() {
                 crate::note_explicit_identity_pk(self, table_name, col, tuple.values.get(i));
                 if col.primary_key && matches!(tuple.values.get(i), Some(crate::Value::Null)) {
-                    let filled = crate::pk_autofill_value(self, table_name, col, row_id)?;
+                    let filled = crate::pk_autofill_value(self, table_name, &schema.columns, col, row_id)?;
                     if let Some(slot) = tuple.values.get_mut(i) {
                         *slot = filled;
                         generated_identity = true;
@@ -23759,7 +23794,7 @@ impl StorageEngine {
         for (i, col) in schema.columns.iter().enumerate() {
             crate::note_explicit_identity_pk(self, table_name, col, tuple.values.get(i));
             if col.primary_key && matches!(tuple.values.get(i), Some(crate::Value::Null)) {
-                let filled = crate::pk_autofill_value(self, table_name, col, row_id)?;
+                let filled = crate::pk_autofill_value(self, table_name, &schema.columns, col, row_id)?;
                 if let Some(slot) = tuple.values.get_mut(i) {
                     *slot = filled;
                     generated_identity = true;
@@ -29211,7 +29246,7 @@ impl StorageEngine {
         for (i, col) in schema.columns.iter().enumerate() {
             crate::note_explicit_identity_pk(self, table_name, col, tuple.values.get(i));
             if col.primary_key && matches!(tuple.values.get(i), Some(crate::Value::Null)) {
-                let filled = crate::pk_autofill_value(self, table_name, col, row_id)?;
+                let filled = crate::pk_autofill_value(self, table_name, &schema.columns, col, row_id)?;
                 if let Some(slot) = tuple.values.get_mut(i) {
                     *slot = filled;
                     generated_identity = true;

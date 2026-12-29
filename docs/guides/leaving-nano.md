@@ -29,7 +29,7 @@ complete. A failed dump leaves no file and does not touch an existing one.
 |---|---|
 | a `VECTOR(n)` column | `CREATE EXTENSION IF NOT EXISTS vector;` first (pgvector must be installed) |
 | an HNSW index | `USING hnsw ("col" vector_<metric>_ops)` with the index's own metric |
-| a SERIAL / IDENTITY column | `SERIAL` / `BIGSERIAL`, then `setval(pg_get_serial_sequence(…), max(key))` so new keys continue after the loaded ones |
+| a SERIAL / IDENTITY column | a `SERIAL` primary key: `SERIAL` / `BIGSERIAL`, then `setval(pg_get_serial_sequence(…), max(key))` so new keys continue after the loaded ones. Any other: `DEFAULT nextval(…)` with its sequence, or `GENERATED … AS IDENTITY` with its options, and the sequence's position |
 | a `gin` / `gist` index on a plain column | written as a `-- NOT PORTABLE:` comment and listed in the header (PostgreSQL needs an operator class it cannot infer) |
 
 Everything the dump does not carry is listed at the top of the file as `-- NOT CARRIED:`

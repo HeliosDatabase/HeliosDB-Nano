@@ -577,6 +577,35 @@ impl DdlJournal {
         self.inner.lock().overlay.get(key).cloned()
     }
 
+    /// Change the value this transaction staged for `key`, in place: `change` gets the
+    /// staged bytes and gives the new ones. The change belongs to the statement that
+    /// staged the key, so a `ROLLBACK TO` a later savepoint keeps it. `None`: the
+    /// transaction has not staged the key.
+    pub(crate) fn change_staged<T>(
+        &self,
+        key: &[u8],
+        change: impl FnOnce(&[u8]) -> Result<(Vec<u8>, T)>,
+    ) -> Result<Option<T>> {
+        let mut inner = self.inner.lock();
+        let Some(StagedCatalogOp::Put(staged)) = inner.overlay.get(key) else {
+            return Ok(None);
+        };
+        let (changed, answer) = change(staged)?;
+        inner
+            .overlay
+            .insert(key.to_vec(), StagedCatalogOp::Put(changed.clone()));
+        let recorded = inner
+            .statements
+            .iter_mut()
+            .rev()
+            .flat_map(|statement| statement.catalog_ops.iter_mut().rev())
+            .find(|(staged_key, _)| staged_key.as_slice() == key);
+        if let Some((_, op)) = recorded {
+            *op = StagedCatalogOp::Put(changed);
+        }
+        Ok(Some(answer))
+    }
+
     /// Collect all overlay entries whose key starts with `prefix`.
     pub fn scan_overlay_prefix(&self, prefix: &[u8]) -> Vec<(Vec<u8>, StagedCatalogOp)> {
         let inner = self.inner.lock();

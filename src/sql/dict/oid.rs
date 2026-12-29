@@ -180,7 +180,7 @@ impl DictOids {
                 .map(|definition| definition.name.to_lowercase())
                 .collect();
             for table in &tables {
-                for column in catalog.list_identity_columns(table)? {
+                for column in crate::serial_columns::counted_columns(&catalog, table)? {
                     sequences.push(format!("{table}_{column}_seq").to_lowercase());
                 }
             }

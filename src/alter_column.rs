@@ -22,7 +22,8 @@ use std::sync::Arc;
 
 use super::{AlterStatement, RowStep};
 use crate::error::{NOT_NULL_VIOLATION_MARKER, UNSUPPORTED_STATEMENT_KIND_MARKER};
-use crate::sql::logical_plan::AlterColumnAction;
+use crate::serial_columns;
+use crate::sql::logical_plan::{AlterColumnAction, IdentityClause};
 use crate::storage;
 use crate::storage::row_shape::ColumnFill;
 use crate::{sql, ColumnStorageMode, DataType, EmbeddedDatabase, Error, Result, Tuple, Value};
@@ -95,7 +96,7 @@ impl EmbeddedDatabase {
             AlterColumnAction::SetDataType { data_type, using } => {
                 self.alter_column_set_type(st, position, data_type, using.as_deref())
             }
-            AlterColumnAction::AddIdentity => self.alter_column_add_identity(st, position),
+            AlterColumnAction::AddIdentity(clause) => self.alter_column_add_identity(st, position, clause),
             AlterColumnAction::DropIdentity { if_exists } => self.alter_column_drop_identity(st, position, *if_exists),
             AlterColumnAction::SetStatistics(target) => self.alter_column_set_statistics(st, position, *target),
         }
@@ -104,6 +105,21 @@ impl EmbeddedDatabase {
     fn alter_column_is_identity(&self, st: &mut AlterStatement<'_>, name: &str) -> Result<bool> {
         let catalog = self.storage.catalog();
         Ok(st.identity_mut(&catalog)?.iter().any(|c| c.eq_ignore_ascii_case(name)))
+    }
+
+    /// Was the column declared `GENERATED … AS IDENTITY`? A SERIAL one was not.
+    fn alter_column_is_generated_identity(&self, st: &mut AlterStatement<'_>, name: &str) -> Result<bool> {
+        let catalog = self.storage.catalog();
+        Ok(serial_columns::kind_in(st.identity_mut(&catalog)?, name).is_some())
+    }
+
+    /// The column's entries leave the identity record.
+    fn alter_column_forget_identity(&self, st: &mut AlterStatement<'_>, name: &str) -> Result<()> {
+        let catalog = self.storage.catalog();
+        st.identity_mut(&catalog)?
+            .retain(|entry| !serial_columns::entry_column(entry).eq_ignore_ascii_case(name));
+        st.identity_changed = true;
+        Ok(())
     }
 
     /// `SET DEFAULT expr` / `DROP DEFAULT`.
@@ -139,6 +155,20 @@ impl EmbeddedDatabase {
                  DROP IDENTITY first",
                 name, st.table, UNSUPPORTED_STATEMENT_KIND_MARKER
             )));
+        }
+        if default.is_none() && serial_columns::sequence_in_default(current.as_deref()).is_some() {
+            if self.alter_column_is_generated_identity(st, &name)? {
+                return Err(Error::Raised {
+                    sqlstate: "42601".to_string(),
+                    message: format!("column \"{}\" of relation \"{}\" is an identity column", name, st.table),
+                    detail: None,
+                    hint: Some("Use ALTER TABLE ... ALTER COLUMN ... DROP IDENTITY instead.".to_string()),
+                });
+            }
+            // A SERIAL column without its default is a plain one.
+            if self.alter_column_is_identity(st, &name)? {
+                self.alter_column_forget_identity(st, &name)?;
+            }
         }
         // What an INSERT using it would find out, now: a stable default that cannot
         // be evaluated or cast to the column's type is refused, nothing written.
@@ -176,12 +206,16 @@ impl EmbeddedDatabase {
         Ok(())
     }
 
-    /// `ADD GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY`. Generated keys come from
-    /// the table's row-id allocator, which fills an omitted integer PRIMARY KEY: on
-    /// any other column the clause would record an identity nothing fills, so it is
-    /// refused.
-    fn alter_column_add_identity(&self, st: &mut AlterStatement<'_>, position: usize) -> Result<()> {
-        let (name, data_type, primary_key, has_default) = {
+    /// `ADD GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY [(options)]`. The one key
+    /// column of the table goes on being numbered by the row counter, above the keys in
+    /// use; any other column, and one with options, gets a sequence of its own.
+    fn alter_column_add_identity(
+        &self,
+        st: &mut AlterStatement<'_>,
+        position: usize,
+        clause: &IdentityClause,
+    ) -> Result<()> {
+        let (name, data_type, nullable, has_default) = {
             let column = st
                 .schema
                 .get_column_at(position)
@@ -189,11 +223,12 @@ impl EmbeddedDatabase {
             (
                 column.name.clone(),
                 column.data_type.clone(),
-                column.primary_key,
+                column.nullable,
                 column.default_expr.is_some(),
             )
         };
-        if self.alter_column_is_identity(st, &name)? {
+        let serial_default = has_default && !self.alter_column_is_generated_identity(st, &name)?;
+        if !serial_default && self.alter_column_is_identity(st, &name)? {
             return Err(Error::query_execution(format!(
                 "column \"{}\" of relation \"{}\" is already an identity column",
                 name, st.table
@@ -211,38 +246,52 @@ impl EmbeddedDatabase {
                 name, st.table, data_type
             )));
         }
-        if !primary_key {
-            return Err(unsupported(
-                format_args!(
-                    "ALTER TABLE … ALTER COLUMN … ADD GENERATED … AS IDENTITY on \"{}\", which is not the primary \
-                     key of \"{}\",",
+        let counted = serial_columns::row_counter_column(&st.schema).is_some_and(|key| key.name == name)
+            && serial_columns::is_row_counter_clause(Some(clause), &st.table, &name, &data_type);
+        if !counted && nullable {
+            return Err(Error::sql_state(
+                "55000",
+                format!(
+                    "column \"{}\" of relation \"{}\" must be declared NOT NULL before identity can be added",
                     name, st.table
                 ),
-                ": generated keys are assigned to an integer PRIMARY KEY column only",
             ));
         }
+        let default = if counted {
+            None
+        } else {
+            let sequence = serial_columns::new_sequence(&self.storage, &st.table, &name, &data_type, Some(clause))?;
+            let default = serial_columns::nextval_of(&sequence.definition.name);
+            st.sequences.create(sequence);
+            Some(default)
+        };
         let catalog = self.storage.catalog();
-        st.identity_mut(&catalog)?.push(name);
+        st.identity_mut(&catalog)?
+            .extend(serial_columns::entries_for(&name, Some(clause)));
         st.identity_changed = true;
-        // As CREATE TABLE leaves an identity key: an omitted value reaches the
-        // allocator as NULL.
-        st.schema
+        let column = st
+            .schema
             .get_column_at_mut(position)
-            .ok_or_else(|| Error::internal("column index out of bounds"))?
-            .nullable = true;
+            .ok_or_else(|| Error::internal("column index out of bounds"))?;
+        if counted {
+            // As CREATE TABLE leaves such a key: an omitted value reaches the
+            // allocator as NULL.
+            column.nullable = true;
+        } else {
+            column.default_expr = Self::serialize_default_expr(&default);
+        }
         Ok(())
     }
 
     /// `DROP IDENTITY [IF EXISTS]`: the column keeps its values and its key; an
     /// INSERT must give it a value from now on.
     fn alter_column_drop_identity(&self, st: &mut AlterStatement<'_>, position: usize, if_exists: bool) -> Result<()> {
-        let (name, primary_key) = {
-            let column = st
-                .schema
-                .get_column_at(position)
-                .ok_or_else(|| Error::internal("column index out of bounds"))?;
-            (column.name.clone(), column.primary_key)
-        };
+        let column = st
+            .schema
+            .get_column_at(position)
+            .cloned()
+            .ok_or_else(|| Error::internal("column index out of bounds"))?;
+        let name = column.name.clone();
         if !self.alter_column_is_identity(st, &name)? {
             if if_exists {
                 return Ok(());
@@ -252,14 +301,21 @@ impl EmbeddedDatabase {
                 name, st.table
             )));
         }
-        let catalog = self.storage.catalog();
-        st.identity_mut(&catalog)?.retain(|c| !c.eq_ignore_ascii_case(&name));
-        st.identity_changed = true;
-        if primary_key {
-            st.schema
-                .get_column_at_mut(position)
-                .ok_or_else(|| Error::internal("column index out of bounds"))?
-                .nullable = false;
+        self.alter_column_forget_identity(st, &name)?;
+        let numbered = serial_columns::sequence_in_default(column.default_expr.as_deref()).is_some();
+        if numbered {
+            let table = st.table.clone();
+            st.sequences.column_let_go(&self.storage.catalog(), &table, &column)?;
+        }
+        let left = st
+            .schema
+            .get_column_at_mut(position)
+            .ok_or_else(|| Error::internal("column index out of bounds"))?;
+        if numbered {
+            left.default_expr = None;
+        }
+        if left.primary_key {
+            left.nullable = false;
         }
         Ok(())
     }

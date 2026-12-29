@@ -318,6 +318,25 @@ async fn replace_into_twice_leaves_one_row_and_sets_last_insert_id() {
     assert_eq!(c.rows("SELECT * FROM r").await, ["1|w"]);
 }
 
+/// An AUTO_INCREMENT column that is one part of the key was stored as NULL or as a
+/// number nobody asked for. Leaving it out, NULL and 0 all ask for the next value.
+#[tokio::test]
+async fn auto_increment_in_a_composite_key_is_numbered() {
+    let mut c = MySqlTestClient::login(test_db()).await;
+    c.ok("CREATE TABLE l (id INT NOT NULL AUTO_INCREMENT, a INT NOT NULL, v VARCHAR(20), PRIMARY KEY (id, a))")
+        .await;
+    assert_eq!(c.ok_insert("INSERT INTO l (a, v) VALUES (7, 'x')").await, (1, 1));
+    assert_eq!(
+        c.ok_insert("INSERT INTO l (id, a, v) VALUES (NULL, 7, 'y')").await,
+        (1, 2)
+    );
+    assert_eq!(c.ok_insert("INSERT INTO l (id, a, v) VALUES (0, 7, 'z')").await, (1, 3));
+    assert_eq!(
+        c.rows("SELECT id, a, v FROM l ORDER BY id").await,
+        ["1|7|x", "2|7|y", "3|7|z"]
+    );
+}
+
 #[tokio::test]
 async fn insert_ignore_select_skips_duplicates() {
     let mut c = MySqlTestClient::login(test_db()).await;

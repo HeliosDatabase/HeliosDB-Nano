@@ -494,10 +494,12 @@ fn decode_binary_copy_cell(
 }
 
 /// Build a parameterized `INSERT INTO <rel> (<cols>) VALUES ($1, $2), ...` batch
-/// and flat parameter vector for a slice of binary-decoded rows.
+/// and flat parameter vector for a slice of binary-decoded rows. `overriding`: the
+/// rows give a `GENERATED ALWAYS` column its value, which COPY stores.
 pub(super) fn build_parameterized_insert_batch(
     quoted_rel: &str,
     col_names: &[String],
+    overriding: bool,
     rows: &[Vec<Value>],
 ) -> Option<(String, Vec<Value>)> {
     if rows.is_empty() || col_names.is_empty() {
@@ -522,10 +524,16 @@ pub(super) fn build_parameterized_insert_batch(
         tuples_sql.push(format!("({})", placeholders.join(", ")));
     }
 
+    let clause = if overriding {
+        format!(" {}", crate::serial_columns::overriding_system_clause())
+    } else {
+        String::new()
+    };
     let sql = format!(
-        "INSERT INTO {} ({}) VALUES {}",
+        "INSERT INTO {} ({}){} VALUES {}",
         quoted_rel,
         quoted_cols.join(", "),
+        clause,
         tuples_sql.join(", ")
     );
     Some((sql, params))

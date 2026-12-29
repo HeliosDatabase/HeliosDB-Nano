@@ -502,6 +502,11 @@ impl PartitionCreate<'_> {
         self.partition_of.is_some()
     }
 
+    /// Does the statement create a partitioned table?
+    pub(crate) fn is_partitioned(&self) -> bool {
+        self.key.is_some()
+    }
+
     pub(crate) fn parent_table(&self) -> Option<&str> {
         self.partition_of.as_ref().map(|(p, _)| p.as_str())
     }
@@ -5792,8 +5797,45 @@ impl EmbeddedDatabase {
                 });
             }
         }
-
         self.partition_fill_generated_ids(table, &schema, &mut column_list, &mut rows, &evaluator, txn)?;
+        // Non-key SERIAL and IDENTITY columns draw from the parent table's sequence here:
+        // an attached partition may have no default of its own for them.
+        let mut drawn: Vec<(usize, LogicalExpr)> = Vec::new();
+        for column in &schema.columns {
+            let in_key = table
+                .key
+                .columns
+                .iter()
+                .any(|key| key.eq_ignore_ascii_case(&column.name));
+            let Some(sequence) = crate::serial_columns::sequence_in_default(column.default_expr.as_deref()) else {
+                continue;
+            };
+            if in_key {
+                continue;
+            }
+            let slot = match column_list.iter().position(|c| c.eq_ignore_ascii_case(&column.name)) {
+                Some(slot) => slot,
+                None => {
+                    column_list.push(column.name.clone());
+                    for row in rows.iter_mut() {
+                        row.push(LogicalExpr::DefaultValue);
+                    }
+                    column_list.len() - 1
+                }
+            };
+            drawn.push((slot, crate::serial_columns::nextval_of(&sequence)));
+        }
+        if !drawn.is_empty() {
+            for row in rows.iter_mut() {
+                for &(slot, ref nextval) in &drawn {
+                    if matches!(row.get(slot), Some(LogicalExpr::DefaultValue)) {
+                        if let Some(cell) = row.get_mut(slot) {
+                            *cell = LogicalExpr::Literal(evaluator.evaluate(nextval, &empty)?);
+                        }
+                    }
+                }
+            }
+        }
 
         if table.auto_spec.is_some() || table.reference_spec.is_some() {
             self.storage
@@ -6004,6 +6046,13 @@ impl EmbeddedDatabase {
                 match added.iter_mut().find(|(id, _)| *id == cluster) {
                     Some((_, rows)) => *rows += 1,
                     None => added.push((cluster, 1)),
+                }
+            }
+            for (slot, next) in &drawn {
+                if let Some(cell) = row.get_mut(*slot) {
+                    if matches!(cell, LogicalExpr::DefaultValue) {
+                        *cell = LogicalExpr::Literal(evaluator.evaluate(next, &empty)?);
+                    }
                 }
             }
         }
@@ -7410,6 +7459,33 @@ impl EmbeddedDatabase {
                         )));
                     }
                     self.reference_keep_key(target, constraint_name)?;
+                }
+                LogicalPlan::AlterTableAddColumn {
+                    column_def,
+                    if_not_exists,
+                    ..
+                } if column_def.is_identity && column_def.default.is_none() => {
+                    let schema = self.storage.catalog().get_table_schema(target)?;
+                    if *if_not_exists && schema.columns.iter().any(|c| c.name == column_def.name) {
+                        continue;
+                    }
+                    return Err(partition::unsupported(format!(
+                        "adding serial or identity column \"{}\" to partitioned table \"{}\"",
+                        column_def.name,
+                        display_name(target)
+                    )));
+                }
+                LogicalPlan::AlterTableAlterColumn {
+                    column_name,
+                    action:
+                        sql::logical_plan::AlterColumnAction::AddIdentity(_)
+                        | sql::logical_plan::AlterColumnAction::DropIdentity { .. },
+                    ..
+                } => {
+                    return Err(partition::unsupported(format!(
+                        "adding or dropping the identity of column \"{column_name}\" of partitioned table \"{}\"",
+                        display_name(target)
+                    )));
                 }
                 LogicalPlan::AlterTableAddUnique { columns, .. } => {
                     self.partition_admit_key(table, columns, "UNIQUE", txn)?;

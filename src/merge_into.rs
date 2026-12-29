@@ -872,6 +872,8 @@ fn compile_merge_with(
         )));
     }
     let target_schema = catalog.get_table_schema(&target)?;
+    // Its GENERATED ALWAYS columns take DEFAULT only.
+    let always = crate::serial_columns::always_columns(&catalog, &target, &target_schema)?;
     let bare_target = target.rsplit('.').next().unwrap_or(&target).to_string();
     let target_label = syntax.target_alias.clone().unwrap_or(bare_target);
 
@@ -998,6 +1000,7 @@ fn compile_merge_with(
                     let value = if is_default_keyword(value) {
                         None
                     } else {
+                        crate::serial_columns::refuse_assignment(&always, &column.name)?;
                         Some(binder.bind(value, sides, "a SET expression")?)
                     };
                     out.push((column.name.clone(), value));
@@ -1030,10 +1033,17 @@ fn compile_merge_with(
                     )));
                 }
                 let mut out = Vec::with_capacity(values.len());
-                for value in values {
+                for (position, value) in values.iter().enumerate() {
                     out.push(if is_default_keyword(value) {
                         None
                     } else {
+                        let given = match &names {
+                            Some(names) => names.get(position).map(String::as_str),
+                            None => target_schema.columns.get(position).map(|column| column.name.as_str()),
+                        };
+                        if let Some(given) = given {
+                            crate::serial_columns::refuse_given(&always, given)?;
+                        }
                         Some(binder.bind(value, sides, "an INSERT value")?)
                     });
                 }

@@ -140,6 +140,56 @@ fn a_sequence_used_as_an_insert_value_is_checked_for_the_inserting_role() {
 }
 
 #[test]
+fn a_role_that_may_insert_may_have_its_rows_numbered() {
+    let db = setup();
+    db.execute("CREATE TABLE jobs (what TEXT, no SERIAL)").unwrap();
+    db.execute("GRANT INSERT ON jobs TO app").unwrap();
+    let app = login(&db, "app");
+    let other = login(&db, "other");
+    for params in [false, true] {
+        run(&db, app, params, "INSERT INTO jobs (what) VALUES ('x')").unwrap();
+        assert_error(
+            run(&db, other, params, "INSERT INTO jobs (what) VALUES ('x')"),
+            "permission denied for table jobs",
+            "INSERT without the privilege",
+        );
+        assert_error(
+            count(&db, other, params, "SELECT nextval('jobs_no_seq')"),
+            "permission denied for sequence jobs_no_seq",
+            "nextval of the column's sequence",
+        );
+        assert_error(
+            count(&db, app, params, "SELECT setval('jobs_no_seq', 100)"),
+            "permission denied for sequence jobs_no_seq",
+            "INSERT is not UPDATE on the sequence",
+        );
+    }
+    assert_eq!(answer(&db, "SELECT max(no) FROM jobs"), Value::Int4(2));
+}
+
+/// `OWNED BY`, as an SQL dump writes it, for a table in a schema.
+#[test]
+fn a_sequence_owned_by_a_column_in_a_schema_is_the_columns() {
+    let db = setup();
+    db.execute("CREATE SCHEMA sales").unwrap();
+    db.execute("CREATE TABLE sales.jobs (what TEXT, no SERIAL)").unwrap();
+    db.execute("ALTER SEQUENCE \"jobs_no_seq\" OWNED BY \"sales\".\"jobs\".\"no\"")
+        .unwrap();
+    db.execute("GRANT USAGE ON SCHEMA sales TO app").unwrap();
+    db.execute("GRANT INSERT ON sales.jobs TO app").unwrap();
+    let app = login(&db, "app");
+    for params in [false, true] {
+        run(&db, app, params, "INSERT INTO sales.jobs (what) VALUES ('x')").unwrap();
+    }
+    assert_eq!(answer(&db, "SELECT max(no) FROM sales.jobs"), Value::Int4(2));
+    assert_error(
+        db.execute("DROP SEQUENCE jobs_no_seq"),
+        "other objects depend on it",
+        "DROP SEQUENCE of the column's sequence",
+    );
+}
+
+#[test]
 fn the_creator_owns_the_sequence() {
     let db = setup();
     db.execute("GRANT CREATE ON SCHEMA public TO app").unwrap();

@@ -553,6 +553,14 @@ fn default_of(column: &Column) -> LogicalExpr {
         .unwrap_or(LogicalExpr::Literal(Value::Null))
 }
 
+/// Does the default of `column` draw a number from a sequence?
+fn draws_a_number(column: &Column) -> bool {
+    column
+        .default_expr
+        .as_deref()
+        .is_some_and(|json| json.to_ascii_lowercase().contains("nextval"))
+}
+
 /// `INSERT … VALUES`: the generated columns of `schema` computed for every row.
 /// The column list comes back explicit, each generated column in it with its
 /// generation expression over the row's own value expressions (a column the row
@@ -601,6 +609,7 @@ pub(crate) fn rewrite_insert(
                 }
             }
             let mut unknown_key: Option<String> = None;
+            let mut draws = false;
             let value = substitute(expr, &|name| {
                 let source = schema
                     .columns
@@ -613,7 +622,9 @@ pub(crate) fn rewrite_insert(
                 }
             });
             // A key the storage layer assigns (an omitted serial or identity
-            // primary key) has no value at plan time.
+            // primary key) has no value at plan time. A default that draws from a
+            // sequence is evaluated once, for the row: `recompute_row` computes
+            // this column from what it gave.
             let mut read = Vec::new();
             columns_read(expr, &mut read);
             for name in read {
@@ -627,6 +638,7 @@ pub(crate) fn rewrite_insert(
                 if left_out && source.primary_key && source.default_expr.is_none() {
                     unknown_key = Some(source.name.clone());
                 }
+                draws |= left_out && draws_a_number(source);
             }
             if let Some(key) = unknown_key {
                 return Err(Error::query_execution(format!(
@@ -635,6 +647,11 @@ pub(crate) fn rewrite_insert(
                     column.name
                 )));
             }
+            let value = if draws {
+                LogicalExpr::Literal(Value::Null)
+            } else {
+                value
+            };
             match given {
                 Some(position) => {
                     if let Some(slot) = out.get_mut(position) {
@@ -771,6 +788,16 @@ fn rewrite_insert_select(
     let mut aliases = source_names.clone();
     let mut out_columns = listed.clone();
     for (_, column, expr) in &generated {
+        let mut read = Vec::new();
+        columns_read(expr, &mut read);
+        // As in `rewrite_insert`: the number is drawn once, for the row.
+        let draws = read.iter().any(|name| {
+            schema.columns.iter().any(|c| {
+                c.name.eq_ignore_ascii_case(name)
+                    && !listed.iter().any(|listed| listed.eq_ignore_ascii_case(&c.name))
+                    && draws_a_number(c)
+            })
+        });
         let value = substitute(expr, &|name| {
             let source_column = schema.columns.iter().find(|c| c.name.eq_ignore_ascii_case(name))?;
             match listed
@@ -782,7 +809,11 @@ fn rewrite_insert_select(
                 None => Some(default_of(source_column)),
             }
         });
-        exprs.push(value);
+        exprs.push(if draws {
+            LogicalExpr::Literal(Value::Null)
+        } else {
+            value
+        });
         aliases.push(column.name.clone());
         out_columns.push(column.name.clone());
     }
@@ -970,6 +1001,21 @@ pub(crate) fn recompute_row(schema: &Schema, tuple: &mut crate::Tuple) -> Result
     for (position, value) in computed {
         if let Some(slot) = tuple.values.get_mut(position) {
             *slot = value;
+        }
+    }
+    Ok(())
+}
+
+/// [`recompute_row`] for a row an INSERT is about to write, and the NOT NULL rule of
+/// its generated columns: an INSERT cannot check it before they are computed.
+pub(crate) fn recompute_inserted_row(schema: &Schema, tuple: &mut crate::Tuple) -> Result<()> {
+    recompute_row(schema, tuple)?;
+    for (column, value) in schema.columns.iter().zip(&tuple.values) {
+        if !column.nullable && matches!(value, Value::Null) && is_generated_default(column.default_expr.as_deref()) {
+            return Err(Error::constraint_violation(format!(
+                "NOT NULL constraint violated: cannot insert NULL into column '{}'",
+                column.name
+            )));
         }
     }
     Ok(())

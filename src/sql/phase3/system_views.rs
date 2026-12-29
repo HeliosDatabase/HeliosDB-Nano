@@ -5609,7 +5609,7 @@ impl SystemViewRegistry {
             ]));
         }
         for table_name in &tables {
-            for col_name in catalog.list_identity_columns(table_name)? {
+            for col_name in crate::serial_columns::counted_columns(&catalog, table_name)? {
                 let seq_name = format!("{table_name}_{col_name}_seq");
                 if !seen_seq.insert(seq_name.to_lowercase()) {
                     continue;
@@ -5681,10 +5681,10 @@ impl SystemViewRegistry {
                 continue;
             };
             // KanttBan #23 phase 2.4: cache the IDENTITY column list
-            // for this table so we can set attidentity = 'd' on the
-            // right rows. Empty / missing record → no identity cols
+            // for this table so we can set attidentity ('a' for GENERATED
+            // ALWAYS, 'd' for the others) on the right rows. Empty / missing record → no identity cols
             // → every column gets attidentity = ''.
-            let identity_cols = catalog.list_identity_columns(table_name).unwrap_or_default();
+            let identity_cols = catalog.identity_record(table_name).unwrap_or_default();
             let statistics_targets = catalog.column_statistics_targets(table_name).unwrap_or_default();
 
             match catalog.get_table_schema(table_name) {
@@ -5695,6 +5695,11 @@ impl SystemViewRegistry {
                         let ndims: i32 = match &column.data_type {
                             DataType::Array(_) => 1,
                             _ => 0,
+                        };
+                        let attidentity = match crate::serial_columns::kind_in(&identity_cols, &column.name) {
+                            Some(crate::serial_columns::IdentityKind::Always) => "a",
+                            _ if is_identity_col => "d",
+                            _ => "",
                         };
                         let has_default = column.default_expr.is_some() || is_identity_col;
                         let is_generated =
@@ -5709,7 +5714,7 @@ impl SystemViewRegistry {
                             Value::Int4(-1),                                                          // atttypmod
                             Value::Boolean(false),                                                    // attisdropped
                             Value::Int4(ndims),                                                       // attndims
-                            Value::String(if is_identity_col { "d".into() } else { String::new() }),  // attidentity
+                            Value::String(attidentity.into()),                                        // attidentity
                             Value::String(if is_generated { "s".into() } else { String::new() }),     // attgenerated
                             Value::Boolean(has_default),                                              // atthasdef
                             Value::Int4(0), // attcollation (default)
@@ -6250,7 +6255,7 @@ impl SystemViewRegistry {
         // sequence already owns.
         for table_name in catalog.list_tables()? {
             let schema = catalog.get_table_schema(&table_name).ok();
-            for col_name in catalog.list_identity_columns(&table_name)? {
+            for col_name in crate::serial_columns::counted_columns(&catalog, &table_name)? {
                 let seq_name = format!("{table_name}_{col_name}_seq");
                 if !seen.insert(seq_name.to_lowercase()) {
                     continue;
@@ -6336,7 +6341,10 @@ impl SystemViewRegistry {
                     // column returned nothing.
                     let is_identity = identity_cols.iter().any(|c| c.eq_ignore_ascii_case(&col.name));
                     let adsrc = if is_identity {
-                        format!("nextval('{table_name}_{}_seq'::regclass)", col.name)
+                        format!(
+                            "nextval('{}'::regclass)",
+                            crate::serial_columns::shown_sequence(table_name, col)
+                        )
                     } else if let Some(def) = &col.default_expr {
                         crate::sql::logical_plan::default_expr_json_to_sql(def).unwrap_or_else(|| def.clone())
                     } else {
@@ -7249,7 +7257,7 @@ impl SystemViewRegistry {
             // the schema/identity lookups below); the introspection ROW shows
             // the real schema and the bare table name.
             let (disp_schema, disp_table) = crate::sql::Planner::split_schema_key(table_name);
-            let identity_cols = catalog.list_identity_columns(table_name).unwrap_or_default();
+            let identity_cols = catalog.identity_record(table_name).unwrap_or_default();
             match catalog.get_table_schema(table_name) {
                 Ok(schema) => {
                     #[cfg(test)]
@@ -7260,24 +7268,35 @@ impl SystemViewRegistry {
                         let pg_type_name = format_pg_type_name(&column.data_type);
                         let is_identity_col = identity_cols.iter().any(|c| c.eq_ignore_ascii_case(&column.name));
                         // KanttBan #23 (v3.31.1 phase 2): identity
-                        // metadata. We always report BY DEFAULT — we
-                        // don't track GENERATED ALWAYS separately
-                        // (SERIAL maps to BY DEFAULT, IDENTITY can be
-                        // either; defaulting to the user-friendly
-                        // form). identity_start / identity_increment
-                        // / identity_maximum / identity_minimum
-                        // match the bigint defaults (1 / 1 / max /
-                        // 1). identity_cycle = NO.
+                        // metadata. SERIAL maps to BY DEFAULT.
+                        // identity_start / identity_increment /
+                        // identity_maximum / identity_minimum are those of
+                        // the column's own sequence, or the bigint
+                        // defaults (1 / 1 / max / 1).
+                        let own = if is_identity_col {
+                            crate::serial_columns::own_sequence(&catalog, table_name, column)?
+                        } else {
+                            None
+                        };
+                        let always = crate::serial_columns::kind_in(&identity_cols, &column.name)
+                            == Some(crate::serial_columns::IdentityKind::Always);
                         let (is_identity_str, id_gen, id_start, id_incr, id_max, id_min, id_cycle) = if is_identity_col
                         {
                             (
                                 Value::String("YES".into()),
-                                Value::String("BY DEFAULT".into()),
-                                Value::String("1".into()),
-                                Value::String("1".into()),
-                                Value::String(i64::MAX.to_string()),
-                                Value::String("1".into()),
-                                Value::String("NO".into()),
+                                Value::String(if always { "ALWAYS" } else { "BY DEFAULT" }.into()),
+                                Value::String(own.as_ref().map_or(1, |s| s.start_value).to_string()),
+                                Value::String(own.as_ref().map_or(1, |s| s.increment_by).to_string()),
+                                Value::String(own.as_ref().map_or(i64::MAX, |s| s.max_value).to_string()),
+                                Value::String(own.as_ref().map_or(1, |s| s.min_value).to_string()),
+                                Value::String(
+                                    if own.as_ref().is_some_and(|s| s.cycle) {
+                                        "YES"
+                                    } else {
+                                        "NO"
+                                    }
+                                    .into(),
+                                ),
                             )
                         } else {
                             (
@@ -7292,7 +7311,10 @@ impl SystemViewRegistry {
                         };
                         let generation = crate::generated_columns::generation_sql(column.default_expr.as_deref());
                         let column_default = if is_identity_col {
-                            Value::String(format!("nextval('{table_name}_{}_seq'::regclass)", column.name,))
+                            Value::String(format!(
+                                "nextval('{}'::regclass)",
+                                crate::serial_columns::shown_sequence(table_name, column)
+                            ))
                         } else if generation.is_some() {
                             Value::Null
                         } else {

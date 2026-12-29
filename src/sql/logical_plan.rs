@@ -1577,8 +1577,8 @@ pub enum AlterColumnAction {
         /// `USING expr`, over the row as it is.
         using: Option<Box<LogicalExpr>>,
     },
-    /// `ADD GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY`.
-    AddIdentity,
+    /// `ADD GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY [(options)]`.
+    AddIdentity(IdentityClause),
     /// `DROP IDENTITY [IF EXISTS]`.
     DropIdentity {
         /// `IF EXISTS` was given.
@@ -2387,6 +2387,32 @@ pub struct ColumnDef {
     /// ColumnDefs deserialised from pre-v3.31.1 plans still work.
     #[serde(default)]
     pub is_identity: bool,
+    /// What `GENERATED … AS IDENTITY (…)` said. `None` for a SERIAL column and
+    /// for a SQLite rowid alias. Not stored: plans are persisted by position.
+    #[serde(skip)]
+    pub identity: Option<IdentityClause>,
+}
+
+/// A `GENERATED { ALWAYS | BY DEFAULT } AS IDENTITY [(options)]` clause. An
+/// option that was not given is `None`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct IdentityClause {
+    /// `ALWAYS`: an INSERT may not give the column a value.
+    pub always: bool,
+    /// `SEQUENCE NAME name`.
+    pub sequence: Option<String>,
+    /// `START [WITH] n`.
+    pub start: Option<i64>,
+    /// `INCREMENT [BY] n`.
+    pub increment: Option<i64>,
+    /// `MINVALUE n`.
+    pub min_value: Option<i64>,
+    /// `MAXVALUE n`.
+    pub max_value: Option<i64>,
+    /// `CACHE n`.
+    pub cache: Option<i64>,
+    /// `CYCLE`.
+    pub cycle: bool,
 }
 
 /// Table-level constraint for CREATE TABLE

@@ -903,6 +903,20 @@ impl BranchFreeze {
         self.sync_flags(&registry);
     }
 
+    /// The chain of every live branch: the levels it reads through, oldest first, its
+    /// own last.
+    pub(crate) fn live_chains(&self) -> Vec<Vec<u64>> {
+        let registry = self.registry.read();
+        let mut chains: Vec<Vec<u64>> = registry
+            .nodes
+            .iter()
+            .filter(|(_, node)| node.live)
+            .filter_map(|(id, _)| registry.chain_of(*id).map(|chain| chain.to_vec()))
+            .collect();
+        chains.sort_unstable();
+        chains
+    }
+
     /// All live branches that read through `level`, and `level`'s own chain.
     pub(crate) fn children_and_chain(&self, level: u64) -> (Vec<LiveChild>, Vec<u64>) {
         let registry = self.registry.read();

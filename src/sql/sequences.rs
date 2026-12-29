@@ -591,6 +591,7 @@ pub fn warm_load(engine: &StorageEngine) -> Result<()> {
     let ns = namespace_of(engine);
     for listed in defs {
         let _owner = ns.mutation_owner(&listed.name).lock();
+        crate::serial_columns::settle_position(engine, &listed.name)?;
         let mut guard = ns.store.lock();
         if let Some(current) = guard.get(&listed.name) {
             current.check_available()?;
@@ -710,7 +711,7 @@ impl SeqRuntime {
 /// Ascending (`incr > 0`): `cur + incr`; on `checked_add` overflow or
 /// `n > max` -> if `cycle` returns `min`, else `Err` with the PG message.
 /// Descending mirrors (`n < min` -> cycle to `max` or `Err`).
-fn checked_step(name: &str, cur: i64, incr: i64, min: i64, max: i64, cycle: bool) -> Result<i64> {
+pub(crate) fn checked_step(name: &str, cur: i64, incr: i64, min: i64, max: i64, cycle: bool) -> Result<i64> {
     match cur.checked_add(incr) {
         Some(n) if incr > 0 && n <= max => Ok(n),
         Some(n) if incr < 0 && n >= min => Ok(n),
@@ -789,6 +790,11 @@ fn runtime_for(ns: &SeqNamespace, name: &str) -> Result<Arc<SeqRuntime>> {
     }
     // A cache miss releases the map before waiting for a mutation owner.
     let _owner = ns.mutation_owner(name).lock();
+    // The sequence of a column of an earlier version finds its place when it is first
+    // used: not under the lock of the map, which every sequence shares.
+    if let Some(engine) = ns.engine() {
+        crate::serial_columns::settle_position(&engine, name)?;
+    }
     let mut guard = ns.store.lock();
     if let Some(rt) = guard.get(name) {
         rt.check_available()?;
@@ -872,6 +878,9 @@ fn try_nextval_in(ns: &SeqNamespace, name: &str) -> Result<i64> {
     // Spec R5.6 (decision 2(f)): a value handed out is not handed back, so a statement
     // that took one is refused for a concurrent schema change, never retried.
     crate::storage::layout_epochs::note_side_effect("a sequence value was taken");
+    if let Some(value) = next_staged_value(ns, name)? {
+        return Ok(value);
+    }
     loop {
         let rt = runtime_for(ns, name)?;
 
@@ -1056,6 +1065,71 @@ fn try_nextval_in(ns: &SeqNamespace, name: &str) -> Result<i64> {
     }
 }
 
+/// The next value of a sequence the running transaction created or restarted: only
+/// this transaction sees it so far, and its state is still the transaction's to
+/// write. `None`: any other sequence.
+fn next_staged_value(ns: &SeqNamespace, name: &str) -> Result<Option<i64>> {
+    if crate::storage::ddl_journal::current_non_empty().is_none() {
+        return Ok(None);
+    }
+    let Some(engine) = ns.engine() else {
+        return Ok(None);
+    };
+    let Some(def) = engine.catalog().get_sequence(name)? else {
+        return Ok(None);
+    };
+    let moved = crate::storage::Catalog::change_staged_sequence_state(name, |state| {
+        let next = if state.is_called {
+            checked_step(
+                name,
+                state.last_reserved,
+                def.increment_by,
+                def.min_value,
+                def.max_value,
+                def.cycle,
+            )?
+        } else {
+            state.last_reserved
+        };
+        Ok(PersistedSeqState {
+            last_reserved: next,
+            is_called: true,
+        })
+    })?;
+    Ok(moved.map(|state| state.last_reserved))
+}
+
+/// `setval` of a sequence the running transaction created or restarted (see
+/// [`next_staged_value`]). `false`: any other sequence.
+fn set_staged_value(ns: &SeqNamespace, name: &str, value: i64, is_called: bool) -> Result<bool> {
+    if crate::storage::ddl_journal::current_non_empty().is_none() {
+        return Ok(false);
+    }
+    let Some(engine) = ns.engine() else {
+        return Ok(false);
+    };
+    let Some(def) = engine.catalog().get_sequence(name)? else {
+        return Ok(false);
+    };
+    let moved = crate::storage::Catalog::change_staged_sequence_state(name, |_| {
+        check_setval_bounds(name, value, def.min_value, def.max_value)?;
+        Ok(PersistedSeqState {
+            last_reserved: value,
+            is_called,
+        })
+    })?;
+    Ok(moved.is_some())
+}
+
+fn check_setval_bounds(name: &str, value: i64, min: i64, max: i64) -> Result<()> {
+    if value < min || value > max {
+        return Err(Error::query_execution(format!(
+            "setval: value {value} is out of bounds for sequence \"{name}\" (min {min}, max {max})"
+        )));
+    }
+    Ok(())
+}
+
 /// DATABASE-wide "last value served for `name`", or 0 if never served.
 ///
 /// sprinter 7903b7111cb4: this is NOT what SQL `currval('s')` evaluates to any
@@ -1167,6 +1241,10 @@ pub(crate) fn resolve_target(raw: &str) -> Result<SequenceTarget> {
     let Some(engine) = persist_handle() else {
         return Ok(SequenceTarget::Named(raw.to_string()));
     };
+    // A transaction that changed the schema sees tables no one else does.
+    if crate::storage::ddl_journal::current_non_empty().is_some() {
+        return resolve_target_uncached(&engine, raw);
+    }
     let generation = engine.schema_generation();
     let key = (engine.instance_id(), raw.to_string());
     if let Some(known) = TARGETS.get(&key) {
@@ -1203,15 +1281,36 @@ fn resolve_target_uncached(engine: &StorageEngine, raw: &str) -> Result<Sequence
             if !catalog.is_identity_column(&table, column).unwrap_or(false) {
                 continue;
             }
-            // Only a primary key is filled from the row counter.
-            let generated_key = catalog.get_table_schema(&table).is_ok_and(|table_schema| {
-                table_schema
-                    .columns
-                    .iter()
-                    .any(|known| known.primary_key && known.name.eq_ignore_ascii_case(column))
-            });
-            if generated_key {
-                return Ok(SequenceTarget::Serial { table });
+            let Ok(table_schema) = catalog.get_table_schema(&table) else {
+                continue;
+            };
+            // The row counter numbers one column at most; the name is not its when
+            // another table's column has a sequence that is called so.
+            let numbered = crate::serial_columns::row_counter_column(&table_schema)
+                .is_some_and(|known| known.name.eq_ignore_ascii_case(column));
+            if numbered {
+                let taken = catalog
+                    .get_sequence(bare)?
+                    .and_then(|sequence| sequence.owned_by_table)
+                    .is_some_and(|owner| owner != table);
+                if !taken {
+                    return Ok(SequenceTarget::Serial { table });
+                }
+                continue;
+            }
+            // A sequence of its own: under the name it was given, when that is not
+            // the one asked for.
+            let own = table_schema
+                .columns
+                .iter()
+                .find(|known| known.name.eq_ignore_ascii_case(column))
+                .map(|known| crate::serial_columns::own_sequence(&catalog, &table, known))
+                .transpose()?
+                .flatten();
+            if let Some(own) = own {
+                if schema.is_some() || catalog.get_sequence(bare)?.is_none() {
+                    return Ok(SequenceTarget::Named(own.name));
+                }
             }
         }
     }
@@ -1219,6 +1318,14 @@ fn resolve_target_uncached(engine: &StorageEngine, raw: &str) -> Result<Sequence
         return Ok(SequenceTarget::Named(bare.to_string()));
     }
     Ok(SequenceTarget::Named(raw.to_string()))
+}
+
+/// Does `name` stand for the row counter of a table?
+pub(crate) fn names_row_counter(engine: &StorageEngine, name: &str) -> Result<bool> {
+    Ok(matches!(
+        resolve_target_uncached(engine, name)?,
+        SequenceTarget::Serial { .. }
+    ))
 }
 
 /// `setval` on a serial column's generator: the next generated key is
@@ -1268,6 +1375,9 @@ pub fn try_setval(name: &str, value: i64, is_called: bool) -> Result<i64> {
     let ns = namespace();
     let resolved = resolve_sequence_key(&ns, name);
     let name = resolved.as_ref();
+    if set_staged_value(&ns, name, value, is_called)? {
+        return Ok(value);
+    }
     loop {
         let rt = runtime_for(&ns, name)?;
         #[cfg(feature = "internal-tests")]
@@ -1277,12 +1387,7 @@ pub fn try_setval(name: &str, value: i64, is_called: bool) -> Result<i64> {
         if !ns.runtime_is_current(name, &rt)? {
             continue;
         }
-        if value < rt.min_value || value > rt.max_value {
-            return Err(Error::query_execution(format!(
-                "setval: value {} is out of bounds for sequence \"{}\" (min {}, max {})",
-                value, name, rt.min_value, rt.max_value
-            )));
-        }
+        check_setval_bounds(name, value, rt.min_value, rt.max_value)?;
 
         // Durably persist FIRST (skipped for volatile runtimes), so the new
         // high-water is on disk before any in-memory window change is observable.

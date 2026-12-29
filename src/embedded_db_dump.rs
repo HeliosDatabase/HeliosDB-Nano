@@ -565,7 +565,7 @@ impl DatabaseInterface for EmbeddedDatabase {
         for def in catalog.list_sequences()? {
             let last_value = match crate::sql::sequences::peek_last_served_on(&self.storage, &def.name) {
                 Some(v) => Some(v),
-                None => match catalog.get_sequence_state(&def.name)? {
+                None => match crate::serial_columns::position_of(&self.storage, &def)? {
                     Some(st) if st.is_called => Some(st.last_reserved),
                     _ => None,
                 },
@@ -584,7 +584,17 @@ impl DatabaseInterface for EmbeddedDatabase {
         }
 
         for table in &tables {
-            let identity = catalog.list_identity_columns(table)?;
+            // With how they were declared, and every other column that has a
+            // sequence to itself.
+            let mut identity = catalog.identity_record(table)?;
+            let schema = catalog.get_table_schema(table)?;
+            for column in &schema.columns {
+                if !crate::serial_columns::is_recorded(&identity, &column.name)
+                    && crate::serial_columns::own_sequence(&catalog, table, column)?.is_some()
+                {
+                    identity.push(column.name.clone());
+                }
+            }
             if !identity.is_empty() {
                 objects.identity_columns.push((table.clone(), identity));
             }
@@ -1554,6 +1564,14 @@ impl DatabaseRestoreInterface for EmbeddedDatabase {
         Ok(())
     }
 
+    fn number_restored_columns(&mut self) -> Result<()> {
+        self.number_unnumbered_columns()
+    }
+
+    fn raise_restored_sequences(&mut self, tables: &[String]) -> Result<()> {
+        self.raise_sequences_of(tables)
+    }
+
     fn restore_schema_objects(&mut self, objects: &SchemaObjects) -> Result<()> {
         use crate::storage::dump::sql_text;
         for line in &objects.not_carried {
@@ -1570,6 +1588,8 @@ impl DatabaseRestoreInterface for EmbeddedDatabase {
                 continue;
             }
             self.storage.catalog().register_identity_columns(table, columns)?;
+            // The dump keeps the sequences' owners in this way only.
+            crate::serial_columns::own_restored_sequences(&self.storage.catalog(), table)?;
         }
         for index in &objects.indexes {
             self.execute(&sql_text::index_dump_ddl(index))?;

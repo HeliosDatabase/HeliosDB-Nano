@@ -6947,15 +6947,17 @@ impl<'a> Executor<'a> {
         let modified_exprs: Vec<LogicalExpr> = exprs
             .iter()
             .enumerate()
-            .map(|(i, expr)| match window_indices.get(&i) {
-                Some(&k) => LogicalExpr::BoundColumn {
-                    index: input_col_count + k,
-                    table: None,
-                    name: aliases.get(i).cloned().unwrap_or_default(),
-                },
-                None => expr.clone(),
+            .map(|(i, expr)| {
+                Ok(match window_indices.get(&i) {
+                    Some(&k) => LogicalExpr::BoundColumn {
+                        index: input_col_count + k,
+                        table: None,
+                        name: aliases.get(i).cloned().unwrap_or_default(),
+                    },
+                    None => self.materialize_subqueries(expr)?,
+                })
             })
-            .collect();
+            .collect::<Result<Vec<_>>>()?;
 
         Ok(Box::new(
             ProjectOperator::new_with_distinct_on(
@@ -7169,7 +7171,11 @@ impl<'a> Executor<'a> {
                     && !storage.is_branch_active()
                     && !Self::is_registry_backed_system_view(table_name)
                 {
-                    let tuples = storage.scan_table_with_offset_limit(table_name, offset, limit)?;
+                    let distinct = matches!(input, LogicalPlan::Project { distinct: true, .. });
+                    let most = limit.saturating_add(offset);
+                    let skip = if distinct { 0 } else { offset };
+                    let tuples = storage.scan_table_with_offset_limit(table_name, skip, if distinct { most } else { limit })?;
+                    let whole_table = tuples.len() < most;
                     let scan_op = Box::new(
                         ScanOperator::new(
                             table_name.clone(),
@@ -7180,7 +7186,7 @@ impl<'a> Executor<'a> {
                         )
                         .with_timeout(self.timeout_ctx.clone()),
                     );
-                    let final_input: Box<dyn PhysicalOperator> = if let LogicalPlan::Project {
+                    let mut final_input: Box<dyn PhysicalOperator> = if let LogicalPlan::Project {
                         exprs,
                         aliases,
                         distinct,
@@ -7206,9 +7212,21 @@ impl<'a> Executor<'a> {
                     } else {
                         scan_op
                     };
-                    return Ok(Box::new(
-                        LimitOperator::new(final_input, limit, 0).with_timeout(self.timeout_ctx.clone()),
-                    ));
+                    if !distinct {
+                        return Ok(Box::new(
+                            LimitOperator::new(final_input, limit, 0).with_timeout(self.timeout_ctx.clone()),
+                        ));
+                    }
+                    let mut left = Vec::new();
+                    while let Some(row) = final_input.next()? {
+                        left.push(row);
+                    }
+                    if whole_table || left.len() >= most {
+                        let left = Box::new(MaterializedOperator::new(left, final_input.schema()));
+                        return Ok(Box::new(
+                            LimitOperator::new(left, limit, offset).with_timeout(self.timeout_ctx.clone()),
+                        ));
+                    }
                 }
             }
         }
@@ -7804,6 +7822,9 @@ impl<'a> Executor<'a> {
                     if !*if_exists && !catalog.sequence_exists(name)? {
                         return Err(Error::query_execution(format!("sequence \"{name}\" does not exist")));
                     }
+                    crate::serial_columns::refuse_drop_of_own(&catalog, name)?;
+                    // Spec R5.3: both deletes and the logical-WAL entry (GH#36) are ONE
+                    // write group.
                     let mut ddl = crate::storage::DdlBatch::new(storage);
                     crate::storage::Catalog::stage_sequence_drop(name, &mut ddl)?;
                     ddl.commit().map(Some)

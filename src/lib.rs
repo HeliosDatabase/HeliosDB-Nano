@@ -339,6 +339,7 @@ mod partition_reference_exec; // PARTITION BY REFERENCE: rows go where their par
 mod partition_settle; // shared placement settling, sweeping, and upkeep scheduling
 mod partition_vector_exec; // PARTITION BY VECTOR: training, splits, routing
 mod routine_body; // one statement of a routine body, run for its interpreter
+mod serial_columns; // where SERIAL and IDENTITY columns draw their values from
 mod sharded_lru;
 mod sql_prepared; // SQL PREPARE / EXECUTE as a client sees them, and pg_prepared_statements
 #[doc(hidden)]
@@ -1643,22 +1644,29 @@ pub(crate) fn note_explicit_identity_pk(
 
 /// The generated key of an integer primary key: the row id, counted from the last
 /// `TRUNCATE … RESTART IDENTITY` (`StorageEngine::generated_identity`).
+///
+/// The row counter numbers the ONLY column of a key (`columns` are the table's). A
+/// part of a composite key left out of a statement has no value of its own: a SERIAL
+/// part drew from its sequence before the row got here (`serial_columns`), for any
+/// other part PostgreSQL refuses the row, and so does this.
 pub(crate) fn pk_autofill_value(
     storage: &crate::storage::StorageEngine,
     table_name: &str,
+    columns: &[Column],
     col: &Column,
     row_id: u64,
 ) -> Result<Value> {
+    let only_key = columns.iter().filter(|c| c.primary_key).count() <= 1;
     match col.data_type {
-        DataType::Int2 => Ok(Value::Int2(storage.generated_identity(table_name, row_id)? as i16)),
-        DataType::Int4 => Ok(Value::Int4(storage.generated_identity(table_name, row_id)? as i32)),
-        DataType::Int8 => Ok(Value::Int8(storage.generated_identity(table_name, row_id)? as i64)),
+        DataType::Int2 if only_key => Ok(Value::Int2(storage.generated_identity(table_name, row_id)? as i16)),
+        DataType::Int4 if only_key => Ok(Value::Int4(storage.generated_identity(table_name, row_id)? as i32)),
+        DataType::Int8 if only_key => Ok(Value::Int8(storage.generated_identity(table_name, row_id)? as i64)),
         _ => {
             // The two halves of the same rule, pinned together: anything the
             // match above does not fill must be something
             // `is_identity_pk_type` also rejects.
             debug_assert!(
-                !is_identity_pk_type(&col.data_type),
+                !(only_key && is_identity_pk_type(&col.data_type)),
                 "is_identity_pk_type admits a type pk_autofill_value cannot fill"
             );
             // PostgreSQL's own wording. The trailing marker const is what both
@@ -2644,6 +2652,9 @@ struct FastLiteralInsertSpec {
     /// validate constraints — while the COPY batch path (W2.1,
     /// `copy_bulk_insert`) validates them in-batch and stays on the fast path.
     constraints: Option<std::sync::Arc<sql::TableConstraints>>,
+    /// A listed column is `GENERATED ALWAYS AS IDENTITY`: an INSERT may not give
+    /// it a value (its planner refuses it), COPY may.
+    gives_always_column: bool,
 }
 
 #[derive(Clone)]
@@ -9226,7 +9237,7 @@ impl EmbeddedDatabase {
                     DataType::Float4 => Value::Float4(key as f32),
                     DataType::Float8 => Value::Float8(key as f64),
                     DataType::Numeric => Value::Numeric(key.to_string()),
-                    _ => crate::pk_autofill_value(&self.storage, table_name, target_col, row_id)?,
+                    _ => crate::pk_autofill_value(&self.storage, table_name, &schema.columns, target_col, row_id)?,
                 };
                 return Ok((col_index, filled));
             }
@@ -11288,7 +11299,11 @@ impl EmbeddedDatabase {
             // PostgreSQL does. The old `&& !primary_key` clause could therefore
             // only ever fire for the plain-PK case, where it was wrong — it
             // silently invented a primary key from the row id (#108).
-            if matches!(val, Value::Null) && !target_col.nullable {
+            // A generated column is computed, and then checked, below.
+            if matches!(val, Value::Null)
+                && !target_col.nullable
+                && !generated_columns::is_generated_default(target_col.default_expr.as_deref())
+            {
                 return Err(Error::constraint_violation(format!(
                     "NOT NULL constraint violated: cannot insert NULL into column '{}'",
                     target_col.name
@@ -11700,7 +11715,12 @@ impl EmbeddedDatabase {
         // itself (recovery, index rebuilds, a pending merge's finish) ran before any
         // statement could, so the writer-lock detector starts here.
         self.storage.write_gate().arm_row_lock_detector();
+        serial_columns::forget_old_columns(&self.storage);
         if !self.storage.is_physical_standby() && self.storage.write_gate().is_open() {
+            // Tables of earlier versions: what their SERIAL columns draw from.
+            if let Err(e) = self.number_unnumbered_columns() {
+                tracing::warn!("the SERIAL and IDENTITY columns of existing tables were not looked through: {e}");
+            }
             let needs_move_rt = self.storage.shard_state().move_listen_addr.read().is_some()
                 || crate::shard::moves::records::list_move_records(self.storage.db().as_ref())
                     .map(|recs| recs.iter().any(|r| r.state.is_active()))
@@ -12730,6 +12750,13 @@ impl EmbeddedDatabase {
             return Ok(0);
         }
 
+        // Where its SERIAL and IDENTITY columns draw from.
+        let mut planned_columns = columns.clone();
+        let partitioned = partition_create.as_ref().is_some_and(|create| create.is_partitioned());
+        let new_sequences =
+            crate::serial_columns::plan_new_table(&self.storage, name, &mut planned_columns, partitioned)?;
+        let columns = &planned_columns;
+
         let schema_columns: Vec<Column> = Self::create_table_schema_columns(columns);
 
         let schema = Schema::new(schema_columns);
@@ -12812,14 +12839,11 @@ impl EmbeddedDatabase {
         // IDENTITY / SERIAL columns to a side-table so
         // pg_sequences / pg_attrdef / information_schema.columns
         // can surface them to drizzle-kit's introspection.
-        let identity_cols: Vec<String> = columns
-            .iter()
-            .filter(|c| c.is_identity)
-            .map(|c| c.name.clone())
-            .collect();
+        let identity_cols = crate::serial_columns::record_for(columns);
         if !identity_cols.is_empty() {
             catalog.stage_identity_columns(name, &identity_cols, &mut ddl)?;
         }
+        crate::serial_columns::stage_new_sequences(&catalog, &new_sequences, &mut ddl)?;
 
         // The partition key and bound records, in the statement's one write group.
         if let Some(create) = &partition_create {
@@ -13801,10 +13825,17 @@ impl EmbeddedDatabase {
                             if needs_cast {
                                 value = evaluator.cast_value(value, target_type)?;
                             }
+                            // As `DEFAULT` above.
+                            if crate::serial_columns::mysql_asks_for_next(target_col, &value) {
+                                continue;
+                            }
 
                             // Enforce NOT NULL constraint for explicitly provided values
                             if let Some(target_col_ref) = schema.get_column_at(target_col_idx) {
-                                if matches!(value, Value::Null) && !target_col_ref.nullable {
+                                if matches!(value, Value::Null)
+                                    && !target_col_ref.nullable
+                                    && !generated_columns::is_generated_default(target_col_ref.default_expr.as_deref())
+                                {
                                     return Err(Error::constraint_violation(format!(
                                         "NOT NULL constraint violated: cannot insert NULL into column '{}'",
                                         target_col_ref.name
@@ -13865,7 +13896,10 @@ impl EmbeddedDatabase {
                         for (idx, col) in schema.columns.iter().enumerate() {
                             // `nullable` already exempts SERIAL/IDENTITY (#108).
                             if !col.nullable {
-                                if matches!(final_values_vec.get(idx), Some(Value::Null)) {
+                                // A generated column is computed and checked below.
+                                if matches!(final_values_vec.get(idx), Some(Value::Null))
+                                    && !generated_columns::is_generated_default(col.default_expr.as_deref())
+                                {
                                     return Err(Error::constraint_violation(format!(
                                         "NOT NULL constraint violated: cannot insert NULL into column '{}'",
                                         col.name
@@ -13905,7 +13939,7 @@ impl EmbeddedDatabase {
                                 continue;
                             }
                         }
-                        generated_columns::recompute_row(&schema, &mut tuple)?;
+                        generated_columns::recompute_inserted_row(&schema, &mut tuple)?;
                         if let Some(ref sg) = shard_guard {
                             sg.check_insert(&tuple, Some(txn))?;
                         }
@@ -14518,7 +14552,7 @@ impl EmbeddedDatabase {
                         for (i, col) in schema.columns.iter().enumerate() {
                             crate::note_explicit_identity_pk(&self.storage, table_name, col, tuple.values.get(i));
                             if col.primary_key && matches!(tuple.values.get(i), Some(Value::Null)) {
-                                let filled = crate::pk_autofill_value(&self.storage, table_name, col, row_id)?;
+                                let filled = crate::pk_autofill_value(&self.storage, table_name, &schema.columns, col, row_id)?;
                                 if let Some(slot) = tuple.values.get_mut(i) {
                                     *slot = filled;
                                     generated_identity = true;
@@ -18285,6 +18319,8 @@ impl EmbeddedDatabase {
             Err(e) => return Some(Err(e)),
         };
 
+        // A default may draw from a sequence of this database.
+        let _seq_ns = sql::sequences::EngineScope::enter(&self.storage);
         let mut tuples = Vec::with_capacity(rows.len());
         for params in rows {
             match Self::materialize_fast_param_insert_tuple(&spec, params) {
@@ -18616,7 +18652,7 @@ impl EmbeddedDatabase {
                 for (i, col) in spec.schema.columns.iter().enumerate() {
                     crate::note_explicit_identity_pk(&self.storage, &spec.table_name, col, tuple.values.get(i));
                     if col.primary_key && matches!(tuple.values.get(i), Some(Value::Null)) {
-                        match crate::pk_autofill_value(&self.storage, &spec.table_name, col, row_id) {
+                        match crate::pk_autofill_value(&self.storage, &spec.table_name, &spec.schema.columns, col, row_id) {
                             Ok(filled) => {
                                 if let Some(slot) = tuple.values.get_mut(i) {
                                     *slot = filled;
@@ -18715,6 +18751,8 @@ impl EmbeddedDatabase {
         if rows.is_empty() {
             return Ok(Ok(0));
         }
+        // A default may draw from a sequence of this database.
+        let _seq_ns = sql::sequences::EngineScope::enter(&self.storage);
         // W3.2: COPY class scope for the batch write below.
         let _wv = write_volume::stmt_scope(write_volume::StmtClass::Copy);
         if self.in_transaction()
@@ -19130,7 +19168,7 @@ impl EmbeddedDatabase {
         if spec.all_columns_explicit_no_default {
             Self::check_not_null_for_materialized_insert(&tuple_values, &spec.schema)?;
         } else {
-            Self::apply_defaults_and_check_not_null(&mut tuple_values, &spec.schema, &user_provided)?;
+            Self::apply_defaults_and_check_not_null(&mut tuple_values, &spec.schema, &user_provided, false)?;
         }
         Ok(Tuple::new(tuple_values))
     }
@@ -19560,10 +19598,13 @@ impl EmbeddedDatabase {
             return None;
         }
 
+        let always = crate::serial_columns::always_columns(&catalog, table_name, &schema).ok()?;
+        let mut gives_always_column = false;
         let mut col_indices = Vec::with_capacity(column_names.len());
         let mut target_types = Vec::with_capacity(column_names.len());
         let mut provided_columns = vec![false; schema.columns.len()];
         for col_name in &column_names {
+            gives_always_column |= always.iter().any(|column| column.eq_ignore_ascii_case(col_name));
             let col_idx = match schema.get_column_index(col_name) {
                 Some(idx) => idx,
                 None => return None,
@@ -19589,6 +19630,7 @@ impl EmbeddedDatabase {
             target_types,
             all_columns_explicit_no_default: provided_columns.iter().all(|provided| *provided),
             constraints,
+            gives_always_column,
         });
         self.fast_literal_insert_cache
             .put(cache_key, std::sync::Arc::clone(&spec));
@@ -19642,9 +19684,9 @@ impl EmbeddedDatabase {
         }
 
         let result = if spec.all_columns_explicit_no_default {
-            Self::check_not_null_for_materialized_insert(&tuple_values, &spec.schema)
+            Self::check_explicit_row(&mut tuple_values, &spec.schema)
         } else {
-            Self::apply_defaults_and_check_not_null(&mut tuple_values, &spec.schema, &user_provided)
+            Self::apply_defaults_and_check_not_null(&mut tuple_values, &spec.schema, &user_provided, false)
         };
         if let Err(e) = result {
             return Some(Err(e));
@@ -19927,11 +19969,25 @@ impl EmbeddedDatabase {
         }
 
         if spec.all_columns_explicit_no_default {
-            Self::check_not_null_for_materialized_insert(&tuple_values, &spec.schema)?;
+            Self::check_explicit_row(&mut tuple_values, &spec.schema)?;
         } else {
-            Self::apply_defaults_and_check_not_null(&mut tuple_values, &spec.schema, &user_provided)?;
+            Self::apply_defaults_and_check_not_null(&mut tuple_values, &spec.schema, &user_provided, false)?;
         }
         Ok(Tuple::new(tuple_values))
+    }
+
+    /// The checks of a row that gives every column a value.
+    fn check_explicit_row(tuple_values: &mut [Value], schema: &Schema) -> Result<()> {
+        let asks_for_next = schema
+            .columns
+            .iter()
+            .zip(tuple_values.iter())
+            .any(|(col, value)| crate::serial_columns::mysql_asks_for_next(col, value));
+        if asks_for_next {
+            let given = vec![true; schema.columns.len()];
+            return Self::apply_defaults_and_check_not_null(tuple_values, schema, &given, false);
+        }
+        Self::check_not_null_for_materialized_insert(tuple_values, schema)
     }
 
     fn check_not_null_for_materialized_insert(tuple_values: &[Value], schema: &Schema) -> Result<()> {
@@ -21484,6 +21540,7 @@ impl EmbeddedDatabase {
                 })
                 .is_some_and(|spec| {
                     spec.constraints.is_none()
+                        && !spec.gives_always_column
                         && self.shard_fast_write_info(&spec.table_name).is_some()
                         && self.storage.fast_row_write_is_bounded(&spec.table_name, &spec.schema)
                 })
@@ -21872,6 +21929,7 @@ impl EmbeddedDatabase {
             if let Some(txn) = txn {
                 txn.note_own_history_cut(&new_key);
             }
+            self.number_columns_of_branches();
         } else {
             // Regular view: move the metadata record; rebind its creator schema
             // to the destination so a bare reference in the body binds there.
@@ -22398,6 +22456,7 @@ impl EmbeddedDatabase {
         }
 
         self.storage.rename_table(table_name, new_table_name)?;
+        self.number_columns_of_branches();
         if let Some(txn) = txn {
             txn.note_own_history_cut(new_table_name);
         }
@@ -22538,7 +22597,7 @@ impl EmbeddedDatabase {
         };
         // W2.1: this literal path cannot validate FK/CHECK — defer to the
         // generic path for constrained tables (COPY has its own batch path).
-        if spec.constraints.is_some() {
+        if spec.constraints.is_some() || spec.gives_always_column {
             return None;
         }
         let tuple = match Self::materialize_fast_literal_insert_tuple(&spec, values_str)? {
@@ -22660,7 +22719,7 @@ impl EmbeddedDatabase {
                 Err(e) => return Some(Err(e)),
             };
             // W2.1: FK/CHECK validation is not performed on this literal path.
-            if spec.constraints.is_some() {
+            if spec.constraints.is_some() || spec.gives_always_column {
                 return None;
             }
 
@@ -22681,7 +22740,7 @@ impl EmbeddedDatabase {
                 Err(e) => return Some(Err(e)),
             };
         // W2.1: FK/CHECK validation is not performed on this literal path.
-        if spec.constraints.is_some() {
+        if spec.constraints.is_some() || spec.gives_always_column {
             return None;
         }
 
@@ -22980,7 +23039,7 @@ impl EmbeddedDatabase {
         for (i, col) in schema.columns.iter().enumerate() {
             crate::note_explicit_identity_pk(&self.storage, table_name, col, tuple.values.get(i));
             if col.primary_key && matches!(tuple.values.get(i), Some(Value::Null)) {
-                let filled = crate::pk_autofill_value(&self.storage, table_name, col, row_id)?;
+                let filled = crate::pk_autofill_value(&self.storage, table_name, &schema.columns, col, row_id)?;
                 if let Some(slot) = tuple.values.get_mut(i) {
                     *slot = filled;
                     generated_identity = true;
@@ -23218,6 +23277,15 @@ impl EmbeddedDatabase {
             }
             (pk_cols_in_index_order, where_to_pk_pos)
         };
+
+        // The planner answers for an assignment to a GENERATED ALWAYS column.
+        let always = crate::serial_columns::always_columns(&catalog, table_name, &schema).ok()?;
+        if set_cols
+            .iter()
+            .any(|set_col| always.iter().any(|column| column.eq_ignore_ascii_case(set_col)))
+        {
+            return None;
+        }
 
         let mut assignments = Vec::with_capacity(set_cols.len());
         let mut assignment_columns = Vec::with_capacity(set_cols.len());
@@ -29505,7 +29573,7 @@ impl EmbeddedDatabase {
                     // runs inside the storage layer — we leave primary
                     // keys NULL here on purpose so the counter picks the
                     // row_id.
-                    Self::apply_defaults_and_check_not_null(&mut tuple_values, &schema, &user_provided)?;
+                    Self::apply_defaults_and_check_not_null(&mut tuple_values, &schema, &user_provided, true)?;
 
                     let mut tuple = Tuple::new(tuple_values);
 
@@ -29534,7 +29602,7 @@ impl EmbeddedDatabase {
                             continue;
                         }
                     }
-                    generated_columns::recompute_row(&schema, &mut tuple)?;
+                    generated_columns::recompute_inserted_row(&schema, &mut tuple)?;
 
                     // The row of an upsert that belongs to another partition is here only
                     // to find the row with its key, and was checked where it belongs.
@@ -29665,7 +29733,7 @@ impl EmbeddedDatabase {
                                         staged.values.get(i),
                                     );
                                     if col.primary_key && matches!(staged.values.get(i), Some(Value::Null)) {
-                                        let value = crate::pk_autofill_value(&self.storage, table_name, col, row_id)?;
+                                        let value = crate::pk_autofill_value(&self.storage, table_name, &schema.columns, col, row_id)?;
                                         if let Some(slot) = staged.values.get_mut(i) {
                                             *slot = value;
                                             generated_identity = true;
@@ -29727,7 +29795,7 @@ impl EmbeddedDatabase {
                                         filled.values.get(i),
                                     );
                                     if col.primary_key && matches!(filled.values.get(i), Some(Value::Null)) {
-                                        let value = crate::pk_autofill_value(&self.storage, table_name, col, row_id)?;
+                                        let value = crate::pk_autofill_value(&self.storage, table_name, &schema.columns, col, row_id)?;
                                         if let Some(slot) = filled.values.get_mut(i) {
                                             *slot = value;
                                         }
@@ -32729,6 +32797,9 @@ impl EmbeddedDatabase {
                 }
             }
         }
+        // A dump of an earlier version: NULL in SERIAL columns, and no sequences.
+        let older_dump = serial_columns::is_older_dump(sql);
+        let _keep_nulls = older_dump.then(serial_columns::KeepNulls::enter);
         let mut executed = 0u64;
         for (index, statement) in statements.iter().enumerate() {
             let trimmed = crate::protocol::postgres::handler::pg_skip_leading_comments(statement);
@@ -32745,6 +32816,9 @@ impl EmbeddedDatabase {
                 ))
             })?;
             executed += 1;
+        }
+        if older_dump {
+            self.raise_column_sequences()?;
         }
         Ok(executed)
     }
@@ -38531,6 +38605,7 @@ impl EmbeddedDatabase {
                 })
                 .is_some_and(|spec| {
                     spec.constraints.is_none()
+                        && !spec.gives_always_column
                         && self.shard_fast_write_info(&spec.table_name).is_some()
                         && (!crate::runtime_offload::statement_offload()
                             || self.storage.fast_row_write_is_bounded(&spec.table_name, &spec.schema))
@@ -44806,10 +44881,14 @@ impl EmbeddedDatabase {
     /// `user_provided[i] = true` for every column index that appeared
     /// in the INSERT's column list (or for positional inserts with
     /// the column's index inside the provided VALUES row).
+    ///
+    /// `generated_later`: the caller computes the generated columns from the row
+    /// and checks them itself (`generated_columns::recompute_inserted_row`).
     pub(crate) fn apply_defaults_and_check_not_null(
         tuple_values: &mut [Value],
         schema: &Schema,
         user_provided: &[bool],
+        generated_later: bool,
     ) -> Result<()> {
         let evaluator = sql::Evaluator::new(std::sync::Arc::new(schema.clone()));
         let empty_tuple = Tuple::new(vec![]);
@@ -44819,23 +44898,28 @@ impl EmbeddedDatabase {
                 Some(s) => s,
                 None => continue,
             };
-            let is_null = matches!(slot, Value::Null);
-            let was_omitted = user_provided.get(idx).copied().unwrap_or(false) == false;
+            let asks_for_next = crate::serial_columns::mysql_asks_for_next(col, slot);
+            let is_null = asks_for_next || matches!(slot, Value::Null);
+            let was_omitted = asks_for_next || user_provided.get(idx).copied().unwrap_or(false) == false;
 
-            if is_null && was_omitted {
+            // Its expression is no default to evaluate here.
+            let generated = is_null && generated_columns::is_generated_default(col.default_expr.as_deref());
+            if generated && generated_later {
+                continue;
+            }
+
+            if is_null && was_omitted && !generated {
                 // Try the column's DEFAULT expression.
                 if let Some(json) = &col.default_expr {
                     if let Ok(default_expr) = serde_json::from_str::<sql::LogicalExpr>(json) {
-                        if let Ok(v) = evaluator.evaluate(&default_expr, &empty_tuple) {
-                            let casted = if v.data_type() != col.data_type {
-                                // A failed default conversion is a statement
-                                // error, not a request to insert SQL NULL.
-                                evaluator.cast_value(v, &col.data_type)?
-                            } else {
-                                v
-                            };
-                            *slot = casted;
-                        }
+                        // A default that fails is a statement error (a sequence at
+                        // its last value), not a request to insert SQL NULL.
+                        let v = evaluator.evaluate(&default_expr, &empty_tuple)?;
+                        *slot = if v.data_type() != col.data_type {
+                            evaluator.cast_value(v, &col.data_type)?
+                        } else {
+                            v
+                        };
                     }
                 }
             }

@@ -1,0 +1,46 @@
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "SoftwareApplication",
+      "@id": "https://github.com/HeliosDatabase/HeliosDB-Nano#software",
+      "name": "HeliosDB-Nano",
+      "applicationCategory": "DatabaseApplication",
+      "operatingSystem": "Linux (x86_64, aarch64), macOS (Apple Silicon), Windows (x86_64)",
+      "softwareVersion": "5.6.0",
+      "datePublished": "2026-12-29",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "url": "https://www.heliosdb.com",
+      "codeRepository": "https://github.com/HeliosDatabase/HeliosDB-Nano",
+      "releaseNotes": "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/main/docs/release-notes/v5.6.0.md",
+      "description": "Single-binary or embeddable Rust ACID database unifying PostgreSQL 18 declarative & AI-native partitioning (RANGE/LIST/HASH, AUTO LIST/INTERVAL, LIFECYCLE, VECTOR, REFERENCE, HILBERT/ZORDER, COMMUNITY, hidden transforms), full sequence-backed SERIAL/IDENTITY columns, MySQL, HTTP/BaaS, Pinecone, DynamoDB, GraphQL, Hrana, OADS v0.1, 0.45 ms zero-tax branching, persistent PQ-HNSW vector search, BM25/Hybrid-RRF, AES-256-GCM TDE, physical HA standbys, 16,384-slot sharding, and role-governed MCP."
+    },
+    {
+      "@type": "TechArticle",
+      "@id": "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/main/docs/release-notes/v5.6.0.md",
+      "headline": "HeliosDB-Nano 5.6.0 release notes: PostgreSQL 18 & AI-native partitioning (Waves P1-P8), full SERIAL/IDENTITY sequences, RocksDB Phase 0, and v5.5.1 fixes",
+      "datePublished": "2026-12-29",
+      "about": {
+        "@id": "https://github.com/HeliosDatabase/HeliosDB-Nano#software"
+      },
+      "isBasedOn": [
+        "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/main/CHANGELOG.md",
+        "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/main/docs/compatibility/partitioning.md",
+        "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/main/docs/guides/crash-recovery.md"
+      ]
+    },
+    {
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "What is new in HeliosDB-Nano v5.6.0?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "HeliosDB-Nano v5.6.0 delivers full PostgreSQL 18 declarative partitioning (Waves P1-P5), AI-native and modern partitioning extensions (Waves P6-P8: AUTO LIST/INTERVAL, LIFECYCLE quantization tiers, PARTITION BY VECTOR Voronoi clusters, PARTITION BY REFERENCE, hidden transforms day/month/year/hour/truncate/bucket, HILBERT/ZORDER liquid clustering, and COMMUNITY Leiden/Label Propagation partitioning), full sequence-backed SERIAL and GENERATED AS IDENTITY support across non-PK/composite-PK/partitioned tables, RocksDB Phase 0 zero-breakage optimizations, and all v5.5.1 security, durability, RLS, TDE, rename, and PostgreSQL 18.0 version-reporting improvements."
+          }
+        }
+      ]
+    }
+  ]
+}

@@ -186,3 +186,20 @@ async fn unsupported_and_unknown_options_are_refused() {
     let out = pg.copy("COPY items TO STDOUT", "").await;
     assert_eq!(out.lines.len(), 2, "{out:?}");
 }
+
+#[tokio::test]
+async fn copy_numbers_serial_columns_and_stores_given_identities() {
+    let db = EmbeddedDatabase::new_in_memory().unwrap();
+    db.execute("CREATE TABLE numbered (v TEXT, n SERIAL, id INT GENERATED ALWAYS AS IDENTITY)")
+        .unwrap();
+    let port = serve(Arc::new(db)).await;
+    let mut pg = RawPg::connect(port).await;
+    let out = pg.copy("COPY numbered (v) FROM STDIN", "a\nb\n").await;
+    assert_eq!(out.tag.as_deref(), Some("COPY 2"), "{out:?}");
+    // COPY stores what it is given for a GENERATED ALWAYS column.
+    let out = pg.copy("COPY numbered (v, id) FROM STDIN", "c\t40\n").await;
+    assert_eq!(out.tag.as_deref(), Some("COPY 1"), "{out:?}");
+    let mut out = pg.copy("COPY numbered TO STDOUT", "").await;
+    out.lines.sort();
+    assert_eq!(out.lines, ["a\t1\t1", "b\t2\t2", "c\t3\t40"]);
+}
