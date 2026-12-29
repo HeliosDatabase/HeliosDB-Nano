@@ -11,12 +11,20 @@ pub(crate) const MAX_EXPR_DEPTH: usize = 256;
 // hitting `sqlparser`'s `RecursionLimitExceeded` (42601).
 const MAX_LEXICAL_PAREN_DEPTH: usize = 40;
 const MAX_LEXICAL_EXPR_OPS: usize = 1024;
+const MAX_LEXICAL_SET_OPS: usize = 256;
+const MAX_LEXICAL_CLAUSE_RESETS: usize = 2048;
 
 pub(crate) fn check_sql_lexical_depth(sql: &str) -> Result<()> {
     let bytes = sql.as_bytes();
     let len = bytes.len();
     let mut i = 0usize;
     let mut ops_stack: Vec<usize> = vec![0];
+    let mut set_ops: usize = 0;
+    let mut clause_resets: usize = 0;
+    let mut after_dot = false;
+    let mut after_double_colon = false;
+    let mut expecting_rhs = false;
+    let mut prev_word_was_distinct = false;
 
     let bump_ops = |stack: &mut Vec<usize>| -> Result<()> {
         if let Some(top) = stack.last_mut() {
@@ -28,8 +36,14 @@ pub(crate) fn check_sql_lexical_depth(sql: &str) -> Result<()> {
         Ok(())
     };
 
+    let is_ident_byte = |c: u8| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80;
+
     while i < len {
         let b = bytes.get(i).copied().unwrap_or(0);
+        if b.is_ascii_whitespace() {
+            i += 1;
+            continue;
+        }
         // Line comment `-- ...`
         if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
             i += 2;
@@ -59,10 +73,7 @@ pub(crate) fn check_sql_lexical_depth(sql: &str) -> Result<()> {
         if b == b'\'' {
             let escaped_mode = i > 0
                 && matches!(bytes.get(i - 1), Some(b'e' | b'E'))
-                && (i < 2
-                    || !bytes
-                        .get(i - 2)
-                        .is_some_and(|&c| c.is_ascii_alphanumeric() || c == b'_' || c == b'$' || c >= 0x80));
+                && (i < 2 || !bytes.get(i - 2).is_some_and(|&c| is_ident_byte(c)));
             i += 1;
             while i < len {
                 let c = bytes.get(i).copied().unwrap_or(0);
@@ -79,6 +90,10 @@ pub(crate) fn check_sql_lexical_depth(sql: &str) -> Result<()> {
                     i += 1;
                 }
             }
+            after_dot = false;
+            after_double_colon = false;
+            expecting_rhs = false;
+            prev_word_was_distinct = false;
             continue;
         }
         // Double-quoted identifier `"..."`
@@ -95,34 +110,73 @@ pub(crate) fn check_sql_lexical_depth(sql: &str) -> Result<()> {
                     }
                 }
             }
+            after_dot = false;
+            after_double_colon = false;
+            expecting_rhs = false;
+            prev_word_was_distinct = false;
             continue;
         }
-        // Dollar-quoted string `$tag$...$tag$`
-        if b == b'$' {
-            let mut j = i + 1;
-            while j < len {
-                let c = bytes.get(j).copied().unwrap_or(0);
-                if c == b'$' {
-                    break;
-                }
-                if !(c.is_ascii_alphanumeric() || c == b'_') {
-                    j = usize::MAX;
-                    break;
-                }
-                j += 1;
-            }
-            if j < len && bytes.get(j) == Some(&b'$') {
-                let tag = bytes.get(i..=j).unwrap_or_default();
-                i = j + 1;
-                while i + tag.len() <= len {
-                    if bytes.get(i..i + tag.len()) == Some(tag) {
-                        i += tag.len();
+        // Backtick-quoted identifier `` `...` `` (MySQL)
+        if b == b'`' {
+            i += 1;
+            while i < len {
+                let c = bytes.get(i).copied().unwrap_or(0);
+                i += 1;
+                if c == b'`' {
+                    if bytes.get(i) == Some(&b'`') {
+                        i += 1;
+                    } else {
                         break;
                     }
-                    i += 1;
                 }
-                continue;
             }
+            after_dot = false;
+            after_double_colon = false;
+            expecting_rhs = false;
+            prev_word_was_distinct = false;
+            continue;
+        }
+        // Dollar-quoted string `$tag$...$tag$` (only when not preceded by an identifier byte)
+        if b == b'$' && (i == 0 || !bytes.get(i - 1).is_some_and(|&c| is_ident_byte(c))) {
+            let mut j = i + 1;
+            let first_after = bytes.get(j).copied().unwrap_or(0);
+            if first_after == b'$' || first_after.is_ascii_alphabetic() || first_after == b'_' {
+                while j < len {
+                    let c = bytes.get(j).copied().unwrap_or(0);
+                    if c == b'$' {
+                        break;
+                    }
+                    if !(c.is_ascii_alphanumeric() || c == b'_') {
+                        j = usize::MAX;
+                        break;
+                    }
+                    j += 1;
+                }
+                if j < len && bytes.get(j) == Some(&b'$') {
+                    let tag = bytes.get(i..=j).unwrap_or_default();
+                    i = j + 1;
+                    while i + tag.len() <= len {
+                        if bytes.get(i..i + tag.len()) == Some(tag) {
+                            i += tag.len();
+                            break;
+                        }
+                        i += 1;
+                    }
+                    after_dot = false;
+                    after_double_colon = false;
+                    expecting_rhs = false;
+                    prev_word_was_distinct = false;
+                    continue;
+                }
+            }
+        }
+        if b == b'.' {
+            after_dot = true;
+            after_double_colon = false;
+            expecting_rhs = false;
+            prev_word_was_distinct = false;
+            i += 1;
+            continue;
         }
         if b == b'(' {
             // `ops_stack` always keeps at least 1 entry (depth 0), so `len()` equals the new paren depth.
@@ -130,6 +184,10 @@ pub(crate) fn check_sql_lexical_depth(sql: &str) -> Result<()> {
                 return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
             }
             ops_stack.push(0);
+            after_dot = false;
+            after_double_colon = false;
+            expecting_rhs = false;
+            prev_word_was_distinct = false;
             i += 1;
             continue;
         }
@@ -137,12 +195,49 @@ pub(crate) fn check_sql_lexical_depth(sql: &str) -> Result<()> {
             if ops_stack.len() > 1 {
                 ops_stack.pop();
             }
+            after_dot = false;
+            after_double_colon = false;
+            expecting_rhs = false;
+            prev_word_was_distinct = false;
+            i += 1;
+            continue;
+        }
+        if b == b'[' {
+            let was_after_dot = after_dot;
+            after_dot = false;
+            after_double_colon = false;
+            expecting_rhs = false;
+            prev_word_was_distinct = false;
+            if !was_after_dot {
+                bump_ops(&mut ops_stack)?;
+            }
+            if ops_stack.len() > MAX_LEXICAL_PAREN_DEPTH {
+                return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+            }
+            ops_stack.push(0);
+            i += 1;
+            continue;
+        }
+        if b == b']' {
+            if ops_stack.len() > 1 {
+                ops_stack.pop();
+            }
+            after_dot = false;
+            after_double_colon = false;
+            expecting_rhs = false;
+            prev_word_was_distinct = false;
             i += 1;
             continue;
         }
         if b == b';' {
             ops_stack.clear();
             ops_stack.push(0);
+            set_ops = 0;
+            clause_resets = 0;
+            after_dot = false;
+            after_double_colon = false;
+            expecting_rhs = false;
+            prev_word_was_distinct = false;
             i += 1;
             continue;
         }
@@ -150,6 +245,10 @@ pub(crate) fn check_sql_lexical_depth(sql: &str) -> Result<()> {
             if let Some(top) = ops_stack.last_mut() {
                 *top = 0;
             }
+            after_dot = false;
+            after_double_colon = false;
+            expecting_rhs = false;
+            prev_word_was_distinct = false;
             i += 1;
             continue;
         }
@@ -164,32 +263,72 @@ pub(crate) fn check_sql_lexical_depth(sql: &str) -> Result<()> {
                     break;
                 }
             }
-            if let Some(word) = bytes.get(start..i).and_then(|s| std::str::from_utf8(s).ok()) {
-                if word.eq_ignore_ascii_case("AND")
-                    || word.eq_ignore_ascii_case("OR")
-                    || word.eq_ignore_ascii_case("NOT")
-                {
-                    bump_ops(&mut ops_stack)?;
-                } else if word.eq_ignore_ascii_case("SELECT")
-                    || word.eq_ignore_ascii_case("FROM")
-                    || word.eq_ignore_ascii_case("WHERE")
-                    || word.eq_ignore_ascii_case("GROUP")
-                    || word.eq_ignore_ascii_case("HAVING")
-                    || word.eq_ignore_ascii_case("ORDER")
-                    || word.eq_ignore_ascii_case("VALUES")
-                    || word.eq_ignore_ascii_case("SET")
-                    || word.eq_ignore_ascii_case("ON")
-                    || word.eq_ignore_ascii_case("USING")
-                    || word.eq_ignore_ascii_case("BEGIN")
-                    || word.eq_ignore_ascii_case("UNION")
-                    || word.eq_ignore_ascii_case("INTERSECT")
-                    || word.eq_ignore_ascii_case("EXCEPT")
-                    || word.eq_ignore_ascii_case("RETURNING")
-                    || word.eq_ignore_ascii_case("LIMIT")
-                    || word.eq_ignore_ascii_case("OFFSET")
-                {
-                    if let Some(top) = ops_stack.last_mut() {
-                        *top = 0;
+            let was_after_dot = after_dot;
+            let was_after_double_colon = after_double_colon;
+            let was_expecting_rhs = expecting_rhs;
+            let was_distinct = prev_word_was_distinct;
+            after_dot = false;
+            after_double_colon = false;
+            expecting_rhs = false;
+            prev_word_was_distinct = false;
+
+            if !was_after_dot && !was_after_double_colon {
+                if let Some(word) = bytes.get(start..i).and_then(|s| std::str::from_utf8(s).ok()) {
+                    if word.eq_ignore_ascii_case("UNION")
+                        || word.eq_ignore_ascii_case("INTERSECT")
+                        || word.eq_ignore_ascii_case("EXCEPT")
+                    {
+                        set_ops += 1;
+                        if set_ops > MAX_LEXICAL_SET_OPS {
+                            return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+                        }
+                        bump_ops(&mut ops_stack)?;
+                    } else if word.eq_ignore_ascii_case("AND")
+                        || word.eq_ignore_ascii_case("OR")
+                        || word.eq_ignore_ascii_case("NOT")
+                        || word.eq_ignore_ascii_case("IS")
+                        || word.eq_ignore_ascii_case("IN")
+                        || word.eq_ignore_ascii_case("LIKE")
+                        || word.eq_ignore_ascii_case("ILIKE")
+                        || word.eq_ignore_ascii_case("SIMILAR")
+                        || word.eq_ignore_ascii_case("REGEXP")
+                        || word.eq_ignore_ascii_case("RLIKE")
+                        || word.eq_ignore_ascii_case("AT")
+                        || word.eq_ignore_ascii_case("XOR")
+                        || word.eq_ignore_ascii_case("BETWEEN")
+                        || word.eq_ignore_ascii_case("COLLATE")
+                        || word.eq_ignore_ascii_case("DIV")
+                        || word.eq_ignore_ascii_case("OPERATOR")
+                        || word.eq_ignore_ascii_case("INTERVAL")
+                        || word.eq_ignore_ascii_case("PIVOT")
+                        || word.eq_ignore_ascii_case("UNPIVOT")
+                    {
+                        bump_ops(&mut ops_stack)?;
+                        expecting_rhs = true;
+                    } else if !was_expecting_rhs
+                        && ((!was_distinct && word.eq_ignore_ascii_case("FROM"))
+                            || word.eq_ignore_ascii_case("WHERE")
+                            || word.eq_ignore_ascii_case("GROUP")
+                            || word.eq_ignore_ascii_case("HAVING")
+                            || word.eq_ignore_ascii_case("ORDER")
+                            || word.eq_ignore_ascii_case("VALUES")
+                            || word.eq_ignore_ascii_case("SET")
+                            || word.eq_ignore_ascii_case("ON")
+                            || word.eq_ignore_ascii_case("USING")
+                            || word.eq_ignore_ascii_case("BEGIN")
+                            || word.eq_ignore_ascii_case("RETURNING")
+                            || word.eq_ignore_ascii_case("LIMIT")
+                            || word.eq_ignore_ascii_case("OFFSET"))
+                    {
+                        clause_resets += 1;
+                        if clause_resets > MAX_LEXICAL_CLAUSE_RESETS {
+                            return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+                        }
+                        if let Some(top) = ops_stack.last_mut() {
+                            *top = 0;
+                        }
+                    } else if word.eq_ignore_ascii_case("DISTINCT") {
+                        prev_word_was_distinct = true;
                     }
                 }
             }
@@ -198,12 +337,31 @@ pub(crate) fn check_sql_lexical_depth(sql: &str) -> Result<()> {
         if b == b':' && bytes.get(i + 1) == Some(&b':') {
             i += 2;
             bump_ops(&mut ops_stack)?;
+            after_dot = false;
+            after_double_colon = true;
+            expecting_rhs = true;
+            prev_word_was_distinct = false;
             continue;
         }
         if matches!(
             b,
-            b'+' | b'-' | b'*' | b'/' | b'%' | b'=' | b'<' | b'>' | b'!' | b'~' | b'&' | b'|' | b'^' | b'@' | b'#'
+            b'+' | b'-'
+                | b'*'
+                | b'/'
+                | b'%'
+                | b'='
+                | b'<'
+                | b'>'
+                | b'!'
+                | b'~'
+                | b'&'
+                | b'|'
+                | b'^'
+                | b'@'
+                | b'#'
+                | b'?'
         ) {
+            let was_after_dot = after_dot;
             i += 1;
             while i < len
                 && matches!(
@@ -222,35 +380,1762 @@ pub(crate) fn check_sql_lexical_depth(sql: &str) -> Result<()> {
                         | b'^'
                         | b'@'
                         | b'#'
+                        | b'?'
                 )
             {
                 i += 1;
             }
-            bump_ops(&mut ops_stack)?;
+            after_dot = false;
+            after_double_colon = false;
+            prev_word_was_distinct = false;
+            if !was_after_dot {
+                bump_ops(&mut ops_stack)?;
+                expecting_rhs = true;
+            } else {
+                expecting_rhs = false;
+            }
             continue;
         }
+        after_dot = false;
+        after_double_colon = false;
+        expecting_rhs = false;
+        prev_word_was_distinct = false;
         i += 1;
     }
     Ok(())
 }
 
-pub(crate) fn check_statements_expr_depth(statements: &[Statement]) -> Result<()> {
+mod ast_guard {
+    use super::{Error, MAX_EXPR_DEPTH, Result, check_sql_lexical_depth};
     use sqlparser::ast::{
-        Expr, FromTable, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, JoinConstraint, JoinOperator,
-        MapAccessKey, MergeAction, MergeInsertKind, OnInsert, Query, SelectItem, SetExpr, Subscript, TableFactor,
-        TableWithJoins,
+        AlterColumnOperation, AlterPolicyOperation, AlterRoleOperation, AlterTableOperation, ArrayElemTypeDef,
+        Assignment, ColumnDef, ColumnOption, CopySource, CreateFunctionBody, CreateTableOptions, DataType,
+        DeclareAssignment, Deduplicate, Distinct, EnumMember, Expr, FromTable, Function, FunctionArg,
+        FunctionArgExpr, FunctionArgumentClause, FunctionArguments, GroupByExpr, HiveDistributionStyle, HiveIOFormat,
+        IdentityPropertyFormatKind, IdentityPropertyKind, JoinConstraint, JoinOperator, JsonPath, JsonPathElem,
+        JsonTableColumn, MacroDefinition, MapAccessKey, MatchRecognizePattern, MergeAction, MergeInsertKind,
+        NamedWindowExpr, OnConflictAction, OnInsert, OrderByExpr, Partition, Password, PivotValueSource, Query,
+        RoleOption, Select, SelectItem, SequenceOptions, SetConfigValue, SetExpr, ShowStatementFilter,
+        ShowStatementFilterPosition, ShowStatementOptions, SqlOption, Statement, Subscript, TableConstraint,
+        TableFactor, TableVersion, TableWithJoins, TopQuantity, WindowFrameBound, WindowSpec, WindowType,
     };
+    use sqlparser::parser::Parser as SqlParser;
+
+    enum DropWork {
+        Stmt(Statement),
+        Query(Query),
+        SetExpr(SetExpr),
+        Select(Select),
+        TableWithJoins(TableWithJoins),
+        TableFactor(TableFactor),
+        Expr(Expr),
+        DataType(DataType),
+        MatchPattern(MatchRecognizePattern),
+        JsonTableCol(JsonTableColumn),
+    }
+
+    pub struct SafeStatements(pub Vec<Statement>);
+
+    impl SafeStatements {
+        pub fn into_inner(mut self) -> Vec<Statement> {
+            std::mem::take(&mut self.0)
+        }
+    }
+
+    impl Drop for SafeStatements {
+        fn drop(&mut self) {
+            if !self.0.is_empty() {
+                iterative_drop_statements(std::mem::take(&mut self.0));
+            }
+        }
+    }
+
+    pub fn iterative_drop_statements(statements: Vec<Statement>) {
+        let mut work: Vec<DropWork> = statements.into_iter().map(DropWork::Stmt).collect();
+        drain_drop_work(&mut work);
+    }
+
+    pub fn iterative_drop_expr(expr: Expr) {
+        let mut work = vec![DropWork::Expr(expr)];
+        drain_drop_work(&mut work);
+    }
+
+    pub fn iterative_drop_exprs(exprs: Vec<Expr>) {
+        let mut work: Vec<DropWork> = exprs.into_iter().map(DropWork::Expr).collect();
+        drain_drop_work(&mut work);
+    }
+
+    pub fn check_and_guard_statements(statements: Vec<Statement>) -> Result<Vec<Statement>> {
+        let safe = SafeStatements(statements);
+        check_statements_expr_depth(&safe.0)?;
+        Ok(safe.into_inner())
+    }
+
+    fn drop_push_select_item(item: SelectItem, work: &mut Vec<DropWork>) {
+        match item {
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                work.push(DropWork::Expr(e));
+            }
+            SelectItem::QualifiedWildcard(_, opts) | SelectItem::Wildcard(opts) => {
+                if let Some(replace) = opts.opt_replace {
+                    for elem in replace.items {
+                        work.push(DropWork::Expr(elem.expr));
+                    }
+                }
+            }
+        }
+    }
+
+    fn drop_push_order_by_expr(ob: OrderByExpr, work: &mut Vec<DropWork>) {
+        work.push(DropWork::Expr(ob.expr));
+        if let Some(wf) = ob.with_fill {
+            if let Some(e) = wf.from {
+                work.push(DropWork::Expr(e));
+            }
+            if let Some(e) = wf.to {
+                work.push(DropWork::Expr(e));
+            }
+            if let Some(e) = wf.step {
+                work.push(DropWork::Expr(e));
+            }
+        }
+    }
+
+    fn drop_push_window_spec(spec: WindowSpec, work: &mut Vec<DropWork>) {
+        for e in spec.partition_by {
+            work.push(DropWork::Expr(e));
+        }
+        for ob in spec.order_by {
+            drop_push_order_by_expr(ob, work);
+        }
+        if let Some(wf) = spec.window_frame {
+            match wf.start_bound {
+                WindowFrameBound::Preceding(Some(e)) | WindowFrameBound::Following(Some(e)) => {
+                    work.push(DropWork::Expr(*e));
+                }
+                WindowFrameBound::CurrentRow | WindowFrameBound::Preceding(None) | WindowFrameBound::Following(None) => {
+                }
+            }
+            if let Some(WindowFrameBound::Preceding(Some(e)) | WindowFrameBound::Following(Some(e))) = wf.end_bound {
+                work.push(DropWork::Expr(*e));
+            }
+        }
+    }
+
+    fn drop_push_fn_arg(arg: FunctionArg, work: &mut Vec<DropWork>) {
+        match arg {
+            FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
+            | FunctionArg::Named {
+                arg: FunctionArgExpr::Expr(e),
+                ..
+            } => work.push(DropWork::Expr(e)),
+            FunctionArg::ExprNamed {
+                name,
+                arg: FunctionArgExpr::Expr(e),
+                ..
+            } => {
+                work.push(DropWork::Expr(name));
+                work.push(DropWork::Expr(e));
+            }
+            FunctionArg::ExprNamed { name, .. } => {
+                work.push(DropWork::Expr(name));
+            }
+            FunctionArg::Unnamed(_) | FunctionArg::Named { .. } => {}
+        }
+    }
+
+    fn drop_push_fn_args(args: FunctionArguments, work: &mut Vec<DropWork>) {
+        match args {
+            FunctionArguments::None => {}
+            FunctionArguments::Subquery(q) => work.push(DropWork::Query(*q)),
+            FunctionArguments::List(list) => {
+                for arg in list.args {
+                    drop_push_fn_arg(arg, work);
+                }
+                for clause in list.clauses {
+                    match clause {
+                        FunctionArgumentClause::OrderBy(obs) => {
+                            for ob in obs {
+                                drop_push_order_by_expr(ob, work);
+                            }
+                        }
+                        FunctionArgumentClause::Limit(e) => work.push(DropWork::Expr(e)),
+                        FunctionArgumentClause::OnOverflow(
+                            sqlparser::ast::ListAggOnOverflow::Truncate { filler: Some(e), .. },
+                        ) => {
+                            work.push(DropWork::Expr(*e));
+                        }
+                        FunctionArgumentClause::Having(hb) => work.push(DropWork::Expr(hb.1)),
+                        FunctionArgumentClause::IgnoreOrRespectNulls(_)
+                        | FunctionArgumentClause::OnOverflow(_)
+                        | FunctionArgumentClause::Separator(_)
+                        | FunctionArgumentClause::JsonNullClause(_) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn drop_push_function(func: Function, work: &mut Vec<DropWork>) {
+        drop_push_fn_args(func.parameters, work);
+        drop_push_fn_args(func.args, work);
+        if let Some(filter) = func.filter {
+            work.push(DropWork::Expr(*filter));
+        }
+        if let Some(WindowType::WindowSpec(spec)) = func.over {
+            drop_push_window_spec(spec, work);
+        }
+        for ob in func.within_group {
+            drop_push_order_by_expr(ob, work);
+        }
+    }
+
+    fn drop_push_sql_option(opt: SqlOption, work: &mut Vec<DropWork>) {
+        match opt {
+            SqlOption::KeyValue { value, .. } => work.push(DropWork::Expr(value)),
+            SqlOption::Partition { for_values, .. } => {
+                for e in for_values {
+                    work.push(DropWork::Expr(e));
+                }
+            }
+            SqlOption::Clustered(_) | SqlOption::Ident(_) => {}
+        }
+    }
+
+    fn drop_push_sequence_options(opts: Vec<SequenceOptions>, work: &mut Vec<DropWork>) {
+        for opt in opts {
+            match opt {
+                SequenceOptions::IncrementBy(e, _)
+                | SequenceOptions::StartWith(e, _)
+                | SequenceOptions::Cache(e) => work.push(DropWork::Expr(e)),
+                SequenceOptions::MinValue(Some(e)) | SequenceOptions::MaxValue(Some(e)) => {
+                    work.push(DropWork::Expr(e));
+                }
+                SequenceOptions::MinValue(None) | SequenceOptions::MaxValue(None) | SequenceOptions::Cycle(_) => {}
+            }
+        }
+    }
+
+    fn drop_push_column_option(opt: ColumnOption, work: &mut Vec<DropWork>) {
+        match opt {
+            ColumnOption::Default(e)
+            | ColumnOption::Materialized(e)
+            | ColumnOption::Alias(e)
+            | ColumnOption::Check(e)
+            | ColumnOption::OnUpdate(e) => work.push(DropWork::Expr(e)),
+            ColumnOption::Ephemeral(Some(e)) => work.push(DropWork::Expr(e)),
+            ColumnOption::Generated {
+                sequence_options,
+                generation_expr,
+                ..
+            } => {
+                if let Some(opts) = sequence_options {
+                    drop_push_sequence_options(opts, work);
+                }
+                if let Some(e) = generation_expr {
+                    work.push(DropWork::Expr(e));
+                }
+            }
+            ColumnOption::Options(opts) => {
+                for o in opts {
+                    drop_push_sql_option(o, work);
+                }
+            }
+            ColumnOption::Identity(kind) => {
+                let prop = match kind {
+                    IdentityPropertyKind::Autoincrement(p) | IdentityPropertyKind::Identity(p) => p,
+                };
+                if let Some(
+                    IdentityPropertyFormatKind::FunctionCall(params)
+                    | IdentityPropertyFormatKind::StartAndIncrement(params),
+                ) = prop.parameters
+                {
+                    work.push(DropWork::Expr(params.seed));
+                    work.push(DropWork::Expr(params.increment));
+                }
+            }
+            ColumnOption::Null
+            | ColumnOption::NotNull
+            | ColumnOption::Ephemeral(None)
+            | ColumnOption::Unique { .. }
+            | ColumnOption::ForeignKey { .. }
+            | ColumnOption::DialectSpecific(_)
+            | ColumnOption::CharacterSet(_)
+            | ColumnOption::Comment(_)
+            | ColumnOption::OnConflict(_)
+            | ColumnOption::Policy(_)
+            | ColumnOption::Tags(_) => {}
+        }
+    }
+
+    fn drop_push_column_def(col: ColumnDef, work: &mut Vec<DropWork>) {
+        work.push(DropWork::DataType(col.data_type));
+        for opt in col.options {
+            drop_push_column_option(opt.option, work);
+        }
+    }
+
+    fn drop_push_table_constraint(c: TableConstraint, work: &mut Vec<DropWork>) {
+        if let TableConstraint::Check { expr, .. } = c {
+            work.push(DropWork::Expr(*expr));
+        }
+    }
+
+    fn drop_push_partition(part: Partition, work: &mut Vec<DropWork>) {
+        match part {
+            Partition::Expr(e) | Partition::Part(e) => work.push(DropWork::Expr(e)),
+            Partition::Partitions(es) => {
+                for e in es {
+                    work.push(DropWork::Expr(e));
+                }
+            }
+            Partition::Identifier(_) => {}
+        }
+    }
+
+    fn drop_push_show_filter(filter: ShowStatementFilter, work: &mut Vec<DropWork>) {
+        if let ShowStatementFilter::Where(e) = filter {
+            work.push(DropWork::Expr(e));
+        }
+    }
+
+    fn drop_push_show_options(opts: ShowStatementOptions, work: &mut Vec<DropWork>) {
+        if let Some(lim) = opts.limit {
+            work.push(DropWork::Expr(lim));
+        }
+        if let Some(pos) = opts.filter_position {
+            match pos {
+                ShowStatementFilterPosition::Infix(f) | ShowStatementFilterPosition::Suffix(f) => {
+                    drop_push_show_filter(f, work);
+                }
+            }
+        }
+    }
+
+    fn drop_push_json_path(jp: JsonPath, work: &mut Vec<DropWork>) {
+        for elem in jp.path {
+            if let JsonPathElem::Bracket { key } = elem {
+                work.push(DropWork::Expr(key));
+            }
+        }
+    }
+
+    fn drop_push_assignments(assignments: Vec<Assignment>, work: &mut Vec<DropWork>) {
+        for a in assignments {
+            work.push(DropWork::Expr(a.value));
+        }
+    }
+
+    fn drop_push_on_insert(on: OnInsert, work: &mut Vec<DropWork>) {
+        match on {
+            OnInsert::DuplicateKeyUpdate(assignments) => drop_push_assignments(assignments, work),
+            OnInsert::OnConflict(oc) => {
+                if let OnConflictAction::DoUpdate(du) = oc.action {
+                    drop_push_assignments(du.assignments, work);
+                    if let Some(sel) = du.selection {
+                        work.push(DropWork::Expr(sel));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn drop_push_create_table(ct: sqlparser::ast::CreateTable, work: &mut Vec<DropWork>) {
+        for col in ct.columns {
+            drop_push_column_def(col, work);
+        }
+        for c in ct.constraints {
+            drop_push_table_constraint(c, work);
+        }
+        match ct.hive_distribution {
+            HiveDistributionStyle::PARTITIONED { columns } => {
+                for col in columns {
+                    drop_push_column_def(col, work);
+                }
+            }
+            HiveDistributionStyle::SKEWED { columns, on, .. } => {
+                for col in columns {
+                    drop_push_column_def(col, work);
+                }
+                for col in on {
+                    drop_push_column_def(col, work);
+                }
+            }
+            HiveDistributionStyle::NONE => {}
+        }
+        if let Some(hf) = ct.hive_formats {
+            if let Some(HiveIOFormat::IOF {
+                input_format,
+                output_format,
+            }) = hf.storage
+            {
+                work.push(DropWork::Expr(input_format));
+                work.push(DropWork::Expr(output_format));
+            }
+        }
+        for opt in ct.table_properties {
+            drop_push_sql_option(opt, work);
+        }
+        for opt in ct.with_options {
+            drop_push_sql_option(opt, work);
+        }
+        if let Some(opts) = ct.options {
+            for opt in opts {
+                drop_push_sql_option(opt, work);
+            }
+        }
+        if let Some(q) = ct.query {
+            work.push(DropWork::Query(*q));
+        }
+        if let Some(pk) = ct.primary_key {
+            work.push(DropWork::Expr(*pk));
+        }
+        if let Some(ob) = ct.order_by {
+            for e in ob {
+                work.push(DropWork::Expr(e));
+            }
+        }
+        if let Some(pb) = ct.partition_by {
+            work.push(DropWork::Expr(*pb));
+        }
+        if let Some(cb) = ct.clustered_by {
+            if let Some(sorts) = cb.sorted_by {
+                for ob in sorts {
+                    drop_push_order_by_expr(ob, work);
+                }
+            }
+        }
+    }
+
+    fn drop_push_alter_table_op(op: AlterTableOperation, work: &mut Vec<DropWork>) {
+        match op {
+            AlterTableOperation::AddConstraint(c) => drop_push_table_constraint(c, work),
+            AlterTableOperation::AddColumn { column_def, .. } => drop_push_column_def(column_def, work),
+            AlterTableOperation::AddProjection { select, .. } => {
+                for item in select.projection {
+                    drop_push_select_item(item, work);
+                }
+                if let Some(ob) = select.order_by {
+                    for e in ob.exprs {
+                        drop_push_order_by_expr(e, work);
+                    }
+                    if let Some(interp) = ob.interpolate {
+                        if let Some(ies) = interp.exprs {
+                            for ie in ies {
+                                if let Some(e) = ie.expr {
+                                    work.push(DropWork::Expr(e));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(GroupByExpr::Expressions(es, _)) = select.group_by {
+                    for e in es {
+                        work.push(DropWork::Expr(e));
+                    }
+                }
+            }
+            AlterTableOperation::AttachPartition { partition }
+            | AlterTableOperation::DetachPartition { partition }
+            | AlterTableOperation::FreezePartition { partition, .. }
+            | AlterTableOperation::UnfreezePartition { partition, .. } => drop_push_partition(partition, work),
+            AlterTableOperation::RenamePartitions {
+                old_partitions,
+                new_partitions,
+            } => {
+                for e in old_partitions {
+                    work.push(DropWork::Expr(e));
+                }
+                for e in new_partitions {
+                    work.push(DropWork::Expr(e));
+                }
+            }
+            AlterTableOperation::AddPartitions { new_partitions, .. } => {
+                for p in new_partitions {
+                    drop_push_partition(p, work);
+                }
+            }
+            AlterTableOperation::DropPartitions { partitions, .. } => {
+                for e in partitions {
+                    work.push(DropWork::Expr(e));
+                }
+            }
+            AlterTableOperation::ChangeColumn { data_type, options, .. }
+            | AlterTableOperation::ModifyColumn { data_type, options, .. } => {
+                work.push(DropWork::DataType(data_type));
+                for opt in options {
+                    drop_push_column_option(opt, work);
+                }
+            }
+            AlterTableOperation::AlterColumn { op: col_op, .. } => match col_op {
+                AlterColumnOperation::SetDefault { value } => work.push(DropWork::Expr(value)),
+                AlterColumnOperation::SetDataType { data_type, using } => {
+                    work.push(DropWork::DataType(data_type));
+                    if let Some(u) = using {
+                        work.push(DropWork::Expr(u));
+                    }
+                }
+                AlterColumnOperation::AddGenerated {
+                    sequence_options: Some(opts),
+                    ..
+                } => drop_push_sequence_options(opts, work),
+                AlterColumnOperation::SetNotNull
+                | AlterColumnOperation::DropNotNull
+                | AlterColumnOperation::DropDefault
+                | AlterColumnOperation::AddGenerated {
+                    sequence_options: None, ..
+                } => {}
+            },
+            AlterTableOperation::SetTblProperties { table_properties } => {
+                for opt in table_properties {
+                    drop_push_sql_option(opt, work);
+                }
+            }
+            AlterTableOperation::ClusterBy { exprs } => {
+                for e in exprs {
+                    work.push(DropWork::Expr(e));
+                }
+            }
+            AlterTableOperation::DropProjection { .. }
+            | AlterTableOperation::MaterializeProjection { .. }
+            | AlterTableOperation::ClearProjection { .. }
+            | AlterTableOperation::DisableRowLevelSecurity
+            | AlterTableOperation::DisableRule { .. }
+            | AlterTableOperation::DisableTrigger { .. }
+            | AlterTableOperation::DropConstraint { .. }
+            | AlterTableOperation::DropColumn { .. }
+            | AlterTableOperation::DropPrimaryKey
+            | AlterTableOperation::EnableAlwaysRule { .. }
+            | AlterTableOperation::EnableAlwaysTrigger { .. }
+            | AlterTableOperation::EnableReplicaRule { .. }
+            | AlterTableOperation::EnableReplicaTrigger { .. }
+            | AlterTableOperation::EnableRowLevelSecurity
+            | AlterTableOperation::EnableRule { .. }
+            | AlterTableOperation::EnableTrigger { .. }
+            | AlterTableOperation::RenameColumn { .. }
+            | AlterTableOperation::RenameTable { .. }
+            | AlterTableOperation::RenameConstraint { .. }
+            | AlterTableOperation::SwapWith { .. }
+            | AlterTableOperation::OwnerTo { .. }
+            | AlterTableOperation::DropClusteringKey
+            | AlterTableOperation::SuspendRecluster
+            | AlterTableOperation::ResumeRecluster => {}
+        }
+    }
+
+    fn drop_push_stmt(stmt: Statement, work: &mut Vec<DropWork>) {
+        match stmt {
+            Statement::Analyze { partitions: Some(ps), .. }
+            | Statement::Truncate { partitions: Some(ps), .. }
+            | Statement::LoadData {
+                partitioned: Some(ps), ..
+            } => {
+                for e in ps {
+                    work.push(DropWork::Expr(e));
+                }
+            }
+            Statement::LoadData {
+                partitioned: None,
+                table_format: Some(fmt),
+                ..
+            } => {
+                work.push(DropWork::Expr(fmt.serde));
+                work.push(DropWork::Expr(fmt.input_format));
+            }
+            Statement::Analyze { partitions: None, .. }
+            | Statement::Truncate { partitions: None, .. }
+            | Statement::LoadData {
+                partitioned: None,
+                table_format: None,
+                ..
+            } => {}
+            Statement::Query(q) => work.push(DropWork::Query(*q)),
+            Statement::Directory { source, .. } => work.push(DropWork::Query(*source)),
+            Statement::Call(f) => drop_push_function(f, work),
+            Statement::Copy {
+                source: CopySource::Query(q),
+                ..
+            } => work.push(DropWork::Query(*q)),
+            Statement::Copy {
+                source: CopySource::Table { .. },
+                ..
+            } => {}
+            Statement::Insert(ins) => {
+                if let Some(src) = ins.source {
+                    work.push(DropWork::Query(*src));
+                }
+                if let Some(parts) = ins.partitioned {
+                    for e in parts {
+                        work.push(DropWork::Expr(e));
+                    }
+                }
+                if let Some(on) = ins.on {
+                    drop_push_on_insert(on, work);
+                }
+                if let Some(ret) = ins.returning {
+                    for item in ret {
+                        drop_push_select_item(item, work);
+                    }
+                }
+            }
+            Statement::Update {
+                table,
+                assignments,
+                from,
+                selection,
+                returning,
+                ..
+            } => {
+                work.push(DropWork::TableWithJoins(table));
+                if let Some(from_tbl) = from {
+                    work.push(DropWork::TableWithJoins(from_tbl));
+                }
+                drop_push_assignments(assignments, work);
+                if let Some(sel) = selection {
+                    work.push(DropWork::Expr(sel));
+                }
+                if let Some(ret) = returning {
+                    for item in ret {
+                        drop_push_select_item(item, work);
+                    }
+                }
+            }
+            Statement::Delete(del) => {
+                let from_tables = match del.from {
+                    FromTable::WithFromKeyword(list) | FromTable::WithoutKeyword(list) => list,
+                };
+                for tbl in from_tables {
+                    work.push(DropWork::TableWithJoins(tbl));
+                }
+                if let Some(using) = del.using {
+                    for tbl in using {
+                        work.push(DropWork::TableWithJoins(tbl));
+                    }
+                }
+                if let Some(sel) = del.selection {
+                    work.push(DropWork::Expr(sel));
+                }
+                if let Some(ret) = del.returning {
+                    for item in ret {
+                        drop_push_select_item(item, work);
+                    }
+                }
+                for ob in del.order_by {
+                    drop_push_order_by_expr(ob, work);
+                }
+                if let Some(lim) = del.limit {
+                    work.push(DropWork::Expr(lim));
+                }
+            }
+            Statement::CreateView {
+                columns,
+                query,
+                options,
+                ..
+            } => {
+                for vc in columns {
+                    if let Some(dt) = vc.data_type {
+                        work.push(DropWork::DataType(dt));
+                    }
+                    if let Some(opts) = vc.options {
+                        for opt in opts {
+                            drop_push_column_option(opt, work);
+                        }
+                    }
+                }
+                work.push(DropWork::Query(*query));
+                match options {
+                    CreateTableOptions::With(opts) | CreateTableOptions::Options(opts) => {
+                        for opt in opts {
+                            drop_push_sql_option(opt, work);
+                        }
+                    }
+                    CreateTableOptions::None => {}
+                }
+            }
+            Statement::CreateTable(ct) => drop_push_create_table(ct, work),
+            Statement::CreateIndex(ci) => {
+                for ob in ci.columns {
+                    drop_push_order_by_expr(ob, work);
+                }
+                for e in ci.with {
+                    work.push(DropWork::Expr(e));
+                }
+                if let Some(pred) = ci.predicate {
+                    work.push(DropWork::Expr(pred));
+                }
+            }
+            Statement::CreateRole {
+                password,
+                connection_limit,
+                valid_until,
+                ..
+            } => {
+                if let Some(Password::Password(e)) = password {
+                    work.push(DropWork::Expr(e));
+                }
+                if let Some(e) = connection_limit {
+                    work.push(DropWork::Expr(e));
+                }
+                if let Some(e) = valid_until {
+                    work.push(DropWork::Expr(e));
+                }
+            }
+            Statement::CreatePolicy { using, with_check, .. } => {
+                if let Some(e) = using {
+                    work.push(DropWork::Expr(e));
+                }
+                if let Some(e) = with_check {
+                    work.push(DropWork::Expr(e));
+                }
+            }
+            Statement::AlterTable { operations, .. } => {
+                for op in operations {
+                    drop_push_alter_table_op(op, work);
+                }
+            }
+            Statement::AlterView {
+                query, with_options, ..
+            } => {
+                work.push(DropWork::Query(*query));
+                for opt in with_options {
+                    drop_push_sql_option(opt, work);
+                }
+            }
+            Statement::AlterRole { operation, .. } => match operation {
+                AlterRoleOperation::WithOptions { options } => {
+                    for opt in options {
+                        match opt {
+                            RoleOption::ConnectionLimit(e)
+                            | RoleOption::ValidUntil(e)
+                            | RoleOption::Password(Password::Password(e)) => {
+                                work.push(DropWork::Expr(e));
+                            }
+                            RoleOption::BypassRLS(_)
+                            | RoleOption::CreateDB(_)
+                            | RoleOption::CreateRole(_)
+                            | RoleOption::Inherit(_)
+                            | RoleOption::Login(_)
+                            | RoleOption::Password(Password::NullPassword)
+                            | RoleOption::Replication(_)
+                            | RoleOption::SuperUser(_) => {}
+                        }
+                    }
+                }
+                AlterRoleOperation::Set {
+                    config_value: SetConfigValue::Value(e),
+                    ..
+                } => work.push(DropWork::Expr(e)),
+                AlterRoleOperation::RenameRole { .. }
+                | AlterRoleOperation::AddMember { .. }
+                | AlterRoleOperation::DropMember { .. }
+                | AlterRoleOperation::Set { .. }
+                | AlterRoleOperation::Reset { .. } => {}
+            },
+            Statement::AlterPolicy {
+                operation: AlterPolicyOperation::Apply { using, with_check, .. },
+                ..
+            } => {
+                if let Some(e) = using {
+                    work.push(DropWork::Expr(e));
+                }
+                if let Some(e) = with_check {
+                    work.push(DropWork::Expr(e));
+                }
+            }
+            Statement::AlterPolicy {
+                operation: AlterPolicyOperation::Rename { .. },
+                ..
+            } => {}
+            Statement::AttachDatabase { database_file_name, .. } => {
+                work.push(DropWork::Expr(database_file_name));
+            }
+            Statement::DropFunction { func_desc, .. } => {
+                for fd in func_desc {
+                    if let Some(args) = fd.args {
+                        for arg in args {
+                            work.push(DropWork::DataType(arg.data_type));
+                            if let Some(e) = arg.default_expr {
+                                work.push(DropWork::Expr(e));
+                            }
+                        }
+                    }
+                }
+            }
+            Statement::DropProcedure { proc_desc, .. } => {
+                for pd in proc_desc {
+                    if let Some(args) = pd.args {
+                        for arg in args {
+                            work.push(DropWork::DataType(arg.data_type));
+                            if let Some(e) = arg.default_expr {
+                                work.push(DropWork::Expr(e));
+                            }
+                        }
+                    }
+                }
+            }
+            Statement::Declare { stmts } => {
+                for d in stmts {
+                    if let Some(dt) = d.data_type {
+                        work.push(DropWork::DataType(dt));
+                    }
+                    if let Some(assign) = d.assignment {
+                        match assign {
+                            DeclareAssignment::Expr(e)
+                            | DeclareAssignment::Default(e)
+                            | DeclareAssignment::DuckAssignment(e)
+                            | DeclareAssignment::For(e)
+                            | DeclareAssignment::MsSqlAssignment(e) => work.push(DropWork::Expr(*e)),
+                        }
+                    }
+                    if let Some(q) = d.for_query {
+                        work.push(DropWork::Query(*q));
+                    }
+                }
+            }
+            Statement::SetVariable { value, .. } => {
+                for e in value {
+                    work.push(DropWork::Expr(e));
+                }
+            }
+            Statement::SetTimeZone { value, .. } => work.push(DropWork::Expr(value)),
+            Statement::ShowFunctions { filter }
+            | Statement::ShowStatus { filter, .. }
+            | Statement::ShowVariables { filter, .. }
+            | Statement::ShowCollation { filter } => {
+                if let Some(f) = filter {
+                    drop_push_show_filter(f, work);
+                }
+            }
+            Statement::ShowColumns { show_options, .. }
+            | Statement::ShowDatabases { show_options, .. }
+            | Statement::ShowSchemas { show_options, .. }
+            | Statement::ShowTables { show_options, .. }
+            | Statement::ShowViews { show_options, .. } => {
+                drop_push_show_options(show_options, work);
+            }
+            Statement::CreateFunction(cf) => {
+                if let Some(args) = cf.args {
+                    for arg in args {
+                        work.push(DropWork::DataType(arg.data_type));
+                        if let Some(e) = arg.default_expr {
+                            work.push(DropWork::Expr(e));
+                        }
+                    }
+                }
+                if let Some(rt) = cf.return_type {
+                    work.push(DropWork::DataType(rt));
+                }
+                if let Some(body) = cf.function_body {
+                    match body {
+                        CreateFunctionBody::AsBeforeOptions(e)
+                        | CreateFunctionBody::AsAfterOptions(e)
+                        | CreateFunctionBody::Return(e) => work.push(DropWork::Expr(e)),
+                    }
+                }
+                if let Some(opts) = cf.options {
+                    for opt in opts {
+                        drop_push_sql_option(opt, work);
+                    }
+                }
+            }
+            Statement::CreateTrigger {
+                condition, exec_body, ..
+            } => {
+                if let Some(e) = condition {
+                    work.push(DropWork::Expr(e));
+                }
+                if let Some(args) = exec_body.func_desc.args {
+                    for arg in args {
+                        work.push(DropWork::DataType(arg.data_type));
+                        if let Some(e) = arg.default_expr {
+                            work.push(DropWork::Expr(e));
+                        }
+                    }
+                }
+            }
+            Statement::CreateProcedure { params, body, .. } => {
+                if let Some(ps) = params {
+                    for p in ps {
+                        work.push(DropWork::DataType(p.data_type));
+                    }
+                }
+                for s in body {
+                    work.push(DropWork::Stmt(s));
+                }
+            }
+            Statement::CreateMacro { args, definition, .. } => {
+                if let Some(as_) = args {
+                    for a in as_ {
+                        if let Some(e) = a.default_expr {
+                            work.push(DropWork::Expr(e));
+                        }
+                    }
+                }
+                match definition {
+                    MacroDefinition::Expr(e) => work.push(DropWork::Expr(e)),
+                    MacroDefinition::Table(q) => work.push(DropWork::Query(*q)),
+                }
+            }
+            Statement::Assert { condition, message } => {
+                work.push(DropWork::Expr(condition));
+                if let Some(m) = message {
+                    work.push(DropWork::Expr(m));
+                }
+            }
+            Statement::Execute { parameters, using, .. } => {
+                for e in parameters {
+                    work.push(DropWork::Expr(e));
+                }
+                for e in using {
+                    work.push(DropWork::Expr(e));
+                }
+            }
+            Statement::Prepare {
+                data_types, statement, ..
+            } => {
+                for dt in data_types {
+                    work.push(DropWork::DataType(dt));
+                }
+                work.push(DropWork::Stmt(*statement));
+            }
+            Statement::Explain { statement, options, .. } => {
+                work.push(DropWork::Stmt(*statement));
+                if let Some(opts) = options {
+                    for opt in opts {
+                        if let Some(arg) = opt.arg {
+                            work.push(DropWork::Expr(arg));
+                        }
+                    }
+                }
+            }
+            Statement::Merge {
+                table,
+                source,
+                on,
+                clauses,
+                ..
+            } => {
+                work.push(DropWork::TableFactor(table));
+                work.push(DropWork::TableFactor(source));
+                work.push(DropWork::Expr(*on));
+                for clause in clauses {
+                    if let Some(pred) = clause.predicate {
+                        work.push(DropWork::Expr(pred));
+                    }
+                    match clause.action {
+                        MergeAction::Update { assignments } => drop_push_assignments(assignments, work),
+                        MergeAction::Insert(ins) => {
+                            if let MergeInsertKind::Values(vals) = ins.kind {
+                                for row in vals.rows {
+                                    for e in row {
+                                        work.push(DropWork::Expr(e));
+                                    }
+                                }
+                            }
+                        }
+                        MergeAction::Delete => {}
+                    }
+                }
+            }
+            Statement::Cache { options, query, .. } => {
+                for opt in options {
+                    drop_push_sql_option(opt, work);
+                }
+                if let Some(q) = query {
+                    work.push(DropWork::Query(*q));
+                }
+            }
+            Statement::CreateSequence {
+                data_type,
+                sequence_options,
+                ..
+            } => {
+                if let Some(dt) = data_type {
+                    work.push(DropWork::DataType(dt));
+                }
+                drop_push_sequence_options(sequence_options, work);
+            }
+            Statement::CreateType { representation, .. } => {
+                if let sqlparser::ast::UserDefinedTypeRepresentation::Composite { attributes } = representation {
+                    for attr in attributes {
+                        work.push(DropWork::DataType(attr.data_type));
+                    }
+                }
+            }
+            Statement::Unload { query, with, .. } => {
+                work.push(DropWork::Query(*query));
+                for opt in with {
+                    drop_push_sql_option(opt, work);
+                }
+            }
+            Statement::OptimizeTable {
+                partition, deduplicate, ..
+            } => {
+                if let Some(p) = partition {
+                    drop_push_partition(p, work);
+                }
+                if let Some(Deduplicate::ByExpression(e)) = deduplicate {
+                    work.push(DropWork::Expr(e));
+                }
+            }
+            Statement::Msck { .. }
+            | Statement::Install { .. }
+            | Statement::Load { .. }
+            | Statement::CopyIntoSnowflake { .. }
+            | Statement::Close { .. }
+            | Statement::CreateVirtualTable { .. }
+            | Statement::CreateSecret { .. }
+            | Statement::AlterIndex { .. }
+            | Statement::AttachDuckDBDatabase { .. }
+            | Statement::DetachDuckDBDatabase { .. }
+            | Statement::Drop { .. }
+            | Statement::DropSecret { .. }
+            | Statement::DropPolicy { .. }
+            | Statement::CreateExtension { .. }
+            | Statement::Fetch { .. }
+            | Statement::Flush { .. }
+            | Statement::Discard { .. }
+            | Statement::SetRole { .. }
+            | Statement::SetNames { .. }
+            | Statement::SetNamesDefault {}
+            | Statement::ShowVariable { .. }
+            | Statement::ShowCreate { .. }
+            | Statement::Use(_)
+            | Statement::StartTransaction { .. }
+            | Statement::SetTransaction { .. }
+            | Statement::Comment { .. }
+            | Statement::Commit { .. }
+            | Statement::Rollback { .. }
+            | Statement::CreateSchema { .. }
+            | Statement::CreateDatabase { .. }
+            | Statement::DropTrigger { .. }
+            | Statement::CreateStage { .. }
+            | Statement::Grant { .. }
+            | Statement::Revoke { .. }
+            | Statement::Deallocate { .. }
+            | Statement::Kill { .. }
+            | Statement::ExplainTable { .. }
+            | Statement::Savepoint { .. }
+            | Statement::ReleaseSavepoint { .. }
+            | Statement::UNCache { .. }
+            | Statement::Pragma { .. }
+            | Statement::LockTables { .. }
+            | Statement::UnlockTables
+            | Statement::LISTEN { .. }
+            | Statement::UNLISTEN { .. }
+            | Statement::NOTIFY { .. } => {}
+        }
+    }
+
+    fn drop_push_table_factor(tf: TableFactor, work: &mut Vec<DropWork>) {
+        match tf {
+            TableFactor::Table {
+                args,
+                with_hints,
+                version,
+                json_path,
+                ..
+            } => {
+                if let Some(tfa) = args {
+                    for arg in tfa.args {
+                        drop_push_fn_arg(arg, work);
+                    }
+                }
+                for e in with_hints {
+                    work.push(DropWork::Expr(e));
+                }
+                if let Some(TableVersion::ForSystemTimeAsOf(e)) = version {
+                    work.push(DropWork::Expr(e));
+                }
+                if let Some(jp) = json_path {
+                    drop_push_json_path(jp, work);
+                }
+            }
+            TableFactor::Derived { subquery, .. } => work.push(DropWork::Query(*subquery)),
+            TableFactor::TableFunction { expr, .. } => work.push(DropWork::Expr(expr)),
+            TableFactor::Function { args, .. } => {
+                for arg in args {
+                    drop_push_fn_arg(arg, work);
+                }
+            }
+            TableFactor::UNNEST { array_exprs, .. } => {
+                for e in array_exprs {
+                    work.push(DropWork::Expr(e));
+                }
+            }
+            TableFactor::JsonTable { json_expr, columns, .. } => {
+                work.push(DropWork::Expr(json_expr));
+                for c in columns {
+                    work.push(DropWork::JsonTableCol(c));
+                }
+            }
+            TableFactor::OpenJsonTable { json_expr, columns, .. } => {
+                work.push(DropWork::Expr(json_expr));
+                for c in columns {
+                    work.push(DropWork::DataType(c.r#type));
+                }
+            }
+            TableFactor::NestedJoin { table_with_joins, .. } => {
+                work.push(DropWork::TableWithJoins(*table_with_joins));
+            }
+            TableFactor::Pivot {
+                table,
+                aggregate_functions,
+                value_source,
+                default_on_null,
+                ..
+            } => {
+                work.push(DropWork::TableFactor(*table));
+                for af in aggregate_functions {
+                    work.push(DropWork::Expr(af.expr));
+                }
+                match value_source {
+                    PivotValueSource::List(items) => {
+                        for item in items {
+                            work.push(DropWork::Expr(item.expr));
+                        }
+                    }
+                    PivotValueSource::Any(obs) => {
+                        for ob in obs {
+                            drop_push_order_by_expr(ob, work);
+                        }
+                    }
+                    PivotValueSource::Subquery(q) => work.push(DropWork::Query(*q)),
+                }
+                if let Some(d) = default_on_null {
+                    work.push(DropWork::Expr(d));
+                }
+            }
+            TableFactor::Unpivot { table, .. } => work.push(DropWork::TableFactor(*table)),
+            TableFactor::MatchRecognize {
+                table,
+                partition_by,
+                order_by,
+                measures,
+                pattern,
+                symbols,
+                ..
+            } => {
+                work.push(DropWork::TableFactor(*table));
+                for e in partition_by {
+                    work.push(DropWork::Expr(e));
+                }
+                for ob in order_by {
+                    drop_push_order_by_expr(ob, work);
+                }
+                for m in measures {
+                    work.push(DropWork::Expr(m.expr));
+                }
+                work.push(DropWork::MatchPattern(pattern));
+                for sym in symbols {
+                    work.push(DropWork::Expr(sym.definition));
+                }
+            }
+        }
+    }
+
+    fn drop_push_expr(expr: Expr, work: &mut Vec<DropWork>) {
+        match expr {
+            Expr::Identifier(_)
+            | Expr::CompoundIdentifier(_)
+            | Expr::Value(_)
+            | Expr::IntroducedString { .. }
+            | Expr::MatchAgainst { .. }
+            | Expr::Wildcard(_)
+            | Expr::QualifiedWildcard(_, _) => {}
+            Expr::TypedString { data_type, .. } => work.push(DropWork::DataType(data_type)),
+            Expr::JsonAccess { value, path } => {
+                work.push(DropWork::Expr(*value));
+                drop_push_json_path(path, work);
+            }
+            Expr::CompositeAccess { expr: inner, .. }
+            | Expr::IsFalse(inner)
+            | Expr::IsNotFalse(inner)
+            | Expr::IsTrue(inner)
+            | Expr::IsNotTrue(inner)
+            | Expr::IsNull(inner)
+            | Expr::IsNotNull(inner)
+            | Expr::IsUnknown(inner)
+            | Expr::IsNotUnknown(inner)
+            | Expr::UnaryOp { expr: inner, .. }
+            | Expr::Extract { expr: inner, .. }
+            | Expr::Ceil { expr: inner, .. }
+            | Expr::Floor { expr: inner, .. }
+            | Expr::Collate { expr: inner, .. }
+            | Expr::Nested(inner)
+            | Expr::Named { expr: inner, .. }
+            | Expr::OuterJoin(inner)
+            | Expr::Prior(inner) => work.push(DropWork::Expr(*inner)),
+            Expr::Cast {
+                expr: inner, data_type, ..
+            } => {
+                work.push(DropWork::Expr(*inner));
+                work.push(DropWork::DataType(data_type));
+            }
+            Expr::Convert {
+                expr: inner,
+                data_type,
+                styles,
+                ..
+            } => {
+                work.push(DropWork::Expr(*inner));
+                if let Some(dt) = data_type {
+                    work.push(DropWork::DataType(dt));
+                }
+                for s in styles {
+                    work.push(DropWork::Expr(s));
+                }
+            }
+            Expr::IsDistinctFrom(l, r)
+            | Expr::IsNotDistinctFrom(l, r)
+            | Expr::BinaryOp { left: l, right: r, .. }
+            | Expr::AnyOp { left: l, right: r, .. }
+            | Expr::AllOp { left: l, right: r, .. }
+            | Expr::AtTimeZone {
+                timestamp: l,
+                time_zone: r,
+            }
+            | Expr::Position { expr: l, r#in: r }
+            | Expr::InUnnest {
+                expr: l,
+                array_expr: r,
+                ..
+            }
+            | Expr::Like {
+                expr: l, pattern: r, ..
+            }
+            | Expr::ILike {
+                expr: l, pattern: r, ..
+            }
+            | Expr::SimilarTo {
+                expr: l, pattern: r, ..
+            }
+            | Expr::RLike {
+                expr: l, pattern: r, ..
+            } => {
+                work.push(DropWork::Expr(*r));
+                work.push(DropWork::Expr(*l));
+            }
+            Expr::InList { expr: e, list, .. } => {
+                work.push(DropWork::Expr(*e));
+                for item in list {
+                    work.push(DropWork::Expr(item));
+                }
+            }
+            Expr::InSubquery { expr: e, subquery, .. } => {
+                work.push(DropWork::Expr(*e));
+                work.push(DropWork::Query(*subquery));
+            }
+            Expr::Between {
+                expr: e, low, high, ..
+            } => {
+                work.push(DropWork::Expr(*e));
+                work.push(DropWork::Expr(*low));
+                work.push(DropWork::Expr(*high));
+            }
+            Expr::Substring {
+                expr: e,
+                substring_from,
+                substring_for,
+                ..
+            } => {
+                work.push(DropWork::Expr(*e));
+                if let Some(f) = substring_from {
+                    work.push(DropWork::Expr(*f));
+                }
+                if let Some(f) = substring_for {
+                    work.push(DropWork::Expr(*f));
+                }
+            }
+            Expr::Trim {
+                expr: e,
+                trim_what,
+                trim_characters,
+                ..
+            } => {
+                work.push(DropWork::Expr(*e));
+                if let Some(w) = trim_what {
+                    work.push(DropWork::Expr(*w));
+                }
+                if let Some(chars) = trim_characters {
+                    for c in chars {
+                        work.push(DropWork::Expr(c));
+                    }
+                }
+            }
+            Expr::Overlay {
+                expr: e,
+                overlay_what,
+                overlay_from,
+                overlay_for,
+            } => {
+                work.push(DropWork::Expr(*e));
+                work.push(DropWork::Expr(*overlay_what));
+                work.push(DropWork::Expr(*overlay_from));
+                if let Some(f) = overlay_for {
+                    work.push(DropWork::Expr(*f));
+                }
+            }
+            Expr::MapAccess { column, keys } => {
+                work.push(DropWork::Expr(*column));
+                for MapAccessKey { key, .. } in keys {
+                    work.push(DropWork::Expr(key));
+                }
+            }
+            Expr::Function(func) => drop_push_function(func, work),
+            Expr::Method(m) => {
+                work.push(DropWork::Expr(*m.expr));
+                for func in m.method_chain {
+                    drop_push_function(func, work);
+                }
+            }
+            Expr::Case {
+                operand,
+                conditions,
+                results,
+                else_result,
+            } => {
+                if let Some(op) = operand {
+                    work.push(DropWork::Expr(*op));
+                }
+                for c in conditions {
+                    work.push(DropWork::Expr(c));
+                }
+                for r in results {
+                    work.push(DropWork::Expr(r));
+                }
+                if let Some(el) = else_result {
+                    work.push(DropWork::Expr(*el));
+                }
+            }
+            Expr::Exists { subquery, .. } | Expr::Subquery(subquery) => work.push(DropWork::Query(*subquery)),
+            Expr::GroupingSets(groups) | Expr::Cube(groups) | Expr::Rollup(groups) => {
+                for g in groups {
+                    for item in g {
+                        work.push(DropWork::Expr(item));
+                    }
+                }
+            }
+            Expr::Tuple(items) => {
+                for item in items {
+                    work.push(DropWork::Expr(item));
+                }
+            }
+            Expr::Struct { values, fields } => {
+                for item in values {
+                    work.push(DropWork::Expr(item));
+                }
+                for f in fields {
+                    work.push(DropWork::DataType(f.field_type));
+                }
+            }
+            Expr::Dictionary(fields) => {
+                for f in fields {
+                    work.push(DropWork::Expr(*f.value));
+                }
+            }
+            Expr::Map(map) => {
+                for e in map.entries {
+                    work.push(DropWork::Expr(*e.key));
+                    work.push(DropWork::Expr(*e.value));
+                }
+            }
+            Expr::Subscript { expr: inner, subscript } => {
+                work.push(DropWork::Expr(*inner));
+                match *subscript {
+                    Subscript::Index { index } => work.push(DropWork::Expr(index)),
+                    Subscript::Slice {
+                        lower_bound,
+                        upper_bound,
+                        stride,
+                    } => {
+                        if let Some(b) = lower_bound {
+                            work.push(DropWork::Expr(b));
+                        }
+                        if let Some(b) = upper_bound {
+                            work.push(DropWork::Expr(b));
+                        }
+                        if let Some(b) = stride {
+                            work.push(DropWork::Expr(b));
+                        }
+                    }
+                }
+            }
+            Expr::Array(arr) => {
+                for item in arr.elem {
+                    work.push(DropWork::Expr(item));
+                }
+            }
+            Expr::Interval(iv) => work.push(DropWork::Expr(*iv.value)),
+            Expr::Lambda(lam) => work.push(DropWork::Expr(*lam.body)),
+        }
+    }
+
+    fn drop_push_data_type(dt: DataType, work: &mut Vec<DropWork>) {
+        match dt {
+            DataType::Array(arr) => match arr {
+                ArrayElemTypeDef::None => {}
+                ArrayElemTypeDef::AngleBracket(inner)
+                | ArrayElemTypeDef::SquareBracket(inner, _)
+                | ArrayElemTypeDef::Parenthesis(inner) => work.push(DropWork::DataType(*inner)),
+            },
+            DataType::Map(k, v) => {
+                work.push(DropWork::DataType(*k));
+                work.push(DropWork::DataType(*v));
+            }
+            DataType::Nullable(inner) | DataType::LowCardinality(inner) => work.push(DropWork::DataType(*inner)),
+            DataType::Tuple(fields) | DataType::Struct(fields, _) => {
+                for f in fields {
+                    work.push(DropWork::DataType(f.field_type));
+                }
+            }
+            DataType::Union(fields) => {
+                for f in fields {
+                    work.push(DropWork::DataType(f.field_type));
+                }
+            }
+            DataType::Nested(cols) => {
+                for col in cols {
+                    drop_push_column_def(col, work);
+                }
+            }
+            DataType::Enum(members, _) => {
+                for m in members {
+                    if let EnumMember::NamedValue(_, e) = m {
+                        work.push(DropWork::Expr(e));
+                    }
+                }
+            }
+            DataType::Character(_)
+            | DataType::Char(_)
+            | DataType::CharacterVarying(_)
+            | DataType::CharVarying(_)
+            | DataType::Varchar(_)
+            | DataType::Nvarchar(_)
+            | DataType::Uuid
+            | DataType::CharacterLargeObject(_)
+            | DataType::CharLargeObject(_)
+            | DataType::Clob(_)
+            | DataType::Binary(_)
+            | DataType::Varbinary(_)
+            | DataType::Blob(_)
+            | DataType::TinyBlob
+            | DataType::MediumBlob
+            | DataType::LongBlob
+            | DataType::Bytes(_)
+            | DataType::Numeric(_)
+            | DataType::Decimal(_)
+            | DataType::BigNumeric(_)
+            | DataType::BigDecimal(_)
+            | DataType::Dec(_)
+            | DataType::Float(_)
+            | DataType::TinyInt(_)
+            | DataType::UnsignedTinyInt(_)
+            | DataType::Int2(_)
+            | DataType::UnsignedInt2(_)
+            | DataType::SmallInt(_)
+            | DataType::UnsignedSmallInt(_)
+            | DataType::MediumInt(_)
+            | DataType::UnsignedMediumInt(_)
+            | DataType::Int(_)
+            | DataType::Int4(_)
+            | DataType::Int8(_)
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::Int128
+            | DataType::Int256
+            | DataType::Integer(_)
+            | DataType::UnsignedInt(_)
+            | DataType::UnsignedInt4(_)
+            | DataType::UnsignedInteger(_)
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::UInt128
+            | DataType::UInt256
+            | DataType::BigInt(_)
+            | DataType::UnsignedBigInt(_)
+            | DataType::UnsignedInt8(_)
+            | DataType::Float4
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Real
+            | DataType::Float8
+            | DataType::Double
+            | DataType::DoublePrecision
+            | DataType::Bool
+            | DataType::Boolean
+            | DataType::Date
+            | DataType::Date32
+            | DataType::Time(_, _)
+            | DataType::Datetime(_)
+            | DataType::Datetime64(_, _)
+            | DataType::Timestamp(_, _)
+            | DataType::Interval
+            | DataType::JSON
+            | DataType::JSONB
+            | DataType::Regclass
+            | DataType::Text
+            | DataType::TinyText
+            | DataType::MediumText
+            | DataType::LongText
+            | DataType::String(_)
+            | DataType::FixedString(_)
+            | DataType::Bytea
+            | DataType::Bit(_)
+            | DataType::BitVarying(_)
+            | DataType::Custom(_, _)
+            | DataType::Set(_)
+            | DataType::Unspecified
+            | DataType::Trigger => {}
+        }
+    }
+
+    fn drain_drop_work(work: &mut Vec<DropWork>) {
+        while let Some(item) = work.pop() {
+            match item {
+                DropWork::Stmt(stmt) => drop_push_stmt(stmt, work),
+                DropWork::Query(q) => {
+                    if let Some(with) = q.with {
+                        for cte in with.cte_tables {
+                            work.push(DropWork::Query(*cte.query));
+                        }
+                    }
+                    work.push(DropWork::SetExpr(*q.body));
+                    if let Some(ob) = q.order_by {
+                        for e in ob.exprs {
+                            drop_push_order_by_expr(e, work);
+                        }
+                        if let Some(interp) = ob.interpolate {
+                            if let Some(ies) = interp.exprs {
+                                for ie in ies {
+                                    if let Some(e) = ie.expr {
+                                        work.push(DropWork::Expr(e));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(lim) = q.limit {
+                        work.push(DropWork::Expr(lim));
+                    }
+                    for e in q.limit_by {
+                        work.push(DropWork::Expr(e));
+                    }
+                    if let Some(off) = q.offset {
+                        work.push(DropWork::Expr(off.value));
+                    }
+                    if let Some(fetch) = q.fetch {
+                        if let Some(qty) = fetch.quantity {
+                            work.push(DropWork::Expr(qty));
+                        }
+                    }
+                }
+                DropWork::SetExpr(set_expr) => match set_expr {
+                    SetExpr::Select(sel) => work.push(DropWork::Select(*sel)),
+                    SetExpr::Query(q) => work.push(DropWork::Query(*q)),
+                    SetExpr::SetOperation { left, right, .. } => {
+                        work.push(DropWork::SetExpr(*left));
+                        work.push(DropWork::SetExpr(*right));
+                    }
+                    SetExpr::Values(vals) => {
+                        for row in vals.rows {
+                            for e in row {
+                                work.push(DropWork::Expr(e));
+                            }
+                        }
+                    }
+                    SetExpr::Insert(s) | SetExpr::Update(s) => work.push(DropWork::Stmt(s)),
+                    SetExpr::Table(_) => {}
+                },
+                DropWork::Select(sel) => {
+                    if let Some(Distinct::On(es)) = sel.distinct {
+                        for e in es {
+                            work.push(DropWork::Expr(e));
+                        }
+                    }
+                    if let Some(top) = sel.top {
+                        if let Some(TopQuantity::Expr(e)) = top.quantity {
+                            work.push(DropWork::Expr(e));
+                        }
+                    }
+                    for item in sel.projection {
+                        drop_push_select_item(item, work);
+                    }
+                    for tbl in sel.from {
+                        work.push(DropWork::TableWithJoins(tbl));
+                    }
+                    for lv in sel.lateral_views {
+                        work.push(DropWork::Expr(lv.lateral_view));
+                    }
+                    if let Some(e) = sel.prewhere {
+                        work.push(DropWork::Expr(e));
+                    }
+                    if let Some(e) = sel.selection {
+                        work.push(DropWork::Expr(e));
+                    }
+                    if let GroupByExpr::Expressions(exprs, _) = sel.group_by {
+                        for e in exprs {
+                            work.push(DropWork::Expr(e));
+                        }
+                    }
+                    for e in sel.cluster_by {
+                        work.push(DropWork::Expr(e));
+                    }
+                    for e in sel.distribute_by {
+                        work.push(DropWork::Expr(e));
+                    }
+                    for e in sel.sort_by {
+                        work.push(DropWork::Expr(e));
+                    }
+                    if let Some(e) = sel.having {
+                        work.push(DropWork::Expr(e));
+                    }
+                    for nw in sel.named_window {
+                        if let NamedWindowExpr::WindowSpec(spec) = nw.1 {
+                            drop_push_window_spec(spec, work);
+                        }
+                    }
+                    if let Some(e) = sel.qualify {
+                        work.push(DropWork::Expr(e));
+                    }
+                    if let Some(cb) = sel.connect_by {
+                        work.push(DropWork::Expr(cb.condition));
+                        for e in cb.relationships {
+                            work.push(DropWork::Expr(e));
+                        }
+                    }
+                }
+                DropWork::TableWithJoins(twj) => {
+                    work.push(DropWork::TableFactor(twj.relation));
+                    for join in twj.joins {
+                        work.push(DropWork::TableFactor(join.relation));
+                        match join.join_operator {
+                            JoinOperator::Inner(c)
+                            | JoinOperator::LeftOuter(c)
+                            | JoinOperator::RightOuter(c)
+                            | JoinOperator::FullOuter(c)
+                            | JoinOperator::Semi(c)
+                            | JoinOperator::LeftSemi(c)
+                            | JoinOperator::RightSemi(c)
+                            | JoinOperator::Anti(c)
+                            | JoinOperator::LeftAnti(c)
+                            | JoinOperator::RightAnti(c) => {
+                                if let JoinConstraint::On(e) = c {
+                                    work.push(DropWork::Expr(e));
+                                }
+                            }
+                            JoinOperator::AsOf {
+                                match_condition,
+                                constraint,
+                            } => {
+                                work.push(DropWork::Expr(match_condition));
+                                if let JoinConstraint::On(e) = constraint {
+                                    work.push(DropWork::Expr(e));
+                                }
+                            }
+                            JoinOperator::CrossJoin | JoinOperator::CrossApply | JoinOperator::OuterApply => {}
+                        }
+                    }
+                }
+                DropWork::TableFactor(tf) => drop_push_table_factor(tf, work),
+                DropWork::Expr(expr) => drop_push_expr(expr, work),
+                DropWork::DataType(dt) => drop_push_data_type(dt, work),
+                DropWork::MatchPattern(pat) => match pat {
+                    MatchRecognizePattern::Group(inner) | MatchRecognizePattern::Repetition(inner, _) => {
+                        work.push(DropWork::MatchPattern(*inner));
+                    }
+                    MatchRecognizePattern::Concat(items) | MatchRecognizePattern::Alternation(items) => {
+                        for p in items {
+                            work.push(DropWork::MatchPattern(p));
+                        }
+                    }
+                    MatchRecognizePattern::Symbol(_)
+                    | MatchRecognizePattern::Exclude(_)
+                    | MatchRecognizePattern::Permute(_) => {}
+                },
+                DropWork::JsonTableCol(col) => match col {
+                    JsonTableColumn::Named(named) => work.push(DropWork::DataType(named.r#type)),
+                    JsonTableColumn::Nested(nested) => {
+                        for c in nested.columns {
+                            work.push(DropWork::JsonTableCol(c));
+                        }
+                    }
+                    JsonTableColumn::ForOrdinality(_) => {}
+                },
+            }
+        }
+    }
 
     enum Walk<'a> {
-        Stmt(&'a Statement),
+        Stmt(&'a Statement, usize),
         Query(&'a Query, usize),
         Set(&'a SetExpr, usize),
+        Select(&'a Select, usize),
         TableWithJoins(&'a TableWithJoins, usize),
         TableFactor(&'a TableFactor, usize),
         Expr(&'a Expr, usize),
+        DataType(&'a DataType, usize),
+        MatchPattern(&'a MatchRecognizePattern, usize),
+        JsonTableCol(&'a JsonTableColumn, usize),
     }
 
-    fn push_fn_arg<'a>(arg: &'a FunctionArg, depth: usize, stack: &mut Vec<Walk<'a>>) {
+    fn walk_push_select_item<'a>(item: &'a SelectItem, depth: usize, stack: &mut Vec<Walk<'a>>) {
+        match item {
+            SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                stack.push(Walk::Expr(e, depth));
+            }
+            SelectItem::QualifiedWildcard(_, opts) | SelectItem::Wildcard(opts) => {
+                if let Some(replace) = &opts.opt_replace {
+                    for elem in &replace.items {
+                        stack.push(Walk::Expr(&elem.expr, depth));
+                    }
+                }
+            }
+        }
+    }
+
+    fn walk_push_order_by_expr<'a>(ob: &'a OrderByExpr, depth: usize, stack: &mut Vec<Walk<'a>>) {
+        stack.push(Walk::Expr(&ob.expr, depth));
+        if let Some(wf) = &ob.with_fill {
+            if let Some(e) = &wf.from {
+                stack.push(Walk::Expr(e, depth));
+            }
+            if let Some(e) = &wf.to {
+                stack.push(Walk::Expr(e, depth));
+            }
+            if let Some(e) = &wf.step {
+                stack.push(Walk::Expr(e, depth));
+            }
+        }
+    }
+
+    fn walk_push_window_spec<'a>(spec: &'a WindowSpec, depth: usize, stack: &mut Vec<Walk<'a>>) {
+        for e in &spec.partition_by {
+            stack.push(Walk::Expr(e, depth));
+        }
+        for ob in &spec.order_by {
+            walk_push_order_by_expr(ob, depth, stack);
+        }
+        if let Some(wf) = &spec.window_frame {
+            match &wf.start_bound {
+                WindowFrameBound::Preceding(Some(e)) | WindowFrameBound::Following(Some(e)) => {
+                    stack.push(Walk::Expr(e, depth));
+                }
+                WindowFrameBound::CurrentRow | WindowFrameBound::Preceding(None) | WindowFrameBound::Following(None) => {
+                }
+            }
+            if let Some(WindowFrameBound::Preceding(Some(e)) | WindowFrameBound::Following(Some(e))) = &wf.end_bound {
+                stack.push(Walk::Expr(e, depth));
+            }
+        }
+    }
+
+    fn walk_push_fn_arg<'a>(arg: &'a FunctionArg, depth: usize, stack: &mut Vec<Walk<'a>>) {
         match arg {
             FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
             | FunctionArg::Named {
@@ -268,525 +2153,1623 @@ pub(crate) fn check_statements_expr_depth(statements: &[Statement]) -> Result<()
             FunctionArg::ExprNamed { name, .. } => {
                 stack.push(Walk::Expr(name, depth));
             }
+            FunctionArg::Unnamed(_) | FunctionArg::Named { .. } => {}
+        }
+    }
+
+    fn walk_push_fn_args<'a>(args: &'a FunctionArguments, depth: usize, stack: &mut Vec<Walk<'a>>) {
+        match args {
+            FunctionArguments::None => {}
+            FunctionArguments::Subquery(q) => stack.push(Walk::Query(q, depth)),
+            FunctionArguments::List(list) => {
+                for arg in &list.args {
+                    walk_push_fn_arg(arg, depth, stack);
+                }
+                for clause in &list.clauses {
+                    match clause {
+                        FunctionArgumentClause::OrderBy(obs) => {
+                            for ob in obs {
+                                walk_push_order_by_expr(ob, depth, stack);
+                            }
+                        }
+                        FunctionArgumentClause::Limit(e) => stack.push(Walk::Expr(e, depth)),
+                        FunctionArgumentClause::OnOverflow(
+                            sqlparser::ast::ListAggOnOverflow::Truncate { filler: Some(e), .. },
+                        ) => {
+                            stack.push(Walk::Expr(e, depth));
+                        }
+                        FunctionArgumentClause::Having(hb) => stack.push(Walk::Expr(&hb.1, depth)),
+                        FunctionArgumentClause::IgnoreOrRespectNulls(_)
+                        | FunctionArgumentClause::OnOverflow(_)
+                        | FunctionArgumentClause::Separator(_)
+                        | FunctionArgumentClause::JsonNullClause(_) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    fn walk_push_function<'a>(func: &'a Function, depth: usize, stack: &mut Vec<Walk<'a>>) {
+        walk_push_fn_args(&func.parameters, depth, stack);
+        walk_push_fn_args(&func.args, depth, stack);
+        if let Some(filter) = &func.filter {
+            stack.push(Walk::Expr(filter, depth));
+        }
+        if let Some(WindowType::WindowSpec(spec)) = &func.over {
+            walk_push_window_spec(spec, depth, stack);
+        }
+        for ob in &func.within_group {
+            walk_push_order_by_expr(ob, depth, stack);
+        }
+    }
+
+    fn walk_push_sql_option<'a>(opt: &'a SqlOption, depth: usize, stack: &mut Vec<Walk<'a>>) {
+        match opt {
+            SqlOption::KeyValue { value, .. } => stack.push(Walk::Expr(value, depth)),
+            SqlOption::Partition { for_values, .. } => {
+                for e in for_values {
+                    stack.push(Walk::Expr(e, depth));
+                }
+            }
+            SqlOption::Clustered(_) | SqlOption::Ident(_) => {}
+        }
+    }
+
+    fn walk_push_sequence_options<'a>(opts: &'a [SequenceOptions], depth: usize, stack: &mut Vec<Walk<'a>>) {
+        for opt in opts {
+            match opt {
+                SequenceOptions::IncrementBy(e, _)
+                | SequenceOptions::StartWith(e, _)
+                | SequenceOptions::Cache(e) => stack.push(Walk::Expr(e, depth)),
+                SequenceOptions::MinValue(Some(e)) | SequenceOptions::MaxValue(Some(e)) => {
+                    stack.push(Walk::Expr(e, depth));
+                }
+                SequenceOptions::MinValue(None) | SequenceOptions::MaxValue(None) | SequenceOptions::Cycle(_) => {}
+            }
+        }
+    }
+
+    fn walk_push_column_option<'a>(opt: &'a ColumnOption, depth: usize, stack: &mut Vec<Walk<'a>>) {
+        match opt {
+            ColumnOption::Default(e)
+            | ColumnOption::Materialized(e)
+            | ColumnOption::Alias(e)
+            | ColumnOption::Check(e)
+            | ColumnOption::OnUpdate(e) => stack.push(Walk::Expr(e, depth)),
+            ColumnOption::Ephemeral(Some(e)) => stack.push(Walk::Expr(e, depth)),
+            ColumnOption::Generated {
+                sequence_options,
+                generation_expr,
+                ..
+            } => {
+                if let Some(opts) = sequence_options {
+                    walk_push_sequence_options(opts, depth, stack);
+                }
+                if let Some(e) = generation_expr {
+                    stack.push(Walk::Expr(e, depth));
+                }
+            }
+            ColumnOption::Options(opts) => {
+                for o in opts {
+                    walk_push_sql_option(o, depth, stack);
+                }
+            }
+            ColumnOption::Identity(kind) => {
+                let prop = match kind {
+                    IdentityPropertyKind::Autoincrement(p) | IdentityPropertyKind::Identity(p) => p,
+                };
+                if let Some(
+                    IdentityPropertyFormatKind::FunctionCall(params)
+                    | IdentityPropertyFormatKind::StartAndIncrement(params),
+                ) = &prop.parameters
+                {
+                    stack.push(Walk::Expr(&params.seed, depth));
+                    stack.push(Walk::Expr(&params.increment, depth));
+                }
+            }
+            ColumnOption::Null
+            | ColumnOption::NotNull
+            | ColumnOption::Ephemeral(None)
+            | ColumnOption::Unique { .. }
+            | ColumnOption::ForeignKey { .. }
+            | ColumnOption::DialectSpecific(_)
+            | ColumnOption::CharacterSet(_)
+            | ColumnOption::Comment(_)
+            | ColumnOption::OnConflict(_)
+            | ColumnOption::Policy(_)
+            | ColumnOption::Tags(_) => {}
+        }
+    }
+
+    fn walk_push_column_def<'a>(col: &'a ColumnDef, depth: usize, stack: &mut Vec<Walk<'a>>) {
+        stack.push(Walk::DataType(&col.data_type, depth));
+        for opt in &col.options {
+            walk_push_column_option(&opt.option, depth, stack);
+        }
+    }
+
+    fn walk_push_table_constraint<'a>(c: &'a TableConstraint, depth: usize, stack: &mut Vec<Walk<'a>>) {
+        if let TableConstraint::Check { expr, .. } = c {
+            stack.push(Walk::Expr(expr, depth));
+        }
+    }
+
+    fn walk_push_partition<'a>(part: &'a Partition, depth: usize, stack: &mut Vec<Walk<'a>>) {
+        match part {
+            Partition::Expr(e) | Partition::Part(e) => stack.push(Walk::Expr(e, depth)),
+            Partition::Partitions(es) => {
+                for e in es {
+                    stack.push(Walk::Expr(e, depth));
+                }
+            }
+            Partition::Identifier(_) => {}
+        }
+    }
+
+    fn walk_push_show_filter<'a>(filter: &'a ShowStatementFilter, depth: usize, stack: &mut Vec<Walk<'a>>) {
+        if let ShowStatementFilter::Where(e) = filter {
+            stack.push(Walk::Expr(e, depth));
+        }
+    }
+
+    fn walk_push_show_options<'a>(opts: &'a ShowStatementOptions, depth: usize, stack: &mut Vec<Walk<'a>>) {
+        if let Some(lim) = &opts.limit {
+            stack.push(Walk::Expr(lim, depth));
+        }
+        if let Some(pos) = &opts.filter_position {
+            match pos {
+                ShowStatementFilterPosition::Infix(f) | ShowStatementFilterPosition::Suffix(f) => {
+                    walk_push_show_filter(f, depth, stack);
+                }
+            }
+        }
+    }
+
+    fn walk_push_json_path<'a>(jp: &'a JsonPath, depth: usize, stack: &mut Vec<Walk<'a>>) {
+        for elem in &jp.path {
+            if let JsonPathElem::Bracket { key } = elem {
+                stack.push(Walk::Expr(key, depth));
+            }
+        }
+    }
+
+    fn walk_push_assignments<'a>(assignments: &'a [Assignment], depth: usize, stack: &mut Vec<Walk<'a>>) {
+        for a in assignments {
+            stack.push(Walk::Expr(&a.value, depth));
+        }
+    }
+
+    fn walk_push_on_insert<'a>(on: &'a OnInsert, depth: usize, stack: &mut Vec<Walk<'a>>) {
+        match on {
+            OnInsert::DuplicateKeyUpdate(assignments) => walk_push_assignments(assignments, depth, stack),
+            OnInsert::OnConflict(oc) => {
+                if let OnConflictAction::DoUpdate(du) = &oc.action {
+                    walk_push_assignments(&du.assignments, depth, stack);
+                    if let Some(sel) = &du.selection {
+                        stack.push(Walk::Expr(sel, depth));
+                    }
+                }
+            }
             _ => {}
         }
     }
 
-    let mut stack: Vec<Walk<'_>> = statements.iter().map(Walk::Stmt).collect();
-    while let Some(item) = stack.pop() {
-        match item {
-            Walk::Stmt(stmt) => match stmt {
-                Statement::Query(q) => stack.push(Walk::Query(q, 0)),
-                Statement::Insert(ins) => {
-                    if let Some(src) = &ins.source {
-                        stack.push(Walk::Query(src, 0));
-                    }
-                    if let Some(on) = &ins.on {
-                        match on {
-                            OnInsert::DuplicateKeyUpdate(assignments) => {
-                                for a in assignments {
-                                    stack.push(Walk::Expr(&a.value, 1));
-                                }
-                            }
-                            OnInsert::OnConflict(oc) => {
-                                if let sqlparser::ast::OnConflictAction::DoUpdate(du) = &oc.action {
-                                    for a in &du.assignments {
-                                        stack.push(Walk::Expr(&a.value, 1));
-                                    }
-                                    if let Some(sel) = &du.selection {
-                                        stack.push(Walk::Expr(sel, 1));
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                    if let Some(ret) = &ins.returning {
-                        for item in ret {
-                            match item {
-                                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
-                                    stack.push(Walk::Expr(e, 1));
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                Statement::Update {
-                    table,
-                    assignments,
-                    from,
-                    selection,
-                    returning,
-                    ..
-                } => {
-                    stack.push(Walk::TableWithJoins(table, 1));
-                    if let Some(from_tbl) = from {
-                        stack.push(Walk::TableWithJoins(from_tbl, 1));
-                    }
-                    for a in assignments {
-                        stack.push(Walk::Expr(&a.value, 1));
-                    }
-                    if let Some(sel) = selection {
-                        stack.push(Walk::Expr(sel, 1));
-                    }
-                    if let Some(ret) = returning {
-                        for item in ret {
-                            match item {
-                                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
-                                    stack.push(Walk::Expr(e, 1));
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                Statement::Delete(del) => {
-                    let from_tables = match &del.from {
-                        FromTable::WithFromKeyword(list) | FromTable::WithoutKeyword(list) => list,
-                    };
-                    for tbl in from_tables {
-                        stack.push(Walk::TableWithJoins(tbl, 1));
-                    }
-                    if let Some(using) = &del.using {
-                        for tbl in using {
-                            stack.push(Walk::TableWithJoins(tbl, 1));
-                        }
-                    }
-                    if let Some(sel) = &del.selection {
-                        stack.push(Walk::Expr(sel, 1));
-                    }
-                    if let Some(ret) = &del.returning {
-                        for item in ret {
-                            match item {
-                                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
-                                    stack.push(Walk::Expr(e, 1));
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                    if let Some(lim) = &del.limit {
-                        stack.push(Walk::Expr(lim, 1));
-                    }
-                }
-                Statement::Merge {
-                    table,
-                    source,
-                    on,
-                    clauses,
-                    ..
-                } => {
-                    stack.push(Walk::TableFactor(table, 1));
-                    stack.push(Walk::TableFactor(source, 1));
-                    stack.push(Walk::Expr(on, 1));
-                    for clause in clauses {
-                        if let Some(pred) = &clause.predicate {
-                            stack.push(Walk::Expr(pred, 1));
-                        }
-                        match &clause.action {
-                            MergeAction::Update { assignments } => {
-                                for a in assignments {
-                                    stack.push(Walk::Expr(&a.value, 1));
-                                }
-                            }
-                            MergeAction::Insert(ins) => {
-                                if let MergeInsertKind::Values(vals) = &ins.kind {
-                                    for row in &vals.rows {
-                                        for e in row {
-                                            stack.push(Walk::Expr(e, 1));
-                                        }
-                                    }
-                                }
-                            }
-                            MergeAction::Delete => {}
-                        }
-                    }
-                }
-                Statement::Explain { statement, .. } => stack.push(Walk::Stmt(statement)),
-                Statement::CreateView { query, .. } => stack.push(Walk::Query(query, 0)),
-                Statement::CreateTable(ct) => {
-                    if let Some(q) = &ct.query {
-                        stack.push(Walk::Query(q, 0));
-                    }
-                }
-                _ => {}
-            },
-            Walk::TableWithJoins(twj, depth) => {
-                if depth > MAX_EXPR_DEPTH {
-                    return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
-                }
-                stack.push(Walk::TableFactor(&twj.relation, depth));
-                for join in &twj.joins {
-                    stack.push(Walk::TableFactor(&join.relation, depth));
-                    match &join.join_operator {
-                        JoinOperator::Inner(JoinConstraint::On(e))
-                        | JoinOperator::LeftOuter(JoinConstraint::On(e))
-                        | JoinOperator::RightOuter(JoinConstraint::On(e))
-                        | JoinOperator::FullOuter(JoinConstraint::On(e))
-                        | JoinOperator::LeftSemi(JoinConstraint::On(e))
-                        | JoinOperator::RightSemi(JoinConstraint::On(e))
-                        | JoinOperator::LeftAnti(JoinConstraint::On(e))
-                        | JoinOperator::RightAnti(JoinConstraint::On(e)) => {
-                            stack.push(Walk::Expr(e, depth + 1));
-                        }
-                        _ => {}
-                    }
+    fn walk_push_create_table<'a>(ct: &'a sqlparser::ast::CreateTable, depth: usize, stack: &mut Vec<Walk<'a>>) {
+        for col in &ct.columns {
+            walk_push_column_def(col, depth, stack);
+        }
+        for c in &ct.constraints {
+            walk_push_table_constraint(c, depth, stack);
+        }
+        match &ct.hive_distribution {
+            HiveDistributionStyle::PARTITIONED { columns } => {
+                for col in columns {
+                    walk_push_column_def(col, depth, stack);
                 }
             }
-            Walk::TableFactor(tf, depth) => {
-                if depth > MAX_EXPR_DEPTH {
-                    return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+            HiveDistributionStyle::SKEWED { columns, on, .. } => {
+                for col in columns {
+                    walk_push_column_def(col, depth, stack);
                 }
-                match tf {
-                    TableFactor::Table { args, with_hints, .. } => {
-                        if let Some(tfa) = args {
-                            for arg in &tfa.args {
-                                push_fn_arg(arg, depth + 1, &mut stack);
-                            }
-                        }
-                        for e in with_hints {
-                            stack.push(Walk::Expr(e, depth + 1));
-                        }
-                    }
-                    TableFactor::Derived { subquery, .. } => {
-                        stack.push(Walk::Query(subquery, depth + 1));
-                    }
-                    TableFactor::TableFunction { expr, .. } => {
-                        stack.push(Walk::Expr(expr, depth + 1));
-                    }
-                    TableFactor::Function { args, .. } => {
-                        for arg in args {
-                            push_fn_arg(arg, depth + 1, &mut stack);
-                        }
-                    }
-                    TableFactor::UNNEST { array_exprs, .. } => {
-                        for e in array_exprs {
-                            stack.push(Walk::Expr(e, depth + 1));
-                        }
-                    }
-                    TableFactor::NestedJoin { table_with_joins, .. } => {
-                        stack.push(Walk::TableWithJoins(table_with_joins, depth + 1));
-                    }
-                    _ => {}
+                for col in on {
+                    walk_push_column_def(col, depth, stack);
                 }
             }
-            Walk::Query(q, depth) => {
-                if depth > MAX_EXPR_DEPTH {
-                    return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
-                }
-                if let Some(with) = &q.with {
-                    for cte in &with.cte_tables {
-                        stack.push(Walk::Query(&cte.query, depth + 1));
-                    }
-                }
-                stack.push(Walk::Set(&q.body, depth));
-                if let Some(ob) = &q.order_by {
-                    for expr in &ob.exprs {
-                        stack.push(Walk::Expr(&expr.expr, depth + 1));
-                    }
-                }
-                if let Some(lim) = &q.limit {
-                    stack.push(Walk::Expr(lim, depth + 1));
-                }
-                if let Some(off) = &q.offset {
-                    stack.push(Walk::Expr(&off.value, depth + 1));
-                }
+            HiveDistributionStyle::NONE => {}
+        }
+        if let Some(hf) = &ct.hive_formats {
+            if let Some(HiveIOFormat::IOF {
+                input_format,
+                output_format,
+            }) = &hf.storage
+            {
+                stack.push(Walk::Expr(input_format, depth));
+                stack.push(Walk::Expr(output_format, depth));
             }
-            Walk::Set(set_expr, depth) => {
-                if depth > MAX_EXPR_DEPTH {
-                    return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
-                }
-                match set_expr {
-                    SetExpr::Select(sel) => {
-                        for item in &sel.projection {
-                            match item {
-                                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
-                                    stack.push(Walk::Expr(e, depth + 1));
-                                }
-                                _ => {}
-                            }
-                        }
-                        for tbl in &sel.from {
-                            stack.push(Walk::TableWithJoins(tbl, depth));
-                        }
-                        if let Some(e) = &sel.selection {
-                            stack.push(Walk::Expr(e, depth + 1));
-                        }
-                        if let GroupByExpr::Expressions(exprs, _) = &sel.group_by {
-                            for e in exprs {
-                                stack.push(Walk::Expr(e, depth + 1));
-                            }
-                        }
-                        if let Some(e) = &sel.having {
-                            stack.push(Walk::Expr(e, depth + 1));
-                        }
-                        if let Some(e) = &sel.qualify {
-                            stack.push(Walk::Expr(e, depth + 1));
-                        }
-                    }
-                    SetExpr::Query(q) => stack.push(Walk::Query(q, depth + 1)),
-                    SetExpr::SetOperation { left, right, .. } => {
-                        stack.push(Walk::Set(left, depth + 1));
-                        stack.push(Walk::Set(right, depth + 1));
-                    }
-                    SetExpr::Values(vals) => {
-                        for row in &vals.rows {
-                            for e in row {
-                                stack.push(Walk::Expr(e, depth + 1));
-                            }
-                        }
-                    }
-                    SetExpr::Insert(s) | SetExpr::Update(s) => stack.push(Walk::Stmt(s)),
-                    _ => {}
-                }
+        }
+        for opt in &ct.table_properties {
+            walk_push_sql_option(opt, depth, stack);
+        }
+        for opt in &ct.with_options {
+            walk_push_sql_option(opt, depth, stack);
+        }
+        if let Some(opts) = &ct.options {
+            for opt in opts {
+                walk_push_sql_option(opt, depth, stack);
             }
-            Walk::Expr(expr, depth) => {
-                if depth > MAX_EXPR_DEPTH {
-                    return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
-                }
-                let next = depth + 1;
-                match expr {
-                    Expr::Nested(inner) => {
-                        // Unwrap Nested in the same depth check, still bounded by `next` so `((...))` is caught.
-                        stack.push(Walk::Expr(inner, next));
-                    }
-                    Expr::BinaryOp { left, right, .. }
-                    | Expr::IsDistinctFrom(left, right)
-                    | Expr::IsNotDistinctFrom(left, right)
-                    | Expr::AnyOp { left, right, .. }
-                    | Expr::AllOp { left, right, .. } => {
-                        stack.push(Walk::Expr(right, next));
-                        stack.push(Walk::Expr(left, next));
-                    }
-                    Expr::UnaryOp { expr: inner, .. }
-                    | Expr::IsFalse(inner)
-                    | Expr::IsNotFalse(inner)
-                    | Expr::IsTrue(inner)
-                    | Expr::IsNotTrue(inner)
-                    | Expr::IsNull(inner)
-                    | Expr::IsNotNull(inner)
-                    | Expr::IsUnknown(inner)
-                    | Expr::IsNotUnknown(inner)
-                    | Expr::Cast { expr: inner, .. }
-                    | Expr::Extract { expr: inner, .. }
-                    | Expr::Ceil { expr: inner, .. }
-                    | Expr::Floor { expr: inner, .. }
-                    | Expr::Collate { expr: inner, .. }
-                    | Expr::JsonAccess { value: inner, .. }
-                    | Expr::CompositeAccess { expr: inner, .. }
-                    | Expr::Named { expr: inner, .. }
-                    | Expr::OuterJoin(inner)
-                    | Expr::Prior(inner) => {
-                        stack.push(Walk::Expr(inner, next));
-                    }
-                    Expr::Convert { expr: inner, styles, .. } => {
-                        stack.push(Walk::Expr(inner, next));
-                        for s in styles {
-                            stack.push(Walk::Expr(s, next));
-                        }
-                    }
-                    Expr::AtTimeZone { timestamp, time_zone } => {
-                        stack.push(Walk::Expr(timestamp, next));
-                        stack.push(Walk::Expr(time_zone, next));
-                    }
-                    Expr::Position { expr: e, r#in } => {
-                        stack.push(Walk::Expr(e, next));
-                        stack.push(Walk::Expr(r#in, next));
-                    }
-                    Expr::Substring {
-                        expr: e,
-                        substring_from,
-                        substring_for,
-                        ..
-                    } => {
-                        stack.push(Walk::Expr(e, next));
-                        if let Some(f) = substring_from {
-                            stack.push(Walk::Expr(f, next));
-                        }
-                        if let Some(f) = substring_for {
-                            stack.push(Walk::Expr(f, next));
-                        }
-                    }
-                    Expr::Trim {
-                        expr: e,
-                        trim_what,
-                        trim_characters,
-                        ..
-                    } => {
-                        stack.push(Walk::Expr(e, next));
-                        if let Some(w) = trim_what {
-                            stack.push(Walk::Expr(w, next));
-                        }
-                        if let Some(chars) = trim_characters {
-                            for c in chars {
-                                stack.push(Walk::Expr(c, next));
-                            }
-                        }
-                    }
-                    Expr::Overlay {
-                        expr: e,
-                        overlay_what,
-                        overlay_from,
-                        overlay_for,
-                    } => {
-                        stack.push(Walk::Expr(e, next));
-                        stack.push(Walk::Expr(overlay_what, next));
-                        stack.push(Walk::Expr(overlay_from, next));
-                        if let Some(f) = overlay_for {
-                            stack.push(Walk::Expr(f, next));
-                        }
-                    }
-                    Expr::InList { expr: e, list, .. } => {
-                        stack.push(Walk::Expr(e, next));
-                        for item in list {
-                            stack.push(Walk::Expr(item, next));
-                        }
-                    }
-                    Expr::InSubquery { expr: e, subquery, .. } => {
-                        stack.push(Walk::Expr(e, next));
-                        stack.push(Walk::Query(subquery, next));
-                    }
-                    Expr::InUnnest { expr: e, array_expr, .. } => {
-                        stack.push(Walk::Expr(e, next));
-                        stack.push(Walk::Expr(array_expr, next));
-                    }
-                    Expr::Between { expr: e, low, high, .. } => {
-                        stack.push(Walk::Expr(e, next));
-                        stack.push(Walk::Expr(low, next));
-                        stack.push(Walk::Expr(high, next));
-                    }
-                    Expr::Like { expr: e, pattern, .. }
-                    | Expr::ILike { expr: e, pattern, .. }
-                    | Expr::SimilarTo { expr: e, pattern, .. }
-                    | Expr::RLike { expr: e, pattern, .. } => {
-                        stack.push(Walk::Expr(e, next));
-                        stack.push(Walk::Expr(pattern, next));
-                    }
-                    Expr::Case {
-                        operand,
-                        conditions,
-                        results,
-                        else_result,
-                    } => {
-                        if let Some(op) = operand {
-                            stack.push(Walk::Expr(op, next));
-                        }
-                        for c in conditions {
-                            stack.push(Walk::Expr(c, next));
-                        }
-                        for r in results {
-                            stack.push(Walk::Expr(r, next));
-                        }
-                        if let Some(el) = else_result {
-                            stack.push(Walk::Expr(el, next));
-                        }
-                    }
-                    Expr::Exists { subquery, .. } | Expr::Subquery(subquery) => {
-                        stack.push(Walk::Query(subquery, next));
-                    }
-                    Expr::Tuple(items) | Expr::Struct { values: items, .. } => {
-                        for item in items {
-                            stack.push(Walk::Expr(item, next));
-                        }
-                    }
-                    Expr::GroupingSets(groups) | Expr::Cube(groups) | Expr::Rollup(groups) => {
-                        for g in groups {
-                            for item in g {
-                                stack.push(Walk::Expr(item, next));
-                            }
-                        }
-                    }
-                    Expr::Array(arr) => {
-                        for item in &arr.elem {
-                            stack.push(Walk::Expr(item, next));
-                        }
-                    }
-                    Expr::Function(func) => match &func.args {
-                        FunctionArguments::None => {}
-                        FunctionArguments::Subquery(q) => stack.push(Walk::Query(q, next)),
-                        FunctionArguments::List(list) => {
-                            for arg in &list.args {
-                                match arg {
-                                    FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
-                                    | FunctionArg::Named {
-                                        arg: FunctionArgExpr::Expr(e),
-                                        ..
-                                    } => stack.push(Walk::Expr(e, next)),
-                                    FunctionArg::ExprNamed {
-                                        name,
-                                        arg: FunctionArgExpr::Expr(e),
-                                        ..
-                                    } => {
-                                        stack.push(Walk::Expr(name, next));
-                                        stack.push(Walk::Expr(e, next));
-                                    }
-                                    FunctionArg::ExprNamed { name, .. } => {
-                                        stack.push(Walk::Expr(name, next));
-                                    }
-                                    _ => {}
-                                }
-                            }
-                        }
-                    },
-                    Expr::MapAccess { column, keys } => {
-                        stack.push(Walk::Expr(column, next));
-                        for MapAccessKey { key, .. } in keys {
-                            stack.push(Walk::Expr(key, next));
-                        }
-                    }
-                    Expr::Subscript { expr: inner, subscript } => {
-                        stack.push(Walk::Expr(inner, next));
-                        match subscript.as_ref() {
-                            Subscript::Index { index } => stack.push(Walk::Expr(index, next)),
-                            Subscript::Slice {
-                                lower_bound,
-                                upper_bound,
-                                stride,
-                            } => {
-                                if let Some(b) = lower_bound {
-                                    stack.push(Walk::Expr(b, next));
-                                }
-                                if let Some(b) = upper_bound {
-                                    stack.push(Walk::Expr(b, next));
-                                }
-                                if let Some(b) = stride {
-                                    stack.push(Walk::Expr(b, next));
-                                }
-                            }
-                        }
-                    }
-                    Expr::Dictionary(fields) => {
-                        for f in fields {
-                            stack.push(Walk::Expr(&f.value, next));
-                        }
-                    }
-                    Expr::Map(map) => {
-                        for e in &map.entries {
-                            stack.push(Walk::Expr(&e.key, next));
-                            stack.push(Walk::Expr(&e.value, next));
-                        }
-                    }
-                    Expr::Lambda(lam) => stack.push(Walk::Expr(&lam.body, next)),
-                    Expr::Interval(iv) => stack.push(Walk::Expr(&iv.value, next)),
-                    _ => {}
+        }
+        if let Some(q) = &ct.query {
+            stack.push(Walk::Query(q, depth));
+        }
+        if let Some(pk) = &ct.primary_key {
+            stack.push(Walk::Expr(pk, depth));
+        }
+        if let Some(ob) = &ct.order_by {
+            for e in ob.iter() {
+                stack.push(Walk::Expr(e, depth));
+            }
+        }
+        if let Some(pb) = &ct.partition_by {
+            stack.push(Walk::Expr(pb, depth));
+        }
+        if let Some(cb) = &ct.clustered_by {
+            if let Some(sorts) = &cb.sorted_by {
+                for ob in sorts {
+                    walk_push_order_by_expr(ob, depth, stack);
                 }
             }
         }
     }
-    Ok(())
+
+    fn walk_push_alter_table_op<'a>(op: &'a AlterTableOperation, depth: usize, stack: &mut Vec<Walk<'a>>) {
+        match op {
+            AlterTableOperation::AddConstraint(c) => walk_push_table_constraint(c, depth, stack),
+            AlterTableOperation::AddColumn { column_def, .. } => walk_push_column_def(column_def, depth, stack),
+            AlterTableOperation::AddProjection { select, .. } => {
+                for item in &select.projection {
+                    walk_push_select_item(item, depth, stack);
+                }
+                if let Some(ob) = &select.order_by {
+                    for e in &ob.exprs {
+                        walk_push_order_by_expr(e, depth, stack);
+                    }
+                    if let Some(interp) = &ob.interpolate {
+                        if let Some(ies) = &interp.exprs {
+                            for ie in ies {
+                                if let Some(e) = &ie.expr {
+                                    stack.push(Walk::Expr(e, depth));
+                                }
+                            }
+                        }
+                    }
+                }
+                if let Some(GroupByExpr::Expressions(es, _)) = &select.group_by {
+                    for e in es {
+                        stack.push(Walk::Expr(e, depth));
+                    }
+                }
+            }
+            AlterTableOperation::AttachPartition { partition }
+            | AlterTableOperation::DetachPartition { partition }
+            | AlterTableOperation::FreezePartition { partition, .. }
+            | AlterTableOperation::UnfreezePartition { partition, .. } => walk_push_partition(partition, depth, stack),
+            AlterTableOperation::RenamePartitions {
+                old_partitions,
+                new_partitions,
+            } => {
+                for e in old_partitions {
+                    stack.push(Walk::Expr(e, depth));
+                }
+                for e in new_partitions {
+                    stack.push(Walk::Expr(e, depth));
+                }
+            }
+            AlterTableOperation::AddPartitions { new_partitions, .. } => {
+                for p in new_partitions {
+                    walk_push_partition(p, depth, stack);
+                }
+            }
+            AlterTableOperation::DropPartitions { partitions, .. } => {
+                for e in partitions {
+                    stack.push(Walk::Expr(e, depth));
+                }
+            }
+            AlterTableOperation::ChangeColumn { data_type, options, .. }
+            | AlterTableOperation::ModifyColumn { data_type, options, .. } => {
+                stack.push(Walk::DataType(data_type, depth));
+                for opt in options {
+                    walk_push_column_option(opt, depth, stack);
+                }
+            }
+            AlterTableOperation::AlterColumn { op: col_op, .. } => match col_op {
+                AlterColumnOperation::SetDefault { value } => stack.push(Walk::Expr(value, depth)),
+                AlterColumnOperation::SetDataType { data_type, using } => {
+                    stack.push(Walk::DataType(data_type, depth));
+                    if let Some(u) = using {
+                        stack.push(Walk::Expr(u, depth));
+                    }
+                }
+                AlterColumnOperation::AddGenerated {
+                    sequence_options: Some(opts),
+                    ..
+                } => walk_push_sequence_options(opts, depth, stack),
+                AlterColumnOperation::SetNotNull
+                | AlterColumnOperation::DropNotNull
+                | AlterColumnOperation::DropDefault
+                | AlterColumnOperation::AddGenerated {
+                    sequence_options: None, ..
+                } => {}
+            },
+            AlterTableOperation::SetTblProperties { table_properties } => {
+                for opt in table_properties {
+                    walk_push_sql_option(opt, depth, stack);
+                }
+            }
+            AlterTableOperation::ClusterBy { exprs } => {
+                for e in exprs {
+                    stack.push(Walk::Expr(e, depth));
+                }
+            }
+            AlterTableOperation::DropProjection { .. }
+            | AlterTableOperation::MaterializeProjection { .. }
+            | AlterTableOperation::ClearProjection { .. }
+            | AlterTableOperation::DisableRowLevelSecurity
+            | AlterTableOperation::DisableRule { .. }
+            | AlterTableOperation::DisableTrigger { .. }
+            | AlterTableOperation::DropConstraint { .. }
+            | AlterTableOperation::DropColumn { .. }
+            | AlterTableOperation::DropPrimaryKey
+            | AlterTableOperation::EnableAlwaysRule { .. }
+            | AlterTableOperation::EnableAlwaysTrigger { .. }
+            | AlterTableOperation::EnableReplicaRule { .. }
+            | AlterTableOperation::EnableReplicaTrigger { .. }
+            | AlterTableOperation::EnableRowLevelSecurity
+            | AlterTableOperation::EnableRule { .. }
+            | AlterTableOperation::EnableTrigger { .. }
+            | AlterTableOperation::RenameColumn { .. }
+            | AlterTableOperation::RenameTable { .. }
+            | AlterTableOperation::RenameConstraint { .. }
+            | AlterTableOperation::SwapWith { .. }
+            | AlterTableOperation::OwnerTo { .. }
+            | AlterTableOperation::DropClusteringKey
+            | AlterTableOperation::SuspendRecluster
+            | AlterTableOperation::ResumeRecluster => {}
+        }
+    }
+
+    fn walk_push_stmt<'a>(stmt: &'a Statement, depth: usize, stack: &mut Vec<Walk<'a>>) {
+        let next = depth + 1;
+        match stmt {
+            Statement::Analyze {
+                partitions: Some(ps), ..
+            }
+            | Statement::Truncate {
+                partitions: Some(ps), ..
+            }
+            | Statement::LoadData {
+                partitioned: Some(ps), ..
+            } => {
+                for e in ps {
+                    stack.push(Walk::Expr(e, next));
+                }
+            }
+            Statement::LoadData {
+                partitioned: None,
+                table_format: Some(fmt),
+                ..
+            } => {
+                stack.push(Walk::Expr(&fmt.serde, next));
+                stack.push(Walk::Expr(&fmt.input_format, next));
+            }
+            Statement::Analyze { partitions: None, .. }
+            | Statement::Truncate { partitions: None, .. }
+            | Statement::LoadData {
+                partitioned: None,
+                table_format: None,
+                ..
+            } => {}
+            Statement::Query(q) => stack.push(Walk::Query(q, depth)),
+            Statement::Directory { source, .. } => stack.push(Walk::Query(source, next)),
+            Statement::Call(f) => walk_push_function(f, next, stack),
+            Statement::Copy {
+                source: CopySource::Query(q),
+                ..
+            } => stack.push(Walk::Query(q, next)),
+            Statement::Copy {
+                source: CopySource::Table { .. },
+                ..
+            } => {}
+            Statement::Insert(ins) => {
+                if let Some(src) = &ins.source {
+                    stack.push(Walk::Query(src, depth));
+                }
+                if let Some(parts) = &ins.partitioned {
+                    for e in parts {
+                        stack.push(Walk::Expr(e, next));
+                    }
+                }
+                if let Some(on) = &ins.on {
+                    walk_push_on_insert(on, next, stack);
+                }
+                if let Some(ret) = &ins.returning {
+                    for item in ret {
+                        walk_push_select_item(item, next, stack);
+                    }
+                }
+            }
+            Statement::Update {
+                table,
+                assignments,
+                from,
+                selection,
+                returning,
+                ..
+            } => {
+                stack.push(Walk::TableWithJoins(table, next));
+                if let Some(from_tbl) = from {
+                    stack.push(Walk::TableWithJoins(from_tbl, next));
+                }
+                walk_push_assignments(assignments, next, stack);
+                if let Some(sel) = selection {
+                    stack.push(Walk::Expr(sel, next));
+                }
+                if let Some(ret) = returning {
+                    for item in ret {
+                        walk_push_select_item(item, next, stack);
+                    }
+                }
+            }
+            Statement::Delete(del) => {
+                let from_tables = match &del.from {
+                    FromTable::WithFromKeyword(list) | FromTable::WithoutKeyword(list) => list,
+                };
+                for tbl in from_tables {
+                    stack.push(Walk::TableWithJoins(tbl, next));
+                }
+                if let Some(using) = &del.using {
+                    for tbl in using {
+                        stack.push(Walk::TableWithJoins(tbl, next));
+                    }
+                }
+                if let Some(sel) = &del.selection {
+                    stack.push(Walk::Expr(sel, next));
+                }
+                if let Some(ret) = &del.returning {
+                    for item in ret {
+                        walk_push_select_item(item, next, stack);
+                    }
+                }
+                for ob in &del.order_by {
+                    walk_push_order_by_expr(ob, next, stack);
+                }
+                if let Some(lim) = &del.limit {
+                    stack.push(Walk::Expr(lim, next));
+                }
+            }
+            Statement::CreateView {
+                columns,
+                query,
+                options,
+                ..
+            } => {
+                for vc in columns {
+                    if let Some(dt) = &vc.data_type {
+                        stack.push(Walk::DataType(dt, next));
+                    }
+                    if let Some(opts) = &vc.options {
+                        for opt in opts {
+                            walk_push_column_option(opt, next, stack);
+                        }
+                    }
+                }
+                stack.push(Walk::Query(query, depth));
+                match options {
+                    CreateTableOptions::With(opts) | CreateTableOptions::Options(opts) => {
+                        for opt in opts {
+                            walk_push_sql_option(opt, next, stack);
+                        }
+                    }
+                    CreateTableOptions::None => {}
+                }
+            }
+            Statement::CreateTable(ct) => walk_push_create_table(ct, next, stack),
+            Statement::CreateIndex(ci) => {
+                for ob in &ci.columns {
+                    walk_push_order_by_expr(ob, next, stack);
+                }
+                for e in &ci.with {
+                    stack.push(Walk::Expr(e, next));
+                }
+                if let Some(pred) = &ci.predicate {
+                    stack.push(Walk::Expr(pred, next));
+                }
+            }
+            Statement::CreateRole {
+                password,
+                connection_limit,
+                valid_until,
+                ..
+            } => {
+                if let Some(Password::Password(e)) = password {
+                    stack.push(Walk::Expr(e, next));
+                }
+                if let Some(e) = connection_limit {
+                    stack.push(Walk::Expr(e, next));
+                }
+                if let Some(e) = valid_until {
+                    stack.push(Walk::Expr(e, next));
+                }
+            }
+            Statement::CreatePolicy { using, with_check, .. } => {
+                if let Some(e) = using {
+                    stack.push(Walk::Expr(e, next));
+                }
+                if let Some(e) = with_check {
+                    stack.push(Walk::Expr(e, next));
+                }
+            }
+            Statement::AlterTable { operations, .. } => {
+                for op in operations {
+                    walk_push_alter_table_op(op, next, stack);
+                }
+            }
+            Statement::AlterView {
+                query, with_options, ..
+            } => {
+                stack.push(Walk::Query(query, next));
+                for opt in with_options {
+                    walk_push_sql_option(opt, next, stack);
+                }
+            }
+            Statement::AlterRole { operation, .. } => match operation {
+                AlterRoleOperation::WithOptions { options } => {
+                    for opt in options {
+                        match opt {
+                            RoleOption::ConnectionLimit(e)
+                            | RoleOption::ValidUntil(e)
+                            | RoleOption::Password(Password::Password(e)) => {
+                                stack.push(Walk::Expr(e, next));
+                            }
+                            RoleOption::BypassRLS(_)
+                            | RoleOption::CreateDB(_)
+                            | RoleOption::CreateRole(_)
+                            | RoleOption::Inherit(_)
+                            | RoleOption::Login(_)
+                            | RoleOption::Password(Password::NullPassword)
+                            | RoleOption::Replication(_)
+                            | RoleOption::SuperUser(_) => {}
+                        }
+                    }
+                }
+                AlterRoleOperation::Set {
+                    config_value: SetConfigValue::Value(e),
+                    ..
+                } => stack.push(Walk::Expr(e, next)),
+                AlterRoleOperation::RenameRole { .. }
+                | AlterRoleOperation::AddMember { .. }
+                | AlterRoleOperation::DropMember { .. }
+                | AlterRoleOperation::Set { .. }
+                | AlterRoleOperation::Reset { .. } => {}
+            },
+            Statement::AlterPolicy {
+                operation: AlterPolicyOperation::Apply { using, with_check, .. },
+                ..
+            } => {
+                if let Some(e) = using {
+                    stack.push(Walk::Expr(e, next));
+                }
+                if let Some(e) = with_check {
+                    stack.push(Walk::Expr(e, next));
+                }
+            }
+            Statement::AlterPolicy {
+                operation: AlterPolicyOperation::Rename { .. },
+                ..
+            } => {}
+            Statement::AttachDatabase { database_file_name, .. } => {
+                stack.push(Walk::Expr(database_file_name, next));
+            }
+            Statement::DropFunction { func_desc, .. } => {
+                for fd in func_desc {
+                    if let Some(args) = &fd.args {
+                        for arg in args {
+                            stack.push(Walk::DataType(&arg.data_type, next));
+                            if let Some(e) = &arg.default_expr {
+                                stack.push(Walk::Expr(e, next));
+                            }
+                        }
+                    }
+                }
+            }
+            Statement::DropProcedure { proc_desc, .. } => {
+                for pd in proc_desc {
+                    if let Some(args) = &pd.args {
+                        for arg in args {
+                            stack.push(Walk::DataType(&arg.data_type, next));
+                            if let Some(e) = &arg.default_expr {
+                                stack.push(Walk::Expr(e, next));
+                            }
+                        }
+                    }
+                }
+            }
+            Statement::Declare { stmts } => {
+                for d in stmts {
+                    if let Some(dt) = &d.data_type {
+                        stack.push(Walk::DataType(dt, next));
+                    }
+                    if let Some(assign) = &d.assignment {
+                        match assign {
+                            DeclareAssignment::Expr(e)
+                            | DeclareAssignment::Default(e)
+                            | DeclareAssignment::DuckAssignment(e)
+                            | DeclareAssignment::For(e)
+                            | DeclareAssignment::MsSqlAssignment(e) => stack.push(Walk::Expr(e, next)),
+                        }
+                    }
+                    if let Some(q) = &d.for_query {
+                        stack.push(Walk::Query(q, next));
+                    }
+                }
+            }
+            Statement::SetVariable { value, .. } => {
+                for e in value {
+                    stack.push(Walk::Expr(e, next));
+                }
+            }
+            Statement::SetTimeZone { value, .. } => stack.push(Walk::Expr(value, next)),
+            Statement::ShowFunctions { filter }
+            | Statement::ShowStatus { filter, .. }
+            | Statement::ShowVariables { filter, .. }
+            | Statement::ShowCollation { filter } => {
+                if let Some(f) = filter {
+                    walk_push_show_filter(f, next, stack);
+                }
+            }
+            Statement::ShowColumns { show_options, .. }
+            | Statement::ShowDatabases { show_options, .. }
+            | Statement::ShowSchemas { show_options, .. }
+            | Statement::ShowTables { show_options, .. }
+            | Statement::ShowViews { show_options, .. } => {
+                walk_push_show_options(show_options, next, stack);
+            }
+            Statement::CreateFunction(cf) => {
+                if let Some(args) = &cf.args {
+                    for arg in args {
+                        stack.push(Walk::DataType(&arg.data_type, next));
+                        if let Some(e) = &arg.default_expr {
+                            stack.push(Walk::Expr(e, next));
+                        }
+                    }
+                }
+                if let Some(rt) = &cf.return_type {
+                    stack.push(Walk::DataType(rt, next));
+                }
+                if let Some(body) = &cf.function_body {
+                    match body {
+                        CreateFunctionBody::AsBeforeOptions(e)
+                        | CreateFunctionBody::AsAfterOptions(e)
+                        | CreateFunctionBody::Return(e) => stack.push(Walk::Expr(e, next)),
+                    }
+                }
+                if let Some(opts) = &cf.options {
+                    for opt in opts {
+                        walk_push_sql_option(opt, next, stack);
+                    }
+                }
+            }
+            Statement::CreateTrigger {
+                condition, exec_body, ..
+            } => {
+                if let Some(e) = condition {
+                    stack.push(Walk::Expr(e, next));
+                }
+                if let Some(args) = &exec_body.func_desc.args {
+                    for arg in args {
+                        stack.push(Walk::DataType(&arg.data_type, next));
+                        if let Some(e) = &arg.default_expr {
+                            stack.push(Walk::Expr(e, next));
+                        }
+                    }
+                }
+            }
+            Statement::CreateProcedure { params, body, .. } => {
+                if let Some(ps) = params {
+                    for p in ps {
+                        stack.push(Walk::DataType(&p.data_type, next));
+                    }
+                }
+                for s in body {
+                    stack.push(Walk::Stmt(s, next));
+                }
+            }
+            Statement::CreateMacro { args, definition, .. } => {
+                if let Some(as_) = args {
+                    for a in as_ {
+                        if let Some(e) = &a.default_expr {
+                            stack.push(Walk::Expr(e, next));
+                        }
+                    }
+                }
+                match definition {
+                    MacroDefinition::Expr(e) => stack.push(Walk::Expr(e, next)),
+                    MacroDefinition::Table(q) => stack.push(Walk::Query(q, next)),
+                }
+            }
+            Statement::Assert { condition, message } => {
+                stack.push(Walk::Expr(condition, next));
+                if let Some(m) = message {
+                    stack.push(Walk::Expr(m, next));
+                }
+            }
+            Statement::Execute { parameters, using, .. } => {
+                for e in parameters {
+                    stack.push(Walk::Expr(e, next));
+                }
+                for e in using {
+                    stack.push(Walk::Expr(e, next));
+                }
+            }
+            Statement::Prepare {
+                data_types, statement, ..
+            } => {
+                for dt in data_types {
+                    stack.push(Walk::DataType(dt, next));
+                }
+                stack.push(Walk::Stmt(statement, next));
+            }
+            Statement::Explain { statement, options, .. } => {
+                stack.push(Walk::Stmt(statement, next));
+                if let Some(opts) = options {
+                    for opt in opts {
+                        if let Some(arg) = &opt.arg {
+                            stack.push(Walk::Expr(arg, next));
+                        }
+                    }
+                }
+            }
+            Statement::Merge {
+                table,
+                source,
+                on,
+                clauses,
+                ..
+            } => {
+                stack.push(Walk::TableFactor(table, next));
+                stack.push(Walk::TableFactor(source, next));
+                stack.push(Walk::Expr(on, next));
+                for clause in clauses {
+                    if let Some(pred) = &clause.predicate {
+                        stack.push(Walk::Expr(pred, next));
+                    }
+                    match &clause.action {
+                        MergeAction::Update { assignments } => walk_push_assignments(assignments, next, stack),
+                        MergeAction::Insert(ins) => {
+                            if let MergeInsertKind::Values(vals) = &ins.kind {
+                                for row in &vals.rows {
+                                    for e in row {
+                                        stack.push(Walk::Expr(e, next));
+                                    }
+                                }
+                            }
+                        }
+                        MergeAction::Delete => {}
+                    }
+                }
+            }
+            Statement::Cache { options, query, .. } => {
+                for opt in options {
+                    walk_push_sql_option(opt, next, stack);
+                }
+                if let Some(q) = query {
+                    stack.push(Walk::Query(q, next));
+                }
+            }
+            Statement::CreateSequence {
+                data_type,
+                sequence_options,
+                ..
+            } => {
+                if let Some(dt) = data_type {
+                    stack.push(Walk::DataType(dt, next));
+                }
+                walk_push_sequence_options(sequence_options, next, stack);
+            }
+            Statement::CreateType { representation, .. } => {
+                if let sqlparser::ast::UserDefinedTypeRepresentation::Composite { attributes } = representation {
+                    for attr in attributes {
+                        stack.push(Walk::DataType(&attr.data_type, next));
+                    }
+                }
+            }
+            Statement::Unload { query, with, .. } => {
+                stack.push(Walk::Query(query, next));
+                for opt in with {
+                    walk_push_sql_option(opt, next, stack);
+                }
+            }
+            Statement::OptimizeTable {
+                partition, deduplicate, ..
+            } => {
+                if let Some(p) = partition {
+                    walk_push_partition(p, next, stack);
+                }
+                if let Some(Deduplicate::ByExpression(e)) = deduplicate {
+                    stack.push(Walk::Expr(e, next));
+                }
+            }
+            Statement::Msck { .. }
+            | Statement::Install { .. }
+            | Statement::Load { .. }
+            | Statement::CopyIntoSnowflake { .. }
+            | Statement::Close { .. }
+            | Statement::CreateVirtualTable { .. }
+            | Statement::CreateSecret { .. }
+            | Statement::AlterIndex { .. }
+            | Statement::AttachDuckDBDatabase { .. }
+            | Statement::DetachDuckDBDatabase { .. }
+            | Statement::Drop { .. }
+            | Statement::DropSecret { .. }
+            | Statement::DropPolicy { .. }
+            | Statement::CreateExtension { .. }
+            | Statement::Fetch { .. }
+            | Statement::Flush { .. }
+            | Statement::Discard { .. }
+            | Statement::SetRole { .. }
+            | Statement::SetNames { .. }
+            | Statement::SetNamesDefault {}
+            | Statement::ShowVariable { .. }
+            | Statement::ShowCreate { .. }
+            | Statement::Use(_)
+            | Statement::StartTransaction { .. }
+            | Statement::SetTransaction { .. }
+            | Statement::Comment { .. }
+            | Statement::Commit { .. }
+            | Statement::Rollback { .. }
+            | Statement::CreateSchema { .. }
+            | Statement::CreateDatabase { .. }
+            | Statement::DropTrigger { .. }
+            | Statement::CreateStage { .. }
+            | Statement::Grant { .. }
+            | Statement::Revoke { .. }
+            | Statement::Deallocate { .. }
+            | Statement::Kill { .. }
+            | Statement::ExplainTable { .. }
+            | Statement::Savepoint { .. }
+            | Statement::ReleaseSavepoint { .. }
+            | Statement::UNCache { .. }
+            | Statement::Pragma { .. }
+            | Statement::LockTables { .. }
+            | Statement::UnlockTables
+            | Statement::LISTEN { .. }
+            | Statement::UNLISTEN { .. }
+            | Statement::NOTIFY { .. } => {}
+        }
+    }
+
+    fn walk_push_table_factor<'a>(tf: &'a TableFactor, depth: usize, stack: &mut Vec<Walk<'a>>) {
+        let next = depth + 1;
+        match tf {
+            TableFactor::Table {
+                args,
+                with_hints,
+                version,
+                json_path,
+                ..
+            } => {
+                if let Some(tfa) = args {
+                    for arg in &tfa.args {
+                        walk_push_fn_arg(arg, next, stack);
+                    }
+                }
+                for e in with_hints {
+                    stack.push(Walk::Expr(e, next));
+                }
+                if let Some(TableVersion::ForSystemTimeAsOf(e)) = version {
+                    stack.push(Walk::Expr(e, next));
+                }
+                if let Some(jp) = json_path {
+                    walk_push_json_path(jp, next, stack);
+                }
+            }
+            TableFactor::Derived { subquery, .. } => stack.push(Walk::Query(subquery, next)),
+            TableFactor::TableFunction { expr, .. } => stack.push(Walk::Expr(expr, next)),
+            TableFactor::Function { args, .. } => {
+                for arg in args {
+                    walk_push_fn_arg(arg, next, stack);
+                }
+            }
+            TableFactor::UNNEST { array_exprs, .. } => {
+                for e in array_exprs {
+                    stack.push(Walk::Expr(e, next));
+                }
+            }
+            TableFactor::JsonTable { json_expr, columns, .. } => {
+                stack.push(Walk::Expr(json_expr, next));
+                for c in columns {
+                    stack.push(Walk::JsonTableCol(c, next));
+                }
+            }
+            TableFactor::OpenJsonTable { json_expr, columns, .. } => {
+                stack.push(Walk::Expr(json_expr, next));
+                for c in columns {
+                    stack.push(Walk::DataType(&c.r#type, next));
+                }
+            }
+            TableFactor::NestedJoin { table_with_joins, .. } => {
+                stack.push(Walk::TableWithJoins(table_with_joins, next));
+            }
+            TableFactor::Pivot {
+                table,
+                aggregate_functions,
+                value_source,
+                default_on_null,
+                ..
+            } => {
+                stack.push(Walk::TableFactor(table, next));
+                for af in aggregate_functions {
+                    stack.push(Walk::Expr(&af.expr, next));
+                }
+                match value_source {
+                    PivotValueSource::List(items) => {
+                        for item in items {
+                            stack.push(Walk::Expr(&item.expr, next));
+                        }
+                    }
+                    PivotValueSource::Any(obs) => {
+                        for ob in obs {
+                            walk_push_order_by_expr(ob, next, stack);
+                        }
+                    }
+                    PivotValueSource::Subquery(q) => stack.push(Walk::Query(q, next)),
+                }
+                if let Some(d) = default_on_null {
+                    stack.push(Walk::Expr(d, next));
+                }
+            }
+            TableFactor::Unpivot { table, .. } => stack.push(Walk::TableFactor(table, next)),
+            TableFactor::MatchRecognize {
+                table,
+                partition_by,
+                order_by,
+                measures,
+                pattern,
+                symbols,
+                ..
+            } => {
+                stack.push(Walk::TableFactor(table, next));
+                for e in partition_by {
+                    stack.push(Walk::Expr(e, next));
+                }
+                for ob in order_by {
+                    walk_push_order_by_expr(ob, next, stack);
+                }
+                for m in measures {
+                    stack.push(Walk::Expr(&m.expr, next));
+                }
+                stack.push(Walk::MatchPattern(pattern, next));
+                for sym in symbols {
+                    stack.push(Walk::Expr(&sym.definition, next));
+                }
+            }
+        }
+    }
+
+    fn walk_push_expr<'a>(expr: &'a Expr, depth: usize, stack: &mut Vec<Walk<'a>>) {
+        let next = depth + 1;
+        match expr {
+            Expr::Identifier(_)
+            | Expr::CompoundIdentifier(_)
+            | Expr::Value(_)
+            | Expr::IntroducedString { .. }
+            | Expr::MatchAgainst { .. }
+            | Expr::Wildcard(_)
+            | Expr::QualifiedWildcard(_, _) => {}
+            Expr::TypedString { data_type, .. } => stack.push(Walk::DataType(data_type, next)),
+            Expr::JsonAccess { value, path } => {
+                stack.push(Walk::Expr(value, next));
+                walk_push_json_path(path, next, stack);
+            }
+            Expr::CompositeAccess { expr: inner, .. }
+            | Expr::IsFalse(inner)
+            | Expr::IsNotFalse(inner)
+            | Expr::IsTrue(inner)
+            | Expr::IsNotTrue(inner)
+            | Expr::IsNull(inner)
+            | Expr::IsNotNull(inner)
+            | Expr::IsUnknown(inner)
+            | Expr::IsNotUnknown(inner)
+            | Expr::UnaryOp { expr: inner, .. }
+            | Expr::Extract { expr: inner, .. }
+            | Expr::Ceil { expr: inner, .. }
+            | Expr::Floor { expr: inner, .. }
+            | Expr::Collate { expr: inner, .. }
+            | Expr::Nested(inner)
+            | Expr::Named { expr: inner, .. }
+            | Expr::OuterJoin(inner)
+            | Expr::Prior(inner) => stack.push(Walk::Expr(inner, next)),
+            Expr::Cast {
+                expr: inner, data_type, ..
+            } => {
+                stack.push(Walk::Expr(inner, next));
+                stack.push(Walk::DataType(data_type, next));
+            }
+            Expr::Convert {
+                expr: inner,
+                data_type,
+                styles,
+                ..
+            } => {
+                stack.push(Walk::Expr(inner, next));
+                if let Some(dt) = data_type {
+                    stack.push(Walk::DataType(dt, next));
+                }
+                for s in styles {
+                    stack.push(Walk::Expr(s, next));
+                }
+            }
+            Expr::IsDistinctFrom(l, r)
+            | Expr::IsNotDistinctFrom(l, r)
+            | Expr::BinaryOp { left: l, right: r, .. }
+            | Expr::AnyOp { left: l, right: r, .. }
+            | Expr::AllOp { left: l, right: r, .. }
+            | Expr::AtTimeZone {
+                timestamp: l,
+                time_zone: r,
+            }
+            | Expr::Position { expr: l, r#in: r }
+            | Expr::InUnnest {
+                expr: l,
+                array_expr: r,
+                ..
+            }
+            | Expr::Like {
+                expr: l, pattern: r, ..
+            }
+            | Expr::ILike {
+                expr: l, pattern: r, ..
+            }
+            | Expr::SimilarTo {
+                expr: l, pattern: r, ..
+            }
+            | Expr::RLike {
+                expr: l, pattern: r, ..
+            } => {
+                stack.push(Walk::Expr(r, next));
+                stack.push(Walk::Expr(l, next));
+            }
+            Expr::InList { expr: e, list, .. } => {
+                stack.push(Walk::Expr(e, next));
+                for item in list {
+                    stack.push(Walk::Expr(item, next));
+                }
+            }
+            Expr::InSubquery { expr: e, subquery, .. } => {
+                stack.push(Walk::Expr(e, next));
+                stack.push(Walk::Query(subquery, next));
+            }
+            Expr::Between {
+                expr: e, low, high, ..
+            } => {
+                stack.push(Walk::Expr(e, next));
+                stack.push(Walk::Expr(low, next));
+                stack.push(Walk::Expr(high, next));
+            }
+            Expr::Substring {
+                expr: e,
+                substring_from,
+                substring_for,
+                ..
+            } => {
+                stack.push(Walk::Expr(e, next));
+                if let Some(f) = substring_from {
+                    stack.push(Walk::Expr(f, next));
+                }
+                if let Some(f) = substring_for {
+                    stack.push(Walk::Expr(f, next));
+                }
+            }
+            Expr::Trim {
+                expr: e,
+                trim_what,
+                trim_characters,
+                ..
+            } => {
+                stack.push(Walk::Expr(e, next));
+                if let Some(w) = trim_what {
+                    stack.push(Walk::Expr(w, next));
+                }
+                if let Some(chars) = trim_characters {
+                    for c in chars {
+                        stack.push(Walk::Expr(c, next));
+                    }
+                }
+            }
+            Expr::Overlay {
+                expr: e,
+                overlay_what,
+                overlay_from,
+                overlay_for,
+            } => {
+                stack.push(Walk::Expr(e, next));
+                stack.push(Walk::Expr(overlay_what, next));
+                stack.push(Walk::Expr(overlay_from, next));
+                if let Some(f) = overlay_for {
+                    stack.push(Walk::Expr(f, next));
+                }
+            }
+            Expr::MapAccess { column, keys } => {
+                stack.push(Walk::Expr(column, next));
+                for MapAccessKey { key, .. } in keys {
+                    stack.push(Walk::Expr(key, next));
+                }
+            }
+            Expr::Function(func) => walk_push_function(func, next, stack),
+            Expr::Method(m) => {
+                stack.push(Walk::Expr(&m.expr, next));
+                for func in &m.method_chain {
+                    walk_push_function(func, next, stack);
+                }
+            }
+            Expr::Case {
+                operand,
+                conditions,
+                results,
+                else_result,
+            } => {
+                if let Some(op) = operand {
+                    stack.push(Walk::Expr(op, next));
+                }
+                for c in conditions {
+                    stack.push(Walk::Expr(c, next));
+                }
+                for r in results {
+                    stack.push(Walk::Expr(r, next));
+                }
+                if let Some(el) = else_result {
+                    stack.push(Walk::Expr(el, next));
+                }
+            }
+            Expr::Exists { subquery, .. } | Expr::Subquery(subquery) => stack.push(Walk::Query(subquery, next)),
+            Expr::GroupingSets(groups) | Expr::Cube(groups) | Expr::Rollup(groups) => {
+                for g in groups {
+                    for item in g {
+                        stack.push(Walk::Expr(item, next));
+                    }
+                }
+            }
+            Expr::Tuple(items) => {
+                for item in items {
+                    stack.push(Walk::Expr(item, next));
+                }
+            }
+            Expr::Struct { values, fields } => {
+                for item in values {
+                    stack.push(Walk::Expr(item, next));
+                }
+                for f in fields {
+                    stack.push(Walk::DataType(&f.field_type, next));
+                }
+            }
+            Expr::Dictionary(fields) => {
+                for f in fields {
+                    stack.push(Walk::Expr(&f.value, next));
+                }
+            }
+            Expr::Map(map) => {
+                for e in &map.entries {
+                    stack.push(Walk::Expr(&e.key, next));
+                    stack.push(Walk::Expr(&e.value, next));
+                }
+            }
+            Expr::Subscript { expr: inner, subscript } => {
+                stack.push(Walk::Expr(inner, next));
+                match subscript.as_ref() {
+                    Subscript::Index { index } => stack.push(Walk::Expr(index, next)),
+                    Subscript::Slice {
+                        lower_bound,
+                        upper_bound,
+                        stride,
+                    } => {
+                        if let Some(b) = lower_bound {
+                            stack.push(Walk::Expr(b, next));
+                        }
+                        if let Some(b) = upper_bound {
+                            stack.push(Walk::Expr(b, next));
+                        }
+                        if let Some(b) = stride {
+                            stack.push(Walk::Expr(b, next));
+                        }
+                    }
+                }
+            }
+            Expr::Array(arr) => {
+                for item in &arr.elem {
+                    stack.push(Walk::Expr(item, next));
+                }
+            }
+            Expr::Interval(iv) => stack.push(Walk::Expr(&iv.value, next)),
+            Expr::Lambda(lam) => stack.push(Walk::Expr(&lam.body, next)),
+        }
+    }
+
+    fn walk_push_data_type<'a>(dt: &'a DataType, depth: usize, stack: &mut Vec<Walk<'a>>) {
+        let next = depth + 1;
+        match dt {
+            DataType::Array(arr) => match arr {
+                ArrayElemTypeDef::None => {}
+                ArrayElemTypeDef::AngleBracket(inner)
+                | ArrayElemTypeDef::SquareBracket(inner, _)
+                | ArrayElemTypeDef::Parenthesis(inner) => stack.push(Walk::DataType(inner, next)),
+            },
+            DataType::Map(k, v) => {
+                stack.push(Walk::DataType(k, next));
+                stack.push(Walk::DataType(v, next));
+            }
+            DataType::Nullable(inner) | DataType::LowCardinality(inner) => stack.push(Walk::DataType(inner, next)),
+            DataType::Tuple(fields) | DataType::Struct(fields, _) => {
+                for f in fields {
+                    stack.push(Walk::DataType(&f.field_type, next));
+                }
+            }
+            DataType::Union(fields) => {
+                for f in fields {
+                    stack.push(Walk::DataType(&f.field_type, next));
+                }
+            }
+            DataType::Nested(cols) => {
+                for col in cols {
+                    walk_push_column_def(col, next, stack);
+                }
+            }
+            DataType::Enum(members, _) => {
+                for m in members {
+                    if let EnumMember::NamedValue(_, e) = m {
+                        stack.push(Walk::Expr(e, next));
+                    }
+                }
+            }
+            DataType::Character(_)
+            | DataType::Char(_)
+            | DataType::CharacterVarying(_)
+            | DataType::CharVarying(_)
+            | DataType::Varchar(_)
+            | DataType::Nvarchar(_)
+            | DataType::Uuid
+            | DataType::CharacterLargeObject(_)
+            | DataType::CharLargeObject(_)
+            | DataType::Clob(_)
+            | DataType::Binary(_)
+            | DataType::Varbinary(_)
+            | DataType::Blob(_)
+            | DataType::TinyBlob
+            | DataType::MediumBlob
+            | DataType::LongBlob
+            | DataType::Bytes(_)
+            | DataType::Numeric(_)
+            | DataType::Decimal(_)
+            | DataType::BigNumeric(_)
+            | DataType::BigDecimal(_)
+            | DataType::Dec(_)
+            | DataType::Float(_)
+            | DataType::TinyInt(_)
+            | DataType::UnsignedTinyInt(_)
+            | DataType::Int2(_)
+            | DataType::UnsignedInt2(_)
+            | DataType::SmallInt(_)
+            | DataType::UnsignedSmallInt(_)
+            | DataType::MediumInt(_)
+            | DataType::UnsignedMediumInt(_)
+            | DataType::Int(_)
+            | DataType::Int4(_)
+            | DataType::Int8(_)
+            | DataType::Int16
+            | DataType::Int32
+            | DataType::Int64
+            | DataType::Int128
+            | DataType::Int256
+            | DataType::Integer(_)
+            | DataType::UnsignedInt(_)
+            | DataType::UnsignedInt4(_)
+            | DataType::UnsignedInteger(_)
+            | DataType::UInt8
+            | DataType::UInt16
+            | DataType::UInt32
+            | DataType::UInt64
+            | DataType::UInt128
+            | DataType::UInt256
+            | DataType::BigInt(_)
+            | DataType::UnsignedBigInt(_)
+            | DataType::UnsignedInt8(_)
+            | DataType::Float4
+            | DataType::Float32
+            | DataType::Float64
+            | DataType::Real
+            | DataType::Float8
+            | DataType::Double
+            | DataType::DoublePrecision
+            | DataType::Bool
+            | DataType::Boolean
+            | DataType::Date
+            | DataType::Date32
+            | DataType::Time(_, _)
+            | DataType::Datetime(_)
+            | DataType::Datetime64(_, _)
+            | DataType::Timestamp(_, _)
+            | DataType::Interval
+            | DataType::JSON
+            | DataType::JSONB
+            | DataType::Regclass
+            | DataType::Text
+            | DataType::TinyText
+            | DataType::MediumText
+            | DataType::LongText
+            | DataType::String(_)
+            | DataType::FixedString(_)
+            | DataType::Bytea
+            | DataType::Bit(_)
+            | DataType::BitVarying(_)
+            | DataType::Custom(_, _)
+            | DataType::Set(_)
+            | DataType::Unspecified
+            | DataType::Trigger => {}
+        }
+    }
+
+    fn walk_depth(mut stack: Vec<Walk<'_>>) -> Result<()> {
+        while let Some(item) = stack.pop() {
+            match item {
+                Walk::Stmt(stmt, depth) => {
+                    if depth > MAX_EXPR_DEPTH {
+                        return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+                    }
+                    walk_push_stmt(stmt, depth, &mut stack);
+                }
+                Walk::TableWithJoins(twj, depth) => {
+                    if depth > MAX_EXPR_DEPTH {
+                        return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+                    }
+                    let next = depth + 1;
+                    stack.push(Walk::TableFactor(&twj.relation, next));
+                    for join in &twj.joins {
+                        stack.push(Walk::TableFactor(&join.relation, next));
+                        match &join.join_operator {
+                            JoinOperator::Inner(c)
+                            | JoinOperator::LeftOuter(c)
+                            | JoinOperator::RightOuter(c)
+                            | JoinOperator::FullOuter(c)
+                            | JoinOperator::Semi(c)
+                            | JoinOperator::LeftSemi(c)
+                            | JoinOperator::RightSemi(c)
+                            | JoinOperator::Anti(c)
+                            | JoinOperator::LeftAnti(c)
+                            | JoinOperator::RightAnti(c) => {
+                                if let JoinConstraint::On(e) = c {
+                                    stack.push(Walk::Expr(e, next));
+                                }
+                            }
+                            JoinOperator::AsOf {
+                                match_condition,
+                                constraint,
+                            } => {
+                                stack.push(Walk::Expr(match_condition, next));
+                                if let JoinConstraint::On(e) = constraint {
+                                    stack.push(Walk::Expr(e, next));
+                                }
+                            }
+                            JoinOperator::CrossJoin | JoinOperator::CrossApply | JoinOperator::OuterApply => {}
+                        }
+                    }
+                }
+                Walk::TableFactor(tf, depth) => {
+                    if depth > MAX_EXPR_DEPTH {
+                        return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+                    }
+                    walk_push_table_factor(tf, depth, &mut stack);
+                }
+                Walk::Query(q, depth) => {
+                    if depth > MAX_EXPR_DEPTH {
+                        return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+                    }
+                    let next = depth + 1;
+                    if let Some(with) = &q.with {
+                        for cte in &with.cte_tables {
+                            stack.push(Walk::Query(&cte.query, next));
+                        }
+                    }
+                    stack.push(Walk::Set(&q.body, depth));
+                    if let Some(ob) = &q.order_by {
+                        for expr in &ob.exprs {
+                            walk_push_order_by_expr(expr, next, &mut stack);
+                        }
+                        if let Some(interp) = &ob.interpolate {
+                            if let Some(ies) = &interp.exprs {
+                                for ie in ies {
+                                    if let Some(e) = &ie.expr {
+                                        stack.push(Walk::Expr(e, next));
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if let Some(lim) = &q.limit {
+                        stack.push(Walk::Expr(lim, next));
+                    }
+                    for e in &q.limit_by {
+                        stack.push(Walk::Expr(e, next));
+                    }
+                    if let Some(off) = &q.offset {
+                        stack.push(Walk::Expr(&off.value, next));
+                    }
+                    if let Some(fetch) = &q.fetch {
+                        if let Some(qty) = &fetch.quantity {
+                            stack.push(Walk::Expr(qty, next));
+                        }
+                    }
+                }
+                Walk::Set(set_expr, depth) => {
+                    if depth > MAX_EXPR_DEPTH {
+                        return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+                    }
+                    match set_expr {
+                        SetExpr::Select(sel) => stack.push(Walk::Select(sel, depth)),
+                        SetExpr::Query(q) => stack.push(Walk::Query(q, depth + 1)),
+                        SetExpr::SetOperation { left, right, .. } => {
+                            stack.push(Walk::Set(left, depth + 1));
+                            stack.push(Walk::Set(right, depth + 1));
+                        }
+                        SetExpr::Values(vals) => {
+                            for row in &vals.rows {
+                                for e in row {
+                                    stack.push(Walk::Expr(e, depth + 1));
+                                }
+                            }
+                        }
+                        SetExpr::Insert(s) | SetExpr::Update(s) => stack.push(Walk::Stmt(s, depth + 1)),
+                        SetExpr::Table(_) => {}
+                    }
+                }
+                Walk::Select(sel, depth) => {
+                    if depth > MAX_EXPR_DEPTH {
+                        return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+                    }
+                    let next = depth + 1;
+                    if let Some(Distinct::On(es)) = &sel.distinct {
+                        for e in es {
+                            stack.push(Walk::Expr(e, next));
+                        }
+                    }
+                    if let Some(top) = &sel.top {
+                        if let Some(TopQuantity::Expr(e)) = &top.quantity {
+                            stack.push(Walk::Expr(e, next));
+                        }
+                    }
+                    for item in &sel.projection {
+                        walk_push_select_item(item, next, &mut stack);
+                    }
+                    for tbl in &sel.from {
+                        stack.push(Walk::TableWithJoins(tbl, depth));
+                    }
+                    for lv in &sel.lateral_views {
+                        stack.push(Walk::Expr(&lv.lateral_view, next));
+                    }
+                    if let Some(e) = &sel.prewhere {
+                        stack.push(Walk::Expr(e, next));
+                    }
+                    if let Some(e) = &sel.selection {
+                        stack.push(Walk::Expr(e, next));
+                    }
+                    if let GroupByExpr::Expressions(exprs, _) = &sel.group_by {
+                        for e in exprs {
+                            stack.push(Walk::Expr(e, next));
+                        }
+                    }
+                    for e in &sel.cluster_by {
+                        stack.push(Walk::Expr(e, next));
+                    }
+                    for e in &sel.distribute_by {
+                        stack.push(Walk::Expr(e, next));
+                    }
+                    for e in &sel.sort_by {
+                        stack.push(Walk::Expr(e, next));
+                    }
+                    if let Some(e) = &sel.having {
+                        stack.push(Walk::Expr(e, next));
+                    }
+                    for nw in &sel.named_window {
+                        if let NamedWindowExpr::WindowSpec(spec) = &nw.1 {
+                            walk_push_window_spec(spec, next, &mut stack);
+                        }
+                    }
+                    if let Some(e) = &sel.qualify {
+                        stack.push(Walk::Expr(e, next));
+                    }
+                    if let Some(cb) = &sel.connect_by {
+                        stack.push(Walk::Expr(&cb.condition, next));
+                        for e in &cb.relationships {
+                            stack.push(Walk::Expr(e, next));
+                        }
+                    }
+                }
+                Walk::Expr(expr, depth) => {
+                    if depth > MAX_EXPR_DEPTH {
+                        return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+                    }
+                    walk_push_expr(expr, depth, &mut stack);
+                }
+                Walk::DataType(dt, depth) => {
+                    if depth > MAX_EXPR_DEPTH {
+                        return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+                    }
+                    walk_push_data_type(dt, depth, &mut stack);
+                }
+                Walk::MatchPattern(pat, depth) => {
+                    if depth > MAX_EXPR_DEPTH {
+                        return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+                    }
+                    let next = depth + 1;
+                    match pat {
+                        MatchRecognizePattern::Group(inner) | MatchRecognizePattern::Repetition(inner, _) => {
+                            stack.push(Walk::MatchPattern(inner, next));
+                        }
+                        MatchRecognizePattern::Concat(items) | MatchRecognizePattern::Alternation(items) => {
+                            for p in items {
+                                stack.push(Walk::MatchPattern(p, next));
+                            }
+                        }
+                        MatchRecognizePattern::Symbol(_)
+                        | MatchRecognizePattern::Exclude(_)
+                        | MatchRecognizePattern::Permute(_) => {}
+                    }
+                }
+                Walk::JsonTableCol(col, depth) => {
+                    if depth > MAX_EXPR_DEPTH {
+                        return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+                    }
+                    let next = depth + 1;
+                    match col {
+                        JsonTableColumn::Named(named) => stack.push(Walk::DataType(&named.r#type, next)),
+                        JsonTableColumn::Nested(nested) => {
+                            for c in &nested.columns {
+                                stack.push(Walk::JsonTableCol(c, next));
+                            }
+                        }
+                        JsonTableColumn::ForOrdinality(_) => {}
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    pub fn check_statements_expr_depth(statements: &[Statement]) -> Result<()> {
+        let stack: Vec<Walk<'_>> = statements.iter().map(|s| Walk::Stmt(s, 0)).collect();
+        walk_depth(stack)
+    }
+
+    pub fn check_expr_depth(expr: &Expr) -> Result<()> {
+        walk_depth(vec![Walk::Expr(expr, 0)])
+    }
+
+    pub fn parse_sql_checked(
+        dialect: &dyn sqlparser::dialect::Dialect,
+        sql: &str,
+    ) -> std::result::Result<Vec<Statement>, Error> {
+        check_sql_lexical_depth(sql)?;
+        let statements = SafeStatements(
+            SqlParser::parse_sql(dialect, sql).map_err(|e| Error::sql_parse(format!("Failed to parse SQL: {e}")))?,
+        );
+        check_statements_expr_depth(&statements.0)?;
+        Ok(statements.into_inner())
+    }
 }
 
-pub(crate) fn parse_sql_checked(
-    dialect: &dyn sqlparser::dialect::Dialect,
-    sql: &str,
-) -> std::result::Result<Vec<Statement>, Error> {
-    check_sql_lexical_depth(sql)?;
-    let statements =
-        SqlParser::parse_sql(dialect, sql).map_err(|e| Error::sql_parse(format!("Failed to parse SQL: {e}")))?;
-    check_statements_expr_depth(&statements)?;
-    Ok(statements)
-}
+pub(crate) use ast_guard::{
+    SafeStatements, check_and_guard_statements, check_expr_depth, check_statements_expr_depth, iterative_drop_expr,
+    iterative_drop_exprs, parse_sql_checked,
+};
+#[cfg(test)]
+pub(crate) use ast_guard::iterative_drop_statements;
 
 /// SQL parser
 pub struct Parser {
@@ -1257,6 +4240,8 @@ impl Parser {
             return Ok(Vec::new());
         }
 
+        check_sql_lexical_depth(&sql_no_comments)?;
+
         // Wire Pipe SQL (`|>`, FROM-first) across all frontends (`EmbeddedDatabase`, PG wire,
         // MySQL wire, REST). Fast byte check skips allocation for standard queries.
         let sql_pipe_expanded = Self::preprocess_pipe_sql_if_needed(&sql_no_comments)?;
@@ -1431,8 +4416,7 @@ impl Parser {
         #[cfg(feature = "pg18-parser")]
         if super::pg_frontend::ddl::is_eager_pg_ddl(&processed_sql) {
             if let Some(statements) = super::pg_frontend::ddl::try_parse_pg_ddl(&processed_sql)? {
-                check_statements_expr_depth(&statements)?;
-                return Ok(statements);
+                return check_and_guard_statements(statements);
             }
         }
 
@@ -1447,7 +4431,7 @@ impl Parser {
             };
 
         let mut statements = match SqlParser::parse_sql(&self.dialect, &processed_sql) {
-            Ok(statements) => statements,
+            Ok(statements) => SafeStatements(statements),
             Err(orig_err) => {
                 if let (_, Some(Err(shard_err))) = crate::shard::ddl::extract_create_shard_clause(&processed_sql) {
                     return Err(shard_err);
@@ -1457,8 +4441,7 @@ impl Parser {
                 }
                 #[cfg(feature = "pg18-parser")]
                 if let Some(statements) = super::pg_frontend::ddl::try_parse_pg_ddl(&processed_sql)? {
-                    check_statements_expr_depth(&statements)?;
-                    return Ok(statements);
+                    return check_and_guard_statements(statements);
                 }
                 let orig_msg = format!("Failed to parse SQL: {}", orig_err);
                 let pg_pratt_rewrite = || -> Option<String> {
@@ -1486,16 +4469,20 @@ impl Parser {
                     .or_else(|| Self::rewrite_fk_default_referenced_columns(&processed_sql).map(|s| (s, true)));
                 match rewritten {
                     Some((rewritten, injected_fk_sentinel)) => {
-                        let mut stmts = SqlParser::parse_sql(&self.dialect, &rewritten)
-                            .map_err(|_| Error::sql_parse(orig_msg.clone()))?;
+                        let mut stmts = SafeStatements(
+                            SqlParser::parse_sql(&self.dialect, &rewritten)
+                                .map_err(|_| Error::sql_parse(orig_msg.clone()))?,
+                        );
+                        check_statements_expr_depth(&stmts.0)?;
                         if injected_fk_sentinel {
-                            stmts.iter_mut().for_each(Self::strip_fk_default_pk_sentinel);
+                            stmts.0.iter_mut().for_each(Self::strip_fk_default_pk_sentinel);
                             // Defense in depth: the placeholder must never leave
                             // this function. If the scrub could not account for
                             // every occurrence (a shape the rewrite did not
                             // anticipate), report the ORIGINAL diagnostic
                             // rather than hand a planted identifier downstream.
                             if stmts
+                                .0
                                 .iter()
                                 .any(|s| s.to_string().to_ascii_lowercase().contains(FK_DEFAULT_PK_SENTINEL))
                             {
@@ -1511,7 +4498,7 @@ impl Parser {
 
         // If we extracted an index type from USING clause, inject it into the CreateIndex statement
         if let Some(index_type) = index_type_override {
-            for statement in &mut statements {
+            for statement in &mut statements.0 {
                 if let Statement::CreateIndex(create_index) = statement {
                     // Create an Identifier from the extracted index type
                     use sqlparser::ast::Ident;
@@ -1520,8 +4507,8 @@ impl Parser {
             }
         }
 
-        check_statements_expr_depth(&statements)?;
-        Ok(statements)
+        check_statements_expr_depth(&statements.0)?;
+        Ok(statements.into_inner())
     }
 
     /// Parse a single SQL statement
@@ -8034,8 +11021,274 @@ mod tests {
                 );
                 let upd_err = parser.parse(&upd_from).expect_err("UPDATE.from deep expr must reject");
                 assert_eq!(upd_err.raised_sqlstate(), Some("54001"));
+
+                // Iteration 3 adversarial matrix (A1-A16 + set ops + INTERVAL + ::int[] + PIVOT + DDL + error-unwind).
+                let adversarial_54001 = [
+                    format!("SELECT 1{}", " + t.on".repeat(50_000)),
+                    format!("SELECT 1{}", " + t.on".repeat(200_000)),
+                    format!("SELECT 1{}", " + t.from".repeat(200_000)),
+                    format!("SELECT 1{}", " + t.set".repeat(200_000)),
+                    format!("SELECT 1{}", " + t . on".repeat(50_000)),
+                    format!("SELECT 1{}", " + t . /*c*/ from".repeat(50_000)),
+                    format!("SELECT 1{}", " + on".repeat(50_000)),
+                    format!("SELECT 1{}", " + begin".repeat(50_000)),
+                    format!("SELECT ARRAY[1]{}", "[1]".repeat(50_000)),
+                    format!("SELECT ARRAY[1]{}", "[1]".repeat(200_000)),
+                    format!("SELECT '{{}}'{}", " ? 'a'".repeat(200_000)),
+                    format!("SELECT 1{}", " IN (1)".repeat(200_000)),
+                    format!("SELECT 'a'{}", " LIKE 'a'".repeat(200_000)),
+                    format!("SELECT 'a'{}", " ILIKE 'a'".repeat(200_000)),
+                    format!("SELECT true{}", " IS TRUE".repeat(200_000)),
+                    format!("SELECT 1{}", " IS NULL".repeat(200_000)),
+                    format!("SELECT TIMESTAMP '2025-01-01 00:00:00'{}", " AT TIME ZONE 'UTC'".repeat(200_000)),
+                    format!("SELECT 1{}", " XOR 1".repeat(200_000)),
+                    format!("SELECT 'a'{}", " REGEXP 'a'".repeat(200_000)),
+                    format!("SELECT 1{}", " UNION ALL SELECT 1".repeat(50_000)),
+                    format!("SELECT 1{}", " UNION ALL SELECT 1".repeat(150_000)),
+                    format!("SELECT 1, 2{}", " UNION ALL SELECT 1, 2".repeat(50_000)),
+                    format!("SELECT 1{}", " EXCEPT SELECT 1".repeat(50_000)),
+                    format!("SELECT 1{}", " INTERSECT SELECT 1".repeat(50_000)),
+                    format!("SELECT {} '1'", "INTERVAL ".repeat(200_000)),
+                    format!("SELECT 1::int{}", "[]".repeat(200_000)),
+                    format!("SELECT * FROM t{}", " PIVOT(SUM(a) FOR b IN (1))".repeat(5_000)),
+                    format!("SELECT 1{} + (", " + t.on".repeat(200_000)),
+                    format!("CREATE TABLE tc3 (a INT DEFAULT 1{})", " + t.on".repeat(50_000)),
+                    format!("CREATE TABLE tc3_chk (a INT CHECK (1{} > 0))", " + t.on".repeat(200_000)),
+                    format!("CREATE TABLE tc4 (a INT CHECK (1{} > 0))", " + 1".repeat(300)),
+                    format!("CREATE TABLE tc4_tbl (a INT, CHECK (1{} > 0))", " + 1".repeat(300)),
+                    format!("ALTER TABLE tc4 ADD CONSTRAINT chk CHECK (1{} > 0)", " + 1".repeat(300)),
+                    format!("CREATE INDEX idx_deep ON tc4 ((1{}))", " + 1".repeat(300)),
+                ];
+                for payload in &adversarial_54001 {
+                    let err = parser.parse(payload).expect_err("adversarial payload must reject with 54001");
+                    assert_eq!(err.raised_sqlstate(), Some("54001"), "unexpected error: {err}");
+                }
+
+                // Positive controls P1-P10 + UNION ALL x 20..255 on 2 MiB stack.
+                let arr_1500 = (1..=1500).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+                assert!(parser.parse(&format!("SELECT ARRAY[{arr_1500}]")).is_ok());
+                assert!(parser.parse(&format!("SELECT 1 WHERE 1 IN ({arr_1500})")).is_ok());
+                let q_1500 = vec!["?"; 1500].join(", ");
+                assert!(check_sql_lexical_depth(&format!("INSERT INTO t VALUES ({q_1500})")).is_ok());
+                assert!(parser.parse(&format!("INSERT INTO t VALUES ({q_1500})")).is_ok());
+                let cols_200 = (1..=200).map(|i| format!("a + {i}")).collect::<Vec<_>>().join(", ");
+                assert!(parser.parse(&format!("SELECT {cols_200} FROM t")).is_ok());
+                let rows_300 = vec!["(1, 2)"; 300].join(", ");
+                assert!(parser.parse(&format!("INSERT INTO t VALUES {rows_300}")).is_ok());
+                assert!(parser.parse("SELECT t.on, t.from, t.set FROM t").is_ok());
+                assert!(parser.parse("SELECT 1 BETWEEN 0 AND 2").is_ok());
+                assert!(parser.parse("SELECT 1 WHERE 1 BETWEEN 0 AND 2").is_ok());
+                assert!(parser.parse(&format!("SELECT '{}'", " + t.on".repeat(50_000))).is_ok());
+                assert!(parser.parse(&format!("SELECT 1{}", " UNION ALL SELECT 1".repeat(20))).is_ok());
+                assert!(parser.parse(&format!("SELECT 1{}", " UNION ALL SELECT 1".repeat(255))).is_ok());
             })
             .expect("spawn 2MiB parser thread");
         handle.join().expect("2MiB parser thread completed without stack overflow");
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    fn iterative_ast_dropper_handles_200k_nodes_on_512kib_and_2mib_stacks() {
+        use sqlparser::ast::{
+            ArrayElemTypeDef, BinaryOperator, CastFormat, CastKind, DataType, Expr, Ident, ObjectName, PivotValueSource,
+            Query, Select, SelectItem, SetExpr, SetOperator, SetQuantifier, Statement, Subscript, TableFactor,
+            TableWithJoins, Value,
+        };
+
+        fn make_deep_ast_variants() -> Vec<Statement> {
+            let leaf = || Expr::Value(Value::Number("1".into(), false));
+
+            let mut bin_expr = leaf();
+            for _ in 0..200_000 {
+                bin_expr = Expr::BinaryOp {
+                    left: Box::new(bin_expr),
+                    op: BinaryOperator::Plus,
+                    right: Box::new(leaf()),
+                };
+            }
+
+            let mut sub_expr = leaf();
+            for _ in 0..200_000 {
+                sub_expr = Expr::Subscript {
+                    expr: Box::new(sub_expr),
+                    subscript: Box::new(Subscript::Index { index: leaf() }),
+                };
+            }
+
+            let mut dt = DataType::Int(None);
+            for _ in 0..200_000 {
+                dt = DataType::Array(ArrayElemTypeDef::SquareBracket(Box::new(dt), None));
+            }
+            let cast_expr = Expr::Cast {
+                kind: CastKind::DoubleColon,
+                expr: Box::new(leaf()),
+                data_type: dt,
+                format: Option::<CastFormat>::None,
+            };
+
+            let wrap_expr = |e: Expr| {
+                Statement::Query(Box::new(Query {
+                    with: None,
+                    body: Box::new(SetExpr::Select(Box::new(Select {
+                        select_token: sqlparser::ast::helpers::attached_token::AttachedToken::empty(),
+                        distinct: None,
+                        top: None,
+                        top_before_distinct: false,
+                        projection: vec![SelectItem::UnnamedExpr(e)],
+                        into: None,
+                        from: vec![],
+                        lateral_views: vec![],
+                        prewhere: None,
+                        selection: None,
+                        group_by: sqlparser::ast::GroupByExpr::Expressions(vec![], vec![]),
+                        cluster_by: vec![],
+                        distribute_by: vec![],
+                        sort_by: vec![],
+                        having: None,
+                        named_window: vec![],
+                        qualify: None,
+                        window_before_qualify: false,
+                        value_table_mode: None,
+                        connect_by: None,
+                    }))),
+                    order_by: None,
+                    limit: None,
+                    limit_by: vec![],
+                    offset: None,
+                    fetch: None,
+                    locks: vec![],
+                    for_clause: None,
+                    settings: None,
+                    format_clause: None,
+                }))
+            };
+
+            let make_sel = || {
+                SetExpr::Select(Box::new(Select {
+                    select_token: sqlparser::ast::helpers::attached_token::AttachedToken::empty(),
+                    distinct: None,
+                    top: None,
+                    top_before_distinct: false,
+                    projection: vec![SelectItem::UnnamedExpr(leaf())],
+                    into: None,
+                    from: vec![],
+                    lateral_views: vec![],
+                    prewhere: None,
+                    selection: None,
+                    group_by: sqlparser::ast::GroupByExpr::Expressions(vec![], vec![]),
+                    cluster_by: vec![],
+                    distribute_by: vec![],
+                    sort_by: vec![],
+                    having: None,
+                    named_window: vec![],
+                    qualify: None,
+                    window_before_qualify: false,
+                    value_table_mode: None,
+                    connect_by: None,
+                }))
+            };
+            let mut set_op = make_sel();
+            for _ in 0..200_000 {
+                set_op = SetExpr::SetOperation {
+                    op: SetOperator::Union,
+                    set_quantifier: SetQuantifier::All,
+                    left: Box::new(set_op),
+                    right: Box::new(make_sel()),
+                };
+            }
+            let set_stmt = Statement::Query(Box::new(Query {
+                with: None,
+                body: Box::new(set_op),
+                order_by: None,
+                limit: None,
+                limit_by: vec![],
+                offset: None,
+                fetch: None,
+                locks: vec![],
+                for_clause: None,
+                settings: None,
+                format_clause: None,
+            }));
+
+            let mut tf = TableFactor::Table {
+                name: ObjectName(vec![Ident::new("t")]),
+                alias: None,
+                args: None,
+                with_hints: vec![],
+                version: None,
+                with_ordinality: false,
+                partitions: vec![],
+                json_path: None,
+            };
+            for _ in 0..5_000 {
+                tf = TableFactor::Pivot {
+                    table: Box::new(tf),
+                    aggregate_functions: vec![],
+                    value_column: vec![Ident::new("b")],
+                    value_source: PivotValueSource::List(vec![]),
+                    default_on_null: None,
+                    alias: None,
+                };
+            }
+            let pivot_stmt = Statement::Query(Box::new(Query {
+                with: None,
+                body: Box::new(SetExpr::Select(Box::new(Select {
+                    select_token: sqlparser::ast::helpers::attached_token::AttachedToken::empty(),
+                    distinct: None,
+                    top: None,
+                    top_before_distinct: false,
+                    projection: vec![SelectItem::UnnamedExpr(leaf())],
+                    into: None,
+                    from: vec![TableWithJoins {
+                        relation: tf,
+                        joins: vec![],
+                    }],
+                    lateral_views: vec![],
+                    prewhere: None,
+                    selection: None,
+                    group_by: sqlparser::ast::GroupByExpr::Expressions(vec![], vec![]),
+                    cluster_by: vec![],
+                    distribute_by: vec![],
+                    sort_by: vec![],
+                    having: None,
+                    named_window: vec![],
+                    qualify: None,
+                    window_before_qualify: false,
+                    value_table_mode: None,
+                    connect_by: None,
+                }))),
+                order_by: None,
+                limit: None,
+                limit_by: vec![],
+                offset: None,
+                fetch: None,
+                locks: vec![],
+                for_clause: None,
+                settings: None,
+                format_clause: None,
+            }));
+
+            vec![
+                wrap_expr(bin_expr),
+                wrap_expr(sub_expr),
+                wrap_expr(cast_expr),
+                set_stmt,
+                pivot_stmt,
+            ]
+        }
+
+        for stack_bytes in [512 * 1024, 2 * 1024 * 1024] {
+            let handle = std::thread::Builder::new()
+                .stack_size(stack_bytes)
+                .spawn(|| {
+                    iterative_drop_statements(make_deep_ast_variants());
+                    for stmt in make_deep_ast_variants() {
+                        let err = check_and_guard_statements(vec![stmt]).expect_err("deep AST must reject 54001");
+                        assert_eq!(err.raised_sqlstate(), Some("54001"));
+                    }
+                })
+                .expect("spawn stack-bounded thread");
+            handle.join().expect("thread must complete without stack overflow");
+        }
     }
 }

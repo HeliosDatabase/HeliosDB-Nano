@@ -2100,4 +2100,31 @@ mod tests {
         let deep_update = format!("UPDATE items SET val = 1{}", " + (1)".repeat(2000));
         assert!(plan_update_changed_rows(&deep_update, false, None).is_none());
     }
+
+    #[test]
+    fn deep_mysql_expressions_survive_2mib_stack_with_1105_hy000() {
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let parens_32 = format!("SELECT {}1{}", "(".repeat(32), ")".repeat(32));
+                assert!(prepare_select_for_mysql(&parens_32, false, false, false, None, None).is_ok());
+
+                for payload in [
+                    format!("SELECT 1{}", " + t.on".repeat(50_000)),
+                    format!("SELECT ARRAY[1]{}", "[1]".repeat(50_000)),
+                    format!("SELECT 1{}", " IN (1)".repeat(50_000)),
+                    format!("SELECT 'a'{}", " LIKE 'a'".repeat(50_000)),
+                    format!("SELECT true{}", " IS TRUE".repeat(50_000)),
+                    format!("SELECT 1{}", " XOR 1".repeat(200_000)),
+                    format!("SELECT 'a'{}", " REGEXP 'a'".repeat(200_000)),
+                    format!("SELECT 1{}", " UNION ALL SELECT 1".repeat(50_000)),
+                ] {
+                    let err = prepare_select_for_mysql(&payload, false, false, false, None, None).unwrap_err();
+                    assert_eq!(err.0, 1105);
+                    assert_eq!(err.1, "HY000");
+                }
+            })
+            .expect("spawn 2MiB mysql test thread");
+        handle.join().expect("2MiB mysql thread completed without stack overflow");
+    }
 }

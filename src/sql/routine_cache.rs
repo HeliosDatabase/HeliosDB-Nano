@@ -24,32 +24,59 @@ const CAPACITY: usize = 1024;
 
 /// Parse results by body text. A parse error is cached too: the body is the
 /// same text, so it fails the same way.
-static BLOCKS: Lazy<Mutex<HashMap<String, std::result::Result<Arc<ProceduralBlock>, String>>>> =
+#[derive(Clone, Debug)]
+struct CachedParseError {
+    sqlstate: Option<String>,
+    message: String,
+}
+
+static BLOCKS: Lazy<Mutex<HashMap<String, std::result::Result<Arc<ProceduralBlock>, CachedParseError>>>> =
     Lazy::new(|| Mutex::new(HashMap::new()));
 
 /// Calls served from the cache, and parses done (for tests and measurements).
 static HITS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static PARSES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
-/// The parsed block of a PL/pgSQL body, parsing it only on its first use.
-/// The error is the parser's message.
-pub fn parsed_block(body: &str) -> std::result::Result<Arc<ProceduralBlock>, String> {
+/// The parsed block of a PL/pgSQL body, parsing it only on its first use,
+/// preserving structured SQLSTATE errors (such as `54001` nesting depth).
+pub fn parsed_block_checked(body: &str) -> crate::Result<Arc<ProceduralBlock>> {
     if let Some(found) = BLOCKS.lock().get(body) {
         HITS.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return found.clone();
+        return match found {
+            Ok(b) => Ok(Arc::clone(b)),
+            Err(e) => Err(match &e.sqlstate {
+                Some(code) => crate::Error::sql_state(code.clone(), e.message.clone()),
+                None => crate::Error::sql_parse(e.message.clone()),
+            }),
+        };
     }
     PARSES.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     // Parse outside the lock: a long body must not hold up other sessions.
     let parsed = ProceduralParser::new(body)
         .parse_block()
         .map(Arc::new)
-        .map_err(|e| e.to_string());
+        .map_err(|e| CachedParseError {
+            sqlstate: e.raised_sqlstate().map(str::to_string),
+            message: e.to_string(),
+        });
     let mut blocks = BLOCKS.lock();
     if blocks.len() >= CAPACITY {
         blocks.clear();
     }
     blocks.insert(body.to_string(), parsed.clone());
-    parsed
+    match parsed {
+        Ok(b) => Ok(b),
+        Err(e) => Err(match e.sqlstate {
+            Some(code) => crate::Error::sql_state(code, e.message),
+            None => crate::Error::sql_parse(e.message),
+        }),
+    }
+}
+
+/// The parsed block of a PL/pgSQL body, parsing it only on its first use.
+/// The error is the parser's message.
+pub fn parsed_block(body: &str) -> std::result::Result<Arc<ProceduralBlock>, String> {
+    parsed_block_checked(body).map_err(|e| e.to_string())
 }
 
 /// Drop the cached tree of a body (its routine was replaced or dropped).

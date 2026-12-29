@@ -371,6 +371,7 @@ impl IndexDefinitionText {
 
 /// Parse one SQL expression.
 fn parse_expr(sql: &str) -> Result<sqlparser::ast::Expr> {
+    crate::sql::parser::check_sql_lexical_depth(sql)?;
     let dialect = sqlparser::dialect::PostgreSqlDialect {};
     let mut parser = sqlparser::parser::Parser::new(&dialect)
         .try_with_sql(sql)
@@ -378,7 +379,12 @@ fn parse_expr(sql: &str) -> Result<sqlparser::ast::Expr> {
     let expr = parser
         .parse_expr()
         .map_err(|e| Error::query_execution(format!("index expression '{sql}' does not parse: {e}")))?;
+    if let Err(err) = crate::sql::parser::check_expr_depth(&expr) {
+        crate::sql::parser::iterative_drop_expr(expr);
+        return Err(err);
+    }
     if parser.peek_token().token != sqlparser::tokenizer::Token::EOF {
+        crate::sql::parser::iterative_drop_expr(expr);
         return Err(Error::query_execution(format!(
             "index expression '{sql}' does not parse: unexpected text after the expression"
         )));
@@ -388,14 +394,22 @@ fn parse_expr(sql: &str) -> Result<sqlparser::ast::Expr> {
 
 /// Parse a comma-separated key list (`lower(email), (a + b), c`).
 fn parse_key_list(sql: &str) -> Result<Vec<sqlparser::ast::Expr>> {
+    crate::sql::parser::check_sql_lexical_depth(sql)?;
     let dialect = sqlparser::dialect::PostgreSqlDialect {};
     let mut parser = sqlparser::parser::Parser::new(&dialect)
         .try_with_sql(sql)
         .map_err(|e| Error::query_execution(format!("index key '{sql}' does not parse: {e}")))?;
     let exprs = parser
-        .parse_comma_separated(|parser| parser.parse_expr())
+        .parse_comma_separated(sqlparser::parser::Parser::parse_expr)
         .map_err(|e| Error::query_execution(format!("index key '{sql}' does not parse: {e}")))?;
+    for expr in &exprs {
+        if let Err(err) = crate::sql::parser::check_expr_depth(expr) {
+            crate::sql::parser::iterative_drop_exprs(exprs);
+            return Err(err);
+        }
+    }
     if parser.peek_token().token != sqlparser::tokenizer::Token::EOF {
+        crate::sql::parser::iterative_drop_exprs(exprs);
         return Err(Error::query_execution(format!(
             "index key '{sql}' does not parse: unexpected text after the key"
         )));
@@ -1081,5 +1095,17 @@ mod tests {
             }],
         };
         assert!(check_immutable(&lower, "expression").is_ok());
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn deep_index_expr_and_key_list_reject_with_54001() {
+        let deep_expr = format!("(a{})", " + 1".repeat(300));
+        let err = parse_expr(&deep_expr).expect_err("deep index expr must reject");
+        assert_eq!(err.raised_sqlstate(), Some("54001"), "unexpected error: {err}");
+
+        let deep_list = format!("lower(a), (b{})", " + t.on".repeat(2000));
+        let err_list = parse_key_list(&deep_list).expect_err("deep index key list must reject");
+        assert_eq!(err_list.raised_sqlstate(), Some("54001"), "unexpected error: {err_list}");
     }
 }

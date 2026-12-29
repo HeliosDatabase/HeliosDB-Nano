@@ -480,6 +480,110 @@ fn p3_t3_05_and_f16_t2_04_deep_expressions_survive_2mib_stack() {
             );
             let merge_err = db.execute(&deep_merge).expect_err("deep MERGE must reject");
             assert_eq!(merge_err.raised_sqlstate(), Some("54001"), "unexpected MERGE error: {merge_err}");
+
+            // Iteration 3 adversarial matrix (A1-A16 + set ops + INTERVAL + ::int[] + DO block + DDL).
+            db.execute("CREATE TABLE t (a INT, \"on\" INT, \"from\" INT, \"set\" INT)")
+                .expect("create t");
+            db.execute("CREATE TABLE t_arr (a INT[])").expect("create t_arr");
+            for payload in [
+                format!("SELECT 1{}", " + t.on".repeat(50_000)),
+                format!("SELECT 1{}", " + t.on".repeat(200_000)),
+                format!("SELECT 1{}", " + t.from".repeat(200_000)),
+                format!("SELECT 1{}", " + t.set".repeat(200_000)),
+                format!("SELECT 1{}", " + t . on".repeat(50_000)),
+                format!("SELECT 1{}", " + on".repeat(50_000)),
+                format!("SELECT ARRAY[1]{}", "[1]".repeat(50_000)),
+                format!("SELECT ARRAY[1]{}", "[1]".repeat(200_000)),
+                format!("SELECT '{{}}'{}", " ? 'a'".repeat(200_000)),
+                format!("SELECT 1{}", " IN (1)".repeat(200_000)),
+                format!("SELECT 'a'{}", " LIKE 'a'".repeat(200_000)),
+                format!("SELECT 'a'{}", " ILIKE 'a'".repeat(200_000)),
+                format!("SELECT true{}", " IS TRUE".repeat(200_000)),
+                format!("SELECT 1{}", " IS NULL".repeat(200_000)),
+                format!(
+                    "SELECT TIMESTAMP '2025-01-01 00:00:00'{}",
+                    " AT TIME ZONE 'UTC'".repeat(200_000)
+                ),
+                format!("SELECT 1{}", " XOR 1".repeat(200_000)),
+                format!("SELECT 'a'{}", " REGEXP 'a'".repeat(200_000)),
+                format!("SELECT 1{}", " UNION ALL SELECT 1".repeat(50_000)),
+                format!("SELECT 1{}", " UNION ALL SELECT 1".repeat(150_000)),
+                format!("SELECT 1, 2{}", " UNION ALL SELECT 1, 2".repeat(50_000)),
+                format!("SELECT 1{}", " EXCEPT SELECT 1".repeat(50_000)),
+                format!("SELECT 1{}", " INTERSECT SELECT 1".repeat(50_000)),
+                format!("SELECT {} '1'", "INTERVAL ".repeat(200_000)),
+                format!("SELECT 1::int{}", "[]".repeat(200_000)),
+                format!("SELECT 1{} + (", " + t.on".repeat(200_000)),
+            ] {
+                let err = db.query(&payload, &[]).expect_err("deep query payload must reject");
+                assert_eq!(err.raised_sqlstate(), Some("54001"), "unexpected error: {err}");
+            }
+
+            for ddl in [
+                format!("CREATE TABLE tc3 (a INT DEFAULT 1{})", " + t.on".repeat(50_000)),
+                format!("CREATE TABLE tc3_chk (a INT CHECK (1{} > 0))", " + t.on".repeat(200_000)),
+                format!("CREATE TABLE tc4 (a INT CHECK (1{} > 0))", " + 1".repeat(300)),
+                format!("ALTER TABLE t ADD CONSTRAINT chk CHECK (1{} > 0)", " + 1".repeat(300)),
+                format!("CREATE INDEX idx_deep_t ON t ((a{}))", " + 1".repeat(300)),
+                format!("DO $$ {} NULL; {} $$", "BEGIN ".repeat(500), "END; ".repeat(500)),
+            ] {
+                let err = db.execute(&ddl).expect_err("deep DDL/DO payload must reject");
+                assert_eq!(err.raised_sqlstate(), Some("54001"), "unexpected DDL error: {err}");
+            }
+
+            // Positive controls P1-P10 + UNION ALL x 20 on 2 MiB stack.
+            let arr_1500 = (1..=1500).map(|i| i.to_string()).collect::<Vec<_>>().join(", ");
+            assert_eq!(db.query(&format!("SELECT ARRAY[{arr_1500}]"), &[]).expect("P1").len(), 1);
+            assert_eq!(
+                db.query(&format!("SELECT 1 WHERE 1 IN ({arr_1500})"), &[])
+                    .expect("P2")
+                    .len(),
+                1
+            );
+            let cols_200 = (1..=200).map(|i| format!("a + {i}")).collect::<Vec<_>>().join(", ");
+            db.execute("INSERT INTO t (a, \"on\", \"from\", \"set\") VALUES (1, 10, 20, 30)")
+                .expect("seed t");
+            assert_eq!(db.query(&format!("SELECT {cols_200} FROM t"), &[]).expect("P4").len(), 1);
+            db.execute("CREATE TABLE t_ins (a INT, b INT)").expect("create t_ins");
+            let rows_300 = vec!["(1, 2)"; 300].join(", ");
+            assert_eq!(
+                db.execute(&format!("INSERT INTO t_ins VALUES {rows_300}"))
+                    .expect("P5"),
+                300
+            );
+            assert_eq!(
+                db.query(&format!("SELECT {}1{}", "(".repeat(32), ")".repeat(32)), &[])
+                    .expect("P6")
+                    .len(),
+                1
+            );
+            assert_eq!(
+                db.query("SELECT t.on, t.from, t.set FROM t", &[]).expect("P7").len(),
+                1
+            );
+            assert_eq!(db.query("SELECT 1 BETWEEN 0 AND 2", &[]).expect("P8a").len(), 1);
+            assert_eq!(
+                db.query("SELECT 1 WHERE 1 BETWEEN 0 AND 2", &[]).expect("P8b").len(),
+                1
+            );
+            assert_eq!(
+                db.query(&format!("SELECT E'foo\\'{}'", " + (1)".repeat(2000)), &[])
+                    .expect("P9")
+                    .len(),
+                1
+            );
+            assert_eq!(
+                db.query(&format!("SELECT '{}'", " + t.on".repeat(50_000)), &[])
+                    .expect("P10")
+                    .len(),
+                1
+            );
+            assert_eq!(
+                db.query(&format!("SELECT 1{}", " UNION ALL SELECT 1".repeat(20)), &[])
+                    .expect("UNION 20")
+                    .len(),
+                21
+            );
         })
         .expect("spawn 2MiB test thread");
     handle.join().expect("2MiB thread must not overflow stack");

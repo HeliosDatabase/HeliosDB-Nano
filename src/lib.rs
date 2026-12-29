@@ -9550,8 +9550,9 @@ impl EmbeddedDatabase {
         if let Err(e) = sql::do_block::check_language(&language) {
             return Some(Err(e));
         }
-        let block = match sql::routine_cache::parsed_block(&body) {
+        let block = match sql::routine_cache::parsed_block_checked(&body) {
             Ok(b) => b,
+            Err(e) if e.raised_sqlstate().is_some() => return Some(Err(e)),
             Err(e) => return Some(Err(Error::sql_parse(format!("syntax error in DO block: {e}")))),
         };
         if !block.is_pure_compute() {
@@ -9578,8 +9579,13 @@ impl EmbeddedDatabase {
         sql::do_block::check_language(language)?;
         // A block may run DDL and other effects a retry would repeat (as CALL).
         storage::layout_epochs::note_side_effect("a DO block ran");
-        let block = sql::routine_cache::parsed_block(body)
-            .map_err(|e| Error::sql_parse(format!("syntax error in DO block: {e}")))?;
+        let block = sql::routine_cache::parsed_block_checked(body).map_err(|e| {
+            if e.raised_sqlstate().is_some() {
+                e
+            } else {
+                Error::sql_parse(format!("syntax error in DO block: {e}"))
+            }
+        })?;
         let should_rotate = txn.is_statement_scoped()
             && !sql::procedural::runtime::is_txn_control_forbidden()
             && !self.has_active_call_txn()

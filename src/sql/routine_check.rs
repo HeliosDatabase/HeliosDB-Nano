@@ -10,7 +10,7 @@ use super::functions::FunctionRegistry;
 use super::interpolate::interpolate_sql_placeholders;
 use super::parser::Parser;
 use super::procedural::ProceduralStatement;
-use super::routine_cache::parsed_block;
+use super::routine_cache::parsed_block_checked;
 use crate::{Error, Result};
 
 /// Languages the engine runs.
@@ -49,8 +49,12 @@ pub fn validate_routine_body(kind: &str, name: &str, language: &str, body: &str,
         }
         "plpgsql" => {
             // Parsed through the body cache: the first call finds it there.
-            let block = parsed_block(body).map_err(|e| {
-                Error::query_execution(format!("{kind} '{name}': syntax error in its PL/pgSQL body: {e}"))
+            let block = parsed_block_checked(body).map_err(|e| {
+                if e.raised_sqlstate().is_some() {
+                    e
+                } else {
+                    Error::query_execution(format!("{kind} '{name}': syntax error in its PL/pgSQL body: {e}"))
+                }
             })?;
             if is_function {
                 FunctionRegistry::reject_unevaluable_constructs(name, &block)?;

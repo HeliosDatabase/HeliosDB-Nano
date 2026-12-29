@@ -15375,3 +15375,44 @@ async fn normalized_select_bind_rejects_unexpected_parameters() {
         "unexpected error message: {err}"
     );
 }
+
+#[test]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+fn deep_bypass_expressions_reject_54001_over_pg_simple_and_extended_on_2mib_stack() {
+    let handle = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(async move {
+                    let db = Arc::new(EmbeddedDatabase::new_in_memory().expect("db"));
+                    let (mut handler, mut client) = test_handler(Arc::clone(&db));
+
+                    for payload in [
+                        format!("SELECT 1{}", " + t.on".repeat(50_000)),
+                        format!("SELECT ARRAY[1]{}", "[1]".repeat(50_000)),
+                        format!("SELECT 1{}", " UNION ALL SELECT 1".repeat(50_000)),
+                        format!("SELECT 1{}", " EXCEPT SELECT 1".repeat(50_000)),
+                    ] {
+                        let simple = wire_query(&mut handler, &mut client, &payload).await;
+                        assert_eq!(sqlstates(&simple), vec!["54001".to_string()], "simple payload failed");
+
+                        let ext_res = handler
+                            .handle_parse_extended("s_deep".into(), payload, vec![])
+                            .await;
+                        let ext_err = ext_res.expect_err("extended Parse must reject deep payload");
+                        assert_eq!(ext_err.raised_sqlstate(), Some("54001"), "unexpected ext err: {ext_err}");
+                    }
+
+                    let ping = wire_query(&mut handler, &mut client, "SELECT 1").await;
+                    assert!(sqlstates(&ping).is_empty());
+                    let rows = data_rows(&ping);
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(rows[0][0].as_deref(), Some(b"1".as_slice()));
+                });
+        })
+        .expect("spawn 2MiB PG wire test thread");
+    handle.join().expect("2MiB PG wire thread completed without stack overflow");
+}
