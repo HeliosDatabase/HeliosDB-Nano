@@ -20,7 +20,6 @@ use sqlparser::ast::{
     Value as SqlValue,
 };
 use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::Parser as SqlParser;
 use std::cmp::Ordering;
 
 /// A compiled scalar PL/pgSQL expression ready for repeated evaluation.
@@ -146,7 +145,7 @@ impl CompiledPlExpr {
         let norm = crate::sql::pg_frontend::lexer_norm::normalize_pg_tokens(trimmed);
         let sql = format!("SELECT {norm}");
         let dialect = PostgreSqlDialect {};
-        let mut statements = SqlParser::parse_sql(&dialect, &sql).ok()?;
+        let mut statements = crate::sql::parser::parse_sql_checked(&dialect, &sql).ok()?;
         let stmt = statements.pop()?;
         if !statements.is_empty() {
             return None;

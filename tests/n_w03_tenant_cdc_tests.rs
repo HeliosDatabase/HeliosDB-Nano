@@ -260,3 +260,63 @@ fn n_w03_encrypted_tcdc_records_are_sealed_ciphertext_on_disk() {
 
     std::env::remove_var(KEY_ENV);
 }
+
+#[test]
+fn f19_t1_03_repl_free_plan_charges_1_qps_per_statement_and_persists_delete_cdc() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let temp = TempDir::new().unwrap();
+    let bin = env!("CARGO_BIN_EXE_heliosdb-nano");
+    let script = "\
+\\tenant create tenant_alpha free
+\\tenant use tenant_alpha
+\\tenant quota
+CREATE TABLE cdc_orders (id INT PRIMARY KEY, amount INT);
+\\tenant quota
+INSERT INTO cdc_orders VALUES (1, 100);
+\\tenant quota
+UPDATE cdc_orders SET amount = 200 WHERE id = 1;
+\\tenant quota
+DELETE FROM cdc_orders WHERE id = 1;
+\\tenant quota
+\\tenant cdc show
+\\q
+";
+
+    let mut child = Command::new(bin)
+        .args(["repl", "-d", temp.path().to_str().unwrap()])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .expect("spawn heliosdb-nano repl");
+    child.stdin.as_mut().unwrap().write_all(script.as_bytes()).unwrap();
+    let out = child.wait_with_output().unwrap();
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    let stderr = String::from_utf8_lossy(&out.stderr);
+
+    assert!(out.status.success(), "repl failed: stdout={stdout}\nstderr={stderr}");
+    assert!(
+        !stderr.contains("Tenant quota exceeded") && !stderr.contains("Query rate limit exceeded"),
+        "free plan must not over-charge QPS: stderr={stderr}\nstdout={stdout}"
+    );
+    for expected in ["0 / 10", "1 / 10", "2 / 10", "3 / 10", "4 / 10"] {
+        assert!(
+            stdout.contains(expected),
+            "expected quota progression '{expected}' in stdout:\n{stdout}"
+        );
+    }
+
+    let db = EmbeddedDatabase::new(temp.path()).unwrap();
+    let tenant = db
+        .tenant_manager
+        .list_tenants()
+        .into_iter()
+        .find(|t| t.name == "tenant_alpha")
+        .expect("tenant_alpha persisted");
+    let log = db.tenant_manager.get_cdc_log(tenant.id).expect("cdc log persisted");
+    assert!(log.changes.iter().any(|c| c.change_type == ChangeType::Insert));
+    assert!(log.changes.iter().any(|c| c.change_type == ChangeType::Update));
+    assert!(log.changes.iter().any(|c| c.change_type == ChangeType::Delete));
+}

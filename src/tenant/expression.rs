@@ -8,7 +8,6 @@ use crate::tenant::TenantContext;
 use crate::{Error, Result, Schema, Tuple, Value};
 use sqlparser::ast::{BinaryOperator as SqlBinaryOp, Expr, UnaryOperator as SqlUnaryOp};
 use sqlparser::dialect::PostgreSqlDialect;
-use sqlparser::parser::Parser as SqlParser;
 use std::sync::Arc;
 
 /// RLS expression evaluator
@@ -43,7 +42,7 @@ impl RLSExpressionEvaluator {
         // Wrap the expression in a SELECT to make it parseable
         let sql = format!("SELECT * FROM dummy WHERE {}", expr_str);
 
-        let mut statements = SqlParser::parse_sql(&dialect, &sql)
+        let mut statements = crate::sql::parser::parse_sql_checked(&dialect, &sql)
             .map_err(|e| Error::query_execution(format!("Failed to parse RLS expression '{}': {}", expr_str, e)))?;
 
         if statements.len() != 1 {

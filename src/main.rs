@@ -19,6 +19,78 @@ use tracing::info;
 #[global_allocator]
 static GLOBAL_ALLOC: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+/// Tune `mimalloc` and C/C++ (glibc) allocator purge aggressiveness for memory-constrained
+/// edge profiles (`<= 64 MiB` cache).
+///
+/// By default `mimalloc` delays purging freed OS pages (`mi_option_purge_delay = 10` ms,
+/// `mi_option_arena_purge_mult = 10`), and `RocksDB` C++ allocations via glibc `ptmalloc2`
+/// ratchet `M_MMAP_THRESHOLD`/`M_TRIM_THRESHOLD` upward, trapping up to 64 MiB per
+/// non-main thread arena after bulk memtable/compaction frees.
+fn tune_allocators_for_cache_size(cache_size: usize) {
+    fn collect_allocators() {
+        #[cfg(feature = "mimalloc")]
+        {
+            extern "C" {
+                fn mi_collect(force: bool);
+            }
+            // SAFETY: `mi_collect` is exported by `libmimalloc-sys` when `feature = "mimalloc"`
+            // is enabled and purges free/abandoned arena pages back to the OS.
+            unsafe {
+                mi_collect(true);
+            }
+        }
+        #[cfg(all(target_os = "linux", target_env = "gnu"))]
+        {
+            extern "C" {
+                fn malloc_trim(pad: usize) -> std::os::raw::c_int;
+            }
+            // SAFETY: `malloc_trim(0)` trims free top chunks across glibc arenas back to the OS.
+            unsafe {
+                let _ = malloc_trim(0);
+            }
+        }
+    }
+    if cache_size > 64 * 1024 * 1024 {
+        return;
+    }
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    {
+        const M_TRIM_THRESHOLD: std::os::raw::c_int = -1;
+        const M_MMAP_THRESHOLD: std::os::raw::c_int = -3;
+        const EDGE_GLIBC_THRESHOLD_BYTES: std::os::raw::c_int = 128 * 1024;
+        extern "C" {
+            fn mallopt(param: std::os::raw::c_int, value: std::os::raw::c_int) -> std::os::raw::c_int;
+        }
+        // SAFETY: `mallopt` is standard glibc tuning affecting subsequent C/C++ `RocksDB`
+        // allocations without aliasing Rust references.
+        unsafe {
+            let _ = mallopt(M_TRIM_THRESHOLD, EDGE_GLIBC_THRESHOLD_BYTES);
+            let _ = mallopt(M_MMAP_THRESHOLD, EDGE_GLIBC_THRESHOLD_BYTES);
+        }
+    }
+    #[cfg(feature = "mimalloc")]
+    {
+        const MI_OPTION_EAGER_COMMIT: std::os::raw::c_int = 3;
+        const MI_OPTION_ARENA_EAGER_COMMIT: std::os::raw::c_int = 4;
+        const MI_OPTION_ABANDONED_PAGE_PURGE: std::os::raw::c_int = 12;
+        const MI_OPTION_PURGE_DELAY: std::os::raw::c_int = 15;
+        const MI_OPTION_ARENA_PURGE_MULT: std::os::raw::c_int = 24;
+        extern "C" {
+            fn mi_option_set(option: std::os::raw::c_int, value: std::os::raw::c_long);
+        }
+        // SAFETY: `mi_option_set` is exported by `libmimalloc-sys` when `feature = "mimalloc"`
+        // is enabled and writes atomic runtime options without aliasing Rust references.
+        unsafe {
+            mi_option_set(MI_OPTION_EAGER_COMMIT, 0);
+            mi_option_set(MI_OPTION_ARENA_EAGER_COMMIT, 0);
+            mi_option_set(MI_OPTION_ABANDONED_PAGE_PURGE, 1);
+            mi_option_set(MI_OPTION_PURGE_DELAY, 0);
+            mi_option_set(MI_OPTION_ARENA_PURGE_MULT, 1);
+        }
+    }
+    heliosdb_nano::storage::memory_budget::register_edge_reclaim_hook(collect_allocators);
+}
+
 #[cfg(feature = "ha-tier1")]
 mod server_ha_ops;
 
@@ -3471,6 +3543,7 @@ async fn start_server(
     // `result_cache=off`) BEFORE explicit CLI `--max-connections`/timeout overrides so
     // explicit CLI flags always win over profiles and TOML defaults.
     performance_args.apply_to_config(&mut db_config, memory_mode);
+    tune_allocators_for_cache_size(db_config.storage.cache_size);
 
     // GH#28: connection-lifetime policy — CLI > config file > profile > default,
     // resolved ONCE here and shared by the PostgreSQL TCP / Unix-socket listeners,

@@ -235,7 +235,7 @@ fn inject_as_of_into_select(sql: &str, as_of: Option<&AsOfSpec>) -> Result<Strin
         }
     }
 
-    let stmts = sqlparser::parser::Parser::parse_sql(&dialect, sql)
+    let stmts = crate::sql::parser::parse_sql_checked(&dialect, sql)
         .map_err(|e| ApiError::bad_request(format!("Invalid SQL for as_of: {e}")))?;
     let [Statement::Query(query)] = stmts.as_slice() else {
         return Err(ApiError::bad_request(

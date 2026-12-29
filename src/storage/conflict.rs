@@ -975,6 +975,9 @@ impl WriteConflictRegistry {
         let cur_bytes = self.tracked_bytes.load(Ordering::Relaxed);
         let cur_keys = self.recent_writes.len();
         if cur_bytes <= self.max_bytes && cur_keys <= self.max_keys {
+            if cur_keys == 0 || self.recent_writes.capacity() > (cur_keys.saturating_mul(4)).max(4096) {
+                self.recent_writes.shrink_to_fit();
+            }
             return;
         }
 
@@ -1022,6 +1025,10 @@ impl WriteConflictRegistry {
             if evicted_max_ts > 0 {
                 self.overflow_floor_ts.fetch_max(evicted_max_ts, Ordering::AcqRel);
             }
+        }
+        let remaining_keys = self.recent_writes.len();
+        if remaining_keys == 0 || self.recent_writes.capacity() > (remaining_keys.saturating_mul(4)).max(4096) {
+            self.recent_writes.shrink_to_fit();
         }
     }
 
@@ -1488,6 +1495,32 @@ mod tests {
         assert_eq!(
             reg.recent_writes.get(b"k_one".as_slice()).map(|r| *r.value()),
             Some(25)
+        );
+    }
+
+    #[test]
+    fn conflict_registry_shrinks_after_bulk_repeatable_read() {
+        let reg = std::sync::Arc::new(WriteConflictRegistry::with_limits(64 * 1024 * 1024, 256 * 1024, None));
+        let guard = ValidatingTxnRegistration::enter(std::sync::Arc::clone(&reg));
+        reg.register_txn(1, 1);
+
+        let keys: Vec<String> = (0..20_000).map(|i| format!("data:conf_t:{i}")).collect();
+        let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let write_set = ws(&refs);
+        assert!(reg.validate_and_record(&write_set, true, 1, 2).is_ok());
+        assert_eq!(reg.tracked_keys(), 20_000);
+        let peak_cap = reg.recent_writes.capacity();
+        assert!(peak_cap >= 20_000);
+
+        drop(guard);
+        reg.deregister_txn(1);
+
+        assert_eq!(reg.tracked_keys(), 0);
+        assert_eq!(reg.tracked_bytes(), 0);
+        assert!(
+            reg.recent_writes.capacity() < peak_cap,
+            "expected shrunk DashMap capacity < {peak_cap}, got {}",
+            reg.recent_writes.capacity()
         );
     }
 }

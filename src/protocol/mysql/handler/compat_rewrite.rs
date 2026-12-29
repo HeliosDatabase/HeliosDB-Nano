@@ -44,6 +44,9 @@ fn normalize_table_key(name: &ObjectName, schema_prefix: Option<&str>) -> String
 /// or `DROP TABLE` so `SELECT *`, `SHOW COLUMNS`, `DESCRIBE`, and `SHOW CREATE TABLE`
 /// preserve the original casing declared by the MySQL client.
 pub(super) fn record_table_column_case_from_ddl(instance_id: u64, schema_prefix: Option<&str>, sql: &str) {
+    if crate::sql::parser::check_sql_lexical_depth(sql).is_err() {
+        return;
+    }
     let stmts = match Parser::parse_sql(&PostgreSqlDialect {}, sql) {
         Ok(s) => s,
         Err(_) => match Parser::parse_sql(&MySqlDialect {}, sql) {
@@ -51,6 +54,9 @@ pub(super) fn record_table_column_case_from_ddl(instance_id: u64, schema_prefix:
             Err(_) => return,
         },
     };
+    if crate::sql::parser::check_statements_expr_depth(&stmts).is_err() {
+        return;
+    }
     let mut reg = case_registry().write();
     for stmt in stmts {
         match stmt {

@@ -921,3 +921,148 @@ fn nl17_phase1_row_format_v2_sql_paths_on_conflict_for_update_versions_between()
     assert_eq!(locked[0].values[0], Value::String("v3".to_string()));
     assert_eq!(as_i64(&locked[0].values[1]), 30);
 }
+
+#[test]
+fn f15_t1_03_as_of_point_lookup_uses_index_and_stays_correct() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = Config::default();
+    cfg.storage.path = Some(dir.path().to_path_buf());
+    cfg.storage.memory_only = false;
+    cfg.storage.time_travel_enabled = true;
+    cfg.storage.version_gc_interval_secs = Some(0);
+    let db = EmbeddedDatabase::with_config(cfg).unwrap();
+
+    db.execute("CREATE TABLE asof_idx_t (id INT PRIMARY KEY, grp INT, payload TEXT, extra TEXT)")
+        .unwrap();
+    db.execute("BEGIN").unwrap();
+    for i in 1..=2000 {
+        db.execute(&format!(
+            "INSERT INTO asof_idx_t VALUES ({i}, {}, 'p_{i}', 'e_{i}')",
+            i % 10
+        ))
+        .unwrap();
+    }
+    db.execute("COMMIT").unwrap();
+
+    std::thread::sleep(Duration::from_millis(1100));
+    let snap_ts = chrono::Utc::now().format("%Y-%m-%d %H:%M:%S").to_string();
+    std::thread::sleep(Duration::from_millis(1100));
+
+    // Mutate rows after snapshot: payload update, PK move, delete, insert.
+    db.execute("UPDATE asof_idx_t SET payload = 'new_42' WHERE id = 42")
+        .unwrap();
+    db.execute("UPDATE asof_idx_t SET id = 9999 WHERE id = 100")
+        .unwrap();
+    db.execute("DELETE FROM asof_idx_t WHERE id = 200").unwrap();
+    db.execute("INSERT INTO asof_idx_t VALUES (5000, 5, 'post', 'e_post')")
+        .unwrap();
+
+    let point = |id: i64| -> Option<String> {
+        let rows = db
+            .query(
+                &format!("SELECT payload FROM asof_idx_t AS OF TIMESTAMP '{snap_ts}' WHERE id = {id}"),
+                &[],
+            )
+            .unwrap();
+        rows.first().map(|r| match &r.values[0] {
+            Value::String(s) => s.clone(),
+            other => panic!("expected string, got {other:?}"),
+        })
+    };
+
+    assert_eq!(point(1).as_deref(), Some("p_1"));
+    assert_eq!(point(42).as_deref(), Some("p_42"));
+    assert_eq!(point(100).as_deref(), Some("p_100"));
+    assert_eq!(point(9999), None);
+    assert_eq!(point(200).as_deref(), Some("p_200"));
+    assert_eq!(point(5000), None);
+
+    // IN-list AS OF lookup
+    let in_rows = db
+        .query(
+            &format!(
+                "SELECT id, payload FROM asof_idx_t AS OF TIMESTAMP '{snap_ts}' WHERE id IN (1, 42, 100, 200, 5000, 9999) ORDER BY id"
+            ),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(in_rows.len(), 4);
+    assert_eq!(as_i64(&in_rows[0].values[0]), 1);
+    assert_eq!(as_i64(&in_rows[1].values[0]), 42);
+    assert_eq!(as_i64(&in_rows[2].values[0]), 100);
+    assert_eq!(as_i64(&in_rows[3].values[0]), 200);
+
+    // Versioned schema evolution: DROP COLUMN after snapshot_ts still reads old column AS OF.
+    db.execute("ALTER TABLE asof_idx_t DROP COLUMN extra").unwrap();
+    let old_col = db
+        .query(
+            &format!("SELECT extra FROM asof_idx_t AS OF TIMESTAMP '{snap_ts}' WHERE id = 42"),
+            &[],
+        )
+        .unwrap();
+    assert_eq!(old_col.len(), 1);
+    assert_eq!(old_col[0].values[0], Value::String("e_42".to_string()));
+
+    // > 1024 modified rows triggers clean fallback scan while staying accurate.
+    db.execute("UPDATE asof_idx_t SET payload = 'bulk' WHERE id <= 1150")
+        .unwrap();
+    assert_eq!(point(42).as_deref(), Some("p_42"));
+    assert_eq!(point(200).as_deref(), Some("p_200"));
+}
+
+#[test]
+fn f15_t2_04_edge_profile_write_buffer_flushes_promptly() {
+    let dir = TempDir::new().unwrap();
+    let mut cfg = Config::default();
+    cfg.storage.path = Some(dir.path().to_path_buf());
+    cfg.storage.memory_only = false;
+    cfg.storage.cache_size = 64 * 1024 * 1024;
+    cfg.storage.rocksdb_write_buffer_size = Some(16 * 1024 * 1024);
+    cfg.storage.rocksdb_max_write_buffer_number = Some(2);
+    cfg.storage.rocksdb_max_background_jobs = Some(2);
+    cfg.storage.version_retention = Some("24h".to_string());
+    cfg.storage.time_travel_enabled = true;
+    cfg.storage.version_gc_interval_secs = Some(0);
+    let db = EmbeddedDatabase::with_config(cfg).unwrap();
+
+    db.execute("CREATE TABLE rr_diag (id INT PRIMARY KEY, pad TEXT)")
+        .unwrap();
+    for batch in 0..20 {
+        let mut sql = String::from("INSERT INTO rr_diag VALUES ");
+        for i in 0..1000 {
+            if i > 0 {
+                sql.push(',');
+            }
+            let _ = write!(sql, "({}, repeat('x', 1000))", batch * 1000 + i);
+        }
+        db.execute(&sql).unwrap();
+    }
+
+    for _ in 0..5 {
+        db.execute("BEGIN ISOLATION LEVEL REPEATABLE READ").unwrap();
+        db.execute("UPDATE rr_diag SET pad = repeat('y', 1000) WHERE id >= 0")
+            .unwrap();
+        db.execute("COMMIT").unwrap();
+        let snap = db.storage.memory_budget_snapshot();
+        assert!(
+            snap.rocksdb_write_buffer_used_bytes <= snap.rocksdb_write_buffer_budget_bytes,
+            "edge profile commit should flush oversized memtables promptly: {snap:?}"
+        );
+    }
+
+    for c in 1..=50 {
+        db.execute("BEGIN").unwrap();
+        db.execute(&format!("UPDATE rr_diag SET pad = 'z' WHERE id = {}", c % 100))
+            .unwrap();
+        db.execute("COMMIT").unwrap();
+    }
+    let snap = db.storage.memory_budget_snapshot();
+    let cr = db.storage.conflict_registry();
+    assert_eq!(cr.tracked_keys(), 0);
+    assert_eq!(cr.tracked_bytes(), 0);
+    assert_eq!(snap.conflict_used_bytes, 0);
+    assert!(
+        snap.rocksdb_write_buffer_used_bytes <= snap.rocksdb_write_buffer_budget_bytes,
+        "edge profile write buffer exceeded budget after small commits: {snap:?}"
+    );
+}

@@ -104,13 +104,9 @@ impl MemoryBudget {
             .saturating_add(smfi_slab_cache_bytes)
             .saturating_add(conflict_registry_bytes);
 
-        let rocksdb_block_cache_bytes = if explicit_write_buffer_size.is_some() {
-            effective.saturating_sub(in_process_sum).max(256 * 1024)
-        } else {
-            effective
-                .saturating_sub(in_process_sum.saturating_add(rocksdb_write_buffer_bytes))
-                .max(256 * 1024)
-        };
+        let rocksdb_block_cache_bytes = effective
+            .saturating_sub(in_process_sum.saturating_add(rocksdb_write_buffer_bytes))
+            .max(256 * 1024);
 
         let shared_rocksdb_cache_bytes = rocksdb_block_cache_bytes.saturating_add(rocksdb_write_buffer_bytes);
         let rocksdb_cache = Cache::new_lru_cache(shared_rocksdb_cache_bytes);
@@ -256,6 +252,20 @@ impl MemoryBudget {
     }
 }
 
+static EDGE_RECLAIM_HOOK: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
+
+/// Register an optional allocator page-purge hook invoked after bulk flushes on edge profiles.
+pub fn register_edge_reclaim_hook(hook: fn()) {
+    let _ = EDGE_RECLAIM_HOOK.set(hook);
+}
+
+#[inline]
+pub(crate) fn run_edge_reclaim_hook() {
+    if let Some(hook) = EDGE_RECLAIM_HOOK.get() {
+        hook();
+    }
+}
+
 #[inline]
 fn add_sub_atomic(counter: &AtomicUsize, added: usize, removed: usize) {
     if added > removed {
@@ -302,5 +312,25 @@ mod tests {
         assert_eq!(snap.smfi_slab_used_bytes, 1024);
         assert_eq!(snap.conflict_used_bytes, 512);
         assert!(snap.total_tracked_used_bytes >= 7168);
+    }
+
+    #[test]
+    fn memory_budget_edge_profile_respects_64mib_cap() {
+        let mut sc = StorageConfig::default();
+        sc.cache_size = 64 * 1024 * 1024;
+        sc.rocksdb_write_buffer_size = Some(16 * 1024 * 1024);
+        let budget = MemoryBudget::from_storage_config(&sc);
+        let allocated_sum = budget
+            .rocksdb_block_cache_bytes()
+            .saturating_add(budget.rocksdb_write_buffer_bytes())
+            .saturating_add(budget.row_cache_bytes())
+            .saturating_add(budget.escrow_cache_bytes())
+            .saturating_add(budget.smfi_slab_cache_bytes())
+            .saturating_add(budget.conflict_registry_bytes());
+        assert!(
+            allocated_sum <= 64 * 1024 * 1024,
+            "edge profile budget sum {} exceeded 64 MiB",
+            allocated_sum
+        );
     }
 }

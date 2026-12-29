@@ -419,3 +419,43 @@ fn get_memory_usage_mb() -> Option<f64> {
 fn get_memory_usage_mb() -> Option<f64> {
     None
 }
+
+#[test]
+fn p3_t3_05_and_f16_t2_04_deep_expressions_survive_2mib_stack() {
+    let handle = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let mut cfg = heliosdb_nano::Config::in_memory();
+            cfg.storage.cache_size = 64 * 1024 * 1024;
+            cfg.storage.rocksdb_write_buffer_size = Some(16 * 1024 * 1024);
+            cfg.performance.result_cache_max_bytes = 0;
+            let db = EmbeddedDatabase::with_config(cfg).expect("open edge-like in-memory db");
+
+            let deep_tsq = format!("SELECT to_tsquery('english', '{}a{}')", "(".repeat(2000), ")".repeat(2000));
+            let tsq_res = db.query(&deep_tsq, &[]);
+            assert!(tsq_res.is_ok(), "2000-paren to_tsquery must succeed without stack overflow: {tsq_res:?}");
+
+            let deep_add_600 = format!("SELECT 1{}", " + 1".repeat(600));
+            let err_600 = db
+                .query(&deep_add_600, &[])
+                .expect_err("depth-600 arithmetic expression must return 54001 cleanly");
+            assert!(
+                err_600.to_string().contains("54001") || err_600.to_string().contains("nesting depth"),
+                "unexpected error for depth-600: {err_600}"
+            );
+
+            let deep_add_5000 = format!("SELECT 1{}", " + 1".repeat(5000));
+            let err_5000 = db
+                .query(&deep_add_5000, &[])
+                .expect_err("depth-5000 arithmetic expression must return 54001 cleanly");
+            assert!(
+                err_5000.to_string().contains("54001") || err_5000.to_string().contains("nesting depth"),
+                "unexpected error for depth-5000: {err_5000}"
+            );
+
+            let ok = db.query("SELECT 1", &[]).expect("db remains responsive");
+            assert_eq!(ok.len(), 1);
+        })
+        .expect("spawn 2MiB test thread");
+    handle.join().expect("2MiB thread must not overflow stack");
+}

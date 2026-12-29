@@ -616,7 +616,7 @@ impl EmbeddedDatabase {
         Ok(())
     }
 
-    fn fk_actions_needed(&self, table: &str, include_outgoing: bool) -> Result<bool> {
+    pub(crate) fn fk_actions_needed(&self, table: &str, include_outgoing: bool) -> Result<bool> {
         if self.session_fk_mode() == FkValidationMode::Off
             || *self.fk_validation_source.read() == FkValidationSource::Proxy
         {

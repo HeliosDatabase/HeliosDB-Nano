@@ -60,6 +60,22 @@ use super::branch_freeze::{BranchFreeze, MAIN_LEVEL};
 use super::branch_view;
 use super::branch_view::BranchView;
 
+pub enum AsOfSnapshotReader {
+    Versioned {
+        table_name: String,
+        snapshot_ts: u64,
+        hist_schema: crate::Schema,
+        layout: Option<Arc<super::table_layout::TableLayout>>,
+        missing: Option<super::row_shape::MissingValues>,
+    },
+    Plain {
+        table_name: String,
+        snapshot_ts: u64,
+        layout: Option<Arc<super::table_layout::TableLayout>>,
+        target_width: Option<usize>,
+    },
+}
+
 // Thread-local buffer for key generation to avoid per-row allocations
 thread_local! {
     static KEY_BUFFER: RefCell<Vec<u8>> = RefCell::new(Vec::with_capacity(256));
@@ -5679,7 +5695,7 @@ impl StorageEngine {
         } else {
             let cache_size = config.storage.cache_size;
             let (block_cache_size, write_buffer_size) = match config.storage.rocksdb_write_buffer_size {
-                Some(wb) => (cache_size, wb),
+                Some(wb) => (cache_size.saturating_sub(wb).max(256 * 1024), wb),
                 None => {
                     let wb = if cache_size >= 512 * 1024 * 1024 {
                         cache_size / 2
@@ -5691,7 +5707,8 @@ impl StorageEngine {
             };
             (Cache::new_lru_cache(block_cache_size), write_buffer_size)
         };
-        let block_opts = Self::build_oltp_block_options(Some(&block_cache));
+        let pin_l0_and_top = config.storage.cache_size > 64 * 1024 * 1024;
+        let block_opts = Self::build_oltp_block_options_with_pinning(Some(&block_cache), pin_l0_and_top);
 
         // Prefix extractor still used for prefix-based iteration (table scans)
         opts.set_prefix_extractor(rocksdb::SliceTransform::create_fixed_prefix(5));
@@ -5770,6 +5787,13 @@ impl StorageEngine {
     /// carries format v5, BinaryAndHash data-block indexes, hybrid Ribbon
     /// filters, and 2-level partitioned indexes/filters.
     pub(crate) fn build_oltp_block_options(block_cache: Option<&Cache>) -> BlockBasedOptions {
+        Self::build_oltp_block_options_with_pinning(block_cache, true)
+    }
+
+    pub(crate) fn build_oltp_block_options_with_pinning(
+        block_cache: Option<&Cache>,
+        pin_l0_and_top: bool,
+    ) -> BlockBasedOptions {
         let mut block_opts = BlockBasedOptions::default();
         block_opts.set_block_size(8 * 1024);
         block_opts.set_format_version(5);
@@ -5784,8 +5808,8 @@ impl StorageEngine {
         if let Some(cache) = block_cache {
             block_opts.set_block_cache(cache);
             block_opts.set_cache_index_and_filter_blocks(true);
-            block_opts.set_pin_l0_filter_and_index_blocks_in_cache(true);
-            block_opts.set_pin_top_level_index_and_filter(true);
+            block_opts.set_pin_l0_filter_and_index_blocks_in_cache(pin_l0_and_top);
+            block_opts.set_pin_top_level_index_and_filter(pin_l0_and_top);
         }
         block_opts
     }
@@ -6860,7 +6884,8 @@ impl StorageEngine {
         opts.set_enable_pipelined_write(true);
 
         // Shared OLTP block options (Ribbon filter + 2-level index + BinaryAndHash)
-        let block_opts = Self::build_oltp_block_options(Some(memory_budget.rocksdb_cache()));
+        let pin_l0_and_top = config.storage.cache_size > 64 * 1024 * 1024;
+        let block_opts = Self::build_oltp_block_options_with_pinning(Some(memory_budget.rocksdb_cache()), pin_l0_and_top);
         opts.set_prefix_extractor(rocksdb::SliceTransform::create_fixed_prefix(5));
         opts.set_block_based_table_factory(&block_opts);
 
@@ -26805,6 +26830,137 @@ impl StorageEngine {
     /// absent at every time, as it always was.
     /// Logical history crosses DROP COLUMN and storage representation changes.
     /// Renames and replacing refreshes remain explicit history cuts.
+    pub(crate) fn prepare_as_of_snapshot_reader(
+        &self,
+        table_name: &str,
+        snapshot_ts: u64,
+        expected_schema_len: usize,
+    ) -> Result<Option<AsOfSnapshotReader>> {
+        self.check_table_readable(table_name)?;
+        if !self.config.storage.time_travel_enabled {
+            return Ok(None);
+        }
+        let versioned = self.versioned_snapshot_schema()
+            && super::catalog_history::read_catalog_history_since(self)?.is_some_and(|since| snapshot_ts >= since);
+        if versioned {
+            if super::rename_lineage::find_epoch_for_as_of(self, table_name, snapshot_ts)?.is_some() {
+                return Ok(None);
+            }
+            let hist_schema = self.catalog().table_schema_as_of(table_name, snapshot_ts)?;
+            if hist_schema.columns.len() != expected_schema_len {
+                return Ok(None);
+            }
+            let layout = self.snapshot_manager.table_layout(table_name)?;
+            if let Some(layout) = layout.as_deref() {
+                layout.refuse_reads_before_versioned(table_name, snapshot_ts)?;
+            }
+            let missing = self
+                .catalog()
+                .missing_values_as_of(table_name, snapshot_ts, &hist_schema)?;
+            Ok(Some(AsOfSnapshotReader::Versioned {
+                table_name: table_name.to_string(),
+                snapshot_ts,
+                hist_schema,
+                layout,
+                missing,
+            }))
+        } else {
+            self.refuse_history_before_cuts(table_name, snapshot_ts)?;
+            let layout = self.snapshot_manager.table_layout(table_name)?;
+            let target_width = if self.null_pad_snapshot_schema() {
+                self.catalog()
+                    .get_table_schema(table_name)
+                    .ok()
+                    .map(|s| s.columns.len())
+            } else {
+                None
+            };
+            Ok(Some(AsOfSnapshotReader::Plain {
+                table_name: table_name.to_string(),
+                snapshot_ts,
+                layout,
+                target_width,
+            }))
+        }
+    }
+
+    pub(crate) fn read_row_version_with_reader(
+        &self,
+        reader: &AsOfSnapshotReader,
+        row_id: u64,
+    ) -> Result<Option<Tuple>> {
+        match reader {
+            AsOfSnapshotReader::Versioned {
+                table_name,
+                snapshot_ts,
+                hist_schema,
+                layout,
+                missing,
+            } => {
+                if let Some(layout) = layout.as_deref() {
+                    self.snapshot_manager
+                        .refuse_lost_history(layout, table_name, row_id, *snapshot_ts)?;
+                }
+                let Some((source, value)) =
+                    self.snapshot_manager
+                        .read_at_snapshot_sourced_no_cache(table_name, row_id, *snapshot_ts, None)?
+                else {
+                    return Ok(None);
+                };
+                let mut tuple: Tuple = super::row_format_v2::decode_row_auto(&value)?;
+                tuple.row_id = Some(row_id);
+                if let (Some(layout), super::time_travel::ImageSource::Version(written)) = (layout.as_deref(), source) {
+                    let time = self
+                        .snapshot_manager
+                        .version_layout_time(table_name, row_id, written)?;
+                    layout.bring_forward_until(table_name, time, *snapshot_ts, &mut tuple)?;
+                }
+                self.snapshot_manager.normalize_snapshot_tuple_with_schema(
+                    table_name,
+                    row_id,
+                    source,
+                    Some(hist_schema),
+                    &mut tuple,
+                )?;
+                super::row_shape::shape_tuple(&mut tuple, hist_schema.columns.len(), missing.as_ref());
+                Ok(Some(tuple))
+            }
+            AsOfSnapshotReader::Plain {
+                table_name,
+                snapshot_ts,
+                layout,
+                target_width,
+            } => {
+                if let Some(layout) = layout.as_deref() {
+                    self.snapshot_manager
+                        .refuse_lost_history(layout, table_name, row_id, *snapshot_ts)?;
+                }
+                let Some((source, value)) =
+                    self.snapshot_manager
+                        .read_at_snapshot_sourced_no_cache(table_name, row_id, *snapshot_ts, None)?
+                else {
+                    return Ok(None);
+                };
+                let mut tuple: Tuple = super::row_format_v2::decode_row_auto(&value)?;
+                tuple.row_id = Some(row_id);
+                if let (Some(layout), super::time_travel::ImageSource::Version(written)) = (layout.as_deref(), source) {
+                    if layout.changed_since(written) {
+                        let time = self
+                            .snapshot_manager
+                            .version_layout_time(table_name, row_id, written)?;
+                        layout.bring_forward(table_name, time, &mut tuple)?;
+                    }
+                }
+                self.snapshot_manager
+                    .normalize_snapshot_tuple(table_name, row_id, source, &mut tuple)?;
+                if let Some(width) = *target_width {
+                    self.shape_row(table_name, width, &mut tuple)?;
+                }
+                Ok(Some(tuple))
+            }
+        }
+    }
+
     pub fn scan_table_at_snapshot(&self, table_name: &str, snapshot_ts: u64) -> Result<Vec<Tuple>> {
         if self.config.storage.time_travel_enabled
             && self.versioned_snapshot_schema()
@@ -26833,40 +26989,30 @@ impl StorageEngine {
             .catalog()
             .missing_values_as_of(table_name, snapshot_ts, &hist_schema)?;
 
+        let mut deleted_after: std::collections::HashSet<u64> = self
+            .snapshot_manager
+            .rows_deleted_after(table_name, snapshot_ts)?
+            .into_iter()
+            .collect();
+
         let prefix = format!("data:{}:", table_name);
         let prefix_bytes = prefix.as_bytes();
-        let mut seen_rows = std::collections::HashSet::new();
         let readahead_bytes = if self.config.storage.memory_only {
             0
         } else {
             2 * 1024 * 1024
         };
         let read_opts = Self::prefix_scan_read_opts(prefix_bytes, false, readahead_bytes);
-        let mut iter = self.db.raw_iterator_opt(read_opts);
-        iter.seek(prefix_bytes);
-        while iter.valid() {
-            let Some(key) = iter.key() else { break };
-            if !key.starts_with(prefix_bytes) {
-                break;
-            }
-            if let Some(row_id) = Self::parse_row_id_after_prefix(key, prefix_bytes.len()) {
-                seen_rows.insert(row_id);
-            }
-            iter.next();
-        }
-        iter.status()
-            .map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
-        seen_rows.extend(self.snapshot_manager.rows_deleted_after(table_name, snapshot_ts)?);
+        let mut tuples = Vec::new();
 
-        let mut tuples = Vec::with_capacity(seen_rows.len());
-        for row_id in seen_rows {
+        let decode_versioned_row = |row_id: u64, preloaded: Option<&[u8]>, out: &mut Vec<Tuple>| -> Result<()> {
             if let Some(layout) = layout.as_deref() {
                 self.snapshot_manager
                     .refuse_lost_history(layout, table_name, row_id, snapshot_ts)?;
             }
             if let Some((source, value)) =
                 self.snapshot_manager
-                    .read_at_snapshot_sourced(table_name, row_id, snapshot_ts)?
+                    .read_at_snapshot_sourced_no_cache(table_name, row_id, snapshot_ts, preloaded)?
             {
                 let mut tuple: Tuple = super::row_format_v2::decode_row_auto(&value)?;
                 tuple.row_id = Some(row_id);
@@ -26882,8 +27028,29 @@ impl StorageEngine {
                     &mut tuple,
                 )?;
                 super::row_shape::shape_tuple(&mut tuple, target_width, missing.as_ref());
-                tuples.push(tuple);
+                out.push(tuple);
             }
+            Ok(())
+        };
+
+        let mut iter = self.db.raw_iterator_opt(read_opts);
+        iter.seek(prefix_bytes);
+        while iter.valid() {
+            let Some((key, val)) = iter.item() else { break };
+            if !key.starts_with(prefix_bytes) {
+                break;
+            }
+            if let Some(row_id) = Self::parse_row_id_after_prefix(key, prefix_bytes.len()) {
+                deleted_after.remove(&row_id);
+                decode_versioned_row(row_id, Some(val), &mut tuples)?;
+            }
+            iter.next();
+        }
+        iter.status()
+            .map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
+
+        for row_id in deleted_after {
+            decode_versioned_row(row_id, None, &mut tuples)?;
         }
         Ok(tuples)
     }
@@ -26988,10 +27155,6 @@ impl StorageEngine {
 
     fn scan_snapshot(&self, table_name: &str, snapshot_ts: u64) -> Result<Vec<Tuple>> {
         self.check_table_readable(table_name)?;
-        // P0#1 read-side gate: when versioning is disabled (time_travel_enabled=false),
-        // the commit path stops writing v:/v_idx:, so any pre-existing version
-        // history is stale (older than the advanced `data:` value). Mirror the
-        // write-gate and return the current committed state instead of stale versions.
         if !self.config.storage.time_travel_enabled {
             return self.scan_table_branch_aware(table_name);
         }
@@ -26999,47 +27162,12 @@ impl StorageEngine {
         let prefix_bytes = prefix.as_bytes();
 
         let mut tuples = Vec::new();
-        let mut seen_rows = std::collections::HashSet::new();
+        let mut deleted_after: std::collections::HashSet<u64> = self
+            .snapshot_manager
+            .rows_deleted_after(table_name, snapshot_ts)?
+            .into_iter()
+            .collect();
 
-        // First, scan current data to discover all row IDs
-        // This gives us the universe of rows that might have versions
-        let readahead_bytes = if self.config.storage.memory_only {
-            0
-        } else {
-            2 * 1024 * 1024
-        };
-        let read_opts = Self::prefix_scan_read_opts(prefix_bytes, false, readahead_bytes);
-        // W2.2(a): seek straight to the `data:{table}:` prefix instead of
-        // walking the whole keyspace from the start, and stop at the first key
-        // past the prefix. A single-table recovery/AS-OF scan no longer pays
-        // for every earlier key in sort order (mirrors the prefix-seek idiom in
-        // materialize_copy_markers_for_table above).
-        let mut iter = self.db.raw_iterator_opt(read_opts);
-        iter.seek(prefix_bytes);
-        while iter.valid() {
-            let Some(key) = iter.key() else { break };
-            if !key.starts_with(prefix_bytes) {
-                // Past the prefix range — every remaining key sorts higher.
-                break;
-            }
-            // Parse row ID from key: data:{table}:{row_id}
-            if let Some(row_id) = Self::parse_row_id_after_prefix(key, prefix_bytes.len()) {
-                seen_rows.insert(row_id);
-            }
-            iter.next();
-        }
-        iter.status()
-            .map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
-        seen_rows.extend(self.snapshot_manager.rows_deleted_after(table_name, snapshot_ts)?);
-
-        // W3.5 Stage 1 + spec R5.2: the query plan is built against the CURRENT
-        // catalog, so a resolved version written under an older schema is shaped
-        // to the current width — a pre-ADD-COLUMN version (narrower) reads the
-        // column's missing value, or NULL with none, as PostgreSQL's old tuples
-        // do. A pre-DROP-COLUMN version is first brought to today's layout (spec
-        // R5.5, below): truncating it shifted every column after the dropped one.
-        // Resolved once; `None` disables the shaping (strict mode, or an
-        // unresolvable schema — never worse than the pre-W3.5 raw decode).
         let target_width = if self.null_pad_snapshot_schema() {
             self.catalog()
                 .get_table_schema(table_name)
@@ -27048,36 +27176,19 @@ impl StorageEngine {
         } else {
             None
         };
-
-        // Spec R5.5: the table's layout record, once for the scan.
         let layout = self.snapshot_manager.table_layout(table_name)?;
 
-        // For each row, read the version at the snapshot timestamp
-        // This implements MVCC snapshot isolation: we see the most recent
-        // version <= snapshot_ts
-        for row_id in seen_rows {
-            // Spec R5.5: a row a rename moved here without its history, which existed at
-            // the snapshot and changed since, has nothing right to read there: refused
-            // (phase B4's rule for an anchor). Asked before the read, whatever it finds
-            // (`SnapshotManager::history_lost_at`).
+        let decode_plain_row = |row_id: u64, preloaded: Option<&[u8]>, out: &mut Vec<Tuple>| -> Result<()> {
             if let Some(layout) = layout.as_deref() {
                 self.snapshot_manager
                     .refuse_lost_history(layout, table_name, row_id, snapshot_ts)?;
             }
             if let Some((source, value)) =
                 self.snapshot_manager
-                    .read_at_snapshot_sourced(table_name, row_id, snapshot_ts)?
+                    .read_at_snapshot_sourced_no_cache(table_name, row_id, snapshot_ts, preloaded)?
             {
-                // Deserialize tuple directly (RocksDB handles decompression)
                 let mut tuple: Tuple = super::row_format_v2::decode_row_auto(&value)?;
-
-                // Attach row_id to tuple for DML operations
                 tuple.row_id = Some(row_id);
-
-                // Spec R5.5: a version older than a DROP COLUMN loses the dropped
-                // column's value, so every later column reads its own, under either
-                // `snapshot_schema_evolution` (the position, not the width, is wrong
-                // otherwise). Nothing when the table's layout never moved.
                 if let (Some(layout), super::time_travel::ImageSource::Version(written)) = (layout.as_deref(), source) {
                     if layout.changed_since(written) {
                         let time = self.snapshot_manager.version_layout_time(table_name, row_id, written)?;
@@ -27086,15 +27197,38 @@ impl StorageEngine {
                 }
                 self.snapshot_manager
                     .normalize_snapshot_tuple(table_name, row_id, source, &mut tuple)?;
-
                 if let Some(width) = target_width {
                     self.shape_row(table_name, width, &mut tuple)?;
                 }
-
-                tuples.push(tuple);
+                out.push(tuple);
             }
-            // If read_at_snapshot returns None, the row didn't exist at snapshot_ts
-            // (it was created after the snapshot), so we skip it.
+            Ok(())
+        };
+
+        let readahead_bytes = if self.config.storage.memory_only {
+            0
+        } else {
+            2 * 1024 * 1024
+        };
+        let read_opts = Self::prefix_scan_read_opts(prefix_bytes, false, readahead_bytes);
+        let mut iter = self.db.raw_iterator_opt(read_opts);
+        iter.seek(prefix_bytes);
+        while iter.valid() {
+            let Some((key, val)) = iter.item() else { break };
+            if !key.starts_with(prefix_bytes) {
+                break;
+            }
+            if let Some(row_id) = Self::parse_row_id_after_prefix(key, prefix_bytes.len()) {
+                deleted_after.remove(&row_id);
+                decode_plain_row(row_id, Some(val), &mut tuples)?;
+            }
+            iter.next();
+        }
+        iter.status()
+            .map_err(|e| Error::storage(format!("Iterator error: {}", e)))?;
+
+        for row_id in deleted_after {
+            decode_plain_row(row_id, None, &mut tuples)?;
         }
 
         Ok(tuples)

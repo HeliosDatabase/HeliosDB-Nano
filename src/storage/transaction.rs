@@ -749,12 +749,12 @@ impl Drop for Transaction {
         // (commit, rollback, or dropped on an error path) so registry
         // pruning is never blocked by a dead snapshot. Only validating
         // transactions register (only they read `recent_writes`).
+        let _ = self.validating_registration.take();
         if self.conflict_validation {
             if let Some(registry) = &self.conflict_registry {
                 registry.deregister_txn(self.transaction_id);
             }
         }
-        let _ = self.validating_registration.take();
         if let Some(journal) = self.ddl_journal.get() {
             if let Some(engine) = self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade) {
                 journal.abort(&engine);
@@ -4098,6 +4098,34 @@ impl Transaction {
                                 commit_start,
                                 replication_barrier,
                             );
+                            let upgraded_engine;
+                            let engine_ref = match engine_hint {
+                                Some(e) => Some(e),
+                                None => {
+                                    upgraded_engine = self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade);
+                                    upgraded_engine.as_ref()
+                                }
+                            };
+                            if let Some(eng) = engine_ref {
+                                let budget = eng.memory_budget();
+                                if budget.total_budget_bytes() <= 64 * 1024 * 1024 {
+                                    let needs_flush =
+                                        budget.write_buffer_manager().get_usage() > budget.rocksdb_write_buffer_bytes();
+                                    if needs_flush {
+                                        let db = Arc::clone(&self.db);
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            let mut flush_opts = rocksdb::FlushOptions::default();
+                                            flush_opts.set_wait(true);
+                                            let _ = db.flush_opt(&flush_opts);
+                                            super::memory_budget::run_edge_reclaim_hook();
+                                        })
+                                        .await;
+                                    }
+                                    if needs_flush || write_count >= 1024 {
+                                        super::memory_budget::run_edge_reclaim_hook();
+                                    }
+                                }
+                            }
                             Ok(())
                         }
                     }
@@ -6166,6 +6194,21 @@ impl Transaction {
         // commit is applied and durable, so its transaction lets go now; an autocommit
         // TRUNCATE, whose statement scope holds the table, waits when the scope let go.
         self.finish_replication_wait_and_log(commit_ts, write_count, commit_start, replication_barrier);
+
+        if let Some(eng) = engine_ref {
+            let budget = eng.memory_budget();
+            if budget.total_budget_bytes() <= 64 * 1024 * 1024 {
+                let needs_flush = budget.write_buffer_manager().get_usage() > budget.rocksdb_write_buffer_bytes();
+                if needs_flush {
+                    let mut flush_opts = rocksdb::FlushOptions::default();
+                    flush_opts.set_wait(true);
+                    let _ = self.db.flush_opt(&flush_opts);
+                }
+                if needs_flush || write_count >= 1024 {
+                    super::memory_budget::run_edge_reclaim_hook();
+                }
+            }
+        }
 
         Ok(None)
     }

@@ -1332,117 +1332,122 @@ impl ConstantFoldingRule {
         }
     }
 
-    /// Try to fold an expression to a constant
+    /// Try to fold an expression to a constant iteratively (zero stack recursion).
     fn fold_expr(expr: LogicalExpr) -> Result<LogicalExpr> {
-        match expr {
-            LogicalExpr::BinaryExpr { left, op, right } => {
-                // Recursively fold children
-                let left = Self::fold_expr(*left)?;
-                let right = Self::fold_expr(*right)?;
-
-                // If both sides are literals, try to evaluate
-                if let (LogicalExpr::Literal(left_val), LogicalExpr::Literal(right_val)) = (&left, &right) {
-                    match op {
-                        // Arithmetic: the crate builds with overflow-checks, so folding in
-                        // `i32` aborted the process on `2147483647 + 1`. Widen to `i64` and
-                        // narrow exactly as the runtime arms do (`int4_arith_literal`).
-                        BinaryOperator::Plus => {
-                            if let (crate::Value::Int4(l), crate::Value::Int4(r)) = (left_val, right_val) {
-                                return Ok(Self::int4_arith_literal(i64::from(*l) + i64::from(*r)));
-                            }
-                        }
-                        BinaryOperator::Minus => {
-                            if let (crate::Value::Int4(l), crate::Value::Int4(r)) = (left_val, right_val) {
-                                return Ok(Self::int4_arith_literal(i64::from(*l) - i64::from(*r)));
-                            }
-                        }
-                        BinaryOperator::Multiply => {
-                            if let (crate::Value::Int4(l), crate::Value::Int4(r)) = (left_val, right_val) {
-                                return Ok(Self::int4_arith_literal(i64::from(*l) * i64::from(*r)));
-                            }
-                        }
-                        BinaryOperator::Divide => {
-                            if let (crate::Value::Int4(l), crate::Value::Int4(r)) = (left_val, right_val) {
-                                // `x / 0` stays unfolded so the runtime raises "Division by
-                                // zero" only if execution actually reaches the expression.
-                                if *r != 0 {
-                                    return Ok(Self::int4_arith_literal(i64::from(*l) / i64::from(*r)));
-                                }
-                            }
-                        }
-                        // Comparisons: `Value`'s derived `PartialEq` is Rust equality, not SQL
-                        // (`NULL = NULL` was TRUE, `1 = NULL` FALSE, `1 = 1.0` FALSE). Delegate
-                        // to the very function the runtime uses so a fold cannot disagree with
-                        // an unfolded evaluation of the same operands.
-                        BinaryOperator::Eq => {
-                            // Err (an incomparable pair) leaves the expression unfolded: the
-                            // runtime then raises the error only if execution reaches it.
-                            if let Ok(v) = Evaluator::compare_values(left_val, right_val, |o| o.is_eq()) {
-                                return Ok(Self::comparison_literal(v));
-                            }
-                        }
-                        BinaryOperator::NotEq => {
-                            if let Ok(v) = Evaluator::compare_values(left_val, right_val, |o| o.is_ne()) {
-                                return Ok(Self::comparison_literal(v));
-                            }
-                        }
-                        BinaryOperator::And => {
-                            if let (crate::Value::Boolean(l), crate::Value::Boolean(r)) = (left_val, right_val) {
-                                return Ok(LogicalExpr::Literal(crate::Value::Boolean(*l && *r)));
-                            }
-                        }
-                        BinaryOperator::Or => {
-                            if let (crate::Value::Boolean(l), crate::Value::Boolean(r)) = (left_val, right_val) {
-                                return Ok(LogicalExpr::Literal(crate::Value::Boolean(*l || *r)));
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-
-                // Return simplified expression
-                Ok(LogicalExpr::BinaryExpr {
-                    left: Box::new(left),
-                    op,
-                    right: Box::new(right),
-                })
-            }
-            LogicalExpr::UnaryExpr { op, expr } => {
-                let expr = Self::fold_expr(*expr)?;
-
-                if let LogicalExpr::Literal(val) = &expr {
-                    match op {
-                        crate::sql::logical_plan::UnaryOperator::Not => {
-                            if let crate::Value::Boolean(b) = val {
-                                return Ok(LogicalExpr::Literal(crate::Value::Boolean(!b)));
-                            }
-                        }
-                        crate::sql::logical_plan::UnaryOperator::Minus => {
-                            if let crate::Value::Int4(i) = val {
-                                // `-i32::MIN` overflows. The runtime
-                                // (`Evaluator::evaluate_unary_op`, src/sql/evaluator.rs:3630)
-                                // answers Err("integer overflow: INT negation"); folding leaves
-                                // the expression alone so that error is raised at run time
-                                // instead of aborting the planner.
-                                if let Some(negated) = i.checked_neg() {
-                                    return Ok(LogicalExpr::Literal(crate::Value::Int4(negated)));
-                                }
-                            }
-                        }
-                        crate::sql::logical_plan::UnaryOperator::Plus => {
-                            return Ok(LogicalExpr::Literal(val.clone()));
-                        }
-                    }
-                }
-
-                Ok(LogicalExpr::UnaryExpr {
-                    op,
-                    expr: Box::new(expr),
-                })
-            }
-            // For other expressions, return as-is
-            other => Ok(other),
+        enum FoldStep {
+            Visit(LogicalExpr),
+            BuildBinary(BinaryOperator),
+            BuildUnary(crate::sql::logical_plan::UnaryOperator),
         }
+
+        let mut work = vec![FoldStep::Visit(expr)];
+        let mut out: Vec<LogicalExpr> = Vec::new();
+
+        while let Some(step) = work.pop() {
+            match step {
+                FoldStep::Visit(node) => match node {
+                    LogicalExpr::BinaryExpr { left, op, right } => {
+                        work.push(FoldStep::BuildBinary(op));
+                        work.push(FoldStep::Visit(*right));
+                        work.push(FoldStep::Visit(*left));
+                    }
+                    LogicalExpr::UnaryExpr { op, expr } => {
+                        work.push(FoldStep::BuildUnary(op));
+                        work.push(FoldStep::Visit(*expr));
+                    }
+                    other => out.push(other),
+                },
+                FoldStep::BuildBinary(op) => {
+                    let (Some(right), Some(left)) = (out.pop(), out.pop()) else {
+                        return Err(crate::Error::internal("constant folding stack underflow"));
+                    };
+                    let mut folded: Option<LogicalExpr> = None;
+                    if let (LogicalExpr::Literal(left_val), LogicalExpr::Literal(right_val)) = (&left, &right) {
+                        match op {
+                            BinaryOperator::Plus => {
+                                if let (crate::Value::Int4(l), crate::Value::Int4(r)) = (left_val, right_val) {
+                                    folded = Some(Self::int4_arith_literal(i64::from(*l) + i64::from(*r)));
+                                }
+                            }
+                            BinaryOperator::Minus => {
+                                if let (crate::Value::Int4(l), crate::Value::Int4(r)) = (left_val, right_val) {
+                                    folded = Some(Self::int4_arith_literal(i64::from(*l) - i64::from(*r)));
+                                }
+                            }
+                            BinaryOperator::Multiply => {
+                                if let (crate::Value::Int4(l), crate::Value::Int4(r)) = (left_val, right_val) {
+                                    folded = Some(Self::int4_arith_literal(i64::from(*l) * i64::from(*r)));
+                                }
+                            }
+                            BinaryOperator::Divide => {
+                                if let (crate::Value::Int4(l), crate::Value::Int4(r)) = (left_val, right_val) {
+                                    if *r != 0 {
+                                        folded = Some(Self::int4_arith_literal(i64::from(*l) / i64::from(*r)));
+                                    }
+                                }
+                            }
+                            BinaryOperator::Eq => {
+                                if let Ok(v) = Evaluator::compare_values(left_val, right_val, |o| o.is_eq()) {
+                                    folded = Some(Self::comparison_literal(v));
+                                }
+                            }
+                            BinaryOperator::NotEq => {
+                                if let Ok(v) = Evaluator::compare_values(left_val, right_val, |o| o.is_ne()) {
+                                    folded = Some(Self::comparison_literal(v));
+                                }
+                            }
+                            BinaryOperator::And => {
+                                if let (crate::Value::Boolean(l), crate::Value::Boolean(r)) = (left_val, right_val) {
+                                    folded = Some(LogicalExpr::Literal(crate::Value::Boolean(*l && *r)));
+                                }
+                            }
+                            BinaryOperator::Or => {
+                                if let (crate::Value::Boolean(l), crate::Value::Boolean(r)) = (left_val, right_val) {
+                                    folded = Some(LogicalExpr::Literal(crate::Value::Boolean(*l || *r)));
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    out.push(folded.unwrap_or_else(|| LogicalExpr::BinaryExpr {
+                        left: Box::new(left),
+                        op,
+                        right: Box::new(right),
+                    }));
+                }
+                FoldStep::BuildUnary(op) => {
+                    let Some(inner) = out.pop() else {
+                        return Err(crate::Error::internal("constant folding stack underflow"));
+                    };
+                    let mut folded: Option<LogicalExpr> = None;
+                    if let LogicalExpr::Literal(val) = &inner {
+                        match op {
+                            crate::sql::logical_plan::UnaryOperator::Not => {
+                                if let crate::Value::Boolean(b) = val {
+                                    folded = Some(LogicalExpr::Literal(crate::Value::Boolean(!b)));
+                                }
+                            }
+                            crate::sql::logical_plan::UnaryOperator::Minus => {
+                                if let crate::Value::Int4(i) = val {
+                                    if let Some(negated) = i.checked_neg() {
+                                        folded = Some(LogicalExpr::Literal(crate::Value::Int4(negated)));
+                                    }
+                                }
+                            }
+                            crate::sql::logical_plan::UnaryOperator::Plus => {
+                                folded = Some(LogicalExpr::Literal(val.clone()));
+                            }
+                        }
+                    }
+                    out.push(folded.unwrap_or_else(|| LogicalExpr::UnaryExpr {
+                        op,
+                        expr: Box::new(inner),
+                    }));
+                }
+            }
+        }
+        out.pop()
+            .ok_or_else(|| crate::Error::internal("constant folding produced no expression"))
     }
 
     /// Fold expressions in a plan

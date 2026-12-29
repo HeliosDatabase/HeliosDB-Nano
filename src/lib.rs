@@ -5094,11 +5094,11 @@ impl EmbeddedDatabase {
         }
         let _standby = self.admit_on_physical_standby(sql)?;
 
-        let _qps = self.charge_tenant_query_for_session(session_id)?;
         let _guard = self.session_statement_guard(session_id, sql)?;
         self.privilege_precheck_on_search_path(session_id, sql)?;
         let (handled, _branch_scope) = self.branch_statement_gate(sql, false)?;
         if let Some((rows, schema)) = handled {
+            let _qps = self.charge_tenant_query_for_session(session_id)?;
             self.enforce_session_result_limits(session_id, &rows)?;
             return Ok(Some((schema, rows)));
         }
@@ -5107,6 +5107,7 @@ impl EmbeddedDatabase {
         else {
             return Ok(None);
         };
+        let _qps = self.charge_tenant_query_for_session(session_id)?;
         let (rows, schema) = res?;
         self.enforce_session_result_limits(session_id, &rows)?;
         Ok(Some((schema, rows)))
@@ -15098,11 +15099,10 @@ impl EmbeddedDatabase {
                         )?;
 
                         let row_id = new_tuple.row_id.unwrap_or(0);
-                        updates.push((row_id, old_tuple.clone(), new_tuple.clone()));
-
                         if let Some(trg) = &trg {
                             trg.after_row(Some(&old_tuple), Some(&new_tuple));
                         }
+                        updates.push((row_id, old_tuple, new_tuple));
                     }
                 }
 
@@ -15117,40 +15117,40 @@ impl EmbeddedDatabase {
                     self.storage
                         .stage_columnar_rows_grouped_in_transaction(table_name, &row_refs, &schema, txn, false)?;
                 }
+                let needs_fk = !updates.is_empty() && self.fk_actions_needed(table_name, true)?;
+                let has_tenant = self.effective_tenant_context().is_some();
+                let mut storage_delta: i64 = 0;
+                let mut fk_updates = if needs_fk {
+                    Vec::with_capacity(updates.len())
+                } else {
+                    Vec::new()
+                };
                 // Buffer updates in transaction write set for ACID guarantees
                 // Updates are only visible after transaction commits
                 // Use branch-aware keys so updates on branches don't pollute main
-                for (row_id, old_tuple, tuple) in &updates {
+                for (row_id, old_tuple, tuple) in updates {
                     // sprinter 6bc4a4040eb7 (B2): on a branch, the branch's own
                     // image (its own tombstone cleared) staged in `txn` — and
                     // nothing else: no shared ART, no HNSW, no logical WAL.
                     if let Some(view) = &branch_view {
-                        view.put(Some(txn), table_name, *row_id, tuple)?;
+                        view.put(Some(txn), table_name, row_id, &tuple)?;
+                        if needs_fk {
+                            fk_updates.push((row_id, old_tuple, tuple));
+                        }
                         continue;
                     }
-                    let key = self.storage.branch_aware_data_key(table_name, *row_id);
+                    let key = self.storage.branch_aware_data_key(table_name, row_id);
                     let value = storage::row_format_v2::encode_row_for_storage(
-                        tuple,
+                        &tuple,
                         self.storage.config().storage.row_format_v2,
                     )?;
                     txn.put(key.clone(), value.clone())?;
 
-                    // R0.2: only touch ART when an indexed column changed.
-                    // The eager delete+reinsert pair opens a window where
-                    // concurrent PK probes miss the row entirely, and a
-                    // rollback replays the same gap — for payload-only
-                    // updates both are pure hazard with zero effect.
-                    // W2.0: on a branch the row is written to `bdata:` (via
-                    // `branch_aware_data_key` above); the process-wide ART must
-                    // neither gain the branch's new value nor lose main's old one
-                    // (a main probe treats `index_get_all` as authoritative), so
-                    // skip ART maintenance on a branch — branch reads never use
-                    // the shared ART.
                     if !on_branch
                         && self
                             .storage
                             .art_indexes()
-                            .tuple_update_affects_indexes(table_name, &schema, old_tuple, tuple)
+                            .tuple_update_affects_indexes(table_name, &schema, &old_tuple, &tuple)
                     {
                         let mut old_col_values = std::collections::HashMap::with_capacity(schema.columns.len());
                         let mut new_col_values = std::collections::HashMap::with_capacity(schema.columns.len());
@@ -15162,13 +15162,13 @@ impl EmbeddedDatabase {
                                 new_col_values.insert(col.name.clone(), v.clone());
                             }
                         }
-                        if let Err(e) = self.remove_index_entries_held(txn, table_name, *row_id, &old_col_values) {
+                        if let Err(e) = self.remove_index_entries_held(txn, table_name, row_id, &old_col_values) {
                             tracing::debug!("ART index update/delete-old for '{}': {}", table_name, e);
                         }
                         if let Err(e) = self
                             .storage
                             .art_indexes()
-                            .on_insert(table_name, *row_id, &new_col_values)
+                            .on_insert(table_name, row_id, &new_col_values)
                         {
                             tracing::debug!("ART index update/insert-new for '{}': {}", table_name, e);
                         }
@@ -15176,7 +15176,7 @@ impl EmbeddedDatabase {
                             txn,
                             ArtUndoOp::RestoreUpdated {
                                 table_name: table_name.clone(),
-                                row_id: *row_id,
+                                row_id,
                                 old_col_values,
                                 new_col_values,
                             },
@@ -15187,20 +15187,14 @@ impl EmbeddedDatabase {
                     if self.vector_dml_gate(table_name) {
                         let vops = self.storage.vector_indexes().on_row_update_staged(
                             table_name,
-                            *row_id,
+                            row_id,
                             &schema,
-                            Some(old_tuple),
-                            tuple,
+                            Some(&old_tuple),
+                            &tuple,
                         );
                         self.push_vector_undo(txn, vops);
                     }
 
-                    // P0#2: still append the logical WAL entry (so crash-recovery
-                    // replay and logical replication stay consistent), but WITHOUT a
-                    // per-statement fsync by default — durability matches the RocksDB
-                    // WriteBatch at commit. The legacy fsync-per-statement behavior
-                    // (which capped durable UPDATE throughput at the device fsync rate)
-                    // is opt-in via storage.logical_wal_per_statement.
                     if !skip_fast_paths && self.storage.is_wal_enabled() {
                         if self.storage.logical_wal_per_statement() {
                             self.storage.log_data_update(table_name, &key, &value)?;
@@ -15210,24 +15204,28 @@ impl EmbeddedDatabase {
                     }
 
                     // Invalidate row cache (stale after update)
-                    self.storage.row_cache().invalidate(table_name, *row_id);
+                    self.storage.row_cache().invalidate(table_name, row_id);
+
+                    if has_tenant {
+                        let new_size = bincode::serialize(&tuple)
+                            .map(|bytes| bytes.len() as i64)
+                            .unwrap_or(256);
+                        storage_delta += new_size;
+                    }
+                    if let Some(p) = &returning_projection {
+                        let _ = p.project(&tuple)?;
+                    }
+                    if needs_fk {
+                        fk_updates.push((row_id, old_tuple, tuple));
+                    }
                 }
 
-                self.apply_fk_parent_updates(txn, table_name, &schema, &updates)?;
+                if needs_fk {
+                    self.apply_fk_parent_updates(txn, table_name, &schema, &fk_updates)?;
+                }
 
                 // Update storage quota tracking (UPDATEs may change storage size)
                 if let Some(context) = self.effective_tenant_context() {
-                    // Calculate storage change from updates
-                    let mut storage_delta: i64 = 0;
-                    for (_row_id, _old_tuple, new_tuple) in &updates {
-                        let new_size = bincode::serialize(new_tuple)
-                            .map(|bytes| bytes.len() as i64)
-                            .unwrap_or(256);
-                        // We don't have old tuple size here, so we approximate
-                        // In production, would track old size or calculate from storage
-                        storage_delta += new_size;
-                    }
-
                     if let Some(current_quota) = self.tenant_manager.get_quota_tracking(context.tenant_id) {
                         let new_storage = (current_quota.storage_bytes_used as i64 + storage_delta).max(0) as u64;
                         if let Err(e) = self.tenant_manager.update_storage_usage(context.tenant_id, new_storage) {
@@ -15236,15 +15234,10 @@ impl EmbeddedDatabase {
                     }
                 }
 
-                // Project RETURNING clause columns from updated tuples
-                let returned_tuples: Vec<Tuple> = match &returning_projection {
-                    Some(p) => updates
-                        .iter()
-                        .map(|(_, _, tuple)| p.project(tuple))
-                        .collect::<Result<Vec<_>>>()?,
-                    None => Vec::new(),
-                };
-                let _ = returned_tuples; // RETURNING clause results handled separately
+                drop(fk_updates);
+                if update_count >= 1024 && self.storage.memory_budget().total_budget_bytes() <= 64 * 1024 * 1024 {
+                    storage::memory_budget::run_edge_reclaim_hook();
+                }
 
                 Ok(update_count)
             }
@@ -17440,6 +17433,7 @@ impl EmbeddedDatabase {
         }
         let retriable = !self.in_transaction() && !sql::classifier::classify_sql(sql).is_transaction_control();
         let statement = || {
+            let _qps = self.charge_tenant_query()?;
             self.run_embedded_autocommit_retry(retriable, || {
                 self.run_layout_statement(self.in_transaction(), || self.execute_body(sql))
             })
@@ -27742,6 +27736,7 @@ impl EmbeddedDatabase {
             return Ok(cursor.count);
         }
         let retriable = !self.in_transaction() && !sql::classifier::classify_sql(sql).is_transaction_control();
+        let _qps = self.charge_tenant_query()?;
         self.run_embedded_autocommit_retry(retriable, || self.execute_params_inner(sql, params, None))
     }
 
@@ -27953,6 +27948,7 @@ impl EmbeddedDatabase {
     /// the HDB-008 boundary.
     /// Spec R5.6: [`Self::execute_many_params_attempt`] under a layout read set.
     fn execute_many_params_inner(&self, sql: &str, rows: &[Vec<Value>]) -> Result<u64> {
+        let _qps = self.charge_tenant_query()?;
         self.run_layout_statement(self.in_transaction(), || self.execute_many_params_attempt(sql, rows))
     }
 
@@ -28051,6 +28047,7 @@ impl EmbeddedDatabase {
         }
         let retriable = !self.in_transaction() && !sql::classifier::classify_sql(sql).is_transaction_control();
         offload_statement(|| {
+            let _qps = self.charge_tenant_query()?;
             self.run_embedded_autocommit_retry(retriable, || self.execute_params_returning_expecting(sql, params, None))
         })
     }
@@ -28086,6 +28083,7 @@ impl EmbeddedDatabase {
         params: &[Value],
         expected: Option<ExpectedResultShape<'_>>,
     ) -> Result<(u64, Vec<Tuple>)> {
+        let _qps = self.charge_tenant_query()?;
         self.run_layout_statement(self.in_transaction(), || {
             self.execute_params_returning_attempt(sql, params, expected)
         })
@@ -30527,6 +30525,9 @@ impl EmbeddedDatabase {
                     }
                     updated_count
                 };
+                if count >= 1024 && self.storage.memory_budget().total_budget_bytes() <= 64 * 1024 * 1024 {
+                    storage::memory_budget::run_edge_reclaim_hook();
+                }
                 Ok((count, returned_tuples))
             }
             sql::LogicalPlan::MergeBranch {
@@ -31249,7 +31250,10 @@ impl EmbeddedDatabase {
             return Ok(cursor.into_rows());
         }
         // sprinter ccebc95977f1: off the async worker serving the client (`runtime_offload`).
-        offload_statement(|| self.run_layout_statement(self.in_transaction(), || self.query_body(sql, _params)))
+        offload_statement(|| {
+            let _qps = self.charge_tenant_query()?;
+            self.run_layout_statement(self.in_transaction(), || self.query_body(sql, _params))
+        })
     }
 
     /// The body of [`Self::query`], which runs it through
@@ -34162,6 +34166,7 @@ impl EmbeddedDatabase {
     pub fn execute_in_session(&self, session_id: crate::session::SessionId, sql: &str) -> Result<u64> {
         // sprinter ccebc95977f1: off the async worker serving the client (`runtime_offload`).
         offload_statement(|| {
+            let _qps = self.charge_tenant_query_for_session(session_id)?;
             self.run_layout_statement(self.session_has_open_transaction(session_id), || {
                 self.execute_in_session_body(session_id, sql)
             })
@@ -34373,6 +34378,7 @@ impl EmbeddedDatabase {
     ) -> Result<Vec<Tuple>> {
         // sprinter ccebc95977f1: off the async worker serving the client (`runtime_offload`).
         let rows = offload_statement(|| {
+            let _qps = self.charge_tenant_query_for_session(session_id)?;
             self.run_layout_statement(self.session_has_open_transaction(session_id), || {
                 self.query_in_session_body(session_id, sql, _params)
             })
@@ -36333,6 +36339,7 @@ impl EmbeddedDatabase {
             return Ok(cursor.count);
         }
         let statement = || {
+            let _qps = self.charge_tenant_query_for_session(session_id)?;
             self.run_layout_statement(self.session_has_open_transaction(session_id), || {
                 self.execute_for_session_body(session_id, sql)
             })
@@ -36669,6 +36676,7 @@ impl EmbeddedDatabase {
         }
         // sprinter ccebc95977f1: off the async worker serving the client (`runtime_offload`).
         let out = offload_statement(|| {
+            let _qps = self.charge_tenant_query_for_session(session_id)?;
             let in_block = self.session_has_open_transaction(session_id);
             let retriable = !in_block && !Self::is_transaction_control(sql);
             self.run_autocommit_retry_of(Some(session_id), retriable, || {
@@ -36870,6 +36878,7 @@ impl EmbeddedDatabase {
     ) -> Result<(u64, Vec<Tuple>)> {
         // sprinter ccebc95977f1: off the async worker serving the client (`runtime_offload`).
         let out = offload_statement(|| {
+            let _qps = self.charge_tenant_query_for_session(session_id)?;
             let in_block = self.session_has_open_transaction(session_id);
             let retriable = !in_block && !Self::is_transaction_control(sql);
             self.run_autocommit_retry_of(Some(session_id), retriable, || {
@@ -37040,6 +37049,7 @@ impl EmbeddedDatabase {
             return self.execute_params_for_session_inner_body(session_id, sql, params, plan_override, true);
         }
         let statement = || {
+            let _qps = self.charge_tenant_query_for_session(session_id)?;
             self.run_autocommit_retry_of(Some(session_id), true, || {
                 self.run_layout_statement(false, || {
                     self.execute_params_for_session_inner_body(session_id, sql, params, plan_override, false)
@@ -38856,6 +38866,7 @@ impl EmbeddedDatabase {
     ) -> Result<(Vec<Tuple>, std::sync::Arc<Schema>)> {
         // sprinter ccebc95977f1: off the async worker serving the client (`runtime_offload`).
         let out = offload_statement(|| {
+            let _qps = self.charge_tenant_query_for_session(session_id)?;
             self.run_layout_statement(self.session_has_open_transaction(session_id), || {
                 self.query_params_with_schema_for_session_body(session_id, sql, params)
             })
@@ -39626,6 +39637,7 @@ impl EmbeddedDatabase {
         sql: &str,
         params: &[Value],
     ) -> Result<(Vec<Tuple>, std::sync::Arc<Schema>)> {
+        let _qps = self.charge_tenant_query()?;
         self.run_layout_statement(self.in_transaction(), || {
             self.query_params_with_schema_attempt(sql, params)
         })

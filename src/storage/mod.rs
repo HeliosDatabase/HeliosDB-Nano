@@ -101,6 +101,7 @@ pub(crate) mod table_locks;
 // read under its definition now (`meta:table_layout:`).
 pub(crate) mod table_layout;
 mod transaction;
+pub(crate) use engine::AsOfSnapshotReader;
 pub(crate) use transaction::{StagedEscrowDelta, StatementQueryReadGuard};
 mod vector_index;
 pub mod version_gc;

@@ -50,6 +50,7 @@ pub struct Evaluator {
     /// Trigger row context for NEW and OLD row access (only set during trigger execution)
     /// Uses the TriggerRowContext from triggers module
     trigger_row_context: Option<(super::triggers::TriggerRowContext, Arc<Schema>)>,
+    eval_depth: std::sync::atomic::AtomicUsize,
 }
 
 impl Evaluator {
@@ -59,6 +60,7 @@ impl Evaluator {
             schema,
             parameters: Vec::new(),
             trigger_row_context: None,
+            eval_depth: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -68,6 +70,7 @@ impl Evaluator {
             schema,
             parameters,
             trigger_row_context: None,
+            eval_depth: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -89,6 +92,7 @@ impl Evaluator {
             schema,
             parameters,
             trigger_row_context: Some((trigger_row_context, row_schema)),
+            eval_depth: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -177,98 +181,218 @@ fn rewrite_leaves(
     on_column: &mut dyn FnMut(Option<String>, String) -> LogicalExpr,
     on_function: &mut dyn FnMut(String) -> String,
 ) -> LogicalExpr {
-    match expr {
-        LogicalExpr::Column { table, name } => on_column(table, name),
-        LogicalExpr::BinaryExpr { left, op, right } => LogicalExpr::BinaryExpr {
-            left: rewrite_boxed(left, on_column, on_function),
-            op,
-            right: rewrite_boxed(right, on_column, on_function),
-        },
-        LogicalExpr::UnaryExpr { op, expr } => LogicalExpr::UnaryExpr {
-            op,
-            expr: rewrite_boxed(expr, on_column, on_function),
-        },
-        LogicalExpr::IsNull { expr, is_null } => LogicalExpr::IsNull {
-            expr: rewrite_boxed(expr, on_column, on_function),
-            is_null,
-        },
-        LogicalExpr::Between {
-            expr,
-            low,
-            high,
-            negated,
-        } => LogicalExpr::Between {
-            expr: rewrite_boxed(expr, on_column, on_function),
-            low: rewrite_boxed(low, on_column, on_function),
-            high: rewrite_boxed(high, on_column, on_function),
-            negated,
-        },
-        LogicalExpr::InList { expr, list, negated } => LogicalExpr::InList {
-            expr: rewrite_boxed(expr, on_column, on_function),
-            list: rewrite_vec(list, on_column, on_function),
-            negated,
-        },
-        LogicalExpr::InSet { expr, values, negated } => LogicalExpr::InSet {
-            expr: rewrite_boxed(expr, on_column, on_function),
-            values,
-            negated,
-        },
-        LogicalExpr::Case {
-            expr,
-            when_then,
-            else_result,
-        } => LogicalExpr::Case {
-            expr: expr.map(|e| rewrite_boxed(e, on_column, on_function)),
-            when_then: when_then
-                .into_iter()
-                .map(|(w, t)| {
-                    (
-                        rewrite_leaves(w, on_column, on_function),
-                        rewrite_leaves(t, on_column, on_function),
-                    )
-                })
-                .collect(),
-            else_result: else_result.map(|e| rewrite_boxed(e, on_column, on_function)),
-        },
-        LogicalExpr::Cast { expr, data_type } => LogicalExpr::Cast {
-            expr: rewrite_boxed(expr, on_column, on_function),
-            data_type,
-        },
-        LogicalExpr::ScalarFunction { fun, args } => LogicalExpr::ScalarFunction {
-            fun: on_function(fun),
-            args: rewrite_vec(args, on_column, on_function),
-        },
-        LogicalExpr::ArraySubscript { array, index } => LogicalExpr::ArraySubscript {
-            array: rewrite_boxed(array, on_column, on_function),
-            index: rewrite_boxed(index, on_column, on_function),
-        },
-        LogicalExpr::Tuple { items } => LogicalExpr::Tuple {
-            items: rewrite_vec(items, on_column, on_function),
-        },
-        // Leaves and operator-managed / sub-plan nodes: returned unchanged.
-        // AggregateFunction & WindowFunction are evaluated by their dedicated
-        // operators; subquery plans resolve against their own schemas.
-        other => other,
+    enum Step {
+        Visit(LogicalExpr),
+        BuildBinary(super::BinaryOperator),
+        BuildUnary(super::UnaryOperator),
+        BuildIsNull(bool),
+        BuildBetween(bool),
+        BuildInList { len: usize, negated: bool },
+        BuildInSet { values: std::collections::HashSet<Value>, negated: bool },
+        BuildCase { has_expr: bool, when_len: usize, has_else: bool },
+        BuildCast(DataType),
+        BuildScalarFunction { fun: String, len: usize },
+        BuildArraySubscript,
+        BuildTuple(usize),
     }
-}
 
-fn rewrite_boxed(
-    expr: Box<LogicalExpr>,
-    on_column: &mut dyn FnMut(Option<String>, String) -> LogicalExpr,
-    on_function: &mut dyn FnMut(String) -> String,
-) -> Box<LogicalExpr> {
-    Box::new(rewrite_leaves(*expr, on_column, on_function))
-}
+    let mut work = vec![Step::Visit(expr)];
+    let mut out: Vec<LogicalExpr> = Vec::new();
 
-fn rewrite_vec(
-    exprs: Vec<LogicalExpr>,
-    on_column: &mut dyn FnMut(Option<String>, String) -> LogicalExpr,
-    on_function: &mut dyn FnMut(String) -> String,
-) -> Vec<LogicalExpr> {
-    exprs
-        .into_iter()
-        .map(|e| rewrite_leaves(e, on_column, on_function))
-        .collect()
+    while let Some(step) = work.pop() {
+        match step {
+            Step::Visit(node) => match node {
+                LogicalExpr::Column { table, name } => out.push(on_column(table, name)),
+                LogicalExpr::BinaryExpr { left, op, right } => {
+                    work.push(Step::BuildBinary(op));
+                    work.push(Step::Visit(*right));
+                    work.push(Step::Visit(*left));
+                }
+                LogicalExpr::UnaryExpr { op, expr } => {
+                    work.push(Step::BuildUnary(op));
+                    work.push(Step::Visit(*expr));
+                }
+                LogicalExpr::IsNull { expr, is_null } => {
+                    work.push(Step::BuildIsNull(is_null));
+                    work.push(Step::Visit(*expr));
+                }
+                LogicalExpr::Between {
+                    expr,
+                    low,
+                    high,
+                    negated,
+                } => {
+                    work.push(Step::BuildBetween(negated));
+                    work.push(Step::Visit(*high));
+                    work.push(Step::Visit(*low));
+                    work.push(Step::Visit(*expr));
+                }
+                LogicalExpr::InList { expr, list, negated } => {
+                    let len = list.len();
+                    work.push(Step::BuildInList { len, negated });
+                    for item in list.into_iter().rev() {
+                        work.push(Step::Visit(item));
+                    }
+                    work.push(Step::Visit(*expr));
+                }
+                LogicalExpr::InSet { expr, values, negated } => {
+                    work.push(Step::BuildInSet { values, negated });
+                    work.push(Step::Visit(*expr));
+                }
+                LogicalExpr::Case {
+                    expr,
+                    when_then,
+                    else_result,
+                } => {
+                    let has_expr = expr.is_some();
+                    let when_len = when_then.len();
+                    let has_else = else_result.is_some();
+                    work.push(Step::BuildCase {
+                        has_expr,
+                        when_len,
+                        has_else,
+                    });
+                    if let Some(el) = else_result {
+                        work.push(Step::Visit(*el));
+                    }
+                    for (w, t) in when_then.into_iter().rev() {
+                        work.push(Step::Visit(t));
+                        work.push(Step::Visit(w));
+                    }
+                    if let Some(e) = expr {
+                        work.push(Step::Visit(*e));
+                    }
+                }
+                LogicalExpr::Cast { expr, data_type } => {
+                    work.push(Step::BuildCast(data_type));
+                    work.push(Step::Visit(*expr));
+                }
+                LogicalExpr::ScalarFunction { fun, args } => {
+                    let len = args.len();
+                    let fun = on_function(fun);
+                    work.push(Step::BuildScalarFunction { fun, len });
+                    for a in args.into_iter().rev() {
+                        work.push(Step::Visit(a));
+                    }
+                }
+                LogicalExpr::ArraySubscript { array, index } => {
+                    work.push(Step::BuildArraySubscript);
+                    work.push(Step::Visit(*index));
+                    work.push(Step::Visit(*array));
+                }
+                LogicalExpr::Tuple { items } => {
+                    let len = items.len();
+                    work.push(Step::BuildTuple(len));
+                    for item in items.into_iter().rev() {
+                        work.push(Step::Visit(item));
+                    }
+                }
+                other => out.push(other),
+            },
+            Step::BuildBinary(op) => {
+                if let (Some(right), Some(left)) = (out.pop(), out.pop()) {
+                    out.push(LogicalExpr::BinaryExpr {
+                        left: Box::new(left),
+                        op,
+                        right: Box::new(right),
+                    });
+                }
+            }
+            Step::BuildUnary(op) => {
+                if let Some(expr) = out.pop() {
+                    out.push(LogicalExpr::UnaryExpr {
+                        op,
+                        expr: Box::new(expr),
+                    });
+                }
+            }
+            Step::BuildIsNull(is_null) => {
+                if let Some(expr) = out.pop() {
+                    out.push(LogicalExpr::IsNull {
+                        expr: Box::new(expr),
+                        is_null,
+                    });
+                }
+            }
+            Step::BuildBetween(negated) => {
+                if let (Some(high), Some(low), Some(expr)) = (out.pop(), out.pop(), out.pop()) {
+                    out.push(LogicalExpr::Between {
+                        expr: Box::new(expr),
+                        low: Box::new(low),
+                        high: Box::new(high),
+                        negated,
+                    });
+                }
+            }
+            Step::BuildInList { len, negated } => {
+                let start = out.len().saturating_sub(len);
+                let list = out.split_off(start);
+                if let Some(expr) = out.pop() {
+                    out.push(LogicalExpr::InList {
+                        expr: Box::new(expr),
+                        list,
+                        negated,
+                    });
+                }
+            }
+            Step::BuildInSet { values, negated } => {
+                if let Some(expr) = out.pop() {
+                    out.push(LogicalExpr::InSet {
+                        expr: Box::new(expr),
+                        values,
+                        negated,
+                    });
+                }
+            }
+            Step::BuildCase {
+                has_expr,
+                when_len,
+                has_else,
+            } => {
+                let else_result = if has_else { out.pop().map(Box::new) } else { None };
+                let pairs_start = out.len().saturating_sub(when_len * 2);
+                let flat = out.split_off(pairs_start);
+                let mut when_then = Vec::with_capacity(when_len);
+                let mut iter = flat.into_iter();
+                while let (Some(w), Some(t)) = (iter.next(), iter.next()) {
+                    when_then.push((w, t));
+                }
+                let expr = if has_expr { out.pop().map(Box::new) } else { None };
+                out.push(LogicalExpr::Case {
+                    expr,
+                    when_then,
+                    else_result,
+                });
+            }
+            Step::BuildCast(data_type) => {
+                if let Some(expr) = out.pop() {
+                    out.push(LogicalExpr::Cast {
+                        expr: Box::new(expr),
+                        data_type,
+                    });
+                }
+            }
+            Step::BuildScalarFunction { fun, len } => {
+                let start = out.len().saturating_sub(len);
+                let args = out.split_off(start);
+                out.push(LogicalExpr::ScalarFunction { fun, args });
+            }
+            Step::BuildArraySubscript => {
+                if let (Some(index), Some(array)) = (out.pop(), out.pop()) {
+                    out.push(LogicalExpr::ArraySubscript {
+                        array: Box::new(array),
+                        index: Box::new(index),
+                    });
+                }
+            }
+            Step::BuildTuple(len) => {
+                let start = out.len().saturating_sub(len);
+                let items = out.split_off(start);
+                out.push(LogicalExpr::Tuple { items });
+            }
+        }
+    }
+    out.pop().unwrap_or(LogicalExpr::Wildcard)
 }
 
 /// Parse the TEXT form of a timestamp literal into the engine's UTC
@@ -522,6 +646,17 @@ fn parse_timestamp_literal(
 impl Evaluator {
     /// Evaluate an expression against a tuple
     pub fn evaluate(&self, expr: &LogicalExpr, tuple: &Tuple) -> Result<Value> {
+        struct EvalDepthGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for EvalDepthGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let depth = self.eval_depth.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let _depth_guard = EvalDepthGuard(&self.eval_depth);
+        if depth > super::parser::MAX_EXPR_DEPTH + 16 {
+            return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+        }
         match expr {
             LogicalExpr::Literal(value) => Ok(value.clone()),
 

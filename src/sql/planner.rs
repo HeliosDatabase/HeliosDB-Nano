@@ -6081,6 +6081,16 @@ impl<'a> Planner<'a> {
     }
 
     fn extract_expr_alias(&self, expr: &Expr, index: usize) -> String {
+        Self::extract_expr_alias_depth(expr, index, 0)
+    }
+
+    fn extract_expr_alias_depth(mut expr: &Expr, index: usize, depth: usize) -> String {
+        while let Expr::Nested(inner) = expr {
+            expr = inner.as_ref();
+        }
+        if depth >= 32 {
+            return format!("col_{index}");
+        }
         match expr {
             // Simple column reference: use column name
             Expr::Identifier(ident) => ident.value.clone(),
@@ -6089,28 +6099,12 @@ impl<'a> Planner<'a> {
                 .last()
                 .map(|i| i.value.clone())
                 .unwrap_or_else(|| format!("col_{}", index)),
-            // Function calls, aggregate or scalar: PostgreSQL names an
-            // unaliased function output column after the FUNCTION ALONE —
-            // `count`, `sum`, `avg`, `upper`, `now` — never after the argument
-            // text.
-            //
-            // v4.29.0 moved the AGGREGATE half of this arm onto that rule, but
-            // left an early return that still spelled the *bare-identifier
-            // argument* case as `func(arg)`. The result was a rule that
-            // depended on how the argument happened to be written:
-            // `count(*)` → `count` and `sum(t.amount)` → `sum` (both fall
-            // through), yet `sum(amount)` → `sum(amount)` and
-            // `upper("email")` → `upper(email)`. That inconsistency was only
-            // cosmetic while this function named SELECT projections; it becomes
-            // a wire contract now that `convert_returning` derives
-            // RowDescription names from the same function, so the whole arm is
-            // unified on PostgreSQL's rule instead of being forked per call
-            // site. SELECT and RETURNING stay in parity by construction.
+            // Function calls, aggregate or scalar
             Expr::Function(func) => func.name.to_string().to_lowercase(),
             // Binary expressions: left op right
             Expr::BinaryOp { left, op, right } => {
-                let left_name = self.extract_expr_alias(left, 0);
-                let right_name = self.extract_expr_alias(right, 0);
+                let left_name = Self::extract_expr_alias_depth(left, 0, depth + 1);
+                let right_name = Self::extract_expr_alias_depth(right, 0, depth + 1);
                 format!("{} {} {}", left_name, op, right_name)
             }
             // Cast: preserve column/function names (FigureColnameInternal), else PG cast typname
@@ -6118,7 +6112,7 @@ impl<'a> Planner<'a> {
                 expr: inner, data_type, ..
             } => {
                 if Self::cast_preserves_inner_name(inner) {
-                    self.extract_expr_alias(inner, index)
+                    Self::extract_expr_alias_depth(inner, index, depth + 1)
                 } else {
                     Self::pg_cast_column_name(data_type)
                 }
@@ -6126,11 +6120,9 @@ impl<'a> Planner<'a> {
             Expr::TypedString { data_type, .. } => Self::pg_cast_column_name(data_type),
             // Unary expressions
             Expr::UnaryOp { expr: inner, op } => {
-                let inner_name = self.extract_expr_alias(inner, index);
+                let inner_name = Self::extract_expr_alias_depth(inner, index, depth + 1);
                 format!("{}{}", op, inner_name)
             }
-            // Nested expressions in parentheses
-            Expr::Nested(inner) => self.extract_expr_alias(inner, index),
             // Literal values: use the value representation
             Expr::Value(val) => match val {
                 sqlparser::ast::Value::Number(n, _) => n.clone(),
@@ -7465,7 +7457,28 @@ impl<'a> Planner<'a> {
         self.quantified_marker_expr(op_symbol, all, left_expr, pattern, literal_list)
     }
 
-    pub(crate) fn expr_to_logical(&self, expr: &Expr) -> Result<LogicalExpr> {
+    pub(crate) fn expr_to_logical(&self, mut expr: &Expr) -> Result<LogicalExpr> {
+        while let Expr::Nested(inner) = expr {
+            expr = inner.as_ref();
+        }
+        thread_local! {
+            static PLAN_EXPR_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        struct PlanExprDepthGuard;
+        impl Drop for PlanExprDepthGuard {
+            fn drop(&mut self) {
+                PLAN_EXPR_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+            }
+        }
+        let depth = PLAN_EXPR_DEPTH.with(|d| {
+            let next = d.get().saturating_add(1);
+            d.set(next);
+            next
+        });
+        let _guard = PlanExprDepthGuard;
+        if depth > super::parser::MAX_EXPR_DEPTH + 16 {
+            return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+        }
         match expr {
             // HDB-009: `SELECT current_role` is PostgreSQL's own spelling and
             // the only one the auth guide shows, but it is the ONE identity

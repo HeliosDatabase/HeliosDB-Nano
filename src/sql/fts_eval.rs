@@ -41,102 +41,219 @@ pub(crate) enum TsQueryNode {
     Or(Box<TsQueryNode>, Box<TsQueryNode>),
 }
 
+const MAX_TSQUERY_AST_DEPTH: usize = 128;
+const MAX_TSQUERY_PAREN_DEPTH: usize = 16_384;
+
+impl Drop for TsQueryNode {
+    fn drop(&mut self) {
+        let mut stack = Vec::new();
+        match self {
+            Self::Not(inner) => {
+                stack.push(std::mem::replace(inner.as_mut(), Self::Term(String::new())));
+            }
+            Self::And(a, b) | Self::Or(a, b) => {
+                stack.push(std::mem::replace(a.as_mut(), Self::Term(String::new())));
+                stack.push(std::mem::replace(b.as_mut(), Self::Term(String::new())));
+            }
+            Self::Term(_) | Self::Prefix(_) | Self::Phrase(_) => return,
+        }
+        while let Some(mut node) = stack.pop() {
+            match &mut node {
+                Self::Not(inner) => {
+                    stack.push(std::mem::replace(inner.as_mut(), Self::Term(String::new())));
+                }
+                Self::And(a, b) | Self::Or(a, b) => {
+                    stack.push(std::mem::replace(a.as_mut(), Self::Term(String::new())));
+                    stack.push(std::mem::replace(b.as_mut(), Self::Term(String::new())));
+                }
+                Self::Term(_) | Self::Prefix(_) | Self::Phrase(_) => {}
+            }
+        }
+    }
+}
+
 impl TsQueryNode {
     fn collect_positive_terms<'a>(&'a self, out: &mut Vec<&'a str>) {
-        match self {
-            Self::Term(t) | Self::Prefix(t) => out.push(t.as_str()),
-            Self::Phrase(items) => {
-                for (t, _) in items {
-                    out.push(t.as_str());
+        let mut stack = vec![self];
+        while let Some(node) = stack.pop() {
+            match node {
+                Self::Term(t) | Self::Prefix(t) => out.push(t.as_str()),
+                Self::Phrase(items) => {
+                    for (t, _) in items {
+                        out.push(t.as_str());
+                    }
                 }
-            }
-            Self::Not(_) => {}
-            Self::And(a, b) | Self::Or(a, b) => {
-                a.collect_positive_terms(out);
-                b.collect_positive_terms(out);
+                Self::Not(_) => {}
+                Self::And(a, b) | Self::Or(a, b) => {
+                    stack.push(b.as_ref());
+                    stack.push(a.as_ref());
+                }
             }
         }
     }
 
     pub(crate) fn to_pg_text(&self) -> String {
-        match self {
-            Self::Term(t) => format!("'{}'", t.replace('\'', "''")),
-            Self::Prefix(t) => format!("'{}':*", t.replace('\'', "''")),
-            Self::Phrase(items) => {
-                let mut out = String::new();
-                for (idx, (tok, dist)) in items.iter().enumerate() {
-                    if idx > 0 {
-                        if *dist == 1 {
-                            out.push_str(" <-> ");
+        enum TextOp<'a> {
+            Visit(&'a TsQueryNode),
+            WrapNot { parens: bool },
+            JoinAnd { wrap_lhs: bool, wrap_rhs: bool },
+            JoinOr,
+        }
+
+        let mut work = vec![TextOp::Visit(self)];
+        let mut out: Vec<String> = Vec::new();
+        while let Some(step) = work.pop() {
+            match step {
+                TextOp::Visit(node) => match node {
+                    Self::Term(t) => out.push(format!("'{}'", t.replace('\'', "''"))),
+                    Self::Prefix(t) => out.push(format!("'{}':*", t.replace('\'', "''"))),
+                    Self::Phrase(items) => {
+                        let mut phrase = String::new();
+                        for (idx, (tok, dist)) in items.iter().enumerate() {
+                            if idx > 0 {
+                                if *dist == 1 {
+                                    phrase.push_str(" <-> ");
+                                } else {
+                                    phrase.push_str(&format!(" <{dist}> "));
+                                }
+                            }
+                            phrase.push_str(&format!("'{}'", tok.replace('\'', "''")));
+                        }
+                        out.push(phrase);
+                    }
+                    Self::Not(inner) => {
+                        let parens = matches!(inner.as_ref(), Self::And(_, _) | Self::Or(_, _));
+                        work.push(TextOp::WrapNot { parens });
+                        work.push(TextOp::Visit(inner.as_ref()));
+                    }
+                    Self::And(a, b) => {
+                        let wrap_lhs = matches!(a.as_ref(), Self::Or(_, _));
+                        let wrap_rhs = matches!(b.as_ref(), Self::Or(_, _));
+                        work.push(TextOp::JoinAnd { wrap_lhs, wrap_rhs });
+                        work.push(TextOp::Visit(b.as_ref()));
+                        work.push(TextOp::Visit(a.as_ref()));
+                    }
+                    Self::Or(a, b) => {
+                        work.push(TextOp::JoinOr);
+                        work.push(TextOp::Visit(b.as_ref()));
+                        work.push(TextOp::Visit(a.as_ref()));
+                    }
+                },
+                TextOp::WrapNot { parens } => {
+                    if let Some(inner) = out.pop() {
+                        if parens {
+                            out.push(format!("!( {inner} )"));
                         } else {
-                            out.push_str(&format!(" <{dist}> "));
+                            out.push(format!("!{inner}"));
                         }
                     }
-                    out.push_str(&format!("'{}'", tok.replace('\'', "''")));
                 }
-                out
+                TextOp::JoinAnd { wrap_lhs, wrap_rhs } => {
+                    if let (Some(rhs), Some(lhs)) = (out.pop(), out.pop()) {
+                        let lhs = if wrap_lhs { format!("( {lhs} )") } else { lhs };
+                        let rhs = if wrap_rhs { format!("( {rhs} )") } else { rhs };
+                        out.push(format!("{lhs} & {rhs}"));
+                    }
+                }
+                TextOp::JoinOr => {
+                    if let (Some(rhs), Some(lhs)) = (out.pop(), out.pop()) {
+                        out.push(format!("{lhs} | {rhs}"));
+                    }
+                }
             }
-            Self::Not(inner) => match inner.as_ref() {
-                Self::And(_, _) | Self::Or(_, _) => format!("!( {} )", inner.to_pg_text()),
-                _ => format!("!{}", inner.to_pg_text()),
-            },
-            Self::And(a, b) => {
-                let lhs = match a.as_ref() {
-                    Self::Or(_, _) => format!("( {} )", a.to_pg_text()),
-                    _ => a.to_pg_text(),
-                };
-                let rhs = match b.as_ref() {
-                    Self::Or(_, _) => format!("( {} )", b.to_pg_text()),
-                    _ => b.to_pg_text(),
-                };
-                format!("{lhs} & {rhs}")
-            }
-            Self::Or(a, b) => format!("{} | {}", a.to_pg_text(), b.to_pg_text()),
         }
+        out.pop().unwrap_or_default()
     }
 
     pub(crate) fn matches_tokens(&self, doc_tokens: &[String]) -> bool {
-        match self {
-            Self::Term(target) => doc_tokens.iter().any(|tok| tok == target),
-            Self::Prefix(prefix) => doc_tokens.iter().any(|tok| tok.starts_with(prefix.as_str())),
-            Self::Phrase(items) => {
-                let Some((first_tok, _)) = items.first() else {
-                    return false;
-                };
-                for (start_idx, tok) in doc_tokens.iter().enumerate() {
-                    if tok != first_tok {
-                        continue;
-                    }
-                    let mut pos = start_idx;
-                    let mut all_ok = true;
-                    for (next_tok, dist) in items.iter().skip(1) {
-                        let Some(next_pos) = pos.checked_add(*dist) else {
-                            all_ok = false;
-                            break;
+        enum MatchOp<'a> {
+            Visit(&'a TsQueryNode),
+            Invert,
+            CheckAndRhs(&'a TsQueryNode),
+            CheckOrRhs(&'a TsQueryNode),
+        }
+
+        let mut work = vec![MatchOp::Visit(self)];
+        let mut results: Vec<bool> = Vec::new();
+        while let Some(step) = work.pop() {
+            match step {
+                MatchOp::Visit(node) => match node {
+                    Self::Term(target) => results.push(doc_tokens.iter().any(|tok| tok == target)),
+                    Self::Prefix(prefix) => results.push(doc_tokens.iter().any(|tok| tok.starts_with(prefix.as_str()))),
+                    Self::Phrase(items) => {
+                        let matched = match items.first() {
+                            None => false,
+                            Some((first_tok, _)) => {
+                                let mut found = false;
+                                for (start_idx, tok) in doc_tokens.iter().enumerate() {
+                                    if tok != first_tok {
+                                        continue;
+                                    }
+                                    let mut pos = start_idx;
+                                    let mut all_ok = true;
+                                    for (next_tok, dist) in items.iter().skip(1) {
+                                        let Some(next_pos) = pos.checked_add(*dist) else {
+                                            all_ok = false;
+                                            break;
+                                        };
+                                        if doc_tokens.get(next_pos) != Some(next_tok) {
+                                            all_ok = false;
+                                            break;
+                                        }
+                                        pos = next_pos;
+                                    }
+                                    if all_ok {
+                                        found = true;
+                                        break;
+                                    }
+                                }
+                                found
+                            }
                         };
-                        if doc_tokens.get(next_pos) != Some(next_tok) {
-                            all_ok = false;
-                            break;
-                        }
-                        pos = next_pos;
+                        results.push(matched);
                     }
-                    if all_ok {
-                        return true;
+                    Self::Not(inner) => {
+                        work.push(MatchOp::Invert);
+                        work.push(MatchOp::Visit(inner.as_ref()));
+                    }
+                    Self::And(a, b) => {
+                        work.push(MatchOp::CheckAndRhs(b.as_ref()));
+                        work.push(MatchOp::Visit(a.as_ref()));
+                    }
+                    Self::Or(a, b) => {
+                        work.push(MatchOp::CheckOrRhs(b.as_ref()));
+                        work.push(MatchOp::Visit(a.as_ref()));
+                    }
+                },
+                MatchOp::Invert => {
+                    if let Some(v) = results.pop() {
+                        results.push(!v);
                     }
                 }
-                false
+                MatchOp::CheckAndRhs(rhs) => {
+                    if results.pop() == Some(true) {
+                        work.push(MatchOp::Visit(rhs));
+                    } else {
+                        results.push(false);
+                    }
+                }
+                MatchOp::CheckOrRhs(rhs) => {
+                    if results.pop() == Some(false) {
+                        work.push(MatchOp::Visit(rhs));
+                    } else {
+                        results.push(true);
+                    }
+                }
             }
-            Self::Not(inner) => !inner.matches_tokens(doc_tokens),
-            Self::And(a, b) => a.matches_tokens(doc_tokens) && b.matches_tokens(doc_tokens),
-            Self::Or(a, b) => a.matches_tokens(doc_tokens) || b.matches_tokens(doc_tokens),
         }
+        results.pop().unwrap_or(false)
     }
 }
 
 fn encode_query_node(node: Option<TsQueryNode>) -> Result<Value> {
     match node {
         None => Ok(Value::Json("[]".to_string())),
-        Some(TsQueryNode::Term(single)) => {
+        Some(TsQueryNode::Term(ref single)) => {
             let json =
                 serde_json::to_string(&[single]).map_err(|e| Error::query_execution(format!("tsquery encode: {e}")))?;
             Ok(Value::Json(json))
@@ -483,16 +600,36 @@ pub(crate) fn evaluate_rank(args: &[Value]) -> Result<Value> {
     Ok(Value::Float8(score))
 }
 
+fn build_balanced_nodes(
+    mut nodes: Vec<TsQueryNode>,
+    combine: fn(Box<TsQueryNode>, Box<TsQueryNode>) -> TsQueryNode,
+) -> Option<TsQueryNode> {
+    if nodes.is_empty() {
+        return None;
+    }
+    while nodes.len() > 1 {
+        let mut next = Vec::with_capacity(nodes.len().div_ceil(2));
+        let mut iter = nodes.into_iter();
+        while let Some(lhs) = iter.next() {
+            if let Some(rhs) = iter.next() {
+                next.push(combine(Box::new(lhs), Box::new(rhs)));
+            } else {
+                next.push(lhs);
+            }
+        }
+        nodes = next;
+    }
+    nodes.into_iter().next()
+}
+
 fn build_and_chain(tokens: Vec<String>) -> Option<TsQueryNode> {
-    let mut iter = tokens.into_iter().map(TsQueryNode::Term);
-    let first = iter.next()?;
-    Some(iter.fold(first, |acc, next| TsQueryNode::And(Box::new(acc), Box::new(next))))
+    let nodes: Vec<TsQueryNode> = tokens.into_iter().map(TsQueryNode::Term).collect();
+    build_balanced_nodes(nodes, TsQueryNode::And)
 }
 
 fn build_or_chain(tokens: Vec<String>) -> Option<TsQueryNode> {
-    let mut iter = tokens.into_iter().map(TsQueryNode::Term);
-    let first = iter.next()?;
-    Some(iter.fold(first, |acc, next| TsQueryNode::Or(Box::new(acc), Box::new(next))))
+    let nodes: Vec<TsQueryNode> = tokens.into_iter().map(TsQueryNode::Term).collect();
+    build_balanced_nodes(nodes, TsQueryNode::Or)
 }
 
 fn build_phrase_node(tokens: Vec<String>) -> Option<TsQueryNode> {
@@ -658,97 +795,205 @@ fn parse_to_tsquery(input: &str) -> Result<Option<TsQueryNode>> {
     if tokens.is_empty() {
         return Ok(None);
     }
+
+    #[derive(Clone, Copy, PartialEq, Eq)]
+    enum TsqOp {
+        LParen,
+        Or,
+        And,
+        Not,
+        Follow(usize),
+    }
+
+    impl TsqOp {
+        const fn precedence(self) -> u8 {
+            match self {
+                Self::LParen => 0,
+                Self::Or => 1,
+                Self::And => 2,
+                Self::Not => 3,
+                Self::Follow(_) => 4,
+            }
+        }
+    }
+
+    fn apply_op(op: TsqOp, values: &mut Vec<(TsQueryNode, usize)>) -> Result<()> {
+        match op {
+            TsqOp::LParen => Err(Error::sql_state("42601", "syntax error in tsquery: missing ')'")),
+            TsqOp::Not => {
+                let Some((inner, depth)) = values.pop() else {
+                    return Err(Error::sql_state("42601", "syntax error in tsquery"));
+                };
+                let next_depth = depth.saturating_add(1);
+                if next_depth > MAX_TSQUERY_AST_DEPTH {
+                    return Err(Error::sql_state("54001", "tsquery exceeds maximum nesting depth"));
+                }
+                values.push((TsQueryNode::Not(Box::new(inner)), next_depth));
+                Ok(())
+            }
+            TsqOp::And | TsqOp::Or => {
+                let (Some((rhs, rd)), Some((lhs, ld))) = (values.pop(), values.pop()) else {
+                    return Err(Error::sql_state("42601", "syntax error in tsquery"));
+                };
+                let next_depth = ld.max(rd).saturating_add(1);
+                if next_depth > MAX_TSQUERY_AST_DEPTH {
+                    return Err(Error::sql_state("54001", "tsquery exceeds maximum nesting depth"));
+                }
+                let combined = if matches!(op, TsqOp::And) {
+                    TsQueryNode::And(Box::new(lhs), Box::new(rhs))
+                } else {
+                    TsQueryNode::Or(Box::new(lhs), Box::new(rhs))
+                };
+                values.push((combined, next_depth));
+                Ok(())
+            }
+            TsqOp::Follow(dist) => {
+                let (Some((mut rhs, _)), Some((mut lhs, _))) = (values.pop(), values.pop()) else {
+                    return Err(Error::sql_state("42601", "syntax error in tsquery"));
+                };
+                let next_tok = match &mut rhs {
+                    TsQueryNode::Term(w) | TsQueryNode::Prefix(w) => std::mem::take(w),
+                    _ => return Err(Error::sql_state("42601", "phrase operator requires adjacent lexemes")),
+                };
+                let merged = match &mut lhs {
+                    TsQueryNode::Term(first_word) => {
+                        TsQueryNode::Phrase(vec![(std::mem::take(first_word), 0), (next_tok, dist)])
+                    }
+                    TsQueryNode::Phrase(items) => {
+                        let mut items = std::mem::take(items);
+                        items.push((next_tok, dist));
+                        TsQueryNode::Phrase(items)
+                    }
+                    _ => return Err(Error::sql_state("42601", "syntax error in tsquery")),
+                };
+                values.push((merged, 0));
+                Ok(())
+            }
+        }
+    }
+
+    let mut values: Vec<(TsQueryNode, usize)> = Vec::new();
+    let mut ops: Vec<TsqOp> = Vec::new();
     let mut pos = 0_usize;
-    let node = parse_or(&tokens, &mut pos)?;
-    if pos < tokens.len() {
+    let mut expect_operand = true;
+    let mut paren_depth = 0_usize;
+
+    while let Some(tok) = tokens.get(pos) {
+        if expect_operand {
+            match tok {
+                TsqTok::Word { text, prefix } => {
+                    let node = if *prefix {
+                        TsQueryNode::Prefix(text.clone())
+                    } else {
+                        TsQueryNode::Term(text.clone())
+                    };
+                    values.push((node, 0));
+                    pos += 1;
+                    expect_operand = false;
+                }
+                TsqTok::LParen => {
+                    if paren_depth >= MAX_TSQUERY_PAREN_DEPTH {
+                        return Err(Error::sql_state("54001", "tsquery exceeds maximum nesting depth"));
+                    }
+                    paren_depth += 1;
+                    ops.push(TsqOp::LParen);
+                    pos += 1;
+                }
+                TsqTok::Not => {
+                    if matches!(ops.last(), Some(TsqOp::Follow(_))) {
+                        return Err(Error::sql_state("42601", "phrase operator requires adjacent lexemes"));
+                    }
+                    ops.push(TsqOp::Not);
+                    pos += 1;
+                }
+                _ => return Err(Error::sql_state("42601", "syntax error in tsquery")),
+            }
+        } else {
+            match tok {
+                TsqTok::RParen => {
+                    loop {
+                        match ops.pop() {
+                            Some(TsqOp::LParen) => {
+                                paren_depth = paren_depth.saturating_sub(1);
+                                break;
+                            }
+                            Some(op) => apply_op(op, &mut values)?,
+                            None => return Err(Error::sql_state("42601", "syntax error in tsquery")),
+                        }
+                    }
+                    pos += 1;
+                }
+                TsqTok::Or => {
+                    while let Some(&top) = ops.last() {
+                        if top.precedence() >= TsqOp::Or.precedence() {
+                            ops.pop();
+                            apply_op(top, &mut values)?;
+                        } else {
+                            break;
+                        }
+                    }
+                    ops.push(TsqOp::Or);
+                    pos += 1;
+                    expect_operand = true;
+                }
+                TsqTok::And => {
+                    while let Some(&top) = ops.last() {
+                        if top.precedence() >= TsqOp::And.precedence() {
+                            ops.pop();
+                            apply_op(top, &mut values)?;
+                        } else {
+                            break;
+                        }
+                    }
+                    ops.push(TsqOp::And);
+                    pos += 1;
+                    expect_operand = true;
+                }
+                TsqTok::Word { .. } | TsqTok::Not | TsqTok::LParen => {
+                    // Adjacent words without an explicit operator (e.g. `'a b'`) act as AND.
+                    while let Some(&top) = ops.last() {
+                        if top.precedence() >= TsqOp::And.precedence() {
+                            ops.pop();
+                            apply_op(top, &mut values)?;
+                        } else {
+                            break;
+                        }
+                    }
+                    ops.push(TsqOp::And);
+                    expect_operand = true;
+                }
+                TsqTok::Follow(dist) => {
+                    if !matches!(values.last(), Some((TsQueryNode::Term(_) | TsQueryNode::Phrase(_), _))) {
+                        return Err(Error::sql_state("42601", "syntax error in tsquery"));
+                    }
+                    while let Some(&top) = ops.last() {
+                        if matches!(top, TsqOp::Follow(_)) {
+                            ops.pop();
+                            apply_op(top, &mut values)?;
+                        } else {
+                            break;
+                        }
+                    }
+                    ops.push(TsqOp::Follow(*dist));
+                    pos += 1;
+                    expect_operand = true;
+                }
+            }
+        }
+    }
+
+    if expect_operand {
         return Err(Error::sql_state("42601", "syntax error in tsquery"));
     }
-    Ok(Some(node))
-}
 
-fn parse_or(tokens: &[TsqTok], pos: &mut usize) -> Result<TsQueryNode> {
-    let mut lhs = parse_and(tokens, pos)?;
-    while tokens.get(*pos) == Some(&TsqTok::Or) {
-        *pos += 1;
-        let rhs = parse_and(tokens, pos)?;
-        lhs = TsQueryNode::Or(Box::new(lhs), Box::new(rhs));
+    while let Some(op) = ops.pop() {
+        apply_op(op, &mut values)?;
     }
-    Ok(lhs)
-}
 
-fn parse_and(tokens: &[TsqTok], pos: &mut usize) -> Result<TsQueryNode> {
-    let mut lhs = parse_not(tokens, pos)?;
-    loop {
-        if tokens.get(*pos) == Some(&TsqTok::And) {
-            *pos += 1;
-            let rhs = parse_not(tokens, pos)?;
-            lhs = TsQueryNode::And(Box::new(lhs), Box::new(rhs));
-        } else if matches!(
-            tokens.get(*pos),
-            Some(TsqTok::Word { .. } | TsqTok::Not | TsqTok::LParen)
-        ) {
-            // Adjacent words without an explicit operator (e.g. `'a b'`) act as AND.
-            let rhs = parse_not(tokens, pos)?;
-            lhs = TsQueryNode::And(Box::new(lhs), Box::new(rhs));
-        } else {
-            break;
-        }
+    if values.len() != 1 {
+        return Err(Error::sql_state("42601", "syntax error in tsquery"));
     }
-    Ok(lhs)
-}
-
-fn parse_not(tokens: &[TsqTok], pos: &mut usize) -> Result<TsQueryNode> {
-    if tokens.get(*pos) == Some(&TsqTok::Not) {
-        *pos += 1;
-        let inner = parse_not(tokens, pos)?;
-        return Ok(TsQueryNode::Not(Box::new(inner)));
-    }
-    parse_phrase(tokens, pos)
-}
-
-fn parse_phrase(tokens: &[TsqTok], pos: &mut usize) -> Result<TsQueryNode> {
-    let first = parse_primary(tokens, pos)?;
-    let TsQueryNode::Term(first_word) = &first else {
-        return Ok(first);
-    };
-    if !matches!(tokens.get(*pos), Some(TsqTok::Follow(_))) {
-        return Ok(first);
-    }
-    let mut items = vec![(first_word.clone(), 0_usize)];
-    while let Some(&TsqTok::Follow(dist)) = tokens.get(*pos) {
-        *pos += 1;
-        let next = parse_primary(tokens, pos)?;
-        match next {
-            TsQueryNode::Term(w) | TsQueryNode::Prefix(w) => items.push((w, dist)),
-            _ => {
-                return Err(Error::sql_state("42601", "phrase operator requires adjacent lexemes"));
-            }
-        }
-    }
-    Ok(TsQueryNode::Phrase(items))
-}
-
-fn parse_primary(tokens: &[TsqTok], pos: &mut usize) -> Result<TsQueryNode> {
-    match tokens.get(*pos) {
-        Some(TsqTok::Word { text, prefix }) => {
-            *pos += 1;
-            if *prefix {
-                Ok(TsQueryNode::Prefix(text.clone()))
-            } else {
-                Ok(TsQueryNode::Term(text.clone()))
-            }
-        }
-        Some(TsqTok::LParen) => {
-            *pos += 1;
-            let inner = parse_or(tokens, pos)?;
-            if tokens.get(*pos) != Some(&TsqTok::RParen) {
-                return Err(Error::sql_state("42601", "syntax error in tsquery: missing ')'"));
-            }
-            *pos += 1;
-            Ok(inner)
-        }
-        _ => Err(Error::sql_state("42601", "syntax error in tsquery")),
-    }
+    Ok(values.pop().map(|(node, _)| node))
 }
 
 /// Parse PostgreSQL `websearch_to_tsquery` syntax (never raises syntax error:
@@ -823,9 +1068,8 @@ fn parse_websearch(input: &str) -> Option<TsQueryNode> {
         match item {
             WsItem::Or => {
                 if !current_and.is_empty() {
-                    let mut iter = std::mem::take(&mut current_and).into_iter();
-                    if let Some(first) = iter.next() {
-                        or_groups.push(iter.fold(first, |a, b| TsQueryNode::And(Box::new(a), Box::new(b))));
+                    if let Some(group) = build_balanced_nodes(std::mem::take(&mut current_and), TsQueryNode::And) {
+                        or_groups.push(group);
                     }
                 }
             }
@@ -833,12 +1077,45 @@ fn parse_websearch(input: &str) -> Option<TsQueryNode> {
         }
     }
     if !current_and.is_empty() {
-        let mut iter = current_and.into_iter();
-        if let Some(first) = iter.next() {
-            or_groups.push(iter.fold(first, |a, b| TsQueryNode::And(Box::new(a), Box::new(b))));
+        if let Some(group) = build_balanced_nodes(current_and, TsQueryNode::And) {
+            or_groups.push(group);
         }
     }
-    let mut group_iter = or_groups.into_iter();
-    let first_group = group_iter.next()?;
-    Some(group_iter.fold(first_group, |a, b| TsQueryNode::Or(Box::new(a), Box::new(b))))
+    build_balanced_nodes(or_groups, TsQueryNode::Or)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn deep_parenthesized_to_tsquery_succeeds_on_2mib_stack() {
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let deep = format!("{}a{}", "(".repeat(2000), ")".repeat(2000));
+                let parsed = parse_to_tsquery(&deep).expect("2000 parens should parse").expect("non-empty");
+                assert_eq!(parsed, TsQueryNode::Term("a".to_string()));
+                assert!(parsed.matches_tokens(&["a".to_string()]));
+                assert_eq!(parsed.to_pg_text(), "'a'");
+
+                // Deep boolean chains and negations should fail cleanly with 54001 instead of crashing.
+                let deep_not = format!("{}a", "!".repeat(2000));
+                let err_not = parse_to_tsquery(&deep_not).expect_err("2000 negations must return 54001");
+                assert!(err_not.to_string().contains("54001") || err_not.to_string().contains("nesting depth"));
+
+                let deep_and = format!("{}a", "a & ".repeat(2000));
+                let err_and = parse_to_tsquery(&deep_and).expect_err("2000 ANDs must return 54001");
+                assert!(err_and.to_string().contains("54001") || err_and.to_string().contains("nesting depth"));
+
+                // Large plainto_tsquery / websearch_to_tsquery should produce balanced trees that round-trip JSON.
+                let many_words = "word ".repeat(1000);
+                let plain = build_and_chain(crate::search::tokenizer::tokenize(&many_words)).expect("plain");
+                let encoded = encode_query_node(Some(plain)).expect("encode");
+                assert!(decode_query_node(&encoded).is_some());
+            })
+            .expect("spawn 2MiB thread");
+        handle.join().expect("2MiB thread completed without stack overflow");
+    }
 }

@@ -389,46 +389,89 @@ impl GinFtsIndex {
     /// Return a superset of matching row IDs for `qnode`, or `None` if the query
     /// cannot be narrowed (e.g. pure negation `!term`).
     pub fn search_tsquery(&self, qnode: &TsQueryNode) -> Option<HashSet<u64>> {
-        match qnode {
-            TsQueryNode::Term(term) => Some(self.postings.get(term).cloned().unwrap_or_default()),
-            TsQueryNode::Prefix(prefix) => {
-                let mut acc = HashSet::new();
-                for (tok, ids) in &self.postings {
-                    if tok.starts_with(prefix.as_str()) {
-                        acc.extend(ids.iter().copied());
-                    }
-                }
-                Some(acc)
-            }
-            TsQueryNode::Phrase(items) => {
-                let mut iter = items.iter();
-                let first = iter.next()?;
-                let mut acc = self.postings.get(&first.0).cloned().unwrap_or_default();
-                for (tok, _) in iter {
-                    match self.postings.get(tok) {
-                        Some(set) => acc.retain(|id| set.contains(id)),
-                        None => return Some(HashSet::new()),
-                    }
-                }
-                Some(acc)
-            }
-            TsQueryNode::And(lhs, rhs) => match (self.search_tsquery(lhs), self.search_tsquery(rhs)) {
-                (Some(mut a), Some(b)) => {
-                    a.retain(|id| b.contains(id));
-                    Some(a)
-                }
-                (Some(a), None) | (None, Some(a)) => Some(a),
-                (None, None) => None,
-            },
-            TsQueryNode::Or(lhs, rhs) => match (self.search_tsquery(lhs), self.search_tsquery(rhs)) {
-                (Some(mut a), Some(b)) => {
-                    a.extend(b);
-                    Some(a)
-                }
-                _ => None,
-            },
-            TsQueryNode::Not(_) => None,
+        enum SearchOp<'a> {
+            Visit(&'a TsQueryNode),
+            CombineAnd,
+            CombineOr,
         }
+
+        let mut work = vec![SearchOp::Visit(qnode)];
+        let mut stack: Vec<Option<HashSet<u64>>> = Vec::new();
+        while let Some(step) = work.pop() {
+            match step {
+                SearchOp::Visit(node) => match node {
+                    TsQueryNode::Term(term) => {
+                        stack.push(Some(self.postings.get(term).cloned().unwrap_or_default()));
+                    }
+                    TsQueryNode::Prefix(prefix) => {
+                        let mut acc = HashSet::new();
+                        for (tok, ids) in &self.postings {
+                            if tok.starts_with(prefix.as_str()) {
+                                acc.extend(ids.iter().copied());
+                            }
+                        }
+                        stack.push(Some(acc));
+                    }
+                    TsQueryNode::Phrase(items) => {
+                        let matched = match items.first() {
+                            None => None,
+                            Some((first, _)) => {
+                                let mut acc = self.postings.get(first).cloned().unwrap_or_default();
+                                let mut empty = false;
+                                for (tok, _) in items.iter().skip(1) {
+                                    match self.postings.get(tok) {
+                                        Some(set) => acc.retain(|id| set.contains(id)),
+                                        None => {
+                                            empty = true;
+                                            break;
+                                        }
+                                    }
+                                }
+                                Some(if empty { HashSet::new() } else { acc })
+                            }
+                        };
+                        stack.push(matched);
+                    }
+                    TsQueryNode::And(lhs, rhs) => {
+                        work.push(SearchOp::CombineAnd);
+                        work.push(SearchOp::Visit(rhs.as_ref()));
+                        work.push(SearchOp::Visit(lhs.as_ref()));
+                    }
+                    TsQueryNode::Or(lhs, rhs) => {
+                        work.push(SearchOp::CombineOr);
+                        work.push(SearchOp::Visit(rhs.as_ref()));
+                        work.push(SearchOp::Visit(lhs.as_ref()));
+                    }
+                    TsQueryNode::Not(_) => stack.push(None),
+                },
+                SearchOp::CombineAnd => {
+                    if let (Some(b), Some(a)) = (stack.pop(), stack.pop()) {
+                        let merged = match (a, b) {
+                            (Some(mut sa), Some(sb)) => {
+                                sa.retain(|id| sb.contains(id));
+                                Some(sa)
+                            }
+                            (Some(s), None) | (None, Some(s)) => Some(s),
+                            (None, None) => None,
+                        };
+                        stack.push(merged);
+                    }
+                }
+                SearchOp::CombineOr => {
+                    if let (Some(b), Some(a)) = (stack.pop(), stack.pop()) {
+                        let merged = match (a, b) {
+                            (Some(mut sa), Some(sb)) => {
+                                sa.extend(sb);
+                                Some(sa)
+                            }
+                            _ => None,
+                        };
+                        stack.push(merged);
+                    }
+                }
+            }
+        }
+        stack.pop().flatten()
     }
 }
 

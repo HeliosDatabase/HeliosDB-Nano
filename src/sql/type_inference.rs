@@ -50,6 +50,24 @@ impl TypeInference for LogicalExpr {
     // SAFETY: All args[0] accesses are guarded by args.is_empty() checks.
     #[allow(clippy::indexing_slicing)]
     fn infer_type(&self, schema: &Schema) -> Result<DataType> {
+        thread_local! {
+            static INFER_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        struct InferDepthGuard;
+        impl Drop for InferDepthGuard {
+            fn drop(&mut self) {
+                INFER_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+            }
+        }
+        let depth = INFER_DEPTH.with(|d| {
+            let next = d.get().saturating_add(1);
+            d.set(next);
+            next
+        });
+        let _guard = InferDepthGuard;
+        if depth > super::parser::MAX_EXPR_DEPTH + 16 {
+            return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+        }
         match self {
             // Column reference: look up in schema
             LogicalExpr::Column { name, .. } => schema

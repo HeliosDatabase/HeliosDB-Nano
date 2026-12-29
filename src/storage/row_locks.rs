@@ -1516,6 +1516,11 @@ impl RowLocks {
         }
         if remove_entry {
             state.rows.remove(&key);
+            if state.rows.is_empty() && state.rows.capacity() > 64 {
+                state.rows.shrink_to_fit();
+            } else if state.rows.capacity() > (state.rows.len().saturating_mul(8)).max(256) {
+                state.rows.shrink_to_fit();
+            }
         }
         if released_any && state.waiting > 0 && state.waiters.iter().any(|w| w.key == key) {
             let single_exclusive_wakeup = remove_entry

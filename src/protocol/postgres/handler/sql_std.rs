@@ -150,7 +150,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
         } else {
             let text = crate::cursor::declared_query(query).unwrap_or_else(|| query.to_string());
             let dialect = sqlparser::dialect::PostgreSqlDialect {};
-            match sqlparser::parser::Parser::parse_sql(&dialect, &text) {
+            match crate::sql::parser::parse_sql_checked(&dialect, &text) {
                 Ok(statements) => match statements.as_slice() {
                     [statement] => self.infer_param_types(statement, count),
                     _ => Vec::new(),

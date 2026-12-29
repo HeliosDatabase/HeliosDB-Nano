@@ -232,6 +232,12 @@ impl Optimizer {
     }
 
     fn optimize_recursive_inner(&self, plan: LogicalPlan, depth: usize) -> Result<LogicalPlan> {
+        if depth > 256 {
+            return Err(crate::Error::sql_state(
+                "54001",
+                "query plan exceeds maximum nesting depth",
+            ));
+        }
         let optimized = match plan {
             LogicalPlan::Filter { input, predicate } => {
                 let optimized_input = self.optimize_recursive_inner(*input, depth)?;
@@ -441,44 +447,78 @@ impl Optimizer {
 
     /// Zero-alloc predicate returning whether `expr` contains a subquery plan node.
     fn expr_has_subquery(expr: &LogicalExpr) -> bool {
-        match expr {
-            LogicalExpr::ScalarSubquery { .. } | LogicalExpr::InSubquery { .. } | LogicalExpr::Exists { .. } => true,
-            LogicalExpr::BinaryExpr { left, right, .. } => {
-                Self::expr_has_subquery(left) || Self::expr_has_subquery(right)
+        let mut stack = vec![expr];
+        while let Some(node) = stack.pop() {
+            match node {
+                LogicalExpr::ScalarSubquery { .. } | LogicalExpr::InSubquery { .. } | LogicalExpr::Exists { .. } => {
+                    return true;
+                }
+                LogicalExpr::BinaryExpr { left, right, .. } => {
+                    stack.push(left.as_ref());
+                    stack.push(right.as_ref());
+                }
+                LogicalExpr::UnaryExpr { expr, .. }
+                | LogicalExpr::Cast { expr, .. }
+                | LogicalExpr::IsNull { expr, .. } => {
+                    stack.push(expr.as_ref());
+                }
+                LogicalExpr::Between { expr, low, high, .. } => {
+                    stack.push(expr.as_ref());
+                    stack.push(low.as_ref());
+                    stack.push(high.as_ref());
+                }
+                LogicalExpr::InList { expr, list, .. } => {
+                    stack.push(expr.as_ref());
+                    stack.extend(list.iter());
+                }
+                LogicalExpr::Case {
+                    expr,
+                    when_then,
+                    else_result,
+                } => {
+                    if let Some(e) = expr.as_deref() {
+                        stack.push(e);
+                    }
+                    for (w, t) in when_then {
+                        stack.push(w);
+                        stack.push(t);
+                    }
+                    if let Some(e) = else_result.as_deref() {
+                        stack.push(e);
+                    }
+                }
+                LogicalExpr::ScalarFunction { args, .. } | LogicalExpr::AggregateFunction { args, .. } => {
+                    stack.extend(args.iter());
+                }
+                LogicalExpr::Tuple { items } => stack.extend(items.iter()),
+                LogicalExpr::ArraySubscript { array, index } => {
+                    stack.push(array.as_ref());
+                    stack.push(index.as_ref());
+                }
+                _ => {}
             }
-            LogicalExpr::UnaryExpr { expr, .. } | LogicalExpr::Cast { expr, .. } | LogicalExpr::IsNull { expr, .. } => {
-                Self::expr_has_subquery(expr)
-            }
-            LogicalExpr::Between { expr, low, high, .. } => {
-                Self::expr_has_subquery(expr) || Self::expr_has_subquery(low) || Self::expr_has_subquery(high)
-            }
-            LogicalExpr::InList { expr, list, .. } => {
-                Self::expr_has_subquery(expr) || list.iter().any(Self::expr_has_subquery)
-            }
-            LogicalExpr::Case {
-                expr,
-                when_then,
-                else_result,
-            } => {
-                expr.as_deref().is_some_and(Self::expr_has_subquery)
-                    || when_then
-                        .iter()
-                        .any(|(w, t)| Self::expr_has_subquery(w) || Self::expr_has_subquery(t))
-                    || else_result.as_deref().is_some_and(Self::expr_has_subquery)
-            }
-            LogicalExpr::ScalarFunction { args, .. } | LogicalExpr::AggregateFunction { args, .. } => {
-                args.iter().any(Self::expr_has_subquery)
-            }
-            LogicalExpr::Tuple { items } => items.iter().any(Self::expr_has_subquery),
-            LogicalExpr::ArraySubscript { array, index } => {
-                Self::expr_has_subquery(array) || Self::expr_has_subquery(index)
-            }
-            _ => false,
         }
+        false
     }
 
     /// Recursively optimize subquery plans inside uncorrelated expressions.
     fn optimize_expr_subqueries(&self, expr: LogicalExpr, depth: usize) -> Result<LogicalExpr> {
+        self.optimize_expr_subqueries_inner(expr, depth, 0)
+    }
+
+    fn optimize_expr_subqueries_inner(
+        &self,
+        expr: LogicalExpr,
+        depth: usize,
+        expr_depth: usize,
+    ) -> Result<LogicalExpr> {
+        if expr_depth > 256 {
+            return Err(crate::Error::sql_state(
+                "54001",
+                "expression exceeds maximum nesting depth",
+            ));
+        }
+        let next = expr_depth + 1;
         match expr {
             LogicalExpr::ScalarSubquery { subquery } => Ok(LogicalExpr::ScalarSubquery {
                 subquery: Box::new(self.optimize_recursive_inner(*subquery, depth)?),
@@ -488,7 +528,7 @@ impl Optimizer {
                 subquery,
                 negated,
             } => Ok(LogicalExpr::InSubquery {
-                expr: Box::new(self.optimize_expr_subqueries(*expr, depth)?),
+                expr: Box::new(self.optimize_expr_subqueries_inner(*expr, depth, next)?),
                 subquery: Box::new(self.optimize_recursive_inner(*subquery, depth)?),
                 negated,
             }),
@@ -497,20 +537,20 @@ impl Optimizer {
                 negated,
             }),
             LogicalExpr::BinaryExpr { left, op, right } => Ok(LogicalExpr::BinaryExpr {
-                left: Box::new(self.optimize_expr_subqueries(*left, depth)?),
+                left: Box::new(self.optimize_expr_subqueries_inner(*left, depth, next)?),
                 op,
-                right: Box::new(self.optimize_expr_subqueries(*right, depth)?),
+                right: Box::new(self.optimize_expr_subqueries_inner(*right, depth, next)?),
             }),
             LogicalExpr::UnaryExpr { op, expr } => Ok(LogicalExpr::UnaryExpr {
                 op,
-                expr: Box::new(self.optimize_expr_subqueries(*expr, depth)?),
+                expr: Box::new(self.optimize_expr_subqueries_inner(*expr, depth, next)?),
             }),
             LogicalExpr::Cast { expr, data_type } => Ok(LogicalExpr::Cast {
-                expr: Box::new(self.optimize_expr_subqueries(*expr, depth)?),
+                expr: Box::new(self.optimize_expr_subqueries_inner(*expr, depth, next)?),
                 data_type,
             }),
             LogicalExpr::IsNull { expr, is_null } => Ok(LogicalExpr::IsNull {
-                expr: Box::new(self.optimize_expr_subqueries(*expr, depth)?),
+                expr: Box::new(self.optimize_expr_subqueries_inner(*expr, depth, next)?),
                 is_null,
             }),
             LogicalExpr::Between {
@@ -519,16 +559,16 @@ impl Optimizer {
                 high,
                 negated,
             } => Ok(LogicalExpr::Between {
-                expr: Box::new(self.optimize_expr_subqueries(*expr, depth)?),
-                low: Box::new(self.optimize_expr_subqueries(*low, depth)?),
-                high: Box::new(self.optimize_expr_subqueries(*high, depth)?),
+                expr: Box::new(self.optimize_expr_subqueries_inner(*expr, depth, next)?),
+                low: Box::new(self.optimize_expr_subqueries_inner(*low, depth, next)?),
+                high: Box::new(self.optimize_expr_subqueries_inner(*high, depth, next)?),
                 negated,
             }),
             LogicalExpr::InList { expr, list, negated } => Ok(LogicalExpr::InList {
-                expr: Box::new(self.optimize_expr_subqueries(*expr, depth)?),
+                expr: Box::new(self.optimize_expr_subqueries_inner(*expr, depth, next)?),
                 list: list
                     .into_iter()
-                    .map(|item| self.optimize_expr_subqueries(item, depth))
+                    .map(|item| self.optimize_expr_subqueries_inner(item, depth, next))
                     .collect::<Result<Vec<_>>>()?,
                 negated,
             }),
@@ -538,40 +578,40 @@ impl Optimizer {
                 else_result,
             } => Ok(LogicalExpr::Case {
                 expr: expr
-                    .map(|e| self.optimize_expr_subqueries(*e, depth).map(Box::new))
+                    .map(|e| self.optimize_expr_subqueries_inner(*e, depth, next).map(Box::new))
                     .transpose()?,
                 when_then: when_then
                     .into_iter()
                     .map(|(w, t)| {
                         Ok((
-                            self.optimize_expr_subqueries(w, depth)?,
-                            self.optimize_expr_subqueries(t, depth)?,
+                            self.optimize_expr_subqueries_inner(w, depth, next)?,
+                            self.optimize_expr_subqueries_inner(t, depth, next)?,
                         ))
                     })
                     .collect::<Result<Vec<_>>>()?,
                 else_result: else_result
-                    .map(|e| self.optimize_expr_subqueries(*e, depth).map(Box::new))
+                    .map(|e| self.optimize_expr_subqueries_inner(*e, depth, next).map(Box::new))
                     .transpose()?,
             }),
             LogicalExpr::ScalarFunction { fun, args } => Ok(LogicalExpr::ScalarFunction {
                 fun,
                 args: args
                     .into_iter()
-                    .map(|a| self.optimize_expr_subqueries(a, depth))
+                    .map(|a| self.optimize_expr_subqueries_inner(a, depth, next))
                     .collect::<Result<Vec<_>>>()?,
             }),
             LogicalExpr::AggregateFunction { fun, args, distinct } => Ok(LogicalExpr::AggregateFunction {
                 fun,
                 args: args
                     .into_iter()
-                    .map(|a| self.optimize_expr_subqueries(a, depth))
+                    .map(|a| self.optimize_expr_subqueries_inner(a, depth, next))
                     .collect::<Result<Vec<_>>>()?,
                 distinct,
             }),
             LogicalExpr::Tuple { items } => Ok(LogicalExpr::Tuple {
                 items: items
                     .into_iter()
-                    .map(|item| self.optimize_expr_subqueries(item, depth))
+                    .map(|item| self.optimize_expr_subqueries_inner(item, depth, next))
                     .collect::<Result<Vec<_>>>()?,
             }),
             LogicalExpr::ArraySubscript { array, index } => Ok(LogicalExpr::ArraySubscript {

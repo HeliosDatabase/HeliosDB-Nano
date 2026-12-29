@@ -5,6 +5,646 @@ use sqlparser::ast::Statement;
 use sqlparser::dialect::PostgreSqlDialect;
 use sqlparser::parser::Parser as SqlParser;
 
+pub(crate) const MAX_EXPR_DEPTH: usize = 256;
+const MAX_LEXICAL_PAREN_DEPTH: usize = 512;
+const MAX_LEXICAL_EXPR_OPS: usize = 1024;
+
+pub(crate) fn check_sql_lexical_depth(sql: &str) -> Result<()> {
+    let bytes = sql.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut paren_depth = 0usize;
+    let mut expr_ops = 0usize;
+
+    while i < len {
+        let b = bytes.get(i).copied().unwrap_or(0);
+        // Line comment `-- ...`
+        if b == b'-' && bytes.get(i + 1) == Some(&b'-') {
+            i += 2;
+            while i < len && bytes.get(i) != Some(&b'\n') {
+                i += 1;
+            }
+            continue;
+        }
+        // Block comment `/* ... */` (supports PG nesting)
+        if b == b'/' && bytes.get(i + 1) == Some(&b'*') {
+            i += 2;
+            let mut comment_depth = 1usize;
+            while i < len && comment_depth > 0 {
+                if bytes.get(i) == Some(&b'/') && bytes.get(i + 1) == Some(&b'*') {
+                    comment_depth += 1;
+                    i += 2;
+                } else if bytes.get(i) == Some(&b'*') && bytes.get(i + 1) == Some(&b'/') {
+                    comment_depth -= 1;
+                    i += 2;
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Single-quoted string (including E'...' escapes)
+        if b == b'\'' {
+            let escaped_mode = i > 0 && matches!(bytes.get(i - 1), Some(b'e' | b'E'));
+            i += 1;
+            while i < len {
+                let c = bytes.get(i).copied().unwrap_or(0);
+                if escaped_mode && c == b'\\' {
+                    i += 2;
+                } else if c == b'\'' {
+                    i += 1;
+                    if bytes.get(i) == Some(&b'\'') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                } else {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        // Double-quoted identifier `"..."`
+        if b == b'"' {
+            i += 1;
+            while i < len {
+                let c = bytes.get(i).copied().unwrap_or(0);
+                i += 1;
+                if c == b'"' {
+                    if bytes.get(i) == Some(&b'"') {
+                        i += 1;
+                    } else {
+                        break;
+                    }
+                }
+            }
+            continue;
+        }
+        // Dollar-quoted string `$tag$...$tag$`
+        if b == b'$' {
+            let mut j = i + 1;
+            while j < len {
+                let c = bytes.get(j).copied().unwrap_or(0);
+                if c == b'$' {
+                    break;
+                }
+                if !(c.is_ascii_alphanumeric() || c == b'_') {
+                    j = usize::MAX;
+                    break;
+                }
+                j += 1;
+            }
+            if j < len && bytes.get(j) == Some(&b'$') {
+                let tag = bytes.get(i..=j).unwrap_or_default();
+                i = j + 1;
+                while i + tag.len() <= len {
+                    if bytes.get(i..i + tag.len()) == Some(tag) {
+                        i += tag.len();
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+        }
+        if b == b'(' {
+            paren_depth += 1;
+            if paren_depth > MAX_LEXICAL_PAREN_DEPTH {
+                return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+            }
+            expr_ops = 0;
+            i += 1;
+            continue;
+        }
+        if b == b')' {
+            paren_depth = paren_depth.saturating_sub(1);
+            expr_ops = 0;
+            i += 1;
+            continue;
+        }
+        if b == b';' || b == b',' {
+            expr_ops = 0;
+            i += 1;
+            continue;
+        }
+        if b.is_ascii_alphabetic() || b == b'_' {
+            let start = i;
+            i += 1;
+            while i < len {
+                let c = bytes.get(i).copied().unwrap_or(0);
+                if c.is_ascii_alphanumeric() || c == b'_' {
+                    i += 1;
+                } else {
+                    break;
+                }
+            }
+            if let Some(word) = bytes.get(start..i).and_then(|s| std::str::from_utf8(s).ok()) {
+                if word.eq_ignore_ascii_case("AND")
+                    || word.eq_ignore_ascii_case("OR")
+                    || word.eq_ignore_ascii_case("NOT")
+                {
+                    expr_ops += 1;
+                    if expr_ops > MAX_LEXICAL_EXPR_OPS {
+                        return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+                    }
+                } else if word.eq_ignore_ascii_case("SELECT")
+                    || word.eq_ignore_ascii_case("FROM")
+                    || word.eq_ignore_ascii_case("WHERE")
+                    || word.eq_ignore_ascii_case("GROUP")
+                    || word.eq_ignore_ascii_case("HAVING")
+                    || word.eq_ignore_ascii_case("ORDER")
+                    || word.eq_ignore_ascii_case("VALUES")
+                    || word.eq_ignore_ascii_case("SET")
+                    || word.eq_ignore_ascii_case("ON")
+                    || word.eq_ignore_ascii_case("USING")
+                    || word.eq_ignore_ascii_case("WHEN")
+                    || word.eq_ignore_ascii_case("THEN")
+                    || word.eq_ignore_ascii_case("ELSE")
+                    || word.eq_ignore_ascii_case("CASE")
+                    || word.eq_ignore_ascii_case("BEGIN")
+                    || word.eq_ignore_ascii_case("UNION")
+                    || word.eq_ignore_ascii_case("INTERSECT")
+                    || word.eq_ignore_ascii_case("EXCEPT")
+                    || word.eq_ignore_ascii_case("RETURNING")
+                    || word.eq_ignore_ascii_case("LIMIT")
+                    || word.eq_ignore_ascii_case("OFFSET")
+                {
+                    expr_ops = 0;
+                }
+            }
+            continue;
+        }
+        if matches!(
+            b,
+            b'+' | b'-' | b'*' | b'/' | b'%' | b'=' | b'<' | b'>' | b'!' | b'~' | b'&' | b'|' | b'^' | b'@' | b'#'
+        ) {
+            i += 1;
+            while i < len
+                && matches!(
+                    bytes.get(i).copied().unwrap_or(0),
+                    b'+' | b'-'
+                        | b'*'
+                        | b'/'
+                        | b'%'
+                        | b'='
+                        | b'<'
+                        | b'>'
+                        | b'!'
+                        | b'~'
+                        | b'&'
+                        | b'|'
+                        | b'^'
+                        | b'@'
+                        | b'#'
+                )
+            {
+                i += 1;
+            }
+            expr_ops += 1;
+            if expr_ops > MAX_LEXICAL_EXPR_OPS {
+                return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+            }
+            continue;
+        }
+        i += 1;
+    }
+    Ok(())
+}
+
+pub(crate) fn check_statements_expr_depth(statements: &[Statement]) -> Result<()> {
+    use sqlparser::ast::{
+        Expr, FunctionArg, FunctionArgExpr, FunctionArguments, GroupByExpr, JoinConstraint, JoinOperator, MapAccessKey,
+        OnInsert, Query, SelectItem, SetExpr, Subscript,
+    };
+
+    enum Walk<'a> {
+        Stmt(&'a Statement),
+        Query(&'a Query, usize),
+        Set(&'a SetExpr, usize),
+        Expr(&'a Expr, usize),
+    }
+
+    let mut stack: Vec<Walk<'_>> = statements.iter().map(Walk::Stmt).collect();
+    while let Some(item) = stack.pop() {
+        match item {
+            Walk::Stmt(stmt) => match stmt {
+                Statement::Query(q) => stack.push(Walk::Query(q, 0)),
+                Statement::Insert(ins) => {
+                    if let Some(src) = &ins.source {
+                        stack.push(Walk::Query(src, 0));
+                    }
+                    if let Some(on) = &ins.on {
+                        match on {
+                            OnInsert::DuplicateKeyUpdate(assignments) => {
+                                for a in assignments {
+                                    stack.push(Walk::Expr(&a.value, 1));
+                                }
+                            }
+                            OnInsert::OnConflict(oc) => {
+                                if let sqlparser::ast::OnConflictAction::DoUpdate(du) = &oc.action {
+                                    for a in &du.assignments {
+                                        stack.push(Walk::Expr(&a.value, 1));
+                                    }
+                                    if let Some(sel) = &du.selection {
+                                        stack.push(Walk::Expr(sel, 1));
+                                    }
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    if let Some(ret) = &ins.returning {
+                        for item in ret {
+                            match item {
+                                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                                    stack.push(Walk::Expr(e, 1));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                Statement::Update {
+                    assignments,
+                    selection,
+                    returning,
+                    ..
+                } => {
+                    for a in assignments {
+                        stack.push(Walk::Expr(&a.value, 1));
+                    }
+                    if let Some(sel) = selection {
+                        stack.push(Walk::Expr(sel, 1));
+                    }
+                    if let Some(ret) = returning {
+                        for item in ret {
+                            match item {
+                                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                                    stack.push(Walk::Expr(e, 1));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                }
+                Statement::Delete(del) => {
+                    if let Some(sel) = &del.selection {
+                        stack.push(Walk::Expr(sel, 1));
+                    }
+                    if let Some(ret) = &del.returning {
+                        for item in ret {
+                            match item {
+                                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                                    stack.push(Walk::Expr(e, 1));
+                                }
+                                _ => {}
+                            }
+                        }
+                    }
+                    if let Some(lim) = &del.limit {
+                        stack.push(Walk::Expr(lim, 1));
+                    }
+                }
+                Statement::Explain { statement, .. } => stack.push(Walk::Stmt(statement)),
+                Statement::CreateView { query, .. } => stack.push(Walk::Query(query, 0)),
+                Statement::CreateTable(ct) => {
+                    if let Some(q) = &ct.query {
+                        stack.push(Walk::Query(q, 0));
+                    }
+                }
+                _ => {}
+            },
+            Walk::Query(q, depth) => {
+                if depth > MAX_EXPR_DEPTH {
+                    return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+                }
+                if let Some(with) = &q.with {
+                    for cte in &with.cte_tables {
+                        stack.push(Walk::Query(&cte.query, depth + 1));
+                    }
+                }
+                stack.push(Walk::Set(&q.body, depth));
+                if let Some(ob) = &q.order_by {
+                    for expr in &ob.exprs {
+                        stack.push(Walk::Expr(&expr.expr, depth + 1));
+                    }
+                }
+                if let Some(lim) = &q.limit {
+                    stack.push(Walk::Expr(lim, depth + 1));
+                }
+                if let Some(off) = &q.offset {
+                    stack.push(Walk::Expr(&off.value, depth + 1));
+                }
+            }
+            Walk::Set(set_expr, depth) => {
+                if depth > MAX_EXPR_DEPTH {
+                    return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+                }
+                match set_expr {
+                    SetExpr::Select(sel) => {
+                        for item in &sel.projection {
+                            match item {
+                                SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => {
+                                    stack.push(Walk::Expr(e, depth + 1));
+                                }
+                                _ => {}
+                            }
+                        }
+                        for tbl in &sel.from {
+                            for join in &tbl.joins {
+                                match &join.join_operator {
+                                    JoinOperator::Inner(JoinConstraint::On(e))
+                                    | JoinOperator::LeftOuter(JoinConstraint::On(e))
+                                    | JoinOperator::RightOuter(JoinConstraint::On(e))
+                                    | JoinOperator::FullOuter(JoinConstraint::On(e))
+                                    | JoinOperator::LeftSemi(JoinConstraint::On(e))
+                                    | JoinOperator::RightSemi(JoinConstraint::On(e))
+                                    | JoinOperator::LeftAnti(JoinConstraint::On(e))
+                                    | JoinOperator::RightAnti(JoinConstraint::On(e)) => {
+                                        stack.push(Walk::Expr(e, depth + 1));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                        if let Some(e) = &sel.selection {
+                            stack.push(Walk::Expr(e, depth + 1));
+                        }
+                        if let GroupByExpr::Expressions(exprs, _) = &sel.group_by {
+                            for e in exprs {
+                                stack.push(Walk::Expr(e, depth + 1));
+                            }
+                        }
+                        if let Some(e) = &sel.having {
+                            stack.push(Walk::Expr(e, depth + 1));
+                        }
+                        if let Some(e) = &sel.qualify {
+                            stack.push(Walk::Expr(e, depth + 1));
+                        }
+                    }
+                    SetExpr::Query(q) => stack.push(Walk::Query(q, depth + 1)),
+                    SetExpr::SetOperation { left, right, .. } => {
+                        stack.push(Walk::Set(left, depth + 1));
+                        stack.push(Walk::Set(right, depth + 1));
+                    }
+                    SetExpr::Values(vals) => {
+                        for row in &vals.rows {
+                            for e in row {
+                                stack.push(Walk::Expr(e, depth + 1));
+                            }
+                        }
+                    }
+                    SetExpr::Insert(s) | SetExpr::Update(s) => stack.push(Walk::Stmt(s)),
+                    _ => {}
+                }
+            }
+            Walk::Expr(expr, depth) => {
+                if depth > MAX_EXPR_DEPTH {
+                    return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+                }
+                let next = depth + 1;
+                match expr {
+                    Expr::Nested(inner) => {
+                        // Unwrap Nested in the same depth check, still bounded by `next` so `((...))` is caught.
+                        stack.push(Walk::Expr(inner, next));
+                    }
+                    Expr::BinaryOp { left, right, .. }
+                    | Expr::IsDistinctFrom(left, right)
+                    | Expr::IsNotDistinctFrom(left, right)
+                    | Expr::AnyOp { left, right, .. }
+                    | Expr::AllOp { left, right, .. } => {
+                        stack.push(Walk::Expr(right, next));
+                        stack.push(Walk::Expr(left, next));
+                    }
+                    Expr::UnaryOp { expr: inner, .. }
+                    | Expr::IsFalse(inner)
+                    | Expr::IsNotFalse(inner)
+                    | Expr::IsTrue(inner)
+                    | Expr::IsNotTrue(inner)
+                    | Expr::IsNull(inner)
+                    | Expr::IsNotNull(inner)
+                    | Expr::IsUnknown(inner)
+                    | Expr::IsNotUnknown(inner)
+                    | Expr::Cast { expr: inner, .. }
+                    | Expr::Extract { expr: inner, .. }
+                    | Expr::Ceil { expr: inner, .. }
+                    | Expr::Floor { expr: inner, .. }
+                    | Expr::Collate { expr: inner, .. }
+                    | Expr::JsonAccess { value: inner, .. }
+                    | Expr::CompositeAccess { expr: inner, .. }
+                    | Expr::Named { expr: inner, .. }
+                    | Expr::OuterJoin(inner)
+                    | Expr::Prior(inner) => {
+                        stack.push(Walk::Expr(inner, next));
+                    }
+                    Expr::Convert { expr: inner, styles, .. } => {
+                        stack.push(Walk::Expr(inner, next));
+                        for s in styles {
+                            stack.push(Walk::Expr(s, next));
+                        }
+                    }
+                    Expr::AtTimeZone { timestamp, time_zone } => {
+                        stack.push(Walk::Expr(timestamp, next));
+                        stack.push(Walk::Expr(time_zone, next));
+                    }
+                    Expr::Position { expr: e, r#in } => {
+                        stack.push(Walk::Expr(e, next));
+                        stack.push(Walk::Expr(r#in, next));
+                    }
+                    Expr::Substring {
+                        expr: e,
+                        substring_from,
+                        substring_for,
+                        ..
+                    } => {
+                        stack.push(Walk::Expr(e, next));
+                        if let Some(f) = substring_from {
+                            stack.push(Walk::Expr(f, next));
+                        }
+                        if let Some(f) = substring_for {
+                            stack.push(Walk::Expr(f, next));
+                        }
+                    }
+                    Expr::Trim {
+                        expr: e,
+                        trim_what,
+                        trim_characters,
+                        ..
+                    } => {
+                        stack.push(Walk::Expr(e, next));
+                        if let Some(w) = trim_what {
+                            stack.push(Walk::Expr(w, next));
+                        }
+                        if let Some(chars) = trim_characters {
+                            for c in chars {
+                                stack.push(Walk::Expr(c, next));
+                            }
+                        }
+                    }
+                    Expr::Overlay {
+                        expr: e,
+                        overlay_what,
+                        overlay_from,
+                        overlay_for,
+                    } => {
+                        stack.push(Walk::Expr(e, next));
+                        stack.push(Walk::Expr(overlay_what, next));
+                        stack.push(Walk::Expr(overlay_from, next));
+                        if let Some(f) = overlay_for {
+                            stack.push(Walk::Expr(f, next));
+                        }
+                    }
+                    Expr::InList { expr: e, list, .. } => {
+                        stack.push(Walk::Expr(e, next));
+                        for item in list {
+                            stack.push(Walk::Expr(item, next));
+                        }
+                    }
+                    Expr::InSubquery { expr: e, subquery, .. } => {
+                        stack.push(Walk::Expr(e, next));
+                        stack.push(Walk::Query(subquery, next));
+                    }
+                    Expr::InUnnest { expr: e, array_expr, .. } => {
+                        stack.push(Walk::Expr(e, next));
+                        stack.push(Walk::Expr(array_expr, next));
+                    }
+                    Expr::Between { expr: e, low, high, .. } => {
+                        stack.push(Walk::Expr(e, next));
+                        stack.push(Walk::Expr(low, next));
+                        stack.push(Walk::Expr(high, next));
+                    }
+                    Expr::Like { expr: e, pattern, .. }
+                    | Expr::ILike { expr: e, pattern, .. }
+                    | Expr::SimilarTo { expr: e, pattern, .. }
+                    | Expr::RLike { expr: e, pattern, .. } => {
+                        stack.push(Walk::Expr(e, next));
+                        stack.push(Walk::Expr(pattern, next));
+                    }
+                    Expr::Case {
+                        operand,
+                        conditions,
+                        results,
+                        else_result,
+                    } => {
+                        if let Some(op) = operand {
+                            stack.push(Walk::Expr(op, next));
+                        }
+                        for c in conditions {
+                            stack.push(Walk::Expr(c, next));
+                        }
+                        for r in results {
+                            stack.push(Walk::Expr(r, next));
+                        }
+                        if let Some(el) = else_result {
+                            stack.push(Walk::Expr(el, next));
+                        }
+                    }
+                    Expr::Exists { subquery, .. } | Expr::Subquery(subquery) => {
+                        stack.push(Walk::Query(subquery, next));
+                    }
+                    Expr::Tuple(items) | Expr::Struct { values: items, .. } => {
+                        for item in items {
+                            stack.push(Walk::Expr(item, next));
+                        }
+                    }
+                    Expr::GroupingSets(groups) | Expr::Cube(groups) | Expr::Rollup(groups) => {
+                        for g in groups {
+                            for item in g {
+                                stack.push(Walk::Expr(item, next));
+                            }
+                        }
+                    }
+                    Expr::Array(arr) => {
+                        for item in &arr.elem {
+                            stack.push(Walk::Expr(item, next));
+                        }
+                    }
+                    Expr::Function(func) => match &func.args {
+                        FunctionArguments::None => {}
+                        FunctionArguments::Subquery(q) => stack.push(Walk::Query(q, next)),
+                        FunctionArguments::List(list) => {
+                            for arg in &list.args {
+                                match arg {
+                                    FunctionArg::Unnamed(FunctionArgExpr::Expr(e))
+                                    | FunctionArg::Named {
+                                        arg: FunctionArgExpr::Expr(e),
+                                        ..
+                                    } => stack.push(Walk::Expr(e, next)),
+                                    FunctionArg::ExprNamed {
+                                        name,
+                                        arg: FunctionArgExpr::Expr(e),
+                                        ..
+                                    } => {
+                                        stack.push(Walk::Expr(name, next));
+                                        stack.push(Walk::Expr(e, next));
+                                    }
+                                    FunctionArg::ExprNamed { name, .. } => {
+                                        stack.push(Walk::Expr(name, next));
+                                    }
+                                    _ => {}
+                                }
+                            }
+                        }
+                    },
+                    Expr::MapAccess { column, keys } => {
+                        stack.push(Walk::Expr(column, next));
+                        for MapAccessKey { key, .. } in keys {
+                            stack.push(Walk::Expr(key, next));
+                        }
+                    }
+                    Expr::Subscript { expr: inner, subscript } => {
+                        stack.push(Walk::Expr(inner, next));
+                        match subscript.as_ref() {
+                            Subscript::Index { index } => stack.push(Walk::Expr(index, next)),
+                            Subscript::Slice {
+                                lower_bound,
+                                upper_bound,
+                                stride,
+                            } => {
+                                if let Some(b) = lower_bound {
+                                    stack.push(Walk::Expr(b, next));
+                                }
+                                if let Some(b) = upper_bound {
+                                    stack.push(Walk::Expr(b, next));
+                                }
+                                if let Some(b) = stride {
+                                    stack.push(Walk::Expr(b, next));
+                                }
+                            }
+                        }
+                    }
+                    Expr::Dictionary(fields) => {
+                        for f in fields {
+                            stack.push(Walk::Expr(&f.value, next));
+                        }
+                    }
+                    Expr::Map(map) => {
+                        for e in &map.entries {
+                            stack.push(Walk::Expr(&e.key, next));
+                            stack.push(Walk::Expr(&e.value, next));
+                        }
+                    }
+                    Expr::Lambda(lam) => stack.push(Walk::Expr(&lam.body, next)),
+                    Expr::Interval(iv) => stack.push(Walk::Expr(&iv.value, next)),
+                    _ => {}
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+pub(crate) fn parse_sql_checked(
+    dialect: &dyn sqlparser::dialect::Dialect,
+    sql: &str,
+) -> std::result::Result<Vec<Statement>, Error> {
+    check_sql_lexical_depth(sql)?;
+    let statements =
+        SqlParser::parse_sql(dialect, sql).map_err(|e| Error::sql_parse(format!("Failed to parse SQL: {e}")))?;
+    check_statements_expr_depth(&statements)?;
+    Ok(statements)
+}
+
 /// SQL parser
 pub struct Parser {
     dialect: PostgreSqlDialect,
@@ -643,9 +1283,12 @@ impl Parser {
         // masked. That link is also the only one that injects a placeholder
         // into the text, so it is flagged and the placeholder is erased from
         // the AST right here, before anything outside `parse` can see it.
+        check_sql_lexical_depth(&processed_sql)?;
+
         #[cfg(feature = "pg18-parser")]
         if super::pg_frontend::ddl::is_eager_pg_ddl(&processed_sql) {
             if let Some(statements) = super::pg_frontend::ddl::try_parse_pg_ddl(&processed_sql)? {
+                check_statements_expr_depth(&statements)?;
                 return Ok(statements);
             }
         }
@@ -671,6 +1314,7 @@ impl Parser {
                 }
                 #[cfg(feature = "pg18-parser")]
                 if let Some(statements) = super::pg_frontend::ddl::try_parse_pg_ddl(&processed_sql)? {
+                    check_statements_expr_depth(&statements)?;
                     return Ok(statements);
                 }
                 let orig_msg = format!("Failed to parse SQL: {}", orig_err);
@@ -733,6 +1377,7 @@ impl Parser {
             }
         }
 
+        check_statements_expr_depth(&statements)?;
         Ok(statements)
     }
 
@@ -7176,5 +7821,33 @@ mod tests {
             .parse("INSERT INTO t VALUES (1, 'a|>b')")
             .expect("string literal with pipe token");
         assert_eq!(literal_only.len(), 1);
+    }
+
+    #[test]
+    #[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+    fn deep_expression_rejected_with_54001_on_2mib_stack() {
+        let handle = std::thread::Builder::new()
+            .stack_size(2 * 1024 * 1024)
+            .spawn(|| {
+                let parser = Parser::new();
+                let sql_600 = format!("SELECT 1{}", " + 1".repeat(600));
+                let err_600 = parser.parse(&sql_600).expect_err("depth 600 must reject with 54001");
+                assert!(err_600.to_string().contains("54001") || err_600.to_string().contains("nesting depth"));
+
+                let sql_5000 = format!("SELECT 1{}", " + 1".repeat(5000));
+                let err_5000 = parser.parse(&sql_5000).expect_err("depth 5000 must reject lexically");
+                assert!(err_5000.to_string().contains("54001") || err_5000.to_string().contains("nesting depth"));
+
+                // Safe expressions up to depth 68 (e.g. wordpress_core_queries) must still pass.
+                let sql_80 = format!("SELECT 1{}", " + 1".repeat(80));
+                assert!(parser.parse(&sql_80).is_ok());
+
+                // Multi-row INSERT VALUES must NOT trip the expression operator counter.
+                let rows = vec!["(1)".to_string(); 1500].join(", ");
+                let insert_sql = format!("INSERT INTO t VALUES {rows}");
+                assert!(parser.parse(&insert_sql).is_ok());
+            })
+            .expect("spawn 2MiB parser thread");
+        handle.join().expect("2MiB parser thread completed without stack overflow");
     }
 }
