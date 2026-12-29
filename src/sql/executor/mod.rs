@@ -1185,6 +1185,8 @@ pub struct Executor<'a> {
     /// The statement was found to do nothing that may not be done again, its subqueries
     /// included.
     may_run_again: bool,
+    /// Depth guard for recursive `plan_to_operator` calls.
+    operator_depth: std::cell::Cell<usize>,
 }
 
 impl<'a> Executor<'a> {
@@ -1215,6 +1217,7 @@ impl<'a> Executor<'a> {
             own_snapshot: false,
             joins_in_pieces: false,
             may_run_again: false,
+            operator_depth: std::cell::Cell::new(0),
         }
     }
 
@@ -1245,6 +1248,7 @@ impl<'a> Executor<'a> {
             own_snapshot: false,
             joins_in_pieces: false,
             may_run_again: false,
+            operator_depth: std::cell::Cell::new(0),
         }
     }
 
@@ -1572,6 +1576,7 @@ impl<'a> Executor<'a> {
             own_snapshot: true,
             joins_in_pieces: false,
             may_run_again: self.may_run_again,
+            operator_depth: std::cell::Cell::new(self.operator_depth.get()),
         }
     }
 
@@ -6275,6 +6280,21 @@ impl<'a> Executor<'a> {
     /// the planner's `LogicalPlan::schema()` stamp and the executor's runtime
     /// schema cannot disagree.
     pub(crate) fn plan_to_operator(&mut self, plan: &LogicalPlan) -> Result<Box<dyn PhysicalOperator>> {
+        const MAX_OPERATOR_DEPTH: usize = 128;
+        let depth = self.operator_depth.get();
+        if depth >= MAX_OPERATOR_DEPTH {
+            return Err(Error::sql_state(
+                "54001",
+                "query plan exceeds maximum nesting depth",
+            ));
+        }
+        self.operator_depth.set(depth + 1);
+        let res = self.plan_to_operator_guarded(plan);
+        self.operator_depth.set(depth);
+        res
+    }
+
+    fn plan_to_operator_guarded(&mut self, plan: &LogicalPlan) -> Result<Box<dyn PhysicalOperator>> {
         // sprinter 6bc4a4040eb7 (phase B3): the executor's layer of the branch
         // DDL backstop. Both DML executor families answer every schema plan on
         // a branch in `EmbeddedDatabase::branch_schema_ddl` before it can get
@@ -6363,108 +6383,7 @@ impl<'a> Executor<'a> {
             }
             LogicalPlan::FilteredScan { .. } => scan::handle_filtered_scan(self, plan),
             LogicalPlan::TableFunction { .. } => scan::handle_table_function(self, plan),
-            LogicalPlan::Filter { input, predicate } => {
-                // `information_schema.columns` materialises table layouts, so
-                // keep a proven table_name equality attached to its scan. A
-                // generic Filter over the unfiltered system view would resolve
-                // every table schema before discarding all but one table's
-                // rows, creating unrelated layout dependencies during DDL.
-                if let LogicalPlan::Scan {
-                    table_name,
-                    alias,
-                    schema,
-                    projection,
-                    as_of,
-                } = input.as_ref()
-                {
-                    if table_name == "information_schema.columns" {
-                        let filtered = LogicalPlan::FilteredScan {
-                            table_name: table_name.clone(),
-                            alias: alias.clone(),
-                            schema: schema.clone(),
-                            projection: projection.clone(),
-                            predicate: Some(predicate.clone()),
-                            as_of: as_of.clone(),
-                        };
-                        return scan::handle_filtered_scan(self, &filtered);
-                    }
-                }
-                // Try ART index-based point lookup for Filter(Scan) equality predicates.
-                if let Some(result) = scan::try_index_point_lookup_for_scan(self, input, predicate)? {
-                    return Ok(result);
-                }
-                // `col IN (…)` on an indexed column → N index probes unioned.
-                if let Some(result) = scan::try_index_in_list_for_scan(self, input, predicate)? {
-                    return Ok(result);
-                }
-                // R4.4: index range scan for Filter(Scan) range predicates.
-                if let Some(result) = scan::try_index_range_scan_for_scan(self, input, predicate)? {
-                    return Ok(result);
-                }
-                // Multi-column, partial and expression indexes.
-                if let Some(result) = index_form_scan::try_form_index_for_scan(self, input, predicate)? {
-                    return Ok(result);
-                }
-                // GIN index (JSONB @>, ?, ?|, ?& and FTS @@) for Filter(Scan).
-                if let Some(result) = scan::try_gin_index_for_scan(self, input, predicate)? {
-                    return Ok(result);
-                }
-                // Implicit SMFI 2.0 (Bloom / Point Micro-Index / ZoneMap) for unindexed Filter(Scan).
-                if let Some(result) = scan::try_smfi_for_filter_scan(self, input, predicate)? {
-                    return Ok(result);
-                }
-                // Route non-NOW AS OF Filter(Scan) through handle_filtered_scan so
-                // historical fallback scans stream-filter before materializing tuples.
-                if let LogicalPlan::Scan {
-                    table_name,
-                    alias,
-                    schema,
-                    projection,
-                    as_of: Some(as_of_clause),
-                } = input.as_ref()
-                {
-                    if !matches!(as_of_clause, crate::sql::logical_plan::AsOfClause::Now)
-                        && self.get_cte(table_name).is_none()
-                    {
-                        let filtered = LogicalPlan::FilteredScan {
-                            table_name: table_name.clone(),
-                            alias: alias.clone(),
-                            schema: schema.clone(),
-                            projection: projection.clone(),
-                            predicate: Some(predicate.clone()),
-                            as_of: Some(as_of_clause.clone()),
-                        };
-                        return scan::handle_filtered_scan(self, &filtered);
-                    }
-                }
-                let mut input_op = self.plan_to_operator(input)?;
-                let input_schema = input_op.schema();
-                // Correlated subquery in the predicate: evaluate per outer row (the
-                // once-at-plan-build materialize_subqueries can't, since it has no
-                // outer row). Drain the input, bind each subquery's free outer refs
-                // to the row, execute it, and keep matching rows.
-                if self.expr_has_correlated_subquery(predicate, &input_schema) {
-                    let evaluator =
-                        crate::sql::Evaluator::with_parameters(input_schema.clone(), self.parameters.clone());
-                    let mut matched: Vec<Tuple> = Vec::new();
-                    while let Some(row) = input_op.next()? {
-                        if let Some(ref ctx) = self.timeout_ctx {
-                            ctx.check_timeout()?;
-                        }
-                        let bound = self.materialize_subqueries_with_outer(predicate, &input_schema, &row)?;
-                        if let crate::Value::Boolean(true) = evaluator.evaluate(&bound, &row)? {
-                            matched.push(row);
-                        }
-                    }
-                    return Ok(Box::new(scan::MaterializedOperator::new(matched, input_schema)));
-                }
-                // Uncorrelated / no subquery: materialize once, stream through Filter.
-                let materialized_predicate = self.materialize_subqueries(predicate)?;
-                Ok(Box::new(
-                    FilterOperator::new(input_op, materialized_predicate, self.parameters.clone())
-                        .with_timeout(self.timeout_ctx.clone()),
-                ))
-            }
+            LogicalPlan::Filter { input, predicate } => self.handle_filter_plan(input, predicate),
             LogicalPlan::Project {
                 input,
                 exprs,
@@ -6472,157 +6391,7 @@ impl<'a> Executor<'a> {
                 distinct,
                 distinct_on,
                 ..
-            } => {
-                use crate::sql::LogicalExpr;
-
-                // Check if any expressions are window functions
-                let has_window_functions = exprs.iter().any(|e| matches!(e, LogicalExpr::WindowFunction { .. }));
-
-                if has_window_functions {
-                    let input_op = self.plan_to_operator(input)?;
-                    let input_schema = input_op.schema();
-                    let input_col_count = input_schema.columns.len();
-
-                    // Collect window function expressions with their aliases
-                    let mut window_exprs: Vec<(LogicalExpr, String)> = Vec::new();
-                    let mut window_indices: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
-
-                    for (i, (expr, alias)) in exprs.iter().zip(aliases.iter()).enumerate() {
-                        if matches!(expr, LogicalExpr::WindowFunction { .. }) {
-                            window_indices.insert(i, window_exprs.len());
-                            window_exprs.push((expr.clone(), alias.clone()));
-                        }
-                    }
-
-                    // Build window output schema (input + window columns)
-                    let mut window_schema_cols = input_schema.columns.clone();
-                    for (_, name) in &window_exprs {
-                        window_schema_cols.push(crate::Column {
-                            name: name.clone(),
-                            data_type: crate::DataType::Int8, // Will be inferred properly at runtime
-                            nullable: true,
-                            primary_key: false,
-                            source_table: None,
-                            source_table_name: None,
-                            default_expr: None,
-                            unique: false,
-                            storage_mode: crate::ColumnStorageMode::Default,
-                        });
-                    }
-                    let window_schema = Arc::new(Schema {
-                        columns: window_schema_cols,
-                    });
-
-                    // Create window operator
-                    let window_op = WindowOperator::new(input_op, window_exprs, window_schema, self.parameters.clone());
-
-                    // Create modified expressions that reference window columns
-                    // Window function results are appended after input columns
-                    let modified_exprs: Vec<LogicalExpr> = exprs
-                        .iter()
-                        .enumerate()
-                        .map(|(i, expr)| match window_indices.get(&i) {
-                            // Reference the appended window column by POSITION. By
-                            // name, two window calls that share an output name
-                            // (`count(*) OVER (ORDER BY id), count(*) OVER ()` are
-                            // `count` both) both read the first one's column, and a
-                            // window call named like an input column read that.
-                            Some(&k) => LogicalExpr::BoundColumn {
-                                index: input_col_count + k,
-                                table: None,
-                                name: aliases.get(i).cloned().unwrap_or_default(),
-                            },
-                            None => expr.clone(),
-                        })
-                        .collect();
-
-                    Ok(Box::new(
-                        ProjectOperator::new_with_distinct_on(
-                            Box::new(window_op),
-                            modified_exprs,
-                            aliases.clone(),
-                            *distinct,
-                            distinct_on.clone(),
-                            self.parameters.clone(),
-                        )
-                        .with_timeout(self.timeout_ctx.clone()),
-                    ))
-                } else {
-                    if !*distinct && distinct_on.is_none() {
-                        if let Some(projected_join) = join::handle_projected_join(self, input, exprs, aliases)? {
-                            return Ok(projected_join);
-                        }
-                    }
-
-                    let input_op = match self.try_projected_filter_scan(input, exprs, *distinct, distinct_on)? {
-                        Some(op) => op,
-                        None => self.plan_to_operator(input)?,
-                    };
-                    let input_schema = input_op.schema();
-                    let outer_schema = self.project_outer_schema(input, &input_schema);
-                    // Correlated scalar subquery in a projection (e.g.
-                    // `SELECT id, (SELECT COUNT(*) FROM p WHERE p.fk = t.id) FROM t`):
-                    // evaluate per outer row, binding the subquery's free outer refs.
-                    if !*distinct
-                        && distinct_on.is_none()
-                        && exprs
-                            .iter()
-                            .any(|e| self.expr_has_correlated_subquery(e, &outer_schema))
-                    {
-                        use crate::sql::TypeInference;
-                        let columns = aliases
-                            .iter()
-                            .zip(exprs.iter())
-                            .map(|(alias, expr)| crate::Column {
-                                name: alias.clone(),
-                                data_type: expr.infer_type(&input_schema).unwrap_or(crate::DataType::Text),
-                                nullable: true,
-                                primary_key: false,
-                                source_table: None,
-                                source_table_name: None,
-                                default_expr: None,
-                                unique: false,
-                                storage_mode: crate::ColumnStorageMode::Default,
-                            })
-                            .collect();
-                        let output_schema = Arc::new(Schema { columns });
-                        let evaluator =
-                            crate::sql::Evaluator::with_parameters(input_schema.clone(), self.parameters.clone());
-                        let mut input_op = input_op;
-                        let mut out: Vec<Tuple> = Vec::new();
-                        while let Some(row) = input_op.next()? {
-                            if let Some(ref ctx) = self.timeout_ctx {
-                                ctx.check_timeout()?;
-                            }
-                            let mut values = Vec::with_capacity(exprs.len());
-                            for e in exprs.iter() {
-                                let bound = self.materialize_subqueries_with_outer(e, &outer_schema, &row)?;
-                                values.push(evaluator.evaluate(&bound, &row)?);
-                            }
-                            let mut t = Tuple::new(values);
-                            t.row_id = row.row_id;
-                            out.push(t);
-                        }
-                        return Ok(Box::new(scan::MaterializedOperator::new(out, output_schema)));
-                    }
-                    // Materialize any subqueries in project expressions
-                    let materialized_exprs: Vec<LogicalExpr> = exprs
-                        .iter()
-                        .map(|e| self.materialize_subqueries(e))
-                        .collect::<Result<Vec<_>>>()?;
-                    Ok(Box::new(
-                        ProjectOperator::new_with_distinct_on(
-                            input_op,
-                            materialized_exprs,
-                            aliases.clone(),
-                            *distinct,
-                            distinct_on.clone(),
-                            self.parameters.clone(),
-                        )
-                        .with_timeout(self.timeout_ctx.clone()),
-                    ))
-                }
-            }
+            } => self.handle_project_plan(input, exprs, aliases, *distinct, distinct_on),
             LogicalPlan::LockRows {
                 input,
                 tables,
@@ -7165,22 +6934,421 @@ impl<'a> Executor<'a> {
                 on,
                 lateral,
             } => join::handle_join(self, left, right, join_type, on, *lateral),
-            LogicalPlan::Union { left, right, all } => {
-                let left_op = self.plan_to_operator(left)?;
-                let right_op = self.plan_to_operator(right)?;
-                Ok(Box::new(UnionOperator::new(left_op, right_op, *all)?))
-            }
-            LogicalPlan::Intersect { left, right, all } => {
-                let left_op = self.plan_to_operator(left)?;
-                let right_op = self.plan_to_operator(right)?;
-                Ok(Box::new(IntersectOperator::new(left_op, right_op, *all)?))
-            }
-            LogicalPlan::Except { left, right, all } => {
-                let left_op = self.plan_to_operator(left)?;
-                let right_op = self.plan_to_operator(right)?;
-                Ok(Box::new(ExceptOperator::new(left_op, right_op, *all)?))
-            }
+            LogicalPlan::Union { left, right, all } => self.handle_union_plan(left, right, *all),
+            LogicalPlan::Intersect { left, right, all } => self.handle_intersect_plan(left, right, *all),
+            LogicalPlan::Except { left, right, all } => self.handle_except_plan(left, right, *all),
             LogicalPlan::CreateIndex { .. } => ddl::handle_create_index(self, plan),
+            LogicalPlan::CreateSequence { .. }
+            | LogicalPlan::AlterSequence(_)
+            | LogicalPlan::DropSequence { .. }
+            | LogicalPlan::CreateRole { .. }
+            | LogicalPlan::AlterRole { .. }
+            | LogicalPlan::DropRole { .. }
+            | LogicalPlan::GrantPrivileges { .. }
+            | LogicalPlan::RevokePrivileges { .. }
+            | LogicalPlan::AccessControl(_)
+            | LogicalPlan::CreateEnumType { .. }
+            | LogicalPlan::CreateSchema { .. }
+            | LogicalPlan::DropSchema { .. }
+            | LogicalPlan::Notification(_)
+            | LogicalPlan::RowSecurity(_)
+            | LogicalPlan::ViewAsOwner { .. }
+            | LogicalPlan::Noop
+            | LogicalPlan::DropEnumType { .. }
+            | LogicalPlan::PgUtilityDdl(_)
+            | LogicalPlan::CreateExtension { .. }
+            | LogicalPlan::DropExtension { .. }
+            | LogicalPlan::CreateDatabase { .. }
+            | LogicalPlan::DropDatabase { .. }
+            | LogicalPlan::DropTable { .. }
+            | LogicalPlan::DropTableCascade { .. }
+            | LogicalPlan::DropIndex { .. }
+            | LogicalPlan::DropMulti { .. }
+            | LogicalPlan::Truncate { .. }
+            | LogicalPlan::TruncateTables { .. } => self.handle_ddl_misc_plan(plan),
+            LogicalPlan::CreateBranch { .. }
+            | LogicalPlan::DropBranch { .. }
+            | LogicalPlan::AlterBranch { .. }
+            | LogicalPlan::ResetBranch { .. }
+            | LogicalPlan::MergeBranch { .. }
+            | LogicalPlan::UseBranch { .. }
+            | LogicalPlan::ShowBranches
+            | LogicalPlan::CreateMaterializedView { .. }
+            | LogicalPlan::RefreshMaterializedView { .. }
+            | LogicalPlan::DropMaterializedView { .. }
+            | LogicalPlan::AlterMaterializedView { .. }
+            | LogicalPlan::CreateView { .. }
+            | LogicalPlan::DropView { .. }
+            | LogicalPlan::SystemView { .. } => phase3::handle_phase3_operation(self, plan),
+            LogicalPlan::With { ctes, query, recursive } => self.handle_with_plan(ctes, query, *recursive),
+            LogicalPlan::Explain { input, options } => explain::handle_explain(self, input, options),
+            LogicalPlan::DualScan => {
+                // DualScan returns a single row with no columns
+                // Used as input for SELECT without FROM (e.g., SELECT 1+1)
+                Ok(Box::new(DualScanOperator::new()))
+            }
+            // Procedural SQL statements
+            // An `Executor` holds no `FunctionRegistry` handle, so it cannot create or
+            // drop a routine — only `EmbeddedDatabase`'s four shared helpers
+            // (`execute_create_function_plan` and friends) can, and BOTH DML executor
+            // families now dispatch these four plans there before reaching this operator
+            // builder. Anything still landing here must FAIL.
+            //
+            // These four used to return `StatusMessageOperator::new("Function 'x'
+            // created")` — a success that registered nothing, persisted nothing and
+            // counted its own status line as one affected row. That was the whole of
+            // CREATE FUNCTION / CREATE PROCEDURE for the params family, i.e. for every
+            // extended-protocol client (psycopg server-side bind, JDBC, sqlx, Drizzle,
+            // node-postgres). A loud error cannot be mistaken for the routine existing.
+            // Same shape and same rationale as the `Call` arm directly below — see the
+            // v4.12.0 precedent.
+            LogicalPlan::CreateFunction { name, .. } => Err(Error::query_execution(format!(
+                "Function '{}' was NOT created: this execution path cannot register functions. \
+                 Issue CREATE FUNCTION through execute() or execute_params() (it is DDL, not a query).",
+                name
+            ))),
+            LogicalPlan::CreateProcedure { name, .. } => Err(Error::query_execution(format!(
+                "Procedure '{}' was NOT created: this execution path cannot register procedures. \
+                 Issue CREATE PROCEDURE through execute() or execute_params() (it is DDL, not a query).",
+                name
+            ))),
+            LogicalPlan::DropFunction { name, .. } => Err(Error::query_execution(format!(
+                "Function '{}' was NOT dropped: this execution path cannot drop functions. \
+                 Issue DROP FUNCTION through execute() or execute_params() (it is DDL, not a query).",
+                name
+            ))),
+            LogicalPlan::DropProcedure { name, .. } => Err(Error::query_execution(format!(
+                "Procedure '{}' was NOT dropped: this execution path cannot drop procedures. \
+                 Issue DROP PROCEDURE through execute() or execute_params() (it is DDL, not a query).",
+                name
+            ))),
+            LogicalPlan::MergeInto { .. } => Err(Error::query_execution(
+                "MERGE was NOT executed: this execution path cannot run it. Issue MERGE through \
+                 execute() or execute_params() (it changes rows, it is not a query).",
+            )),
+            LogicalPlan::Call { name, .. } => {
+                // An `Executor` holds no `FunctionRegistry` handle, so it cannot run a
+                // procedure body — only `EmbeddedDatabase::execute_call_plan` can, and both
+                // DML executor families now dispatch `Call` there before reaching this
+                // operator builder. Anything that still lands here (e.g. `query("CALL …")`,
+                // which plans a statement and hands it straight to the executor) must FAIL.
+                //
+                // This used to return `StatusMessageOperator::new("Procedure '<name>' called
+                // with N arguments")` — a success that ran nothing, checked nothing, and
+                // counted its own status line as one affected row. That silent no-op was the
+                // whole of `CALL` for the params family. A loud error is strictly better: it
+                // cannot be mistaken for the body having run.
+                Err(Error::query_execution(format!(
+                    "Procedure '{}' was NOT executed: this execution path cannot run procedure \
+                     bodies. Invoke the procedure with a CALL statement through execute() or \
+                     execute_params() (CALL returns no rows, so it is not a query).",
+                    name
+                )))
+            }
+            LogicalPlan::Do { .. } => {
+                // Same reason as `Call`: only `EmbeddedDatabase::execute_do_plan` runs a
+                // block, and both executor families dispatch `Do` there first.
+                Err(Error::query_execution(
+                    "the DO block was NOT executed: this execution path cannot run it. Issue DO \
+                     through execute() or execute_params() (DO returns no rows, so it is not a query).",
+                ))
+            }
+            LogicalPlan::CopyFile { .. } => Err(Error::query_execution(
+                "COPY file plans must be executed through EmbeddedDatabase::execute() or execute_params()",
+            )),
+
+            // HA Operations (ha-tier1 feature)
+            #[cfg(feature = "ha-tier1")]
+            LogicalPlan::Switchover { target_node } => ddl::handle_switchover(self, target_node),
+            #[cfg(feature = "ha-tier1")]
+            LogicalPlan::SwitchoverCheck { target_node } => ddl::handle_switchover_check(self, target_node),
+            #[cfg(feature = "ha-tier1")]
+            LogicalPlan::ClusterStatus => ddl::handle_cluster_status(self),
+            #[cfg(feature = "ha-tier1")]
+            LogicalPlan::SetNodeAlias { node_id, alias } => ddl::handle_set_node_alias(self, node_id, alias),
+            #[cfg(feature = "ha-tier1")]
+            LogicalPlan::ShowTopology => ddl::handle_show_topology(self),
+
+            _ => Err(Error::query_execution(format!(
+                "Operator not yet implemented: {:?}",
+                plan
+            ))),
+        }
+    }
+
+    #[inline(never)]
+    fn handle_union_plan(
+        &mut self,
+        left: &LogicalPlan,
+        right: &LogicalPlan,
+        all: bool,
+    ) -> Result<Box<dyn PhysicalOperator>> {
+        let left_op = self.plan_to_operator(left)?;
+        let right_op = self.plan_to_operator(right)?;
+        Ok(Box::new(UnionOperator::new(left_op, right_op, all)?))
+    }
+
+    #[inline(never)]
+    fn handle_intersect_plan(
+        &mut self,
+        left: &LogicalPlan,
+        right: &LogicalPlan,
+        all: bool,
+    ) -> Result<Box<dyn PhysicalOperator>> {
+        let left_op = self.plan_to_operator(left)?;
+        let right_op = self.plan_to_operator(right)?;
+        Ok(Box::new(IntersectOperator::new(left_op, right_op, all)?))
+    }
+
+    #[inline(never)]
+    fn handle_except_plan(
+        &mut self,
+        left: &LogicalPlan,
+        right: &LogicalPlan,
+        all: bool,
+    ) -> Result<Box<dyn PhysicalOperator>> {
+        let left_op = self.plan_to_operator(left)?;
+        let right_op = self.plan_to_operator(right)?;
+        Ok(Box::new(ExceptOperator::new(left_op, right_op, all)?))
+    }
+
+    #[inline(never)]
+    fn handle_filter_plan(
+        &mut self,
+        input: &LogicalPlan,
+        predicate: &crate::sql::LogicalExpr,
+    ) -> Result<Box<dyn PhysicalOperator>> {
+        if let LogicalPlan::Scan {
+            table_name,
+            alias,
+            schema,
+            projection,
+            as_of,
+        } = input
+        {
+            if table_name == "information_schema.columns" {
+                let filtered = LogicalPlan::FilteredScan {
+                    table_name: table_name.clone(),
+                    alias: alias.clone(),
+                    schema: schema.clone(),
+                    projection: projection.clone(),
+                    predicate: Some(predicate.clone()),
+                    as_of: as_of.clone(),
+                };
+                return scan::handle_filtered_scan(self, &filtered);
+            }
+        }
+        if let Some(result) = scan::try_index_point_lookup_for_scan(self, input, predicate)? {
+            return Ok(result);
+        }
+        if let Some(result) = scan::try_index_in_list_for_scan(self, input, predicate)? {
+            return Ok(result);
+        }
+        if let Some(result) = scan::try_index_range_scan_for_scan(self, input, predicate)? {
+            return Ok(result);
+        }
+        if let Some(result) = index_form_scan::try_form_index_for_scan(self, input, predicate)? {
+            return Ok(result);
+        }
+        if let Some(result) = scan::try_gin_index_for_scan(self, input, predicate)? {
+            return Ok(result);
+        }
+        if let Some(result) = scan::try_smfi_for_filter_scan(self, input, predicate)? {
+            return Ok(result);
+        }
+        if let LogicalPlan::Scan {
+            table_name,
+            alias,
+            schema,
+            projection,
+            as_of: Some(as_of_clause),
+        } = input
+        {
+            if !matches!(as_of_clause, crate::sql::logical_plan::AsOfClause::Now)
+                && self.get_cte(table_name).is_none()
+            {
+                let filtered = LogicalPlan::FilteredScan {
+                    table_name: table_name.clone(),
+                    alias: alias.clone(),
+                    schema: schema.clone(),
+                    projection: projection.clone(),
+                    predicate: Some(predicate.clone()),
+                    as_of: Some(as_of_clause.clone()),
+                };
+                return scan::handle_filtered_scan(self, &filtered);
+            }
+        }
+        let mut input_op = self.plan_to_operator(input)?;
+        let input_schema = input_op.schema();
+        if self.expr_has_correlated_subquery(predicate, &input_schema) {
+            let evaluator = crate::sql::Evaluator::with_parameters(input_schema.clone(), self.parameters.clone());
+            let mut matched: Vec<Tuple> = Vec::new();
+            while let Some(row) = input_op.next()? {
+                if let Some(ref ctx) = self.timeout_ctx {
+                    ctx.check_timeout()?;
+                }
+                let bound = self.materialize_subqueries_with_outer(predicate, &input_schema, &row)?;
+                if evaluator.evaluate(&bound, &row)? == crate::Value::Boolean(true) {
+                    matched.push(row);
+                }
+            }
+            return Ok(Box::new(scan::MaterializedOperator::new(matched, input_schema)));
+        }
+        let materialized_predicate = self.materialize_subqueries(predicate)?;
+        Ok(Box::new(
+            FilterOperator::new(input_op, materialized_predicate, self.parameters.clone())
+                .with_timeout(self.timeout_ctx.clone()),
+        ))
+    }
+
+    #[inline(never)]
+    fn handle_project_plan(
+        &mut self,
+        input: &LogicalPlan,
+        exprs: &[crate::sql::LogicalExpr],
+        aliases: &[String],
+        distinct: bool,
+        distinct_on: &Option<Vec<crate::sql::LogicalExpr>>,
+    ) -> Result<Box<dyn PhysicalOperator>> {
+        use crate::sql::LogicalExpr;
+
+        let has_window_functions = exprs.iter().any(|e| matches!(e, LogicalExpr::WindowFunction { .. }));
+
+        if has_window_functions {
+            let input_op = self.plan_to_operator(input)?;
+            let input_schema = input_op.schema();
+            let input_col_count = input_schema.columns.len();
+
+            let mut window_exprs: Vec<(LogicalExpr, String)> = Vec::new();
+            let mut window_indices: std::collections::HashMap<usize, usize> = std::collections::HashMap::new();
+
+            for (i, (expr, alias)) in exprs.iter().zip(aliases.iter()).enumerate() {
+                if matches!(expr, LogicalExpr::WindowFunction { .. }) {
+                    window_indices.insert(i, window_exprs.len());
+                    window_exprs.push((expr.clone(), alias.clone()));
+                }
+            }
+
+            let mut window_schema_cols = input_schema.columns.clone();
+            for (_, name) in &window_exprs {
+                window_schema_cols.push(crate::Column {
+                    name: name.clone(),
+                    data_type: crate::DataType::Int8,
+                    nullable: true,
+                    primary_key: false,
+                    source_table: None,
+                    source_table_name: None,
+                    default_expr: None,
+                    unique: false,
+                    storage_mode: crate::ColumnStorageMode::Default,
+                });
+            }
+            let window_schema = Arc::new(Schema {
+                columns: window_schema_cols,
+            });
+
+            let window_op = WindowOperator::new(input_op, window_exprs, window_schema, self.parameters.clone());
+
+            let modified_exprs: Vec<LogicalExpr> = exprs
+                .iter()
+                .enumerate()
+                .map(|(i, expr)| match window_indices.get(&i) {
+                    Some(&k) => LogicalExpr::BoundColumn {
+                        index: input_col_count + k,
+                        table: None,
+                        name: aliases.get(i).cloned().unwrap_or_default(),
+                    },
+                    None => expr.clone(),
+                })
+                .collect();
+
+            Ok(Box::new(
+                ProjectOperator::new_with_distinct_on(
+                    Box::new(window_op),
+                    modified_exprs,
+                    aliases.to_vec(),
+                    distinct,
+                    distinct_on.clone(),
+                    self.parameters.clone(),
+                )
+                .with_timeout(self.timeout_ctx.clone()),
+            ))
+        } else {
+            if !distinct && distinct_on.is_none() {
+                if let Some(projected_join) = join::handle_projected_join(self, input, exprs, aliases)? {
+                    return Ok(projected_join);
+                }
+            }
+
+            let input_op = match self.try_projected_filter_scan(input, exprs, distinct, distinct_on)? {
+                Some(op) => op,
+                None => self.plan_to_operator(input)?,
+            };
+            let input_schema = input_op.schema();
+            let outer_schema = self.project_outer_schema(input, &input_schema);
+            if !distinct
+                && distinct_on.is_none()
+                && exprs
+                    .iter()
+                    .any(|e| self.expr_has_correlated_subquery(e, &outer_schema))
+            {
+                use crate::sql::TypeInference;
+                let columns = aliases
+                    .iter()
+                    .zip(exprs.iter())
+                    .map(|(alias, expr)| crate::Column {
+                        name: alias.clone(),
+                        data_type: expr.infer_type(&input_schema).unwrap_or(crate::DataType::Text),
+                        nullable: true,
+                        primary_key: false,
+                        source_table: None,
+                        source_table_name: None,
+                        default_expr: None,
+                        unique: false,
+                        storage_mode: crate::ColumnStorageMode::Default,
+                    })
+                    .collect();
+                let output_schema = Arc::new(Schema { columns });
+                let evaluator =
+                    crate::sql::Evaluator::with_parameters(input_schema.clone(), self.parameters.clone());
+                let mut input_op = input_op;
+                let mut out: Vec<Tuple> = Vec::new();
+                while let Some(row) = input_op.next()? {
+                    if let Some(ref ctx) = self.timeout_ctx {
+                        ctx.check_timeout()?;
+                    }
+                    let mut values = Vec::with_capacity(exprs.len());
+                    for e in exprs.iter() {
+                        let bound = self.materialize_subqueries_with_outer(e, &outer_schema, &row)?;
+                        values.push(evaluator.evaluate(&bound, &row)?);
+                    }
+                    let mut t = Tuple::new(values);
+                    t.row_id = row.row_id;
+                    out.push(t);
+                }
+                return Ok(Box::new(scan::MaterializedOperator::new(out, output_schema)));
+            }
+            let materialized_exprs: Vec<LogicalExpr> = exprs
+                .iter()
+                .map(|e| self.materialize_subqueries(e))
+                .collect::<Result<Vec<_>>>()?;
+            Ok(Box::new(
+                ProjectOperator::new_with_distinct_on(
+                    input_op,
+                    materialized_exprs,
+                    aliases.to_vec(),
+                    distinct,
+                    distinct_on.clone(),
+                    self.parameters.clone(),
+                )
+                .with_timeout(self.timeout_ctx.clone()),
+            ))
+        }
+    }
+
+    #[inline(never)]
+    fn handle_ddl_misc_plan(&mut self, plan: &LogicalPlan) -> Result<Box<dyn PhysicalOperator>> {
+        match plan {
             LogicalPlan::CreateSequence {
                 name,
                 if_not_exists,
@@ -7195,27 +7363,18 @@ impl<'a> Executor<'a> {
                 cycle,
                 owned_by,
             } => {
-                // Build and durably persist the FULL sequence definition so it
-                // is discoverable (pg_sequences / information_schema) and
-                // survives restart. Returns an empty result set (DDL).
                 let storage = self
                     .storage
                     .ok_or_else(|| Error::query_execution("CREATE SEQUENCE requires storage context".to_string()))?;
                 #[cfg(feature = "internal-tests")]
                 crate::sql::sequences::run_before_ddl_owner();
                 let written = crate::sql::sequences::with_sequence_ddl_owner(storage, name, || {
-                    // Strict PostgreSQL 18 semantics (sprinter 0a67a0637345):
-                    // IF NOT EXISTS is a clean no-op preserving both definition
-                    // and durable high-water state; a duplicate CREATE without
-                    // IF NOT EXISTS fails with 42P07 (`relation "..." already
-                    // exists`). Use `ALTER SEQUENCE ... RESTART WITH` to re-seed.
                     if storage.catalog().sequence_exists(name)? {
                         if *if_not_exists {
                             return Ok(None);
                         }
                         return Err(Error::query_execution(format!("relation \"{name}\" already exists")));
                     }
-
                     let def = Self::build_sequence_def(
                         name,
                         data_type.as_deref(),
@@ -7229,9 +7388,6 @@ impl<'a> Executor<'a> {
                         *cycle,
                         owned_by.clone(),
                     )?;
-
-                    // Spec R5.3: the definition, the new sequence's seed state and the
-                    // logical-WAL entry (GH#36) are ONE write group.
                     let seed = crate::storage::PersistedSeqState {
                         last_reserved: def.start_value,
                         is_called: false,
@@ -7253,12 +7409,9 @@ impl<'a> Executor<'a> {
                 crate::sql::sequences::run_before_ddl_owner();
                 let written = crate::sql::sequences::with_sequence_ddl_owner(storage, &action.name, || {
                     let catalog = storage.catalog();
-
                     let mut def = match catalog.get_sequence(&action.name)? {
                         Some(d) => d,
-                        None if action.if_exists => {
-                            return Ok(None);
-                        }
+                        None if action.if_exists => return Ok(None),
                         None => {
                             return Err(Error::query_execution(format!(
                                 "relation \"{}\" does not exist",
@@ -7266,14 +7419,8 @@ impl<'a> Executor<'a> {
                             )));
                         }
                     };
-
-                    // Whether this ALTER explicitly set MIN/MAXVALUE (so an AS-type
-                    // change does NOT clobber an explicitly-set bound this stmt).
                     let min_set = action.min_value.is_some();
                     let max_set = action.max_value.is_some();
-
-                    // AS <type>: re-derive bounds from the new type for any bound
-                    // not explicitly set in this ALTER.
                     if let Some(new_type) = &action.data_type {
                         def.data_type = new_type.clone();
                         let incr_sign = action.increment.unwrap_or(def.increment_by);
@@ -7285,7 +7432,6 @@ impl<'a> Executor<'a> {
                             def.max_value = if incr_sign >= 0 { tmax } else { -1 };
                         }
                     }
-
                     if let Some(incr) = action.increment {
                         if incr == 0 {
                             return Err(Error::sequence_parameter_invalid(
@@ -7306,7 +7452,6 @@ impl<'a> Executor<'a> {
                     match &action.min_value {
                         Some(Some(n)) => def.min_value = *n,
                         Some(None) => {
-                            // NO MINVALUE -> type/sign default.
                             let (tmin, _) = crate::storage::PersistedSequence::type_bounds(&def.data_type);
                             def.min_value = if def.increment_by >= 0 { 1 } else { tmin };
                         }
@@ -7331,7 +7476,6 @@ impl<'a> Executor<'a> {
                         }
                         None => {}
                     }
-
                     if def.min_value > def.max_value {
                         return Err(Error::sequence_parameter_invalid(format!(
                             "ALTER SEQUENCE \"{}\": MINVALUE ({}) must be <= MAXVALUE ({})",
@@ -7344,20 +7488,9 @@ impl<'a> Executor<'a> {
                             action.name, def.start_value, def.min_value, def.max_value
                         )));
                     }
-
-                    // RESTART rewrites the durable high-water (acts like
-                    // setval(., false) to the restart point): the next nextval
-                    // returns exactly that value. Some(None) -> start; Some(n) -> n.
                     let restart = match action.restart {
                         Some(restart) => {
                             let target = restart.unwrap_or(def.start_value);
-                            // BOUND-SAFETY invariant: the not-called refill branch serves
-                            // the RESTART target directly (no clamp on `first`), so an
-                            // out-of-range target would make nextval return a value
-                            // outside [min,max]. Validated BEFORE anything is written
-                            // (spec R5.3: a refused RESTART used to leave the new
-                            // definition behind; CREATE validates START and setval
-                            // validates its value the same way).
                             if target < def.min_value || target > def.max_value {
                                 return Err(Error::sequence_parameter_invalid(format!(
                                     "ALTER SEQUENCE \"{}\": RESTART value ({}) out of bounds [{}, {}]",
@@ -7371,8 +7504,6 @@ impl<'a> Executor<'a> {
                         }
                         None => None,
                     };
-                    // Spec R5.3: the definition, the RESTART state and the logical-WAL
-                    // entry (GH#36) are ONE write group.
                     let mut ddl = crate::storage::DdlBatch::new(storage);
                     catalog.stage_sequence(&def, true, restart.as_ref(), &mut ddl)?;
                     ddl.commit().map(Some)
@@ -7393,8 +7524,6 @@ impl<'a> Executor<'a> {
                     if !*if_exists && !catalog.sequence_exists(name)? {
                         return Err(Error::query_execution(format!("sequence \"{name}\" does not exist")));
                     }
-                    // Spec R5.3: both deletes and the logical-WAL entry (GH#36) are ONE
-                    // write group.
                     let mut ddl = crate::storage::DdlBatch::new(storage);
                     crate::storage::Catalog::stage_sequence_drop(name, &mut ddl)?;
                     ddl.commit().map(Some)
@@ -7404,16 +7533,6 @@ impl<'a> Executor<'a> {
                 }
                 self.empty_ddl_result()
             }
-            // ---------------------------------------------------------------
-            // Role / ACL DDL. ONE implementation, reached by BOTH DML executor
-            // families: the text family (`execute_in_transaction_inner`'s
-            // catch-all → `query_plan_with_params` → `Executor::execute`) and
-            // the params family (`execute_plan_with_params_inner`'s catch-all →
-            // `Executor::execute`). Nothing family-specific may be added here.
-            //
-            // Who may run them is decided by `crate::privileges`: role DDL at
-            // the gate, grants where they execute.
-            // ---------------------------------------------------------------
             LogicalPlan::CreateRole {
                 name,
                 if_not_exists,
@@ -7515,14 +7634,6 @@ impl<'a> Executor<'a> {
                 self.empty_ddl_result()
             }
             LogicalPlan::DropRole { name, if_exists } => {
-                // DATA-LOSS FIX (companion to the planner's `ObjectType::Role`
-                // arm). `DROP ROLE x` used to be planned as `DROP TABLE x` and
-                // silently dropped a same-named table. It lands here, where it
-                // can NEVER touch a relation.
-                //
-                // The "does not exist" message deliberately avoids the words
-                // "table"/"relation" so the PG wire's message-shape SQLSTATE
-                // classifier maps it to 42704 undefined_object, not 42P01.
                 let catalog = self.acl_catalog("DROP ROLE")?;
                 if crate::storage::is_reserved_role_name(name) {
                     return Err(Error::query_execution(format!("cannot drop built-in role \"{name}\"")));
@@ -7533,10 +7644,6 @@ impl<'a> Executor<'a> {
                     }
                     return Err(Error::query_execution(format!("role \"{name}\" does not exist")));
                 }
-                // PostgreSQL parity: a role holding grants cannot be dropped.
-                // This is a REFERENTIAL check on the ACL catalog, not a
-                // privilege check — it stops the catalog from keeping grant
-                // rows that name a role nobody can see any more.
                 crate::privileges::statement::before_drop_role(&catalog, name)?;
                 catalog.delete_role(name)?;
                 self.empty_ddl_result()
@@ -7585,36 +7692,13 @@ impl<'a> Executor<'a> {
                 self.empty_ddl_result()
             }
             LogicalPlan::CreateEnumType { name, labels } => {
-                // KanttBan #20 (v3.31.0). Persist the enum labels in
-                // the catalog. CREATE TABLE statements that reference
-                // this type will resolve through
-                // `Catalog::get_enum_labels` and synthesize a CHECK
-                // constraint at plan time. No IF NOT EXISTS at the
-                // syntax level (drizzle wraps in DO+EXCEPTION);
-                // duplicate names silently overwrite for now —
-                // matches PG behaviour close enough for the
-                // idempotent migration pattern.
                 let storage = self
                     .storage
                     .ok_or_else(|| Error::query_execution("CREATE TYPE requires storage context".to_string()))?;
                 storage.catalog().register_enum_type(name, labels)?;
-                Ok(Box::new(
-                    ScanOperator::new(
-                        String::new(),
-                        Arc::new(crate::Schema { columns: vec![] }),
-                        None,
-                        vec![],
-                        vec![],
-                    )
-                    .with_timeout(self.timeout_ctx()),
-                ))
+                self.empty_ddl_result()
             }
             LogicalPlan::CreateSchema { name, if_not_exists } => {
-                // Record the schema in the catalog (`meta:schema:<name>`) so it
-                // exists as a namespace even while empty. Tables created under it
-                // key as `name.<table>` (planner resolution), so no member
-                // records are needed. Duplicate without IF NOT EXISTS errors
-                // (PostgreSQL parity).
                 let storage = self
                     .storage
                     .ok_or_else(|| Error::query_execution("CREATE SCHEMA requires storage context".to_string()))?;
@@ -7622,16 +7706,7 @@ impl<'a> Executor<'a> {
                 if !created && !*if_not_exists {
                     return Err(Error::query_execution(format!("schema \"{name}\" already exists")));
                 }
-                Ok(Box::new(
-                    ScanOperator::new(
-                        String::new(),
-                        Arc::new(crate::Schema { columns: vec![] }),
-                        None,
-                        vec![],
-                        vec![],
-                    )
-                    .with_timeout(self.timeout_ctx()),
-                ))
+                self.empty_ddl_result()
             }
             LogicalPlan::DropSchema {
                 names,
@@ -7663,127 +7738,40 @@ impl<'a> Executor<'a> {
                     }
                     Ok(())
                 })?;
-                Ok(Box::new(
-                    ScanOperator::new(
-                        String::new(),
-                        Arc::new(crate::Schema { columns: vec![] }),
-                        None,
-                        vec![],
-                        vec![],
-                    )
-                    .with_timeout(self.timeout_ctx()),
-                ))
+                self.empty_ddl_result()
             }
-            // GH#40: LISTEN / UNLISTEN / NOTIFY for the calling session.
             LogicalPlan::Notification(command) => {
                 if let Some(state) = crate::session_scoped_state_tls() {
                     state.ensure_notify_txn_armed();
                 }
                 crate::notify::run_command(command)?;
-                Ok(Box::new(
-                    ScanOperator::new(
-                        String::new(),
-                        Arc::new(crate::Schema { columns: vec![] }),
-                        None,
-                        vec![],
-                        vec![],
-                    )
-                    .with_timeout(self.timeout_ctx()),
-                ))
+                self.empty_ddl_result()
             }
-            // Policies and the table switches (`crate::rls::command`).
             LogicalPlan::RowSecurity(command) => {
                 let storage = self
                     .storage
                     .ok_or_else(|| Error::execution("No storage engine available"))?;
                 crate::rls::command::execute(storage, command)?;
-                Ok(Box::new(
-                    ScanOperator::new(
-                        String::new(),
-                        Arc::new(crate::Schema { columns: vec![] }),
-                        None,
-                        vec![],
-                        vec![],
-                    )
-                    .with_timeout(self.timeout_ctx()),
-                ))
+                self.empty_ddl_result()
             }
-            // The body of a `security_invoker = false` view that the row-level
-            // security rewrite did not replace: refused, never run unfiltered.
             LogicalPlan::ViewAsOwner { view, .. } => Err(crate::rls::view::not_rewritten(view)),
-            LogicalPlan::Noop => {
-                // Any statement the planner maps to Noop parses and succeeds
-                // with zero effect — same empty-result shape as CreateSchema
-                // above. GRANT/REVOKE NO LONGER LAND HERE: they plan to
-                // `GrantPrivileges` / `RevokePrivileges` and persist an ACL
-                // record instead of vanishing while reporting success.
-                Ok(Box::new(
-                    ScanOperator::new(
-                        String::new(),
-                        Arc::new(crate::Schema { columns: vec![] }),
-                        None,
-                        vec![],
-                        vec![],
-                    )
-                    .with_timeout(self.timeout_ctx()),
-                ))
-            }
+            LogicalPlan::Noop => self.empty_ddl_result(),
             LogicalPlan::DropEnumType { name, if_exists } => {
                 let storage = self
                     .storage
                     .ok_or_else(|| Error::query_execution("DROP TYPE requires storage context".to_string()))?;
                 storage.catalog().drop_pg_type(name, *if_exists)?;
-                Ok(Box::new(
-                    ScanOperator::new(
-                        String::new(),
-                        Arc::new(crate::Schema { columns: vec![] }),
-                        None,
-                        vec![],
-                        vec![],
-                    )
-                    .with_timeout(self.timeout_ctx()),
-                ))
+                self.empty_ddl_result()
             }
-            LogicalPlan::PgUtilityDdl(plan) => crate::sql::pg_ddl_exec::execute(self, plan),
+            LogicalPlan::PgUtilityDdl(pg_plan) => crate::sql::pg_ddl_exec::execute(self, pg_plan),
             LogicalPlan::CreateExtension { name, if_not_exists } => handle_create_extension(self, name, *if_not_exists),
             LogicalPlan::DropExtension { name, if_exists } => {
                 crate::sql::pg_ddl_exec::drop_pg_extension(self.storage_ref(), name, *if_exists)?;
-                Ok(Box::new(
-                    ScanOperator::new(
-                        String::new(),
-                        Arc::new(crate::Schema { columns: vec![] }),
-                        None,
-                        vec![],
-                        vec![],
-                    )
-                    .with_timeout(self.timeout_ctx()),
-                ))
+                self.empty_ddl_result()
             }
-            LogicalPlan::CreateDatabase { .. } | LogicalPlan::DropDatabase { .. } => {
-                // Handled at the EmbeddedDatabase layer (which has the
-                // TenantManager). The Executor never sees these plans
-                // because `execute_plan_with_params_inner` intercepts
-                // them before invoking the executor; this arm exists
-                // only for exhaustiveness.
-                Ok(Box::new(
-                    ScanOperator::new(
-                        String::new(),
-                        Arc::new(crate::Schema { columns: vec![] }),
-                        None,
-                        vec![],
-                        vec![],
-                    )
-                    .with_timeout(self.timeout_ctx()),
-                ))
-            }
+            LogicalPlan::CreateDatabase { .. } | LogicalPlan::DropDatabase { .. } => self.empty_ddl_result(),
             LogicalPlan::DropTable { name, if_exists } => ddl::handle_drop_table(self, name, *if_exists, false),
             LogicalPlan::DropTableCascade { name, if_exists } => ddl::handle_drop_table(self, name, *if_exists, true),
-            // DROP INDEX. Placed in the SHARED `plan_to_operator` (exactly like
-            // DROP TABLE and DROP ROLE) so that `db.execute()` and
-            // `db.execute_params()` — the latter being what the PostgreSQL
-            // extended protocol, and therefore every real driver, uses — reach
-            // ONE implementation. It resolves the name in the `meta:index:`
-            // namespace only and can never touch a relation.
             LogicalPlan::DropIndex { name, if_exists } => ddl::handle_drop_index(self, name, *if_exists),
             LogicalPlan::DropMulti { drops } => {
                 let tables: Option<Vec<_>> = drops
@@ -7797,22 +7785,10 @@ impl<'a> Executor<'a> {
                 if let Some(tables) = tables {
                     return ddl::handle_drop_tables(self, &tables);
                 }
-                // Execute each non-table drop in sequence. DDL side effects happen during
-                // physical planning (as for the other Drop nodes here), so this
-                // recursion performs every drop; the operators are discarded.
                 for drop in drops {
                     let _ = self.plan_to_operator(drop)?;
                 }
-                Ok(Box::new(
-                    ScanOperator::new(
-                        String::new(),
-                        Arc::new(crate::Schema { columns: vec![] }),
-                        None,
-                        vec![],
-                        vec![],
-                    )
-                    .with_timeout(self.timeout_ctx()),
-                ))
+                self.empty_ddl_result()
             }
             LogicalPlan::Truncate { table_name } => ddl::handle_truncate(self, table_name),
             LogicalPlan::TruncateTables {
@@ -7820,84 +7796,209 @@ impl<'a> Executor<'a> {
                 restart_identity,
                 cascade,
             } => ddl::handle_truncate_tables(self, table_names, *restart_identity, *cascade),
-            LogicalPlan::CreateBranch { .. }
-            | LogicalPlan::DropBranch { .. }
-            | LogicalPlan::AlterBranch { .. }
-            | LogicalPlan::ResetBranch { .. }
-            | LogicalPlan::MergeBranch { .. }
-            | LogicalPlan::UseBranch { .. }
-            | LogicalPlan::ShowBranches
-            | LogicalPlan::CreateMaterializedView { .. }
-            | LogicalPlan::RefreshMaterializedView { .. }
-            | LogicalPlan::DropMaterializedView { .. }
-            | LogicalPlan::AlterMaterializedView { .. }
-            | LogicalPlan::CreateView { .. }
-            | LogicalPlan::DropView { .. }
-            | LogicalPlan::SystemView { .. } => phase3::handle_phase3_operation(self, plan),
-            LogicalPlan::With { ctes, query, recursive } => {
-                // Materialize each CTE before executing the main query.
-                // CTEs are stored in cte_context and looked up during table scans.
-                let saved_hints = std::mem::take(&mut self.scan_decode_hints);
-                let res = (|| -> Result<Box<dyn PhysicalOperator>> {
-                    for (cte_name, cte_plan, column_aliases) in ctes {
-                        // Get the plan's schema and apply column aliases if present
-                        let original_schema = cte_plan.schema();
-                        let cte_schema = if let Some(aliases) = column_aliases {
-                            if aliases.len() == original_schema.columns.len() {
-                                // Rename columns using the aliases
-                                Arc::new(Schema::new(
-                                    original_schema
-                                        .columns
-                                        .iter()
-                                        .zip(aliases.iter())
-                                        .map(|(col, alias)| {
-                                            let mut new_col = col.clone();
-                                            new_col.name = alias.clone();
-                                            new_col
-                                        })
-                                        .collect(),
-                                ))
-                            } else {
-                                original_schema
-                            }
-                        } else {
+            _ => Err(Error::query_execution(format!(
+                "Operator not yet implemented: {:?}",
+                plan
+            ))),
+        }
+    }
+
+    #[inline(never)]
+    fn handle_with_plan(
+        &mut self,
+        ctes: &[(String, Box<LogicalPlan>, Option<Vec<String>>)],
+        query: &LogicalPlan,
+        recursive: bool,
+    ) -> Result<Box<dyn PhysicalOperator>> {
+        let saved_hints = std::mem::take(&mut self.scan_decode_hints);
+        let res = (|| -> Result<Box<dyn PhysicalOperator>> {
+            for (cte_name, cte_plan, column_aliases) in ctes {
+                let original_schema = cte_plan.schema();
+                let cte_schema = if let Some(aliases) = column_aliases {
+                    if aliases.len() == original_schema.columns.len() {
+                        Arc::new(Schema::new(
                             original_schema
+                                .columns
+                                .iter()
+                                .zip(aliases.iter())
+                                .map(|(col, alias)| {
+                                    let mut new_col = col.clone();
+                                    new_col.name = alias.clone();
+                                    new_col
+                                })
+                                .collect(),
+                        ))
+                    } else {
+                        original_schema
+                    }
+                } else {
+                    original_schema
+                };
+
+                if recursive {
+                    const MAX_RECURSION_DEPTH: usize = 1000;
+                    const MAX_RECURSION_ROWS: usize = 5_000_000;
+
+                    let dedup_recursive = !matches!(cte_plan.as_ref(), LogicalPlan::Union { all: true, .. });
+                    let mut all_tuples: Vec<Tuple> = Vec::new();
+                    let mut seen = RecursiveTupleDedup::new();
+                    let mut iteration = 0;
+
+                    *self.recursive_base_scan_cache.borrow_mut() = Some(std::collections::HashMap::new());
+                    let rec_res = (|| -> Result<()> {
+                        let split_terms = match cte_plan.as_ref() {
+                            LogicalPlan::Union { left, right, .. }
+                                if !Self::plan_references_cte_name(left, cte_name) =>
+                            {
+                                Some((left.as_ref(), right.as_ref()))
+                            }
+                            _ => None,
                         };
 
-                        if *recursive {
-                            const MAX_RECURSION_DEPTH: usize = 1000;
-                            const MAX_RECURSION_ROWS: usize = 5_000_000;
+                        self.add_cte(CteData {
+                            name: cte_name.clone(),
+                            tuples: Arc::new(Vec::new()),
+                            schema: cte_schema.clone(),
+                        });
 
-                            let dedup_recursive = !matches!(cte_plan.as_ref(), LogicalPlan::Union { all: true, .. });
-                            let mut all_tuples: Vec<Tuple> = Vec::new();
-                            let mut seen = RecursiveTupleDedup::new();
-                            let mut iteration = 0;
+                        let (initial_plan, step_plan) = match split_terms {
+                            Some((anchor, rec_term)) => (anchor, rec_term),
+                            None => (cte_plan.as_ref(), cte_plan.as_ref()),
+                        };
 
-                            *self.recursive_base_scan_cache.borrow_mut() = Some(std::collections::HashMap::new());
-                            let rec_res = (|| -> Result<()> {
-                                let split_terms = match cte_plan.as_ref() {
-                                    LogicalPlan::Union { left, right, .. }
-                                        if !Self::plan_references_cte_name(left, cte_name) =>
-                                    {
-                                        Some((left.as_ref(), right.as_ref()))
+                        self.scan_decode_hints = scan::compute_scan_decode_hints(initial_plan);
+                        let mut cte_operator = self.plan_to_operator(initial_plan)?;
+                        let mut new_tuples = Vec::new();
+                        while let Some(tuple) = cte_operator.next()? {
+                            let keep = if dedup_recursive {
+                                let idx = all_tuples.len();
+                                seen.insert(&all_tuples, &tuple, idx)
+                            } else {
+                                true
+                            };
+                            if keep {
+                                all_tuples.push(tuple.clone());
+                                new_tuples.push(tuple);
+                                if all_tuples.len() > MAX_RECURSION_ROWS {
+                                    return Err(Error::query_execution(format!(
+                                        "Recursive CTE '{}' exceeded the {}-row materialization limit (possible runaway recursion)",
+                                        cte_name, MAX_RECURSION_ROWS
+                                    )));
+                                }
+                            }
+                        }
+
+                        let step_hints = if split_terms.is_some() {
+                            scan::compute_scan_decode_hints(step_plan)
+                        } else {
+                            std::mem::take(&mut self.scan_decode_hints)
+                        };
+                        self.scan_decode_hints = step_hints;
+
+                        let fast_step = if split_terms.is_some() {
+                            self.try_prepare_recursive_equi_step(step_plan, cte_name, &cte_schema)?
+                        } else {
+                            None
+                        };
+
+                        if let Some(ref pre_step) = fast_step {
+                            let mut cur_tuples = std::mem::take(&mut new_tuples);
+                            while !cur_tuples.is_empty() && iteration < MAX_RECURSION_DEPTH {
+                                if let Some(ref ctx) = self.timeout_ctx {
+                                    ctx.check_timeout()?;
+                                }
+                                iteration += 1;
+                                let mut produced_any_overflow = false;
+                                let mut next_tuples = Vec::new();
+                                for cte_tuple in &cur_tuples {
+                                    let Some(cte_key) =
+                                        cte_tuple.values.get(pre_step.cte_key_idx).and_then(|v| match v {
+                                            crate::Value::Int2(n) => Some(i64::from(*n)),
+                                            crate::Value::Int4(n) => Some(i64::from(*n)),
+                                            crate::Value::Int8(n) => Some(*n),
+                                            _ => None,
+                                        })
+                                    else {
+                                        continue;
+                                    };
+                                    let Some(matches) = pre_step.base_index.get(&cte_key) else {
+                                        continue;
+                                    };
+                                    for &base_pos in matches {
+                                        let Some(base_tuple) = pre_step.base_rows.get(base_pos) else {
+                                            continue;
+                                        };
+                                        let Some(tuple) = pre_step.project_row(base_tuple, cte_tuple)? else {
+                                            produced_any_overflow = true;
+                                            break;
+                                        };
+                                        let keep = if dedup_recursive {
+                                            let idx = all_tuples.len();
+                                            seen.insert(&all_tuples, &tuple, idx)
+                                        } else {
+                                            true
+                                        };
+                                        if keep {
+                                            all_tuples.push(tuple.clone());
+                                            next_tuples.push(tuple);
+                                            if all_tuples.len() > MAX_RECURSION_ROWS {
+                                                return Err(Error::query_execution(format!(
+                                                    "Recursive CTE '{}' exceeded the {}-row materialization limit (possible runaway recursion)",
+                                                    cte_name, MAX_RECURSION_ROWS
+                                                )));
+                                            }
+                                        }
                                     }
-                                    _ => None,
-                                };
-
+                                    if produced_any_overflow {
+                                        break;
+                                    }
+                                }
+                                if produced_any_overflow {
+                                    new_tuples = cur_tuples;
+                                    iteration -= 1;
+                                    break;
+                                }
+                                cur_tuples = next_tuples;
+                            }
+                            if iteration < MAX_RECURSION_DEPTH && !new_tuples.is_empty() {
+                                while !new_tuples.is_empty() && iteration < MAX_RECURSION_DEPTH {
+                                    iteration += 1;
+                                    self.add_cte(CteData {
+                                        name: cte_name.clone(),
+                                        tuples: Arc::new(std::mem::take(&mut new_tuples)),
+                                        schema: cte_schema.clone(),
+                                    });
+                                    let mut cte_operator = self.plan_to_operator(step_plan)?;
+                                    while let Some(tuple) = cte_operator.next()? {
+                                        let keep = if dedup_recursive {
+                                            let idx = all_tuples.len();
+                                            seen.insert(&all_tuples, &tuple, idx)
+                                        } else {
+                                            true
+                                        };
+                                        if keep {
+                                            all_tuples.push(tuple.clone());
+                                            new_tuples.push(tuple);
+                                            if all_tuples.len() > MAX_RECURSION_ROWS {
+                                                return Err(Error::query_execution(format!(
+                                                    "Recursive CTE '{}' exceeded the {}-row materialization limit (possible runaway recursion)",
+                                                    cte_name, MAX_RECURSION_ROWS
+                                                )));
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        } else {
+                            while !new_tuples.is_empty() && iteration < MAX_RECURSION_DEPTH {
+                                iteration += 1;
                                 self.add_cte(CteData {
                                     name: cte_name.clone(),
-                                    tuples: Arc::new(Vec::new()),
+                                    tuples: Arc::new(std::mem::take(&mut new_tuples)),
                                     schema: cte_schema.clone(),
                                 });
 
-                                let (initial_plan, step_plan) = match split_terms {
-                                    Some((anchor, rec_term)) => (anchor, rec_term),
-                                    None => (cte_plan.as_ref(), cte_plan.as_ref()),
-                                };
-
-                                self.scan_decode_hints = scan::compute_scan_decode_hints(initial_plan);
-                                let mut cte_operator = self.plan_to_operator(initial_plan)?;
-                                let mut new_tuples = Vec::new();
+                                let mut cte_operator = self.plan_to_operator(step_plan)?;
                                 while let Some(tuple) = cte_operator.next()? {
                                     let keep = if dedup_recursive {
                                         let idx = all_tuples.len();
@@ -7916,274 +8017,47 @@ impl<'a> Executor<'a> {
                                         }
                                     }
                                 }
-
-                                let step_hints = if split_terms.is_some() {
-                                    scan::compute_scan_decode_hints(step_plan)
-                                } else {
-                                    std::mem::take(&mut self.scan_decode_hints)
-                                };
-                                self.scan_decode_hints = step_hints;
-
-                                let fast_step = if split_terms.is_some() {
-                                    self.try_prepare_recursive_equi_step(step_plan, cte_name, &cte_schema)?
-                                } else {
-                                    None
-                                };
-
-                                if let Some(ref pre_step) = fast_step {
-                                    let mut cur_tuples = std::mem::take(&mut new_tuples);
-                                    while !cur_tuples.is_empty() && iteration < MAX_RECURSION_DEPTH {
-                                        if let Some(ref ctx) = self.timeout_ctx {
-                                            ctx.check_timeout()?;
-                                        }
-                                        iteration += 1;
-                                        let mut produced_any_overflow = false;
-                                        let mut next_tuples = Vec::new();
-                                        for cte_tuple in &cur_tuples {
-                                            let Some(cte_key) =
-                                                cte_tuple.values.get(pre_step.cte_key_idx).and_then(|v| match v {
-                                                    crate::Value::Int2(n) => Some(i64::from(*n)),
-                                                    crate::Value::Int4(n) => Some(i64::from(*n)),
-                                                    crate::Value::Int8(n) => Some(*n),
-                                                    _ => None,
-                                                })
-                                            else {
-                                                continue;
-                                            };
-                                            let Some(matches) = pre_step.base_index.get(&cte_key) else {
-                                                continue;
-                                            };
-                                            for &base_pos in matches {
-                                                let Some(base_tuple) = pre_step.base_rows.get(base_pos) else {
-                                                    continue;
-                                                };
-                                                let Some(tuple) = pre_step.project_row(base_tuple, cte_tuple)? else {
-                                                    produced_any_overflow = true;
-                                                    break;
-                                                };
-                                                let keep = if dedup_recursive {
-                                                    let idx = all_tuples.len();
-                                                    seen.insert(&all_tuples, &tuple, idx)
-                                                } else {
-                                                    true
-                                                };
-                                                if keep {
-                                                    all_tuples.push(tuple.clone());
-                                                    next_tuples.push(tuple);
-                                                    if all_tuples.len() > MAX_RECURSION_ROWS {
-                                                        return Err(Error::query_execution(format!(
-                                                            "Recursive CTE '{}' exceeded the {}-row materialization limit (possible runaway recursion)",
-                                                            cte_name, MAX_RECURSION_ROWS
-                                                        )));
-                                                    }
-                                                }
-                                            }
-                                            if produced_any_overflow {
-                                                break;
-                                            }
-                                        }
-                                        if produced_any_overflow {
-                                            new_tuples = cur_tuples;
-                                            iteration -= 1;
-                                            break;
-                                        }
-                                        cur_tuples = next_tuples;
-                                    }
-                                    if iteration < MAX_RECURSION_DEPTH && !new_tuples.is_empty() {
-                                        while !new_tuples.is_empty() && iteration < MAX_RECURSION_DEPTH {
-                                            iteration += 1;
-                                            self.add_cte(CteData {
-                                                name: cte_name.clone(),
-                                                tuples: Arc::new(std::mem::take(&mut new_tuples)),
-                                                schema: cte_schema.clone(),
-                                            });
-                                            let mut cte_operator = self.plan_to_operator(step_plan)?;
-                                            while let Some(tuple) = cte_operator.next()? {
-                                                let keep = if dedup_recursive {
-                                                    let idx = all_tuples.len();
-                                                    seen.insert(&all_tuples, &tuple, idx)
-                                                } else {
-                                                    true
-                                                };
-                                                if keep {
-                                                    all_tuples.push(tuple.clone());
-                                                    new_tuples.push(tuple);
-                                                    if all_tuples.len() > MAX_RECURSION_ROWS {
-                                                        return Err(Error::query_execution(format!(
-                                                            "Recursive CTE '{}' exceeded the {}-row materialization limit (possible runaway recursion)",
-                                                            cte_name, MAX_RECURSION_ROWS
-                                                        )));
-                                                    }
-                                                }
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    while !new_tuples.is_empty() && iteration < MAX_RECURSION_DEPTH {
-                                        iteration += 1;
-                                        self.add_cte(CteData {
-                                            name: cte_name.clone(),
-                                            tuples: Arc::new(std::mem::take(&mut new_tuples)),
-                                            schema: cte_schema.clone(),
-                                        });
-
-                                        let mut cte_operator = self.plan_to_operator(step_plan)?;
-                                        while let Some(tuple) = cte_operator.next()? {
-                                            let keep = if dedup_recursive {
-                                                let idx = all_tuples.len();
-                                                seen.insert(&all_tuples, &tuple, idx)
-                                            } else {
-                                                true
-                                            };
-                                            if keep {
-                                                all_tuples.push(tuple.clone());
-                                                new_tuples.push(tuple);
-                                                if all_tuples.len() > MAX_RECURSION_ROWS {
-                                                    return Err(Error::query_execution(format!(
-                                                        "Recursive CTE '{}' exceeded the {}-row materialization limit (possible runaway recursion)",
-                                                        cte_name, MAX_RECURSION_ROWS
-                                                    )));
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-
-                                if iteration >= MAX_RECURSION_DEPTH {
-                                    tracing::warn!(
-                                        "Recursive CTE '{}' reached maximum recursion depth {}",
-                                        cte_name,
-                                        MAX_RECURSION_DEPTH
-                                    );
-                                }
-                                Ok(())
-                            })();
-                            *self.recursive_base_scan_cache.borrow_mut() = None;
-                            rec_res?;
-
-                            self.add_cte(CteData {
-                                name: cte_name.clone(),
-                                tuples: Arc::new(all_tuples),
-                                schema: cte_schema,
-                            });
-                        } else {
-                            // Non-recursive CTE: compute scoped decode hints before executing
-                            self.scan_decode_hints = scan::compute_scan_decode_hints(cte_plan);
-                            let mut cte_operator = self.plan_to_operator(cte_plan)?;
-                            let mut tuples = Vec::new();
-                            while let Some(tuple) = cte_operator.next()? {
-                                tuples.push(tuple);
                             }
-
-                            // Store the CTE in context for later lookup during scans
-                            self.add_cte(CteData {
-                                name: cte_name.clone(),
-                                tuples: Arc::new(tuples),
-                                schema: cte_schema,
-                            });
                         }
+
+                        if iteration >= MAX_RECURSION_DEPTH {
+                            tracing::warn!(
+                                "Recursive CTE '{}' reached maximum recursion depth {}",
+                                cte_name,
+                                MAX_RECURSION_DEPTH
+                            );
+                        }
+                        Ok(())
+                    })();
+                    *self.recursive_base_scan_cache.borrow_mut() = None;
+                    rec_res?;
+
+                    self.add_cte(CteData {
+                        name: cte_name.clone(),
+                        tuples: Arc::new(all_tuples),
+                        schema: cte_schema,
+                    });
+                } else {
+                    self.scan_decode_hints = scan::compute_scan_decode_hints(cte_plan);
+                    let mut cte_operator = self.plan_to_operator(cte_plan)?;
+                    let mut tuples = Vec::new();
+                    while let Some(tuple) = cte_operator.next()? {
+                        tuples.push(tuple);
                     }
 
-                    // Compute scoped decode hints for the main body query referencing materialized CTEs.
-                    self.scan_decode_hints = scan::compute_scan_decode_hints(query);
-                    self.plan_to_operator(query)
-                })();
-                self.scan_decode_hints = saved_hints;
-                res
+                    self.add_cte(CteData {
+                        name: cte_name.clone(),
+                        tuples: Arc::new(tuples),
+                        schema: cte_schema,
+                    });
+                }
             }
-            LogicalPlan::Explain { input, options } => explain::handle_explain(self, input, options),
-            LogicalPlan::DualScan => {
-                // DualScan returns a single row with no columns
-                // Used as input for SELECT without FROM (e.g., SELECT 1+1)
-                Ok(Box::new(DualScanOperator::new()))
-            }
-            // Procedural SQL statements
-            // An `Executor` holds no `FunctionRegistry` handle, so it cannot create or
-            // drop a routine — only `EmbeddedDatabase`'s four shared helpers
-            // (`execute_create_function_plan` and friends) can, and BOTH DML executor
-            // families now dispatch these four plans there before reaching this operator
-            // builder. Anything still landing here must FAIL.
-            //
-            // These four used to return `StatusMessageOperator::new("Function 'x'
-            // created")` — a success that registered nothing, persisted nothing and
-            // counted its own status line as one affected row. That was the whole of
-            // CREATE FUNCTION / CREATE PROCEDURE for the params family, i.e. for every
-            // extended-protocol client (psycopg server-side bind, JDBC, sqlx, Drizzle,
-            // node-postgres). A loud error cannot be mistaken for the routine existing.
-            // Same shape and same rationale as the `Call` arm directly below — see the
-            // v4.12.0 precedent.
-            LogicalPlan::CreateFunction { name, .. } => Err(Error::query_execution(format!(
-                "Function '{}' was NOT created: this execution path cannot register functions. \
-                 Issue CREATE FUNCTION through execute() or execute_params() (it is DDL, not a query).",
-                name
-            ))),
-            LogicalPlan::CreateProcedure { name, .. } => Err(Error::query_execution(format!(
-                "Procedure '{}' was NOT created: this execution path cannot register procedures. \
-                 Issue CREATE PROCEDURE through execute() or execute_params() (it is DDL, not a query).",
-                name
-            ))),
-            LogicalPlan::DropFunction { name, .. } => Err(Error::query_execution(format!(
-                "Function '{}' was NOT dropped: this execution path cannot drop functions. \
-                 Issue DROP FUNCTION through execute() or execute_params() (it is DDL, not a query).",
-                name
-            ))),
-            LogicalPlan::DropProcedure { name, .. } => Err(Error::query_execution(format!(
-                "Procedure '{}' was NOT dropped: this execution path cannot drop procedures. \
-                 Issue DROP PROCEDURE through execute() or execute_params() (it is DDL, not a query).",
-                name
-            ))),
-            LogicalPlan::MergeInto { .. } => Err(Error::query_execution(
-                "MERGE was NOT executed: this execution path cannot run it. Issue MERGE through \
-                 execute() or execute_params() (it changes rows, it is not a query).",
-            )),
-            LogicalPlan::Call { name, .. } => {
-                // An `Executor` holds no `FunctionRegistry` handle, so it cannot run a
-                // procedure body — only `EmbeddedDatabase::execute_call_plan` can, and both
-                // DML executor families now dispatch `Call` there before reaching this
-                // operator builder. Anything that still lands here (e.g. `query("CALL …")`,
-                // which plans a statement and hands it straight to the executor) must FAIL.
-                //
-                // This used to return `StatusMessageOperator::new("Procedure '<name>' called
-                // with N arguments")` — a success that ran nothing, checked nothing, and
-                // counted its own status line as one affected row. That silent no-op was the
-                // whole of `CALL` for the params family. A loud error is strictly better: it
-                // cannot be mistaken for the body having run.
-                Err(Error::query_execution(format!(
-                    "Procedure '{}' was NOT executed: this execution path cannot run procedure \
-                     bodies. Invoke the procedure with a CALL statement through execute() or \
-                     execute_params() (CALL returns no rows, so it is not a query).",
-                    name
-                )))
-            }
-            LogicalPlan::Do { .. } => {
-                // Same reason as `Call`: only `EmbeddedDatabase::execute_do_plan` runs a
-                // block, and both executor families dispatch `Do` there first.
-                Err(Error::query_execution(
-                    "the DO block was NOT executed: this execution path cannot run it. Issue DO \
-                     through execute() or execute_params() (DO returns no rows, so it is not a query).",
-                ))
-            }
-            LogicalPlan::CopyFile { .. } => Err(Error::query_execution(
-                "COPY file plans must be executed through EmbeddedDatabase::execute() or execute_params()",
-            )),
 
-            // HA Operations (ha-tier1 feature)
-            #[cfg(feature = "ha-tier1")]
-            LogicalPlan::Switchover { target_node } => ddl::handle_switchover(self, target_node),
-            #[cfg(feature = "ha-tier1")]
-            LogicalPlan::SwitchoverCheck { target_node } => ddl::handle_switchover_check(self, target_node),
-            #[cfg(feature = "ha-tier1")]
-            LogicalPlan::ClusterStatus => ddl::handle_cluster_status(self),
-            #[cfg(feature = "ha-tier1")]
-            LogicalPlan::SetNodeAlias { node_id, alias } => ddl::handle_set_node_alias(self, node_id, alias),
-            #[cfg(feature = "ha-tier1")]
-            LogicalPlan::ShowTopology => ddl::handle_show_topology(self),
-
-            _ => Err(Error::query_execution(format!(
-                "Operator not yet implemented: {:?}",
-                plan
-            ))),
-        }
+            self.scan_decode_hints = scan::compute_scan_decode_hints(query);
+            self.plan_to_operator(query)
+        })();
+        self.scan_decode_hints = saved_hints;
+        res
     }
 
     /// Get storage engine reference (for submodules)

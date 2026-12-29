@@ -3365,6 +3365,436 @@ impl LogicalPlan {
     }
 }
 
+/// Wrapper for an owned [`LogicalPlan`] that drops deeply nested plans and
+/// expressions iteratively on a heap work stack rather than recursing down the
+/// call stack.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SafeLogicalPlan(pub Option<LogicalPlan>);
+
+impl SafeLogicalPlan {
+    /// Wrap an owned `LogicalPlan` for iterative drop.
+    pub fn new(plan: LogicalPlan) -> Self {
+        Self(Some(plan))
+    }
+
+    /// Unwrap the inner `LogicalPlan` without running the iterative dropper.
+    pub fn into_inner(mut self) -> LogicalPlan {
+        self.0.take().unwrap_or(LogicalPlan::DualScan)
+    }
+
+    /// Take ownership of the inner `LogicalPlan`, leaving `None`.
+    pub fn take(&mut self) -> Option<LogicalPlan> {
+        self.0.take()
+    }
+}
+
+impl std::ops::Deref for SafeLogicalPlan {
+    type Target = LogicalPlan;
+
+    fn deref(&self) -> &Self::Target {
+        static DUAL_SCAN: LogicalPlan = LogicalPlan::DualScan;
+        self.0.as_ref().unwrap_or(&DUAL_SCAN)
+    }
+}
+
+impl Drop for SafeLogicalPlan {
+    fn drop(&mut self) {
+        if let Some(ref mut plan) = self.0 {
+            iterative_drop_logical_plan(plan);
+        }
+    }
+}
+
+fn push_returning_exprs(returning: Option<Vec<ReturningItem>>, expr_stack: &mut Vec<LogicalExpr>) {
+    if let Some(items) = returning {
+        for item in items {
+            if let ReturningItem::Expression { expr, .. } = item {
+                expr_stack.push(expr);
+            }
+        }
+    }
+}
+
+fn push_on_conflict_exprs(on_conflict: Option<OnConflictAction>, expr_stack: &mut Vec<LogicalExpr>) {
+    if let Some(OnConflictAction::DoUpdate {
+        assignments,
+        selection,
+        ..
+    }) = on_conflict
+    {
+        for (_, expr) in assignments {
+            expr_stack.push(expr);
+        }
+        if let Some(sel) = selection {
+            expr_stack.push(sel);
+        }
+    }
+}
+
+fn drain_logical_work(mut plan_stack: Vec<LogicalPlan>, mut expr_stack: Vec<LogicalExpr>) {
+    while !plan_stack.is_empty() || !expr_stack.is_empty() {
+        while let Some(node) = plan_stack.pop() {
+            match node {
+                LogicalPlan::Scan { .. }
+                | LogicalPlan::DropTable { .. }
+                | LogicalPlan::Truncate { .. }
+                | LogicalPlan::CreateIndex { .. }
+                | LogicalPlan::CreateSequence { .. }
+                | LogicalPlan::AlterSequence(_)
+                | LogicalPlan::DropSequence { .. }
+                | LogicalPlan::CreateEnumType { .. }
+                | LogicalPlan::DropEnumType { .. }
+                | LogicalPlan::PgUtilityDdl(_)
+                | LogicalPlan::CreateSchema { .. }
+                | LogicalPlan::DropSchema { .. }
+                | LogicalPlan::CreateExtension { .. }
+                | LogicalPlan::CreateDatabase { .. }
+                | LogicalPlan::DropDatabase { .. }
+                | LogicalPlan::DropExtension { .. }
+                | LogicalPlan::AlterColumnStorage { .. }
+                | LogicalPlan::AlterTableDropColumn { .. }
+                | LogicalPlan::AlterTableRenameColumn { .. }
+                | LogicalPlan::AlterTableAlterColumnNullability { .. }
+                | LogicalPlan::AlterTableRename { .. }
+                | LogicalPlan::AlterTableSetSchema { .. }
+                | LogicalPlan::AlterTableAddForeignKey { .. }
+                | LogicalPlan::AlterTableAlterConstraintEnforcement { .. }
+                | LogicalPlan::AlterTableDropConstraint { .. }
+                | LogicalPlan::CreateBranch { .. }
+                | LogicalPlan::DropBranch { .. }
+                | LogicalPlan::AlterBranch { .. }
+                | LogicalPlan::ResetBranch { .. }
+                | LogicalPlan::MergeBranch { .. }
+                | LogicalPlan::UseBranch { .. }
+                | LogicalPlan::ShowBranches
+                | LogicalPlan::RefreshMaterializedView { .. }
+                | LogicalPlan::DropMaterializedView { .. }
+                | LogicalPlan::AlterMaterializedView { .. }
+                | LogicalPlan::CreateView { .. }
+                | LogicalPlan::DropView { .. }
+                | LogicalPlan::DropTrigger { .. }
+                | LogicalPlan::StartTransaction
+                | LogicalPlan::Commit
+                | LogicalPlan::Rollback
+                | LogicalPlan::Savepoint { .. }
+                | LogicalPlan::ReleaseSavepoint { .. }
+                | LogicalPlan::RollbackToSavepoint { .. }
+                | LogicalPlan::Deallocate { .. }
+                | LogicalPlan::SetConstraints { .. }
+                | LogicalPlan::DropFunction { .. }
+                | LogicalPlan::DropProcedure { .. }
+                | LogicalPlan::DualScan
+                | LogicalPlan::Noop
+                | LogicalPlan::DropRole { .. }
+                | LogicalPlan::CreateRole { .. }
+                | LogicalPlan::AlterRole { .. }
+                | LogicalPlan::GrantPrivileges { .. }
+                | LogicalPlan::RevokePrivileges { .. }
+                | LogicalPlan::DropIndex { .. }
+                | LogicalPlan::AlterTableAddUnique { .. }
+                | LogicalPlan::AlterTableAddPrimaryKey { .. }
+                | LogicalPlan::DropTableCascade { .. }
+                | LogicalPlan::Notification(_)
+                | LogicalPlan::RowSecurity(_)
+                | LogicalPlan::AccessControl(_)
+                | LogicalPlan::MergeInto { .. }
+                | LogicalPlan::Do { .. }
+                | LogicalPlan::TruncateTables { .. } => {}
+                #[cfg(feature = "ha-tier1")]
+                LogicalPlan::Switchover { .. }
+                | LogicalPlan::SwitchoverCheck { .. }
+                | LogicalPlan::ClusterStatus
+                | LogicalPlan::SetNodeAlias { .. }
+                | LogicalPlan::ShowTopology => {}
+                LogicalPlan::FilteredScan { predicate, .. } => {
+                    if let Some(p) = predicate {
+                        expr_stack.push(p);
+                    }
+                }
+                LogicalPlan::Filter { input, predicate } => {
+                    plan_stack.push(*input);
+                    expr_stack.push(predicate);
+                }
+                LogicalPlan::Project {
+                    input,
+                    exprs,
+                    distinct_on,
+                    ..
+                } => {
+                    plan_stack.push(*input);
+                    expr_stack.extend(exprs);
+                    if let Some(don) = distinct_on {
+                        expr_stack.extend(don);
+                    }
+                }
+                LogicalPlan::Aggregate {
+                    input,
+                    group_by,
+                    aggr_exprs,
+                    having,
+                } => {
+                    plan_stack.push(*input);
+                    expr_stack.extend(group_by);
+                    expr_stack.extend(aggr_exprs);
+                    if let Some(h) = having {
+                        expr_stack.push(h);
+                    }
+                }
+                LogicalPlan::Join { left, right, on, .. } => {
+                    plan_stack.push(*left);
+                    plan_stack.push(*right);
+                    if let Some(e) = on {
+                        expr_stack.push(e);
+                    }
+                }
+                LogicalPlan::Sort { input, exprs, .. } => {
+                    plan_stack.push(*input);
+                    expr_stack.extend(exprs);
+                }
+                LogicalPlan::Limit { input, .. } => {
+                    plan_stack.push(*input);
+                }
+                LogicalPlan::Union { left, right, .. }
+                | LogicalPlan::Intersect { left, right, .. }
+                | LogicalPlan::Except { left, right, .. } => {
+                    plan_stack.push(*left);
+                    plan_stack.push(*right);
+                }
+                LogicalPlan::Insert {
+                    values,
+                    returning,
+                    on_conflict,
+                    ..
+                } => {
+                    for row in values {
+                        expr_stack.extend(row);
+                    }
+                    push_returning_exprs(returning, &mut expr_stack);
+                    push_on_conflict_exprs(on_conflict, &mut expr_stack);
+                }
+                LogicalPlan::InsertSelect {
+                    source,
+                    returning,
+                    on_conflict,
+                    ..
+                } => {
+                    plan_stack.push(*source);
+                    push_returning_exprs(returning, &mut expr_stack);
+                    push_on_conflict_exprs(on_conflict, &mut expr_stack);
+                }
+                LogicalPlan::CreateTable {
+                    columns, constraints, ..
+                } => {
+                    for col in columns {
+                        if let Some(def) = col.default {
+                            expr_stack.push(def);
+                        }
+                    }
+                    for c in constraints {
+                        if let TableConstraint::Check { expression, .. } = c {
+                            expr_stack.push(expression);
+                        }
+                    }
+                }
+                LogicalPlan::DropMulti { drops } => {
+                    plan_stack.extend(drops);
+                }
+                LogicalPlan::Update {
+                    assignments,
+                    selection,
+                    returning,
+                    ..
+                } => {
+                    for (_, expr) in assignments {
+                        expr_stack.push(expr);
+                    }
+                    if let Some(sel) = selection {
+                        expr_stack.push(sel);
+                    }
+                    push_returning_exprs(returning, &mut expr_stack);
+                }
+                LogicalPlan::Delete {
+                    selection, returning, ..
+                } => {
+                    if let Some(sel) = selection {
+                        expr_stack.push(sel);
+                    }
+                    push_returning_exprs(returning, &mut expr_stack);
+                }
+                LogicalPlan::AlterTableAddColumn { column_def, .. } => {
+                    if let Some(def) = column_def.default {
+                        expr_stack.push(def);
+                    }
+                }
+                LogicalPlan::AlterTableMulti { operations } => {
+                    plan_stack.extend(operations);
+                }
+                LogicalPlan::CreateMaterializedView { query, .. } => {
+                    plan_stack.push(*query);
+                }
+                LogicalPlan::SystemView { args, .. } | LogicalPlan::TableFunction { args, .. } => {
+                    expr_stack.extend(args);
+                }
+                LogicalPlan::With { ctes, query, .. } => {
+                    for (_, cte_plan, _) in ctes {
+                        plan_stack.push(*cte_plan);
+                    }
+                    plan_stack.push(*query);
+                }
+                LogicalPlan::CreateTrigger {
+                    when_condition, body, ..
+                } => {
+                    if let Some(w) = when_condition {
+                        expr_stack.push(*w);
+                    }
+                    plan_stack.extend(body);
+                }
+                LogicalPlan::Explain { input, .. } => {
+                    plan_stack.push(*input);
+                }
+                LogicalPlan::Prepare { statement, .. } => {
+                    plan_stack.push(*statement);
+                }
+                LogicalPlan::Execute { parameters, .. } => {
+                    expr_stack.extend(parameters);
+                }
+                LogicalPlan::CreateFunction { params, .. } | LogicalPlan::CreateProcedure { params, .. } => {
+                    for param in params {
+                        if let Some(def) = param.default {
+                            expr_stack.push(def);
+                        }
+                    }
+                }
+                LogicalPlan::Call { args, .. } => {
+                    expr_stack.extend(args);
+                }
+                LogicalPlan::CreateTableAs { query, .. } => {
+                    plan_stack.push(*query);
+                }
+                LogicalPlan::AlterTableAddCheck { expression, .. } => {
+                    expr_stack.push(expression);
+                }
+                LogicalPlan::ViewAsOwner { input, .. } => {
+                    plan_stack.push(*input);
+                }
+                LogicalPlan::AlterTableAlterColumn { action, .. } => match action {
+                    AlterColumnAction::SetDefault(e) => expr_stack.push(*e),
+                    AlterColumnAction::SetDataType { using: Some(e), .. } => expr_stack.push(*e),
+                    AlterColumnAction::DropDefault
+                    | AlterColumnAction::SetDataType { using: None, .. }
+                    | AlterColumnAction::AddIdentity
+                    | AlterColumnAction::DropIdentity { .. }
+                    | AlterColumnAction::SetStatistics(_) => {}
+                },
+                LogicalPlan::LockRows { input, .. } => {
+                    plan_stack.push(*input);
+                }
+                LogicalPlan::CopyFile { query, .. } => {
+                    if let Some(q) = query {
+                        plan_stack.push(*q);
+                    }
+                }
+            }
+        }
+
+        while let Some(expr) = expr_stack.pop() {
+            match expr {
+                LogicalExpr::Column { .. }
+                | LogicalExpr::Literal(_)
+                | LogicalExpr::DefaultValue
+                | LogicalExpr::Wildcard
+                | LogicalExpr::Parameter { .. }
+                | LogicalExpr::NewRow { .. }
+                | LogicalExpr::OldRow { .. }
+                | LogicalExpr::BoundColumn { .. } => {}
+                LogicalExpr::BinaryExpr { left, right, .. } => {
+                    expr_stack.push(*left);
+                    expr_stack.push(*right);
+                }
+                LogicalExpr::UnaryExpr { expr, .. }
+                | LogicalExpr::Cast { expr, .. }
+                | LogicalExpr::IsNull { expr, .. }
+                | LogicalExpr::InSet { expr, .. } => {
+                    expr_stack.push(*expr);
+                }
+                LogicalExpr::AggregateFunction { args, .. } | LogicalExpr::ScalarFunction { args, .. } => {
+                    expr_stack.extend(args);
+                }
+                LogicalExpr::Case {
+                    expr,
+                    when_then,
+                    else_result,
+                } => {
+                    if let Some(e) = expr {
+                        expr_stack.push(*e);
+                    }
+                    for (w, t) in when_then {
+                        expr_stack.push(w);
+                        expr_stack.push(t);
+                    }
+                    if let Some(e) = else_result {
+                        expr_stack.push(*e);
+                    }
+                }
+                LogicalExpr::Between { expr, low, high, .. } => {
+                    expr_stack.push(*expr);
+                    expr_stack.push(*low);
+                    expr_stack.push(*high);
+                }
+                LogicalExpr::InList { expr, list, .. } => {
+                    expr_stack.push(*expr);
+                    expr_stack.extend(list);
+                }
+                LogicalExpr::ScalarSubquery { subquery } | LogicalExpr::Exists { subquery, .. } => {
+                    plan_stack.push(*subquery);
+                }
+                LogicalExpr::InSubquery { expr, subquery, .. } => {
+                    expr_stack.push(*expr);
+                    plan_stack.push(*subquery);
+                }
+                LogicalExpr::ArraySubscript { array, index } => {
+                    expr_stack.push(*array);
+                    expr_stack.push(*index);
+                }
+                LogicalExpr::Tuple { items } => {
+                    expr_stack.extend(items);
+                }
+                LogicalExpr::WindowFunction {
+                    args,
+                    partition_by,
+                    order_by,
+                    ..
+                } => {
+                    expr_stack.extend(args);
+                    expr_stack.extend(partition_by);
+                    for (e, _) in order_by {
+                        expr_stack.push(e);
+                    }
+                }
+            }
+        }
+    }
+}
+
+/// Iteratively drop a [`LogicalPlan`] tree without recursive stack frames.
+pub fn iterative_drop_logical_plan(plan: &mut LogicalPlan) {
+    let root = std::mem::replace(plan, LogicalPlan::DualScan);
+    drain_logical_work(vec![root], Vec::new());
+}
+
+/// Iteratively drop a [`LogicalExpr`] tree without recursive stack frames.
+pub fn iterative_drop_logical_expr(expr: &mut LogicalExpr) {
+    let root = std::mem::replace(expr, LogicalExpr::DefaultValue);
+    drain_logical_work(Vec::new(), vec![root]);
+}
+
+/// Iteratively drop a `Vec<LogicalExpr>` without recursive stack frames.
+pub fn iterative_drop_logical_exprs(exprs: Vec<LogicalExpr>) {
+    if !exprs.is_empty() {
+        drain_logical_work(Vec::new(), exprs);
+    }
+}
+
 #[cfg(test)]
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {

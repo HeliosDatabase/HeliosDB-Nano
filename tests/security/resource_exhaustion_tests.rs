@@ -566,3 +566,146 @@ fn p3_t3_05_positive_controls_survive_2mib_stack() {
         .expect("spawn 2MiB positive-control thread");
     handle.join().expect("2MiB positive-control thread must not overflow stack");
 }
+
+fn assert_2mib_dos_t_54001(queries: Vec<String>) {
+    let handle = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(move || {
+            let db = EmbeddedDatabase::new_in_memory().expect("open in-memory db");
+            db.execute("CREATE TABLE dos_t (id INT PRIMARY KEY)").expect("dos_t");
+            for sql in queries {
+                let err = db.query(&sql, &[]).expect_err("deep dos_t query must reject 54001");
+                assert_eq!(err.raised_sqlstate(), Some("54001"), "unexpected error: {err}");
+            }
+            assert_eq!(db.query("SELECT 1", &[]).expect("db alive").len(), 1);
+        })
+        .expect("spawn 2MiB dos_t thread");
+    handle.join().expect("2MiB dos_t thread must not overflow stack");
+}
+
+#[test]
+fn p3_t3_05_existing_table_join_chains_reject_54001_on_2mib_stack() {
+    let derived_200 = format!("(SELECT 1 FROM dos_t{})", ", dos_t".repeat(200));
+    let derived_10 = format!(
+        "SELECT 1 FROM {derived_200} AS s0{}",
+        (1..=9).map(|i| format!(", {derived_200} AS s{i}")).collect::<String>()
+    );
+    assert_2mib_dos_t_54001(vec![
+        format!("SELECT 1 FROM dos_t{}", " CROSS JOIN dos_t".repeat(65)),
+        format!("SELECT 1 FROM dos_t{}", ", dos_t".repeat(65)),
+        format!("SELECT 1 FROM dos_t{}", " CROSS JOIN dos_t".repeat(200)),
+        format!("SELECT 1 FROM dos_t{}", " CROSS JOIN dos_t".repeat(255)),
+        format!("SELECT 1 FROM dos_t{}", ", dos_t".repeat(200)),
+        format!("SELECT 1 FROM dos_t{}", ", dos_t".repeat(255)),
+        format!("SELECT 1 FROM dos_t{}", " NATURAL JOIN dos_t".repeat(255)),
+        format!(
+            "WITH j AS (SELECT 1 FROM dos_t{}) SELECT 1 FROM j{}",
+            ", dos_t".repeat(200),
+            ", j".repeat(200)
+        ),
+        derived_10,
+    ]);
+}
+
+#[test]
+fn p3_t3_05_existing_table_set_ops_reject_54001_on_2mib_stack() {
+    assert_2mib_dos_t_54001(vec![
+        format!("SELECT id FROM dos_t{}", " UNION ALL SELECT id FROM dos_t".repeat(65)),
+        format!("SELECT id FROM dos_t{}", " UNION ALL SELECT id FROM dos_t".repeat(200)),
+        format!("SELECT id FROM dos_t{}", " UNION ALL SELECT id FROM dos_t".repeat(255)),
+        format!("SELECT id FROM dos_t{}", " EXCEPT SELECT id FROM dos_t".repeat(200)),
+        format!("SELECT id FROM dos_t{}", " INTERSECT SELECT id FROM dos_t".repeat(200)),
+    ]);
+}
+
+#[test]
+fn p3_t3_05_within_cap_joins_unions_and_values_execute_on_2mib_stack() {
+    let handle = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let db = EmbeddedDatabase::new_in_memory().expect("open in-memory db");
+            db.execute("CREATE TABLE dos_t (id INT PRIMARY KEY)").expect("dos_t");
+            for sql in [
+                format!("SELECT 1 FROM dos_t{}", " CROSS JOIN dos_t".repeat(32)),
+                format!("SELECT 1 FROM dos_t{}", ", dos_t".repeat(32)),
+                format!("SELECT 1 FROM dos_t{}", " NATURAL JOIN dos_t".repeat(32)),
+                format!("SELECT id FROM dos_t{}", " UNION ALL SELECT id FROM dos_t".repeat(32)),
+                format!(
+                    "WITH j AS (SELECT 1 FROM dos_t{}) SELECT 1 FROM j{}",
+                    ", dos_t".repeat(16),
+                    ", j".repeat(16)
+                ),
+            ] {
+                let rows = db.query(&sql, &[]).expect("within-cap query must succeed on 2MiB stack");
+                assert!(rows.is_empty());
+            }
+            let values_500 = (1..=500).map(|i| format!("({i})")).collect::<Vec<_>>().join(", ");
+            let rows = db
+                .query(&format!("SELECT * FROM (VALUES {values_500}) AS v"), &[])
+                .expect("VALUES x 500 must succeed via balanced tree");
+            assert_eq!(rows.len(), 500);
+        })
+        .expect("spawn 2MiB within-cap thread");
+    handle.join().expect("2MiB within-cap thread must not overflow stack");
+}
+
+#[test]
+fn p3_t3_05_deep_logical_and_physical_plans_drop_safely_on_2mib_stack() {
+    use heliosdb_nano::optimizer::planner::PhysicalPlan;
+    use heliosdb_nano::sql::{iterative_drop_logical_plan, JoinType, LogicalPlan, SafeLogicalPlan};
+    use heliosdb_nano::{Column, DataType, Schema};
+    use std::sync::Arc;
+
+    let handle = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let schema = Arc::new(Schema::new(vec![Column::new("id", DataType::Int4)]));
+            let scan = || LogicalPlan::Scan {
+                table_name: "dos_t".to_string(),
+                alias: None,
+                schema: Arc::clone(&schema),
+                projection: None,
+                as_of: None,
+            };
+            let mut join_plan = scan();
+            for _ in 0..2_000 {
+                join_plan = LogicalPlan::Join {
+                    left: Box::new(join_plan),
+                    right: Box::new(scan()),
+                    join_type: JoinType::Cross,
+                    on: None,
+                    lateral: false,
+                };
+            }
+            drop(SafeLogicalPlan::new(join_plan));
+
+            let mut union_plan = scan();
+            for _ in 0..2_000 {
+                union_plan = LogicalPlan::Union {
+                    left: Box::new(union_plan),
+                    right: Box::new(scan()),
+                    all: true,
+                };
+            }
+            iterative_drop_logical_plan(&mut union_plan);
+
+            let pscan = || PhysicalPlan::TableScan {
+                table_name: "dos_t".to_string(),
+                schema: Arc::clone(&schema),
+                projection: None,
+                as_of: None,
+            };
+            let mut pjoin = pscan();
+            for _ in 0..2_000 {
+                pjoin = PhysicalPlan::HashJoin {
+                    left: Box::new(pjoin),
+                    right: Box::new(pscan()),
+                    join_type: JoinType::Cross,
+                    on: None,
+                };
+            }
+            drop(pjoin);
+        })
+        .expect("spawn 2MiB plan-drop thread");
+    handle.join().expect("2MiB plan-drop thread must not overflow stack");
+}

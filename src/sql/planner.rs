@@ -92,6 +92,11 @@ struct ParsedSeqOpts {
     cycle: bool,
 }
 
+const MAX_PLAN_JOIN_DEPTH: usize = 64;
+const MAX_PLAN_SET_OP_DEPTH: usize = 64;
+const MAX_PLAN_COMBINED_OPS: usize = 96;
+const MAX_VIEW_EXPANSION_DEPTH: usize = 16;
+
 /// Query planner
 pub struct Planner<'a> {
     catalog: Option<&'a Catalog<'a>>,
@@ -131,6 +136,11 @@ pub struct Planner<'a> {
     /// stack. Empty for a top-level statement; each nested view-expansion planner
     /// inherits the parent's chain plus the view it is about to expand.
     view_expansion_stack: Vec<String>,
+    initial_plan_join_ops: usize,
+    initial_plan_set_ops: usize,
+    plan_join_ops: Cell<usize>,
+    plan_set_ops: Cell<usize>,
+    statement_nesting: Cell<usize>,
     /// GH#29: the range-table stack, innermost query level last. Pushed by
     /// [`Self::query_to_plan`] (and by the DML planners for their target
     /// table), filled by [`Self::table_factor_to_plan`] while the FROM clause
@@ -169,6 +179,11 @@ impl<'a> Planner<'a> {
             current_schema: None,
             search_path: Vec::new(),
             view_expansion_stack: Vec::new(),
+            initial_plan_join_ops: 0,
+            initial_plan_set_ops: 0,
+            plan_join_ops: Cell::new(0),
+            plan_set_ops: Cell::new(0),
+            statement_nesting: Cell::new(0),
             scopes: RefCell::new(super::scope::ScopeStack::default()),
             written_select_list_of_last_factor: Cell::new(false),
         }
@@ -186,6 +201,11 @@ impl<'a> Planner<'a> {
             current_schema: None,
             search_path: Vec::new(),
             view_expansion_stack: Vec::new(),
+            initial_plan_join_ops: 0,
+            initial_plan_set_ops: 0,
+            plan_join_ops: Cell::new(0),
+            plan_set_ops: Cell::new(0),
+            statement_nesting: Cell::new(0),
             scopes: RefCell::new(super::scope::ScopeStack::default()),
             written_select_list_of_last_factor: Cell::new(false),
         }
@@ -231,6 +251,38 @@ impl<'a> Planner<'a> {
     fn with_view_expansion_stack(mut self, stack: Vec<String>) -> Self {
         self.view_expansion_stack = stack;
         self
+    }
+
+    fn with_plan_budgets(mut self, join_ops: usize, set_ops: usize) -> Self {
+        self.initial_plan_join_ops = join_ops;
+        self.initial_plan_set_ops = set_ops;
+        self.plan_join_ops.set(join_ops);
+        self.plan_set_ops.set(set_ops);
+        self
+    }
+
+    fn record_plan_joins(&self, count: usize) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let next = self.plan_join_ops.get().saturating_add(count);
+        if next > MAX_PLAN_JOIN_DEPTH || next.saturating_add(self.plan_set_ops.get()) > MAX_PLAN_COMBINED_OPS {
+            return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+        }
+        self.plan_join_ops.set(next);
+        Ok(())
+    }
+
+    fn record_plan_set_ops(&self, count: usize) -> Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let next = self.plan_set_ops.get().saturating_add(count);
+        if next > MAX_PLAN_SET_OP_DEPTH || self.plan_join_ops.get().saturating_add(next) > MAX_PLAN_COMBINED_OPS {
+            return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+        }
+        self.plan_set_ops.set(next);
+        Ok(())
     }
 
     /// Check if a name is a CTE in scope
@@ -2073,6 +2125,23 @@ impl<'a> Planner<'a> {
     /// that is planned to learn its shape and is not run (the body of a view
     /// being created, which is checked each time the view is read).
     pub(crate) fn statement_to_plan_unchecked(&self, statement: Statement) -> Result<LogicalPlan> {
+        struct StatementNestingGuard<'a>(&'a Cell<usize>);
+        impl Drop for StatementNestingGuard<'_> {
+            fn drop(&mut self) {
+                self.0.set(self.0.get().saturating_sub(1));
+            }
+        }
+        let nesting = self.statement_nesting.get();
+        if nesting == 0 {
+            self.plan_join_ops.set(self.initial_plan_join_ops);
+            self.plan_set_ops.set(self.initial_plan_set_ops);
+        }
+        self.statement_nesting.set(nesting.saturating_add(1));
+        let _nesting_guard = StatementNestingGuard(&self.statement_nesting);
+        self.statement_to_plan_unchecked_inner(statement)
+    }
+
+    fn statement_to_plan_unchecked_inner(&self, statement: Statement) -> Result<LogicalPlan> {
         match statement {
             Statement::Query(query) => self.top_level_query_to_plan(*query),
             Statement::Insert(insert) => {
@@ -4186,6 +4255,7 @@ impl<'a> Planner<'a> {
                 left,
                 right,
             } => {
+                self.record_plan_set_ops(1)?;
                 let left_plan = self.set_expr_to_plan(*left)?;
                 let right_plan = self.set_expr_to_plan(*right)?;
 
@@ -4230,7 +4300,7 @@ impl<'a> Planner<'a> {
         let ncols = first.len();
         let aliases: Vec<String> = (1..=ncols).map(|i| format!("column{i}")).collect();
 
-        let mut combined: Option<LogicalPlan> = None;
+        let mut plans: Vec<LogicalPlan> = Vec::with_capacity(values.rows.len());
         for row in &values.rows {
             if row.len() != ncols {
                 return Err(Error::query_execution("VALUES lists must all be the same length"));
@@ -4239,29 +4309,40 @@ impl<'a> Planner<'a> {
                 .iter()
                 .map(|e| self.expr_to_logical(e))
                 .collect::<Result<Vec<_>>>()?;
-            let project = LogicalPlan::Project {
+            plans.push(LogicalPlan::Project {
                 input: Box::new(LogicalPlan::DualScan),
                 exprs,
                 aliases: aliases.clone(),
                 distinct: false,
                 distinct_on: None,
                 source_alias: None,
-            };
-            combined = Some(match combined {
-                None => project,
-                Some(prev) => LogicalPlan::Union {
-                    left: Box::new(prev),
-                    right: Box::new(project),
-                    all: true,
-                },
             });
         }
-        combined.ok_or_else(|| Error::query_execution("VALUES requires at least one row"))
+        // Fold rows into a balanced binary tree (depth ceil(log2(N))) so large
+        // VALUES relations never build linear Union chains that overflow 2 MiB stacks.
+        while plans.len() > 1 {
+            let mut next = Vec::with_capacity(plans.len().div_ceil(2));
+            let mut iter = plans.into_iter();
+            while let Some(left) = iter.next() {
+                match iter.next() {
+                    Some(right) => next.push(LogicalPlan::Union {
+                        left: Box::new(left),
+                        right: Box::new(right),
+                        all: true,
+                    }),
+                    None => next.push(left),
+                }
+            }
+            plans = next;
+        }
+        plans
+            .into_iter()
+            .next()
+            .ok_or_else(|| Error::query_execution("VALUES requires at least one row"))
     }
 
     /// Convert a SELECT to a logical plan
     fn select_to_plan(&self, select: Select) -> Result<LogicalPlan> {
-        const MAX_PLAN_JOIN_DEPTH: usize = 256;
         // GH#29: each side of a set operation resolves against its own FROM.
         self.reset_top_scope();
         let from_and_joins: usize = select
@@ -4271,6 +4352,7 @@ impl<'a> Planner<'a> {
         if from_and_joins > MAX_PLAN_JOIN_DEPTH {
             return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
         }
+        self.record_plan_joins(select.from.len().saturating_sub(1))?;
         // Start with FROM clause
         let mut plan = if select.from.is_empty() {
             // SELECT without FROM (like SELECT 1+1)
@@ -4541,10 +4623,10 @@ impl<'a> Planner<'a> {
 
     /// Convert TableWithJoins to a plan
     fn table_with_joins_to_plan(&self, table_with_joins: &TableWithJoins) -> Result<LogicalPlan> {
-        const MAX_PLAN_JOIN_DEPTH: usize = 256;
         if table_with_joins.joins.len() > MAX_PLAN_JOIN_DEPTH {
             return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
         }
+        self.record_plan_joins(table_with_joins.joins.len())?;
         // Start with the main table
         let mut plan = self.table_factor_to_plan(&table_with_joins.relation)?;
 
@@ -5554,6 +5636,10 @@ impl<'a> Planner<'a> {
                             )));
                         }
 
+                        if self.view_expansion_stack.len() >= MAX_VIEW_EXPANSION_DEPTH {
+                            return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+                        }
+
                         // This is a regular view - expand it by parsing and planning its query
                         let view_metadata = view_catalog.get_view(&view_key)?;
 
@@ -5575,11 +5661,14 @@ impl<'a> Planner<'a> {
                         next_stack.push(view_key.clone());
                         let view_planner = Planner::with_catalog(catalog)
                             .with_current_schema(view_metadata.creator_schema.clone())
-                            .with_view_expansion_stack(next_stack);
+                            .with_view_expansion_stack(next_stack)
+                            .with_plan_budgets(self.plan_join_ops.get(), self.plan_set_ops.get());
                         // GH#29 (c12, M1/M3): read the view BODY's select-list
                         // shape before the statement is consumed.
                         let view_writes_out_its_select_list = Self::statement_writes_out_its_select_list(&stmt);
                         let view_plan = view_planner.statement_to_plan(stmt)?;
+                        self.plan_join_ops.set(view_planner.plan_join_ops.get());
+                        self.plan_set_ops.set(view_planner.plan_set_ops.get());
                         crate::privileges::views::mark_expansion(&view_key, &view_plan);
                         // 5.0: a view declared `security_invoker = false` reads
                         // its tables with its owner's rights.
@@ -10755,7 +10844,8 @@ impl<'a> Planner<'a> {
         let _scope = self.push_scope();
         self.record_dml_target(&table.relation, &table_name);
         if let Some(from) = from {
-            self.table_with_joins_to_plan(from)?;
+            let mut from_plan = self.table_with_joins_to_plan(from)?;
+            crate::sql::logical_plan::iterative_drop_logical_plan(&mut from_plan);
         }
 
         // Convert assignments to (column_name, value_expr) pairs
@@ -11391,8 +11481,12 @@ impl<'a> Planner<'a> {
         // scope for the WHERE clause and its correlated subqueries.
         let _scope = self.push_scope();
         self.record_dml_target(&table.relation, &table_name);
-        for item in using.unwrap_or(&[]) {
-            self.table_with_joins_to_plan(item)?;
+        if let Some(using_list) = using {
+            self.record_plan_joins(using_list.len().saturating_sub(1))?;
+            for item in using_list {
+                let mut using_plan = self.table_with_joins_to_plan(item)?;
+                crate::sql::logical_plan::iterative_drop_logical_plan(&mut using_plan);
+            }
         }
 
         // Convert WHERE clause if present

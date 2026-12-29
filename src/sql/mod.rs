@@ -84,8 +84,8 @@ pub use constraints::{
 pub use evaluator::Evaluator;
 pub use executor::Executor;
 pub use logical_plan::{
-    AggregateFunction, AsOfClause, BinaryOperator, JoinType, LogicalExpr, LogicalPlan, TriggerCharacteristics,
-    TriggerType, UnaryOperator,
+    iterative_drop_logical_plan, AggregateFunction, AsOfClause, BinaryOperator, JoinType, LogicalExpr, LogicalPlan,
+    SafeLogicalPlan, TriggerCharacteristics, TriggerType, UnaryOperator,
 };
 pub use parser::Parser;
 pub use planner::Planner;

@@ -119,7 +119,7 @@ impl Optimizer {
     /// can be made or the maximum number of passes is reached.
     pub fn optimize(&self, plan: LogicalPlan) -> Result<LogicalPlan> {
         let start_time = std::time::Instant::now();
-        let mut current_plan = plan;
+        let mut current_plan = crate::sql::logical_plan::SafeLogicalPlan::new(plan);
         let mut pass_count = 0;
 
         // Calculate initial cost for comparison
@@ -159,8 +159,9 @@ impl Optimizer {
                 }
 
                 // Try to apply the rule
-                match rule.apply(current_plan.clone(), &self.cost_estimator) {
+                match rule.apply((*current_plan).clone(), &self.cost_estimator) {
                     Ok(Some(new_plan)) => {
+                        let new_plan = crate::sql::logical_plan::SafeLogicalPlan::new(new_plan);
                         // Calculate cost of new plan
                         let new_cost = self.cost_estimator.estimate_cost(&new_plan).unwrap_or(f64::MAX);
                         let old_cost = self.cost_estimator.estimate_cost(&current_plan).unwrap_or(f64::MAX);
@@ -220,7 +221,7 @@ impl Optimizer {
             debug!("Time: {:?}", start_time.elapsed());
         }
 
-        Ok(current_plan)
+        Ok(current_plan.into_inner())
     }
 
     /// Optimize a plan tree recursively
@@ -228,19 +229,28 @@ impl Optimizer {
     /// This method recursively optimizes each node in the plan tree,
     /// applying optimizations bottom-up.
     pub fn optimize_recursive(&self, plan: LogicalPlan) -> Result<LogicalPlan> {
-        self.optimize_recursive_inner(plan, 0)
+        self.optimize_recursive_inner(plan, 0, 0)
     }
 
-    fn optimize_recursive_inner(&self, plan: LogicalPlan, depth: usize) -> Result<LogicalPlan> {
-        if depth > 256 {
+    fn optimize_recursive_inner(
+        &self,
+        plan: LogicalPlan,
+        tree_depth: usize,
+        pass_depth: usize,
+    ) -> Result<LogicalPlan> {
+        const MAX_OPT_TREE_DEPTH: usize = 96;
+        if tree_depth > MAX_OPT_TREE_DEPTH {
+            let mut plan = plan;
+            crate::sql::logical_plan::iterative_drop_logical_plan(&mut plan);
             return Err(crate::Error::sql_state(
                 "54001",
                 "query plan exceeds maximum nesting depth",
             ));
         }
+        let next_tree = tree_depth + 1;
         let optimized = match plan {
             LogicalPlan::Filter { input, predicate } => {
-                let optimized_input = self.optimize_recursive_inner(*input, depth)?;
+                let optimized_input = self.optimize_recursive_inner(*input, next_tree, pass_depth)?;
                 LogicalPlan::Filter {
                     input: Box::new(optimized_input),
                     predicate,
@@ -254,12 +264,12 @@ impl Optimizer {
                 distinct_on,
                 source_alias,
             } => {
-                let optimized_input = self.optimize_recursive_inner(*input, depth)?;
+                let optimized_input = self.optimize_recursive_inner(*input, next_tree, pass_depth)?;
                 let opt_exprs =
                     if matches!(&optimized_input, LogicalPlan::DualScan) && exprs.iter().any(Self::expr_has_subquery) {
                         exprs
                             .into_iter()
-                            .map(|e| self.optimize_expr_subqueries(e, depth))
+                            .map(|e| self.optimize_expr_subqueries(e, next_tree, pass_depth))
                             .collect::<Result<Vec<_>>>()?
                     } else {
                         exprs
@@ -280,8 +290,8 @@ impl Optimizer {
                 on,
                 lateral,
             } => {
-                let optimized_left = self.optimize_recursive_inner(*left, depth)?;
-                let optimized_right = self.optimize_recursive_inner(*right, depth)?;
+                let optimized_left = self.optimize_recursive_inner(*left, next_tree, pass_depth)?;
+                let optimized_right = self.optimize_recursive_inner(*right, next_tree, pass_depth)?;
                 LogicalPlan::Join {
                     left: Box::new(optimized_left),
                     right: Box::new(optimized_right),
@@ -296,7 +306,7 @@ impl Optimizer {
                 aggr_exprs,
                 having,
             } => {
-                let optimized_input = self.optimize_recursive_inner(*input, depth)?;
+                let optimized_input = self.optimize_recursive_inner(*input, next_tree, pass_depth)?;
                 LogicalPlan::Aggregate {
                     input: Box::new(optimized_input),
                     group_by,
@@ -305,7 +315,7 @@ impl Optimizer {
                 }
             }
             LogicalPlan::Sort { input, exprs, asc } => {
-                let optimized_input = self.optimize_recursive_inner(*input, depth)?;
+                let optimized_input = self.optimize_recursive_inner(*input, next_tree, pass_depth)?;
                 LogicalPlan::Sort {
                     input: Box::new(optimized_input),
                     exprs,
@@ -319,7 +329,7 @@ impl Optimizer {
                 limit_param,
                 offset_param,
             } => {
-                let optimized_input = self.optimize_recursive_inner(*input, depth)?;
+                let optimized_input = self.optimize_recursive_inner(*input, next_tree, pass_depth)?;
                 LogicalPlan::Limit {
                     input: Box::new(optimized_input),
                     limit,
@@ -334,7 +344,7 @@ impl Optimizer {
                 mode,
                 wait_policy,
             } => {
-                let optimized_input = self.optimize_recursive_inner(*input, depth)?;
+                let optimized_input = self.optimize_recursive_inner(*input, next_tree, pass_depth)?;
                 LogicalPlan::LockRows {
                     input: Box::new(optimized_input),
                     tables,
@@ -350,7 +360,7 @@ impl Optimizer {
                 returning,
                 on_conflict,
             } => {
-                let optimized_source = self.optimize_recursive_inner(*source, depth)?;
+                let optimized_source = self.optimize_recursive_inner(*source, next_tree, pass_depth)?;
                 LogicalPlan::InsertSelect {
                     table_name,
                     columns,
@@ -371,7 +381,7 @@ impl Optimizer {
                 query,
                 with_data,
             } => {
-                let optimized_query = self.optimize_recursive_inner(*query, depth)?;
+                let optimized_query = self.optimize_recursive_inner(*query, next_tree, pass_depth)?;
                 LogicalPlan::CreateTableAs {
                     name,
                     column_names,
@@ -381,8 +391,8 @@ impl Optimizer {
                 }
             }
             LogicalPlan::Union { left, right, all } => {
-                let optimized_left = self.optimize_recursive_inner(*left, depth)?;
-                let optimized_right = self.optimize_recursive_inner(*right, depth)?;
+                let optimized_left = self.optimize_recursive_inner(*left, next_tree, pass_depth)?;
+                let optimized_right = self.optimize_recursive_inner(*right, next_tree, pass_depth)?;
                 LogicalPlan::Union {
                     left: Box::new(optimized_left),
                     right: Box::new(optimized_right),
@@ -390,8 +400,8 @@ impl Optimizer {
                 }
             }
             LogicalPlan::Intersect { left, right, all } => {
-                let optimized_left = self.optimize_recursive_inner(*left, depth)?;
-                let optimized_right = self.optimize_recursive_inner(*right, depth)?;
+                let optimized_left = self.optimize_recursive_inner(*left, next_tree, pass_depth)?;
+                let optimized_right = self.optimize_recursive_inner(*right, next_tree, pass_depth)?;
                 LogicalPlan::Intersect {
                     left: Box::new(optimized_left),
                     right: Box::new(optimized_right),
@@ -399,8 +409,8 @@ impl Optimizer {
                 }
             }
             LogicalPlan::Except { left, right, all } => {
-                let optimized_left = self.optimize_recursive_inner(*left, depth)?;
-                let optimized_right = self.optimize_recursive_inner(*right, depth)?;
+                let optimized_left = self.optimize_recursive_inner(*left, next_tree, pass_depth)?;
+                let optimized_right = self.optimize_recursive_inner(*right, next_tree, pass_depth)?;
                 LogicalPlan::Except {
                     left: Box::new(optimized_left),
                     right: Box::new(optimized_right),
@@ -414,11 +424,11 @@ impl Optimizer {
                     let opt_cte = if recursive {
                         *cte_plan
                     } else {
-                        self.optimize_recursive_inner(*cte_plan, depth)?
+                        self.optimize_recursive_inner(*cte_plan, next_tree, pass_depth)?
                     };
                     optimized_ctes.push((name, Box::new(opt_cte), col_aliases));
                 }
-                let optimized_query = self.optimize_recursive_inner(*query, depth)?;
+                let optimized_query = self.optimize_recursive_inner(*query, next_tree, pass_depth)?;
                 LogicalPlan::With {
                     ctes: optimized_ctes,
                     query: Box::new(optimized_query),
@@ -426,7 +436,7 @@ impl Optimizer {
                 }
             }
             LogicalPlan::Explain { input, options } => LogicalPlan::Explain {
-                input: Box::new(self.optimize_recursive_inner(*input, depth)?),
+                input: Box::new(self.optimize_recursive_inner(*input, next_tree, pass_depth)?),
                 options,
             },
             // Leaf nodes - no recursion needed
@@ -437,11 +447,13 @@ impl Optimizer {
         // optimizable descendants, such as Filter(Join) -> Join(Filter(Scan)).
         // Re-enter changed subtrees so those descendants can reach storage-level
         // pushdown in the same optimization call.
-        let rewritten = self.optimize(optimized.clone())?;
-        if rewritten != optimized && depth + 1 < self.config.max_passes {
-            self.optimize_recursive_inner(rewritten, depth + 1)
+        let optimized = crate::sql::logical_plan::SafeLogicalPlan::new(optimized);
+        let rewritten = crate::sql::logical_plan::SafeLogicalPlan::new(self.optimize((*optimized).clone())?);
+        if *rewritten != *optimized && pass_depth + 1 < self.config.max_passes {
+            drop(optimized);
+            self.optimize_recursive_inner(rewritten.into_inner(), tree_depth, pass_depth + 1)
         } else {
-            Ok(rewritten)
+            Ok(rewritten.into_inner())
         }
     }
 
@@ -502,14 +514,15 @@ impl Optimizer {
     }
 
     /// Recursively optimize subquery plans inside uncorrelated expressions.
-    fn optimize_expr_subqueries(&self, expr: LogicalExpr, depth: usize) -> Result<LogicalExpr> {
-        self.optimize_expr_subqueries_inner(expr, depth, 0)
+    fn optimize_expr_subqueries(&self, expr: LogicalExpr, tree_depth: usize, pass_depth: usize) -> Result<LogicalExpr> {
+        self.optimize_expr_subqueries_inner(expr, tree_depth, pass_depth, 0)
     }
 
     fn optimize_expr_subqueries_inner(
         &self,
         expr: LogicalExpr,
-        depth: usize,
+        tree_depth: usize,
+        pass_depth: usize,
         expr_depth: usize,
     ) -> Result<LogicalExpr> {
         if expr_depth > 256 {
@@ -521,36 +534,36 @@ impl Optimizer {
         let next = expr_depth + 1;
         match expr {
             LogicalExpr::ScalarSubquery { subquery } => Ok(LogicalExpr::ScalarSubquery {
-                subquery: Box::new(self.optimize_recursive_inner(*subquery, depth)?),
+                subquery: Box::new(self.optimize_recursive_inner(*subquery, tree_depth + 1, pass_depth)?),
             }),
             LogicalExpr::InSubquery {
                 expr,
                 subquery,
                 negated,
             } => Ok(LogicalExpr::InSubquery {
-                expr: Box::new(self.optimize_expr_subqueries_inner(*expr, depth, next)?),
-                subquery: Box::new(self.optimize_recursive_inner(*subquery, depth)?),
+                expr: Box::new(self.optimize_expr_subqueries_inner(*expr, tree_depth, pass_depth, next)?),
+                subquery: Box::new(self.optimize_recursive_inner(*subquery, tree_depth + 1, pass_depth)?),
                 negated,
             }),
             LogicalExpr::Exists { subquery, negated } => Ok(LogicalExpr::Exists {
-                subquery: Box::new(self.optimize_recursive_inner(*subquery, depth)?),
+                subquery: Box::new(self.optimize_recursive_inner(*subquery, tree_depth + 1, pass_depth)?),
                 negated,
             }),
             LogicalExpr::BinaryExpr { left, op, right } => Ok(LogicalExpr::BinaryExpr {
-                left: Box::new(self.optimize_expr_subqueries_inner(*left, depth, next)?),
+                left: Box::new(self.optimize_expr_subqueries_inner(*left, tree_depth, pass_depth, next)?),
                 op,
-                right: Box::new(self.optimize_expr_subqueries_inner(*right, depth, next)?),
+                right: Box::new(self.optimize_expr_subqueries_inner(*right, tree_depth, pass_depth, next)?),
             }),
             LogicalExpr::UnaryExpr { op, expr } => Ok(LogicalExpr::UnaryExpr {
                 op,
-                expr: Box::new(self.optimize_expr_subqueries_inner(*expr, depth, next)?),
+                expr: Box::new(self.optimize_expr_subqueries_inner(*expr, tree_depth, pass_depth, next)?),
             }),
             LogicalExpr::Cast { expr, data_type } => Ok(LogicalExpr::Cast {
-                expr: Box::new(self.optimize_expr_subqueries_inner(*expr, depth, next)?),
+                expr: Box::new(self.optimize_expr_subqueries_inner(*expr, tree_depth, pass_depth, next)?),
                 data_type,
             }),
             LogicalExpr::IsNull { expr, is_null } => Ok(LogicalExpr::IsNull {
-                expr: Box::new(self.optimize_expr_subqueries_inner(*expr, depth, next)?),
+                expr: Box::new(self.optimize_expr_subqueries_inner(*expr, tree_depth, pass_depth, next)?),
                 is_null,
             }),
             LogicalExpr::Between {
@@ -559,16 +572,16 @@ impl Optimizer {
                 high,
                 negated,
             } => Ok(LogicalExpr::Between {
-                expr: Box::new(self.optimize_expr_subqueries_inner(*expr, depth, next)?),
-                low: Box::new(self.optimize_expr_subqueries_inner(*low, depth, next)?),
-                high: Box::new(self.optimize_expr_subqueries_inner(*high, depth, next)?),
+                expr: Box::new(self.optimize_expr_subqueries_inner(*expr, tree_depth, pass_depth, next)?),
+                low: Box::new(self.optimize_expr_subqueries_inner(*low, tree_depth, pass_depth, next)?),
+                high: Box::new(self.optimize_expr_subqueries_inner(*high, tree_depth, pass_depth, next)?),
                 negated,
             }),
             LogicalExpr::InList { expr, list, negated } => Ok(LogicalExpr::InList {
-                expr: Box::new(self.optimize_expr_subqueries_inner(*expr, depth, next)?),
+                expr: Box::new(self.optimize_expr_subqueries_inner(*expr, tree_depth, pass_depth, next)?),
                 list: list
                     .into_iter()
-                    .map(|item| self.optimize_expr_subqueries_inner(item, depth, next))
+                    .map(|item| self.optimize_expr_subqueries_inner(item, tree_depth, pass_depth, next))
                     .collect::<Result<Vec<_>>>()?,
                 negated,
             }),
@@ -578,45 +591,51 @@ impl Optimizer {
                 else_result,
             } => Ok(LogicalExpr::Case {
                 expr: expr
-                    .map(|e| self.optimize_expr_subqueries_inner(*e, depth, next).map(Box::new))
+                    .map(|e| {
+                        self.optimize_expr_subqueries_inner(*e, tree_depth, pass_depth, next)
+                            .map(Box::new)
+                    })
                     .transpose()?,
                 when_then: when_then
                     .into_iter()
                     .map(|(w, t)| {
                         Ok((
-                            self.optimize_expr_subqueries_inner(w, depth, next)?,
-                            self.optimize_expr_subqueries_inner(t, depth, next)?,
+                            self.optimize_expr_subqueries_inner(w, tree_depth, pass_depth, next)?,
+                            self.optimize_expr_subqueries_inner(t, tree_depth, pass_depth, next)?,
                         ))
                     })
                     .collect::<Result<Vec<_>>>()?,
                 else_result: else_result
-                    .map(|e| self.optimize_expr_subqueries_inner(*e, depth, next).map(Box::new))
+                    .map(|e| {
+                        self.optimize_expr_subqueries_inner(*e, tree_depth, pass_depth, next)
+                            .map(Box::new)
+                    })
                     .transpose()?,
             }),
             LogicalExpr::ScalarFunction { fun, args } => Ok(LogicalExpr::ScalarFunction {
                 fun,
                 args: args
                     .into_iter()
-                    .map(|a| self.optimize_expr_subqueries_inner(a, depth, next))
+                    .map(|a| self.optimize_expr_subqueries_inner(a, tree_depth, pass_depth, next))
                     .collect::<Result<Vec<_>>>()?,
             }),
             LogicalExpr::AggregateFunction { fun, args, distinct } => Ok(LogicalExpr::AggregateFunction {
                 fun,
                 args: args
                     .into_iter()
-                    .map(|a| self.optimize_expr_subqueries_inner(a, depth, next))
+                    .map(|a| self.optimize_expr_subqueries_inner(a, tree_depth, pass_depth, next))
                     .collect::<Result<Vec<_>>>()?,
                 distinct,
             }),
             LogicalExpr::Tuple { items } => Ok(LogicalExpr::Tuple {
                 items: items
                     .into_iter()
-                    .map(|item| self.optimize_expr_subqueries_inner(item, depth, next))
+                    .map(|item| self.optimize_expr_subqueries_inner(item, tree_depth, pass_depth, next))
                     .collect::<Result<Vec<_>>>()?,
             }),
             LogicalExpr::ArraySubscript { array, index } => Ok(LogicalExpr::ArraySubscript {
-                array: Box::new(self.optimize_expr_subqueries(*array, depth)?),
-                index: Box::new(self.optimize_expr_subqueries(*index, depth)?),
+                array: Box::new(self.optimize_expr_subqueries_inner(*array, tree_depth, pass_depth, next)?),
+                index: Box::new(self.optimize_expr_subqueries_inner(*index, tree_depth, pass_depth, next)?),
             }),
             other => Ok(other),
         }

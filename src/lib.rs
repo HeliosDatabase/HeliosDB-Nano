@@ -31720,7 +31720,7 @@ impl EmbeddedDatabase {
             .with_sql(sql.to_string())
             .with_current_schema(self.current_schema())
             .with_search_path(self.current_search_path());
-        let plan = planner.statement_to_plan(statement)?;
+        let plan = sql::SafeLogicalPlan::new(planner.statement_to_plan(statement)?);
         let layout = collector.finish();
         tracing::debug!(
             phase = "plan",
@@ -31756,13 +31756,13 @@ impl EmbeddedDatabase {
         // plan is byte-identical; this only removes per-query allocations.
         let plan = {
             let opt_start = std::time::Instant::now();
-            let optimized = self.cold_optimizer().optimize_recursive(plan)?;
+            let optimized = self.cold_optimizer().optimize_recursive(plan.into_inner())?;
             tracing::debug!(
                 phase = "optimize",
                 duration_us = opt_start.elapsed().as_micros() as u64,
                 "Plan optimized"
             );
-            optimized
+            sql::SafeLogicalPlan::new(optimized)
         };
 
         // 4. Cache the optimized plan. Build the `Arc` once and clone the
@@ -31775,7 +31775,7 @@ impl EmbeddedDatabase {
         // the plan/result caches. A genuinely repeated query warms on its
         // second run; a plan-cache hit thereafter takes the branch above.
         let admit = !schema_active && !is_non_deterministic && main_ddl.is_none() && self.cache_admits(sql);
-        let plan_arc = std::sync::Arc::new(plan);
+        let plan_arc = std::sync::Arc::new(plan.into_inner());
         if admit {
             self.plan_cache_put_if_current(sql.to_string(), plan_arc.clone(), plan_generation, layout);
         }
@@ -31795,7 +31795,7 @@ impl EmbeddedDatabase {
         } else {
             // RLS active → need an owned plan to rewrite. Clone out of the
             // cached `Arc`, matching the cache-HIT slow path.
-            let rls_plan = self.apply_rls_to_plan_recursive((*plan_arc).clone())?;
+            let rls_plan = sql::SafeLogicalPlan::new(self.apply_rls_to_plan_recursive((*plan_arc).clone())?);
             executor.execute(&rls_plan)?
         };
         tracing::debug!(
@@ -32224,7 +32224,7 @@ impl EmbeddedDatabase {
         let plan_generation = self.storage.schema_generation();
         let cached_plan = if schema_active { None } else { self.plan_cache.get(sql) };
         let plan = if sql::Parser::is_show_branches(sql) {
-            sql::LogicalPlan::ShowBranches
+            sql::SafeLogicalPlan::new(sql::LogicalPlan::ShowBranches)
         } else if let Some(arc_plan) = cached_plan {
             drop(collector);
             if let Some(result) = self.try_handle_prepared_query_plan_with_schema(&arc_plan)? {
@@ -32248,7 +32248,7 @@ impl EmbeddedDatabase {
             let mut executor =
                 sql::Executor::with_storage(&self.storage).with_timeout(self.effective_statement_timeout_ms());
             if self.has_effective_tenant_context() {
-                let plan = self.apply_rls_to_plan_recursive((*arc_plan).clone())?;
+                let plan = sql::SafeLogicalPlan::new(self.apply_rls_to_plan_recursive((*arc_plan).clone())?);
                 return executor.execute_with_schema(&plan);
             }
             let result = executor.execute_with_schema(&arc_plan)?;
@@ -32263,7 +32263,7 @@ impl EmbeddedDatabase {
                 .with_sql(sql.to_string())
                 .with_current_schema(self.current_schema())
                 .with_search_path(self.current_search_path());
-            planner.statement_to_plan(statement)?
+            sql::SafeLogicalPlan::new(planner.statement_to_plan(statement)?)
         };
         let layout = collector.finish();
 
@@ -32289,11 +32289,11 @@ impl EmbeddedDatabase {
 
         // R-A5: reuse the process-shared stateless optimizer instead of
         // allocating five boxed rules + a StatsCatalog per cold query.
-        let plan = self.cold_optimizer().optimize_recursive(plan)?;
-        let is_show_branches = matches!(plan, sql::LogicalPlan::ShowBranches);
+        let plan = sql::SafeLogicalPlan::new(self.cold_optimizer().optimize_recursive(plan.into_inner())?);
+        let is_show_branches = matches!(*plan, sql::LogicalPlan::ShowBranches);
         // Build the plan Arc once; clone the pointer into the cache (O(1)
         // refcount bump) rather than deep-cloning the whole LogicalPlan.
-        let plan_arc = std::sync::Arc::new(plan);
+        let plan_arc = std::sync::Arc::new(plan.into_inner());
         if admit && !is_show_branches {
             self.plan_cache_put_if_current(
                 sql.to_string(),
@@ -32311,7 +32311,7 @@ impl EmbeddedDatabase {
         // cached entry), so a context-active read still gets the parse+plan
         // saving — only the rewrite-and-execute step re-runs per call.
         if self.has_effective_tenant_context() {
-            let plan = self.apply_rls_to_plan_recursive((*plan_arc).clone())?;
+            let plan = sql::SafeLogicalPlan::new(self.apply_rls_to_plan_recursive((*plan_arc).clone())?);
             return executor.execute_with_schema(&plan);
         }
         let result = executor.execute_with_schema(&plan_arc)?;

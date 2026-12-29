@@ -11,8 +11,8 @@ pub(crate) const MAX_EXPR_DEPTH: usize = 256;
 // hitting `sqlparser`'s `RecursionLimitExceeded` (42601).
 const MAX_LEXICAL_PAREN_DEPTH: usize = 40;
 const MAX_LEXICAL_EXPR_OPS: usize = 1024;
-const MAX_LEXICAL_SET_OPS: usize = 256;
-const MAX_LEXICAL_JOIN_OPS: usize = 256;
+const MAX_LEXICAL_SET_OPS: usize = 64;
+const MAX_LEXICAL_JOIN_OPS: usize = 64;
 const MAX_LEXICAL_CLAUSE_RESETS: usize = 2048;
 
 pub(crate) fn check_sql_lexical_depth(sql: &str) -> Result<()> {
@@ -3517,16 +3517,48 @@ mod ast_guard {
         }
     }
 
+    const MAX_AST_JOIN_OPS: usize = 64;
+    const MAX_AST_SET_OPS: usize = 64;
+    const MAX_AST_PLAN_OPS: usize = 96;
+
+    fn record_plan_ops(
+        total_joins: &mut usize,
+        total_set_ops: &mut usize,
+        add_joins: usize,
+        add_set_ops: usize,
+    ) -> Result<()> {
+        *total_joins = total_joins.saturating_add(add_joins);
+        *total_set_ops = total_set_ops.saturating_add(add_set_ops);
+        if *total_joins > MAX_AST_JOIN_OPS
+            || *total_set_ops > MAX_AST_SET_OPS
+            || total_joins.saturating_add(*total_set_ops) > MAX_AST_PLAN_OPS
+        {
+            return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+        }
+        Ok(())
+    }
+
     fn walk_depth(mut stack: Vec<Walk<'_>>) -> Result<()> {
+        let mut total_joins = 0usize;
+        let mut total_set_ops = 0usize;
         while let Some(item) = stack.pop() {
             match item {
                 Walk::Stmt(stmt, depth) => {
                     if depth > MAX_EXPR_DEPTH {
                         return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
                     }
+                    if let Statement::Delete(del) = stmt {
+                        let from_len = match &del.from {
+                            FromTable::WithFromKeyword(list) | FromTable::WithoutKeyword(list) => list.len(),
+                        };
+                        let using_len = del.using.as_ref().map_or(0, Vec::len);
+                        let extra_joins = from_len.saturating_sub(1).saturating_add(using_len);
+                        record_plan_ops(&mut total_joins, &mut total_set_ops, extra_joins, 0)?;
+                    }
                     walk_push_stmt(stmt, depth, &mut stack);
                 }
                 Walk::TableWithJoins(twj, depth) => {
+                    record_plan_ops(&mut total_joins, &mut total_set_ops, twj.joins.len(), 0)?;
                     if depth.saturating_add(twj.joins.len()) > MAX_EXPR_DEPTH {
                         return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
                     }
@@ -3617,6 +3649,7 @@ mod ast_guard {
                         SetExpr::Select(sel) => stack.push(Walk::Select(sel, depth)),
                         SetExpr::Query(q) => stack.push(Walk::Query(q, depth + 1)),
                         SetExpr::SetOperation { left, right, .. } => {
+                            record_plan_ops(&mut total_joins, &mut total_set_ops, 0, 1)?;
                             stack.push(Walk::Set(left, depth + 1));
                             stack.push(Walk::Set(right, depth + 1));
                         }
@@ -3635,6 +3668,12 @@ mod ast_guard {
                     if depth > MAX_EXPR_DEPTH {
                         return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
                     }
+                    record_plan_ops(
+                        &mut total_joins,
+                        &mut total_set_ops,
+                        sel.from.len().saturating_sub(1),
+                        0,
+                    )?;
                     let from_and_joins = sel
                         .from
                         .len()
@@ -3752,8 +3791,10 @@ mod ast_guard {
     }
 
     pub fn check_statements_expr_depth(statements: &[Statement]) -> Result<()> {
-        let stack: Vec<Walk<'_>> = statements.iter().map(|s| Walk::Stmt(s, 0)).collect();
-        walk_depth(stack)
+        for stmt in statements {
+            walk_depth(vec![Walk::Stmt(stmt, 0)])?;
+        }
+        Ok(())
     }
 
     pub fn check_expr_depth(expr: &Expr) -> Result<()> {
@@ -11089,7 +11130,13 @@ mod tests {
                 assert!(parser.parse("SELECT 1 WHERE 1 BETWEEN 0 AND 2").is_ok());
                 assert!(parser.parse(&format!("SELECT '{}'", " + t.on".repeat(50_000))).is_ok());
                 assert!(parser.parse(&format!("SELECT 1{}", " UNION ALL SELECT 1".repeat(20))).is_ok());
-                assert!(parser.parse(&format!("SELECT 1{}", " UNION ALL SELECT 1".repeat(255))).is_ok());
+                assert!(parser.parse(&format!("SELECT 1{}", " UNION ALL SELECT 1".repeat(64))).is_ok());
+                for n in [65, 200, 255] {
+                    let err = parser
+                        .parse(&format!("SELECT 1{}", " UNION ALL SELECT 1".repeat(n)))
+                        .expect_err("deep UNION ALL must reject 54001");
+                    assert_eq!(err.raised_sqlstate(), Some("54001"), "unexpected error for {n}: {err}");
+                }
             })
             .expect("spawn 2MiB parser thread");
         handle.join().expect("2MiB parser thread completed without stack overflow");
