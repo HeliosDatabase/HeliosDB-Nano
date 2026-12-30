@@ -242,6 +242,8 @@ pub struct PredicatePushdownManager {
     registered_zone_tables: Arc<RwLock<HashSet<String>>>,
     /// Block sizes configured per registered zone-map table.
     registered_zone_block_sizes: Arc<RwLock<HashMap<String, usize>>>,
+    /// Lock-free mirror indicating whether any table has ever registered bloom/zone filters.
+    has_any_registered: std::sync::atomic::AtomicBool,
     /// Shared SIMD predicate filtering engine (dispatches AVX2 for Int4 batches).
     simd_engine: SimdPredicateFilteringEngine,
     /// Statistics
@@ -259,6 +261,7 @@ impl PredicatePushdownManager {
             registered_bloom_columns: Arc::new(RwLock::new(HashMap::new())),
             registered_zone_tables: Arc::new(RwLock::new(HashSet::new())),
             registered_zone_block_sizes: Arc::new(RwLock::new(HashMap::new())),
+            has_any_registered: std::sync::atomic::AtomicBool::new(false),
             simd_engine: SimdPredicateFilteringEngine::new(),
             stats: Arc::new(RwLock::new(PushdownStats::default())),
         }
@@ -288,6 +291,8 @@ impl PredicatePushdownManager {
         self.registered_zone_block_sizes
             .write()
             .insert(table_name.to_string(), self.config.zone_map_block_size);
+        self.has_any_registered
+            .store(true, std::sync::atomic::Ordering::Release);
         self.dirty_tables.write().remove(table_name);
     }
 
@@ -906,6 +911,8 @@ impl PredicatePushdownManager {
             .insert(table_name.clone(), cols);
         self.dirty_tables.write().remove(&table_name);
         self.bloom_filters.write().insert(table_name, filters);
+        self.has_any_registered
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Register zone maps for a table
@@ -916,11 +923,16 @@ impl PredicatePushdownManager {
             .insert(table_name.clone(), zone_map.block_size());
         self.dirty_tables.write().remove(&table_name);
         self.zone_maps.write().insert(table_name, zone_map);
+        self.has_any_registered
+            .store(true, std::sync::atomic::Ordering::Release);
     }
 
     /// Mark a table's bloom/zone-map filters dirty after DML/bulk mutation and drop
     /// stale structures so queries never suffer false-negative pruning until refreshed.
     pub fn invalidate_or_mark_dirty(&self, table_name: &str) {
+        if !self.has_any_registered.load(std::sync::atomic::Ordering::Acquire) {
+            return;
+        }
         let has_any = self.bloom_filters.read().contains_key(table_name)
             || self.zone_maps.read().contains_key(table_name)
             || self.registered_bloom_columns.read().contains_key(table_name)
@@ -935,6 +947,9 @@ impl PredicatePushdownManager {
 
     /// Whether `table_name` has pending filter invalidation awaiting rebuild.
     pub fn is_dirty(&self, table_name: &str) -> bool {
+        if !self.has_any_registered.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
         self.dirty_tables.read().contains(table_name)
     }
 
@@ -950,11 +965,17 @@ impl PredicatePushdownManager {
 
     /// Columns registered for bloom filter maintenance on `table_name`.
     pub fn registered_bloom_columns(&self, table_name: &str) -> Option<Vec<String>> {
+        if !self.has_any_registered.load(std::sync::atomic::Ordering::Acquire) {
+            return None;
+        }
         self.registered_bloom_columns.read().get(table_name).cloned()
     }
 
     /// Whether zone maps have been registered/built for `table_name`.
     pub fn has_registered_zone_map(&self, table_name: &str) -> bool {
+        if !self.has_any_registered.load(std::sync::atomic::Ordering::Acquire) {
+            return false;
+        }
         self.registered_zone_tables.read().contains(table_name)
     }
 

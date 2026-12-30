@@ -5987,15 +5987,29 @@ impl Transaction {
                                     if let Some(cache) = &self.row_cache {
                                         cache.invalidate(table_slice, row_id);
                                     }
-                                    if wrote
-                                        && self.versioning_enabled
-                                        && entry.value().is_some()
-                                        && (!self.snapshot_manager.elide_latest_version()
-                                            || has_held_row_locks
-                                            || (has_pre_images
-                                                && pre_images_map.is_some_and(|m| m.contains_key(entry.key()))))
-                                    {
-                                        self.snapshot_manager.note_hot_materialized_version(table_slice, row_id);
+                                    if wrote && self.versioning_enabled {
+                                        if entry.value().is_some() {
+                                            let is_overwrite = has_held_row_locks
+                                                || (has_pre_images
+                                                    && pre_images_map.is_some_and(|m| m.contains_key(entry.key())));
+                                            if !self.snapshot_manager.elide_latest_version() || is_overwrite {
+                                                self.snapshot_manager
+                                                    .note_hot_materialized_version(table_slice, row_id);
+                                            } else if !self
+                                                .snapshot_manager
+                                                .table_uses_side_storage_fast(table_slice)
+                                                .unwrap_or(true)
+                                            {
+                                                self.snapshot_manager
+                                                    .note_hot_elided_version(table_slice, row_id, commit_ts);
+                                            } else {
+                                                self.snapshot_manager
+                                                    .note_hot_materialized_version(table_slice, row_id);
+                                            }
+                                        } else {
+                                            self.snapshot_manager
+                                                .clear_hot_materialized_version(table_slice, row_id);
+                                        }
                                     }
                                 } else {
                                     self.snapshot_manager
@@ -6007,12 +6021,9 @@ impl Transaction {
                 }
             }
         }
-        if result.is_ok()
-            && wrote
-            && has_inserts
-            && self.versioning_enabled
-            && !self.snapshot_manager.elide_latest_version()
-        {
+        if result.is_ok() && wrote && has_inserts && self.versioning_enabled {
+            let elide = self.snapshot_manager.elide_latest_version();
+            let mut cached_side: Option<(&str, bool)> = None;
             let insert_log = self.insert_log.read();
             for (key, _) in insert_log.iter() {
                 if write_set_has_entries && self.write_set.contains_key(key) {
@@ -6022,7 +6033,29 @@ impl Transaction {
                     if let Ok(text) = std::str::from_utf8(rest) {
                         if let Some((table_slice, rid_str)) = text.rsplit_once(':') {
                             if let Ok(row_id) = rid_str.parse::<u64>() {
-                                self.snapshot_manager.note_hot_materialized_version(table_slice, row_id);
+                                if elide {
+                                    let uses_side_storage = match cached_side {
+                                        Some((t, side)) if t == table_slice => side,
+                                        _ => {
+                                            let side = self
+                                                .snapshot_manager
+                                                .table_uses_side_storage_fast(table_slice)
+                                                .unwrap_or(true);
+                                            cached_side = Some((table_slice, side));
+                                            side
+                                        }
+                                    };
+                                    if !uses_side_storage {
+                                        self.snapshot_manager
+                                            .note_hot_elided_version(table_slice, row_id, commit_ts);
+                                    } else {
+                                        self.snapshot_manager
+                                            .note_hot_materialized_version(table_slice, row_id);
+                                    }
+                                } else {
+                                    self.snapshot_manager
+                                        .note_hot_materialized_version(table_slice, row_id);
+                                }
                             }
                         }
                     }

@@ -64,7 +64,8 @@ impl<'a> CutoverFenceGuard<'a> {
         tables: Vec<String>,
         shared_tables: Vec<String>,
     ) -> Self {
-        manager.migration_fenced_tenants.write().insert(tenant_id);
+        let mut tenants = manager.migration_fenced_tenants.write();
+        tenants.insert(tenant_id);
         if !tables.is_empty() {
             let mut tbl_fence = manager.migration_fenced_tables.write();
             for tbl in &tables {
@@ -77,6 +78,8 @@ impl<'a> CutoverFenceGuard<'a> {
                 shared_fence.entry(tbl.clone()).or_default().insert(tenant_id);
             }
         }
+        manager.has_migration_fences.store(true, Ordering::Release);
+        drop(tenants);
         Self {
             manager,
             tenant_id,
@@ -88,24 +91,23 @@ impl<'a> CutoverFenceGuard<'a> {
 
 impl Drop for CutoverFenceGuard<'_> {
     fn drop(&mut self) {
-        self.manager.migration_fenced_tenants.write().remove(&self.tenant_id);
-        if !self.tables.is_empty() {
-            let mut tbl_fence = self.manager.migration_fenced_tables.write();
-            for tbl in &self.tables {
-                tbl_fence.remove(tbl);
-            }
+        let mut tenants = self.manager.migration_fenced_tenants.write();
+        tenants.remove(&self.tenant_id);
+        let mut tbl_fence = self.manager.migration_fenced_tables.write();
+        for tbl in &self.tables {
+            tbl_fence.remove(tbl);
         }
-        if !self.shared_tables.is_empty() {
-            let mut shared_fence = self.manager.migration_fenced_shared_tables.write();
-            for tbl in &self.shared_tables {
-                if let Some(tids) = shared_fence.get_mut(tbl) {
-                    tids.remove(&self.tenant_id);
-                    if tids.is_empty() {
-                        shared_fence.remove(tbl);
-                    }
+        let mut shared_fence = self.manager.migration_fenced_shared_tables.write();
+        for tbl in &self.shared_tables {
+            if let Some(tids) = shared_fence.get_mut(tbl) {
+                tids.remove(&self.tenant_id);
+                if tids.is_empty() {
+                    shared_fence.remove(tbl);
                 }
             }
         }
+        let any = !tenants.is_empty() || !tbl_fence.is_empty() || !shared_fence.is_empty();
+        self.manager.has_migration_fences.store(any, Ordering::Release);
     }
 }
 
@@ -1124,8 +1126,14 @@ pub struct TenantManager {
     active_migrating_schema_tenants: Arc<parking_lot::RwLock<HashMap<String, TenantId>>>,
     /// `SharedSchema` / `DatabasePerTenant` source `TenantId`s with active/paused migrations (`N-L06`).
     active_migrating_shared_tenants: Arc<parking_lot::RwLock<HashSet<TenantId>>>,
+    /// Lock-free mirror of `!migration_fenced_tenants.is_empty() || !migration_fenced_tables.is_empty() || !migration_fenced_shared_tables.is_empty()`.
+    has_migration_fences: AtomicBool,
+    /// Lock-free mirror of `!active_migrating_schema_tenants.is_empty()`.
+    has_active_migrating_schema: AtomicBool,
     /// Lock-free mirror of `!active_migrating_shared_tenants.is_empty()`.
     has_active_migrating_shared: AtomicBool,
+    /// Lock-free mirror of `current_context.is_some()`.
+    has_global_context: AtomicBool,
     /// Cached `table_name -> tenant_id column index` for shared tables while
     /// `has_active_migrating_shared` is true, synced to `storage.schema_generation()`.
     active_migrating_shared_tables: Arc<parking_lot::RwLock<HashMap<String, usize>>>,
@@ -1174,7 +1182,10 @@ impl TenantManager {
             migration_fenced_shared_tables: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             active_migrating_schema_tenants: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             active_migrating_shared_tenants: Arc::new(parking_lot::RwLock::new(HashSet::new())),
+            has_migration_fences: AtomicBool::new(false),
+            has_active_migrating_schema: AtomicBool::new(false),
             has_active_migrating_shared: AtomicBool::new(false),
+            has_global_context: AtomicBool::new(false),
             active_migrating_shared_tables: Arc::new(parking_lot::RwLock::new(HashMap::new())),
             active_migrating_shared_tables_gen: AtomicU64::new(u64::MAX),
             event_id_counter: AtomicU64::new(1),
@@ -1378,10 +1389,14 @@ impl TenantManager {
         set_current_user_id(Some(context.user_id.clone()));
         // Set on TenantManager (for RLS checks in query planning)
         *self.current_context.write() = Some(context);
+        self.has_global_context.store(true, Ordering::Release);
     }
 
     /// Get current tenant context
     pub fn get_current_context(&self) -> Option<TenantContext> {
+        if !self.has_global_context.load(Ordering::Acquire) {
+            return None;
+        }
         self.current_context.read().clone()
     }
 
@@ -1396,6 +1411,9 @@ impl TenantManager {
     /// choke points — several times per statement — and need only the
     /// yes/no answer, never the context itself.
     pub fn has_current_context(&self) -> bool {
+        if !self.has_global_context.load(Ordering::Acquire) {
+            return false;
+        }
         self.current_context.read().is_some()
     }
 
@@ -1408,6 +1426,9 @@ impl TenantManager {
     /// to read one `Copy` id — that was affordable when metering existed on one
     /// funnel and is not when it exists on all of them.
     pub fn active_tenant_id(&self) -> Option<TenantId> {
+        if !self.has_global_context.load(Ordering::Acquire) {
+            return None;
+        }
         self.current_context.read().as_ref().map(|c| c.tenant_id)
     }
 
@@ -1435,6 +1456,7 @@ impl TenantManager {
         set_current_tenant_id(None);
         set_current_user_id(None);
         *self.current_context.write() = None;
+        self.has_global_context.store(false, Ordering::Release);
     }
 
     /// Create RLS policy for table.
@@ -2214,9 +2236,11 @@ impl TenantManager {
         }
         drop(targets);
         drop(tenants);
+        let has_schema = !active_schema.is_empty();
         let has_shared = !active_shared.is_empty();
         *self.active_migrating_schema_tenants.write() = active_schema;
         *self.active_migrating_shared_tenants.write() = active_shared;
+        self.has_active_migrating_schema.store(has_schema, Ordering::Release);
         self.has_active_migrating_shared.store(has_shared, Ordering::Release);
         self.active_migrating_shared_tables_gen
             .store(u64::MAX, Ordering::Release);
@@ -2232,7 +2256,7 @@ impl TenantManager {
 
     #[inline]
     pub(crate) fn has_active_migrating_schema_tenants(&self) -> bool {
-        !self.active_migrating_schema_tenants.read().is_empty()
+        self.has_active_migrating_schema.load(Ordering::Acquire)
     }
 
     #[inline]
@@ -2388,6 +2412,9 @@ impl TenantManager {
     }
 
     pub(crate) fn active_migrating_tenant_for_table(&self, table_name: &str) -> Option<TenantId> {
+        if !self.has_active_migrating_schema.load(Ordering::Acquire) {
+            return None;
+        }
         let map = self.active_migrating_schema_tenants.read();
         if map.is_empty() {
             return None;
@@ -2405,13 +2432,11 @@ impl TenantManager {
         if Self::is_in_migration_apply() {
             return false;
         }
-        !self.migration_fenced_tenants.read().is_empty()
-            || !self.migration_fenced_tables.read().is_empty()
-            || !self.migration_fenced_shared_tables.read().is_empty()
+        self.has_migration_fences.load(Ordering::Acquire)
     }
 
     pub(crate) fn check_write_fence_for_table(&self, table_name: &str) -> Result<(), String> {
-        if Self::is_in_migration_apply() {
+        if !self.has_migration_fences.load(Ordering::Acquire) || Self::is_in_migration_apply() {
             return Ok(());
         }
         let effective_tid = self.effective_tenant_id();

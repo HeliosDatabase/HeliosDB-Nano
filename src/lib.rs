@@ -23659,71 +23659,127 @@ impl EmbeddedDatabase {
         if self.storage.has_uncommitted_index_removals_for_table(&spec.table_name) {
             return None;
         }
-        let epoch = self.storage.row_locks().table_epoch(&spec.table_name);
-        let existing_res = if spec.pk_cols_in_index_order.len() == 1 {
-            let pk_val = ordered_pk_values.first()?;
-            self.storage
-                .get_row_by_typed_pk_for_write_with_schema(&spec.table_name, pk_val, &spec.schema)
-        } else {
-            self.storage.get_row_by_composite_pk_for_write_with_schema(
-                &spec.table_name,
-                &ordered_pk_values,
-                &spec.schema,
-            )
-        };
-        let existing_row = match existing_res {
-            Ok(Some(row)) => row,
-            Ok(None) => return Some(Ok(0)), // No matching row
-            Err(e) => return Some(Err(e)),
-        };
-
-        for ((col_idx, _), probe_val) in spec.pk_cols_in_index_order.iter().zip(&ordered_pk_values) {
-            if !Self::fast_row_matches_probed_pk(&existing_row, *col_idx, probe_val) {
+        let single_pk_fast = (spec.pk_cols_in_index_order.len() == 1)
+            .then(|| ordered_pk_values.first())
+            .flatten()
+            .filter(|v| !matches!(v, Value::Numeric(_) | Value::Null));
+        let (_row_lock, existing_row, raw_pre_image) = if let Some(pk_val) = single_pk_fast {
+            let Some(row_id) = self
+                .storage
+                .art_indexes()
+                .pk_index_lookup_value(&spec.table_name, pk_val)
+            else {
+                if self.storage.has_uncommitted_writes_for_table(&spec.table_name) {
+                    return None;
+                }
+                return Some(Ok(0));
+            };
+            if row_id == 0 {
+                tracing::debug!(target: "helios::fastpath", reason = "lit-update:no-row-id", "fast-update bail");
                 return None;
             }
-        }
+            let row_lock = match self.storage.lock_row_for_fast_write(&spec.table_name, row_id) {
+                Ok(guard) => guard,
+                Err(e) => return Some(Err(e)),
+            };
+            let (existing_row, raw_pre) =
+                match self
+                    .storage
+                    .get_row_by_id_for_write_with_raw(&spec.table_name, row_id, &spec.schema)
+                {
+                    Ok(Some((row, raw))) => (row, Some(raw)),
+                    Ok(None) => {
+                        if self
+                            .storage
+                            .art_indexes()
+                            .pk_index_lookup_value(&spec.table_name, pk_val)
+                            .is_some_and(|cur| cur != row_id)
+                        {
+                            return None;
+                        }
+                        return Some(Ok(0));
+                    }
+                    Err(e) => return Some(Err(e)),
+                };
+            for ((col_idx, _), probe_val) in spec.pk_cols_in_index_order.iter().zip(&ordered_pk_values) {
+                if !Self::fast_row_matches_probed_pk(&existing_row, *col_idx, probe_val) {
+                    return None;
+                }
+            }
+            (row_lock, existing_row, raw_pre)
+        } else {
+            let epoch = self.storage.row_locks().table_epoch(&spec.table_name);
+            let existing_res = if spec.pk_cols_in_index_order.len() == 1 {
+                let pk_val = ordered_pk_values.first()?;
+                self.storage
+                    .get_row_by_typed_pk_for_write_with_schema(&spec.table_name, pk_val, &spec.schema)
+            } else {
+                self.storage.get_row_by_composite_pk_for_write_with_schema(
+                    &spec.table_name,
+                    &ordered_pk_values,
+                    &spec.schema,
+                )
+            };
+            let existing_row = match existing_res {
+                Ok(Some(row)) => row,
+                Ok(None) => return Some(Ok(0)), // No matching row
+                Err(e) => return Some(Err(e)),
+            };
 
+            for ((col_idx, _), probe_val) in spec.pk_cols_in_index_order.iter().zip(&ordered_pk_values) {
+                if !Self::fast_row_matches_probed_pk(&existing_row, *col_idx, probe_val) {
+                    return None;
+                }
+            }
+
+            let row_id = existing_row.row_id.unwrap_or(0);
+            if row_id == 0 {
+                tracing::debug!(target: "helios::fastpath", reason = "lit-update:no-row-id", "fast-update bail");
+                return None;
+            }
+            let row_lock = match self.storage.lock_row_for_fast_write(&spec.table_name, row_id) {
+                Ok(guard) => guard,
+                Err(e) => return Some(Err(e)),
+            };
+            let reread = if let Some(pk_col_idx) = (spec.pk_cols_in_index_order.len() == 1)
+                .then(|| spec.pk_cols_in_index_order.first().map(|&(idx, _)| idx))
+                .flatten()
+            {
+                let pk_val = ordered_pk_values.first()?;
+                self.reread_fast_pk_row(
+                    &spec.table_name,
+                    pk_val,
+                    &spec.schema,
+                    pk_col_idx,
+                    row_id,
+                    epoch,
+                    existing_row,
+                )
+            } else {
+                let pk_cols_idx: Vec<usize> = spec.pk_cols_in_index_order.iter().map(|(idx, _)| *idx).collect();
+                self.reread_fast_composite_pk_row(
+                    &spec.table_name,
+                    &ordered_pk_values,
+                    &spec.schema,
+                    &pk_cols_idx,
+                    row_id,
+                    epoch,
+                    existing_row,
+                )
+            };
+            let existing_row = match reread {
+                FastPkRow::Current(row) => row,
+                FastPkRow::Gone => return Some(Ok(0)),
+                FastPkRow::Decline => return None,
+                FastPkRow::Failed(e) => return Some(Err(e)),
+            };
+            (row_lock, existing_row, None)
+        };
         let row_id = existing_row.row_id.unwrap_or(0);
         if row_id == 0 {
             tracing::debug!(target: "helios::fastpath", reason = "lit-update:no-row-id", "fast-update bail");
             return None;
         }
-        let _row_lock = match self.storage.lock_row_for_fast_write(&spec.table_name, row_id) {
-            Ok(guard) => guard,
-            Err(e) => return Some(Err(e)),
-        };
-        let reread = if let Some(pk_col_idx) = (spec.pk_cols_in_index_order.len() == 1)
-            .then(|| spec.pk_cols_in_index_order.first().map(|&(idx, _)| idx))
-            .flatten()
-        {
-            let pk_val = ordered_pk_values.first()?;
-            self.reread_fast_pk_row(
-                &spec.table_name,
-                pk_val,
-                &spec.schema,
-                pk_col_idx,
-                row_id,
-                epoch,
-                existing_row,
-            )
-        } else {
-            let pk_cols_idx: Vec<usize> = spec.pk_cols_in_index_order.iter().map(|(idx, _)| *idx).collect();
-            self.reread_fast_composite_pk_row(
-                &spec.table_name,
-                &ordered_pk_values,
-                &spec.schema,
-                &pk_cols_idx,
-                row_id,
-                epoch,
-                existing_row,
-            )
-        };
-        let existing_row = match reread {
-            FastPkRow::Current(row) => row,
-            FastPkRow::Gone => return Some(Ok(0)),
-            FastPkRow::Decline => return None,
-            FastPkRow::Failed(e) => return Some(Err(e)),
-        };
 
         let mut evaluated_updates = Vec::with_capacity(spec.assignments.len());
         for ((target, &(_, set_val_str)), literal_value) in
@@ -23783,12 +23839,13 @@ impl EmbeddedDatabase {
                 *slot = new_val;
             }
             let _pin = checked_shard_gen.map(crate::shard::guard::pin_checked_generation);
-            self.storage.update_tuple_fast_no_index(
+            self.storage.update_tuple_fast_no_index_locked_with_raw(
                 &spec.table_name,
                 row_id,
                 new_tuple,
                 &spec.schema,
                 vector_old_tuple.as_ref(),
+                raw_pre_image.as_deref(),
             )
         };
 

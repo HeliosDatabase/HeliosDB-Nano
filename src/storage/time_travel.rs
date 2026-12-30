@@ -868,6 +868,14 @@ impl ShardedSnapshotRegistry {
 
 /// Snapshot Manager
 ///
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HotVersionState {
+    /// Newest `v_idx:` entry already has a materialized `v:` copy.
+    Materialized,
+    /// Newest `v_idx:` entry is W3.2-elided at `ts` (value currently lives in `data:`).
+    Elided(u64),
+}
+
 /// Manages historical snapshots for time-travel queries.
 pub struct SnapshotManager {
     /// Database handle. Written only through `gate`.
@@ -976,7 +984,7 @@ pub struct SnapshotManager {
     hot_version_tables: dashmap::DashMap<String, u32>,
     hot_version_table_epoch: AtomicU64,
     next_hot_table_id: AtomicU32,
-    hot_materialized_versions: Vec<RwLock<LruCache<(u32, u64), ()>>>,
+    hot_materialized_versions: Vec<RwLock<LruCache<(u32, u64), HotVersionState>>>,
     manager_id: u64,
     /// The store follows a primary: its transactions read a [`StoreView`], not versions
     /// by their timestamps ([`Self::store_view`]).
@@ -1186,7 +1194,7 @@ impl SnapshotManager {
         }
     }
 
-    fn new_hot_version_shards() -> Vec<RwLock<LruCache<(u32, u64), ()>>> {
+    fn new_hot_version_shards() -> Vec<RwLock<LruCache<(u32, u64), HotVersionState>>> {
         (0..64).map(|_| RwLock::new(LruCache::unbounded())).collect()
     }
 
@@ -1304,16 +1312,17 @@ impl SnapshotManager {
     }
 
     #[inline]
-    pub(crate) fn has_hot_materialized_version(&self, table_name: &str, row_id: u64) -> bool {
-        let Some(table_id) = self.hot_version_table_id(table_name) else {
-            return false;
-        };
+    pub(crate) fn hot_version_state(&self, table_name: &str, row_id: u64) -> Option<HotVersionState> {
+        let table_id = self.hot_version_table_id(table_name)?;
         let idx = Self::hot_version_shard_idx(table_id, row_id);
-        let Some(shard) = self.hot_materialized_versions.get(idx) else {
-            return false;
-        };
+        let shard = self.hot_materialized_versions.get(idx)?;
         let key = (table_id, row_id);
-        shard.read().peek(&key).is_some()
+        shard.read().peek(&key).copied()
+    }
+
+    #[inline]
+    pub(crate) fn has_hot_materialized_version(&self, table_name: &str, row_id: u64) -> bool {
+        self.hot_version_state(table_name, row_id) == Some(HotVersionState::Materialized)
     }
 
     #[inline]
@@ -1323,17 +1332,39 @@ impl SnapshotManager {
         let idx = Self::hot_version_shard_idx(table_id, row_id);
         if let Some(shard) = self.hot_materialized_versions.get(idx) {
             let key = (table_id, row_id);
-            if shard.read().peek(&key).is_some() {
+            if shard.read().peek(&key) == Some(&HotVersionState::Materialized) {
                 return;
             }
             let mut guard = shard.write();
-            if guard.peek(&key).is_some() {
+            if guard.peek(&key) == Some(&HotVersionState::Materialized) {
                 return;
             }
-            if guard.len() >= HOT_VERSION_SHARD_CAP {
+            if guard.peek(&key).is_none() && guard.len() >= HOT_VERSION_SHARD_CAP {
                 guard.pop_lru();
             }
-            guard.put(key, ());
+            guard.put(key, HotVersionState::Materialized);
+        }
+    }
+
+    #[inline]
+    pub(crate) fn note_hot_elided_version(&self, table_name: &str, row_id: u64, ts: u64) {
+        if ts == 0 {
+            self.clear_hot_materialized_version(table_name, row_id);
+            return;
+        }
+        const HOT_VERSION_SHARD_CAP: usize = 65_536;
+        let table_id = self.get_or_intern_hot_version_table_id(table_name);
+        let idx = Self::hot_version_shard_idx(table_id, row_id);
+        if let Some(shard) = self.hot_materialized_versions.get(idx) {
+            let key = (table_id, row_id);
+            let mut guard = shard.write();
+            if guard.peek(&key).is_none() && guard.len() >= HOT_VERSION_SHARD_CAP {
+                guard.pop_lru();
+            }
+            let prev = guard.put(key, HotVersionState::Elided(ts));
+            if prev == Some(HotVersionState::Materialized) {
+                self.hot_version_table_epoch.fetch_add(1, Ordering::AcqRel);
+            }
         }
     }
 
@@ -2980,7 +3011,9 @@ impl SnapshotManager {
             allow_elide,
         )?;
         self.write_batch(batch, "Failed to write version snapshot batch")?;
-        if !elided {
+        if elided {
+            self.note_hot_elided_version(table_name, row_id, timestamp);
+        } else {
             self.note_hot_materialized_version(table_name, row_id);
         }
         self.finish_version_snapshot(table_name, row_id, timestamp, txn_id, scn, metadata)
@@ -3096,7 +3129,9 @@ impl SnapshotManager {
     /// written: the snapshot exists in memory too, and what readers cached from
     /// before the row no longer holds.
     pub(crate) fn finish_staged_version(&self, staged: StagedVersion) -> Result<SnapshotMetadata> {
-        if !staged.elided {
+        if staged.elided {
+            self.note_hot_elided_version(&staged.table_name, staged.row_id, staged.timestamp);
+        } else {
             self.note_hot_materialized_version(&staged.table_name, staged.row_id);
         }
         self.finish_version_snapshot(
@@ -3817,8 +3852,13 @@ impl SnapshotManager {
         timestamp: u64,
         before: Option<&[u8]>,
     ) -> Result<()> {
-        if self.has_hot_materialized_version(table_name, row_id) {
-            return Ok(());
+        match self.hot_version_state(table_name, row_id) {
+            Some(HotVersionState::Materialized) => return Ok(()),
+            Some(HotVersionState::Elided(event_ts)) => {
+                self.stage_pre_image(batch, table_name, row_id, event_ts, before)?;
+                return Ok(());
+            }
+            None => {}
         }
         if let Some(marker_ts) = self.copy_markers.claim_untouched_live_copy_ts(table_name, row_id) {
             if marker_ts < timestamp {
@@ -3878,23 +3918,45 @@ impl SnapshotManager {
         event_ts: u64,
         before: Option<&[u8]>,
     ) -> Result<()> {
-        let image = match before {
-            Some(image) => Some(Cow::Borrowed(image)),
-            None => {
-                let mut read = ReadOptions::default();
-                read.fill_cache(false);
-                self.db
-                    .get_opt(format!("data:{table_name}:{row_id}").as_bytes(), &read)
-                    .map_err(|e| Error::storage(format!("row history data read failed: {e}")))?
-                    .map(Cow::Owned)
-            }
-        };
-        if let Some(image) = image {
-            let logical = if before.is_some() {
-                Cow::Borrowed(image.as_ref())
-            } else {
-                self.current_row_history_image(table_name, row_id, image.as_ref())?
+        if let Some(image) = before {
+            self.stage_explicit_row_version_batch_only(batch, table_name, row_id, event_ts, image);
+            return Ok(());
+        }
+        thread_local! {
+            static NO_CACHE_READ_OPTS: ReadOptions = {
+                let mut opts = ReadOptions::default();
+                opts.fill_cache(false);
+                opts
             };
+        }
+        let mut rid_buf = itoa::Buffer::new();
+        let rid_bytes = rid_buf.format(row_id).as_bytes();
+        let key_len = 5 + table_name.len() + 1 + rid_bytes.len();
+        let mut stack_key = [0u8; 128];
+        let heap_key;
+        let key_slice: &[u8] = if let Some(dst) = stack_key.get_mut(..key_len) {
+            if let Some(s) = dst.get_mut(..5) {
+                s.copy_from_slice(b"data:");
+            }
+            if let Some(s) = dst.get_mut(5..5 + table_name.len()) {
+                s.copy_from_slice(table_name.as_bytes());
+            }
+            if let Some(s) = dst.get_mut(5 + table_name.len()) {
+                *s = b':';
+            }
+            if let Some(s) = dst.get_mut(6 + table_name.len()..key_len) {
+                s.copy_from_slice(rid_bytes);
+            }
+            dst
+        } else {
+            heap_key = format!("data:{table_name}:{row_id}");
+            heap_key.as_bytes()
+        };
+        let pinned = NO_CACHE_READ_OPTS
+            .with(|opts| self.db.get_pinned_opt(key_slice, opts))
+            .map_err(|e| Error::storage(format!("row history data read failed: {e}")))?;
+        if let Some(image) = pinned {
+            let logical = self.current_row_history_image(table_name, row_id, image.as_ref())?;
             self.stage_explicit_row_version_batch_only(batch, table_name, row_id, event_ts, logical.as_ref());
         }
         Ok(())

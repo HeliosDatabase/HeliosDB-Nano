@@ -5933,13 +5933,17 @@ impl WriteGate {
                 w.read().increment_lsn_by(cnt);
             }
             for p in &payloads {
-                if let (Some(ref di), Some((ref mgr, _))) = (&p.deferred_inserts, &p.staged_snapshot) {
-                    if di.versioning_enabled && !di.elide {
+                if let (Some(ref di), Some((ref mgr, ref snap_meta))) = (&p.deferred_inserts, &p.staged_snapshot) {
+                    if di.versioning_enabled {
                         for (k, _) in &di.rows {
                             if let Some(rest) = k.strip_prefix(b"data:".as_slice()) {
                                 if let Ok(text) = std::str::from_utf8(rest) {
                                     if let Some((table_slice, rid_str)) = text.rsplit_once(':') {
-                                        if mgr.has_hot_version_table(table_slice) {
+                                        if di.elide {
+                                            if let Ok(row_id) = rid_str.parse::<u64>() {
+                                                mgr.note_hot_elided_version(table_slice, row_id, snap_meta.timestamp);
+                                            }
+                                        } else if mgr.has_hot_version_table(table_slice) {
                                             if let Ok(row_id) = rid_str.parse::<u64>() {
                                                 mgr.note_hot_materialized_version(table_slice, row_id);
                                             }

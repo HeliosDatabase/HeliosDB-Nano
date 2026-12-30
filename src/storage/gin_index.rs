@@ -487,6 +487,7 @@ pub struct GinIndexManager {
     table_indexes: RwLock<HashMap<String, Vec<String>>>,
     dirty_tables: RwLock<HashSet<String>>,
     lookup_hits: AtomicU64,
+    has_any_indexes: std::sync::atomic::AtomicBool,
 }
 
 impl GinIndexManager {
@@ -499,10 +500,16 @@ impl GinIndexManager {
     }
 
     pub fn index_exists(&self, name: &str) -> bool {
+        if !self.has_any_indexes.load(Ordering::Acquire) {
+            return false;
+        }
         self.indexes.read().contains_key(name)
     }
 
     pub fn has_table_indexes(&self, table: &str) -> bool {
+        if !self.has_any_indexes.load(Ordering::Acquire) {
+            return false;
+        }
         self.table_indexes
             .read()
             .get(table)
@@ -517,6 +524,7 @@ impl GinIndexManager {
         if !entry.contains(&name) {
             entry.push(name);
         }
+        self.has_any_indexes.store(true, Ordering::Release);
         self.dirty_tables.write().remove(&table);
     }
 
@@ -531,6 +539,7 @@ impl GinIndexManager {
         if !entry.contains(&name) {
             entry.push(name);
         }
+        self.has_any_indexes.store(true, Ordering::Release);
         self.dirty_tables.write().remove(&table);
     }
 
@@ -550,16 +559,20 @@ impl GinIndexManager {
                 by_table.remove(table);
             }
         }
+        self.has_any_indexes.store(!by_table.is_empty(), Ordering::Release);
         true
     }
 
     pub fn drop_table_indexes(&self, table: &str) {
-        if let Some(names) = self.table_indexes.write().remove(table) {
+        let mut by_table = self.table_indexes.write();
+        if let Some(names) = by_table.remove(table) {
             let mut indexes = self.indexes.write();
             for name in names {
                 indexes.remove(&name);
             }
         }
+        self.has_any_indexes.store(!by_table.is_empty(), Ordering::Release);
+        drop(by_table);
         self.dirty_tables.write().remove(table);
     }
 
@@ -574,10 +587,16 @@ impl GinIndexManager {
     }
 
     pub fn is_table_dirty(&self, table: &str) -> bool {
+        if !self.has_any_indexes.load(Ordering::Acquire) {
+            return false;
+        }
         self.dirty_tables.read().contains(table)
     }
 
     pub fn on_row_insert(&self, table: &str, row_id: u64, schema: &Schema, tuple: &Tuple) {
+        if !self.has_any_indexes.load(Ordering::Acquire) {
+            return;
+        }
         let names = match self.table_indexes.read().get(table) {
             Some(list) if !list.is_empty() => list.clone(),
             _ => return,
@@ -608,6 +627,9 @@ impl GinIndexManager {
     }
 
     pub fn on_row_delete(&self, table: &str, row_id: u64) {
+        if !self.has_any_indexes.load(Ordering::Acquire) {
+            return;
+        }
         let names = match self.table_indexes.read().get(table) {
             Some(list) if !list.is_empty() => list.clone(),
             _ => return,
@@ -627,6 +649,9 @@ impl GinIndexManager {
     }
 
     pub fn on_row_update(&self, table: &str, row_id: u64, schema: &Schema, new_tuple: &Tuple) {
+        if !self.has_any_indexes.load(Ordering::Acquire) {
+            return;
+        }
         self.on_row_delete(table, row_id);
         self.on_row_insert(table, row_id, schema, new_tuple);
     }
@@ -666,6 +691,9 @@ impl GinIndexManager {
         schema: &Schema,
         parameters: &[Value],
     ) -> Option<Vec<u64>> {
+        if !self.has_any_indexes.load(Ordering::Acquire) {
+            return None;
+        }
         if self.dirty_tables.read().contains(table) {
             return None;
         }
