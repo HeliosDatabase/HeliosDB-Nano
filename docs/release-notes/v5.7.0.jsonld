@@ -1,0 +1,46 @@
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "SoftwareApplication",
+      "@id": "https://github.com/HeliosDatabase/HeliosDB-Nano#software",
+      "name": "HeliosDB-Nano",
+      "applicationCategory": "DatabaseApplication",
+      "operatingSystem": "Linux (x86_64, aarch64), macOS (Apple Silicon), Windows (x86_64)",
+      "softwareVersion": "5.7.0",
+      "datePublished": "2026-12-30",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "url": "https://www.heliosdb.com",
+      "codeRepository": "https://github.com/HeliosDatabase/HeliosDB-Nano",
+      "releaseNotes": "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/main/docs/release-notes/v5.7.0.md",
+      "description": "Single-binary or embeddable Rust ACID database unifying PostgreSQL 18 declarative & AI-native partitioning, full sequence-backed SERIAL/IDENTITY columns, RowFormatV2, MemoryBudget, WAL-tail incremental index recovery (N-L02), fail-closed direct redo logging, MySQL/WordPress parity, streaming PG COPY, HTTP/BaaS/Pinecone/DynamoDB/GraphQL/Hrana, OADS v0.1, 0.45 ms zero-tax branching, persistent PQ-HNSW vector search, BM25/Hybrid-RRF, AES-256-GCM TDE, physical HA standbys, 16,384-slot sharding, and role-governed MCP."
+    },
+    {
+      "@type": "TechArticle",
+      "@id": "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/main/docs/release-notes/v5.7.0.md",
+      "headline": "HeliosDB-Nano 5.7.0 release notes: Phase 3 storage/memory/recovery (RowFormatV2, MemoryBudget, N-L02), MySQL/PG wire parity, BaaS hardening, and 2 MiB stack bounds",
+      "datePublished": "2026-12-30",
+      "about": {
+        "@id": "https://github.com/HeliosDatabase/HeliosDB-Nano#software"
+      },
+      "isBasedOn": [
+        "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/main/CHANGELOG.md",
+        "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/main/docs/compatibility/partitioning.md",
+        "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/main/docs/guides/crash-recovery.md"
+      ]
+    },
+    {
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "What is new in HeliosDB-Nano v5.7.0?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "HeliosDB-Nano v5.7.0 completes Phase 3 (M5-L1..L5) on top of v5.6.0, adding RowFormatV2 compact row encoding, byte-budgeted MemoryBudget with edge RSS arena tuning, N-L02 WAL-tail incremental ART/HNSW snapshot recovery unified with fail-closed DirectRedoLgwr recovery, SharedSchema tenant migration (N-L06), transactional tenant CDC (N-W03), GIN/filter pushdown (N-W06), MySQL/WordPress parity, streaming PostgreSQL COPY, hardened DynamoDB/GraphQL/REST as_of/OADS endpoints, and 2 MiB stack/DoS bounds (MAX_LEXICAL_SET_OPS=64 and iterative tsquery parsing)."
+          }
+        }
+      ]
+    }
+  ]
+}

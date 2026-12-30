@@ -5,6 +5,23 @@ All notable changes to HeliosDB Nano will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [5.7.0] - 2026-12-30
+
+### Added
+- **Phase 3 Storage, Memory & Recovery (`M5-L1` / `M5-L2` / `M5-L5`):**
+  - `RowFormatV2` compact row encoding wired across DML, point reads, snapshots, and escrow updates with automatic v1/v2 decode compatibility.
+  - Shared `MemoryBudget` coordinator across RocksDB block cache, row cache, and escrow cache (byte-capped with stale-commit epoch protection), plus `mallopt`/`malloc_trim(0)` arena tuning for edge-profile RSS stability.
+  - Crash-incremental index snapshot recovery (`N-L02`) using `SnapshotMarkerV2` (`idxsnapv:` / `vecsnapv:`) with CRC32C validation and WAL-tail replay across both `DirectRedoLgwr` and RocksDB native WAL, unified with `v5.5.1`/`v5.6.0` fail-closed redo recovery (`RedoScan`), `RedoTicket::stage_pinned` zero-copy read pinning, and backward-compatible `MetaSuperblock` (`durable_block` + `oversized_wal_seq`/`oversized_flushed_seq`).
+  - `N-L06` `SharedSchema` tenant migration wiring, `N-L03` index recommender, `N-W03` transactional tenant CDC events, `N-W06` GIN/filter pushdown, dump `--append` multi-append restore hardening, and HNSW large-vector math fixes.
+- **Wire Protocol & BaaS Hardening (`M5-L3` / `M5-L4`):**
+  - MySQL/WordPress parity fixes: multi-table `DELETE`, `REPLACE INTO`, `UPDATE` changed-rows tracking, trigger quoting, unified non-comment dash operator normalization, prepared/option handlers (`COM_STMT_SEND_LONG_DATA`, `COM_STMT_RESET`, `COM_SET_OPTION`), and preserved `54001` error reporting over MySQL wire.
+  - PostgreSQL wire streaming `COPY` batching (preserving `OVERRIDING SYSTEM VALUE` and `search_path` resolution) and `EXPLAIN ANALYZE` / `(FORMAT JSON|YAML)` parity.
+  - Hardened DynamoDB HTTP JSON (limits, cursors, backing-table rollback, hidden-table prefix guards), GraphQL `/graphql/v1` (parser/variable/input depth bounds, transactional batch inserts), Pinecone HTTP, REST `as_of` validation (rejecting `as_of` on writes), BranchGym/SpecTX/GhostBranch view masking checks, and HTTP Basic role scoping.
+
+### Security & Stability
+- **2 MiB Stack & Resource-Exhaustion Bounds:** Enforced `MAX_LEXICAL_SET_OPS = 64` (SQLSTATE `54001`) and cumulative join/set-op planning bounds, iterative `LogicalPlan`/`TsQueryNode` drop and `json_levels`, iterative `parse_to_tsquery` supporting 2,000 redundant parens and 5,000-word flat balanced `&`/`|` queries while rejecting deep nested trees and `!` chains with `54001`, iterative optimizer constant folding, Pratt/procedural/eval/type-inference depth guards, and `JOIN ON EXISTS` safety.
+- **Dependency Maintenance:** Pruned stale `RUSTSEC-2025-0119` and `RUSTSEC-2024-0449` ignores from `deny.toml`.
+
 ## [5.6.0] - 2026-12-29
 
 ### Added
