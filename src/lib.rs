@@ -59695,7 +59695,7 @@ mod sst_copy_atomicity_tests {
         let dir = tempfile::tempdir().unwrap();
         let backup_root = tempfile::tempdir().unwrap();
         let mut c = cfg(dir.path(), true);
-        c.dump.dump_dir = backup_root.path().to_path_buf();
+        c.dump.dump_dir = backup_root.path().to_string_lossy().into_owned();
         let db = EmbeddedDatabase::with_config(c).unwrap();
         db.execute("CREATE TABLE t (a INT, b TEXT)").unwrap();
         let seed: Vec<String> = (1..=100).map(|i| format!("({i}, 'seed_{i}')")).collect();
@@ -59716,6 +59716,7 @@ mod sst_copy_atomicity_tests {
             allow_plaintext: false,
             passphrase: None,
             external_cancel: None,
+            scheduled: false,
         };
         assert!(
             crate::storage::backup::execute_online_backup(&db, "phys_should_fail", &phys_opts).is_err(),

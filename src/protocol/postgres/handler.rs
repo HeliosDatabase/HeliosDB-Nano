@@ -8699,7 +8699,7 @@ where
     /// Item 5: classify a `DISCARD …` statement, returning the canonical
     /// target (`"ALL" | "PLANS" | "SEQUENCES" | "TEMP"`) or `None` when this is
     /// not a recognized DISCARD form (so it falls through to normal parsing).
-    fn parse_discard_target(trimmed: &str) -> Option<&'static str> {
+    pub(super) fn parse_discard_target(trimmed: &str) -> Option<&'static str> {
         let rest = trimmed.trim_end_matches(';').trim();
         if !starts_with_icase(rest, "DISCARD ") {
             return None;
