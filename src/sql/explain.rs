@@ -223,7 +223,7 @@ impl ExplainOutput {
             execution_error: &self.execution_error,
         };
 
-        let tail_yaml = serde_yaml::to_string(&tail).unwrap_or_default();
+        let tail_yaml = crate::yaml_util::to_yaml_string(&tail).unwrap_or_default();
         let tail_body = tail_yaml.strip_prefix("---\n").unwrap_or(&tail_yaml);
         let mut out = String::with_capacity(tail_body.len() + 256);
         out.push_str("plan:\n");
@@ -369,7 +369,7 @@ fn write_plan_node_json_pretty(out: &mut String, root: &PlanNode, base_indent: u
 
 fn yaml_scalar_str(s: &str) -> String {
     if !s.contains('\n') && !s.contains('\r') {
-        if let Ok(rendered) = serde_yaml::to_string(s) {
+        if let Ok(rendered) = crate::yaml_util::to_yaml_string(s) {
             let trimmed = rendered.strip_prefix("---\n").unwrap_or(&rendered);
             let trimmed = trimmed.strip_suffix("\n...\n").unwrap_or(trimmed).trim_end_matches('\n');
             if !trimmed.contains('\n') {
@@ -391,7 +391,7 @@ fn yaml_f64(val: f64) -> String {
             "-.inf".to_string()
         };
     }
-    serde_yaml::to_string(&val)
+    crate::yaml_util::to_yaml_string(&val)
         .map(|s| s.strip_prefix("---\n").unwrap_or(&s).trim_end_matches('\n').to_string())
         .unwrap_or_else(|_| "0.0".to_string())
 }

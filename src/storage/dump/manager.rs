@@ -2668,16 +2668,6 @@ impl DumpManager {
 
         info!("Starting incremental dump {} (append={})", dump_id, append);
 
-        // Appending keeps the EXISTING file's section shape: a format-v1 file's
-        // TABL sections carry no constraint blob, and one file must not mix the
-        // two shapes or the reader — which decides by the header version — will
-        // mis-parse everything after the first appended section.
-        let appending = append && sealed_path.exists();
-        let section_version = if appending {
-            Self::read_file_version(output_path).unwrap_or(DUMP_VERSION)
-        } else {
-            DUMP_VERSION
-        };
         // Open file in append or create mode
         let file = if appending {
             OpenOptions::new()

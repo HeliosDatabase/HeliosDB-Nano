@@ -1451,7 +1451,7 @@ fn collect_plan_tables_with_ctes(plan: &LogicalPlan, active_ctes: &mut Vec<Strin
                 }
                 AlterColumnAction::SetDataType { using: None, .. }
                 | AlterColumnAction::DropDefault
-                | AlterColumnAction::AddIdentity
+                | AlterColumnAction::AddIdentity(_)
                 | AlterColumnAction::DropIdentity { .. }
                 | AlterColumnAction::SetStatistics(_) => {}
             }

@@ -138,7 +138,7 @@ impl TsQueryNode {
             Combine,
         }
         let mut work = vec![Step::Visit(self)];
-        let mut heights = Vec::new();
+        let mut heights: Vec<usize> = Vec::new();
         while let Some(step) = work.pop() {
             match step {
                 Step::Visit(Self::Term(_) | Self::Prefix(_)) => heights.push(1),

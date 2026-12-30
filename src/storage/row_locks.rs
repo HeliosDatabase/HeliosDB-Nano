@@ -1493,7 +1493,7 @@ impl RowLocks {
             PrevEscrowPromoteLock::WasEscrow(esc, cached_opt) => {
                 state.rows.insert(key, LockHolders::Escrow(esc));
                 if let Some(cached) = cached_opt {
-                    evicted_cache = Self::upsert_escrow_cache(&mut state, key, cached);
+                    evicted_cache = Some(self.upsert_escrow_cache(&mut state, key, cached));
                 }
             }
         }
@@ -1609,7 +1609,7 @@ impl RowLocks {
         bounds: RowLockBounds,
     ) -> Result<RowLockOutcome> {
         self.lock_contended_with_try(owner, key, table, row_id, mode, bounds, |state| {
-            Self::try_acquire_in_shard(state, owner, key, mode)
+            self.try_acquire_in_shard(state, owner, key, mode)
         })
     }
 

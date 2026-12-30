@@ -3584,7 +3584,7 @@ fn drain_logical_work(mut plan_stack: Vec<LogicalPlan>, mut expr_stack: Vec<Logi
                     AlterColumnAction::SetDataType { using: Some(e), .. } => expr_stack.push(*e),
                     AlterColumnAction::DropDefault
                     | AlterColumnAction::SetDataType { using: None, .. }
-                    | AlterColumnAction::AddIdentity
+                    | AlterColumnAction::AddIdentity(_)
                     | AlterColumnAction::DropIdentity { .. }
                     | AlterColumnAction::SetStatistics(_) => {}
                 },

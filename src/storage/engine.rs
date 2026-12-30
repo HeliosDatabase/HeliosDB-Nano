@@ -6067,8 +6067,9 @@ impl StorageEngine {
         if !Self::is_existing_store(dir)? {
             return Err(Error::storage(format!("{} holds no database", dir.display())));
         }
-        let (opts, _) = Self::db_options_inner(config, false, false)?;
-        Self::preflight_existing_store(dir, &opts, Some(km), None)
+        let (opts, _) = Self::db_options_inner(config, false, false, None)?;
+        let _ = Self::preflight_existing_store(dir, &opts, Some(km), None, false)?;
+        Ok(())
     }
 
     /// The keys of the backups of the database in `dir`, unlocked with the key `config` names: what opens

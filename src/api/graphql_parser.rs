@@ -314,16 +314,6 @@ struct Parser<'a> {
 }
 
 impl<'a> Parser<'a> {
-    fn nested<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T, ParseError>) -> Result<T, ParseError> {
-        if self.depth >= MAX_DEPTH {
-            return Err(ParseError::too_deep());
-        }
-        self.depth += 1;
-        let res = f(self);
-        self.depth -= 1;
-        res
-    }
-
     fn peek(&self) -> Option<&'a Tok> {
         self.toks.get(self.pos)
     }

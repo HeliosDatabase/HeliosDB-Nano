@@ -11191,11 +11191,6 @@ impl<'a> Planner<'a> {
             },
             None => Vec::new(),
         };
-        if let Some(from) = from {
-            let mut from_plan = self.table_with_joins_to_plan(from)?;
-            crate::sql::logical_plan::iterative_drop_logical_plan(&mut from_plan);
-        }
-
         // Convert assignments to (column_name, value_expr) pairs
         let assignments: Result<Vec<_>> = assignments
             .iter()
@@ -11828,13 +11823,6 @@ impl<'a> Planner<'a> {
         // scope for the WHERE clause and its correlated subqueries.
         let _scope = self.push_scope();
         self.record_dml_target(&table.relation, &table_name);
-        if let Some(using_list) = using {
-            self.record_plan_joins(using_list.len().saturating_sub(1))?;
-            for item in using_list {
-                let mut using_plan = self.table_with_joins_to_plan(item)?;
-                crate::sql::logical_plan::iterative_drop_logical_plan(&mut using_plan);
-            }
-        }
 
         // Convert WHERE clause if present
         let selection = if let Some(expr) = selection {

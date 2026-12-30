@@ -1748,7 +1748,7 @@ impl DirectRedoLgwr {
             start_block = next_block,
             "nano-lgwr DirectRedoLgwr initialized"
         );
-        Ok((engine, tail_recovery))
+        Ok(engine)
     }
 
     pub(super) fn collect_redo_tail_for_scan(
