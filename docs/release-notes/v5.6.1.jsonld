@@ -1,0 +1,45 @@
+{
+  "@context": "https://schema.org",
+  "@graph": [
+    {
+      "@type": "SoftwareApplication",
+      "@id": "https://github.com/HeliosDatabase/HeliosDB-Nano#software",
+      "name": "HeliosDB-Nano",
+      "applicationCategory": "DatabaseApplication",
+      "operatingSystem": "Linux (x86_64, aarch64), macOS (Apple Silicon), Windows (x86_64)",
+      "softwareVersion": "5.6.1",
+      "datePublished": "2026-12-30",
+      "license": "https://www.apache.org/licenses/LICENSE-2.0",
+      "url": "https://www.heliosdb.com",
+      "codeRepository": "https://github.com/HeliosDatabase/HeliosDB-Nano",
+      "releaseNotes": "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/release/nano-5.6.1/docs/release-notes/v5.6.1.md",
+      "description": "Single-binary or embeddable Rust ACID database unifying PostgreSQL 18 declarative & AI-native partitioning, full sequence-backed SERIAL/IDENTITY columns, MySQL, HTTP/BaaS, Pinecone, DynamoDB, GraphQL, Hrana, OADS v0.1, branching, persistent PQ-HNSW vector search, BM25/Hybrid-RRF, AES-256-GCM TDE, physical HA standbys, 16,384-slot sharding, and role-governed MCP."
+    },
+    {
+      "@type": "TechArticle",
+      "@id": "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/release/nano-5.6.1/docs/release-notes/v5.6.1.md",
+      "headline": "HeliosDB-Nano 5.6.1 release notes: crash-safe external SST bulk COPY fix (v5.3.1-v5.6.0)",
+      "datePublished": "2026-12-30",
+      "about": {
+        "@id": "https://github.com/HeliosDatabase/HeliosDB-Nano#software"
+      },
+      "isBasedOn": [
+        "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/release/nano-5.6.1/CHANGELOG.md",
+        "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/release/nano-5.6.1/docs/release-notes/v5.6.0.md"
+      ]
+    },
+    {
+      "@type": "FAQPage",
+      "mainEntity": [
+        {
+          "@type": "Question",
+          "name": "What does HeliosDB-Nano v5.6.1 fix?",
+          "acceptedAnswer": {
+            "@type": "Answer",
+            "text": "HeliosDB-Nano v5.6.1 fixes a crash- and ENOSPC-atomicity defect in external SST bulk COPY (>= 16,384 rows) affecting v5.3.1 through v5.6.0 (v5.2.1 unaffected). Mixed explicit transactions now commit through the normal atomic WriteBatch, pure bulk COPY writes a durable pending_sst intent in the same batch and completes ingestion idempotently on reopen, and backups, read-only opens, and physical standbys refuse unrecovered pending_sst records."
+          }
+        }
+      ]
+    }
+  ]
+}

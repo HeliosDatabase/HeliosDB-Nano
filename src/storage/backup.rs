@@ -404,6 +404,10 @@ pub fn execute_online_backup(
     let copied = AtomicBool::new(false);
     let outcome: Result<(u64, u64, bool)> = (|| {
         check_cancelled()?;
+        // Wait for any in-flight external SST bulk COPY and refuse to back up a
+        // store with unrecovered pending_sst:* intent records.
+        let _sst_barrier = db.storage.gate().sst_ingest_write_guard();
+        super::sst_bulk_copy::ensure_no_pending_sst_ingests(db.storage.db().as_ref())?;
         let wal_lsn = db.storage.current_wal_lsn();
         let max_bytes = db.storage.config().dump.max_dump_size_mb.saturating_mul(1024 * 1024);
 

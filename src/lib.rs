@@ -18635,6 +18635,7 @@ impl EmbeddedDatabase {
                 .iter()
                 .any(|c| c.storage_mode != ColumnStorageMode::Default)
             && self.storage.key_manager_ref().is_none()
+            && !self.storage.config().replication.physical.enabled
             && !self.storage.is_branch_active()
             && !self.storage.commit_bus().has_table_subscribers(&spec.table_name)
             && !self.storage.should_track_mv_deltas_for_table(&spec.table_name)
@@ -24355,6 +24356,7 @@ impl EmbeddedDatabase {
         let value = bincode::serialize(updated).map_err(|e| Error::storage(e.to_string()))?;
         if self.storage.implicit_smfi().has_table(table_name)
             && self.storage.key_manager_ref().is_none()
+            && !self.storage.config().replication.physical.enabled
             && !self.storage.is_branch_active()
             && !txn.has_pre_image_for_key(&key)
         {
@@ -59637,5 +59639,71 @@ mod sst_copy_atomicity_tests {
             assert_eq!(count_pending_sst_keys(dir.path()), 0, "step={step}");
             assert!(list_bulk_sst_files(dir.path()).is_empty(), "step={step}");
         }
+    }
+
+    #[test]
+    fn backup_standby_dump_and_physical_primary_handle_pending_sst_safely() {
+        // 1) Physical primary skips external SST ingest so all rows ride the WAL.
+        let pdir = tempfile::tempdir().unwrap();
+        let mut pcfg = cfg(pdir.path(), true);
+        pcfg.replication.physical.enabled = true;
+        let pdb = EmbeddedDatabase::with_config(pcfg).unwrap();
+        pdb.execute("CREATE TABLE pt (a INT, b TEXT)").unwrap();
+        let psid = pdb.create_session("postgres", crate::session::IsolationLevel::ReadCommitted).unwrap();
+        let _ = pdb.copy_bulk_insert_owned_for_session(psid, "pt", &[], copy_rows(16_384));
+        assert_eq!(pdb.query("SELECT COUNT(*) FROM pt", &[]).unwrap()[0].values[0], Value::Int8(16_384));
+        drop(pdb);
+        assert_eq!(count_pending_sst_keys(pdir.path()), 0);
+        assert!(list_bulk_sst_files(pdir.path()).is_empty());
+
+        // 2) Online backup (physical + logical) and checkpoint transfer refuse pending_sst:*.
+        let dir = tempfile::tempdir().unwrap();
+        let backup_root = tempfile::tempdir().unwrap();
+        let mut c = cfg(dir.path(), true);
+        c.dump.dump_dir = backup_root.path().to_path_buf();
+        let db = EmbeddedDatabase::with_config(c).unwrap();
+        db.execute("CREATE TABLE t (a INT, b TEXT)").unwrap();
+        let seed: Vec<String> = (1..=100).map(|i| format!("({i}, 'seed_{i}')")).collect();
+        db.execute(&format!("INSERT INTO t VALUES {}", seed.join(", "))).unwrap();
+        // Stage a synthetic pending_sst:* record directly (simulating a store opened with pending state).
+        let intent_key = crate::storage::sst_bulk_copy::pending_sst_key("test-pending-id");
+        let intent_val = br#"{"id":"test-pending-id","filename":"hdb_bulk_00000000-0000-0000-0000-000000000000.sst","table_name":"t","first_row_id":101,"last_row_id":16484,"commit_ts":null}"#;
+        db.storage.db().put(&intent_key, intent_val).unwrap();
+
+        let phys_opts = crate::storage::backup::OnlineBackupOptions {
+            format: "physical".to_string(),
+            compression: None,
+            with_settings: false,
+            with_branches: false,
+            history_since: None,
+            refresh_mvs_on_restore: false,
+            encrypt: None,
+            allow_plaintext: false,
+            passphrase: None,
+            external_cancel: None,
+        };
+        assert!(
+            crate::storage::backup::execute_online_backup(&db, "phys_should_fail", &phys_opts).is_err(),
+            "online physical backup must refuse pending_sst:*"
+        );
+        let log_opts = crate::storage::backup::OnlineBackupOptions {
+            format: "logical".to_string(),
+            ..phys_opts
+        };
+        assert!(
+            crate::storage::backup::execute_online_backup(&db, "log_should_fail.heliodump", &log_opts).is_err(),
+            "online logical backup must refuse pending_sst:*"
+        );
+        assert!(
+            crate::storage::sst_bulk_copy::ensure_no_pending_sst_ingests(db.storage.db().as_ref()).is_err(),
+            "ensure_no_pending_sst_ingests must refuse pending_sst:*"
+        );
+        drop(db);
+
+        // Offline open (used by `heliosdb-nano dump`) must refuse loudly when referenced .sst is missing.
+        assert!(
+            EmbeddedDatabase::with_config(cfg(dir.path(), true)).is_err(),
+            "offline open/dump must refuse missing staged .sst"
+        );
     }
 }

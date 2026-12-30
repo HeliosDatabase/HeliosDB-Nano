@@ -4317,7 +4317,11 @@ impl Transaction {
                 || self.derive_wal_at_commit.load(Ordering::Acquire)
                 || self.vector_rows.get().is_some()
                 || (self.versioning_enabled && !super::engine::copy_vrange_enabled())
-                || engine_ref.is_some_and(|e| e.should_track_mv_deltas() || e.commit_bus().has_any_listeners()))
+                || engine_ref.is_some_and(|e| {
+                    e.should_track_mv_deltas()
+                        || e.commit_bus().has_any_listeners()
+                        || e.config().replication.physical.enabled
+                }))
         {
             self.materialize_all_pending_sst();
         }
@@ -5534,6 +5538,7 @@ impl Transaction {
             .serializable_registry
             .as_ref()
             .map(|_| super::serializable::audit::DeclaredWriteGuard::enter());
+        let _sst_gate = has_pending_sst_commit.then(|| self.gate.sst_ingest_read_guard());
         let result = if !wrote {
             if self.rocksdb_wal_enabled && needs_sync_write && self.gate.is_open() {
                 self.db.flush_wal(true).map_err(Error::from)

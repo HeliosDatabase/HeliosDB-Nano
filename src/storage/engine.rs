@@ -5788,7 +5788,10 @@ impl StorageEngine {
         // before snapshot/catalog/index hydration sees table metadata.
         if writes && !matches!(mode, OpenMode::PhysicalStandby { .. }) {
             super::sst_bulk_copy::recover_pending_sst_ingests(&db, &db_path, &gate)?;
-        } else if matches!(mode, OpenMode::ReadOnly | OpenMode::PhysicalSnapshot) {
+        } else if matches!(
+            mode,
+            OpenMode::ReadOnly | OpenMode::PhysicalSnapshot | OpenMode::PhysicalStandby { .. }
+        ) {
             super::sst_bulk_copy::ensure_no_pending_sst_ingests(&db)?;
         }
 
@@ -24234,11 +24237,13 @@ impl StorageEngine {
         let sst_candidate = prepared.len() >= super::sst_bulk_copy::SST_BULK_COPY_MIN_ROWS
             && !uses_columnar
             && self.key_manager.is_none()
+            && !self.config.replication.physical.enabled
             && !self.vector_indexes.table_has_indexes(table_name)
             && !self.should_track_mv_deltas_for_table(table_name)
             && !self.commit_bus.has_table_subscribers(table_name)
             && (commit_ts.is_none() || copy_vrange_enabled());
         if sst_candidate {
+            let _sst_gate = self.gate.sst_ingest_read_guard();
             let _in_flight = self.row_locks.begin_table_mutation(table_name);
             let final_row_id = prepared.iter().map(|(rid, _)| *rid).max().unwrap_or(0);
             let serializable_ids = self

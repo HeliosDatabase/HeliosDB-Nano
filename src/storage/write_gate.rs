@@ -954,6 +954,10 @@ pub struct WriteGate {
     /// writes pay one false load, without a map lock or batch walk.
     has_unavailable_tables: AtomicBool,
     unavailable_tables: parking_lot::RwLock<std::collections::HashMap<String, String>>,
+    /// Serializes online backup/checkpoint creation against in-flight external SST bulk COPY
+    /// (`pending_sst:` intent write -> ingest -> intent clear) so backups never capture a
+    /// half-ingested bulk COPY state.
+    sst_ingest_gate: parking_lot::RwLock<()>,
     /// Spec P5.1: raised by [`Self::fence`]; lowered only by an explicit operator [`Self::unfence`].
     fenced: AtomicBool,
     /// The refusal a fenced gate answers; set before `fenced` is raised.
@@ -1553,6 +1557,14 @@ impl InFlight<'_> {
 }
 
 impl WriteGate {
+    pub(crate) fn sst_ingest_read_guard(&self) -> parking_lot::RwLockReadGuard<'_, ()> {
+        self.sst_ingest_gate.read()
+    }
+
+    pub(crate) fn sst_ingest_write_guard(&self) -> parking_lot::RwLockWriteGuard<'_, ()> {
+        self.sst_ingest_gate.write()
+    }
+
     pub(crate) fn quarantine_table(&self, table: &str, reason: &str) {
         self.unavailable_tables
             .write()
@@ -1680,6 +1692,7 @@ impl WriteGate {
             refusals: AtomicU64::new(0),
             has_unavailable_tables: AtomicBool::new(false),
             unavailable_tables: parking_lot::RwLock::new(std::collections::HashMap::new()),
+            sst_ingest_gate: parking_lot::RwLock::new(()),
             fenced: AtomicBool::new(false),
             fence_reason: parking_lot::RwLock::new(None),
             in_flight: AtomicU64::new(0),
