@@ -2547,6 +2547,8 @@ enum ArtUndoOp {
         row_id: u64,
         col_values: std::collections::HashMap<String, Value>,
     },
+    /// Compact batch-claimed ART entries from transactional streaming `COPY`.
+    RemoveBatchClaimed(Vec<storage::art_manager::ClaimedIndexBatch>),
     RestoreDeleted {
         table_name: String,
         row_id: u64,
@@ -8708,9 +8710,10 @@ impl EmbeddedDatabase {
                 | ArtUndoOp::RestoreDeleted { table_name, .. }
                 | ArtUndoOp::RestoreUpdated { table_name, .. }
                 | ArtUndoOp::RestoreSelectiveUpdated { table_name, .. } => Some(table_name),
-                ArtUndoOp::VectorUndo(_) | ArtUndoOp::StagedRowsInIndex { .. } | ArtUndoOp::UndoColumnRename { .. } => {
-                    None
-                }
+                ArtUndoOp::RemoveBatchClaimed(_)
+                | ArtUndoOp::VectorUndo(_)
+                | ArtUndoOp::StagedRowsInIndex { .. }
+                | ArtUndoOp::UndoColumnRename { .. } => None,
             };
             if let Some(table_name) = tbl {
                 if let Some(priv_name) = journal.private_art_table(table_name) {
@@ -8757,6 +8760,7 @@ impl EmbeddedDatabase {
             // half from the staged `data:` key.
             // (`create_index_over_staged_rows` notes its own removals.)
             ArtUndoOp::RemoveInserted { .. }
+            | ArtUndoOp::RemoveBatchClaimed(_)
             | ArtUndoOp::VectorUndo(_)
             | ArtUndoOp::StagedRowsInIndex { .. }
             | ArtUndoOp::UndoColumnRename { .. } => {}
@@ -9288,6 +9292,9 @@ impl EmbeddedDatabase {
                     {
                         tracing::debug!("ART rollback remove insert for '{}' row {}: {}", table_name, row_id, e);
                     }
+                }
+                ArtUndoOp::RemoveBatchClaimed(batches) => {
+                    self.storage.art_indexes().release_claimed_keys_batch(&batches);
                 }
                 ArtUndoOp::RestoreDeleted {
                     table_name,
@@ -18494,7 +18501,7 @@ impl EmbeddedDatabase {
         columns: &[String],
         rows: Vec<Vec<Option<String>>>,
     ) -> std::result::Result<Result<u64>, Vec<Vec<Option<String>>>> {
-        self.copy_bulk_insert_in_session_txn_owned_inner(session_id, table_name, columns, rows, false)
+        self.copy_bulk_insert_in_session_txn_owned_inner(session_id, table_name, columns, rows, false, false)
     }
 
     pub(crate) fn copy_bulk_insert_in_session_txn_streaming(
@@ -18504,6 +18511,7 @@ impl EmbeddedDatabase {
         columns: &[String],
         rows: Vec<Vec<Option<String>>>,
         omit_rows_kv_when_unneeded: bool,
+        is_continuation_batch: bool,
     ) -> std::result::Result<Result<u64>, Vec<Vec<Option<String>>>> {
         self.copy_bulk_insert_in_session_txn_owned_inner(
             session_id,
@@ -18511,6 +18519,7 @@ impl EmbeddedDatabase {
             columns,
             rows,
             omit_rows_kv_when_unneeded,
+            is_continuation_batch,
         )
     }
 
@@ -18521,6 +18530,7 @@ impl EmbeddedDatabase {
         columns: &[String],
         rows: Vec<Vec<Option<String>>>,
         omit_rows_kv_when_unneeded: bool,
+        is_continuation_batch: bool,
     ) -> std::result::Result<Result<u64>, Vec<Vec<Option<String>>>> {
         let _identity_override = match self.session_statement_context_guard(session_id) {
             Ok(guard) => guard,
@@ -18600,9 +18610,10 @@ impl EmbeddedDatabase {
                     )
                 });
         if has_uniqueness_checks
-            && (self.storage.has_uncommitted_writes_for_table(&spec.table_name)
-                || self.storage.has_uncommitted_index_removals_for_table(&spec.table_name)
-                || txn.has_staged_inserts_for_table(&spec.table_name))
+            && (self.storage.has_uncommitted_index_removals_for_table(&spec.table_name)
+                || (!is_continuation_batch
+                    && (self.storage.has_uncommitted_writes_for_table(&spec.table_name)
+                        || txn.has_staged_inserts_for_table(&spec.table_name))))
         {
             return Err(rows);
         }
@@ -18624,14 +18635,13 @@ impl EmbeddedDatabase {
             }
         };
 
-        if (tuples.len() >= storage::sst_bulk_copy::SST_BULK_COPY_MIN_ROWS
-            || (omit_rows_kv_when_unneeded && txn.has_pending_sst_copies()))
-            && !has_uniqueness_checks
-            && self
-                .storage
-                .art_indexes()
-                .list_table_indexes(&spec.table_name)
-                .is_empty()
+        let table_indexes = self.storage.art_indexes().list_table_indexes(&spec.table_name);
+        let all_plain_indexes = table_indexes
+            .iter()
+            .all(|(name, _, _)| self.storage.art_indexes().index_form(name).is_none());
+        let sst_eligible = (tuples.len() >= storage::sst_bulk_copy::SST_BULK_COPY_MIN_ROWS
+            || txn.has_pending_sst_copies())
+            && all_plain_indexes
             && !spec
                 .schema
                 .columns
@@ -18639,9 +18649,10 @@ impl EmbeddedDatabase {
                 .any(|c| c.storage_mode != ColumnStorageMode::Default)
             && self.storage.key_manager_ref().is_none()
             && !self.storage.is_branch_active()
+            && !self.storage.gin_indexes().has_table_indexes(&spec.table_name)
             && !self.storage.commit_bus().has_table_subscribers(&spec.table_name)
-            && !self.storage.should_track_mv_deltas_for_table(&spec.table_name)
-        {
+            && !self.storage.should_track_mv_deltas_for_table(&spec.table_name);
+        if sst_eligible {
             let row_count = tuples.len() as u64;
             let first_id = self.storage.reserve_contiguous_row_ids(&spec.table_name, row_count);
             let mut prepared = Vec::with_capacity(tuples.len());
@@ -18670,6 +18681,36 @@ impl EmbeddedDatabase {
                 }
                 prepared.push((row_id, tuple));
             }
+            let mut undo_batches: Vec<storage::art_manager::ClaimedIndexBatch> = Vec::new();
+            if !table_indexes.is_empty() {
+                txn.note_index_key_insertion(&spec.table_name);
+                let mut claimed = 0usize;
+                while claimed < prepared.len() {
+                    let remaining = prepared.get(claimed..).unwrap_or(&[]);
+                    match self.storage.art_indexes().claim_insert_tuples_batch_for_txn(
+                        &spec.table_name,
+                        &spec.schema,
+                        remaining,
+                        &mut claimed,
+                        txn.transaction_id(),
+                        &mut undo_batches,
+                    ) {
+                        Ok(None) => break,
+                        Ok(Some(hold)) => {
+                            if let Err(e) = self.storage.wait_out_key_hold(&spec.table_name, &hold, Some(txn)) {
+                                self.storage.art_indexes().release_claimed_keys_batch(&undo_batches);
+                                txn.mark_sql_aborted();
+                                return Ok(Err(e));
+                            }
+                        }
+                        Err(e) => {
+                            self.storage.art_indexes().release_claimed_keys_batch(&undo_batches);
+                            txn.mark_sql_aborted();
+                            return Ok(Err(Error::constraint_violation(e.to_string())));
+                        }
+                    }
+                }
+            }
             let sst_compression = if self.storage.config().storage.memory_only {
                 crate::config::CompressionType::None
             } else {
@@ -18687,6 +18728,7 @@ impl EmbeddedDatabase {
             ) {
                 Ok(built) => built,
                 Err(e) => {
+                    self.storage.art_indexes().release_claimed_keys_batch(&undo_batches);
                     txn.mark_sql_aborted();
                     return Ok(Err(e));
                 }
@@ -18696,6 +18738,7 @@ impl EmbeddedDatabase {
                 .storage
                 .stage_row_counter_in_transaction(&spec.table_name, last_row_id, txn)
             {
+                self.storage.art_indexes().release_claimed_keys_batch(&undo_batches);
                 txn.mark_sql_aborted();
                 return Ok(Err(e));
             }
@@ -18708,8 +18751,14 @@ impl EmbeddedDatabase {
                 rows_kv,
             };
             match txn.stage_pending_sst_copy(staged_copy) {
-                Ok(()) => return Ok(Ok(row_count)),
+                Ok(()) => {
+                    if !undo_batches.is_empty() {
+                        self.push_art_undo(txn, ArtUndoOp::RemoveBatchClaimed(undo_batches));
+                    }
+                    return Ok(Ok(row_count));
+                }
                 Err(e) => {
+                    self.storage.art_indexes().release_claimed_keys_batch(&undo_batches);
                     txn.mark_sql_aborted();
                     return Ok(Err(e));
                 }

@@ -482,6 +482,91 @@ async fn stor10_pgwire_copy_from_stdin_streams_multi_batch_and_rolls_back_on_err
     );
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn stor10_streaming_copy_sst_art_claim_rollback_and_multi_index() {
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().unwrap());
+    db.execute("CREATE TABLE stream_pk (id INT PRIMARY KEY, note TEXT)")
+        .unwrap();
+    db.execute("CREATE TABLE stream_multi (id INT PRIMARY KEY, code TEXT UNIQUE, note TEXT)")
+        .unwrap();
+    let addr = serve_pg(Arc::clone(&db)).await;
+    let mut pg = RawPg::connect(addr).await;
+
+    // 1. Duplicate PK between Batch 0 (200_005) and Batch 1 (row 33_001).
+    let mut cross_dup = String::new();
+    for i in 200_001..=233_000 {
+        let _ = writeln!(cross_dup, "{i},b0-{i}");
+    }
+    cross_dup.push_str("200005,cross-batch-dup\n");
+    let fail = pg
+        .copy_from_stdin_chunks("COPY stream_pk (id, note) FROM STDIN WITH CSV", &[cross_dup.as_bytes()])
+        .await;
+    assert_eq!(fail.error_code.as_deref(), Some("23505"), "expected 23505: {fail:?}");
+    let cnt = db.query("SELECT COUNT(*) FROM stream_pk", &[]).unwrap();
+    assert_eq!(as_i64(&cnt[0].values[0]), 0, "cross-batch dup must leave 0 rows");
+    db.execute("INSERT INTO stream_pk VALUES (200005, 'reused')")
+        .expect("Batch 0 claimed PK must be released on rollback");
+
+    // 2. Explicit BEGIN; COPY (> 32,768 rows); ROLLBACK; releases all claimed PKs.
+    let client = connect_pg(addr, "postgres").await;
+    client.batch_execute("BEGIN").await.unwrap();
+    let mut tx_copy = String::new();
+    for i in 300_001..=335_000 {
+        let _ = writeln!(tx_copy, "{i},tx-{i}");
+    }
+    let sink = client
+        .copy_in("COPY stream_pk (id, note) FROM STDIN WITH CSV")
+        .await
+        .unwrap();
+    futures::pin_mut!(sink);
+    use futures::SinkExt as _;
+    sink.as_mut()
+        .send(bytes::Bytes::from(tx_copy))
+        .await
+        .unwrap();
+    let copied = sink.finish().await.unwrap();
+    assert_eq!(copied, 35_000);
+    client.batch_execute("ROLLBACK").await.unwrap();
+    let cnt_after_rb = db.query("SELECT COUNT(*) FROM stream_pk", &[]).unwrap();
+    assert_eq!(as_i64(&cnt_after_rb[0].values[0]), 1);
+    db.execute("INSERT INTO stream_pk VALUES (300001, 'reused-after-rb')")
+        .expect("rolled-back explicit COPY PK must be reusable");
+
+    // 3. Multi-index table (PRIMARY KEY + UNIQUE secondary index): > 32,768 rows succeeds,
+    //    then cross-batch UNIQUE violation in Batch 1 rolls back both PK and UNIQUE keys.
+    let mut multi_ok = String::new();
+    for i in 1..=35_000 {
+        let _ = writeln!(multi_ok, "{i},code-{i},ok-{i}");
+    }
+    let ok = pg
+        .copy_from_stdin_chunks(
+            "COPY stream_multi (id, code, note) FROM STDIN WITH CSV",
+            &[multi_ok.as_bytes()],
+        )
+        .await;
+    assert_eq!(ok.error_code, None, "multi-index streaming COPY failed: {ok:?}");
+    assert_eq!(ok.tag.as_deref(), Some("COPY 35000"));
+    let multi_cnt = db.query("SELECT COUNT(*) FROM stream_multi", &[]).unwrap();
+    assert_eq!(as_i64(&multi_cnt[0].values[0]), 35_000);
+
+    let mut multi_bad = String::new();
+    for i in 100_001..=133_000 {
+        let _ = writeln!(multi_bad, "{i},code-{i},pend-{i}");
+    }
+    multi_bad.push_str("199999,code-100005,dup-unique\n");
+    let bad = pg
+        .copy_from_stdin_chunks(
+            "COPY stream_multi (id, code, note) FROM STDIN WITH CSV",
+            &[multi_bad.as_bytes()],
+        )
+        .await;
+    assert_eq!(bad.error_code.as_deref(), Some("23505"), "expected 23505 on UNIQUE: {bad:?}");
+    let multi_cnt_after = db.query("SELECT COUNT(*) FROM stream_multi", &[]).unwrap();
+    assert_eq!(as_i64(&multi_cnt_after[0].values[0]), 35_000);
+    db.execute("INSERT INTO stream_multi VALUES (100005, 'code-100005', 'reused-both')")
+        .expect("both PK and UNIQUE keys from failed Batch 0 must be released");
+}
+
 // ---------------------------------------------------------------------------
 // D3 (wire-12): per-session search_path isolation & non-superuser/RLS fast path
 // ---------------------------------------------------------------------------

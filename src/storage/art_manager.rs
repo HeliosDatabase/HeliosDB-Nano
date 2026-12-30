@@ -532,6 +532,15 @@ pub(crate) struct StagedIndexKeys {
     pub(crate) staged: Option<Vec<u8>>,
 }
 
+/// Compact rollback record for a single index's batch-claimed entries during
+/// transactional streaming `COPY`. Stores only `(encoded_key, row_id, dense_int_pk_value)`
+/// instead of full `Tuple` / `HashMap` clones.
+#[derive(Clone)]
+pub struct ClaimedIndexBatch {
+    pub index_name: String,
+    pub entries: Vec<(Vec<u8>, RowId, Option<i64>)>,
+}
+
 /// What a row's key in one index is, as far as the index's form decides it.
 enum FormKey {
     /// An index over plain columns: the caller resolves them.
@@ -5722,7 +5731,319 @@ impl ArtIndexManager {
         Ok(None)
     }
 
-    /// Release batch-claimed index entries for `rows` on `BatchIndexClaim` rollback,
+    /// Batch pre-commit claim of plain PK/UNIQUE and non-unique ART entries for
+    /// a transaction-owned streaming `COPY`, recording compact rollback entries
+    /// `(encoded_key, row_id, dense_int_pk_value)` in `undo_batches` so rollback
+    /// releases claimed keys without cloning full tuples or hash maps.
+    #[allow(clippy::too_many_arguments)]
+    pub fn claim_insert_tuples_batch_for_txn(
+        &self,
+        table: &str,
+        schema: &Schema,
+        rows: &[(RowId, Tuple)],
+        claimed: &mut usize,
+        owner_txn_id: u64,
+        undo_batches: &mut Vec<ClaimedIndexBatch>,
+    ) -> ArtResult<Option<KeyHold>> {
+        if rows.is_empty() {
+            return Ok(None);
+        }
+        let resolved = super::ddl_journal::resolve_private_art_table(table);
+        let table = resolved.as_ref();
+        self.note_mutation();
+        let wv = crate::write_volume::enabled();
+        let mut names = {
+            let table_indexes = self.table_indexes.read().unwrap_or_else(|e| e.into_inner());
+            match table_indexes.get(table) {
+                Some(list) if !list.is_empty() => list.clone(),
+                _ => {
+                    *claimed += rows.len();
+                    return Ok(None);
+                }
+            }
+        };
+        names.retain(|n| !Self::is_retired_for_caller(n));
+        if names.is_empty() {
+            *claimed += rows.len();
+            return Ok(None);
+        }
+
+        let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
+        #[cfg(test)]
+        let mut undo_targets: Vec<(usize, String)> = Vec::with_capacity(names.len());
+        let mut resolved_specs: Vec<(usize, &String, &IndexEntry, bool, Vec<usize>)> = Vec::with_capacity(names.len());
+        for name in &names {
+            let Some(entry) = indexes.get(name) else {
+                continue;
+            };
+            if entry.form.is_some() {
+                return Err(ArtIndexError::Internal(format!(
+                    "transactional streaming COPY batch claim does not support non-plain index '{name}'"
+                )));
+            }
+            let slot = if let Some(pos) = undo_batches.iter().position(|b| b.index_name == *name) {
+                pos
+            } else {
+                let pos = undo_batches.len();
+                undo_batches.push(ClaimedIndexBatch {
+                    index_name: name.clone(),
+                    entries: Vec::with_capacity(rows.len()),
+                });
+                pos
+            };
+            #[cfg(test)]
+            undo_targets.push((slot, name.clone()));
+            let mut col_indices = Vec::with_capacity(entry.columns.len());
+            let mut all_cols = true;
+            for column in &entry.columns {
+                if let Some(idx) = schema.get_column_index(column) {
+                    col_indices.push(idx);
+                } else {
+                    all_cols = false;
+                    break;
+                }
+            }
+            if all_cols {
+                let enforces = matches!(entry.index_type, ArtIndexType::PrimaryKey | ArtIndexType::Unique);
+                resolved_specs.push((slot, name, entry, enforces, col_indices));
+            }
+        }
+        if resolved_specs.is_empty() {
+            *claimed += rows.len();
+            return Ok(None);
+        }
+
+        #[cfg(test)]
+        if count_publication_tests::has_insertion_hook(table) {
+            drop(indexes);
+            for (row_id, tuple) in rows {
+                if let Some(hold) = self.reserve_insert_tuple_as(table, *row_id, schema, tuple, Some(owner_txn_id))? {
+                    return Ok(Some(hold));
+                }
+                let idx_map = self.indexes.read().unwrap_or_else(|e| e.into_inner());
+                for (slot, name) in &undo_targets {
+                    let Some(entry) = idx_map.get(name) else {
+                        continue;
+                    };
+                    let mut col_refs = Vec::with_capacity(entry.columns.len());
+                    let mut missing = false;
+                    for col in &entry.columns {
+                        match schema.get_column_index(col).and_then(|i| tuple.values.get(i)) {
+                            Some(v) => col_refs.push(v),
+                            None => {
+                                missing = true;
+                                break;
+                            }
+                        }
+                    }
+                    if missing || Self::key_is_null_distinct(entry.index_type, col_refs.iter().copied()) {
+                        continue;
+                    }
+                    let key = Self::encode_key_from_values(col_refs.iter().copied());
+                    let dense_val = (entry.index_type == ArtIndexType::PrimaryKey && col_refs.len() == 1)
+                        .then(|| col_refs.first().copied().and_then(Self::int_value_width).map(|(v, _)| v))
+                        .flatten();
+                    if let Some(batch) = undo_batches.get_mut(*slot) {
+                        batch.entries.push((key, *row_id, dense_val));
+                    }
+                }
+                *claimed += 1;
+            }
+            return Ok(None);
+        }
+
+        // Single-index fast path (e.g. COPY into table with only PRIMARY KEY):
+        // hold the single tree write lock per 4,096-row chunk.
+        if resolved_specs.len() == 1 {
+            if let Some(&(slot, only_name, entry, enforces, ref col_indices)) = resolved_specs.first() {
+                let mut col_refs: Vec<&Value> = Vec::with_capacity(col_indices.len());
+                for chunk in rows.chunks(4096) {
+                    let mut index = entry.tree.write().unwrap_or_else(|e| e.into_inner());
+                    for (row_id, tuple) in chunk {
+                        col_refs.clear();
+                        let mut missing = false;
+                        for &idx in col_indices {
+                            if let Some(v) = tuple.values.get(idx) {
+                                col_refs.push(v);
+                            } else {
+                                missing = true;
+                                break;
+                            }
+                        }
+                        if missing || Self::key_is_null_distinct(entry.index_type, col_refs.iter().copied()) {
+                            *claimed += 1;
+                            continue;
+                        }
+                        let key = Self::encode_key_from_values(col_refs.iter().copied());
+                        if wv {
+                            crate::write_volume::add(crate::write_volume::Category::IndexKey, (key.len() + 8) as u64);
+                        }
+                        if enforces {
+                            if let Err(hold) =
+                                entry.settle_hold(only_name, &key, *row_id, HoldRule::Claim(Some(owner_txn_id)))
+                            {
+                                drop(index);
+                                return Ok(Some(hold));
+                            }
+                        }
+                        match index.insert(&key, *row_id) {
+                            Ok(()) => {
+                                let dense_val = (entry.index_type == ArtIndexType::PrimaryKey && col_refs.len() == 1)
+                                    .then(|| {
+                                        col_refs.first().copied().and_then(Self::int_value_width).map(|(v, w)| {
+                                            index.record_dense_int_insert(w, v);
+                                            v
+                                        })
+                                    })
+                                    .flatten();
+                                if let Some(batch) = undo_batches.get_mut(slot) {
+                                    batch.entries.push((key, *row_id, dense_val));
+                                }
+                                *claimed += 1;
+                            }
+                            Err(e) if enforces => {
+                                drop(index);
+                                return Err(Self::rejected_duplicate_error(
+                                    Self::violation_name(entry, only_name),
+                                    entry.index_type,
+                                    &e,
+                                ));
+                            }
+                            Err(_) => {
+                                *claimed += 1;
+                            }
+                        }
+                    }
+                }
+                return Ok(None);
+            }
+        }
+
+        // Multi-index path: claim each row across all plain indexes without holding
+        // two tree locks simultaneously; unwind partial row claims on hold or refusal.
+        let mut col_refs: Vec<&Value> = Vec::new();
+        let mut row_pushed: Vec<usize> = Vec::with_capacity(resolved_specs.len());
+        for (row_id, tuple) in rows {
+            row_pushed.clear();
+            for (spec_idx, &(slot, name, entry, enforces, ref col_indices)) in resolved_specs.iter().enumerate() {
+                col_refs.clear();
+                let mut missing = false;
+                for &idx in col_indices {
+                    if let Some(v) = tuple.values.get(idx) {
+                        col_refs.push(v);
+                    } else {
+                        missing = true;
+                        break;
+                    }
+                }
+                if missing || Self::key_is_null_distinct(entry.index_type, col_refs.iter().copied()) {
+                    continue;
+                }
+                let key = Self::encode_key_from_values(col_refs.iter().copied());
+                if wv {
+                    crate::write_volume::add(crate::write_volume::Category::IndexKey, (key.len() + 8) as u64);
+                }
+                let mut index = entry.tree.write().unwrap_or_else(|e| e.into_inner());
+                if enforces {
+                    if let Err(hold) = entry.settle_hold(name, &key, *row_id, HoldRule::Claim(Some(owner_txn_id))) {
+                        drop(index);
+                        for prev_idx in row_pushed.iter().rev().copied() {
+                            if let Some(&(prev_slot, _, prev_entry, prev_enforces, _)) = resolved_specs.get(prev_idx) {
+                                if let Some((pk, prid, pdense)) = undo_batches.get_mut(prev_slot).and_then(|b| b.entries.pop()) {
+                                    let mut ptree = prev_entry.tree.write().unwrap_or_else(|e| e.into_inner());
+                                    if prev_enforces {
+                                        if ptree.get(&pk) == Some(prid) && ptree.remove(&pk).ok().flatten().is_some() {
+                                            if let Some(v) = pdense {
+                                                ptree.record_dense_int_delete(v);
+                                            }
+                                        }
+                                    } else {
+                                        let _ = ptree.remove_value(&pk, prid);
+                                    }
+                                }
+                            }
+                        }
+                        return Ok(Some(hold));
+                    }
+                }
+                match index.insert(&key, *row_id) {
+                    Ok(()) => {
+                        let dense_val = (entry.index_type == ArtIndexType::PrimaryKey && col_refs.len() == 1)
+                            .then(|| {
+                                col_refs.first().copied().and_then(Self::int_value_width).map(|(v, w)| {
+                                    index.record_dense_int_insert(w, v);
+                                    v
+                                })
+                            })
+                            .flatten();
+                        drop(index);
+                        if let Some(batch) = undo_batches.get_mut(slot) {
+                            batch.entries.push((key, *row_id, dense_val));
+                        }
+                        row_pushed.push(spec_idx);
+                    }
+                    Err(e) if enforces => {
+                        drop(index);
+                        for prev_idx in row_pushed.iter().rev().copied() {
+                            if let Some(&(prev_slot, _, prev_entry, prev_enforces, _)) = resolved_specs.get(prev_idx) {
+                                if let Some((pk, prid, pdense)) = undo_batches.get_mut(prev_slot).and_then(|b| b.entries.pop()) {
+                                    let mut ptree = prev_entry.tree.write().unwrap_or_else(|e| e.into_inner());
+                                    if prev_enforces {
+                                        if ptree.get(&pk) == Some(prid) && ptree.remove(&pk).ok().flatten().is_some() {
+                                            if let Some(v) = pdense {
+                                                ptree.record_dense_int_delete(v);
+                                            }
+                                        }
+                                    } else {
+                                        let _ = ptree.remove_value(&pk, prid);
+                                    }
+                                }
+                            }
+                        }
+                        return Err(Self::rejected_duplicate_error(
+                            Self::violation_name(entry, name),
+                            entry.index_type,
+                            &e,
+                        ));
+                    }
+                    Err(_) => {}
+                }
+            }
+            *claimed += 1;
+        }
+        Ok(None)
+    }
+
+    /// Release compact batch-claimed ART entries from transactional streaming `COPY`.
+    pub fn release_claimed_keys_batch(&self, batches: &[ClaimedIndexBatch]) {
+        if batches.is_empty() {
+            return;
+        }
+        let indexes = self.indexes.read().unwrap_or_else(|e| e.into_inner());
+        for batch in batches {
+            if batch.entries.is_empty() {
+                continue;
+            }
+            let Some(entry) = indexes.get(&batch.index_name) else {
+                continue;
+            };
+            let unique = matches!(entry.index_type, ArtIndexType::PrimaryKey | ArtIndexType::Unique);
+            for chunk in batch.entries.chunks(4096) {
+                let mut index = entry.tree.write().unwrap_or_else(|e| e.into_inner());
+                for (key, row_id, dense_val) in chunk {
+                    if unique {
+                        if index.get(key) == Some(*row_id) && index.remove(key).ok().flatten().is_some() {
+                            if let Some(v) = dense_val {
+                                index.record_dense_int_delete(*v);
+                            }
+                        }
+                    } else {
+                        let _ = index.remove_value(key, *row_id);
+                    }
+                }
+            }
+        }
+    }
     /// resolving table indexes once per batch.
     pub fn release_insert_tuples_batch(&self, table: &str, schema: &Schema, rows: &[(RowId, Tuple)]) {
         if rows.is_empty() {

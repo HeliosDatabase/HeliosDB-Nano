@@ -6299,6 +6299,7 @@ where
         };
         let copy_owns_txn = !self.database.session_in_transaction(self.session_id);
         let mut txn_started = false;
+        let mut used_fast_stream = false;
         let mut header_stripped = false;
         let mut total_inserted: usize = 0;
         let mut stream_err: Option<Error> = None;
@@ -6355,9 +6356,13 @@ where
                                         &fast_table,
                                         batch,
                                         copy_owns_txn,
+                                        used_fast_stream,
                                     )
                                 })? {
-                                    Ok(n) => total_inserted = total_inserted.saturating_add(n),
+                                    Ok((n, fast)) => {
+                                        used_fast_stream = fast;
+                                        total_inserted = total_inserted.saturating_add(n);
+                                    }
                                     Err(e) => {
                                         self.cleanup_failed_copy_txn(copy_owns_txn, txn_started);
                                         txn_started = false;
@@ -6446,13 +6451,33 @@ where
         let finish_res = (|| -> Result<std::result::Result<usize, Error>> {
             if !remaining.is_empty() {
                 if copy_owns_txn && !txn_started {
+                    let (_, resolved_fast_table) = self.resolve_copy_target_relation(&copy);
+                    let single_total = remaining.len();
+                    remaining = match crate::runtime_offload::offload_statement(|| {
+                        self.database.copy_bulk_insert_owned_for_session(
+                            self.session_id,
+                            &resolved_fast_table,
+                            &copy.columns,
+                            remaining,
+                        )
+                    }) {
+                        Ok(Ok(_)) => return Ok(Ok(single_total)),
+                        Ok(Err(e)) => return Ok(Err(e)),
+                        Err(rows) => rows,
+                    };
                     self.database.begin_transaction_for_session(self.session_id)?;
                     txn_started = true;
                 }
                 match crate::runtime_offload::offload_statement(|| {
-                    self.apply_copy_batch_in_open_txn(&copy, &fast_table, remaining, copy_owns_txn)
+                    self.apply_copy_batch_in_open_txn(
+                        &copy,
+                        &fast_table,
+                        remaining,
+                        copy_owns_txn,
+                        used_fast_stream,
+                    )
                 })? {
-                    Ok(n) => total_inserted = total_inserted.saturating_add(n),
+                    Ok((n, _fast)) => total_inserted = total_inserted.saturating_add(n),
                     Err(e) => {
                         self.cleanup_failed_copy_txn(copy_owns_txn, txn_started);
                         return Ok(Err(e));
@@ -6843,10 +6868,11 @@ where
         _fast_table: &str,
         rows: Vec<Vec<Option<String>>>,
         omit_rows_kv_when_unneeded: bool,
-    ) -> Result<std::result::Result<usize, Error>> {
+        is_continuation_batch: bool,
+    ) -> Result<std::result::Result<(usize, bool), Error>> {
         let total = rows.len();
         if total == 0 {
-            return Ok(Ok(0));
+            return Ok(Ok((0, is_continuation_batch)));
         }
         let (resolved_schema, resolved_fast_table) = self.resolve_copy_target_relation(copy);
         let rows = match self.database.copy_bulk_insert_in_session_txn_streaming(
@@ -6855,8 +6881,9 @@ where
             &copy.columns,
             rows,
             omit_rows_kv_when_unneeded,
+            is_continuation_batch,
         ) {
-            Ok(Ok(_)) => return Ok(Ok(total)),
+            Ok(Ok(_)) => return Ok(Ok((total, true))),
             Ok(Err(e)) => return Ok(Err(e)),
             Err(rows) => rows,
         };
@@ -6880,7 +6907,7 @@ where
                 }
             }
         }
-        Ok(Ok(total))
+        Ok(Ok((total, false)))
     }
 
     /// COPY ... TO STDOUT (text, CSV, or binary format) — runs either
