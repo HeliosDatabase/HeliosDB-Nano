@@ -1052,6 +1052,12 @@ impl SessionScopedState {
         self.holds_temp_tables.store(true, Ordering::Relaxed);
     }
 
+    /// Clear the session temp-table flag once every temp table owned by this
+    /// backend has been dropped (e.g., after `DISCARD ALL` / `DISCARD TEMP`).
+    pub fn clear_temp_tables(&self) {
+        self.holds_temp_tables.store(false, Ordering::Release);
+    }
+
     /// Has this connection created a temp table? One relaxed load — this is
     /// read per bare table reference and per cache probe.
     #[inline]
@@ -1188,6 +1194,31 @@ impl SessionScopedState {
         drop(map);
         self.guc_overrides_present.store(present, Ordering::Relaxed);
         self.refresh_guc_mirror(name, None);
+    }
+
+    /// `DISCARD ALL` / `DISCARD SEQUENCES`: forget session `lastval()` and
+    /// `currval()` state.
+    pub fn reset_sequences(&self) {
+        self.lastval.store(LASTVAL_UNDEFINED, Ordering::Relaxed);
+        if self.seq_currval_present.swap(false, Ordering::Relaxed) {
+            self.seq_currval.write().clear();
+        }
+    }
+
+    /// `DISCARD TEMP`: forget `currval()` entries belonging to `temp_schema` or
+    /// any sequence owned by a temp table that was just dropped.
+    pub fn forget_temp_currvals(&self, temp_schema: &str, dropped_sequences: &[String]) {
+        if !self.seq_currval_present.load(Ordering::Relaxed) {
+            return;
+        }
+        let prefix = format!("{temp_schema}.");
+        let mut map = self.seq_currval.write();
+        map.retain(|name, _| {
+            !name.starts_with(&prefix) && !dropped_sequences.iter().any(|dropped| dropped == name)
+        });
+        let present = !map.is_empty();
+        drop(map);
+        self.seq_currval_present.store(present, Ordering::Relaxed);
     }
 
     /// `DISCARD ALL` / `RESET ALL`: drop every session override, so each name

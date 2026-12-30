@@ -178,7 +178,8 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
                 && !trimmed_semi.contains(';')
                 && (trimmed_semi.eq_ignore_ascii_case("BEGIN")
                     || trimmed_semi.eq_ignore_ascii_case("COMMIT")
-                    || trimmed_semi.eq_ignore_ascii_case("END"))
+                    || trimmed_semi.eq_ignore_ascii_case("END")
+                    || Self::parse_discard_target(&query).is_some())
             {
                 self.prepared_statements.store_statement(PreparedStatement {
                     name: statement_name,
@@ -868,6 +869,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
                 && super::handler::classify_transaction_control(trimmed_query)
                     == Some(super::handler::TxnControl::RollbackToSavepoint);
             let is_deallocate = Self::parse_deallocate_target(trimmed_query).is_some();
+            let is_discard = Self::parse_discard_target(trimmed_query).is_some();
             let is_copy = super::copy::parse_copy(trimmed_query).is_some();
             let is_wire_format_guc = super::wire_format::is_wire_format_guc_statement(trimmed_query)
                 || trimmed_query
@@ -876,6 +878,7 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
                     .eq_ignore_ascii_case("RESET ALL");
             if is_transaction_control
                 || is_deallocate
+                || is_discard
                 || is_copy
                 || is_set_role
                 || is_timeout_guc
@@ -900,8 +903,10 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
                     self.flush().await?;
                     return Ok(());
                 }
-                self.prepared_statements
-                    .update_portal_state(&portal_name, PortalState::Complete)?;
+                if self.prepared_statements.get_portal_ref(&portal_name).is_some() {
+                    self.prepared_statements
+                        .update_portal_state(&portal_name, PortalState::Complete)?;
+                }
                 return Ok(());
             }
 

@@ -5459,55 +5459,6 @@ where
             // PostgreSQL reports `ABORT` with the ROLLBACK tag.
             self.send_command_complete_and_ready("ROLLBACK").await?;
             return Ok(());
-        } else if let Some(target) = Self::parse_discard_target(trimmed) {
-            // Item 5: DISCARD resets session state without a reconnect, so a
-            // connection pool can hand this physical connection to a different
-            // client. DISCARD ALL is the pool's reset; the narrower forms are
-            // accepted for compatibility.
-            match target {
-                "ALL" => {
-                    if matches!(
-                        self.transaction_status,
-                        TransactionStatus::InTransaction | TransactionStatus::Failed
-                    ) && self.database.session_in_transaction(self.session_id)
-                    {
-                        self.database.rollback_transaction_for_session(self.session_id)?;
-                    }
-                    // HDB-004: a pool's reset must also discard the implicit
-                    // block of the batch it is part of, or the next client to
-                    // get this connection inherits an open transaction.
-                    self.abort_implicit_block();
-                    self.transaction_status = TransactionStatus::Idle;
-                    self.prepared_statements.clear_all()?;
-                    self.database.discard_sql_prepared_for_session(self.session_id);
-                    // Spec 03: PostgreSQL documents `DISCARD ALL` as equivalent
-                    // to a sequence that includes `SELECT pg_advisory_unlock_all()`.
-                    // Without this a pooled connection recycled after a failed
-                    // migration keeps holding key 72707369: the client believes
-                    // the lock is gone, every other connection blocks forever,
-                    // and the recycled session itself re-enters the lock (same
-                    // owner) and appears to succeed. Session scope only — the
-                    // transaction-scope holds died with the rollback above.
-                    // One atomic load on the common path where nothing is held.
-                    if crate::advisory_lock::manager().has_locks() {
-                        crate::advisory_lock::manager().unlock_all(self.session_id);
-                    }
-                    // Reset session branch, GUCs, cursors, roles, and transaction defaults in one lock pass.
-                    self.database.close_session_cursors(self.session_id);
-                    self.database.reset_all_session_settings(self.session_id, true);
-                    self.send_reset_parameter_statuses().await?;
-                }
-                "PLANS" => {
-                    self.prepared_statements.clear_all()?;
-                    self.database.discard_sql_prepared_for_session(self.session_id);
-                }
-                // Nano has no session-scoped temp tables or sequence caches to
-                // drop; accept and ack for client compatibility.
-                _ => {}
-            }
-            self.send_command_complete(&format!("DISCARD {target}")).await?;
-            self.send_ready_for_query().await?;
-            return Ok(());
         }
 
         // HDB-008: `ROLLBACK TO SAVEPOINT` is the ONE statement PostgreSQL lets
@@ -5552,6 +5503,67 @@ where
 
         if self.transaction_status == TransactionStatus::Failed {
             return self.send_failed_transaction_error().await;
+        }
+
+        if let Some(target) = Self::parse_discard_target(trimmed) {
+            // Item 5: DISCARD resets session state without a reconnect, so a
+            // connection pool can hand this physical connection to a different
+            // client. DISCARD ALL is the pool's reset; the narrower forms are
+            // accepted for compatibility.
+            match target {
+                "ALL" => {
+                    if self.transaction_status == TransactionStatus::InTransaction
+                        || self.database.session_in_transaction(self.session_id)
+                        || self.implicit_transaction
+                    {
+                        self.send_error(
+                            "ERROR",
+                            "25001",
+                            "DISCARD ALL cannot run inside a transaction block",
+                            None,
+                            None,
+                        )
+                        .await?;
+                        return Ok(());
+                    }
+                    self.prepared_statements.clear_all()?;
+                    self.database.discard_sql_prepared_for_session(self.session_id);
+                    // Spec 03: PostgreSQL documents `DISCARD ALL` as equivalent
+                    // to a sequence that includes `SELECT pg_advisory_unlock_all()`.
+                    // Without this a pooled connection recycled after a failed
+                    // migration keeps holding key 72707369: the client believes
+                    // the lock is gone, every other connection blocks forever,
+                    // and the recycled session itself re-enters the lock (same
+                    // owner) and appears to succeed. Session scope only — the
+                    // transaction-scope holds died with the rollback above.
+                    // One atomic load on the common path where nothing is held.
+                    if crate::advisory_lock::manager().has_locks() {
+                        crate::advisory_lock::manager().unlock_all(self.session_id);
+                    }
+                    // Reset session branch, GUCs, cursors, temp tables, sequences,
+                    // roles, and transaction defaults.
+                    self.database.close_session_cursors(self.session_id);
+                    self.database.discard_session_temp_tables(self.session_id);
+                    self.database.discard_session_sequences(self.session_id);
+                    self.database.reset_all_session_settings(self.session_id, true);
+                    self.send_reset_parameter_statuses().await?;
+                }
+                "PLANS" => {
+                    self.prepared_statements.clear_all()?;
+                    self.database.discard_sql_prepared_for_session(self.session_id);
+                    self.database.invalidate_plan_cache_for_discard();
+                }
+                "TEMP" => {
+                    self.database.discard_session_temp_tables(self.session_id);
+                }
+                "SEQUENCES" => {
+                    self.database.discard_session_sequences(self.session_id);
+                }
+                _ => {}
+            }
+            self.send_command_complete(&format!("DISCARD {target}")).await?;
+            self.send_ready_for_query().await?;
+            return Ok(());
         }
 
         // v01.4 (GitHub #54): `DEALLOCATE [PREPARE] name | ALL` reaches the

@@ -309,14 +309,23 @@ pub fn reserved_temp_schema_message(key: &str) -> String {
 /// Best-effort per table: one undroppable relation must not strand the rest,
 /// and a disconnect has nobody to report an error to.
 pub fn drop_backend_temp_tables(storage: &crate::storage::StorageEngine, backend_pid: i32) -> usize {
+    drop_backend_temp_tables_and_sequences(storage, backend_pid).0
+}
+
+/// Drop every temp table belonging to `backend_pid` and return
+/// `(unreclaimed_count, dropped_owned_sequences)`.
+pub(crate) fn drop_backend_temp_tables_and_sequences(
+    storage: &crate::storage::StorageEngine,
+    backend_pid: i32,
+) -> (usize, Vec<String>) {
     // Every disconnect on every deployment reaches this; the overwhelming
     // majority of them never created a temp table, and they must not pay a
     // catalog scan for it.
     if !storage.temp_tables_present() {
-        return 0;
+        return (0, Vec::new());
     }
     let namespace = temp_schema_for(backend_pid);
-    drop_temp_tables_matching(storage, |key| temp_schema_of_key(key) == Some(namespace.as_str()))
+    drop_temp_tables_matching_with_seqs(storage, |key| temp_schema_of_key(key) == Some(namespace.as_str()))
 }
 
 /// Drop EVERY temp table in the catalog, whoever owned it. Returns how many
@@ -329,11 +338,12 @@ pub fn drop_backend_temp_tables(storage: &crate::storage::StorageEngine, backend
 /// the backend-pid counter restarts at 1 in the next process, so a survivor
 /// would be silently adopted by an unrelated connection.
 pub fn sweep_orphaned_temp_tables(storage: &crate::storage::StorageEngine) -> usize {
-    drop_temp_tables_matching(storage, is_temp_key)
+    drop_temp_tables_matching_with_seqs(storage, is_temp_key).0
 }
 
 /// The shared body of the two reclaim paths. Returns the number of MATCHING
-/// tables still present when it finishes.
+/// tables still present when it finishes and the owned sequence names that were
+/// dropped alongside them.
 ///
 /// Enumerates through the UNFILTERED listing on purpose: the filtered
 /// [`Catalog::list_tables`](crate::storage::Catalog::list_tables) hides exactly
@@ -341,7 +351,7 @@ pub fn sweep_orphaned_temp_tables(storage: &crate::storage::StorageEngine) -> us
 /// at all, and the teardown runs after the session's own thread-locals are
 /// gone. Reading through the filter here would have made both reclaim paths
 /// silently no-ops, which is the failure mode this whole item is about.
-fn drop_temp_tables_matching<F>(storage: &crate::storage::StorageEngine, mut wanted: F) -> usize
+fn drop_temp_tables_matching_with_seqs<F>(storage: &crate::storage::StorageEngine, mut wanted: F) -> (usize, Vec<String>)
 where
     F: FnMut(&str) -> bool,
 {
@@ -354,9 +364,10 @@ where
     let Ok(keys) = catalog.list_tables_including_temp() else {
         // An unreadable catalog is not proof that nothing is there. Report one
         // unreclaimed table so the caller arms the visibility filter.
-        return 1;
+        return (1, Vec::new());
     };
     let (mut dropped, mut failed) = (0usize, 0usize);
+    let mut dropped_sequences = Vec::new();
     for key in keys.into_iter().filter(|k| wanted(k.as_str())) {
         // Act AS the namespace being reclaimed, for the whole drop.
         //
@@ -370,8 +381,16 @@ where
             continue;
         };
         let _acting_as = TempNamespaceGuard::install_namespace(namespace.to_string());
+        let owned_seqs = catalog
+            .numbered_main_schema(&key)
+            .ok()
+            .and_then(|schema| crate::serial_columns::sequences_dropped_with(&catalog, &key, &schema, &[]).ok())
+            .unwrap_or_default();
         match catalog.drop_table(&key) {
-            Ok(()) => dropped += 1,
+            Ok(()) => {
+                dropped += 1;
+                dropped_sequences.extend(owned_seqs);
+            }
             Err(e) => {
                 failed += 1;
                 tracing::warn!("temp-table reclaim: could not drop '{key}': {e}");
@@ -381,7 +400,7 @@ where
     if dropped > 0 {
         tracing::debug!("temp-table reclaim: dropped {dropped} session-private table(s)");
     }
-    failed
+    (failed, dropped_sequences)
 }
 
 #[cfg(test)]

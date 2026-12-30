@@ -18,7 +18,7 @@
     {
       "@type": "TechArticle",
       "@id": "https://github.com/HeliosDatabase/HeliosDB-Nano/blob/release/nano-5.6.1/docs/release-notes/v5.6.1.md",
-      "headline": "HeliosDB-Nano 5.6.1 release notes: crash-safe external SST bulk COPY fix (v5.3.1-v5.6.0)",
+      "headline": "HeliosDB-Nano 5.6.1 release notes: crash-safe external SST bulk COPY and DISCARD ALL/TEMP fixes",
       "datePublished": "2026-12-30",
       "about": {
         "@id": "https://github.com/HeliosDatabase/HeliosDB-Nano#software"
@@ -36,7 +36,7 @@
           "name": "What does HeliosDB-Nano v5.6.1 fix?",
           "acceptedAnswer": {
             "@type": "Answer",
-            "text": "HeliosDB-Nano v5.6.1 fixes a crash- and ENOSPC-atomicity defect in external SST bulk COPY (>= 16,384 rows) affecting v5.3.1 through v5.6.0 (v5.2.1 unaffected). Mixed explicit transactions now commit through the normal atomic WriteBatch, pure bulk COPY writes a durable pending_sst intent in the same batch and completes ingestion idempotently on reopen, and backups, read-only opens, and physical standbys refuse unrecovered pending_sst records."
+            "text": "HeliosDB-Nano v5.6.1 contains two fixes on top of v5.6.0: (1) makes external SST bulk COPY (>= 16,384 rows) crash- and ENOSPC-atomic using mixed-transaction WriteBatch fallback and durable pending_sst intent recovery (affects v5.3.1-v5.6.0; v5.2.1 unaffected); and (2) fixes DISCARD ALL, DISCARD TEMP, and DISCARD TEMPORARY to drop session temporary tables, indexes, owned sequences, and cached plans with extended-query support and PostgreSQL 25001/25P02 transaction checks (verified affected on v5.2.1-v5.6.0)."
           }
         }
       ]

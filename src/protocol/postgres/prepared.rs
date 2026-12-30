@@ -793,6 +793,7 @@ impl PreparedStatementManager {
     /// Clear all statements and portals
     pub fn clear_all(&mut self) -> Result<()> {
         self.unnamed_statement = None;
+        self.unnamed_parse_cache.clear();
         self.statements.clear();
         self.unnamed_portal = None;
         self.portals.clear();

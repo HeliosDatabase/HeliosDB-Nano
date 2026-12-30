@@ -13943,7 +13943,7 @@ async fn leading_comment_gives_the_uncommented_answer_on_both_protocols() {
         ("UPDATE lc SET v = 12 WHERE id = 1 RETURNING id", true),
         ("SET search_path TO s", true),
         ("SHOW server_version", true),
-        ("DISCARD ALL", false),
+        ("DISCARD ALL", true),
         ("DO $$ BEGIN INSERT INTO lc VALUES (4, 40); END $$", false),
         ("BEGIN", true),
     ];

@@ -109,6 +109,10 @@ pub fn check_sql_allowed_in_transaction_block(sql: &str) -> Result<()> {
 
     match (t0, t1) {
         ("VACUUM", _) => Err(refuse("VACUUM", "VACUUM cannot run inside a transaction block")),
+        ("DISCARD", "ALL") => Err(refuse(
+            "DISCARD ALL",
+            "DISCARD ALL cannot run inside a transaction block",
+        )),
         ("COMPACT", "HISTORY") => Err(refuse("COMPACT HISTORY", "history compaction commits on its own")),
         ("ALTER", "SYSTEM") => Err(refuse(
             "ALTER SYSTEM",

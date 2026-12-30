@@ -35998,6 +35998,41 @@ impl EmbeddedDatabase {
                 .is_ok_and(|session| session.read().scoped.holds_temp_tables())
     }
 
+    /// Drop every session-private (`pg_temp_*`) table owned by `session_id`
+    /// without destroying the session (`DISCARD ALL`, `DISCARD TEMP` /
+    /// `DISCARD TEMPORARY`). Clears owned sequence `currval` entries, invalidates
+    /// cached SQL plans, and clears `holds_temp_tables` once zero remain.
+    pub(crate) fn discard_session_temp_tables(&self, session_id: crate::session::SessionId) -> usize {
+        let Ok(session_lock) = self.session_manager.get_session(session_id) else {
+            return 0;
+        };
+        let scoped = std::sync::Arc::clone(&session_lock.read().scoped);
+        if !self.storage.temp_tables_present() && !scoped.holds_temp_tables() {
+            return 0;
+        }
+        let pid = scoped.backend_pid();
+        let (remaining, dropped_seqs) = sql::temp_tables::drop_backend_temp_tables_and_sequences(&self.storage, pid);
+        scoped.forget_temp_currvals(&sql::temp_tables::temp_schema_for(pid), &dropped_seqs);
+        self.invalidate_plan_cache();
+        if remaining == 0 {
+            scoped.clear_temp_tables();
+        }
+        remaining
+    }
+
+    /// `DISCARD ALL` / `DISCARD SEQUENCES`: reset per-session `lastval`/`currval` state.
+    pub(crate) fn discard_session_sequences(&self, session_id: crate::session::SessionId) {
+        if let Ok(session_lock) = self.session_manager.get_session(session_id) {
+            let scoped = std::sync::Arc::clone(&session_lock.read().scoped);
+            scoped.reset_sequences();
+        }
+    }
+
+    /// `DISCARD PLANS`: clear SQL plan, parse, fast-path, and result caches.
+    pub(crate) fn invalidate_plan_cache_for_discard(&self) {
+        self.invalidate_plan_cache();
+    }
+
     pub(crate) fn session_null_ordering_is_legacy(&self, session_id: crate::session::SessionId) -> bool {
         self.session_manager.get_session(session_id).is_ok_and(|session| {
             let scoped = &session.read().scoped;
