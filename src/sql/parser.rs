@@ -11347,11 +11347,11 @@ mod tests {
                 let parser = Parser::new();
                 let sql_600 = format!("SELECT 1{}", " + 1".repeat(600));
                 let err_600 = parser.parse(&sql_600).expect_err("depth 600 must reject with 54001");
-                assert!(err_600.to_string().contains("54001") || err_600.to_string().contains("nesting depth"));
+                assert_eq!(err_600.raised_sqlstate(), Some("54001"), "unexpected error: {err_600}");
 
                 let sql_5000 = format!("SELECT 1{}", " + 1".repeat(5000));
                 let err_5000 = parser.parse(&sql_5000).expect_err("depth 5000 must reject lexically");
-                assert!(err_5000.to_string().contains("54001") || err_5000.to_string().contains("nesting depth"));
+                assert_eq!(err_5000.raised_sqlstate(), Some("54001"), "unexpected error: {err_5000}");
 
                 // Safe expressions up to depth 68 (e.g. wordpress_core_queries) must still pass.
                 let sql_80 = format!("SELECT 1{}", " + 1".repeat(80));
