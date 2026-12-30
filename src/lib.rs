@@ -18622,6 +18622,7 @@ impl EmbeddedDatabase {
         };
 
         if tuples.len() >= storage::sst_bulk_copy::SST_BULK_COPY_MIN_ROWS
+            && !txn.has_non_sst_writes()
             && !has_uniqueness_checks
             && self
                 .storage
@@ -59334,5 +59335,307 @@ mod non_deterministic_marker_tests {
         }
         assert!(hits >= markers.len() * 4, "the corpus exercises every marker: {hits}");
         assert!(!EmbeddedDatabase::query_is_non_deterministic("SELECT 1"));
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic)]
+mod sst_copy_atomicity_tests {
+    use super::*;
+    use crate::storage::sst_bulk_copy::{fault_hooks, PENDING_SST_PREFIX};
+    use std::path::Path;
+
+    fn cfg(dir: &Path, durable: bool) -> Config {
+        let mut c = Config::default();
+        c.storage.path = Some(dir.to_path_buf());
+        c.storage.memory_only = false;
+        c.storage.wal_enabled = true;
+        c.storage.durable_commit = durable;
+        c
+    }
+
+    fn copy_rows(n: usize) -> Vec<Vec<Option<String>>> {
+        (0..n).map(|i| vec![Some(i.to_string()), Some(format!("row_{i}"))]).collect()
+    }
+
+    fn list_bulk_sst_files(dir: &Path) -> Vec<String> {
+        let mut files = Vec::new();
+        if let Ok(rd) = std::fs::read_dir(dir) {
+            for e in rd.flatten() {
+                let name = e.file_name().to_string_lossy().to_string();
+                if name.starts_with("hdb_bulk_") {
+                    files.push(name);
+                }
+            }
+        }
+        files.sort();
+        files
+    }
+
+    fn count_pending_sst_keys(dir: &Path) -> usize {
+        let mut ro = rocksdb::Options::default();
+        ro.create_if_missing(false);
+        let rdb = rocksdb::DB::open_for_read_only(&ro, dir, false).expect("ro rocksdb");
+        let mut ropts = rocksdb::ReadOptions::default();
+        ropts.set_total_order_seek(true);
+        rdb.iterator_opt(
+            rocksdb::IteratorMode::From(PENDING_SST_PREFIX, rocksdb::Direction::Forward),
+            ropts,
+        )
+        .flatten()
+        .take_while(|(k, _)| k.starts_with(PENDING_SST_PREFIX))
+        .count()
+    }
+
+    fn raw_counter_t(dir: &Path) -> Option<u64> {
+        let mut ro = rocksdb::Options::default();
+        ro.create_if_missing(false);
+        let rdb = rocksdb::DB::open_for_read_only(&ro, dir, false).expect("ro rocksdb");
+        rdb.get(b"counter:t").unwrap().map(|v| bincode::deserialize(&v).unwrap())
+    }
+
+    fn seed_db(dir: &Path, durable: bool) -> EmbeddedDatabase {
+        let db = EmbeddedDatabase::with_config(cfg(dir, durable)).unwrap();
+        db.execute("CREATE TABLE t (a INT, b TEXT)").unwrap();
+        db.execute("CREATE TABLE other (id INT PRIMARY KEY, note TEXT)").unwrap();
+        let seed: Vec<String> = (1..=100).map(|i| format!("({i}, 'seed_{i}')")).collect();
+        db.execute(&format!("INSERT INTO t VALUES {}", seed.join(", "))).unwrap();
+        db
+    }
+
+    #[test]
+    fn mixed_txn_truncate_copy_insert_is_atomic() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = seed_db(dir.path(), true);
+        let sid = db.create_session("postgres", crate::session::IsolationLevel::ReadCommitted).unwrap();
+        db.execute_for_session(sid, "BEGIN").unwrap();
+        db.execute_for_session(sid, "TRUNCATE t").unwrap();
+        db.execute_for_session(sid, "INSERT INTO other VALUES (1, 'sibling')").unwrap();
+        let _ = db.copy_bulk_insert_in_session_txn_owned(sid, "t", &[], copy_rows(16_384));
+        // Even if the fast copy helper stages or declines, COMMIT must be atomic (no pending_sst left).
+        db.execute_for_session(sid, "COMMIT").unwrap();
+        assert_eq!(db.query("SELECT COUNT(*) FROM t", &[]).unwrap()[0].values[0], Value::Int8(16_384));
+        assert_eq!(db.query("SELECT COUNT(*) FROM other", &[]).unwrap()[0].values[0], Value::Int8(1));
+        drop(db);
+        assert_eq!(count_pending_sst_keys(dir.path()), 0);
+        assert!(list_bulk_sst_files(dir.path()).is_empty());
+
+        // Verify rollback leaves original state untouched.
+        let dir2 = tempfile::tempdir().unwrap();
+        let db2 = seed_db(dir2.path(), true);
+        let sid2 = db2.create_session("postgres", crate::session::IsolationLevel::ReadCommitted).unwrap();
+        db2.execute_for_session(sid2, "BEGIN").unwrap();
+        db2.execute_for_session(sid2, "TRUNCATE t").unwrap();
+        db2.execute_for_session(sid2, "INSERT INTO other VALUES (2, 'rolled_back')").unwrap();
+        let _ = db2.copy_bulk_insert_in_session_txn_owned(sid2, "t", &[], copy_rows(16_384));
+        db2.execute_for_session(sid2, "ROLLBACK").unwrap();
+        assert_eq!(db2.query("SELECT COUNT(*) FROM t", &[]).unwrap()[0].values[0], Value::Int8(100));
+        assert_eq!(db2.query("SELECT COUNT(*) FROM other", &[]).unwrap()[0].values[0], Value::Int8(0));
+    }
+
+    #[test]
+    fn mixed_txn_copy_first_then_insert_materializes_and_commits_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = seed_db(dir.path(), true);
+        let sid = db.create_session("postgres", crate::session::IsolationLevel::ReadCommitted).unwrap();
+        db.execute_for_session(sid, "BEGIN").unwrap();
+        let res = db.copy_bulk_insert_in_session_txn_owned(sid, "t", &[], copy_rows(16_384));
+        assert_eq!(res.expect("fast copy stages").unwrap(), 16_384);
+        db.execute_for_session(sid, "INSERT INTO other VALUES (9, 'after_copy')").unwrap();
+        // Fault hook on SST ingest MUST NOT fire because mixed txn materializes into normal WriteBatch.
+        fault_hooks::arm(fault_hooks::Site::AfterBatchBeforeIngest, fault_hooks::Action::Error("should not fire"));
+        db.execute_for_session(sid, "COMMIT").unwrap();
+        fault_hooks::clear();
+        assert_eq!(db.query("SELECT COUNT(*) FROM t", &[]).unwrap()[0].values[0], Value::Int8(16_484));
+        assert_eq!(db.query("SELECT COUNT(*) FROM other", &[]).unwrap()[0].values[0], Value::Int8(1));
+    }
+
+    #[test]
+    fn plain_copy_crash_before_batch_leaves_zero_copy_rows_and_cleans_orphan() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = seed_db(dir.path(), true);
+        let sid = db.create_session("postgres", crate::session::IsolationLevel::ReadCommitted).unwrap();
+        fault_hooks::arm(fault_hooks::Site::BeforeBatchWrite, fault_hooks::Action::Error("crash before batch"));
+        let res = db.copy_bulk_insert_owned_for_session(sid, "t", &[], copy_rows(16_384));
+        assert!(matches!(res, Ok(Err(_))));
+        drop(db);
+        // Simulate an orphan .sst left behind by a hard kill before batch.
+        std::fs::write(dir.path().join("hdb_bulk_orphan_test.sst"), b"orphan").unwrap();
+        assert_eq!(count_pending_sst_keys(dir.path()), 0);
+        let db2 = EmbeddedDatabase::with_config(cfg(dir.path(), true)).unwrap();
+        assert_eq!(db2.query("SELECT COUNT(*) FROM t", &[]).unwrap()[0].values[0], Value::Int8(100));
+        drop(db2);
+        assert!(list_bulk_sst_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn plain_copy_crash_after_batch_before_ingest_and_double_crash_in_recovery() {
+        for durable in [true, false] {
+            let dir = tempfile::tempdir().unwrap();
+            let db = seed_db(dir.path(), durable);
+            let sid = db.create_session("postgres", crate::session::IsolationLevel::ReadCommitted).unwrap();
+            fault_hooks::arm(
+                fault_hooks::Site::AfterBatchBeforeIngest,
+                fault_hooks::Action::Error("ENOSPC: No space left on device"),
+            );
+            let res = db.copy_bulk_insert_owned_for_session(sid, "t", &[], copy_rows(16_384));
+            assert!(matches!(res, Ok(Err(_))), "durable={durable}: ENOSPC must NOT confirm COPY");
+            // Live handle must be fenced after ingest failure so missing rows cannot be served.
+            assert!(
+                db.execute("INSERT INTO t VALUES (999999, 'after_enospc')").is_err(),
+                "durable={durable}: fenced gate must refuse live writes after ingest error"
+            );
+            drop(db);
+
+            // Staged .sst and pending_sst:* intent MUST still exist on disk!
+            assert_eq!(count_pending_sst_keys(dir.path()), 1, "durable={durable}");
+            assert_eq!(list_bulk_sst_files(dir.path()).len(), 1, "durable={durable}");
+            assert_eq!(raw_counter_t(dir.path()), Some(16_484), "durable={durable}");
+
+            // ReadOnly open MUST fail while pending_sst:* exists.
+            assert!(
+                storage::StorageEngine::open_read_only(dir.path(), &cfg(dir.path(), durable)).is_err(),
+                "durable={durable}: ReadOnly open must refuse unrecovered pending_sst"
+            );
+
+            // SECOND crash DURING recovery (after re-ingest, before clearing pending_sst:).
+            fault_hooks::arm(
+                fault_hooks::Site::RecoveryAfterIngestBeforeClear,
+                fault_hooks::Action::Error("simulated second crash during recovery"),
+            );
+            assert!(
+                EmbeddedDatabase::with_config(cfg(dir.path(), durable)).is_err(),
+                "durable={durable}: second crash interrupts recovery"
+            );
+            // Staged .sst MUST STILL exist after the second crash!
+            assert_eq!(count_pending_sst_keys(dir.path()), 1, "durable={durable}");
+            assert_eq!(list_bulk_sst_files(dir.path()).len(), 1, "durable={durable}");
+
+            // Third open completes recovery cleanly!
+            let db2 = EmbeddedDatabase::with_config(cfg(dir.path(), durable)).unwrap();
+            assert_eq!(db2.query("SELECT COUNT(*) FROM t", &[]).unwrap()[0].values[0], Value::Int8(16_484));
+            // Subsequent INSERT must get row_id 16_485 (no overwrite!).
+            db2.execute("INSERT INTO t VALUES (777777, 'post_recovery')").unwrap();
+            assert_eq!(db2.query("SELECT COUNT(*) FROM t", &[]).unwrap()[0].values[0], Value::Int8(16_485));
+            drop(db2);
+            assert_eq!(count_pending_sst_keys(dir.path()), 0, "durable={durable}");
+            assert!(list_bulk_sst_files(dir.path()).is_empty(), "durable={durable}");
+        }
+    }
+
+    #[test]
+    fn plain_copy_crash_after_ingest_before_clear_preserves_staged_sst() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = seed_db(dir.path(), true);
+        let sid = db.create_session("postgres", crate::session::IsolationLevel::ReadCommitted).unwrap();
+        fault_hooks::arm(
+            fault_hooks::Site::AfterIngestBeforeClear,
+            fault_hooks::Action::Error("crash after ingest before clear"),
+        );
+        let res = db.copy_bulk_insert_owned_for_session(sid, "t", &[], copy_rows(16_384));
+        assert!(matches!(res, Ok(Err(_))));
+        drop(db);
+        assert_eq!(count_pending_sst_keys(dir.path()), 1);
+        assert_eq!(list_bulk_sst_files(dir.path()).len(), 1);
+        let db2 = EmbeddedDatabase::with_config(cfg(dir.path(), true)).unwrap();
+        assert_eq!(db2.query("SELECT COUNT(*) FROM t", &[]).unwrap()[0].values[0], Value::Int8(16_484));
+        drop(db2);
+        assert_eq!(count_pending_sst_keys(dir.path()), 0);
+        assert!(list_bulk_sst_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn plain_copy_crash_after_clear_before_unlink_sweeps_orphan_on_reopen() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = seed_db(dir.path(), true);
+        let sid = db.create_session("postgres", crate::session::IsolationLevel::ReadCommitted).unwrap();
+        fault_hooks::arm(
+            fault_hooks::Site::AfterClearBeforeUnlink,
+            fault_hooks::Action::Error("crash after clear before unlink"),
+        );
+        let res = db.copy_bulk_insert_owned_for_session(sid, "t", &[], copy_rows(16_384));
+        assert!(matches!(res, Ok(Err(_))));
+        drop(db);
+        assert_eq!(count_pending_sst_keys(dir.path()), 0);
+        assert_eq!(list_bulk_sst_files(dir.path()).len(), 1);
+        let db2 = EmbeddedDatabase::with_config(cfg(dir.path(), true)).unwrap();
+        assert_eq!(db2.query("SELECT COUNT(*) FROM t", &[]).unwrap()[0].values[0], Value::Int8(16_484));
+        drop(db2);
+        assert!(list_bulk_sst_files(dir.path()).is_empty());
+    }
+
+    #[test]
+    fn missing_staged_sst_with_pending_intent_fails_open_explicitly() {
+        let dir = tempfile::tempdir().unwrap();
+        let db = seed_db(dir.path(), true);
+        let sid = db.create_session("postgres", crate::session::IsolationLevel::ReadCommitted).unwrap();
+        fault_hooks::arm(
+            fault_hooks::Site::AfterBatchBeforeIngest,
+            fault_hooks::Action::Error("ENOSPC"),
+        );
+        let _ = db.copy_bulk_insert_owned_for_session(sid, "t", &[], copy_rows(16_384));
+        drop(db);
+        for f in list_bulk_sst_files(dir.path()) {
+            std::fs::remove_file(dir.path().join(f)).unwrap();
+        }
+        assert!(
+            EmbeddedDatabase::with_config(cfg(dir.path(), true)).is_err(),
+            "open must fail loudly if staged .sst for pending_sst intent is missing"
+        );
+    }
+
+    #[test]
+    fn subprocess_abort_at_every_step_recovers_all_rows() {
+        if let Ok(step) = std::env::var("F1_SUBPROC_STEP") {
+            let dir = std::path::PathBuf::from(std::env::var("F1_SUBPROC_DIR").unwrap());
+            let db = seed_db(&dir, true);
+            let sid = db.create_session("postgres", crate::session::IsolationLevel::ReadCommitted).unwrap();
+            let site = match step.as_str() {
+                "after_batch" => fault_hooks::Site::AfterBatchBeforeIngest,
+                "after_ingest" => fault_hooks::Site::AfterIngestBeforeClear,
+                "recovery_double_crash" => {
+                    drop(db);
+                    fault_hooks::arm(
+                        fault_hooks::Site::RecoveryAfterIngestBeforeClear,
+                        fault_hooks::Action::Abort,
+                    );
+                    let _ = EmbeddedDatabase::with_config(cfg(&dir, true));
+                    panic!("expected abort in recovery");
+                }
+                _ => panic!("unknown step {step}"),
+            };
+            fault_hooks::arm(site, fault_hooks::Action::Abort);
+            let _ = db.copy_bulk_insert_owned_for_session(sid, "t", &[], copy_rows(16_384));
+            panic!("expected abort at {step}");
+        }
+
+        let exe = std::env::current_exe().unwrap();
+        for step in ["after_batch", "after_ingest"] {
+            let dir = tempfile::tempdir().unwrap();
+            let status = std::process::Command::new(&exe)
+                .args(["sst_copy_atomicity_tests::subprocess_abort_at_every_step_recovers_all_rows", "--exact", "--nocapture"])
+                .env("F1_SUBPROC_STEP", step)
+                .env("F1_SUBPROC_DIR", dir.path())
+                .status()
+                .unwrap();
+            assert!(!status.success(), "child must abort at {step}");
+            // Note: with DirectRedoLgwr active, a hard SIGABRT leaves pending_sst:* inside
+            // the redo log until StorageEngine::open replays it into RocksDB; verify the
+            // staged .sst file IS durably on disk right after SIGABRT, then verify recovery
+            // replays pending_sst:* and recovers all 16,384 rows.
+            assert_eq!(list_bulk_sst_files(dir.path()).len(), 1, "step={step}");
+            fault_hooks::arm(
+                fault_hooks::Site::RecoveryAfterIngestBeforeClear,
+                fault_hooks::Action::Error("stop mid-recovery to verify pending_sst replayed"),
+            );
+            assert!(EmbeddedDatabase::with_config(cfg(dir.path(), true)).is_err(), "step={step}");
+            assert_eq!(count_pending_sst_keys(dir.path()), 1, "step={step}: redo must replay pending_sst");
+            assert_eq!(list_bulk_sst_files(dir.path()).len(), 1, "step={step}: staged .sst must survive mid-recovery crash");
+            let db = EmbeddedDatabase::with_config(cfg(dir.path(), true)).unwrap();
+            assert_eq!(db.query("SELECT COUNT(*) FROM t", &[]).unwrap()[0].values[0], Value::Int8(16_484), "step={step}");
+            drop(db);
+            assert_eq!(count_pending_sst_keys(dir.path()), 0, "step={step}");
+            assert!(list_bulk_sst_files(dir.path()).is_empty(), "step={step}");
+        }
     }
 }

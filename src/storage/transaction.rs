@@ -3685,6 +3685,16 @@ impl Transaction {
         self.note_staged_bytes(added, 0)
     }
 
+    /// True when this transaction has any staged mutation outside `pending_sst_copies`.
+    #[inline]
+    pub(crate) fn has_non_sst_writes(&self) -> bool {
+        self.write_set_nonempty.load(Ordering::Acquire)
+            || !self.insert_log.read().is_empty()
+            || self.ddl_journal.get().is_some_and(|j| !j.is_empty())
+            || self.has_staged_deltas.load(Ordering::Acquire)
+            || self.has_own_unattributed_writes()
+    }
+
     /// Stage a sorted external `.sst` bulk COPY for zero-WAL O(1) ingestion on COMMIT.
     pub(crate) fn stage_pending_sst_copy(&self, copy: super::sst_bulk_copy::PendingSstCopy) -> Result<()> {
         let state = TransactionState::from_u8(self.state.load(Ordering::Acquire));
@@ -4300,7 +4310,8 @@ impl Transaction {
         let mut insert_sidecars: Vec<(Key, Vec<u8>)> = Vec::new();
         let has_pending_sst_pre = self.has_pending_sst.load(Ordering::Acquire);
         if has_pending_sst_pre
-            && (self.key_manager.is_some()
+            && (self.has_non_sst_writes()
+                || self.key_manager.is_some()
                 || self.is_on_branch()
                 || (self.wal.is_some() && self.dml_logical_wal_enabled)
                 || self.derive_wal_at_commit.load(Ordering::Acquire)
@@ -4320,6 +4331,12 @@ impl Transaction {
             sc.rows_kv = Vec::new();
         }
         let has_pending_sst_commit = !sst_copies.is_empty();
+        if has_pending_sst_commit && self.has_non_sst_writes() {
+            return Err(self.abort_partial_commit(
+                commit_ts,
+                Error::storage("Refusing split SST bulk COPY commit alongside non-SST transaction writes"),
+            ));
+        }
         let (insert_count, small_plain_inserts) = {
             let insert_log = self.insert_log.read();
             let count = insert_log.len();
@@ -4758,15 +4775,39 @@ impl Transaction {
             && self.serializable_registry.as_ref().is_none_or(|r| !r.should_publish())
             && check_no_non_deferred_smfi();
 
-        if has_pending_sst_commit && self.versioning_enabled {
+        let mut pending_sst_intents: Vec<(Vec<u8>, std::path::PathBuf)> = Vec::new();
+        if has_pending_sst_commit {
             let batch = batch_opt.get_or_insert_with(rocksdb::WriteBatch::default);
             for sc in &sst_copies {
-                let marker_key =
-                    super::copy_marker::CopyMarkers::marker_key(&sc.table_name, sc.first_row_id, sc.last_row_id);
-                batch.put(marker_key.as_bytes(), commit_ts_bytes);
-                if crate::write_volume::enabled() {
-                    crate::write_volume::add(crate::write_volume::Category::Version, (marker_key.len() + 8) as u64);
+                if self.rocksdb_wal_enabled {
+                    if let Err(e) = super::sst_bulk_copy::sync_sst_file_and_dir(&sc.sst_file.path) {
+                        return Err(self.abort_partial_commit(commit_ts, e));
+                    }
                 }
+                let (intent_key, intent_val) = match super::sst_bulk_copy::encode_pending_sst_intent(
+                    &sc.sst_file,
+                    &sc.table_name,
+                    sc.first_row_id,
+                    sc.last_row_id,
+                    self.versioning_enabled.then_some(commit_ts),
+                ) {
+                    Ok(pair) => pair,
+                    Err(e) => return Err(self.abort_partial_commit(commit_ts, e)),
+                };
+                batch.put(&intent_key, &intent_val);
+                batch.delete(super::index_snapshot::art_snapshot_marker_key(&sc.table_name));
+                pending_sst_intents.push((intent_key, sc.sst_file.path.clone()));
+                if self.versioning_enabled {
+                    let marker_key =
+                        super::copy_marker::CopyMarkers::marker_key(&sc.table_name, sc.first_row_id, sc.last_row_id);
+                    batch.put(marker_key.as_bytes(), commit_ts_bytes);
+                    if crate::write_volume::enabled() {
+                        crate::write_volume::add(crate::write_volume::Category::Version, (marker_key.len() + 8) as u64);
+                    }
+                }
+            }
+            if let Err(e) = self.gate.checkpoint_redo_before_ingest(&self.db) {
+                return Err(self.abort_partial_commit(commit_ts, e));
             }
         }
 
@@ -5565,6 +5606,17 @@ impl Transaction {
                 }
             }
             let batch = batch_opt.unwrap_or_default();
+            if has_pending_sst_commit {
+                #[cfg(test)]
+                if let Err(err) = super::sst_bulk_copy::fault_hooks::run(
+                    super::sst_bulk_copy::fault_hooks::Site::BeforeBatchWrite,
+                ) {
+                    return Err(self.abort_partial_commit(commit_ts, err));
+                }
+                for sc in &mut sst_copies {
+                    sc.sst_file.disarm();
+                }
+            }
             if self.rocksdb_wal_enabled {
                 if needs_sync_write {
                     let mut write_opts = WriteOptions::default();
@@ -5592,14 +5644,41 @@ impl Transaction {
             }
         };
         let mut result = result;
-        if result.is_ok() && has_pending_sst_commit {
-            // After the batch: it may delete the rows a TRUNCATE before the COPY removed.
-            result = self.gate.checkpoint_redo_before_ingest(&self.db);
+        if result.is_err() && has_pending_sst_commit {
+            let definitely_unwritten = attempt
+                .is_none_or(|a| a.outcome() != super::write_outcome::WriteOutcome::Unknown);
+            if definitely_unwritten {
+                for (intent_key, staged_path) in &pending_sst_intents {
+                    if matches!(self.db.get(intent_key), Ok(None)) {
+                        super::sst_bulk_copy::remove_staged_sst_files(staged_path);
+                    }
+                }
+            }
         }
         if result.is_ok() && has_pending_sst_commit {
-            for mut sc in sst_copies {
-                if let Err(err) = super::sst_bulk_copy::ingest_sst_file(&self.db, &mut sc.sst_file) {
+            #[cfg(test)]
+            let hook_res = super::sst_bulk_copy::fault_hooks::run(
+                super::sst_bulk_copy::fault_hooks::Site::AfterBatchBeforeIngest,
+            );
+            #[cfg(not(test))]
+            let hook_res: Result<()> = Ok(());
+            if let Err(err) = hook_res {
+                let reason = format!("bulk COPY SST ingest failed: {err}");
+                self.gate.fence(reason);
+                result = Err(err);
+            }
+        }
+        if result.is_ok() && has_pending_sst_commit {
+            let mut ingested_all = true;
+            for sc in &sst_copies {
+                if let Err(err) = super::sst_bulk_copy::ingest_pending_sst_durable(&self.db, &sc.sst_file.path) {
+                    let reason = format!("bulk COPY SST ingest failed: {err}");
+                    if let Some(eng) = engine_ref {
+                        let _ = eng.quarantine_generic_indexes(&sc.table_name, &reason);
+                    }
+                    self.gate.fence(reason);
                     result = Err(err);
+                    ingested_all = false;
                     break;
                 }
                 if self.versioning_enabled {
@@ -5627,6 +5706,29 @@ impl Transaction {
                             ser_reg.stats(),
                         );
                     }
+                }
+            }
+            if ingested_all {
+                #[cfg(test)]
+                if let Err(err) = super::sst_bulk_copy::fault_hooks::run(
+                    super::sst_bulk_copy::fault_hooks::Site::AfterIngestBeforeClear,
+                ) {
+                    result = Err(err);
+                }
+            }
+            if result.is_ok() && ingested_all {
+                let intent_keys: Vec<Vec<u8>> = pending_sst_intents.iter().map(|(k, _)| k.clone()).collect();
+                let staged_paths: Vec<std::path::PathBuf> =
+                    pending_sst_intents.iter().map(|(_, p)| p.clone()).collect();
+                if let Err(err) = super::sst_bulk_copy::complete_pending_sst_cleanup(
+                    &self.db,
+                    &self.gate,
+                    &intent_keys,
+                    &staged_paths,
+                    self.rocksdb_wal_enabled && self.sync_commit,
+                    None,
+                ) {
+                    result = Err(err);
                 }
             }
         }

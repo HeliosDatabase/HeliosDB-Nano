@@ -4,10 +4,21 @@
 //!
 //! Serializes and sorts large `COPY FROM STDIN` batches (`>= 16_384` rows) across all cores
 //! with `rayon` directly into a temporary RocksDB SST file (LZ4-compressed), then ingests it
-//! in O(1) via `ingest_external_file_opts(set_move_files = true)` on the database filesystem.
-//! Companion `vmeta:` copy markers, row counters, and `snapshot:` records ride a tiny durable
-//! `WriteBatch` through `WriteGate` BEFORE ingest so any preceding `TRUNCATE` tombstones carry
-//! strictly lower sequence numbers and crash recovery stays atomic.
+//! in O(1) via durable `pending_sst:` intent records written in the SAME `WriteBatch` as
+//! companion `vmeta:` copy markers, row counters, and `snapshot:` records.
+//!
+//! Crash safety protocol:
+//! 1. Build and fsync the sorted `.sst` file + staging directory entry on disk.
+//! 2. Write `pending_sst:<id>` alongside metadata (`counter:`, `vmeta:`, `snapshot:`,
+//!    `delete(art_snapshot_marker_key)`) in ONE `WriteBatch`, disarming `SstTempFile`
+//!    BEFORE submitting the batch so no drop/error can delete a referenced `.sst` file.
+//! 3. Ingest via a hardlink sibling (`<staged>.ingest`, `set_move_files(true)`) or
+//!    copy-fallback (`set_move_files(false)`) so `<staged>` remains untouched until
+//!    step 4 succeeds.
+//! 4. Durably delete `pending_sst:<id>`, and ONLY THEN unlink `<staged>`.
+//! 5. On startup, `recover_pending_sst_ingests` finishes any remaining `pending_sst:*`
+//!    entries idempotently (even across repeated crashes during recovery), fails loudly
+//!    if a referenced `.sst` file is missing, and sweeps unreferenced `hdb_bulk_*` files.
 
 use std::path::{Path, PathBuf};
 
@@ -17,6 +28,29 @@ use crate::{Error, Result, Tuple};
 
 /// Minimum batch size that routes through direct SST file generation instead of WAL WriteBatch.
 pub const SST_BULK_COPY_MIN_ROWS: usize = 16_384;
+
+/// Durable prefix for in-flight external SST bulk COPY intent records.
+pub const PENDING_SST_PREFIX: &[u8] = b"pending_sst:";
+
+/// Durable intent record written in the SAME `WriteBatch` as bulk COPY metadata
+/// (`counter:`, `vmeta:`, `snapshot:`) before ingesting the external `.sst` file.
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
+pub struct PendingSstIntent {
+    pub id: String,
+    pub filename: String,
+    pub table_name: String,
+    pub first_row_id: u64,
+    pub last_row_id: u64,
+    pub commit_ts: Option<u64>,
+}
+
+/// Build the RocksDB key for a `PendingSstIntent`.
+pub fn pending_sst_key(id: &str) -> Vec<u8> {
+    let mut key = Vec::with_capacity(PENDING_SST_PREFIX.len() + id.len());
+    key.extend_from_slice(PENDING_SST_PREFIX);
+    key.extend_from_slice(id.as_bytes());
+    key
+}
 
 /// RAII guard for a staged external `.sst` file on the DB filesystem.
 #[derive(Debug)]
@@ -36,6 +70,15 @@ impl SstTempFile {
 
     pub fn disarm(&mut self) {
         self.armed = false;
+    }
+
+    pub fn file_name_string(&self) -> Result<String> {
+        let name = self
+            .path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| Error::storage(format!("Invalid staged SST path: {}", self.path.display())))?;
+        Ok(name.to_string())
     }
 }
 
@@ -59,6 +102,37 @@ pub struct PendingSstCopy {
     pub first_row_id: u64,
     pub last_row_id: u64,
     pub rows_kv: Vec<(Vec<u8>, Vec<u8>)>,
+}
+
+/// Sync a completed `.sst` file and its parent directory so recovery always finds it after a crash.
+pub fn sync_sst_file_and_dir(path: &Path) -> Result<()> {
+    let file = std::fs::File::open(path)
+        .map_err(|e| Error::storage(format!("Failed to open staged SST for fsync {}: {e}", path.display())))?;
+    file.sync_all()
+        .map_err(|e| Error::storage(format!("Failed to fsync staged SST {}: {e}", path.display())))?;
+    drop(file);
+    #[cfg(unix)]
+    if let Some(parent) = path.parent() {
+        let dir = std::fs::File::open(parent).map_err(|e| {
+            Error::storage(format!(
+                "Failed to open SST staging dir for fsync {}: {e}",
+                parent.display()
+            ))
+        })?;
+        dir.sync_all().map_err(|e| {
+            Error::storage(format!(
+                "Failed to fsync SST staging dir {}: {e}",
+                parent.display()
+            ))
+        })?;
+    }
+    Ok(())
+}
+
+fn ingest_sibling_path(staged_path: &Path) -> PathBuf {
+    let mut name = staged_path.file_name().unwrap_or_default().to_os_string();
+    name.push(".ingest");
+    staged_path.with_file_name(name)
 }
 
 /// Serialize `prepared` rows in parallel, sort by RocksDB `data:<table>:<id>` key, and write
@@ -129,15 +203,251 @@ pub fn build_sorted_table_sst(
     Ok((sst_file, rows_kv, first_row_id, last_row_id))
 }
 
-/// Move and ingest a completed external `.sst` file into RocksDB atomically.
-pub fn ingest_sst_file(db: &rocksdb::DB, sst_file: &mut SstTempFile) -> Result<()> {
+/// Prepare a `PendingSstIntent` and its RocksDB key + serialized bytes.
+pub fn encode_pending_sst_intent(
+    sst_file: &SstTempFile,
+    table_name: &str,
+    first_row_id: u64,
+    last_row_id: u64,
+    commit_ts: Option<u64>,
+) -> Result<(Vec<u8>, Vec<u8>)> {
+    let id = uuid::Uuid::new_v4().to_string();
+    let filename = sst_file.file_name_string()?;
+    let intent = PendingSstIntent {
+        id: id.clone(),
+        filename,
+        table_name: table_name.to_string(),
+        first_row_id,
+        last_row_id,
+        commit_ts,
+    };
+    let key = pending_sst_key(&id);
+    let val = serde_json::to_vec(&intent)
+        .map_err(|e| Error::storage(format!("Failed to encode pending SST intent: {e}")))?;
+    Ok((key, val))
+}
+
+/// Ingest a staged `.sst` file into RocksDB while keeping `staged_path` completely untouched
+/// so startup recovery can idempotently re-ingest if the process crashes before clearing
+/// the `pending_sst:` intent record.
+pub fn ingest_pending_sst_durable(db: &rocksdb::DB, staged_path: &Path) -> Result<()> {
+    let ingest_path = ingest_sibling_path(staged_path);
+    let _ = std::fs::remove_file(&ingest_path);
+
     let mut opts = rocksdb::IngestExternalFileOptions::default();
-    opts.set_move_files(true);
     opts.set_snapshot_consistency(true);
     opts.set_allow_global_seqno(true);
     opts.set_allow_blocking_flush(true);
-    db.ingest_external_file_opts(&opts, vec![&sst_file.path])
-        .map_err(|e| Error::storage(format!("Failed to ingest SST file: {e}")))?;
-    sst_file.disarm();
+
+    match std::fs::hard_link(staged_path, &ingest_path) {
+        Ok(()) => {
+            opts.set_move_files(true);
+            let res = db
+                .ingest_external_file_opts(&opts, vec![&ingest_path])
+                .map_err(|e| Error::storage(format!("Failed to ingest SST file: {e}")));
+            if res.is_err() {
+                let _ = std::fs::remove_file(&ingest_path);
+            }
+            res
+        }
+        Err(_) => {
+            opts.set_move_files(false);
+            db.ingest_external_file_opts(&opts, vec![staged_path])
+                .map_err(|e| Error::storage(format!("Failed to ingest SST file (copy fallback): {e}")))
+        }
+    }
+}
+
+/// Remove a staged `.sst` file and any leftover `.ingest` sibling (ignoring `NotFound`).
+pub fn remove_staged_sst_files(staged_path: &Path) {
+    let _ = std::fs::remove_file(ingest_sibling_path(staged_path));
+    let _ = std::fs::remove_file(staged_path);
+}
+
+/// Durably delete all `pending_sst:*` intent keys FIRST, and ONLY after that write succeeds,
+/// unlink the staged `.sst` files (and any `.ingest` siblings).
+pub fn complete_pending_sst_cleanup(
+    db: &rocksdb::DB,
+    gate: &super::WriteGate,
+    intent_keys: &[Vec<u8>],
+    staged_paths: &[PathBuf],
+    durable_sync: bool,
+    memory_write_opts: Option<&rocksdb::WriteOptions>,
+) -> Result<()> {
+    if !intent_keys.is_empty() {
+        let mut clear_batch = rocksdb::WriteBatch::default();
+        for key in intent_keys {
+            clear_batch.delete(key);
+        }
+        let mut sync_opts = rocksdb::WriteOptions::default();
+        sync_opts.set_sync(true);
+        let opts = if let Some(m) = memory_write_opts {
+            Some(m)
+        } else if durable_sync {
+            Some(&sync_opts)
+        } else {
+            None
+        };
+        gate.write(db, clear_batch, opts)?;
+    }
+    #[cfg(test)]
+    fault_hooks::run(fault_hooks::Site::AfterClearBeforeUnlink)?;
+    for path in staged_paths {
+        remove_staged_sst_files(path);
+    }
     Ok(())
+}
+
+fn validate_intent_filename(filename: &str) -> Result<()> {
+    if filename.is_empty()
+        || !filename.starts_with("hdb_bulk_")
+        || !filename.ends_with(".sst")
+        || filename.contains('/')
+        || filename.contains('\\')
+        || filename.contains("..")
+    {
+        return Err(Error::storage(format!(
+            "Invalid staged SST filename in pending_sst intent: '{filename}'"
+        )));
+    }
+    Ok(())
+}
+
+fn collect_pending_sst_entries(db: &rocksdb::DB) -> Result<Vec<(Vec<u8>, Vec<u8>)>> {
+    let mut read_opts = rocksdb::ReadOptions::default();
+    read_opts.set_total_order_seek(true);
+    let mut entries = Vec::new();
+    let iter = db.iterator_opt(
+        rocksdb::IteratorMode::From(PENDING_SST_PREFIX, rocksdb::Direction::Forward),
+        read_opts,
+    );
+    for item in iter {
+        let (k, v) = item.map_err(|e| Error::storage(format!("Failed to scan pending_sst intents: {e}")))?;
+        if !k.starts_with(PENDING_SST_PREFIX) {
+            break;
+        }
+        entries.push((k.to_vec(), v.to_vec()));
+    }
+    Ok(entries)
+}
+
+/// Refuse read-only / physical-snapshot opens if unrecovered `pending_sst:*` intents exist.
+pub fn ensure_no_pending_sst_ingests(db: &rocksdb::DB) -> Result<()> {
+    let entries = collect_pending_sst_entries(db)?;
+    if !entries.is_empty() {
+        return Err(Error::storage(format!(
+            "Database has {} unrecovered pending bulk COPY SST file(s); open read-write first to complete recovery",
+            entries.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Complete any pending external SST bulk COPY ingests left by a crash or I/O error,
+/// then sweep unreferenced `hdb_bulk_*.sst` / `.ingest` files from `stage_dir`.
+pub fn recover_pending_sst_ingests(db: &rocksdb::DB, stage_dir: &Path, gate: &super::WriteGate) -> Result<usize> {
+    let entries = collect_pending_sst_entries(db)?;
+    let mut recovered = 0usize;
+    for (key, val) in entries {
+        let intent: PendingSstIntent = serde_json::from_slice(&val)
+            .map_err(|e| Error::storage(format!("Corrupt pending_sst intent record: {e}")))?;
+        validate_intent_filename(&intent.filename)?;
+        let staged_path = stage_dir.join(&intent.filename);
+        if !staged_path.exists() {
+            return Err(Error::storage(format!(
+                "Missing staged SST file '{}' for pending bulk COPY recovery on table '{}'",
+                staged_path.display(),
+                intent.table_name
+            )));
+        }
+        gate.checkpoint_redo_before_ingest(db)?;
+        ingest_pending_sst_durable(db, &staged_path)?;
+        #[cfg(test)]
+        fault_hooks::run(fault_hooks::Site::RecoveryAfterIngestBeforeClear)?;
+
+        let mut clear_batch = rocksdb::WriteBatch::default();
+        clear_batch.delete(&key);
+        clear_batch.delete(super::index_snapshot::art_snapshot_marker_key(&intent.table_name));
+        let mut sync_opts = rocksdb::WriteOptions::default();
+        sync_opts.set_sync(true);
+        gate.write(db, clear_batch, Some(&sync_opts))?;
+        #[cfg(test)]
+        fault_hooks::run(fault_hooks::Site::RecoveryAfterClearBeforeUnlink)?;
+
+        remove_staged_sst_files(&staged_path);
+        recovered += 1;
+    }
+
+    // Sweep unreferenced leftover staged files only when zero pending_sst:* records remain.
+    if collect_pending_sst_entries(db)?.is_empty() {
+        if let Ok(rd) = std::fs::read_dir(stage_dir) {
+            for entry in rd.flatten() {
+                let name = entry.file_name();
+                let name_str = name.to_string_lossy();
+                if name_str.starts_with("hdb_bulk_")
+                    && (name_str.ends_with(".sst") || name_str.ends_with(".sst.ingest"))
+                {
+                    let _ = std::fs::remove_file(entry.path());
+                }
+            }
+        }
+    }
+
+    Ok(recovered)
+}
+
+#[cfg(test)]
+pub(crate) mod fault_hooks {
+    use std::cell::RefCell;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Site {
+        BeforeBatchWrite,
+        AfterBatchBeforeIngest,
+        AfterIngestBeforeClear,
+        AfterClearBeforeUnlink,
+        RecoveryAfterIngestBeforeClear,
+        RecoveryAfterClearBeforeUnlink,
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(crate) enum Action {
+        Abort,
+        Error(&'static str),
+    }
+
+    thread_local! {
+        static ARMED: RefCell<Option<(Site, Action)>> = const { RefCell::new(None) };
+    }
+
+    pub(crate) fn arm(site: Site, action: Action) {
+        ARMED.with(|cell| {
+            *cell.borrow_mut() = Some((site, action));
+        });
+    }
+
+    pub(crate) fn clear() {
+        ARMED.with(|cell| {
+            *cell.borrow_mut() = None;
+        });
+    }
+
+    pub(crate) fn run(site: Site) -> crate::Result<()> {
+        let action = ARMED.with(|cell| {
+            let mut slot = cell.borrow_mut();
+            if slot.as_ref().is_some_and(|(s, _)| *s == site) {
+                slot.take().map(|(_, a)| a)
+            } else {
+                None
+            }
+        });
+        match action {
+            Some(Action::Abort) => {
+                eprintln!("[sst_fault_hook:{site:?}] ABORT");
+                std::process::abort();
+            }
+            Some(Action::Error(msg)) => Err(crate::Error::storage(msg)),
+            None => Ok(()),
+        }
+    }
 }

@@ -5784,6 +5784,14 @@ impl StorageEngine {
             None
         };
 
+        // F1: complete any crash-interrupted external SST bulk COPY ingests
+        // before snapshot/catalog/index hydration sees table metadata.
+        if writes && !matches!(mode, OpenMode::PhysicalStandby { .. }) {
+            super::sst_bulk_copy::recover_pending_sst_ingests(&db, &db_path, &gate)?;
+        } else if matches!(mode, OpenMode::ReadOnly | OpenMode::PhysicalSnapshot) {
+            super::sst_bulk_copy::ensure_no_pending_sst_ingests(&db)?;
+        }
+
         let dict_manager = Arc::new(DictionaryManager::new());
         let schema_cache = Arc::new(dashmap::DashMap::new());
         let schema_generation = Arc::new(AtomicU64::new(0));
@@ -24245,6 +24253,18 @@ impl StorageEngine {
             drop(_rows_kv);
 
             let mut batch = WriteBatch::default();
+            batch.delete(super::index_snapshot::art_snapshot_marker_key(table_name));
+            if self.memory_write_options.is_none() {
+                super::sst_bulk_copy::sync_sst_file_and_dir(&sst_file.path)?;
+            }
+            let (intent_key, intent_val) = super::sst_bulk_copy::encode_pending_sst_intent(
+                &sst_file,
+                table_name,
+                vfirst,
+                vlast,
+                commit_ts,
+            )?;
+            batch.put(&intent_key, &intent_val);
             let wv = crate::write_volume::enabled();
             let vrange = if let Some(ts) = commit_ts {
                 let marker_key = crate::storage::copy_marker::CopyMarkers::marker_key(table_name, vfirst, vlast);
@@ -24272,19 +24292,38 @@ impl StorageEngine {
                 None => None,
             };
 
+            let mut sst_sync_opts = WriteOptions::default();
+            sst_sync_opts.set_sync(true);
+            let sst_write_opts = if self.memory_write_options.is_some() {
+                self.memory_write_options.as_ref()
+            } else if self.direct_redo.is_some() || self.durable_commit_enabled {
+                Some(&sst_sync_opts)
+            } else {
+                None
+            };
+            #[cfg(test)]
+            super::sst_bulk_copy::fault_hooks::run(super::sst_bulk_copy::fault_hooks::Site::BeforeBatchWrite)?;
+            let staged_path = sst_file.path.clone();
+            // Disarm BEFORE submitting the batch so no drop/error deletes a referenced .sst file.
+            sst_file.disarm();
             let _cps_cm = crate::copy_phase_stats::time(crate::copy_phase_stats::Phase::Commit, batch_rows);
             let result = {
                 let _declared = commit_ts.map(|_| super::serializable::audit::DeclaredWriteGuard::enter());
                 self.gate.write_observed(
                     &self.db,
                     batch,
-                    self.memory_write_options.as_ref(),
+                    sst_write_opts,
                     &batch_claim.attempt,
                 )
             };
             drop(counter_guard);
             self.fence_uncertain_row_write(table_name, &batch_claim.attempt, &result);
             if let Err(e) = result {
+                if batch_claim.attempt.outcome() != super::write_outcome::WriteOutcome::Unknown
+                    && matches!(self.db.get(&intent_key), Ok(None))
+                {
+                    super::sst_bulk_copy::remove_staged_sst_files(&staged_path);
+                }
                 self.row_locks.note_rows_changed(table_name);
                 self.implicit_smfi.invalidate_table(table_name);
                 self.smfi_slab_cache.invalidate_table(table_name);
@@ -24292,11 +24331,38 @@ impl StorageEngine {
             }
             #[cfg(test)]
             sst_bulk_copy_fence_tests::run_before_ingest_hook();
-            let ingest_result = super::sst_bulk_copy::ingest_sst_file(&self.db, &mut sst_file);
+            #[cfg(test)]
+            let hook_res = super::sst_bulk_copy::fault_hooks::run(
+                super::sst_bulk_copy::fault_hooks::Site::AfterBatchBeforeIngest,
+            );
+            #[cfg(not(test))]
+            let hook_res: Result<()> = Ok(());
+            let ingest_result = hook_res
+                .and_then(|()| super::sst_bulk_copy::ingest_pending_sst_durable(&self.db, &staged_path));
             self.row_locks.note_rows_changed(table_name);
             self.implicit_smfi.invalidate_table(table_name);
             self.smfi_slab_cache.invalidate_table(table_name);
-            ingest_result?;
+            if let Err(e) = ingest_result {
+                // Leave pending_sst:* and staged_path untouched for startup recovery;
+                // fence the live handle so callers cannot observe missing rows.
+                let reason = format!("bulk COPY SST ingest failed: {e}");
+                let _ = self.quarantine_generic_indexes(table_name, &reason);
+                self.gate.fence(reason);
+                return Err(e);
+            }
+            #[cfg(test)]
+            super::sst_bulk_copy::fault_hooks::run(
+                super::sst_bulk_copy::fault_hooks::Site::AfterIngestBeforeClear,
+            )?;
+            let durable_sync = self.direct_redo.is_some() || self.durable_commit_enabled;
+            super::sst_bulk_copy::complete_pending_sst_cleanup(
+                &self.db,
+                &self.gate,
+                &[intent_key],
+                &[staged_path],
+                durable_sync,
+                self.memory_write_options.as_ref(),
+            )?;
             exit_after_ddl_write("row_batch", table_name);
             batch_claim.rows_are_durable();
             drop(_cps_cm);
