@@ -3986,3 +3986,74 @@ async fn d5_rest_and_branch_as_of_time_travel_and_validation() {
     let (rows_final, _) = db.query_with_columns("SELECT id FROM d5_tt ORDER BY id").unwrap();
     assert_eq!(rows_final.len(), 2, "rejected POST ?as_of=now must not insert row 99");
 }
+
+#[cfg(feature = "oads")]
+#[tokio::test]
+async fn ghost_branch_masked_query_and_export_succeed_while_direct_query_is_blocked() {
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().expect("db"));
+    db.execute("CREATE TABLE env (id INT PRIMARY KEY, mail TEXT)")
+        .expect("create env");
+    db.execute("INSERT INTO env VALUES (1, 'alice@secret.org')")
+        .expect("seed env");
+
+    let router = router_with_db(Arc::clone(&db));
+    let (st, created) = json_request(
+        router.clone(),
+        "POST",
+        "/v1/ghostbranch/branches",
+        Some(serde_json::json!({
+            "name": "gb_mask_ok",
+            "parent": "main",
+            "masks": [{"table": "env", "column": "mail", "kind": "SYNTHETIC"}]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "create ghost branch: {created}");
+
+    let (st, q_body) = json_request(
+        router.clone(),
+        "POST",
+        "/v1/ghostbranch/branches/gb_mask_ok/query",
+        Some(serde_json::json!({"sql": "SELECT mail AS m FROM env WHERE id = 1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "masked ghost query failed: {q_body}");
+    assert!(
+        !q_body.to_string().contains("alice@secret.org"),
+        "masked ghost query leaked PII: {q_body}"
+    );
+    assert!(
+        q_body.to_string().contains("example.invalid"),
+        "expected synthetic masked email: {q_body}"
+    );
+
+    let (st, exp_body) = json_request(
+        router.clone(),
+        "POST",
+        "/v1/ghostbranch/branches/gb_mask_ok/export",
+        Some(serde_json::json!({"table": "env"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "masked ghost export failed: {exp_body}");
+    assert!(
+        !exp_body.to_string().contains("alice@secret.org"),
+        "masked ghost export leaked PII: {exp_body}"
+    );
+    assert!(
+        exp_body.to_string().contains("example.invalid"),
+        "expected synthetic masked email in export: {exp_body}"
+    );
+
+    let (st, direct_body) = json_request(
+        router,
+        "POST",
+        "/v1/branches/gb_mask_ok/query",
+        Some(serde_json::json!({"sql": "SELECT mail FROM env WHERE id = 1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "direct ghost branch query must be 403: {direct_body}");
+    assert!(
+        direct_body.to_string().contains("GB001"),
+        "expected GB001 refusal on direct query: {direct_body}"
+    );
+}

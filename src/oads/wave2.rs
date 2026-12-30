@@ -568,18 +568,20 @@ impl GhostBranchStore {
             .get(name)
             .map(|r| r.value().clone())
             .ok_or_else(|| OadsError::MaskPolicyError(format!("ghost branch '{name}' not found")))?;
-        ensure_sql_no_private_tables(db, &rec.name, sql, true)?;
-        if rec.masks.is_empty() {
-            return Err(OadsError::MaskPolicyError(format!(
-                "ghost branch '{name}' has no mask rules (fail-closed)"
-            )));
-        }
-
-        let plan = plan_ghost_query_masks(db, &rec.name, sql, &rec.masks)?;
-        let (cols, rows) = db
+        let (plan, cols, rows) = db
             .storage
-            .with_ghost_branch_access(&rec.name, || query_on_branch(db, &rec.name, sql, true))
-            .map_err(|e| OadsError::MaskPolicyError(e.to_string()))?;
+            .with_ghost_branch_access(&rec.name, || -> Result<_, OadsError> {
+                ensure_sql_no_private_tables(db, &rec.name, sql, true)?;
+                if rec.masks.is_empty() {
+                    return Err(OadsError::MaskPolicyError(format!(
+                        "ghost branch '{name}' has no mask rules (fail-closed)"
+                    )));
+                }
+                let plan = plan_ghost_query_masks(db, &rec.name, sql, &rec.masks)?;
+                let (cols, rows) = query_on_branch(db, &rec.name, sql, true)
+                    .map_err(|e| OadsError::MaskPolicyError(e.to_string()))?;
+                Ok((plan, cols, rows))
+            })?;
         let mut json_rows = json_rows_from_tuples(&rows);
         for (ci, col) in cols.iter().enumerate() {
             let rule = match plan.projections.get(ci) {
@@ -615,7 +617,6 @@ impl GhostBranchStore {
 
     /// Export a deterministic masked `.ghost` slice for `table` with SHA-256 digest.
     pub fn export_slice(&self, db: &EmbeddedDatabase, name: &str, table: &str) -> Result<serde_json::Value, OadsError> {
-        ensure_relation_not_private(db, name, table)?;
         if !is_safe_ident(table) {
             return Err(OadsError::MaskPolicyError(format!("invalid table '{table}'")));
         }
@@ -624,6 +625,8 @@ impl GhostBranchStore {
             .get(name)
             .map(|r| r.value().clone())
             .ok_or_else(|| OadsError::MaskPolicyError(format!("ghost branch '{name}' not found")))?;
+        db.storage
+            .with_ghost_branch_access(&rec.name, || ensure_relation_not_private(db, &rec.name, table))?;
         if !rec
             .masks
             .iter()
