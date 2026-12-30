@@ -884,7 +884,7 @@ async fn r2_3_update_changed_rows_preserves_alias_and_from_in_snapshot() {
         .err("UPDATE u_alias SET a = 99 FROM u_src WHERE u_alias.id = 1")
         .await;
     assert!(
-        err.message.contains("UPDATE ... FROM is not supported"),
+        err.1.contains("UPDATE ... FROM is not supported"),
         "unexpected error: {err:?}"
     );
 }
