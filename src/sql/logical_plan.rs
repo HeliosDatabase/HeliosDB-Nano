@@ -3326,15 +3326,17 @@ fn push_as_of_expr(as_of: AsOfClause, expr_stack: &mut Vec<LogicalExpr>) {
 
 fn drain_logical_work(mut plan_stack: Vec<LogicalPlan>, mut expr_stack: Vec<LogicalExpr>) {
     while !plan_stack.is_empty() || !expr_stack.is_empty() {
-        while let Some(node) = plan_stack.pop() {
-            match node {
+        while let Some(mut node) = plan_stack.pop() {
+            match &mut node {
                 LogicalPlan::Scan { as_of, .. } => {
-                    if let Some(a) = as_of {
+                    if let Some(a) = as_of.take() {
                         push_as_of_expr(a, &mut expr_stack);
                     }
                 }
                 LogicalPlan::CreateBranch { as_of, .. } => {
-                    push_as_of_expr(as_of, &mut expr_stack);
+                    if let AsOfClause::TimestampExpr(e) = as_of {
+                        expr_stack.push(std::mem::replace(e, LogicalExpr::DefaultValue));
+                    }
                 }
                 LogicalPlan::DropTable { .. }
                 | LogicalPlan::Truncate { .. }
@@ -3406,16 +3408,16 @@ fn drain_logical_work(mut plan_stack: Vec<LogicalPlan>, mut expr_stack: Vec<Logi
                 | LogicalPlan::SetNodeAlias { .. }
                 | LogicalPlan::ShowTopology => {}
                 LogicalPlan::FilteredScan { predicate, as_of, .. } => {
-                    if let Some(p) = predicate {
+                    if let Some(p) = predicate.take() {
                         expr_stack.push(p);
                     }
-                    if let Some(a) = as_of {
+                    if let Some(a) = as_of.take() {
                         push_as_of_expr(a, &mut expr_stack);
                     }
                 }
                 LogicalPlan::Filter { input, predicate } => {
-                    plan_stack.push(*input);
-                    expr_stack.push(predicate);
+                    plan_stack.push(std::mem::replace(input.as_mut(), LogicalPlan::Noop));
+                    expr_stack.push(std::mem::replace(predicate, LogicalExpr::DefaultValue));
                 }
                 LogicalPlan::Project {
                     input,
@@ -3423,9 +3425,9 @@ fn drain_logical_work(mut plan_stack: Vec<LogicalPlan>, mut expr_stack: Vec<Logi
                     distinct_on,
                     ..
                 } => {
-                    plan_stack.push(*input);
-                    expr_stack.extend(exprs);
-                    if let Some(don) = distinct_on {
+                    plan_stack.push(std::mem::replace(input.as_mut(), LogicalPlan::Noop));
+                    expr_stack.append(exprs);
+                    if let Some(don) = distinct_on.take() {
                         expr_stack.extend(don);
                     }
                 }
@@ -3435,32 +3437,32 @@ fn drain_logical_work(mut plan_stack: Vec<LogicalPlan>, mut expr_stack: Vec<Logi
                     aggr_exprs,
                     having,
                 } => {
-                    plan_stack.push(*input);
-                    expr_stack.extend(group_by);
-                    expr_stack.extend(aggr_exprs);
-                    if let Some(h) = having {
+                    plan_stack.push(std::mem::replace(input.as_mut(), LogicalPlan::Noop));
+                    expr_stack.append(group_by);
+                    expr_stack.append(aggr_exprs);
+                    if let Some(h) = having.take() {
                         expr_stack.push(h);
                     }
                 }
                 LogicalPlan::Join { left, right, on, .. } => {
-                    plan_stack.push(*left);
-                    plan_stack.push(*right);
-                    if let Some(e) = on {
+                    plan_stack.push(std::mem::replace(left.as_mut(), LogicalPlan::Noop));
+                    plan_stack.push(std::mem::replace(right.as_mut(), LogicalPlan::Noop));
+                    if let Some(e) = on.take() {
                         expr_stack.push(e);
                     }
                 }
                 LogicalPlan::Sort { input, exprs, .. } => {
-                    plan_stack.push(*input);
-                    expr_stack.extend(exprs);
+                    plan_stack.push(std::mem::replace(input.as_mut(), LogicalPlan::Noop));
+                    expr_stack.append(exprs);
                 }
                 LogicalPlan::Limit { input, .. } => {
-                    plan_stack.push(*input);
+                    plan_stack.push(std::mem::replace(input.as_mut(), LogicalPlan::Noop));
                 }
                 LogicalPlan::Union { left, right, .. }
                 | LogicalPlan::Intersect { left, right, .. }
                 | LogicalPlan::Except { left, right, .. } => {
-                    plan_stack.push(*left);
-                    plan_stack.push(*right);
+                    plan_stack.push(std::mem::replace(left.as_mut(), LogicalPlan::Noop));
+                    plan_stack.push(std::mem::replace(right.as_mut(), LogicalPlan::Noop));
                 }
                 LogicalPlan::Insert {
                     values,
@@ -3468,11 +3470,11 @@ fn drain_logical_work(mut plan_stack: Vec<LogicalPlan>, mut expr_stack: Vec<Logi
                     on_conflict,
                     ..
                 } => {
-                    for row in values {
+                    for row in values.drain(..) {
                         expr_stack.extend(row);
                     }
-                    push_returning_exprs(returning, &mut expr_stack);
-                    push_on_conflict_exprs(on_conflict, &mut expr_stack);
+                    push_returning_exprs(returning.take(), &mut expr_stack);
+                    push_on_conflict_exprs(on_conflict.take(), &mut expr_stack);
                 }
                 LogicalPlan::InsertSelect {
                     source,
@@ -3480,26 +3482,26 @@ fn drain_logical_work(mut plan_stack: Vec<LogicalPlan>, mut expr_stack: Vec<Logi
                     on_conflict,
                     ..
                 } => {
-                    plan_stack.push(*source);
-                    push_returning_exprs(returning, &mut expr_stack);
-                    push_on_conflict_exprs(on_conflict, &mut expr_stack);
+                    plan_stack.push(std::mem::replace(source.as_mut(), LogicalPlan::Noop));
+                    push_returning_exprs(returning.take(), &mut expr_stack);
+                    push_on_conflict_exprs(on_conflict.take(), &mut expr_stack);
                 }
                 LogicalPlan::CreateTable {
                     columns, constraints, ..
                 } => {
-                    for col in columns {
+                    for col in columns.drain(..) {
                         if let Some(def) = col.default {
                             expr_stack.push(def);
                         }
                     }
-                    for c in constraints {
+                    for c in constraints.drain(..) {
                         if let TableConstraint::Check { expression, .. } = c {
                             expr_stack.push(expression);
                         }
                     }
                 }
                 LogicalPlan::DropMulti { drops } => {
-                    plan_stack.extend(drops);
+                    plan_stack.append(drops);
                 }
                 LogicalPlan::Update {
                     assignments,
@@ -3507,81 +3509,85 @@ fn drain_logical_work(mut plan_stack: Vec<LogicalPlan>, mut expr_stack: Vec<Logi
                     returning,
                     ..
                 } => {
-                    for (_, expr) in assignments {
+                    for (_, expr) in assignments.drain(..) {
                         expr_stack.push(expr);
                     }
-                    if let Some(sel) = selection {
+                    if let Some(sel) = selection.take() {
                         expr_stack.push(sel);
                     }
-                    push_returning_exprs(returning, &mut expr_stack);
+                    push_returning_exprs(returning.take(), &mut expr_stack);
                 }
                 LogicalPlan::Delete {
                     selection, returning, ..
                 } => {
-                    if let Some(sel) = selection {
+                    if let Some(sel) = selection.take() {
                         expr_stack.push(sel);
                     }
-                    push_returning_exprs(returning, &mut expr_stack);
+                    push_returning_exprs(returning.take(), &mut expr_stack);
                 }
                 LogicalPlan::AlterTableAddColumn { column_def, .. } => {
-                    if let Some(def) = column_def.default {
+                    if let Some(def) = column_def.default.take() {
                         expr_stack.push(def);
                     }
                 }
                 LogicalPlan::AlterTableMulti { operations } => {
-                    plan_stack.extend(operations);
+                    plan_stack.append(operations);
                 }
                 LogicalPlan::CreateMaterializedView { query, .. } => {
-                    plan_stack.push(*query);
+                    plan_stack.push(std::mem::replace(query.as_mut(), LogicalPlan::Noop));
                 }
                 LogicalPlan::SystemView { args, .. } | LogicalPlan::TableFunction { args, .. } => {
-                    expr_stack.extend(args);
+                    expr_stack.append(args);
                 }
                 LogicalPlan::With { ctes, query, .. } => {
-                    for (_, cte_plan, _) in ctes {
+                    for (_, cte_plan, _) in ctes.drain(..) {
                         plan_stack.push(*cte_plan);
                     }
-                    plan_stack.push(*query);
+                    plan_stack.push(std::mem::replace(query.as_mut(), LogicalPlan::Noop));
                 }
                 LogicalPlan::CreateTrigger {
                     when_condition, body, ..
                 } => {
-                    if let Some(w) = when_condition {
+                    if let Some(w) = when_condition.take() {
                         expr_stack.push(*w);
                     }
-                    plan_stack.extend(body);
+                    plan_stack.append(body);
                 }
                 LogicalPlan::Explain { input, .. } => {
-                    plan_stack.push(*input);
+                    plan_stack.push(std::mem::replace(input.as_mut(), LogicalPlan::Noop));
                 }
                 LogicalPlan::Prepare { statement, .. } => {
-                    plan_stack.push(*statement);
+                    plan_stack.push(std::mem::replace(statement.as_mut(), LogicalPlan::Noop));
                 }
                 LogicalPlan::Execute { parameters, .. } => {
-                    expr_stack.extend(parameters);
+                    expr_stack.append(parameters);
                 }
                 LogicalPlan::CreateFunction { params, .. } | LogicalPlan::CreateProcedure { params, .. } => {
-                    for param in params {
+                    for param in params.drain(..) {
                         if let Some(def) = param.default {
                             expr_stack.push(def);
                         }
                     }
                 }
                 LogicalPlan::Call { args, .. } => {
-                    expr_stack.extend(args);
+                    expr_stack.append(args);
                 }
                 LogicalPlan::CreateTableAs { query, .. } => {
-                    plan_stack.push(*query);
+                    plan_stack.push(std::mem::replace(query.as_mut(), LogicalPlan::Noop));
                 }
                 LogicalPlan::AlterTableAddCheck { expression, .. } => {
-                    expr_stack.push(expression);
+                    expr_stack.push(std::mem::replace(expression, LogicalExpr::DefaultValue));
                 }
                 LogicalPlan::ViewAsOwner { input, .. } => {
-                    plan_stack.push(*input);
+                    plan_stack.push(std::mem::replace(input.as_mut(), LogicalPlan::Noop));
                 }
                 LogicalPlan::AlterTableAlterColumn { action, .. } => match action {
-                    AlterColumnAction::SetDefault(e) => expr_stack.push(*e),
-                    AlterColumnAction::SetDataType { using: Some(e), .. } => expr_stack.push(*e),
+                    AlterColumnAction::SetDefault(e) => {
+                        expr_stack.push(std::mem::replace(e, LogicalExpr::DefaultValue));
+                    }
+                    AlterColumnAction::SetDataType { using: Some(e), .. } => {
+                        expr_stack.push(std::mem::replace(e, LogicalExpr::DefaultValue));
+                    }
                     AlterColumnAction::DropDefault
                     | AlterColumnAction::SetDataType { using: None, .. }
                     | AlterColumnAction::AddIdentity(_)
@@ -3589,10 +3595,10 @@ fn drain_logical_work(mut plan_stack: Vec<LogicalPlan>, mut expr_stack: Vec<Logi
                     | AlterColumnAction::SetStatistics(_) => {}
                 },
                 LogicalPlan::LockRows { input, .. } => {
-                    plan_stack.push(*input);
+                    plan_stack.push(std::mem::replace(input.as_mut(), LogicalPlan::Noop));
                 }
                 LogicalPlan::CopyFile { query, .. } => {
-                    if let Some(q) = query {
+                    if let Some(q) = query.take() {
                         plan_stack.push(*q);
                     }
                 }

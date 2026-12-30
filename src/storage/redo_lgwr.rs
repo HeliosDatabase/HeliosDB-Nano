@@ -742,7 +742,6 @@ impl SegmentPool {
         Ok(())
     }
 
-    #[cfg(test)]
     fn read_sector(&self, phys_block: u64, sector_buf: &mut AlignedRedoBuf) -> Result<()> {
         let (file, _, offset) = self
             .locate(phys_block)
