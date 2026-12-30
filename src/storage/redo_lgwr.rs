@@ -705,7 +705,6 @@ impl SegmentPool {
         }
     }
 
-    #[cfg(test)]
     fn locate(&self, phys_block: u64) -> Option<(&File, usize, u64)> {
         let wrapped = phys_block % self.total_blocks;
         let seg_idx = (wrapped / self.blocks_per_seg) as usize;
