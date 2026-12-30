@@ -918,8 +918,10 @@ pub(super) fn try_index_point_lookup_for_scan(
     ) else {
         return Ok(None);
     };
-    let live_schema = storage.catalog().get_table_schema(table_name)?;
-    refuse_plan_of_another_layout(storage, table_name, table_name, schema.as_ref(), &live_schema)?;
+    if as_of_setup.is_none() {
+        let live_schema = storage.catalog().get_table_schema(table_name)?;
+        refuse_plan_of_another_layout(storage, table_name, table_name, schema.as_ref(), &live_schema)?;
+    }
 
     let key = crate::storage::ArtIndexManager::encode_key_from_values(std::iter::once(&lookup_value));
     let unchanged_before = match &as_of_setup {
@@ -1174,8 +1176,10 @@ pub(super) fn try_index_in_list_for_scan(
     ) else {
         return Ok(None);
     };
-    let live_schema = storage.catalog().get_table_schema(table_name)?;
-    refuse_plan_of_another_layout(storage, table_name, table_name, schema.as_ref(), &live_schema)?;
+    if as_of_setup.is_none() {
+        let live_schema = storage.catalog().get_table_schema(table_name)?;
+        refuse_plan_of_another_layout(storage, table_name, table_name, schema.as_ref(), &live_schema)?;
+    }
 
     let unchanged_before = match &as_of_setup {
         Some(AsOfProbeSetup::Ready { snapshot_ts, .. }) => storage.table_unchanged_since(table_name, *snapshot_ts),
@@ -1797,8 +1801,10 @@ pub(super) fn try_index_range_scan_for_scan_with_output_cols(
     {
         return Ok(None);
     }
-    let live_schema = storage.catalog().get_table_schema(table_name)?;
-    refuse_plan_of_another_layout(storage, table_name, table_name, schema.as_ref(), &live_schema)?;
+    if as_of_setup.is_none() {
+        let live_schema = storage.catalog().get_table_schema(table_name)?;
+        refuse_plan_of_another_layout(storage, table_name, table_name, schema.as_ref(), &live_schema)?;
+    }
 
     let source_name = alias.as_ref().unwrap_or(table_name);
     let (materialized_predicate, actual_schema) =

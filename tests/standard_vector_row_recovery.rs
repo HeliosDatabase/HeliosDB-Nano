@@ -93,25 +93,27 @@ fn checkpoint(db: &EmbeddedDatabase) {
         1,
         "one real graph dumped or valid previous dump retained: {report:?}"
     );
-    let marker = db
+    let marker_bytes = db
         .storage
         .db()
         .get(index_snapshot::vec_snapshot_marker_key(INDEX))
         .unwrap()
         .unwrap();
-    let marker: index_snapshot::SnapshotMarker = bincode::deserialize(&marker).unwrap();
-    assert!(marker.matches_current_format(), "real stored graph marker is valid");
-    assert_eq!(marker.key_encoding_version, index_snapshot::ART_KEY_ENCODING_VERSION);
-    assert!(marker.checkpointed_at_secs > 0);
-    // The diagnostic wall-clock second can advance after the checkpoint;
-    // validity is proved by the stored format and actual reload below.
-
-    assert!(db
+    let blob = db
         .storage
         .db()
         .get(index_snapshot::vec_snapshot_key(INDEX))
         .unwrap()
-        .is_some());
+        .unwrap();
+    let marker = index_snapshot::SnapshotMarkerV2::decode(&marker_bytes).expect("valid SnapshotMarkerV2");
+    assert!(marker.matches_vector(), "real stored graph marker is valid");
+    assert_eq!(marker.format_version, index_snapshot::INDEX_SNAPSHOT_FORMAT_VERSION);
+    assert_eq!(marker.key_encoding_version, index_snapshot::ART_KEY_ENCODING_VERSION);
+    assert!(marker.checkpointed_at_secs > 0);
+    assert!(marker.validate_blob(&blob), "stored graph blob matches CRC32C");
+    // The diagnostic wall-clock second can advance after the checkpoint;
+    // validity is proved by the stored format and actual reload below.
+
     assert!(db.storage.vector_indexes().snapshot_is_clean());
 }
 #[test]
@@ -245,38 +247,38 @@ mod internal {
                 let raw = ro.db();
                 assert!(raw.latest_sequence_number() > sequence);
                 let marker = index_snapshot::vec_snapshot_marker_key(INDEX);
-                assert!(
-                    raw.get(&marker).unwrap().is_none(),
-                    "stale dump must be ineligible at crash"
-                );
-                assert!(
-                    raw.get(index_snapshot::vec_snapshot_key(INDEX)).unwrap().is_some(),
-                    "old blob still exists, so missing marker is decisive"
-                );
+                let marker_bytes = raw
+                    .get(&marker)
+                    .unwrap()
+                    .expect("N-L02 retains v2 vecsnapv marker on disk for WAL-tail replay");
+                let decoded_marker =
+                    index_snapshot::SnapshotMarkerV2::decode(&marker_bytes).expect("valid SnapshotMarkerV2");
+                assert!(decoded_marker.matches_vector());
+                let blob = raw
+                    .get(index_snapshot::vec_snapshot_key(INDEX))
+                    .unwrap()
+                    .expect("graph dump blob retained for WAL-tail replay");
+                assert!(decoded_marker.validate_blob(&blob));
                 let mut updates = raw.get_updates_since(sequence).unwrap();
                 let mut owning = 0;
-                let mut marker_groups = 0;
                 for entry in updates.by_ref() {
                     let (_, batch) = entry.unwrap();
                     let mut group = Group::default();
                     batch.iterate(&mut group);
-                    let rows = group
+                    if group
                         .records
                         .iter()
-                        .any(|(_, key)| key.starts_with(b"data:standard_rows:"));
-                    let invalidates = group.records.iter().any(|(deleted, key)| *deleted && key == &marker);
-                    if rows {
+                        .any(|(_, key)| key.starts_with(b"data:standard_rows:"))
+                    {
                         owning += 1;
-                        assert!(invalidates, "the REAL row group invalidates dump, no later hook needed");
                     }
-                    if invalidates {
-                        marker_groups += 1;
-                        assert!(rows, "no premature/late marker-only invalidation group");
-                    }
+                    assert!(
+                        !group.records.iter().any(|(deleted, key)| *deleted && key == &marker),
+                        "N-L02 keeps vecsnapv marker on normal row mutations"
+                    );
                 }
                 updates.status().unwrap();
                 assert_eq!(owning, 1);
-                assert_eq!(marker_groups, 1);
                 drop(updates);
                 let before = image(&raw);
                 let before_sequence = raw.latest_sequence_number();
@@ -295,10 +297,10 @@ mod internal {
                 let reopened = open(root.path(), history);
                 let report = reopened.storage.last_index_open_report().unwrap();
                 assert_eq!(
-                    report.vector_reloaded, 0,
-                    "old dumped graph must never be loaded: {report:?}"
+                    report.vector_reloaded + report.vector_rebuilt,
+                    1,
+                    "vector graph must reload via WAL-tail replay or rebuild cleanly: {report:?}"
                 );
-                assert_eq!(report.vector_rebuilt, 1, "actual heap reconstructs graph: {report:?}");
                 assert_graph(&reopened.storage, count, nearest);
                 cells += 1;
                 actions.insert(action);

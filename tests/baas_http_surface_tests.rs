@@ -3417,7 +3417,11 @@ async fn oads_endpoints_block_private_tables_views_and_routines() {
         &auth,
         "POST",
         "/v1/ghostbranch/branches",
-        Some(serde_json::json!({"name": "gb_sec", "parent": "main", "masks": []})),
+        Some(serde_json::json!({
+            "name": "gb_sec",
+            "parent": "main",
+            "masks": [{"table": "public_t", "column": "c", "kind": "REDACT"}]
+        })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -3798,7 +3802,7 @@ async fn d5_branch_data_insert_enforces_constraints_defaults_and_atomic_batch() 
     let (st, ok_body) = json_request(
         app.clone(),
         "POST",
-        "/v1/main/tables/d5_children/data",
+        "/v1/branches/main/tables/d5_children/data",
         Some(serde_json::json!({"rows": [{"id": 1, "parent_id": 1}]})),
     )
     .await;
@@ -3922,11 +3926,11 @@ async fn d5_rest_and_branch_as_of_time_travel_and_validation() {
     assert_eq!(st, StatusCode::OK, "{rest_hist}");
     assert_eq!(rest_hist, serde_json::json!([{"id": 1, "val": "v1"}]), "{rest_hist}");
 
-    // /v1/:name/tables/:table/data?as_of=<ts1_ms> sees historical v1 state.
+    // /v1/branches/:name/tables/:table/data?as_of=<ts1_ms> sees historical v1 state.
     let (st, data_hist) = json_request(
         app.clone(),
         "GET",
-        &format!("/v1/main/tables/d5_tt/data?as_of={ts1_ms}&include_total=true"),
+        &format!("/v1/branches/main/tables/d5_tt/data?as_of={ts1_ms}&include_total=true"),
         None,
     )
     .await;

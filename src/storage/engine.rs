@@ -28368,7 +28368,7 @@ impl StorageEngine {
     /// snapshot → scan rebuild), never the harmful one. Do not reorder those
     /// two calls.
     pub fn reseed_row_counter_from_max_row_id(&self, table_name: &str, max_row_id: u64) -> Result<()> {
-        let target = max_row_id + 1;
+        let target = max_row_id;
         let changed = if let Some(counter) = self.row_counters.get(table_name) {
             let prev = counter.fetch_max(target, Ordering::Relaxed);
             prev < target

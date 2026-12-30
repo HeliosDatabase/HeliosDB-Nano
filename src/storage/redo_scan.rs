@@ -633,12 +633,13 @@ impl RedoScan {
         let stream_seq = self.end_seq.next_multiple_of(SLOT_BYTES as u64);
         let moved = self.meta.is_none_or(|m| m.start_logical_block != self.next_block);
         let oversized_wal_seq = self.meta.map_or(0, |m| m.oversized_wal_seq);
-        let mut oversized_flushed_seq = self.meta.map_or(0, |m| m.oversized_flushed_seq);
+        let pre_recovery_flushed = self.meta.map_or(0, |m| m.oversized_flushed_seq);
+        let mut oversized_flushed_seq = pre_recovery_flushed;
         if replayed > 0 && oversized_wal_seq > 0 {
             oversized_flushed_seq = oversized_flushed_seq.max(oversized_wal_seq);
         }
         tail_recovery.oversized_wal_seq = oversized_wal_seq;
-        tail_recovery.oversized_flushed_seq = oversized_flushed_seq;
+        tail_recovery.oversized_flushed_seq = pre_recovery_flushed;
         let mut meta = MetaSuperblock {
             meta_epoch: self.meta.map_or(0, |m| m.meta_epoch),
             checkpoint_lsn: stream_seq,

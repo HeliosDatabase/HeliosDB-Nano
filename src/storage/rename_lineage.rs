@@ -546,7 +546,7 @@ pub fn scan_versions_between_tuples(
         let versions = snapshot_mgr.scan_versions_between(table_name, start_ts, end_ts)?;
         let mut tuples = Vec::with_capacity(versions.len());
         for (row_id, timestamp, value_bytes) in versions {
-            match bincode::deserialize::<Tuple>(&value_bytes) {
+            match super::row_format_v2::decode_row_auto(&value_bytes) {
                 Ok(mut tuple) => {
                     tuple.row_id = Some(row_id);
                     snapshot_mgr.bring_version_forward(
@@ -601,7 +601,7 @@ pub fn scan_versions_between_tuples(
 
     let mut tuples = Vec::with_capacity(tagged_versions.len());
     for (row_id, timestamp, epoch_idx_opt, value_bytes) in tagged_versions {
-        match bincode::deserialize::<Tuple>(&value_bytes) {
+        match super::row_format_v2::decode_row_auto(&value_bytes) {
             Ok(mut tuple) => {
                 tuple.row_id = Some(row_id);
                 let source_table = epoch_idx_opt

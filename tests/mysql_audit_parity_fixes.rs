@@ -879,16 +879,13 @@ async fn r2_3_update_changed_rows_preserves_alias_and_from_in_snapshot() {
         0
     );
 
-    // Multi-table UPDATE ... FROM forces SnapshotByPk with FROM clause.
-    assert_eq!(
-        c.affected("UPDATE u_alias SET a = 99 FROM u_src WHERE u_alias.id = 1")
-            .await,
-        1
-    );
-    assert_eq!(
-        c.affected("UPDATE u_alias SET a = 99 FROM u_src WHERE u_alias.id = 1")
-            .await,
-        0
+    // Multi-table UPDATE ... FROM is refused by v5.5.1+/v5.6.0 clause_checks::update.
+    let err = c
+        .err("UPDATE u_alias SET a = 99 FROM u_src WHERE u_alias.id = 1")
+        .await;
+    assert!(
+        err.message.contains("UPDATE ... FROM is not supported"),
+        "unexpected error: {err:?}"
     );
 }
 
