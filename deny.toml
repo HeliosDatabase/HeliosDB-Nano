@@ -38,20 +38,10 @@ ignore = [
     # the advisories are unreachable — so the entries were deleted rather than
     # kept as permanent debt.)
     # Unmaintained (no vulnerability): bincode 1.x is the on-disk/value codec —
-    # replacing it is a storage-format project, not a dep bump. rustls-pemfile
-    # is absorbed into rustls-pki-types upstream; number_prefix is a leaf of
-    # indicatif. FILED as maintenance debt.
+    # replacing it is a storage-format project, not a dep bump. (rustls-pemfile,
+    # number_prefix via indicatif 0.17, and unsafe-libyaml via serde_yaml have
+    # all been replaced and removed from the dependency graph.)
     { id = "RUSTSEC-2025-0141", reason = "bincode = storage codec; migration is a format project, tracked" },
-    { id = "RUSTSEC-2025-0134", reason = "rustls-pemfile -> rustls-pki-types migration tracked" },
-    { id = "RUSTSEC-2025-0119", reason = "number_prefix is an indicatif leaf dep, display-only" },
-    # Unmaintained (no vulnerability), added 2026-10-15: unsafe-libyaml is
-    # serde_yaml 0.9's parser/emitter. Its only parse inputs are the OpenAPI
-    # spec compiled into the binary (`include_str!` in src/api/openapi/mod.rs
-    # and src/api/server.rs); the emitter only renders EXPLAIN output the
-    # engine builds itself. No externally supplied YAML ever reaches it.
-    # Replacing serde_yaml can change EXPLAIN (FORMAT YAML) output, so it is
-    # tracked for a minor release rather than done in a patch.
-    { id = "RUSTSEC-2024-0449", reason = "serde_yaml backend; parses only the compiled-in OpenAPI spec" },
     # NEW maintenance exception for 4.42.0, adopted2026-11-08 (not pre-existing debt).
     # Reviewed graph: fastembed 7.5.0 -> tokenizers 0.23.2 -> paste 1.0.15,
     # optional code-embed only. This advisory reports unmaintained software,

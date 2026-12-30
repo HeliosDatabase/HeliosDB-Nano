@@ -412,3 +412,66 @@ model = "mock-chat"
     assert_eq!(st_emb, StatusCode::OK, "{emb_res:?}");
     assert_eq!(emb_res["data"][0]["embedding"], json!([1.0, 0.0, 0.0]));
 }
+
+#[test]
+fn deep_expressions_and_ddl_reject_54001_over_http_on_2mib_stack() {
+    let handle = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("build current_thread runtime");
+            rt.block_on(async {
+                let db = Arc::new(EmbeddedDatabase::new_in_memory().expect("open memory db"));
+                let router = ApiServer::new("127.0.0.1:0".parse().unwrap(), db).into_router();
+
+                for sql in [
+                    format!("SELECT 1{}", " + t.on".repeat(50_000)),
+                    format!("SELECT ARRAY[1]{}", "[1]".repeat(50_000)),
+                    format!("SELECT 1{}", " IN (1)".repeat(50_000)),
+                    format!("SELECT 'a'{}", " LIKE 'a'".repeat(50_000)),
+                    format!("SELECT 1{}", " UNION ALL SELECT 1".repeat(50_000)),
+                ] {
+                    let (st, body) = send_json(
+                        &router,
+                        None,
+                        "POST",
+                        "/v1/branches/main/query",
+                        Some(json!({ "sql": sql })),
+                    )
+                    .await;
+                    assert_eq!(st, StatusCode::UNPROCESSABLE_ENTITY, "{body:?}");
+                }
+
+                for ddl in [
+                    format!("CREATE TABLE tc_v (a INT CHECK (1{} > 0))", " + t.on".repeat(50_000)),
+                    format!("CREATE TABLE tc4 (a INT CHECK (1{} > 0))", " + 1".repeat(300)),
+                ] {
+                    let (st, body) = send_json(
+                        &router,
+                        None,
+                        "POST",
+                        "/v1/schema/validate",
+                        Some(json!({ "ddl": ddl })),
+                    )
+                    .await;
+                    assert_eq!(st, StatusCode::OK, "{body:?}");
+                    assert_eq!(body["valid"], json!(false), "{body:?}");
+                    assert_eq!(body["errors"][0]["code"], json!("54001"), "{body:?}");
+                }
+
+                let (st_ok, body_ok) = send_json(
+                    &router,
+                    None,
+                    "POST",
+                    "/v1/branches/main/query",
+                    Some(json!({ "sql": "SELECT 1" })),
+                )
+                .await;
+                assert_eq!(st_ok, StatusCode::OK, "{body_ok:?}");
+            });
+        })
+        .expect("spawn 2MiB HTTP thread");
+    handle.join().expect("2MiB HTTP thread completed without stack overflow");
+}

@@ -10,7 +10,7 @@ use super::functions::FunctionRegistry;
 use super::interpolate::interpolate_sql_placeholders;
 use super::parser::Parser;
 use super::procedural::ProceduralStatement;
-use super::routine_cache::parsed_block;
+use super::routine_cache::parsed_block_checked;
 use crate::{Error, Result};
 
 /// Languages the engine runs.
@@ -37,6 +37,7 @@ pub fn validate_routine_body(kind: &str, name: &str, language: &str, body: &str,
             let text = interpolate_sql_placeholders(body, |_| Some("NULL".to_string()));
             match Parser::new().parse(&text) {
                 Ok(_) => Ok(()),
+                Err(e) if e.raised_sqlstate() == Some("54001") => Err(e),
                 // A statement the engine reads itself, before the SQL parser
                 // (`REFRESH MATERIALIZED VIEW`, `ALTER SEQUENCE`, branch and
                 // session commands …): the parser's refusal says nothing
@@ -49,8 +50,12 @@ pub fn validate_routine_body(kind: &str, name: &str, language: &str, body: &str,
         }
         "plpgsql" => {
             // Parsed through the body cache: the first call finds it there.
-            let block = parsed_block(body).map_err(|e| {
-                Error::query_execution(format!("{kind} '{name}': syntax error in its PL/pgSQL body: {e}"))
+            let block = parsed_block_checked(body).map_err(|e| {
+                if e.raised_sqlstate().is_some() {
+                    e
+                } else {
+                    Error::query_execution(format!("{kind} '{name}': syntax error in its PL/pgSQL body: {e}"))
+                }
             })?;
             if is_function {
                 FunctionRegistry::reject_unevaluable_constructs(name, &block)?;
@@ -214,5 +219,13 @@ mod tests {
         .to_string();
         assert!(e.contains("RETURN cannot have a parameter in a procedure"), "{e}");
         validate_routine_body("Procedure", "p", "plpgsql", "BEGIN RETURN; END", false).unwrap();
+    }
+
+    #[test]
+    fn deep_engine_statement_sql_body_propagates_54001() {
+        let body = format!("CREATE TABLE t_deep (a INT DEFAULT 1{})", " + 1".repeat(2000));
+        let err = validate_routine_body("Function", "f", "sql", &body, true)
+            .expect_err("deep CREATE TABLE SQL body must propagate 54001");
+        assert_eq!(err.raised_sqlstate(), Some("54001"), "unexpected error: {err}");
     }
 }

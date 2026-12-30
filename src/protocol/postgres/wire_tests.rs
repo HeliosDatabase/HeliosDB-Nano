@@ -15451,48 +15451,48 @@ fn extended_query_deep_set_ops_and_54001_on_2mib_stack() {
                 let db = Arc::new(EmbeddedDatabase::new_in_memory().expect("db"));
                 let (mut handler, mut client) = test_handler(db);
 
-                // 1. 3000-way EXCEPT (literal) via Extended Query
-                let sql_3000_except = (0..3000_i32)
+                // 1. 64-way EXCEPT (literal, at MAX_LEXICAL_SET_OPS) via Extended Query
+                let sql_64_except = (0..64_i32)
                     .map(|i| format!("SELECT {i} AS v"))
                     .collect::<Vec<_>>()
                     .join(" EXCEPT ");
-                let out = extended_run(&mut handler, &mut client, &sql_3000_except, &[]).await;
+                let out = extended_run(&mut handler, &mut client, &sql_64_except, &[]).await;
                 assert!(sqlstates(&out).is_empty(), "sqlstates={:?}", sqlstates(&out));
                 let rows = data_rows(&out);
                 assert_eq!(rows.len(), 1);
                 assert_eq!(rows[0][0].as_deref(), Some(b"0".as_slice()));
 
-                // 2. 3000-way EXCEPT with $1 parameter
-                let mut parts = Vec::with_capacity(3000);
+                // 2. 64-way EXCEPT with $1 parameter
+                let mut parts = Vec::with_capacity(64);
                 parts.push("SELECT $1::int AS v".to_string());
-                for i in 1..3000_i32 {
+                for i in 1..64_i32 {
                     parts.push(format!("SELECT {i} AS v"));
                 }
-                let sql_3000_param = parts.join(" EXCEPT ");
-                let out0 = extended_run(&mut handler, &mut client, &sql_3000_param, &["0"]).await;
+                let sql_64_param = parts.join(" EXCEPT ");
+                let out0 = extended_run(&mut handler, &mut client, &sql_64_param, &["0"]).await;
                 assert!(sqlstates(&out0).is_empty(), "sqlstates={:?}", sqlstates(&out0));
                 assert_eq!(data_rows(&out0).len(), 1);
                 assert_eq!(data_rows(&out0)[0][0].as_deref(), Some(b"0".as_slice()));
-                let out1 = extended_run(&mut handler, &mut client, &sql_3000_param, &["1"]).await;
+                let out1 = extended_run(&mut handler, &mut client, &sql_64_param, &["1"]).await;
                 assert!(sqlstates(&out1).is_empty(), "sqlstates={:?}", sqlstates(&out1));
                 assert!(data_rows(&out1).is_empty());
 
-                // 3. 4098-way UNION ALL via Extended Query
-                let sql_4098_union = (0..4098_i32)
+                // 3. 64-way UNION ALL (63 set ops) via Extended Query
+                let sql_64_union = (0..64_i32)
                     .map(|i| format!("SELECT {i} AS v"))
                     .collect::<Vec<_>>()
                     .join(" UNION ALL ");
-                let out_u = extended_run(&mut handler, &mut client, &sql_4098_union, &[]).await;
+                let out_u = extended_run(&mut handler, &mut client, &sql_64_union, &[]).await;
                 assert!(sqlstates(&out_u).is_empty(), "sqlstates={:?}", sqlstates(&out_u));
-                assert_eq!(data_rows(&out_u).len(), 4098);
+                assert_eq!(data_rows(&out_u).len(), 64);
 
-                // 4. EXPLAIN & FROM-subquery over 3000-way EXCEPT
-                let explain_sql = format!("EXPLAIN {sql_3000_except}");
+                // 4. EXPLAIN & FROM-subquery over 64-way EXCEPT
+                let explain_sql = format!("EXPLAIN {sql_64_except}");
                 let out_exp = extended_run(&mut handler, &mut client, &explain_sql, &[]).await;
                 assert!(sqlstates(&out_exp).is_empty(), "sqlstates={:?}", sqlstates(&out_exp));
                 assert!(!data_rows(&out_exp).is_empty());
 
-                let sub_sql = format!("SELECT * FROM ({sql_3000_except}) AS sub");
+                let sub_sql = format!("SELECT * FROM ({sql_64_except}) AS sub");
                 let out_sub = extended_run(&mut handler, &mut client, &sub_sql, &[]).await;
                 assert!(sqlstates(&out_sub).is_empty(), "sqlstates={:?}", sqlstates(&out_sub));
                 assert_eq!(data_rows(&out_sub).len(), 1);
@@ -15501,20 +15501,46 @@ fn extended_query_deep_set_ops_and_54001_on_2mib_stack() {
                 // 5. Non-public search_path
                 let _ = extended_run(&mut handler, &mut client, "CREATE SCHEMA custom_ns", &[]).await;
                 let _ = extended_run(&mut handler, &mut client, "SET search_path = custom_ns", &[]).await;
-                let out_ns = extended_run(&mut handler, &mut client, &sql_3000_except, &[]).await;
+                let out_ns = extended_run(&mut handler, &mut client, &sql_64_except, &[]).await;
                 assert!(sqlstates(&out_ns).is_empty(), "sqlstates={:?}", sqlstates(&out_ns));
                 assert_eq!(data_rows(&out_ns).len(), 1);
 
                 // 6. Deep subquery inside COALESCE in FROM subquery via Extended Query
                 let coalesce_sub_sql = format!(
-                    "SELECT * FROM (SELECT COALESCE(({sql_3000_except}), 0) AS v) AS sub"
+                    "SELECT * FROM (SELECT COALESCE(({sql_64_except}), 0) AS v) AS sub"
                 );
                 let out_coal = extended_run(&mut handler, &mut client, &coalesce_sub_sql, &[]).await;
                 assert!(sqlstates(&out_coal).is_empty(), "sqlstates={:?}", sqlstates(&out_coal));
                 assert_eq!(data_rows(&out_coal).len(), 1);
                 assert_eq!(data_rows(&out_coal)[0][0].as_deref(), Some(b"0".as_slice()));
 
-                // 7. 4098-way EXCEPT (top-level, window OVER, ON CONFLICT DO UPDATE) rejects with 54001
+                // 7. 66-way (65 set ops) and 4098-way EXCEPT/UNION ALL reject with 54001
+                let sql_66_except = (0..66_i32)
+                    .map(|i| format!("SELECT {i} AS v"))
+                    .collect::<Vec<_>>()
+                    .join(" EXCEPT ");
+                let err_66 = extended_parse_expect_err(
+                    &mut handler,
+                    "too_deep_66",
+                    &sql_66_except,
+                    "66-way EXCEPT must return 54001",
+                )
+                .await;
+                assert_eq!(super::handler::sqlstate_for_error(&err_66), "54001", "got {err_66}");
+
+                let sql_66_union = (0..66_i32)
+                    .map(|i| format!("SELECT {i} AS v"))
+                    .collect::<Vec<_>>()
+                    .join(" UNION ALL ");
+                let err_u66 = extended_parse_expect_err(
+                    &mut handler,
+                    "too_deep_u66",
+                    &sql_66_union,
+                    "66-way UNION ALL must return 54001",
+                )
+                .await;
+                assert_eq!(super::handler::sqlstate_for_error(&err_u66), "54001", "got {err_u66}");
+
                 let sql_4098_except = (0..4098_i32)
                     .map(|i| format!("SELECT {i} AS v"))
                     .collect::<Vec<_>>()
@@ -15827,13 +15853,13 @@ fn explain_analyze_and_json_yaml_3000_except_on_2mib_stack() {
             rt.block_on(async {
                 let db = Arc::new(EmbeddedDatabase::new_in_memory().expect("db"));
                 let (mut handler, mut client) = test_handler(db);
-                let sql_3000_except = (0..3000_i32)
+                let sql_64_except = (0..64_i32)
                     .map(|i| format!("SELECT {i} AS v"))
                     .collect::<Vec<_>>()
                     .join(" EXCEPT ");
 
-                // Extended EXPLAIN ANALYZE 3000-way EXCEPT
-                let ea_sql = format!("EXPLAIN ANALYZE {sql_3000_except}");
+                // Extended EXPLAIN ANALYZE 64-way EXCEPT (at MAX_LEXICAL_SET_OPS)
+                let ea_sql = format!("EXPLAIN ANALYZE {sql_64_except}");
                 let out_ext = extended_run(&mut handler, &mut client, &ea_sql, &[]).await;
                 assert!(sqlstates(&out_ext).is_empty(), "{:?}", sqlstates(&out_ext));
                 assert_eq!(command_tags(&out_ext), vec!["EXPLAIN"]);
@@ -15847,17 +15873,17 @@ fn explain_analyze_and_json_yaml_3000_except_on_2mib_stack() {
                     .join("\n");
                 assert!(body_ext.contains("Actual Rows    : 1"), "{body_ext}");
 
-                // Simple EXPLAIN ANALYZE 3000-way EXCEPT (drain concurrently to avoid >8 MiB duplex backpressure)
+                // Simple EXPLAIN ANALYZE 64-way EXCEPT
                 let out_simple = simple_run(&mut handler, &mut client, &ea_sql).await;
                 assert!(sqlstates(&out_simple).is_empty(), "{:?}", sqlstates(&out_simple));
                 assert_eq!(command_tags(&out_simple), vec!["EXPLAIN"]);
                 assert!(!data_rows(&out_simple).is_empty());
 
-                // Extended EXPLAIN (FORMAT JSON) & (FORMAT YAML) 3000-way EXCEPT on 2 MiB stack
+                // Extended EXPLAIN (FORMAT JSON) & (FORMAT YAML) 64-way EXCEPT on 2 MiB stack
                 let out_json = extended_run(
                     &mut handler,
                     &mut client,
-                    &format!("EXPLAIN (FORMAT JSON) {sql_3000_except}"),
+                    &format!("EXPLAIN (FORMAT JSON) {sql_64_except}"),
                     &[],
                 )
                 .await;
@@ -15868,7 +15894,7 @@ fn explain_analyze_and_json_yaml_3000_except_on_2mib_stack() {
                 let out_yaml = extended_run(
                     &mut handler,
                     &mut client,
-                    &format!("EXPLAIN (FORMAT YAML) {sql_3000_except}"),
+                    &format!("EXPLAIN (FORMAT YAML) {sql_64_except}"),
                     &[],
                 )
                 .await;
@@ -16488,4 +16514,45 @@ fn wire_delete_returning_alias_and_qualify_comments_regressions() {
         .expect("spawn")
         .join()
         .expect("join");
+}
+
+#[test]
+#[allow(clippy::unwrap_used, clippy::expect_used, clippy::panic, clippy::indexing_slicing)]
+fn deep_bypass_expressions_reject_54001_over_pg_simple_and_extended_on_2mib_stack() {
+    let handle = std::thread::Builder::new()
+        .stack_size(2 * 1024 * 1024)
+        .spawn(|| {
+            tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime")
+                .block_on(async move {
+                    let db = Arc::new(EmbeddedDatabase::new_in_memory().expect("db"));
+                    let (mut handler, mut client) = test_handler(Arc::clone(&db));
+
+                    for payload in [
+                        format!("SELECT 1{}", " + t.on".repeat(50_000)),
+                        format!("SELECT ARRAY[1]{}", "[1]".repeat(50_000)),
+                        format!("SELECT 1{}", " UNION ALL SELECT 1".repeat(50_000)),
+                        format!("SELECT 1{}", " EXCEPT SELECT 1".repeat(50_000)),
+                    ] {
+                        let simple = wire_query(&mut handler, &mut client, &payload).await;
+                        assert_eq!(sqlstates(&simple), vec!["54001".to_string()], "simple payload failed");
+
+                        let ext_res = handler
+                            .handle_parse_extended("s_deep".into(), payload, vec![])
+                            .await;
+                        let ext_err = ext_res.expect_err("extended Parse must reject deep payload");
+                        assert_eq!(ext_err.raised_sqlstate(), Some("54001"), "unexpected ext err: {ext_err}");
+                    }
+
+                    let ping = wire_query(&mut handler, &mut client, "SELECT 1").await;
+                    assert!(sqlstates(&ping).is_empty());
+                    let rows = data_rows(&ping);
+                    assert_eq!(rows.len(), 1);
+                    assert_eq!(rows[0][0].as_deref(), Some(b"1".as_slice()));
+                });
+        })
+        .expect("spawn 2MiB PG wire test thread");
+    handle.join().expect("2MiB PG wire thread completed without stack overflow");
 }

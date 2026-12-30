@@ -386,8 +386,11 @@ impl PostgRestBuilder {
     }
 }
 
-/// Parse PostgREST query parameters from URL query string
-pub fn parse_query_params(params: &HashMap<String, String>) -> (PostgRestQuery, Vec<Filter>) {
+/// Parse PostgREST query parameters from URL query string.
+///
+/// Returns an error on unsupported reserved parameters (such as `as_of`) or
+/// unrecognized non-filter query parameters instead of silently dropping them.
+pub fn parse_query_params(params: &HashMap<String, String>) -> Result<(PostgRestQuery, Vec<Filter>), String> {
     let mut query = PostgRestQuery::default();
     let mut filters = Vec::new();
 
@@ -395,31 +398,47 @@ pub fn parse_query_params(params: &HashMap<String, String>) -> (PostgRestQuery, 
         match key.as_str() {
             "select" => query.select = Some(value.clone()),
             "order" => query.order = Some(value.clone()),
-            "limit" => query.limit = value.parse().ok(),
-            "offset" => query.offset = value.parse().ok(),
+            "limit" => {
+                query.limit = Some(
+                    value
+                        .parse()
+                        .map_err(|_| format!("Invalid limit parameter: '{value}'"))?,
+                );
+            }
+            "offset" => {
+                query.offset = Some(
+                    value
+                        .parse()
+                        .map_err(|_| format!("Invalid offset parameter: '{value}'"))?,
+                );
+            }
             "count" => {
                 query.count = match value.as_str() {
                     "exact" => Some(CountType::Exact),
                     "planned" => Some(CountType::Planned),
                     "estimated" => Some(CountType::Estimated),
-                    _ => None,
+                    other => return Err(format!("Invalid count parameter: '{other}'")),
                 };
+            }
+            "as_of" => {
+                return Err("as_of parameter is not supported by PostgRestQuery".to_string());
             }
             _ => {
                 // Try to parse as filter
-                if let Some((op, val)) = FilterOperator::from_str(value) {
-                    filters.push(Filter {
-                        column: key.clone(),
-                        operator: op,
-                        value: val.to_string(),
-                        negated: false,
-                    });
-                }
+                let Some((op, val)) = FilterOperator::from_str(value) else {
+                    return Err(format!("Invalid or unsupported query parameter '{key}={value}'"));
+                };
+                filters.push(Filter {
+                    column: key.clone(),
+                    operator: op,
+                    value: val.to_string(),
+                    negated: false,
+                });
             }
         }
     }
 
-    (query, filters)
+    Ok((query, filters))
 }
 
 /// Parse order parameter (e.g., "created_at.desc,name.asc")

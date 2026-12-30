@@ -44,6 +44,7 @@ pub use distance::{cosine_distance, dot_product, l2_distance, l2_distance_square
 #[derive(Debug, Clone, Copy)]
 pub struct CpuFeatures {
     pub avx2: bool,
+    pub fma: bool,
     pub avx512f: bool,
     pub sse42: bool,
 }
@@ -54,6 +55,7 @@ impl CpuFeatures {
     pub fn detect() -> Self {
         Self {
             avx2: is_x86_feature_detected!("avx2"),
+            fma: is_x86_feature_detected!("fma"),
             avx512f: is_x86_feature_detected!("avx512f"),
             sse42: is_x86_feature_detected!("sse4.2"),
         }
@@ -64,6 +66,7 @@ impl CpuFeatures {
     pub fn detect() -> Self {
         Self {
             avx2: false,
+            fma: false,
             avx512f: false,
             sse42: false,
         }
@@ -77,6 +80,9 @@ impl CpuFeatures {
         }
         if self.avx2 {
             features.push("AVX2");
+        }
+        if self.fma {
+            features.push("FMA");
         }
         if self.sse42 {
             features.push("SSE4.2");
@@ -111,6 +117,7 @@ mod tests {
             // Most modern x86_64 CPUs have SSE4.2
             // but we can't guarantee it in CI
             println!("AVX2: {}", features.avx2);
+            println!("FMA: {}", features.fma);
             println!("AVX-512: {}", features.avx512f);
             println!("SSE4.2: {}", features.sse42);
         }
@@ -119,6 +126,7 @@ mod tests {
         #[cfg(not(target_arch = "x86_64"))]
         {
             assert!(!features.avx2);
+            assert!(!features.fma);
             assert!(!features.avx512f);
             assert!(!features.sse42);
         }

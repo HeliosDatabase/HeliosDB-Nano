@@ -101,7 +101,7 @@ pub(super) fn insert_rows_as_statement(
         .with_request_branch_scope(branch_name, || {
             if request.return_ids {
                 let (inserted, rows) = state.db.execute_params_returning(&sql, &params)?;
-                Ok((inserted, rows.iter().map(|row| row.row_id).collect()))
+                Ok((inserted, Some(rows.iter().filter_map(|row| row.row_id).collect())))
             } else {
                 Ok((state.db.execute_params(&sql, &params)?, None))
             }

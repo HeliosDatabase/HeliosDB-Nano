@@ -556,8 +556,24 @@ impl RedoScan {
     /// `through_wal` also writes them to RocksDB's own log, for a store whose log is
     /// shipped to standbys.
     pub(super) fn recover(self, db: &DB, through_wal: bool) -> Result<RedoResume> {
+        let (resume, _) =
+            self.recover_with_tail_floor_fn(db, through_wal, None, None::<fn(&DB) -> Option<u64>>)?;
+        Ok(resume)
+    }
+
+    pub(super) fn recover_with_tail_floor_fn<F>(
+        self,
+        db: &DB,
+        through_wal: bool,
+        tail_floor_seq: Option<u64>,
+        post_replay_floor: Option<F>,
+    ) -> Result<(RedoResume, super::redo_lgwr::RedoTailRecovery)>
+    where
+        F: FnOnce(&DB) -> Option<u64>,
+    {
         let mut options = WriteOptions::default();
         options.disable_wal(!through_wal);
+        let replayed = self.batches.len();
         for batch in &self.batches {
             let raw = self
                 .stream
@@ -566,11 +582,11 @@ impl RedoScan {
             db.write_opt(WriteBatch::from_data(raw), &options)
                 .map_err(|e| Error::storage(format!("redo replay apply failed: {e}")))?;
         }
-        if !self.batches.is_empty() {
+        if replayed > 0 {
             db.flush()
                 .map_err(|e| Error::storage(format!("redo recovery memtable flush failed: {e}")))?;
             info!(
-                replayed_batches = self.batches.len(),
+                replayed_batches = replayed,
                 next_logical_block = self.next_block,
                 "crash recovery replayed the direct redo log"
             );
@@ -580,7 +596,7 @@ impl RedoScan {
                 "opened {} without the commits its redo log lost, as asked: {reason}; {} commit(s) before that \
                  point were replayed",
                 self.redo_dir.display(),
-                self.batches.len()
+                replayed
             );
             for index in 0..NUM_SEGMENTS {
                 let path = segment_path(&self.redo_dir, index);
@@ -591,8 +607,39 @@ impl RedoScan {
             }
             sync_dir(&self.redo_dir)?;
         }
+        let effective_floor = if replayed > 0 {
+            match post_replay_floor {
+                Some(compute_floor) => compute_floor(db),
+                None => tail_floor_seq,
+            }
+        } else {
+            tail_floor_seq
+        };
+        let mut tail_recovery = match (effective_floor, self.meta) {
+            (Some(floor), Some(meta)) if floor > 0 && self.lost.is_none() => {
+                super::redo_lgwr::DirectRedoLgwr::collect_redo_tail_for_scan(
+                    &self.redo_dir,
+                    &meta,
+                    &self.stream,
+                    floor,
+                )?
+            }
+            (Some(floor), _) if floor > 0 && self.lost.is_some() => super::redo_lgwr::RedoTailRecovery {
+                wal_gap: true,
+                ..Default::default()
+            },
+            _ => super::redo_lgwr::RedoTailRecovery::default(),
+        };
         let stream_seq = self.end_seq.next_multiple_of(SLOT_BYTES as u64);
         let moved = self.meta.is_none_or(|m| m.start_logical_block != self.next_block);
+        let oversized_wal_seq = self.meta.map_or(0, |m| m.oversized_wal_seq);
+        let pre_recovery_flushed = self.meta.map_or(0, |m| m.oversized_flushed_seq);
+        let mut oversized_flushed_seq = pre_recovery_flushed;
+        if replayed > 0 && oversized_wal_seq > 0 {
+            oversized_flushed_seq = oversized_flushed_seq.max(oversized_wal_seq);
+        }
+        tail_recovery.oversized_wal_seq = oversized_wal_seq;
+        tail_recovery.oversized_flushed_seq = pre_recovery_flushed;
         let mut meta = MetaSuperblock {
             meta_epoch: self.meta.map_or(0, |m| m.meta_epoch),
             checkpoint_lsn: stream_seq,
@@ -601,16 +648,21 @@ impl RedoScan {
             segment_bytes: self.segment_bytes,
             num_segments: NUM_SEGMENTS as u32,
             durable_block: self.next_block,
+            oversized_wal_seq,
+            oversized_flushed_seq,
         };
         if moved || self.lost.is_some() {
             meta.meta_epoch += 1;
             write_meta_superblock(&self.redo_dir, &meta)?;
         }
-        Ok(RedoResume {
-            meta,
-            next_block: self.next_block,
-            stream_seq,
-        })
+        Ok((
+            RedoResume {
+                meta,
+                next_block: self.next_block,
+                stream_seq,
+            },
+            tail_recovery,
+        ))
     }
 }
 

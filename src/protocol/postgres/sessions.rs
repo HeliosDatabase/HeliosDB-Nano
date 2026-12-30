@@ -74,6 +74,8 @@ pub enum TerminateCause {
     Fence,
     /// Spec P5.2 §3: this standby is being promoted to primary.
     Promotion,
+    /// Clean server shutdown (`--dump-on-shutdown` / SIGTERM / SIGINT).
+    Shutdown,
 }
 
 /// Which sessions a termination ends, besides being admitted before it

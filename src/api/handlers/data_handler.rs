@@ -32,6 +32,13 @@ use crate::{Error, Schema, Value};
 /// (`EmbeddedDatabase::with_request_branch_scope`); this early check only turns
 /// an inactive branch into a 404 before any work is done.
 fn validate_branch(state: &AppState, branch_name: &str) -> Result<(), ApiError> {
+    if state.db.storage.is_ghost_branch(branch_name) {
+        let mut err = ApiError::forbidden(format!(
+            "[GB001] ghost branch '{branch_name}' cannot be read via unmasked branch data endpoint"
+        ));
+        err.code = Some("GB001".to_string());
+        return Err(err);
+    }
     if state.db.storage.active_branch_exists(branch_name) {
         return Ok(());
     }
@@ -199,10 +206,26 @@ pub async fn query_data(
     check_fragment(&state, &branch_name, params.filter.as_deref(), FragmentKind::Filter)?;
     check_fragment(&state, &branch_name, params.order_by.as_deref(), FragmentKind::OrderBy)?;
 
-    // Build SQL query
+    // Build SQL query (with AS OF TIMESTAMP if requested)
+    let from_clause = if let Some(ts) = params.as_of {
+        let dt = if ts >= 10_000_000_000 {
+            i64::try_from(ts)
+                .ok()
+                .and_then(chrono::DateTime::from_timestamp_millis)
+        } else {
+            i64::try_from(ts)
+                .ok()
+                .and_then(|s| chrono::DateTime::from_timestamp(s, 0))
+        }
+        .ok_or_else(|| ApiError::bad_request(format!("Invalid as_of timestamp: {ts}")))?;
+        format!("{} AS OF TIMESTAMP '{}'", table_name, dt.to_rfc3339())
+    } else {
+        table_name.clone()
+    };
+
     let columns_clause = params.columns.as_ref().map(|c| c.as_str()).unwrap_or("*");
 
-    let mut sql = format!("SELECT {} FROM {}", columns_clause, table_name);
+    let mut sql = format!("SELECT {} FROM {}", columns_clause, from_clause);
 
     // Add WHERE clause if filter is provided
     if let Some(ref filter) = params.filter {
@@ -237,8 +260,8 @@ pub async fn query_data(
 
     // Compute total count if requested
     let total = if params.include_total {
-        // Build COUNT query with same filter
-        let mut count_sql = format!("SELECT COUNT(*) FROM {}", table_name);
+        // Build COUNT query with same filter and AS OF
+        let mut count_sql = format!("SELECT COUNT(*) FROM {}", from_clause);
         if let Some(ref filter) = params.filter {
             count_sql.push_str(&format!(" WHERE {}", filter));
         }

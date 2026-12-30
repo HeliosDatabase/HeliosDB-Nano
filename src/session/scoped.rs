@@ -522,6 +522,10 @@ pub struct SessionScopedState {
     /// happens-before to establish; the atomic exists only so the evaluator can
     /// write through a shared `&`.
     lastval: AtomicI64,
+    /// First auto-generated ID latched during the current DML statement
+    /// (MySQL `LAST_INSERT_ID()` / `OK.last_insert_id` semantics for multi-row inserts).
+    /// Reset before each statement; [`LASTVAL_UNDEFINED`] until set.
+    statement_first_lastval: AtomicI64,
     /// The session's `application_name` GUC. Empty string = PostgreSQL's
     /// default, which is a VALUE, not "unset" — `SHOW application_name` on a
     /// stock server prints an empty line, it does not error.
@@ -754,6 +758,10 @@ pub struct SessionScopedState {
     login_superuser_code: AtomicU8,
     /// Lock-free per-session `plpgsql.trace` mode (`0` = off, `1` = calls, `2` = all/statements).
     plpgsql_trace_mode: AtomicU8,
+    /// Per-session mirror indicating whether this connection has a non-`public` schema/`search_path`.
+    schema_active: AtomicBool,
+    /// Per-session fast-path SQL privilege allow-cache stamped by `(schema_generation, access_epoch)`.
+    fast_priv_cache: parking_lot::Mutex<(u64, u64, std::collections::HashSet<String>)>,
 }
 
 #[derive(Default)]
@@ -804,6 +812,7 @@ impl SessionScopedState {
             engine_instance,
             backend_start,
             lastval: AtomicI64::new(LASTVAL_UNDEFINED),
+            statement_first_lastval: AtomicI64::new(LASTVAL_UNDEFINED),
             application_name: parking_lot::RwLock::new(String::new()),
             application_name_saved: parking_lot::Mutex::new(None),
             has_local_txn_overrides: AtomicBool::new(false),
@@ -872,6 +881,8 @@ impl SessionScopedState {
             result_cache_override_code: AtomicU8::new(0),
             login_superuser_code: AtomicU8::new(0),
             plpgsql_trace_mode: AtomicU8::new(0),
+            schema_active: AtomicBool::new(false),
+            fast_priv_cache: parking_lot::Mutex::new((u64::MAX, u64::MAX, std::collections::HashSet::new())),
         });
         live_backends().insert(state.backend_pid, Arc::downgrade(&state));
         state
@@ -896,6 +907,7 @@ impl SessionScopedState {
             engine_instance,
             backend_start,
             lastval: AtomicI64::new(LASTVAL_UNDEFINED),
+            statement_first_lastval: AtomicI64::new(LASTVAL_UNDEFINED),
             application_name: parking_lot::RwLock::new(String::new()),
             application_name_saved: parking_lot::Mutex::new(None),
             has_local_txn_overrides: AtomicBool::new(false),
@@ -965,6 +977,8 @@ impl SessionScopedState {
             result_cache_override_code: AtomicU8::new(0),
             login_superuser_code: AtomicU8::new(0),
             plpgsql_trace_mode: AtomicU8::new(0),
+            schema_active: AtomicBool::new(false),
+            fast_priv_cache: parking_lot::Mutex::new((u64::MAX, u64::MAX, std::collections::HashSet::new())),
         })
     }
 
@@ -1082,6 +1096,29 @@ impl SessionScopedState {
     /// driver that does not know the sequence name.
     pub fn note_lastval(&self, value: i64) {
         self.lastval.store(value, Ordering::Relaxed);
+        let _ = self.statement_first_lastval.compare_exchange(
+            LASTVAL_UNDEFINED,
+            value,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Clear the per-statement first-generated-ID latch before running a DML statement.
+    pub fn reset_statement_first_lastval(&self) {
+        self.statement_first_lastval
+            .store(LASTVAL_UNDEFINED, Ordering::Relaxed);
+    }
+
+    /// Read and clear the first auto-generated ID produced by the just-finished statement.
+    pub fn take_statement_first_lastval(&self) -> Option<i64> {
+        match self
+            .statement_first_lastval
+            .swap(LASTVAL_UNDEFINED, Ordering::Relaxed)
+        {
+            LASTVAL_UNDEFINED => None,
+            v => Some(v),
+        }
     }
 
     /// `lastval()` — `None` when no `nextval` has run in this session.
@@ -1981,6 +2018,41 @@ impl SessionScopedState {
         *self.login_identity_mirror.write() = identity;
         self.has_login_identity.store(has, Ordering::Release);
         self.login_superuser_code.store(code, Ordering::Release);
+        let mut cache = self.fast_priv_cache.lock();
+        cache.0 = u64::MAX;
+        cache.2.clear();
+    }
+
+    #[inline]
+    pub fn is_schema_active(&self) -> bool {
+        self.schema_active.load(Ordering::Relaxed)
+    }
+
+    #[inline]
+    pub fn set_schema_active(&self, active: bool) -> bool {
+        self.schema_active.swap(active, Ordering::AcqRel)
+    }
+
+    #[inline]
+    pub(crate) fn is_fast_sql_allowed(&self, schema_gen: u64, sql: &str) -> bool {
+        let access_epoch = self.access.epoch();
+        let cache = self.fast_priv_cache.lock();
+        cache.0 == schema_gen && cache.1 == access_epoch && cache.2.contains(sql)
+    }
+
+    pub(crate) fn cache_fast_sql_allowed(&self, schema_gen: u64, sql: &str) {
+        const FAST_PRIV_CACHE_CAP: usize = 256;
+        let access_epoch = self.access.epoch();
+        let mut cache = self.fast_priv_cache.lock();
+        if cache.0 != schema_gen || cache.1 != access_epoch {
+            cache.0 = schema_gen;
+            cache.1 = access_epoch;
+            cache.2.clear();
+        }
+        if cache.2.len() >= FAST_PRIV_CACHE_CAP {
+            cache.2.clear();
+        }
+        cache.2.insert(sql.to_string());
     }
 
     #[inline]

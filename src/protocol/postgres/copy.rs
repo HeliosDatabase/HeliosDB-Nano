@@ -411,7 +411,7 @@ pub(super) fn build_insert_sql_for_relation(
     columns: &[String],
     rows: &[Vec<Option<String>>],
 ) -> Option<String> {
-    insert_sql_for_relation(schema, table, columns, "", rows)
+    insert_sql_quoted(&quote_relation(schema, table), columns, "", rows)
 }
 
 /// [`build_insert_sql_for_relation`] for a table with a `GENERATED ALWAYS` column
@@ -423,13 +423,24 @@ pub(super) fn build_overriding_insert_sql_for_relation(
     rows: &[Vec<Option<String>>],
 ) -> Option<String> {
     let clause = format!(" {}", crate::serial_columns::overriding_system_clause());
-    insert_sql_for_relation(schema, table, columns, &clause, rows)
+    insert_sql_quoted(&quote_relation(schema, table), columns, &clause, rows)
+}
+
+/// Build an injection-safe multi-row INSERT for a batch of COPY rows using a
+/// pre-quoted relation reference (`"table"` or `"schema"."table"`).
+/// `None` if the batch is empty.
+pub(super) fn build_insert_sql_quoted(
+    quoted_relation: &str,
+    columns: &[String],
+    rows: &[Vec<Option<String>>],
+) -> Option<String> {
+    insert_sql_quoted(quoted_relation, columns, "", rows)
 }
 
 /// Build an injection-safe multi-row INSERT for a batch of COPY rows.
 /// `None` if the batch is empty.
 pub(crate) fn build_insert_sql(table: &str, columns: &[String], rows: &[Vec<Option<String>>]) -> Option<String> {
-    insert_sql_for_relation(None, table, columns, "", rows)
+    insert_sql_quoted(&quote_ident(table), columns, "", rows)
 }
 
 /// [`build_insert_sql`] for a table with a `GENERATED ALWAYS` column the rows give a
@@ -440,12 +451,11 @@ pub(crate) fn build_overriding_insert_sql(
     rows: &[Vec<Option<String>>],
 ) -> Option<String> {
     let clause = format!(" {}", crate::serial_columns::overriding_system_clause());
-    insert_sql_for_relation(None, table, columns, &clause, rows)
+    insert_sql_quoted(&quote_ident(table), columns, &clause, rows)
 }
 
-fn insert_sql_for_relation(
-    schema: Option<&str>,
-    table: &str,
+fn insert_sql_quoted(
+    quoted_relation: &str,
     columns: &[String],
     clause: &str,
     rows: &[Vec<Option<String>>],
@@ -468,7 +478,7 @@ fn insert_sql_for_relation(
         .collect();
     Some(format!(
         "INSERT INTO {}{}{} VALUES {}",
-        quote_relation(schema, table),
+        quoted_relation,
         cols_clause,
         clause,
         values.join(", ")
@@ -685,7 +695,8 @@ pub(crate) enum CopyOverflow {
 pub(crate) struct CopyStreamDecoder {
     format: CopyFormat,
     rows: Vec<Vec<Option<String>>>,
-    /// Maximum rows to buffer; 0 = unlimited.
+    buffered_bytes: usize,
+    /// Maximum rows to buffer per batch; 0 = unlimited.
     max_rows: usize,
     /// Maximum bytes for a single in-progress record; 0 = unlimited.
     max_record_bytes: usize,
@@ -720,6 +731,7 @@ impl CopyStreamDecoder {
         Self {
             format,
             rows: Vec::new(),
+            buffered_bytes: 0,
             max_rows,
             max_record_bytes,
             record_bytes: 0,
@@ -771,7 +783,21 @@ impl CopyStreamDecoder {
             CopyFormat::Csv => self.finish_csv(),
             _ => self.finish_text(),
         }
+        self.buffered_bytes = 0;
         self.rows
+    }
+
+    pub(crate) fn buffered_rows(&self) -> usize {
+        self.rows.len()
+    }
+
+    pub(crate) fn buffered_bytes(&self) -> usize {
+        self.buffered_bytes
+    }
+
+    pub(crate) fn take_buffered_rows(&mut self) -> Vec<Vec<Option<String>>> {
+        self.buffered_bytes = 0;
+        std::mem::take(&mut self.rows)
     }
 
     /// Append a completed row, tripping the row cap (and releasing everything
@@ -780,6 +806,12 @@ impl CopyStreamDecoder {
         if self.overflow {
             return;
         }
+        let approx_bytes = 32usize.saturating_add(
+            row.iter()
+                .map(|c| 24usize.saturating_add(c.as_ref().map_or(0, String::len)))
+                .sum::<usize>(),
+        );
+        self.buffered_bytes = self.buffered_bytes.saturating_add(approx_bytes);
         self.rows.push(row);
         if self.max_rows != 0 && self.rows.len() > self.max_rows {
             self.trip_overflow(CopyOverflow::Rows);
@@ -808,6 +840,7 @@ impl CopyStreamDecoder {
         self.overflow = true;
         self.overflow_kind = Some(kind);
         self.rows = Vec::new();
+        self.buffered_bytes = 0;
         self.pending = Vec::new();
         self.csv_field = String::new();
         self.csv_row = Vec::new();

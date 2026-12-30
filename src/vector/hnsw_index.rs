@@ -191,7 +191,46 @@ pub trait GraphMetric: Distance<f32> + Default + Send + Sync {
     }
 }
 
+/// Safe L2 distance wrapper over `crate::vector::l2_distance`.
+///
+/// Named `DistL2` so `.hnsw.graph` dumps retain the exact short `type_name`
+/// expected by `hnswio::load_hnsw` while avoiding `f32` squaring overflow on
+/// large finite vectors.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DistL2;
+
+impl Distance<f32> for DistL2 {
+    fn eval(&self, va: &[f32], vb: &[f32]) -> f32 {
+        let d = super::l2_distance(va, vb);
+        if d.is_finite() {
+            d.max(0.0)
+        } else {
+            f32::MAX
+        }
+    }
+}
+
 impl GraphMetric for DistL2 {}
+
+/// Safe cosine distance wrapper over `crate::vector::cosine_distance`.
+///
+/// Named `DistCosine` so `.hnsw.graph` dumps retain the exact short
+/// `type_name` expected by `hnswio::load_hnsw` while avoiding `anndists`'s
+/// `f32 * f32` overflow panic on large finite vectors (`|x| >= ~1.85e19`).
+#[derive(Debug, Default, Clone, Copy)]
+pub struct DistCosine;
+
+impl Distance<f32> for DistCosine {
+    fn eval(&self, va: &[f32], vb: &[f32]) -> f32 {
+        let d = super::cosine_distance(va, vb);
+        if d.is_finite() {
+            d.clamp(0.0, 2.0)
+        } else {
+            1.0
+        }
+    }
+}
+
 impl GraphMetric for DistCosine {}
 
 /// Sprinter 17d901194e59: inner-product distance for the graph.
@@ -211,17 +250,27 @@ impl DistNegDot {
         if x.is_nan() {
             f32::MAX
         } else if x < 0.0 {
-            1.0 / (1.0 - x)
+            let mapped = (1.0 / (1.0 - f64::from(x))) as f32;
+            if mapped > 0.0 && mapped.is_finite() {
+                mapped
+            } else {
+                f32::MIN_POSITIVE
+            }
         } else {
-            (1.0 + x).min(f32::MAX)
+            let mapped = 1.0 + x;
+            if mapped.is_finite() { mapped } else { f32::MAX }
         }
     }
 
     fn from_graph(distance: f32) -> f32 {
-        if distance < 1.0 {
-            1.0 - 1.0 / distance
+        if distance <= 0.0 {
+            -f32::MAX
+        } else if distance < 1.0 {
+            let v = 1.0 - 1.0 / distance;
+            if v.is_finite() { v } else { -f32::MAX }
         } else {
-            distance - 1.0
+            let v = distance - 1.0;
+            if v.is_finite() { v } else { f32::MAX }
         }
     }
 }
@@ -1070,7 +1119,7 @@ impl MultiMetricHnswIndex {
 )]
 mod tests {
     use super::*;
-    use hnsw_rs::prelude::{AnnT, DistDot, DistL2, Distance};
+    use hnsw_rs::prelude::{AnnT, DistDot, Distance};
 
     #[test]
     fn test_hnsw_basic() {
@@ -1882,5 +1931,90 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn cosine_and_l2_handle_large_finite_vectors_and_reload_compatibility() {
+        let large_cos_rows = vec![
+            (1_u64, vec![1e20_f32, 0.0, 0.0]),
+            (2_u64, vec![1e38_f32, 0.0, 0.0]),
+            (3_u64, vec![-1e20_f32, 0.0, 0.0]),
+            (4_u64, vec![0.0_f32, 0.0, 0.0]),
+        ];
+        let cos_cfg = HnswConfig {
+            dimension: 3,
+            distance_metric: DistanceMetric::Cosine,
+            ..Default::default()
+        };
+        let cos_inc = CosineHnswIndex::new(cos_cfg.clone()).unwrap();
+        for (id, vec) in &large_cos_rows {
+            cos_inc.insert(*id, vec).unwrap();
+        }
+        let cos_batch = CosineHnswIndex::new(cos_cfg.clone()).unwrap();
+        cos_batch.insert_batch(&large_cos_rows).unwrap();
+
+        let query = vec![1e20_f32, 0.0, 0.0];
+        for idx in [&cos_inc, &cos_batch] {
+            let exact_hits = idx.search(&query, 4).unwrap();
+            assert_eq!(exact_hits.len(), 4);
+            assert!(exact_hits.iter().all(|(_, d)| d.is_finite() && *d >= 0.0 && *d <= 2.0));
+
+            let graph_hits = idx.search_with_ef(&query, 4, 50).unwrap();
+            assert_ne!(graph_hits.len(), 0);
+            assert!(graph_hits.iter().all(|(_, d)| d.is_finite() && *d >= 0.0 && *d <= 2.0));
+        }
+
+        // Verify L2 handles large finite vectors without overflow to infinity.
+        let l2_cfg = HnswConfig {
+            dimension: 3,
+            distance_metric: DistanceMetric::L2,
+            ..Default::default()
+        };
+        let l2_idx = HnswIndex::new(l2_cfg).unwrap();
+        l2_idx.insert_batch(&large_cos_rows).unwrap();
+        let l2_query = vec![0.0_f32, 0.0, 0.0];
+        let l2_hits = l2_idx.search(&l2_query, 4).unwrap();
+        assert_eq!(l2_hits.len(), 4);
+        assert!(l2_hits.iter().all(|(_, d)| d.is_finite() && *d >= 0.0));
+        let l2_graph_hits = l2_idx.search_with_ef(&l2_query, 4, 50).unwrap();
+        assert_ne!(l2_graph_hits.len(), 0);
+        assert!(l2_graph_hits.iter().all(|(_, d)| d.is_finite() && *d >= 0.0));
+
+        // Verify dump/reload compatibility for new DistCosine dumps AND legacy anndists::DistCosine dumps.
+        let dir = tempfile::tempdir().unwrap();
+        let dump = cos_batch.dump_graph(dir.path(), "cos_new").unwrap();
+        let reloaded = CosineHnswIndex::reload_from_dump(
+            cos_cfg.clone(),
+            dir.path(),
+            "cos_new",
+            dump.id_mapping,
+            &dump.reverse_mapping,
+        )
+        .unwrap();
+        let reloaded_hits = reloaded.search(&query, 4).unwrap();
+        assert_eq!(reloaded_hits.len(), 4);
+        assert!(reloaded_hits.iter().all(|(_, d)| d.is_finite() && *d >= 0.0 && *d <= 2.0));
+
+        let legacy = Hnsw::<f32, hnsw_rs::prelude::DistCosine>::new(
+            16,
+            16,
+            HNSW_MAX_LAYER,
+            100,
+            hnsw_rs::prelude::DistCosine,
+        );
+        legacy.insert(([1.0_f32, 0.0, 0.0].as_slice(), 0));
+        legacy.insert(([0.0_f32, 1.0, 0.0].as_slice(), 1));
+        legacy.file_dump(dir.path(), "cos_legacy").unwrap();
+        let legacy_reloaded = CosineHnswIndex::reload_from_dump(
+            cos_cfg,
+            dir.path(),
+            "cos_legacy",
+            vec![1, 2],
+            &[(1, 0), (2, 1)],
+        )
+        .unwrap();
+        let legacy_hits = legacy_reloaded.search(&vec![1.0_f32, 0.0, 0.0], 2).unwrap();
+        assert_eq!(legacy_hits.len(), 2);
+        assert_eq!(legacy_hits[0].0, 1);
     }
 }

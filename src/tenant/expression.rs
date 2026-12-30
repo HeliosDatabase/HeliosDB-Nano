@@ -42,7 +42,11 @@ impl RLSExpressionEvaluator {
         // Wrap the expression in a SELECT to make it parseable
         let sql = format!("SELECT * FROM dummy WHERE {}", expr_str);
 
-        let mut statements = crate::sql::stmt_depth::parse_sql(&dialect, &sql)
+        crate::sql::parser::check_sql_lexical_depth(&sql)
+            .map_err(|e| Error::query_execution(format!("Failed to parse RLS expression '{}': {}", expr_str, e)))?;
+        let statements = crate::sql::stmt_depth::parse_sql(&dialect, &sql)
+            .map_err(|e| Error::query_execution(format!("Failed to parse RLS expression '{}': {}", expr_str, e)))?;
+        let mut statements = crate::sql::parser::check_and_guard_statements(statements)
             .map_err(|e| Error::query_execution(format!("Failed to parse RLS expression '{}': {}", expr_str, e)))?;
 
         if statements.len() != 1 {

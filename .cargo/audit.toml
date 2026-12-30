@@ -3,13 +3,11 @@
 
 [advisories]
 ignore = [
-    # These four maintenance-only IDs already have documented exceptions in
-    # deny.toml. Align both tools without weakening `cargo audit --deny warnings`;
-    # see docs/SECURITY_MAINTENANCE_EXCEPTIONS.md for reasons and removal work.
+    # Maintenance-only IDs aligned with deny.toml; see
+    # docs/SECURITY_MAINTENANCE_EXCEPTIONS.md for reasons and removal work.
+    # (RUSTSEC-2025-0134 rustls-pemfile, RUSTSEC-2025-0119 number_prefix, and
+    # RUSTSEC-2024-0449 unsafe-libyaml/serde_yaml were remediated and removed.)
     "RUSTSEC-2025-0141", # bincode: on-disk codec; format migration required
-    "RUSTSEC-2025-0134", # rustls-pemfile: rustls-pki-types migration tracked
-    "RUSTSEC-2025-0119", # number_prefix: indicatif display-only dependency
-    "RUSTSEC-2024-0449", # unsafe-libyaml: compiled-in OpenAPI / EXPLAIN YAML
     # NEW maintenance exception adopted2026-11-08 for optional Tokenizers -> paste;
     # tracked12d7fb448cd0. Paired with deny.toml, not a vulnerability exemption.
     "RUSTSEC-2024-0436",

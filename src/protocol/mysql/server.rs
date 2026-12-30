@@ -33,15 +33,103 @@ use crate::protocol::postgres::timeouts::ConnectionTimeouts;
 use crate::protocol::tls_stream::SecureConnection;
 use crate::{EmbeddedDatabase, Error, Result};
 use bytes::{BufMut, BytesMut};
+use parking_lot::Mutex;
+use std::collections::HashMap;
 use std::net::{IpAddr, Ipv4Addr, SocketAddr};
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use std::sync::Arc;
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::Semaphore;
+use tokio::sync::{Notify, Semaphore};
+use tokio::task::AbortHandle;
 
 /// Default MySQL listen address (127.0.0.1:3306 — localhost-only, matching
 /// the existing `--mysql-listen` CLI default).
 const DEFAULT_MYSQL_ADDRESS: SocketAddr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), 3306);
+
+/// Tracks active MySQL connection tasks so shutdown can abort and drain them
+/// before final shutdown work (e.g. `--dump-on-shutdown`).
+pub struct MysqlConnectionTracker {
+    next_id: AtomicU64,
+    tasks: Mutex<HashMap<u64, Option<AbortHandle>>>,
+    drained: Notify,
+}
+
+impl Default for MysqlConnectionTracker {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl MysqlConnectionTracker {
+    /// Create a new connection tracker.
+    pub fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            tasks: Mutex::new(HashMap::new()),
+            drained: Notify::new(),
+        }
+    }
+
+    /// Reserve an id before spawning and return a guard that unregisters on drop.
+    pub fn reserve(self: &Arc<Self>) -> MysqlConnectionGuard {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        self.tasks.lock().insert(id, None);
+        MysqlConnectionGuard {
+            id,
+            tracker: Arc::clone(self),
+        }
+    }
+
+    /// Attach the spawned task's [`AbortHandle`] if the task is still active.
+    pub fn attach(&self, id: u64, abort: AbortHandle) {
+        if let Some(slot) = self.tasks.lock().get_mut(&id) {
+            *slot = Some(abort);
+        }
+    }
+
+    fn leave(&self, id: u64) {
+        self.tasks.lock().remove(&id);
+        self.drained.notify_waiters();
+    }
+
+    /// Abort all active MySQL connection tasks and wait up to `timeout` for them to unwind.
+    pub async fn abort_and_drain(&self, timeout: std::time::Duration) -> usize {
+        let handles: Vec<AbortHandle> = self.tasks.lock().values().flatten().cloned().collect();
+        for handle in handles {
+            handle.abort();
+        }
+        let deadline = tokio::time::Instant::now() + timeout;
+        loop {
+            let remaining = self.tasks.lock().len();
+            if remaining == 0 || tokio::time::Instant::now() >= deadline {
+                return remaining;
+            }
+            tokio::select! {
+                () = self.drained.notified() => {}
+                () = tokio::time::sleep(std::time::Duration::from_millis(20)) => {}
+            }
+        }
+    }
+}
+
+/// RAII guard unregistering a MySQL connection task when it finishes or is aborted.
+pub struct MysqlConnectionGuard {
+    id: u64,
+    tracker: Arc<MysqlConnectionTracker>,
+}
+
+impl MysqlConnectionGuard {
+    /// Numeric id of this reservation for [`MysqlConnectionTracker::attach`].
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+}
+
+impl Drop for MysqlConnectionGuard {
+    fn drop(&mut self) {
+        self.tracker.leave(self.id);
+    }
+}
 
 /// MySQL server configuration.
 #[derive(Clone)]
@@ -60,6 +148,8 @@ pub struct MysqlServerConfig {
     /// one, clients log in with `caching_sha2_password` against the server's
     /// accounts and roles.
     pub auth: Option<Arc<super::auth::MysqlAuth>>,
+    /// Optional tracker for active MySQL connection tasks.
+    pub connection_tracker: Option<Arc<MysqlConnectionTracker>>,
 }
 
 impl Default for MysqlServerConfig {
@@ -70,6 +160,7 @@ impl Default for MysqlServerConfig {
             ssl_config: None,
             timeouts: ConnectionTimeouts::disabled(),
             auth: None,
+            connection_tracker: None,
         }
     }
 }
@@ -106,6 +197,12 @@ impl MysqlServerConfig {
         self.ssl_config = Some(ssl_config);
         self
     }
+
+    /// Attach a connection tracker for coordinated shutdown draining.
+    pub fn with_connection_tracker(mut self, tracker: Arc<MysqlConnectionTracker>) -> Self {
+        self.connection_tracker = Some(tracker);
+        self
+    }
 }
 
 /// MySQL server.
@@ -114,6 +211,7 @@ pub struct MysqlServer {
     database: Arc<EmbeddedDatabase>,
     ssl_negotiator: Option<Arc<MysqlSslNegotiator>>,
     connection_limiter: Arc<Semaphore>,
+    connection_tracker: Arc<MysqlConnectionTracker>,
     conn_counter: AtomicU32,
     utilisation_warned: AtomicBool,
 }
@@ -132,6 +230,10 @@ impl MysqlServer {
         };
 
         let connection_limiter = Arc::new(Semaphore::new(config.max_connections));
+        let connection_tracker = config
+            .connection_tracker
+            .clone()
+            .unwrap_or_else(|| Arc::new(MysqlConnectionTracker::new()));
 
         database
             .storage
@@ -144,6 +246,7 @@ impl MysqlServer {
             database,
             ssl_negotiator,
             connection_limiter,
+            connection_tracker,
             conn_counter: AtomicU32::new(1),
             utilisation_warned: AtomicBool::new(false),
         })
@@ -208,8 +311,12 @@ impl MysqlServer {
                     let timeouts = self.config.timeouts.clone();
                     let auth = self.config.auth.clone();
                     let connection_id = self.conn_counter.fetch_add(1, Ordering::Relaxed);
+                    let tracker = Arc::clone(&self.connection_tracker);
+                    let guard = tracker.reserve();
+                    let track_id = guard.id();
 
-                    tokio::spawn(async move {
+                    let task = tokio::spawn(async move {
+                        let _guard = guard;
                         let _permit = permit;
                         if let Err(e) =
                             Self::handle_connection(stream, database, ssl_negotiator, timeouts, auth, connection_id)
@@ -218,6 +325,7 @@ impl MysqlServer {
                             tracing::debug!("MySQL connection {} error from {}: {}", connection_id, addr, e);
                         }
                     });
+                    tracker.attach(track_id, task.abort_handle());
                 }
                 Err(e) => {
                     tracing::error!("MySQL accept error: {}", e);

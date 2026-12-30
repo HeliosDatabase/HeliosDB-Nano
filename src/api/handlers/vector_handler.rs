@@ -326,6 +326,29 @@ pub async fn delete_store(
     Ok(StatusCode::NO_CONTENT)
 }
 
+fn map_vector_err(op: &str, e: crate::Error) -> ApiError {
+    if crate::privileges::gate::is_permission_error(&e) || matches!(e, crate::Error::Raised { .. }) {
+        return ApiError::from(e);
+    }
+    let msg = e.to_string();
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("not found") {
+        ApiError::not_found(msg)
+    } else if lower.contains("dimension")
+        || lower.contains("non-finite")
+        || lower.contains("nan")
+        || lower.contains("must match")
+        || lower.contains("must not be empty")
+        || lower.contains("invalid")
+    {
+        ApiError::bad_request(msg)
+    } else if matches!(e, crate::Error::VectorIndex(_)) {
+        ApiError::internal(format!("{op}: {msg}"))
+    } else {
+        ApiError::from(e)
+    }
+}
+
 /// Insert vectors into a store
 pub async fn insert_vectors(
     State(state): State<AppState>,
@@ -344,7 +367,7 @@ pub async fn insert_vectors(
     let inserted_ids = state
         .db
         .insert_vectors_with_options(&store_name, Some(ids.clone()), req.vectors, req.metadata, req.namespace)
-        .map_err(|e| ApiError::internal(format!("Failed to insert vectors: {}", e)))?;
+        .map_err(|e| map_vector_err("Failed to insert vectors", e))?;
     let count = inserted_ids.len();
 
     Ok((
@@ -362,6 +385,9 @@ pub async fn upsert_vectors(
     Path(store_name): Path<String>,
     Json(req): Json<UpsertVectorsRequest>,
 ) -> Result<Json<ApiResponse<serde_json::Value>>, ApiError> {
+    if req.vectors.iter().any(|v| v.id.is_empty()) {
+        return Err(ApiError::bad_request("Vector ID must not be empty"));
+    }
     let ids: Vec<String> = req.vectors.iter().map(|v| v.id.clone()).collect();
     let values: Vec<Vec<f32>> = req.vectors.iter().map(|v| v.values.clone()).collect();
     let metadata: Option<Vec<HashMap<String, serde_json::Value>>> = if req.vectors.iter().any(|v| v.metadata.is_some())
@@ -379,12 +405,24 @@ pub async fn upsert_vectors(
     state
         .db
         .upsert_vectors_with_options(&store_name, ids, values, metadata, req.namespace)
-        .map_err(|e| ApiError::internal(format!("Failed to upsert vectors: {}", e)))?;
+        .map_err(|e| map_vector_err("Failed to upsert vectors", e))?;
     let count = req.vectors.len();
 
     Ok(Json(ApiResponse::success(serde_json::json!({
         "upserted_count": count,
     }))))
+}
+
+fn sanitize_json_score(score: f32) -> f32 {
+    if score.is_finite() {
+        score
+    } else if score.is_nan() {
+        0.0
+    } else if score.is_sign_positive() {
+        f32::MAX
+    } else {
+        -f32::MAX
+    }
 }
 
 /// Search vectors by similarity
@@ -404,13 +442,13 @@ pub async fn search_vectors(
             req.filter.as_ref(),
             req.namespace.as_deref(),
         )
-        .map_err(|e| ApiError::internal(format!("Search failed: {}", e)))?;
+        .map_err(|e| map_vector_err("Search failed", e))?;
 
     let results: Vec<_> = raw_results
         .into_iter()
         .map(|result| crate::api::models::VectorSearchResult {
             id: result.id,
-            score: result.score,
+            score: sanitize_json_score(result.score),
             values: result.vector,
             metadata: result.metadata.map(|metadata| serde_json::json!(metadata)),
         })
@@ -420,7 +458,7 @@ pub async fn search_vectors(
         .into_iter()
         .map(|r| SearchResult {
             id: r.id,
-            score: r.score,
+            score: sanitize_json_score(r.score),
             values: if req.include_values { r.values } else { None },
             metadata: if req.include_metadata {
                 r.metadata.and_then(|v| {
@@ -460,13 +498,13 @@ pub async fn text_search(
             req.filter.as_ref(),
             req.namespace.as_deref(),
         )
-        .map_err(ApiError::from)?;
+        .map_err(|e| map_vector_err("Text search failed", e))?;
 
     let search_results: Vec<SearchResult> = raw_results
         .into_iter()
         .map(|r| SearchResult {
             id: r.id,
-            score: r.score,
+            score: sanitize_json_score(r.score),
             values: None,
             metadata: if req.include_metadata { r.metadata } else { None },
         })
@@ -490,11 +528,18 @@ pub async fn store_texts(
             return Err(ApiError::bad_request("Number of IDs must match number of texts"));
         }
     }
+    if let Some(ref metadatas) = req.metadatas {
+        if metadatas.len() != req.texts.len() {
+            return Err(ApiError::bad_request(
+                "Number of metadata entries must match number of texts",
+            ));
+        }
+    }
 
     let stored_ids = state
         .db
         .store_texts_with_options(&store_name, req.ids, req.texts, req.metadatas, req.namespace)
-        .map_err(ApiError::from)?;
+        .map_err(|e| map_vector_err("Failed to store texts", e))?;
     let count = stored_ids.len();
 
     Ok((
@@ -522,15 +567,22 @@ pub async fn hybrid_search(
         Some(text) => {
             let raw_results = state
                 .db
-                .hybrid_search(&store_name, text, req.top_k)
-                .map_err(ApiError::from)?;
+                .hybrid_search_with_options(
+                    &store_name,
+                    text,
+                    req.vector,
+                    req.top_k,
+                    req.filter.as_ref(),
+                    req.namespace.as_deref(),
+                )
+                .map_err(|e| map_vector_err("Hybrid search failed", e))?;
             raw_results
                 .into_iter()
-                .map(|(id, score)| SearchResult {
-                    id,
-                    score,
+                .map(|r| SearchResult {
+                    id: r.id,
+                    score: sanitize_json_score(r.score),
                     values: None,
-                    metadata: None,
+                    metadata: r.metadata,
                 })
                 .collect()
         }
@@ -545,11 +597,11 @@ pub async fn hybrid_search(
                     req.filter.as_ref(),
                     req.namespace.as_deref(),
                 )
-                .map_err(ApiError::from)?;
+                .map_err(|e| map_vector_err("Hybrid search failed", e))?;
             raw.into_iter()
                 .map(|r| SearchResult {
                     id: r.id,
-                    score: r.score,
+                    score: sanitize_json_score(r.score),
                     values: None,
                     metadata: r.metadata,
                 })
@@ -577,7 +629,7 @@ pub async fn delete_vectors(
             req.ids.clone().unwrap_or_default(),
             req.namespace.as_deref(),
         )
-        .map_err(|e| ApiError::internal(format!("Failed to delete vectors: {}", e)))?;
+        .map_err(|e| map_vector_err("Failed to delete vectors", e))?;
 
     Ok(Json(ApiResponse::success(serde_json::json!({
         "deleted_count": count,
@@ -597,7 +649,7 @@ pub async fn fetch_vectors(
     let vectors = state
         .db
         .fetch_vector_records(&store_name, id_strings, namespace)
-        .map_err(|e| ApiError::internal(format!("Failed to fetch vectors: {}", e)))?;
+        .map_err(|e| map_vector_err("Failed to fetch vectors", e))?;
 
     let entries: Vec<VectorEntry> = vectors
         .into_iter()

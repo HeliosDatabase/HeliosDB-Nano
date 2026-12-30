@@ -19,7 +19,19 @@ use super::cpu_features;
 /// # Panics
 /// Panics if vector dimensions don't match
 pub fn l2_distance(a: &[f32], b: &[f32]) -> f32 {
-    l2_distance_squared(a, b).sqrt()
+    let sq = l2_distance_squared(a, b);
+    if sq.is_finite() {
+        sq.sqrt()
+    } else {
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| {
+                let d = f64::from(*x) - f64::from(*y);
+                d * d
+            })
+            .sum::<f64>()
+            .sqrt() as f32
+    }
 }
 
 /// Calculate squared L2 distance (avoids sqrt for better performance when comparing distances)
@@ -35,8 +47,9 @@ pub fn l2_distance_squared(a: &[f32], b: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     {
         let features = cpu_features();
-        if features.avx2 && a.len() >= 8 {
-            // AVX2 path - process 8 floats at a time
+        if features.avx2 && features.fma && a.len() >= 8 {
+            // SAFETY: runtime detection verified both AVX2 and FMA required by `l2_distance_squared_avx2`,
+            // and `a.len() == b.len()` was asserted above.
             return unsafe { l2_distance_squared_avx2(a, b) };
         }
     }
@@ -58,7 +71,9 @@ pub fn cosine_distance(a: &[f32], b: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     {
         let features = cpu_features();
-        if features.avx2 && a.len() >= 8 {
+        if features.avx2 && features.fma && a.len() >= 8 {
+            // SAFETY: runtime detection verified both AVX2 and FMA required by `cosine_distance_avx2`,
+            // and `a.len() == b.len()` was asserted above.
             return unsafe { cosine_distance_avx2(a, b) };
         }
     }
@@ -77,10 +92,25 @@ pub fn cosine_distance(a: &[f32], b: &[f32]) -> f32 {
 pub fn dot_product(a: &[f32], b: &[f32]) -> f32 {
     assert_eq!(a.len(), b.len(), "Vector dimensions must match");
 
+    let d = dot_product_fast(a, b);
+    if d.is_finite() {
+        d
+    } else {
+        a.iter()
+            .zip(b.iter())
+            .map(|(x, y)| f64::from(*x) * f64::from(*y))
+            .sum::<f64>() as f32
+    }
+}
+
+#[inline]
+fn dot_product_fast(a: &[f32], b: &[f32]) -> f32 {
     #[cfg(target_arch = "x86_64")]
     {
         let features = cpu_features();
-        if features.avx2 && a.len() >= 8 {
+        if features.avx2 && features.fma && a.len() >= 8 {
+            // SAFETY: runtime detection verified both AVX2 and FMA required by `dot_product_avx2`,
+            // and `a.len() == b.len()` was asserted above.
             return unsafe { dot_product_avx2(a, b) };
         }
     }
@@ -106,24 +136,39 @@ fn l2_distance_squared_scalar(a: &[f32], b: &[f32]) -> f32 {
 
 #[inline]
 fn cosine_distance_scalar(a: &[f32], b: &[f32]) -> f32 {
-    let mut dot_product = 0.0f32;
-    let mut norm_a_sq = 0.0f32;
-    let mut norm_b_sq = 0.0f32;
+    let mut dot_product = 0.0f64;
+    let mut norm_a_sq = 0.0f64;
+    let mut norm_b_sq = 0.0f64;
 
     for (&x, &y) in a.iter().zip(b.iter()) {
-        dot_product += x * y;
-        norm_a_sq += x * x;
-        norm_b_sq += y * y;
+        let xf = f64::from(x);
+        let yf = f64::from(y);
+        dot_product += xf * yf;
+        norm_a_sq += xf * xf;
+        norm_b_sq += yf * yf;
     }
 
-    let norm_a = norm_a_sq.sqrt();
-    let norm_b = norm_b_sq.sqrt();
-
-    if norm_a == 0.0 || norm_b == 0.0 {
+    if norm_a_sq == 0.0 || norm_b_sq == 0.0 {
         return 1.0; // Maximum distance for zero vectors
     }
 
-    1.0 - (dot_product / (norm_a * norm_b))
+    let prod = norm_a_sq * norm_b_sq;
+    let denom = if prod.is_finite() {
+        prod.sqrt()
+    } else {
+        norm_a_sq.sqrt() * norm_b_sq.sqrt()
+    };
+
+    if !denom.is_finite() || denom == 0.0 {
+        return 1.0;
+    }
+
+    let d = (1.0 - (dot_product / denom)).clamp(0.0, 2.0) as f32;
+    if d.is_finite() {
+        d
+    } else {
+        1.0
+    }
 }
 
 #[inline]
@@ -230,14 +275,33 @@ unsafe fn cosine_distance_avx2(a: &[f32], b: &[f32]) -> f32 {
         norm_b_sum += bx * bx;
     }
 
+    if !dot_sum.is_finite()
+        || !norm_a_sum.is_finite()
+        || !norm_b_sum.is_finite()
+        || norm_a_sum == 0.0
+        || norm_b_sum == 0.0
+    {
+        return cosine_distance_scalar(a, b);
+    }
+
     let norm_a_val = norm_a_sum.sqrt();
     let norm_b_val = norm_b_sum.sqrt();
 
     if norm_a_val == 0.0 || norm_b_val == 0.0 {
-        return 1.0;
+        return cosine_distance_scalar(a, b);
     }
 
-    1.0 - (dot_sum / (norm_a_val * norm_b_val))
+    let denom = f64::from(norm_a_val) * f64::from(norm_b_val);
+    if !denom.is_finite() || denom == 0.0 {
+        return cosine_distance_scalar(a, b);
+    }
+
+    let d = (1.0 - (f64::from(dot_sum) / denom)).clamp(0.0, 2.0) as f32;
+    if d.is_finite() {
+        d
+    } else {
+        cosine_distance_scalar(a, b)
+    }
 }
 
 // SAFETY: `i` iterates from remainder_start..len where len = a.len() = b.len()
@@ -478,5 +542,91 @@ mod tests {
         let b = vec![1.0, 2.0];
 
         let _ = l2_distance(&a, &b);
+    }
+
+    #[test]
+    fn test_fma_gate_and_remainder_lengths() {
+        let features = cpu_features();
+        if !features.fma {
+            assert!(!features.description().contains("FMA"));
+        }
+        // Exercise lengths both below 8 (always scalar) and non-multiples of 8 (SIMD + remainder).
+        for len in [1usize, 7, 9, 15, 33] {
+            let a: Vec<f32> = (0..len).map(|i| (i as f32) * 0.25 + 1.0).collect();
+            let b: Vec<f32> = (0..len).map(|i| (i as f32) * 0.5 + 0.5).collect();
+            assert_approx_eq(
+                l2_distance_squared(&a, &b),
+                l2_distance_squared_scalar(&a, &b),
+                &format!("L2 squared len {len}"),
+            );
+            assert_approx_eq(
+                cosine_distance(&a, &b),
+                cosine_distance_scalar(&a, &b),
+                &format!("Cosine len {len}"),
+            );
+            assert_approx_eq(
+                dot_product(&a, &b),
+                dot_product_scalar(&a, &b),
+                &format!("Dot product len {len}"),
+            );
+        }
+    }
+
+    #[test]
+    fn test_large_finite_vectors_overflow_fallback() {
+        let features = cpu_features();
+        if !features.fma {
+            assert!(!features.description().contains("FMA"));
+        }
+
+        // 16-dim and 24-dim vectors with 1e20_f32 magnitudes: pairwise products/squares
+        // exceed f32::MAX (~3.4e38) so SIMD/scalar f32 accumulators overflow to Inf/NaN
+        // and must fall back cleanly to f64 precision with finite outputs.
+        for len in [16usize, 24] {
+            let a = vec![1e20_f32; len];
+            let b = vec![1e20_f32; len];
+            let c: Vec<f32> = (0..len)
+                .map(|i| if i % 2 == 0 { 1e20_f32 } else { 2e20_f32 })
+                .collect();
+
+            // Cancel large +/-1e40 products so the true dot product fits in f32 while
+            // intermediate f32 / AVX2+FMA accumulation overflows (+inf + -inf = NaN).
+            let mut dot_a = vec![1e20_f32; len];
+            let mut dot_b = vec![1e20_f32; len];
+            for i in 8..16 {
+                dot_a[i] = -1e20_f32;
+            }
+            for i in 16..len {
+                dot_a[i] = 3.0_f32;
+                dot_b[i] = 4.0_f32;
+            }
+            let dot = dot_product(&dot_a, &dot_b);
+            let expected_dot = ((len - 16) as f32) * 12.0_f32;
+            assert!(
+                dot.is_finite() && (dot - expected_dot).abs() < 1e-3,
+                "dot_product on len={len} 1e20_f32 canceling terms must fall back to f64 and return {expected_dot}, got {dot}"
+            );
+
+            let l2 = l2_distance(&a, &c);
+            assert!(
+                l2.is_finite() && l2 > 0.0,
+                "l2_distance on len={len} 1e20_f32 must fall back to f64 and stay finite, got {l2}"
+            );
+            let expected_l2 = (((len / 2) as f64).sqrt() * 1e20_f64) as f32;
+            let rel_l2 = ((l2 - expected_l2) / expected_l2).abs();
+            assert!(rel_l2 < 1e-4, "l2_distance len={len} relative error too large: {rel_l2}");
+
+            let cos_same = cosine_distance(&a, &b);
+            assert!(
+                cos_same.is_finite() && cos_same.abs() < 1e-4,
+                "cosine_distance(a, a) on len={len} 1e20_f32 must be finite near 0.0, got {cos_same}"
+            );
+
+            let cos_diff = cosine_distance(&a, &c);
+            assert!(
+                cos_diff.is_finite() && (0.0..=2.0).contains(&cos_diff),
+                "cosine_distance(a, c) on len={len} 1e20_f32 must be finite in [0, 2], got {cos_diff}"
+            );
+        }
     }
 }

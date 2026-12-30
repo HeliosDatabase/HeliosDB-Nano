@@ -380,7 +380,7 @@ fn scan_let_typed<'a>(body: &'a str, name: &str) -> Option<&'a str> {
                 let ty = ty.split('<').next().unwrap_or(ty).trim();
                 let ty = ty.trim_end_matches('&').trim();
                 if !ty.is_empty() {
-                    return Some(unsafe { std::mem::transmute::<&str, &'a str>(ty) });
+                    return Some(ty);
                 }
             }
         }
@@ -402,7 +402,7 @@ fn scan_let_assoc_call<'a>(body: &'a str, name: &str) -> Option<&'a str> {
     if ty.is_empty() {
         None
     } else {
-        Some(unsafe { std::mem::transmute::<&str, &'a str>(ty) })
+        Some(ty)
     }
 }
 
@@ -423,7 +423,7 @@ fn scan_let_struct_literal<'a>(body: &'a str, name: &str) -> Option<&'a str> {
     if ty.is_empty() {
         None
     } else {
-        Some(unsafe { std::mem::transmute::<&str, &'a str>(ty) })
+        Some(ty)
     }
 }
 

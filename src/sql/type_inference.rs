@@ -51,6 +51,24 @@ impl TypeInference for LogicalExpr {
     #[allow(clippy::indexing_slicing)]
     fn infer_type(&self, schema: &Schema) -> Result<DataType> {
         crate::stack_guard::check()?;
+        thread_local! {
+            static INFER_DEPTH: std::cell::Cell<usize> = const { std::cell::Cell::new(0) };
+        }
+        struct InferDepthGuard;
+        impl Drop for InferDepthGuard {
+            fn drop(&mut self) {
+                INFER_DEPTH.with(|d| d.set(d.get().saturating_sub(1)));
+            }
+        }
+        let depth = INFER_DEPTH.with(|d| {
+            let next = d.get().saturating_add(1);
+            d.set(next);
+            next
+        });
+        let _guard = InferDepthGuard;
+        if depth > super::parser::MAX_EXPR_DEPTH + 16 {
+            return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+        }
         match self {
             // Column reference: look up in schema
             LogicalExpr::Column { name, .. } => schema
@@ -291,6 +309,17 @@ impl TypeInference for LogicalExpr {
                     "strftime" => Ok(DataType::Text),
                     "cbrt" => Ok(DataType::Float8),
                     "__pg_is_json" => Ok(DataType::Boolean),
+                    "__mysql_div" => {
+                        let left_ty = args.first().and_then(|a| a.infer_type(schema).ok());
+                        let right_ty = args.get(1).and_then(|a| a.infer_type(schema).ok());
+                        match (left_ty, right_ty) {
+                            (Some(DataType::Interval), _) => Ok(DataType::Interval),
+                            (Some(DataType::Float4 | DataType::Float8), _)
+                            | (_, Some(DataType::Float4 | DataType::Float8)) => Ok(DataType::Float8),
+                            _ => Ok(DataType::Numeric),
+                        }
+                    }
+                    "__mysql_int_div" => Ok(DataType::Int8),
                     "__pg_overlay" => Ok(DataType::Text),
                     "__pg_collate" | "__pg_domain_enforce" => {
                         args.first().map_or(Ok(DataType::Text), |a| a.infer_type(schema))

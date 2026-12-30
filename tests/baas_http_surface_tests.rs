@@ -3417,7 +3417,11 @@ async fn oads_endpoints_block_private_tables_views_and_routines() {
         &auth,
         "POST",
         "/v1/ghostbranch/branches",
-        Some(serde_json::json!({"name": "gb_sec", "parent": "main", "masks": []})),
+        Some(serde_json::json!({
+            "name": "gb_sec",
+            "parent": "main",
+            "masks": [{"table": "public_t", "column": "c", "kind": "REDACT"}]
+        })),
     )
     .await;
     assert_eq!(st, StatusCode::OK);
@@ -3556,7 +3560,10 @@ async fn oads_endpoints_block_private_tables_views_and_routines() {
     )
     .await;
     assert!(!body.to_string().contains("$argon2"), "gym/step {st}: {body}");
-    assert_eq!(body["outcomes"][0]["ok"], serde_json::json!(false), "gym/step: {body}");
+    assert!(
+        st.is_client_error() || body["outcomes"][0]["ok"] == serde_json::json!(false),
+        "gym/step: {st} {body}"
+    );
 
     let (st, body) = send(
         &router,
@@ -3570,10 +3577,9 @@ async fn oads_endpoints_block_private_tables_views_and_routines() {
     )
     .await;
     assert!(!body.to_string().contains("$argon2"), "gym/verify {st}: {body}");
-    assert_eq!(
-        body["outcomes"][0]["ok"],
-        serde_json::json!(false),
-        "gym/verify: {body}"
+    assert!(
+        st.is_client_error() || body["outcomes"][0]["ok"] == serde_json::json!(false),
+        "gym/verify: {st} {body}"
     );
 
     let (st, prop) = send(
@@ -3775,5 +3781,279 @@ async fn mcp_resources_and_hrana_metadata_enforce_private_table_guards() {
             .to_string()
             .contains("body"),
         "{body}"
+    );
+}
+
+#[tokio::test]
+async fn d5_branch_data_insert_enforces_constraints_defaults_and_atomic_batch() {
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().expect("db"));
+    db.execute("CREATE TABLE d5_parents (id INT PRIMARY KEY)").expect("parents");
+    db.execute("INSERT INTO d5_parents VALUES (1)").expect("seed parent");
+    db.execute(
+        "CREATE TABLE d5_children (\
+            id INT PRIMARY KEY, \
+            parent_id INT REFERENCES d5_parents(id), \
+            score INT NOT NULL DEFAULT 10, \
+            CHECK (score >= 0)\
+        )",
+    )
+    .expect("children");
+    let app = router_with_db(Arc::clone(&db));
+
+    // Positive control: DEFAULT fills score = 10.
+    let (st, ok_body) = json_request(
+        app.clone(),
+        "POST",
+        "/v1/branches/main/tables/d5_children/data",
+        Some(serde_json::json!({"rows": [{"id": 1, "parent_id": 1}]})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::CREATED, "{ok_body}");
+    let (rows, _) = db
+        .query_with_columns("SELECT id, score FROM d5_children ORDER BY id")
+        .unwrap();
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows.first().and_then(|r| r.values.get(1)),
+        Some(&heliosdb_nano::Value::Int4(10))
+    );
+
+    // CHECK failure -> 409/400 client error.
+    let (st, err_chk) = json_request(
+        app.clone(),
+        "POST",
+        "/v1/branches/main/tables/d5_children/data",
+        Some(serde_json::json!({"rows": [{"id": 2, "parent_id": 1, "score": -5}]})),
+    )
+    .await;
+    assert!(st.is_client_error(), "CHECK violation must be rejected: {st} {err_chk}");
+
+    // FK failure -> client error.
+    let (st, err_fk) = json_request(
+        app.clone(),
+        "POST",
+        "/v1/branches/main/tables/d5_children/data",
+        Some(serde_json::json!({"rows": [{"id": 3, "parent_id": 999, "score": 5}]})),
+    )
+    .await;
+    assert!(st.is_client_error(), "FK violation must be rejected: {st} {err_fk}");
+
+    // NOT NULL failure -> client error.
+    let (st, err_nn) = json_request(
+        app.clone(),
+        "POST",
+        "/v1/branches/main/tables/d5_children/data",
+        Some(serde_json::json!({"rows": [{"id": 4, "parent_id": 1, "score": null}]})),
+    )
+    .await;
+    assert!(st.is_client_error(), "NOT NULL violation must be rejected: {st} {err_nn}");
+
+    // Multi-row batch atomicity: first row valid, second row fails CHECK -> whole batch rolled back.
+    let (st, err_batch) = json_request(
+        app,
+        "POST",
+        "/v1/branches/main/tables/d5_children/data",
+        Some(serde_json::json!({
+            "rows": [
+                {"id": 5, "parent_id": 1, "score": 25},
+                {"id": 6, "parent_id": 1, "score": -1}
+            ]
+        })),
+    )
+    .await;
+    assert!(st.is_client_error(), "partial batch failure must be rejected: {st} {err_batch}");
+    let (rows_after, _) = db
+        .query_with_columns("SELECT id FROM d5_children ORDER BY id")
+        .unwrap();
+    assert_eq!(
+        rows_after.len(),
+        1,
+        "rolled-back batch must not leave row id=5 committed: {rows_after:?}"
+    );
+}
+
+async fn assert_as_of_rejected(
+    app: &axum::Router,
+    method: &str,
+    path: &str,
+    body: Option<serde_json::Value>,
+) {
+    let builder = Request::builder().method(method).uri(path);
+    let req = match body {
+        Some(json) => builder
+            .header("content-type", "application/json")
+            .body(Body::from(json.to_string()))
+            .unwrap(),
+        None => builder.body(Body::empty()).unwrap(),
+    };
+    let resp = app.clone().oneshot(req).await.unwrap();
+    let st = resp.status();
+    let raw_bytes = axum::body::to_bytes(resp.into_body(), 1 << 20).await.unwrap();
+    let err_text = String::from_utf8_lossy(&raw_bytes);
+    assert_eq!(
+        st,
+        StatusCode::BAD_REQUEST,
+        "{method} {path} must reject invalid/unsupported as_of with 400, got {err_text}"
+    );
+}
+
+#[tokio::test]
+async fn d5_rest_and_branch_as_of_time_travel_and_validation() {
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().expect("db"));
+    db.execute("CREATE TABLE d5_tt (id INT PRIMARY KEY, val TEXT)")
+        .expect("create");
+    db.execute("INSERT INTO d5_tt VALUES (1, 'v1')").expect("seed");
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    let ts1_dt = chrono::Utc::now();
+    let ts1 = ts1_dt.to_rfc3339_opts(chrono::SecondsFormat::Secs, true);
+    let ts1_ms = u64::try_from(ts1_dt.timestamp_millis()).expect("ts1_ms");
+    tokio::time::sleep(std::time::Duration::from_millis(1100)).await;
+    db.execute("UPDATE d5_tt SET val = 'v2' WHERE id = 1").expect("update");
+    db.execute("INSERT INTO d5_tt VALUES (2, 'v2_new')").expect("insert 2");
+
+    let app = router_with_db(Arc::clone(&db));
+
+    // /rest/v1/:table as_of=ts.<ts1> sees historical v1 state, current sees 2 rows.
+    let (st, rest_cur) = json_request(app.clone(), "GET", "/rest/v1/d5_tt?order=id.asc", None).await;
+    assert_eq!(st, StatusCode::OK, "{rest_cur}");
+    assert_eq!(rest_cur.as_array().map(Vec::len), Some(2), "{rest_cur}");
+
+    let (st, rest_hist) = json_request(
+        app.clone(),
+        "GET",
+        &format!("/rest/v1/d5_tt?as_of=ts.{ts1}&order=id.asc"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{rest_hist}");
+    assert_eq!(rest_hist, serde_json::json!([{"id": 1, "val": "v1"}]), "{rest_hist}");
+
+    // /v1/branches/:name/tables/:table/data?as_of=<ts1_ms> sees historical v1 state.
+    let (st, data_hist) = json_request(
+        app.clone(),
+        "GET",
+        &format!("/v1/branches/main/tables/d5_tt/data?as_of={ts1_ms}&include_total=true"),
+        None,
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{data_hist}");
+    assert_eq!(data_hist.pointer("/metadata/as_of_timestamp"), Some(&serde_json::json!(ts1_ms)), "{data_hist}");
+    assert_eq!(data_hist.pointer("/pagination/total"), Some(&serde_json::json!(1)), "{data_hist}");
+    assert_eq!(data_hist.pointer("/rows/0/val"), Some(&serde_json::json!("v1")), "{data_hist}");
+
+    // /v1/branches/:name/query as_of sees historical v1 state.
+    let (st, q_hist) = json_request(
+        app.clone(),
+        "POST",
+        "/v1/branches/main/query",
+        Some(serde_json::json!({
+            "sql": "SELECT id, val FROM d5_tt ORDER BY id",
+            "as_of": {"type": "timestamp", "value": ts1_ms}
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "{q_hist}");
+    assert_eq!(q_hist.get("row_count"), Some(&serde_json::json!(1)), "{q_hist}");
+    assert_eq!(q_hist.pointer("/rows/0/val"), Some(&serde_json::json!("v1")), "{q_hist}");
+
+    // Invalid as_of shapes and non-GET /rest/v1 mutations with as_of must fail with 400 (never silently ignored).
+    for (method, path, body) in [
+        ("GET", "/rest/v1/d5_tt?as_of=not-a-timestamp", None),
+        ("POST", "/rest/v1/d5_tt?as_of=now", Some(serde_json::json!({"id": 99, "val": "x"}))),
+        ("PATCH", "/rest/v1/d5_tt?id=eq.1&as_of=now", Some(serde_json::json!({"val": "x"}))),
+        ("DELETE", "/rest/v1/d5_tt?id=eq.1&as_of=now", None),
+        ("GET", "/v1/branches/main/tables/d5_tt/data?as_of=bad-ts", None),
+        (
+            "POST",
+            "/v1/branches/main/query",
+            Some(serde_json::json!({
+                "sql": "SELECT id FROM d5_tt",
+                "as_of": {"type": "timestamp", "value": 99_999_999_999_999_999_u64}
+            })),
+        ),
+        (
+            "POST",
+            "/v1/branches/main/query",
+            Some(serde_json::json!({
+                "sql": "WITH c AS (SELECT 1 AS id) SELECT id FROM c",
+                "as_of": {"type": "timestamp", "value": ts1_ms}
+            })),
+        ),
+    ] {
+        assert_as_of_rejected(&app, method, path, body).await;
+    }
+
+    let (rows_final, _) = db.query_with_columns("SELECT id FROM d5_tt ORDER BY id").unwrap();
+    assert_eq!(rows_final.len(), 2, "rejected POST ?as_of=now must not insert row 99");
+}
+
+#[cfg(feature = "oads")]
+#[tokio::test]
+async fn ghost_branch_masked_query_and_export_succeed_while_direct_query_is_blocked() {
+    let db = Arc::new(EmbeddedDatabase::new_in_memory().expect("db"));
+    db.execute("CREATE TABLE env (id INT PRIMARY KEY, mail TEXT)")
+        .expect("create env");
+    db.execute("INSERT INTO env VALUES (1, 'alice@secret.org')")
+        .expect("seed env");
+
+    let router = router_with_db(Arc::clone(&db));
+    let (st, created) = json_request(
+        router.clone(),
+        "POST",
+        "/v1/ghostbranch/branches",
+        Some(serde_json::json!({
+            "name": "gb_mask_ok",
+            "parent": "main",
+            "masks": [{"table": "env", "column": "mail", "kind": "SYNTHETIC"}]
+        })),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "create ghost branch: {created}");
+
+    let (st, q_body) = json_request(
+        router.clone(),
+        "POST",
+        "/v1/ghostbranch/branches/gb_mask_ok/query",
+        Some(serde_json::json!({"sql": "SELECT mail AS m FROM env WHERE id = 1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "masked ghost query failed: {q_body}");
+    assert!(
+        !q_body.to_string().contains("alice@secret.org"),
+        "masked ghost query leaked PII: {q_body}"
+    );
+    assert!(
+        q_body.to_string().contains("example.invalid"),
+        "expected synthetic masked email: {q_body}"
+    );
+
+    let (st, exp_body) = json_request(
+        router.clone(),
+        "POST",
+        "/v1/ghostbranch/branches/gb_mask_ok/export",
+        Some(serde_json::json!({"table": "env"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::OK, "masked ghost export failed: {exp_body}");
+    assert!(
+        !exp_body.to_string().contains("alice@secret.org"),
+        "masked ghost export leaked PII: {exp_body}"
+    );
+    assert!(
+        exp_body.to_string().contains("example.invalid"),
+        "expected synthetic masked email in export: {exp_body}"
+    );
+
+    let (st, direct_body) = json_request(
+        router,
+        "POST",
+        "/v1/branches/gb_mask_ok/query",
+        Some(serde_json::json!({"sql": "SELECT mail FROM env WHERE id = 1"})),
+    )
+    .await;
+    assert_eq!(st, StatusCode::FORBIDDEN, "direct ghost branch query must be 403: {direct_body}");
+    assert!(
+        direct_body.to_string().contains("GB001"),
+        "expected GB001 refusal on direct query: {direct_body}"
     );
 }

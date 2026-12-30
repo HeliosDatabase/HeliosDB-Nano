@@ -156,8 +156,7 @@ impl StorageEngine {
                 continue;
             };
             let stored = self.decode_stored_ref(&key, &raw)?;
-            let mut tuple: Tuple = bincode::deserialize(&stored)
-                .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+            let mut tuple: Tuple = super::row_format_v2::decode_row_auto(&stored)?;
             shape.apply(&mut tuple);
             let mut logical = tuple.clone();
             self.resolve_column_storage_refs(table, &old_schema, row_id, &mut logical)?;
@@ -181,8 +180,10 @@ impl StorageEngine {
                 .as_ref()
                 .map_or(0, |image| frozen_row_copy_bytes(table, row_id, image.len()));
             rewrite(row_id, &mut tuple, &mut logical)?;
-            let image =
-                bincode::serialize(&tuple).map_err(|e| Error::storage(format!("Failed to serialize tuple: {e}")))?;
+            let image = super::row_format_v2::encode_row_for_storage(
+                &tuple,
+                self.config().storage.row_format_v2,
+            )?;
             let sealed = super::tde::seal_row_value(self.key_manager_ref(), &key, &image)?;
             if let (Some(_), Some(old_logical)) = (&snapshot, old_logical) {
                 let image = bincode::serialize(&logical)
@@ -254,8 +255,7 @@ impl StorageEngine {
                 continue;
             }
             let stored = self.decode_stored_ref(&key, &raw)?;
-            let mut tuple: Tuple = bincode::deserialize(&stored)
-                .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+            let mut tuple: Tuple = super::row_format_v2::decode_row_auto(&stored)?;
             shape.apply(&mut tuple);
             let mut logical = tuple.clone();
             self.resolve_column_storage_refs(table, &old_schema, row_id, &mut logical)?;
@@ -276,8 +276,10 @@ impl StorageEngine {
                 0
             };
             rewrite(row_id, &mut tuple, &mut logical)?;
-            let image =
-                bincode::serialize(&tuple).map_err(|e| Error::storage(format!("Failed to serialize tuple: {e}")))?;
+            let image = super::row_format_v2::encode_row_for_storage(
+                &tuple,
+                self.config().storage.row_format_v2,
+            )?;
             staged_bytes = staged_bytes.saturating_add(key.len()).saturating_add(image.len());
             copy_bytes = copy_bytes.saturating_add(frozen_bytes.saturating_mul(copying));
             let total = (staged_bytes as u64).saturating_add(copy_bytes);

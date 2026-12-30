@@ -556,6 +556,10 @@ struct CommitPostGateCtx {
     staged_snapshot: Option<super::time_travel::SnapshotMetadata>,
     handed_snapshot_to_gate: bool,
     pending_commit_events: Vec<super::commit_bus::CommittedRowEvent>,
+    pending_tcdc_publish: Option<(
+        Arc<crate::tenant::TenantManager>,
+        Vec<(crate::tenant::TenantId, Vec<crate::tenant::ChangeEvent>)>,
+    )>,
     group_fsync: bool,
     in_flight_guards: Vec<super::row_locks::OwnedInFlightTableMutationGuard>,
 }
@@ -821,12 +825,12 @@ impl Drop for Transaction {
         // (commit, rollback, or dropped on an error path) so registry
         // pruning is never blocked by a dead snapshot. Only validating
         // transactions register (only they read `recent_writes`).
+        let _ = self.validating_registration.take();
         if self.conflict_validation {
             if let Some(registry) = &self.conflict_registry {
                 registry.deregister_txn(self.transaction_id);
             }
         }
-        let _ = self.validating_registration.take();
         if let Some(journal) = self.ddl_journal.get() {
             if let Some(engine) = self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade) {
                 journal.abort(&engine);
@@ -3685,6 +3689,20 @@ impl Transaction {
         self.note_staged_bytes(added, 0)
     }
 
+    /// True when pending external SST copies must be materialized into the write-set/WAL
+    /// at commit time rather than moving the `.sst` files directly into RocksDB.
+    pub(crate) fn needs_sst_commit_materialization(&self, engine: Option<&super::engine::StorageEngine>) -> bool {
+        self.key_manager.is_some()
+            || self.is_on_branch()
+            || (self.wal.is_some() && self.dml_logical_wal_enabled)
+            || self.derive_wal_at_commit.load(Ordering::Acquire)
+            || self.vector_rows.get().is_some()
+            || (self.versioning_enabled && !super::engine::copy_vrange_enabled())
+            || engine.is_some_and(|e| {
+                e.should_track_mv_deltas() || e.commit_bus().has_any_listeners() || e.has_active_tenant_cdc()
+            })
+    }
+
     /// Stage a sorted external `.sst` bulk COPY for zero-WAL O(1) ingestion on COMMIT.
     pub(crate) fn stage_pending_sst_copy(&self, copy: super::sst_bulk_copy::PendingSstCopy) -> Result<()> {
         let state = TransactionState::from_u8(self.state.load(Ordering::Acquire));
@@ -3722,18 +3740,38 @@ impl Transaction {
 
     /// Materialize staged `.sst` COPY batches back into `insert_log` if intra-txn reads or mutations
     /// inspect uncommitted rows before `COMMIT`.
+    ///
+    /// Autocommit streaming `COPY` batches that omitted `rows_kv` (`rows_kv.is_empty() && row_count > 0`)
+    /// cannot be materialized into `insert_log`; keep those `.sst` files intact in
+    /// `pending_sst_copies` so they still ingest at `COMMIT`.
     pub(crate) fn materialize_all_pending_sst(&self) {
         if !self.has_pending_sst.load(Ordering::Acquire) {
             return;
         }
-        let drained = std::mem::take(&mut *self.pending_sst_copies.write());
-        self.has_pending_sst.store(false, Ordering::Release);
-        if drained.is_empty() {
+        let mut pending = self.pending_sst_copies.write();
+        if pending.is_empty() {
+            self.has_pending_sst.store(false, Ordering::Release);
+            return;
+        }
+        let mut retained = Vec::new();
+        let mut to_materialize = Vec::new();
+        for sc in std::mem::take(&mut *pending) {
+            if sc.rows_kv.is_empty() && sc.row_count > 0 {
+                retained.push(sc);
+            } else {
+                to_materialize.push(sc);
+            }
+        }
+        let still_has_pending = !retained.is_empty();
+        *pending = retained;
+        self.has_pending_sst.store(still_has_pending, Ordering::Release);
+        drop(pending);
+        if to_materialize.is_empty() {
             return;
         }
         let mut log = self.insert_log.write();
         let mut added = 0usize;
-        for mut sc in drained {
+        for mut sc in to_materialize {
             for (k, v) in std::mem::take(&mut sc.rows_kv) {
                 added += k.len() + v.len();
                 log.push((k, v));
@@ -3741,6 +3779,11 @@ impl Transaction {
         }
         drop(log);
         let _ = self.note_staged_bytes(added, 0);
+    }
+
+    #[inline]
+    pub(crate) fn has_pending_sst_copies(&self) -> bool {
+        self.has_pending_sst.load(Ordering::Acquire)
     }
 
     /// Stage a table row-counter update to be written once at commit.
@@ -3973,8 +4016,12 @@ impl Transaction {
             let key = format!("data:{}:{}", table_name, row_id).into_bytes();
 
             // Serialize tuple
-            let value = bincode::serialize(&tuple)
-                .map_err(|e| crate::Error::storage(format!("Failed to serialize tuple: {}", e)))?;
+            let use_v2 = self
+                .engine_weak
+                .as_ref()
+                .and_then(std::sync::Weak::upgrade)
+                .is_some_and(|e| e.config().storage.row_format_v2);
+            let value = super::row_format_v2::encode_row_for_storage(&tuple, use_v2)?;
 
             // Buffer in write set (will be applied on commit)
             self.put(key, value)?;
@@ -4177,6 +4224,34 @@ impl Transaction {
                                 commit_start,
                                 replication_barrier,
                             );
+                            let upgraded_engine;
+                            let engine_ref = match engine_hint {
+                                Some(e) => Some(e),
+                                None => {
+                                    upgraded_engine = self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade);
+                                    upgraded_engine.as_ref()
+                                }
+                            };
+                            if let Some(eng) = engine_ref {
+                                let budget = eng.memory_budget();
+                                if budget.total_budget_bytes() <= 64 * 1024 * 1024 {
+                                    let needs_flush =
+                                        budget.write_buffer_manager().get_usage() > budget.rocksdb_write_buffer_bytes();
+                                    if needs_flush {
+                                        let db = Arc::clone(&self.db);
+                                        let _ = tokio::task::spawn_blocking(move || {
+                                            let mut flush_opts = rocksdb::FlushOptions::default();
+                                            flush_opts.set_wait(true);
+                                            let _ = db.flush_opt(&flush_opts);
+                                            super::memory_budget::run_edge_reclaim_hook();
+                                        })
+                                        .await;
+                                    }
+                                    if needs_flush || write_count >= 1024 {
+                                        super::memory_budget::run_edge_reclaim_hook();
+                                    }
+                                }
+                            }
                             Ok(())
                         }
                     }
@@ -4299,15 +4374,7 @@ impl Transaction {
             };
         let mut insert_sidecars: Vec<(Key, Vec<u8>)> = Vec::new();
         let has_pending_sst_pre = self.has_pending_sst.load(Ordering::Acquire);
-        if has_pending_sst_pre
-            && (self.key_manager.is_some()
-                || self.is_on_branch()
-                || (self.wal.is_some() && self.dml_logical_wal_enabled)
-                || self.derive_wal_at_commit.load(Ordering::Acquire)
-                || self.vector_rows.get().is_some()
-                || (self.versioning_enabled && !super::engine::copy_vrange_enabled())
-                || engine_ref.is_some_and(|e| e.should_track_mv_deltas() || e.commit_bus().has_any_listeners()))
-        {
+        if has_pending_sst_pre && self.needs_sst_commit_materialization(engine_ref.map(Arc::as_ref)) {
             self.materialize_all_pending_sst();
         }
         let mut sst_copies = if self.has_pending_sst.swap(false, Ordering::AcqRel) {
@@ -4315,7 +4382,7 @@ impl Transaction {
         } else {
             Vec::new()
         };
-        let sst_row_count: usize = sst_copies.iter().map(|s| s.rows_kv.len()).sum();
+        let sst_row_count: usize = sst_copies.iter().map(|s| s.row_count).sum();
         for sc in &mut sst_copies {
             sc.rows_kv = Vec::new();
         }
@@ -4692,7 +4759,8 @@ impl Transaction {
         let mv_or_rt_active = engine_ref.is_some_and(|engine| {
             let check_mv = engine.should_track_mv_deltas();
             let check_rt = engine.commit_bus().has_any_listeners();
-            if !check_mv && !check_rt {
+            let check_tcdc = engine.has_active_tenant_cdc();
+            if !check_mv && !check_rt && !check_tcdc {
                 return false;
             }
             let unattr = unattributed_writes;
@@ -4707,6 +4775,11 @@ impl Transaction {
                         || tables_guard
                             .as_ref()
                             .is_some_and(|g| g.iter().any(|t| engine.commit_bus().has_table_subscribers(t)))))
+                || (check_tcdc
+                    && (unattr
+                        || tables_guard
+                            .as_ref()
+                            .is_some_and(|g| g.iter().any(|t| engine.should_track_tenant_cdc_for_table(t)))))
         });
         let mut cached_no_non_deferred_smfi: Option<bool> = None;
         let mut check_no_non_deferred_smfi = || -> bool {
@@ -4758,14 +4831,17 @@ impl Transaction {
             && self.serializable_registry.as_ref().is_none_or(|r| !r.should_publish())
             && check_no_non_deferred_smfi();
 
-        if has_pending_sst_commit && self.versioning_enabled {
+        if has_pending_sst_commit {
             let batch = batch_opt.get_or_insert_with(rocksdb::WriteBatch::default);
             for sc in &sst_copies {
-                let marker_key =
-                    super::copy_marker::CopyMarkers::marker_key(&sc.table_name, sc.first_row_id, sc.last_row_id);
-                batch.put(marker_key.as_bytes(), commit_ts_bytes);
-                if crate::write_volume::enabled() {
-                    crate::write_volume::add(crate::write_volume::Category::Version, (marker_key.len() + 8) as u64);
+                batch.delete(super::index_snapshot::art_snapshot_marker_key(&sc.table_name));
+                if self.versioning_enabled {
+                    let marker_key =
+                        super::copy_marker::CopyMarkers::marker_key(&sc.table_name, sc.first_row_id, sc.last_row_id);
+                    batch.put(marker_key.as_bytes(), commit_ts_bytes);
+                    if crate::write_volume::enabled() {
+                        crate::write_volume::add(crate::write_volume::Category::Version, (marker_key.len() + 8) as u64);
+                    }
                 }
             }
         }
@@ -4956,6 +5032,34 @@ impl Transaction {
             }
         } else {
             (Vec::new(), false)
+        };
+        if let Some(engine) = engine_ref {
+            let tables_guard = self.written_tables.read_guard();
+            if let Err(error) = engine.check_tenant_migration_fence_for_txn(
+                unattributed_writes,
+                tables_guard.iter().map(String::as_str),
+                &self.insert_log.read(),
+                self.write_set.as_dashmap(),
+            ) {
+                return Err(self.abort_partial_commit(commit_ts, error));
+            }
+        }
+        let mut pending_tcdc_publish = if let Some(engine) = engine_ref {
+            if engine.has_active_tenant_cdc() {
+                let batch = batch_opt.get_or_insert_with(rocksdb::WriteBatch::default);
+                match engine.stage_txn_tcdc_events(
+                    &self.insert_log.read(),
+                    self.write_set.as_dashmap(),
+                    batch,
+                ) {
+                    Ok(tcdc) => tcdc,
+                    Err(error) => return Err(self.abort_partial_commit(commit_ts, error)),
+                }
+            } else {
+                None
+            }
+        } else {
+            None
         };
 
         // W2.5: raise the committed-write watermark for every table this
@@ -5198,7 +5302,8 @@ impl Transaction {
             plan.write_call_started();
         }
         let wal_last_lsn = staged_wal.as_ref().and_then(|(_, staged)| staged.highest_lsn());
-        let needs_sync_write = (self.sync_commit && (!group_fsync || has_pending_sst_commit)) || wal_force_sync;
+        let needs_sync_write =
+            (self.sync_commit && !group_fsync) || has_pending_sst_commit || wal_force_sync;
         let can_combine = self.gate.has_counter_values()
             && self.rocksdb_wal_enabled
             && !needs_sync_write
@@ -5244,6 +5349,7 @@ impl Transaction {
                     staged_snapshot: $ss,
                     handed_snapshot_to_gate: $h,
                     pending_commit_events,
+                    pending_tcdc_publish: pending_tcdc_publish.take(),
                     group_fsync,
                     in_flight_guards,
                 }
@@ -5277,7 +5383,8 @@ impl Transaction {
                 && on_commit.is_empty()
                 && vector_plan.is_none()
                 && !self.is_on_branch()
-                && !self.has_unattributed_writes.load(Ordering::Acquire);
+                && !self.has_unattributed_writes.load(Ordering::Acquire)
+                && pending_tcdc_publish.is_none();
 
             if allow_async_follower
                 && trusted_cf0_dml
@@ -5614,6 +5721,8 @@ impl Transaction {
                     eng.row_locks().note_rows_changed(&sc.table_name);
                     eng.implicit_smfi().invalidate_table(&sc.table_name);
                     eng.smfi_slab_cache.invalidate_table(&sc.table_name);
+                    eng.predicate_pushdown().invalidate_or_mark_dirty(&sc.table_name);
+                    eng.gin_indexes().mark_table_dirty(&sc.table_name);
                 }
                 if let Some(ser_reg) = &self.serializable_registry {
                     if ser_reg.should_publish() {
@@ -5803,6 +5912,7 @@ impl Transaction {
             staged_snapshot,
             handed_snapshot_to_gate,
             pending_commit_events,
+            pending_tcdc_publish,
             group_fsync,
             in_flight_guards,
         } = ctx;
@@ -5877,15 +5987,29 @@ impl Transaction {
                                     if let Some(cache) = &self.row_cache {
                                         cache.invalidate(table_slice, row_id);
                                     }
-                                    if wrote
-                                        && self.versioning_enabled
-                                        && entry.value().is_some()
-                                        && (!self.snapshot_manager.elide_latest_version()
-                                            || has_held_row_locks
-                                            || (has_pre_images
-                                                && pre_images_map.is_some_and(|m| m.contains_key(entry.key()))))
-                                    {
-                                        self.snapshot_manager.note_hot_materialized_version(table_slice, row_id);
+                                    if wrote && self.versioning_enabled {
+                                        if entry.value().is_some() {
+                                            let is_overwrite = has_held_row_locks
+                                                || (has_pre_images
+                                                    && pre_images_map.is_some_and(|m| m.contains_key(entry.key())));
+                                            if !self.snapshot_manager.elide_latest_version() || is_overwrite {
+                                                self.snapshot_manager
+                                                    .note_hot_materialized_version(table_slice, row_id);
+                                            } else if !self
+                                                .snapshot_manager
+                                                .table_uses_side_storage_fast(table_slice)
+                                                .unwrap_or(true)
+                                            {
+                                                self.snapshot_manager
+                                                    .note_hot_elided_version(table_slice, row_id, commit_ts);
+                                            } else {
+                                                self.snapshot_manager
+                                                    .note_hot_materialized_version(table_slice, row_id);
+                                            }
+                                        } else {
+                                            self.snapshot_manager
+                                                .clear_hot_materialized_version(table_slice, row_id);
+                                        }
                                     }
                                 } else {
                                     self.snapshot_manager
@@ -5897,12 +6021,9 @@ impl Transaction {
                 }
             }
         }
-        if result.is_ok()
-            && wrote
-            && has_inserts
-            && self.versioning_enabled
-            && !self.snapshot_manager.elide_latest_version()
-        {
+        if result.is_ok() && wrote && has_inserts && self.versioning_enabled {
+            let elide = self.snapshot_manager.elide_latest_version();
+            let mut cached_side: Option<(&str, bool)> = None;
             let insert_log = self.insert_log.read();
             for (key, _) in insert_log.iter() {
                 if write_set_has_entries && self.write_set.contains_key(key) {
@@ -5912,7 +6033,29 @@ impl Transaction {
                     if let Ok(text) = std::str::from_utf8(rest) {
                         if let Some((table_slice, rid_str)) = text.rsplit_once(':') {
                             if let Ok(row_id) = rid_str.parse::<u64>() {
-                                self.snapshot_manager.note_hot_materialized_version(table_slice, row_id);
+                                if elide {
+                                    let uses_side_storage = match cached_side {
+                                        Some((t, side)) if t == table_slice => side,
+                                        _ => {
+                                            let side = self
+                                                .snapshot_manager
+                                                .table_uses_side_storage_fast(table_slice)
+                                                .unwrap_or(true);
+                                            cached_side = Some((table_slice, side));
+                                            side
+                                        }
+                                    };
+                                    if !uses_side_storage {
+                                        self.snapshot_manager
+                                            .note_hot_elided_version(table_slice, row_id, commit_ts);
+                                    } else {
+                                        self.snapshot_manager
+                                            .note_hot_materialized_version(table_slice, row_id);
+                                    }
+                                } else {
+                                    self.snapshot_manager
+                                        .note_hot_materialized_version(table_slice, row_id);
+                                }
                             }
                         }
                     }
@@ -5955,6 +6098,26 @@ impl Transaction {
         if result.is_ok() && !pending_commit_events.is_empty() {
             if let Some(engine) = engine_ref {
                 engine.commit_bus().publish(&pending_commit_events);
+            }
+        }
+        if result.is_ok() {
+            if let Some((tm, grouped_tcdc)) = pending_tcdc_publish {
+                for (tid, tcdc_events) in grouped_tcdc {
+                    tm.commit_cdc_events(tid, tcdc_events);
+                }
+            }
+            if let Some(engine) = engine_ref {
+                let tables_guard = self.written_tables.read_guard();
+                engine.apply_txn_commit_filter_updates(
+                    &self.insert_log.read(),
+                    self.write_set.as_dashmap(),
+                    tables_guard.iter().map(String::as_str),
+                );
+            }
+        } else if let Some(engine) = engine_ref {
+            for table in self.written_tables.read_guard().iter() {
+                engine.predicate_pushdown().invalidate_or_mark_dirty(table);
+                engine.gin_indexes().mark_table_dirty(table);
             }
         }
 
@@ -6276,6 +6439,21 @@ impl Transaction {
         // commit is applied and durable, so its transaction lets go now; an autocommit
         // TRUNCATE, whose statement scope holds the table, waits when the scope let go.
         self.finish_replication_wait_and_log(commit_ts, write_count, commit_start, replication_barrier);
+
+        if let Some(eng) = engine_ref {
+            let budget = eng.memory_budget();
+            if budget.total_budget_bytes() <= 64 * 1024 * 1024 {
+                let needs_flush = budget.write_buffer_manager().get_usage() > budget.rocksdb_write_buffer_bytes();
+                if needs_flush {
+                    let mut flush_opts = rocksdb::FlushOptions::default();
+                    flush_opts.set_wait(true);
+                    let _ = self.db.flush_opt(&flush_opts);
+                }
+                if needs_flush || write_count >= 1024 {
+                    super::memory_budget::run_edge_reclaim_hook();
+                }
+            }
+        }
 
         Ok(None)
     }
@@ -7791,11 +7969,10 @@ impl Transaction {
         }
         let prefix = format!("data:{}:", table_name).into_bytes();
         let mut rewrite = |key: &[u8], value: &mut Vec<u8>| -> Result<()> {
-            let mut tuple: Tuple = bincode::deserialize(value.as_slice())
-                .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {}", e)))?;
+            let was_v2 = super::row_format_v2::is_v2_row(value.as_slice());
+            let mut tuple: Tuple = super::row_format_v2::decode_row_auto(value.as_slice())?;
             each(key, &mut tuple)?;
-            *value =
-                bincode::serialize(&tuple).map_err(|e| Error::storage(format!("Failed to serialize tuple: {}", e)))?;
+            *value = super::row_format_v2::encode_row_for_storage(&tuple, was_v2)?;
             Ok(())
         };
         let mut rewritten = 0usize;
@@ -7905,10 +8082,18 @@ impl Transaction {
             || self.has_pending_sst.load(Ordering::Acquire)
     }
 
-    /// True if `insert_log` holds at least one staged `data:{table_name}:` insert.
+    /// True if `insert_log` or staged external `.sst` copies hold at least one staged `data:{table_name}:` insert.
     pub fn has_staged_inserts_for_table(&self, table_name: &str) -> bool {
         if self.has_pending_sst.load(Ordering::Acquire) {
             self.materialize_all_pending_sst();
+            if self
+                .pending_sst_copies
+                .read()
+                .iter()
+                .any(|sc| sc.table_name == table_name && sc.row_count > 0)
+            {
+                return true;
+            }
         }
         let log = self.insert_log.read();
         if log.is_empty() {
@@ -8046,8 +8231,7 @@ impl Transaction {
             if let Some(entry) = self.write_set.get(&key) {
                 return match entry.value() {
                     Some(bytes) => {
-                        let mut tuple: crate::Tuple = bincode::deserialize(bytes)
-                            .map_err(|e| Error::storage(format!("Failed to deserialize staged tuple: {e}")))?;
+                        let mut tuple: crate::Tuple = super::row_format_v2::decode_row_auto(bytes)?;
                         tuple.row_id = Some(row_id);
                         Ok(Some(Some(tuple)))
                     }
@@ -8058,8 +8242,7 @@ impl Transaction {
         let log = self.insert_log.read();
         if !log.is_empty() {
             if let Some((_, bytes)) = log.iter().rev().find(|(k, _)| k == &key) {
-                let mut tuple: crate::Tuple = bincode::deserialize(bytes)
-                    .map_err(|e| Error::storage(format!("Failed to deserialize staged insert tuple: {e}")))?;
+                let mut tuple: crate::Tuple = super::row_format_v2::decode_row_auto(bytes)?;
                 tuple.row_id = Some(row_id);
                 return Ok(Some(Some(tuple)));
             }
@@ -8080,8 +8263,7 @@ impl Transaction {
                     return Ok(Some(Some(tuple)));
                 }
                 if let Some(raw) = self.read_raw_decoded(&key)? {
-                    let mut tuple: crate::Tuple = bincode::deserialize(&raw)
-                        .map_err(|e| Error::storage(format!("Failed to deserialize committed tuple: {e}")))?;
+                    let mut tuple: crate::Tuple = super::row_format_v2::decode_row_auto(&raw)?;
                     self.shape_escrow_tuple_if_possible(table_name, &schema, &mut tuple)?;
                     let _ = Self::apply_delta_to_tuple(&mut tuple, col_idx, is_int4, net_delta)?;
                     tuple.row_id = Some(row_id);
@@ -8325,25 +8507,24 @@ impl Transaction {
         if let Some(set) = &self.row_locks {
             set.locks.mark_read_after_write_table(table);
         }
-        let mut tuple = if let Some(engine) = self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade) {
-            let Some((t, _raw)) = engine.get_row_by_id_for_write_with_raw(table, row_id, &schema)? else {
+        let (mut tuple, was_v2) = if let Some(engine) = self.engine_weak.as_ref().and_then(std::sync::Weak::upgrade) {
+            let Some((t, raw)) = engine.get_row_by_id_for_write_with_raw(table, row_id, &schema)? else {
                 return Ok(StagedValue::Nothing);
             };
-            t
+            (t, super::row_format_v2::is_v2_row(&raw))
         } else {
             let Some(raw) = self.read_raw_decoded(key)? else {
                 return Ok(StagedValue::Nothing);
             };
-            let mut t: crate::Tuple = bincode::deserialize(&raw)
-                .map_err(|e| Error::storage(format!("Failed to deserialize committed tuple: {e}")))?;
+            let was_v2 = super::row_format_v2::is_v2_row(&raw);
+            let mut t: crate::Tuple = super::row_format_v2::decode_row_auto(&raw)?;
             self.shape_escrow_tuple_if_possible(table, &schema, &mut t)?;
-            t
+            (t, was_v2)
         };
         tuple.row_id = None;
         tuple.branch_id = None;
         let _ = Self::apply_delta_to_tuple(&mut tuple, col_idx, is_int4, net_delta)?;
-        let encoded = bincode::serialize(&tuple)
-            .map_err(|e| Error::storage(format!("Failed to serialize escrow overlay tuple: {e}")))?;
+        let encoded = super::row_format_v2::encode_row_for_storage(&tuple, was_v2)?;
         Ok(StagedValue::Put(encoded))
     }
 
@@ -8390,8 +8571,7 @@ impl Transaction {
         } else {
             match self.read_raw_decoded(&key)? {
                 Some(raw) => {
-                    let mut tuple: Tuple = bincode::deserialize(&raw)
-                        .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                    let mut tuple: Tuple = super::row_format_v2::decode_row_auto(&raw)?;
                     self.shape_escrow_tuple_if_possible(table_name, &schema, &mut tuple)?;
                     tuple.row_id = Some(row_id);
                     Some((tuple, raw))
@@ -8920,12 +9100,14 @@ impl Transaction {
         };
         let has_mv = engine.should_track_mv_deltas();
         let has_rt = engine.commit_bus().has_any_listeners();
-        if !has_mv && !has_rt {
+        let has_tcdc = engine.has_active_tenant_cdc();
+        if !has_mv && !has_rt && !has_tcdc {
             return true;
         }
         !self.staged_deltas.lock().iter().any(|d| {
             (has_mv && engine.should_track_mv_deltas_for_table(&d.table_name))
                 || (has_rt && engine.commit_bus().has_table_subscribers(&d.table_name))
+                || (has_tcdc && engine.should_track_tenant_cdc_for_table(&d.table_name))
         })
     }
 
@@ -9029,8 +9211,7 @@ impl Transaction {
                 let loaded = if let Some(cached) = cached.filter(|_| self.key_manager.is_none()) {
                     let mut t = match cached.tuple {
                         Some(tup) => (*tup).clone(),
-                        None => bincode::deserialize::<crate::Tuple>(&cached.raw_bytes)
-                            .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?,
+                        None => super::row_format_v2::decode_row_auto(&cached.raw_bytes)?,
                     };
                     if let Some(slot) = t.values.get_mut(cached.col_idx) {
                         *slot = if cached.is_int4 {
@@ -9045,8 +9226,7 @@ impl Transaction {
                 } else {
                     match self.read_raw_decoded(&data_key)? {
                         Some(raw) => {
-                            let mut tuple: crate::Tuple = bincode::deserialize(&raw)
-                                .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                            let mut tuple: crate::Tuple = super::row_format_v2::decode_row_auto(&raw)?;
                             self.shape_escrow_tuple_if_possible(&item.table_name, &item.schema, &mut tuple)?;
                             Some((tuple, raw))
                         }
@@ -9385,8 +9565,7 @@ impl Transaction {
                     if let Some(staged_opt) = effective {
                         match staged_opt {
                             Some(data) => {
-                                let mut updated_tuple: Tuple = bincode::deserialize(&data)
-                                    .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                                let mut updated_tuple: Tuple = super::row_format_v2::decode_row_auto(&data)?;
                                 updated_tuple.row_id = Some(row_id);
                                 pad(&mut updated_tuple);
                                 if let Some(slot) = tuples.get_mut(i) {
@@ -9431,8 +9610,7 @@ impl Transaction {
                         if let Some(row_id_str) = key_str.strip_prefix(&prefix) {
                             if let Ok(row_id) = row_id_str.parse::<u64>() {
                                 if handled_row_ids.insert(row_id) {
-                                    let mut new_tuple: Tuple = bincode::deserialize(data)
-                                        .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                                    let mut new_tuple: Tuple = super::row_format_v2::decode_row_auto(data)?;
                                     new_tuple.row_id = Some(row_id);
                                     pad(&mut new_tuple);
                                     tuples.push(new_tuple);
@@ -9452,8 +9630,7 @@ impl Transaction {
                         if let Ok(row_id) = row_id_str.parse::<u64>() {
                             if !handled_row_ids.contains(&row_id) {
                                 if let Some(data) = entry.value() {
-                                    let mut new_tuple: Tuple = bincode::deserialize(data)
-                                        .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                                    let mut new_tuple: Tuple = super::row_format_v2::decode_row_auto(data)?;
                                     new_tuple.row_id = Some(row_id);
                                     pad(&mut new_tuple);
                                     tuples.push(new_tuple);
@@ -9478,8 +9655,7 @@ impl Transaction {
                     if let Some(row_id_str) = key_str.strip_prefix(&prefix) {
                         if let Ok(row_id) = row_id_str.parse::<u64>() {
                             if handled_row_ids.insert(row_id) {
-                                let mut new_tuple: Tuple = bincode::deserialize(data)
-                                    .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                                let mut new_tuple: Tuple = super::row_format_v2::decode_row_auto(data)?;
                                 new_tuple.row_id = Some(row_id);
                                 pad(&mut new_tuple);
                                 tuples.push(new_tuple);
@@ -9506,8 +9682,7 @@ impl Transaction {
                     match entry.value() {
                         Some(data) => {
                             // Replace with updated version
-                            let mut updated_tuple: Tuple = bincode::deserialize(data)
-                                .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {}", e)))?;
+                            let mut updated_tuple: Tuple = super::row_format_v2::decode_row_auto(data)?;
                             updated_tuple.row_id = Some(row_id);
                             pad(&mut updated_tuple);
                             if let Some(slot) = tuples.get_mut(i) {
@@ -9554,8 +9729,7 @@ impl Transaction {
                     if let Ok(row_id) = row_id_str.parse::<u64>() {
                         if !handled_row_ids.contains(&row_id) {
                             if let Some(data) = entry.value() {
-                                let mut new_tuple: Tuple = bincode::deserialize(data)
-                                    .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {}", e)))?;
+                                let mut new_tuple: Tuple = super::row_format_v2::decode_row_auto(data)?;
                                 new_tuple.row_id = Some(row_id);
                                 pad(&mut new_tuple);
                                 tuples.push(new_tuple);
@@ -9575,11 +9749,11 @@ impl Transaction {
                 if let Some(row_id_str) = key_str.strip_prefix(&prefix) {
                     if let Ok(row_id) = row_id_str.parse::<u64>() {
                         if handled_row_ids.insert(row_id) {
-                            let mut new_tuple: Tuple = match bincode::deserialize(data) {
+                            let mut new_tuple: Tuple = match super::row_format_v2::decode_row_auto(data) {
                                 Ok(t) => t,
                                 Err(e) => {
                                     handled_row_ids.remove(&row_id);
-                                    return Err(Error::storage(format!("Failed to deserialize tuple: {}", e)));
+                                    return Err(e);
                                 }
                             };
                             new_tuple.row_id = Some(row_id);

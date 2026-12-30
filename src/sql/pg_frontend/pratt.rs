@@ -327,7 +327,7 @@ fn rewrite_expression_spans(sql: &str, tokens: &[Token<'_>]) -> Option<String> {
         // Skip CREATE/ALTER DDL column lists that don't start with an expression
         let mut cursor = expr_start_idx;
         let mut budget = crate::sql::stmt_depth::levels_left();
-        if let Ok(parsed) = parse_pratt_expr(sql, tokens, &mut cursor, 0, &mut budget) {
+        if let Ok(parsed) = parse_pratt_expr(sql, tokens, &mut cursor, 0, &mut budget, 0) {
             let rendered = parsed.to_compat_sql();
             let end_byte = tokens
                 .get(cursor.saturating_sub(1))
@@ -447,16 +447,23 @@ fn spend(budget: &mut usize) -> Result<()> {
     Ok(())
 }
 
+const MAX_PRATT_DEPTH: usize = 256;
+
 fn parse_pratt_expr<'a>(
     sql: &'a str,
     tokens: &[Token<'a>],
     pos: &mut usize,
     min_bp: u8,
     budget: &mut usize,
+    depth: usize,
 ) -> Result<PrattExpr> {
     crate::stack_guard::check()?;
     spend(budget)?;
-    let mut lhs = parse_prefix(sql, tokens, pos, budget)?;
+    if depth > MAX_PRATT_DEPTH {
+        return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+    }
+    let mut lhs = parse_prefix(sql, tokens, pos, budget, depth)?;
+    let mut chain_depth = depth;
 
     while let Some(tok) = tokens.get(*pos) {
         if matches!(
@@ -468,8 +475,17 @@ fn parse_pratt_expr<'a>(
         }
         spend(budget)?;
 
+        let mut bump_chain = || -> Result<usize> {
+            chain_depth += 1;
+            if chain_depth > MAX_PRATT_DEPTH {
+                return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+            }
+            Ok(chain_depth)
+        };
+
         // Postfix: `::type`, `[idx]`, `.field`, `COLLATE col`
         if matches!(tok.kind, TokenKind::ColonColon) && 98 >= min_bp {
+            bump_chain()?;
             *pos += 1;
             let type_sql = consume_type_name_sql(sql, tokens, pos)?;
             lhs = PrattExpr::PostfixCast {
@@ -479,6 +495,7 @@ fn parse_pratt_expr<'a>(
             continue;
         }
         if matches!(tok.kind, TokenKind::Punct('[')) && 98 >= min_bp {
+            bump_chain()?;
             *pos += 1;
             let inside = consume_balanced_span(sql, tokens, pos, '[', ']')?;
             lhs = PrattExpr::PostfixSubscript {
@@ -488,6 +505,7 @@ fn parse_pratt_expr<'a>(
             continue;
         }
         if matches!(tok.kind, TokenKind::Punct('.')) && 99 >= min_bp {
+            bump_chain()?;
             *pos += 1;
             if let Some(field_tok) = tokens.get(*pos) {
                 let field = field_tok.raw.to_string();
@@ -501,6 +519,7 @@ fn parse_pratt_expr<'a>(
             break;
         }
         if tok.is_keyword("COLLATE") && 96 >= min_bp {
+            bump_chain()?;
             *pos += 1;
             let collation = consume_qualified_name(sql, tokens, pos)?;
             lhs = PrattExpr::PostfixCollate {
@@ -519,8 +538,9 @@ fn parse_pratt_expr<'a>(
             if lbp < min_bp {
                 break;
             }
+            let next_depth = bump_chain()?;
             *pos += 3;
-            let zone = parse_pratt_expr(sql, tokens, pos, 96, budget)?;
+            let zone = parse_pratt_expr(sql, tokens, pos, 96, budget, next_depth)?;
             lhs = PrattExpr::AtTimeZone {
                 expr: Box::new(lhs),
                 zone: Box::new(zone),
@@ -544,6 +564,7 @@ fn parse_pratt_expr<'a>(
                 false
             };
             if tokens.get(look).is_some_and(|t| t.is_keyword("JSON")) {
+                bump_chain()?;
                 look += 1;
                 let mut kind = "VALUE".to_string();
                 if let Some(kind_tok) = tokens.get(look) {
@@ -593,6 +614,7 @@ fn parse_pratt_expr<'a>(
             if tokens.get(look).is_some_and(|t| {
                 t.is_keyword("NULL") || t.is_keyword("TRUE") || t.is_keyword("FALSE") || t.is_keyword("UNKNOWN")
             }) {
+                bump_chain()?;
                 let end_pos = tokens.get(look).map_or(start_is, |t| t.end);
                 *pos = look + 1;
                 let tail_sql = sql.get(start_is..end_pos).unwrap_or("IS NULL").to_string();
@@ -610,8 +632,9 @@ fn parse_pratt_expr<'a>(
             if lbp < min_bp {
                 break;
             }
+            let next_depth = bump_chain()?;
             *pos += consume_count;
-            let rhs = parse_pratt_expr(sql, tokens, pos, rbp, budget)?;
+            let rhs = parse_pratt_expr(sql, tokens, pos, rbp, budget, next_depth)?;
             lhs = PrattExpr::Binary {
                 left: Box::new(lhs),
                 op,
@@ -626,7 +649,16 @@ fn parse_pratt_expr<'a>(
     Ok(lhs)
 }
 
-fn parse_prefix<'a>(sql: &'a str, tokens: &[Token<'a>], pos: &mut usize, budget: &mut usize) -> Result<PrattExpr> {
+fn parse_prefix<'a>(
+    sql: &'a str,
+    tokens: &[Token<'a>],
+    pos: &mut usize,
+    budget: &mut usize,
+    depth: usize,
+) -> Result<PrattExpr> {
+    if depth > MAX_PRATT_DEPTH {
+        return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
+    }
     let tok = tokens
         .get(*pos)
         .ok_or_else(|| Error::sql_parse("unexpected end of SQL expression"))?;
@@ -634,7 +666,7 @@ fn parse_prefix<'a>(sql: &'a str, tokens: &[Token<'a>], pos: &mut usize, budget:
     // Prefix unary operators
     if tok.is_keyword("NOT") {
         *pos += 1;
-        let rhs = parse_pratt_expr(sql, tokens, pos, 25, budget)?;
+        let rhs = parse_pratt_expr(sql, tokens, pos, 25, budget, depth + 1)?;
         return Ok(PrattExpr::Unary {
             op: "NOT".to_string(),
             expr: Box::new(rhs),
@@ -649,7 +681,7 @@ fn parse_prefix<'a>(sql: &'a str, tokens: &[Token<'a>], pos: &mut usize, budget:
         if let Some(bp) = prefix_bp {
             let op_owned = op.clone();
             *pos += 1;
-            let rhs = parse_pratt_expr(sql, tokens, pos, bp, budget)?;
+            let rhs = parse_pratt_expr(sql, tokens, pos, bp, budget, depth + 1)?;
             return Ok(PrattExpr::Unary {
                 op: op_owned,
                 expr: Box::new(rhs),
@@ -678,7 +710,7 @@ fn parse_prefix<'a>(sql: &'a str, tokens: &[Token<'a>], pos: &mut usize, budget:
             }
             return Ok(PrattExpr::Raw(slice.to_string()));
         }
-        let inner = parse_pratt_expr(sql, tokens, pos, 0, budget)?;
+        let inner = parse_pratt_expr(sql, tokens, pos, 0, budget, depth + 1)?;
         if tokens
             .get(*pos)
             .is_some_and(|t| matches!(t.kind, TokenKind::Punct(')')))
@@ -943,5 +975,17 @@ mod tests {
         assert!(out.contains("__pg_op('^@', 'hello', 'he')"), "{out}");
         assert!(out.contains("sqrt(9)"), "{out}");
         assert!(out.contains("__pg_op('#-',"), "{out}");
+    }
+
+    #[test]
+    #[allow(clippy::expect_used)]
+    fn deep_postfix_member_chain_rejects_above_max_pratt_depth() {
+        let chain = format!("(a){}", ".b".repeat(400));
+        let tokens = tokenize(&chain).expect("tokenize");
+        let mut pos = 0;
+        let mut budget = crate::sql::stmt_depth::levels_left();
+        let err = parse_pratt_expr(&chain, &tokens, &mut pos, 0, &mut budget, 0)
+            .expect_err("deep .field chain must reject");
+        assert_eq!(err.raised_sqlstate(), Some("54001"));
     }
 }

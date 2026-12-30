@@ -139,11 +139,13 @@ struct TableSlabEntry {
     unsupported_cols: RwLock<Vec<usize>>,
 }
 
-/// Bounded in-memory SMFI columnar slab cache (`<= 64 MiB`), invalidated cleanly by
+/// Bounded in-memory SMFI columnar slab cache, invalidated cleanly by
 /// `ImplicitSmfiManager::current_clean_stamp` on every write or schema DDL change.
 pub struct SmfiColumnSlabCache {
     entries: DashMap<String, Arc<TableSlabEntry>>,
     total_bytes: AtomicUsize,
+    max_bytes: usize,
+    budget: Option<Arc<super::memory_budget::MemoryBudget>>,
 }
 
 impl SmfiColumnSlabCache {
@@ -151,6 +153,27 @@ impl SmfiColumnSlabCache {
         Self {
             entries: DashMap::new(),
             total_bytes: AtomicUsize::new(0),
+            max_bytes: MAX_CACHE_BYTES,
+            budget: None,
+        }
+    }
+
+    pub(crate) fn with_budget(
+        max_bytes: usize,
+        budget: Arc<super::memory_budget::MemoryBudget>,
+    ) -> Self {
+        Self {
+            entries: DashMap::new(),
+            total_bytes: AtomicUsize::new(0),
+            max_bytes: max_bytes.max(64 * 1024),
+            budget: Some(budget),
+        }
+    }
+
+    #[inline]
+    fn sync_budget(&self) {
+        if let Some(ref b) = self.budget {
+            b.set_smfi_slab_used(self.total_bytes.load(Ordering::Relaxed));
         }
     }
 
@@ -164,6 +187,7 @@ impl SmfiColumnSlabCache {
     pub(crate) fn clear(&self) {
         self.entries.clear();
         self.total_bytes.store(0, Ordering::Relaxed);
+        self.sync_budget();
     }
 
     fn sub_total_bytes(&self, bytes: usize) {
@@ -178,10 +202,11 @@ impl SmfiColumnSlabCache {
                 Err(actual) => cur = actual,
             }
         }
+        self.sync_budget();
     }
 
     fn evict_if_over_budget(&self, incoming: usize, keep_table: &str) {
-        if self.total_bytes.load(Ordering::Relaxed) + incoming <= MAX_CACHE_BYTES {
+        if self.total_bytes.load(Ordering::Relaxed) + incoming <= self.max_bytes {
             return;
         }
         let victims: Vec<String> = self
@@ -192,7 +217,7 @@ impl SmfiColumnSlabCache {
             .collect();
         for victim in victims {
             self.invalidate_table(&victim);
-            if self.total_bytes.load(Ordering::Relaxed) + incoming <= MAX_CACHE_BYTES {
+            if self.total_bytes.load(Ordering::Relaxed) + incoming <= self.max_bytes {
                 break;
             }
         }
@@ -416,7 +441,7 @@ impl SmfiColumnSlabCache {
         }
 
         let added_bytes: usize = built_slabs.values().map(|s| s.approx_bytes()).sum();
-        if added_bytes > MAX_SINGLE_ENTRY_BYTES {
+        if added_bytes > MAX_SINGLE_ENTRY_BYTES.min(self.max_bytes) {
             return Ok(None);
         }
 
@@ -433,6 +458,7 @@ impl SmfiColumnSlabCache {
             });
             self.entries.insert(table_name.to_string(), Arc::clone(&new_entry));
             self.total_bytes.fetch_add(added_bytes, Ordering::Relaxed);
+            self.sync_budget();
             new_entry
         } else {
             if entry.row_count != built_rows {
@@ -450,6 +476,7 @@ impl SmfiColumnSlabCache {
                 }
                 entry.approx_bytes.fetch_add(net_added, Ordering::Relaxed);
                 self.total_bytes.fetch_add(net_added, Ordering::Relaxed);
+                self.sync_budget();
             }
             entry
         };

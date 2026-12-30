@@ -109,12 +109,31 @@ impl FilterConsolidationWorker {
         delta_tracker: Arc<FilterIndexDeltaTracker>,
         cpu_monitor: Arc<CpuMonitor>,
     ) -> Self {
+        Self::with_shared_maps(
+            config,
+            delta_tracker,
+            cpu_monitor,
+            Arc::new(RwLock::new(HashMap::new())),
+            Arc::new(RwLock::new(HashMap::new())),
+        )
+    }
+
+    /// Create a consolidation worker sharing `bloom_filters` and `zone_maps`
+    /// directly with `PredicatePushdownManager` so consolidated filters become
+    /// visible to storage scans immediately.
+    pub fn with_shared_maps(
+        config: ConsolidationConfig,
+        delta_tracker: Arc<FilterIndexDeltaTracker>,
+        cpu_monitor: Arc<CpuMonitor>,
+        bloom_filters: Arc<RwLock<HashMap<String, TableBloomFilters>>>,
+        zone_maps: Arc<RwLock<HashMap<String, TableZoneMap>>>,
+    ) -> Self {
         Self {
             config,
             cpu_monitor,
             delta_tracker,
-            bloom_filters: Arc::new(RwLock::new(HashMap::new())),
-            zone_maps: Arc::new(RwLock::new(HashMap::new())),
+            bloom_filters,
+            zone_maps,
             shutdown: Arc::new(AtomicBool::new(false)),
             running: Arc::new(AtomicBool::new(false)),
             stats: Arc::new(RwLock::new(ConsolidationStats::default())),

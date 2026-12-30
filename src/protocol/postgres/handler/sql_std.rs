@@ -151,10 +151,16 @@ impl<S: WireStreamIo> PgConnectionHandler<S> {
             let text = crate::cursor::declared_query(query).unwrap_or_else(|| query.to_string());
             let dialect = crate::sql::pg_dialect::PgDialect;
             match crate::sql::stmt_depth::parse_sql(&dialect, &text) {
-                Ok(statements) => match statements.as_slice() {
-                    [statement] => self.infer_param_types(statement, count),
-                    _ => Vec::new(),
-                },
+                Ok(statements) => {
+                    let result = match statements.as_slice() {
+                        [statement] => self.infer_param_types(statement, count),
+                        _ => Vec::new(),
+                    };
+                    for statement in statements {
+                        crate::sql::ast_safety::drop_statement_iterative(statement);
+                    }
+                    result
+                }
                 Err(_) => Vec::new(),
             }
         };

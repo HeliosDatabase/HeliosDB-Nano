@@ -61,6 +61,13 @@ use super::Key;
 
 /// Prune the recent-writes map every N recorded commits.
 const PRUNE_INTERVAL_COMMITS: u64 = 4096;
+const DEFAULT_CONFLICT_MAX_BYTES: usize = 16 * 1024 * 1024;
+const CONFLICT_ENTRY_OVERHEAD_BYTES: usize = 64;
+
+#[inline]
+fn entry_approx_bytes(key_len: usize) -> usize {
+    CONFLICT_ENTRY_OVERHEAD_BYTES.saturating_add(key_len)
+}
 
 /// In-flight ring capacity (power of two). The ring holds every announced
 /// commit from the oldest still-pending one upward, so overflow needs a
@@ -161,6 +168,17 @@ pub struct WriteConflictRegistry {
     barrier_cv: Condvar,
     /// Recorded commits since creation (drives pruning cadence).
     commit_count: AtomicU64,
+    /// Approximate tracked bytes in `recent_writes`.
+    tracked_bytes: AtomicUsize,
+    /// Byte limit triggering pruning / oldest-entry eviction.
+    max_bytes: usize,
+    /// Key count limit triggering pruning / oldest-entry eviction.
+    max_keys: usize,
+    /// Monotonic floor set when entries had to be evicted due to byte/key overflow
+    /// while an older validating snapshot was still active; fail-closed for snapshots below it.
+    overflow_floor_ts: AtomicU64,
+    /// Optional shared memory budget coordinator.
+    budget: Option<std::sync::Arc<super::memory_budget::MemoryBudget>>,
     /// R4.3: snapshots pinned against MVCC version GC (pin_id ->
     /// snapshot_ts). Covers EVERY transaction holding this registry (not
     /// just validating ones — ReadCommitted session transactions also scan
@@ -201,12 +219,34 @@ impl Default for WriteConflictRegistry {
 
 impl WriteConflictRegistry {
     pub fn new() -> Self {
-        let mut registry = Self::ledger();
-        registry.insert_ledger = Some(Box::new(Self::ledger()));
+        Self::with_limits(DEFAULT_CONFLICT_MAX_BYTES, (DEFAULT_CONFLICT_MAX_BYTES / 96).max(1_024), None)
+    }
+
+    /// Construct with explicit byte budget and optional shared `MemoryBudget`.
+    pub(crate) fn with_budget(
+        max_bytes: usize,
+        budget: Option<std::sync::Arc<super::memory_budget::MemoryBudget>>,
+    ) -> Self {
+        let max_keys = (max_bytes / 96).max(256);
+        Self::with_limits(max_bytes, max_keys, budget)
+    }
+
+    /// Construct with explicit byte & key caps (used by storage wiring and unit tests).
+    pub fn with_limits(
+        max_bytes: usize,
+        max_keys: usize,
+        budget: Option<std::sync::Arc<super::memory_budget::MemoryBudget>>,
+    ) -> Self {
+        let mut registry = Self::ledger(max_bytes, max_keys, budget.clone());
+        registry.insert_ledger = Some(Box::new(Self::ledger(max_bytes, max_keys, budget)));
         registry
     }
 
-    fn ledger() -> Self {
+    fn ledger(
+        max_bytes: usize,
+        max_keys: usize,
+        budget: Option<std::sync::Arc<super::memory_budget::MemoryBudget>>,
+    ) -> Self {
         let ring: Vec<AtomicU64> = (0..INFLIGHT_RING_SIZE).map(|_| AtomicU64::new(SLOT_EMPTY)).collect();
         Self {
             recent_writes: DashMap::new(),
@@ -225,9 +265,48 @@ impl WriteConflictRegistry {
             barrier_lock: Mutex::new(()),
             barrier_cv: Condvar::new(),
             commit_count: AtomicU64::new(0),
+            tracked_bytes: AtomicUsize::new(0),
+            max_bytes: max_bytes.max(1024),
+            max_keys: max_keys.max(16),
+            overflow_floor_ts: AtomicU64::new(0),
+            budget,
             gc_pins: DashMap::new(),
             next_gc_pin: AtomicU64::new(0),
             insert_ledger: None,
+        }
+    }
+
+    #[inline]
+    fn add_tracked_bytes(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        self.tracked_bytes.fetch_add(bytes, Ordering::Relaxed);
+        if let Some(ref b) = self.budget {
+            b.record_conflict_delta(bytes, 0);
+        }
+    }
+
+    #[inline]
+    fn sub_tracked_bytes(&self, bytes: usize) {
+        if bytes == 0 {
+            return;
+        }
+        let mut cur = self.tracked_bytes.load(Ordering::Relaxed);
+        let actual_sub = loop {
+            let next = cur.saturating_sub(bytes);
+            match self
+                .tracked_bytes
+                .compare_exchange_weak(cur, next, Ordering::Relaxed, Ordering::Relaxed)
+            {
+                Ok(_) => break cur.saturating_sub(next),
+                Err(actual) => cur = actual,
+            }
+        };
+        if actual_sub > 0 {
+            if let Some(ref b) = self.budget {
+                b.record_conflict_delta(0, actual_sub);
+            }
         }
     }
 
@@ -254,7 +333,10 @@ impl ValidatingTxnRegistration {
 
 impl Drop for ValidatingTxnRegistration {
     fn drop(&mut self) {
-        self.registry.active_validating_txns.fetch_sub(1, Ordering::SeqCst);
+        let prev = self.registry.active_validating_txns.fetch_sub(1, Ordering::SeqCst);
+        if prev == 1 && !self.registry.has_validating_transactions() && !self.registry.recent_writes.is_empty() {
+            self.registry.prune();
+        }
     }
 }
 
@@ -326,7 +408,10 @@ impl WriteConflictRegistry {
 
     pub fn deregister_txn(&self, txn_id: u64) {
         if self.active_snapshots.remove(&txn_id).is_some() {
-            self.active_snapshot_count.fetch_sub(1, Ordering::SeqCst);
+            let prev = self.active_snapshot_count.fetch_sub(1, Ordering::SeqCst);
+            if prev == 1 && !self.has_validating_transactions() && !self.recent_writes.is_empty() {
+                self.prune();
+            }
         }
     }
 
@@ -735,7 +820,17 @@ impl WriteConflictRegistry {
             return Ok(());
         }
 
+        if validate {
+            let floor = self.overflow_floor_ts.load(Ordering::Acquire);
+            if floor > 0 && snapshot_ts < floor {
+                if let Some(item) = write_set.iter().next() {
+                    return Err((item.key().clone(), floor));
+                }
+            }
+        }
+
         if !validate {
+            let mut added_bytes = 0usize;
             for item in write_set.iter() {
                 let key = item.key();
                 if let Some(mut occupied) = self.recent_writes.get_mut(key.as_slice()) {
@@ -744,16 +839,33 @@ impl WriteConflictRegistry {
                     }
                 } else {
                     self.recent_writes.insert(key.clone(), commit_ts);
+                    added_bytes = added_bytes.saturating_add(entry_approx_bytes(key.len()));
                 }
             }
+            self.add_tracked_bytes(added_bytes);
             let n = self.commit_count.fetch_add(1, Ordering::Relaxed);
-            if n % PRUNE_INTERVAL_COMMITS == PRUNE_INTERVAL_COMMITS - 1 {
+            if n % PRUNE_INTERVAL_COMMITS == PRUNE_INTERVAL_COMMITS - 1
+                || self.tracked_bytes.load(Ordering::Relaxed) > self.max_bytes
+                || self.recent_writes.len() > self.max_keys
+            {
                 self.prune();
             }
             return Ok(());
         }
 
+        if validate {
+            for item in write_set.iter() {
+                if let Some(occupied) = self.recent_writes.get(item.key().as_slice()) {
+                    let prior = *occupied.value();
+                    if prior > snapshot_ts {
+                        return Err((item.key().clone(), prior));
+                    }
+                }
+            }
+        }
+
         let mut recorded: Vec<(Key, Option<u64>)> = Vec::with_capacity(write_set.len());
+        let mut added_bytes = 0usize;
         let mut conflict: Option<(Key, u64)> = None;
 
         for item in write_set.iter() {
@@ -771,28 +883,43 @@ impl WriteConflictRegistry {
                 }
                 dashmap::mapref::entry::Entry::Vacant(vacant) => {
                     vacant.insert(commit_ts);
+                    added_bytes = added_bytes.saturating_add(entry_approx_bytes(key.len()));
                     recorded.push((key.clone(), None));
                 }
             }
         }
 
         if let Some((key, ts)) = conflict {
-            // Undo partial records so the losing commit leaves no trace.
+            // Undo partial records only if a concurrent committer has not overwritten them.
+            let mut undone_bytes = 0usize;
             for (k, prior) in recorded {
                 match prior {
-                    Some(ts) => {
-                        self.recent_writes.insert(k, ts);
+                    Some(prior_ts) => {
+                        if let Some(mut occupied) = self.recent_writes.get_mut(&k) {
+                            if *occupied.value() == commit_ts {
+                                *occupied.value_mut() = prior_ts;
+                            }
+                        }
                     }
                     None => {
-                        self.recent_writes.remove(&k);
+                        let b = entry_approx_bytes(k.len());
+                        if self.recent_writes.remove_if(&k, |_, v| *v == commit_ts).is_some() {
+                            undone_bytes = undone_bytes.saturating_add(b);
+                        }
                     }
                 }
             }
+            let net_added = added_bytes.saturating_sub(undone_bytes);
+            self.add_tracked_bytes(net_added);
             return Err((key, ts));
         }
 
+        self.add_tracked_bytes(added_bytes);
         let n = self.commit_count.fetch_add(1, Ordering::Relaxed);
-        if n % PRUNE_INTERVAL_COMMITS == PRUNE_INTERVAL_COMMITS - 1 {
+        if n % PRUNE_INTERVAL_COMMITS == PRUNE_INTERVAL_COMMITS - 1
+            || self.tracked_bytes.load(Ordering::Relaxed) > self.max_bytes
+            || self.recent_writes.len() > self.max_keys
+        {
             self.prune();
         }
         Ok(())
@@ -803,33 +930,127 @@ impl WriteConflictRegistry {
     /// `SERIALIZABLE` writers conflict with `40001` instead of silently overwriting
     /// it.
     pub fn record_committed_key(&self, key: &[u8], commit_ts: u64) {
+        let mut added = 0usize;
         if let Some(mut occupied) = self.recent_writes.get_mut(key) {
             if commit_ts > *occupied.value() {
                 *occupied.value_mut() = commit_ts;
             }
         } else {
             self.recent_writes.insert(key.to_vec(), commit_ts);
+            added = entry_approx_bytes(key.len());
         }
+        self.add_tracked_bytes(added);
         let n = self.commit_count.fetch_add(1, Ordering::Relaxed);
-        if n % PRUNE_INTERVAL_COMMITS == PRUNE_INTERVAL_COMMITS - 1 {
+        if n % PRUNE_INTERVAL_COMMITS == PRUNE_INTERVAL_COMMITS - 1
+            || self.tracked_bytes.load(Ordering::Relaxed) > self.max_bytes
+            || self.recent_writes.len() > self.max_keys
+        {
             self.prune();
         }
     }
 
-    /// Drop entries no registered validating snapshot can conflict with.
+    /// Drop entries no registered validating snapshot can conflict with, and if
+    /// still over byte/key caps due to a long-running snapshot, evict the oldest
+    /// entries and advance `overflow_floor_ts` to fail closed for snapshots below it.
     fn prune(&self) {
         let min_active = self
             .active_snapshots
             .iter()
             .map(|entry| *entry.value())
             .min()
-            .unwrap_or(u64::MAX);
-        self.recent_writes.retain(|_, ts| *ts >= min_active);
+            .unwrap_or_else(|| {
+                if self.has_validating_transactions() {
+                    0
+                } else {
+                    u64::MAX
+                }
+            });
+        let mut dropped_bytes = 0usize;
+        self.recent_writes.retain(|k, ts| {
+            if *ts >= min_active {
+                true
+            } else {
+                dropped_bytes = dropped_bytes.saturating_add(entry_approx_bytes(k.len()));
+                false
+            }
+        });
+        if dropped_bytes > 0 {
+            self.sub_tracked_bytes(dropped_bytes);
+        }
+
+        let cur_bytes = self.tracked_bytes.load(Ordering::Relaxed);
+        let cur_keys = self.recent_writes.len();
+        if cur_bytes <= self.max_bytes && cur_keys <= self.max_keys {
+            if cur_keys == 0 || self.recent_writes.capacity() > (cur_keys.saturating_mul(4)).max(4096) {
+                self.recent_writes.shrink_to_fit();
+            }
+            return;
+        }
+
+        let target_bytes = (self.max_bytes * 3) / 4;
+        let target_keys = (self.max_keys * 3) / 4;
+        let mut entries: Vec<(u64, usize)> = self
+            .recent_writes
+            .iter()
+            .map(|e| (*e.value(), entry_approx_bytes(e.key().len())))
+            .collect();
+        if entries.is_empty() {
+            return;
+        }
+        // Keep newest entries that fit inside (target_bytes, target_keys); evict older timestamps.
+        entries.sort_unstable_by_key(|entry| std::cmp::Reverse(entry.0));
+        let mut kept_bytes = 0usize;
+        let mut kept_keys = 0usize;
+        let mut cutoff_ts: Option<u64> = None;
+        for (ts, b) in &entries {
+            if (kept_keys == 0 && *b <= self.max_bytes)
+                || (kept_keys < target_keys && kept_bytes.saturating_add(*b) <= target_bytes)
+            {
+                kept_keys += 1;
+                kept_bytes = kept_bytes.saturating_add(*b);
+            } else {
+                cutoff_ts = Some(*ts);
+                break;
+            }
+        }
+        if let Some(floor) = cutoff_ts {
+            let mut overflow_dropped = 0usize;
+            let mut evicted_max_ts = 0u64;
+            self.recent_writes.retain(|k, ts| {
+                if *ts > floor {
+                    true
+                } else {
+                    evicted_max_ts = evicted_max_ts.max(*ts);
+                    overflow_dropped = overflow_dropped.saturating_add(entry_approx_bytes(k.len()));
+                    false
+                }
+            });
+            if overflow_dropped > 0 {
+                self.sub_tracked_bytes(overflow_dropped);
+            }
+            if evicted_max_ts > 0 {
+                self.overflow_floor_ts.fetch_max(evicted_max_ts, Ordering::AcqRel);
+            }
+        }
+        let remaining_keys = self.recent_writes.len();
+        if remaining_keys == 0 || self.recent_writes.capacity() > (remaining_keys.saturating_mul(4)).max(4096) {
+            self.recent_writes.shrink_to_fit();
+        }
     }
 
     /// Test/diagnostic surface.
     pub fn tracked_keys(&self) -> usize {
         self.recent_writes.len()
+    }
+
+    /// Test/diagnostic surface: tracked byte footprint of `recent_writes`.
+    pub fn tracked_bytes(&self) -> usize {
+        self.tracked_bytes.load(Ordering::Relaxed)
+    }
+
+    /// Test/diagnostic surface: overflow eviction floor timestamp.
+    pub fn overflow_floor_ts(&self) -> u64 {
+        self.overflow_floor_ts.load(Ordering::Acquire)
     }
 
     /// Allocate a persistent GC pin slot initialized to `snapshot_ts` so
@@ -1242,6 +1463,123 @@ mod tests {
             reg.tail.load(Ordering::Acquire),
             reg.head.load(Ordering::Acquire),
             "ring must drain"
+        );
+    }
+
+    #[test]
+    fn idle_drain_clears_recent_writes_when_last_validating_txn_finishes() {
+        let reg = std::sync::Arc::new(WriteConflictRegistry::new());
+        let reg_guard = ValidatingTxnRegistration::enter(std::sync::Arc::clone(&reg));
+        reg.register_txn(1, 5);
+        for i in 0..50u64 {
+            let m = ws(&[format!("key_{i}").as_str()]);
+            assert!(reg.validate_and_record(&m, false, 0, 10 + i).is_ok());
+        }
+        assert_eq!(reg.tracked_keys(), 50);
+        assert!(reg.tracked_bytes() > 0);
+        drop(reg_guard);
+        reg.deregister_txn(1);
+        assert_eq!(reg.tracked_keys(), 0);
+        assert_eq!(reg.tracked_bytes(), 0);
+    }
+
+    #[test]
+    fn byte_cap_evicts_oldest_and_fails_closed_for_ancient_snapshots() {
+        let reg = WriteConflictRegistry::with_limits(1024, 16, None);
+        // Pin an ancient snapshot so normal snapshot-horizon pruning cannot drop ts >= 1.
+        reg.register_txn(1, 1);
+        for i in 1..=64u64 {
+            let m = ws(&[format!("overflow_{i}").as_str()]);
+            assert!(reg.validate_and_record(&m, false, 0, i).is_ok());
+        }
+        assert!(reg.tracked_keys() <= 16);
+        assert!(reg.tracked_bytes() <= 1024);
+        let floor = reg.overflow_floor_ts();
+        assert!(floor > 0);
+
+        let ancient_write = ws(&["fresh:key"]);
+        let err = reg.validate_and_record(&ancient_write, true, 1, 200);
+        assert!(err.is_err(), "snapshot below overflow_floor_ts must fail closed");
+
+        let newer_write = ws(&["fresh:key"]);
+        assert!(reg.validate_and_record(&newer_write, true, floor, 201).is_ok());
+        reg.deregister_txn(1);
+    }
+
+    #[test]
+    fn oversized_entry_prune_keeps_valid_newest_entry_and_tracks_budget() {
+        let budget = std::sync::Arc::new(super::super::memory_budget::MemoryBudget::with_cache_size(
+            16 * 1024 * 1024,
+        ));
+        let reg = WriteConflictRegistry::with_limits(1024, 64, Some(std::sync::Arc::clone(&budget)));
+        reg.register_txn(1, 1);
+
+        // Older normal keys
+        for i in 1..=6u64 {
+            let m = ws(&[format!("small_k_{i}").as_str()]);
+            assert!(reg.validate_and_record(&m, false, 0, i).is_ok());
+        }
+        // Newest key fits inside max_bytes (1024) but exceeds target_bytes (768).
+        let wide_key = "w".repeat(820);
+        let wide_ws = ws(&[wide_key.as_str()]);
+        assert!(reg.validate_and_record(&wide_ws, false, 0, 100).is_ok());
+
+        assert!(reg.tracked_bytes() <= 1024);
+        assert_eq!(
+            reg.tracked_keys(),
+            1,
+            "newest key <= max_bytes must survive prune instead of wiping recent_writes"
+        );
+        assert_eq!(budget.snapshot().conflict_used_bytes, reg.tracked_bytes());
+        reg.deregister_txn(1);
+    }
+
+    #[test]
+    fn rollback_on_conflict_preserves_concurrent_newer_commit_ts() {
+        let reg = WriteConflictRegistry::with_limits(64 * 1024, 1024, None);
+        // Pre-seed k1 at ts=5 and k2 at ts=20 (k2 will conflict for snapshot_ts=10).
+        let seed1 = ws(&["k_one"]);
+        assert!(reg.validate_and_record(&seed1, false, 0, 5).is_ok());
+        let seed2 = ws(&["k_two"]);
+        assert!(reg.validate_and_record(&seed2, false, 0, 20).is_ok());
+
+        // Simulate concurrent committer writing k_one at ts=25 while a losing txn with commit_ts=15
+        // had recorded k_one=15 (and would roll back on k_two=20).
+        let losing_ws = ws(&["k_one", "k_two"]);
+        assert!(reg.validate_and_record(&losing_ws, true, 10, 15).is_err());
+        // Direct check: if recent_writes has ts=25 for k_one, remove_if with commit_ts=15 leaves it intact.
+        let newer = ws(&["k_one"]);
+        assert!(reg.validate_and_record(&newer, false, 0, 25).is_ok());
+        assert!(reg.recent_writes.remove_if(b"k_one".as_slice(), |_, v| *v == 15).is_none());
+        assert_eq!(
+            reg.recent_writes.get(b"k_one".as_slice()).map(|r| *r.value()),
+            Some(25)
+        );
+    }
+
+    #[test]
+    fn conflict_registry_shrinks_after_bulk_repeatable_read() {
+        let reg = std::sync::Arc::new(WriteConflictRegistry::with_limits(64 * 1024 * 1024, 256 * 1024, None));
+        let guard = ValidatingTxnRegistration::enter(std::sync::Arc::clone(&reg));
+        reg.register_txn(1, 1);
+
+        let keys: Vec<String> = (0..20_000).map(|i| format!("data:conf_t:{i}")).collect();
+        let refs: Vec<&str> = keys.iter().map(String::as_str).collect();
+        let write_set = ws(&refs);
+        assert!(reg.validate_and_record(&write_set, true, 1, 2).is_ok());
+        assert_eq!(reg.tracked_keys(), 20_000);
+        let peak_cap = reg.recent_writes.capacity();
+        assert!(peak_cap >= 20_000);
+
+        drop(guard);
+        reg.deregister_txn(1);
+
+        assert_eq!(reg.tracked_keys(), 0);
+        assert_eq!(reg.tracked_bytes(), 0);
+        assert!(
+            reg.recent_writes.capacity() < peak_cap,
+            "expected shrunk DashMap capacity < {peak_cap}, got {}",
+            reg.recent_writes.capacity()
         );
     }
 }

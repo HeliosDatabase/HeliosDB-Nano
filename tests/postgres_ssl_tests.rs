@@ -888,22 +888,19 @@ mod mtls {
 
     /// A client that presents `cert`/`key` for mutual TLS.
     fn client_with_certificate(cert: &std::path::Path, key: &std::path::Path) -> Result<StdArc<ClientConfig>> {
-        use rustls_pemfile::{certs, pkcs8_private_keys};
+        use rustls::pki_types::pem::PemObject;
+        use rustls::pki_types::{CertificateDer, PrivateKeyDer};
         use std::fs::File;
-        use std::io::BufReader;
 
-        let chain: Vec<_> =
-            certs(&mut BufReader::new(File::open(cert).map_err(|e| {
-                heliosdb_nano::Error::io(format!("open client cert: {}", e))
-            })?))
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|e| heliosdb_nano::Error::io(format!("parse client cert: {}", e)))?;
-        let mut keys: Vec<_> = pkcs8_private_keys(&mut BufReader::new(
-            File::open(key).map_err(|e| heliosdb_nano::Error::io(format!("open client key: {}", e)))?,
-        ))
+        let chain: Vec<_> = CertificateDer::pem_reader_iter(
+            File::open(cert).map_err(|e| heliosdb_nano::Error::io(format!("open client cert: {e}")))?,
+        )
         .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|e| heliosdb_nano::Error::io(format!("parse client cert: {e}")))?;
+        let private_key = PrivateKeyDer::from_pem_reader(
+            File::open(key).map_err(|e| heliosdb_nano::Error::io(format!("open client key: {e}")))?,
+        )
         .map_err(|e| heliosdb_nano::Error::io(format!("parse client key: {}", e)))?;
-        let private_key = rustls::pki_types::PrivateKeyDer::Pkcs8(keys.remove(0));
 
         let provider = pq_capable_provider(true);
         let config = ClientConfig::builder_with_provider(provider)

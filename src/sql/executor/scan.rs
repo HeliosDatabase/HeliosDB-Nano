@@ -773,6 +773,54 @@ fn probe_slow_txn_rows(
     }
 }
 
+enum AsOfProbeSetup {
+    Ready {
+        snapshot_ts: u64,
+        _gc_pin: crate::storage::conflict::GcPinGuard,
+        reader: crate::storage::AsOfSnapshotReader,
+    },
+    Fallback,
+}
+
+fn prepare_as_of_probe_setup(
+    storage: &crate::storage::StorageEngine,
+    executor: &Executor,
+    table_name: &str,
+    schema_len: usize,
+    as_of: Option<&crate::sql::logical_plan::AsOfClause>,
+) -> Result<Option<AsOfProbeSetup>> {
+    let Some(clause) = as_of else {
+        return Ok(None);
+    };
+    if !storage.time_travel_enabled()
+        || matches!(
+            clause,
+            crate::sql::logical_plan::AsOfClause::Now | crate::sql::logical_plan::AsOfClause::VersionsBetween { .. }
+        )
+        || storage.branch_view()?.is_some()
+        || storage.has_uncommitted_index_removals_for_table(table_name)
+    {
+        return Ok(Some(AsOfProbeSetup::Fallback));
+    }
+    let evaluated = evaluate_as_of_anchor(clause, executor.parameters())?;
+    if matches!(
+        evaluated,
+        crate::sql::logical_plan::AsOfClause::Now | crate::sql::logical_plan::AsOfClause::VersionsBetween { .. }
+    ) {
+        return Ok(Some(AsOfProbeSetup::Fallback));
+    }
+    let snapshot_ts = storage.snapshot_manager().resolve_as_of(&evaluated)?;
+    let gc_pin = storage.pin_historical_snapshot(snapshot_ts)?;
+    let Some(reader) = storage.prepare_as_of_snapshot_reader(table_name, snapshot_ts, schema_len)? else {
+        return Ok(Some(AsOfProbeSetup::Fallback));
+    };
+    Ok(Some(AsOfProbeSetup::Ready {
+        snapshot_ts,
+        _gc_pin: gc_pin,
+        reader,
+    }))
+}
+
 pub(super) fn try_index_point_lookup_for_scan(
     executor: &Executor,
     input: &LogicalPlan,
@@ -844,12 +892,15 @@ pub(super) fn try_index_point_lookup_for_scan(
             .with_timeout(executor.timeout_ctx()),
         )));
     }
-    let slow_txn = executor.txn_forces_slow_reads_for_table(table_name);
+    let as_of_setup = prepare_as_of_probe_setup(storage, executor, table_name, schema.columns.len(), as_of.as_ref())?;
+    if matches!(as_of_setup, Some(AsOfProbeSetup::Fallback)) {
+        return Ok(None);
+    }
+    let slow_txn = as_of_setup.is_none() && executor.txn_forces_slow_reads_for_table(table_name);
     if slow_txn && !executor.txn_supports_index_probe() {
         return Ok(None);
     }
-    if as_of.is_some()
-        || executor.get_cte(table_name).is_some()
+    if executor.get_cte(table_name).is_some()
         || storage.cached_table_kind(table_name)? != crate::storage::TableKind::Table
     {
         return Ok(None);
@@ -867,51 +918,86 @@ pub(super) fn try_index_point_lookup_for_scan(
     ) else {
         return Ok(None);
     };
-    let live_schema = storage.catalog().get_table_schema(table_name)?;
-    refuse_plan_of_another_layout(storage, table_name, table_name, schema.as_ref(), &live_schema)?;
+    if as_of_setup.is_none() {
+        let live_schema = storage.catalog().get_table_schema(table_name)?;
+        refuse_plan_of_another_layout(storage, table_name, table_name, schema.as_ref(), &live_schema)?;
+    }
 
     let key = crate::storage::ArtIndexManager::encode_key_from_values(std::iter::once(&lookup_value));
-    let row_ids = storage.art_indexes().index_get_all(&index_name, &key);
-    if row_ids.is_empty() && !index_miss_is_authoritative_for_executor(storage, executor, table_name) {
-        return Ok(None);
-    }
-    // The point shortcut has selected its key and row IDs under the plan's
-    // schema, but has not fetched a row or acquired its storage scan lock.
-    #[cfg(test)]
-    after_scan_layout_check(table_name)?;
-    let tuples = if slow_txn {
-        let Some(probed) = probe_slow_txn_rows(storage, executor, table_name, schema.as_ref(), &row_ids)? else {
+    let unchanged_before = match &as_of_setup {
+        Some(AsOfProbeSetup::Ready { snapshot_ts, .. }) => storage.table_unchanged_since(table_name, *snapshot_ts),
+        _ => false,
+    };
+    let mut row_ids = storage.art_indexes().index_get_all(&index_name, &key);
+    let tuples = if let Some(AsOfProbeSetup::Ready {
+        snapshot_ts,
+        _gc_pin: _,
+        reader,
+    }) = as_of_setup
+    {
+        if storage.has_uncommitted_index_removals_for_table(table_name) {
             return Ok(None);
-        };
-        probed
-    } else {
-        let decode_hint = executor.scan_decode_hint_for(table_name);
-        let mut tuples = Vec::with_capacity(row_ids.len());
+        }
+        if !(unchanged_before && storage.table_unchanged_since(table_name, snapshot_ts)) {
+            let Some(modified) = storage.snapshot_manager().rows_modified_after(table_name, snapshot_ts, 1024)?
+            else {
+                return Ok(None);
+            };
+            row_ids.extend(modified);
+            row_ids.sort_unstable();
+            row_ids.dedup();
+        }
+        let mut out = Vec::with_capacity(row_ids.len());
         for row_id in row_ids {
-            if let Some(tuple) = fetch_row_with_decode_hint(storage, table_name, row_id, schema.as_ref(), decode_hint)?
-            {
-                tuples.push(tuple);
+            if let Some(tuple) = storage.read_row_version_with_reader(&reader, row_id)? {
+                out.push(tuple);
             }
         }
-        tuples
+        out
+    } else {
+        if row_ids.is_empty() && !index_miss_is_authoritative_for_executor(storage, executor, table_name) {
+            return Ok(None);
+        }
+        // The point shortcut has selected its key and row IDs under the plan's
+        // schema, but has not fetched a row or acquired its storage scan lock.
+        #[cfg(test)]
+        after_scan_layout_check(table_name)?;
+        if slow_txn {
+            let Some(probed) = probe_slow_txn_rows(storage, executor, table_name, schema.as_ref(), &row_ids)? else {
+                return Ok(None);
+            };
+            probed
+        } else {
+            let decode_hint = executor.scan_decode_hint_for(table_name);
+            let mut tuples = Vec::with_capacity(row_ids.len());
+            for row_id in row_ids {
+                if let Some(tuple) = fetch_row_with_decode_hint(storage, table_name, row_id, schema.as_ref(), decode_hint)?
+                {
+                    tuples.push(tuple);
+                }
+            }
+            tuples
+        }
     };
 
     let actual_schema =
         actual_schema.unwrap_or_else(|| Arc::new(schema_with_source(schema.as_ref(), source_name, table_name)));
     let tuples = filter_scan_candidates(executor, tuples, actual_schema.clone(), &materialized_predicate)?;
-    if let Some(txn) = executor.transaction() {
-        if let Some(ser) = txn.serializable_txn() {
-            let matched: Option<Vec<u64>> =
-                (tuples.len() <= 256).then(|| tuples.iter().filter_map(|t| t.row_id).collect());
-            ser.record_filter(
-                crate::storage::table_locks::MAIN_LEVEL,
-                table_name,
-                schema.as_ref(),
-                Some(&materialized_predicate),
-                executor.parameters(),
-                matched.as_deref(),
-                false,
-            );
+    if as_of.is_none() {
+        if let Some(txn) = executor.transaction() {
+            if let Some(ser) = txn.serializable_txn() {
+                let matched: Option<Vec<u64>> =
+                    (tuples.len() <= 256).then(|| tuples.iter().filter_map(|t| t.row_id).collect());
+                ser.record_filter(
+                    crate::storage::table_locks::MAIN_LEVEL,
+                    table_name,
+                    schema.as_ref(),
+                    Some(&materialized_predicate),
+                    executor.parameters(),
+                    matched.as_deref(),
+                    false,
+                );
+            }
         }
     }
 
@@ -1064,12 +1150,15 @@ pub(super) fn try_index_in_list_for_scan(
             .with_timeout(executor.timeout_ctx()),
         )));
     }
-    let slow_txn = executor.txn_forces_slow_reads_for_table(table_name);
+    let as_of_setup = prepare_as_of_probe_setup(storage, executor, table_name, schema.columns.len(), as_of.as_ref())?;
+    if matches!(as_of_setup, Some(AsOfProbeSetup::Fallback)) {
+        return Ok(None);
+    }
+    let slow_txn = as_of_setup.is_none() && executor.txn_forces_slow_reads_for_table(table_name);
     if slow_txn && !executor.txn_supports_index_probe() {
         return Ok(None);
     }
-    if as_of.is_some()
-        || executor.get_cte(table_name).is_some()
+    if executor.get_cte(table_name).is_some()
         || storage.cached_table_kind(table_name)? != crate::storage::TableKind::Table
     {
         return Ok(None);
@@ -1087,9 +1176,15 @@ pub(super) fn try_index_in_list_for_scan(
     ) else {
         return Ok(None);
     };
-    let live_schema = storage.catalog().get_table_schema(table_name)?;
-    refuse_plan_of_another_layout(storage, table_name, table_name, schema.as_ref(), &live_schema)?;
+    if as_of_setup.is_none() {
+        let live_schema = storage.catalog().get_table_schema(table_name)?;
+        refuse_plan_of_another_layout(storage, table_name, table_name, schema.as_ref(), &live_schema)?;
+    }
 
+    let unchanged_before = match &as_of_setup {
+        Some(AsOfProbeSetup::Ready { snapshot_ts, .. }) => storage.table_unchanged_since(table_name, *snapshot_ts),
+        _ => false,
+    };
     // Probe once per value; union the row ids (dedup handles duplicate values
     // and the arity-padding repeat), preserving first-seen order.
     let mut seen = std::collections::HashSet::new();
@@ -1097,7 +1192,10 @@ pub(super) fn try_index_in_list_for_scan(
     for value in &lookup_values {
         let key = crate::storage::ArtIndexManager::encode_key_from_values(std::iter::once(value));
         let probed = storage.art_indexes().index_get_all(&index_name, &key);
-        if probed.is_empty() && !index_miss_is_authoritative_for_executor(storage, executor, table_name) {
+        if as_of_setup.is_none()
+            && probed.is_empty()
+            && !index_miss_is_authoritative_for_executor(storage, executor, table_name)
+        {
             return Ok(None);
         }
         for row_id in probed {
@@ -1107,7 +1205,34 @@ pub(super) fn try_index_in_list_for_scan(
         }
     }
 
-    let tuples = if slow_txn {
+    let tuples = if let Some(AsOfProbeSetup::Ready {
+        snapshot_ts,
+        _gc_pin: _,
+        reader,
+    }) = as_of_setup
+    {
+        if storage.has_uncommitted_index_removals_for_table(table_name) {
+            return Ok(None);
+        }
+        if !(unchanged_before && storage.table_unchanged_since(table_name, snapshot_ts)) {
+            let Some(modified) = storage.snapshot_manager().rows_modified_after(table_name, snapshot_ts, 1024)?
+            else {
+                return Ok(None);
+            };
+            for row_id in modified {
+                if seen.insert(row_id) {
+                    row_ids.push(row_id);
+                }
+            }
+        }
+        let mut out = Vec::with_capacity(row_ids.len());
+        for row_id in row_ids {
+            if let Some(tuple) = storage.read_row_version_with_reader(&reader, row_id)? {
+                out.push(tuple);
+            }
+        }
+        out
+    } else if slow_txn {
         let Some(probed) = probe_slow_txn_rows(storage, executor, table_name, schema.as_ref(), &row_ids)? else {
             return Ok(None);
         };
@@ -1129,19 +1254,21 @@ pub(super) fn try_index_in_list_for_scan(
     let actual_schema =
         actual_schema.unwrap_or_else(|| Arc::new(schema_with_source(schema.as_ref(), source_name, table_name)));
     let tuples = filter_scan_candidates(executor, tuples, actual_schema.clone(), &materialized_predicate)?;
-    if let Some(txn) = executor.transaction() {
-        if let Some(ser) = txn.serializable_txn() {
-            let matched: Option<Vec<u64>> =
-                (tuples.len() <= 256).then(|| tuples.iter().filter_map(|t| t.row_id).collect());
-            ser.record_filter(
-                crate::storage::table_locks::MAIN_LEVEL,
-                table_name,
-                schema.as_ref(),
-                Some(&materialized_predicate),
-                executor.parameters(),
-                matched.as_deref(),
-                false,
-            );
+    if as_of.is_none() {
+        if let Some(txn) = executor.transaction() {
+            if let Some(ser) = txn.serializable_txn() {
+                let matched: Option<Vec<u64>> =
+                    (tuples.len() <= 256).then(|| tuples.iter().filter_map(|t| t.row_id).collect());
+                ser.record_filter(
+                    crate::storage::table_locks::MAIN_LEVEL,
+                    table_name,
+                    schema.as_ref(),
+                    Some(&materialized_predicate),
+                    executor.parameters(),
+                    matched.as_deref(),
+                    false,
+                );
+            }
         }
     }
 
@@ -1646,7 +1773,8 @@ pub(super) fn try_index_range_scan_for_scan_with_output_cols(
     else {
         return Ok(None);
     };
-    if as_of.is_some() {
+    let as_of_setup = prepare_as_of_probe_setup(storage, executor, table_name, schema.columns.len(), as_of.as_ref())?;
+    if matches!(as_of_setup, Some(AsOfProbeSetup::Fallback)) {
         return Ok(None);
     }
 
@@ -1664,7 +1792,7 @@ pub(super) fn try_index_range_scan_for_scan_with_output_cols(
     if storage.is_branch_active() {
         return Ok(None);
     }
-    let slow_txn = executor.txn_forces_slow_reads_for_table(table_name);
+    let slow_txn = as_of_setup.is_none() && executor.txn_forces_slow_reads_for_table(table_name);
     if slow_txn && !executor.txn_supports_index_probe() {
         return Ok(None);
     }
@@ -1673,17 +1801,23 @@ pub(super) fn try_index_range_scan_for_scan_with_output_cols(
     {
         return Ok(None);
     }
-    let live_schema = storage.catalog().get_table_schema(table_name)?;
-    refuse_plan_of_another_layout(storage, table_name, table_name, schema.as_ref(), &live_schema)?;
+    if as_of_setup.is_none() {
+        let live_schema = storage.catalog().get_table_schema(table_name)?;
+        refuse_plan_of_another_layout(storage, table_name, table_name, schema.as_ref(), &live_schema)?;
+    }
 
     let source_name = alias.as_ref().unwrap_or(table_name);
     let (materialized_predicate, actual_schema) =
         materialize_scan_predicate(executor, predicate, schema.as_ref(), source_name, table_name)?;
 
-    let clean_autocommit = !slow_txn && executor.transaction().is_none();
+    let clean_autocommit = as_of_setup.is_none() && !slow_txn && executor.transaction().is_none();
     let before_stamp = clean_autocommit
         .then(|| crate::storage::implicit_smfi::ImplicitSmfiManager::current_clean_stamp(storage, table_name))
         .flatten();
+    let unchanged_before = match &as_of_setup {
+        Some(AsOfProbeSetup::Ready { snapshot_ts, .. }) => storage.table_unchanged_since(table_name, *snapshot_ts),
+        _ => false,
+    };
 
     let Some(mut row_ids) = guarded_range_row_ids(storage, &spec) else {
         return Ok(None);
@@ -1755,7 +1889,35 @@ pub(super) fn try_index_range_scan_for_scan_with_output_cols(
     const ABORT_BUDGET: std::time::Duration = std::time::Duration::from_millis(100);
     let fetch_started = std::time::Instant::now();
 
-    let tuples = if slow_txn {
+    let tuples = if let Some(AsOfProbeSetup::Ready {
+        snapshot_ts,
+        _gc_pin: _,
+        reader,
+    }) = as_of_setup
+    {
+        if storage.has_uncommitted_index_removals_for_table(table_name) {
+            return Ok(None);
+        }
+        if !(unchanged_before && storage.table_unchanged_since(table_name, snapshot_ts)) {
+            let Some(modified) = storage.snapshot_manager().rows_modified_after(table_name, snapshot_ts, 1024)?
+            else {
+                return Ok(None);
+            };
+            row_ids.extend(modified);
+            row_ids.sort_unstable();
+            row_ids.dedup();
+        }
+        let mut out = Vec::with_capacity(row_ids.len());
+        for (i, row_id) in row_ids.iter().enumerate() {
+            if row_ids.len() >= ABORT_MIN_ROWS && i & 0x3F == 0x3F && fetch_started.elapsed() > ABORT_BUDGET {
+                return Ok(None);
+            }
+            if let Some(tuple) = storage.read_row_version_with_reader(&reader, *row_id)? {
+                out.push(tuple);
+            }
+        }
+        out
+    } else if slow_txn {
         let Some(probed) = probe_slow_txn_rows(storage, executor, table_name, schema.as_ref(), &row_ids)? else {
             return Ok(None);
         };
@@ -1835,19 +1997,21 @@ pub(super) fn try_index_range_scan_for_scan_with_output_cols(
     } else {
         filter_scan_candidates(executor, tuples, actual_schema.clone(), &materialized_predicate)?
     };
-    if let Some(txn) = executor.transaction() {
-        if let Some(ser) = txn.serializable_txn() {
-            let matched: Option<Vec<u64>> =
-                (tuples.len() <= 256).then(|| tuples.iter().filter_map(|t| t.row_id).collect());
-            ser.record_filter(
-                crate::storage::table_locks::MAIN_LEVEL,
-                table_name,
-                schema.as_ref(),
-                Some(&materialized_predicate),
-                executor.parameters(),
-                matched.as_deref(),
-                false,
-            );
+    if as_of.is_none() {
+        if let Some(txn) = executor.transaction() {
+            if let Some(ser) = txn.serializable_txn() {
+                let matched: Option<Vec<u64>> =
+                    (tuples.len() <= 256).then(|| tuples.iter().filter_map(|t| t.row_id).collect());
+                ser.record_filter(
+                    crate::storage::table_locks::MAIN_LEVEL,
+                    table_name,
+                    schema.as_ref(),
+                    Some(&materialized_predicate),
+                    executor.parameters(),
+                    matched.as_deref(),
+                    false,
+                );
+            }
         }
     }
 
@@ -1884,6 +2048,84 @@ pub(super) fn try_index_range_scan_for_scan_with_output_cols(
 ///   invalid casts (`int_col = 'abc'`) and missing `$n` parameters always reach `Evaluator`.
 /// - Re-verifies `(schema_generation, table_epoch)` after fetching candidate
 ///   `RowId`s and re-runs `filter_scan_candidates` unless SMFI proved all predicates exact.
+/// Accelerate JSONB (`@>`, `?`, `?|`, `?&`) and FTS (`@@`) scans via
+/// `GinIndexManager` when a clean GIN index covers the predicate.
+pub(super) fn try_gin_index_for_scan(
+    executor: &Executor,
+    input: &LogicalPlan,
+    predicate: &LogicalExpr,
+) -> Result<Option<Box<dyn PhysicalOperator>>> {
+    let Some(storage) = executor.storage() else {
+        return Ok(None);
+    };
+    let LogicalPlan::Scan {
+        table_name,
+        alias,
+        schema,
+        projection,
+        as_of,
+    } = input
+    else {
+        return Ok(None);
+    };
+    if as_of.is_some()
+        || storage.is_branch_active()
+        || executor.transaction().is_some()
+        || storage.has_uncommitted_writes_for_table(table_name)
+        || executor.get_cte(table_name).is_some()
+        || !storage.gin_indexes().has_table_indexes(table_name)
+        || storage.cached_table_kind(table_name)? != crate::storage::TableKind::Table
+    {
+        return Ok(None);
+    }
+
+    let live_schema = storage.catalog().get_table_schema(table_name)?;
+    refuse_plan_of_another_layout(storage, table_name, table_name, schema.as_ref(), &live_schema)?;
+
+    let source_name = alias.as_ref().unwrap_or(table_name);
+    let (materialized_predicate, actual_schema) =
+        materialize_scan_predicate(executor, predicate, &live_schema, source_name, table_name)?;
+    if Executor::expr_contains_subquery(&materialized_predicate) {
+        return Ok(None);
+    }
+
+    let Some(cands) = storage.gin_indexes().candidate_row_ids_for_predicate(
+        table_name,
+        &materialized_predicate,
+        &live_schema,
+        executor.parameters(),
+    ) else {
+        return Ok(None);
+    };
+
+    let decode_hint = executor.scan_decode_hint_for(table_name);
+    let mut rows = Vec::with_capacity(cands.len());
+    for rid in cands {
+        if let Some(tuple) = fetch_row_with_decode_hint(storage, table_name, rid, &live_schema, decode_hint)? {
+            rows.push(tuple);
+        }
+    }
+
+    let actual_schema =
+        actual_schema.unwrap_or_else(|| Arc::new(schema_with_source(&live_schema, source_name, table_name)));
+    let tuples = if rows.is_empty() {
+        rows
+    } else {
+        filter_scan_candidates(executor, rows, actual_schema.clone(), &materialized_predicate)?
+    };
+
+    Ok(Some(Box::new(
+        ScanOperator::new(
+            table_name.clone(),
+            actual_schema,
+            projection.clone(),
+            tuples,
+            executor.parameters().to_vec(),
+        )
+        .with_timeout(executor.timeout_ctx()),
+    )))
+}
+
 pub(super) fn try_smfi_for_filter_scan(
     executor: &Executor,
     input: &LogicalPlan,
@@ -4041,7 +4283,57 @@ pub(super) fn handle_filtered_scan(executor: &Executor, plan: &LogicalPlan) -> R
                 let base_tuples = if let Some((start_ts, end_ts)) = versions_range {
                     storage.scan_versions_between_tuples(&actual_table_name, start_ts, end_ts, schema.columns.len())?
                 } else if let Some(view) = storage.branch_view()? {
-                    view.scan_at_snapshot(&actual_table_name, &schema, pin_ts)?
+                    let base_tuples = view.scan_at_snapshot(&actual_table_name, &schema, pin_ts)?;
+                    storage.predicate_pushdown().filter_without_pruning(
+                        &actual_table_name,
+                        base_tuples,
+                        pushed_predicates,
+                        &schema,
+                        None,
+                    )
+                } else if storage_predicates_safe && !pushed_predicates.is_empty() {
+                    let filter_preds =
+                        crate::storage::predicate_pushdown::PredicatePushdownManager::compile_filter_predicates(
+                            pushed_predicates,
+                        );
+                    if filter_preds.len() == pushed_predicates.len() {
+                        let mut pred_fn = |tuple: &Tuple| -> Result<bool> {
+                            Ok(filter_preds.iter().all(|fp| {
+                                tuple
+                                    .values
+                                    .get(fp.column_index)
+                                    .is_some_and(|v| fp.evaluate(v))
+                            }))
+                        };
+                        storage.scan_table_at_snapshot_filtered(&actual_table_name, pin_ts, Some(&mut pred_fn))?
+                    } else {
+                        let base_tuples = storage.scan_table_at_snapshot(&actual_table_name, pin_ts)?;
+                        storage.predicate_pushdown().filter_without_pruning(
+                            &actual_table_name,
+                            base_tuples,
+                            pushed_predicates,
+                            &schema,
+                            None,
+                        )
+                    }
+                } else if let Some(pred) = materialized_predicate
+                    .as_ref()
+                    .filter(|p| !Executor::expr_contains_subquery(p))
+                {
+                    let eval_schema = Arc::new(schema_with_source(&schema, source_name, table_name));
+                    let evaluator = crate::sql::Evaluator::with_parameters(eval_schema, executor.parameters().to_vec());
+                    let bound = evaluator.bind(pred.clone());
+                    let mut pred_fn = |tuple: &Tuple| -> Result<bool> {
+                        match evaluator.evaluate(&bound, tuple)? {
+                            Value::Boolean(true) => Ok(true),
+                            Value::Boolean(false) | Value::Null => Ok(false),
+                            other => Err(Error::query_execution(format!(
+                                "Filter predicate must evaluate to boolean, got: {:?}",
+                                other
+                            ))),
+                        }
+                    };
+                    storage.scan_table_at_snapshot_filtered(&actual_table_name, pin_ts, Some(&mut pred_fn))?
                 } else {
                     storage.scan_table_at_snapshot(&actual_table_name, pin_ts)?
                 };
@@ -4205,19 +4497,51 @@ pub(super) fn handle_filtered_scan(executor: &Executor, plan: &LogicalPlan) -> R
 
                         if let Some(smfi_tuples) = smfi_accelerated {
                             smfi_tuples
+                        } else if let Some(gin_cands) = (!storage.is_branch_active()
+                            && executor.transaction().is_none()
+                            && !storage.has_uncommitted_writes_for_table(&actual_table_name))
+                        .then(|| {
+                            materialized_predicate.as_ref().and_then(|pred| {
+                                storage.gin_indexes().candidate_row_ids_for_predicate(
+                                    &actual_table_name,
+                                    pred,
+                                    &schema,
+                                    executor.parameters(),
+                                )
+                            })
+                        })
+                        .flatten()
+                        {
+                            let mut rows = Vec::with_capacity(gin_cands.len());
+                            for rid in gin_cands {
+                                if let Some(t) = fetch_row_with_decode_hint(
+                                    storage,
+                                    &actual_table_name,
+                                    rid,
+                                    &schema,
+                                    decode_hint,
+                                )? {
+                                    rows.push(t);
+                                }
+                            }
+                            rows
                         } else {
                             let selected_columns: Option<Vec<usize>> = match decode_hint {
                                 Some(ScanDecodeHint::Prefix(prefix_len)) => Some((0..*prefix_len).collect()),
                                 Some(ScanDecodeHint::Columns(columns)) => Some(columns.clone()),
                                 None => None,
                             };
-                            let projected_filtered = if let Some(projection) = projection.as_deref() {
-                                storage.scan_table_with_schema_projected_filtered(
-                                    &actual_table_name,
-                                    &schema,
-                                    projection,
-                                    pushed_predicates,
-                                )?
+                            let projected_filtered = if storage_predicates_safe || materialized_predicate.is_none() {
+                                if let Some(projection) = projection.as_deref() {
+                                    storage.scan_table_with_schema_projected_filtered(
+                                        &actual_table_name,
+                                        &schema,
+                                        projection,
+                                        pushed_predicates,
+                                    )?
+                                } else {
+                                    None
+                                }
                             } else {
                                 None
                             };
@@ -4251,6 +4575,30 @@ pub(super) fn handle_filtered_scan(executor: &Executor, plan: &LogicalPlan) -> R
                                 }
                             }
                         }
+                    } else if let Some(gin_cands) = (!storage.is_branch_active()
+                        && executor.transaction().is_none()
+                        && !storage.has_uncommitted_writes_for_table(&actual_table_name))
+                    .then(|| {
+                        materialized_predicate.as_ref().and_then(|pred| {
+                            storage.gin_indexes().candidate_row_ids_for_predicate(
+                                &actual_table_name,
+                                pred,
+                                &schema,
+                                executor.parameters(),
+                            )
+                        })
+                    })
+                    .flatten()
+                    {
+                        let mut rows = Vec::with_capacity(gin_cands.len());
+                        for rid in gin_cands {
+                            if let Some(t) =
+                                fetch_row_with_decode_hint(storage, &actual_table_name, rid, &schema, decode_hint)?
+                            {
+                                rows.push(t);
+                            }
+                        }
+                        rows
                     } else {
                         match decode_hint {
                             Some(ScanDecodeHint::Prefix(prefix_len)) => storage
@@ -4883,6 +5231,16 @@ pub(super) fn handle_table_function(executor: &Executor, plan: &LogicalPlan) -> 
             name if crate::sql::graph_functions::is_graph_table_function(name) => {
                 let rows = crate::sql::graph_functions::execute(executor.storage(), name, args, executor.parameters())?;
                 let schema = crate::sql::graph_functions::schema(name, alias.as_deref())
+                    .ok_or_else(|| Error::query_execution(format!("Unknown table function: {name}")))?;
+                Box::new(MaterializedOperator::new(rows, Arc::new(schema)))
+            }
+            name if crate::sql::index_recommender::is_recommender_table_function(name) => {
+                let rows = crate::sql::index_recommender::execute_srf(
+                    executor.storage(),
+                    args,
+                    executor.parameters(),
+                )?;
+                let schema = crate::sql::index_recommender::srf_schema(name, alias.as_deref())
                     .ok_or_else(|| Error::query_execution(format!("Unknown table function: {name}")))?;
                 Box::new(MaterializedOperator::new(rows, Arc::new(schema)))
             }

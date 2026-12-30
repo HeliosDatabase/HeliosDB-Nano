@@ -102,6 +102,152 @@ pub enum PhysicalPlan {
     },
 }
 
+static EMPTY_PHYSICAL_SCHEMA: std::sync::LazyLock<Arc<Schema>> =
+    std::sync::LazyLock::new(|| Arc::new(Schema::new(Vec::new())));
+
+fn empty_physical_plan() -> PhysicalPlan {
+    PhysicalPlan::TableScan {
+        table_name: String::new(),
+        schema: Arc::clone(&EMPTY_PHYSICAL_SCHEMA),
+        projection: None,
+        as_of: None,
+    }
+}
+
+fn has_as_of_timestamp_expr(as_of: Option<&AsOfClause>) -> bool {
+    let Some(first) = as_of else {
+        return false;
+    };
+    let mut stack = vec![first];
+    while let Some(clause) = stack.pop() {
+        match clause {
+            AsOfClause::TimestampExpr(_) => return true,
+            AsOfClause::VersionsBetween { start, end } => {
+                stack.push(start);
+                stack.push(end);
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+fn push_as_of_expr(as_of: AsOfClause, exprs: &mut Vec<LogicalExpr>) {
+    let mut stack = vec![as_of];
+    while let Some(clause) = stack.pop() {
+        match clause {
+            AsOfClause::TimestampExpr(e) => exprs.push(*e),
+            AsOfClause::VersionsBetween { start, end } => {
+                stack.push(*start);
+                stack.push(*end);
+            }
+            _ => {}
+        }
+    }
+}
+
+fn is_plain_table_scan(plan: &PhysicalPlan) -> bool {
+    matches!(plan, PhysicalPlan::TableScan { as_of, .. } if !has_as_of_timestamp_expr(as_of.as_ref()))
+}
+
+fn is_physical_leaf_or_single_hop(plan: &PhysicalPlan) -> bool {
+    match plan {
+        PhysicalPlan::TableScan { as_of, .. } => !has_as_of_timestamp_expr(as_of.as_ref()),
+        PhysicalPlan::Filter { input, predicate } => {
+            is_plain_table_scan(input) && matches!(predicate, LogicalExpr::DefaultValue)
+        }
+        PhysicalPlan::Limit { input, .. } => is_plain_table_scan(input),
+        PhysicalPlan::Projection { input, exprs, .. } | PhysicalPlan::Sort { input, exprs, .. } => {
+            is_plain_table_scan(input) && exprs.is_empty()
+        }
+        PhysicalPlan::HashJoin { left, right, on, .. } | PhysicalPlan::NestedLoopJoin { left, right, on, .. } => {
+            is_plain_table_scan(left) && is_plain_table_scan(right) && on.is_none()
+        }
+        PhysicalPlan::HashAggregate {
+            input,
+            group_by,
+            aggr_exprs,
+            having,
+        } => {
+            is_plain_table_scan(input) && group_by.is_empty() && aggr_exprs.is_empty() && having.is_none()
+        }
+    }
+}
+
+impl Drop for PhysicalPlan {
+    fn drop(&mut self) {
+        if is_physical_leaf_or_single_hop(self) {
+            return;
+        }
+        let mut stack = vec![std::mem::replace(self, empty_physical_plan())];
+        let mut exprs = Vec::new();
+        while let Some(mut node) = stack.pop() {
+            match &mut node {
+                PhysicalPlan::TableScan { as_of, .. } => {
+                    if let Some(a) = as_of.take() {
+                        push_as_of_expr(a, &mut exprs);
+                    }
+                }
+                PhysicalPlan::Filter { input, predicate } => {
+                    if !is_plain_table_scan(input) {
+                        stack.push(std::mem::replace(&mut **input, empty_physical_plan()));
+                    }
+                    exprs.push(std::mem::replace(predicate, LogicalExpr::DefaultValue));
+                }
+                PhysicalPlan::Projection {
+                    input, exprs: p_exprs, ..
+                } => {
+                    if !is_plain_table_scan(input) {
+                        stack.push(std::mem::replace(&mut **input, empty_physical_plan()));
+                    }
+                    exprs.extend(std::mem::take(p_exprs));
+                }
+                PhysicalPlan::HashJoin { left, right, on, .. }
+                | PhysicalPlan::NestedLoopJoin { left, right, on, .. } => {
+                    if !is_plain_table_scan(left) {
+                        stack.push(std::mem::replace(&mut **left, empty_physical_plan()));
+                    }
+                    if !is_plain_table_scan(right) {
+                        stack.push(std::mem::replace(&mut **right, empty_physical_plan()));
+                    }
+                    if let Some(e) = on.take() {
+                        exprs.push(e);
+                    }
+                }
+                PhysicalPlan::HashAggregate {
+                    input,
+                    group_by,
+                    aggr_exprs,
+                    having,
+                } => {
+                    if !is_plain_table_scan(input) {
+                        stack.push(std::mem::replace(&mut **input, empty_physical_plan()));
+                    }
+                    exprs.extend(std::mem::take(group_by));
+                    exprs.extend(std::mem::take(aggr_exprs));
+                    if let Some(e) = having.take() {
+                        exprs.push(e);
+                    }
+                }
+                PhysicalPlan::Sort {
+                    input, exprs: s_exprs, ..
+                } => {
+                    if !is_plain_table_scan(input) {
+                        stack.push(std::mem::replace(&mut **input, empty_physical_plan()));
+                    }
+                    exprs.extend(std::mem::take(s_exprs));
+                }
+                PhysicalPlan::Limit { input, .. } => {
+                    if !is_plain_table_scan(input) {
+                        stack.push(std::mem::replace(&mut **input, empty_physical_plan()));
+                    }
+                }
+            }
+        }
+        crate::sql::logical_plan::iterative_drop_logical_exprs(exprs);
+    }
+}
+
 /// Physical query planner
 ///
 /// Converts logical plans (which describe WHAT to do) into physical plans
@@ -678,7 +824,7 @@ mod tests {
 
         let physical = planner.plan(logical).unwrap();
 
-        match physical {
+        match &physical {
             PhysicalPlan::TableScan { table_name, .. } => {
                 assert_eq!(table_name, "users");
             }
@@ -709,9 +855,9 @@ mod tests {
 
         let physical = planner.plan(filter).unwrap();
 
-        match physical {
+        match &physical {
             PhysicalPlan::Filter { input, .. } => {
-                assert!(matches!(*input, PhysicalPlan::TableScan { .. }));
+                assert!(matches!(&**input, PhysicalPlan::TableScan { .. }));
             }
             _ => panic!("Expected Filter"),
         }

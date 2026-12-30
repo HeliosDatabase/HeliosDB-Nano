@@ -1420,16 +1420,14 @@ impl<'a> FreezeContext<'a> {
             return Ok(None);
         };
         let plain = tde::open_ref(self.key_manager(), &key, &raw)?.into_owned();
-        let mut tuple: Tuple =
-            bincode::deserialize(&plain).map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+        let was_v2 = super::row_format_v2::is_v2_row(&plain);
+        let mut tuple: Tuple = super::row_format_v2::decode_row_auto(&plain)?;
         if !tuple.values.iter().any(is_storage_reference) {
             return Ok(Some(plain));
         }
         let schema = self.schema_for_references(table)?;
         resolve_tuple_references(self.db, &self.freeze.dictionaries, table, row, &schema, &mut tuple)?;
-        Ok(Some(bincode::serialize(&tuple).map_err(|e| {
-            Error::storage(format!("Failed to serialize tuple: {e}"))
-        })?))
+        Ok(Some(super::row_format_v2::encode_row_for_storage(&tuple, was_v2)?))
     }
 
     /// The columns a row's references are resolved by: the catalog's record, as it
@@ -1578,8 +1576,7 @@ fn stage_copy(
             if let Some(definition) = scope.isolated.as_ref().and_then(|record| record.definition()) {
                 let sets = branch_view::key_index_sets(definition);
                 if !sets.is_empty() {
-                    let tuple: Tuple = bincode::deserialize(plain)
-                        .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                    let tuple: Tuple = super::row_format_v2::decode_row_auto(plain)?;
                     for set in &sets {
                         if let Some(encoded) = branch_view::encode_positions(&tuple, &set.positions) {
                             target.put(branch_view::key_index_key(level, table, set, &encoded, row), b"");
@@ -2091,7 +2088,7 @@ impl StorageEngine {
         }
         match snapshots.read_at_snapshot_sourced(at.table, row, at.anchor)? {
             Some((super::time_travel::ImageSource::Version(written), image)) if layout.changed_since(written) => {
-                let mut tuple: Tuple = bincode::deserialize(&image)
+                let mut tuple: Tuple = super::row_format_v2::decode_row_auto(&image)
                     .map_err(|e| Error::storage(format!("Failed to deserialize a row version: {e}")))?;
                 let time = snapshots.version_layout_time(at.table, row, written)?;
                 if let Some(cause) = layout.try_bring_forward(time, &mut tuple) {
@@ -2108,7 +2105,7 @@ impl StorageEngine {
                     .map_err(|e| Error::storage(format!("Failed to serialize a row version: {e}")))
             }
             Some((source, image)) => {
-                let mut tuple: Tuple = bincode::deserialize(&image)
+                let mut tuple: Tuple = super::row_format_v2::decode_row_auto(&image)
                     .map_err(|e| Error::storage(format!("Failed to deserialize a row version: {e}")))?;
                 if !snapshots.normalize_snapshot_tuple(at.table, row, source, &mut tuple)? {
                     return Ok(Some(image));
@@ -2140,7 +2137,7 @@ impl StorageEngine {
                     .read_at_snapshot_sourced(table, row, at.anchor)?
                 {
                     Some((source, image)) => {
-                        let mut tuple: Tuple = bincode::deserialize(&image)
+                        let mut tuple: Tuple = super::row_format_v2::decode_row_auto(&image)
                             .map_err(|e| Error::storage(format!("Failed to deserialize an anchor row: {e}")))?;
                         if self
                             .snapshot_manager()
@@ -2426,8 +2423,7 @@ impl StorageEngine {
                     continue;
                 }
                 let plain = tde::open_ref(self.key_manager_ref(), &key, &raw)?;
-                let mut current_tuple: Tuple = bincode::deserialize(&plain)
-                    .map_err(|e| Error::storage(format!("Failed to deserialize tuple: {e}")))?;
+                let mut current_tuple: Tuple = super::row_format_v2::decode_row_auto(&plain)?;
                 if current_tuple.values.iter().any(is_storage_reference) {
                     let loaded = match &schema {
                         Some(cached) => Arc::clone(cached),

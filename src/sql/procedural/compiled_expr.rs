@@ -144,7 +144,10 @@ impl CompiledPlExpr {
         let norm = crate::sql::pg_frontend::lexer_norm::normalize_pg_tokens(trimmed);
         let sql = format!("SELECT {norm}");
         let dialect = crate::sql::pg_dialect::PgDialect;
-        let mut statements = crate::sql::stmt_depth::parse_sql(&dialect, &sql).ok()?;
+        crate::sql::parser::check_sql_lexical_depth(&sql).ok()?;
+        let statements = crate::sql::parser::SafeStatements(crate::sql::stmt_depth::parse_sql(&dialect, &sql).ok()?);
+        crate::sql::parser::check_statements_expr_depth(&statements.0).ok()?;
+        let mut statements = statements.into_inner();
         let stmt = statements.pop()?;
         if !statements.is_empty() {
             return None;

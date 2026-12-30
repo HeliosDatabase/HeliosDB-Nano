@@ -61,6 +61,7 @@ pub struct Evaluator {
     /// Trigger row context for NEW and OLD row access (only set during trigger execution)
     /// Uses the TriggerRowContext from triggers module
     trigger_row_context: Option<(super::triggers::TriggerRowContext, Arc<Schema>)>,
+    eval_depth: std::sync::atomic::AtomicUsize,
 }
 
 impl Evaluator {
@@ -70,6 +71,7 @@ impl Evaluator {
             schema,
             parameters: Vec::new(),
             trigger_row_context: None,
+            eval_depth: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -79,6 +81,7 @@ impl Evaluator {
             schema,
             parameters,
             trigger_row_context: None,
+            eval_depth: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -100,6 +103,7 @@ impl Evaluator {
             schema,
             parameters,
             trigger_row_context: Some((trigger_row_context, row_schema)),
+            eval_depth: std::sync::atomic::AtomicUsize::new(0),
         }
     }
 
@@ -188,98 +192,218 @@ fn rewrite_leaves(
     on_column: &mut dyn FnMut(Option<String>, String) -> LogicalExpr,
     on_function: &mut dyn FnMut(String) -> String,
 ) -> LogicalExpr {
-    match expr {
-        LogicalExpr::Column { table, name } => on_column(table, name),
-        LogicalExpr::BinaryExpr { left, op, right } => LogicalExpr::BinaryExpr {
-            left: rewrite_boxed(left, on_column, on_function),
-            op,
-            right: rewrite_boxed(right, on_column, on_function),
-        },
-        LogicalExpr::UnaryExpr { op, expr } => LogicalExpr::UnaryExpr {
-            op,
-            expr: rewrite_boxed(expr, on_column, on_function),
-        },
-        LogicalExpr::IsNull { expr, is_null } => LogicalExpr::IsNull {
-            expr: rewrite_boxed(expr, on_column, on_function),
-            is_null,
-        },
-        LogicalExpr::Between {
-            expr,
-            low,
-            high,
-            negated,
-        } => LogicalExpr::Between {
-            expr: rewrite_boxed(expr, on_column, on_function),
-            low: rewrite_boxed(low, on_column, on_function),
-            high: rewrite_boxed(high, on_column, on_function),
-            negated,
-        },
-        LogicalExpr::InList { expr, list, negated } => LogicalExpr::InList {
-            expr: rewrite_boxed(expr, on_column, on_function),
-            list: rewrite_vec(list, on_column, on_function),
-            negated,
-        },
-        LogicalExpr::InSet { expr, values, negated } => LogicalExpr::InSet {
-            expr: rewrite_boxed(expr, on_column, on_function),
-            values,
-            negated,
-        },
-        LogicalExpr::Case {
-            expr,
-            when_then,
-            else_result,
-        } => LogicalExpr::Case {
-            expr: expr.map(|e| rewrite_boxed(e, on_column, on_function)),
-            when_then: when_then
-                .into_iter()
-                .map(|(w, t)| {
-                    (
-                        rewrite_leaves(w, on_column, on_function),
-                        rewrite_leaves(t, on_column, on_function),
-                    )
-                })
-                .collect(),
-            else_result: else_result.map(|e| rewrite_boxed(e, on_column, on_function)),
-        },
-        LogicalExpr::Cast { expr, data_type } => LogicalExpr::Cast {
-            expr: rewrite_boxed(expr, on_column, on_function),
-            data_type,
-        },
-        LogicalExpr::ScalarFunction { fun, args } => LogicalExpr::ScalarFunction {
-            fun: on_function(fun),
-            args: rewrite_vec(args, on_column, on_function),
-        },
-        LogicalExpr::ArraySubscript { array, index } => LogicalExpr::ArraySubscript {
-            array: rewrite_boxed(array, on_column, on_function),
-            index: rewrite_boxed(index, on_column, on_function),
-        },
-        LogicalExpr::Tuple { items } => LogicalExpr::Tuple {
-            items: rewrite_vec(items, on_column, on_function),
-        },
-        // Leaves and operator-managed / sub-plan nodes: returned unchanged.
-        // AggregateFunction & WindowFunction are evaluated by their dedicated
-        // operators; subquery plans resolve against their own schemas.
-        other => other,
+    enum Step {
+        Visit(LogicalExpr),
+        BuildBinary(super::BinaryOperator),
+        BuildUnary(super::UnaryOperator),
+        BuildIsNull(bool),
+        BuildBetween(bool),
+        BuildInList { len: usize, negated: bool },
+        BuildInSet { values: std::collections::HashSet<Value>, negated: bool },
+        BuildCase { has_expr: bool, when_len: usize, has_else: bool },
+        BuildCast(DataType),
+        BuildScalarFunction { fun: String, len: usize },
+        BuildArraySubscript,
+        BuildTuple(usize),
     }
-}
 
-fn rewrite_boxed(
-    expr: Box<LogicalExpr>,
-    on_column: &mut dyn FnMut(Option<String>, String) -> LogicalExpr,
-    on_function: &mut dyn FnMut(String) -> String,
-) -> Box<LogicalExpr> {
-    Box::new(rewrite_leaves(*expr, on_column, on_function))
-}
+    let mut work = vec![Step::Visit(expr)];
+    let mut out: Vec<LogicalExpr> = Vec::new();
 
-fn rewrite_vec(
-    exprs: Vec<LogicalExpr>,
-    on_column: &mut dyn FnMut(Option<String>, String) -> LogicalExpr,
-    on_function: &mut dyn FnMut(String) -> String,
-) -> Vec<LogicalExpr> {
-    exprs
-        .into_iter()
-        .map(|e| rewrite_leaves(e, on_column, on_function))
-        .collect()
+    while let Some(step) = work.pop() {
+        match step {
+            Step::Visit(node) => match node {
+                LogicalExpr::Column { table, name } => out.push(on_column(table, name)),
+                LogicalExpr::BinaryExpr { left, op, right } => {
+                    work.push(Step::BuildBinary(op));
+                    work.push(Step::Visit(*right));
+                    work.push(Step::Visit(*left));
+                }
+                LogicalExpr::UnaryExpr { op, expr } => {
+                    work.push(Step::BuildUnary(op));
+                    work.push(Step::Visit(*expr));
+                }
+                LogicalExpr::IsNull { expr, is_null } => {
+                    work.push(Step::BuildIsNull(is_null));
+                    work.push(Step::Visit(*expr));
+                }
+                LogicalExpr::Between {
+                    expr,
+                    low,
+                    high,
+                    negated,
+                } => {
+                    work.push(Step::BuildBetween(negated));
+                    work.push(Step::Visit(*high));
+                    work.push(Step::Visit(*low));
+                    work.push(Step::Visit(*expr));
+                }
+                LogicalExpr::InList { expr, list, negated } => {
+                    let len = list.len();
+                    work.push(Step::BuildInList { len, negated });
+                    for item in list.into_iter().rev() {
+                        work.push(Step::Visit(item));
+                    }
+                    work.push(Step::Visit(*expr));
+                }
+                LogicalExpr::InSet { expr, values, negated } => {
+                    work.push(Step::BuildInSet { values, negated });
+                    work.push(Step::Visit(*expr));
+                }
+                LogicalExpr::Case {
+                    expr,
+                    when_then,
+                    else_result,
+                } => {
+                    let has_expr = expr.is_some();
+                    let when_len = when_then.len();
+                    let has_else = else_result.is_some();
+                    work.push(Step::BuildCase {
+                        has_expr,
+                        when_len,
+                        has_else,
+                    });
+                    if let Some(el) = else_result {
+                        work.push(Step::Visit(*el));
+                    }
+                    for (w, t) in when_then.into_iter().rev() {
+                        work.push(Step::Visit(t));
+                        work.push(Step::Visit(w));
+                    }
+                    if let Some(e) = expr {
+                        work.push(Step::Visit(*e));
+                    }
+                }
+                LogicalExpr::Cast { expr, data_type } => {
+                    work.push(Step::BuildCast(data_type));
+                    work.push(Step::Visit(*expr));
+                }
+                LogicalExpr::ScalarFunction { fun, args } => {
+                    let len = args.len();
+                    let fun = on_function(fun);
+                    work.push(Step::BuildScalarFunction { fun, len });
+                    for a in args.into_iter().rev() {
+                        work.push(Step::Visit(a));
+                    }
+                }
+                LogicalExpr::ArraySubscript { array, index } => {
+                    work.push(Step::BuildArraySubscript);
+                    work.push(Step::Visit(*index));
+                    work.push(Step::Visit(*array));
+                }
+                LogicalExpr::Tuple { items } => {
+                    let len = items.len();
+                    work.push(Step::BuildTuple(len));
+                    for item in items.into_iter().rev() {
+                        work.push(Step::Visit(item));
+                    }
+                }
+                other => out.push(other),
+            },
+            Step::BuildBinary(op) => {
+                if let (Some(right), Some(left)) = (out.pop(), out.pop()) {
+                    out.push(LogicalExpr::BinaryExpr {
+                        left: Box::new(left),
+                        op,
+                        right: Box::new(right),
+                    });
+                }
+            }
+            Step::BuildUnary(op) => {
+                if let Some(expr) = out.pop() {
+                    out.push(LogicalExpr::UnaryExpr {
+                        op,
+                        expr: Box::new(expr),
+                    });
+                }
+            }
+            Step::BuildIsNull(is_null) => {
+                if let Some(expr) = out.pop() {
+                    out.push(LogicalExpr::IsNull {
+                        expr: Box::new(expr),
+                        is_null,
+                    });
+                }
+            }
+            Step::BuildBetween(negated) => {
+                if let (Some(high), Some(low), Some(expr)) = (out.pop(), out.pop(), out.pop()) {
+                    out.push(LogicalExpr::Between {
+                        expr: Box::new(expr),
+                        low: Box::new(low),
+                        high: Box::new(high),
+                        negated,
+                    });
+                }
+            }
+            Step::BuildInList { len, negated } => {
+                let start = out.len().saturating_sub(len);
+                let list = out.split_off(start);
+                if let Some(expr) = out.pop() {
+                    out.push(LogicalExpr::InList {
+                        expr: Box::new(expr),
+                        list,
+                        negated,
+                    });
+                }
+            }
+            Step::BuildInSet { values, negated } => {
+                if let Some(expr) = out.pop() {
+                    out.push(LogicalExpr::InSet {
+                        expr: Box::new(expr),
+                        values,
+                        negated,
+                    });
+                }
+            }
+            Step::BuildCase {
+                has_expr,
+                when_len,
+                has_else,
+            } => {
+                let else_result = if has_else { out.pop().map(Box::new) } else { None };
+                let pairs_start = out.len().saturating_sub(when_len * 2);
+                let flat = out.split_off(pairs_start);
+                let mut when_then = Vec::with_capacity(when_len);
+                let mut iter = flat.into_iter();
+                while let (Some(w), Some(t)) = (iter.next(), iter.next()) {
+                    when_then.push((w, t));
+                }
+                let expr = if has_expr { out.pop().map(Box::new) } else { None };
+                out.push(LogicalExpr::Case {
+                    expr,
+                    when_then,
+                    else_result,
+                });
+            }
+            Step::BuildCast(data_type) => {
+                if let Some(expr) = out.pop() {
+                    out.push(LogicalExpr::Cast {
+                        expr: Box::new(expr),
+                        data_type,
+                    });
+                }
+            }
+            Step::BuildScalarFunction { fun, len } => {
+                let start = out.len().saturating_sub(len);
+                let args = out.split_off(start);
+                out.push(LogicalExpr::ScalarFunction { fun, args });
+            }
+            Step::BuildArraySubscript => {
+                if let (Some(index), Some(array)) = (out.pop(), out.pop()) {
+                    out.push(LogicalExpr::ArraySubscript {
+                        array: Box::new(array),
+                        index: Box::new(index),
+                    });
+                }
+            }
+            Step::BuildTuple(len) => {
+                let start = out.len().saturating_sub(len);
+                let items = out.split_off(start);
+                out.push(LogicalExpr::Tuple { items });
+            }
+        }
+    }
+    out.pop().unwrap_or(LogicalExpr::Wildcard)
 }
 
 /// Parse the TEXT form of a timestamp literal into the engine's UTC
@@ -541,6 +665,17 @@ impl Evaluator {
                 | LogicalExpr::Parameter { .. }
         ) {
             crate::stack_guard::check()?;
+        }
+        struct EvalDepthGuard<'a>(&'a std::sync::atomic::AtomicUsize);
+        impl Drop for EvalDepthGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, std::sync::atomic::Ordering::Relaxed);
+            }
+        }
+        let depth = self.eval_depth.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+        let _depth_guard = EvalDepthGuard(&self.eval_depth);
+        if depth > super::parser::MAX_EXPR_DEPTH + 16 {
+            return Err(Error::sql_state("54001", "expression exceeds maximum nesting depth"));
         }
         match expr {
             LogicalExpr::Literal(value) => Ok(value.clone()),
@@ -1174,6 +1309,8 @@ impl Evaluator {
             "__pg_is_json" => crate::sql::pg_eval_helpers::eval_pg_is_json(&arg_values),
             "__pg_overlay" => crate::sql::pg_eval_helpers::eval_pg_overlay(&arg_values),
             "__pg_op" => crate::sql::pg_eval_helpers::eval_pg_custom_op(&arg_values),
+            "__mysql_div" => self.eval_mysql_div(&arg_values),
+            "__mysql_int_div" => self.eval_mysql_int_div(&arg_values),
             "__hdb_array" => Ok(Value::Array(arg_values)),
             "__pg_unary_op" => crate::sql::pg_eval_helpers::eval_pg_unary_op(&arg_values),
             "__pg_at_time_zone" => {
@@ -2214,15 +2351,58 @@ impl Evaluator {
     }
 
     fn recommend_indexes_json(args: &[Value]) -> Result<Value> {
-        let sql = Self::required_string_arg(args, 0, "heliosdb_recommend_indexes")?;
-        Ok(Value::Json(
-            serde_json::Value::Array(Self::recommendations_for_sql(sql)).to_string(),
-        ))
+        let arg_opt = match args.first() {
+            None | Some(Value::Null) => None,
+            Some(Value::String(s)) | Some(Value::Json(s)) => Some(s.as_str()),
+            Some(_) => {
+                return Err(Error::query_execution(
+                    "heliosdb_recommend_indexes() argument must be text",
+                ))
+            }
+        };
+        let recs = crate::sql::index_recommender::recommend_for_sql_or_engine(
+            crate::sql::sequences::current_engine().as_deref(),
+            arg_opt,
+        )?;
+        let json_recs: Vec<serde_json::Value> = recs
+            .into_iter()
+            .map(|r| {
+                serde_json::json!({
+                    "table": r.table_name,
+                    "columns": r.columns,
+                    "index_type": r.index_type.as_str(),
+                    "estimated_selectivity": r.estimated_selectivity,
+                    "estimated_scan_savings": r.estimated_scan_savings,
+                    "roi_score": r.roi_score,
+                    "reason": r.reason,
+                    "create_statement": r.create_statement,
+                })
+            })
+            .collect();
+        Ok(Value::Json(serde_json::Value::Array(json_recs).to_string()))
     }
 
     fn self_drive_plan_json(args: &[Value]) -> Result<Value> {
         let sql = Self::required_string_arg(args, 0, "heliosdb_self_drive_plan")?;
-        let recommendations = Self::recommendations_for_sql(sql);
+        let recs = crate::sql::index_recommender::recommend_for_sql_or_engine(
+            crate::sql::sequences::current_engine().as_deref(),
+            Some(sql),
+        )?;
+        let recommendations: Vec<serde_json::Value> = recs
+            .into_iter()
+            .map(|r| {
+                serde_json::json!({
+                    "table": r.table_name,
+                    "columns": r.columns,
+                    "index_type": r.index_type.as_str(),
+                    "estimated_selectivity": r.estimated_selectivity,
+                    "estimated_scan_savings": r.estimated_scan_savings,
+                    "roi_score": r.roi_score,
+                    "reason": r.reason,
+                    "create_statement": r.create_statement,
+                })
+            })
+            .collect();
         let plan = serde_json::json!({
             "mode": "preview",
             "safe_loop": [
@@ -2235,48 +2415,6 @@ impl Evaluator {
             "auto_promote": false,
         });
         Ok(Value::Json(plan.to_string()))
-    }
-
-    fn recommendations_for_sql(sql: &str) -> Vec<serde_json::Value> {
-        let lower = sql.to_ascii_lowercase();
-        let Some(from_pos) = lower.find(" from ") else {
-            return Vec::new();
-        };
-        let after_from = &sql[from_pos + 6..];
-        let table = after_from
-            .split_whitespace()
-            .next()
-            .unwrap_or_default()
-            .trim_matches(|c: char| c == '"' || c == '`' || c == ';');
-        if table.is_empty() {
-            return Vec::new();
-        }
-
-        let Some(where_pos) = lower.find(" where ") else {
-            return Vec::new();
-        };
-        let after_where = &sql[where_pos + 7..];
-        let column = after_where
-            .split(|c: char| c == '=' || c == '<' || c == '>' || c.is_whitespace())
-            .find(|part| {
-                let p = part.trim_matches(|c: char| c == '"' || c == '`' || c == '(' || c == ')');
-                !p.is_empty() && !matches!(p.to_ascii_lowercase().as_str(), "and" | "or" | "not")
-            })
-            .unwrap_or_default()
-            .trim_matches(|c: char| c == '"' || c == '`' || c == '(' || c == ')');
-        if column.is_empty() {
-            return Vec::new();
-        }
-
-        let index_name = format!("idx_{}_{}", table.replace('.', "_"), column);
-        vec![serde_json::json!({
-            "table": table,
-            "columns": [column],
-            "index_type": "btree",
-            "roi_score": 70.0,
-            "reason": "Frequent filtered lookup candidate detected from SQL text",
-            "create_statement": format!("CREATE INDEX {} ON {} ({})", index_name, table, column),
-        })]
     }
 
     fn required_string_arg<'a>(args: &'a [Value], index: usize, function_name: &str) -> Result<&'a str> {
@@ -5568,6 +5706,115 @@ impl Evaluator {
         }
     }
 
+    /// MySQL `/` operator: exact decimal division with `div_precision_increment = 4`
+    /// for integer and numeric operands, preserving `Float4`/`Float8`, `Interval`,
+    /// `PgScalar`, `Null`, and division-by-zero behavior.
+    fn eval_mysql_div(&self, arg_values: &[Value]) -> Result<Value> {
+        let [left, right] = arg_values else {
+            return Err(Error::query_execution("__mysql_div requires exactly 2 arguments"));
+        };
+        if matches!(left, Value::Null) || matches!(right, Value::Null) {
+            return Ok(Value::Null);
+        }
+        if matches!(left, Value::PgScalar(_)) || matches!(right, Value::PgScalar(_)) {
+            if let Some(v) = crate::pg_scalar::eval_arith('/', left, right)? {
+                return Ok(v);
+            }
+        }
+        if matches!(left, Value::Interval(_)) {
+            return self.arithmetic_divide(left, right);
+        }
+        if let Some(v) =
+            crate::sql::numeric_special::special_arith(crate::sql::numeric_special::ArithOp::Div, left, right)?
+        {
+            return Ok(v);
+        }
+        if self.is_zero(right) {
+            return Err(Error::sql_state("22012", "Division by zero"));
+        }
+        if matches!(left, Value::Float4(_) | Value::Float8(_))
+            || matches!(right, Value::Float4(_) | Value::Float8(_))
+        {
+            return self.arithmetic_divide(left, right);
+        }
+        fn to_decimal(v: &Value) -> Option<Result<Decimal>> {
+            match v {
+                Value::Boolean(b) => Some(Ok(Decimal::from(i64::from(*b)))),
+                Value::Int2(n) => Some(Ok(Decimal::from(*n))),
+                Value::Int4(n) => Some(Ok(Decimal::from(*n))),
+                Value::Int8(n) => Some(Ok(Decimal::from(*n))),
+                Value::Numeric(s) => Some(
+                    s.parse::<Decimal>()
+                        .map_err(|e| Error::query_execution(format!("Invalid numeric value '{}': {}", s, e))),
+                ),
+                _ => None,
+            }
+        }
+        if let (Some(l_res), Some(r_res)) = (to_decimal(left), to_decimal(right)) {
+            let l_dec = l_res?;
+            let r_dec = r_res?;
+            if r_dec.is_zero() {
+                return Err(Error::sql_state("22012", "Division by zero"));
+            }
+            let q = l_dec
+                .checked_div(r_dec)
+                .ok_or_else(|| Error::query_execution("Numeric division overflow"))?;
+            let target_scale = (l_dec.scale().saturating_add(4)).min(28) as i32;
+            let scaled = scale_numeric_decimal(q, target_scale, true);
+            return Ok(Value::Numeric(scaled.to_string()));
+        }
+        self.arithmetic_divide(left, right)
+    }
+
+    /// MySQL `DIV` operator: truncated integer quotient toward zero.
+    fn eval_mysql_int_div(&self, arg_values: &[Value]) -> Result<Value> {
+        let [left, right] = arg_values else {
+            return Err(Error::query_execution("DIV requires exactly 2 arguments"));
+        };
+        if matches!(left, Value::Null) || matches!(right, Value::Null) {
+            return Ok(Value::Null);
+        }
+        if self.is_zero(right) {
+            return Err(Error::sql_state("22012", "Division by zero"));
+        }
+        fn to_decimal(v: &Value) -> Result<Decimal> {
+            match v {
+                Value::Boolean(b) => Ok(Decimal::from(i64::from(*b))),
+                Value::Int2(n) => Ok(Decimal::from(*n)),
+                Value::Int4(n) => Ok(Decimal::from(*n)),
+                Value::Int8(n) => Ok(Decimal::from(*n)),
+                Value::Float4(f) => Decimal::try_from(*f)
+                    .map_err(|e| Error::query_execution(format!("Invalid float for DIV: {e}"))),
+                Value::Float8(f) => Decimal::try_from(*f)
+                    .map_err(|e| Error::query_execution(format!("Invalid float for DIV: {e}"))),
+                Value::Numeric(s) | Value::String(s) => s
+                    .trim()
+                    .parse::<Decimal>()
+                    .map_err(|e| Error::query_execution(format!("Invalid numeric value '{}': {}", s, e))),
+                other => Err(Error::query_execution(format!("Cannot apply DIV to {:?}", other))),
+            }
+        }
+        let l = to_decimal(left)?;
+        let r = to_decimal(right)?;
+        if r.is_zero() {
+            return Err(Error::sql_state("22012", "Division by zero"));
+        }
+        let q = l
+            .checked_div(r)
+            .ok_or_else(|| Error::query_execution("Numeric division overflow"))?
+            .trunc();
+        if let Some(i) = q.to_i64() {
+            Ok(Value::Int8(i))
+        } else {
+            let text = if q.is_zero() {
+                "0".to_string()
+            } else {
+                q.normalize().to_string()
+            };
+            Ok(Value::Numeric(text))
+        }
+    }
+
     /// Convert a value to boolean
     fn to_boolean(&self, value: &Value) -> Result<bool> {
         match value {
@@ -6327,6 +6574,9 @@ impl Evaluator {
         // itself; timestamps retain the existing UTC microsecond text format.
         match value {
             Value::String(s) | Value::Json(s) => s,
+            Value::Bytes(b) if crate::sql::params::sql_dialect_name() == "mysql" => {
+                String::from_utf8_lossy(&b).into_owned()
+            }
             Value::Uuid(u) => u.to_string(),
             Value::Timestamp(ts) => ts.format("%Y-%m-%d %H:%M:%S%.6f+00").to_string(),
             Value::Date(date) => date.format("%Y-%m-%d").to_string(),

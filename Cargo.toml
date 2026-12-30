@@ -3,7 +3,7 @@ members = [".", "bindings/python"]
 
 [package]
 name = "heliosdb-nano"
-version = "5.6.0"
+version = "5.7.0"
 edition = "2021"
 rust-version = "1.88"
 authors = ["Daniel Moya <daniel.moya@HeliosDatabase.com>"]
@@ -153,7 +153,6 @@ hex = "0.4"
 # which is what "quantum-ready TLS" (this feature's whole point) requires.
 rustls = { version = "0.23", default-features = false, features = ["prefer-post-quantum"] }
 tokio-rustls = "0.26"
-rustls-pemfile = "2.0"
 jsonwebtoken = "9"
 # AWS-LC: already in every build as the rustls backend ("prefer-post-quantum"
 # above). A direct dependency so the MySQL listener can do the RSA-OAEP
@@ -169,7 +168,7 @@ ryu = "1"
 serde = { version = "1.0", features = ["derive"] }
 serde_json = "1.0"
 serde_ignored = "0.1"  # config loader: report unknown keys (v03.4)
-serde_yaml = "0.9"
+yaml-rust2 = "0.8"
 bincode = "1.3"
 
 # Compression (for dump/backup functionality)
@@ -278,7 +277,7 @@ rustyline = "14"
 prettytable-rs = "0.10"
 colored = "2"
 terminal_size = "0.4"
-indicatif = "0.17"
+indicatif = "0.18"
 
 # Optional global allocator for the standalone server/CLI binary (NOT in `embedded`
 # so Python/FFI cdylibs never override the host process allocator).

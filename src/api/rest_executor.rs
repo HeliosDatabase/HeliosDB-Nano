@@ -625,7 +625,30 @@ impl RestExecutor {
         limit: Option<usize>,
         offset: Option<usize>,
     ) -> Result<(Vec<Tuple>, Vec<String>)> {
-        self.select_with_rls(table, select_cols, filters, order, limit, offset, RowScope::All)
+        self.select_with_rls_as_of(table, select_cols, filters, order, limit, offset, RowScope::All, None)
+    }
+
+    /// Execute a SELECT query with optional `AS OF` time-travel clause.
+    pub fn select_as_of(
+        &self,
+        table: &str,
+        select_cols: &str,
+        filters: &[(String, String)],
+        order: Option<&str>,
+        limit: Option<usize>,
+        offset: Option<usize>,
+        as_of_clause: Option<&str>,
+    ) -> Result<(Vec<Tuple>, Vec<String>)> {
+        self.select_with_rls_as_of(
+            table,
+            select_cols,
+            filters,
+            order,
+            limit,
+            offset,
+            RowScope::All,
+            as_of_clause,
+        )
     }
 
     /// Execute a SELECT query with implicit Row-Level Security filtering.
@@ -647,6 +670,22 @@ impl RestExecutor {
         offset: Option<usize>,
         scope: RowScope<'_>,
     ) -> Result<(Vec<Tuple>, Vec<String>)> {
+        self.select_with_rls_as_of(table, select_cols, filters, order, limit, offset, scope, None)
+    }
+
+    /// Execute a SELECT query with implicit Row-Level Security filtering and optional `AS OF`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn select_with_rls_as_of(
+        &self,
+        table: &str,
+        select_cols: &str,
+        filters: &[(String, String)],
+        order: Option<&str>,
+        limit: Option<usize>,
+        offset: Option<usize>,
+        scope: RowScope<'_>,
+        as_of_clause: Option<&str>,
+    ) -> Result<(Vec<Tuple>, Vec<String>)> {
         self.on_main(|db| {
             let relation = Relation::find(db, table)?;
             let selected = relation.selected(select_cols)?;
@@ -659,7 +698,10 @@ impl RestExecutor {
             );
             let mut params: Vec<Value> = Vec::new();
             let condition = relation.where_clause(filters, scope, &mut params)?;
-            let mut sql = format!("SELECT {list} FROM {}{condition}", relation.sql_name);
+            let mut sql = match as_of_clause {
+                Some(clause) => format!("SELECT {list} FROM {} {clause}{condition}", relation.sql_name),
+                None => format!("SELECT {list} FROM {}{condition}", relation.sql_name),
+            };
 
             // ORDER BY
             if let Some(order) = order {

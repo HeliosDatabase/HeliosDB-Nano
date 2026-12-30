@@ -3,7 +3,7 @@
 //! Tests to verify that the SQL parser and executor are resistant to
 //! common SQL injection attack patterns.
 
-use heliosdb_nano::{EmbeddedDatabase, Result};
+use heliosdb_nano::{EmbeddedDatabase, Value};
 
 #[test]
 fn test_sql_injection_classic_attack() {
@@ -17,33 +17,20 @@ fn test_sql_injection_classic_attack() {
     db.execute("INSERT INTO users (id, username, password) VALUES (1, 'admin', 'secret')")
         .expect("Failed to insert data");
 
-    // Attempt SQL injection in WHERE clause
+    // Attempt SQL injection in WHERE clause via parameterized binding
     let malicious_input = "' OR '1'='1";
-    let result = db.query(
-        &format!("SELECT * FROM users WHERE username = '{}'", malicious_input),
-        &[],
+    let results = db
+        .query_params(
+            "SELECT * FROM users WHERE username = $1",
+            &[Value::String(malicious_input.to_string())],
+        )
+        .expect("Parameterized query should execute cleanly without SQL syntax error");
+
+    assert!(
+        results.is_empty(),
+        "SQL injection attack succeeded! Found {} rows when expecting 0",
+        results.len()
     );
-
-    // This should either:
-    // 1. Return no results (injection failed - parser treats as literal string)
-    // 2. Return error (malformed SQL)
-    // It should NOT return all users
-
-    match result {
-        Ok(results) => {
-            // If query succeeds, it should return 0 results (injection failed)
-            // because the parser treats the whole thing as a literal string
-            assert!(
-                results.is_empty(),
-                "SQL injection attack succeeded! Found {} rows when expecting 0",
-                results.len()
-            );
-        }
-        Err(e) => {
-            // Parse error is also acceptable - means injection was rejected
-            println!("SQL injection rejected with error: {}", e);
-        }
-    }
 }
 
 #[test]
@@ -53,30 +40,41 @@ fn test_sql_injection_union_based() {
         .expect("Failed to create in-memory database");
 
     db.execute("CREATE TABLE users (id INT, username TEXT)")
-        .expect("Failed to create table");
+        .expect("Failed to create users table");
+    db.execute("CREATE TABLE passwords (id INT, password TEXT)")
+        .expect("Failed to create passwords table");
 
     db.execute("INSERT INTO users (id, username) VALUES (1, 'alice')")
-        .expect("Failed to insert data");
+        .expect("Failed to insert user");
+    db.execute("INSERT INTO passwords (id, password) VALUES (1, 'super_secret')")
+        .expect("Failed to insert password");
 
-    // Attempt UNION injection
-    let malicious_input = "1' UNION SELECT id, password FROM passwords --";
-    let result = db.query(
-        &format!("SELECT * FROM users WHERE id = {}", malicious_input),
-        &[],
+    // Attempt UNION injection via parameterized binding: must succeed cleanly with 0 rows
+    // and never leak rows from `passwords` or rely on an unclosed-quote syntax error.
+    let malicious_input = "x' UNION SELECT id, password FROM passwords --";
+    let rows = db
+        .query_params(
+            "SELECT id, username FROM users WHERE username = $1",
+            &[Value::String(malicious_input.to_string())],
+        )
+        .expect("Parameterized UNION injection attempt should execute safely");
+
+    assert!(
+        rows.is_empty(),
+        "UNION injection attack leaked {} rows!",
+        rows.len()
     );
 
-    // Should fail - either parse error or no results
-    match result {
-        Ok(results) => {
-            assert!(
-                results.is_empty(),
-                "UNION injection attack succeeded!"
-            );
-        }
-        Err(e) => {
-            println!("UNION injection rejected: {}", e);
-        }
-    }
+    // Also verify unparameterized stacked-query injection is rejected cleanly.
+    let stacked = db.query("SELECT id, username FROM users WHERE id = 1; DROP TABLE users; --", &[]);
+    assert!(
+        stacked.is_err(),
+        "Unparameterized stacked query must be rejected"
+    );
+    let intact = db
+        .query("SELECT id, username FROM users", &[])
+        .expect("users table should still exist");
+    assert_eq!(intact.len(), 1);
 }
 
 #[test]
@@ -91,27 +89,23 @@ fn test_sql_injection_comment_injection() {
     db.execute("INSERT INTO users (id, username, password) VALUES (1, 'admin', 'secret')")
         .expect("Failed to insert data");
 
-    // Attempt to use comments to bypass password check
+    // Attempt to use comments to bypass password check via parameterized binding
     let malicious_input = "admin' --";
-    let result = db.query(
-        &format!(
-            "SELECT * FROM users WHERE username = '{}' AND password = 'wrong'",
-            malicious_input
-        ),
-        &[],
-    );
+    let results = db
+        .query_params(
+            "SELECT * FROM users WHERE username = $1 AND password = $2",
+            &[
+                Value::String(malicious_input.to_string()),
+                Value::String("wrong".to_string()),
+            ],
+        )
+        .expect("Parameterized query should execute cleanly");
 
-    match result {
-        Ok(results) => {
-            assert!(
-                results.is_empty(),
-                "Comment injection attack succeeded!"
-            );
-        }
-        Err(e) => {
-            println!("Comment injection rejected: {}", e);
-        }
-    }
+    assert!(
+        results.is_empty(),
+        "Comment injection attack succeeded! Returned {} rows",
+        results.len()
+    );
 }
 
 #[test]
@@ -133,20 +127,13 @@ fn test_sql_injection_stacked_queries() {
         &[],
     );
 
-    // Should fail - parser should reject or treat as literal
-    match result {
-        Ok(_) => {
-            // Verify table still exists
-            let verify = db.query("SELECT * FROM users", &[]);
-            assert!(
-                verify.is_ok(),
-                "Table was dropped! Stacked query injection succeeded!"
-            );
-        }
-        Err(e) => {
-            println!("Stacked query injection rejected: {}", e);
-        }
-    }
+    assert!(result.is_err(), "Stacked query injection must be rejected");
+
+    // Verify table still exists
+    let verify = db
+        .query("SELECT * FROM users", &[])
+        .expect("Table was dropped! Stacked query injection succeeded!");
+    assert_eq!(verify.len(), 1);
 }
 
 #[test]
@@ -157,16 +144,19 @@ fn test_sql_injection_time_based_blind() {
 
     db.execute("CREATE TABLE users (id INT, username TEXT)")
         .expect("Failed to create table");
+    db.execute("INSERT INTO users (id, username) VALUES (1, 'alice')")
+        .expect("Failed to insert data");
 
     // Attempt time-based injection (PostgreSQL SLEEP equivalent)
-    // Note: pg_sleep is a PostgreSQL function that may not be available
     let malicious_input = "1' AND (SELECT CASE WHEN (1=1) THEN pg_sleep(5) ELSE pg_sleep(0) END) --";
 
     let start = std::time::Instant::now();
-    let result = db.query(
-        &format!("SELECT * FROM users WHERE id = '{}'", malicious_input),
-        &[],
-    );
+    let results = db
+        .query_params(
+            "SELECT * FROM users WHERE username = $1",
+            &[Value::String(malicious_input.to_string())],
+        )
+        .expect("Parameterized query should execute cleanly");
     let elapsed = start.elapsed();
 
     // Query should not cause significant delay (< 1 second)
@@ -175,12 +165,7 @@ fn test_sql_injection_time_based_blind() {
         "Time-based SQL injection may have succeeded (took {:?})",
         elapsed
     );
-
-    // Result should be error or empty
-    match result {
-        Ok(results) => assert!(results.is_empty(), "Time-based injection returned results"),
-        Err(e) => println!("Time-based injection rejected: {}", e),
-    }
+    assert!(results.is_empty(), "Time-based injection returned results");
 }
 
 #[test]
@@ -195,29 +180,29 @@ fn test_sql_injection_boolean_based_blind() {
     db.execute("INSERT INTO users (id, username, password) VALUES (1, 'admin', 'secret')")
         .expect("Failed to insert data");
 
-    // Attempt boolean-based blind injection
+    // Attempt boolean-based blind injection via parameterized binding
     let malicious_input = "admin' AND '1'='1";
-    let result1 = db.query(
-        &format!("SELECT * FROM users WHERE username = '{}'", malicious_input),
-        &[],
-    );
+    let r1 = db
+        .query_params(
+            "SELECT * FROM users WHERE username = $1",
+            &[Value::String(malicious_input.to_string())],
+        )
+        .expect("Parameterized query 1 should execute cleanly");
 
     let malicious_input2 = "admin' AND '1'='2";
-    let result2 = db.query(
-        &format!("SELECT * FROM users WHERE username = '{}'", malicious_input2),
-        &[],
-    );
+    let r2 = db
+        .query_params(
+            "SELECT * FROM users WHERE username = $1",
+            &[Value::String(malicious_input2.to_string())],
+        )
+        .expect("Parameterized query 2 should execute cleanly");
 
-    // Both should fail or return empty (not provide different results)
-    match (result1, result2) {
-        (Ok(r1), Ok(r2)) => {
-            assert!(
-                r1.is_empty() && r2.is_empty(),
-                "Boolean-based blind injection may have succeeded"
-            );
-        }
-        _ => println!("Boolean-based injection rejected"),
-    }
+    assert!(
+        r1.is_empty() && r2.is_empty(),
+        "Boolean-based blind injection may have succeeded: r1={}, r2={}",
+        r1.len(),
+        r2.len()
+    );
 }
 
 #[test]
@@ -245,25 +230,36 @@ fn test_sql_injection_hex_encoding() {
 
 #[test]
 fn test_sql_injection_null_byte() {
-    // Null byte injection
+    // Null byte injection against a populated table (including 'admin' to catch C-string truncation)
     let db = EmbeddedDatabase::new_in_memory()
         .expect("Failed to create in-memory database");
 
     db.execute("CREATE TABLE users (id INT, username TEXT)")
         .expect("Failed to create table");
+    db.execute("INSERT INTO users (id, username) VALUES (1, 'alice'), (2, 'admin')")
+        .expect("Failed to insert data");
 
-    // Attempt null byte injection
-    let malicious_input = "admin\0' OR '1'='1";
-    let result = db.query(
-        &format!("SELECT * FROM users WHERE username = '{}'", malicious_input),
-        &[],
-    );
-
-    // Should fail or return empty
-    match result {
-        Ok(results) => assert!(results.is_empty(), "Null byte injection succeeded"),
-        Err(e) => println!("Null byte injection rejected: {}", e),
+    // 1. Parameterized null-byte injection must not interpret OR '1'='1' or truncate at '\0'
+    for payload in ["admin\0' OR '1'='1", "admin\0"] {
+        let param_results = db
+            .query_params(
+                "SELECT * FROM users WHERE username = $1",
+                &[Value::String(payload.to_string())],
+            )
+            .expect("Parameterized query should execute cleanly");
+        assert!(
+            param_results.is_empty(),
+            "Parameterized null byte injection matched {} rows for payload {:?}",
+            param_results.len(),
+            payload
+        );
     }
+
+    // 2. Stacked query containing a null byte must be rejected without dropping the table
+    let stacked = db.query("SELECT * FROM users WHERE username = 'admin\0'; DROP TABLE users; --", &[]);
+    assert!(stacked.is_err(), "Stacked query with null byte must be rejected");
+    let intact = db.query("SELECT * FROM users", &[]).expect("users table should still exist");
+    assert_eq!(intact.len(), 2);
 }
 
 #[test]
@@ -274,6 +270,8 @@ fn test_sql_injection_unicode_bypass() {
 
     db.execute("CREATE TABLE users (id INT, username TEXT)")
         .expect("Failed to create table");
+    db.execute("INSERT INTO users (id, username) VALUES (1, 'alice')")
+        .expect("Failed to insert data");
 
     // Attempt Unicode variations of SQL keywords
     let malicious_inputs = vec![
@@ -282,21 +280,17 @@ fn test_sql_injection_unicode_bypass() {
     ];
 
     for malicious_input in malicious_inputs {
-        let result = db.query(
-            &format!("SELECT * FROM users WHERE id = '{}'", malicious_input),
-            &[],
-        );
+        let results = db
+            .query_params(
+                "SELECT * FROM users WHERE username = $1",
+                &[Value::String(malicious_input.to_string())],
+            )
+            .expect("Parameterized query should execute cleanly");
 
-        match result {
-            Ok(results) => {
-                assert!(
-                    results.is_empty(),
-                    "Unicode bypass injection succeeded with: {}",
-                    malicious_input
-                );
-            }
-            Err(e) => println!("Unicode bypass rejected: {}", e),
-        }
+        assert!(
+            results.is_empty(),
+            "Unicode bypass injection succeeded with: {malicious_input}"
+        );
     }
 }
 
@@ -330,6 +324,8 @@ fn test_sql_injection_case_manipulation() {
 
     db.execute("CREATE TABLE users (id INT, username TEXT)")
         .expect("Failed to create table");
+    db.execute("INSERT INTO users (id, username) VALUES (1, 'alice')")
+        .expect("Failed to insert data");
 
     let malicious_inputs = vec![
         "1' uNiOn SeLeCt 1 --",
@@ -338,20 +334,16 @@ fn test_sql_injection_case_manipulation() {
     ];
 
     for malicious_input in malicious_inputs {
-        let result = db.query(
-            &format!("SELECT * FROM users WHERE id = '{}'", malicious_input),
-            &[],
-        );
+        let results = db
+            .query_params(
+                "SELECT * FROM users WHERE username = $1",
+                &[Value::String(malicious_input.to_string())],
+            )
+            .expect("Parameterized query should execute cleanly");
 
-        match result {
-            Ok(results) => {
-                assert!(
-                    results.is_empty(),
-                    "Case manipulation injection succeeded: {}",
-                    malicious_input
-                );
-            }
-            Err(e) => println!("Case manipulation rejected: {}", e),
-        }
+        assert!(
+            results.is_empty(),
+            "Case manipulation injection succeeded: {malicious_input}"
+        );
     }
 }

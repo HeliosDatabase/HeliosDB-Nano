@@ -28,7 +28,7 @@ use parking_lot::{Condvar, Mutex, MutexGuard, RwLock, RwLockReadGuard, RwLockWri
 use rocksdb::DB;
 use std::fs::{File, OpenOptions};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::Arc;
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -74,6 +74,7 @@ const DIRTY_WATERMARK_BYTES: u64 = 131_072; // 128 KiB
 const HEARTBEAT_US: u64 = 200;
 const DURABLE_HEARTBEAT_US: u64 = 10_000;
 const EARLY_FLUSH_WAITERS: u64 = 8;
+const NUM_READ_PINS: usize = 64;
 
 const LGWR_PARKED: u8 = 0;
 const LGWR_AWAKE: u8 = 1;
@@ -211,6 +212,8 @@ struct AlignedRedoRing {
     lgwr: CacheAlignedState,
     space_mu: Mutex<()>,
     space_cv: Condvar,
+    space_waiters: AtomicUsize,
+    read_pins: [CacheAlignedU64; NUM_READ_PINS],
     doorbell_mu: Mutex<()>,
     doorbell_cv: Condvar,
     /// The end of the last durable record (its LSN and the block after it): where a
@@ -260,6 +263,8 @@ impl AlignedRedoRing {
             lgwr: CacheAlignedState::new(),
             space_mu: Mutex::new(()),
             space_cv: Condvar::new(),
+            space_waiters: AtomicUsize::new(0),
+            read_pins: std::array::from_fn(|_| CacheAlignedU64::new(0)),
             doorbell_mu: Mutex::new(()),
             doorbell_cv: Condvar::new(),
             durable_mu: Mutex::new((initial_seq, initial_next_block)),
@@ -317,23 +322,45 @@ impl AlignedRedoRing {
         ((slot_seq / SLOT_BYTES as u64) as usize) & (self.num_slots - 1)
     }
 
+    #[inline]
+    fn has_space_for(&self, end_seq: u64) -> bool {
+        let cap = self.buf.len() as u64;
+        if end_seq.saturating_sub(self.flushed_lsn.val.load(Ordering::Acquire)) > cap {
+            return false;
+        }
+        for pin in &self.read_pins {
+            let p = pin.val.load(Ordering::Acquire);
+            if p != 0 && end_seq.saturating_sub(p) > cap {
+                return false;
+            }
+        }
+        true
+    }
+
     /// Wait until `[start_seq, end_seq)` has free space in the ring.
     fn wait_for_space(&self, end_seq: u64) -> Result<()> {
-        let cap = self.buf.len() as u64;
-        if end_seq.saturating_sub(self.flushed_lsn.val.load(Ordering::Acquire)) <= cap {
+        if self.has_space_for(end_seq) {
             return Ok(());
         }
+        struct SpaceWaiterGuard<'a>(&'a AtomicUsize);
+        impl Drop for SpaceWaiterGuard<'_> {
+            fn drop(&mut self) {
+                self.0.fetch_sub(1, Ordering::SeqCst);
+            }
+        }
+        self.space_waiters.fetch_add(1, Ordering::SeqCst);
+        let _waiter_guard = SpaceWaiterGuard(&self.space_waiters);
         self.wake_lgwr();
         loop {
             self.check_error()?;
             if self.lgwr.stop.load(Ordering::Acquire) {
                 return Err(Error::storage("nano-lgwr stopped while staging redo record"));
             }
-            if end_seq.saturating_sub(self.flushed_lsn.val.load(Ordering::Acquire)) <= cap {
+            if self.has_space_for(end_seq) {
                 return Ok(());
             }
             let mut g = self.space_mu.lock();
-            if end_seq.saturating_sub(self.flushed_lsn.val.load(Ordering::Acquire)) <= cap {
+            if self.has_space_for(end_seq) {
                 return Ok(());
             }
             self.wake_lgwr();
@@ -361,6 +388,19 @@ impl AlignedRedoRing {
     }
 
     fn stage_bytes(&self, payload: &[u8]) -> Result<u64> {
+        let (end_seq, _) = self.stage_bytes_inner(payload, false)?;
+        Ok(end_seq)
+    }
+
+    fn stage_bytes_pinned(&self, payload: &[u8]) -> Result<(u64, Option<(usize, u64, u64, usize)>)> {
+        self.stage_bytes_inner(payload, true)
+    }
+
+    fn stage_bytes_inner(
+        &self,
+        payload: &[u8],
+        pin_for_read: bool,
+    ) -> Result<(u64, Option<(usize, u64, u64, usize)>)> {
         self.check_error()?;
         let payload_len = payload.len();
         let total_raw = REC_HDR_BYTES.saturating_add(payload_len);
@@ -371,6 +411,20 @@ impl AlignedRedoRing {
         let end_seq = start_seq + padded_len as u64;
 
         self.wait_for_space(end_seq)?;
+
+        let mut pin_slot = None;
+        if pin_for_read {
+            for (idx, slot) in self.read_pins.iter().enumerate() {
+                if slot
+                    .val
+                    .compare_exchange(0, start_seq, Ordering::AcqRel, Ordering::Relaxed)
+                    .is_ok()
+                {
+                    pin_slot = Some(idx);
+                    break;
+                }
+            }
+        }
 
         let mut hdr = [0u8; REC_HDR_BYTES];
         if let Some(s) = hdr.get_mut(0..4) {
@@ -411,7 +465,7 @@ impl AlignedRedoRing {
         if end_seq.saturating_sub(self.flushed_lsn.val.load(Ordering::Relaxed)) >= DIRTY_WATERMARK_BYTES {
             self.force_wake_lgwr();
         }
-        Ok(end_seq)
+        Ok((end_seq, pin_slot.map(|idx| (idx, start_seq, end_seq, payload_len))))
     }
 
     fn stage_point_op(&self, is_put: bool, key: &[u8], value: Option<&[u8]>) -> Result<u64> {
@@ -651,7 +705,6 @@ impl SegmentPool {
         }
     }
 
-    #[cfg(test)]
     fn locate(&self, phys_block: u64) -> Option<(&File, usize, u64)> {
         let wrapped = phys_block % self.total_blocks;
         let seg_idx = (wrapped / self.blocks_per_seg) as usize;
@@ -688,7 +741,6 @@ impl SegmentPool {
         Ok(())
     }
 
-    #[cfg(test)]
     fn read_sector(&self, phys_block: u64, sector_buf: &mut AlignedRedoBuf) -> Result<()> {
         let (file, _, offset) = self
             .locate(phys_block)
@@ -1041,6 +1093,8 @@ fn stamp_sector_header(sector: &mut [u8], logical_block: u64, overwrite_gen: u32
     }
 }
 
+const META_FLAG_OVERSIZED_V2: u32 = 1;
+
 #[derive(Debug, Clone, Copy)]
 pub(super) struct MetaSuperblock {
     pub(super) meta_epoch: u64,
@@ -1051,6 +1105,8 @@ pub(super) struct MetaSuperblock {
     pub(super) num_segments: u32,
     /// The log was durable up to here when this was written; 0 from earlier releases.
     pub(super) durable_block: u64,
+    pub(super) oversized_wal_seq: u64,
+    pub(super) oversized_flushed_seq: u64,
 }
 
 impl MetaSuperblock {
@@ -1080,9 +1136,22 @@ impl MetaSuperblock {
         if let Some(s) = buf.get_mut(52..60) {
             s.copy_from_slice(&self.durable_block.to_le_bytes());
         }
+        if let Some(s) = buf.get_mut(60..64) {
+            s.copy_from_slice(&META_FLAG_OVERSIZED_V2.to_le_bytes());
+        }
         let crc = buf.get(8..64).map_or(0, crc32fast::hash);
         if let Some(s) = buf.get_mut(4..8) {
             s.copy_from_slice(&crc.to_le_bytes());
+        }
+        if let Some(s) = buf.get_mut(64..72) {
+            s.copy_from_slice(&self.oversized_wal_seq.to_le_bytes());
+        }
+        if let Some(s) = buf.get_mut(72..80) {
+            s.copy_from_slice(&self.oversized_flushed_seq.to_le_bytes());
+        }
+        let ext_crc = buf.get(64..80).map_or(0, crc32fast::hash);
+        if let Some(s) = buf.get_mut(80..84) {
+            s.copy_from_slice(&ext_crc.to_le_bytes());
         }
         buf
     }
@@ -1106,6 +1175,22 @@ impl MetaSuperblock {
         let segment_bytes = u64::from_le_bytes(raw.get(40..48)?.try_into().ok()?);
         let num_segments = u32::from_le_bytes(raw.get(48..52)?.try_into().ok()?);
         let durable_block = u64::from_le_bytes(raw.get(52..60)?.try_into().ok()?);
+        let flags = u32::from_le_bytes(raw.get(60..64)?.try_into().ok()?);
+        let (oversized_wal_seq, oversized_flushed_seq) = if (flags & META_FLAG_OVERSIZED_V2) != 0 {
+            if raw.len() < 84 {
+                return None;
+            }
+            let ext_crc = u32::from_le_bytes(raw.get(80..84)?.try_into().ok()?);
+            if crc32fast::hash(raw.get(64..80)?) != ext_crc {
+                return None;
+            }
+            (
+                u64::from_le_bytes(raw.get(64..72)?.try_into().ok()?),
+                u64::from_le_bytes(raw.get(72..80)?.try_into().ok()?),
+            )
+        } else {
+            (0, 0)
+        };
         Some(Self {
             meta_epoch,
             checkpoint_lsn,
@@ -1114,6 +1199,8 @@ impl MetaSuperblock {
             segment_bytes,
             num_segments,
             durable_block,
+            oversized_wal_seq,
+            oversized_flushed_seq,
         })
     }
 }
@@ -1147,6 +1234,14 @@ pub(super) fn read_meta_superblock(redo_dir: &Path) -> Result<Option<MetaSuperbl
         }
     }
     Ok(best)
+}
+
+pub(crate) fn read_oversized_wal_seq(db_path: &Path) -> Option<u64> {
+    let redo_dir = db_path.join(REDO_DIR_NAME);
+    read_meta_superblock(&redo_dir)
+        .ok()
+        .flatten()
+        .map(|m| m.oversized_wal_seq)
 }
 
 pub(super) fn write_meta_superblock(redo_dir: &Path, sb: &MetaSuperblock) -> Result<()> {
@@ -1342,12 +1437,27 @@ pub(super) struct RedoTicket<'a> {
     _applying: RwLockReadGuard<'a, ()>,
 }
 
-impl RedoTicket<'_> {
+impl<'a> RedoTicket<'a> {
     /// Stage the batch the ticket was taken for.
     pub(super) fn stage(&mut self, raw_batch: &[u8]) -> Result<u64> {
         let lsn = self.redo.ring.stage_bytes(raw_batch)?;
         self.staged(raw_batch.len());
         Ok(lsn)
+    }
+
+    /// Stage the batch the ticket was taken for and acquire a temporary read pin
+    /// so the caller can skip copying `batch.data()` unless RocksDB returns `Incomplete`.
+    pub(super) fn stage_pinned(&mut self, raw_batch: &[u8]) -> Result<(u64, Option<RedoRingReadPin<'a>>)> {
+        let (end_seq, pin_meta) = self.redo.ring.stage_bytes_pinned(raw_batch)?;
+        self.staged(raw_batch.len());
+        let pin = pin_meta.map(|(slot_idx, start_seq, end_seq, payload_len)| RedoRingReadPin {
+            ring: &self.redo.ring,
+            slot_idx,
+            start_seq,
+            end_seq,
+            payload_len,
+        });
+        Ok((end_seq, pin))
     }
 
     /// Stage the single Put or Delete the ticket was taken for, without a `WriteBatch`.
@@ -1375,6 +1485,49 @@ impl Drop for RedoTicket<'_> {
     }
 }
 
+/// RAII pin protecting a staged record in `AlignedRedoRing` until the memtable
+/// write completes, enabling zero-copy normal execution and CRC-verified
+/// ring readback only on `ErrorKind::Incomplete` write stalls.
+pub struct RedoRingReadPin<'a> {
+    ring: &'a AlignedRedoRing,
+    slot_idx: usize,
+    start_seq: u64,
+    end_seq: u64,
+    payload_len: usize,
+}
+
+impl RedoRingReadPin<'_> {
+    /// Read and CRC-verify the staged payload directly from the pinned ring slot.
+    pub fn read_payload_verified(&self) -> Option<Vec<u8>> {
+        let mut raw = vec![0u8; REC_HDR_BYTES.checked_add(self.payload_len)?];
+        self.ring.copy_ready_range(self.start_seq, &mut raw);
+        let magic = u32::from_le_bytes(raw.get(0..4)?.try_into().ok()?);
+        let len = u32::from_le_bytes(raw.get(4..8)?.try_into().ok()?) as usize;
+        let end_seq = u64::from_le_bytes(raw.get(8..16)?.try_into().ok()?);
+        let stored_crc = u32::from_le_bytes(raw.get(16..20)?.try_into().ok()?);
+        if magic != REC_MAGIC || len != self.payload_len || end_seq != self.end_seq {
+            return None;
+        }
+        let payload = raw.split_off(REC_HDR_BYTES);
+        if crc32fast::hash(&payload) != stored_crc {
+            return None;
+        }
+        Some(payload)
+    }
+}
+
+impl Drop for RedoRingReadPin<'_> {
+    fn drop(&mut self) {
+        if let Some(slot) = self.ring.read_pins.get(self.slot_idx) {
+            slot.val.store(0, Ordering::Release);
+        }
+        if self.ring.space_waiters.load(Ordering::SeqCst) > 0 {
+            let _g = self.ring.space_mu.lock();
+            self.ring.space_cv.notify_all();
+        }
+    }
+}
+
 /// Keeps every other commit out while a batch that is too large for the log goes through
 /// RocksDB's own.
 pub(super) struct BypassGuard<'a> {
@@ -1389,7 +1542,6 @@ fn off_worker<T>(f: impl FnOnce() -> T) -> T {
         f()
     }
 }
-
 /// Dedicated Option 2 `DirectRedoLgwr` durability engine.
 pub struct DirectRedoLgwr {
     redo_dir: PathBuf,
@@ -1398,6 +1550,8 @@ pub struct DirectRedoLgwr {
     db_ref: std::sync::Weak<DB>,
     self_weak: std::sync::OnceLock<std::sync::Weak<DirectRedoLgwr>>,
     meta_epoch: AtomicU64,
+    oversized_wal_seq: AtomicU64,
+    oversized_flushed_seq: AtomicU64,
     checkpoint_in_progress: AtomicBool,
     ckpt_mu: Mutex<()>,
     /// Held shared from a record's staging until its rows are in the memtable, and
@@ -1421,6 +1575,21 @@ impl std::fmt::Debug for DirectRedoLgwr {
     }
 }
 
+/// Raw `WriteBatch` payloads collected from `DirectRedoLgwr` sectors after a
+/// snapshot's `checkpoint_redo_seq`, used for crash-incremental index recovery.
+#[derive(Debug, Clone, Default)]
+pub struct RedoTailRecovery {
+    /// `(end_seq, raw_write_batch_bytes)` in ascending sequence order.
+    pub batches: Vec<(u64, Vec<u8>)>,
+    /// True when the circular redo log wrapped or lacked contiguous sealed
+    /// sectors back to `tail_floor_seq`, requiring a full-scan index rebuild.
+    pub wal_gap: bool,
+    /// First RocksDB sequence reserved for an oversized (`> 16 MiB`) native WAL batch.
+    pub oversized_wal_seq: u64,
+    /// Highest `oversized_wal_seq` already covered by a subsequent `db.flush()`.
+    pub oversized_flushed_seq: u64,
+}
+
 impl DirectRedoLgwr {
     /// Open or recover `<db_path>/redo` and spawn `"nano-lgwr"`.
     pub fn open_and_recover(db_path: &Path, db: &Arc<DB>, segment_bytes: Option<u64>) -> Result<Arc<Self>> {
@@ -1436,11 +1605,60 @@ impl DirectRedoLgwr {
         group_commit_window: Duration,
         durable_commit: bool,
     ) -> Result<Arc<Self>> {
-        let resume = match super::redo_scan::RedoScan::for_open(db_path, true, false)? {
-            Some(scan) => Some(scan.recover(db, false)?),
-            None => None,
+        let (engine, _) = Self::open_and_recover_with_tail_since(
+            db_path,
+            db,
+            segment_bytes,
+            group_commit_window,
+            durable_commit,
+            None,
+        )?;
+        Ok(engine)
+    }
+
+    /// Open or recover `<db_path>/redo` while also collecting any raw
+    /// `WriteBatch` payloads with `end_seq > tail_floor_seq` for incremental
+    /// index snapshot recovery.
+    pub fn open_and_recover_with_tail_since(
+        db_path: &Path,
+        db: &Arc<DB>,
+        segment_bytes: Option<u64>,
+        group_commit_window: Duration,
+        durable_commit: bool,
+        tail_floor_seq: Option<u64>,
+    ) -> Result<(Arc<Self>, RedoTailRecovery)> {
+        Self::open_and_recover_with_tail_floor_fn(
+            db_path,
+            db,
+            segment_bytes,
+            group_commit_window,
+            durable_commit,
+            tail_floor_seq,
+            None::<fn(&DB) -> Option<u64>>,
+        )
+    }
+
+    pub(crate) fn open_and_recover_with_tail_floor_fn<F>(
+        db_path: &Path,
+        db: &Arc<DB>,
+        segment_bytes: Option<u64>,
+        group_commit_window: Duration,
+        durable_commit: bool,
+        tail_floor_seq: Option<u64>,
+        post_replay_floor: Option<F>,
+    ) -> Result<(Arc<Self>, RedoTailRecovery)>
+    where
+        F: FnOnce(&DB) -> Option<u64>,
+    {
+        let (resume, tail) = match super::redo_scan::RedoScan::for_open(db_path, true, false)? {
+            Some(scan) => {
+                let (resume, tail) = scan.recover_with_tail_floor_fn(db, false, tail_floor_seq, post_replay_floor)?;
+                (Some(resume), tail)
+            }
+            None => (None, RedoTailRecovery::default()),
         };
-        Self::start(db_path, db, resume, segment_bytes, group_commit_window, durable_commit)
+        let engine = Self::start(db_path, db, resume, segment_bytes, group_commit_window, durable_commit)?;
+        Ok((engine, tail))
     }
 
     /// Start the log writer after recovery, or on a new log.
@@ -1459,6 +1677,8 @@ impl DirectRedoLgwr {
             .unwrap_or(DEFAULT_SEGMENT_BYTES);
         let next_block = resume.map_or(0, |r| r.next_block);
         let fresh_stream_seq = resume.map_or(INITIAL_STREAM_SEQ, |r| r.stream_seq);
+        let oversized_wal_seq = resume.map_or(0, |r| r.meta.oversized_wal_seq);
+        let oversized_flushed_seq = resume.map_or(0, |r| r.meta.oversized_flushed_seq);
         let pool = Arc::new(SegmentPool::open_or_create(&redo_dir, seg_bytes, next_block)?);
         let meta_epoch = if let Some(resume) = resume {
             resume.meta.meta_epoch
@@ -1473,6 +1693,8 @@ impl DirectRedoLgwr {
                     segment_bytes: pool.seg_bytes,
                     num_segments: NUM_SEGMENTS as u32,
                     durable_block: next_block,
+                    oversized_wal_seq: 0,
+                    oversized_flushed_seq: 0,
                 },
             )?;
             1
@@ -1493,6 +1715,8 @@ impl DirectRedoLgwr {
             db_ref: Arc::downgrade(db),
             self_weak: std::sync::OnceLock::new(),
             meta_epoch: AtomicU64::new(meta_epoch),
+            oversized_wal_seq: AtomicU64::new(oversized_wal_seq),
+            oversized_flushed_seq: AtomicU64::new(oversized_flushed_seq),
             checkpoint_in_progress: AtomicBool::new(false),
             ckpt_mu: Mutex::new(()),
             applying: RwLock::new(()),
@@ -1523,6 +1747,139 @@ impl DirectRedoLgwr {
             "nano-lgwr DirectRedoLgwr initialized"
         );
         Ok(engine)
+    }
+
+    pub(super) fn collect_redo_tail_for_scan(
+        redo_dir: &Path,
+        meta: &MetaSuperblock,
+        forward_stream: &[u8],
+        floor: u64,
+    ) -> Result<RedoTailRecovery> {
+        let pool = SegmentPool::open_or_create(redo_dir, meta.segment_bytes, meta.start_logical_block)?;
+        let mut sec_buf = AlignedRedoBuf::new_zeroed(SECTOR_BYTES)?;
+        Self::collect_redo_tail_since(&pool, meta, forward_stream, floor, &mut sec_buf)
+    }
+
+    fn collect_redo_tail_since(
+        pool: &SegmentPool,
+        meta: &MetaSuperblock,
+        forward_stream: &[u8],
+        floor: u64,
+        sec_buf: &mut AlignedRedoBuf,
+    ) -> Result<RedoTailRecovery> {
+        let mut recovery = RedoTailRecovery::default();
+
+        // Collect bytes starting at `stream_start_seq` (`floor` when walking back,
+        // or `meta.start_block_stream_base` when `floor >= start_block_stream_base`).
+        let (combined_stream, stream_base): (Vec<u8>, u64) = if floor >= meta.start_block_stream_base {
+            let skip = (floor - meta.start_block_stream_base) as usize;
+            let Some(slice) = forward_stream.get(skip..) else {
+                // No records past `floor` if checkpoint_lsn <= floor and stream hasn't reached floor;
+                // if checkpoint_lsn > floor, forward_stream cannot be shorter unless ring wrapped.
+                if meta.checkpoint_lsn > floor {
+                    recovery.wal_gap = true;
+                }
+                return Ok(recovery);
+            };
+            (slice.to_vec(), floor)
+        } else {
+            let needed = usize::try_from(meta.start_block_stream_base - floor).unwrap_or(usize::MAX);
+            let mut rev_chunks: Vec<Vec<u8>> = Vec::new();
+            let mut collected = 0usize;
+            let mut cur = meta.start_logical_block;
+            let mut steps = 0u64;
+            while collected < needed && cur > 0 && steps < pool.total_blocks {
+                cur -= 1;
+                steps += 1;
+                let phys = cur % pool.total_blocks;
+                let Ok(()) = pool.read_sector(phys, sec_buf) else {
+                    recovery.wal_gap = true;
+                    return Ok(recovery);
+                };
+                let Some(decoded) = decode_sector(sec_buf.as_slice())
+                    .filter(|d| d.logical_block == cur && (d.flags & SECTOR_FLAG_SEALED) != 0)
+                else {
+                    recovery.wal_gap = true;
+                    return Ok(recovery);
+                };
+                let end = SECTOR_HDR_BYTES + decoded.valid_len;
+                let Some(payload) = sec_buf.as_slice().get(SECTOR_HDR_BYTES..end) else {
+                    recovery.wal_gap = true;
+                    return Ok(recovery);
+                };
+                collected = collected.saturating_add(payload.len());
+                rev_chunks.push(payload.to_vec());
+            }
+            if collected < needed {
+                recovery.wal_gap = true;
+                return Ok(recovery);
+            }
+            let mut pre_stream = Vec::with_capacity(collected + forward_stream.len());
+            for chunk in rev_chunks.into_iter().rev() {
+                pre_stream.extend_from_slice(&chunk);
+            }
+            let drop_prefix = collected - needed;
+            let mut combined = pre_stream.get(drop_prefix..).unwrap_or(&[]).to_vec();
+            combined.extend_from_slice(forward_stream);
+            (combined, floor)
+        };
+
+        let mut scan = combined_stream.as_slice();
+        let mut expected_pos = stream_base;
+        while scan.len() >= REC_HDR_BYTES {
+            let magic = u32::from_le_bytes(
+                scan.get(0..4)
+                    .and_then(|s| s.try_into().ok())
+                    .ok_or_else(|| Error::internal("redo tail magic slice failed"))?,
+            );
+            if magic != REC_MAGIC {
+                break;
+            }
+            let payload_len = u32::from_le_bytes(
+                scan.get(4..8)
+                    .and_then(|s| s.try_into().ok())
+                    .ok_or_else(|| Error::internal("redo tail len slice failed"))?,
+            ) as usize;
+            let end_seq = u64::from_le_bytes(
+                scan.get(8..16)
+                    .and_then(|s| s.try_into().ok())
+                    .ok_or_else(|| Error::internal("redo tail seq slice failed"))?,
+            );
+            let stored_crc = u32::from_le_bytes(
+                scan.get(16..20)
+                    .and_then(|s| s.try_into().ok())
+                    .ok_or_else(|| Error::internal("redo tail crc slice failed"))?,
+            );
+            let total_raw = REC_HDR_BYTES.saturating_add(payload_len);
+            let padded_len = total_raw.next_multiple_of(SLOT_BYTES);
+            if scan.len() < padded_len {
+                break;
+            }
+            let Some(payload) = scan.get(REC_HDR_BYTES..total_raw) else {
+                break;
+            };
+            if crc32fast::hash(payload) != stored_crc {
+                recovery.wal_gap = true;
+                recovery.batches.clear();
+                return Ok(recovery);
+            }
+            let start_seq = end_seq.saturating_sub(padded_len as u64);
+            if start_seq > expected_pos {
+                recovery.wal_gap = true;
+                recovery.batches.clear();
+                return Ok(recovery);
+            }
+            expected_pos = expected_pos.max(end_seq);
+            if end_seq > floor && !payload.is_empty() {
+                recovery.batches.push((end_seq, payload.to_vec()));
+            }
+            let Some(next_scan) = scan.get(padded_len..) else {
+                break;
+            };
+            scan = next_scan;
+        }
+
+        Ok(recovery)
     }
 
     pub fn direct_io_active(&self) -> bool {
@@ -1573,10 +1930,8 @@ impl DirectRedoLgwr {
         let checkpoint = self.ckpt_mu.lock();
         let applying = self.applying.write();
         self.sync_latest()?;
-        if self.recovery_point().0 != self.ring.checkpoint_lsn.val.load(Ordering::Acquire) {
-            let point = self.recovery_point();
-            self.checkpoint_at(db, point)?;
-        }
+        let point = self.recovery_point();
+        self.checkpoint_at(db, point, true)?;
         Ok(BypassGuard {
             _applying: applying,
             _checkpoint: checkpoint,
@@ -1843,6 +2198,10 @@ impl DirectRedoLgwr {
     /// Checkpoint RocksDB memtables and advance `redo.meta` superblock. Afterwards no
     /// commit made before this call is replayed by a recovery.
     pub fn checkpoint(&self, db: &DB) -> Result<()> {
+        self.checkpoint_inner(db, false)
+    }
+
+    fn checkpoint_inner(&self, db: &DB, mark_oversized: bool) -> Result<()> {
         let _guard = self.ckpt_mu.lock();
         self.sync_latest()?;
         // While no commit is between its record and its rows, every durable record is in
@@ -1851,23 +2210,32 @@ impl DirectRedoLgwr {
             let _all_applied = self.applying.write();
             self.recovery_point()
         };
-        self.checkpoint_at(db, point)
+        self.checkpoint_at(db, point, mark_oversized)
     }
 
     /// Flush, then let recovery start at `point`. Needs `ckpt_mu`.
-    fn checkpoint_at(&self, db: &DB, point: (u64, u64)) -> Result<()> {
-        let done = self.flush_and_move_start(db, point);
+    fn checkpoint_at(&self, db: &DB, point: (u64, u64), mark_oversized: bool) -> Result<()> {
+        let done = self.flush_and_move_start(db, point, mark_oversized);
         if let Err(e) = &done {
             self.checkpoint_failed(e);
         }
         done
     }
 
-    fn flush_and_move_start(&self, db: &DB, (lsn, start_logical_block): (u64, u64)) -> Result<()> {
+    fn flush_and_move_start(&self, db: &DB, (lsn, start_logical_block): (u64, u64), mark_oversized: bool) -> Result<()> {
         #[cfg(any(test, feature = "internal-tests"))]
         RedoTestHooks::run(&self.hooks.before_flush)?;
         db.flush()
             .map_err(|e| Error::storage(format!("DirectRedoLgwr checkpoint db.flush failed: {e}")))?;
+
+        let prev_oversized = self.oversized_wal_seq.load(Ordering::Acquire);
+        if prev_oversized > 0 {
+            self.oversized_flushed_seq.fetch_max(prev_oversized, Ordering::AcqRel);
+        }
+        if mark_oversized {
+            let seq = db.latest_sequence_number().saturating_add(1);
+            self.oversized_wal_seq.fetch_max(seq, Ordering::AcqRel);
+        }
 
         // The epoch chooses the slot. It moves on only after a write that succeeded, so a
         // failed one is repeated in its slot and the other keeps the last good superblock.
@@ -1880,6 +2248,8 @@ impl DirectRedoLgwr {
             segment_bytes: self.pool.seg_bytes,
             num_segments: NUM_SEGMENTS as u32,
             durable_block: self.ring.durable_next_block.load(Ordering::Acquire),
+            oversized_wal_seq: self.oversized_wal_seq.load(Ordering::Acquire),
+            oversized_flushed_seq: self.oversized_flushed_seq.load(Ordering::Acquire),
         };
         write_meta_superblock(&self.redo_dir, &sb)?;
         self.meta_epoch.store(next_epoch, Ordering::Release);
@@ -2349,6 +2719,8 @@ mod tests {
             segment_bytes: pool.seg_bytes,
             num_segments: NUM_SEGMENTS as u32,
             durable_block: 0,
+            oversized_wal_seq: 0,
+            oversized_flushed_seq: 0,
         };
         write_meta_superblock(&redo_dir, &meta).unwrap();
 

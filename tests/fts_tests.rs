@@ -212,3 +212,51 @@ fn a_query_nested_too_deep_is_refused() {
     });
     thread.unwrap().join().unwrap();
 }
+
+#[test]
+fn f16_t2_04_deep_tsquery_matches_and_excessive_nesting_rejects_54001() -> Result<()> {
+    let db = EmbeddedDatabase::new_in_memory()?;
+    let rows = db.query(
+        "SELECT to_tsvector('english', 'a') @@ to_tsquery('english', 'a' || repeat(' & a', 55))",
+        &[],
+    )?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(
+        rows.first().and_then(|r| r.values.first()),
+        Some(&Value::Boolean(true))
+    );
+
+    let paren_rows = db.query(
+        &format!(
+            "SELECT to_tsvector('english', 'a') @@ to_tsquery('english', '{}a{}')",
+            "(".repeat(2000),
+            ")".repeat(2000)
+        ),
+        &[],
+    )?;
+    assert_eq!(
+        paren_rows.first().and_then(|r| r.values.first()),
+        Some(&Value::Boolean(true))
+    );
+
+    let nested = format!("{}a{}", "(a & ".repeat(70), ")".repeat(70));
+    let res = db.query(
+        &format!("SELECT to_tsvector('english', 'a') @@ to_tsquery('english', '{nested}')"),
+        &[],
+    );
+    assert!(res.is_err(), "nested depth 70 tsquery must be rejected with 54001");
+    if let Err(err) = res {
+        assert_eq!(err.raised_sqlstate(), Some("54001"), "unexpected error: {err}");
+    }
+
+    let neg = format!("{}a", "!".repeat(200));
+    let res_neg = db.query(
+        &format!("SELECT to_tsvector('english', 'a') @@ to_tsquery('english', '{neg}')"),
+        &[],
+    );
+    assert!(res_neg.is_err(), "200 negations must be rejected with 54001");
+    if let Err(err) = res_neg {
+        assert_eq!(err.raised_sqlstate(), Some("54001"), "unexpected error: {err}");
+    }
+    Ok(())
+}
