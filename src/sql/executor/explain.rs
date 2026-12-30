@@ -412,17 +412,18 @@ fn format_yaml_output(
     storage_features: &[crate::sql::explain_storage::StorageFeatureReport],
     options: &ExplainOptions,
 ) -> String {
-    let mut yaml_parts = vec![output.to_yaml_iterative()];
-
-    // Storage features
+    let mut out = output.to_yaml_iterative();
     if options.storage && !storage_features.is_empty() {
-        yaml_parts.push("\n# Storage Features".to_string());
-        if let Ok(yaml) = crate::yaml_util::to_yaml_string(storage_features) {
-            yaml_parts.push(yaml);
+        let section = serde_json::json!({ "storage_features": storage_features });
+        if let Ok(sf_yaml) = crate::yaml_util::to_yaml_string(&section) {
+            let sf_body = sf_yaml.strip_prefix("---\n").unwrap_or(&sf_yaml);
+            if !out.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push_str(sf_body);
         }
     }
-
-    yaml_parts.join("\n")
+    out
 }
 
 /// Format output as text (or tree)

@@ -373,15 +373,22 @@ impl IndexDefinitionText {
     }
 }
 
+fn map_index_parse_error(kind: &str, sql: &str, err: sqlparser::parser::ParserError) -> Error {
+    if matches!(err, sqlparser::parser::ParserError::RecursionLimitExceeded) {
+        return crate::stack_guard::too_deep();
+    }
+    Error::query_execution(format!("{kind} '{sql}' does not parse: {err}"))
+}
+
 /// Parse one SQL expression.
 fn parse_expr(sql: &str) -> Result<sqlparser::ast::Expr> {
     crate::sql::parser::check_sql_lexical_depth(sql)?;
     let dialect = crate::sql::pg_dialect::PgDialect;
     let mut parser = crate::sql::stmt_depth::parser(&dialect, sql)
-        .map_err(|e| Error::query_execution(format!("index expression '{sql}' does not parse: {e}")))?;
+        .map_err(|e| map_index_parse_error("index expression", sql, e))?;
     let mut expr = parser
         .parse_expr()
-        .map_err(|e| Error::query_execution(format!("index expression '{sql}' does not parse: {e}")))?;
+        .map_err(|e| map_index_parse_error("index expression", sql, e))?;
     if let Err(err) = crate::sql::parser::check_expr_depth(&expr) {
         crate::sql::parser::iterative_drop_expr(expr);
         return Err(err);
@@ -401,10 +408,10 @@ fn parse_key_list(sql: &str) -> Result<Vec<sqlparser::ast::Expr>> {
     crate::sql::parser::check_sql_lexical_depth(sql)?;
     let dialect = crate::sql::pg_dialect::PgDialect;
     let mut parser = crate::sql::stmt_depth::parser(&dialect, sql)
-        .map_err(|e| Error::query_execution(format!("index key '{sql}' does not parse: {e}")))?;
+        .map_err(|e| map_index_parse_error("index key", sql, e))?;
     let mut exprs = parser
         .parse_comma_separated(|parser| parser.parse_expr())
-        .map_err(|e| Error::query_execution(format!("index key '{sql}' does not parse: {e}")))?;
+        .map_err(|e| map_index_parse_error("index key", sql, e))?;
     for expr in &exprs {
         if let Err(err) = crate::sql::parser::check_expr_depth(expr) {
             crate::sql::parser::iterative_drop_exprs(exprs);

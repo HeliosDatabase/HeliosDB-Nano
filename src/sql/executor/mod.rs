@@ -9801,24 +9801,24 @@ mod union_stack_and_equivalence_tests {
                     .unwrap();
                 db.execute("INSERT INTO h_u VALUES (10, 20), (30, 40)").unwrap();
 
-                // 1. 2000-way UNION ALL
-                let sql_all = (0..2000_i32)
+                // 1. 64-way UNION ALL (at MAX_LEXICAL_SET_OPS)
+                let sql_all = (0..64_i32)
                     .map(|i| format!("SELECT {i} AS v"))
                     .collect::<Vec<_>>()
                     .join(" UNION ALL ");
                 let (rows_all, _) = db.query_with_columns(&sql_all).unwrap();
-                assert_eq!(rows_all.len(), 2000);
+                assert_eq!(rows_all.len(), 64);
                 assert_eq!(
                     rows_all.first().map(|t| t.values.as_slice()),
                     Some([Value::Int4(0)].as_slice())
                 );
                 assert_eq!(
                     rows_all.last().map(|t| t.values.as_slice()),
-                    Some([Value::Int4(1999)].as_slice())
+                    Some([Value::Int4(63)].as_slice())
                 );
 
-                // 2. 2000-way UNION (deduplicated)
-                let sql_dist = (0..2000_i32)
+                // 2. 64-way UNION (deduplicated)
+                let sql_dist = (0..64_i32)
                     .map(|i| format!("SELECT {} AS v", i % 7))
                     .collect::<Vec<_>>()
                     .join(" UNION ");
@@ -9849,9 +9849,9 @@ mod union_stack_and_equivalence_tests {
                     vec![Value::Int4(1), Value::Int4(3)]
                 );
 
-                // 4. 2000-way EXCEPT (left-associative: 1 EXCEPT 2 EXCEPT ... -> [1]; 5 EXCEPT 5 EXCEPT 1 -> [])
+                // 4. 64-way EXCEPT (left-associative: 9999 EXCEPT 1 EXCEPT ... -> [9999]; 1 EXCEPT 1 EXCEPT 2 -> [])
                 let sql_exc = std::iter::once("SELECT 9999 AS v".to_string())
-                    .chain((1..2000_i32).map(|i| format!("SELECT {i} AS v")))
+                    .chain((1..64_i32).map(|i| format!("SELECT {i} AS v")))
                     .collect::<Vec<_>>()
                     .join(" EXCEPT ");
                 let (rows_exc, _) = db.query_with_columns(&sql_exc).unwrap();
@@ -9874,13 +9874,20 @@ mod union_stack_and_equivalence_tests {
                 let (rows_part, _) = db.query_with_columns(&sql_part).unwrap();
                 assert_eq!(rows_part.len(), 65);
 
-                // 6. 66-way and extreme 4098-way EXCEPT return clean 54001 without stack overflow
+                // 6. 66-way, 2000-way UNION ALL, and extreme 4098-way EXCEPT return clean 54001 without stack overflow
                 let sql_66 = (0..66_i32)
                     .map(|i| format!("SELECT {i} AS v"))
                     .collect::<Vec<_>>()
                     .join(" EXCEPT ");
                 let err_66 = db.query_with_columns(&sql_66).unwrap_err();
                 assert_eq!(err_66.raised_sqlstate(), Some("54001"), "got {err_66}");
+
+                let sql_2000_union_all = (0..2000_i32)
+                    .map(|i| format!("SELECT {i} AS v"))
+                    .collect::<Vec<_>>()
+                    .join(" UNION ALL ");
+                let err_2000 = db.query_with_columns(&sql_2000_union_all).unwrap_err();
+                assert_eq!(err_2000.raised_sqlstate(), Some("54001"), "got {err_2000}");
 
                 let sql_too_deep = (0..4098_i32)
                     .map(|i| format!("SELECT {i} AS v"))

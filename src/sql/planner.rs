@@ -295,6 +295,15 @@ impl<'a> Planner<'a> {
         Ok(())
     }
 
+    fn save_plan_budgets(&self) -> (usize, usize) {
+        (self.plan_join_ops.get(), self.plan_set_ops.get())
+    }
+
+    fn restore_plan_budgets(&self, saved: (usize, usize)) {
+        self.plan_join_ops.set(saved.0);
+        self.plan_set_ops.set(saved.1);
+    }
+
     /// Check if a name is a CTE in scope
     fn get_cte_schema(&self, name: &str) -> Option<Arc<Schema>> {
         self.cte_schemas
@@ -3772,7 +3781,9 @@ impl<'a> Planner<'a> {
         // own throwaway range-table level instead of letting `select_to_plan`
         // reset the enclosing query's.
         let _scope = self.push_scope();
+        let saved_budgets = self.save_plan_budgets();
         let anchor_plan = self.set_expr_to_plan(super::ast_safety::clone_set_expr_iterative(left))?;
+        self.restore_plan_budgets(saved_budgets);
         Ok(Some(anchor_plan.schema()))
     }
 
@@ -4601,11 +4612,13 @@ impl<'a> Planner<'a> {
 
         // Check if we have aggregate functions (even without GROUP BY)
         // Collect from both SELECT and HAVING so all referenced aggregates are computed.
+        let saved_probe_budgets = self.save_plan_budgets();
         let mut aggr_exprs = self.extract_aggregate_exprs(&select.projection)?;
         if let Some(having_expr) = &select.having {
             let having_logical = self.expr_to_logical(having_expr)?;
             Self::collect_aggregates_from_logical(&having_logical, &mut aggr_exprs);
         }
+        self.restore_plan_budgets(saved_probe_budgets);
         let has_aggregates = !aggr_exprs.is_empty();
         // A GROUP BY without aggregate functions must still collapse each group to
         // a single row (e.g. `SELECT a, b FROM t GROUP BY a, b` is equivalent to
@@ -4699,7 +4712,9 @@ impl<'a> Planner<'a> {
             //   - AggregateFunction nodes become Column refs to agg_N
             //   - Column refs matching GROUP BY become Column refs to group_N
             // This allows expressions like SUM(a) + SUM(b), CAST(AVG(x) AS INT), etc.
+            let saved_proj_budgets = self.save_plan_budgets();
             let (_proj_exprs, aliases, _from_wildcard) = self.select_items_to_exprs(&select.projection, &plan)?;
+            self.restore_plan_budgets(saved_proj_budgets);
             let distinct = select.distinct.is_some();
 
             // Build rewritten projection expressions for each SELECT item
