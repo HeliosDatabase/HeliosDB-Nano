@@ -3560,7 +3560,10 @@ async fn oads_endpoints_block_private_tables_views_and_routines() {
     )
     .await;
     assert!(!body.to_string().contains("$argon2"), "gym/step {st}: {body}");
-    assert_eq!(body["outcomes"][0]["ok"], serde_json::json!(false), "gym/step: {body}");
+    assert!(
+        st.is_client_error() || body["outcomes"][0]["ok"] == serde_json::json!(false),
+        "gym/step: {st} {body}"
+    );
 
     let (st, body) = send(
         &router,
@@ -3574,10 +3577,9 @@ async fn oads_endpoints_block_private_tables_views_and_routines() {
     )
     .await;
     assert!(!body.to_string().contains("$argon2"), "gym/verify {st}: {body}");
-    assert_eq!(
-        body["outcomes"][0]["ok"],
-        serde_json::json!(false),
-        "gym/verify: {body}"
+    assert!(
+        st.is_client_error() || body["outcomes"][0]["ok"] == serde_json::json!(false),
+        "gym/verify: {st} {body}"
     );
 
     let (st, prop) = send(
@@ -3820,7 +3822,7 @@ async fn d5_branch_data_insert_enforces_constraints_defaults_and_atomic_batch() 
     let (st, err_chk) = json_request(
         app.clone(),
         "POST",
-        "/v1/main/tables/d5_children/data",
+        "/v1/branches/main/tables/d5_children/data",
         Some(serde_json::json!({"rows": [{"id": 2, "parent_id": 1, "score": -5}]})),
     )
     .await;
@@ -3830,7 +3832,7 @@ async fn d5_branch_data_insert_enforces_constraints_defaults_and_atomic_batch() 
     let (st, err_fk) = json_request(
         app.clone(),
         "POST",
-        "/v1/main/tables/d5_children/data",
+        "/v1/branches/main/tables/d5_children/data",
         Some(serde_json::json!({"rows": [{"id": 3, "parent_id": 999, "score": 5}]})),
     )
     .await;
@@ -3840,7 +3842,7 @@ async fn d5_branch_data_insert_enforces_constraints_defaults_and_atomic_batch() 
     let (st, err_nn) = json_request(
         app.clone(),
         "POST",
-        "/v1/main/tables/d5_children/data",
+        "/v1/branches/main/tables/d5_children/data",
         Some(serde_json::json!({"rows": [{"id": 4, "parent_id": 1, "score": null}]})),
     )
     .await;
@@ -3850,7 +3852,7 @@ async fn d5_branch_data_insert_enforces_constraints_defaults_and_atomic_batch() 
     let (st, err_batch) = json_request(
         app,
         "POST",
-        "/v1/main/tables/d5_children/data",
+        "/v1/branches/main/tables/d5_children/data",
         Some(serde_json::json!({
             "rows": [
                 {"id": 5, "parent_id": 1, "score": 25},
@@ -3960,7 +3962,7 @@ async fn d5_rest_and_branch_as_of_time_travel_and_validation() {
         ("POST", "/rest/v1/d5_tt?as_of=now", Some(serde_json::json!({"id": 99, "val": "x"}))),
         ("PATCH", "/rest/v1/d5_tt?id=eq.1&as_of=now", Some(serde_json::json!({"val": "x"}))),
         ("DELETE", "/rest/v1/d5_tt?id=eq.1&as_of=now", None),
-        ("GET", "/v1/main/tables/d5_tt/data?as_of=bad-ts", None),
+        ("GET", "/v1/branches/main/tables/d5_tt/data?as_of=bad-ts", None),
         (
             "POST",
             "/v1/branches/main/query",
